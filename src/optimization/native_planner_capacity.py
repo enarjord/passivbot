@@ -15,7 +15,9 @@ _MIB = 2**20
 # Leave CPU time for the optimizer and the CUDA owner. Only consider worker
 # counts exercised in throughput qualification.
 _CPU_RESERVE = 2
-_WORKER_COUNTS = (8, 4)
+_WORKER_COUNTS = (12, 8, 4)
+# Extra CPU workers must not shrink the previously qualified CUDA window.
+_WINDOW_WORKER_TARGET = 8
 # Metal tests these cohort sizes against shared host headroom before spawning.
 _MPS_WORKER_COUNTS = (6, 4, 2)
 _MINIMUM_CANDIDATES_PER_WORKER = 16
@@ -180,7 +182,7 @@ def cuda_plan_worker_count(planner, *, admission_slots, available_rows):
 
 
 def cuda_plan_parallel_window(planner, maximum):
-    """Find the widest startup window for the largest available preparation pool."""
+    """Keep the qualified window before adding extra preparation workers."""
     capacity = _host_capacity()
     if capacity is None:
         return None
@@ -190,7 +192,7 @@ def cuda_plan_parallel_window(planner, maximum):
             workers = _worker_count(planner, window, window, capacity)
             if workers > largest_pool:
                 selected, largest_pool = window, workers
-                if workers == _WORKER_COUNTS[0]:
+                if workers >= _WINDOW_WORKER_TARGET:
                     return selected
         upper //= 2
     return selected

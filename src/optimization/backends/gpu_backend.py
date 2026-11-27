@@ -46,7 +46,7 @@ from optimization.gpu.search_budget import CudaMaxSearchBudget
 from optimization.gpu.search_sampling import max_starting_vectors
 
 
-def _open_preparation_workers(planner, lifetime, *, device, available_rows, interrupt_check):
+def _open_preparation_workers(planner, lifetime, *, device, available_rows, interrupt_check, prepare_record_sources=False):
     from optimization.native_planner_capacity import cuda_plan_worker_count, mps_plan_worker_count
 
     interrupt_check()
@@ -58,7 +58,7 @@ def _open_preparation_workers(planner, lifetime, *, device, available_rows, inte
 
     pool = lifetime.enter_context(OrderedCandidateWorkers(
         planner, workers=workers, max_pending=min(2 * workers, available_rows),
-        interrupt_check=interrupt_check,
+        interrupt_check=interrupt_check, prepare_record_sources=prepare_record_sources,
     ))
     logging.info("%s max CPU preparation | workers=%d", "CUDA" if device == "cuda" else "Metal", workers)
     return pool
@@ -93,6 +93,8 @@ class _Search:
         self._record_configs = {}
         from optimize import individual_to_config
         self._reuse_record_configs = build_config_fn is individual_to_config
+        from config_utils import new_config_cleaner
+        self._record_cleaner = new_config_cleaner() if self._reuse_record_configs else None
         self._cadence = ResultCadence()
         self.screening_policy = screening_policy
         self._preparation_lifetime = preparation_lifetime
@@ -158,7 +160,8 @@ class _Search:
             vector=payload["evaluation_vector"], metrics=payload["metrics"],
             template=self.template, build_config_fn=self.build_config_fn,
             overrides_fn=self.overrides_fn, overrides_list=self.overrides_list,
-            prepared_config=record_config,
+            prepared_config=record_config, clean_config_fn=self._record_cleaner,
+            prepared_source=prepared[2] if record_config is not None and len(prepared) > 2 else None,
         ))
         individual.F = objectives
         if problem.n_ieq_constr:
@@ -226,6 +229,7 @@ class _Search:
             self._preparation_workers = _open_preparation_workers(
                 self.registry.planner, self._preparation_lifetime,
                 device=device, available_rows=available_rows, interrupt_check=self.interrupt_check,
+                prepare_record_sources=getattr(self, "_reuse_record_configs", False),
             )
         workers = self._preparation_workers
         return workers if workers is not None and available_rows >= workers.worker_count else None
@@ -322,15 +326,15 @@ class _Search:
                 if plan.prefilter_payload is not None:
                     with diagnostics.measure("consume"):
                         self.apply_terminal(index, plan.prefilter_payload,
-                                            prepared=(plan.vector, plan.record_config))
+                                            prepared=(plan.vector, plan.record_config, plan.record_source))
                     if time.perf_counter() - started >= self._cadence.budget_seconds:
                         break
                     continue
                 with diagnostics.measure("prepare"):
-                    self.session.admit(replace(plan, record_config=None))
+                    self.session.admit(replace(plan, record_config=None, record_source=None))
                 self._pending[candidate_id] = index
                 if plan.record_config is not None and self._reuse_record_configs:
-                    self._record_configs[candidate_id] = (plan.vector, plan.record_config)
+                    self._record_configs[candidate_id] = (plan.vector, plan.record_config, plan.record_source)
                 if initial or time.perf_counter() - started >= self._cadence.budget_seconds:
                     initial = False
                     break

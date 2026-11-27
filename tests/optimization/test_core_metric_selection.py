@@ -47,6 +47,7 @@ def test_gpu_completion_selects_valid_candidate_without_numeric_limits(monkeypat
     search.state = {"algorithm": SimpleNamespace(problem=problem,
         evaluator=SimpleNamespace(n_eval=0)), "population": population, "completed": 0}
     search._reuse_record_configs = False
+    search._record_cleaner = None
     search.recorder = SimpleNamespace(record=lambda entry: None)
     search.template = {}
     search.build_config_fn = search.overrides_fn = None

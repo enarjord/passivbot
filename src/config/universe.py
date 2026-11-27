@@ -259,6 +259,11 @@ def shared_universe_source(config, field):
 
     policy = reconciled_bot_policy(config)
     bot = policy.source_view() if policy is not None else config.get("bot", {})
+    return _shared_universe_source_view(bot, policy, field)
+
+
+def _shared_universe_source_view(bot, policy, field):
+    """Project one common source from this operation's reconciled snapshot."""
     common = bot.get("global", {}).get("universe", {})
     if field in common:
         value = common[field]
@@ -285,6 +290,11 @@ def raw_side_universe_sources(config, field):
 
     policy = reconciled_bot_policy(config)
     bot = policy.source_view() if policy is not None else config.get("bot", {})
+    return _raw_side_universe_sources_view(bot, field)
+
+
+def _raw_side_universe_sources_view(bot, field):
+    """Project authored side sources without reopening or retaining a snapshot."""
     result = {}
     for side in ("long", "short"):
         universe = bot.get(side, {}).get("universe", {})
@@ -302,8 +312,14 @@ def get_side_universe_sources(config, field, default=None):
     if field not in COIN_SOURCE_FIELDS:
         raise KeyError(field)
     result = {}
-    shared = shared_universe_source(config, field)
-    sources = raw_side_universe_sources(config, field)
+    from .bot_inheritance import reconciled_bot_policy
+
+    policy = reconciled_bot_policy(config)
+    bot = policy.source_view() if policy is not None else config.get("bot", {})
+    # Reconciliation already checked the live prepared wrappers against this
+    # authored snapshot; keep wrapper identity when those sources still match.
+    shared = _shared_universe_source_view(bot, policy, field)
+    sources = _raw_side_universe_sources_view(bot, field)
     for side in ("long", "short"):
         universe = config.get("bot", {}).get(side, {}).get("universe", {})
         value = universe.get(field)
@@ -392,8 +408,11 @@ def materialize_side_universe_sources(config, field, values, *, sources=None, ac
     from .bot_inheritance import reconciled_bot_policy, install_bot_policy, with_prepared_bot_sources
 
     policy = reconciled_bot_policy(config)
-    sources = raw_side_universe_sources(config, field) if sources is None else sources
-    shared = shared_universe_source(config, field)
+    if field not in COIN_SOURCE_FIELDS:
+        raise KeyError(field)
+    bot = policy.source_view() if policy is not None else config.get("bot", {})
+    sources = _raw_side_universe_sources_view(bot, field) if sources is None else sources
+    shared = _shared_universe_source_view(bot, policy, field)
     for side, value in values.items():
         if side not in {"long", "short"}:
             raise ValueError(f"{field} membership must contain only long/short")

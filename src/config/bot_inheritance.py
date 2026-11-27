@@ -414,7 +414,7 @@ class BotPolicy:
         value = _get(self.source_view(), (side, *suffix))
         return value is not ABSENT and not (suffix == ("universe", "approved_coins") and value is None)
 
-    def resolve(self):
+    def resolve(self, *, _include_origins=True):
         source = self.source_view()
         common = source.get("global", {})
         result = {"portfolio": self._portfolio_view(source.get("portfolio", {})), "global": {}, "long": {}, "short": {}}
@@ -454,11 +454,13 @@ class BotPolicy:
                             available_members=prepared.available_members,
                         )
                 _set(result[side], field.suffix, value)
-                origins.append(LeafOrigin(path, owner, "gene" if owner in self._genes else kind, declaration))
+                if _include_origins:
+                    origins.append(LeafOrigin(path, owner, "gene" if owner in self._genes else kind, declaration))
         for derived in self._derived:
             _set(result, derived.path[1:], _thaw(derived.value))
-            origins = [origin for origin in origins if origin.target != derived.path]
-            origins.append(LeafOrigin(derived.path, None, derived.owner))
+            if _include_origins:
+                origins = [origin for origin in origins if origin.target != derived.path]
+                origins.append(LeafOrigin(derived.path, None, derived.owner))
         # Formatting follows the transform without changing its origin.
         # A fresh derived write clears intersecting stale formatter entries.
         for normalized in self._normalized:
@@ -466,7 +468,20 @@ class BotPolicy:
         return result, tuple(origins)
 
     def effective_view(self):
-        return self.resolve()[0]
+        resolver = self.resolve
+        owned = (type(self) is BotPolicy
+                 and getattr(resolver, "__func__", None) is _DEFAULT_POLICY_RESOLVE
+                 and self.__dict__.keys() == {"catalog", "_source", "_prepared", "_derived", "_genes", "_normalized"}
+                 and type(self.catalog) is SideFieldCatalog and type(self.catalog.fields) is tuple
+                 and all(type(entry) is SideField and type(entry.suffix) is tuple
+                         and all(type(part) is str for part in entry.suffix) for entry in self.catalog.fields)
+                 and type(self._genes) is frozenset
+                 and all(type(path) is tuple and all(type(part) is str for part in path) for path in self._genes)
+                 and type(self._derived) is tuple
+                 and all(type(entry) is _DerivedValue and type(entry.owner) is str
+                         and type(entry.path) is tuple and all(type(part) is str for part in entry.path)
+                         for entry in self._derived))
+        return resolver(_include_origins=False)[0] if owned else resolver()[0]
 
     def candidate_view(self):
         """Materialize only derived result leaves needed by ordinary replay.
@@ -478,6 +493,9 @@ class BotPolicy:
         for derived in self._derived:
             _set(result, derived.path[1:], _thaw(derived.value))
         return result
+
+
+_DEFAULT_POLICY_RESOLVE = BotPolicy.resolve
 
 
 def resolve_bot_policy(source: Mapping, catalog: SideFieldCatalog) -> BotPolicy:

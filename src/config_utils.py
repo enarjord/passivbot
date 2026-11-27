@@ -733,6 +733,38 @@ def _clean_with_template(template_node, source_node, path: Path = ()):
 
 
 def clean_config(config: dict) -> dict:
+    """Export with a fresh canonical field catalog, as for ordinary callers."""
+    return _clean_config(config, side_catalog=None)
+
+
+def new_config_cleaner():
+    """Own one canonical catalog for a bounded run, never cache config values.
+
+    Returned source exports are detached plain containers. The closure retains
+    only fresh schema declarations, not a config, policy, membership or result.
+    A new run must construct its own cleaner.
+    """
+    from config.bot_inheritance import get_side_field_catalog
+    catalog = get_side_field_catalog()
+
+    def clean(config):
+        """Retain all source, schema and bound validation for each export."""
+        return _clean_config(config, side_catalog=catalog)
+    clean._native_side_catalog = catalog
+    # Serialize only canonical declarations, excluding derived lookup indexes.
+    # A foreign/unserializable extension merely disables optional wire reuse.
+    try:
+        import hashlib
+        import pickle
+        clean._native_catalog_token = hashlib.sha256(pickle.dumps(
+            (catalog.fields, catalog.portfolio_fields), protocol=5,
+        )).hexdigest()
+    except Exception:
+        clean._native_catalog_token = None
+    return clean
+
+
+def _clean_config(config: dict, *, side_catalog) -> dict:
     """
     Return a sanitized config aligned with the template structure, stripped of helper keys,
     with dictionaries sorted recursively.
@@ -804,7 +836,8 @@ def clean_config(config: dict) -> dict:
     # side pins. Hydrating an expanded side tree would silently freeze future
     # common edits, including equal-valued explicit pins.
     cleaned["bot"] = resolve_bot_policy(
-        _clean_dynamic_node(source.get("bot", {})), get_side_field_catalog()
+        _clean_dynamic_node(source.get("bot", {})),
+        get_side_field_catalog() if side_catalog is None else side_catalog
     ).source_view(include_defaults=True)
     for side in ("long", "short"):
         cleaned["bot"].setdefault(side, {})

@@ -65,9 +65,10 @@ class _Snapshot:
     overrides: tuple
     rust_source_stamp: str
     rust_artifact_sha256: str
+    prepare_record_sources: bool = False
 
     @classmethod
-    def capture(cls, planner):
+    def capture(cls, planner, *, prepare_record_sources=False):
         source, artifact = _runtime_identity()
         evaluator = planner.scorer.evaluator
         base = planner.base
@@ -75,7 +76,7 @@ class _Snapshot:
                          for ctx in evaluator.contexts) if planner.scorer.suite else None
         return cls(base.config, tuple(base.exchanges), base.msss, contexts,
                    evaluator.reducer_cfg if contexts is not None else None,
-                   planner.bindings, planner.overrides, source, artifact)
+                   planner.bindings, planner.overrides, source, artifact, prepare_record_sources)
 
     def build_planner(self):
         from optimization.native_planning import NativeCandidatePlanner
@@ -116,13 +117,32 @@ def _failure(error):
     return type(error).__name__, str(error), traceback.format_exc()
 
 
+def _with_record_source(plan, cleaner):
+    """Add an export hint, retaining the parent's original failure boundary."""
+    if cleaner is None or plan.record_config is None:
+        return plan
+    from optimization.callback import _prepare_record_source
+    try:
+        source = _prepare_record_source(plan.record_config, plan.vector, cleaner)
+        pickle.dumps(source, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+        # Speculation never changes admission or failure timing. A failed hint
+        # is rebuilt by the ordinary synchronous record path in the parent.
+        return plan
+    return replace(plan, record_source=source)
+
+
 def _prepare_worker(connection):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     os.environ.pop("CUPY_CACHE_DIR", None)
     with connection:
         try:
             packed_snapshot = connection.recv_bytes()
-            planner = pickle.loads(packed_snapshot).build_planner()
+            snapshot = pickle.loads(packed_snapshot)
+            planner = snapshot.build_planner()
+            from config_utils import new_config_cleaner
+            cleaner = new_config_cleaner() if snapshot.prepare_record_sources else None
+            del snapshot
             del packed_snapshot
             _check_cpu_only()
             connection.send((True, None))
@@ -139,6 +159,7 @@ def _prepare_worker(connection):
             candidate_id, vector, scenarios = job
             try:
                 plan = planner.prepare(candidate_id, vector, scenarios=scenarios)
+                plan = _with_record_source(plan, cleaner)
                 _check_cpu_only()
                 wire = _plan_parameters(plan, freeze=False)
                 payload = pickle.dumps(wire, protocol=pickle.HIGHEST_PROTOCOL)
@@ -176,10 +197,10 @@ class OrderedCandidateWorkers:
     whether to wait or advance the cohort. Later ready rows remain buffered.
     """
 
-    def __init__(self, planner, *, workers, max_pending, interrupt_check=None):
+    def __init__(self, planner, *, workers, max_pending, interrupt_check=None, prepare_record_sources=False):
         if type(workers) is not int or type(max_pending) is not int or not 1 <= workers <= max_pending:
             raise ValueError("planner worker count and pending capacity must satisfy 1 <= workers <= max_pending")
-        self._snapshot = pickle.dumps(_Snapshot.capture(planner), protocol=pickle.HIGHEST_PROTOCOL)
+        self._snapshot = pickle.dumps(_Snapshot.capture(planner, prepare_record_sources=prepare_record_sources), protocol=pickle.HIGHEST_PROTOCOL)
         self._interrupt_check = interrupt_check
         self.worker_count = workers
         self.max_pending = max_pending
