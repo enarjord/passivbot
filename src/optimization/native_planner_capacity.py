@@ -70,9 +70,14 @@ def _read_optional(path):
 def _read_cgroup_limits(proc):
     lines = (proc / "cgroup").read_text().splitlines()
     mounts = (proc / "mountinfo").read_text().splitlines()
-    unified = _cgroup_root(lines, mounts, filesystem="cgroup2", controller="")
     cpu_v1 = _cgroup_root(lines, mounts, filesystem="cgroup", controller="cpu")
     memory_v1 = _cgroup_root(lines, mounts, filesystem="cgroup", controller="memory")
+    # A controller belongs to at most one hierarchy. Verified v1 CPU and
+    # memory roots therefore leave no CPU/memory limits in cgroup v2.
+    unified = (
+        None if cpu_v1 is not None and memory_v1 is not None
+        else _cgroup_root(lines, mounts, filesystem="cgroup2", controller="")
+    )
     cpu_limits, memory_limits = [], []
     for directory in _ancestors(unified):
         cpu = _read_optional(directory / "cpu.max")
