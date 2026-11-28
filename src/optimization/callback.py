@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+import logging
 from typing import Sequence
 
 import numpy as np
@@ -66,7 +67,20 @@ def _record_contract_fingerprint(contract):
                                      separators=(",", ":")).encode()).hexdigest()
 
 
-def _compact_record_plan(plan, cleaner, contract, overrides):
+_ENVELOPE_REJECTIONS = 0
+
+
+def _note_envelope_rejection() -> None:
+    """Record a compact-envelope fallback so systematic mismatches stay observable."""
+    global _ENVELOPE_REJECTIONS
+    _ENVELOPE_REJECTIONS += 1
+    if _ENVELOPE_REJECTIONS == 1:
+        logging.debug(
+            "Native optimizer rejected a compact record envelope; falling back to parent config rebuild."
+        )
+
+
+def _compact_record_plan(plan, cleaner, contract, overrides, *, verify_picklable=True):
     """Speculative optimization: any failure preserves the complete old wire."""
     from dataclasses import replace
     import pickle
@@ -86,7 +100,8 @@ def _compact_record_plan(plan, cleaner, contract, overrides):
             contract, tuple(overrides), deepcopy(source.authored), "coins" in backtest,
             deepcopy(backtest.get("coins")), deepcopy(config.get("_optimizer_anchor")))
         compact = replace(plan, record_config=None, record_source=envelope)
-        pickle.dumps(compact.record_source, protocol=pickle.HIGHEST_PROTOCOL)
+        if verify_picklable:
+            pickle.dumps(compact.record_source, protocol=pickle.HIGHEST_PROTOCOL)
         return compact
     except Exception:
         return plan
@@ -98,7 +113,7 @@ def _envelope_context_matches(source, vector, cleaner, build_config_fn, override
     import math
     from optimize import individual_to_config
     from optimizer_overrides import optimizer_overrides
-    return (type(source) is _RecordEnvelope and type(source.authored) is dict
+    return (type(source.authored) is dict
             and type(source.coins_present) is bool and type(source.vector) is tuple
             and all(type(x) in (int, float) and math.isfinite(x) for x in source.vector)
             and source.vector == tuple(vector) and source.exporter is not None
@@ -143,6 +158,8 @@ def build_pymoo_record_entry(
         if source.anchor is not None:
             config["_optimizer_anchor"] = deepcopy(source.anchor)
     else:
+        if type(source) is _RecordEnvelope:
+            _note_envelope_rejection()
         config = prepared_config if prepared_config is not None else build_config_fn(
             vector, overrides_fn, list(overrides_list or []), template,
         )

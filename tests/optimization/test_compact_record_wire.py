@@ -166,3 +166,41 @@ def test_nan_vector_declines_even_when_tuple_identity_matches(owned):
     planner,cleaner,plan,token=setup_case(owned);small=compact(plan,cleaner,token)
     vector=(float('nan'),);source=replace(small.record_source,vector=vector)
     assert not cb._envelope_context_matches(source,vector,cleaner,optimize.individual_to_config,optimize.optimizer_overrides,[])
+
+
+def test_worker_compact_serialization_pickles_once_without_full_config_probe(owned,monkeypatch):
+    """Compact worker transport serializes once on the happy path and falls back on pickle fault."""
+    from optimization.native_planner_workers import _serialize_worker_plan
+    planner,base=owned;cleaner=new_config_cleaner()
+    plan=replace(base,record_config=deepcopy(base.record_config))
+    token=cb._record_contract_fingerprint(recorded_evaluation_contract(planner.base.config))
+    calls=[];real_dumps=pickle.dumps
+    def counted(obj,protocol=None):
+        data=real_dumps(obj,protocol=protocol);calls.append(len(data));return data
+    monkeypatch.setattr(pickle,'dumps',counted)
+    payload=_serialize_worker_plan(plan,cleaner,compact_records=True,record_contract=token,overrides=())
+    assert len(calls)==1 and calls[0]==len(payload)
+    restored=pickle.loads(payload)
+    assert restored.record_config is None and type(restored.record_source) is cb._RecordEnvelope
+
+    # An unpicklable hint falls back to the complete original wire without failing preparation.
+    hint=cb._prepare_record_source(plan.record_config,plan.vector,cleaner)
+    bad=replace(hint,authored={'unpicklable':lambda:None})
+    monkeypatch.setattr(cb,'_prepare_record_source',lambda *_args:bad)
+    fallback_payload=_serialize_worker_plan(plan,cleaner,compact_records=True,record_contract=token,overrides=())
+    fallback=pickle.loads(fallback_payload)
+    assert fallback.record_source is None and fallback.record_config is not None
+
+
+def test_envelope_rejection_increments_counter_and_logs_once(owned,monkeypatch,caplog):
+    """Envelope fallback increments the rejection counter and logs once at DEBUG."""
+    import logging
+    planner,cleaner,plan,token=setup_case(owned);small=compact(plan,cleaner,token)
+    bad=replace(small.record_source,catalog='stale')
+    monkeypatch.setattr(cb,'_ENVELOPE_REJECTIONS',0)
+    with caplog.at_level(logging.DEBUG):
+        cb.build_pymoo_record_entry(**kwargs(planner,small,cleaner,bad))
+        cb.build_pymoo_record_entry(**kwargs(planner,small,cleaner,bad))
+    assert cb._ENVELOPE_REJECTIONS==2
+    msgs=[r.message for r in caplog.records if 'compact record envelope' in r.message]
+    assert len(msgs)==1

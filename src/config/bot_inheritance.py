@@ -496,6 +496,7 @@ class BotPolicy:
 
 
 _DEFAULT_POLICY_RESOLVE = BotPolicy.resolve
+_DEFAULT_POLICY_EFFECTIVE_VIEW = BotPolicy.effective_view
 
 
 def resolve_bot_policy(source: Mapping, catalog: SideFieldCatalog) -> BotPolicy:
@@ -565,7 +566,10 @@ def install_bot_policy(config: dict, policy: BotPolicy, *, effective_bot=None,
     if type(policy) is not BotPolicy:
         raise TypeError("a typed BotPolicy is required")
     values = policy.effective_view() if effective_bot is None else deepcopy(effective_bot)
-    if effective_bot is None and getattr(policy.resolve, "__func__", None) is not _DEFAULT_POLICY_RESOLVE:
+    if effective_bot is None and (
+        getattr(policy.resolve, "__func__", None) is not _DEFAULT_POLICY_RESOLVE
+        or getattr(policy.effective_view, "__func__", None) is not _DEFAULT_POLICY_EFFECTIVE_VIEW
+    ):
         # Foreign resolvers may retain their returned mapping; pruning below
         # must not mutate that caller-owned view.
         values = deepcopy(values)

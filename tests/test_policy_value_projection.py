@@ -113,7 +113,7 @@ def test_normalization_and_prepared_membership_share_no_mutable_views():
     assert policy.effective_view()['long']['universe']['approved_coins'] == ['AAA']
 
 
-@pytest.mark.parametrize('scope', ['instance', 'class'])
+@pytest.mark.parametrize('scope', ['instance', 'class', 'instance_effective_view'])
 def test_install_detaches_foreign_resolver_before_strategy_pruning(monkeypatch, scope):
     """Installing an override never removes engines from its caller-owned view."""
     from copy import deepcopy
@@ -129,6 +129,8 @@ def test_install_detaches_foreign_resolver_before_strategy_pruning(monkeypatch, 
     original = deepcopy(values)
     if scope == 'instance':
         object.__setattr__(policy, 'resolve', lambda: (values, ()))
+    elif scope == 'instance_effective_view':
+        object.__setattr__(policy, 'effective_view', lambda: values)
     else:
         monkeypatch.setattr(BotPolicy, 'resolve', lambda self: (values, ()))
     config = {}

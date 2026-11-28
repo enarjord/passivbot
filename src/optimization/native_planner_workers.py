@@ -118,19 +118,43 @@ def _failure(error):
     return type(error).__name__, str(error), traceback.format_exc()
 
 
-def _with_record_source(plan, cleaner):
+def _with_record_source(plan, cleaner, *, verify_picklable=True):
     """Add an export hint, retaining the parent's original failure boundary."""
     if cleaner is None or plan.record_config is None:
         return plan
     from optimization.callback import _prepare_record_source
     try:
         source = _prepare_record_source(plan.record_config, plan.vector, cleaner)
-        pickle.dumps(source, protocol=pickle.HIGHEST_PROTOCOL)
+        if verify_picklable:
+            pickle.dumps(source, protocol=pickle.HIGHEST_PROTOCOL)
     except Exception:
         # Speculation never changes admission or failure timing. A failed hint
         # is rebuilt by the ordinary synchronous record path in the parent.
         return plan
     return replace(plan, record_source=source)
+
+
+def _serialize_worker_plan(plan, cleaner, *, compact_records=False, record_contract=None, overrides=()):
+    """Serialize the outgoing plan once on the happy path, falling back if needed."""
+    base_wire = _plan_parameters(plan, freeze=False)
+    hinted = _with_record_source(base_wire, cleaner, verify_picklable=False)
+    candidate_wire = hinted
+    if compact_records and record_contract is not None:
+        from optimization.callback import _compact_record_plan
+        candidate_wire = _compact_record_plan(
+            hinted, cleaner, record_contract, overrides, verify_picklable=False
+        )
+    try:
+        return pickle.dumps(candidate_wire, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+        if candidate_wire is base_wire:
+            raise
+    if candidate_wire is not hinted:
+        try:
+            return pickle.dumps(hinted, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:
+            pass
+    return pickle.dumps(base_wire, protocol=pickle.HIGHEST_PROTOCOL)
 
 
 def _prepare_worker(connection):
@@ -169,13 +193,14 @@ def _prepare_worker(connection):
             candidate_id, vector, scenarios = job
             try:
                 plan = planner.prepare(candidate_id, vector, scenarios=scenarios)
-                plan = _with_record_source(plan, cleaner)
+                payload = _serialize_worker_plan(
+                    plan,
+                    cleaner,
+                    compact_records=compact_records,
+                    record_contract=record_contract,
+                    overrides=planner.overrides,
+                )
                 _check_cpu_only()
-                wire = _plan_parameters(plan, freeze=False)
-                if compact_records and record_contract is not None:
-                    from optimization.callback import _compact_record_plan
-                    wire = _compact_record_plan(wire, cleaner, record_contract, planner.overrides)
-                payload = pickle.dumps(wire, protocol=pickle.HIGHEST_PROTOCOL)
                 connection.send((True, payload))
             except Exception as error:
                 connection.send((False, _failure(error)))
