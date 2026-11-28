@@ -170,6 +170,20 @@ class SideField:
     optimizable: bool
     inheritable: bool = True
 
+    def __deepcopy__(self, memo):
+        """Share exact immutable declarations; retain foreign copy semantics."""
+        if (type(self) is SideField and self.__dict__.keys() == {
+                "suffix", "types", "nullable", "default", "native_keys", "optimizable", "inheritable"}
+                and type(self.suffix) is tuple and all(type(x) is str for x in self.suffix)
+                and type(self.types) is tuple and all(type(x) is FieldType for x in self.types)
+                and type(self.nullable) is bool and type(self.optimizable) is bool
+                and type(self.inheritable) is bool and type(self.native_keys) is tuple
+                and all(x is None or type(x) is str for x in self.native_keys)
+                and _immutable_frozen_value(self.default)):
+            memo[id(self)] = self
+            return self
+        return _deepcopy_frozen_value(self, memo)
+
     def default_value(self):
         return _thaw(self.default)
 
@@ -369,17 +383,7 @@ class BotPolicy:
                 if value is not ABSENT:
                     _set(common, field.suffix, deepcopy(value))
             result["global"] = common
-            portfolio = {}
-            for field in self.catalog.portfolio_fields:
-                if field.default is not NO_DEFAULT:
-                    _set(portfolio, field.path[2:], deepcopy(field.default))
-            def overlay(target, authored):
-                for key, value in authored.items():
-                    if isinstance(value, Mapping) and isinstance(target.get(key), dict):
-                        overlay(target[key], value)
-                    else:
-                        target[key] = deepcopy(value)
-            overlay(portfolio, result.get("portfolio", {}))
+            portfolio = self._portfolio_view(result.get("portfolio", {}))
             result["portfolio"] = portfolio
             # Complete defaults describe the selected engine. Explicit inactive
             # declarations remain source pins rather than being erased for size.
@@ -391,14 +395,29 @@ class BotPolicy:
                     common["strategy"].pop(kind)
         return result
 
+    def _portfolio_view(self, authored):
+        """Materialize portfolio defaults without building discarded side defaults."""
+        portfolio = {}
+        for field in self.catalog.portfolio_fields:
+            if field.default is not NO_DEFAULT:
+                _set(portfolio, field.path[2:], deepcopy(field.default))
+        def overlay(target, values):
+            for key, value in values.items():
+                if isinstance(value, Mapping) and isinstance(target.get(key), dict):
+                    overlay(target[key], value)
+                else:
+                    target[key] = deepcopy(value)
+        overlay(portfolio, authored)
+        return portfolio
+
     def has_side_pin(self, side, suffix):
         value = _get(self.source_view(), (side, *suffix))
         return value is not ABSENT and not (suffix == ("universe", "approved_coins") and value is None)
 
-    def resolve(self):
+    def resolve(self, *, _include_origins=True):
         source = self.source_view()
         common = source.get("global", {})
-        result = {"portfolio": self.source_view(include_defaults=True)["portfolio"], "global": {}, "long": {}, "short": {}}
+        result = {"portfolio": self._portfolio_view(source.get("portfolio", {})), "global": {}, "long": {}, "short": {}}
         origins = []
         for field in self.catalog.fields:
             shared = _get(common, field.suffix)
@@ -435,11 +454,13 @@ class BotPolicy:
                             available_members=prepared.available_members,
                         )
                 _set(result[side], field.suffix, value)
-                origins.append(LeafOrigin(path, owner, "gene" if owner in self._genes else kind, declaration))
+                if _include_origins:
+                    origins.append(LeafOrigin(path, owner, "gene" if owner in self._genes else kind, declaration))
         for derived in self._derived:
             _set(result, derived.path[1:], _thaw(derived.value))
-            origins = [origin for origin in origins if origin.target != derived.path]
-            origins.append(LeafOrigin(derived.path, None, derived.owner))
+            if _include_origins:
+                origins = [origin for origin in origins if origin.target != derived.path]
+                origins.append(LeafOrigin(derived.path, None, derived.owner))
         # Formatting follows the transform without changing its origin.
         # A fresh derived write clears intersecting stale formatter entries.
         for normalized in self._normalized:
@@ -447,7 +468,20 @@ class BotPolicy:
         return result, tuple(origins)
 
     def effective_view(self):
-        return self.resolve()[0]
+        resolver = self.resolve
+        owned = (type(self) is BotPolicy
+                 and getattr(resolver, "__func__", None) is _DEFAULT_POLICY_RESOLVE
+                 and self.__dict__.keys() == {"catalog", "_source", "_prepared", "_derived", "_genes", "_normalized"}
+                 and type(self.catalog) is SideFieldCatalog and type(self.catalog.fields) is tuple
+                 and all(type(entry) is SideField and type(entry.suffix) is tuple
+                         and all(type(part) is str for part in entry.suffix) for entry in self.catalog.fields)
+                 and type(self._genes) is frozenset
+                 and all(type(path) is tuple and all(type(part) is str for part in path) for path in self._genes)
+                 and type(self._derived) is tuple
+                 and all(type(entry) is _DerivedValue and type(entry.owner) is str
+                         and type(entry.path) is tuple and all(type(part) is str for part in entry.path)
+                         for entry in self._derived))
+        return resolver(_include_origins=False)[0] if owned else resolver()[0]
 
     def candidate_view(self):
         """Materialize only derived result leaves needed by ordinary replay.
@@ -459,6 +493,10 @@ class BotPolicy:
         for derived in self._derived:
             _set(result, derived.path[1:], _thaw(derived.value))
         return result
+
+
+_DEFAULT_POLICY_RESOLVE = BotPolicy.resolve
+_DEFAULT_POLICY_EFFECTIVE_VIEW = BotPolicy.effective_view
 
 
 def resolve_bot_policy(source: Mapping, catalog: SideFieldCatalog) -> BotPolicy:
@@ -527,7 +565,14 @@ def install_bot_policy(config: dict, policy: BotPolicy, *, effective_bot=None,
     """Install a defensive runtime projection after its owning preparation."""
     if type(policy) is not BotPolicy:
         raise TypeError("a typed BotPolicy is required")
-    values = deepcopy(policy.effective_view() if effective_bot is None else effective_bot)
+    values = policy.effective_view() if effective_bot is None else deepcopy(effective_bot)
+    if effective_bot is None and (
+        getattr(policy.resolve, "__func__", None) is not _DEFAULT_POLICY_RESOLVE
+        or getattr(policy.effective_view, "__func__", None) is not _DEFAULT_POLICY_EFFECTIVE_VIEW
+    ):
+        # Foreign resolvers may retain their returned mapping; pruning below
+        # must not mutate that caller-owned view.
+        values = deepcopy(values)
     # The catalog retains all registered engines; execution exposes only the
     # selected engine. Inactive authored declarations remain in policy._source.
     active = values.get("portfolio", {}).get("strategy_kind")

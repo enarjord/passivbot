@@ -343,6 +343,7 @@ class CandidatePlan:
     slots: tuple[ResultSlot, ...]
     prefilter_payload: dict | None = None
     record_config: dict | None = None
+    record_source: object | None = None
 
     def collector(self, scorer):
         return CandidateEvaluation(self.candidate_id, self.vector, self.slots, scorer, stage=self.stage)

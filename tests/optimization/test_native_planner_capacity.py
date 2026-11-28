@@ -26,7 +26,8 @@ def test_cgroup_headroom_respects_ancestor_memory_high(tmp_path):
 @pytest.mark.parametrize(
     "host,available_rows,expected",
     [(None, 512, 0), ((20, 8192), 40, 0), ((5, 8192), 512, 0),
-     ((6, 8192), 512, 4), ((20, 8192), 80, 4), ((20, 8192), 512, 8),
+     ((6, 8192), 512, 4), ((20, 8192), 80, 4), ((20, 8192), 512, 12), ((14, 8192), 512, 12),
+     ((13, 8192), 512, 8), ((20, 8192), 160, 8),
      ((20, 2350), 512, 0), ((20, 3000), 512, 4)],
 )
 def test_worker_count_respects_cpu_memory_and_useful_work(monkeypatch, host, available_rows, expected):
@@ -80,11 +81,15 @@ def test_parallel_window_preserves_device_ceiling_when_host_cannot_improve_admis
 
 @pytest.mark.parametrize("available,window", [(7000, 2048), (7400, 3072)])
 def test_parallel_window_can_reduce_admission_to_retain_more_workers(monkeypatch, available, window):
+    """Preserve the eight-worker throughput window on constrained hosts."""
+    # Eight workers reserve 4096 bytes: 7000/7400 leave 2904/3304 for
+    # admission, so the widest eligible ladder entries remain 2048/3072.
     planner = SimpleNamespace(bindings=())
     monkeypatch.setattr(capacity, "_host_capacity", lambda: (20, available))
     monkeypatch.setattr(capacity, "cuda_plan_preparation_memory", lambda _planner, slots: (slots, 512))
     assert capacity.cuda_plan_worker_count(planner, admission_slots=4096, available_rows=4096) == 4
     assert capacity.cuda_plan_parallel_window(planner, 4096) == window
+    assert capacity.cuda_plan_worker_count(planner, admission_slots=window, available_rows=window) == 8
 
 
 @pytest.mark.parametrize("host,expected", [(None, False), ((9, 30), False), ((20, 19), False), ((10, 20), True)])
@@ -109,3 +114,22 @@ def test_metal_pool_uses_shared_headroom_and_existing_pool_reserves_only_parent_
 
     spare_bytes -= 1
     assert not capacity.mps_plan_pool_fits(parent_bytes=parent_bytes, workers=2)
+
+
+@pytest.mark.parametrize("cpus,available,expected", [(13, 20, False), (14, 19, False), (14, 20, True)])
+def test_twelve_worker_pool_keeps_cpu_reserve_and_parent_memory(monkeypatch, cpus, available, expected):
+    """Larger measured pools must retain both existing headroom boundaries."""
+    monkeypatch.setattr(capacity, "_host_capacity", lambda: (cpus, available))
+    assert capacity.cuda_plan_pool_fits(parent_bytes=20, workers=12) is expected
+
+
+@pytest.mark.parametrize("available,workers", [(9500, 8), (10500, 12)])
+def test_extra_workers_do_not_reduce_the_established_admission_window(monkeypatch, available, workers):
+    """Keep full width even when twelve workers fit a narrower window."""
+    planner = SimpleNamespace(bindings=())
+    assert capacity._WINDOW_WORKER_TARGET in capacity._WORKER_COUNTS
+    monkeypatch.setattr(capacity, "_host_capacity", lambda: (20, available))
+    monkeypatch.setattr(capacity, "cuda_plan_preparation_memory", lambda _planner, slots: (slots, 512))
+    assert capacity.cuda_plan_parallel_window(planner, 4096) == 4096
+    assert capacity.cuda_plan_worker_count(planner, admission_slots=4096, available_rows=4096) == workers
+    assert capacity.cuda_plan_worker_count(planner, admission_slots=3072, available_rows=3072) == 12

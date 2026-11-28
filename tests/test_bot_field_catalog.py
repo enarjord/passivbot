@@ -82,7 +82,8 @@ def test_deepcopy_keeps_field_metadata_and_default_values_independent():
     copied = deepcopy(declared)
     assert copied == declared and copied is not declared
     assert copied.find(side.suffix) is copied.fields[0]
-    assert copied.fields[0] is not side
+    # Immutable field declarations may be shared; mutable values below may not.
+    assert copied.fields[0] == side
     copied.portfolio_fields[0].default["values"].append(2)
     assert portfolio.default == {"values": [1]}
     value = copied.find(side.suffix).default_value()

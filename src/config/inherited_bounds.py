@@ -16,7 +16,7 @@ from typing import Mapping, Sequence
 
 from optimization.bounds import Bound
 from .bot_inheritance import (ABSENT, SIDES, BotPolicy, Path, _get, _set, _freeze, _thaw, _intersects,
-                              apply_bot_policy_patch, install_bot_policy, reconciled_bot_policy)
+                              apply_bot_policy_patch, install_bot_policy, reconciled_bot_policy, _deepcopy_frozen_value)
 from .field_spec import FieldType
 from .risk_memory import (LOSS_GATE_CAP_PATH, LOSS_REALIZATION_PATH, normalize_loss_gate_cap,
                           normalize_memory_ema_span_minutes, optimizer_loss_gate_policies)
@@ -125,6 +125,30 @@ class BoundPlan:
     source_signature: str
     strategy_kind: str
     hsl_scope: str
+
+    def __deepcopy__(self, memo):
+        """Share exact immutable bindings; preserve foreign copy semantics."""
+        def path(value):
+            return type(value) is tuple and all(type(item) is str for item in value)
+        def binding(value):
+            return (type(value) is GeneBinding and value.__dict__.keys() == {
+                    "authoring_path", "bound_path", "bound", "effective_targets",
+                    "native_ids", "source", "requires_side_pin"}
+                    and path(value.authoring_path) and path(value.bound_path)
+                    and type(value.bound) is Bound
+                    and all(type(x) in (int, float) for x in (value.bound.low, value.bound.high))
+                    and (value.bound.step is None or type(value.bound.step) in (int, float))
+                    and type(value.effective_targets) is tuple and all(path(x) for x in value.effective_targets)
+                    and path(value.native_ids) and type(value.source) is str
+                    and type(value.requires_side_pin) is bool)
+        if (type(self) is BoundPlan and self.__dict__.keys() == {
+                "bindings", "unused_bounds", "source_signature", "strategy_kind", "hsl_scope"}
+                and type(self.bindings) is tuple and all(binding(x) for x in self.bindings)
+                and type(self.unused_bounds) is tuple and all(path(x) for x in self.unused_bounds)
+                and all(type(x) is str for x in (self.source_signature, self.strategy_kind, self.hsl_scope))):
+            memo[id(self)] = self
+            return self
+        return _deepcopy_frozen_value(self, memo)
 
     def identity(self):
         """Capture coupling/pin authority even when current values are equal."""

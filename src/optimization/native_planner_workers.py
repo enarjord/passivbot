@@ -65,9 +65,11 @@ class _Snapshot:
     overrides: tuple
     rust_source_stamp: str
     rust_artifact_sha256: str
+    prepare_record_sources: bool = False
+    compact_record_sources: bool = False
 
     @classmethod
-    def capture(cls, planner):
+    def capture(cls, planner, *, prepare_record_sources=False, compact_record_sources=False):
         source, artifact = _runtime_identity()
         evaluator = planner.scorer.evaluator
         base = planner.base
@@ -75,7 +77,7 @@ class _Snapshot:
                          for ctx in evaluator.contexts) if planner.scorer.suite else None
         return cls(base.config, tuple(base.exchanges), base.msss, contexts,
                    evaluator.reducer_cfg if contexts is not None else None,
-                   planner.bindings, planner.overrides, source, artifact)
+                   planner.bindings, planner.overrides, source, artifact, prepare_record_sources, compact_record_sources)
 
     def build_planner(self):
         from optimization.native_planning import NativeCandidatePlanner
@@ -116,13 +118,65 @@ def _failure(error):
     return type(error).__name__, str(error), traceback.format_exc()
 
 
+def _with_record_source(plan, cleaner, *, verify_picklable=True):
+    """Add an export hint, retaining the parent's original failure boundary."""
+    if cleaner is None or plan.record_config is None:
+        return plan
+    from optimization.callback import _prepare_record_source
+    try:
+        source = _prepare_record_source(plan.record_config, plan.vector, cleaner)
+        if verify_picklable:
+            pickle.dumps(source, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+        # Speculation never changes admission or failure timing. A failed hint
+        # is rebuilt by the ordinary synchronous record path in the parent.
+        return plan
+    return replace(plan, record_source=source)
+
+
+def _serialize_worker_plan(plan, cleaner, *, compact_records=False, record_contract=None, overrides=()):
+    """Serialize the outgoing plan once on the happy path, falling back if needed."""
+    base_wire = _plan_parameters(plan, freeze=False)
+    hinted = _with_record_source(base_wire, cleaner, verify_picklable=False)
+    candidate_wire = hinted
+    if compact_records and record_contract is not None:
+        from optimization.callback import _compact_record_plan
+        candidate_wire = _compact_record_plan(
+            hinted, cleaner, record_contract, overrides, verify_picklable=False
+        )
+    try:
+        return pickle.dumps(candidate_wire, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+        if candidate_wire is base_wire:
+            raise
+    if candidate_wire is not hinted:
+        try:
+            return pickle.dumps(hinted, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:
+            pass
+    return pickle.dumps(base_wire, protocol=pickle.HIGHEST_PROTOCOL)
+
+
 def _prepare_worker(connection):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     os.environ.pop("CUPY_CACHE_DIR", None)
     with connection:
         try:
             packed_snapshot = connection.recv_bytes()
-            planner = pickle.loads(packed_snapshot).build_planner()
+            snapshot = pickle.loads(packed_snapshot)
+            planner = snapshot.build_planner()
+            from config_utils import new_config_cleaner
+            cleaner = new_config_cleaner() if snapshot.prepare_record_sources else None
+            compact_records = snapshot.compact_record_sources
+            record_contract = None
+            if compact_records and cleaner is not None:
+                try:
+                    from optimization.callback import _record_contract_fingerprint
+                    from optimization.evaluation_contract import recorded_evaluation_contract
+                    record_contract = _record_contract_fingerprint(recorded_evaluation_contract(planner.base.config))
+                except Exception:
+                    pass  # Keep the old complete transport and failure boundary.
+            del snapshot
             del packed_snapshot
             _check_cpu_only()
             connection.send((True, None))
@@ -139,9 +193,14 @@ def _prepare_worker(connection):
             candidate_id, vector, scenarios = job
             try:
                 plan = planner.prepare(candidate_id, vector, scenarios=scenarios)
+                payload = _serialize_worker_plan(
+                    plan,
+                    cleaner,
+                    compact_records=compact_records,
+                    record_contract=record_contract,
+                    overrides=planner.overrides,
+                )
                 _check_cpu_only()
-                wire = _plan_parameters(plan, freeze=False)
-                payload = pickle.dumps(wire, protocol=pickle.HIGHEST_PROTOCOL)
                 connection.send((True, payload))
             except Exception as error:
                 connection.send((False, _failure(error)))
@@ -176,10 +235,10 @@ class OrderedCandidateWorkers:
     whether to wait or advance the cohort. Later ready rows remain buffered.
     """
 
-    def __init__(self, planner, *, workers, max_pending, interrupt_check=None):
+    def __init__(self, planner, *, workers, max_pending, interrupt_check=None, prepare_record_sources=False, compact_record_sources=False):
         if type(workers) is not int or type(max_pending) is not int or not 1 <= workers <= max_pending:
             raise ValueError("planner worker count and pending capacity must satisfy 1 <= workers <= max_pending")
-        self._snapshot = pickle.dumps(_Snapshot.capture(planner), protocol=pickle.HIGHEST_PROTOCOL)
+        self._snapshot = pickle.dumps(_Snapshot.capture(planner, prepare_record_sources=prepare_record_sources, compact_record_sources=compact_record_sources), protocol=pickle.HIGHEST_PROTOCOL)
         self._interrupt_check = interrupt_check
         self.worker_count = workers
         self.max_pending = max_pending

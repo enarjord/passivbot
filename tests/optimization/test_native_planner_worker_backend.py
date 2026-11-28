@@ -36,7 +36,7 @@ def test_cuda_worker_selection_is_bounded_and_keeps_serial_fallback(
     base.config["optimize"]["gpu"].update(tuning_mode=mode, batch_size=4)
     observed = []
 
-    def no_capacity(planner, lifetime, *, device, available_rows, interrupt_check):
+    def no_capacity(planner, lifetime, *, device, available_rows, interrupt_check, prepare_record_sources=False):
         observed.append(available_rows)
         assert device == "cuda"
         assert callable(planner.prepare)
@@ -113,7 +113,7 @@ def test_existing_worker_pool_is_reused_and_tiny_tail_stays_serial(monkeypatch):
     pool = SimpleNamespace(worker_count=4, pending_count=0)
     chosen = []
 
-    def select(_planner, _lifetime, *, device, available_rows, interrupt_check):
+    def select(_planner, _lifetime, *, device, available_rows, interrupt_check, prepare_record_sources=False):
         assert device == "cuda"
         chosen.append(available_rows)
         return pool
