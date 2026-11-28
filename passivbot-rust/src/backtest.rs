@@ -50,6 +50,11 @@ const DEBUG_COIN_FILTER: Option<&str> = None;
 const DEBUG_TRACE_WINDOW: Option<(usize, usize)> = None;
 // Optional coin filter for balance trace debug (by coin name, e.g. Some("SOL")); None dumps all.
 const DEBUG_TRACE_COIN_FILTER: Option<&str> = None;
+/// Bars between cancellation polls in `Backtest::run_with_interrupt`. A poll is
+/// a cheap flag check; this keeps Ctrl-C responsive even when bars are slow.
+pub const INTERRUPT_CHECK_BARS: usize = 1024;
+/// Error returned when the interrupt callback stops a run before completion.
+pub const BACKTEST_INTERRUPTED: &str = "backtest interrupted";
 use ndarray::{ArrayView1, ArrayView3};
 use serde_json;
 use std::fs::{create_dir_all, File};
@@ -1846,7 +1851,19 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn run(&mut self) -> Result<(Vec<Fill>, Equities), String> {
+        self.run_with_interrupt(|| false)
+    }
+
+    /// Run the simulation, polling `interrupted` every `INTERRUPT_CHECK_BARS`
+    /// bars. A true result stops before the next bar and returns
+    /// `BACKTEST_INTERRUPTED`; callers that own the Python GIL use this to
+    /// deliver pending signals such as Ctrl-C during long native runs.
+    pub fn run_with_interrupt(
+        &mut self,
+        mut interrupted: impl FnMut() -> bool,
+    ) -> Result<(Vec<Fill>, Equities), String> {
         self.validate_candle_coverage()?;
         self.initialize_hsl()?;
         self.update_rms_directionality(0)?;
@@ -1870,6 +1887,9 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             .requested_start_timestamp_ms
             .max(self.first_timestamp_ms);
         for k in 1..(n_timesteps - 1) {
+            if k % INTERRUPT_CHECK_BARS == 0 && interrupted() {
+                return Err(BACKTEST_INTERRUPTED.into());
+            }
             self.current_step = k;
             self.begin_core_metrics_if_due(k)?;
             self.validate_held_position_valuation(k)?;
@@ -5306,6 +5326,100 @@ mod tests {
             assert!(!Backtest::tail_indicates_delisting(last_valid, n_timesteps, interval_minutes));
             assert!(Backtest::tail_indicates_delisting(last_valid, n_timesteps + 1, interval_minutes));
         }
+    }
+
+    #[test]
+    fn run_polls_interrupt_between_bars_and_stops_early() {
+        let n_timesteps = 3 * INTERRUPT_CHECK_BARS + 10;
+        let mut hlcvs = Array3::<f64>::zeros((n_timesteps, 1, 4));
+        for k in 0..n_timesteps {
+            hlcvs[[k, 0, HIGH]] = 90.0;
+            hlcvs[[k, 0, LOW]] = 90.0;
+            hlcvs[[k, 0, CLOSE]] = 90.0;
+            hlcvs[[k, 0, VOLUME]] = 1.0;
+        }
+        let btc_usd_prices = Array1::from_vec(vec![20_000.0; n_timesteps]);
+
+        let mut bp_pair = BotParamsPair::default();
+        bp_pair.long.n_positions = 1;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
+        bp_pair.short.n_positions = 1;
+        bp_pair.short.total_wallet_exposure_limit_ratio = 1.0;
+        bp_pair.short.wallet_exposure_limit_ratio = 1.0;
+        bp_pair.short.ema_span_0_minutes = 10.0;
+        bp_pair.short.ema_span_1_minutes = 20.0;
+
+        let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
+            starting_balance: 1000.0,
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.001,
+            coins: vec!["COIN".to_string()],
+            active_coin_indices: None,
+            first_timestamp_ms: 0,
+            requested_start_timestamp_ms: 0,
+            first_valid_indices: vec![0],
+            last_valid_indices: vec![n_timesteps - 1],
+            warmup_minutes: vec![0],
+            trade_start_indices: vec![0],
+            global_warmup_bars: 0,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
+            metrics_only: true,
+            ew_half_life_days: None,
+            hsl_detailed_report: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
+            dynamic_wel_by_tradability: true,
+            hedge_mode: true,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
+            equity_hard_stop_loss: EquityHardStopLossConfig::default(),
+            market_orders_allowed: false,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0,
+            limit_order_fill_buffer_fraction: 0.0,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+            candle_interval_minutes: 1,
+        };
+
+        let new_bt = || {
+            Backtest::new(
+                hlcvs.view(),
+                btc_usd_prices.view(),
+                vec![bp_pair.clone()],
+                vec![ExchangeParams::default()],
+                &backtest_params,
+            )
+        };
+
+        let mut polls = 0;
+        let mut bt = new_bt();
+        let error = bt
+            .run_with_interrupt(|| {
+                polls += 1;
+                polls == 2
+            })
+            .err()
+            .expect("interrupt must stop the run");
+        assert_eq!(error, BACKTEST_INTERRUPTED);
+        assert_eq!(polls, 2);
+        assert_eq!(bt.current_step, 2 * INTERRUPT_CHECK_BARS - 1);
+
+        let mut polls = 0;
+        let mut bt = new_bt();
+        bt.run_with_interrupt(|| {
+            polls += 1;
+            false
+        })
+        .expect("uninterrupted run must complete");
+        assert_eq!(polls, (n_timesteps - 2) / INTERRUPT_CHECK_BARS);
     }
 
     #[test]
