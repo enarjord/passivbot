@@ -89,6 +89,67 @@ pub struct Output {
     pub episodes: usize,
     #[serde(skip)]
     pub(crate) cursor: Option<controller::Cursor>,
+    /// Simulator-only facts behind this exact evaluation, for the backtest's
+    /// sliding-window reuse. Never populated for live evaluation.
+    #[serde(skip)]
+    pub(crate) slide: Option<Box<SlideFacts>>,
+}
+
+/// Reconstructed per-pair state after every retained execution. With the same
+/// retained executions, a later historical sample is valued at this state.
+#[derive(Clone, Debug)]
+pub(crate) struct SlidePair {
+    pub symbol: String,
+    pub pside: crate::hsl_history::PositionSide,
+    pub quantity: f64,
+    pub basis: f64,
+    /// A reconciliation that flattens the current pair applies from here.
+    pub reconciled_flat_at: Option<i64>,
+    pub tail_flat: bool,
+    pub estimated_current_opening: bool,
+}
+
+/// The exact controller trace and diagnostics of one simulator evaluation.
+#[derive(Clone, Debug)]
+pub(crate) struct SlideFacts {
+    pub episodes: Vec<controller::Episode>,
+    /// Diagnostics before the controller's own numeric disclosure.
+    pub reasons: BTreeSet<String>,
+    pub pairs: Vec<SlidePair>,
+}
+
+fn slide_pairs(snapshot: &Snapshot, prepared: &snapshot::Output) -> Option<Vec<SlidePair>> {
+    prepared
+        .pairs
+        .iter()
+        .map(|pair| {
+            let position = &snapshot
+                .pairs
+                .iter()
+                .find(|p| p.symbol == pair.symbol && p.position.pside == pair.pside)?
+                .position;
+            let history = &pair.history;
+            let (quantity, basis) = history
+                .events
+                .last()
+                .map_or((history.opening_size.abs(), history.opening_basis), |e| {
+                    (e.after, e.basis)
+                });
+            Some(SlidePair {
+                symbol: pair.symbol.clone(),
+                pside: pair.pside,
+                quantity,
+                basis,
+                reconciled_flat_at: history
+                    .reconciliation
+                    .as_ref()
+                    .filter(|_| position.size == 0.0)
+                    .map(|r| r.applied_at),
+                tail_flat: quantity == 0.0,
+                estimated_current_opening: history.reasons.contains("estimated_current_opening"),
+            })
+        })
+        .collect()
 }
 
 /// Normalize only selected pairs to one bounded minute grid. Source-resolution
@@ -291,6 +352,7 @@ fn evaluate_with_reuse<const SEED: bool, const REUSE: bool>(
             observations: 0,
             episodes: 0,
             cursor: None,
+            slide: None,
         });
     }
     let budget = budget(
@@ -300,6 +362,11 @@ fn evaluate_with_reuse<const SEED: bool, const REUSE: bool>(
         input.scale_budget_with_excess_allowance,
         input.exposure_budget.as_ref(),
     )?;
+    let pairs = if SEED {
+        slide_pairs(&input.snapshot, &prepared)
+    } else {
+        None
+    };
     let trace = if REUSE && already_normalized(&input.snapshot)? {
         compose_prepared(&input.snapshot, prepared, false)?
     } else if REUSE && normalized_minute_prefix(&input.snapshot)? {
@@ -329,6 +396,13 @@ fn evaluate_with_reuse<const SEED: bool, const REUSE: bool>(
         controller::replay_latest_with_events(&replay_input)
     }?;
     let decisions = replay.decisions;
+    let slide = pairs.map(|pairs| {
+        Box::new(SlideFacts {
+            episodes: replay_input.episodes,
+            reasons: reasons.clone(),
+            pairs,
+        })
+    });
     if replay.numeric_range_approximation {
         reasons.insert("numeric_range_approximation".into());
     }
@@ -341,6 +415,7 @@ fn evaluate_with_reuse<const SEED: bool, const REUSE: bool>(
         observations,
         episodes,
         cursor: replay.cursor,
+        slide,
     })
 }
 

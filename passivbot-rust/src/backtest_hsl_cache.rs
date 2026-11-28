@@ -9,6 +9,51 @@ pub(super) type Cutoffs =
     std::collections::BTreeMap<(Option<usize>, Option<usize>), (usize, Option<(i64, usize)>)>;
 
 pub(super) type Traces = std::collections::BTreeMap<(Option<usize>, Option<usize>), Trace>;
+pub(super) type Slides = std::collections::BTreeMap<(Option<usize>, Option<usize>), Slide>;
+
+/// Diagnostics derived only from retained executions and current positions.
+/// While neither changes, sliding the lookback window cannot add or remove
+/// them. Price, timing and numeric diagnostics can, so they disable reuse.
+const SLIDE_STABLE_REASONS: &[&str] = &[
+    "cohort_cashflow_peak",
+    "current_basis_reconciliation",
+    "current_flat_timestamp_estimate",
+    "current_quantity_reconciliation",
+    "estimated_current_opening",
+    "estimated_entry_peak",
+    "estimated_fill_price",
+    "estimated_opening_basis",
+    "estimated_opening_quantity",
+    "estimated_realized_pnl",
+    "invalid_quantity",
+    "local_basis_reconciliation",
+    "local_quantity_reconciliation",
+    "quantity_roundoff",
+    "unknown_fee",
+];
+
+/// The exact shared-controller trace of the latest minute-close evaluation.
+///
+/// When no selected execution enters or leaves the lookback window, a fresh
+/// reconstruction one minute later differs from this trace in exactly three
+/// ways: samples before the new window start drop out, the previous endpoint
+/// becomes an ordinary historical sample valued at the reconstructed
+/// post-execution inventory, and the new endpoint is valued at the current
+/// position and mark. Building that trace directly replaces the per-pair price
+/// tape reconstruction; the unchanged shared controller still decides.
+pub(super) struct Slide {
+    now: i64,
+    start: i64,
+    fill_count: usize,
+    /// Validity of every scope coin at the evaluated bar.
+    valid: Vec<(usize, bool)>,
+    /// Reconstructed pairs in shared-composer order, with their dataset coin.
+    pairs: Vec<(usize, crate::hsl_evaluator::SlidePair)>,
+    /// The composer replaced the current episode with an estimated singleton.
+    collapsed: bool,
+    episodes: Vec<crate::hsl_controller::Episode>,
+    reasons: std::collections::BTreeSet<String>,
+}
 pub(super) struct Trace {
     episodes: Vec<crate::hsl_controller::Episode>,
     realized: crate::hsl_sum::CurrencySum,
@@ -515,5 +560,335 @@ impl Backtest<'_> {
             coin,
             result,
         })
+    }
+
+    /// Keep the exact trace of a fresh minute-close evaluation for sliding reuse.
+    pub(super) fn store_hsl_slide(
+        &mut self,
+        k: usize,
+        scope: &mut super::hsl_runtime::Scope,
+        start: i64,
+        observed_reasons: &std::collections::BTreeSet<String>,
+    ) {
+        let key = (scope.side, scope.coin);
+        self.hsl_slides.remove(&key);
+        let Some(facts) = scope.result.slide.take() else {
+            return;
+        };
+        let facts = *facts;
+        let mut reasons = facts.reasons;
+        reasons.extend(observed_reasons.iter().cloned());
+        let now = scope.timestamp;
+        if facts.pairs.is_empty()
+            || scope.result.decision.is_none()
+            || !reasons
+                .iter()
+                .all(|r| SLIDE_STABLE_REASONS.contains(&r.as_str()))
+            || facts.episodes.iter().any(|e| {
+                e.entry_reference.is_some()
+                    || e.points
+                        .iter()
+                        .any(|p| p.cashflow_reference_delta.is_some())
+            })
+            || facts
+                .episodes
+                .last()
+                .and_then(|e| e.points.last())
+                .is_none_or(|p| p.timestamp != now || p.flatten)
+        {
+            return;
+        }
+        let mut pairs = Vec::with_capacity(facts.pairs.len());
+        for pair in facts.pairs {
+            let Some(c) = self
+                .backtest_params
+                .coins
+                .iter()
+                .position(|c| *c == pair.symbol)
+            else {
+                return;
+            };
+            pairs.push((c, pair));
+        }
+        let current = facts.episodes.last().unwrap();
+        let exposed = current.points.last().unwrap().exposed;
+        let collapsed = exposed
+            && pairs.iter().all(|(_, p)| p.tail_flat)
+            && pairs.iter().any(|(_, p)| p.estimated_current_opening);
+        if collapsed && (current.points.len() != 1 || current.entry_reference_delta.is_none()) {
+            return;
+        }
+        let valid = (0..self.n_coins)
+            .filter(|&c| scope.coin.is_none_or(|v| v == c))
+            .map(|c| (c, self.coin_is_valid_at(c, k)))
+            .collect();
+        self.hsl_slides.insert(
+            key,
+            Slide {
+                now,
+                start,
+                fill_count: self.fills.len(),
+                valid,
+                pairs,
+                collapsed,
+                episodes: facts.episodes,
+                reasons,
+            },
+        );
+    }
+
+    /// Scope value of the selected pairs, composed exactly as the shared trace
+    /// composer does. `quantity` gives each pair's unsigned inventory and basis.
+    fn hsl_slide_value(
+        &self,
+        row: usize,
+        pairs: &[(usize, crate::hsl_evaluator::SlidePair)],
+        quantity: impl Fn(&crate::hsl_evaluator::SlidePair, &Position) -> (f64, f64),
+    ) -> Option<(f64, bool)> {
+        let mut values = Vec::with_capacity(pairs.len());
+        let mut exposed = false;
+        for (c, pair) in pairs {
+            let (side, current) = match pair.pside {
+                crate::hsl_history::PositionSide::Long => (LONG, self.positions.long[*c]),
+                crate::hsl_history::PositionSide::Short => (SHORT, self.positions.short[*c]),
+            };
+            let (size, basis) = quantity(pair, &current);
+            // Every selected pair carries a usable quote at this minute; a
+            // missing or unusable one is a reference diagnostic or error.
+            let price = self.hlcvs_value(row, *c, CLOSE);
+            if !self.coin_is_valid_at(*c, row) || !price.is_finite() || price <= 0.0 {
+                return None;
+            }
+            let value = if size == 0.0 {
+                0.0
+            } else {
+                let direction = if side == LONG { 1.0 } else { -1.0 };
+                crate::hsl_history::Position {
+                    size: current.size,
+                    basis: current.price,
+                    mark: price,
+                    multiplier: self.exchange_params_list[*c].c_mult,
+                    quantity_step: Some(self.exchange_params_list[*c].qty_step),
+                    inverse: false,
+                    pside: pair.pside,
+                }
+                .pnl(direction * size, basis, price)
+            };
+            if !value.is_finite() {
+                return None;
+            }
+            exposed |= size != 0.0;
+            values.push(value);
+        }
+        let value = if values.len() == 1 {
+            if values[0] == 0.0 {
+                0.0
+            } else {
+                values[0]
+            }
+        } else {
+            let mut sum = crate::hsl_sum::CurrencySum::new();
+            for value in values {
+                sum.add(value);
+            }
+            let mut reasons = std::collections::BTreeSet::new();
+            let value = sum.value(&mut reasons);
+            if !reasons.is_empty() {
+                return None;
+            }
+            value
+        };
+        Some((value, exposed))
+    }
+
+    /// Advance the latest exact trace by one minute while no selected execution
+    /// enters or leaves the window, then evaluate it with the shared controller.
+    /// Any other change returns to fresh reconstruction.
+    pub(super) fn slide_hsl_scope(
+        &mut self,
+        k: usize,
+        side: Option<usize>,
+        coin: Option<usize>,
+        settings: SignalSettings,
+    ) -> Option<Scope> {
+        let key = (side, coin);
+        let mut slide = self.hsl_slides.remove(&key)?;
+        let now = (self.first_timestamp_ms + (k as u64 + 1) * self.interval_ms) as i64;
+        if k == 0
+            || self.interval_ms != 60_000
+            || slide.now.checked_add(60_000) != Some(now)
+            || slide.fill_count != self.fills.len()
+            || self
+                .fills
+                .last()
+                .is_some_and(|f| f.timestamp_ms as i64 >= slide.now)
+            || slide
+                .valid
+                .iter()
+                .any(|&(c, valid)| self.coin_is_valid_at(c, k) != valid)
+        {
+            return None;
+        }
+        let days = self.backtest_params.pnls_max_lookback_days;
+        if !days.is_finite() || !(1.0..=90.0).contains(&days) {
+            return None;
+        }
+        let start = now.checked_sub((days * 86_400_000.0).round() as i64)?;
+        let start = self
+            .hsl_history_cutoff(side, coin)
+            .map_or(start, |(timestamp, _)| start.max(timestamp));
+        if start < slide.start {
+            return None;
+        }
+        // A selected execution leaving the window changes every reconstructed
+        // opening estimate and cashflow, so it needs a fresh reconstruction.
+        let from = self
+            .fills
+            .partition_point(|f| (f.timestamp_ms as i128) < slide.start as i128);
+        let to = self
+            .fills
+            .partition_point(|f| (f.timestamp_ms as i128) < start as i128);
+        if self.fills[from..to].iter().any(|fill| {
+            let s = if fill.order_type.is_long() {
+                LONG
+            } else {
+                SHORT
+            };
+            side.is_none_or(|v| v == s)
+                && coin.is_none_or(|c| self.backtest_params.coins[c] == fill.coin)
+        }) {
+            return None;
+        }
+        let slots = side.map_or(1, |s| self.hard_stop_coin_slot_n_positions(s)) as u64;
+        if coin.is_some() && slots == 0 {
+            return None;
+        }
+        let budget = self
+            .hsl_balance_budget(
+                side,
+                coin,
+                slots,
+                settings.scale_budget_with_excess_allowance,
+            )
+            .ok()?;
+        let previous = slide.now;
+        let (upnl, exposed) = self.hsl_slide_value(k, &slide.pairs, |_, current| {
+            (current.size.abs(), current.price)
+        })?;
+        let interior = if slide.collapsed {
+            None
+        } else {
+            Some(self.hsl_slide_value(k - 1, &slide.pairs, |pair, _| {
+                if pair.reconciled_flat_at.is_some_and(|at| at < previous) {
+                    (0.0, 0.0)
+                } else {
+                    (pair.quantity, pair.basis)
+                }
+            })?)
+        };
+        let mut episodes = std::mem::take(&mut slide.episodes);
+        let expired = episodes[0].points.partition_point(|p| p.timestamp < start);
+        if expired == episodes[0].points.len()
+            || episodes
+                .iter()
+                .skip(1)
+                .any(|e| e.points[0].timestamp < start)
+        {
+            return None;
+        }
+        episodes[0].points.drain(..expired);
+        let current = episodes.last_mut().unwrap();
+        let last = current.points.last_mut().unwrap();
+        let point = crate::hsl_controller::Point {
+            timestamp: now,
+            pnl: last.pnl,
+            upnl,
+            exposed,
+            flatten: false,
+            cashflow_reference_delta: None,
+        };
+        match interior {
+            None => *last = point,
+            Some((value, interior_exposed)) => {
+                last.upnl = value;
+                last.exposed = interior_exposed;
+                current.points.push(point);
+            }
+        }
+        let input = crate::hsl_controller::Input {
+            episodes,
+            now,
+            start,
+            budget,
+            span: settings.span,
+            threshold: settings.threshold,
+            cooldown_ms: settings.cooldown_ms,
+            restart: settings.restart,
+        };
+        let replay = crate::hsl_controller::replay_latest_with_seed(&input).ok()?;
+        let decision = replay.decisions.into_iter().last()?;
+        let mut reasons = slide.reasons.clone();
+        if replay.numeric_range_approximation {
+            reasons.insert("numeric_range_approximation".into());
+        }
+        let mut result = crate::hsl_evaluator::Output {
+            decision: Some(decision),
+            events: replay.events,
+            reasons,
+            observations: replay.observations,
+            episodes: input.episodes.len(),
+            cursor: replay.cursor,
+            slide: None,
+        };
+        #[cfg(test)]
+        let unseeded = result.clone();
+        self.seed_hsl_trace(key, &mut result);
+        slide.episodes = input.episodes;
+        slide.now = now;
+        slide.start = start;
+        self.hsl_slides.insert(key, slide);
+        let scope = Scope {
+            timestamp: now,
+            fill_count: self.fills.len(),
+            budget,
+            slots,
+            side,
+            coin,
+            result,
+        };
+        #[cfg(test)]
+        if self.hsl_verify_slides {
+            self.verify_hsl_slide(k, &scope, unseeded, settings);
+        }
+        Some(scope)
+    }
+
+    /// Test-only: the sliding result must equal a fresh reconstruction exactly.
+    #[cfg(test)]
+    fn verify_hsl_slide(
+        &mut self,
+        k: usize,
+        scope: &Scope,
+        unseeded: crate::hsl_evaluator::Output,
+        settings: SignalSettings,
+    ) {
+        let (mut reference, _, _) = self
+            .reference_hsl_scope(k, scope.side, scope.coin, false, settings)
+            .expect("reference HSL evaluation");
+        let facts = reference.result.slide.take().expect("reference facts");
+        let slid = &self.hsl_slides[&(scope.side, scope.coin)].episodes;
+        assert_eq!(
+            format!("{slid:?}"),
+            format!("{:?}", facts.episodes),
+            "trace at k={k}"
+        );
+        assert_eq!(
+            format!("{unseeded:?}"),
+            format!("{:?}", reference.result),
+            "output at k={k}"
+        );
+        assert_eq!(scope.budget.to_bits(), reference.budget.to_bits());
+        assert_eq!(scope.slots, reference.slots);
+        self.hsl_slide_checks += 1;
     }
 }

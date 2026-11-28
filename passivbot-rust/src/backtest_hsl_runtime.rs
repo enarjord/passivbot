@@ -292,14 +292,41 @@ impl Backtest<'_> {
             cooldown_ms: cooldown.round() as i64,
             restart,
         };
-        if !boundary {
+        if boundary {
+            // A flat-boundary capture is not a minute-close observation.
+            self.hsl_slides.remove(&(side, coin));
+        } else {
             if let Some(scope) = self.advance_hsl_scope(k, side, coin, settings) {
                 return Ok(scope);
             }
             if let Some(scope) = self.replay_hsl_trace(k, side, coin, settings) {
                 return Ok(scope);
             }
+            if let Some(scope) = self.slide_hsl_scope(k, side, coin, settings) {
+                return Ok(scope);
+            }
         }
+        let (mut scope, start, observed_reasons) =
+            self.reference_hsl_scope(k, side, coin, boundary, settings)?;
+        if !boundary {
+            self.store_hsl_slide(k, &mut scope, start, &observed_reasons);
+        }
+        scope.result.slide = None;
+        self.seed_hsl_trace((side, coin), &mut scope.result);
+        Ok(scope)
+    }
+
+    /// Fresh shared reconstruction of one scope at bar `k`, without updating
+    /// any simulator reuse cache. Returns the scope, the evaluated window start
+    /// and the simulator's own price-projection diagnostics.
+    pub(super) fn reference_hsl_scope(
+        &mut self,
+        k: usize,
+        side: Option<usize>,
+        coin: Option<usize>,
+        boundary: bool,
+        settings: SignalSettings,
+    ) -> Result<(Scope, i64, std::collections::BTreeSet<String>), String> {
         let mode = if coin.is_some() {
             Mode::Coin
         } else if side.is_some() {
@@ -318,6 +345,7 @@ impl Backtest<'_> {
         let symbol = coin.map(|c| self.backtest_params.coins[c].as_str());
         let observed = self.hsl_inputs_at_clipped(k, mode, side_name, symbol, boundary, cutoff)?;
         let timestamp = observed.snapshot.now;
+        let start = observed.snapshot.start;
         let slots = side.map_or(1, |s| observed.slots[s]) as u64;
         let exposure_budget = self.hsl_exposure_budget(side, coin);
         let budget = if coin.is_some() && slots == 0 {
@@ -341,17 +369,20 @@ impl Backtest<'_> {
             cooldown_ms: settings.cooldown_ms,
             restart: settings.restart,
         })?;
-        result.reasons.extend(observed.reasons);
-        self.seed_hsl_trace((side, coin), &mut result);
-        Ok(Scope {
-            timestamp,
-            fill_count: self.fills.len(),
-            budget,
-            slots,
-            side,
-            coin,
-            result,
-        })
+        result.reasons.extend(observed.reasons.iter().cloned());
+        Ok((
+            Scope {
+                timestamp,
+                fill_count: self.fills.len(),
+                budget,
+                slots,
+                side,
+                coin,
+                result,
+            },
+            start,
+            observed.reasons,
+        ))
     }
 
     pub(super) fn update_hsl(&mut self, k: usize) -> Result<(), String> {

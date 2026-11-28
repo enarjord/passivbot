@@ -60,6 +60,11 @@ const DEBUG_UNSTUCK_COIN_FILTER: Option<&str> = None;
 const DEBUG_TRACE_WINDOW: Option<(usize, usize)> = None;
 // Optional coin filter for balance trace debug (by coin name, e.g. Some("SOL")); None dumps all.
 const DEBUG_TRACE_COIN_FILTER: Option<&str> = None;
+/// Bars between cancellation polls in `Backtest::run_with_interrupt`. A poll is
+/// a cheap flag check; this keeps Ctrl-C responsive even when bars are slow.
+pub const INTERRUPT_CHECK_BARS: usize = 1024;
+/// Error returned when the interrupt callback stops a run before completion.
+pub const BACKTEST_INTERRUPTED: &str = "backtest interrupted";
 use ndarray::{ArrayView1, ArrayView3};
 use serde_json;
 use std::collections::VecDeque;
@@ -628,6 +633,12 @@ pub struct Backtest<'a> {
     hsl_scopes: Vec<hsl_runtime::Scope>,
     hsl_cutoffs: hsl_cache::Cutoffs,
     hsl_traces: hsl_cache::Traces,
+    hsl_slides: hsl_cache::Slides,
+    /// Tests compare every sliding-window result with a fresh reconstruction.
+    #[cfg(test)]
+    hsl_verify_slides: bool,
+    #[cfg(test)]
+    hsl_slide_checks: usize,
     hsl_report: hsl_report::Report,
     btc_collateral_initialized: bool,
     strategy_equity_series: Vec<f64>,
@@ -2204,6 +2215,11 @@ impl<'a> Backtest<'a> {
             hsl_scopes: Vec::new(),
             hsl_cutoffs: std::collections::BTreeMap::new(),
             hsl_traces: std::collections::BTreeMap::new(),
+            hsl_slides: std::collections::BTreeMap::new(),
+            #[cfg(test)]
+            hsl_verify_slides: false,
+            #[cfg(test)]
+            hsl_slide_checks: 0,
             hsl_report: hsl_report::Report::new(
                 backtest_params.hsl_detailed_report && !backtest_params.metrics_only,
                 !backtest_params.metrics_only,
@@ -2273,7 +2289,19 @@ impl<'a> Backtest<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn run(&mut self) -> Result<(Vec<Fill>, Equities), String> {
+        self.run_with_interrupt(|| false)
+    }
+
+    /// Run the simulation, polling `interrupted` every `INTERRUPT_CHECK_BARS`
+    /// bars. A true result stops before the next bar and returns
+    /// `BACKTEST_INTERRUPTED`; callers that own the Python GIL use this to
+    /// deliver pending signals such as Ctrl-C during long native runs.
+    pub fn run_with_interrupt(
+        &mut self,
+        mut interrupted: impl FnMut() -> bool,
+    ) -> Result<(Vec<Fill>, Equities), String> {
         self.validate_candle_coverage()?;
         self.update_unilateralness(0)?;
         let n_timesteps = self.hlcvs.shape()[0];
@@ -2294,6 +2322,9 @@ impl<'a> Backtest<'a> {
             .requested_start_timestamp_ms
             .max(self.first_timestamp_ms);
         for k in 1..(n_timesteps - 1) {
+            if k % INTERRUPT_CHECK_BARS == 0 && interrupted() {
+                return Err(BACKTEST_INTERRUPTED.into());
+            }
             self.current_step = k;
             self.validate_held_position_valuation(k)?;
             self.update_unilateralness(k)?;
@@ -5261,6 +5292,96 @@ mod tests {
 
         assert_ne!(bt.positions.long[0].size, 0.0);
         assert!(bt.fills.is_empty());
+    }
+
+    #[test]
+    fn run_polls_interrupt_between_bars_and_stops_early() {
+        let n_timesteps = 3 * INTERRUPT_CHECK_BARS + 10;
+        let mut hlcvs = Array3::<f64>::zeros((n_timesteps, 1, 4));
+        for k in 0..n_timesteps {
+            hlcvs[[k, 0, HIGH]] = 90.0;
+            hlcvs[[k, 0, LOW]] = 90.0;
+            hlcvs[[k, 0, CLOSE]] = 90.0;
+            hlcvs[[k, 0, VOLUME]] = 1.0;
+        }
+        let btc_usd_prices = Array1::from_vec(vec![20_000.0; n_timesteps]);
+
+        let mut bp_pair = BotParamsPair::default();
+        bp_pair.long.n_positions = 1;
+        bp_pair.long.total_wallet_exposure_limit = 1.0;
+        bp_pair.long.wallet_exposure_limit = 1.0;
+        bp_pair.long.ema_span_0 = 10.0;
+        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.short.n_positions = 1;
+        bp_pair.short.total_wallet_exposure_limit = 1.0;
+        bp_pair.short.wallet_exposure_limit = 1.0;
+        bp_pair.short.ema_span_0 = 10.0;
+        bp_pair.short.ema_span_1 = 20.0;
+
+        let backtest_params = BacktestParams {
+            starting_balance: 1000.0,
+            maker_fee: 0.0,
+            taker_fee: 0.001,
+            coins: vec!["COIN".to_string()],
+            active_coin_indices: None,
+            first_timestamp_ms: 0,
+            requested_start_timestamp_ms: 0,
+            first_valid_indices: vec![0],
+            last_valid_indices: vec![n_timesteps - 1],
+            warmup_minutes: vec![0],
+            trade_start_indices: vec![0],
+            global_warmup_bars: 0,
+            btc_collateral_cap: 0.0,
+            btc_collateral_ltv_cap: None,
+            metrics_only: true,
+            hsl_detailed_report: false,
+            skip_btc_analysis: false,
+            filter_by_min_effective_cost: false,
+            dynamic_wel_by_tradability: true,
+            hedge_mode: true,
+            max_realized_loss_pct: 1.0,
+            pnls_max_lookback_days: 30.0,
+            liquidation_threshold: 0.05,
+            equity_hard_stop_loss: EquityHardStopLossConfig::default(),
+            market_orders_allowed: false,
+            market_order_near_touch_threshold: 0.001,
+            market_order_slippage_pct: 0.0,
+            limit_order_fill_buffer_pct: 0.0,
+            forager_score_hysteresis_pct: 0.0,
+            candle_interval_minutes: 1,
+        };
+
+        let new_bt = || {
+            Backtest::new(
+                hlcvs.view(),
+                btc_usd_prices.view(),
+                vec![bp_pair.clone()],
+                vec![ExchangeParams::default()],
+                &backtest_params,
+            )
+        };
+
+        let mut polls = 0;
+        let mut bt = new_bt();
+        let error = bt
+            .run_with_interrupt(|| {
+                polls += 1;
+                polls == 2
+            })
+            .err()
+            .expect("interrupt must stop the run");
+        assert_eq!(error, BACKTEST_INTERRUPTED);
+        assert_eq!(polls, 2);
+        assert_eq!(bt.current_step, 2 * INTERRUPT_CHECK_BARS - 1);
+
+        let mut polls = 0;
+        let mut bt = new_bt();
+        bt.run_with_interrupt(|| {
+            polls += 1;
+            false
+        })
+        .expect("uninterrupted run must complete");
+        assert_eq!(polls, (n_timesteps - 2) / INTERRUPT_CHECK_BARS);
     }
 
     #[test]
