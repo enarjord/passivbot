@@ -6,6 +6,14 @@ since the latest release tag; these features may already be available when insta
 
 ## Unreleased
 
+- Speed up CPU backtests with HSL enabled when a scope stays exposed longer than
+  `live.pnls_max_lookback_days`. Minutes without a selected fill entering or leaving the
+  lookback window now reuse the previous minute's exact HSL trace instead of rebuilding
+  every pair's price history. Results are unchanged.
+
+- Ctrl-C now interrupts a running native backtest within about 1,024 simulated bars
+  instead of after the whole simulation.
+
 - Bound repeated HSL observation-expiry warnings when scope and input status are unchanged.
   Preserve actual input warnings, visible recovery and the full structured event history.
 

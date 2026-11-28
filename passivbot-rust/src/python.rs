@@ -1222,7 +1222,20 @@ fn run_backtest_core<'py>(
     // Run the backtest and process results
     Python::with_gil(move |py| {
         let simulation_start = profile_start(profile_enabled);
-        let (fills, equities) = backtest.run().map_err(PyValueError::new_err)?;
+        // The simulation holds the GIL; poll for pending signals so Ctrl-C
+        // raises KeyboardInterrupt promptly instead of after the full run.
+        let mut signal_error = None;
+        let run_result = backtest.run_with_interrupt(|| match py.check_signals() {
+            Ok(()) => false,
+            Err(err) => {
+                signal_error = Some(err);
+                true
+            }
+        });
+        if let Some(err) = signal_error {
+            return Err(err);
+        }
+        let (fills, equities) = run_result.map_err(PyValueError::new_err)?;
         profile_add(&mut rust_profile, "rust_simulation_ms", simulation_start);
         let (entry_pct_long, entry_pct_short) = backtest.initial_entry_balance_pct();
         let (mut analysis_usd, mut analysis_btc) = if skip_btc_analysis {

@@ -916,6 +916,108 @@ mod tests {
         });
     }
 
+    /// Positions held past the lookback slide the exact trace minute by minute.
+    /// Every sliding result is compared with a fresh reconstruction.
+    #[test]
+    fn sliding_window_reuse_matches_fresh_reconstruction() {
+        const ROWS: usize = 5_200;
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut c = candles(ROWS, 3);
+        for coin in 0..3 {
+            let mut price = 100.0 + coin as f64 * 50.0;
+            for k in 0..ROWS {
+                price *= 1.0 + 0.004 * (random() - 0.5);
+                for f in [HIGH, LOW, CLOSE] {
+                    c[[k, coin, f]] = price;
+                }
+            }
+        }
+        // A quote gap after the last pair is flat changes which minutes carry
+        // a price; reuse must stop and resume only from fresh reconstruction.
+        for k in 3_330..3_380 {
+            for f in [HIGH, LOW, CLOSE] {
+                c[[k, 2, f]] = f64::NAN;
+            }
+        }
+        let btc = Array1::from_elem(ROWS, 50_000.0);
+        // (bar, coin, side, quantity); closes are clipped to the held size.
+        let mut schedule = vec![
+            (5, 0, PositionSide::Long, 10.0),
+            (5, 1, PositionSide::Long, 5.0),
+            (6, 2, PositionSide::Short, -4.0),
+            (30, 2, PositionSide::Long, 2.0),
+        ];
+        for k in (200..1_200).step_by(53) {
+            let coin = k % 2;
+            let quantity = if k % 3 == 0 { -1.5 } else { 2.0 };
+            schedule.push((k, coin, PositionSide::Long, quantity));
+        }
+        // No execution for longer than the one-day lookback, then a full close
+        // of one pair while another stays open, a reopen and another long gap.
+        schedule.extend([
+            (3_200, 1, PositionSide::Long, -1e9),
+            (3_260, 1, PositionSide::Long, 3.0),
+            (3_300, 2, PositionSide::Short, 4.0),
+            (3_301, 2, PositionSide::Long, -1e9),
+        ]);
+        for mode in ["coin", "pside", "unified"] {
+            for (threshold, span) in [(0.5, 30.0), (0.004, 1.0), (0.01, 240.0)] {
+                for metrics_only in [false, true] {
+                    let mut bt = make(&c, &btc);
+                    bt.backtest_params.metrics_only = metrics_only;
+                    enable_hsl(&mut bt, mode, "market");
+                    let config = bt
+                        .backtest_params
+                        .equity_hard_stop_loss
+                        .hsl
+                        .as_mut()
+                        .unwrap();
+                    for policy in config.sides.iter_mut().chain(config.portfolio.iter_mut()) {
+                        policy.red_threshold = threshold;
+                        policy.ema_span_minutes = span;
+                    }
+                    bt.hsl_verify_slides = true;
+                    let mut next = 0;
+                    for k in 1..ROWS - 1 {
+                        while next < schedule.len() && schedule[next].0 == k {
+                            let (_, coin, side, quantity) = schedule[next];
+                            next += 1;
+                            let held = if side == PositionSide::Long {
+                                bt.positions.long[coin].size
+                            } else {
+                                bt.positions.short[coin].size
+                            };
+                            let entry = quantity * held.signum() >= 0.0
+                                && (quantity > 0.0) == (side == PositionSide::Long);
+                            let quantity = if entry {
+                                quantity
+                            } else if quantity.abs() >= held.abs() {
+                                -held
+                            } else {
+                                quantity
+                            };
+                            if quantity != 0.0 {
+                                fill(&mut bt, k, coin, side, quantity, c[[k, coin, CLOSE]]);
+                            }
+                        }
+                        bt.update_hsl(k).unwrap();
+                    }
+                    assert!(
+                        bt.hsl_slide_checks > 1_000,
+                        "{mode} {threshold} {span} {metrics_only}: {}",
+                        bt.hsl_slide_checks
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn hsl_runtime_drives_real_panic_orders_for_all_scopes() {
         for mode in ["coin", "pside", "unified"] {
