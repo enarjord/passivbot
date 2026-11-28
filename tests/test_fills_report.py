@@ -348,15 +348,34 @@ def test_focused_payload_filters_coins_and_window(tmp_path):
         "end_ms": T0 + 4 * MINUTE_MS,
     }
     # The long opened before the window: it keeps its full history, and its rows
-    # point at the window's fills. The short has no fill inside the window.
+    # point at the window's fills. The short is open throughout the window without
+    # trading in it, so it stays listed with an empty row range.
     episodes = payload["episodes"]
-    assert episodes["pside"] == ["long"] and episodes["entries"] == [2]
-    assert episodes["start_ms"] == [T0 + MINUTE_MS]
-    assert (episodes["first_row"], episodes["last_row"]) == ([0], [2])
+    assert episodes["pside"] == ["long", "short"] and episodes["entries"] == [2, 1]
+    assert episodes["start_ms"] == [T0 + MINUTE_MS] * 2
+    assert (episodes["first_row"], episodes["last_row"]) == ([0, -1], [2, -1])
     # Positions already open at the window start seed the price and exposure lines.
     assert payload["seed"] == {"AAA": {"long": [2.0, 10.0, 0.02], "short": [-3.0, 10.0, -0.03]}}
     with pytest.raises(ValueError, match="Unknown coins"):
         build_payload(store, candles=candles, coins=("ZZZ",))
+
+
+def test_focused_payload_keeps_a_coin_held_through_the_window_without_fills(tmp_path):
+    store, candles = _result(tmp_path)
+    # BBB is still open after its minute-7 partial close and doesn't trade at 8–9.
+    payload = build_payload(
+        store, candles=candles, coins=("BBB",), start_ms=T0 + 8 * MINUTE_MS, end_ms=T0 + 9 * MINUTE_MS
+    )
+    assert payload["coins"] == ["BBB"]
+    assert payload["fills"]["t"] == []
+    assert payload["seed"] == {"BBB": {"long": [0.5, 51.0, 0.025]}}
+    episodes = payload["episodes"]
+    assert episodes["coin"] == [0] and episodes["finished"] == [False]
+    assert (episodes["first_row"], episodes["last_row"]) == ([-1], [-1])
+    overview = payload["candles"]["BBB"]["overview"]
+    assert overview["start_ms"] <= T0 + 8 * MINUTE_MS and overview["end_ms"] >= T0 + 9 * MINUTE_MS
+    assert any(c is not None for c in overview["bars"]["c"])
+    render_fills_html(payload)
 
 
 def test_fills_plot_group_writes_html_and_follows_coin_fill_disabling(tmp_path):

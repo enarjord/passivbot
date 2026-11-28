@@ -428,15 +428,20 @@ def build_payload(
     if end_ms is not None:
         in_window &= fills["timestamp_ms"].to_numpy() <= end_ms
         episodes = episodes.loc[episodes["start_ms"] <= end_ms]
-    # Keep episodes with at least one of their own fills inside the window.
-    keep = np.zeros(len(episodes), dtype=bool)
+    # Keep episodes with at least one of their own fills inside the window, and
+    # positions already open when it starts even if they don't trade inside it.
+    own_fills = np.zeros(len(episodes), dtype=bool)
     for (coin, pside), rows in fills.loc[in_window].groupby(["coin", "pside"]).groups.items():
         rows = np.asarray(rows)
         mask = ((episodes["coin"] == coin) & (episodes["pside"] == pside)).to_numpy()
         first = episodes["first_row"].to_numpy()[mask]
         last = episodes["last_row"].to_numpy()[mask]
-        keep[mask] = np.searchsorted(rows, last, "right") > np.searchsorted(rows, first, "left")
+        own_fills[mask] = np.searchsorted(rows, last, "right") > np.searchsorted(rows, first, "left")
+    keep = own_fills.copy()
+    if start_ms is not None:
+        keep |= episodes["start_ms"].to_numpy() < start_ms
     episodes = episodes.loc[keep]
+    own_fills = own_fills[keep]
     # Position state just before the window, so the page can draw positions that
     # were already open when the focused window starts.
     seed: dict[str, dict[str, list[float]]] = {}
@@ -450,16 +455,27 @@ def build_payload(
                 )
     kept_rows = np.flatnonzero(in_window)
     fills = fills.loc[in_window].reset_index(drop=True)
-    # Re-point episode rows at the windowed ledger (the nearest rows inside it).
+    # Re-point episode rows at the windowed ledger (the nearest rows inside it);
+    # an episode without fills in the window gets the empty range -1..-1.
     episodes = episodes.assign(
-        first_row=np.searchsorted(kept_rows, episodes["first_row"].to_numpy(), side="left"),
-        last_row=np.searchsorted(kept_rows, episodes["last_row"].to_numpy(), side="right") - 1,
+        first_row=np.where(
+            own_fills,
+            np.searchsorted(kept_rows, episodes["first_row"].to_numpy(), side="left"),
+            -1,
+        ),
+        last_row=np.where(
+            own_fills,
+            np.searchsorted(kept_rows, episodes["last_row"].to_numpy(), side="right") - 1,
+            -1,
+        ),
     ).reset_index(drop=True)
 
-    if candles is None and not fills.empty:
+    # Coins shown: those trading in the window, then those holding a position
+    # through it without trading.
+    traded = list(dict.fromkeys([*fills["coin"], *seed, *episodes["coin"]]))
+    if candles is None and traded:
         candles = CandleSource.from_result(store.directory, dataset)
 
-    traded = list(dict.fromkeys(fills["coin"]))
     types = sorted(fills["type"].unique())
     type_index = {t: i for i, t in enumerate(types)}
     coin_order = {c: i for i, c in enumerate(traded)}

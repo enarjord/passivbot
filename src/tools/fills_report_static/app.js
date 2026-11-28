@@ -290,7 +290,7 @@
       el("text", { x: Math.max(z, z + bx(v)) + 4, y: yc + 3.5, style: "font-size:9.5px" }, svg).textContent = pct(v, 1);
       const laneFills = fills.filter((f) => laneKey(f) === lane);
       if (glyphMode) {
-        el("line", { class: "gl", x1: L, x2: right, y1: yc, y2: yc }, svg);
+        el("line", { class: "gl", x1: L, x2: right, y1: yc, y2: yc, "pointer-events": "none" }, g);
         laneFills.forEach((f) => {
           const off = f.kind.action === "entry" ? (f.side === "long" ? -1 : 1) * rowH * 0.18 : split ? (f.side === "long" ? -1 : 1) * rowH * 0.12 : 0;
           const m = glyph(g, f, x(f.t), yc + off, rowH < 26 ? 2.8 : 3.4);
@@ -301,7 +301,7 @@
         const halves = split ? ["long", "short"] : [null];
         halves.forEach((side, hi) => {
           const hh = (rowH - 2) / halves.length, yy = y0 + 1 + hi * hh;
-          el("rect", { x: L, y: yy, width: right - L, height: hh, fill: "var(--hover)", opacity: 0.6 }, svg);
+          el("rect", { x: L, y: yy, width: right - L, height: hh, fill: "var(--hover)", opacity: 0.6, "pointer-events": "none" }, g);
           const cells = {};
           laneFills.filter((f) => side === null || f.side === side).forEach((f) => { const b = Math.floor((f.t - t0) / bin); const c = (cells[b] = cells[b] || { pf: 0, n: 0 }); c.pf += f.pf; c.n++; });
           Object.entries(cells).forEach(([b, c]) => { const key = "c:" + cellTargets.length; cellTargets.push({ coin: bySide ? coins[0] : lane, b: +b }); tips[key] = `<b>${esc(lane)}${side ? " " + side : ""} · ${bin === WEEK ? "week of " : ""}${dateStr(t0 + b * bin)}</b><br>${c.n} fills<br>realized ${pct(c.pf, 3)} of balance`; cells[b].key = key; });
@@ -360,8 +360,12 @@
   function barsFor(coin, a, b) {
     const src = DATA.candles[coin];
     if (!src) return { interval: null, bars: [] };
-    let best = src.overview;
-    src.details.forEach((d) => { if (d.start_ms <= a && d.end_ms >= b && d.interval_ms < best.interval_ms) best = d; });
+    // The finest tier covering [a, b]; without one, the tier covering most of it.
+    const tiers = [src.overview, ...src.details];
+    const cover = (d) => Math.max(0, Math.min(b, d.end_ms) - Math.max(a, d.start_ms));
+    let best = null;
+    tiers.forEach((d) => { if (d.start_ms <= a && d.end_ms >= b && (!best || d.interval_ms < best.interval_ms)) best = d; });
+    if (!best) tiers.forEach((d) => { if (!best || cover(d) > cover(best) || (cover(d) === cover(best) && d.interval_ms < best.interval_ms)) best = d; });
     let bars = decodeBars(best).filter((x) => x[0] + best.interval_ms > a && x[0] <= b);
     let interval = best.interval_ms;
     if (bars.length > MAX_VISIBLE_BARS) {
@@ -396,7 +400,9 @@
     // A bar wider than ~1/12 of the view says nothing about intra-bar paths.
     const tooCoarse = interval && (b - a) / interval < 12;
     if (tooCoarse) bars.length = 0;
-    const prices = bars.flatMap((c) => [c[2], c[3]]).concat(inView.map((f) => f.price));
+    // Seeded position prices keep a held position drawable when the range has no fills.
+    const seedPrices = Object.entries(SEED[coin] || {}).filter(([s]) => state.sides[s]).map(([, v]) => v[1]);
+    const prices = bars.flatMap((c) => [c[2], c[3]]).concat(inView.map((f) => f.price), seedPrices);
     if (!prices.length) { el("text", { x: L, y: 30 }, priceSvg).textContent = "No candles or fills in this range."; return; }
     let lo = minOf(prices), hi = maxOf(prices); const padY = (hi - lo || hi * 0.01) * 0.06; lo -= padY; hi += padY;
     const y = (v) => T + (1 - (v - lo) / (hi - lo)) * (h - T - B);
