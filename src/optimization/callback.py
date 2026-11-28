@@ -45,6 +45,71 @@ def _prepare_record_source(config, vector, cleaner):
     return _PreparedRecordSource(config, tuple(vector), authored, catalog, _record_source_identity())
 
 
+@dataclass(frozen=True)
+class _RecordEnvelope:
+    """Run-local, canonical CPU export and only its original provenance facts."""
+    vector: tuple
+    exporter: tuple
+    catalog: str
+    contract: str
+    overrides: tuple
+    authored: dict
+    coins_present: bool
+    coins: object
+    anchor: object
+
+
+def _record_contract_fingerprint(contract):
+    import hashlib
+    import json
+    return hashlib.sha256(json.dumps(contract, sort_keys=True, allow_nan=False,
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def _compact_record_plan(plan, cleaner, contract, overrides):
+    """Speculative optimization: any failure preserves the complete old wire."""
+    from dataclasses import replace
+    import pickle
+    try:
+        source = plan.record_source
+        config = plan.record_config
+        if not (type(source) is _PreparedRecordSource and source.owner is config
+                and source.vector == tuple(plan.vector) and source.exporter is not None
+                and source.exporter == _record_source_identity()
+                and source.catalog == getattr(cleaner, "_native_catalog_token", None)
+                and type(contract) is str and len(contract) == 64):
+            return plan
+        backtest = config.get("backtest", {})
+        if type(backtest) is not dict:
+            return plan
+        envelope = _RecordEnvelope(tuple(plan.vector), source.exporter, source.catalog,
+            contract, tuple(overrides), deepcopy(source.authored), "coins" in backtest,
+            deepcopy(backtest.get("coins")), deepcopy(config.get("_optimizer_anchor")))
+        compact = replace(plan, record_config=None, record_source=envelope)
+        pickle.dumps(compact.record_source, protocol=pickle.HIGHEST_PROTOCOL)
+        return compact
+    except Exception:
+        return plan
+
+
+def _envelope_context_matches(source, vector, cleaner, build_config_fn, overrides_fn, overrides_list):
+    if type(source) is not _RecordEnvelope:
+        return False
+    import math
+    from optimize import individual_to_config
+    from optimizer_overrides import optimizer_overrides
+    return (type(source) is _RecordEnvelope and type(source.authored) is dict
+            and type(source.coins_present) is bool and type(source.vector) is tuple
+            and all(type(x) in (int, float) and math.isfinite(x) for x in source.vector)
+            and source.vector == tuple(vector) and source.exporter is not None
+            and source.exporter == _record_source_identity()
+            and type(source.catalog) is str
+            and source.catalog == getattr(cleaner, "_native_catalog_token", None)
+            and type(source.contract) is str and len(source.contract) == 64
+            and type(source.overrides) is tuple and source.overrides == tuple(overrides_list or [])
+            and build_config_fn is individual_to_config and overrides_fn is optimizer_overrides)
+
+
 def build_pymoo_record_entry(
     *,
     vector,
@@ -62,18 +127,33 @@ def build_pymoo_record_entry(
         vector = vector.tolist()
     metrics = dict(metrics or {})
     suite_metrics = metrics.pop("suite_metrics", None)
-    config = prepared_config if prepared_config is not None else build_config_fn(
-        vector, overrides_fn, list(overrides_list or []), template,
-    )
     cleaner = clean_config if clean_config_fn is None else clean_config_fn
     source = prepared_source
-    if (type(source) is _PreparedRecordSource and source.owner is config
-            and source.vector == tuple(vector) and source.exporter is not None and source.exporter == _record_source_identity()
-            and source.catalog == getattr(cleaner, "_native_catalog_token", None)):
+    envelope_contract = None
+    if _envelope_context_matches(source, vector, cleaner, build_config_fn, overrides_fn, overrides_list):
+        try:
+            candidate_contract = recorded_evaluation_contract(template)
+            if source.contract == _record_contract_fingerprint(candidate_contract):
+                envelope_contract = candidate_contract
+        except Exception:
+            pass  # The existing rebuild/export path retains its original error order.
+    if envelope_contract is not None:
         authored = deepcopy(source.authored)
+        config = {"backtest": {"coins": deepcopy(source.coins)} if source.coins_present else {}}
+        if source.anchor is not None:
+            config["_optimizer_anchor"] = deepcopy(source.anchor)
     else:
-        authored = _record_source(config, cleaner)
-    provenance = {CONTRACT_KEY: recorded_evaluation_contract(template)}
+        config = prepared_config if prepared_config is not None else build_config_fn(
+            vector, overrides_fn, list(overrides_list or []), template,
+        )
+        if (type(source) is _PreparedRecordSource and source.owner is config
+                and source.vector == tuple(vector) and source.exporter is not None and source.exporter == _record_source_identity()
+                and source.catalog == getattr(cleaner, "_native_catalog_token", None)):
+            authored = deepcopy(source.authored)
+        else:
+            authored = _record_source(config, cleaner)
+    provenance = {CONTRACT_KEY: (envelope_contract if envelope_contract is not None
+                                else recorded_evaluation_contract(template))}
     backtest = config.get("backtest", {})
     if suite_metrics is None and "coins" in backtest:
         provenance["backtest_coins"] = deepcopy(backtest["coins"])

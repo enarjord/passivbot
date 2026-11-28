@@ -31,7 +31,7 @@ from optimization.backends.pymoo_backend import (
     _build_algorithm, _build_random_sampling, _prepare_resumed_algorithm,
     _reduce_starting_population, _resolve_pymoo_population_plan,
 )
-from optimization.callback import build_pymoo_record_entry
+from optimization.callback import build_pymoo_record_entry, _RecordEnvelope
 from optimization.evaluation_contract import CONTRACT_KEY, build_evaluation_contract
 from optimization.interrupts import OptimizerInterruptRequested, no_interrupt_requested
 from optimization.native_checkpoint import CHECKPOINT_VERSION, checkpoint_config, load_checkpoint, save_checkpoint
@@ -58,7 +58,7 @@ def _open_preparation_workers(planner, lifetime, *, device, available_rows, inte
 
     pool = lifetime.enter_context(OrderedCandidateWorkers(
         planner, workers=workers, max_pending=min(2 * workers, available_rows),
-        interrupt_check=interrupt_check, prepare_record_sources=prepare_record_sources,
+        interrupt_check=interrupt_check, prepare_record_sources=prepare_record_sources, compact_record_sources=prepare_record_sources,
     ))
     logging.info("%s max CPU preparation | workers=%d", "CUDA" if device == "cuda" else "Metal", workers)
     return pool
@@ -154,14 +154,15 @@ class _Search:
         rejected = payload["metrics"].get("evaluation_origin") == "config_prefilter"
         # Cached duplicate completions own their evaluation vector. Rebuild if
         # it differs rather than recording a config from another canonical row.
-        record_config = (prepared[1] if self._reuse_record_configs and prepared is not None
-                         and tuple(payload["evaluation_vector"]) == prepared[0] else None)
+        matching = (self._reuse_record_configs and prepared is not None
+                    and tuple(payload["evaluation_vector"]) == prepared[0])
+        record_config = prepared[1] if matching else None
         self.recorder.record(build_pymoo_record_entry(
             vector=payload["evaluation_vector"], metrics=payload["metrics"],
             template=self.template, build_config_fn=self.build_config_fn,
             overrides_fn=self.overrides_fn, overrides_list=self.overrides_list,
             prepared_config=record_config, clean_config_fn=self._record_cleaner,
-            prepared_source=prepared[2] if record_config is not None and len(prepared) > 2 else None,
+            prepared_source=prepared[2] if matching and len(prepared) > 2 else None,
         ))
         individual.F = objectives
         if problem.n_ieq_constr:
@@ -333,7 +334,7 @@ class _Search:
                 with diagnostics.measure("prepare"):
                     self.session.admit(replace(plan, record_config=None, record_source=None))
                 self._pending[candidate_id] = index
-                if plan.record_config is not None and self._reuse_record_configs:
+                if self._reuse_record_configs and (plan.record_config is not None or type(plan.record_source) is _RecordEnvelope):
                     self._record_configs[candidate_id] = (plan.vector, plan.record_config, plan.record_source)
                 if initial or time.perf_counter() - started >= self._cadence.budget_seconds:
                     initial = False

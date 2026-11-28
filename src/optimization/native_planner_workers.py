@@ -66,9 +66,10 @@ class _Snapshot:
     rust_source_stamp: str
     rust_artifact_sha256: str
     prepare_record_sources: bool = False
+    compact_record_sources: bool = False
 
     @classmethod
-    def capture(cls, planner, *, prepare_record_sources=False):
+    def capture(cls, planner, *, prepare_record_sources=False, compact_record_sources=False):
         source, artifact = _runtime_identity()
         evaluator = planner.scorer.evaluator
         base = planner.base
@@ -76,7 +77,7 @@ class _Snapshot:
                          for ctx in evaluator.contexts) if planner.scorer.suite else None
         return cls(base.config, tuple(base.exchanges), base.msss, contexts,
                    evaluator.reducer_cfg if contexts is not None else None,
-                   planner.bindings, planner.overrides, source, artifact, prepare_record_sources)
+                   planner.bindings, planner.overrides, source, artifact, prepare_record_sources, compact_record_sources)
 
     def build_planner(self):
         from optimization.native_planning import NativeCandidatePlanner
@@ -142,6 +143,15 @@ def _prepare_worker(connection):
             planner = snapshot.build_planner()
             from config_utils import new_config_cleaner
             cleaner = new_config_cleaner() if snapshot.prepare_record_sources else None
+            compact_records = snapshot.compact_record_sources
+            record_contract = None
+            if compact_records and cleaner is not None:
+                try:
+                    from optimization.callback import _record_contract_fingerprint
+                    from optimization.evaluation_contract import recorded_evaluation_contract
+                    record_contract = _record_contract_fingerprint(recorded_evaluation_contract(planner.base.config))
+                except Exception:
+                    pass  # Keep the old complete transport and failure boundary.
             del snapshot
             del packed_snapshot
             _check_cpu_only()
@@ -162,6 +172,9 @@ def _prepare_worker(connection):
                 plan = _with_record_source(plan, cleaner)
                 _check_cpu_only()
                 wire = _plan_parameters(plan, freeze=False)
+                if compact_records and record_contract is not None:
+                    from optimization.callback import _compact_record_plan
+                    wire = _compact_record_plan(wire, cleaner, record_contract, planner.overrides)
                 payload = pickle.dumps(wire, protocol=pickle.HIGHEST_PROTOCOL)
                 connection.send((True, payload))
             except Exception as error:
@@ -197,10 +210,10 @@ class OrderedCandidateWorkers:
     whether to wait or advance the cohort. Later ready rows remain buffered.
     """
 
-    def __init__(self, planner, *, workers, max_pending, interrupt_check=None, prepare_record_sources=False):
+    def __init__(self, planner, *, workers, max_pending, interrupt_check=None, prepare_record_sources=False, compact_record_sources=False):
         if type(workers) is not int or type(max_pending) is not int or not 1 <= workers <= max_pending:
             raise ValueError("planner worker count and pending capacity must satisfy 1 <= workers <= max_pending")
-        self._snapshot = pickle.dumps(_Snapshot.capture(planner, prepare_record_sources=prepare_record_sources), protocol=pickle.HIGHEST_PROTOCOL)
+        self._snapshot = pickle.dumps(_Snapshot.capture(planner, prepare_record_sources=prepare_record_sources, compact_record_sources=compact_record_sources), protocol=pickle.HIGHEST_PROTOCOL)
         self._interrupt_check = interrupt_check
         self.worker_count = workers
         self.max_pending = max_pending
