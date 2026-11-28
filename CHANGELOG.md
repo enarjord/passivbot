@@ -5,6 +5,9 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Ctrl-C now interrupts a running native backtest within about 1,024 simulated bars
+  instead of after the whole simulation.
+
 - Add the `fills` backtest report group (`--plots fills`). It writes
   `reports/fills.html`, a self-contained interactive page showing candles, fills,
   position prices, wallet exposure, position episodes, exit anatomy and a grouped fill
