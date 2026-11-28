@@ -565,6 +565,10 @@ def install_bot_policy(config: dict, policy: BotPolicy, *, effective_bot=None,
     if type(policy) is not BotPolicy:
         raise TypeError("a typed BotPolicy is required")
     values = policy.effective_view() if effective_bot is None else deepcopy(effective_bot)
+    if effective_bot is None and getattr(policy.resolve, "__func__", None) is not _DEFAULT_POLICY_RESOLVE:
+        # Foreign resolvers may retain their returned mapping; pruning below
+        # must not mutate that caller-owned view.
+        values = deepcopy(values)
     # The catalog retains all registered engines; execution exposes only the
     # selected engine. Inactive authored declarations remain in policy._source.
     active = values.get("portfolio", {}).get("strategy_kind")

@@ -5,6 +5,12 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Reduce native GPU CPU-preparation overhead by sharing exact immutable declarations and bindings, avoiding discarded policy-origin projections, and reusing operation-scoped universe views. Preserve mutable/foreign copy isolation, including custom resolvers before inactive-strategy pruning, and source reconciliation.
+
+- Own canonical export declarations per native GPU run and prepare optional validated result sources on the existing CPU planners. Compact record transport retains parent-side authority, fallback/error behavior, ordered records, counters and checkpoints.
+
+- Recognize mounted legacy CPU/memory controls when a hybrid cgroup host exposes an unmounted unified hierarchy. Admit up to twelve CUDA preparation workers when CPU, memory and candidate demand allow, without shrinking previously qualified admission windows.
+
 - Ctrl-C now interrupts a running native backtest within about 1,024 simulated bars
   instead of after the whole simulation.
 

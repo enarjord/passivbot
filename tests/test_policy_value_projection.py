@@ -111,3 +111,28 @@ def test_normalization_and_prepared_membership_share_no_mutable_views():
         policy.resolve()[0]['long']['universe']['approved_coins'])
     actual['long']['universe']['approved_coins'].append('OTHER')
     assert policy.effective_view()['long']['universe']['approved_coins'] == ['AAA']
+
+
+@pytest.mark.parametrize('scope', ['instance', 'class'])
+def test_install_detaches_foreign_resolver_before_strategy_pruning(monkeypatch, scope):
+    """Installing an override never removes engines from its caller-owned view."""
+    from copy import deepcopy
+    from types import SimpleNamespace
+    policy = resolve_bot_policy({}, catalog())
+    fields = policy.catalog.fields + (SimpleNamespace(suffix=('strategy', 'inactive')),)
+    object.__setattr__(policy, 'catalog', SimpleNamespace(fields=fields))
+    values = {'portfolio': {'strategy_kind': 'active'},
+              'long': {'strategy': {'active': {}, 'inactive': {'value': 1}}},
+              'short': {'strategy': {'active': {}, 'inactive': {'value': 2}}}}
+    # Include both names so installation recognizes the active strategy.
+    policy.catalog.fields += (SimpleNamespace(suffix=('strategy', 'active')),)
+    original = deepcopy(values)
+    if scope == 'instance':
+        object.__setattr__(policy, 'resolve', lambda: (values, ()))
+    else:
+        monkeypatch.setattr(BotPolicy, 'resolve', lambda self: (values, ()))
+    config = {}
+    inheritance.install_bot_policy(config, policy)
+    assert values == original
+    assert 'inactive' not in config['bot']['long']['strategy']
+    assert 'inactive' not in config['bot']['short']['strategy']
