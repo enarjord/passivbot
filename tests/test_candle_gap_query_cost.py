@@ -372,9 +372,9 @@ async def test_candle_gap_masks_skip_unused_pass_and_recheck_external_proof(
     calls = []
     summarize = cm._unverified_candle_gap_ranges
 
-    def observe(*args):
+    def observe(*args, **kwargs):
         calls.append(args)
-        return summarize(*args)
+        return summarize(*args, **kwargs)
 
     monkeypatch.setattr(cm, "_unverified_candle_gap_ranges", observe)
 

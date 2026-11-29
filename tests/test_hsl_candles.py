@@ -229,7 +229,7 @@ async def test_real_manager_sparse_sources_reach_rust_finest_whole_window_projec
     coarse = rows(5)
     coarse["o"], coarse["h"], coarse["l"], coarse["c"] = 120, 200, 100, 150
     manager._load_from_disk = lambda symbol, start, end, timeframe="1m": (
-        coarse.copy() if timeframe == "5m" else rows()
+        coarse.copy() if timeframe == "5m" else None
     )
     sources = await acquire_sources(
         manager, "TEST", start=0, end=20 * M, timeout_seconds=1
