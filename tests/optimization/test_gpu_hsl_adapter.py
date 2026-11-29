@@ -186,19 +186,19 @@ kernel void v9_aggregated_realized_clock_probe(device float* output,
     if (b != 0) return;
     const float interval_ms = 300000.0f;
     JointPortfolioAccount account = init_joint_portfolio_account(1000.0f);
-    configure_joint_realized_memory(account, 3.0f, 3.0f, false, true,
+    configure_joint_realized_memory(account, 3.0f, true,
         multicoin_interval_minutes(interval_ms));
     record_joint_portfolio_fill(account, -10.0f, true);
     int k = 0;
     // V9_REALIZED_COMPLETED_CLOCK
-    output[0] = account.loss_gate_memory.drawdown;
+    output[0] = account.realized_memory.drawdown;
     float count=0, entries=0, longs=0;
     record_realized_net(-10.0f, account, count, entries, longs,
         1.0f, false, true);
-    output[1] = account.loss_gate_memory.drawdown;
+    output[1] = account.realized_memory.drawdown;
     k = 1;
     // V9_REALIZED_COMPLETED_CLOCK
-    output[2] = account.loss_gate_memory.drawdown;
+    output[2] = account.realized_memory.drawdown;
     output[3] = float(account.realized_decay_valid);
 }
 """
@@ -232,19 +232,18 @@ kernel void shared_gate_event_probe(
     if (!hsl_decay_policy(settings[0], 1.0f, 0.1f, 0, policy)) return;
     JointPortfolioAccount account = init_joint_portfolio_account(settings[2]);
     const bool loss_gate_enabled = settings[3] > 0.5f;
-    configure_joint_realized_memory(account, settings[0], settings[0],
-        false, loss_gate_enabled, int(settings[4]));
+    configure_joint_realized_memory(account, settings[0], loss_gate_enabled, int(settings[4]));
     for (int event = 0; event < 8; ++event) {
         advance_joint_realized_memory(account, int(events[event * 2]));
         record_joint_portfolio_fill(account, events[event * 2 + 1], event % 2 == 0);
-        const float before_query = account.loss_gate_memory.drawdown;
+        const float before_query = account.realized_memory.drawdown;
         float allowance = 0.0f;
         bool valid = joint_realized_loss_allowance(account, settings[1], allowance);
-        output[event * 4] = account.loss_gate_memory.drawdown;
+        output[event * 4] = account.realized_memory.drawdown;
         output[event * 4 + 1] = account.balance;
         output[event * 4 + 2] = allowance;
         output[event * 4 + 3] = float(valid && account.realized_decay_valid
-            && before_query == account.loss_gate_memory.drawdown);
+            && before_query == account.realized_memory.drawdown);
     }
 }
 
@@ -252,7 +251,7 @@ kernel void shared_gate_invalid_probe(
     constant float* inputs, device float* output, uint b [[thread_position_in_grid]]) {
     if (b != 0) return;
     JointPortfolioAccount account = init_joint_portfolio_account(inputs[0]);
-    account.loss_gate_memory.drawdown = inputs[2];
+    account.realized_memory.drawdown = inputs[2];
     float allowance = NAN;
     output[0] = float(joint_realized_loss_allowance(account, inputs[1], allowance));
     output[1] = float(account.realized_decay_valid);

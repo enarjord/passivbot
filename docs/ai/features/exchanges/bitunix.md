@@ -49,6 +49,13 @@ Primary references: [Bitunix REST authentication](https://www.bitunix.com/api-do
 [WebSocket login](https://www.bitunix.com/api-docs/futures/websocket/prepare/WebSocket.html), and
 [order channel](https://www.bitunix.com/api-docs/futures/websocket/private/Order%20Channel.html).
 
+## Cumulative fill quantity on order reads
+
+Pending and order-detail rows require an explicit cumulative fill quantity from `tradeQty` or
+`dealAmount`. An explicit zero is valid. Reject missing, conflicting, non-finite or out-of-range
+quantities before using the reported remainder. See the
+[pending-order response fields](https://www.bitunix.com/api-docs/futures/trade/get_pending_orders.html).
+
 ## Hedge orders, positions, and fills
 
 Bitunix's hedge placement request uses a venue-specific side contract:

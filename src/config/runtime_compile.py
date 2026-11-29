@@ -11,18 +11,24 @@ from .transform_log import record_transform
 
 
 def compile_runtime_config(
-    config: dict, runtime: str = "generic", *, record_step: bool = True
+    config: dict, runtime: str = "generic", *, record_step: bool = True, _resolved_policy=None
 ) -> dict:
     normalized_runtime = str(runtime).strip().lower()
     result = deepcopy(config)
     from .bot_inheritance import reconciled_bot_policy
-    policy = reconciled_bot_policy(result)
+    policy = _resolved_policy if _resolved_policy is not None else reconciled_bot_policy(result)
     previous_aliases = result["bot"]._runtime_aliases if policy is not None else frozenset()
     from .migrations.v9 import require_v9_runtime_config
 
     if policy is not None:
-        from .bot_inheritance import bot_policy_source_view
-        require_v9_runtime_config(bot_policy_source_view(result))
+        from .inherited_bounds import get_bound_plan
+        # The validator only reads this view. Keep mutable execution fields in
+        # the private lowering copy and project only authored bot/bound values.
+        source = {**result, "bot": policy.source_view()}
+        if get_bound_plan(result) is not None:
+            optimize = result["optimize"]
+            source["optimize"] = {**optimize, "bounds": optimize["bounds"].source_view()}
+        require_v9_runtime_config(source)
     else:
         require_v9_runtime_config(result)
     for pside in BOT_POSITION_SIDES:

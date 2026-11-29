@@ -162,7 +162,7 @@ def multicoin_parameters_from_payload(payload, config, *, sides=("long", "short"
     return result
 
 
-def prepare_candidate_parameters(config, markets, exchange):
+def prepare_candidate_parameters(config, markets, exchange, *, _resolved_policy=None):
     """Prepare compact effective values on the CPU, never run a CPU backtest.
 
     The optimizer has already materialized fixed/runtime/scenario overrides. Coin
@@ -182,7 +182,9 @@ def prepare_candidate_parameters(config, markets, exchange):
     if type(config) is dict and all(type(key) is str for key in config):
         runtime_input = {key: value for key, value in config.items()
                          if key not in {"_raw", "_raw_effective", "_transform_log"}}
-    effective = compile_runtime_config(runtime_input, runtime="backtest", record_step=False)
+    effective = compile_runtime_config(
+        runtime_input, runtime="backtest", record_step=False, _resolved_policy=_resolved_policy,
+    )
     effective["coin_overrides"] = {}
     bots, strategies, _markets, backtest = prep_backtest_args(
         effective, markets, exchange, is_runtime_compiled=True, metrics_only=True,

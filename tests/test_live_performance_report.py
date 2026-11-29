@@ -319,7 +319,7 @@ def test_live_performance_report_filters_by_bot_exchange_and_user(tmp_path):
                 seq=2,
                 ts=2000,
                 exchange="okx",
-                user="okx_faisal",
+                user="okx_account",
                 data={"elapsed_ms": 2000, "debug_profile": "startup"},
             ),
             _monitor_row(
@@ -335,19 +335,19 @@ def test_live_performance_report_filters_by_bot_exchange_and_user(tmp_path):
 
     report = build_live_performance_report(
         tmp_path / "monitor",
-        bot_filters=["okx/okx_faisal"],
+        bot_filters=["okx/okx_account"],
     )
 
     assert report["live_events"] == 1
     assert report["filters"] == {
         "enabled": True,
-        "bots": ["okx/okx_faisal"],
+        "bots": ["okx/okx_account"],
         "exchanges": [],
         "users": [],
         "debug_profiles": [],
         "events_skipped": 2,
     }
-    assert report["bots"] == [{"bot": "okx/okx_faisal", "events": 1}]
+    assert report["bots"] == [{"bot": "okx/okx_account", "events": 1}]
     groups = _groups_by_operation(report)
     assert groups["cycle.elapsed"]["max_ms"] == 2000
 
@@ -4842,7 +4842,7 @@ def test_live_performance_report_resource_pressure_summary_is_bounded(
                 seq=2,
                 ts=2000,
                 exchange="okx",
-                user="okx_faisal",
+                user="okx_account",
                 data={
                     "rss_bytes": 2000,
                     "event_queue_depth": 2,
@@ -5028,7 +5028,7 @@ def test_live_performance_report_exchange_config_refresh_summary_is_bounded(tmp_
                 seq=2,
                 ts=2000,
                 exchange="okx",
-                user="okx_faisal",
+                user="okx_account",
                 status="failed",
                 reason_code="exchange_config_refresh_failed",
                 data={"operation": "set_position_mode", "elapsed_ms": 300},
@@ -5043,7 +5043,7 @@ def test_live_performance_report_exchange_config_refresh_summary_is_bounded(tmp_
     assert report["exchange_config_refresh"]["bots"] == 2
     assert len(summary["exchange_config_refresh"]["groups"]) == 1
     assert summary["exchange_config_refresh"]["groups_truncated"] is True
-    assert summary["exchange_config_refresh"]["groups"][0]["bot"] == "okx/okx_faisal"
+    assert summary["exchange_config_refresh"]["groups"][0]["bot"] == "okx/okx_account"
     assert summary["operation_durations"]["total_groups"] >= 2
     assert (
         summary["operation_durations"]["operation_category_counts"][
@@ -5218,7 +5218,7 @@ def test_live_performance_report_cli_summary_and_filters(tmp_path, capsys):
                 seq=2,
                 ts=2000,
                 exchange="okx",
-                user="okx_faisal",
+                user="okx_account",
                 data={"elapsed_ms": 2000, "debug_profile": "startup"},
             ),
         ],

@@ -73,7 +73,7 @@ _AUTH_HEADER_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+")
 _EXCHANGE_CONFIG_EVENT_SYMBOL_RE = re.compile(r"[A-Za-z0-9_./:-]{1,160}")
 _EXCHANGE_CONFIG_EVENT_RESPONSE_CODE_RE = re.compile(r"-?[0-9]{1,12}")
 _EXCHANGE_CONFIG_EVENT_ERROR_TYPE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")
-_EXCHANGE_CONFIG_EVENT_OUTCOMES = {"confirmed", "unchanged", "failed"}
+_EXCHANGE_CONFIG_EVENT_OUTCOMES = {"confirmed", "unchanged", "portfolio_margin_noop", "failed"}
 _LIVE_EVENT_LEVELS = {"debug", "info", "warning", "error"}
 _MEMORY_SNAPSHOT_MAX_BYTES = (1 << 63) - 1
 _MEMORY_SNAPSHOT_MAX_COUNT = 1_000_000_000

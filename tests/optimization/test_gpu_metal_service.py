@@ -59,13 +59,21 @@ def test_metal_registration_is_lazy_and_unused_close_does_not_import_gpu(monkeyp
 
 def test_metal_saved_fitness_is_distinct_without_device_imports(monkeypatch):
     from config.schema import get_template_config
+    from config.load import prepare_config
     from optimization import evaluation_contract as contract
     from optimization.native_checkpoint import validate_checkpoint, CHECKPOINT_VERSION
     monkeypatch.setattr(contract, "evaluation_implementation_identity", lambda: {"source": "fixture"})
     config = get_template_config()
     config["optimize"]["backend"] = "gpu"
     monkeypatch.setattr(contract.platform, "system", lambda: "Linux")
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(version=SimpleNamespace(hip=None)))
     cuda = contract.build_evaluation_contract(config)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(version=SimpleNamespace(hip="6.4")))
+    assert contract.build_evaluation_contract(config)["execution"]["engine"] == "rocm_native"
+    monkeypatch.delitem(sys.modules, "torch")
+    runtime_config = prepare_config(config, verbose=False)
+    runtime_config["_optimizer_gpu_vendor"] = "amd"
+    assert contract.build_evaluation_contract(runtime_config)["execution"]["engine"] == "rocm_native"
     monkeypatch.setattr(contract.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(contract.platform, "machine", lambda: "arm64")
     metal = contract.build_evaluation_contract(config)

@@ -369,7 +369,7 @@ Initial remaining-exchange probe command, run locally through VPN while some liv
 running:
 
 ```bash
-passivbot tool ticker-endpoint-probe --users bitget_01,gateio_01,okx_faisal,binance_01,kucoin_01 --coins BTC,ETH,SOL --repeats 2 --sleep-between-seconds 5 --out tmp/ticker_endpoint_probe_remaining.json
+passivbot tool ticker-endpoint-probe --users bitget_01,gateio_01,okx_account,binance_01,kucoin_01 --coins BTC,ETH,SOL --repeats 2 --sleep-between-seconds 5 --out tmp/ticker_endpoint_probe_remaining.json
 ```
 
 Caveat: because no `--quote` was supplied, symbol resolution selected mixed contract types:
@@ -428,7 +428,7 @@ KuCoin:
 VPS USDT perp probe command:
 
 ```bash
-passivbot tool ticker-endpoint-probe --users bitget_01,gateio_01,okx_faisal,binance_01,kucoin_01 --coins BTC,ETH,SOL --quote USDT --repeats 2 --sleep-between-seconds 5 --out tmp/ticker_endpoint_probe_remaining_usdt_vps.json
+passivbot tool ticker-endpoint-probe --users bitget_01,gateio_01,okx_account,binance_01,kucoin_01 --coins BTC,ETH,SOL --quote USDT --repeats 2 --sleep-between-seconds 5 --out tmp/ticker_endpoint_probe_remaining_usdt_vps.json
 ```
 
 The initial Bitget private-key probe failed on one VPS, so Bitget was rerun separately from the

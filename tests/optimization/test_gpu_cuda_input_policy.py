@@ -19,6 +19,8 @@ def test_rocm_max_is_rejected_before_memory_preparation():
 
 
 def _cuda(monkeypatch, *, free=8 * 2**30, available=8 * 2**30):
+    from optimization import host_capacity
+    monkeypatch.setattr(host_capacity, "_read_cgroup_limits", lambda _proc, *, include_cpu: (None, None))
     observations = dict(free=free, available=available, device_calls=0, host_calls=0)
 
     def device():

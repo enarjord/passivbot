@@ -439,6 +439,7 @@ pub struct BacktestEngine<'a, const ORGANILLO: bool> {
     orch_profile: Option<OrchProfile>,
     max_tradable_coins_seen: EffectiveNPositions,
     hsl_scopes: Vec<hsl_runtime::Scope>,
+    hsl_scope_indices: Vec<[Option<usize>; 2]>,
     hsl_initialized: bool,
     hsl_marks: Vec<f64>,
     realized_loss_memory: crate::hsl_decay::RealizedMemory,
@@ -762,6 +763,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         fill_price: f64,
         pnl: f64,
         fee_paid: f64,
+        btc_price: f64,
         before: BalanceSnapshot,
         after: BalanceSnapshot,
     ) {
@@ -802,7 +804,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             fill_price,
             pnl,
             fee_paid,
-            btc_price: self.btc_usd_prices[k],
+            btc_price,
             usd_cash_wallet_before: before.usd_cash_wallet,
             usd_cash_wallet_after: after.usd_cash_wallet,
             usd_total_balance_before: before.usd_total_balance,
@@ -1754,6 +1756,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
                 }),
             max_tradable_coins_seen: EffectiveNPositions { long: 0, short: 0 },
             hsl_scopes: Vec::new(),
+            hsl_scope_indices: Vec::new(),
             hsl_initialized: false,
             hsl_marks: vec![f64::NAN; n_coins],
             realized_loss_memory_enabled: backtest_params.loss_gate_enabled || bot_params.iter().any(|pair| {
@@ -1909,6 +1912,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
                 }
             }
             self.check_for_fills(k)?;
+            let depleted_at_fill = self.balance.usd_total_balance <= 0.0;
             let risk_close_timestamp =
                 i64::try_from(self.first_timestamp_ms + (k as u64 + 1) * self.interval_ms)
                     .map_err(|_| "risk close timestamp overflow")?;
@@ -1925,9 +1929,8 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
                         || self.fills.last().is_some_and(|fill| fill.index == k))
                         && self.hsl_fill_is_terminal(k)))
             {
-                let at_fill_boundary = self.balance.usd_total_balance <= 0.0;
-                if !at_fill_boundary {
-                    // A positive-balance terminal equity can only be known
+                if !depleted_at_fill {
+                    // A terminal close valuation can only be known
                     // after this bar completes. Retain that final economic
                     // observation before recording metrics and stopping.
                     self.update_hsl(k)?;
@@ -1939,7 +1942,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
                         k, self.balance.usd_total_balance
                     ));
                 }
-                self.record_core_observation(k, at_fill_boundary)?;
+                self.record_core_observation(k, depleted_at_fill)?;
                 break;
             }
             let current_ts = self.first_timestamp_ms + (k as u64) * self.interval_ms;
@@ -2328,13 +2331,12 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         self.apply_hsl_modes(idx, mode_long, mode_short);
     }
 
-    fn update_balance(&mut self, k: usize, pnl: f64, fee_paid: f64) {
+    fn update_balance(&mut self, btc_price: f64, pnl: f64, fee_paid: f64) {
         const CONVERSION_FEE_RATE: f64 = 0.001;
 
         // Apply fees immediately to the USD balance
         self.balance.usd_cash_wallet += fee_paid;
 
-        let btc_price = self.btc_usd_prices[k].max(f64::EPSILON);
         self.balance.usd_cash_wallet += pnl;
 
         if self.balance.use_btc_collateral {
@@ -2619,6 +2621,18 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         Ok(())
     }
 
+    /// BTC inputs are candle closes. At the opening/fill boundary only the
+    /// preceding close is complete; a completed-bar observation admits close k.
+    fn completed_btc_price(&self, k: usize, at_bar_close: bool) -> Result<f64, String> {
+        let completed_index = if at_bar_close {
+            k
+        } else {
+            k.checked_sub(1)
+                .ok_or("opening observation has no completed BTC close")?
+        };
+        Ok(self.btc_usd_prices[completed_index])
+    }
+
     fn fill_timestamp_ms(&self, k: usize, exec: OrderFillExecution) -> Result<u64, String> {
         let index = (k as u64)
             .checked_add(u64::from(exec.at_bar_close))
@@ -2662,6 +2676,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         close_fill: &Order,
         exec: OrderFillExecution,
     ) -> Result<(), String> {
+        let btc_price = self.completed_btc_price(k, exec.at_bar_close)?;
         self.hsl_before_fill(k, idx, exec)?;
         let core_pre_fill_balance = self.core_raw_account_balance(k, exec.at_bar_close)?;
         let current_position = self.positions.long[idx];
@@ -2707,7 +2722,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             );
         }
         let balance_before = self.snapshot_balance();
-        self.update_balance(k, pnl, fee_paid);
+        self.update_balance(btc_price, pnl, fee_paid);
         let balance_after = self.snapshot_balance();
         self.record_balance_trace(
             k,
@@ -2718,6 +2733,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             exec.price,
             pnl,
             fee_paid,
+            btc_price,
             balance_before,
             balance_after,
         );
@@ -2761,7 +2777,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             usd_total_balance: self.balance.usd_total_balance,
             btc_cash_wallet: self.balance.btc_cash_wallet,
             usd_cash_wallet: self.balance.usd_cash_wallet,
-            btc_price: self.btc_usd_prices[k],         // Added
+            btc_price,
             fill_qty: adjusted_close_qty,              // fill qty
             fill_price: exec.price,                    // fill price
             position_size: new_psize,                  // psize after fill
@@ -2785,6 +2801,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         order: &Order,
         exec: OrderFillExecution,
     ) -> Result<(), String> {
+        let btc_price = self.completed_btc_price(k, exec.at_bar_close)?;
         self.hsl_before_fill(k, idx, exec)?;
         let core_pre_fill_balance = self.core_raw_account_balance(k, exec.at_bar_close)?;
         let current_position = self.positions.short[idx];
@@ -2829,7 +2846,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             );
         }
         let balance_before = self.snapshot_balance();
-        self.update_balance(k, pnl, fee_paid);
+        self.update_balance(btc_price, pnl, fee_paid);
         let balance_after = self.snapshot_balance();
         self.record_balance_trace(
             k,
@@ -2840,6 +2857,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             exec.price,
             pnl,
             fee_paid,
+            btc_price,
             balance_before,
             balance_after,
         );
@@ -2883,7 +2901,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             usd_total_balance: self.balance.usd_total_balance,
             btc_cash_wallet: self.balance.btc_cash_wallet,
             usd_cash_wallet: self.balance.usd_cash_wallet,
-            btc_price: self.btc_usd_prices[k],
+            btc_price,
             fill_qty: adjusted_close_qty,
             fill_price: exec.price,
             position_size: new_psize,
@@ -2907,6 +2925,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         order: &Order,
         exec: OrderFillExecution,
     ) -> Result<(), String> {
+        let btc_price = self.completed_btc_price(k, exec.at_bar_close)?;
         self.hsl_before_fill(k, idx, exec)?;
         let core_pre_fill_balance = self.core_raw_account_balance(k, exec.at_bar_close)?;
         let position_size_before = self.positions.long[idx].size;
@@ -2916,7 +2935,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         self.pnl_cumsum_running_net += fee_paid;
         self.pnl_cumsum_running_net_pside[LONG] += fee_paid;
         let balance_before = self.snapshot_balance();
-        self.update_balance(k, 0.0, fee_paid);
+        self.update_balance(btc_price, 0.0, fee_paid);
         let balance_after = self.snapshot_balance();
         self.record_balance_trace(
             k,
@@ -2927,6 +2946,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             exec.price,
             0.0,
             fee_paid,
+            btc_price,
             balance_before,
             balance_after,
         );
@@ -2973,7 +2993,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             usd_total_balance: self.balance.usd_total_balance,
             btc_cash_wallet: self.balance.btc_cash_wallet,
             usd_cash_wallet: self.balance.usd_cash_wallet,
-            btc_price: self.btc_usd_prices[k],
+            btc_price,
             fill_qty: order.qty,
             fill_price: exec.price,
             position_size: self.positions.long[idx].size,
@@ -2997,6 +3017,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         order: &Order,
         exec: OrderFillExecution,
     ) -> Result<(), String> {
+        let btc_price = self.completed_btc_price(k, exec.at_bar_close)?;
         self.hsl_before_fill(k, idx, exec)?;
         let core_pre_fill_balance = self.core_raw_account_balance(k, exec.at_bar_close)?;
         let position_size_before = self.positions.short[idx].size;
@@ -3006,7 +3027,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         self.pnl_cumsum_running_net += fee_paid;
         self.pnl_cumsum_running_net_pside[SHORT] += fee_paid;
         let balance_before = self.snapshot_balance();
-        self.update_balance(k, 0.0, fee_paid);
+        self.update_balance(btc_price, 0.0, fee_paid);
         let balance_after = self.snapshot_balance();
         self.record_balance_trace(
             k,
@@ -3017,6 +3038,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             exec.price,
             0.0,
             fee_paid,
+            btc_price,
             balance_before,
             balance_after,
         );
@@ -3061,7 +3083,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             usd_total_balance: self.balance.usd_total_balance,
             btc_cash_wallet: self.balance.btc_cash_wallet,
             usd_cash_wallet: self.balance.usd_cash_wallet,
-            btc_price: self.btc_usd_prices[k],
+            btc_price,
             fill_qty: order.qty,
             fill_price: exec.price,
             position_size: self.positions.short[idx].size,

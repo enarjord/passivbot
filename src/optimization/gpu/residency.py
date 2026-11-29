@@ -366,10 +366,10 @@ def capture_cuda_input_memory_budget(torch, *, max_throughput=False):
             "Use optimize.gpu.tuning_mode='conservative'."
         )
 
-    import psutil
+    from optimization.host_capacity import effective_host_headroom_bytes
 
     free, total = map(int, torch.cuda.mem_get_info())
-    available = int(psutil.virtual_memory().available)
+    available = effective_host_headroom_bytes()
     if max_throughput:
         # The rest is available for replay state, workspaces and upload staging.
         device_bytes = max(0, min(int(free * 0.70), free - cuda_max_vram_reserve_bytes(total) - 512 * 2**20))

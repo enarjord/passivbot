@@ -387,9 +387,13 @@ def test_held_zero_slot_scope_with_hsl_disabled_is_not_selected():
     assert run(value) == ((), ())
 
 
-def test_fractional_cooldown_uses_native_backtest_millisecond_rounding():
+@pytest.mark.parametrize("minutes,expected", [
+    (8.333333333333332e-06, 0), (0.5 / 60_000, 1), (8.333333333333335e-06, 1),
+    (1.5 / 60_000, 2),
+])
+def test_fractional_cooldown_uses_native_backtest_millisecond_rounding(minutes, expected):
     value = bot()
-    value.config["bot"]["long"]["risk"]["hsl"]["cooldown_after_red_minutes"] = 1.5 / 60_000
+    value.config["bot"]["long"]["risk"]["hsl"]["cooldown_after_red_minutes"] = minutes
     set_risk_memory_spans(value.config, 288.25)
     requests, _ = capture(
         value,
@@ -400,7 +404,7 @@ def test_fractional_cooldown_uses_native_backtest_millisecond_rounding():
         utc_now_ms=NOW,
         max_current_age_ms=10_000,
     )
-    assert json.loads(requests[0].payload)["cooldown_ms"] == 2
+    assert json.loads(requests[0].payload)["cooldown_ms"] == expected
     assert json.loads(requests[0].payload)["snapshot"]["start"] == NOW - 86_475_000
 
 
