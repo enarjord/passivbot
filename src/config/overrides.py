@@ -532,6 +532,7 @@ def _validate_effective_coin_config(
         # authored policy and must not enter this temporary coin-policy check.
         "_optimizer_prepared_dataset_identity",
         "_optimizer_evaluation_contract",
+        "_optimizer_gpu_vendor",
         "_fine_tune_anchor_plan",
         "_optimizer_anchor",
         "_hlcvs_dataset_override_meta",

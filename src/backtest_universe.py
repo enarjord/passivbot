@@ -58,8 +58,9 @@ def _normalize_coin_list(coins: Any) -> list[str]:
     return sorted(normalized)
 
 
-def effective_backtest_approved_coins_by_side(config: dict) -> dict[str, list[str]]:
-    approved = require_side_universe_sources(config, 'approved_coins')
+def effective_backtest_approved_coins_by_side(config: dict, *, prepared_approvals=None) -> dict[str, list[str]]:
+    approved = (require_side_universe_sources(config, "approved_coins")
+                if prepared_approvals is None else prepared_approvals)
     if not isinstance(approved, dict):
         raise TypeError("bot.<side>.universe.approved_coins must be normalized for backtest")
     missing = [pside for pside in POSITION_SIDES if pside not in approved]

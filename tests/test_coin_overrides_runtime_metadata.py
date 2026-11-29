@@ -13,6 +13,7 @@ from config.schema import get_expanded_config_prototype
 RUNTIME_KEYS = (
     "_optimizer_prepared_dataset_identity",
     "_optimizer_evaluation_contract",
+    "_optimizer_gpu_vendor",
     "_fine_tune_anchor_plan",
     "_optimizer_anchor",
     "_hlcvs_dataset_override_meta",

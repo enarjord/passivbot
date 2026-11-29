@@ -64,7 +64,8 @@ live and backtest runtime inputs require explicit parity tests rather than dupli
 
 The experimental `gpu` optimizer executes the existing GPU replay of Rust-owned
 backtest semantics. Python owns canonical preparation, ask/tell evolution, scoring/limits,
-Pareto/results and checkpoints; the CUDA service owns simulation, packing and residency.
+Pareto/results and checkpoints. `NativeBacktestService` owns simulation, packing and residency on
+NVIDIA CUDA, Apple Metal and supported AMD ROCm runtimes.
 No CPU simulation validates native optimizer fitness during a run. Independent parity tools
 remain required for changes to backtest behavior, and native evaluation identities prevent
 reuse of CPU or screening/validation fitness. See `docs/gpu_backtest_service.md` for current
