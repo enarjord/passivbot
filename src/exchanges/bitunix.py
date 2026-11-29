@@ -899,13 +899,19 @@ class BitunixClient:
         qty = _float(row.get("qty"), field="order.qty")
         if qty <= 0.0:
             raise ValueError("Bitunix response has non-positive order.qty")
-        filled = abs(
-            _float(
-                row.get("tradeQty") or row.get("dealAmount"),
-                field="order.tradeQty",
-                default=0.0,
-            )
-        )
+        fill_quantities = []
+        for field in ("tradeQty", "dealAmount"):
+            value = row.get(field)
+            if value in (None, ""):
+                continue
+            if isinstance(value, bool):
+                raise ValueError(f"Bitunix response has invalid order.{field}")
+            fill_quantities.append(_float(value, field=f"order.{field}"))
+        if not fill_quantities:
+            raise ValueError("Bitunix response missing order.tradeQty/dealAmount")
+        filled = fill_quantities[0]
+        if not 0.0 <= filled <= qty or any(value != filled for value in fill_quantities):
+            raise ValueError("Bitunix response has inconsistent cumulative order fill quantity")
         timestamp = _int(row.get("ctime"), field="order.ctime")
         order_id = str(row.get("orderId") or "")
         if not order_id:
@@ -1241,8 +1247,7 @@ class BitunixClient:
 
     @staticmethod
     def ordinary_cancel_echo_has_no_fill(order):
-        # Normalization can default a missing cumulative fill to zero. Only
-        # explicit venue evidence can keep a wave's account receipt current.
+        # Only explicit venue evidence can keep a wave's account receipt current.
         info = order.get("info")
         if not isinstance(info, dict):
             return False

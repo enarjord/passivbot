@@ -1415,21 +1415,34 @@ class TestCCXTBotFetchOHLCV:
         bot.exchange = "testexchange"
         bot.cca = AsyncMock()
 
-        # Simulate two pages of results
-        call_count = [0]
+        start = 1704067200000
+        first_page = [[start + index * 60_000, 1, 2, 3, 4, 5] for index in range(2)]
+        last_page = [[start + 120_000, 1, 2, 3, 4, 5]]
+        bot.cca.fetch_ohlcv = AsyncMock(side_effect=[first_page, last_page])
 
-        async def mock_fetch(*args, **kwargs):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                return [[1704067200000, 1, 2, 3, 4, 5]] * 1000  # Full page
-            else:
-                return [[1704067260000, 1, 2, 3, 4, 5]] * 500  # Partial page (stops)
+        result = await bot.fetch_ohlcvs_1m("BTC/USDT:USDT", since=start, limit=2)
 
-        bot.cca.fetch_ohlcv = mock_fetch
+        assert result == first_page + last_page
+        assert [call.kwargs["since"] for call in bot.cca.fetch_ohlcv.await_args_list] == [
+            start, start + 120_000,
+        ]
 
-        result = await bot.fetch_ohlcvs_1m("BTC/USDT:USDT", since=1704067200000)
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("repeated", [False, True])
+    async def test_fetch_ohlcvs_1m_rejects_incomplete_pagination(self, repeated):
+        from exchanges.ccxt_bot import CCXTBot
+        from live.state_refresh import AuthoritativeSurfaceUnavailable
 
-        assert call_count[0] == 2  # Two paginated calls
+        start = 1704067200000
+        bot = CCXTBot.__new__(CCXTBot)
+        bot.exchange = "testexchange"
+        pages = [[[start + index * 60_000, 1, 2, 3, 4, 5]] for index in range(5)]
+        bot.cca = MagicMock()
+        bot.cca.fetch_ohlcv = AsyncMock(side_effect=[pages[0]] * 2 if repeated else pages)
+
+        reason = "pagination_did_not_advance" if repeated else "pagination_limit_exceeded"
+        with pytest.raises(AuthoritativeSurfaceUnavailable, match=reason):
+            await bot.fetch_ohlcvs_1m("BTC/USDT:USDT", since=start, limit=1)
 
 
 class TestCCXTBotValidateWebSocketSupport:

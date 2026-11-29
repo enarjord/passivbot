@@ -26,6 +26,25 @@ execution direction from the action and position. A one-way liquidation, settlem
 closes a short position and its sell counterpart closes a long. Replay retained Classic executions before reconstructing cached
 positions and trailing anchors. [Bitget Classic contract trade API](https://www.bitget.com/docs/catalog/classic-contract-trade/classic-contract-trade)
 
+## Authoritative positions, wallet balance, and symbol setup
+
+Direct and staged snapshots validate every CCXT position row. Explicit zero contracts represent
+a flat row. Held rows require finite contracts, a positive finite entry price, a symbol, and
+an explicit long or short side. A malformed row makes the positions snapshot unavailable.
+
+Use Classic single-asset `accountEquity - unrealizedPL` or Classic union
+`unionTotalMargin - unrealizedPL` for the configured margin coin. For UTA, prefer the
+USDT equity and unrealized PnL pair and accept the account equity and PnL pair when the USDT pair
+is absent. The selected components and resulting wallet must be finite. Spendable `available`
+and discounted `effEquity` cannot substitute for these fields.
+
+For Classic, set margin mode before leverage. For cross-only UTA, configure leverage through
+the UTA route without a Classic margin-mode request. Propagate unexpected write failures so
+the symbol remains eligible for configuration retry.
+
+Primary references are the [Classic account list](https://www.bitget.com/docs/catalog/classic-contract-account/classic-contract-account)
+and [UTA account assets](https://www.bitget.com/legacy-docs/uta/account/Get-Account).
+
 ## UTA / Elite hedge-mode order direction
 
 Problem:

@@ -1,13 +1,13 @@
 from exchanges.ccxt_bot import CCXTBot, format_exchange_config_response
 from live.balance_composition import normalize_okx_balance_composition
-from live.diagnostic_safety import bounded_exception_type
+from live.diagnostic_safety import bounded_exception_type, bounded_exchange_error_context
 from live.state_refresh import AuthoritativeSurfaceUnavailable
 from passivbot import logging
 from live import hsl_live
 import passivbot_rust as pbr
 
-import asyncio
 import math
+from ccxt.base.errors import MarginModeAlreadySet
 from urllib.parse import urlsplit, urlunsplit
 from utils import symbol_to_coin, ts_to_date, utc_ms
 from config.access import require_live_value
@@ -135,16 +135,16 @@ class OKXBot(CCXTBot):
                 return list(orders.values())
         raise RuntimeError("OKX open-order pagination exhausted before completion")
 
+    def _okx_hedge_orders(self) -> bool:
+        return getattr(self, "hedge_mode", getattr(self, "okx_dual_side", True))
+
     def _get_position_side_for_order(self, order: dict) -> str:
         """OKX provides posSide in info."""
         info = order.get("info") or {}
         position_side = str(
             order.get("position_side") or info.get("posSide") or ""
         ).lower()
-        if not bool(
-            getattr(self, "_config_hedge_mode", True)
-            and getattr(self, "hedge_mode", True)
-        ):
+        if not self._okx_hedge_orders():
             return self._normalize_one_way_position_side(order)
         if position_side in {"long", "short"}:
             return position_side
@@ -156,11 +156,7 @@ class OKXBot(CCXTBot):
         """Normalize OKX long/short-mode action tuples to close-only effect."""
         info = order.get("info") or {}
         raw_position_side = str(info.get("posSide") or "").lower()
-        effective_hedge_mode = bool(
-            getattr(self, "_config_hedge_mode", True)
-            and getattr(self, "hedge_mode", True)
-        )
-        if effective_hedge_mode and raw_position_side in {"long", "short"}:
+        if self._okx_hedge_orders() and raw_position_side in {"long", "short"}:
             side = str(order.get("side") or info.get("side") or "").lower()
             if side not in {"buy", "sell"}:
                 raise ValueError("OKX hedge order missing explicit buy/sell side")
@@ -369,85 +365,86 @@ class OKXBot(CCXTBot):
                 bounded_exception_type(exc),
             )
 
-    async def update_exchange_config_by_symbols(self, symbols: [str]):
-        coros_to_call_margin_mode = {}
+    async def _configured_leverage_matches(self, symbol: str, margin_mode: str, leverage: int) -> bool:
+        try:
+            fetched = await self.cca.fetch_leverage(symbol, params={"marginMode": margin_mode})
+            market_id = self.cca.market(symbol)["id"]
+            rows = fetched["info"]
+            expected_sides = {"long", "short"} if self._okx_hedge_orders() else {"net"}
+            return (
+                isinstance(rows, list)
+                and len(rows) == len(expected_sides)
+                and all(
+                    row["instId"] == market_id
+                    and row["mgnMode"] == margin_mode
+                    and not isinstance(row["lever"], bool)
+                    and float(row["lever"]) == leverage
+                    for row in rows
+                )
+                and {row["posSide"] for row in rows} == expected_sides
+            )
+        except Exception as exc:
+            logging.debug(
+                "[config] OKX leverage readback failed | error_type=%s",
+                bounded_exception_type(exc),
+            )
+            return False
+
+    async def update_exchange_config_by_symbols(self, symbols: list[str]):
         for symbol in symbols:
             margin_mode = self._get_margin_mode_for_symbol(symbol)
+            leverage = self._calc_leverage_for_symbol(symbol)
             log_symbol = symbol_to_coin(symbol, verbose=False) or symbol
             try:
-                leverage = self._calc_leverage_for_symbol(symbol)
-                coros_to_call_margin_mode[symbol] = asyncio.create_task(
-                    self.cca.set_margin_mode(
-                        margin_mode,
-                        symbol=symbol,
-                        params={"lever": leverage},
-                    )
+                response = await self.cca.set_margin_mode(
+                    margin_mode, symbol=symbol, params={"lever": leverage}
                 )
             except Exception as e:
-                logging.error(
-                    "[config] %s %s-margin task creation failed | %s",
-                    log_symbol,
-                    margin_mode,
-                    self._format_exchange_config_error(e),
-                )
-        for symbol in symbols:
-            log_symbol = symbol_to_coin(symbol, verbose=False) or symbol
-            res = None
-            to_print = ""
-            unchanged = False
-            try:
-                res = await coros_to_call_margin_mode[symbol]
-                to_print += f"margin={format_exchange_config_response(res)}"
-                self._emit_exchange_config_outcome_event(
-                    symbol=symbol,
-                    status="succeeded",
-                    outcome="confirmed",
-                    level="info",
-                )
-            except Exception as e:
-                err_str = str(e)
-                if '"code":"59107"' in err_str:
-                    to_print += f"margin=ok (unchanged)"
-                    unchanged = True
+                response_code = bounded_exchange_error_context(e).get("error_code")
+                # 59107 means pending cross orders prevented the write. A read
+                # must prove the requested settings before treating it as unchanged.
+                if (response_code == "59107" or isinstance(e, MarginModeAlreadySet)) and (
+                    await self._configured_leverage_matches(symbol, margin_mode, leverage)
+                ):
                     self._emit_exchange_config_outcome_event(
                         symbol=symbol,
                         status="succeeded",
                         outcome="unchanged",
-                        response_code="59107",
+                        response_code=response_code,
                         level="debug",
                     )
-                elif '"code":"51039"' in err_str:
-                    logging.warning(
-                        f"{log_symbol}: unable to adjust margin mode/leverage (possibly PM or open positions)"
-                    )
-                    self._emit_exchange_config_outcome_event(
-                        symbol=symbol,
-                        status="failed",
-                        outcome="failed",
-                        response_code="51039",
-                        error=e,
-                        level="warning",
-                    )
+                    logging.debug("%s: margin=ok (unchanged)", log_symbol)
                     continue
+
+                if response_code == "51039":
+                    logging.warning(
+                        "%s: unable to adjust margin mode/leverage | code=51039",
+                        log_symbol,
+                    )
                 else:
                     logging.error(
-                        "[config] %s cross-margin update failed | %s",
+                        "[config] %s %s-margin update failed | %s",
                         log_symbol,
+                        margin_mode,
                         self._format_exchange_config_error(e),
                     )
-                    if symbol in coros_to_call_margin_mode:
-                        self._emit_exchange_config_outcome_event(
-                            symbol=symbol,
-                            status="failed",
-                            outcome="failed",
-                            error=e,
-                            level="error",
-                        )
-            if to_print:
-                if unchanged:
-                    logging.debug(f"{log_symbol}: {to_print}")
-                else:
-                    logging.info(f"{log_symbol}: {to_print}")
+                self._emit_exchange_config_outcome_event(
+                    symbol=symbol,
+                    status="failed",
+                    outcome="failed",
+                    response_code=response_code,
+                    error=e,
+                    level="warning" if response_code == "51039" else "error",
+                )
+                raise
+
+            self._emit_exchange_config_outcome_event(
+                symbol=symbol,
+                status="succeeded",
+                outcome="confirmed",
+                level="info",
+            )
+            logging.info("%s: margin=%s", log_symbol, format_exchange_config_response(response))
 
     async def _prepare_protective_account(self):
         await self._detect_account_config()

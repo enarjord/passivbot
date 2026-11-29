@@ -5,6 +5,12 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Fix OKX hedge-close attribution and keep failed leverage or margin setup retryable on Binance,
+  Bitget, OKX, and KuCoin. Validate Bitget and Hyperliquid positions, use Bitget's realized
+  wallet balance, and reject incomplete KuCoin order or CCXT candle pages, invalid KuCoin
+  balances, and missing Bitunix fill quantities. Use Binance book midpoints and report
+  Hyperliquid minimum-cost rejections after adjusting the next plan.
+
 - Reduce native GPU CPU-preparation overhead by sharing exact immutable declarations and bindings, avoiding discarded policy-origin projections, and reusing operation-scoped universe views. Preserve mutable/foreign copy isolation, including custom resolvers before inactive-strategy pruning, and source reconciliation.
 
 - Own canonical export declarations per native GPU run and prepare optional validated result sources on the existing CPU planners. Compact record transport retains parent-side authority, fallback/error behavior, ordered records, counters and checkpoints.

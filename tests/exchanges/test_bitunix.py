@@ -189,6 +189,42 @@ def _order_row(**overrides):
     row.update(overrides)
     return row
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [True, False], ids=["pending", "order-detail"])
+@pytest.mark.parametrize(
+    ("fill_fields", "expected"),
+    [
+        ({}, None),
+        ({"tradeQty": 0}, 0),
+        ({"dealAmount": "0.0005"}, 0.0005),
+        ({"tradeQty": 0, "dealAmount": "0.0005"}, None),
+        ({"tradeQty": True}, None),
+    ],
+)
+async def test_bitunix_order_read_requires_explicit_cumulative_fill(pending, fill_fields, expected):
+    client = _prepared_client()
+    row = _order_row()
+    del row["tradeQty"]
+    row.update(fill_fields)
+    client._request = AsyncMock(return_value={"orderList": [row], "total": 1} if pending else row)
+
+    async def fetch():
+        if pending:
+            return (await client.fetch_open_orders())[0]
+        return await client.fetch_order("order-1")
+
+    try:
+        if expected is None:
+            with pytest.raises(ValueError, match="tradeQty|fill quantity"):
+                await fetch()
+        else:
+            order = await fetch()
+            assert order["filled"] == expected
+            assert order["remaining"] == pytest.approx(0.001 - expected)
+    finally:
+        await client.close()
+
+
 
 def _trade_row(**overrides):
     row = {

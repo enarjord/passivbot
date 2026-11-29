@@ -5,6 +5,16 @@ Venue-specific contract. Shared exchange rules, validation, and broker attributi
 in [the error contract](../../error_contract.md).
 
 
+## Authoritative positions and minimum order value
+
+Validate unified core and HIP-3 CCXT position rows before using exposure or unrealized PnL.
+An explicit finite zero contract count is flat. Held rows require positive finite contracts
+and entry price and an explicit long or short side. Duplicate positions for the same symbol
+and side make the snapshot unavailable.
+
+When Hyperliquid rejects an order for its $10 minimum value, update the cached minimum cost
+for subsequent plans and report the current submission as a failed create.
+
 ## Delayed sparse-tail candles
 
 Hyperliquid may initially omit a recent no-trade minute and later publish an
