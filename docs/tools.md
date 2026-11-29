@@ -1051,11 +1051,10 @@ Monitor commands are documented in detail in [monitor.md](monitor.md). The CLI s
   40-character Git commit, zero tracked changes while preserving untracked
   artifacts, the expected fingerprint recorded by the repository-owned Rust
   build verification, and a loaded Rust extension whose source stamp exactly
-  matches that fingerprint and the checked-out Rust build inputs. This explicit
-  fingerprint matters because the build inputs include the host-local ignored
-  `Cargo.lock`, so identical Git heads need not produce the same fingerprint.
-  Each runtime check rehashes those inputs after extension verification so an
-  ignored input cannot change inside the check unnoticed. It repeats that
+  matches that fingerprint and the checked-out Rust build inputs. Those inputs include
+  the tracked `passivbot-rust/Cargo.lock`, which Rust builds use with `--locked`.
+  Each runtime check rehashes the inputs after extension verification to detect changes
+  made during the check. It repeats that
   runtime contract immediately before the first signal and before relaunch. It
   also requires the caller-confirmed
   full-command fingerprint, takes an immediate action snapshot, and sends one
