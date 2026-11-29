@@ -2834,20 +2834,20 @@ def prep_backtest_args(
         )
     strategy_kind = normalize_strategy_kind(get_optional_config_value(config, 'bot.portfolio.strategy_kind'))
     coins = sorted(set(require_config_value(config, f"backtest.coins.{exchange}")))
+    prepared_approvals = require_side_universe_sources(config, "approved_coins")
     approved_by_side = {
         pside: set(side_coins)
         for pside, side_coins in effective_backtest_approved_coins_by_side(
-            config
+            config, prepared_approvals=prepared_approvals
         ).items()
     }
-    prepared_approvals = require_side_universe_sources(config, "approved_coins")
     candle_interval = int(
         config.get("backtest", {}).get("candle_interval_minutes", 1) or 1
     )
     bot_params_list = []
     hsl_coin_policies = {}
     strategy_params_list = []
-    bot_params_template = deepcopy(require_config_value(config, "bot"))
+    bot_params_template = require_config_value(config, "bot")
     strategy_template = get_active_strategy_config(config, strategy_kind=strategy_kind)
     for coin in coins:
         coin_specific_bot_params = {}

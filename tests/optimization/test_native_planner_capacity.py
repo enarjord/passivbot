@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from optimization import host_capacity as host
 from optimization import native_planner_capacity as capacity
 
 
@@ -20,7 +21,7 @@ def test_cgroup_headroom_respects_ancestor_memory_high(tmp_path):
     encoded_mount = str(mount).replace(" ", "\\040")
     (tmp_path / "mountinfo").write_text(f"35 27 0:32 / {encoded_mount} rw - cgroup2 cgroup rw\n")
 
-    assert capacity._read_cgroup_limits(tmp_path) == (4.5, 1500)
+    assert host._read_cgroup_limits(tmp_path) == (4.5, 1500)
 
 
 @pytest.mark.parametrize(
