@@ -10,7 +10,7 @@ Shared defaults belong under `bot.global.forager`; `bot.long.forager` and
 
 - `volume_ema_span_minutes`
 - `log_range_ema_span_minutes`
-- `rms_directionality_ema_span_minutes` (a floating-point span, default `60.0`)
+- `rms_directionality_ema_span_minutes` (a floating-point span, starter default `2179.8856`)
 - `score_weights.volume`, `score_weights.ema_readiness`, `score_weights.log_range`
   and `score_weights.rms_directionality`
 - `score_hysteresis_margin`
@@ -56,7 +56,7 @@ from the active strategy; the gap is a signed scale-one fraction. The normalized
 `forager.score_weights.rms_directionality` optionally penalizes sustained one-way movement
 in either direction. It uses the absolute signed RMS score from completed one-minute close
 returns. Lower values rank better; normalization reverses this penalty for the combined score.
-The starter includes a positive directionality weight. See
+The starter sets the directionality weight to approximately `0.34923`. See
 [adaptive entry cooldown and RMS](adaptive_entry_cooldown.md) for the formula,
 normalization, completed-candle readiness and decay through flat prices.
 
@@ -89,9 +89,8 @@ Authored bounds use `optimize.bounds.<side>.forager.score_weights.<feature>` and
 
 Missing RMS directionality weight and span bounds are hydrated as
 `[configured_value, configured_value]` using each side's normalized weight and floating-point
-span. New configs default to `[0.0, 0.0]` for the weight and `[60.0, 60.0]` for the span.
-Templates omit these bounds until loading derives them from bot values. Widen them explicitly
-to search RMS directionality; explicit ranges are preserved.
+span. The default template and shipped examples supply explicit search ranges. When
+authored bounds omit these fields, widen the derived pins explicitly to search them.
 
 ## Live Candle Readiness
 
@@ -127,7 +126,7 @@ whose weights and span match the settings. That ranking includes all four compon
 Rust's tie ordering; `observed_at_ms` records when the hint was observed. If no matching
 hint is available, this branch omits the ranking.
 
-With RMS directionality weight zero (the default), Python reconstructs the ranking from the
+With RMS directionality weight zero, Python reconstructs the ranking from the
 volume, log range and EMA readiness components using cached candidate data. Treat that
 display as a diagnostic reconstruction; it does not establish Rust's selected symbol or
 tie ordering.

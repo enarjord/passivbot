@@ -14,14 +14,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         git \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Rust toolchain
-RUN curl https://sh.rustup.rs -sSf | sh -s -- -y
-ENV PATH="/root/.cargo/bin:${PATH}"
-
 WORKDIR /app
+COPY rust-toolchain.toml rust-toolchain.toml
+
+# Install rustup without a default toolchain, then install the repository pin.
+RUN curl https://sh.rustup.rs -sSf | sh -s -- -y --default-toolchain none --profile minimal
+ENV PATH="/root/.cargo/bin:${PATH}"
+RUN rustup toolchain install --profile minimal --no-self-update \
+    && rustc --version \
+    && cargo --version
 
 # Copy only the package build inputs. Keep source entrypoints available for Compose.
-COPY pyproject.toml setup.py MANIFEST.in rust-toolchain.toml ./
+COPY pyproject.toml setup.py MANIFEST.in ./
 COPY requirements-dev.txt requirements-full.txt requirements-live.txt requirements-rust.txt ./
 COPY schemas/config-v9.schema.json schemas/
 COPY src src

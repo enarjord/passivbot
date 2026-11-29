@@ -572,8 +572,8 @@ Algorithm selection under the default `auto` mode:
 - `1` to `3` objectives -> `nsga2`
 - `4+` objectives -> `nsga3`
 
-That means the default 11-objective Passivbot template uses `nsga3`, while small custom scoring
-lists automatically fall back to `nsga2`.
+The default template has three objectives, so `auto` selects `nsga2`. With four or more
+objectives, `auto` selects `nsga3`.
 
 ### Candle Interval
 
@@ -602,7 +602,7 @@ Trade-offs:
 ### Fine-Tuning Specific Parameters
 
 When you only want to adjust a handful of parameters and keep everything else fixed, use
-`--fine_tune_params` (short: `-ft`). Provide a comma-separated list of dotted config-path
+`--fine-tune-params` (short: `-ft`). Provide a comma-separated list of dotted config-path
 selectors to keep tunable; all other bounds are locked to their current config values
 before the run starts. Selectors match full path segments by prefix or suffix, not partial
 substrings.
@@ -614,7 +614,7 @@ parameter name.
 
 ```bash
 passivbot optimize configs/examples/default_trailing_martingale_long.json \
-  --fine_tune_params long.risk,long.forager,long.unstuck
+  --fine-tune-params long.forager,long.risk.unstuck
 ```
 
 Behind the scenes the optimizer sets every unlisted bound to `[value, value]`, so the GA
@@ -624,7 +624,7 @@ the run starts.
 
 `optimize.fixed_params` provides the config-file equivalent for selectors that should always
 be fixed to their current config values. It uses the same dotted path matching as
-`--fine_tune_params`.
+`--fine-tune-params`.
 
 Useful examples:
 
@@ -635,18 +635,18 @@ Useful examples:
 ```
 
 This fixes every optimizer bound under `bot.long.strategy.<active_strategy>`, such as all
-`trailing_martingale` entry/close thresholds, retracements, EMA spans, and volatility spans.
+`trailing_martingale` entry/close thresholds, retracements, EMA spans, and log-range spans.
 Use separate selectors to fix `bot.long.risk` or `bot.long.forager`.
 
 ```json
 "optimize": {
-  "fixed_params": ["long.strategy.close", "long.hsl"]
+  "fixed_params": ["long.strategy.close", "long.risk.hsl"]
 }
 ```
 
 This fixes only the active long strategy's close subtree plus long HSL bounds.
 
-Internally, `--fine_tune_params` and `optimize.fixed_params` are merged into one effective
+Internally, `--fine-tune-params` and `optimize.fixed_params` are merged into one effective
 fixed-parameter set before bounds are collapsed.
 
 ### Polishing Around A Selected Config
@@ -679,7 +679,7 @@ passivbot optimize path/to/config.json \
   --optimize.fixed_params long.risk.max_positions,long.risk.total_wallet_exposure_limit_ratio
 ```
 
-When `--fine_tune_params` is combined with `--start`, the base optimizer config remains the run
+When `--fine-tune-params` is combined with `--start`, the base optimizer config remains the run
 policy. Anchor configs provide values only for optimizer-bound bot parameters that are fixed by the
 anchor plan; boolean toggles and other non-bound runtime policy fields such as
 `bot.long.risk.hsl.enabled` continue to come from the base config or explicit runtime overrides. Seed and
@@ -819,8 +819,8 @@ and `stats` keys and remain readable.
 See [Suite Examples](suite_examples.md) for practical scenario configurations including exchange
 comparisons, date range testing, and parameter sensitivity analysis.
 
-Result directories stay under `optimize_results/`, but the coin portion of the folder
-name switches to `suite_{n}_coins` to make suite runs easy to locate.
+Suite runs include the `suite-<N>sc_` segment in their result directory name, where `N`
+is the number of scenarios.
 
 Each evaluation written to disk now includes a compact `suite_metrics` payload:
 
@@ -856,9 +856,10 @@ Per-coin warmup inside an optimizer run is sized from `optimize.bounds`, not fro
 
 ## Output Structure
 
-Each optimization run creates a directory:
+Each optimization run creates a directory named as follows. The UTC timestamp uses
+`YYYY-MM-DDTHH_MM_SSZ`, and the bracketed segment is included only for suites.
 ```
-optimize_results/YYYY-MM-DDTHH_MM_SS_{exchanges}_{analysis_duration_days}days_{coin_label}_{hash}/
+optimize_results/<timestamp>_<coins>_<source>_<days>days_[suite-<N>sc_]setup-<12 hex>_run-<8 hex>/
 ```
 
 Contents:
@@ -892,7 +893,7 @@ directory, or no path at all, in which case it falls back to the newest local
 front's ideal point for the active objectives. Recommended workflow:
 
 1. apply hard filters with `--limit`
-2. use `-m reference` if you already know your target ADG / drawdown / recovery regime
+2. use `-m reference` if you already know your target CAGR / drawdown / recovery regime
 3. otherwise start with the default `ideal` selector
 4. switch to `-m knee` if you specifically want a balanced-compromise heuristic
 5. use `--show-top N` to inspect the shortlist before promoting one config

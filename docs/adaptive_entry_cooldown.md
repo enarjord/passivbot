@@ -108,8 +108,7 @@ introduce logical-order completion tracking or exempt re-entry fragments.
 The starter searches adaptive cooldown weights and all four Forager ranking weights
 together. An explicit config can set its own bounds under matching nested paths, such as
 `optimize.bounds.long.entry_cooldown.weights_minutes.exposure_ratio`
-or `optimize.bounds.long.forager.score_weights.rms_directionality`. The existing
-Forager bound shorthand also supports `score_weights_rms_directionality`. Missing
+or `optimize.bounds.long.forager.score_weights.rms_directionality`. Author these fields under their nested paths. Missing
 RMS directionality weight/span and cooldown weight/minimum-duration bounds are hydrated
 as `[configured_value, configured_value]`. A missing maximum-duration bound is
 hydrated only when the configured ceiling is finite; a null ceiling remains unbounded
@@ -124,8 +123,7 @@ each candidate retains its own Rust RMS entry/ranking readiness.
 Search ranges for floor and ceiling must satisfy `highest floor <= lowest ceiling`,
 including a fixed bound when only the other is optimized and every effective coin override.
 Coin-pinned cooldown leaves supersede their global search dimensions, including zero
-modifier pins with a null ceiling. Nested adaptive bounds may be mixed with legacy flat
-bounds. The CLI accepts `null` to clear a ceiling; omitting the option keeps its current value.
+modifier pins with a null ceiling. Released-v8 flat bounds require explicit migration. The CLI accepts `null` to clear a ceiling; omitting the option keeps its current value.
 Dormant RMS weights on a statically disabled side do not require history or one-minute
 candles. After selecting a dataset, optimizer preflight checks reachable RMS consumers
 against finalized per-coin eligibility and overrides. When selected coins are known,
