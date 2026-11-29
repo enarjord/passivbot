@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Set
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -227,7 +228,7 @@ class BacktestDatasetMaterializer:
         mss: dict,
         run_id: str,
         fill_edge_gaps: bool = False,
-        synthetic_gaps_tradable: bool = False,
+        synthetic_gap_tradable_coins: Set[str] = frozenset(),
     ) -> SharedBacktestDatasetHandle:
         interval_ms = timeframe_to_interval_ms("1m")
         if end_ts < start_ts:
@@ -270,6 +271,7 @@ class BacktestDatasetMaterializer:
             for coin_idx, coin in enumerate(coins):
                 raise_if_backtest_cancel_requested("materializer coin loop")
                 coin_t0 = time.monotonic()
+                gaps_tradable = coin in synthetic_gap_tradable_coins
                 logging.info(
                     "[materializer] coin start %d/%d exchange=%s coin=%s",
                     coin_idx + 1,
@@ -315,11 +317,12 @@ class BacktestDatasetMaterializer:
                 synthetic_gap_fill_count = _fill_sparse_hlcv_gaps(
                     coin_view, valid_buffer, fill_edge_gaps=fill_edge_gaps
                 )
-                if synthetic_gaps_tradable:
+                if gaps_tradable:
                     tradable_first_index, tradable_last_index, _tradable_count = (
                         _longest_contiguous_valid_span(valid_buffer)
                     )
                 meta = enriched_mss.setdefault(coin, {})
+                meta.pop("synthetic_gap_fill_tradable", None)
                 meta["first_valid_index"] = tradable_first_index
                 meta["last_valid_index"] = tradable_last_index
                 meta["source_window_start_ts"] = int(copy_start_ts)
@@ -330,7 +333,7 @@ class BacktestDatasetMaterializer:
                 if synthetic_gap_fill_count:
                     meta["synthetic_gap_fill_count"] = synthetic_gap_fill_count
                     meta["synthetic_gap_fill_source"] = "previous_or_edge_close"
-                    if synthetic_gaps_tradable:
+                    if gaps_tradable:
                         meta["synthetic_gap_fill_tradable"] = True
                 logging.info(
                     "[materializer] coin done %d/%d exchange=%s coin=%s source_first_valid=%d "
@@ -403,7 +406,7 @@ def materialize_frames(
     btc_usd_prices: np.ndarray,
     mss: dict,
     run_id: str,
-    synthetic_gaps_tradable: bool = False,
+    synthetic_gap_tradable_coins: Set[str] = frozenset(),
 ) -> SharedBacktestDatasetHandle:
     output_root = Path(output_root)
     output_root.mkdir(parents=True, exist_ok=True)
@@ -439,6 +442,7 @@ def materialize_frames(
         for coin_idx, coin in enumerate(coins):
             raise_if_backtest_cancel_requested("frame materializer coin loop")
             coin_t0 = time.monotonic()
+            gaps_tradable = coin in synthetic_gap_tradable_coins
             logging.info(
                 "[materializer] frame coin prepare start %d/%d exchange=%s coin=%s",
                 coin_idx + 1,
@@ -477,12 +481,13 @@ def materialize_frames(
                 synthetic_gap_fill_count = _fill_sparse_hlcv_gaps(aligned, valid_mask)
             else:
                 synthetic_gap_fill_count = 0
-            if synthetic_gaps_tradable:
+            if gaps_tradable:
                 tradable_first_index, tradable_last_index, _tradable_count = (
                     _longest_contiguous_valid_span(valid_mask)
                 )
             prepared_frames.append(aligned)
             meta = enriched_mss.setdefault(coin, {})
+            meta.pop("synthetic_gap_fill_tradable", None)
             meta["first_valid_index"] = tradable_first_index
             meta["last_valid_index"] = tradable_last_index
             meta["source_first_valid_index"] = source_first_valid_index
@@ -491,7 +496,7 @@ def materialize_frames(
             if synthetic_gap_fill_count:
                 meta["synthetic_gap_fill_count"] = synthetic_gap_fill_count
                 meta["synthetic_gap_fill_source"] = "previous_or_edge_close"
-                if synthetic_gaps_tradable:
+                if gaps_tradable:
                     meta["synthetic_gap_fill_tradable"] = True
             logging.info(
                 "[materializer] frame coin prepare done %d/%d exchange=%s coin=%s source_first_valid=%d "

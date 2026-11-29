@@ -77,6 +77,7 @@ from datetime import datetime, timezone
 
 import numpy as np
 import portalocker  # type: ignore
+from ccxt.base.errors import RateLimitExceeded
 
 try:
     import passivbot_rust as pbr
@@ -212,6 +213,10 @@ def sanitize_remote_fetch_diagnostic(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 class OhlcvFetchError(RuntimeError):
     """Raised when a remote OHLCV fetch exhausts retries without a successful response."""
+
+
+class OhlcvFetchCooldown(OhlcvFetchError):
+    """An overlapping REST fetch recently failed and is waiting to retry."""
 
 
 class OhlcvTerminalEmptyPage(OhlcvFetchError):
@@ -566,6 +571,10 @@ CANDLE_DTYPE = np.dtype(
         ("bv", "float32"),
     ]
 )
+
+_MAX_CANDLE_TIMESTAMP = np.iinfo(np.int64).max
+_REST_FAILURE_COOLDOWN_SECONDS = 15.0
+_MAX_REST_RETRY_AFTER_SECONDS = 60.0
 
 _MAX_DECODED_SHARDS = 256
 _MAX_DECODED_SHARD_BYTES = 8 * 1024 * 1024
@@ -1424,6 +1433,7 @@ class CandlestickManager:
 
         # Global rate limit coordination: when a rate limit is hit, all concurrent
         # requests pause until this timestamp (prevents thundering herd retries)
+        self._rest_failure_deadlines: OrderedDict[Tuple[str, str, int, int], float] = OrderedDict()
         self._rate_limit_until: float = 0.0
         self._rate_limit_lock = asyncio.Lock()
         self._rate_limit_count: int = 0
@@ -1887,9 +1897,18 @@ class CandlestickManager:
             if nmax > 0 and arr.shape[0] > nmax:
                 # keep last nmax by ts
                 arr = np.sort(arr, order="ts")
-                self._cache[symbol] = arr[-nmax:]
+                self._cache[symbol] = arr[-nmax:].copy()
         except Exception:
             return
+
+    def _merge_disk_rows_into_memory(self, symbol: str, rows: np.ndarray) -> np.ndarray:
+        merged = self._merge_overwrite(self._ensure_symbol_cache(symbol), rows)
+        limit = self.max_memory_candles_per_symbol
+        retained = merged[-limit:] if limit > 0 else merged
+        # The query owns the full merge. Retention must not keep its backing
+        # allocation alive, and callers must be free to mutate their result.
+        self._cache[symbol] = retained.copy()
+        return merged
 
     def _enforce_disk_retention(
         self, symbol: str, timeframe: Optional[str] = None, *, tf: Optional[str] = None
@@ -3029,6 +3048,13 @@ class CandlestickManager:
                 self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
                 for day in days:
                     self._legacy_day_quality_cache.pop((symbol, tf_norm, day), None)
+            if tf_norm != "1m":
+                # The index revision can reveal new shards from another writer.
+                index_key = f"{symbol}::{tf_norm}"
+                previous_revision = self._index_mtime.get(index_key)
+                self._ensure_symbol_index(symbol, tf=tf_norm)
+                if self._index_mtime.get(index_key) != previous_revision:
+                    self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
             shard_paths = self._iter_shard_paths(symbol, tf=tf_norm)
             legacy_paths = self._get_legacy_shard_paths(symbol, tf_norm, strict=strict)
             load_keys: List[Tuple[str, str]] = []
@@ -3107,9 +3133,7 @@ class CandlestickManager:
                 self._disk_rows_cache.move_to_end(reuse_key)
                 merged_disk = cached[1]
                 if tf_norm == "1m" and merge_memory_cache:
-                    merged = self._merge_overwrite(self._ensure_symbol_cache(symbol), merged_disk)
-                    self._cache[symbol] = merged
-                    return merged
+                    return self._merge_disk_rows_into_memory(symbol, merged_disk)
                 return merged_disk.copy()
             self._disk_rows_cache.pop(reuse_key, None)
             self._log(
@@ -3257,10 +3281,7 @@ class CandlestickManager:
             if tf_norm == "1m":
                 if not merge_memory_cache:
                     return merged_disk
-                existing = self._ensure_symbol_cache(symbol)
-                merged = self._merge_overwrite(existing, merged_disk)
-                self._cache[symbol] = merged
-                return merged
+                return self._merge_disk_rows_into_memory(symbol, merged_disk)
             else:
                 # Do not touch 1m cache for higher TF; let caller handle
                 return merged_disk
@@ -4415,7 +4436,8 @@ class CandlestickManager:
         return None if fetch_start > fetch_end else fetch_start
 
     def _unverified_internal_candle_gaps(
-        self, symbol: str, start_ts: int, end_ts: int, *, index: Optional[dict] = None
+        self, symbol: str, start_ts: int, end_ts: int, *, index: Optional[dict] = None,
+        rows: Optional[np.ndarray] = None,
     ) -> List[Tuple[int, int]]:
         """Physical cache holes are unknown until an explicit no-trade proof.
 
@@ -4423,7 +4445,7 @@ class CandlestickManager:
         a narrow query cannot admit a large outage as a short provisional gap.
         Leading/tail absence remains owned by the existing edge policies.
         """
-        cached = self._cache.get(symbol)
+        cached = self._cache.get(symbol) if rows is None else rows
         if cached is None or cached.size < 2:
             return []
         timestamps = np.asarray(cached["ts"], dtype=np.int64)
@@ -4492,7 +4514,8 @@ class CandlestickManager:
         return ranges
 
     def _unverified_candle_gap_ranges(
-        self, symbol: str, start_ts: int, end_ts: int, *, index: Optional[dict] = None
+        self, symbol: str, start_ts: int, end_ts: int, *, index: Optional[dict] = None,
+        rows: Optional[np.ndarray] = None,
     ) -> List[Tuple[int, int]]:
         """Combine metadata availability with unrecorded physical internal holes."""
         if index is None:
@@ -4500,7 +4523,7 @@ class CandlestickManager:
         return self._unverified_gap_ranges(symbol, start_ts, end_ts, index=index) + [
             (max(int(start_ts), start), min(int(end_ts), end))
             for start, end in self._unverified_internal_candle_gaps(
-                symbol, start_ts, end_ts, index=index
+                symbol, start_ts, end_ts, index=index, rows=rows
             )
         ]
 
@@ -4511,6 +4534,7 @@ class CandlestickManager:
         end_ts: int,
         *,
         index: Optional[dict] = None,
+        rows: Optional[np.ndarray] = None,
     ) -> List[Tuple[int, int]]:
         """Return full still-missing spans from unknown gaps overlapping a range.
 
@@ -4529,7 +4553,7 @@ class CandlestickManager:
         ]
         if not gaps:
             return []
-        cached = self._cache.get(symbol)
+        cached = self._cache.get(symbol) if rows is None else rows
         if cached is None or cached.size == 0:
             cached = np.empty((0,), dtype=CANDLE_DTYPE)
         else:
@@ -4601,6 +4625,7 @@ class CandlestickManager:
         self,
         symbol: str,
         attempted_ranges: List[Tuple[int, int]],
+        fetched: np.ndarray,
     ) -> None:
         """Record retry time for every still-missing minute in attempted known gaps."""
         if not attempted_ranges:
@@ -4608,6 +4633,7 @@ class CandlestickManager:
         cached = _ensure_dtype(
             self._cache.get(symbol, np.empty((0,), dtype=CANDLE_DTYPE))
         )
+        cached = self._merge_overwrite(cached, fetched)
         for start_ts, end_ts in attempted_ranges:
             present = (
                 self._slice_ts_range(cached, int(start_ts), int(end_ts))
@@ -5777,12 +5803,9 @@ class CandlestickManager:
         the thundering herd problem where they all retry simultaneously.
         """
         self._raise_if_shutdown_requested("rate_limit_backoff")
-        now = time.time()
-        if now < self._rate_limit_until:
-            wait_time = self._rate_limit_until - now
-            if wait_time > 0:
-                self._log("debug", "rate_limit_global_wait", wait_seconds=round(wait_time, 2))
-                await self._sleep_interruptible(wait_time, stage="rate_limit_backoff")
+        while (wait_time := self._rate_limit_until - time.monotonic()) > 0:
+            self._log("debug", "rate_limit_global_wait", wait_seconds=round(wait_time, 2))
+            await self._sleep_interruptible(wait_time, stage="rate_limit_backoff")
 
     async def _apply_remote_fetch_spacing(self, *, symbol: str, tf: str) -> None:
         """Pace ccxt OHLCV calls from this manager to avoid local request bursts."""
@@ -5815,7 +5838,7 @@ class CandlestickManager:
     async def _set_global_rate_limit(self, backoff_seconds: float = 5.0) -> None:
         """Set a global rate limit backoff that affects all concurrent requests."""
         async with self._rate_limit_lock:
-            new_until = time.time() + backoff_seconds
+            new_until = time.monotonic() + backoff_seconds
             # Only extend if the new backoff is longer than existing
             if new_until > self._rate_limit_until:
                 self._rate_limit_until = new_until
@@ -5826,6 +5849,24 @@ class CandlestickManager:
                     backoff_seconds=backoff_seconds,
                     total_count=self._rate_limit_count,
                 )
+
+    def _check_rest_failure_cooldown(self, fetch_range: Tuple[str, str, int, int]) -> None:
+        symbol, timeframe, start, stop = fetch_range
+        now = time.monotonic()
+        for key, deadline in list(self._rest_failure_deadlines.items()):
+            if deadline <= now:
+                self._rest_failure_deadlines.pop(key)
+            elif key[:2] == (symbol, timeframe) and key[2] < stop and start < key[3]:
+                raise OhlcvFetchCooldown(
+                    f"OHLCV transport cooldown symbol={symbol} tf={timeframe} "
+                    f"since_ts={start} end_exclusive_ts={stop}"
+                )
+
+    def _defer_rest_failure(self, fetch_range: Tuple[str, str, int, int]) -> None:
+        self._rest_failure_deadlines[fetch_range] = time.monotonic() + _REST_FAILURE_COOLDOWN_SECONDS
+        self._rest_failure_deadlines.move_to_end(fetch_range)
+        if len(self._rest_failure_deadlines) > 1024:
+            self._rest_failure_deadlines.popitem(last=False)
 
     @ema_timing.timed_async("remote_fetch")
     async def _ccxt_fetch_ohlcv_once(
@@ -5857,11 +5898,20 @@ class CandlestickManager:
         backoff_cap = 20.0 if is_bybit else 8.0
         last_exc: Optional[Exception] = None
         tf_norm = self._normalize_timeframe_arg(timeframe, tf, default=self._ccxt_timeframe)
+        requested_end = (
+            int(end_exclusive_ms) if end_exclusive_ms is not None
+            else int(since_ms) + int(limit) * _tf_to_ms(tf_norm)
+        )
+        fetch_range = (symbol, tf_norm, int(since_ms), requested_end)
+        # The caller owns the symbol/timeframe fetch lock. Recheck here after
+        # any lock wait, including readers that bypass ordinary tail refresh.
+        self._check_rest_failure_cooldown(fetch_range)
         for attempt in range(max_attempts):
             self._raise_if_shutdown_requested("ccxt_fetch_ohlcv_once")
             self._remote_fetch_time_remaining()
             # Wait for global rate limit backoff if one is active
             await self._apply_rate_limit_backoff()
+            request_timeout = None
             try:
                 params: Dict[str, Any] = {}
                 request_limit = int(limit)
@@ -5925,7 +5975,8 @@ class CandlestickManager:
                     param_keys=_bounded_remote_fetch_param_keys(params),
                 )
                 remaining_budget = self._remote_fetch_time_remaining()
-                async with asyncio.timeout(remaining_budget):
+                request_timeout = asyncio.timeout(remaining_budget)
+                async with request_timeout:
                     if getattr(self, "_net_sem", None) is not None:
                         async with self._net_sem:  # type: ignore[attr-defined]
                             # Re-check rate limit after acquiring semaphore.
@@ -6004,11 +6055,32 @@ class CandlestickManager:
                         "error_type": err_type,
                     }
                 )
-                # A started request needs a terminal timing event even when its
-                # caller-owned budget expired. Emit the failure before propagating
-                # deadline exhaustion; no retry may renew that deadline.
-                self._remote_fetch_time_remaining()
-                action = "exhausted" if attempt == max_attempts - 1 else "retry"
+                msg_l = str(e).lower()
+                is_rate_limit = isinstance(e, RateLimitExceeded) or any(
+                    marker in msg_l for marker in ("rate limit", "too many", "429", "10006")
+                )
+                retry_after = getattr(e, "retry_after_seconds", 0.0)
+                if not isinstance(retry_after, (int, float)) or not 0.0 < retry_after < math.inf:
+                    retry_after = 0.0
+                retry_after = min(_MAX_REST_RETRY_AFTER_SECONDS, retry_after)
+                global_backoff = (10.0 if is_hyperliquid else 5.0) if is_rate_limit else 0.0
+                global_backoff = max(global_backoff, retry_after)
+                if global_backoff > 0.0:
+                    await self._set_global_rate_limit(global_backoff)
+                # Keep backpressure evidence even when the caller's budget ran
+                # out during the request. The budget itself is never renewed.
+                exhausted = attempt == max_attempts - 1
+                try:
+                    self._remote_fetch_time_remaining()
+                except TimeoutError:
+                    # Cancellation by this caller's timeout yielded no transport
+                    # result. An actual connector failure still starts cooldown.
+                    if request_timeout is not None and not request_timeout.expired():
+                        self._defer_rest_failure(fetch_range)
+                    raise
+                if exhausted:
+                    self._defer_rest_failure(fetch_range)
+                action = "exhausted" if exhausted else "retry"
                 self._throttled_warning(
                     f"ccxt_fetch_ohlcv_failed:{symbol}:{tf_norm}:{err_type}:{action}",
                     "ccxt_fetch_ohlcv_failed",
@@ -6020,17 +6092,7 @@ class CandlestickManager:
                     error_type=err_type,
                     action=action,
                 )
-                sleep_s = backoff
-                msg = str(e) or ""
-                msg_l = msg.lower()
-                # Heuristic: slow down harder on rate-limit style responses.
-                is_rate_limit = any(x in msg_l for x in ("rate limit", "too many", "429", "10006"))
-                if is_rate_limit:
-                    # Set global backoff to coordinate all concurrent requests
-                    # Hyperliquid needs longer backoff due to stricter limits
-                    global_backoff = 10.0 if is_hyperliquid else 5.0
-                    await self._set_global_rate_limit(global_backoff)
-                    sleep_s = max(sleep_s, global_backoff)
+                sleep_s = max(backoff, global_backoff)
                 # Bybit: be more persistent on transient network-ish errors.
                 if is_bybit and (
                     raw_err_type
@@ -6049,9 +6111,13 @@ class CandlestickManager:
                     )
                 ):
                     sleep_s = max(sleep_s, 2.0)
-                if attempt == max_attempts - 1:
+                if exhausted:
                     break
-                await self._sleep_interruptible(sleep_s, stage="ccxt_fetch_ohlcv_retry")
+                try:
+                    await self._sleep_interruptible(sleep_s, stage="ccxt_fetch_ohlcv_retry")
+                except TimeoutError:
+                    self._defer_rest_failure(fetch_range)
+                    raise
                 backoff = min(backoff * 2.0, backoff_cap)
         if last_exc is not None:
             raise OhlcvFetchError(
@@ -6159,39 +6225,38 @@ class CandlestickManager:
         i1 = int(np.searchsorted(ts_arr, end_ts, side="right"))
         return arr[i0:i1]
 
-    def _normalize_ccxt_ohlcv(self, rows: list) -> np.ndarray:
-        """Convert ccxt rows [ms,o,h,l,c,vol] to CANDLE_DTYPE and filter alignment."""
-        if not rows:
+    def _normalize_ccxt_ohlcv(self, rows: list, period_ms: int = ONE_MIN_MS) -> np.ndarray:
+        """Validate unified OHLCV rows on the requested grid and in storage dtype."""
+        if rows is None or len(rows) == 0:
             return np.empty((0,), dtype=CANDLE_DTYPE)
         out = []
-        for r in rows:
+        for row in rows:
+            if not isinstance(row, (list, tuple, np.ndarray)):
+                continue
             try:
-                ts = int(r[0])
-                # keep only fully minute-aligned candles
-                if ts % ONE_MIN_MS != 0:
-                    ts = _floor_minute(ts)
-                o, h, l, c = map(float, (r[1], r[2], r[3], r[4]))
-                bv = float(r[5]) if len(r) > 5 else 0.0
-                if not all(math.isfinite(x) for x in (o, h, l, c, bv)):
+                raw_ts = row[0]
+                ts = int(raw_ts)
+                if ts < 0 or ts > _MAX_CANDLE_TIMESTAMP or ts % period_ms:
                     continue
-                if min(o, h, l, c) <= 0.0 or bv < 0.0:
+                if not isinstance(raw_ts, (str, bytes)) and raw_ts != ts:
+                    continue
+                o, h, l, c, bv = map(float, row[1:6])
+                if not (0.0 < l <= min(o, c) <= max(o, c) <= h and bv >= 0.0):
                     continue
                 bv = normalize_ccxt_volume_to_base(self._ex_id or "", c, bv)
                 out.append((ts, o, h, l, c, bv))
-            except Exception:
+            except (IndexError, TypeError, ValueError, OverflowError):
                 continue
-        if not out:
-            return np.empty((0,), dtype=CANDLE_DTYPE)
-        arr = np.array(out, dtype=CANDLE_DTYPE)
-        arr = np.sort(arr, order="ts")
-        # drop duplicate ts keeping last
-        ts = arr["ts"].astype(np.int64)
-        keep = np.ones(len(arr), dtype=bool)
-        last = None
-        for i in range(len(arr)):
-            if last is not None and ts[i] == last:
-                keep[i - 1] = False
-            last = ts[i]
+        with np.errstate(over="ignore", invalid="ignore"):
+            arr = np.array(out, dtype=CANDLE_DTYPE)
+        valid = (arr["l"] > 0.0) & (arr["bv"] >= 0.0)
+        for field in ("o", "h", "l", "c", "bv"):
+            valid &= np.isfinite(arr[field])
+        arr = arr[valid]
+        arr = arr[np.argsort(arr["ts"], kind="stable")]
+        # Later valid duplicates carry forward corrections.
+        keep = np.ones(arr.size, dtype=bool)
+        keep[:-1] = arr["ts"][:-1] != arr["ts"][1:]
         return arr[keep]
 
     def get_last_live_ws_ohlcv_ts(self, symbol: str) -> int:
@@ -6358,6 +6423,7 @@ class CandlestickManager:
         self,
         rows: list,
         normalized: np.ndarray,
+        period_ms: int = ONE_MIN_MS,
     ) -> set[int]:
         """Return parseable payload timestamps discarded during normalization.
 
@@ -6372,11 +6438,14 @@ class CandlestickManager:
         )
         present = set()
         for row in rows:
+            if not isinstance(row, (list, tuple, np.ndarray)):
+                continue
             try:
                 ts = int(row[0])
-                if ts % ONE_MIN_MS != 0:
-                    ts = _floor_minute(ts)
-                present.add(ts)
+                # Attribute a malformed timestamp conservatively to its bucket
+                # for rejecting gap proof only. It never becomes an accepted row.
+                if 0 <= ts <= _MAX_CANDLE_TIMESTAMP:
+                    present.add((ts // period_ms) * period_ms)
             except (IndexError, TypeError, ValueError, OverflowError):
                 continue
         return present - accepted
@@ -6384,11 +6453,41 @@ class CandlestickManager:
     def _ccxt_ohlcv_has_unidentifiable_rejected_row(self, rows: list) -> bool:
         """Return whether a raw row cannot be attributed to a candle bucket."""
         for row in rows:
+            if not isinstance(row, (list, tuple, np.ndarray)):
+                return True
             try:
-                int(row[0])
+                if not 0 <= int(row[0]) <= _MAX_CANDLE_TIMESTAMP:
+                    return True
             except (IndexError, TypeError, ValueError, OverflowError):
                 return True
         return False
+
+    def _revoke_kucoin_minute_gap_proof(
+        self, symbol: str, rejected_ranges: list[tuple[int, int]],
+    ) -> None:
+        if not rejected_ranges:
+            return
+        gaps = self._get_known_gaps_enhanced(symbol)
+        retained = []
+        changed = False
+        for gap in gaps:
+            if gap["reason"] != GAP_REASON_NO_TRADES:
+                retained.append(gap)
+                continue
+            start_ts, end_ts = int(gap["start_ts"]), int(gap["end_ts"])
+            for lo, hi in sorted(rejected_ranges):
+                if hi < start_ts or lo > end_ts:
+                    continue
+                changed = True
+                if start_ts < lo:
+                    retained.append({**gap, "start_ts": start_ts, "end_ts": lo - ONE_MIN_MS})
+                start_ts = hi + ONE_MIN_MS
+            if start_ts <= end_ts:
+                retained.append({**gap, "start_ts": start_ts})
+        if changed:
+            self._save_known_gaps_enhanced(symbol, retained)
+            self._projected_open_tail_ema_cache.pop(symbol, None)
+            self._invalidate_ema_cache(symbol, timeframe="1m")
 
     def _kucoin_contextual_gap_request(
         self, left_ts: int, right_ts: int
@@ -6453,17 +6552,18 @@ class CandlestickManager:
             if normalized.size
             else set()
         )
-        rejected_timestamps = self._rejected_ccxt_ohlcv_timestamps(
-            page, normalized
-        )
+        rejected_timestamps = self._rejected_ccxt_ohlcv_timestamps(page, normalized)
+        unidentifiable = self._ccxt_ohlcv_has_unidentifiable_rejected_row(page)
+        rejected_ranges = [
+            (ts, ts) for ts in rejected_timestamps if gap_start <= ts <= gap_end
+        ]
+        if unidentifiable:
+            rejected_ranges.append((gap_start, gap_end))
+        self._revoke_kucoin_minute_gap_proof(symbol, rejected_ranges)
         proof = bool(
             left_ts in accepted_timestamps
             and right_ts in accepted_timestamps
-            and not self._ccxt_ohlcv_has_unidentifiable_rejected_row(page)
-            and not any(
-                gap_start <= int(ts) <= gap_end
-                for ts in rejected_timestamps
-            )
+            and not rejected_ranges
             and not any(
                 gap_start <= int(ts) <= gap_end
                 for ts in accepted_timestamps
@@ -6749,9 +6849,9 @@ class CandlestickManager:
                         "the requested end"
                     )
                 break
-            arr = self._normalize_ccxt_ohlcv(page)
+            arr = self._normalize_ccxt_ohlcv(page, period_ms)
             rejected_payload_timestamps = (
-                self._rejected_ccxt_ohlcv_timestamps(page, arr)
+                self._rejected_ccxt_ohlcv_timestamps(page, arr, period_ms)
                 if self._record_payload_gaps_as_known
                 else set()
             )
@@ -6780,12 +6880,17 @@ class CandlestickManager:
                 if bounded_end >= bounded_start:
                     rejected_ranges.append((bounded_start, bounded_end))
             if rejected_payload_timestamps or rejected_ranges:
-                self._evict_rejected_native_sparse_synthetics(
-                    symbol,
-                    timeframe=tf_norm,
-                    rejected_timestamps=rejected_payload_timestamps,
-                    rejected_ranges=rejected_ranges,
-                )
+                if tf_norm == "1m":
+                    self._revoke_kucoin_minute_gap_proof(
+                        symbol, rejected_ranges + [(ts, ts) for ts in rejected_payload_timestamps]
+                    )
+                else:
+                    self._evict_rejected_native_sparse_synthetics(
+                        symbol,
+                        timeframe=tf_norm,
+                        rejected_timestamps=rejected_payload_timestamps,
+                        rejected_ranges=rejected_ranges,
+                    )
             if arr.size == 0:
                 if (
                     raise_on_partial_empty_page
@@ -7869,7 +7974,13 @@ class CandlestickManager:
         return out
 
     async def _prefetch_archives_for_range(
-        self, symbol: str, start_ts: int, end_ts: int, *, parallel_days: int = 5
+        self,
+        symbol: str,
+        start_ts: int,
+        end_ts: int,
+        *,
+        parallel_days: int = 5,
+        on_batch: Optional[Callable[[np.ndarray], None]] = None,
     ) -> None:
         """Try to materialize missing full-day shards using external archives.
 
@@ -7878,6 +7989,7 @@ class CandlestickManager:
             start_ts: Start timestamp (ms)
             end_ts: End timestamp (ms)
             parallel_days: Number of days to fetch in parallel (default 5)
+            on_batch: Optional receiver for each successfully persisted day
         """
         if not self._archive_supported():
             return
@@ -8196,7 +8308,6 @@ class CandlestickManager:
                     else:
                         arr = result[1]
                         # Defer index write - we'll flush once at the end of the batch
-                        # Skip memory retention to preserve full historical data for backtesting
                         self._persist_batch(
                             symbol,
                             arr,
@@ -8204,7 +8315,6 @@ class CandlestickManager:
                             merge_cache=True,
                             last_refresh_ms=_utc_now_ms(),
                             defer_index=True,
-                            skip_memory_retention=True,
                         )
                         shard_paths[day_key] = self._shard_path(symbol, day_key, tf="1m")
                         self._log(
@@ -8216,6 +8326,8 @@ class CandlestickManager:
                         )
                         completed += 1
                         batch_had_saves = True
+                        if on_batch is not None:
+                            on_batch(arr)
 
                 batch_elapsed = round(time.monotonic() - batch_start_time, 2)
                 if len(batch) > 1:
@@ -8444,112 +8556,69 @@ class CandlestickManager:
                             self._add_known_gap(symbol, int(start_ts), int(gap_end))
                         start_ts = max(start_ts, earliest)
 
-                # Load from disk shards for this TF (if present) before resorting to network
-                try:
-                    disk_arr = self._load_from_disk(symbol, start_ts, end_ts, timeframe=out_tf)
-                except Exception:
-                    disk_arr = None
-
-                # Check in-memory TF range cache first (LRU)
                 cache_key = (str(out_tf), int(start_ts), int(end_ts))
-                sym_cache = self._tf_range_cache.setdefault(symbol, OrderedDict())
-                if cache_key in sym_cache:
-                    arr_cached, fetched_at = sym_cache[cache_key]
-                    if self._candle_range_has_full_coverage(
-                        arr_cached, int(start_ts), int(end_ts), int(period_ms)
-                    ):
-                        try:
-                            sym_cache.move_to_end(cache_key)
-                        except Exception:
-                            pass
-                        if (
-                            max_age_ms is None
-                            or (
-                                max_age_ms > 0
-                                and (now - int(fetched_at)) <= int(max_age_ms)
-                            )
-                        ):
-                            return arr_cached
-                    else:
-                        sym_cache.pop(cache_key, None)
 
-                # If disk has full coverage for this TF window, serve it without network
-                if max_age_ms != 0 and isinstance(disk_arr, np.ndarray) and disk_arr.size:
-                    out_disk = self._slice_ts_range(disk_arr, start_ts, end_ts)
-                    if out_disk.size:
-                        # verify full coverage with proper step
-                        tsd = _ts_index(out_disk)
-                        expected_len = int((end_ts - start_ts) // period_ms) + 1
-                        if (
-                            out_disk.shape[0] == expected_len
-                            and int(tsd[0]) == int(start_ts)
-                            and int(tsd[-1]) == int(end_ts)
-                            and (
-                                expected_len == 1
-                                or (
-                                    int(np.diff(tsd).min(initial=period_ms)) == period_ms
-                                    and int(np.diff(tsd).max(initial=period_ms)) == period_ms
-                                )
-                            )
+                def read_native_disk() -> np.ndarray:
+                    disk = self._load_from_disk(symbol, start_ts, end_ts, timeframe=out_tf)
+                    if disk is None:
+                        disk = np.empty((0,), dtype=CANDLE_DTYPE)
+                    # The disk loader checks the index and shard identities before
+                    # reusing parsed rows. Compare range entries against those
+                    # current canonical rows even when only the shard changed.
+                    cache = self._tf_range_cache.setdefault(symbol, OrderedDict())
+                    day_ms = 24 * 60 * ONE_MIN_MS
+                    first_day_start = (start_ts // day_ms) * day_ms
+                    last_day_end = (end_ts // day_ms + 1) * day_ms - ONE_MIN_MS
+                    for key, (cached, _) in list(cache.items()):
+                        tf_key, cached_start, cached_end = key
+                        lo = max(first_day_start, cached_start)
+                        hi = min(last_day_end, cached_end)
+                        if tf_key != out_tf or lo > hi:
+                            continue
+                        if not np.array_equal(
+                            self._slice_ts_range(cached, lo, hi),
+                            self._slice_ts_range(disk, lo, hi),
                         ):
-                            sym_cache[cache_key] = (out_disk, int(now))
-                            try:
-                                sym_cache.move_to_end(cache_key)
-                            except Exception:
-                                pass
-                            while len(sym_cache) > self._tf_range_cache_cap:
-                                sym_cache.popitem(last=False)
-                            self._tf_range_cache[symbol] = sym_cache
-                            return out_disk
+                            cache.pop(key)
+                            self._invalidate_ema_cache(
+                                symbol, timeframe=out_tf, changed_from_ts=lo
+                            )
+                    return self._slice_ts_range(disk, start_ts, end_ts)
+
+                def remember_native_rows(rows: np.ndarray) -> None:
+                    cache = self._tf_range_cache[symbol]
+                    cache[cache_key] = (rows.copy(), int(now))
+                    cache.move_to_end(cache_key)
+                    while len(cache) > self._tf_range_cache_cap:
+                        cache.popitem(last=False)
+
+                disk_arr = read_native_disk()
+                if max_age_ms != 0 and self._candle_range_has_full_coverage(
+                    disk_arr, start_ts, end_ts, period_ms
+                ):
+                    cache = self._tf_range_cache[symbol]
+                    if cache_key in cache:
+                        arr_cached, fetched_at = cache[cache_key]
+                        if max_age_ms is None or now - fetched_at <= max_age_ms:
+                            cache.move_to_end(cache_key)
+                            return arr_cached.copy()
+                    remember_native_rows(disk_arr)
+                    return disk_arr
 
                 if not allow_remote_fetch or self.exchange is None:
-                    return (
-                        self._slice_ts_range(disk_arr, start_ts, end_ts)
-                        if isinstance(disk_arr, np.ndarray) and disk_arr.size
-                        else np.empty((0,), dtype=CANDLE_DTYPE)
-                    )
+                    return disk_arr
 
                 async with self._acquire_fetch_lock(symbol, out_tf):
-                    try:
-                        disk_arr = self._load_from_disk(symbol, start_ts, end_ts, timeframe=out_tf)
-                    except Exception:
-                        disk_arr = None
-
-                    if max_age_ms != 0 and isinstance(disk_arr, np.ndarray) and disk_arr.size:
-                        out_disk = self._slice_ts_range(disk_arr, start_ts, end_ts)
-                        if out_disk.size:
-                            tsd = _ts_index(out_disk)
-                            expected_len = int((end_ts - start_ts) // period_ms) + 1
-                            if (
-                                out_disk.shape[0] == expected_len
-                                and int(tsd[0]) == int(start_ts)
-                                and int(tsd[-1]) == int(end_ts)
-                                and (
-                                    expected_len == 1
-                                    or (
-                                        int(np.diff(tsd).min(initial=period_ms)) == period_ms
-                                        and int(np.diff(tsd).max(initial=period_ms)) == period_ms
-                                    )
-                                )
-                            ):
-                                sym_cache[cache_key] = (out_disk, int(now))
-                                try:
-                                    sym_cache.move_to_end(cache_key)
-                                except Exception:
-                                    pass
-                                while len(sym_cache) > self._tf_range_cache_cap:
-                                    sym_cache.popitem(last=False)
-                                self._tf_range_cache[symbol] = sym_cache
-                                return out_disk
-
-                    ema_disk_before = (disk_arr.copy() if isinstance(disk_arr, np.ndarray)
-                                       else np.empty((0,), dtype=CANDLE_DTYPE))
-                    fetch_spans = [(int(start_ts), int(end_ts))]
-                    if (
-                        max_age_ms != 0
-                        and isinstance(disk_arr, np.ndarray)
-                        and disk_arr.size
+                    disk_arr = read_native_disk()
+                    if max_age_ms != 0 and self._candle_range_has_full_coverage(
+                        disk_arr, start_ts, end_ts, period_ms
                     ):
+                        remember_native_rows(disk_arr)
+                        return disk_arr
+
+                    ema_disk_before = disk_arr
+                    fetch_spans = [(int(start_ts), int(end_ts))]
+                    if max_age_ms != 0 and disk_arr.size:
                         # Resume verified persisted history after a bounded read is
                         # interrupted. Refetching its entire prefix can consume the
                         # next deadline again without ever reaching newer candles.
@@ -8601,7 +8670,7 @@ class CandlestickManager:
                             and span_end == finalized_end
                             and not strict
                             and max_age_ms != 0
-                            and (disk_arr is None or not disk_arr.size)
+                            and not disk_arr.size
                         ):
                             pagination_options["seed_cold_okx_hourly_tail"] = True
                         persisted_batches = False
@@ -8632,64 +8701,18 @@ class CandlestickManager:
                         if fetched_ranges
                         else np.empty((0,), dtype=CANDLE_DTYPE)
                     )
-                    # The fetch may have evicted a previously persisted KuCoin
-                    # sparse placeholder after a rejected real payload row
-                    # proved that bucket unavailable. Reload before merging so
-                    # this call cannot reintroduce the stale local copy.
-                    try:
-                        disk_arr = self._load_from_disk(
-                            symbol, start_ts, end_ts, timeframe=out_tf
-                        )
-                    except Exception:
-                        disk_arr = None
-                    if fetched.size == 0:
-                        if max_age_ms == 0:
-                            sym_cache.pop(cache_key, None)
-                            self._tf_range_cache[symbol] = sym_cache
-                            return fetched
-                        if isinstance(disk_arr, np.ndarray) and disk_arr.size:
-                            out = self._slice_ts_range(disk_arr, start_ts, end_ts)
-                            sym_cache[cache_key] = (out, int(now))
-                            try:
-                                sym_cache.move_to_end(cache_key)
-                            except Exception:
-                                pass
-                            while len(sym_cache) > self._tf_range_cache_cap:
-                                sym_cache.popitem(last=False)
-                            self._tf_range_cache[symbol] = sym_cache
-                            return out
+                    # Reload after fetch because KuCoin may have evicted a
+                    # contradicted sparse placeholder.
+                    disk_arr = read_native_disk()
+                    cache = self._tf_range_cache[symbol]
+                    if fetched.size == 0 and max_age_ms == 0:
+                        cache.pop(cache_key, None)
                         return fetched
-                    fetched_out = self._slice_ts_range(fetched, start_ts, end_ts)
-                    if isinstance(disk_arr, np.ndarray) and disk_arr.size:
-                        disk_out = self._slice_ts_range(disk_arr, start_ts, end_ts)
-                        out = self._slice_ts_range(
-                            self._merge_overwrite(disk_out, fetched_out),
-                            start_ts,
-                            end_ts,
-                        )
+                    out = self._merge_overwrite(fetched, disk_arr) if fetched.size else disk_arr
+                    if self._candle_range_has_full_coverage(disk_arr, start_ts, end_ts, period_ms):
+                        remember_native_rows(disk_arr)
                     else:
-                        out = fetched_out
-                    if fetched_out.size:
-                        self._invalidate_tf_range_cache(
-                            symbol,
-                            timeframe=out_tf,
-                            start_ts=int(_ts_index(fetched_out)[0]),
-                            end_ts=int(_ts_index(fetched_out)[-1]),
-                        )
-                        sym_cache = self._tf_range_cache.setdefault(symbol, OrderedDict())
-                    if self._candle_range_has_full_coverage(
-                        out, int(start_ts), int(end_ts), int(period_ms)
-                    ):
-                        sym_cache[cache_key] = (out, int(now))
-                        try:
-                            sym_cache.move_to_end(cache_key)
-                        except Exception:
-                            pass
-                        while len(sym_cache) > self._tf_range_cache_cap:
-                            sym_cache.popitem(last=False)
-                    else:
-                        sym_cache.pop(cache_key, None)
-                    self._tf_range_cache[symbol] = sym_cache
+                        cache.pop(cache_key, None)
                     return out
 
         now = self._now_ms()
@@ -8814,15 +8837,35 @@ class CandlestickManager:
                     allow_fetch_present = False
                     skip_present_fetch_due_to_ttl = True
 
-        # Try to load from disk shards for this range before slicing memory
-        try:
-            self._load_from_disk(symbol, start_ts, end_ts, timeframe="1m")
-        except Exception:  # pragma: no cover - best effort
-            pass
+        historical_query_rows = np.empty((0,), dtype=CANDLE_DTYPE)
+        historical_batches: List[np.ndarray] = []
 
-        # Get in-memory cached candles for the symbol and slice to requested range
-        arr = _ensure_dtype(self._cache.get(symbol, np.empty((0,), dtype=CANDLE_DTYPE)))
-        sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
+        def load_query_rows() -> np.ndarray:
+            nonlocal historical_query_rows
+            if historical_batches:
+                acquired = historical_batches[0]
+                if len(historical_batches) > 1:
+                    acquired = self._merge_overwrite(
+                        acquired, np.concatenate(historical_batches[1:])
+                    )
+                historical_query_rows = self._merge_overwrite(historical_query_rows, acquired)
+                historical_batches.clear()
+
+            # Retention can evict loaded and fetched rows during this query.
+            # Preserve those rows locally, with current cache data winning overlaps.
+            rows = self._load_from_disk(symbol, start_ts, end_ts, timeframe="1m")
+            if rows is None:
+                cached = self._cache.get(symbol)
+                rows = (
+                    _sorted_candle_copy(cached) if cached is not None
+                    else np.empty((0,), dtype=CANDLE_DTYPE)
+                )
+            if historical_query_rows.size:
+                return self._merge_overwrite(historical_query_rows, rows)
+            return rows
+
+        arr = load_query_rows()
+        sub = self._slice_ts_range(arr, start_ts, end_ts)
 
         # Determine if the requested historical window is fully covered in memory
         def _is_fully_covered(a: np.ndarray, s_ts: int, e_ts: int) -> bool:
@@ -8921,13 +8964,12 @@ class CandlestickManager:
                     start_ts=start_ts,
                     archive_end_ts=archive_end_ts,
                 )
-                await self._prefetch_archives_for_range(symbol, start_ts, archive_end_ts)
+                historical_query_rows = arr
+                await self._prefetch_archives_for_range(
+                    symbol, start_ts, archive_end_ts, on_batch=historical_batches.append
+                )
                 # Reload from disk after archive fetch
-                try:
-                    self._load_from_disk(symbol, start_ts, end_ts, timeframe="1m")
-                except Exception:
-                    pass
-                arr = _ensure_dtype(self._cache.get(symbol, np.empty((0,), dtype=CANDLE_DTYPE)))
+                arr = load_query_rows()
                 sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
                 fully_covered = _is_fully_covered(sub, start_ts, end_ts)
 
@@ -9040,40 +9082,32 @@ class CandlestickManager:
                 if unknown_missing:
                     end_excl = min(end_ts + ONE_MIN_MS, end_finalized + ONE_MIN_MS)
                     if adj_start_ts < end_excl:
+                        historical_query_rows = arr
                         async with self._acquire_fetch_lock(symbol, "1m"):
-                            try:
-                                self._load_from_disk(symbol, start_ts, end_ts, timeframe="1m")
-                            except Exception:
-                                pass
-                            arr = _ensure_dtype(
-                                self._cache.get(symbol, np.empty((0,), dtype=CANDLE_DTYPE))
-                            )
+                            arr = load_query_rows()
                             sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
                             missing_after = self._missing_spans(sub, start_ts, end_ts)
                             unknown_after = fetchable_missing_spans(missing_after)
                             if unknown_after:
                                 # Only attempt archive prefetch for genuinely missing full days.
-                                await self._prefetch_archives_for_range(symbol, adj_start_ts, end_ts)
-                                try:
-                                    self._load_from_disk(symbol, start_ts, end_ts, timeframe="1m")
-                                except Exception:
-                                    pass
-                                arr = _ensure_dtype(
-                                    self._cache.get(symbol, np.empty((0,), dtype=CANDLE_DTYPE))
+                                historical_query_rows = arr
+                                await self._prefetch_archives_for_range(
+                                    symbol, adj_start_ts, end_ts, on_batch=historical_batches.append
                                 )
+                                arr = load_query_rows()
                                 sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
                                 missing_after = self._missing_spans(sub, start_ts, end_ts)
                                 unknown_after = fetchable_missing_spans(missing_after)
                             if unknown_after:
-                                persisted_batches = False
+                                historical_query_rows = arr
+                                batch_callback_called = False
                                 deferred_index_any = False
                                 flush_failed_once = False
 
                                 def _persist_hist_batch(batch: np.ndarray) -> None:
-                                    nonlocal persisted_batches, deferred_index_any
-                                    persisted_batches = True
+                                    nonlocal batch_callback_called, deferred_index_any
+                                    batch_callback_called = True
                                     deferred_index_any = True
-                                    # Skip memory retention to preserve full historical data
                                     self._persist_batch(
                                         symbol,
                                         batch,
@@ -9081,8 +9115,8 @@ class CandlestickManager:
                                         merge_cache=True,
                                         last_refresh_ms=now,
                                         defer_index=True,
-                                        skip_memory_retention=True,
                                     )
+                                    historical_batches.append(batch)
 
                                 def _flush_hist_deferred_index() -> None:
                                     nonlocal deferred_index_any, flush_failed_once
@@ -9175,6 +9209,7 @@ class CandlestickManager:
                                     )
                                     if s2 >= span_end_excl:
                                         continue
+                                    batch_callback_called = False
                                     try:
                                         try:
                                             fetched = await self._fetch_ohlcv_paginated(
@@ -9190,26 +9225,11 @@ class CandlestickManager:
                                                 s2,
                                                 span_end_excl,
                                             )
+                                        if fetched.size and not batch_callback_called:
+                                            _persist_hist_batch(fetched)
                                     finally:
                                         _flush_hist_deferred_index()
-                                    if fetched.size and not persisted_batches:
-                                        # Skip memory retention to preserve full historical data
-                                        self._persist_batch(
-                                            symbol,
-                                            fetched,
-                                            timeframe="1m",
-                                            merge_cache=True,
-                                            last_refresh_ms=now,
-                                            defer_index=True,
-                                            skip_memory_retention=True,
-                                        )
-                                        deferred_index_any = True
-                                        _flush_hist_deferred_index()
-                            arr = (
-                                np.sort(self._cache[symbol], order="ts")
-                                if symbol in self._cache
-                                else np.empty((0,), dtype=CANDLE_DTYPE)
-                            )
+                            arr = load_query_rows()
                             sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
                             still_missing = self._missing_spans(sub, start_ts, end_ts)
                             # Re-fetch authoritative lower bound after archive prefetch.
@@ -9287,13 +9307,7 @@ class CandlestickManager:
                         fetch_start = adjusted_fetch_start
                 if need_fetch:
                     async with self._acquire_fetch_lock(symbol, "1m"):
-                        try:
-                            self._load_from_disk(symbol, start_ts, end_ts, timeframe="1m")
-                        except Exception:
-                            pass
-                        arr = _ensure_dtype(
-                            self._cache.get(symbol, np.empty((0,), dtype=CANDLE_DTYPE))
-                        )
+                        arr = load_query_rows()
                         sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
                         last_have = int(sub[-1]["ts"]) if sub.size else start_ts - ONE_MIN_MS
                         need_fetch_inner = sub.size == 0 or last_have < end_excl - ONE_MIN_MS
@@ -9372,11 +9386,7 @@ class CandlestickManager:
                                     merge_cache=True,
                                     last_refresh_ms=now,
                                 )
-                        arr = (
-                            np.sort(self._cache[symbol], order="ts")
-                            if symbol in self._cache
-                            else np.empty((0,), dtype=CANDLE_DTYPE)
-                        )
+                        arr = load_query_rows()
                         sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
 
         # Best-effort tail completion (present-only): if we still miss trailing
@@ -9416,11 +9426,7 @@ class CandlestickManager:
                     break
                 fetch_start = adjusted_fetch_start
                 async with self._acquire_fetch_lock(symbol, "1m"):
-                    try:
-                        self._load_from_disk(symbol, start_ts, end_ts, timeframe="1m")
-                    except Exception:
-                        pass
-                    arr = _ensure_dtype(self._cache.get(symbol, np.empty((0,), dtype=CANDLE_DTYPE)))
+                    arr = load_query_rows()
                     sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
                     if sub.size == 0:
                         break
@@ -9489,7 +9495,7 @@ class CandlestickManager:
                             merge_cache=True,
                             last_refresh_ms=now,
                         )
-                    arr = np.sort(self._cache[symbol], order="ts")
+                    arr = load_query_rows()
                     sub = self._slice_ts_range(arr, start_ts, end_ts)
 
         # Gap-oriented fetch and tagging (present-only): try filling internal
@@ -9585,13 +9591,7 @@ class CandlestickManager:
                         # Lock acquisition can yield to another coroutine. Never
                         # retain a read-cohort index across that boundary.
                         gap_index = None
-                        try:
-                            self._load_from_disk(symbol, start_ts, end_ts, timeframe="1m")
-                        except Exception:
-                            pass
-                        arr = _ensure_dtype(
-                            self._cache.get(symbol, np.empty((0,), dtype=CANDLE_DTYPE))
-                        )
+                        arr = load_query_rows()
                         sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
                         missing_now = self._missing_spans(sub, start_ts, inclusive_end)
                         if not any(
@@ -9690,7 +9690,7 @@ class CandlestickManager:
                                     now_ms=now,
                                 )
                         if fetched.size:
-                            arr = np.sort(self._cache[symbol], order="ts")
+                            arr = load_query_rows()
                             sub = self._slice_ts_range(
                                 arr,
                                 start_ts,
@@ -9731,9 +9731,8 @@ class CandlestickManager:
         # This ensures standardize_gaps has a prev_close even if sub starts after start_ts.
         data_for_gaps = sub
         if sub.size == 0 or (sub.size > 0 and int(sub[0]["ts"]) > start_ts):
-            full_arr = self._cache.get(symbol)
-            if full_arr is not None and full_arr.size > 0:
-                full_arr = _ensure_dtype(full_arr)
+            full_arr = arr
+            if full_arr.size > 0:
                 ts_idx = full_arr["ts"].astype(np.int64)
                 idx = int(np.searchsorted(ts_idx, start_ts, side="left"))
                 if idx > 0:
@@ -9754,8 +9753,8 @@ class CandlestickManager:
             index = self._ensure_symbol_index(symbol)
             excluded_synthetic_ranges = []
             for full_gap_start, full_gap_end in (
-                self._unverified_uncovered_gap_ranges(symbol, start_ts, end_ts, index=index)
-                + self._unverified_internal_candle_gaps(symbol, start_ts, end_ts, index=index)
+                self._unverified_uncovered_gap_ranges(symbol, start_ts, end_ts, index=index, rows=arr)
+                + self._unverified_internal_candle_gaps(symbol, start_ts, end_ts, index=index, rows=arr)
             ):
                 overlap_start = max(int(start_ts), full_gap_start)
                 overlap_end = min(int(end_ts), full_gap_end)
@@ -9769,7 +9768,7 @@ class CandlestickManager:
                     )
         else:
             excluded_synthetic_ranges = self._unverified_candle_gap_ranges(
-                symbol, start_ts, end_ts
+                symbol, start_ts, end_ts, rows=arr
             )
         result = self.standardize_gaps(
             data_for_gaps,
@@ -9855,7 +9854,7 @@ class CandlestickManager:
 
     def is_rate_limited(self) -> bool:
         """Return True if a global rate-limit backoff is active."""
-        return self._rate_limit_until > time.time()
+        return self._rate_limit_until > time.monotonic()
 
     # ----- EMA helpers -----
 
@@ -10417,9 +10416,16 @@ class CandlestickManager:
             and str(self.exchange_name or "").lower() != "fake"
         ):
             timestamps = np.asarray(arr["ts"], dtype=np.int64)
-            for gap_start, gap_end in self._unverified_candle_gap_ranges(
-                symbol, start_ts, end_ts, index=index
-            ):
+            # RAM can contain a real neighbour outside this slice. The query
+            # can also contain older disk rows evicted by RAM retention.
+            gaps = self._unverified_candle_gap_ranges(symbol, start_ts, end_ts, index=index)
+            gaps.extend(
+                (max(start_ts, lo), min(end_ts, hi))
+                for lo, hi in self._unverified_internal_candle_gaps(
+                    symbol, start_ts, end_ts, index=index, rows=arr
+                )
+            )
+            for gap_start, gap_end in gaps:
                 mask = (timestamps >= int(gap_start)) & (timestamps <= int(gap_end))
                 if not self._candle_range_has_full_coverage(
                     arr[mask],
@@ -11683,6 +11689,7 @@ class CandlestickManager:
             self._stamp_unresolved_gap_attempts(
                 symbol,
                 attempted_unknown_gaps,
+                new_arr,
             )
             if new_arr.size == 0:
                 # A missing open-ended tail is not synthesized. Record the successful
