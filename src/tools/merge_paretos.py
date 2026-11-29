@@ -5,10 +5,16 @@ import copy
 import hashlib
 import json
 import math
+import shutil
+import tempfile
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
+
+# Keep sibling tool entrypoints from shadowing application modules.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config.bot_inheritance import get_side_field_catalog, resolve_bot_policy
 from config.migrations.v9 import V9_SCHEMA_VERSION
@@ -582,23 +588,36 @@ def build_merged_configs(
     return outputs, stats
 
 
-def _prepare_output_dir(path: Path, *, overwrite: bool) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    existing = [item for item in path.iterdir() if item.name != ".DS_Store"]
-    if not existing:
-        return
-    if not overwrite:
-        raise FileExistsError(
-            f"Output directory is not empty: {path} (use --overwrite to replace JSON outputs)"
-        )
-    for item in existing:
-        if item.is_file() and item.suffix == ".json":
-            item.unlink()
-        else:
+def _validate_output_dir(path: Path, fronts: Sequence[LoadedFront]) -> Path:
+    output = path.resolve()
+    for front in fronts:
+        for source in (front.input_path, front.pareto_dir):
+            source = source.resolve()
+            if output.is_relative_to(source) or source.is_relative_to(output):
+                raise ValueError(f"Output directory overlaps an input: {path} and {source}")
+        if any(candidate.path.resolve().is_relative_to(output) for candidate in front.candidates):
+            raise ValueError(f"Output directory contains an input candidate: {path}")
+    return output
+
+
+def _preflight_output_dir(
+    path: Path, *, overwrite: bool
+) -> dict[str, tuple[int, int, int, int]] | None:
+    if not path.exists():
+        return None
+    entries = {}
+    for item in path.iterdir():
+        if item.is_symlink() or not item.is_file() or (
+            item.name != ".DS_Store" and item.suffix != ".json"
+        ):
+            raise FileExistsError(f"Refusing to overwrite output path entry: {item}")
+        if item.name != ".DS_Store" and not overwrite:
             raise FileExistsError(
-                f"Refusing to overwrite non-JSON output path entry: {item}. "
-                "Use an empty output directory."
+                f"Output directory is not empty: {path} (use --overwrite to replace JSON outputs)"
             )
+        info = item.stat()
+        entries[item.name] = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return entries
 
 
 def write_outputs(
@@ -610,7 +629,49 @@ def write_outputs(
     max_outputs: int,
     overwrite: bool,
 ) -> list[Path]:
-    _prepare_output_dir(output_dir, overwrite=overwrite)
+    output_dir = _validate_output_dir(output_dir, fronts)
+    existing = _preflight_output_dir(output_dir, overwrite=overwrite)
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    workspace = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}.", dir=output_dir.parent))
+    staged = workspace / "new"
+    backup = workspace / "previous"
+    try:
+        staged.mkdir(mode=output_dir.stat().st_mode if existing is not None else 0o777)
+        written = _stage_outputs(staged, configs, fronts, stats, max_outputs=max_outputs)
+        if existing is not None and ".DS_Store" in existing:
+            shutil.copy2(output_dir / ".DS_Store", staged / ".DS_Store")
+        if (
+            output_dir.is_symlink()
+            or _preflight_output_dir(output_dir, overwrite=overwrite) != existing
+        ):
+            raise FileExistsError(f"Output directory changed while staging: {output_dir}")
+        if existing is not None:
+            output_dir.rename(backup)
+        try:
+            if backup.exists() and _preflight_output_dir(backup, overwrite=overwrite) != existing:
+                raise FileExistsError(f"Output directory changed during publication: {output_dir}")
+            staged.rename(output_dir)
+        except OSError:
+            if backup.exists():
+                backup.rename(output_dir)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
+    finally:
+        # If restoring the previous output failed, leave it available for recovery.
+        if not backup.exists():
+            shutil.rmtree(workspace)
+    return [output_dir / path.name for path in written]
+
+
+def _stage_outputs(
+    output_dir: Path,
+    configs: Sequence[Mapping[str, Any]],
+    fronts: Sequence[LoadedFront],
+    stats: MergeStats,
+    *,
+    max_outputs: int,
+) -> list[Path]:
     width = max(4, len(str(len(configs))))
     written: list[Path] = []
     for idx, config in enumerate(configs):
@@ -683,6 +744,7 @@ def run_from_args(args: argparse.Namespace) -> int:
     input_paths = [Path(raw).expanduser() for raw in args.paths[:-1]]
     output_dir = Path(args.paths[-1]).expanduser()
     fronts = _load_fronts(input_paths)
+    _validate_output_dir(output_dir, fronts)
     configs, stats = build_merged_configs(fronts, max_outputs=args.max_outputs)
 
     print(f"Loaded {len(fronts)} Pareto fronts:")
@@ -719,7 +781,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     try:
         return run_from_args(args)
-    except (FileExistsError, FileNotFoundError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         parser.error(str(exc))
     return 2
 

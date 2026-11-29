@@ -20,6 +20,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -267,6 +268,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if sys.platform != "linux":
+        raise SystemExit("capture_optimize_memory requires Linux (procps ps and free).")
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
 

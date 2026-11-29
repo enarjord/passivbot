@@ -11,29 +11,31 @@ import sys
 from collections import defaultdict
 from dataclasses import dataclass
 from glob import glob
-from typing import Dict, Iterable, List, Optional, Tuple, Any
+from typing import Any, Dict, Iterable, List, Optional
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import re
 
-# Ensure we can import modules from src/
-SRC_ROOT = Path(__file__).resolve().parents[1]
-if str(SRC_ROOT) not in sys.path:
-    sys.path.append(str(SRC_ROOT))
+# Keep sibling tool entrypoints from shadowing application modules.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from opt_utils import load_results
 from config.limits import normalize_limit_entries
 from config.result_records import extract_result_config, result_config_view
 from config.scoring import (
+    ObjectiveSpec,
     default_scoring_weights,
+    dominates_objectives,
     extract_objective_specs,
 )
 from limit_utils import resolve_auto_limit_entries
 from config.metrics import STAT_SUFFIXES, reject_retired_metric
 from metrics_schema import copy_metric_value, require_metric_definition
 from json_utils import json_dumps_streamlined
+from pareto_explorer import default_pareto_goal
 
 
 def discover_runs(root: str) -> List[str]:
@@ -146,7 +148,7 @@ def _extract_suite_metrics(entry, *, statuses=None):
 OBJECTIVE_PREFIX = "objective."
 
 
-def _extract_objectives(entry, *, statuses=None):
+def _extract_objectives(entry, *, statuses=None, specs=None):
     statuses = {} if statuses is None else statuses
     block = entry.get("metrics", {})
     invalid = block.get("fitness_status") == "invalid"
@@ -159,7 +161,8 @@ def _extract_objectives(entry, *, statuses=None):
     names = [name for name in objectives if name != "metric_status"]
     for name in names:
         reject_retired_metric(name, path="dashboard objective")
-    specs = extract_objective_specs(result_config_view(entry))
+    if specs is None:
+        specs = extract_objective_specs(result_config_view(entry))
     ordered = [spec.metric for spec in specs] if specs else sorted(names)
     values, labels = {}, {}
     for name in ordered:
@@ -225,6 +228,7 @@ def load_pareto_dataframe(run_dir: str) -> RunData:
     raw_configs: Dict[str, dict] = {}
     display_labels: Dict[str, str] = {}
     source_statuses = {}
+    objective_goals = {}
 
     for path in sorted(glob(os.path.join(pareto_dir, "*.json"))):
         with open(path) as f:
@@ -240,9 +244,14 @@ def load_pareto_dataframe(run_dir: str) -> RunData:
         if not suite_values:
             suite_values = _extract_single_metrics(entry, statuses)
         suite_aggregated_metric_names = _suite_aggregated_metric_names(entry)
+        specs = extract_objective_specs(result_config_view(entry))
         objective_values, objective_labels, objective_cols = _extract_objectives(
-            entry, statuses=statuses
+            entry, statuses=statuses, specs=specs
         )
+        for spec in specs:
+            column = f"{OBJECTIVE_PREFIX}{spec.metric}"
+            if column in objective_values and objective_goals.setdefault(column, spec.goal) != spec.goal:
+                raise ValueError(f"Inconsistent scoring goal for {spec.metric!r} in {path}")
         if statuses:
             source_statuses[config_id] = statuses
         params = _flatten_numeric(config.get("bot", {}), prefix="bot")
@@ -280,6 +289,7 @@ def load_pareto_dataframe(run_dir: str) -> RunData:
         )
     df = pd.DataFrame(rows)
     df.attrs["metric_status"] = source_statuses
+    df.attrs["objective_goals"] = objective_goals
     scenario_metrics = {
         name: sorted(metrics) for name, metrics in scenario_metric_map.items()
     }
@@ -549,8 +559,26 @@ def _limits_to_exprs(limits_cfg: Any) -> List[str]:
     return exprs
 
 
-RUN_CACHE: Dict[str, RunData] = {}
-HISTORY_CACHE: Dict[str, pd.DataFrame] = {}
+RUN_CACHE: dict[str, tuple[tuple, RunData]] = {}
+HISTORY_CACHE: dict[str, tuple[tuple, pd.DataFrame]] = {}
+
+
+def _metric_goal(df: pd.DataFrame, metric: str) -> str | None:
+    goals = df.attrs.get("objective_goals", {})
+    if metric in goals:
+        return goals[metric]
+    if metric.startswith(OBJECTIVE_PREFIX):
+        metric = metric.removeprefix(OBJECTIVE_PREFIX)
+    elif "__" in metric:
+        metric = metric.rsplit("__", 1)[-1]
+    return default_pareto_goal(metric)
+
+
+def _ranking_spec(df: pd.DataFrame, metric: str) -> ObjectiveSpec:
+    goal = _metric_goal(df, metric)
+    if goal is None:
+        raise ValueError(f"No ranking direction for dashboard metric {metric!r}")
+    return ObjectiveSpec(metric, goal)
 
 
 def compute_weighted_score(df: pd.DataFrame, weights: Dict[str, float]) -> pd.Series:
@@ -574,6 +602,7 @@ def compute_weighted_score(df: pd.DataFrame, weights: Dict[str, float]) -> pd.Se
     for metric, weight in weights.items():
         if metric not in df.columns or weight == 0:
             continue
+        goal = _ranking_spec(df, metric).goal
         col = df[metric]
         col_min = col.min()
         col_max = col.max()
@@ -581,6 +610,8 @@ def compute_weighted_score(df: pd.DataFrame, weights: Dict[str, float]) -> pd.Se
             continue
         # Normalize to 0-1
         normalized = (col - col_min) / (col_max - col_min)
+        if goal == "min":
+            normalized = 1.0 - normalized
         score += normalized * weight
         total_weight += weight
 
@@ -589,56 +620,54 @@ def compute_weighted_score(df: pd.DataFrame, weights: Dict[str, float]) -> pd.Se
     return score.where(finite)
 
 
-def compute_pareto_frontier(
-    df: pd.DataFrame, metrics: List[str], maximize: bool = True
-) -> pd.Series:
-    """Compute which points are on the Pareto frontier.
-
-    Returns a boolean Series indicating frontier membership.
-    Assumes higher is better for all metrics if maximize=True.
-    """
+def compute_pareto_frontier(df: pd.DataFrame, metrics: List[str]) -> pd.Series:
+    """Return frontier membership using each metric's scoring or catalog goal."""
+    is_frontier = pd.Series(False, index=df.index)
     if df.empty or not metrics:
-        return pd.Series(False, index=df.index)
+        return is_frontier
 
-    # Get values for the metrics
     missing = set(metrics) - set(df.columns)
     if missing:
-        raise ValueError(
-            f"dashboard frontier metrics were not stored: {sorted(missing)}"
+        raise ValueError(f"dashboard frontier metrics were not stored: {sorted(missing)}")
+
+    specs = [_ranking_spec(df, metric) for metric in metrics]
+    values = df[metrics].to_numpy()
+    valid = np.flatnonzero(np.isfinite(values).all(axis=1))
+    for i in valid:
+        is_frontier.iloc[i] = not any(
+            dominates_objectives(values[j], values[i], specs) for j in valid if j != i
         )
+    return is_frontier
 
-    values = df[metrics].values
-    n = len(df)
-    is_frontier = np.isfinite(values).all(axis=1)
 
-    for i in range(n):
-        if not is_frontier[i]:
-            continue
-        for j in range(n):
-            if i == j or not is_frontier[j]:
-                continue
-            # Check if j dominates i (j is better in all metrics)
-            if maximize:
-                dominates = np.all(values[j] >= values[i]) and np.any(values[j] > values[i])
-            else:
-                dominates = np.all(values[j] <= values[i]) and np.any(values[j] < values[i])
-            if dominates:
-                is_frontier[i] = False
-                break
-
-    return pd.Series(is_frontier, index=df.index)
+def _file_signature(path: Path) -> tuple:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return ()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
 def get_run_data(run_dir: str) -> RunData:
-    if run_dir not in RUN_CACHE:
-        RUN_CACHE[run_dir] = load_pareto_dataframe(run_dir)
-    return RUN_CACHE[run_dir]
+    front = Path(run_dir) / "pareto"
+    signature = (
+        _file_signature(front),
+        tuple((path.name, _file_signature(path)) for path in sorted(front.glob("*.json"))),
+    )
+    cached = RUN_CACHE.get(run_dir)
+    if cached is None or cached[0] != signature:
+        cached = (signature, load_pareto_dataframe(run_dir))
+        RUN_CACHE[run_dir] = cached
+    return cached[1]
 
 
 def get_history_dataframe(run_dir: str) -> pd.DataFrame:
-    if run_dir not in HISTORY_CACHE:
-        HISTORY_CACHE[run_dir] = load_history_dataframe(run_dir)
-    return HISTORY_CACHE[run_dir]
+    signature = _file_signature(Path(run_dir) / "all_results.bin")
+    cached = HISTORY_CACHE.get(run_dir)
+    if cached is None or cached[0] != signature:
+        cached = (signature, load_history_dataframe(run_dir))
+        HISTORY_CACHE[run_dir] = cached
+    return cached[1]
 
 
 def serve_dash(data_root: str, host: str = "127.0.0.1", port: int = 8050):
@@ -1331,10 +1360,12 @@ def serve_dash(data_root: str, host: str = "127.0.0.1", port: int = 8050):
         limits_default = "\n".join(run_data.default_limits)
 
         # Frontier metrics - default to scoring metrics
-        frontier_options = _metric_options(run_data, metric_cols)
-        frontier_default = (
-            run_data.scoring_metrics[:3] if run_data.scoring_metrics else metric_cols[:3]
-        )
+        frontier_cols = [
+            metric for metric in metric_cols if _metric_goal(df, metric) is not None
+        ]
+        frontier_options = _metric_options(run_data, frontier_cols)
+        frontier_default = [metric for metric in run_data.scoring_metrics if metric in frontier_cols]
+        frontier_default = (frontier_default or frontier_cols)[:3]
 
         # Range sliders for top scoring metrics
         slider_metrics = run_data.scoring_metrics[:3] if run_data.scoring_metrics else metric_cols[:3]
@@ -1467,8 +1498,11 @@ def serve_dash(data_root: str, host: str = "127.0.0.1", port: int = 8050):
             df_filtered["_weighted_score"] = compute_weighted_score(df_filtered, scoring_weights)
 
         # Compute Pareto frontier
-        frontier_cols = frontier_metrics if frontier_metrics else [x_metric, y_metric]
-        is_frontier = compute_pareto_frontier(df_filtered, frontier_cols, maximize=True)
+        frontier_cols = [
+            metric for metric in (frontier_metrics or [x_metric, y_metric])
+            if metric in df_filtered and _metric_goal(df_filtered, metric) is not None
+        ]
+        is_frontier = compute_pareto_frontier(df_filtered, frontier_cols)
         df_filtered["_is_frontier"] = is_frontier
 
         # Filter to frontier only if requested

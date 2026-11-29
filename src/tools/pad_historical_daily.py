@@ -1,5 +1,5 @@
 """
-Utility to canonicalize daily OHLCV `.npy` files by padding missing minutes.
+Legacy utility for padding daily OHLCV files with synthetic rows.
 
 Usage
 -----
@@ -90,12 +90,12 @@ def canonicalize_roots(roots: List[Path], dry_run: bool) -> None:
         for message in messages:
             print(message)
         if dry_run:
-            print("Dry run complete; re-run without --dry-run to apply changes.")
+            print("Dry run complete; pass --apply to write synthetic rows.")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Pad historical daily OHLCV files to 1440 minutes.",
+        description="Legacy OHLCV conversion: pad daily files to 1440 minutes with synthetic rows.",
     )
     parser.add_argument(
         "roots",
@@ -104,7 +104,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=[Path("historical_data")],
         help="Root directories to scan (default: historical_data).",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--apply", action="store_true", help="Overwrite files with padded synthetic rows."
+    )
+    mode.add_argument(
         "--dry-run",
         action="store_true",
         help="Report files that would be modified without overwriting them.",
@@ -115,7 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: List[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    canonicalize_roots(args.roots, dry_run=args.dry_run)
+    canonicalize_roots(args.roots, dry_run=not args.apply)
 
 
 if __name__ == "__main__":

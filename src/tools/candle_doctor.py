@@ -107,25 +107,27 @@ def _compute_crc(arr: np.ndarray) -> int:
 # ---------------------------------------------------------------------------
 
 
-def check_corrupted(path: str) -> Optional[tuple]:
+def check_corrupted(path: str) -> tuple[np.ndarray | None, str | None]:
     """Try to load a .npy file. Returns (arr, None) on success or (None, msg) on failure."""
     try:
         with open(path, "rb") as f:
             arr = np.load(f, allow_pickle=False)
     except Exception as exc:
         return None, f"Failed to load: {exc}"
-    if arr.ndim == 0:
-        return None, "Scalar array (ndim=0)"
+    if isinstance(arr, np.lib.npyio.NpzFile):
+        arr.close()
+        return None, "Expected an NPY shard, found an NPZ archive"
     return arr, None
 
 
-def check_wrong_format(arr: np.ndarray) -> bool:
-    """Return True if array is legacy 2D float format, not CANDLE_DTYPE."""
-    if arr.dtype == CANDLE_DTYPE:
-        return False
-    if arr.ndim == 2 and arr.shape[1] >= 6:
-        return True
-    return False
+def is_legacy_format(arr: np.ndarray) -> bool:
+    """Recognize numeric legacy timestamp/OHLCV matrices."""
+    return (
+        arr.ndim == 2
+        and arr.shape[1] >= 6
+        and arr.dtype.kind in "iuf"
+        and bool(np.isfinite(arr[:, 0]).all())
+    )
 
 
 def convert_legacy_to_dtype(arr: np.ndarray) -> np.ndarray:
@@ -200,24 +202,16 @@ def check_gap_inside_shard(arr: np.ndarray) -> Optional[str]:
     return None
 
 
-def check_crc_mismatch(arr: np.ndarray, stored_crc: int) -> Optional[str]:
-    """Return message if CRC doesn't match, None if ok."""
-    computed = _compute_crc(arr)
-    if computed != stored_crc:
-        return f"CRC stored={stored_crc} computed={computed}"
-    return None
-
-
 # ---------------------------------------------------------------------------
 # Fix operations
 # ---------------------------------------------------------------------------
 
 
-def fix_corrupted(path: str, index: dict, date_key: str) -> None:
-    """Delete corrupted .npy and remove from index."""
+def delete_shard(path: str, index: dict, date_key: str) -> None:
+    """Delete a corrupt shard so it can be fetched again."""
     try:
         os.unlink(path)
-    except OSError:
+    except FileNotFoundError:
         pass
     shards = index.get("shards", {})
     shards.pop(date_key, None)
@@ -231,51 +225,14 @@ def fix_wrong_format(path: str, arr: np.ndarray) -> np.ndarray:
     return converted
 
 
-def fix_crc(index: dict, date_key: str, arr: np.ndarray) -> None:
-    """Recompute CRC and update index."""
-    new_crc = _compute_crc(arr)
-    shards = index.get("shards", {})
-    if date_key in shards:
-        shards[date_key]["crc32"] = new_crc
-
-
-def fix_index_orphan_entries(index: dict, symbol_dir: str) -> int:
-    """Remove index entries whose .npy files don't exist. Returns count removed."""
-    shards = index.get("shards", {})
-    to_remove = []
-    for dk, meta in list(shards.items()):
-        if not isinstance(meta, dict):
-            to_remove.append(dk)
-            continue
-        path = meta.get("path")
-        if not path:
-            path = os.path.join(symbol_dir, f"{dk}.npy")
-        if not os.path.exists(path):
-            to_remove.append(dk)
-    for dk in to_remove:
-        shards.pop(dk, None)
-    return len(to_remove)
-
-
-def fix_index_missing_entries(
-    index: dict, symbol_dir: str, npy_files: Dict[str, str], loaded_arrays: Dict[str, np.ndarray]
-) -> int:
-    """Add index entries for .npy files not in index. Returns count added."""
-    shards = index.setdefault("shards", {})
-    added = 0
-    for dk, path in npy_files.items():
-        if dk not in shards:
-            arr = loaded_arrays.get(dk)
-            if arr is not None and arr.size > 0:
-                shards[dk] = {
-                    "path": path,
-                    "min_ts": int(arr["ts"].min()),
-                    "max_ts": int(arr["ts"].max()),
-                    "count": int(arr.size),
-                    "crc32": _compute_crc(arr),
-                }
-                added += 1
-    return added
+def _shard_metadata(path: str, arr: np.ndarray) -> dict:
+    return {
+        "path": path,
+        "min_ts": int(arr["ts"].min()),
+        "max_ts": int(arr["ts"].max()),
+        "count": int(arr.size),
+        "crc32": _compute_crc(arr),
+    }
 
 
 def fix_timestamp_alignment(path: str, arr: np.ndarray) -> np.ndarray:
@@ -296,16 +253,6 @@ def fix_duplicate_timestamps(path: str, arr: np.ndarray) -> np.ndarray:
     arr = np.sort(arr, order="ts")
     _atomic_save_npy(path, arr)
     return arr
-
-
-def fix_ohlc_delete(path: str, index: dict, date_key: str) -> None:
-    """Delete shard with NaN/Inf (will be re-fetched)."""
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
-    shards = index.get("shards", {})
-    shards.pop(date_key, None)
 
 
 # ---------------------------------------------------------------------------
@@ -333,58 +280,40 @@ def scan_symbol(
                 if SHARD_DATE_RE.match(stem):
                     npy_files[stem] = entry.path
     except OSError:
+        issues.append(
+            Issue(exchange, timeframe, symbol, "*", "shard_scan", "error",
+                  "Could not list shard directory", False)
+        )
         return issues, 0
 
-    # Load index.json
     index_path = os.path.join(symbol_dir, "index.json")
-    index: dict = {}
+    index = {}
+    index_modified = False
     if os.path.exists(index_path):
         try:
             with open(index_path, "r") as f:
                 index = json.load(f)
-        except (json.JSONDecodeError, OSError):
+            if not isinstance(index, dict) or not isinstance(index.get("shards", {}), dict):
+                raise ValueError("expected an object with a shards mapping")
+        except (ValueError, OSError) as exc:
+            issues.append(
+                Issue(exchange, timeframe, symbol, "index.json", "index_inconsistency",
+                      "error", f"Invalid index: {exc}", True, do_fix)
+            )
             index = {}
+            index_modified = do_fix
 
-    index_modified = False
-
-    # --- Check index consistency ---
-    shards_meta = index.get("shards", {})
-
-    # Orphan index entries (reference missing files)
-    orphan_keys = []
-    for dk, meta in list(shards_meta.items()):
-        if not isinstance(meta, dict):
-            orphan_keys.append(dk)
-            continue
-        path = meta.get("path")
-        if not path:
-            path = os.path.join(symbol_dir, f"{dk}.npy")
-        if not os.path.exists(path):
-            orphan_keys.append(dk)
-
+    shards_meta = index.setdefault("shards", {})
+    orphan_keys = shards_meta.keys() - npy_files.keys()
     if orphan_keys:
-        issue = Issue(
-            exchange=exchange,
-            timeframe=timeframe,
-            symbol=symbol,
-            shard="index.json",
-            check="index_inconsistency",
-            severity="error",
-            message=f"{len(orphan_keys)} orphan index entries (missing files)",
-            fixable=True,
+        issues.append(
+            Issue(exchange, timeframe, symbol, "index.json", "index_inconsistency",
+                  "error", f"{len(orphan_keys)} orphan index entries (missing files)", True, do_fix)
         )
         if do_fix:
-            removed = fix_index_orphan_entries(index, symbol_dir)
-            if removed:
-                issue.fixed = True
-                index_modified = True
-        issues.append(issue)
-
-    # Unindexed files (files exist without index entry)
-    unindexed = [dk for dk in npy_files if dk not in shards_meta]
-
-    # We'll populate this as we load arrays for unindexed entry fix
-    loaded_arrays: Dict[str, np.ndarray] = {}
+            for key in orphan_keys:
+                del shards_meta[key]
+            index_modified = True
 
     # Collect volume data for suspicious_volume check
     all_bv: List[np.ndarray] = []
@@ -410,16 +339,23 @@ def scan_symbol(
                 fixable=True,
             )
             if do_fix:
-                fix_corrupted(npy_path, index, date_key)
+                delete_shard(npy_path, index, date_key)
                 issue.fixed = True
                 index_modified = True
             issues.append(issue)
             continue
 
         arr = raw_arr
+        legacy = is_legacy_format(arr)
+        native = arr.ndim == 1 and arr.dtype == CANDLE_DTYPE
+        if not (native or legacy) or arr.size == 0:
+            issues.append(
+                Issue(exchange, timeframe, symbol, date_key, "wrong_format", "error",
+                      f"Unexpected shard shape or dtype: {arr.shape}, {arr.dtype}", False)
+            )
+            continue
 
-        # Check wrong format (legacy 2D float64)
-        if check_wrong_format(arr):
+        if legacy:
             issue = Issue(
                 exchange=exchange,
                 timeframe=timeframe,
@@ -427,27 +363,15 @@ def scan_symbol(
                 shard=date_key,
                 check="wrong_format",
                 severity="error",
-                message=f"Legacy 2D float64 array shape={arr.shape}",
+                message=f"Legacy numeric array shape={arr.shape}",
                 fixable=True,
             )
             if do_fix:
                 arr = fix_wrong_format(npy_path, arr)
                 issue.fixed = True
-                index_modified = True
-            issues.append(issue)
-
-        # Ensure we have CANDLE_DTYPE from here on
-        if arr.dtype != CANDLE_DTYPE:
-            # If not fixable wrong_format and not CANDLE_DTYPE, skip further checks
-            if arr.ndim == 2 and arr.shape[1] >= 6:
-                arr = convert_legacy_to_dtype(arr)
             else:
-                continue
-
-        if arr.size == 0:
-            continue
-
-        loaded_arrays[date_key] = arr
+                arr = convert_legacy_to_dtype(arr)
+            issues.append(issue)
 
         # Check timestamp alignment
         misaligned = check_timestamp_alignment(arr)
@@ -465,7 +389,6 @@ def scan_symbol(
             )
             if do_fix:
                 arr = fix_timestamp_alignment(npy_path, arr)
-                loaded_arrays[date_key] = arr
                 issue.fixed = True
                 index_modified = True
             issues.append(issue)
@@ -485,7 +408,6 @@ def scan_symbol(
             )
             if do_fix:
                 arr = fix_duplicate_timestamps(npy_path, arr)
-                loaded_arrays[date_key] = arr
                 issue.fixed = True
                 index_modified = True
             issues.append(issue)
@@ -521,13 +443,10 @@ def scan_symbol(
                 message=msg,
                 fixable=fixable,
             )
-            if do_fix and fixable and has_nan_inf:
-                # Only delete once for all NaN/Inf issues in same shard
-                pass
             issues.append(issue)
 
         if do_fix and has_nan_inf:
-            fix_ohlc_delete(npy_path, index, date_key)
+            delete_shard(npy_path, index, date_key)
             index_modified = True
             # Mark all NaN/Inf issues as fixed
             for iss in issues:
@@ -538,30 +457,25 @@ def scan_symbol(
                     and not iss.fixed
                 ):
                     iss.fixed = True
-            # Don't run further checks on deleted shard
-            loaded_arrays.pop(date_key, None)
             continue
 
-        # Check CRC mismatch (if index entry exists)
+        expected_meta = _shard_metadata(npy_path, arr)
         shard_meta = shards_meta.get(date_key)
-        if shard_meta and isinstance(shard_meta, dict) and "crc32" in shard_meta:
-            crc_msg = check_crc_mismatch(arr, shard_meta["crc32"])
-            if crc_msg is not None:
-                issue = Issue(
-                    exchange=exchange,
-                    timeframe=timeframe,
-                    symbol=symbol,
-                    shard=date_key,
-                    check="crc_mismatch",
-                    severity="error",
-                    message=crc_msg,
-                    fixable=True,
-                )
-                if do_fix:
-                    fix_crc(index, date_key, arr)
-                    issue.fixed = True
-                    index_modified = True
-                issues.append(issue)
+        if not isinstance(shard_meta, dict):
+            changed_fields = list(expected_meta)
+        else:
+            changed_fields = [
+                name for name, value in expected_meta.items() if shard_meta.get(name) != value
+            ]
+        if changed_fields:
+            check = "crc_mismatch" if changed_fields == ["crc32"] else "index_inconsistency"
+            issues.append(
+                Issue(exchange, timeframe, symbol, date_key, check, "error",
+                      f"Stale or missing shard metadata: {', '.join(changed_fields)}", True, do_fix)
+            )
+            if do_fix:
+                shards_meta[date_key] = expected_meta
+                index_modified = True
 
         # Check gaps inside shard
         gap_msg = check_gap_inside_shard(arr)
@@ -582,25 +496,6 @@ def scan_symbol(
         # Accumulate volume data
         all_bv.append(arr["bv"])
         all_close.append(arr["c"])
-
-    # --- Fix unindexed files ---
-    if unindexed:
-        issue = Issue(
-            exchange=exchange,
-            timeframe=timeframe,
-            symbol=symbol,
-            shard="index.json",
-            check="index_inconsistency",
-            severity="error",
-            message=f"{len(unindexed)} files without index entries",
-            fixable=True,
-        )
-        if do_fix:
-            added = fix_index_missing_entries(index, symbol_dir, npy_files, loaded_arrays)
-            if added:
-                issue.fixed = True
-                index_modified = True
-        issues.append(issue)
 
     # --- Check suspicious volume (across all shards) ---
     if all_bv and all_close:
@@ -647,7 +542,7 @@ def scan_all(
     """Scan all caches. Returns (all_issues, summary)."""
     ohlcv_root = os.path.join(cache_dir, "ohlcv")
     if not os.path.isdir(ohlcv_root):
-        print(f"No OHLCV cache directory found at {ohlcv_root}")
+        print(f"No OHLCV cache directory found at {ohlcv_root}", file=sys.stderr)
         return [], DoctorSummary(0, 0, 0, 0, 0)
 
     # Collect work items: (exchange, timeframe, symbol, symbol_dir)
@@ -803,7 +698,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[List[str]] = None) -> None:
+def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -819,7 +714,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         print_json(all_issues, summary)
     else:
         print_human(all_issues, summary)
+    return int(any(issue.severity == "error" and not issue.fixed for issue in all_issues))
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

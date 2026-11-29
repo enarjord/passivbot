@@ -460,3 +460,76 @@ def test_merge_paretos_fails_without_enabled_side(tmp_path: Path):
 
     with pytest.raises(ValueError, match="No enabled short"):
         build_merged_configs(fronts, max_outputs=10)
+
+
+@pytest.mark.parametrize("output_kind", ["same", "symlink", "parent", "nested"])
+def test_overwrite_rejects_output_overlapping_input(tmp_path, output_kind):
+    long_path = _make_front(tmp_path, "long", enabled_side="long") / "pareto"
+    short_path = _make_front(tmp_path, "short", enabled_side="short")
+    link = tmp_path / "alias"
+    link.symlink_to(long_path, target_is_directory=True)
+    output = {
+        "same": long_path,
+        "symlink": link,
+        "parent": long_path.parent,
+        "nested": long_path / "merged",
+    }[output_kind]
+    old = {path: path.read_bytes() for path in long_path.glob("*.json")}
+
+    with pytest.raises(SystemExit) as exc:
+        main([str(long_path), str(short_path), str(output), "--overwrite"])
+    assert exc.value.code == 2
+    assert {path: path.read_bytes() for path in long_path.glob("*.json")} == old
+    assert not (long_path / "merged").exists()
+
+
+def test_overwrite_preflights_every_destination_entry(tmp_path):
+    long_path = _make_front(tmp_path, "long", enabled_side="long") / "pareto"
+    short_path = _make_front(tmp_path, "short", enabled_side="short")
+    output = tmp_path / "merged"
+    output.mkdir()
+    old = {"old.json": b"{}", "notes.txt": b"keep"}
+    for name, content in old.items():
+        (output / name).write_bytes(content)
+
+    with pytest.raises(SystemExit) as exc:
+        main([str(long_path), str(short_path), str(output), "--overwrite"])
+    assert exc.value.code == 2
+    assert {path.name: path.read_bytes() for path in output.iterdir()} == old
+
+
+def test_overwrite_stages_before_replacing(tmp_path, monkeypatch):
+    from tools import merge_paretos
+
+    long_path = _make_front(tmp_path, "long", enabled_side="long") / "pareto"
+    short_path = _make_front(tmp_path, "short", enabled_side="short")
+    output = tmp_path / "merged"
+    output.mkdir()
+    (output / "old.json").write_text('{"keep": true}')
+
+    def fail_dump(*args, **kwargs):
+        raise OSError("staging failed")
+
+    monkeypatch.setattr(merge_paretos, "dump_json_streamlined", fail_dump)
+    with pytest.raises(SystemExit) as exc:
+        main([str(long_path), str(short_path), str(output), "--overwrite"])
+    assert exc.value.code == 2
+    assert (output / "old.json").read_text() == '{"keep": true}'
+    assert not list(tmp_path.glob(".merged.*"))
+
+
+def test_overwrite_replaces_complete_front_and_preserves_directory_metadata_file(tmp_path):
+    long_path = _make_front(tmp_path, "long", enabled_side="long")
+    short_path = _make_front(tmp_path, "short", enabled_side="short")
+    output = tmp_path / "merged"
+    output.mkdir()
+    (output / "old.json").write_text("{}")
+    (output / ".DS_Store").write_bytes(b"directory metadata")
+
+    assert main([str(long_path), str(short_path), str(output), "--overwrite", "--max", "2"]) == 0
+    index = json.loads((output / "index.json").read_text())
+    assert index["count"] == 2
+    assert sorted(path.name for path in output.glob("*.json")) == sorted(
+        ["index.json", *index["files"]]
+    )
+    assert (output / ".DS_Store").read_bytes() == b"directory metadata"

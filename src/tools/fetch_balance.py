@@ -35,6 +35,9 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
+from utils import to_ccxt_client_id
+
+
 def load_api_keys(path: Path) -> Dict[str, Any]:
     if not path.exists():
         raise FileNotFoundError(f"api-keys file not found: {path}")
@@ -65,20 +68,10 @@ def build_exchange(user_info: Dict[str, Any]) -> ccxt.Exchange:
 
         return SyncLighterBalance(client_config(user_info))
 
-    # ccxt exposes exchanges as attributes on the ccxt module
-    exchange_cls = getattr(ccxt, exchange_id, None) or getattr(ccxt, exchange_id.lower(), None)
+    ccxt_id = to_ccxt_client_id(exchange_id)
+    exchange_cls = getattr(ccxt, ccxt_id, None)
     if exchange_cls is None:
-        raise Exception(f"exchange '{exchange_id}' not found in ccxt")
-
-    # Prefer perpetual futures (swap) when supported
-    try:
-        if not hasattr(exchange_cls, "options") or not isinstance(exchange_cls.options, dict):
-            exchange_cls.options = {"defaultType": "swap"}
-        else:
-            exchange_cls.options["defaultType"] = "swap"
-    except Exception:
-        # best-effort: ignore failures to set class-level options
-        pass
+        raise ValueError(f"exchange '{exchange_id}' not found in ccxt")
 
     api_key = user_info.get("apiKey") or user_info.get("key") or user_info.get("apikey")
     secret = user_info.get("secret") or user_info.get("apiSecret") or user_info.get("apisecret")
@@ -120,8 +113,10 @@ def build_exchange(user_info: Dict[str, Any]) -> ccxt.Exchange:
         if k not in exchange_kwargs:
             exchange_kwargs[k] = v
 
-    exchange = exchange_cls(exchange_kwargs)
-    return exchange
+    options = dict(exchange_kwargs.get("options") or {})
+    options["defaultType"] = "swap"
+    exchange_kwargs["options"] = options
+    return exchange_cls(exchange_kwargs)
 
 
 def pretty_print_balance(bal: Dict[str, Any]) -> None:

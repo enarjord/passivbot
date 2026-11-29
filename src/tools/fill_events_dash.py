@@ -14,17 +14,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import atexit
 import json
 import logging
-import os
-import signal
 import sys
 import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -47,6 +43,7 @@ from fill_events_manager import (
     _build_fetcher_for_bot,
     _extract_symbol_pool,
     _instantiate_bot,
+    _prepare_cli_fetcher_bot,
     fee_policy_kwargs_from_config,
     signed_fee_paid_from_payload,
 )
@@ -218,7 +215,6 @@ def _build_managers(
                     cache_path=cache_path,
                     **fee_policy_kwargs_from_config(config),
                 ),
-                "bot": bot,
                 "exchange": bot.exchange,
                 "user": bot.user,
                 "config_path": config_path,
@@ -239,45 +235,35 @@ def _ensure_loaded(accounts: Dict[str, Dict[str, Any]]) -> None:
             logging.error(f"Failed to load {key}: {e}")
 
 
-def _rebuild_manager(data: Dict[str, Any]) -> None:
-    """Rebuild a manager with fresh bot/fetcher instances to avoid stale connections."""
+async def _refresh_single(data: Dict[str, Any], start_ms: int, end_ms: int) -> int:
+    """Refresh using a fresh client with verified read-only account routing."""
+    config = load_prepared_config(
+        data["config_path"],
+        verbose=False,
+        target="live",
+        runtime="live",
+    )
+    config.setdefault("live", {})["account"]["user"] = data["user"]
+    bot = _instantiate_bot(config)
     try:
-        config = load_prepared_config(
-            data["config_path"],
-            verbose=False,
-            target="live",
-            runtime="live",
-        )
-        config.setdefault("live", {})["account"]["user"] = data["user"]
-        bot = _instantiate_bot(config)
+        await _prepare_cli_fetcher_bot(bot)
         symbol_pool = _extract_symbol_pool(config, data["symbols_override"])
-        fetcher = _build_fetcher_for_bot(bot, symbol_pool)
-        cache_path = Path(data["cache_root"]) / bot.exchange / bot.user
-
-        # Create new manager
-        data["manager"] = FillEventsManager(
+        manager = FillEventsManager(
             exchange=bot.exchange,
             user=bot.user,
-            fetcher=fetcher,
-            cache_path=cache_path,
+            fetcher=_build_fetcher_for_bot(bot, symbol_pool),
+            cache_path=Path(data["cache_root"]) / bot.exchange / bot.user,
             **fee_policy_kwargs_from_config(config),
         )
-        data["bot"] = bot
-        logging.debug(f"Rebuilt manager for {data['exchange']}:{data['user']}")
-    except Exception as e:
-        logging.error(f"Failed to rebuild manager for {data['exchange']}:{data['user']}: {e}")
-
-
-async def _refresh_single(data: Dict[str, Any], start_ms: int, end_ms: int) -> int:
-    """Refresh a single account. Returns number of events after refresh."""
-    try:
-        await data["manager"].refresh_range(start_ms, end_ms)
-        # Reload from disk to get fresh data
-        await data["manager"].ensure_loaded()
-        return len(data["manager"]._events)
-    except Exception as e:
-        logging.error(f"Failed to refresh {data['exchange']}:{data['user']}: {e}")
-        return 0
+        await manager.refresh_range(start_ms, end_ms)
+        await manager.ensure_loaded()
+        data["manager"] = manager
+        return len(manager._events)
+    finally:
+        try:
+            await bot.close()
+        except Exception as exc:
+            logging.warning("Failed to close dashboard refresh clients: %s", exc)
 
 
 async def _refresh_all_parallel(
@@ -309,12 +295,6 @@ def _refresh_range(
     accounts: Dict[str, Dict[str, Any]], selected_accounts: List[str], start_ms: int, end_ms: int
 ) -> Dict[str, int]:
     """Refresh accounts in parallel using persistent event loop."""
-    # Rebuild managers to get fresh connections before refresh
-    for account in selected_accounts:
-        data = accounts.get(account)
-        if data:
-            _rebuild_manager(data)
-
     return _run_async(_refresh_all_parallel(accounts, selected_accounts, start_ms, end_ms))
 
 
@@ -335,20 +315,7 @@ def _start_background_refresh(
             with _REFRESH_LOCK:
                 _REFRESH_STATE["progress"] = f"Refreshing {len(selected_accounts)} account(s)..."
 
-            # Rebuild managers to get fresh connections before refresh
-            for i, account in enumerate(selected_accounts):
-                data = accounts.get(account)
-                if data:
-                    with _REFRESH_LOCK:
-                        _REFRESH_STATE["progress"] = (
-                            f"Rebuilding {account} ({i+1}/{len(selected_accounts)})..."
-                        )
-                    _rebuild_manager(data)
-
-            with _REFRESH_LOCK:
-                _REFRESH_STATE["progress"] = "Fetching fill events from exchanges..."
-
-            results = _run_async(_refresh_all_parallel(accounts, selected_accounts, start_ms, end_ms))
+            results = _refresh_range(accounts, selected_accounts, start_ms, end_ms)
 
             with _REFRESH_LOCK:
                 _REFRESH_STATE["result"] = results
@@ -629,7 +596,6 @@ def serve_dash(
     log_handler.setFormatter(
         logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     )
-    logging.getLogger().addHandler(log_handler)
 
     app.layout = dbc.Container(
         [
@@ -1153,27 +1119,14 @@ def serve_dash(
     logging.info("Starting fill dashboard | host=%s port=%d", host, port)
     logging.info("Press Ctrl+C to stop the server")
 
-    def force_exit():
-        logging.info("Force exiting...")
-        os._exit(0)
-
-    def shutdown_handler(signum, frame):
-        logging.info("Shutting down...")
-        # Schedule force exit after 2 seconds if graceful shutdown fails
-        threading.Timer(2.0, force_exit).start()
-        sys.exit(0)
-
-    signal.signal(signal.SIGINT, shutdown_handler)
-    signal.signal(signal.SIGTERM, shutdown_handler)
-
+    root_logger = logging.getLogger()
+    root_logger.addHandler(log_handler)
     try:
         app.run_server(host=host, port=port, debug=False, use_reloader=False)
-    except SystemExit:
-        pass
     except KeyboardInterrupt:
-        pass
+        logging.info("Shutting down fill dashboard")
     finally:
-        force_exit()
+        root_logger.removeHandler(log_handler)
 
 
 def parse_args() -> argparse.Namespace:

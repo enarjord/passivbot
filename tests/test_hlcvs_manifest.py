@@ -363,3 +363,75 @@ def test_verify_hlcvs_manifest_returns_verified_arrays(tmp_path):
     np.testing.assert_array_equal(out_arrays["hlcvs"], hlcvs)
     np.testing.assert_array_equal(out_arrays["timestamps"], timestamps)
     np.testing.assert_array_equal(out_arrays["btc_usd_prices"], btc_usd_prices)
+
+
+def _prepared_verification_fixture(path, *, compressed, duplicate=False):
+    coins = ["BTC"]
+    hlcvs = np.ones((2, 1, 4), dtype=np.float64)
+    timestamps = np.array([1_735_689_600_000, 1_735_689_660_000], dtype=np.int64)
+    if duplicate:
+        timestamps[1] = timestamps[0]
+    prices = np.array([100.0, 101.0])
+    mss = {"BTC": {"exchange": "binance"}}
+    _write_cache_files(
+        path, hlcvs=hlcvs, timestamps=timestamps, btc_usd_prices=prices, coins=coins, mss=mss
+    )
+    if compressed:
+        for source in path.glob("*.npy"):
+            source.with_suffix(".npy.gz").write_bytes(gzip.compress(source.read_bytes()))
+            source.unlink()
+    manifest = build_hlcvs_manifest(
+        config=_minimal_config(),
+        exchange="binance",
+        cache_hash="fixture",
+        coins=coins,
+        hlcvs=hlcvs,
+        mss=mss,
+        btc_usd_prices=prices,
+        timestamps=timestamps,
+        warmup_minutes=0,
+        compressed=compressed,
+    )
+    write_hlcvs_manifest(path, manifest)
+    return manifest
+
+
+@pytest.mark.parametrize("fast", [False, True])
+def test_verifier_reads_both_encodings_and_reports_every_result(tmp_path, capsys, fast):
+    from tools.verify_hlcvs_data import main
+
+    plain = tmp_path / "plain"
+    manifest = _prepared_verification_fixture(plain, compressed=False)
+    zipped = tmp_path / "zipped"
+    _prepared_verification_fixture(zipped, compressed=True)
+    duplicate = tmp_path / "duplicate"
+    _prepared_verification_fixture(duplicate, compressed=True, duplicate=True)
+    corrupt = tmp_path / "corrupt"
+    _prepared_verification_fixture(corrupt, compressed=False)
+    (corrupt / "timestamps.npy").unlink()
+    (tmp_path / "skipped").mkdir()
+
+    args = ["summarize", str(tmp_path), "--json"]
+    assert main([*args, *(["--fast"] if fast else [])]) == 1
+    rows = {entry["path"]: entry for entry in json.loads(capsys.readouterr().out)}
+    for path in (plain, zipped):
+        row = rows[str(path)]
+        assert row["status"] == "verified"
+        assert row["timestamp_monotonic"] is True
+        assert row["hlcvs_hash"] == manifest["files"]["hlcvs"]["sha256"]
+    assert rows[str(duplicate)]["status"] == "invalid"
+    assert "strictly increasing" in rows[str(duplicate)]["error"]
+    assert rows[str(corrupt)]["status"] == "invalid"
+    assert rows[str(tmp_path / "skipped")]["status"] == "skipped"
+    assert main(["compare", str(plain), str(zipped)]) == 0
+    assert "identical" in capsys.readouterr().out
+
+
+def test_verifier_checks_metadata_hashes_in_fast_mode(tmp_path, capsys):
+    from tools.verify_hlcvs_data import main
+
+    dataset = tmp_path / "prepared"
+    _prepared_verification_fixture(dataset, compressed=False)
+    (dataset / "coins.json").write_text('["ETH"]')
+    assert main(["summarize", str(dataset), "--json", "--fast"]) == 1
+    assert "hash mismatch for coins" in json.loads(capsys.readouterr().out)[0]["error"]
