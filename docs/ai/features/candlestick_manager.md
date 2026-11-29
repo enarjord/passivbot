@@ -84,11 +84,13 @@
    parser or integrity failure. Online combined selection may retain another approved usable
    source; forced-source and offline failures remain strict. Unexpected selection-source errors
    propagate instead of silently removing an entire coin. Existing no-history filters are unchanged.
-   Preparation algorithm 12 and offline proof version 3 invalidate older prepared-cache
+   Preparation algorithm 13 and offline proof version 3 invalidate older prepared-cache
    attestations without relabeling existing input facts. Offline use consumes completed proof
    without issuing discovery probes; cache-only requests cannot collect new evidence.
 4. Fill only internal gaps within the configured tolerance. Larger internal gaps must be repaired,
    excluded from the returned tradable window, or fail; do not make them tradable via synthetic rows.
+   The external Hyperliquid stock-perp schedule admits synthetic continuity only for each eligible
+   `xyz:` symbol. Other coins in the same preparation retain their real-coverage tradeable bounds.
 5. Synthesize zero-candles only for verified gaps where the downstream consumer requires a dense array.
 6. Remote-fetch diagnostics retain only bounded exception type, URL hash, parameter keys,
    operation/stage, symbol/timeframe, attempt/status/timing, and correlation. Manager callbacks,
@@ -129,7 +131,9 @@ retain all successful pages, including corrections in the stalled page. Accumula
 is sorted and unique by timestamp, with later pages winning corrections. Forced strict
 reads report the incomplete acquisition through the
 existing terminal-page failure contract. A moving request cursor alone is not progress. Forced
-`max_age_ms=0` reads still refetch the full requested range. Missing buckets remain unavailable;
+`max_age_ms=0` reads still refetch the full requested range. A reusable native range is checked
+against the current canonical shard rows on every read. Corrections invalidate affected EMA
+continuation, and returned arrays are detached. Missing buckets remain unavailable;
 this acquisition optimization does not relax full-coverage EMA readiness or fabricate candles.
 
 1. Runtime synthetic candles are not always persisted to disk shards.
@@ -381,8 +385,9 @@ this acquisition optimization does not relax full-coverage EMA readiness or fabr
     Large missing-basis ranges retain the ordinary persistent-gap schedule. The
     known-gap retry decision runs before refresh, ordinary present, tail-completion,
     and targeted gap fetches so a deferred tail cannot consume REST calls through
-    an earlier path. Forced overlap refreshes also split around deferred internal
-    gaps. A failed retry of a persistent recent gap retains the persistent retry
+    an earlier path. Explicit `refresh(force_overlap=True)` integrity audits fetch the full bounded
+    overlap even with a current tail or deferred internal gaps. They still honor transport cooldown.
+    A failed retry of a persistent recent gap retains the persistent retry
     cadence, and all retry metadata uses the manager's active live/replay clock.
     Missing rows remain unavailable to ordinary candle consumers until an authoritative row
     arrives. Live strategy EMA reads may provisionally bridge a later-bracketed internal gap with
@@ -622,7 +627,9 @@ memory cache never alias retained immutable rows. One-minute reads still merge
 against the current memory state. An identical sorted subset can return a detached
 copy. If an entire incoming timestamp window is contiguous in the existing array,
 the merge can replace that slice in a detached copy. Both retain the existing
-last-write-wins behavior. Projections, synthetic gaps, EMA values and trading
+last-write-wins behavior. Disk merges return the requested history in a detached query buffer
+and keep only the configured newest rows in the persistent one-minute RAM cache. Projections,
+synthetic gaps, EMA values and trading
 permissions are not part of this cache.
 
 ## Historical gap range views
@@ -715,14 +722,22 @@ risk-history/refold contracts or the existing exposure RMS model.
 ## Failure Semantics And Risks
 
 1. Cache path mismatch by exchange naming.
-2. Pagination edge behavior causing boundary gaps.
-3. Persistent lock or stale data artifacts.
-4. Stale known-gap metadata should guide retries but must expire; the current default retry horizon is 7 days.
+2. REST candles require a timestamp aligned to the requested timeframe, explicit volume,
+   valid OHLC bounds and finite storage values. Rejected buckets cannot prove a KuCoin no-trade
+   interval and can invalidate earlier sparse proof.
+3. Exhausted REST transport retries defer overlapping requests for the same symbol and timeframe
+   for 15 seconds. The fetch lock protects the cooldown check and update across refresh, repair
+   and EMA reads. Durable successful pages remain available. Typed rate limits and request-local
+   Retry-After hints apply manager-wide backpressure, including when an acquisition deadline expires.
+   The manager caps the Retry-After hint at 60 seconds. The background candidate scheduler also
+   cools down the affected surface on typed fetch failures.
+4. Persistent lock or stale data artifacts.
+5. Stale known-gap metadata should guide retries but must expire; the current default retry horizon is 7 days.
    Recently missing bounded Hyperliquid tail rows use a shorter, time-spaced live
    retry policy because the venue may publish an authoritative no-trade row later.
-5. Forager ranking drift if projected open-tail EMA values are accidentally cached or reused after
+6. Forager ranking drift if projected open-tail EMA values are accidentally cached or reused after
    late real candles arrive.
-6. Forager ranking bias if unknown stale candidate tails are converted into zero quote-volume or
+7. Forager ranking bias if unknown stale candidate tails are converted into zero quote-volume or
    zero log-range instead of carrying forward the latest known ranking EMA within policy.
 
 ## Validation

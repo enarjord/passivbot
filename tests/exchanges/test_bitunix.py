@@ -1818,6 +1818,22 @@ async def test_order_stream_scopes_rejected_subscription_to_affected_watcher(
     assert stream._ohlcv_task is not None
     assert not stream._ohlcv_task.done()
 
+    # Give the connected shard time to reconcile after delivery while the
+    # BTC watcher is in its backoff. ETH should keep receiving on that socket.
+    await socket.messages.put(
+        SimpleNamespace(
+            type=aiohttp.WSMsgType.TEXT,
+            data=json.dumps(_kline_payload("ETHUSDT", c="101")),
+        )
+    )
+    assert (await asyncio.wait_for(stream.watch_ohlcv(eth_symbol), timeout=1.0))[0][4] == 101.0
+    assert sum(
+        arg["symbol"] == "BTCUSDT"
+        for message in socket.sent
+        if message.get("op") == "subscribe"
+        for arg in message["args"]
+    ) == 1
+
     btc_recovery = asyncio.create_task(stream.watch_ohlcv("BTC/USDT:USDT", "1m"))
     # Subscription reconciliation polls at one-second intervals. Allow one
     # complete poll plus scheduler slack before declaring recovery absent.

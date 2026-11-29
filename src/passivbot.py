@@ -39,6 +39,7 @@ from candlestick_manager import (
     CandlestickManager,
     CANDLE_DTYPE,
     DEFAULT_NATIVE_SPARSE_GAP_TOLERANCE_MINUTES,
+    OhlcvFetchError,
     OhlcvTerminalEmptyPage,
     fetch_candles_with_resolution_ladder,
 )
@@ -8839,7 +8840,6 @@ class Passivbot:
         cohort. Failed acquisition remains an explicit missing input there.
         """
         from ccxt.base.errors import NetworkError
-        from candlestick_manager import OhlcvFetchError
 
         expected_io = (NetworkError, OSError, OhlcvFetchError)
         anchors = self._get_last_position_change_anchors()
@@ -19470,17 +19470,20 @@ class Passivbot:
                     )
             except Exception as exc:
                 error_type = bounded_exception_type(exc)
-                if isinstance(exc, OhlcvTerminalEmptyPage):
-                    surface_failure_retry_after[surface_key] = int(
-                        utc_ms() + _FORAGER_TERMINAL_EMPTY_RETRY_MS
-                    )
-                    self._forager_surface_failure_retry_after_ms = (
-                        surface_failure_retry_after
-                    )
+                if isinstance(exc, OhlcvFetchError):
+                    if isinstance(exc, OhlcvTerminalEmptyPage):
+                        delay_ms = _FORAGER_TERMINAL_EMPTY_RETRY_MS
+                        state = "reached terminal empty page"
+                    else:
+                        delay_ms = _FORAGER_TRANSIENT_FAILURE_RETRY_MS
+                        state = "deferred after fetch failure"
+                    surface_failure_retry_after[surface_key] = int(utc_ms() + delay_ms)
+                    self._forager_surface_failure_retry_after_ms = surface_failure_retry_after
                     logging.debug(
-                        "[candle] forager refresh reached terminal empty page | "
+                        "[candle] forager refresh %s | "
                         "symbol=%s timeframe=%s action=defer_surface_retry "
                         "error_type=%s",
+                        state,
                         Passivbot._log_symbol(sym),
                         timeframe,
                         error_type,

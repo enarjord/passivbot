@@ -5,6 +5,10 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Back off repeated OHLCV transport failures and Bitunix candle WebSocket reconnects. Reject malformed
+  REST candles, honor native candle corrections and 1m RAM retention, and scope synthetic gap
+  tradeability to eligible Hyperliquid stock perps.
+
 - When Hyperliquid candidates exceed the create batch cap, prioritize admitted limit
   closes for confirmed uncovered positions after risk-critical orders. The realized-loss
   gate preserves native allocation ordering. Capacity events explain deferred ordinary closes.

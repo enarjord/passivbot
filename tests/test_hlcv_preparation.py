@@ -741,6 +741,41 @@ class TestPrepareHLCVSBtcFallback:
 
 
 @pytest.mark.asyncio
+async def test_prepare_external_hyperliquid_frames_scope_synthetic_gap_tradeability(
+    sample_config, tmp_path, monkeypatch,
+):
+    import hlcv_preparation as hp
+
+    monkeypatch.chdir(tmp_path)
+    sample_config["backtest"]["ohlcv_source_dir"] = str(tmp_path / "source")
+    sample_config["backtest"]["exchanges"] = ["hyperliquid"]
+    start_ts = 1704067200000
+    timestamps = start_ts + np.arange(3, dtype=np.int64) * 60_000
+    aligned = np.array([
+        [101.0, 99.0, 100.0, 10.0],
+        [np.nan, np.nan, np.nan, np.nan],
+        [102.0, 100.0, 101.0, 11.0],
+    ])
+    coins = ("BTC", "xyz:AAPL")
+
+    async def prepare_frames(*args, **kwargs):
+        return {coin: {} for coin in coins}, timestamps, {coin: aligned for coin in coins}
+
+    async def get_btc(self, coin):
+        assert coin == "BTC"
+        return pd.DataFrame({"timestamp": timestamps, "close": [50_000.0] * 3})
+
+    monkeypatch.setattr(hp, "prepare_hlcvs_internal", prepare_frames)
+    monkeypatch.setattr(hp.HLCVManager, "get_ohlcvs", get_btc)
+    mss, _, _, _ = await hp.prepare_hlcvs(sample_config, "hyperliquid")
+
+    assert mss["xyz:AAPL"]["last_valid_index"] == 2
+    assert mss["xyz:AAPL"]["synthetic_gap_fill_tradable"] is True
+    assert mss["BTC"]["last_valid_index"] == 0
+    assert "synthetic_gap_fill_tradable" not in mss["BTC"]
+
+
+@pytest.mark.asyncio
 async def test_prepare_hlcvs_internal_raises_on_non_contiguous_coin_data(
     sample_config, monkeypatch
 ):

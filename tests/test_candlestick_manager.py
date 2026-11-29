@@ -2764,7 +2764,10 @@ async def test_get_candles_1m_avoids_refetch_after_sharding(monkeypatch, tmp_pat
     class _Ex:
         id = "okx"
 
-    cm = CandlestickManager(exchange=_Ex(), exchange_name="okx", cache_dir=str(tmp_path / "caches"))
+    cm = CandlestickManager(
+        exchange=_Ex(), exchange_name="okx", cache_dir=str(tmp_path / "caches"),
+        max_memory_candles_per_symbol=3,
+    )
     symbol = "AVAX/USDT:USDT"
 
     calls = {"fetch": 0}
@@ -2792,7 +2795,8 @@ async def test_get_candles_1m_avoids_refetch_after_sharding(monkeypatch, tmp_pat
 
     # First call fetches and writes shards
     arr1 = await cm.get_candles(symbol, start_ts=start_ts, end_ts=end_final, strict=True)
-    assert arr1.size > 0
+    assert arr1.size == 121
+    assert cm._cache[symbol].size == 3
     assert calls["fetch"] == 1
 
     # Drop memory to force disk load path
@@ -2800,7 +2804,8 @@ async def test_get_candles_1m_avoids_refetch_after_sharding(monkeypatch, tmp_pat
 
     # Second call for same range should load from shards, not fetch again
     arr2 = await cm.get_candles(symbol, start_ts=start_ts, end_ts=end_final, strict=True)
-    assert arr2.size > 0
+    np.testing.assert_array_equal(arr2, arr1)
+    assert cm._cache[symbol].size == 3
     assert calls["fetch"] == 1
 
 
@@ -6621,3 +6626,205 @@ def test_candle_index_write_fails_promptly_under_contention(tmp_path):
 
     cm._save_index(symbol)
     assert path.read_bytes() != original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial_page", [False, True])
+async def test_failed_refresh_coalesces_retries_and_preserves_successful_pages(
+    tmp_path, monkeypatch, partial_page
+):
+    from ccxt.base.errors import NetworkError
+
+    symbol = "BTC"
+    start = 100 * ONE_MIN_MS
+    first_page = _resolution_candles(100, 101).tolist() if partial_page else []
+    connector_calls = []
+    clock = [0.0]
+
+    class Exchange:
+        id = "demo"
+
+        async def fetch_ohlcv(self, symbol, *, since, **kwargs):
+            connector_calls.append(since)
+            if partial_page and len(connector_calls) == 1:
+                return first_page
+            raise NetworkError("unavailable")
+
+    cm = CandlestickManager(
+        exchange=Exchange(), cache_dir=str(tmp_path), default_window_candles=4
+    )
+    cm._now_ms_callback = lambda: start + 4 * ONE_MIN_MS
+    cm._ccxt_limit_default = 2
+    monkeypatch.setattr(candlestick_manager.time, "monotonic", lambda: clock[0])
+
+    async def no_retry_wait(*args, **kwargs):
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(cm, "_sleep_interruptible", no_retry_wait)
+    results = await asyncio.gather(*(cm.refresh(symbol) for _ in range(3)), return_exceptions=True)
+    assert sum(type(result) is OhlcvFetchError for result in results) == 1
+    assert sum(isinstance(result, candlestick_manager.OhlcvFetchCooldown) for result in results) == 2
+    expected_calls = [start] + [start + 2 * ONE_MIN_MS] * 5 if partial_page else [start] * 5
+    assert connector_calls == expected_calls
+    with pytest.raises(candlestick_manager.OhlcvFetchCooldown):
+        await cm.get_latest_ema_close(symbol, span=2, max_age_ms=0)
+    assert connector_calls == expected_calls
+    stored = await cm.get_candles(
+        symbol, start_ts=start, end_ts=start + ONE_MIN_MS,
+        allow_remote_fetch=False, standardize=False,
+    )
+    assert stored.tolist() == first_page
+
+    clock[0] += 16
+    with pytest.raises(OhlcvFetchError) as failure:
+        await cm.refresh(symbol)
+    assert type(failure.value) is OhlcvFetchError
+    assert len(connector_calls) == len(expected_calls) + 5
+
+
+@pytest.mark.asyncio
+async def test_kucoin_contextual_transport_failure_cools_current_refresh(tmp_path):
+    from ccxt.base.errors import NetworkError
+
+    class Exchange:
+        id = "kucoinfutures"
+        calls = 0
+
+        async def fetch_ohlcv(self, *args, **kwargs):
+            self.calls += 1
+            raise NetworkError("unavailable")
+
+    exchange = Exchange()
+    cm = CandlestickManager(exchange=exchange, cache_dir=str(tmp_path))
+    cm._now_ms_callback = lambda: 101 * ONE_MIN_MS
+    cm._persist_batch("BTC", _resolution_candles(98, 100), timeframe="1m")
+
+    with pytest.raises(OhlcvFetchError) as failure:
+        await cm.repair_completed_minute_page("BTC", 99 * ONE_MIN_MS, 99 * ONE_MIN_MS)
+    assert isinstance(failure.value.__cause__, NetworkError)
+    with pytest.raises(candlestick_manager.OhlcvFetchCooldown):
+        await cm.refresh("BTC", force_overlap=True)
+    assert exchange.calls == 1
+    assert not cm._get_known_gaps_enhanced("BTC")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("hint", "expected_delay"), [(0, 5), (22, 22), (400, 60)])
+async def test_typed_rate_limit_and_retry_after_survive_budget_expiry(
+    tmp_path, monkeypatch, hint, expected_delay
+):
+    from ccxt.base.errors import RateLimitExceeded
+
+    clock = [100.0]
+    monkeypatch.setattr(candlestick_manager.time, "monotonic", lambda: clock[0])
+
+    class Exchange:
+        id = "demo"
+
+        async def fetch_ohlcv(self, *args, **kwargs):
+            clock[0] += 2
+            exc = RateLimitExceeded("opaque quota code")
+            exc.retry_after_seconds = hint
+            raise exc
+
+    cm = CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path))
+    with cm.remote_fetch_budget(1.0):
+        with pytest.raises(TimeoutError, match="budget expired"):
+            await cm.refresh("BTC")
+    assert cm.is_rate_limited()
+    assert cm._rate_limit_until - clock[0] == expected_delay
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeframe", ["1m", "1h"])
+async def test_kucoin_malformed_rest_rows_are_unavailable(tmp_path, timeframe):
+    period = ONE_MIN_MS if timeframe == "1m" else 60 * ONE_MIN_MS
+    start = 100 * period
+    end = start + 5 * period
+
+    class Exchange:
+        id = "kucoinfutures"
+
+        async def fetch_ohlcv(self, *args, **kwargs):
+            return [
+                [start, 100, 101, 99, 100, 1],
+                [start + period + 30_000, 100, 101, 99, 100, 1],
+                [start + 2 * period, 100, 98, 102, 100, 1],
+                [start + 3 * period, 100, 101, 99, 100],
+                [start + 4 * period, 100, 101, 99, 100, 1e100],
+                [end, 100, 101, 99, 100, 1],
+            ]
+
+    cm = CandlestickManager(
+        exchange=Exchange(), cache_dir=str(tmp_path), gap_tolerance_ohlcvs_minutes=600
+    )
+    cm._now_ms_callback = lambda: end + period
+    if timeframe == "1m":
+        cm._record_verified_gap("BTC", start + period, end - period)
+        await cm.refresh("BTC", force_overlap=True)
+    rows = await cm.get_candles(
+        "BTC", start_ts=start, end_ts=end, timeframe=timeframe,
+        allow_remote_fetch=timeframe == "1h",
+    )
+    assert rows["ts"].tolist() == [start, end]
+    assert not any(gap["reason"] == GAP_REASON_NO_TRADES for gap in cm._get_known_gaps_enhanced("BTC"))
+    disk = cm._load_from_disk("BTC", start, end, timeframe=timeframe, merge_memory_cache=False)
+    assert disk["ts"].tolist() == [start, end]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publish_index", [False, True])
+async def test_native_range_and_ema_follow_sibling_correction_and_detach_rows(tmp_path, publish_index):
+    period = 60 * ONE_MIN_MS
+    end = 100 * period
+    symbol = "BTC"
+    reader, writer = [
+        CandlestickManager(exchange=object(), exchange_name="demo", cache_dir=str(tmp_path))
+        for _ in range(2)
+    ]
+    reader._now_ms_callback = lambda: end + period
+    rows = np.array([(end, 101, 101, 101, 101, 1)], dtype=CANDLE_DTYPE)
+    writer._persist_batch(symbol, rows, timeframe="1h")
+
+    async def read():
+        return await reader.get_candles(symbol, start_ts=end, end_ts=end, timeframe="1h")
+
+    first = await read()
+    assert first["c"].tolist() == [101]
+    first["c"] = 999
+    assert (await read())["c"].tolist() == [101]
+    assert await reader.get_latest_ema_close(symbol, 1, timeframe="1h") == 101
+    previous = reader._ema_cache[symbol].copy()
+
+    for field in ("o", "h", "l", "c"):
+        rows[field] = 201
+    writer._save_shard(
+        symbol, writer._date_key(end), rows, timeframe="1h", defer_index=not publish_index
+    )
+    assert (await read())["c"].tolist() == [201]
+    assert not any(key in reader._ema_cache.get(symbol, {}) for key in previous)
+    assert await reader.get_latest_ema_close(symbol, 1, timeframe="1h") == 201
+
+
+@pytest.mark.asyncio
+async def test_disk_merge_caps_memory_and_returns_detached_full_history(tmp_path):
+    symbol = "BTC"
+    rows = _resolution_candles(*range(100, 111))
+    for cap in (0, 3):
+        cm = CandlestickManager(
+            exchange=None, exchange_name="demo", cache_dir=str(tmp_path),
+            max_memory_candles_per_symbol=cap,
+        )
+        cm._now_ms_callback = lambda: 111 * ONE_MIN_MS
+        if cap == 0:
+            cm._persist_batch(symbol, rows, timeframe="1m")
+            continue
+        for _ in range(2):  # First decode and parsed-row reuse.
+            result = await cm.get_candles(
+                symbol, start_ts=100 * ONE_MIN_MS, end_ts=110 * ONE_MIN_MS, standardize=False
+            )
+            np.testing.assert_array_equal(result, rows)
+            np.testing.assert_array_equal(cm._cache[symbol], rows[-3:])
+            assert cm._cache[symbol].base is None
+            result["c"] = 0
+            np.testing.assert_array_equal(cm._cache[symbol], rows[-3:])
