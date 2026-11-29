@@ -335,6 +335,8 @@ def ws_presentation_self_echo(bot, orders):
             if remaining is not None and (amount is None or float(remaining) < abs(float(amount))):
                 return False
             status = str(order.get('status', '')).lower()
+            if getattr(bot, 'exchange', None) == 'weex':
+                status = {'pending': 'open', 'canceling': 'canceled'}.get(status, status)
             if status == 'open':
                 recent = getattr(bot, 'recent_order_executions', ())
             elif status in ('canceled', 'cancelled'):

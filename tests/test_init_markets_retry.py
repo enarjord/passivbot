@@ -851,3 +851,20 @@ async def test_protective_refresh_rechecks_newly_held_position_before_applying_o
     with pytest.raises(FatalBotException, match="protective execution requires"):
         await refresh_protective_authoritative_state(bot, require_balance=False)
     assert bot._apply_open_orders_snapshot.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_load_markets_logs_bounded_exception_context(tmp_path, monkeypatch, caplog):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import utils
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(utils, "is_offline", lambda: False)
+    error = RuntimeError("untrusted response content")
+    client = SimpleNamespace(load_markets=AsyncMock(side_effect=error))
+    with pytest.raises(RuntimeError) as raised:
+        await utils.load_markets("gateio", cc=client)
+    assert raised.value is error
+    assert "RuntimeError" in caplog.text
+    assert "untrusted response content" not in caplog.text

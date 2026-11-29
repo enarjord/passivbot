@@ -629,7 +629,7 @@ class BinanceBot(CCXTBot):
                 )
                 raise
             logging.info(
-                "%s: leverage=%s margin=%s",
+                "%s: %s margin=%s",
                 log_symbol,
                 format_exchange_config_response(response),
                 margin_result,

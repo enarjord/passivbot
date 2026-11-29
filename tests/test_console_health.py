@@ -55,13 +55,16 @@ def test_heartbeat_labels_unknowns_and_preserves_anomalies_with_bounded_rows():
     data = dict(bot_label='example', uptime_ms=86400000, last_loop_duration_ms=26000,
         positions_long=10, positions_short=2, open_order_count=4,
         close_coverage=dict(resting=4, waiting=6, blocked=1, unknown=1),
+        ordinary_plan_status="stale", equity=None, rate_limits=2, event_queue_wait_ms_max=1000,
         account_age_ms=None, account_pending=['positions'], cpu_percent=88.,
         errors_last_hour=1, ws_reconnects=3, health_summary_lag_ms=71000,
         event_queue_depth=8, event_queue_maxsize=128, event_dropped_total=2,
         event_sink_error_total=1, event_pipeline_worker_alive=False)
     message = format_periodic_health_summary(data)
     assert message.startswith('[health] last_accepted_plan=? last_order_ack=? pos=10L/2S')
-    for expected in ('account_pending=positions', 'execution_errors_1h=1/10',
+    for expected in ('orders=4', 'loop=26.0s', 'acct_age=?', 'plan=stale',
+                     'equity=unavail', 'rl=2', 'ws_reconn=3', 'ev_stall=1.0s',
+                     'summary_late=71.0s', 'account_pending=positions', 'execution_errors_1h=1/10',
                      'event_drop=2', 'sink_err=1', 'event_worker=dead'):
         assert expected in message
     assert 'rss=' not in message and 'last_loop=' not in message
@@ -82,6 +85,11 @@ def test_ws_console_echo_classification_never_hides_fill_progress_or_mutates_bat
     assert ws_presentation_self_echo(bot, [order]) is True
     assert order['_pb_order_update_requires_authoritative_refresh'] is True
     assert bot.recent_order_executions is recent
+    bot.exchange = "weex"
+    bot.recent_order_cancellations = recent
+    for status in ("pending", "canceling"):
+        assert ws_presentation_self_echo(bot, [{**order, "status": status}])
+        assert not ws_presentation_self_echo(bot, [{**order, "status": status, "filled": .25}])
     assert ws_presentation_self_echo(bot, [{**order, 'filled': .25}]) is False
     assert ws_presentation_self_echo(bot, [{**order, 'remaining': .75}]) is False
     assert ws_presentation_self_echo(bot, [{**order, 'filled': 'invalid'}]) is False

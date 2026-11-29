@@ -1209,6 +1209,7 @@ def emit_order_wave_completed_event(
         "skipped_cancel": skipped_cancel,
         "deferred_create": deferred_create,
         "skipped_create": skipped_create,
+        "filter_counts": dict(wave.get("filter_counts") or {}),
         "symbols": list(wave.get("symbols") or []),
         "requested_confirmations": dict(wave.get("requested_confirmations") or {}),
     }
@@ -3801,6 +3802,16 @@ def emit_ema_unavailable_event(bot: Any, *args: Any, **kwargs: Any) -> bool:
         return False
 
 
+def _event_client_order_id(bot, order):
+    from live.reconciler import extract_order_custom_id
+
+    client_id = extract_order_custom_id(order)
+    # CCXT adds Gate's wire prefix when submitting our generated marker.
+    if getattr(bot, "exchange", None) == "gateio" and client_id.startswith("0x"):
+        return "t-" + client_id
+    return client_id or None
+
+
 def _short_order_id(value: Any, *, max_len: int = 32) -> str | None:
     if value is None:
         return None
@@ -4234,12 +4245,7 @@ def emit_execution_connector_call_started_event(
                 and (order.get("id") or order.get("order_id"))
                 else None
             ),
-            client_order_id=(
-                str(order.get("custom_id") or order.get("clientOrderId"))
-                if isinstance(order, dict)
-                and (order.get("custom_id") or order.get("clientOrderId"))
-                else None
-            ),
+            client_order_id=_event_client_order_id(bot, order),
             status="started",
             reason_code=ReasonCodes.CONNECTOR_CALL_STARTED,
             data=data,
@@ -4278,6 +4284,13 @@ def emit_execution_create_filter_event(
             symbol_values = sorted({str(symbol) for symbol in symbols or [] if symbol})
         except TypeError:
             symbol_values = [str(symbols)]
+        if wave is not None and reason_code in {
+            ReasonCodes.BATCH_CAPACITY, ReasonCodes.ACCOUNT_CANCEL_FIRST_BARRIER,
+            ReasonCodes.STATE_CHANGE_DETECTED, ReasonCodes.WRITE_CONFIRMATION_PENDING,
+            ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED,
+        }:
+            counts = wave.setdefault("filter_counts", {})
+            counts[reason_code] = counts.get(reason_code, 0) + order_count
         payload = dict(data or {})
         payload.update(
             {
@@ -4297,7 +4310,7 @@ def emit_execution_create_filter_event(
         )
         emitted = bot._emit_live_event(
             event_type,
-            level=level,
+            level="warning" if reason_code == ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED else level,
             component="execution.create_filter",
             tags=(EventTags.EXECUTION, EventTags.ORDER, EventTags.GATE, "create"),
             cycle_id=bot._current_live_event_cycle_id(),
@@ -4416,6 +4429,8 @@ def emit_execution_order_event(
     extra: dict | None = None,
 ) -> None:
     try:
+        from live.reconciler import extract_order_exchange_id
+
         if status == "succeeded" and reason_code == ReasonCodes.EXCHANGE_ACKNOWLEDGED and event_type in {
             EventTypes.EXECUTION_CREATE_SUCCEEDED,
             EventTypes.EXECUTION_CANCEL_SUCCEEDED,
@@ -4480,15 +4495,11 @@ def emit_execution_order_event(
                 else None
             ),
             order_id=(
-                str((result or {}).get("id"))
-                if isinstance(result, dict) and (result or {}).get("id")
-                else None
+                extract_order_exchange_id(result)
+                or (extract_order_exchange_id(order) if action == "cancel" else None)
+                or None
             ),
-            client_order_id=(
-                str(order.get("custom_id"))
-                if isinstance(order, dict) and order.get("custom_id")
-                else None
-            ),
+            client_order_id=_event_client_order_id(bot, result) or _event_client_order_id(bot, order),
             status=status,
             reason_code=reason_code,
             data={key: value for key, value in data.items() if value is not None},
@@ -5487,7 +5498,7 @@ def _emit_fills_refresh_summary_event_unchecked(
     _safe_emit(
         bot,
         EventTypes.FILLS_REFRESH_SUMMARY,
-        level=str(level).lower(),
+        level="warning" if data["elapsed_ms"] >= 10_000 and str(level).lower() not in ("error", "critical") else str(level).lower(),
         component="fills.refresh",
         tags=(EventTags.FILLS, EventTags.REFRESH, EventTags.COVERAGE),
         cycle_id=current_live_event_cycle_id(bot),
@@ -5517,6 +5528,12 @@ def emit_fill_ingested_event(
     try:
         fill_payload = dict(payload or {})
         fill_id = getattr(event, "id", None)
+        from live.realized_close_admission import fill_exchange_order_ids
+
+        order_ids = set(fill_exchange_order_ids(event))
+        direct_order_id = getattr(event, "order_id", None)
+        if direct_order_id not in (None, ""):
+            order_ids.add(str(direct_order_id))
         client_order_id = getattr(event, "client_order_id", None)
         source_ids = list(getattr(event, "source_ids", []) or [])
         data = {
@@ -5553,6 +5570,7 @@ def emit_fill_ingested_event(
             symbol=getattr(event, "symbol", None),
             pside=str(getattr(event, "position_side", "") or "").lower() or None,
             side=str(getattr(event, "side", "") or "").lower() or None,
+            order_id=next(iter(order_ids)) if len(order_ids) == 1 else None,
             client_order_id=str(client_order_id) if client_order_id else None,
             status="succeeded",
             reason_code=ReasonCodes.NEW_FILL,

@@ -3,6 +3,11 @@
 Topic file for [structured live events](../live_events.md). The envelope, payload budget,
 redaction, and validation rules there apply to every event below.
 
+Completed order waves carry bounded create-filter counts in `data.filter_counts`, keyed by
+reason code. Console summaries abbreviate realized-close admission, batch capacity, cancel-first,
+state changes and write confirmation. Gate.io execution events use the venue-prefixed client
+order ID. A fill carries an exchange order ID when its sources identify one order unambiguously.
+
 ## Fill Console Projection
 
 `fill.ingested` is the canonical normal-fill event. Every new fill remains present in structured
@@ -16,6 +21,8 @@ the net realized PnL over fills whose PnL is known, the number of known-PnL fill
 count. An all-pending batch must not present its known PnL as zero. The legacy direct logger is a
 fallback only when the structured live-event console is disabled or its pipeline is absent. Runtime
 sink degradation remains isolated by the event pipeline and must not activate dual writing.
+
+Refreshes lasting at least 10 seconds produce a console warning at most once per 15 minutes.
 
 A completed fill refresh can attach `refresh_work` to its structured summary. It counts received
 rows, normalized duplicates, applied or ignored overlap rows, PnL observations, duplicate days
@@ -268,7 +275,8 @@ symbol and position side. The console warning projects that duration from the ev
 `execution.create_skipped` with `reason_code=exchange_margin_retry` reports a subsequent attempt
 withheld before submission. It carries the scoped symbol in `data.symbols`, `data.position_side`,
 and `data.retry_remaining_seconds` measured from the process-local monotonic deadline when the
-batch filter or connector withheld the attempt. Skips retain DEBUG console visibility.
+batch filter or connector withheld the attempt. Routine skips retain DEBUG console visibility.
+A realized-close admission deferral warns at most once per 15 minutes.
 
 `execution.create_health` reports degradation after five unacknowledged create outcomes,
 recovery on acceptance, or the fatal stop decision. Its bounded fields distinguish total

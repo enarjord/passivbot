@@ -610,3 +610,16 @@ async def test_cancellation_capacity_diagnostics_remain_isolated(
 
     assert result == []
     assert bot.submitted_orders == [orders[0]]
+
+
+def test_churn_admission_without_evidence_is_debug(monkeypatch, caplog):
+    bot = _Bot()
+    now = [100.0]
+    monkeypatch.setattr(executor_module.time, "monotonic", lambda: now[0])
+    stable = _order("stable", churn=False, distance=None)
+    with caplog.at_level(logging.DEBUG):
+        _apply_order_churn_admission(bot, [stable])
+        now[0] += 601
+        _apply_order_churn_admission(bot, [stable])
+    records = [row for row in caplog.records if "churn gate admission summary" in row.message]
+    assert [row.levelno for row in records] == [logging.DEBUG]

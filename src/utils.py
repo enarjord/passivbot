@@ -358,6 +358,8 @@ async def load_markets(
     Note: Uses the exchange name as-is (e.g., "binance" not "binanceusdm") for
     consistency with other cache paths (pnls, ohlcv, fill_events).
     """
+    from live.diagnostic_safety import bounded_exception_type, bounded_exchange_error_context
+
     # The explicit exchange name is the canonical cache identity. A supplied
     # client's library id may differ (for example Gate.io is ``gate`` in CCXT).
     ex = to_standard_exchange_name(exchange or getattr(cc, "id", None) or "")
@@ -392,7 +394,7 @@ async def load_markets(
                 create_coin_symbol_map_cache(ex, markets, quote=quote, verbose=verbose)
                 return markets
     except Exception as e:
-        logging.error("Error loading %s: %s", markets_path, e)
+        logging.error("Error reading market cache for %s: %s", ex, bounded_exception_type(e))
 
     # Fetch from the exchange client.
     owned_cc = cc is None
@@ -420,7 +422,10 @@ async def load_markets(
     try:
         markets = await cc.load_markets(True)
     except Exception as e:
-        logging.error(f"Error loading markets from {ex}: {e}")
+        logging.error(
+            "Error loading markets from %s: %s %s",
+            ex, bounded_exception_type(e), bounded_exchange_error_context(e),
+        )
         raise
     finally:
         # Only close the ccxt client if we created it here.
@@ -438,7 +443,7 @@ async def load_markets(
         if verbose:
             logging.info(f"{ex} Dumped markets to cache")
     except Exception as e:
-        logging.error("Error dumping markets to cache at %s: %s", markets_path, e)
+        logging.error("Error writing market cache for %s: %s", ex, bounded_exception_type(e))
     create_coin_symbol_map_cache(ex, markets, quote=quote, verbose=verbose)
     return markets
 

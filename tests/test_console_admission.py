@@ -378,3 +378,18 @@ def test_long_trailing_records_fit_exchange_user_prefix_without_losing_fields():
     assert "pside=long" in " ".join(line for _, line in logger.lines)
     assert not any(line == "[trailing] pside=long" for _, line in logger.lines)
     assert len(logger.lines) == 1
+
+
+def test_replaced_samples_do_not_trigger_healthy_reminder():
+    clock, logger = Clock(), Logger()
+    sink = ConsoleSummarySink(logger, admission=ConsoleAdmission(clock=clock))
+    current = replace(event(), status="succeeded")
+    stale = event(level="warning", data={
+        "observation_status": "stale", "stale_reasons": ["input_expired"],
+        "console_replaced_observation": True,
+    })
+    sink.write(current)
+    clock.now = 301
+    sink.write(stale)
+    sink.write(current)
+    assert [level for level, _ in logger.lines] == [logging.INFO, logging.DEBUG]

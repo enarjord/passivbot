@@ -226,6 +226,8 @@ def _record_create_submission_skip(bot, passivbot_cls, order, deferred, wave) ->
     data = None
     if reason_code == ReasonCodes.ORDINARY_CREATE_WAVE_STOPPED:
         message = "create order skipped because an earlier create stopped the wave"
+    elif reason_code == ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED:
+        message = "close order deferred by realized-close admission"
     elif reason_code == ReasonCodes.WRITE_CONFIRMATION_PENDING:
         message = "create order deferred until the previous write is confirmed"
     elif reason_code == ReasonCodes.EXCHANGE_MARGIN_RETRY:
@@ -324,6 +326,7 @@ def _apply_creation_batch_capacity(
     bot,
     orders: list[dict],
     *,
+    wave=None,
     planning_snapshot=None,
     planned_creations: list[dict] | None = None,
 ) -> list[dict]:
@@ -413,7 +416,7 @@ def _apply_creation_batch_capacity(
                 reason_code=ReasonCodes.BATCH_CAPACITY,
                 order_count=len(deferred),
                 symbols=_symbols_from_orders(deferred),
-                wave=getattr(bot, "_order_wave_in_progress", None),
+                wave=wave if wave is not None else getattr(bot, "_order_wave_in_progress", None),
                 data=data,
             ),
         )
@@ -672,11 +675,12 @@ def _apply_order_churn_admission(
         log = logging.info if should_log else logging.debug
         log(
             "[order] churn gate deferred %d far unstable creates | rolling_usage=%d "
-            "activation_count=%d suppressed_repeats=%d",
+            "activation_count=%d suppressed_repeats=%d symbols=%s",
             len(deferred),
             rolling_count,
             activation_count,
             suppressed,
+            ",".join(sorted(set(_symbols_from_orders(deferred)))[:6]),
         )
         _record_fresh_entry_orders(
             bot, "record_blocked_orders", deferred, "order_churn_gate"
@@ -719,7 +723,12 @@ def _apply_order_churn_admission(
         now_monotonic=now_monotonic,
     )
     if admission_summary:
-        logging.info(
+        usage = state.action_attempt_count(
+            now_monotonic=now_monotonic, window_seconds=window_seconds
+        )
+        quiet = usage == 0 and set(admission_summary) == {"no_churn_evidence"}
+        log = logging.debug if quiet else logging.info
+        log(
             "[order] churn gate admission summary | candidates=%d reasons=%s "
             "rolling_usage=%d activation_count=%d",
             sum(admission_summary.values()),
@@ -727,9 +736,7 @@ def _apply_order_churn_admission(
                 f"{reason}:{count}"
                 for reason, count in sorted(admission_summary.items())
             ),
-            state.action_attempt_count(
-                now_monotonic=now_monotonic, window_seconds=window_seconds
-            ),
+            usage,
             activation_count,
         )
     emitter = getattr(bot, "_emit_order_churn_admission_event", None)
@@ -1363,13 +1370,13 @@ async def execute_order_plan(
                     bot, order, configure_creations=configure_creations
                 )
             ]
-            logging.info(
-                "[order] state change detected; skipping order creation for %s until next cycle",
-                passivbot_cls._log_symbols(
-                    sorted(bot.state_change_detected_by_symbol), limit=12
-                ),
-            )
             if state_filtered_orders:
+                logging.info(
+                    "[order] state change detected; skipping order creation for %s until next cycle",
+                    passivbot_cls._log_symbols(
+                        sorted(set(_symbols_from_orders(state_filtered_orders))), limit=12
+                    ),
+                )
                 _observe_close_create_defer(
                     bot, state_filtered_orders, ReasonCodes.STATE_CHANGE_DETECTED
                 )
@@ -1533,6 +1540,7 @@ async def execute_order_plan(
         to_create_mod = _apply_creation_batch_capacity(
             bot,
             realized_close_admission.prioritize(bot, to_create_mod),
+            wave=order_wave,
             planning_snapshot=snapshot,
             planned_creations=planned_creations,
         )
@@ -1835,12 +1843,6 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
             level=logging.DEBUG,
             delta=order.get("_delta"),
         )
-        if bot._is_market_execution_order(order):
-            bot._log_market_execution_notice(
-                order, context=order.get("_context", "plan_sync")
-            )
-        grouped_orders[order["symbol"]].append(order)
-    bot._log_order_action_summary(grouped_orders, "create candidate")
     connector_call_context = {
         "action": "create",
         "orders": orders,
@@ -1954,6 +1956,7 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
         if isinstance(ex, DeferredOrderCreation):
             _record_create_submission_skip(bot, passivbot_cls, order, ex, wave)
             continue
+        grouped_orders[order["symbol"]].append(order)
         if not bot.did_create_order(ex):
             definitive = definitive_create_rejection(bot, ex)
             extra = None
@@ -2062,6 +2065,15 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
             )
         bot._health_orders_placed += len(to_return)
         _request_authoritative_confirmation(bot, passivbot_cls, {"open_orders"})
+    if grouped_orders:
+        def report_candidates():
+            for group in grouped_orders.values():
+                for order in group:
+                    if bot._is_market_execution_order(order):
+                        bot._log_market_execution_notice(order, context=order.get("_context", "plan_sync"))
+            bot._log_order_action_summary(grouped_orders, "create candidate")
+
+        run_diagnostic_step("report submitted create candidates", report_candidates)
     _emit_fresh_entry_eligibility(bot, passivbot_cls, wave)
     return _AllCreatesDeferredOrRejected() if all_definitive and not to_return else to_return
 

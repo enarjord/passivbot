@@ -784,6 +784,7 @@ async def test_init_pnls_emits_cache_ready_event(monkeypatch):
             return self.history_scope
 
     sink = ListEventSink()
+    console = ListEventSink()
     bot = _unit_bot()
     bot.runtime_identity = TEST_RUNTIME_IDENTITY
     bot.exchange = "binance"
@@ -794,6 +795,7 @@ async def test_init_pnls_emits_cache_ready_event(monkeypatch):
     bot._live_event_current_cycle_id = "cy_init_fills"
     bot._live_event_pipeline = LiveEventPipeline(
         structured_sinks=[sink],
+        console_sink=console,
         monitor_sinks=[],
     )
 
@@ -824,7 +826,8 @@ async def test_init_pnls_emits_cache_ready_event(monkeypatch):
     assert event.data["event_count_after"] == 3
     assert event.data["history_scope"] == "all"
     route = DEFAULT_ROUTES[EventTypes.FILLS_REFRESH_SUMMARY]
-    assert route.console is False
+    assert route.console is True
+    assert not any(row.event_type == event.event_type for row in console.events)
     assert route.text is False
 
     assert bot._live_event_pipeline.close(timeout=2.0) is True
@@ -12218,3 +12221,40 @@ def test_empty_forager_slot_changes_remain_quiet(monkeypatch, caplog):
             selection["slots_to_fill"] = slots
             bot._log_forager_selection_diagnostics(result, {})
     assert len([r for r in caplog.records if "[forager] long selection" in r.message]) == 1
+
+
+def test_packet_envelope_records_emission_time_after_response(monkeypatch):
+    bot = _unit_bot()
+    _set_authoritative_epoch_state(bot, epoch=1)
+    bot._stage_live_data_packet_metadata(passivbot_module.build_data_packet_metadata(
+        kind="balance", value=100, raw_payload=None, cycle_hint=1,
+        call_started_ts_ms=1000, response_received_ts_ms=1200, source="test",
+    ))
+    emitted = []
+    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: 2000)
+    monkeypatch.setattr(passivbot_module, "emit_diagnostic_event", lambda bot, event: emitted.append(event))
+    bot._finalize_live_data_packet_metadata_inner("balance", signature=100)
+    assert emitted[0].ts_ms == 2000
+    assert emitted[0].payload["response_received_ts_ms"] == 1200
+
+
+@pytest.mark.parametrize("status,cause", [("pending", "open_hint"), ("canceling", "cancel_hint")])
+def test_weex_provisional_self_echo_still_requests_refresh(status, cause, monkeypatch, caplog):
+    import utils
+
+    bot = _unit_bot()
+    bot.exchange = "weex"
+    _set_authoritative_epoch_state(bot, epoch=1)
+    now = 1_000_000
+    monkeypatch.setattr(utils, "utc_ms", lambda: now)
+    order = dict(id="local", symbol="BTC/USDT:USDT", side="buy", position_side="long",
+                 qty=1.0, price=100.0, status=status)
+    recent = [{**order, "execution_timestamp": now}]
+    bot.recent_order_executions = recent
+    bot.recent_order_cancellations = recent
+    with caplog.at_level(logging.DEBUG):
+        bot.handle_order_update([order])
+    records = [row for row in caplog.records if "[ws] account refresh requested" in row.message]
+    assert len(records) == 1 and records[0].levelno == logging.DEBUG
+    assert f"cause={cause}" in records[0].message
+    assert set(bot._authoritative_pending_confirmations) == {"balance", "positions", "open_orders", "fills"}

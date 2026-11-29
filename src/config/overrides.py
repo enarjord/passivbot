@@ -952,10 +952,16 @@ def parse_overrides(
         result.setdefault("coin_overrides", {})[coin] = parsed_overrides
         log_config_message(
             verbose,
-            logging.INFO,
+            logging.DEBUG,
             "Added overrides for %s: %s",
             coin,
             sort_dict_keys(parsed_overrides),
+        )
+    coins = sorted(result.get("coin_overrides", {}))
+    if coins:
+        log_config_message(
+            verbose, logging.INFO, "Added overrides for %d coins (sample=%s)",
+            len(coins), ",".join(coins[:5]),
         )
     record_transform(
         result,
