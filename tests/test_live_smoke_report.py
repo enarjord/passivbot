@@ -2345,7 +2345,7 @@ def test_live_smoke_report_summarizes_fill_refresh_health(tmp_path):
 
 
 def test_live_smoke_report_problem_events_include_allowlisted_ema_data(tmp_path):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -7477,7 +7477,7 @@ def test_live_smoke_report_projects_zero_bound_hard_problem_evidence(tmp_path):
 
 
 def test_live_smoke_report_summarizes_problem_event_groups(tmp_path):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -7681,7 +7681,7 @@ def test_live_smoke_report_time_window_filters_structured_problem_events(tmp_pat
 def test_live_smoke_report_log_scan_deduplicates_aliases_and_matches_levels(
     tmp_path,
 ):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -7712,7 +7712,7 @@ def test_live_smoke_report_log_scan_deduplicates_aliases_and_matches_levels(
         + "\n",
         encoding="utf-8",
     )
-    (logs_dir / "okx_faisal.log").symlink_to(log_file)
+    (logs_dir / "okx_account.log").symlink_to(log_file)
 
     report = build_live_smoke_report(
         tmp_path / "monitor",
@@ -7831,7 +7831,7 @@ def test_live_smoke_report_log_scan_classifies_risk_matches(tmp_path):
 
 
 def test_live_smoke_report_log_window_filters_parseable_timestamps(tmp_path):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -7845,7 +7845,7 @@ def test_live_smoke_report_log_window_filters_parseable_timestamps(tmp_path):
     )
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
-    (logs_dir / "okx_faisal.log").write_text(
+    (logs_dir / "okx_account.log").write_text(
         "\n".join(
             [
                 "1970-01-01T00:00:01Z ERROR stale before window",
@@ -7924,7 +7924,7 @@ def test_live_smoke_report_log_window_filters_parseable_timestamps(tmp_path):
 
 
 def test_live_smoke_report_log_window_drop_preserves_unparseable_hard_signal(tmp_path):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -7938,7 +7938,7 @@ def test_live_smoke_report_log_window_drop_preserves_unparseable_hard_signal(tmp
     )
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
-    (logs_dir / "okx_faisal.log").write_text(
+    (logs_dir / "okx_account.log").write_text(
         "\n".join(
             [
                 "1970-01-01T00:00:03Z ERROR exchange call failed",
@@ -8213,7 +8213,7 @@ def test_live_smoke_report_default_logs_root_follows_monitor_root(tmp_path, caps
 
 
 def test_live_smoke_report_cli_outputs_json_and_can_skip_logs(tmp_path, capsys):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -8261,7 +8261,7 @@ def test_live_smoke_report_cli_outputs_json_and_can_skip_logs(tmp_path, capsys):
 
 
 def test_live_smoke_report_cli_can_emit_concise_summary(tmp_path, capsys):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -8275,7 +8275,7 @@ def test_live_smoke_report_cli_can_emit_concise_summary(tmp_path, capsys):
     )
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
-    (logs_dir / "okx_faisal.log").write_text(
+    (logs_dir / "okx_account.log").write_text(
         "2026-06-25T00:00:00Z ERROR exchange timeout\n",
         encoding="utf-8",
     )
@@ -8313,7 +8313,7 @@ def test_live_smoke_report_cli_can_emit_concise_summary(tmp_path, capsys):
 
 
 def test_live_smoke_report_cli_can_emit_brief_summary(tmp_path, capsys):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -8334,7 +8334,7 @@ def test_live_smoke_report_cli_can_emit_brief_summary(tmp_path, capsys):
     )
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
-    (logs_dir / "okx_faisal.log").write_text(
+    (logs_dir / "okx_account.log").write_text(
         "2026-06-25T00:00:00Z ERROR exchange timeout\n",
         encoding="utf-8",
     )
@@ -8612,7 +8612,7 @@ def test_live_smoke_report_cli_rejects_unknown_section(capsys):
 
 
 def test_live_smoke_report_cli_brief_projects_event_tail_metadata(tmp_path, capsys):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -8666,7 +8666,7 @@ def test_live_smoke_report_cli_can_drop_unparseable_window_log_lines(
     tmp_path,
     capsys,
 ):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -8680,7 +8680,7 @@ def test_live_smoke_report_cli_can_drop_unparseable_window_log_lines(
     )
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
-    (logs_dir / "okx_faisal.log").write_text(
+    (logs_dir / "okx_account.log").write_text(
         "\n".join(
             [
                 "1970-01-01T00:00:03Z ERROR fresh in window",
@@ -8780,7 +8780,7 @@ def test_live_smoke_report_process_status_matches_supervisor_config(
             )
         ],
     )
-    supervisor_config = tmp_path / "bots_vps5.yaml"
+    supervisor_config = tmp_path / "bots.yaml"
     supervisor_config.write_text(
         "\n".join(
             [
@@ -9283,7 +9283,7 @@ def test_live_smoke_report_process_scan_without_config_is_observational(
     tmp_path,
     monkeypatch,
 ):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -9303,7 +9303,7 @@ def test_live_smoke_report_process_scan_without_config_is_observational(
                 (
                     "321 1 S 0.5 2.0 "
                     "/root/passivbot/venv/bin/passivbot live "
-                    "configs/v8.json -u okx_faisal"
+                    "configs/v8.json -u okx_account"
                 )
             ],
             None,
@@ -9322,7 +9322,7 @@ def test_live_smoke_report_process_scan_without_config_is_observational(
     assert report["processes"]["running_live_total"] == 1
     assert report["processes"]["unexpected_running"] == []
     assert report["processes"]["running"][0]["command_key"] == (
-        "passivbot live configs/v8.json -u okx_faisal"
+        "passivbot live configs/v8.json -u okx_account"
     )
 
 

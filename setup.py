@@ -11,6 +11,11 @@ from setuptools_rust import Binding, RustExtension, build_rust
 ROOT = Path(__file__).resolve().parent
 SRC_DIR = ROOT / "src"
 RUST_DIR = ROOT / "passivbot-rust"
+MONITOR_DASHBOARD_ASSETS = tuple(
+    path.relative_to(SRC_DIR)
+    for path in sorted((SRC_DIR / "monitor_dashboard_static").iterdir())
+    if path.is_file()
+)
 VERSION_NS = {}
 exec((SRC_DIR / "passivbot_version.py").read_text(encoding="utf-8"), VERSION_NS)
 RUST_UTILS = run_path(str(SRC_DIR / "rust_utils.py"))
@@ -22,7 +27,7 @@ def build_source_fingerprint():
 
 
 class BuildPyWithResources(build_py):
-    """Ship the checked config schema and the expected native build fingerprint."""
+    """Ship resources stored outside Python packages."""
 
     def run(self):
         super().run()
@@ -32,12 +37,16 @@ class BuildPyWithResources(build_py):
         stamp = Path(self.build_lib) / RUST_UTILS["WHEEL_SOURCE_STAMP"]
         self.mkpath(str(stamp.parent))
         stamp.write_text(f"{build_source_fingerprint()}\n", encoding="utf-8")
+        for asset in MONITOR_DASHBOARD_ASSETS:
+            destination = Path(self.build_lib) / asset
+            self.mkpath(str(destination.parent))
+            self.copy_file(str(SRC_DIR / asset), str(destination))
 
     def get_outputs(self, include_bytecode=True):
         return super().get_outputs(include_bytecode) + [
             str(Path(self.build_lib) / "tools" / "schemas" / "config-v9.schema.json"),
             str(Path(self.build_lib) / RUST_UTILS["WHEEL_SOURCE_STAMP"]),
-        ]
+        ] + [str(Path(self.build_lib) / asset) for asset in MONITOR_DASHBOARD_ASSETS]
 
 
 class BuildRustWithSourceFingerprint(build_rust):
@@ -102,10 +111,14 @@ setup(
     py_modules=discover_py_modules(),
     rust_extensions=[
         RustExtension(
-            "passivbot_rust", path="passivbot-rust/Cargo.toml",
-            binding=Binding.PyO3, cargo_manifest_args=["--locked"],
+            "passivbot_rust",
+            path="passivbot-rust/Cargo.toml",
+            binding=Binding.PyO3,
+            cargo_manifest_args=["--locked"],
+            py_limited_api="auto",
         )
     ],
+    options={"bdist_wheel": {"py_limited_api": "cp312"}},
     install_requires=LIVE_REQUIREMENTS,
     extras_require={
         "full": FULL_REQUIREMENTS,

@@ -542,7 +542,7 @@ def test_event_query_filters_by_level(tmp_path):
 
 
 def test_event_query_combines_cycle_and_event_type_filters(tmp_path):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -595,7 +595,7 @@ def test_event_query_combines_cycle_and_event_type_filters(tmp_path):
 
 
 def test_event_query_cycle_filter_matches_non_string_event_id(tmp_path):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -1900,7 +1900,7 @@ def test_event_query_scan_cost_distinguishes_gzip_physical_and_decoded_bytes(tmp
 
 
 def test_event_query_timeline_renders_cycle_and_query_matches(tmp_path):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -2118,7 +2118,7 @@ def test_live_event_query_cli_accepts_scope_filters_and_timeline(tmp_path, capsy
 
 def test_live_event_query_cli_accepts_exchange_and_user_filters(tmp_path, capsys):
     gateio_events = tmp_path / "monitor" / "gateio" / "gateio_01" / "events"
-    okx_events = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    okx_events = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         gateio_events / "current.ndjson",
         [
@@ -2143,7 +2143,7 @@ def test_live_event_query_cli_accepts_exchange_and_user_filters(tmp_path, capsys
                 ts=1100,
                 symbol="ZEC/USDT:USDT",
                 exchange="okx",
-                user="okx_faisal",
+                user="okx_account",
             )
         ],
     )
