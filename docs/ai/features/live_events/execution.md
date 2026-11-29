@@ -131,6 +131,18 @@ only bounded exception types. They exclude exception text, untrusted exception c
 and traceback data; this diagnostic redaction does not change churn availability, malformed-order
 guardrails, planned orders, or exchange-action gating.
 
+On Hyperliquid, `execution.create_deferred` with reason `batch_capacity` includes
+`data.uncovered_close_priority` when the capacity cutoff defers at least one ordinary
+reduce-only limit close. `proof.reason` reports the first account proof blocker, confirmed
+proof, or preservation of native realized-loss ordering. When applicable, `proof.surface`
+identifies the affected surface. Pending confirmation names are limited to `balance`,
+`positions`, `open_orders`, `fills`, and `other`.
+
+The payload counts selected risk-critical, uncovered, and remaining ordinary creates and
+all deferred ordinary limit closes. It samples up to eight deferred closes in selection
+order, with symbol, position side, and the eligibility reason used for that order. Event
+failure leaves capacity selection intact.
+
 ## Order-Sort Price-Fetch Diagnostics
 
 Market-price fetch failures while sorting orders retain bounded symbol context, a bounded exception
