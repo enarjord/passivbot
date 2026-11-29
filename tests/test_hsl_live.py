@@ -638,7 +638,19 @@ async def test_disabled_hsl_ordinary_plan_handoff(tmp_path, monkeypatch, case):
     finally:
         _cleanup_fake_user_state(user)
     assert len(observed) == 1
+    events = json.loads(next(tmp_path.rglob("live_events.json")).read_text())
+    ordinary_discards = [
+        row["data"] for row in events
+        if row["event_type"] == "planning.unavailable"
+        and row["data"].get("context", "").startswith("ordinary after_protection: ")
+    ]
     if observed[0]["ordinary_executed"]:
+        assert ordinary_discards == []
+        if case == "expired":
+            [cycle] = [row["data"] for row in events if row["event_type"] == "cycle.completed"]
+            assert cycle["ordinary_executed"] is True
+            assert cycle["ordinary_admission"]["handoff"] == "ready_at_entry"
+            assert cycle["ordinary_admission"]["reason"] == "current_account_inputs_unavailable"
         return
     expected_reason = {
         "balance_changed": "raw_balance_changed",
@@ -647,14 +659,72 @@ async def test_disabled_hsl_ordinary_plan_handoff(tmp_path, monkeypatch, case):
         "pending_before_refresh": "current_account_inputs_unavailable",
         "expired_again": "current_account_inputs_unavailable",
     }[case]
-    events = json.loads(next(tmp_path.rglob("live_events.json")).read_text())
-    discards = [
-        row["data"]
-        for row in events
-        if row["event_type"] == "planning.unavailable"
-        and row["data"].get("context") == f"ordinary after_protection: {expected_reason}"
+    [discard] = ordinary_discards
+    assert discard["defer_reason"] == expected_reason
+
+
+@pytest.mark.asyncio
+async def test_ordinary_discards_survive_staged_readiness_throttle(monkeypatch, caplog):
+    import asyncio
+
+    import passivbot
+    from live.event_bus import EventTypes, ListEventSink, LiveEventPipeline
+    from live.planning_gates import StagedPlannerInputsUnavailable
+
+    now = 10_000
+    monkeypatch.setattr(passivbot, "utc_ms", lambda: now)
+    bot = passivbot.Passivbot.__new__(passivbot.Passivbot)
+    instance = hsl_live.owner(bot)
+    sink = ListEventSink()
+    console = ListEventSink()
+    pipeline = bot._live_event_pipeline = LiveEventPipeline(
+        structured_sinks=[sink], console_sink=console,
+    )
+    caplog.set_level("DEBUG")
+
+    def discard_staged(epoch):
+        surface = "market_snapshot"
+        task = instance._ordinary = asyncio.get_running_loop().create_future()
+        task.set_exception(StagedPlannerInputsUnavailable(
+            "test precondition failure",
+            context="rust order calculation",
+            details={
+                "epoch": epoch,
+                "required": [surface],
+                "min_epochs": {surface: epoch},
+                "missing": [surface],
+                "invalid": {surface: [{"reason": "stale", "age_ms": epoch * 10_000}] * 9},
+            },
+        ))
+        assert instance._collect_completed_ordinary(now) == (None, None)
+
+    generic = {"context": "protective panic order calculation", "missing": ["market_snapshot"]}
+    try:
+        for now in (10_000, 11_000):
+            bot._log_staged_execution_defer(generic)
+        # The second discard crosses the console sink's 60-second boundary.
+        for now in (69_000, 70_000):
+            instance._defer_ordinary("market_inputs_unavailable", phase="preparation")
+        for now, epoch in ((71_000, 7), (72_000, 8)):
+            discard_staged(epoch)
+        assert pipeline.flush()
+    finally:
+        pipeline.close()
+
+    records = [event for event in sink.events if event.event_type == EventTypes.PLANNING_UNAVAILABLE]
+    assert [event.ts_ms for event in records] == [10_000, 69_000, 70_000, 71_000, 72_000]
+    assert [event.ts_ms for event in console.events] == [10_000, 71_000]
+    assert [event.data["defer_reason"] for event in records] == [
+        None, "market_inputs_unavailable", "market_inputs_unavailable",
+        "staged_planner_inputs_not_fresh", "staged_planner_inputs_not_fresh",
     ]
-    assert len(discards) == 1, [row["data"] for row in events if row["event_type"] == "planning.unavailable"]
+    for event, epoch in zip(records[-2:], (7, 8)):
+        assert event.data["min_epochs"] == {"market_snapshot": epoch}
+        assert event.data["invalid_counts"] == {"market_snapshot": 9}
+        details = event.data["invalid"]["market_snapshot"]
+        assert len(details) == 8
+        assert details[0]["age_ms"] == epoch * 10_000
+    assert caplog.text.count("staged planning deferred | context=") == 3
 
 
 @pytest.mark.asyncio

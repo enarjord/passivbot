@@ -29,26 +29,22 @@ must preserve backtest outputs exactly.
 Primary parity/performance command:
 
 ```bash
-VIRTUAL_ENV=/Users/eiriknarjord/repos/passivbot-4/venv \
-PATH=/Users/eiriknarjord/repos/passivbot-4/venv/bin:$PATH \
-passivbot backtest configs/refactor_test.json
+source venv/bin/activate
+passivbot backtest path/to/benchmark-config.json
 ```
 
 Secondary performance command for the new strategy seam:
 
 ```bash
-VIRTUAL_ENV=/Users/eiriknarjord/repos/passivbot-4/venv \
-PATH=/Users/eiriknarjord/repos/passivbot-4/venv/bin:$PATH \
+source venv/bin/activate
 passivbot backtest configs/examples/ema_anchor.json -sd 2022-01-01 -ed 2026-04-02
 ```
 
 Profiler command:
 
 ```bash
-PASSIVBOT_ORCH_PROFILE=1 \
-VIRTUAL_ENV=/Users/eiriknarjord/repos/passivbot-4/venv \
-PATH=/Users/eiriknarjord/repos/passivbot-4/venv/bin:$PATH \
-passivbot backtest configs/refactor_test.json
+source venv/bin/activate
+PASSIVBOT_ORCH_PROFILE=1 passivbot backtest path/to/benchmark-config.json
 ```
 
 Profiler artifact:
@@ -71,7 +67,7 @@ For every optimization slice:
    - `distribute_ns`
    - `sort_bundles_ns`
 3. Re-run parity checks:
-   - `configs/refactor_test.json`
+   - `path/to/benchmark-config.json`
    - `configs/examples/ema_anchor.json -sd 2022-01-01 -ed 2026-04-02`
 4. Compare:
    - key metrics
@@ -99,7 +95,7 @@ Commit intent:
 
 Tasks:
 
-1. Run `configs/refactor_test.json` and record timings.
+1. Run `path/to/benchmark-config.json` and record timings.
 2. Run `configs/examples/ema_anchor.json -sd 2022-01-01 -ed 2026-04-02` and record timings.
 3. Run with `PASSIVBOT_ORCH_PROFILE=1` and save the current profile artifact.
 4. Add a short benchmark section to this doc with the current measured results.
@@ -302,15 +298,13 @@ For each optimization commit, record:
 
 Recorded on 2026-04-06 using cached HLCV data.
 
-### `configs/refactor_test.json`
+### `path/to/benchmark-config.json`
 
 Command:
 
 ```bash
-PASSIVBOT_ORCH_PROFILE=1 \
-VIRTUAL_ENV=/Users/eiriknarjord/repos/passivbot-4/venv \
-PATH=/Users/eiriknarjord/repos/passivbot-4/venv/bin:$PATH \
-passivbot backtest configs/refactor_test.json
+source venv/bin/activate
+PASSIVBOT_ORCH_PROFILE=1 passivbot backtest path/to/benchmark-config.json
 ```
 
 Artifact:
@@ -347,8 +341,7 @@ Notes:
 Command:
 
 ```bash
-VIRTUAL_ENV=/Users/eiriknarjord/repos/passivbot-4/venv \
-PATH=/Users/eiriknarjord/repos/passivbot-4/venv/bin:$PATH \
+source venv/bin/activate
 passivbot backtest configs/examples/ema_anchor.json -sd 2022-01-01 -ed 2026-04-02
 ```
 
@@ -377,7 +370,7 @@ Completed so far:
 - precomputed backtest EMA bundle slot indices so cached orchestrator input updates stop scanning
   EMA span vectors on every candle
 
-Latest profiled `configs/refactor_test.json` run after the slot-index change:
+Latest profiled `path/to/benchmark-config.json` run after the slot-index change:
 
 - artifact: `backtests/combined/2026-04-06T15_04_24`
 - HLCV cache load: `0.3832s`
@@ -405,7 +398,7 @@ Completed so far:
 - reused those caches across forager selection, one-way gating, order generation, unstuck, and
   diagnostics
 
-Best profiled `configs/refactor_test.json` run after the compute-side cache:
+Best profiled `path/to/benchmark-config.json` run after the compute-side cache:
 
 - artifact: `backtests/combined/2026-04-06T15_12_09`
 - HLCV cache load: `0.3792s`
@@ -432,7 +425,7 @@ Follow-up experiment:
 - reusing strategy raw-order scratch vectors in the orchestrator also regressed clean single-run
   measurements, so it was reverted
 
-Latest clean profiled `configs/refactor_test.json` run after keeping only the proven wins:
+Latest clean profiled `path/to/benchmark-config.json` run after keeping only the proven wins:
 
 - artifact: `backtests/combined/2026-04-06T16_09_25`
 - HLCV cache load: `0.3492s`
@@ -470,7 +463,7 @@ Additional follow-up kept on top of the proven wins:
   - EMA bands
   - state/order-book assembly
 
-Latest clean profiled `configs/refactor_test.json` run after the clone-removal pass:
+Latest clean profiled `path/to/benchmark-config.json` run after the clone-removal pass:
 
 - artifact: `backtests/combined/2026-04-06T16_34_16`
 - HLCV cache load: `0.3391s`
@@ -503,7 +496,7 @@ Additional experiment that was tested and reverted:
 
 - replacing trailing-grid `BotParams` runtime cloning with a compact runtime-params struct
   regressed clean single-run timings:
-  - `configs/refactor_test.json`
+  - `path/to/benchmark-config.json`
     - backtest loop regressed from `3.4629s` to `3.8014s`
     - `compute_ns` regressed from `2_704_966_091` to `2_932_749_705`
   - `configs/examples/ema_anchor.json -sd 2022-01-01 -ed 2026-04-02`
@@ -521,7 +514,7 @@ Completed:
 - changed open-order clearing from map clears to per-bundle vector clears, preserving capacities
 - replaced `did_fill_long` / `did_fill_short` `HashSet`s with dense `Vec<bool>` flags
 
-Latest profiled `configs/refactor_test.json` run on the final dense-state code:
+Latest profiled `path/to/benchmark-config.json` run on the final dense-state code:
 
 - artifact: `backtests/combined/2026-04-06T15_49_49`
 - HLCV cache load: `0.3993s`
@@ -540,7 +533,7 @@ Completed so far:
 - backtest stopped cloning raw `serde_json::Value` strategy payloads into every symbol/side/candle
 - orchestrator still preserves the old raw-JSON parse path as fallback for non-backtest callers
 
-Latest clean profiled `configs/refactor_test.json` run after the typed-param fast path:
+Latest clean profiled `path/to/benchmark-config.json` run after the typed-param fast path:
 
 - artifact: `backtests/combined/2026-04-06T20_18_30`
 - HLCV cache load: `0.4395s`

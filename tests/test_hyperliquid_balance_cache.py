@@ -1637,6 +1637,8 @@ async def test_hyperliquid_staged_balance_capture_reuses_unified_response(
 
 
 def test_hyperliquid_position_unrealized_pnl_fails_loud(stubbed_modules):
+    from live.state_refresh import AuthoritativeSurfaceUnavailable
+
     HyperliquidBot = importlib.import_module("exchanges.hyperliquid").HyperliquidBot
     bot = HyperliquidBot.__new__(HyperliquidBot)
 
@@ -1655,12 +1657,12 @@ def test_hyperliquid_position_unrealized_pnl_fails_loud(stubbed_modules):
         == -3.5
     )
     # missing uPNL must hard-fail, never silently default to 0.0 (balance is trading-critical)
-    with pytest.raises(KeyError):
+    with pytest.raises(AuthoritativeSurfaceUnavailable, match="invalid_unrealized_pnl"):
         bot._hl_position_unrealized_pnl(
             {"symbol": "BTC/USDC:USDC", "info": {"position": {}}}
         )
     # non-finite uPNL must hard-fail
-    with pytest.raises(ValueError):
+    with pytest.raises(AuthoritativeSurfaceUnavailable, match="invalid_unrealized_pnl"):
         bot._hl_position_unrealized_pnl(
             {"symbol": "BTC/USDC:USDC", "unrealizedPnl": float("inf")}
         )
@@ -1734,7 +1736,7 @@ async def test_hyperliquid_fetch_positions_balance_handles_missing_asset_positio
     bot._hl_unified_enabled = True
     bot._get_hl_dex_for_symbol = lambda _symbol: None
     bot._fetch_hip3_positions = lambda include_raw=False: _return_async(
-        ([], []), include_raw
+        ([], [], False), include_raw
     )
     bot._record_hl_live_margin_mode = lambda *args, **kwargs: None
     bot._hl_last_dex_scope_summary = (
@@ -1791,7 +1793,7 @@ async def test_hyperliquid_unchanged_decimal_balance_is_exact_across_upnl_moves(
     bot._hl_unified_enabled = unified
     bot._get_hl_dex_for_symbol = lambda _symbol: None
     bot._fetch_hip3_positions = lambda include_raw=False: _return_async(
-        ([], []), include_raw
+        ([], [], False), include_raw
     )
     bot._record_hl_live_margin_mode = lambda *args, **kwargs: None
     bot._hl_last_dex_scope_summary = (

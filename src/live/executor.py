@@ -3,13 +3,15 @@ from __future__ import annotations
 import inspect
 import logging
 import math
+import re
 import sys
 import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 
 from passivbot_exceptions import RestartBotException, FatalBotException
-from live import close_replacement_diagnostics, hsl_live, position_fill_sync, realized_close_admission
+from live import close_replacement_diagnostics, hsl_live, position_fill_sync, realized_close_admission, reconciler
 from live.diagnostic_safety import bounded_exception_type
 from live.event_bus import EventTypes, ReasonCodes
 from live.events import run_diagnostic_step
@@ -224,6 +226,8 @@ def _record_create_submission_skip(bot, passivbot_cls, order, deferred, wave) ->
     data = None
     if reason_code == ReasonCodes.ORDINARY_CREATE_WAVE_STOPPED:
         message = "create order skipped because an earlier create stopped the wave"
+    elif reason_code == ReasonCodes.WRITE_CONFIRMATION_PENDING:
+        message = "create order deferred until the previous write is confirmed"
     elif reason_code == ReasonCodes.EXCHANGE_MARGIN_RETRY:
         message = "entry order deferred during the exchange margin retry interval"
         data = {
@@ -338,30 +342,9 @@ def _apply_creation_batch_capacity(
         if exchange != "hyperliquid"
         and order.get("_churn_gate_reason") == "uncovered_close_exempt"
     }
-    mixed_close_and_entry = (
-        exchange in {"binance", "bitunix", "okx"}
-        and any(order.get("reduce_only") is False for order in orders)
-        and any(
-            order.get("reduce_only") is True and order.get("type") == "limit"
-            for order in orders
-        )
-    )
-    # A serial create can request confirmation before its ordinary siblings submit,
-    # so the configured batch cap is not the only limit on useful create slots.
-    if exchange in {"binance", "okx"} and (
-        mixed_close_and_entry or (exchange == "binance" and len(orders) > max_batch)
-    ):
-        groups, _, _ = _confirmed_uncovered_close_groups(bot, orders, planning_snapshot)
-        uncovered.update(
-            id(order) for closes in groups.values() for order in closes
-            if order.get("type") == "limit" and _order_scope_is_held(bot, order)
-        )
-    elif exchange == "bitunix" and mixed_close_and_entry:
-        # Keep Bitunix's sole-close requirement over the entire Rust plan.
-        candidates = _bitunix_uncovered_close_candidates(
-            bot,
-            orders if planned_creations is None else planned_creations,
-            planning_snapshot,
+    if exchange != "hyperliquid":
+        candidates = _uncovered_close_candidates(
+            bot, orders if planned_creations is None else planned_creations, planning_snapshot
         )
         uncovered.update(id(order) for order in orders if id(order) in candidates)
     if uncovered:
@@ -376,7 +359,7 @@ def _apply_creation_batch_capacity(
             }
 
     proof, close_reasons = {}, {}
-    if exchange == "hyperliquid" and len(orders) > max_batch:
+    if exchange == "hyperliquid":
         ordinary_closes = [order for order in orders if _is_ordinary_limit_close(order)]
         if ordinary_closes:
             proof, close_reasons = _hyperliquid_close_priority(
@@ -520,20 +503,44 @@ def _confirmed_uncovered_close_groups(
 def _order_scope_is_held(bot, order: dict) -> bool:
     position = bot.positions.get(order["symbol"], {}).get(order["position_side"], {})
     size = position.get("size", 0.0)
-    return math.isfinite(size) and size != 0.0
+    return type(size) in (float, int) and math.isfinite(size) and size != 0.0
 
 
-def _bitunix_uncovered_close_candidates(bot, orders: list[dict], snapshot) -> set[int]:
-    """Find sole Rust close candidates in confirmed, uncovered Bitunix scopes."""
-    if getattr(bot, "exchange", None) != "bitunix" or not getattr(bot, "hedge_mode", False):
+def _uncovered_close_candidates(bot, orders: list[dict], snapshot) -> set[int]:
+    """Keep Bitunix recovery restricted to a sole close in hedge mode."""
+    if not any(_is_ordinary_limit_close(order) for order in orders):
+        return set()
+    bitunix = getattr(bot, "exchange", None) == "bitunix"
+    if bitunix and not getattr(bot, "hedge_mode", False):
         return set()
     groups, _, _ = _confirmed_uncovered_close_groups(bot, orders, snapshot)
     return {
-        id(closes[0]) for closes in groups.values()
-        if len(closes) == 1
-        and closes[0].get("type") == "limit"
-        and _order_scope_is_held(bot, closes[0])
+        id(order) for closes in groups.values()
+        if not bitunix or len(closes) == 1
+        for order in closes
+        if _is_ordinary_limit_close(order) and _order_scope_is_held(bot, order)
     }
+
+
+def _close_first_creations(bot, cancels, creates, snapshot):
+    """Identify uncovered closes independent of every planned cancellation."""
+    if not cancels or not creates or bot.debug_mode:
+        return []
+    if any(_order_is_risk_critical(o) or _order_is_panic(o) for o in (*cancels, *creates)):
+        return []
+    recovery_pending = getattr(bot, "_ordinary_create_recovery_pending", None)
+    if recovery_pending is not None and recovery_pending():
+        return []
+    scopes = {_cancel_first_scope(bot, order) for order in cancels}
+    loss_gate = getattr(bot, "_loss_gate_enabled", None)
+    if None in scopes or not callable(loss_gate) or loss_gate():
+        return []
+    candidates = _uncovered_close_candidates(bot, creates, snapshot)
+    return [
+        order for order in creates if id(order) in candidates
+        and _cancel_first_scope(bot, order) not in scopes
+        and position_fill_sync.permits(bot, order, "create")
+    ]
 
 
 def _apply_order_churn_admission(
@@ -621,7 +628,7 @@ def _apply_order_churn_admission(
             and projected_usage + 1 > activation_count
         ):
             if uncovered_close_candidates is None:
-                uncovered_close_candidates = _bitunix_uncovered_close_candidates(
+                uncovered_close_candidates = _uncovered_close_candidates(
                     bot, planned_creations, planning_snapshot
                 )
             if id(order) not in uncovered_close_candidates:
@@ -796,18 +803,100 @@ def _emit_fresh_entry_eligibility(bot, passivbot_cls, wave) -> None:
         )
 
 
-def _create_rejection_reason(result) -> str:
-    if isinstance(result, BaseException):
-        return "result_exception"
-    if not isinstance(result, dict):
-        return "create_not_acknowledged"
+def _create_response_statuses(result: dict) -> tuple[str, str]:
     status = str(result.get("status") or "").lower()
     info = result.get("info")
     info_status = ""
     if isinstance(info, dict):
         info_status = str(
-            info.get("status") or info.get("ordStatus") or info.get("state") or ""
+            info.get("status") or info.get("state") or info.get("ordStatus") or info.get("orderStatus") or ""
         ).lower()
+    return status, info_status
+
+
+def _definitive_create_response(result: dict) -> bool:
+    terminal_without_execution = {"canceled", "cancelled", "expired"}
+    statuses = {status.strip() for status in _create_response_statuses(result) if status.strip()}
+    if not statuses or not statuses <= terminal_without_execution | {"rejected", "failed"}:
+        return False
+
+    zero_fill = False
+    fill_fields = (
+        "filled", "cumExecQty", "accFillSz", "executedQty", "dealSize", "fillSz",
+        "cumQty", "filledQty", "sizeFilled", "tradeQty", "dealAmount",
+    )
+    for source in (result, result.get("info")):
+        if not isinstance(source, dict):
+            continue
+        if any(
+            str(source.get(key, "")).strip().lower() == "part_filled_canceled"
+            for key in ("status", "state", "ordStatus", "orderStatus")
+        ):
+            return False
+        for key in fill_fields:
+            if key not in source:
+                continue
+            try:
+                quantity = Decimal(str(source[key]))
+            except InvalidOperation:
+                return False
+            if not quantity.is_finite() or quantity != 0:
+                return False
+            zero_fill = True
+
+    if statuses & terminal_without_execution or reconciler.extract_order_exchange_id(result):
+        return zero_fill
+    return True
+
+
+def definitive_create_rejection(bot, result) -> bool:
+    from ccxt.base.errors import (
+        DuplicateOrderId, ExchangeError, InsufficientFunds, NetworkError,
+        OrderNotCached, OrderNotFound,
+    )
+
+    recovery_pending = getattr(bot, "_ordinary_create_recovery_pending", None)
+    if callable(recovery_pending) and recovery_pending():
+        return False
+    if isinstance(result, dict):
+        return _definitive_create_response(result) and not bot.did_create_order(result)
+    if not isinstance(result, ExchangeError) or isinstance(
+        result, (DuplicateOrderId, OrderNotFound, OrderNotCached, NetworkError)
+    ):
+        return False
+
+    message = str(result).lower()
+    code = str(getattr(result, "code", ""))
+    if (
+        code in {"51016", "51011", "-4116", "110072", "170141"}
+        or re.search(r"(?<![\w-])(?:51016|51011|-4116|110072|170141)(?!\w)", message)
+        or any(phrase in message for phrase in ("duplicate", "already exists", "client order id"))
+    ):
+        return False
+    return (
+        isinstance(result, InsufficientFunds)
+        or getattr(result, "_passivbot_create_rejected", False) is True
+        or code in {"51025", "126011", "-2025"}
+        or bool(re.search(
+            r"""(?:^|["']?(?:code|scode)["']?\s*[:=]\s*["']?)(?:51025|126011|-2025)(?!\w)""",
+            message,
+        ))
+        or any(
+            phrase in message
+            for phrase in (
+                "too many open orders", "open order limit", "open order cap",
+                "order count exceeds the limit", "too many orders",
+            )
+        )
+    )
+
+
+def _create_rejection_reason(result) -> str:
+    if isinstance(result, BaseException):
+        return "result_exception"
+    if not isinstance(result, dict):
+        return "create_not_acknowledged"
+    status, info_status = _create_response_statuses(result)
     terminal = {
         "canceled",
         "cancelled",
@@ -907,6 +996,12 @@ async def execute_order_plan(
                 bot, order_wave, to_cancel, to_create, _utc_ms()
             ),
         )
+    postponed_cancels = []
+    if configure_creations and hsl_live.active_ordinary_cancel_wave(bot) is None:
+        priority = _close_first_creations(bot, to_cancel, to_create, snapshot)
+        if priority:
+            postponed_cancels, to_cancel = to_cancel, []
+            to_create = priority
     close_cancels = [
         order for order in to_cancel
         if _order_is_reduce_only(order) and not _order_is_panic(order)
@@ -1019,17 +1114,27 @@ async def execute_order_plan(
                 )
     async def execute_cancels():
         cancel_started_ms = _utc_ms()
+        res = None
         bot._order_wave_in_progress = order_wave
         try:
             res = await bot.execute_cancellations_parent(to_cancel)
         finally:
-            if cancel_first_barrier and protective_batch is None and (
+            if (connector_cancel_barrier or account_close_barrier) and protective_batch is None and (
                 ordinary_cancel_wave is None or ordinary_cancel_wave.confirmations
             ):
+                uses_realized_pnl = getattr(bot, "_orchestrator_uses_realized_pnl", None)
+                surfaces = {"balance", "positions", "open_orders"}
+                if (
+                    res is None or (postponed_cancels and len(res) != len(to_cancel))
+                    or not configure_creations
+                    or account_close_barrier or not callable(uses_realized_pnl) or uses_realized_pnl()
+                    or bot.state_change_detected_by_symbol
+                ):
+                    surfaces.add("fills")
                 _request_authoritative_confirmation(
                     bot,
                     passivbot_cls,
-                    _authoritative_full_confirmation_surfaces(bot, passivbot_cls),
+                    surfaces,
                 )
             if ordinary_cancel_wave is not None:
                 ordinary_cancel_wave.confirm(bot)
@@ -1043,7 +1148,7 @@ async def execute_order_plan(
             logging.info(
                 "[order] debug mode would cancel orders | count=%d", len(to_cancel)
             )
-    elif not prioritize_panic:
+    elif to_cancel and not prioritize_panic:
         await execute_cancels()
     if protective_batch is not None:
         unacknowledged_cancels = [
@@ -1168,9 +1273,7 @@ async def execute_order_plan(
                         and not must_wait_for_cancel_confirmation(order)
                         for order in to_create
                     ),
-                    "required_surfaces": sorted(
-                        _authoritative_full_confirmation_surfaces(bot, passivbot_cls)
-                    ),
+                    "required_surfaces": sorted(getattr(bot, "_authoritative_pending_confirmations", {})),
                 },
             )
         to_create = bypass_creates
@@ -1391,7 +1494,7 @@ async def execute_order_plan(
                     order_wave["skipped_create"] += max(
                         0, before_config_filter - len(to_create_mod)
                     )
-        elif to_create_mod:
+        elif to_create_mod and not configure_creations:
             logging.info(
                 "[risk] executing protective order plan without exchange config sync | symbols=%s orders=%d",
                 passivbot_cls._log_symbols(
@@ -1478,49 +1581,64 @@ async def execute_order_plan(
                     "[order] account state changed after planning; skipped %d creates until refresh and replanning",
                     len(blocked),
                 )
-        if to_create_mod:
-            for order in to_create_mod:
-                order["_planned_account_invalidation_generation"] = planned_generation
-                order["_dedicated_protective_market_panic"] = (
-                    _is_dedicated_protective_market_panic(
-                        bot, order, configure_creations=configure_creations
-                    )
-                )
-            res = None
-            try:
-                create_started_ms = _utc_ms()
-                bot._order_wave_in_progress = order_wave
-                create_wave = None
-                try:
-                    if may_create_wave and len(to_create_mod) >= 2:
-                        create_wave = hsl_live.bind_ordinary_create_wave(
-                            bot, to_create_mod, snapshot
+        with hsl_live.priority_confirmation_scope(bot, postponed_cancels, to_create_mod):
+            release_cancels = not to_create_mod
+            if to_create_mod:
+                for order in to_create_mod:
+                    order["_planned_account_invalidation_generation"] = planned_generation
+                    order["_dedicated_protective_market_panic"] = (
+                        _is_dedicated_protective_market_panic(
+                            bot, order, configure_creations=configure_creations
                         )
-                        if create_wave is not None:
-                            bot._hsl_live._ordinary_create_wave = create_wave
-                    res = await bot.execute_orders_parent(to_create_mod)
-                finally:
-                    try:
-                        if create_wave is not None:
-                            bot._hsl_live._ordinary_create_wave = None
-                            create_wave.confirm(bot)
-                    finally:
-                        bot._order_wave_in_progress = None
-                if order_wave is not None:
-                    order_wave["create_ms"] = int(max(0, _utc_ms() - create_started_ms))
-                    order_wave["create_posted"] = len(res or [])
-            except (RestartBotException, FatalBotException):
-                raise
-            except Exception as exc:
-                if not _live_event_console_available(bot, passivbot_cls):
-                    logging.error(
-                        "[order] create batch raised before completion | count=%d error_type=%s",
-                        len(to_create_mod),
-                        bounded_exception_type(exc),
                     )
+                res = None
+                try:
+                    create_started_ms = _utc_ms()
+                    bot._order_wave_in_progress = order_wave
+                    create_wave = None
+                    try:
+                        if may_create_wave and len(to_create_mod) >= 2:
+                            create_wave = hsl_live.bind_ordinary_create_wave(
+                                bot, to_create_mod, snapshot
+                            )
+                            if create_wave is not None:
+                                bot._hsl_live._ordinary_create_wave = create_wave
+                        res = await bot.execute_orders_parent(to_create_mod)
+                        release_cancels = isinstance(res, _AllCreatesDeferredOrRejected)
+                    finally:
+                        try:
+                            if create_wave is not None:
+                                bot._hsl_live._ordinary_create_wave = None
+                                create_wave.confirm(bot)
+                        finally:
+                            bot._order_wave_in_progress = None
+                    if order_wave is not None:
+                        order_wave["create_ms"] = int(max(0, _utc_ms() - create_started_ms))
+                        order_wave["create_posted"] = len(res or [])
+                except (RestartBotException, FatalBotException):
+                    raise
+                except Exception as exc:
+                    if not _live_event_console_available(bot, passivbot_cls):
+                        logging.error(
+                            "[order] create batch raised before completion | count=%d error_type=%s",
+                            len(to_create_mod),
+                            bounded_exception_type(exc),
+                        )
+                    await bot.restart_bot_on_too_many_errors()
+                if postponed_cancels and not release_cancels and not res:
+                    _request_authoritative_confirmation(
+                        bot, passivbot_cls, {"open_orders", "positions", "fills", "balance"}
+                    )
+            if pending_config_error_budget:
                 await bot.restart_bot_on_too_many_errors()
-        if pending_config_error_budget:
-            await bot.restart_bot_on_too_many_errors()
+            if (
+                postponed_cancels and release_cancels
+                and planned_generation == int(getattr(bot, "_account_invalidation_generation", 0) or 0)
+                and not bot.state_change_detected_by_symbol
+                and not passivbot_cls._shutdown_requested(bot)
+            ):
+                to_cancel = postponed_cancels
+                await execute_cancels()
         if prioritize_panic:
             await execute_cancels()
     _emit_fresh_entry_eligibility(bot, passivbot_cls, order_wave)
@@ -1646,6 +1764,10 @@ async def _execute_ordinary_creates_serially(bot, orders, wave):
     return results
 
 
+class _AllCreatesDeferredOrRejected(list):
+    """Empty acknowledged list with definitive non-submission or rejection for every order."""
+
+
 async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
     """Submit a batch of orders after throttling and bookkeeping."""
     passivbot_cls = _pb_attr("Passivbot")
@@ -1682,12 +1804,12 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
         "position_fill_settling",
     )
     if not orders:
-        return []
+        return _AllCreatesDeferredOrRejected()
     wave = getattr(bot, "_order_wave_in_progress", None)
     orders = _filter_connector_deferred_creations(bot, passivbot_cls, orders, wave)
     if not orders:
         _emit_fresh_entry_eligibility(bot, passivbot_cls, wave)
-        return []
+        return _AllCreatesDeferredOrRejected()
     requested_orders = orders
     orders = orders[: int(bot.live_value("max_n_creations_per_batch"))]
     _record_fresh_entry_orders(
@@ -1826,14 +1948,16 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
             )
         _emit_fresh_entry_eligibility(bot, passivbot_cls, wave)
         return []
+    all_definitive = True
     to_return = []
     for idx, (ex, order) in enumerate(zip(res, orders)):
         if isinstance(ex, DeferredOrderCreation):
             _record_create_submission_skip(bot, passivbot_cls, order, ex, wave)
             continue
         if not bot.did_create_order(ex):
+            definitive = definitive_create_rejection(bot, ex)
             extra = None
-            if isinstance(ex, Exception):
+            if isinstance(ex, Exception) and not definitive:
                 reason_code = "result_exception"
                 passivbot_cls._emit_execution_order_event(
                     bot,
@@ -1857,7 +1981,7 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
                     error=ex,
                 )
             else:
-                reason_code = _create_rejection_reason(ex)
+                reason_code = "terminal_rejection" if definitive else _create_rejection_reason(ex)
                 event_type = (
                     EventTypes.EXECUTION_CREATE_REJECTED
                     if reason_code == "terminal_rejection"
@@ -1887,6 +2011,7 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
                     result=ex if isinstance(ex, dict) else None,
                     extra=extra,
                 )
+            all_definitive &= definitive
             if not _live_event_console_available(bot, passivbot_cls):
                 logging.warning(
                     "[order] create not acknowledged | symbol=%s type=%s reason=%s error_type=%s%s",
@@ -1938,7 +2063,7 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
         bot._health_orders_placed += len(to_return)
         _request_authoritative_confirmation(bot, passivbot_cls, {"open_orders"})
     _emit_fresh_entry_eligibility(bot, passivbot_cls, wave)
-    return to_return
+    return _AllCreatesDeferredOrRejected() if all_definitive and not to_return else to_return
 
 
 async def _execute_ordinary_cancels_serially(bot, orders, wave):

@@ -211,6 +211,7 @@ struct TmCloseGridContext {
     bool market_orders_allowed;
     float market_order_near_touch_fraction;
     float market_resize_psize;
+    int proven_target_tick;
 };
 
 struct TmCloseGridIterator {
@@ -247,6 +248,7 @@ inline bool next_tm_close_grid_group_raw(
         int target_tick = context.short_side
             ? int(floor(target / context.price_step + 1.0e-6f))
             : int(ceil(target / context.price_step - 1.0e-6f));
+        if (context.proven_target_tick > 0) target_tick = context.proven_target_tick;
         int close_touch = context.short_side ? context.touch_down : context.touch_up;
         bool touch_controls = context.short_side
             ? close_touch < target_tick
@@ -430,7 +432,8 @@ inline bool recursive_grid_close_would_expand(
     float c_mult,
     int max_rungs,
     int high_fill_max_tick,
-    int low_nonfill_max_tick
+    int low_nonfill_max_tick,
+    int proven_target_tick
 ) {
     float sim_psize = psize;
     for (int rung = 0; rung < max_rungs && sim_psize > 0.0f; ++rung) {
@@ -445,6 +448,7 @@ inline bool recursive_grid_close_would_expand(
         int target_tick = short_side
             ? int(floor(target / price_step + 1.0e-6f))
             : int(ceil(target / price_step - 1.0e-6f));
+        if (proven_target_tick > 0) target_tick = proven_target_tick;
         int close_touch = short_side ? touch_down : touch_up;
         bool touch_controls = short_side
             ? close_touch < target_tick : close_touch > target_tick;
@@ -572,6 +576,7 @@ struct TrailingMartingaleMulticoinSideState {
     int twel_close_tick[MAX_COINS];
     int close_grid_max_rungs[MAX_COINS];
     int close_grid_prefix_tick[MAX_COINS];
+    int close_grid_proven_target_tick[MAX_COINS];
     bool selected[MAX_COINS];
     bool incumbent[MAX_COINS];
     bool survivor[MAX_COINS];
@@ -2350,7 +2355,8 @@ inline bool process_tm_multicoin_side_fills(
                 c_mult,
                 close_grid_max_rungs[c],
                 fill_ticks[tick_offset + 0],
-                fill_ticks[tick_offset + 1]
+                fill_ticks[tick_offset + 1],
+                side.close_grid_proven_target_tick[c]
             );
         bool rebuild_grid = psize[c] > 0.0f
             && close_reconstruct_after_reducer[c]
@@ -2434,7 +2440,7 @@ inline bool process_tm_multicoin_side_fills(
                     close_gen_market_price[c],
                     market_orders_allowed,
                     market_order_near_touch_fraction,
-                    grid_gen_psize
+                    grid_gen_psize, side.close_grid_proven_target_tick[c]
                 };
                 group_count = recursive_grid_close_groups_after_reducer(grid_context, -1, group);
                 reverse = coin_close_threshold_we > 0.0f;
@@ -4743,6 +4749,7 @@ inline void generate_tm_multicoin_side_orders(
         int target_close_tick = short_side
             ? int(floor(close_target / price_step + 1.0e-6f))
             : int(ceil(close_target / price_step - 1.0e-6f));
+        side.close_grid_proven_target_tick[c] = 0;
         if (!(trailing_close && close_threshold <= 0.0f)
             && tm_static_decimal_distance(config.decimal_close_modifiers, coin_overrides, c, 2)
             && coin_close_threshold_we == 0.0f && coin_close_threshold_v1h == 0.0f
@@ -4753,7 +4760,11 @@ inline void generate_tm_multicoin_side_orders(
                 tm_decimal_override(coin_overrides, c, 16, 3, config.decimals[3]),
                 tm_decimal_override(coin_overrides, c, 20, 4, config.decimals[4]),
                 short_side, trailing_close && coin_close_retracement_base > 0.0f, !short_side);
-            if (proven >= 0) target_close_tick = proven;
+            if (proven >= 0) {
+                target_close_tick = proven;
+                // A static grid keeps the same target as each rung reduces size.
+                side.close_grid_proven_target_tick[c] = proven;
+            }
         }
         bool close_touch_controls = (trailing_close
             && close_threshold <= 0.0f) || (short_side
@@ -4827,7 +4838,8 @@ inline void generate_tm_multicoin_side_orders(
                 qty_step, price_step, min_qty, min_cost, c_mult,
                 strategy_wel_reducer_qty > 0.0f ? wel_reducer_tick : 0,
                 strategy_wel_reducer_qty, strategy_wel_reducer_qty > 0.0f ? 499 : 500,
-                price_now, market_orders_allowed, market_order_near_touch_fraction, psize[c]
+                price_now, market_orders_allowed, market_order_near_touch_fraction, psize[c],
+                side.close_grid_proven_target_tick[c]
             };
             source.ordinary = {close_tick[c], float(close_tick[c]) * price_step,
                 close_qty[c], close_market[c]};
@@ -4900,7 +4912,7 @@ inline void generate_tm_multicoin_side_orders(
                 price_now,
                 market_orders_allowed,
                 market_order_near_touch_fraction,
-                psize[c]
+                psize[c], side.close_grid_proven_target_tick[c]
             };
             bool has_next_fill_tick = next_fill_ticks != nullptr
                 && (next_fill_valid_mask & (1ul << ulong(c))) != 0ul;

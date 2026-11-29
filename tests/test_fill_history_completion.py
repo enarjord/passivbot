@@ -120,43 +120,64 @@ async def test_gateio_accepts_terminal_page_on_last_allowed_request(monkeypatch,
 @pytest.mark.parametrize("endpoint", ["trades", "positions_history"])
 @pytest.mark.parametrize("empty_windows", [False, True])
 @pytest.mark.parametrize("complete", [False, True])
-async def test_kucoin_requires_requested_range_completion(endpoint, empty_windows, complete):
+async def test_kucoin_requires_requested_range_completion(
+    endpoint, empty_windows, complete, tmp_path
+):
     class KucoinPages:
         calls = 0
 
-        async def fetch_my_trades(self, params):
+        def page_size(self, limit):
             self.calls += 1
             if empty_windows:
-                return []
+                return 0
+            return limit - 1 if complete and self.calls == 400 else limit
+
+        async def fetch_my_trades(self, params):
             return [
                 {
-                    "id": str(self.calls),
-                    "timestamp": params["startAt"] + 1,
+                    "id": f"{self.calls}:{row}",
+                    "timestamp": params["startAt"],
                     "symbol": "BTC/USDT:USDT",
                     "side": "buy",
                     "amount": 1,
                     "price": 100,
                     "fee": {"currency": "USDT", "cost": 0.01},
                 }
+                for row in range(self.page_size(params["pageSize"]))
             ]
 
         async def fetch_positions_history(self, params):
-            self.calls += 1
-            if empty_windows:
-                return []
-            return [{"id": str(self.calls), "lastUpdateTimestamp": params["from"] + 1}]
+            return [
+                {"id": f"{self.calls}:{row}", "lastUpdateTimestamp": params["from"]}
+                for row in range(self.page_size(params["limit"]))
+            ]
 
     api = KucoinPages()
-    fetcher = fem.KucoinFetcher(api)
-    # Nonempty pages advance two milliseconds; empty pages traverse a full request window.
-    step_ms = int(24 * 60 * 60 * 1000 * 0.99) if empty_windows else 2
-    end_ms = START_MS + step_ms * (400 if complete else 401)
+    fetcher = fem.KucoinFetcher(api, trade_limit=2)
+    window_ms = int(24 * 60 * 60 * 1000 * 0.99) + 1
+    windows = (400 if complete else 401) if empty_windows else 1
+    end_ms = START_MS + window_ms * windows - 1
     fetch = getattr(fetcher, f"_fetch_{endpoint}")
 
-    if complete:
+    if complete and empty_windows:
+        assert await fetch(START_MS, end_ms) == []
+    elif complete:
         rows = await fetch(START_MS, end_ms)
-        assert len(rows) == (0 if empty_windows else 400)
+        limit = 2 if endpoint == "trades" else 200
+        assert {row["id"] for row in rows} == {
+            f"{page}:{row}"
+            for page in range(1, 401)
+            for row in range(limit - (page == 400))
+        }
+    elif endpoint == "trades":
+        manager = fem.FillEventsManager(
+            exchange="kucoin", user="fixture", fetcher=fetcher, cache_path=tmp_path
+        )
+        with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="incomplete history"):
+            await manager.refresh(start_ms=START_MS, end_ms=end_ms)
+        assert not manager.get_coverage_status(start_ms=START_MS, end_ms=end_ms)["ready"]
+        assert manager.cache.load_metadata()["last_refresh_ms"] == 0
     else:
-        with pytest.raises(RuntimeError, match="incomplete history"):
+        with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="incomplete history"):
             await fetch(START_MS, end_ms)
     assert api.calls == 400

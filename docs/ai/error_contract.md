@@ -74,6 +74,14 @@ does not record an attempt or itself request post-write confirmation.
 A later denial cannot erase a prior submission attempt or its confirmation
 requirement.
 
+A confirmed uncovered held position can take the first ordinary write ahead of unrelated
+cancellations and entries. Priority applies only to an existing Rust reduce-only limit close.
+Same-scope cancellations, realized-loss allocation, protection and unresolved submission
+reservations retain precedence. Postponed cancellations may proceed from the same current plan
+when every priority close was withheld before submission or explicitly rejected. An acknowledged
+or uncertain submission retains the confirmation barrier. Clean ordinary cancels require account confirmation. Fill-bearing
+or ambiguous terminal outcomes and realized-PnL consumers also require fresh fills.
+
 A connector may explicitly support a bounded ordinary cancellation wave while HSL
 is disabled and no panic or risk-critical create is planned. Submit the selected
 cancels serially from one confirmed ordinary plan,
@@ -184,6 +192,10 @@ candles; it does not retain per-span contexts or consecutive-use counters.
 
 Protective panic and reduce-only actions may proceed when their own account-critical and
 symbol-scoped requirements are fresh, even if unrelated strategy surfaces are unavailable.
+For ordinary creates, pending per-symbol leverage or margin setup defers exposure-increasing
+orders. An explicitly reduce-only create can proceed through its normal admission checks.
+Connectors with an explicit close prerequisite retain their documented scope, including
+[Bitunix symbol configuration](features/exchanges/bitunix.md).
 
 Current HSL fact availability and best-effort historical reconstruction follow
 `features/equity_hard_stop_loss.md`. Fresh current balance, positions and required marks

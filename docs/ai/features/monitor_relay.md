@@ -16,8 +16,9 @@ checks, which are separate from authentication.
 Send the available snapshot envelopes first, then replay, then live event and history messages.
 Prime existing current files through the last complete row at startup. Read the connection replay
 tail directly from current files, independently of live poll offsets. Tail newly discovered and
-rotated current files from the beginning. Bind the live byte offset to the opened file identity,
-so a pathname replacement cannot reuse the preceding file's offset.
+rotated current files from the beginning. Skip unchanged files using identity, size, and modification
+and change times. Before resuming a live byte offset, verify the opened file's identity and bounded
+content samples at the start and just before the offset. Restart at byte zero when they differ.
 
 Register the bounded live queue before sending snapshots and replay. Buffer new publications during
 those sends and release the subscription on every exit. Replay and queued live delivery may overlap.

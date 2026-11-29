@@ -5,6 +5,23 @@ Venue-specific contract. Shared exchange rules, validation, and broker attributi
 in [the error contract](../../error_contract.md).
 
 
+## Fill replay
+
+The [fill events manager](../fill_events_manager.md#fill-refresh-replay-reuse) uses native
+execution boundaries and verified history coverage to reconstruct weighted entry prices.
+A raw flat opening can establish the basis of later additions on the same position side.
+
+## Authoritative positions and minimum order value
+
+Validate unified core and HIP-3 CCXT position rows before using exposure or unrealized PnL.
+Explicit zero-contract rows contribute their required finite unrealized PnL to the unified
+wallet calculation and are omitted from exposure. Held rows require positive finite contracts
+and entry price and an explicit long or short side. Duplicate positions for the same symbol
+and side make the snapshot unavailable.
+
+When Hyperliquid rejects an order for its $10 minimum value, update the cached minimum cost
+for subsequent plans and report the current submission as a failed create.
+
 ## Delayed sparse-tail candles
 
 Hyperliquid may initially omit a recent no-trade minute and later publish an
@@ -27,7 +44,7 @@ candlestick-manager contract may bridge delayed current candles.
 
 ## Create batch capacity
 
-When locally admitted creates exceed the configured cap, Hyperliquid selects risk-critical
+Hyperliquid selects risk-critical
 orders first, then eligible ordinary reduce-only limit closes for uncovered positions, then
 the remaining orders. Each tier retains its input order. An uncovered close needs a finite,
 nonzero held size and position/fill synchronization permission for creation. Coverage uses
@@ -37,6 +54,9 @@ order direction in that scope blocks priority.
 Priority requires the captured account generation, epoch, and confirmed positions and
 open-orders stamps to match the current account state, with required confirmations satisfied.
 With the realized-loss gate enabled, native allocation determines the ordinary order.
-The capacity rule runs after cancel-first and local admission. Selected orders still pass
-the final transport checks. See [execution events](../live_events/execution.md#order-replacement-churn)
+Same-scope cancels retain precedence. An uncovered close can use the first ordinary write ahead of unrelated cancels. Capacity applies after local admission. Selected orders still pass
+the final transport checks. Postponed unrelated cancels can proceed before write confirmation
+only when every priority create was deferred or its result proves no execution. Canceled and
+expired creates require explicit zero executed quantity. Duplicate IDs, pending connector
+recovery and uncertain execution keep the confirmation barrier in place. See [execution events](../live_events/execution.md#order-replacement-churn)
 for deferred-close diagnostics.

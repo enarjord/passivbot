@@ -2200,7 +2200,7 @@ def test_live_incident_bundle_includes_process_status_when_requested(
             )
         ],
     )
-    supervisor_config = tmp_path / "bots_vps5.yaml"
+    supervisor_config = tmp_path / "bots.yaml"
     supervisor_config.write_text(
         "\n".join(
             [
@@ -2298,7 +2298,7 @@ def test_live_incident_bundle_can_embed_restart_smoke_plan(
             )
         ],
     )
-    supervisor_config = tmp_path / "bots_vps5.yaml"
+    supervisor_config = tmp_path / "bots.yaml"
     supervisor_config.write_text(
         "\n".join(
             [
@@ -2478,7 +2478,7 @@ def test_live_incident_bundle_cli_can_embed_restart_smoke_plan(
             )
         ],
     )
-    supervisor_config = tmp_path / "bots_vps5.yaml"
+    supervisor_config = tmp_path / "bots.yaml"
     supervisor_config.write_text(
         "\n".join(
             [

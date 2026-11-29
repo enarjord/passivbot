@@ -26,7 +26,7 @@ async def test_native_optimizer_cli_runs_cuda_and_resumes_without_cpu(monkeypatc
         pytest.skip("GPU max uses NVIDIA CUDA device attributes")
     if device == "mps" and not torch.backends.mps.is_available():
         pytest.skip("Apple Metal device required")
-    engine = "metal_native" if device == "mps" else "cuda_native"
+    engine = "metal_native" if device == "mps" else ("rocm_native" if torch.version.hip else "cuda_native")
     import backtest
     import optimize
     import optimize_suite

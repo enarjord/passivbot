@@ -179,7 +179,7 @@ start. Failed writes propagate to the existing caller policy.
 ## Fill refresh replay reuse
 
 A successful empty or exact-duplicate-only fetch may skip reconstruction after a full replay proves
-the complete ordered history is unchanged under the same fee policy. Check duplicate rows after
+the complete ordered history is unchanged under the same fee policy and Hyperliquid replay suffix. Check duplicate rows after
 normalization, fee enrichment, source-ID replacement, and provenance handling. Only omitted
 replay-derived position annotations may be copied from the matching cached row for comparison.
 Changes to facts, explicit annotations, raw evidence, fees, or any PnL observation take the full
@@ -190,6 +190,12 @@ Duplicate days are verified once using final annotated rows, so a missing or par
 file can be repaired without rewriting unchanged data. Fetches, failure propagation, coverage repair,
 metadata, and refresh checkpoints still run. Restart or loss of the proof requires a full replay
 before reuse.
+
+A completed Hyperliquid lookback or structural gap repair supplies coverage for its own replay.
+Unresolved gaps are half-open intervals `[start_ts, end_ts)`. The usable suffix begins at the
+later of the covered start and the latest unresolved gap’s `end_ts`. Persist affected days, including later cached fills, before committing
+coverage and publishing the normalized tape. If publication fails, synchronous readers keep
+the previous tape. The next load reconstructs durable rows using committed coverage.
 
 ## Runtime Provenance
 
@@ -212,7 +218,7 @@ logs, runtime windows, and immutable manifests.
 | Bybit | `fetch_my_trades` | closed-pnl (explicit time windows + cursor pagination) |
 | Bitget | Classic `fill-history` or UTA `trade/fills` | embedded in trade payload |
 | Hyperliquid | fill events | embedded |
-| OKX | `fetch_my_trades` | positions history |
+| OKX | `fills` / `fills-history` | gross `fillPnl` on each fill |
 | KuCoin | trades + positions history | positions history |
 | Gate.io | `fetch_my_trades` | embedded |
 | Lighter | account-wide perpetual trades with cursor pagination | account-side PnL and raw pre-fill position evidence |
@@ -225,6 +231,13 @@ logs, runtime windows, and immutable manifests.
    endpoint's seven-day maximum. Every window is cursor-paginated to exhaustion
    before moving to the next older window; sparse pages do not determine window
    boundaries.
+   Executions remain separate through persistence and risk capture. When refresh splits
+   a cached Bybit aggregate, each execution inherits its first-ingestion provenance. For a saturated
+   timestamp without a usable cursor, defer coverage. KuCoin pages trades and
+   position history within fixed inclusive windows. OKX exhausts the bill cursor
+   across the inclusive start and requires finite gross PnL on reductions. The OKX
+   rate-limit retry budget resets after each successful page.
+   Existing coverage certificates from before these checks require a fresh lookback.
 3. Historical retention limits can make old PnL records unavailable.
 4. WEEX trade-detail queries are limited to 100 rows and seven days per request,
    with up to 365 days of retention; its client order id may require an order-detail lookup.
@@ -249,6 +262,7 @@ logs, runtime windows, and immutable manifests.
    are pending until reconstruction against the cached basis or cycle reconciliation.
    On ordinary current-contract cache load, use the KuCoin doctor to back up and repair
    trade-derived reductions mislabeled as `authoritative`, including nonzero estimates.
+   Reject retained explicit position sides that contradict reduce-only evidence, as with fresh fills.
    Preserve explicit synthetic and cycle-reconciled sources, raw data, provenance, coverage,
    and the incremental refresh checkpoint. This accounting normalization is automatic;
    standalone doctor check mode remains read-only. An incomplete basis remains degraded
@@ -262,7 +276,10 @@ logs, runtime windows, and immutable manifests.
    chained additions in the same nonzero timestamp cohort only when the raw close component
    explicitly reports PnL. A normalized default of zero does not prove zero realized PnL. A matching
    position size at a later timestamp does not prove continuity across a potentially incomplete
-   history window. If the chain is ambiguous, keep the existing order and do not choose a different
+   history window. An explicitly covered suffix can carry a raw flat opening's basis through
+   consecutive additive fills with matching exchange sizes and complete raw components. An
+   incomplete component, a size mismatch, or a reduction breaks that proof.
+   If the chain is ambiguous, keep the existing order and do not choose a different
    anchor from mutable exchange position state. Hyperliquid's incremental overlap counts timestamp
    cohorts rather than individual executions and uses the earlier of that cohort anchor and the
    time-based refresh checkpoint. A same-millisecond burst or an older cohort therefore cannot be

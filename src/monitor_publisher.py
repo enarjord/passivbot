@@ -836,11 +836,12 @@ class MonitorPublisher:
                 if not self._write_manifest(now_ms=now_ms):
                     return
                 os.replace(self.current_events_path, rotated)
-                if self.compress_rotated_segments:
-                    rotated = self._gzip_file(rotated)
+                # Create the new current file while the old inode is still linked.
                 self.current_events_path.touch()
                 self.current_segment_started_ms = now_ms
                 self._mark_manifest_dirty()
+                if self.compress_rotated_segments:
+                    self._gzip_file(rotated)
                 self._write_manifest(now_ms=now_ms)
                 self._prune_retention(now_ms=now_ms)
             except Exception as exc:
@@ -872,11 +873,12 @@ class MonitorPublisher:
                     self.history_dir, f"{stream}.{self._segment_label(now_ms)}", ".ndjson"
                 )
                 os.replace(current_path, rotated)
-                if self.compress_rotated_segments:
-                    rotated = self._gzip_file(rotated)
+                # Create the new current file while the old inode is still linked.
                 current_path.touch()
                 self.history_segment_started_ms[stream] = now_ms
                 self._mark_manifest_dirty()
+                if self.compress_rotated_segments:
+                    self._gzip_file(rotated)
                 self._write_manifest(now_ms=now_ms)
                 self._prune_retention(now_ms=now_ms)
             except Exception as exc:

@@ -140,6 +140,9 @@ Ordinary appends may coalesce manifest checkpoints to snapshot cadence. Initiali
 rotation boundaries, successful snapshots, and close force checkpoints. Failed due checkpoints
 remain dirty for retry.
 
+Rotation creates and timestamps the new current event or history segment before compressing the
+previous segment. The previous inode remains linked until the new file exists.
+
 Retention protects current files, counts regular files in managed roots, and deletes only direct
 non-current candidates using strict age and oldest-first cap pruning. Races must preserve that
 deletion domain.

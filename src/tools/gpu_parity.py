@@ -495,12 +495,16 @@ def run_comparison(inputs, exchange, metrics, policies, checks=(), *, diagnostic
     report["metric_status"] = {"cpu": analysis.get("metric_status", {}),
                                "gpu": gpu_payload.get("metric_status", {})}
     report["feasibility"] = compare_limits(cpu, gpu, checks)
-    report["passed"] = report["passed"] and report["feasibility"]["passed"]
+    liquidation = {"cpu": analysis.get("liquidated"), "gpu": result.liquidated}
+    flags_present = all(isinstance(flag, bool) for flag in liquidation.values())
+    report["liquidation"] = liquidation
+    report["passed"] = (report["passed"] and report["feasibility"]["passed"]
+                        and flags_present and liquidation["cpu"] == liquidation["gpu"])
     statuses = {row["status"] for row in report["metrics"].values()}
     status = "passed" if report["passed"] else "mismatch"
     if statuses & {"missing_cpu", "missing_gpu", "missing_both", "unassessed"}:
         status = "comparison_incomplete"
-    if not report["feasibility"]["assessed"]:
+    if not flags_present or not report["feasibility"]["assessed"]:
         status = "comparison_incomplete"
     report.update(
         schema_version=1, status=status,

@@ -185,9 +185,9 @@ async def test_actual_owner_defers_only_snapshot_readiness_then_recovers(tmp_pat
         deferred = []
         original_defer = bot._log_staged_execution_defer
 
-        def defer(details):
-            deferred.append(details)
-            original_defer(details)
+        def defer(details, *, ordinary_discard=False):
+            deferred.append((details, ordinary_discard))
+            original_defer(details, ordinary_discard=ordinary_discard)
 
         monkeypatch.setattr(bot, "_log_staged_execution_defer", defer)
         expiring = [True]
@@ -250,11 +250,13 @@ async def test_actual_owner_defers_only_snapshot_readiness_then_recovers(tmp_pat
             assert bot._staged_planner_precondition_state(symbols=requested)[0]
         result = await instance.cycle()
         assert result["ordinary_completed"] and not result["ordinary_executed"]
-        detail = deferred[-1]["invalid"]["market_snapshot"][0]
-        assert deferred[-1]["missing"] == ["market_snapshot"]
+        details, ordinary_discard = deferred[-1]
+        assert ordinary_discard
+        detail = details["invalid"]["market_snapshot"][0]
+        assert details["missing"] == ["market_snapshot"]
         if failure == "pre_capture_epoch":
             assert detail["reason"] == "surface_epoch_too_old"
-            assert detail["epoch"] < detail["min_epoch"] == deferred[-1]["epoch"]
+            assert detail["epoch"] < detail["min_epoch"] == details["epoch"]
         else:
             assert detail["reason"] == ("stale" if failure == "pre_capture_expiry" else "snapshot_too_old")
             assert detail["age_ms"] > 10_000

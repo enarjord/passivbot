@@ -84,6 +84,11 @@ def test_actual_registry_and_fast_planner_fan_out_global_gene(kind, independent_
             vector[keys.index("bot.global.risk.total_wallet_exposure_limit_ratio")] = 0.0
         second = planner.prepare("second", vector)
         assert second.requests[0].parameters["long_unstuck_loss_allowance_fraction"] == 0.06
+        first_record = first.for_recording().record_config
+        second_record = second.for_recording().record_config
+        first_record["bot"]["global"]["risk"]["unstuck"]["loss_allowance_fraction"] = 0.0
+        assert second_record["bot"]["global"]["risk"]["unstuck"]["loss_allowance_fraction"] == 0.06
+        assert first.requests[0].parameters["long_unstuck_loss_allowance_fraction"] == 0.07
         assert len(registry.bindings) == (2 if topology_search else 1)
         assert "unstuck" not in universe_source_view(second.record_config)["bot"].get("long", {}).get("risk", {})
     finally:

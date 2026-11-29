@@ -4,10 +4,10 @@ from exchanges.ipv4_transport import IPv4TransportMixin
 from passivbot import logging
 import ccxt.pro as ccxt_pro
 import ccxt.async_support as ccxt_async
-from ccxt.base.errors import InvalidNonce
-import asyncio
+from ccxt.base.errors import InvalidNonce, MarginModeAlreadySet
+from live.state_refresh import AuthoritativeSurfaceUnavailable
 import math
-import passivbot_rust as pbr
+from live.order_cap import trim_to_order_cap
 from utils import symbol_to_coin, ts_to_date, utc_ms
 from procedures import assert_correct_ccxt_version
 from collections import defaultdict
@@ -16,7 +16,6 @@ import hashlib
 import base64
 from urllib.parse import parse_qs, urlsplit
 
-calc_order_price_gap_fraction = pbr.calc_order_price_gap_fraction
 
 # ---------------------------------------------------------------------------
 # Broker mixin classes for injecting KC-BROKER-NAME on KuCoin futures requests.
@@ -140,6 +139,7 @@ assert_correct_ccxt_version(ccxt=ccxt_async)
 
 class KucoinBot(CCXTBot):
     MAX_OPEN_ORDERS = 150
+    MAX_OPEN_ORDER_PAGES = 10
 
     def __init__(self, config: dict):
         super().__init__(config)
@@ -300,24 +300,22 @@ class KucoinBot(CCXTBot):
             Exception: On API errors (caller handles via restart_bot_on_too_many_errors).
         """
         open_orders = []
+        order_ids = set()
         page_size = 100
-        current_page = 1
-        while True:
+        for current_page in range(1, self.MAX_OPEN_ORDER_PAGES + 1):
             params = {"pageSize": page_size, "currentPage": current_page}
             fetched = await self.cca.fetch_open_orders(symbol=symbol, params=params)
-            if not fetched:
-                break
+            if not isinstance(fetched, list):
+                raise AuthoritativeSurfaceUnavailable("open_orders", "invalid_kucoin_page")
             for order in fetched:
-                order["position_side"] = self.determine_pos_side(order)
-                order["qty"] = order["amount"]
-                self._record_live_margin_mode_from_payload(order)
+                order_id = order.get("id") if isinstance(order, dict) else None
+                if not isinstance(order_id, str) or not order_id or order_id in order_ids:
+                    raise AuthoritativeSurfaceUnavailable("open_orders", "invalid_kucoin_order_id")
+                order_ids.add(order_id)
             open_orders.extend(fetched)
             if len(fetched) < page_size:
-                break
-            if len(open_orders) >= self.MAX_OPEN_ORDERS:
-                break
-            current_page += 1
-        return open_orders
+                return open_orders
+        raise AuthoritativeSurfaceUnavailable("open_orders", "kucoin_pagination_limit_exceeded")
 
     def _normalize_open_orders(self, fetched: list) -> list:
         for order in fetched:
@@ -386,10 +384,16 @@ class KucoinBot(CCXTBot):
 
     def _get_balance(self, fetched: dict) -> float:
         """KuCoin uses marginBalance in info.data."""
-        return float(fetched["info"]["data"]["marginBalance"])
+        try:
+            value = fetched["info"]["data"]["marginBalance"]
+            balance = float(value)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise AuthoritativeSurfaceUnavailable("balance", "invalid_kucoin_margin_balance") from None
+        if isinstance(value, bool) or not math.isfinite(balance):
+            raise AuthoritativeSurfaceUnavailable("balance", "invalid_kucoin_margin_balance")
+        return balance
 
     async def _finalize_exchange_ideal_orders(self, ideal_orders, *, market_prices=None):
-        # KuCoin enforces a 150 open-order cap; keep only the closest price targets.
         if market_prices is None:
             market_prices = await self._get_live_last_prices(
                 ideal_orders.keys(),
@@ -397,23 +401,7 @@ class KucoinBot(CCXTBot):
                 context="kucoin_order_cap_sort",
                 allow_completed_candle_fallback=True,
             )
-        flattened = []
-        for symbol, orders in ideal_orders.items():
-            if not orders:
-                continue
-            market_price = market_prices[symbol]
-            for order in orders:
-                price_diff = calc_order_price_gap_fraction(order["side"], order["price"], market_price)
-                flattened.append((price_diff, symbol, order))
-        limit = getattr(self, "MAX_OPEN_ORDERS", 150)
-        flattened.sort(key=lambda x: x[0])
-        trimmed = flattened[:limit] if limit and limit > 0 else flattened
-        filtered: dict[str, list] = {symbol: [] for symbol in self.active_symbols}
-        for _, symbol, order in trimmed:
-            filtered.setdefault(symbol, []).append(order)
-        for symbol in ideal_orders:
-            filtered.setdefault(symbol, ideal_orders[symbol])
-        return filtered
+        return trim_to_order_cap(ideal_orders, market_prices, self.active_symbols, getattr(self, "MAX_OPEN_ORDERS", 150))
 
     async def fetch_fills(self, start_time=None, end_time=None, limit=None):
         if start_time is None:
@@ -650,80 +638,36 @@ class KucoinBot(CCXTBot):
             raise
 
     async def update_exchange_config_by_symbols(self, symbols):
-        coros_to_call = []
         for symbol in symbols:
             log_symbol = symbol_to_coin(symbol, verbose=False) or symbol
+            margin_mode = self._get_margin_mode_for_symbol(symbol)
+            leverage = self._calc_leverage_for_symbol(symbol)
             try:
-                margin_mode = self._get_margin_mode_for_symbol(symbol)
-                params = {
-                    "marginMode": margin_mode,
-                    "symbol": symbol,
-                }
-                coros_to_call.append(
-                    (
-                        symbol,
-                        "set_margin_mode",
-                        asyncio.create_task(self.cca.set_margin_mode(**params)),
-                    )
-                )
+                response = await self.cca.set_margin_mode(marginMode=margin_mode, symbol=symbol)
+                margin_result = format_exchange_config_response(response)
+            except MarginModeAlreadySet:
+                margin_result = "ok (unchanged)"
             except Exception as e:
                 logging.warning(
-                    "[config] %s set_margin_mode task creation failed | %s",
+                    "[config] %s set_margin_mode failed | %s",
                     log_symbol,
                     self._format_exchange_config_error(e),
                 )
-        for symbol, task_name, task in coros_to_call:
-            log_symbol = symbol_to_coin(symbol, verbose=False) or symbol
-            res = None
-            to_print = ""
-            try:
-                res = await task
-                to_print += f"{task_name}={format_exchange_config_response(res)}"
-            except Exception as e:
-                logging.warning(
-                    "[config] %s %s failed | %s",
-                    log_symbol,
-                    task_name,
-                    self._format_exchange_config_error(e),
-                )
-            if to_print:
-                logging.info(f"{log_symbol}: {to_print}")
-
-        coros_to_call = []
-        for symbol in symbols:
-            log_symbol = symbol_to_coin(symbol, verbose=False) or symbol
-            try:
-                margin_mode = self._get_margin_mode_for_symbol(symbol)
-                leverage = self._calc_leverage_for_symbol(symbol)
-                params = {
-                    "leverage": leverage,
-                    "symbol": symbol,
-                    "params": {"marginMode": margin_mode},
-                }
-                coros_to_call.append(
-                    (symbol, "set_leverage", asyncio.create_task(self.cca.set_leverage(**params)))
-                )
-            except ValueError:
                 raise
-            except Exception as e:
-                logging.warning(
-                    "[config] %s set_leverage task creation failed | %s",
-                    log_symbol,
-                    self._format_exchange_config_error(e),
-                )
-        for symbol, task_name, task in coros_to_call:
-            log_symbol = symbol_to_coin(symbol, verbose=False) or symbol
-            res = None
-            to_print = ""
             try:
-                res = await task
-                to_print += f"{task_name}={format_exchange_config_response(res)}"
+                response = await self.cca.set_leverage(
+                    leverage=leverage, symbol=symbol, params={"marginMode": margin_mode}
+                )
             except Exception as e:
                 logging.warning(
-                    "[config] %s %s failed | %s",
+                    "[config] %s set_leverage failed | %s",
                     log_symbol,
-                    task_name,
                     self._format_exchange_config_error(e),
                 )
-            if to_print:
-                logging.info(f"{log_symbol}: {to_print}")
+                raise
+            logging.info(
+                "%s: set_margin_mode=%s set_leverage=%s",
+                log_symbol,
+                margin_result,
+                format_exchange_config_response(response),
+            )

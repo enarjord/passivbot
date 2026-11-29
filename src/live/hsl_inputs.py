@@ -113,6 +113,8 @@ def capture_fills(
         if not _identified(event.id) or timestamp is None or timestamp == 0:
             reasons.add("unidentified_or_undated_fill")
             continue
+        if len(getattr(event, "source_ids", ())) > 1:
+            reasons.add("aggregate_fill_sequence_unavailable")
         quantity = _number(event.qty)
         if (
             event.side not in ("buy", "sell")

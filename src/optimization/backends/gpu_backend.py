@@ -100,7 +100,7 @@ class _Search:
         self._preparation_lifetime = preparation_lifetime
         self._preparation_device = preparation_device
         self._preparation_workers = None
-        self._largest_preparation_window = 0
+        self._preparation_cooldown = 0
         self._progress = OptimizerProgress(lambda: dict(
             gen=self.state["algorithm"].n_iter or 0,
             completed=self.state["completed"], screened=self.state["screened"],
@@ -205,10 +205,10 @@ class _Search:
         # Recheck live headroom against the new width before a pool can reuse it.
         available_rows = min(self.session.max_candidates, pending_count)
         device = self._preparation_device
+        from optimization import native_planner_capacity as capacity
+
         workers = self._preparation_workers
         if workers is not None:
-            from optimization import native_planner_capacity as capacity
-
             if workers.pending_count:
                 raise RuntimeError("GPU optimizer CPU preparation left pending rows across cohorts")
             if device == "cuda":
@@ -219,19 +219,23 @@ class _Search:
             if not pool_fits(parent_bytes=parent_bytes, workers=workers.worker_count):
                 self._preparation_lifetime.close()
                 self._preparation_workers = None
-                self._preparation_lifetime = None
+                self._preparation_cooldown = 1
                 logging.info("%s max CPU preparation | retiring workers under host pressure, continuing serially",
                              "CUDA" if device == "cuda" else "Metal")
                 return None
         if available_rows < 2:
             return None
-        if self._preparation_workers is None and available_rows > self._largest_preparation_window:
-            self._largest_preparation_window = available_rows
+        if self._preparation_workers is None:
+            if self._preparation_cooldown:
+                self._preparation_cooldown -= 1
+                return None
             self._preparation_workers = _open_preparation_workers(
                 self.registry.planner, self._preparation_lifetime,
                 device=device, available_rows=available_rows, interrupt_check=self.interrupt_check,
                 prepare_record_sources=getattr(self, "_reuse_record_configs", False),
             )
+            if self._preparation_workers is None and available_rows >= capacity.minimum_parallel_window(device):
+                self._preparation_cooldown = 1
         workers = self._preparation_workers
         return workers if workers is not None and available_rows >= workers.worker_count else None
 
@@ -324,6 +328,8 @@ class _Search:
                     if plan.candidate_id != candidate_id:
                         raise RuntimeError("Parallel CPU preparation changed native candidate order")
                     self.state["sequence"] += 1
+                if self._reuse_record_configs:
+                    plan = plan.for_recording()
                 if plan.prefilter_payload is not None:
                     with diagnostics.measure("consume"):
                         self.apply_terminal(index, plan.prefilter_payload,
@@ -332,7 +338,7 @@ class _Search:
                         break
                     continue
                 with diagnostics.measure("prepare"):
-                    self.session.admit(replace(plan, record_config=None, record_source=None))
+                    self.session.admit(replace(plan, record_config=None, record_source=None, record_policy=None))
                 self._pending[candidate_id] = index
                 if self._reuse_record_configs and (plan.record_config is not None or type(plan.record_source) is _RecordEnvelope):
                     self._record_configs[candidate_id] = (plan.vector, plan.record_config, plan.record_source)

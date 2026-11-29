@@ -11,6 +11,7 @@ from exchanges.bybit import BybitBot
 from exchanges.gateio import GateIOBot
 from exchanges.hyperliquid import HyperliquidBot
 from exchanges.okx import OKXBot
+from live.state_refresh import AuthoritativeSurfaceUnavailable
 from passivbot import custom_id_has_explicit_passivbot_marker, custom_id_to_snake
 from passivbot_exceptions import FatalBotException
 from pure_funcs import determine_pos_side_ccxt
@@ -634,7 +635,7 @@ def test_bitget_uta_balance_rejects_missing_account_equity_fields():
     bot.is_uta = True
     bot.quote = "USDT"
 
-    with pytest.raises(ValueError, match="account equity/upnl"):
+    with pytest.raises(AuthoritativeSurfaceUnavailable, match="invalid_bitget_accountEquity"):
         bot._get_balance(
             {
                 "data": {

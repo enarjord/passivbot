@@ -133,7 +133,7 @@ def _stamp_account(bot: _Bot) -> PlanningSnapshot:
         ("one_way_opposite_side_resting", False),
         ("one_way_opposing_close_candidate", False),
         ("venue_one_way", False),
-        ("other_connector", False),
+        ("other_connector", True),
     ],
 )
 def test_bitunix_churn_allowance_for_sole_uncovered_close(state, exempt):
@@ -194,6 +194,7 @@ def test_bitunix_churn_allowance_for_sole_uncovered_close(state, exempt):
         "confirmed_empty": "uncovered_close_exempt",
         "opposite_side_resting": "uncovered_close_exempt",
         "one_way_empty": "uncovered_close_exempt",
+        "other_connector": "uncovered_close_exempt",
         "missing_market_distance": "market_distance_unavailable",
     }.get(state, "allowance_exhausted")
     assert close["_churn_gate_reason"] == expected_reason

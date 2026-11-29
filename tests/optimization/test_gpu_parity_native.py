@@ -145,3 +145,25 @@ def test_real_native_parity_cli_returns_comparison_and_engine_identity(capsys, c
     assert report["rust_source_fingerprint"]
     assert report["feasibility"]["passed"]
     assert all(report["metrics"][name]["cpu"] is not None for name in gpu_parity.DEFAULT_METRICS)
+
+
+@pytest.mark.parametrize("cpu_flag,status", [(True, "mismatch"), (0, "comparison_incomplete")])
+def test_liquidation_difference_fails_even_without_diagnostics(monkeypatch, cpu_flag, status):
+    torch = pytest.importorskip("torch")
+    if not (torch.backends.mps.is_available() or torch.cuda.is_available()):
+        pytest.skip("native replay device required")
+    import backtest
+
+    execute = backtest.execute_backtest
+
+    def changed_flag(*args):
+        fills, equities, analysis = execute(*args)
+        return fills, equities, dict(analysis, liquidated=cpu_flag)
+
+    monkeypatch.setattr(backtest, "execute_backtest", changed_flag)
+    metric = "gross_turnover_ratio_per_day"
+    report = gpu_parity.run_comparison(fixture(), "binance", [metric],
+                                       gpu_parity.DEFAULT_TOLERANCES)
+    assert report["metrics"][metric]["status"] == "match"
+    assert report["liquidation"] == {"cpu": cpu_flag, "gpu": False}
+    assert not report["passed"] and report["status"] == status
