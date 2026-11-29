@@ -193,6 +193,8 @@ def _prepare_worker(connection):
             candidate_id, vector, scenarios = job
             try:
                 plan = planner.prepare(candidate_id, vector, scenarios=scenarios)
+                if cleaner is not None:
+                    plan = plan.for_recording()
                 payload = _serialize_worker_plan(
                     plan,
                     cleaner,

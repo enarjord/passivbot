@@ -178,15 +178,7 @@ An optional report-save failure also returns 2 and writes a diagnostic to stderr
 the completed comparison is preserved on stdout.
 
 Reports include an input/config digest, Python and Rust source fingerprints, per-metric
-values/errors/policies, feasibility checks and separate CPU, GPU preparation and cold
-execution timings. These timings describe a diagnostic single-request run, not optimizer
-throughput. `--diagnostics` additionally requests CPU fills and reports a bounded CPU
-fill/state summary and raw GPU scalar summaries; it changes the CPU collection path
-and is not a warm performance benchmark.
-
-GPU replay construction and resource cleanup run on the service's owning worker via a
-registered factory. Preparation timing is measured during that construction and excluded
-from cold execution timing. Diagnostic hooks are restored before replay disposal.
+values/errors/policies, feasibility checks and diagnostic single-request timings.
 
 For native service comparisons, `gpu_cold` includes worker preparation and simulation;
 `gpu_prepare` is null because that timing is not exposed by the service boundary. CPU

@@ -311,11 +311,15 @@ def _raw_side_universe_sources_view(bot, field):
 def get_side_universe_sources(config, field, default=None):
     if field not in COIN_SOURCE_FIELDS:
         raise KeyError(field)
-    result = {}
     from .bot_inheritance import reconciled_bot_policy
 
     policy = reconciled_bot_policy(config)
     bot = policy.source_view() if policy is not None else config.get("bot", {})
+    return _side_universe_sources(config, field, bot, policy) or default
+
+
+def _side_universe_sources(config, field, bot, policy):
+    result = {}
     # Reconciliation already checked the live prepared wrappers against this
     # authored snapshot; keep wrapper identity when those sources still match.
     shared = _shared_universe_source_view(bot, policy, field)
@@ -334,7 +338,7 @@ def get_side_universe_sources(config, field, default=None):
             result[side] = deepcopy(shared)
         else:
             result[side] = [] if field == "ignored_coins" and sources[side] is None else deepcopy(sources[side])
-    return result if result else default
+    return result
 
 
 def get_authored_side_universe_sources(config, field, default=None):
@@ -745,9 +749,12 @@ def runtime_universe_snapshot(config, *, available_coins=None, available_exchang
     during candidate replay. The source policy remains separate for identity and
     reloadable results. Only an explicit all sentinel can use prepared columns.
     """
+    from .bot_inheritance import reconciled_bot_policy
+    policy = reconciled_bot_policy(config)
+    bot = policy.source_view() if policy is not None else config.get("bot", {})
     snapshot = []
     for field in ("approved_coins", "ignored_coins"):
-        values = require_side_universe_sources(config, field)
+        values = _side_universe_sources(config, field, bot, policy)
         for side in ("long", "short"):
             value = values[side]
             if field == "approved_coins" and (value == "all" or value == ["all"]):

@@ -89,6 +89,9 @@ def test_prepared_record_matches_rebuilt_effective_candidate(monkeypatch, policy
             kwargs["build_config_fn"] = forbidden
             actual = build_pymoo_record_entry(**kwargs, prepared_config=plan.record_config)
             assert actual == expected
+            recording = plan.for_recording()
+            assert build_pymoo_record_entry(**kwargs, prepared_config=recording.record_config) == expected
+            assert recording.record_policy is None
             assert plan.record_config == before
             if policy == "anchor":
                 actual["provenance"]["optimizer_anchor"]["tunable_keys"].append("changed")

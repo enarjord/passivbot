@@ -4224,6 +4224,8 @@ async def main():
             timestamps=timestamps_dict,
             scenario_contexts=scenario_contexts,
         )
+        if is_gpu:
+            config["_optimizer_gpu_vendor"] = gpu_target_vendor
         config[CONTRACT_CACHE_KEY] = build_evaluation_contract(config)
         starting_config_iter = iter_starting_configs
         if preselected_starting_configs is not None:

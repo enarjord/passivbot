@@ -5,13 +5,14 @@ policies and exact-last scenario overrides are materialized by the existing CPU
 helpers before the transport adapter encodes effective scalar values.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import math
 import sys
 from types import MappingProxyType
 
+from config.bot_inheritance import BotPolicy, reconciled_bot_policy
 from config.gpu import GPU_TUNING_DEFAULT, resolve_gpu_tuning_mode
 from config.param_paths import iter_optimizer_key_paths
 from config.strategy_spec import get_strategy_param_keys, get_strategy_spec, get_supported_strategy_kinds
@@ -103,28 +104,6 @@ def _static_contract(config):
     # optimizer's saved suite recipe or its candidate-dependent derived patches.
     for key in ("scenarios", "suite_enabled", "suite_reducers", "cache_dir", "base_dir"):
         result["backtest"].pop(key, None)
-    kind = config['bot']["portfolio"]['strategy_kind']
-    dynamic_bound_keys = ["realized_loss_memory_ema_span_minutes", "loss_gate_max_drawdown_fraction"]
-    for side in ("long", "short"):
-        for key in get_strategy_param_keys(kind):
-            _remove_path(result, ("bot", side, "strategy", kind, *key.split(".")))
-        dynamic_keys = (
-            "n_positions", "total_wallet_exposure_limit_ratio", "risk_entry_cooldown_minutes",
-            "risk_we_excess_allowance_fraction", "risk_twel_enforcer_threshold_ratio", "risk_wel_enforcer_threshold_ratio",
-            "forager_volume_ema_span_minutes", "forager_log_range_ema_span_minutes",
-            "rms_directionality_ema_span_minutes", "entry_cooldown_min_duration_minutes", "entry_cooldown_max_duration_minutes",
-            "entry_cooldown_weights_minutes_exposure_ratio", "entry_cooldown_weights_minutes_adverse_directionality",
-            "unstuck_ema_distance_fraction", "unstuck_loss_allowance_fraction", "unstuck_exposure_trigger_ratio",
-            "unstuck_ema_span_0_minutes", "unstuck_ema_span_1_minutes", "hsl_drawdown_threshold_fraction", "hsl_memory_ema_span_minutes", "hsl_drawdown_fraction_ema_span_minutes",
-            "hsl_cooldown_minutes_after_red",
-            *(f"forager_score_weights_{name}" for name in ("volume", "ema_readiness", "log_range", "rms_directionality")),
-        )
-        dynamic_bound_keys.extend(f"{side}_{key}" for key in dynamic_keys)
-    for _, path in iter_optimizer_key_paths(config, dynamic_bound_keys):
-        if path is not None:
-            _remove_path(result, path)
-    for key in ("drawdown_threshold_fraction", "memory_ema_span_minutes", "drawdown_fraction_ema_span_minutes", "cooldown_after_red_minutes"):
-        _remove_path(result, ("bot", "portfolio", "risk", "hsl", key))
     for path in _request_owned_paths(config):
         _remove_path(result, path)
     from config.inherited_bounds import get_bound_plan
@@ -344,6 +323,16 @@ class CandidatePlan:
     prefilter_payload: dict | None = None
     record_config: dict | None = None
     record_source: object | None = None
+    record_policy: BotPolicy | None = None
+
+    def for_recording(self):
+        """Project candidate pins when the execution owner hands off its private plan."""
+        if self.record_policy is None:
+            return self
+        config = {key: value for key, value in self.record_config.items()
+                  if key not in {"_raw", "_raw_effective", "_transform_log"}}
+        config["bot"] = self.record_policy.candidate_view()
+        return replace(self, record_config=config, record_policy=None)
 
     def collector(self, scorer):
         return CandidateEvaluation(self.candidate_id, self.vector, self.slots, scorer, stage=self.stage)
@@ -419,6 +408,7 @@ class NativeCandidatePlanner:
         stage = "full" if selected == set(configs) else "screening"
         requests, slots, identity = [], [], []
         policy = self.base.config["optimize"].get("prefilter")
+        scenario_policies = {}
         probe_configs = {}
         for index, (pair, variants) in enumerate(self._variants.items()):
             scenario, exchange = pair
@@ -431,8 +421,11 @@ class NativeCandidatePlanner:
             if binding is None:
                 raise ValueError(f"candidate changes dataset-owned execution inputs for scenario {scenario!r}; "
                                  "prepare a compatible dataset before submitting it")
+            if scenario not in scenario_policies:
+                scenario_policies[scenario] = reconciled_bot_policy(effective)
             parameters = prepare_candidate_parameters(
                 effective, json.loads(binding.dataset.markets_json), binding.dataset.exchange,
+                _resolved_policy=scenario_policies[scenario],
             )
             if prefilter_enabled(policy):
                 probe_configs.setdefault(scenario, []).append(prefilter_config_for_exchange(
@@ -445,8 +438,12 @@ class NativeCandidatePlanner:
                 slots.append(slot)
                 requests.append(BacktestRequest(slot.request_id, slot.dataset_id, MappingProxyType(parameters)))
         key = hashlib.sha256(json.dumps(identity, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        record_policy = None
+        if stage == "full" or prefilter_enabled(policy):
+            record_policy = reconciled_bot_policy(config) if self.scorer.suite else scenario_policies["base"]
         plan = CandidatePlan(candidate_id, tuple(values), key, stage, tuple(requests), tuple(slots),
-                             record_config=config if stage == "full" else None)
+                             record_config=config if stage == "full" else None,
+                             record_policy=record_policy if stage == "full" else None)
         # Validate the selected stage and requested metric surface before device work.
         plan.collector(self.scorer)
         if prefilter_enabled(policy):
@@ -456,7 +453,7 @@ class NativeCandidatePlanner:
                                                  suite=self.scorer.suite,
                                                  scenario_labels=tuple(configs) if self.scorer.suite else ())
                 plan = CandidatePlan(candidate_id, tuple(values), key, stage,
-                                     tuple(requests), tuple(slots), payload, config)
+                                     tuple(requests), tuple(slots), payload, config, record_policy=record_policy)
         return plan
 
 

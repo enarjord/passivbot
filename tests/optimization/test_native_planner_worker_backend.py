@@ -106,7 +106,7 @@ def test_existing_worker_pool_is_reused_and_tiny_tail_stays_serial(monkeypatch):
     search._preparation_lifetime = object()
     search._preparation_device = "cuda"
     search._preparation_workers = None
-    search._largest_preparation_window = 0
+    search._preparation_cooldown = 0
     search.session = SimpleNamespace(max_candidates=12)
     search.registry = SimpleNamespace(planner=SimpleNamespace(bindings=()))
     search.interrupt_check = lambda: None
@@ -134,7 +134,7 @@ def test_existing_worker_pool_retires_before_next_cohort_on_host_pressure(monkey
     search = object.__new__(gpu_backend._Search)
     search._preparation_workers = None
     search._preparation_device = "cuda"
-    search._largest_preparation_window = 0
+    search._preparation_cooldown = 0
     search.session = SimpleNamespace(max_candidates=128)
     planner = object()
     search.registry = SimpleNamespace(planner=planner)
@@ -173,6 +173,14 @@ def test_existing_worker_pool_retires_before_next_cohort_on_host_pressure(monkey
     assert search._workers_for_window(128) is None
     assert search._preparation_workers is None
     assert phases == ["open", ("estimate", 128), ("estimate", 512), "retired"]
+    assert search._workers_for_window(128) is pool
+
+    search._preparation_workers = None
+    answers = iter([None, pool])
+    monkeypatch.setattr(gpu_backend, "_open_preparation_workers", lambda *a, **kw: next(answers))
+    assert search._workers_for_window(128) is None
+    assert search._workers_for_window(128) is None
+    assert search._workers_for_window(128) is pool
 
 
 def test_cuda_worker_startup_is_interruptible_before_admission(monkeypatch, tmp_path, file_backed_planner):
