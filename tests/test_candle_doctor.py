@@ -153,3 +153,28 @@ def test_realign_tail_updates_final_ts_with_invalid_shards(tmp_path, tail_date_m
         "last_final_ts": day + 60_000,
         "inception_ts": day,
     }
+
+
+@pytest.mark.parametrize("keep_older_shard", [True, False], ids=["older-shard", "empty-cache"])
+def test_fix_recomputes_final_ts_after_deleting_realigned_tail(tmp_path, keep_older_shard):
+    tail = _shard_path(tmp_path)
+    older = tail.with_name("2024-12-31.npy")
+    day = 1_735_689_600_000
+    old_final = day + 60_500
+    older_max = day - 60_000
+    np.save(tail, np.array([(old_final, 10, 10, 10, np.nan, 1)], dtype=candle_doctor.CANDLE_DTYPE))
+    shards = {tail.stem: {"path": str(tail), "max_ts": old_final}}
+    if keep_older_shard:
+        candles = np.array([(older_max, 10, 10, 10, 10, 1)], dtype=candle_doctor.CANDLE_DTYPE)
+        np.save(older, candles)
+        shards[older.stem] = candle_doctor._shard_metadata(str(older), candles)
+    index = tail.with_name("index.json")
+    index.write_text(json.dumps({"shards": shards, "meta": {"last_final_ts": old_final}}))
+
+    assert candle_doctor.main(["--cache-dir", str(tmp_path), "--fix", "--json"]) == 0
+
+    repaired = json.loads(index.read_text())
+    assert not tail.exists()
+    assert tail.stem not in repaired["shards"]
+    assert older.exists() == keep_older_shard
+    assert repaired["meta"]["last_final_ts"] == (older_max if keep_older_shard else 0)

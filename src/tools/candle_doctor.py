@@ -315,7 +315,8 @@ def scan_symbol(
     shards_meta = index.setdefault("shards", {})
     meta = index.get("meta")
     last_final_ts = meta.get("last_final_ts") if isinstance(meta, dict) else None
-    realigned_final_ts = None
+    recompute_final_ts = False
+    realigned_maxima = {}
     verified_max_ts = 0
     orphan_keys = shards_meta.keys() - npy_files.keys()
     if orphan_keys:
@@ -404,8 +405,8 @@ def scan_symbol(
                 previous_max_ts = int(arr["ts"].max())
                 arr = fix_timestamp_alignment(npy_path, arr)
                 if previous_max_ts == last_final_ts and previous_max_ts % ONE_MIN_MS != 0:
-                    realigned_max_ts = int(arr["ts"].max())
-                    realigned_final_ts = max(realigned_final_ts or 0, realigned_max_ts)
+                    recompute_final_ts = True
+                    realigned_maxima[date_key] = int(arr["ts"].max())
                 issue.fixed = True
                 index_modified = True
             issues.append(issue)
@@ -465,6 +466,7 @@ def scan_symbol(
 
         if do_fix and has_nan_inf:
             delete_shard(npy_path, index, date_key)
+            realigned_maxima.pop(date_key, None)
             index_modified = True
             # Mark all NaN/Inf issues as fixed
             for iss in issues:
@@ -552,8 +554,8 @@ def scan_symbol(
     if do_fix and index_modified:
         # Recompute the tail when alignment changed the shard that supplied it.
         # History-start metadata can describe candles outside these shards.
-        if realigned_final_ts is not None:
-            meta["last_final_ts"] = max(realigned_final_ts, verified_max_ts)
+        if recompute_final_ts:
+            meta["last_final_ts"] = max(verified_max_ts, max(realigned_maxima.values(), default=0))
         _atomic_save_json(index_path, index)
 
     return issues, shards_scanned
