@@ -6254,7 +6254,7 @@ class FillEventsManager:
             gaps = FillEventCache._gaps_after_clear(gaps, *repaired_range)
         for gap in gaps:
             if not self._known_gap_confirmed_legitimate(gap):
-                covered_start = max(covered_start, int(gap["end_ts"]) + 1)
+                covered_start = max(covered_start, int(gap["end_ts"]))
         return covered_start
 
     def get_coverage_status(

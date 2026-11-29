@@ -9463,7 +9463,7 @@ async def test_hyperliquid_partial_gap_repair_only_proves_structurally_traversed
     )
     await manager.ensure_loaded()
     checkpoint = manager.cache.load_metadata()["last_refresh_ms"]
-    retry = dict(start_ms=opening_ms - 1, end_ms=opening_ms + 100, mark_refreshed=False)
+    retry = dict(start_ms=opening_ms, end_ms=opening_ms + 100, mark_refreshed=False)
     await manager.refresh(**retry, degraded_pnl_aux_range=(day, opening_ms))
     assert manager.get_events()[-1].pprice == 104
     assert manager.cache.get_known_gaps()[0]["end_ts"] == opening_ms + 100
@@ -9472,7 +9472,8 @@ async def test_hyperliquid_partial_gap_repair_only_proves_structurally_traversed
     assert manager.get_events()[-1].pprice == 112
     assert manager.cache.load()[-1].pprice == 112
     assert manager.cache.load_metadata()["last_refresh_ms"] == checkpoint
-    assert manager.cache.get_known_gaps()[0]["end_ts"] == opening_ms - 1
+    assert manager.cache.get_known_gaps()[0]["end_ts"] == opening_ms
+    assert manager.get_coverage_status(start_ms=opening_ms)["ready"]
     assert not manager.get_coverage_status(start_ms=day)["ready"]
 
 
@@ -9555,9 +9556,9 @@ def test_hyperliquid_raw_flat_basis_coverage_starts_after_unresolved_gap():
         }
     )
 
-    assert manager._hyperliquid_flat_replay_start_ms() == 1_501
-    assert manager._hyperliquid_flat_replay_start_ms(repaired_range=(1_300, 1_500)) == 1_301
-    assert manager._hyperliquid_flat_replay_start_ms(repaired_range=(1_200, 1_400)) == 1_501
+    assert manager._hyperliquid_flat_replay_start_ms() == 1_500
+    assert manager._hyperliquid_flat_replay_start_ms(repaired_range=(1_300, 1_500)) == 1_300
+    assert manager._hyperliquid_flat_replay_start_ms(repaired_range=(1_200, 1_400)) == 1_500
 
 
 def test_expand_hyperliquid_coalesced_event_restores_component_boundaries():

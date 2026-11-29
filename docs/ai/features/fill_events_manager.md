@@ -192,8 +192,8 @@ metadata, and refresh checkpoints still run. Restart or loss of the proof requir
 before reuse.
 
 A completed Hyperliquid lookback or structural gap repair supplies coverage for its own replay.
-The usable suffix begins at the covered start or immediately after the latest unresolved gap,
-whichever is later. Persist affected days, including later cached fills, before committing
+Unresolved gaps are half-open intervals `[start_ts, end_ts)`. The usable suffix begins at the
+later of the covered start and the latest unresolved gap’s `end_ts`. Persist affected days, including later cached fills, before committing
 coverage and publishing the normalized tape. If publication fails, synchronous readers keep
 the previous tape. The next load reconstructs durable rows using committed coverage.
 
