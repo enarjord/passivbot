@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Tighten fill-history coverage checks and preserve individual Bybit executions and their first-ingestion provenance for risk accounting.
+  Retry OKX rate limits per page and reject contradictory KuCoin reduce-only cache evidence.
 - Retry unfinished monitor rows after append, including split UTF-8 characters. Preserve row
   boundaries on relay startup and resume rotated event and history files from the beginning even
   when the filesystem reuses an inode. The publisher recreates current files before compression.
