@@ -1,8 +1,8 @@
 # HSL cooldown contract
 
-The sole HSL engine uses the last episode's terminal drawdown and the current flat
-scope to reconstruct cooldown. Renewed exposure clears cooldown. Retained history
-and cooldown both expire at the configured lookback boundary.
+Flattening a RED-qualified episode fixes its cooldown deadline at the flatten
+timestamp plus the configured duration. Routine history pruning and later flat
+observations preserve that deadline. Renewed exposure clears cooldown.
 
 See [HSL episode lifecycle](equity_hard_stop_loss.md) and the
 [canonical feature contract](ai/features/equity_hard_stop_loss.md). The retired

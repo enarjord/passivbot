@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Value BTC collateral at the last completed quote for backtest fills, index coin HSL scopes, and align live and GPU cooldown rounding with Rust. Recursive GPU closes retain proven venue ticks. GPU parity checks now compare liquidation outcomes and optimizer benchmarks apply singleton limit reducers.
+
 - When Hyperliquid candidates exceed the create batch cap, prioritize admitted limit
   closes for confirmed uncovered positions after risk-critical orders. The realized-loss
   gate preserves native allocation ordering. Capacity events explain deferred ordinary closes.

@@ -7,6 +7,13 @@ import re
 
 from .shared_bot import canonicalize_shared_bot_side
 
+
+def minutes_to_ms_half_up(minutes):
+    """Round a finite nonnegative duration as Rust f64::round does."""
+    fraction, whole = math.modf(minutes * 60_000.0)
+    return int(whole) + (fraction >= 0.5)
+
+
 REMOVED_FIELDS = frozenset(
     {"tier_ratios", "orange_tier_mode", "no_restart_drawdown_threshold"}
 )
