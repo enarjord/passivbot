@@ -5,6 +5,15 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Protect Pareto inputs and existing market-cap lists during tool failures, keep
+  the requested number of valid Pareto members during pruning, and rank dashboard
+  results by their configured metric goals. Verify prepared HLCV manifests and
+  historical shard hashes, and rebuild candle index metadata during repair while
+  preserving valid shard paths and recalculating the final timestamp when repair
+  realigns and deletes its source shard. Route fill refresh and futures balance lookups to
+  the correct account APIs, cancel active fill refreshes on dashboard shutdown,
+  and fix direct and source-module tool launches. Legacy candle padding
+  now requires `--apply`, and legacy Pareto metrics require replay.
 - Back off repeated OHLCV transport failures and Bitunix candle WebSocket reconnects. Reject malformed
   REST candles, honor native candle corrections and 1m RAM retention, preserve historical request
   coverage through cache pruning, and scope synthetic gap tradeability to eligible Hyperliquid
