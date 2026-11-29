@@ -26,6 +26,20 @@ for a missing top-of-book quote, or mark/index price for a last trade.
 
 Primary reference: [KuCoin futures all tickers](https://www.kucoin.com/docs-new/rest/futures-trading/market-data/get-all-tickers).
 
+## Open orders, wallet input, and symbol setup
+
+Read the Futures open-order list through a short or empty page. The create cap applies to
+new ideal orders. The authoritative snapshot is unavailable if paging reaches its safety
+limit without completion or returns missing or duplicate order IDs. The balance snapshot
+requires a finite native `marginBalance`.
+
+Set margin mode before leverage. Proceed to leverage setup after the margin-mode call returns
+successfully. Propagate unexpected margin and leverage failures so the symbol stays eligible for
+configuration retry.
+
+The shared CCXT 1m fetch helper advances by one minute beyond the newest returned candle on
+each full page and raises if the cursor stalls or the page cap is reached without completion.
+
 ## First-candle market-age discovery
 
 KuCoin rejects `from=1`. Request daily candles from a valid millisecond timestamp

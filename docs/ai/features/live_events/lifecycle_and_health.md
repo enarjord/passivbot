@@ -45,6 +45,12 @@ When account facts invalidate ordinary preparation or reconciliation, the diagno
 `changed_account_facts`. Its labels identify positions, account generation, open orders,
 strategy balance, or required fills. The event carries the labels without account values.
 
+Each explicit ordinary attempt discard emits a bounded `planning.unavailable` record, including
+when two attempts fail the same check within 15 seconds. Recurring staged readiness observations
+retain the 15-second same-key throttle. Additional discard records within that throttle use
+`operator_visible=false` to preserve console and text cadence. If an expiry retry succeeds,
+the initial guard rejection is recorded in `cycle.completed.ordinary_admission`.
+
 ## Live Read Progress And Failures
 
 An HSL freshness loss without RED, unavailable account inputs, unavailable scopes, or
@@ -172,11 +178,12 @@ receipt rows reports `age_ms`, a `clock_status` of `fresh`, `stale`, or `invalid
 confirmation is pending. Invalid clocks have a null age. These bounded observations use the guard's
 timestamp and expose only counts, clocks, and classifications.
 
-For the HSL owner, `ordinary_executed` records whether an ordinary plan passed account admission
-and returned from the execution path during that completed pass, matching the owner's existing
-return flag. It includes accepted empty or sub-millisecond executions whose integer timing can be
-zero. Absent or rejected plans report false. This is not exchange acknowledgement or proof of
-successful writes; other owners omit this optional field unless explicitly supplied.
+The `hsl` owner label identifies the shared execution loop, including when HSL protection is
+disabled. For this owner, `ordinary_executed` records whether an ordinary plan passed account
+admission and returned from the execution path during that completed pass. It includes accepted
+empty or sub-millisecond executions whose integer timing can be zero. Absent or rejected plans
+report false. Use exchange acknowledgement events to verify successful writes. Other owners omit
+this optional field unless explicitly supplied.
 
 `candle.websocket_status` retains individual CCXT receive failures and observed recovery/retirement. Console coalescing is confined to receive-stage network errors; ingestion/programming failures retain their scoped warnings. Receive recovery is recorded before downstream ingestion. Durable terminal observations survive console overflow; watcher generation ownership prevents an old retirement from clearing a replacement receive failure. Recovery covers observed failed subscriptions, not venue connectivity or REST readiness, and overflow is labeled partial. No reconnect, fallback or trading policy depends on presentation state. Candle `scope=warmup_cache` summaries describe cache windows; held close coverage and trailing input waits describe current trading impact.
 

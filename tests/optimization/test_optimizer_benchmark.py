@@ -1012,3 +1012,14 @@ def test_benchmark_reports_missing_or_stale_metric_definition_as_unavailable():
         assert "unavailable_cpu" in comparison["metrics"][metric]["status"]
         old = {"status": "completed", "samples": [{"results": [{"metrics": source}]}]}
         assert ranking_assessment(old, old)["status"] == "unassessed"
+
+
+def test_singleton_std_limit_compares_zero_on_both_backends():
+    metric = "cagr_fraction_strategy_equity"
+    checks = [dict(metric=metric, metric_key=f"{metric}_std", mode="greater_than",
+                   bound=.2, penalty_weight=1)]
+    comparison = numerical_comparison(result(.1), result(.3), [metric],
+                                      {metric: dict(absolute=1, relative=0)}, checks)
+    limit = comparison["rows"][0]["limits"][0]
+    assert comparison["status"] == "passed"
+    assert limit["reference_violation"] == limit["observed_violation"] == 0

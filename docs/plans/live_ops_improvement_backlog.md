@@ -191,7 +191,7 @@ Related detailed plans:
    commands need explicit `PATH`/`VIRTUAL_ENV` for `maturin develop --release`.
 
    Formalize the repeated VPS smoke routine: pull a branch, stop configured
-   bots, measure shutdown time per bot, reload from `/root/bots_vps5.yaml`,
+   bots, measure shutdown time per bot, reload from `/path/to/bots.yaml`,
    wait, then summarize process liveness, git head, recent hard errors, monitor
    event counts, startup timings, and resource usage. This should be safe,
    explicit, and produce a reviewable smoke report.

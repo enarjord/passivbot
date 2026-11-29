@@ -44,9 +44,11 @@ kernel void ema_close_quantity_probe(
     }
     JointPortfolioAccount account = init_joint_portfolio_account(cases[b * 5 + 4] * step * 100.0f);
     generate_ema_multicoin_side_orders(
-        side, config, account, bars, touch_ticks,
+        // This probe uses limit orders only, so the touch ticks also supply
+        // the unused market execution ticks.
+        side, config, account, bars, touch_ticks, touch_ticks,
         coin_settings + settings_offset, coin_overrides,
-        0, coins, short_side, coins, coins, 0, false, 0.0f, -2, 0ul
+        0, coins, short_side, false, coins, coins, 0, false, 0.0f, 0ul
     );
     for (int c = 0; c < coins; ++c) {
         output[int(b) * coins + c] = side.close_qty[c] / step;
@@ -86,7 +88,7 @@ kernel void ema_close_quantity_probe(
                 cases.append((coin_count, short, step, size, clip))
                 settings.extend([
                     [step, 0.01, minimum * step, cost_steps * step * 100.0,
-                     1, 0, 0, 10, 0, 100, 100, 0, 0]
+                     1, 0, 0, 10, 0, 100, 100, 0, 0, 0, 0]
                 ] * coin_count)
                 expected.extend([close] * coin_count)
     device = gpu_device()

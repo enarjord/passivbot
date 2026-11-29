@@ -13,7 +13,7 @@ import struct
 
 import passivbot_rust as pbr
 
-from config.hsl import FIELDS, engine, native_hsl_mode, require_live_balance_support, require_live_runtime_support
+from config.hsl import FIELDS, engine, minutes_to_ms_half_up, native_hsl_mode, require_live_balance_support, require_live_runtime_support
 from config.risk_memory import risk_bootstrap_horizon_minutes
 from live.hsl_budget import BudgetObservations
 from live.hsl_continuity import FactualReplays, continuity_status_decoded
@@ -55,16 +55,29 @@ def observe_positions(bot):
     )
 
 
-def observe_open_orders(bot):
-    """Immutable complete order facts, ignoring bucket/order iteration and flat padding.
+_ORDER_FACT_FIELDS = frozenset((
+    "id order_id orderId orderID ordId custom_id customId client_order_id clientOrderId "
+    "client_oid clientOid order_link_id orderLinkId clOrdId cloid text symbol side "
+    "position_side positionSide qty size amount remaining filled price reduceOnly reduce_only "
+    "type execution_type execution_priority order_type pb_order_type status timeInForce postOnly triggerPrice stopPrice "
+    "posSide positionIdx ps is_reduce_only posMode holdMode holdSide positionId tradeQty dealAmount executedQty leavesQty clientId positionMode orderType tradeSide effect ctime orderStatus"
+).split())
 
-    Keep the complete normalized row rather than inferring a venue-independent
-    subset of reconciliation inputs. A harmless metadata change may defer a plan;
-    it must never let changed resting orders inherit its permission.
-    """
+
+def observe_open_orders(bot):
+    """Compare normalized order facts and the raw aliases used by reconciliation."""
+    def projection(order):
+        info = order.get("info")
+        raw = (
+            {key: info[key] for key in _ORDER_FACT_FIELDS.intersection(info)}
+            if isinstance(info, dict) else {}
+        )
+        normalized = {key: order[key] for key in _ORDER_FACT_FIELDS.intersection(order)}
+        return order.get("timestamp"), normalized, isinstance(info, dict) and bool(info), raw
+
     return tuple(
         sorted(
-            (symbol, json.dumps(order, sort_keys=True, allow_nan=False))
+            (symbol, json.dumps(projection(order), sort_keys=True, allow_nan=False))
             for symbol, orders in bot.open_orders.items()
             for order in orders
         )
@@ -123,7 +136,7 @@ def history_start_ms(bot, now):
     # and lifecycle checkpoints preserve normal forward continuity.
     minutes, _ = risk_bootstrap_horizon_minutes(bot.config)
     minutes = max(minutes, require_live_runtime_support(bot.config))
-    return max(0, int(now) - math.floor(minutes * 60_000 + 0.5))
+    return max(0, int(now) - minutes_to_ms_half_up(minutes))
 
 
 def observed_fill_interval(bot, tape, start, now):
@@ -709,7 +722,7 @@ def capture(
             memory_ema_span_minutes=policy["memory_ema_span_minutes"],
             drawdown_fraction_ema_span_minutes=policy["drawdown_fraction_ema_span_minutes"],
             drawdown_threshold_fraction=policy["drawdown_threshold_fraction"],
-            cooldown_ms=math.floor(policy["cooldown_after_red_minutes"] * 60_000 + 0.5),
+            cooldown_ms=minutes_to_ms_half_up(policy["cooldown_after_red_minutes"]),
         )
         payload["scale_budget_with_excess_allowance"] = policy[
             "scale_budget_with_excess_allowance"

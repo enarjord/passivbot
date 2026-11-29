@@ -45,12 +45,28 @@ Problem:
 
 Handling in Passivbot:
 
-1. In effective long/short mode, normalize close-only effect from the documented `side` plus
-   `posSide` action tuple.
+1. In exchange long/short mode, normalize close-only effect from the documented `side` plus
+   `posSide` action tuple. Portfolio strategy hedging does not change the exchange account
+   mode or resting-order semantics.
 2. In effective one-way/net mode, require an authoritative native `reduceOnly` value and verify
    one-way `position_side` against side plus close-only effect.
 3. Prefer the raw exchange `info` field over a CCXT top-level default when proving close-only
    semantics.
+
+## Leverage setup failures
+
+Propagate unexpected margin or leverage errors so the symbol stays eligible for configuration
+retry. When pending cross-margin orders block the write with code `59107`, treat the setup
+as unchanged only after a fresh leverage read confirms the requested mode and leverage on both
+hedge sides. Pending setup defers entries while eligible reduce-only closes can proceed.
+
+OKX governs cross derivatives leverage at the account level in Portfolio Margin. When account
+configuration identifies Portfolio Margin (`acctLv: "4"` or the legacy `"pm"` marker),
+cross-margin setup error `51039` emits a warning and completes symbol setup as a no-op.
+The normal hedge-mode requirement still applies. On other account modes or isolated setup,
+`51039` propagates and remains retryable.
+
+See [OKX leverage readback and error codes](https://www.okx.com/docs-v5/en/#trading-account-rest-api-get-leverage).
 
 ## Net-mode fill attribution
 

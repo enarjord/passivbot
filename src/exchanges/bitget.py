@@ -2,9 +2,9 @@ from exchanges.ccxt_bot import CCXTBot, format_exchange_config_response
 from passivbot import logging, custom_id_to_snake, clip_by_timestamp
 import asyncio
 import json
+import math
 import os
 import re
-from copy import deepcopy
 from time import monotonic
 from typing import Dict, List, Tuple
 from bitget_fill_history import bitget_fill_pages
@@ -14,15 +14,15 @@ from bitget_normalization import (
     normalize_uta_fill_payload,
 )
 from utils import symbol_to_coin, utc_ms, ts_to_date
-from ccxt.base.errors import ExchangeError
+from ccxt.base.errors import ExchangeError, MarginModeAlreadySet
 from config.access import require_live_value
 from live.diagnostic_safety import bounded_exchange_error_context
 from live.event_bus import ReasonCodes
 from live.executor import DeferredOrderCreation
+from live.state_refresh import AuthoritativeSurfaceUnavailable
 from passivbot_exceptions import FatalBotException
-import passivbot_rust as pbr
+from live.order_cap import trim_to_order_cap
 
-calc_order_price_gap_fraction = pbr.calc_order_price_gap_fraction
 
 _CLASSIC_ACCOUNT_MODE_CODES = {"40084", "25245"}
 _UTA_INSUFFICIENT_MARGIN_CODE = "25203"
@@ -292,33 +292,10 @@ class BitgetBot(CCXTBot):
         fetched = await self._do_fetch_open_orders(symbol=symbol)
         return self._normalize_open_orders(fetched)
 
-    async def fetch_positions(self):
-        """Bitget: use CCXT unified fields (contracts, entryPrice, side)."""
-        fetched = await self.cca.fetch_positions()
-        for elm in fetched:
-            elm["position_side"] = elm["side"]
-            elm["size"] = elm["contracts"]
-            elm["price"] = elm["entryPrice"]
-            margin_mode = self._extract_live_margin_mode(elm)
-            if margin_mode is not None:
-                elm["margin_mode"] = margin_mode
-                self._record_live_margin_mode(elm["symbol"], margin_mode)
-        return fetched
-
-    async def capture_positions_snapshot(self) -> tuple[list, list]:
-        fetched = await self._do_fetch_positions()
-        return fetched, self.fetch_positions_from_fetched(deepcopy(fetched))
-
-    def fetch_positions_from_fetched(self, fetched: list) -> list:
-        for elm in fetched:
-            elm["position_side"] = elm["side"]
-            elm["size"] = elm["contracts"]
-            elm["price"] = elm["entryPrice"]
-            margin_mode = self._extract_live_margin_mode(elm)
-            if margin_mode is not None:
-                elm["margin_mode"] = margin_mode
-                self._record_live_margin_mode(elm["symbol"], margin_mode)
-        return fetched
+    def _normalize_position(self, row: dict) -> dict | None:
+        position = super()._normalize_position(row)
+        # Protective execution consumes CCXT's hedged flag from this cohort.
+        return row | position if position is not None else None
 
     async def _do_fetch_balance(self) -> dict:
         if getattr(self, "is_uta", False):
@@ -326,33 +303,40 @@ class BitgetBot(CCXTBot):
         return await super()._do_fetch_balance()
 
     def _get_balance(self, fetched: dict) -> float:
-        """Bitget override: handle union margin mode (classic) and UTA/elite."""
+        """Use realized wallet balance for Classic and UTA accounts."""
         if getattr(self, "is_uta", False):
-            data = fetched.get("data") if isinstance(fetched, dict) else None
-            if isinstance(data, dict):
-                # Passivbot balance is wallet balance: equity - upnl.
-                # Bitget UTA's effEquity is discounted effective margin value,
-                # not account balance.
-                if data.get("usdtEquity") not in (None, "") and data.get(
-                    "usdtUnrealisedPnl"
-                ) not in (None, ""):
-                    return float(data["usdtEquity"]) - float(data["usdtUnrealisedPnl"])
-                if data.get("accountEquity") not in (None, "") and data.get(
-                    "unrealisedPnl"
-                ) not in (None, ""):
-                    return float(data["accountEquity"]) - float(data["unrealisedPnl"])
-            raise ValueError(
-                "bitget: UTA balance response missing required account equity/upnl fields; "
-                f"context={_bitget_payload_context(fetched)}"
-            )
-        balance_info = [x for x in fetched["info"] if x["marginCoin"] == self.quote][0]
-        if (
-            "assetMode" in balance_info
-            and "unionTotalMargin" in balance_info
-            and balance_info["assetMode"] == "union"
-        ):
-            return float(balance_info["unionTotalMargin"]) - float(balance_info["unrealizedPL"])
-        return float(balance_info["available"])
+            row = fetched.get("data") if isinstance(fetched, dict) else None
+            if not isinstance(row, dict):
+                raise AuthoritativeSurfaceUnavailable("balance", "invalid_bitget_uta_account")
+            equity_key, upnl_key = "usdtEquity", "usdtUnrealisedPnl"
+            if row.get(equity_key) in (None, "") or row.get(upnl_key) in (None, ""):
+                equity_key, upnl_key = "accountEquity", "unrealisedPnl"
+        else:
+            rows = fetched.get("info") if isinstance(fetched, dict) else None
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise AuthoritativeSurfaceUnavailable("balance", "invalid_bitget_classic_accounts")
+            matches = [row for row in rows if row.get("marginCoin") == self.quote]
+            if len(matches) != 1:
+                raise AuthoritativeSurfaceUnavailable("balance", "invalid_bitget_quote_account")
+            row = matches[0]
+            asset_mode = row.get("assetMode")
+            if asset_mode not in (None, "", "single", "union"):
+                raise AuthoritativeSurfaceUnavailable("balance", "invalid_bitget_asset_mode")
+            equity_key = "unionTotalMargin" if asset_mode == "union" else "accountEquity"
+            upnl_key = "unrealizedPL"
+
+        equity, upnl = row.get(equity_key), row.get(upnl_key)
+        for value, field in ((equity, equity_key), (upnl, upnl_key)):
+            try:
+                valid = not isinstance(value, bool) and math.isfinite(float(value))
+            except (TypeError, ValueError, OverflowError):
+                valid = False
+            if not valid:
+                raise AuthoritativeSurfaceUnavailable("balance", f"invalid_bitget_{field}")
+        wallet = float(equity) - float(upnl)
+        if not math.isfinite(wallet):
+            raise AuthoritativeSurfaceUnavailable("balance", "invalid_bitget_wallet_balance")
+        return wallet
 
     # ═══════════════════ BITGET-SPECIFIC METHODS ═══════════════════
 
@@ -711,69 +695,43 @@ class BitgetBot(CCXTBot):
         }
 
     async def update_exchange_config_by_symbols(self, symbols):
-        coros_to_call_lev, coros_to_call_margin_mode = {}, {}
         for symbol in symbols:
             margin_mode = self._get_margin_mode_for_symbol(symbol)
+            leverage = self._calc_leverage_for_symbol(symbol)
             log_symbol = symbol_to_coin(symbol, verbose=False) or symbol
-            # UTA/elite: ccxt has no v3 routing for set_margin_mode and the elite
-            # portfolio is cross-only, so skip it (avoids a failing v2 call).
+            margin_result = ""
+            # UTA is cross-only and CCXT has no UTA set_margin_mode route.
             if not getattr(self, "is_uta", False):
                 try:
-                    coros_to_call_margin_mode[symbol] = asyncio.create_task(
-                        self.cca.set_margin_mode(
-                            margin_mode,
-                            symbol=symbol,
-                        )
-                    )
+                    margin = await self.cca.set_margin_mode(margin_mode, symbol=symbol)
+                    margin_result = f" margin={format_exchange_config_response(margin)}"
+                except MarginModeAlreadySet:
+                    margin_result = " margin=ok (unchanged)"
                 except Exception as e:
                     logging.error(
-                        "[config] %s %s-margin task creation failed | %s",
+                        "[config] %s %s-margin update failed | %s",
                         log_symbol,
                         margin_mode,
                         self._format_exchange_config_error(e),
                     )
+                    raise
             try:
-                coros_to_call_lev[symbol] = asyncio.create_task(
-                    self.cca.set_leverage(self._calc_leverage_for_symbol(symbol), symbol=symbol)
-                )
-            except Exception as e:
-                logging.error(
-                    "[config] %s leverage task creation failed | %s",
-                    log_symbol,
-                    self._format_exchange_config_error(e),
-                )
-        for symbol in symbols:
-            log_symbol = symbol_to_coin(symbol, verbose=False) or symbol
-            res = None
-            to_print = ""
-            try:
-                res = await coros_to_call_lev[symbol]
-                to_print += f"leverage={format_exchange_config_response(res)} "
+                response = await self.cca.set_leverage(leverage, symbol=symbol)
             except Exception as e:
                 logging.error(
                     "[config] %s leverage update failed | %s",
                     log_symbol,
                     self._format_exchange_config_error(e),
                 )
-            res = None
-            if symbol in coros_to_call_margin_mode:
-                try:
-                    res = await coros_to_call_margin_mode[symbol]
-                    to_print += f"margin={format_exchange_config_response(res)}"
-                except Exception as e:
-                    logging.error(
-                        "[config] %s %s-margin update failed | %s",
-                        log_symbol,
-                        self._get_margin_mode_for_symbol(symbol),
-                        self._format_exchange_config_error(e),
-                    )
-            if to_print:
-                logging.info(f"{log_symbol}: {to_print}")
+                raise
+            logging.info(
+                "%s: leverage=%s%s",
+                log_symbol,
+                format_exchange_config_response(response),
+                margin_result,
+            )
 
     async def _finalize_exchange_ideal_orders(self, ideal_orders, *, market_prices=None):
-        # Bitget returns max 100 open orders per fetch_open_orders.
-        # Only create 100 open orders.
-        # Drop orders whose pprice diff is greatest.
         if market_prices is None:
             market_prices = await self._get_live_last_prices(
                 ideal_orders.keys(),
@@ -781,24 +739,7 @@ class BitgetBot(CCXTBot):
                 context="bitget_order_cap_sort",
                 allow_completed_candle_fallback=True,
             )
-        ideal_orders_tmp = []
-        for s in ideal_orders:
-            for x in ideal_orders[s]:
-                ideal_orders_tmp.append(
-                    (
-                        calc_order_price_gap_fraction(
-                            x["side"],
-                            x["price"],
-                            market_prices[s],
-                        ),
-                        {**x, **{"symbol": s}},
-                    )
-                )
-        ideal_orders_tmp = [x[1] for x in sorted(ideal_orders_tmp, key=lambda item: item[0])][:100]
-        ideal_orders = {symbol: [] for symbol in self.active_symbols}
-        for x in ideal_orders_tmp:
-            ideal_orders[x["symbol"]].append(x)
-        return ideal_orders
+        return trim_to_order_cap(ideal_orders, market_prices, self.active_symbols, 100)
 
     async def _prepare_protective_account(self):
         # Account routing must precede even a balance-independent close cohort.

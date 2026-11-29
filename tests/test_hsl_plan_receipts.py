@@ -28,7 +28,7 @@ def planning_bot(*, empty):
     async def ready(**kwargs):
         return True
 
-    bot._log_staged_execution_defer = lambda details: None
+    bot._log_staged_execution_defer = lambda details, *, ordinary_discard: None
     bot._after_ordinary_consumption = ready
 
     async def reconcile():
@@ -151,7 +151,7 @@ async def test_ordinary_plan_finishing_during_protection_is_serviced_in_same_cyc
     release = asyncio.Event()
     calls = []
     defers = []
-    bot._log_staged_execution_defer = defers.append
+    bot._log_staged_execution_defer = lambda details, *, ordinary_discard: defers.append(details)
 
     async def prepare():
         await release.wait()
@@ -285,7 +285,7 @@ async def test_expired_ready_plan_can_use_one_normal_account_refresh(monkeypatch
     plan = await instance._ordinary_plan()
     initial_balance = bot.get_raw_balance()
     calls, defers = [], []
-    bot._log_staged_execution_defer = defers.append
+    bot._log_staged_execution_defer = lambda details, *, ordinary_discard: defers.append(details)
 
     async def prepare():
         return plan

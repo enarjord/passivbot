@@ -143,16 +143,23 @@ def _assert_reaped(pids, workers, count):
         workers.submit("later", ())
 
 
-def test_every_worker_is_verified_before_admission(monkeypatch):
+@pytest.mark.parametrize("worker_seed", ["0", "1", "2", "3"])
+def test_every_worker_is_verified_before_admission(monkeypatch, worker_seed):
     planner, vector = planner_inputs(suite=True)
     workers = OrderedCandidateWorkers(planner, workers=2, max_pending=3)
+    monkeypatch.setenv("PYTHONHASHSEED", worker_seed)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
     monkeypatch.delenv("SKIP_RUST_COMPILE", raising=False)
     with workers:
         assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
         assert "SKIP_RUST_COMPILE" not in os.environ
         workers.submit("ready", vector)
-        assert workers.poll(timeout=20) == planner.prepare("ready", vector)
+        plan = workers.poll(timeout=20)
+        expected = planner.prepare("ready", vector)
+        paths = [entry.path for entry in plan.record_policy._prepared]
+        assert paths and paths == sorted(paths)
+        assert plan.record_policy == expected.record_policy
+        assert plan == expected
 
 
 def test_startup_preserves_rust_initializer_fault_and_reaps_workers(monkeypatch):

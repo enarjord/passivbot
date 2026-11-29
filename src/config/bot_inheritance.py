@@ -21,7 +21,7 @@ from .universe import ResolvedCoinList
 
 
 SIDES = ("long", "short")
-SOURCE_FIELDS = frozenset({("universe", "approved_coins"), ("universe", "ignored_coins")})
+SOURCE_FIELDS = (("universe", "approved_coins"), ("universe", "ignored_coins"))
 Path = tuple[str, ...]
 
 
@@ -527,7 +527,7 @@ def resolve_bot_policy(source: Mapping, catalog: SideFieldCatalog) -> BotPolicy:
                     _set(values, suffix, deepcopy(value.source))
                 else:
                     values[suffix[0]].pop(suffix[1])
-    return BotPolicy(catalog, _freeze(source), tuple(prepared))
+    return BotPolicy(catalog, _freeze(source), tuple(sorted(prepared, key=lambda entry: entry.path)))
 
 
 class PreparedBotPolicy(dict):
@@ -565,7 +565,12 @@ def install_bot_policy(config: dict, policy: BotPolicy, *, effective_bot=None,
     """Install a defensive runtime projection after its owning preparation."""
     if type(policy) is not BotPolicy:
         raise TypeError("a typed BotPolicy is required")
-    values = policy.effective_view() if effective_bot is None else deepcopy(effective_bot)
+    if effective_bot is None:
+        values = policy.effective_view()
+    else:
+        # Install values only. Copying the previous prepared owner would also
+        # traverse its discarded catalog, provenance and reconciliation baseline.
+        values = deepcopy(dict(effective_bot) if type(effective_bot) is PreparedBotPolicy else effective_bot)
     if effective_bot is None and (
         getattr(policy.resolve, "__func__", None) is not _DEFAULT_POLICY_RESOLVE
         or getattr(policy.effective_view, "__func__", None) is not _DEFAULT_POLICY_EFFECTIVE_VIEW
@@ -598,7 +603,10 @@ def bot_policy_source_view(config: Mapping, *, include_defaults=False, candidate
     exporting. Plain JSON fields never become a retained internal snapshot.
     """
     from .inherited_bounds import optimize_bounds_source_view
-    result = optimize_bounds_source_view(config)
+    # Bounds are validated first. The prepared bot's mutable execution tree
+    # and catalog will be replaced by a fresh source projection below.
+    values = {**config, "bot": {}} if type(config.get("bot")) is PreparedBotPolicy else config
+    result = optimize_bounds_source_view(values)
     policy = reconciled_bot_policy(config)
     if policy is not None:
         result["bot"] = (policy.candidate_view() if candidate else
@@ -701,7 +709,7 @@ def with_prepared_bot_sources(policy: BotPolicy, prepared_bot: Mapping) -> BotPo
                 _freeze(shared if inherited else value.shared_source), value.acquired_members,
                 value.market_aliases, value.available_members, present,
             )
-    return replace(policy, _prepared=tuple(prepared.values()))
+    return replace(policy, _prepared=tuple(prepared[path] for path in sorted(prepared)))
 
 
 def apply_bot_policy_patch(policy: BotPolicy, replacements: Mapping[str, Any], *, channel="authored") -> BotPolicy:

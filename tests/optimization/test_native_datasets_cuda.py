@@ -119,11 +119,20 @@ async def test_canonical_lazy_suite_registry_drives_cuda_without_cpu_simulation(
                 assert len({request.dataset_id for request, _future in observed}) == 2
                 if screen_first:
                     assert {request.request_id for request, _future in observed} == {"screen:0", "candidate:1"}
+                # Mirror the session rows: the scorer validates metric metadata,
+                # and the completion carries each result's metadata alongside.
                 analyses = {binding.scenario: {binding.dataset.exchange: {
                     **reference[binding.dataset_id].metrics,
-                    "liquidated":reference[binding.dataset_id].liquidated,
+                    "metric_status": reference[binding.dataset_id].metadata["metric_status"],
+                    "metric_metadata": reference[binding.dataset_id].metadata["metric_metadata"],
+                    "liquidated": reference[binding.dataset_id].liquidated,
                 }} for binding in registry.bindings}
-                assert completed[0].require_full() == registry.scorer.score(plan.vector, analyses)
+                expected = registry.scorer.score(plan.vector, analyses)
+                expected["metrics"]["analysis_metadata"] = {
+                    binding.scenario: {binding.dataset.exchange: reference[binding.dataset_id].metadata}
+                    for binding in registry.bindings
+                }
+                assert completed[0].require_full() == expected
             for request, future in observed:
                 actual = future.result()
                 assert actual.metrics == pytest.approx(reference[request.dataset_id].metrics, rel=1e-7, abs=1e-9)

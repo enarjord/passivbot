@@ -135,5 +135,12 @@ def test_current_shared_replay_rejects_retired_layout_before_input_access():
 def test_gpu_metric_contract_rejects_retired_weighted_suffixes(metric):
     pytest.importorskip("torch")
     from optimization.gpu.metrics import validate_gpu_metric_names
-    with pytest.raises(ValueError, match="retired"):
+    with pytest.raises(ValueError, match=f"GPU core metrics are not implemented:.*{metric}"):
         validate_gpu_metric_names([metric])
+
+
+@pytest.mark.parametrize("minutes,expected", [
+    (8.333333333333332e-06, 0), (0.5 / 60_000, 1), (8.333333333333335e-06, 1),
+])
+def test_half_millisecond_boundary_matches_live_and_rust(minutes, expected):
+    assert pack_cooldown_ms(minutes) == (expected, 0)

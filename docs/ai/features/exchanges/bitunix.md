@@ -49,6 +49,13 @@ Primary references: [Bitunix REST authentication](https://www.bitunix.com/api-do
 [WebSocket login](https://www.bitunix.com/api-docs/futures/websocket/prepare/WebSocket.html), and
 [order channel](https://www.bitunix.com/api-docs/futures/websocket/private/Order%20Channel.html).
 
+## Cumulative fill quantity on order reads
+
+Pending and order-detail rows require an explicit cumulative fill quantity from `tradeQty` or
+`dealAmount`. An explicit zero is valid. Reject missing, conflicting, non-finite or out-of-range
+quantities before using the reported remainder. See the
+[pending-order response fields](https://www.bitunix.com/api-docs/futures/trade/get_pending_orders.html).
+
 ## Hedge orders, positions, and fills
 
 Bitunix's hedge placement request uses a venue-specific side contract:
@@ -191,9 +198,10 @@ The push timestamp is receipt/update time, so floor it to the one-minute bucket;
 base volume and validate the complete OHLC row. Pass the changing open bucket through the generic
 successor-candle finalization boundary. Drop a transient internally inconsistent update instead of
 clamping exchange values or failing unrelated multiplexed symbols; a bounded consecutive run wakes
-the affected watcher into REST fallback and suspends new rows for that symbol until the watcher
-consumes the fallback signal. Startup basis, reconnect gaps, persistent malformed data, prolonged
-silence, and periodic integrity checks remain REST-owned; a transport failure wakes every affected
+the affected watcher into REST fallback and pauses its subscription. The next watch request after
+fallback delivery re-enables the subscription after the watcher's reconnect delay. Startup basis,
+reconnect gaps, persistent malformed data, prolonged silence, and periodic integrity checks remain
+REST-owned. A transport failure wakes every affected
 watcher so provenance is cleared before bounded reconnect and REST fallback. Track application-data
 liveness per symbol so unrelated Kline traffic and control frames cannot conceal a stalled
 subscription, while also enforcing connection silence independently of the short receive polling

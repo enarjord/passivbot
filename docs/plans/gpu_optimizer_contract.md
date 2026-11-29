@@ -19,17 +19,15 @@ search/storage and device cases from accepted numerical, resource and performanc
 
 ## Branch and publication policy
 
-- Development target: `codex/gpu-native-optimizer`, initially based on master
-  `00ce7d0ddf123071ae67db149753d6b3619f52ac`.
-- Implementation PRs target the development branch, never master. Integration into
-  master is a separate decision after acceptance. Publish completed slices as regular PRs.
+The initial implementation targeted the historical `codex/gpu-native-optimizer`
+branch. The original cutover retained GPU screening with CPU validation until
+native execution passed acceptance. Current v9 optimizer PRs target `v9`.
+
 - Before any merge, wait for the auto review of the current head, inspect all reported
   issues and address them with evidence and appropriate regressions. Recheck review
   metadata and comments immediately before merging; CI and author review are additional
   checks. Development-branch PRs follow the same rule. Disputed findings follow the
   repository review-adjudication runbook and remain unresolved until adjudicated.
-- Keep the existing GPU screening/CPU-validation backend until its replacement passes
-  the relevant acceptance gates. Do not retain both architectures indefinitely.
 - Follow [repository authority and data boundaries](https://github.com/enarjord/passivbot/blob/HEAD/AGENTS.md). Public evidence
   uses reproducible fixtures and public examples, not private configs or host details.
 - Rust remains the owner of trading semantics. GPU execution does not require Python

@@ -39,6 +39,7 @@ from candlestick_manager import (
     CandlestickManager,
     CANDLE_DTYPE,
     DEFAULT_NATIVE_SPARSE_GAP_TOLERANCE_MINUTES,
+    OhlcvFetchError,
     OhlcvTerminalEmptyPage,
     fetch_candles_with_resolution_ladder,
 )
@@ -8839,7 +8840,6 @@ class Passivbot:
         cohort. Failed acquisition remains an explicit missing input there.
         """
         from ccxt.base.errors import NetworkError
-        from candlestick_manager import OhlcvFetchError
 
         expected_io = (NetworkError, OSError, OhlcvFetchError)
         anchors = self._get_last_position_change_anchors()
@@ -9722,7 +9722,7 @@ class Passivbot:
 
     def _order_requires_exchange_config_before_create(self, order: dict) -> bool:
         """Return whether this creation requires successful per-symbol setup."""
-        return True
+        return order.get("reduce_only") is not True
 
     def _pending_exchange_config_consumes_error_budget(
         self, blocked_orders: list[dict]
@@ -10498,6 +10498,10 @@ class Passivbot:
                     "min_epochs": dict(details.get("min_epochs") or {}),
                     "invalid": details.get("invalid") or {},
                     **(
+                        {"operator_visible": False}
+                        if details.get("operator_visible") is False else {}
+                    ),
+                    **(
                         {"invalid_counts": dict(details["invalid_counts"])}
                         if details.get("invalid_counts") else {}
                     ),
@@ -10517,12 +10521,17 @@ class Passivbot:
                 self._cancel_result_requires_full_authoritative_confirmation(elm)
                 for elm in executed
             )
-        return bool(
-            isinstance(executed, dict)
-            and executed.get(
-                "_passivbot_cancel_requires_full_authoritative_confirmation"
-            )
-        )
+        if not isinstance(executed, dict):
+            return False
+        if executed.get("_passivbot_cancel_requires_full_authoritative_confirmation"):
+            return True
+        try:
+            filled = float(executed.get("filled") or 0)
+        except (ValueError, TypeError):
+            return True
+        return not math.isfinite(filled) or filled != 0 or str(executed.get("status")).lower() in {
+            "filled", "closed", "partially_filled",
+        }
 
     def _ambiguous_cancel_success_result(self, order: dict) -> dict:
         result = {
@@ -11088,9 +11097,13 @@ class Passivbot:
         """
         return planning_gates.handle_staged_execution_precondition_error(self, exc)
 
-    def _log_staged_execution_defer(self, details: dict) -> None:
-        """Log a throttled non-trading defer while staged inputs settle."""
-        return planning_gates.log_staged_execution_defer(self, details)
+    def _log_staged_execution_defer(
+        self, details: dict, *, ordinary_discard: bool = False
+    ) -> None:
+        """Report a staged defer or an explicit ordinary discard."""
+        return planning_gates.log_staged_execution_defer(
+            self, details, ordinary_discard=ordinary_discard
+        )
 
     async def _defer_staged_execution_cycle(
         self, details: dict, loop_start_ms: int
@@ -19470,17 +19483,20 @@ class Passivbot:
                     )
             except Exception as exc:
                 error_type = bounded_exception_type(exc)
-                if isinstance(exc, OhlcvTerminalEmptyPage):
-                    surface_failure_retry_after[surface_key] = int(
-                        utc_ms() + _FORAGER_TERMINAL_EMPTY_RETRY_MS
-                    )
-                    self._forager_surface_failure_retry_after_ms = (
-                        surface_failure_retry_after
-                    )
+                if isinstance(exc, OhlcvFetchError):
+                    if isinstance(exc, OhlcvTerminalEmptyPage):
+                        delay_ms = _FORAGER_TERMINAL_EMPTY_RETRY_MS
+                        state = "reached terminal empty page"
+                    else:
+                        delay_ms = _FORAGER_TRANSIENT_FAILURE_RETRY_MS
+                        state = "deferred after fetch failure"
+                    surface_failure_retry_after[surface_key] = int(utc_ms() + delay_ms)
+                    self._forager_surface_failure_retry_after_ms = surface_failure_retry_after
                     logging.debug(
-                        "[candle] forager refresh reached terminal empty page | "
+                        "[candle] forager refresh %s | "
                         "symbol=%s timeframe=%s action=defer_surface_retry "
                         "error_type=%s",
+                        state,
                         Passivbot._log_symbol(sym),
                         timeframe,
                         error_type,

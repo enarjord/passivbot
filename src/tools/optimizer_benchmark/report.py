@@ -3,6 +3,7 @@
 import math
 import statistics
 
+from optimization.gpu.parity import singleton_limit_surface
 from metrics_schema import (copy_metric_value, decode_metric_value, encode_metric_values, MetricAggregationError, require_metric_definition)
 
 
@@ -119,10 +120,13 @@ def numerical_comparison(reference, observed, metrics, policies, checks=()):
             try:
                 for source_row in (left, right):
                     require_metric_definition(source_row["metrics"])
-                values = [decode_metric_value(row["metrics"], check["metric"]) for row in (left, right)]
+                metric = check["metric"]
+                key = check.get("metric_key", metric)
+                values = [singleton_limit_surface({metric: decode_metric_value(row["metrics"], metric)}).get(key, math.nan)
+                          for row in (left, right)]
             except MetricAggregationError:
                 values = []
-            if check.get("scenario") is not None or not values:
+            if check.get("scenario") is not None or not values or any(math.isnan(v) for v in values):
                 limits.append(dict(metric=check["metric"], status="unassessed"))
             else:
                 violations = [compute_limit_violation(check, float(value)) for value in values]

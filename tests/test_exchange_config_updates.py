@@ -733,7 +733,8 @@ async def test_execute_to_exchange_stops_after_exchange_config_shutdown(monkeypa
 
         async def calc_orders_to_cancel_and_create(self):
             self.calc_called = True
-            return [], [
+            return [{"id": "stale", "symbol": "SOL/USDT:USDT", "side": "buy",
+                     "position_side": "long", "qty": 1.0, "price": 1.0}], [
                 {
                     "symbol": "ETH/USDT:USDT",
                     "side": "buy",
@@ -744,7 +745,7 @@ async def test_execute_to_exchange_stops_after_exchange_config_shutdown(monkeypa
             ]
 
         async def execute_cancellations_parent(self, orders):
-            self.cancel_called = True
+            self.cancel_called = [order["id"] for order in orders] == ["stale"]
             return []
 
         def get_raw_balance(self):
@@ -757,6 +758,7 @@ async def test_execute_to_exchange_stops_after_exchange_config_shutdown(monkeypa
             self.create_called = True
             return []
 
+        _ensure_freshness_ledger = pb_mod.Passivbot._ensure_freshness_ledger
         _shutdown_requested = pb_mod.Passivbot._shutdown_requested
 
     bot = FakeBot()
@@ -994,7 +996,8 @@ async def test_execute_to_exchange_allows_reduce_only_create_when_balance_too_lo
             return None
 
         async def calc_orders_to_cancel_and_create(self):
-            return [], [
+            return [{"id": "stale", "symbol": "SOL/USDT:USDT", "side": "buy",
+                     "position_side": "long", "qty": 1.0, "price": 1.0}], [
                 {
                     "symbol": "BTC/USDT:USDT",
                     "side": "sell",
@@ -1011,7 +1014,7 @@ async def test_execute_to_exchange_allows_reduce_only_create_when_balance_too_lo
             return 0.0
 
         async def execute_cancellations_parent(self, orders):
-            self.cancel_called = True
+            self.cancel_called = [order["id"] for order in orders] == ["stale"]
             return []
 
         async def update_exchange_configs(self, symbols=None):
@@ -1636,8 +1639,16 @@ async def test_execute_order_plan_defers_creations_after_cancel():
 
 
 @pytest.mark.asyncio
-async def test_execute_to_exchange_skips_creations_pending_exchange_config():
+@pytest.mark.parametrize(
+    ("account_level", "response_code"),
+    [("2", "59107"), ("4", "51039")],
+    ids=["pending-leverage", "portfolio-margin"],
+)
+async def test_execute_to_exchange_applies_okx_exchange_config_gate(
+    account_level, response_code
+):
     import passivbot as pb_mod
+    from exchanges.okx import OKXBot
 
     class FakeBot:
         _current_live_event_cycle_id = pb_mod.Passivbot._current_live_event_cycle_id
@@ -1702,10 +1713,11 @@ async def test_execute_to_exchange_skips_creations_pending_exchange_config():
 
         async def update_exchange_configs(self, symbols=None):
             self.config_symbols = symbols
-            return {"READY/USDT:USDT"}
+            return await self.okx_settings.update_exchange_configs(symbols)
 
-        def _order_requires_exchange_config_before_create(self, order):
-            return order.get("reduce_only") is not True
+        _order_requires_exchange_config_before_create = (
+            pb_mod.Passivbot._order_requires_exchange_config_before_create
+        )
 
         def _pending_exchange_config_consumes_error_budget(self, blocked_orders):
             return bool(blocked_orders)
@@ -1752,28 +1764,50 @@ async def test_execute_to_exchange_skips_creations_pending_exchange_config():
 
         _ensure_freshness_ledger = pb_mod.Passivbot._ensure_freshness_ledger
 
+    settings = OKXBot.__new__(OKXBot)
+    settings.cca = SimpleNamespace(
+        private_get_account_config=AsyncMock(
+            return_value={"data": [{"posMode": "long_short_mode", "acctLv": account_level}]}
+        ),
+        set_margin_mode=AsyncMock(side_effect=RuntimeError(f'{{"code":"{response_code}"}}')),
+        market=lambda symbol: {"id": "PENDING-USDT-SWAP"},
+        fetch_leverage=AsyncMock(return_value={"info": [
+            {"instId": "PENDING-USDT-SWAP", "mgnMode": "cross", "posSide": side, "lever": "3"}
+            for side in ("long", "short")
+        ]}),
+    )
+    settings._get_margin_mode_for_symbol = lambda symbol: "cross"
+    settings._calc_leverage_for_symbol = lambda symbol: 5
+    settings.already_updated_exchange_config_symbols = {"READY/USDT:USDT"}
+    await settings._detect_account_config()
+
     bot = FakeBot()
+    bot.okx_settings = settings
     await pb_mod.Passivbot.execute_to_exchange(bot)
 
     assert bot._live_event_pipeline.flush(timeout=2.0) is True
     assert bot.config_symbols == ["PENDING/USDT:USDT", "READY/USDT:USDT"]
-    assert [order["symbol"] for order in bot.created_orders] == [
-        "READY/USDT:USDT",
-        "PENDING/USDT:USDT",
-    ]
-    assert bot.created_orders[1]["reduce_only"] is True
-    assert bot.restart_budget_calls == 1
+    submitted = [(order["symbol"], order.get("reduce_only", False)) for order in bot.created_orders]
+    expected = [("READY/USDT:USDT", False), ("PENDING/USDT:USDT", True)]
+    if account_level == "4":
+        expected.insert(1, ("PENDING/USDT:USDT", False))
+    assert submitted == expected
     skipped_events = [
         event
         for event in bot._live_event_sink.events
         if event.event_type == EventTypes.EXECUTION_CREATE_SKIPPED
     ]
-    assert len(skipped_events) == 1
-    assert skipped_events[0].cycle_id == "cy_pending_config"
-    assert skipped_events[0].status == "skipped"
-    assert skipped_events[0].reason_code == ReasonCodes.PENDING_EXCHANGE_CONFIG
-    assert skipped_events[0].data["order_count"] == 1
-    assert skipped_events[0].data["symbols"] == ["PENDING/USDT:USDT"]
-    assert skipped_events[0].data["protective_allowed_count"] == 1
-    assert skipped_events[0].data["pending_symbols_count"] == 1
+    if account_level == "4":
+        assert skipped_events == []
+        assert bot.restart_budget_calls == 0
+    else:
+        skipped, = skipped_events
+        assert skipped.cycle_id == "cy_pending_config"
+        assert skipped.status == "skipped"
+        assert skipped.reason_code == ReasonCodes.PENDING_EXCHANGE_CONFIG
+        assert skipped.data["order_count"] == 1
+        assert skipped.data["symbols"] == ["PENDING/USDT:USDT"]
+        assert skipped.data["protective_allowed_count"] == 1
+        assert skipped.data["pending_symbols_count"] == 1
+        assert bot.restart_budget_calls == 1
     assert bot._live_event_pipeline.close(timeout=2.0) is True

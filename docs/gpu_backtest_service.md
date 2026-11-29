@@ -190,7 +190,8 @@ admitted footprint includes its maximum window. One-minute hourly ranges use los
 boundary rows with virtual access at their original indices; full bars and clamped
 market-execution prices remain resident for historical access. Other candle intervals retain
 dense hourly ranges. Smaller histories retain resident
-inputs when they fit the initial device and host memory budgets. The run captures its preference
+inputs when they fit the initial device and host memory budgets. On Linux, unreadable cgroup
+memory limits give CUDA a zero host allowance for resident inputs. The run captures its preference
 before reading cache pages and passes it to the owner thread. After packing, clean read-only
 raw file pages receive an optional OS reclaim hint in both parent and worker mappings;
 future reads remain valid. Large Metal device uploads copy bounded contiguous slices and
@@ -462,7 +463,7 @@ The `conservative`, `refresh` and `max` modes all start with fresh observations.
 Native CPU preparation retains canonical policy validation and lowering. Its optional
 static-identity projection compares the same top-level input boundary as the full key,
 excluding bookkeeping metadata while preserving typed activation, universe and bound
-authority. CUDA `max` also uses this guard for multicoin views. Other modes use it
+authority. CUDA and Metal `max` also use this guard for multicoin views. Other modes use it
 when every registered variant for a scenario and exchange selects one coin.
 GPU parameter compilation omits only the recording snapshots `_raw`,
 `_raw_effective` and `_transform_log` for ordinary dictionary inputs; execution fields and
@@ -471,9 +472,13 @@ GPU `max` can prepare an eligible cohort in multiple CPU processes. Workers veri
 same Rust artifact and return canonical candidate plans in order. The optimizer owns
 the pending cohort, scenario admission, scoring and checkpoints. It limits the worker
 pool using usable CPU capacity, available RAM, input packing and the candidate window.
+On Linux, CUDA worker admission and the dense-versus-streamed input budget both use
+the minimum of host availability and remaining memory under visible ancestor cgroup
+limits. Device memory and its replay reserve are checked separately.
 Metal probes admission for six, four, then two workers against shared system headroom.
 If headroom falls below the required allowance between cohorts, it retires the pool
-and continues serially. Other GPU modes prepare candidates serially.
+and continues serially. After a skipped cohort it can recheck admission using
+current headroom and remaining work, including after an initial refusal. Other GPU modes prepare candidates serially.
 `optimize.n_cpus` controls the CPU optimizer pool.
 
 Native CUDA temporal replay separately adapts history-chunk length from completed command
@@ -511,8 +516,8 @@ canonical data, policy, source/dependency and verified Rust identities. It canno
 or old GPU proxy/validation fitness. The current replay uses f32 state, integer tick boundary
 encodings and f64 host preparation/metric work. Metal additionally uses f32 EW moments
 and resident weighted-history reduction into compact daily summaries for f64 host analysis.
-Full weighted histories never transfer to the CPU. CUDA/Metal fitness and checkpoints
-are distinct. Changes to that contract require fresh
+Full weighted histories never transfer to the CPU. Saved fitness and checkpoints
+distinguish NVIDIA CUDA, AMD ROCm and Apple Metal. Changes to that contract require fresh
 evaluation; the existing strict config resume checks also remain in force.
 
 Host f64 ADG evaluates its power separately for each candidate, preserving the current

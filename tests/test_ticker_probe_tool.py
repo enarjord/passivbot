@@ -940,7 +940,7 @@ def test_time_sync_probe_collection_aggregates_user_summaries():
     collection = summarize_time_sync_probe_collection(
         [
             {
-                "user": "okx_faisal",
+                "user": "okx_account",
                 "exchange": "okx",
                 "time_sync_health": {
                     "enabled": True,
@@ -1061,7 +1061,7 @@ def test_candle_freshness_probe_collection_aggregates_users():
             ],
         },
         {
-            "user": "okx_faisal",
+            "user": "okx_account",
             "exchange": "okx",
             "include_public": True,
             "include_ohlcv": True,
@@ -1092,7 +1092,7 @@ def test_candle_freshness_probe_collection_aggregates_users():
     assert collection["current_incomplete_symbols"] == 1
     assert collection["last_age_ms"]["max"] == 120_000.0
     assert collection["worst"] == {
-        "user": "okx_faisal",
+        "user": "okx_account",
         "exchange": "okx",
         "symbol": "ETH/USDT:USDT",
         "last_age_ms": 120_000.0,

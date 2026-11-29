@@ -692,9 +692,9 @@ async def test_forager_refresh_bounds_per_symbol_timeout_and_failure(monkeypatch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("raise_terminal_empty", [False, True])
-async def test_forager_terminal_empty_page_uses_bounded_surface_backoff(
-    monkeypatch, caplog, raise_terminal_empty
+@pytest.mark.parametrize("outcome", ["empty", "terminal_empty", "transport_failure"])
+async def test_forager_fetch_failure_uses_bounded_surface_backoff(
+    monkeypatch, caplog, outcome
 ):
     import numpy as np
     import passivbot as pb_mod
@@ -740,7 +740,9 @@ async def test_forager_terminal_empty_page_uses_bounded_surface_backoff(
         async def get_candles(self, symbol, **kwargs):
             self.calls += 1
             self.kwargs.append(dict(kwargs))
-            if raise_terminal_empty:
+            if outcome == "transport_failure":
+                raise pb_mod.OhlcvFetchError("bounded test failure")
+            if outcome == "terminal_empty":
                 raise pb_mod.OhlcvTerminalEmptyPage(
                     "bounded test failure",
                     partial_rows=np.empty((0,), dtype=pb_mod.CANDLE_DTYPE),
@@ -796,13 +798,16 @@ async def test_forager_terminal_empty_page_uses_bounded_surface_backoff(
 
     assert bot.cm.calls == 1
     assert bot.cm.kwargs[0]["max_age_ms"] == 1
-    assert (
-        bot._forager_surface_failure_retry_after_ms[(symbol, "1m")]
-        == now["ms"] + pb_mod._FORAGER_TERMINAL_EMPTY_RETRY_MS
+    delay_ms = (
+        pb_mod._FORAGER_TRANSIENT_FAILURE_RETRY_MS if outcome == "transport_failure"
+        else pb_mod._FORAGER_TERMINAL_EMPTY_RETRY_MS
     )
-    if raise_terminal_empty:
+    assert bot._forager_surface_failure_retry_after_ms[(symbol, "1m")] == now["ms"] + delay_ms
+    if outcome == "terminal_empty":
         assert caplog.text.count("error_type=OhlcvTerminalEmptyPage") == 1
         assert "reached terminal empty page" in caplog.text
+    elif outcome == "transport_failure":
+        assert caplog.text.count("error_type=OhlcvFetchError") == 1
     else:
         assert "forager refresh made no tail progress" in caplog.text
     assert not any(record.levelno >= logging.ERROR for record in caplog.records)

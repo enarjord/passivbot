@@ -473,3 +473,16 @@ def test_canonical_native_unit_default_is_checked_against_current_market_units()
     mismatched = pair([source], multiplier=10.0)
     assert mismatched.payload()[0]["delta"] is None
     assert "fill_contract_units_unavailable" in mismatched.reasons
+
+
+def test_aggregate_sequence_reason_requires_combined_executions():
+    first = event(id="first", source_ids=["first"])
+    second = event(id="second", source_ids=["second"])
+    split = pair([first, second])
+    assert split.reasons == ()
+    assert all(fill.sequence is None for fill in split.fills)
+
+    aggregate = event(id="first+second", source_ids=["first", "second"])
+    captured = pair([aggregate])
+    assert captured.reasons == ("aggregate_fill_sequence_unavailable",)
+    assert captured.fills[0].sequence is None

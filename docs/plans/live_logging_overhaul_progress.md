@@ -1663,7 +1663,7 @@ active branch, PR, review gate, and rollout instructions.
   bundles pass the same process snapshot through `smoke_report.json` when
   requested.
 - VPS5 evidence: deployed to VPS5 at `72b3d931`; read-only smoke using
-  `/root/bots_vps5.yaml` matched all five expected bots and left them running.
+  `/path/to/bots.yaml` matched all five expected bots and left them running.
   The overall smoke exit remained nonzero because Kucoin authoritative state
   fetches had recent `RequestTimeout` events, not because process liveness
   failed.
@@ -1678,7 +1678,7 @@ active branch, PR, review gate, and rollout instructions.
   bot/reason/surface/error type/component and include latest redacted failure
   context.
 - VPS5 evidence: deployed to VPS5 at `45b0cf9e`; read-only smoke using
-  `/root/bots_vps5.yaml` still matched all five expected bots and now exposed
+  `/path/to/bots.yaml` still matched all five expected bots and now exposed
   Kucoin authoritative endpoint timeouts directly in the smoke output:
   positions=9, open_orders=7, balance=7.
 
@@ -1755,7 +1755,7 @@ active branch, PR, review gate, and rollout instructions.
   risk fields such as tier, mode, drawdown score, distance to red, and cooldown
   timing, and does not change smoke `ok`/`attention`/hard-failure policy.
 - VPS5 evidence: deployed to VPS5 at `2697ff48` without bot restart. A
-  5-minute smoke with text logs and `/root/bots_vps5.yaml` process matching
+  5-minute smoke with text logs and `/path/to/bots.yaml` process matching
   reported all five configured bots running, no hard failures, no log hard
   matches, and exposed GateIO ZEC long HSL RED cooldown in `risk_events`.
 
@@ -1771,7 +1771,7 @@ active branch, PR, review gate, and rollout instructions.
   still make smoke hard-fail.
 - VPS5 evidence: deployed to VPS5 at `3aa1e7a7` without bot restart. A
   2-minute smoke with `--log-window-unparsed-policy drop` and
-  `/root/bots_vps5.yaml` process matching reported all five configured bots
+  `/path/to/bots.yaml` process matching reported all five configured bots
   running, no hard failures, no log matches, no remote-call failures, and
   `logs.window.unparsed_policy=drop`.
 
@@ -1825,7 +1825,7 @@ active branch, PR, review gate, and rollout instructions.
   been retired, so this docs/tooling-only slice used the degraded gate.
 - VPS5 evidence: deployed to VPS5 at `ff714b61` without bot restart. A
   2-minute smoke with `--log-window-unparsed-policy drop` and
-  `/root/bots_vps5.yaml` process matching reported all five configured bots
+  `/path/to/bots.yaml` process matching reported all five configured bots
   running, no hard failures, no hard problem events, no text-log hard or
   attention matches, and exposed useful `latest_data` for the remaining
   non-hard EMA/cycle readiness groups.
@@ -1882,7 +1882,7 @@ active branch, PR, review gate, and rollout instructions.
   retired, so this read-only tooling slice used the degraded gate.
 - VPS5 evidence: deployed to VPS5 at `dff40001` without bot restart. A
   1-minute smoke with `--log-window-unparsed-policy drop` and
-  `/root/bots_vps5.yaml` process matching reported all five configured bots
+  `/path/to/bots.yaml` process matching reported all five configured bots
   running, no hard failures, no hard problem events, no log hard or attention
   matches, and no remote-call failures.
 
@@ -1921,7 +1921,7 @@ active branch, PR, review gate, and rollout instructions.
   Composer had been retired, so this read-only tooling slice used the degraded
   gate.
 - VPS5 evidence: deployed to VPS5 at `11f7d142` without bot restart. A
-  5-minute smoke with text logs and `/root/bots_vps5.yaml` process matching
+  5-minute smoke with text logs and `/path/to/bots.yaml` process matching
   reported all five configured bots running, no hard failures, no hard problem
   events, no log hard or attention matches, no remote-call failures, and
   `remote_call_timings.total=637`.
@@ -1944,7 +1944,7 @@ active branch, PR, review gate, and rollout instructions.
   read-only tooling slice used the degraded gate.
 - VPS5 evidence: deployed to VPS5 at `b150176f` without bot restart. A
   5-minute smoke with text logs, `--log-window-unparsed-policy drop`, and
-  `/root/bots_vps5.yaml` process matching reported all five configured bots
+  `/path/to/bots.yaml` process matching reported all five configured bots
   running, no hard failures, no hard problem events, no log hard or attention
   matches, no remote-call failures, and `remote_call_health.total=445`.
 
@@ -1965,7 +1965,7 @@ active branch, PR, review gate, and rollout instructions.
   tooling slice used the degraded gate.
 - VPS5 evidence: deployed to VPS5 at `c8ce4880` without bot restart. A
   5-minute smoke with text logs, `--log-window-unparsed-policy drop`, and
-  `/root/bots_vps5.yaml` process matching reported all five configured bots
+  `/path/to/bots.yaml` process matching reported all five configured bots
   running, no hard failures, no hard problem events, no log hard or attention
   matches, and top-level `remote_call_health` totals:
   `total=390`, `succeeded=389`, `failed=1`, `throttled=0`, `failure_pct=0`,
@@ -1987,7 +1987,7 @@ active branch, PR, review gate, and rollout instructions.
   read-only tooling slice used the degraded gate.
 - VPS5 evidence: deployed to VPS5 at `3299c1ca` without bot restart. A
   5-minute smoke with text logs, `--log-window-unparsed-policy drop`, and
-  `/root/bots_vps5.yaml` process matching reported all five configured bots
+  `/path/to/bots.yaml` process matching reported all five configured bots
   running, no hard failures, no hard problem events, no log hard or attention
   matches, and account-critical health totals:
   `total=126`, `succeeded=126`, `failed=0`, `throttled=0`, `failure_pct=0`,
@@ -2010,7 +2010,7 @@ active branch, PR, review gate, and rollout instructions.
   slice used the degraded gate.
 - VPS5 evidence: deployed to VPS5 at `d850daf5` without bot restart. A
   2-minute compact summary smoke with text logs,
-  `--log-window-unparsed-policy drop`, and `/root/bots_vps5.yaml` process
+  `--log-window-unparsed-policy drop`, and `/path/to/bots.yaml` process
   matching reported all five configured bots running, no hard failures, no log
   hard or attention matches, account-critical calls `total=58`,
   `succeeded=58`, and all terminal remote calls `total=169`,
@@ -2163,7 +2163,7 @@ active branch, PR, review gate, and rollout instructions.
   --check` validation passed before merge. Claude did not return before merge,
   so this plan-only tooling slice used the degraded gate.
 - VPS5 evidence: pulled to VPS5 at `27f597be` without bot restart as part of
-  the PR #719/#720 deploy. A dry-run plan against `/root/bots_vps5.yaml`
+  the PR #719/#720 deploy. A dry-run plan against `/path/to/bots.yaml`
   reported `ok=true`, `dry_run=true`, `execution_available=false`, five planned
   bots, no issues, and the expected rejected operations.
 
@@ -2596,7 +2596,7 @@ active branch, PR, review gate, and rollout instructions.
   `19b34138`; the Rust extension was rebuilt in `/root/passivbot/venv` with
   `PATH=/root/.cargo/bin:/root/passivbot/venv/bin:$PATH` and
   `VIRTUAL_ENV=/root/passivbot/venv`. Bots were then restarted from
-  `/root/bots_vps5.yaml` and left running. An immediate 3-minute smoke and a
+  `/path/to/bots.yaml` and left running. An immediate 3-minute smoke and a
   settled 5-minute smoke both reported all five expected bots matched, no hard
   failures, no log hard/attention matches, no failed remote calls, no failed
   account-critical calls, and clean tracked repository state. The settled smoke
@@ -2669,7 +2669,7 @@ active branch, PR, review gate, and rollout instructions.
 - VPS5 evidence: deployed to `d9188b64` with a bot restart because this changed
   live Python runtime code. Four bots stopped after the first exact-pane
   Ctrl+C; Kucoin needed a second exact-pane Ctrl+C before the stale `passivbot`
-  tmux session was killed and reloaded from `/root/bots_vps5.yaml`. Immediate
+  tmux session was killed and reloaded from `/path/to/bots.yaml`. Immediate
   2-minute smoke reported `ok=true`, all five bots matched, no hard/log
   failures, no failed remote/account-critical calls, and
   `staged_readiness.total=0`. A settled 5-minute smoke also reported `ok=true`,

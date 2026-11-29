@@ -413,7 +413,7 @@ class BitunixClient:
         }
 
     @staticmethod
-    def _raise_api_error(code: Any, message: Any) -> None:
+    def _raise_api_error(code: Any, message: Any, *, placement_rejected: bool = False) -> None:
         code_text = str(code)
         safe_message = str(message or "Bitunix API error")[:240]
         text = f"Bitunix error {code_text}: {safe_message}"
@@ -444,6 +444,8 @@ class BitunixClient:
         # Retaining the numeric/code token here makes failed writes actionable
         # without publishing the response message or payload.
         error.code = code_text
+        if placement_rejected:
+            error._passivbot_create_rejected = True
         raise error
 
     async def _request(
@@ -528,13 +530,14 @@ class BitunixClient:
             raise ExchangeError("Bitunix returned a non-object response")
         code = payload.get("code")
         if code not in (0, "0"):
-            if (
+            placement_rejected = (
                 attempt is not None
                 and str(code) in self.PLACE_ORDER_REJECTED
                 and payload.get("data") in (None, {}, [])
-            ):
+            )
+            if placement_rejected:
                 recovery.resolve(attempt, "rejected")
-            self._raise_api_error(code, payload.get("msg"))
+            self._raise_api_error(code, payload.get("msg"), placement_rejected=placement_rejected)
         if "data" not in payload:
             raise ExchangeError("Bitunix success response missing data")
         if create_wave is not None:
@@ -899,13 +902,19 @@ class BitunixClient:
         qty = _float(row.get("qty"), field="order.qty")
         if qty <= 0.0:
             raise ValueError("Bitunix response has non-positive order.qty")
-        filled = abs(
-            _float(
-                row.get("tradeQty") or row.get("dealAmount"),
-                field="order.tradeQty",
-                default=0.0,
-            )
-        )
+        fill_quantities = []
+        for field in ("tradeQty", "dealAmount"):
+            value = row.get(field)
+            if value in (None, ""):
+                continue
+            if isinstance(value, bool):
+                raise ValueError(f"Bitunix response has invalid order.{field}")
+            fill_quantities.append(_float(value, field=f"order.{field}"))
+        if not fill_quantities:
+            raise ValueError("Bitunix response missing order.tradeQty/dealAmount")
+        filled = fill_quantities[0]
+        if not 0.0 <= filled <= qty or any(value != filled for value in fill_quantities):
+            raise ValueError("Bitunix response has inconsistent cumulative order fill quantity")
         timestamp = _int(row.get("ctime"), field="order.ctime")
         order_id = str(row.get("orderId") or "")
         if not order_id:
@@ -1241,8 +1250,7 @@ class BitunixClient:
 
     @staticmethod
     def ordinary_cancel_echo_has_no_fill(order):
-        # Normalization can default a missing cumulative fill to zero. Only
-        # explicit venue evidence can keep a wave's account receipt current.
+        # Only explicit venue evidence can keep a wave's account receipt current.
         info = order.get("info")
         if not isinstance(info, dict):
             return False
@@ -1835,6 +1843,7 @@ class BitunixOrderStream:
         self._ohlcv_tasks: dict[int, asyncio.Task] = {}
         self._ohlcv_queues: dict[str, asyncio.Queue] = {}
         self._ohlcv_fallback_pending: set[str] = set()
+        self._ohlcv_paused_symbols: set[str] = set()
         self._ohlcv_closed = False
         self._last_malformed_kline_warning: float | None = None
         self._malformed_kline_drops = 0
@@ -2026,8 +2035,9 @@ class BitunixOrderStream:
 
     def _queue_ohlcv_fallback(self, symbol: str, error: BaseException) -> bool:
         queue = self._ohlcv_queues.get(symbol)
-        if queue is None:
+        if queue is None or symbol in self._ohlcv_paused_symbols:
             return False
+        self._ohlcv_paused_symbols.add(symbol)
         self._ohlcv_fallback_pending.add(symbol)
         self._queue_latest(queue, error, clear=True)
         return True
@@ -2064,6 +2074,11 @@ class BitunixOrderStream:
         for shard_index in range(self._required_ohlcv_shards()):
             task = self._ohlcv_tasks.get(shard_index)
             if task is not None and not task.done():
+                continue
+            if all(
+                symbol in self._ohlcv_paused_symbols
+                for symbol in self._ohlcv_shard_symbols(shard_index)
+            ):
                 continue
             task = asyncio.create_task(
                 self._ohlcv_loop(shard_index),
@@ -2111,7 +2126,7 @@ class BitunixOrderStream:
                         symbol = subscribed_symbols_by_id.get(market_id)
                         if (
                             symbol is None
-                            or symbol in self._ohlcv_fallback_pending
+                            or symbol in self._ohlcv_paused_symbols
                         ):
                             continue
                         last_activity = last_symbol_activity.get(
@@ -2137,7 +2152,7 @@ class BitunixOrderStream:
                     desired_ids = {
                         market_id
                         for market_id, symbol in desired_by_id.items()
-                        if symbol not in self._ohlcv_fallback_pending
+                        if symbol not in self._ohlcv_paused_symbols
                     }
                     removed = sorted(subscribed_ids - desired_ids)
                     added = sorted(desired_ids - subscribed_ids)
@@ -2324,7 +2339,7 @@ class BitunixOrderStream:
                         queue = self._ohlcv_queues.get(symbol)
                         if (
                             queue is not None
-                            and symbol not in self._ohlcv_fallback_pending
+                            and symbol not in self._ohlcv_paused_symbols
                         ):
                             self._queue_latest(queue, rows)
                     elif message.type in {
@@ -2370,6 +2385,10 @@ class BitunixOrderStream:
         if queue is None:
             queue = asyncio.Queue(maxsize=self.KLINE_QUEUE_SIZE)
             self._ohlcv_queues[symbol] = queue
+        # Consuming fallback hands control to the watcher for its own backoff.
+        # Only a later watch call can re-enable an already delivered fallback.
+        if symbol not in self._ohlcv_fallback_pending:
+            self._ohlcv_paused_symbols.discard(symbol)
         self._ensure_ohlcv_task()
         item = await queue.get()
         if isinstance(item, BaseException):
@@ -2384,6 +2403,7 @@ class BitunixOrderStream:
             raise BadRequest(f"Unsupported Bitunix WebSocket OHLCV timeframe {timeframe!r}")
         queue = self._ohlcv_queues.pop(symbol, None)
         self._ohlcv_fallback_pending.discard(symbol)
+        self._ohlcv_paused_symbols.discard(symbol)
         if queue is not None:
             self._queue_latest(queue, None, clear=True)
         required_shards = self._required_ohlcv_shards()
@@ -2406,6 +2426,7 @@ class BitunixOrderStream:
             self._queue_latest(queue, None, clear=True)
         self._ohlcv_queues.clear()
         self._ohlcv_fallback_pending.clear()
+        self._ohlcv_paused_symbols.clear()
         ohlcv_tasks = tuple(self._ohlcv_tasks.values())
         for task in ohlcv_tasks:
             task.cancel()
@@ -2441,7 +2462,7 @@ class BitunixBot(CCXTBot):
         return None
 
     def _order_requires_exchange_config_before_create(self, order: dict) -> bool:
-        """Keep a product-entry cooldown from blocking an existing position's close."""
+        """Require symbol setup except for a close during a product-entry cooldown."""
         symbol = order.get("symbol")
         if (
             order.get("reduce_only") is True
@@ -2451,7 +2472,7 @@ class BitunixBot(CCXTBot):
             # CLOSE uses the authoritative positionId; it does not need a
             # leverage or margin-mode change postponed by the entry cooldown.
             return False
-        return super()._order_requires_exchange_config_before_create(order)
+        return True
 
     def create_ccxt_sessions(self) -> None:
         ccxt_config = self._build_ccxt_config()

@@ -18,6 +18,7 @@ from live.balance_composition import (
 from passivbot import logging
 from live import hsl_live
 from live.diagnostic_safety import bounded_exception_type
+from live.state_refresh import AuthoritativeSurfaceUnavailable
 from passivbot_exceptions import FatalBotException
 from utils import MarketIdentifierResolutionError, symbol_to_coin, ts_to_date, utc_ms
 from config.access import require_live_value
@@ -448,39 +449,37 @@ class HyperliquidBot(CCXTBot):
                 ",".join(sorted(unknown)),
             )
 
-    def _normalize_ccxt_position(self, position: dict) -> dict:
-        side = position.get("side")
-        contracts = float(position.get("contracts") or 0.0)
-        if side == "short":
-            contracts = -contracts
-        margin_mode = position.get("marginMode")
-        if margin_mode is None and isinstance(position.get("info"), dict):
-            leverage = position["info"].get("position", {}).get("leverage", {})
-            if isinstance(leverage, dict):
-                margin_mode = leverage.get("type")
-        if margin_mode is None and position.get("isolated") is not None:
-            margin_mode = "isolated" if position.get("isolated") else "cross"
-        info_position = {}
-        if isinstance(position.get("info"), dict):
-            info_position = position["info"].get("position", {}) or {}
-        normalized = {
-            "symbol": position["symbol"],
-            "position_side": side,
-            "size": contracts,
-            "price": float(position.get("entryPrice") or 0.0),
-            "margin_mode": str(margin_mode).lower() if margin_mode else None,
-            "margin_used": float(
-                position.get("initialMargin")
-                or position.get("margin")
-                or info_position.get("marginUsed")
-                or 0.0
-            ),
-        }
-        self._preserve_position_timing(position, normalized)
+    def _normalize_ccxt_position(self, position: dict) -> dict | None:
+        normalized = self._normalize_position(position)
+        if normalized is None:
+            return None
+        if normalized["size"] < 0.0:
+            raise AuthoritativeSurfaceUnavailable("positions", "invalid_contracts")
+        if normalized["position_side"] == "short":
+            normalized["size"] = -normalized["size"]
+
+        info = position.get("info")
+        info_position = info.get("position") if isinstance(info, dict) else None
+        if not isinstance(info_position, dict):
+            info_position = {}
+        normalized.setdefault("margin_mode", None)
+        normalized["margin_used"] = float(
+            position.get("initialMargin")
+            or position.get("margin")
+            or info_position.get("marginUsed")
+            or 0.0
+        )
         return normalized
 
+    @staticmethod
+    def _store_hl_position(positions: dict, position: dict) -> None:
+        key = (position["symbol"], position["position_side"])
+        if key in positions:
+            raise AuthoritativeSurfaceUnavailable("positions", "duplicate_hyperliquid_position")
+        positions[key] = position
+
     async def _fetch_hip3_positions(self, *, include_raw: bool = False):
-        """Fetch HIP-3 positions via dex-scoped CCXT routes."""
+        """Fetch HIP-3 positions, deferring scope consumption for combined reads."""
         positions_by_key = {}
         raw_payloads = []
         dex_names, full_sweep = self._hl_select_dex_names_for_state("positions")
@@ -500,24 +499,24 @@ class HyperliquidBot(CCXTBot):
                     f"concurrency={self._hl_state_fetch_concurrency()}",
                 ],
             )
-        self._hl_mark_dex_scope_consumed("positions", full_sweep=full_sweep)
         for fetch_spec, fetched in zip(fetch_specs, fetched_batches):
+            if not isinstance(fetched, list):
+                raise AuthoritativeSurfaceUnavailable("positions", "invalid_payload")
             if include_raw:
                 raw_payloads.append(
                     {"fetch_spec": deepcopy(fetch_spec), "response": deepcopy(fetched)}
                 )
             for position in fetched:
                 normalized = self._normalize_ccxt_position(position)
-                if not self._get_hl_dex_for_symbol(normalized["symbol"]):
+                if normalized is None or not self._get_hl_dex_for_symbol(normalized["symbol"]):
                     continue
-                self._record_hl_live_margin_mode(
-                    normalized["symbol"], normalized.get("margin_mode")
-                )
-                key = (normalized["symbol"], normalized["position_side"])
-                positions_by_key[key] = normalized
+                self._store_hl_position(positions_by_key, normalized)
         normalized_positions = list(positions_by_key.values())
         if include_raw:
-            return raw_payloads, normalized_positions
+            return raw_payloads, normalized_positions, full_sweep
+        for position in normalized_positions:
+            self._record_hl_live_margin_mode(position["symbol"], position["margin_mode"])
+        self._hl_mark_dex_scope_consumed("positions", full_sweep=full_sweep)
         return normalized_positions
 
     def _filter_approved_symbols(self, pside: str, symbols: set[str]) -> set[str]:
@@ -1270,29 +1269,14 @@ class HyperliquidBot(CCXTBot):
         return normalize_hyperliquid_unified_balance_composition(fetched)
 
     def _hl_position_unrealized_pnl(self, position: dict) -> float:
-        """Exchange-reported unrealized PnL for a CCXT Hyperliquid position payload.
-
-        Trading-critical: raises on missing/invalid uPNL rather than defaulting to 0.0,
-        mirroring the non-unified balance path's ``float(...["unrealizedPnl"])``. Used to
-        derive balance from the unified account equity (see ``_fetch_positions_and_balance``).
-        """
-        raw = None
-        if isinstance(position, dict):
-            raw = position.get("unrealizedPnl")
-            if raw is None and isinstance(position.get("info"), dict):
-                raw = (position["info"].get("position") or {}).get("unrealizedPnl")
+        """Require finite exchange-reported uPNL for unified wallet derivation."""
+        raw = position.get("unrealizedPnl")
         if raw is None:
-            symbol = position.get("symbol") if isinstance(position, dict) else position
-            raise KeyError(
-                f"Hyperliquid position payload missing unrealizedPnl for {symbol!r}"
-            )
-        value = float(raw)
-        if not math.isfinite(value):
-            symbol = position.get("symbol") if isinstance(position, dict) else position
-            raise ValueError(
-                f"Hyperliquid position unrealizedPnl is not finite for {symbol!r}: {raw!r}"
-            )
-        return value
+            info = position.get("info")
+            nested_position = info.get("position") if isinstance(info, dict) else None
+            if isinstance(nested_position, dict):
+                raw = nested_position.get("unrealizedPnl")
+        return self._authoritative_position_number(raw, "unrealized_pnl")
 
     @staticmethod
     def _hl_normalize_derived_balance(balance: float) -> float:
@@ -1344,17 +1328,16 @@ class HyperliquidBot(CCXTBot):
                     raw_core_positions = await self._timed_authoritative_fetch(
                         "core_positions", self.cca.fetch_positions(), timings_ms
                     )
+                if not isinstance(raw_core_positions, list):
+                    raise AuthoritativeSurfaceUnavailable("positions", "invalid_payload")
                 for position in raw_core_positions:
                     normalized = self._normalize_ccxt_position(position)
-                    if self._get_hl_dex_for_symbol(normalized["symbol"]):
+                    symbol = position.get("symbol")
+                    if isinstance(symbol, str) and self._get_hl_dex_for_symbol(symbol):
                         continue
-                    self._record_hl_live_margin_mode(
-                        normalized["symbol"], normalized.get("margin_mode")
-                    )
-                    positions[(normalized["symbol"], normalized["position_side"])] = (
-                        normalized
-                    )
                     unified_core_upnl += self._hl_position_unrealized_pnl(position)
+                    if normalized is not None:
+                        self._store_hl_position(positions, normalized)
                 # Unified `total[USDC]` is the cross-margined account equity: it already
                 # includes perp uPNL for core *and* every HIP-3 dex (all perp margin is held
                 # in the unified USDC wallet). Passivbot balance is equity minus uPNL, so core
@@ -1367,8 +1350,6 @@ class HyperliquidBot(CCXTBot):
                 for x in raw_core_positions:
                     symbol = self.coin_to_symbol(x["position"]["coin"])
                     leverage = x["position"].get("leverage", {})
-                    if isinstance(leverage, dict):
-                        self._record_hl_live_margin_mode(symbol, leverage.get("type"))
                     size = float(x["position"]["szi"])
                     elm = {
                         "symbol": symbol,
@@ -1382,7 +1363,7 @@ class HyperliquidBot(CCXTBot):
                         ),
                         "margin_used": float(x["position"].get("marginUsed") or 0.0),
                     }
-                    positions[(elm["symbol"], elm["position_side"])] = elm
+                    self._store_hl_position(positions, elm)
                 balance = float(info["info"]["marginSummary"]["accountValue"]) - sum(
                     [float(x["position"]["unrealizedPnl"]) for x in raw_core_positions]
                 )
@@ -1392,9 +1373,9 @@ class HyperliquidBot(CCXTBot):
                     await asyncio.gather(
                         speculative_core_positions_task, return_exceptions=True
                     )
-            hip3_raw, hip3_positions = await hip3_positions_task
+            hip3_raw, hip3_positions, hip3_full_sweep = await hip3_positions_task
             for position in hip3_positions:
-                positions[(position["symbol"], position["position_side"])] = position
+                self._store_hl_position(positions, position)
             if self._hl_balance_payload_mode == "unified_total":
                 unified_hip3_upnl = 0.0
                 for hip3_payload in hip3_raw or []:
@@ -1406,6 +1387,9 @@ class HyperliquidBot(CCXTBot):
                         )
                 balance = unified_total - unified_core_upnl - unified_hip3_upnl
             balance = self._hl_normalize_derived_balance(balance)
+            for position in positions.values():
+                self._record_hl_live_margin_mode(position["symbol"], position["margin_mode"])
+            self._hl_mark_dex_scope_consumed("positions", full_sweep=hip3_full_sweep)
             raw_snapshot = {
                 "balance": deepcopy(info),
                 "positions": {
@@ -1533,17 +1517,18 @@ class HyperliquidBot(CCXTBot):
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
+        if not isinstance(core, list):
+            raise AuthoritativeSurfaceUnavailable("positions", "invalid_payload")
         positions = {}
         for raw in core:
             normalized = self._normalize_ccxt_position(raw)
-            if self._get_hl_dex_for_symbol(normalized["symbol"]):
+            if normalized is None or self._get_hl_dex_for_symbol(normalized["symbol"]):
                 continue
-            self._record_hl_live_margin_mode(
-                normalized["symbol"], normalized.get("margin_mode")
-            )
-            positions[(normalized["symbol"], normalized["position_side"])] = normalized
+            self._store_hl_position(positions, normalized)
         for normalized in hip3:
-            positions[(normalized["symbol"], normalized["position_side"])] = normalized
+            self._store_hl_position(positions, normalized)
+        for position in positions.values():
+            self._record_hl_live_margin_mode(position["symbol"], position.get("margin_mode"))
         return list(positions.values())
 
     async def capture_authoritative_state_staged_snapshot(
@@ -1936,13 +1921,14 @@ class HyperliquidBot(CCXTBot):
         try:
             return await super().execute_order(order)
         except Exception as e:
-            # Try to recover from Hyperliquid's "$10 minimum" errors by adjusting min_cost
+            # Adjust the next plan while preserving this submission's failure.
             try:
-                if self.adjust_min_cost_on_error(e, order):
-                    return {}
-            except Exception as e0:
-                logging.error("[order] minimum-cost adjustment failed | error_type=%s", bounded_exception_type(e0))
-            # Could not recover - re-raise to trigger restart_bot_on_too_many_errors
+                self.adjust_min_cost_on_error(e, order)
+            except Exception as adjustment_error:
+                logging.error(
+                    "[order] minimum-cost adjustment failed | error_type=%s",
+                    bounded_exception_type(adjustment_error),
+                )
             raise
 
     async def _execute_order_and_record_ack(self, order: dict) -> dict:
