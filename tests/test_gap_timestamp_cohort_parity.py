@@ -25,6 +25,7 @@ class StridedSearchReference(CandlestickManager):
         end_ts: int,
         *,
         index: Optional[dict] = None,
+        rows: Optional[np.ndarray] = None,
     ) -> List[Tuple[int, int]]:
         """Return full still-missing spans from unknown gaps overlapping a range.
 
@@ -32,6 +33,8 @@ class StridedSearchReference(CandlestickManager):
         has already populated. Width-sensitive provisional policy must measure
         the remaining contiguous outage, not either the caller-clipped overlap
         or stale outer metadata bounds.
+
+        The frozen algorithm measures spans from the in-memory cache.
         """
         gaps = [
             gap

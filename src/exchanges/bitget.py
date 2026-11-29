@@ -21,9 +21,8 @@ from live.event_bus import ReasonCodes
 from live.executor import DeferredOrderCreation
 from live.state_refresh import AuthoritativeSurfaceUnavailable
 from passivbot_exceptions import FatalBotException
-import passivbot_rust as pbr
+from live.order_cap import trim_to_order_cap
 
-calc_order_price_gap_fraction = pbr.calc_order_price_gap_fraction
 
 _CLASSIC_ACCOUNT_MODE_CODES = {"40084", "25245"}
 _UTA_INSUFFICIENT_MARGIN_CODE = "25203"
@@ -733,9 +732,6 @@ class BitgetBot(CCXTBot):
             )
 
     async def _finalize_exchange_ideal_orders(self, ideal_orders, *, market_prices=None):
-        # Bitget returns max 100 open orders per fetch_open_orders.
-        # Only create 100 open orders.
-        # Drop orders whose pprice diff is greatest.
         if market_prices is None:
             market_prices = await self._get_live_last_prices(
                 ideal_orders.keys(),
@@ -743,24 +739,7 @@ class BitgetBot(CCXTBot):
                 context="bitget_order_cap_sort",
                 allow_completed_candle_fallback=True,
             )
-        ideal_orders_tmp = []
-        for s in ideal_orders:
-            for x in ideal_orders[s]:
-                ideal_orders_tmp.append(
-                    (
-                        calc_order_price_gap_fraction(
-                            x["side"],
-                            x["price"],
-                            market_prices[s],
-                        ),
-                        {**x, **{"symbol": s}},
-                    )
-                )
-        ideal_orders_tmp = [x[1] for x in sorted(ideal_orders_tmp, key=lambda item: item[0])][:100]
-        ideal_orders = {symbol: [] for symbol in self.active_symbols}
-        for x in ideal_orders_tmp:
-            ideal_orders[x["symbol"]].append(x)
-        return ideal_orders
+        return trim_to_order_cap(ideal_orders, market_prices, self.active_symbols, 100)
 
     async def _prepare_protective_account(self):
         # Account routing must precede even a balance-independent close cohort.

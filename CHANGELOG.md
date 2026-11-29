@@ -9,6 +9,21 @@ its own version heading. See [release status](docs/releases.md).
   WebSockets subscribed as bots come online, and bound completed-candle catch-up to 48 hours.
   Record build-time Git identity in installed wheels and Rust source fingerprints in direct builds.
 
+- Protect Pareto inputs and existing market-cap lists during tool failures, keep
+  the requested number of valid Pareto members during pruning, and rank dashboard
+  results by their configured metric goals. Verify prepared HLCV manifests and
+  historical shard hashes, and rebuild candle index metadata during repair while
+  preserving valid shard paths and recalculating the final timestamp when repair
+  realigns and deletes its source shard. Route fill refresh and futures balance lookups to
+  the correct account APIs, cancel active fill refreshes on dashboard shutdown,
+  and fix direct and source-module tool launches. Legacy candle padding
+  now requires `--apply`, and legacy Pareto metrics require replay.
+- Back off repeated OHLCV transport failures and Bitunix candle WebSocket reconnects. Reject malformed
+  REST candles, honor native candle corrections and 1m RAM retention, preserve historical request
+  coverage through cache pruning, and scope synthetic gap tradeability to eligible Hyperliquid
+  stock perps.
+
+- Prioritize uncovered position closes during ordinary execution and preserve reduce-only orders when venue order caps bind. Keep postponed cancels behind account confirmation when a priority create may have placed or filled an order. Reuse prepared market inputs across compatible account updates.
 - Tighten fill-history coverage checks and preserve individual Bybit executions and their first-ingestion provenance for risk accounting.
   Retry OKX rate limits per page and reject contradictory KuCoin reduce-only cache evidence.
 - Retry unfinished monitor rows after append, including split UTF-8 characters. Preserve row

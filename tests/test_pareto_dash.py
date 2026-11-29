@@ -392,3 +392,64 @@ def test_history_retains_valid_invalid_and_prefilter_rows_with_explicit_status(
     for iteration in (1, 2):
         assert df.attrs["metric_status"][iteration][column]["status"] == "invalid"
     assert "config_prefilter" in df.attrs["metric_status"][2][column]["reason"]
+
+
+def test_dashboard_ranks_mixed_goals_and_shares_directions_with_scoring(tmp_path):
+    # Explicitly reverse the catalog default for CAGR to verify that saved
+    # objective directions take precedence over default catalog directions.
+    profit = "cagr_fraction_strategy_equity"
+    pain = "pain_index_fraction_strategy_equity"
+    scoring = [{"metric": profit, "goal": "min"}, {"metric": pain, "goal": "max"}]
+    for label, cagr, pain_index in (
+        ("a", 0.1, 0.3),
+        ("b", 0.2, 0.1),
+        ("c", 0.3, 0.5),
+    ):
+        _write_pareto_entry(
+            tmp_path / "pareto" / f"{label}.json",
+            {
+                "optimize": {"scoring": scoring},
+                "metrics": {
+                    "definition_version": 2,
+                    "objectives": {profit: cagr, pain: pain_index},
+                    "stats": {pain: {"mean": pain_index}},
+                },
+            },
+        )
+    df = pareto_dash.load_pareto_dataframe(str(tmp_path)).dataframe
+    x, y = f"objective.{profit}", f"objective.{pain}"
+    assert pareto_dash.compute_pareto_frontier(df, [x, y]).tolist() == [True, False, True]
+    assert np.allclose(pareto_dash.compute_weighted_score(df, {x: 2, y: 1}), [5 / 6, 1 / 3, 1 / 3])
+    # The unqualified pain statistic uses the catalog's minimization goal.
+    assert pareto_dash.compute_pareto_frontier(df, [pain]).tolist() == [False, True, False]
+    assert np.allclose(pareto_dash.compute_weighted_score(df, {pain: 1}), [0.5, 1.0, 0.0])
+
+
+def test_front_and_history_caches_refresh_after_mutation(tmp_path):
+    run_dir = str(tmp_path)
+    candidate = tmp_path / "pareto" / "a.json"
+    other = candidate.with_name("b.json")
+    path = tmp_path / "all_results.bin"
+    entry = {
+        "metrics": {"definition_version": 2, "objectives": {"cagr_fraction_strategy_equity": 1.0}}
+    }
+    _write_pareto_entry(candidate, entry)
+    assert pareto_dash.get_run_data(run_dir).dataframe["_id"].tolist() == ["a.json"]
+    assert pareto_dash.get_history_dataframe(run_dir).empty
+
+    _write_pareto_entry(other, entry)
+    assert len(pareto_dash.get_run_data(run_dir).dataframe) == 2
+    candidate.unlink()
+    entry["metrics"]["objectives"]["cagr_fraction_strategy_equity"] = 2.0
+    _write_pareto_entry(other, entry)
+    column = "objective.cagr_fraction_strategy_equity"
+    assert pareto_dash.get_run_data(run_dir).dataframe[column].tolist() == [2.0]
+
+    record = msgpack.packb(entry, use_bin_type=True)
+    path.write_bytes(record)
+    assert pareto_dash.get_history_dataframe(run_dir)[column].tolist() == [2.0]
+    with path.open("ab") as stream:
+        stream.write(record)
+    assert len(pareto_dash.get_history_dataframe(run_dir)) == 2
+    path.unlink()
+    assert pareto_dash.get_history_dataframe(run_dir).empty

@@ -4,7 +4,7 @@ from live.diagnostic_safety import bounded_exception_type, bounded_exchange_erro
 from live.state_refresh import AuthoritativeSurfaceUnavailable
 from passivbot import logging
 from live import hsl_live
-import passivbot_rust as pbr
+from live.order_cap import trim_to_order_cap
 
 import math
 from ccxt.base.errors import MarginModeAlreadySet
@@ -12,7 +12,6 @@ from urllib.parse import urlsplit, urlunsplit
 from utils import symbol_to_coin, ts_to_date, utc_ms
 from config.access import require_live_value
 
-calc_order_price_gap_fraction = pbr.calc_order_price_gap_fraction
 
 
 class OKXBot(CCXTBot):
@@ -500,7 +499,6 @@ class OKXBot(CCXTBot):
                 raise
 
     async def _finalize_exchange_ideal_orders(self, ideal_orders, *, market_prices=None):
-        # okx has max 100 open orders. Drop orders whose pprice diff is greatest.
         if market_prices is None:
             market_prices = await self._get_live_last_prices(
                 ideal_orders.keys(),
@@ -508,26 +506,7 @@ class OKXBot(CCXTBot):
                 context="okx_order_cap_sort",
                 allow_completed_candle_fallback=True,
             )
-        ideal_orders_tmp = []
-        for s in ideal_orders:
-            for x in ideal_orders[s]:
-                ideal_orders_tmp.append(
-                    (
-                        calc_order_price_gap_fraction(
-                            x["side"],
-                            x["price"],
-                            market_prices[s],
-                        ),
-                        {**x, **{"symbol": s}},
-                    )
-                )
-        ideal_orders_tmp = [x[1] for x in sorted(ideal_orders_tmp, key=lambda x: x[0])][
-            :100
-        ]
-        ideal_orders = {symbol: [] for symbol in self.active_symbols}
-        for x in ideal_orders_tmp:
-            ideal_orders[x["symbol"]].append(x)
-        return ideal_orders
+        return trim_to_order_cap(ideal_orders, market_prices, self.active_symbols, 100)
 
     def format_custom_id_single(self, order_type_id: int) -> str:
         formatted = super().format_custom_id_single(order_type_id)

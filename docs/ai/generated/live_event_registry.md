@@ -263,6 +263,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `unstuck_status`
 - `warmup_cache_decision`
 - `websocket_reconnect`
+- `write_confirmation_pending`
 
 ## Debug Profiles
 

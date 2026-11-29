@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import json
 from pathlib import Path
 from typing import Sequence
 import webbrowser
+
+# Keep sibling tool entrypoints from shadowing application modules.
+if __package__ in (None, "", "src.tools"):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config.metrics import (
     CORE_METRIC_CATALOG,

@@ -18,16 +18,16 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
-if str(SRC_DIR) not in sys.path:
+if not __package__ or str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from utils import dump_json_streamlined
+from json_utils import json_dumps_streamlined
+from tools.clean_config import atomic_write
 
 
 def iter_json_files(target: Path):
@@ -51,15 +51,15 @@ def process_file(
     sort_keys: bool,
 ) -> None:
     data = json.loads(path.read_text(encoding="utf-8"))
-    with path.open("w", encoding="utf-8") as fh:
-        dump_json_streamlined(
-            data,
-            fh,
-            indent=indent,
-            max_inline=max_inline,
-            separators=separators,
-            sort_keys=sort_keys,
-        )
+    payload = json_dumps_streamlined(
+        data,
+        indent=indent,
+        max_inline=max_inline,
+        separators=separators,
+        sort_keys=sort_keys,
+    )
+    # Preserve the existing behavior for a symlink to a JSON file.
+    atomic_write(path.resolve(), payload.encode("utf-8"), overwrite=True)
 
 
 def parse_separators(raw: str) -> tuple[str, str]:

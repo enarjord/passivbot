@@ -413,7 +413,7 @@ class BitunixClient:
         }
 
     @staticmethod
-    def _raise_api_error(code: Any, message: Any) -> None:
+    def _raise_api_error(code: Any, message: Any, *, placement_rejected: bool = False) -> None:
         code_text = str(code)
         safe_message = str(message or "Bitunix API error")[:240]
         text = f"Bitunix error {code_text}: {safe_message}"
@@ -444,6 +444,8 @@ class BitunixClient:
         # Retaining the numeric/code token here makes failed writes actionable
         # without publishing the response message or payload.
         error.code = code_text
+        if placement_rejected:
+            error._passivbot_create_rejected = True
         raise error
 
     async def _request(
@@ -528,13 +530,14 @@ class BitunixClient:
             raise ExchangeError("Bitunix returned a non-object response")
         code = payload.get("code")
         if code not in (0, "0"):
-            if (
+            placement_rejected = (
                 attempt is not None
                 and str(code) in self.PLACE_ORDER_REJECTED
                 and payload.get("data") in (None, {}, [])
-            ):
+            )
+            if placement_rejected:
                 recovery.resolve(attempt, "rejected")
-            self._raise_api_error(code, payload.get("msg"))
+            self._raise_api_error(code, payload.get("msg"), placement_rejected=placement_rejected)
         if "data" not in payload:
             raise ExchangeError("Bitunix success response missing data")
         if create_wave is not None:
@@ -1840,6 +1843,7 @@ class BitunixOrderStream:
         self._ohlcv_tasks: dict[int, asyncio.Task] = {}
         self._ohlcv_queues: dict[str, asyncio.Queue] = {}
         self._ohlcv_fallback_pending: set[str] = set()
+        self._ohlcv_paused_symbols: set[str] = set()
         self._ohlcv_closed = False
         self._last_malformed_kline_warning: float | None = None
         self._malformed_kline_drops = 0
@@ -2031,8 +2035,9 @@ class BitunixOrderStream:
 
     def _queue_ohlcv_fallback(self, symbol: str, error: BaseException) -> bool:
         queue = self._ohlcv_queues.get(symbol)
-        if queue is None:
+        if queue is None or symbol in self._ohlcv_paused_symbols:
             return False
+        self._ohlcv_paused_symbols.add(symbol)
         self._ohlcv_fallback_pending.add(symbol)
         self._queue_latest(queue, error, clear=True)
         return True
@@ -2069,6 +2074,11 @@ class BitunixOrderStream:
         for shard_index in range(self._required_ohlcv_shards()):
             task = self._ohlcv_tasks.get(shard_index)
             if task is not None and not task.done():
+                continue
+            if all(
+                symbol in self._ohlcv_paused_symbols
+                for symbol in self._ohlcv_shard_symbols(shard_index)
+            ):
                 continue
             task = asyncio.create_task(
                 self._ohlcv_loop(shard_index),
@@ -2116,7 +2126,7 @@ class BitunixOrderStream:
                         symbol = subscribed_symbols_by_id.get(market_id)
                         if (
                             symbol is None
-                            or symbol in self._ohlcv_fallback_pending
+                            or symbol in self._ohlcv_paused_symbols
                         ):
                             continue
                         last_activity = last_symbol_activity.get(
@@ -2142,7 +2152,7 @@ class BitunixOrderStream:
                     desired_ids = {
                         market_id
                         for market_id, symbol in desired_by_id.items()
-                        if symbol not in self._ohlcv_fallback_pending
+                        if symbol not in self._ohlcv_paused_symbols
                     }
                     removed = sorted(subscribed_ids - desired_ids)
                     added = sorted(desired_ids - subscribed_ids)
@@ -2329,7 +2339,7 @@ class BitunixOrderStream:
                         queue = self._ohlcv_queues.get(symbol)
                         if (
                             queue is not None
-                            and symbol not in self._ohlcv_fallback_pending
+                            and symbol not in self._ohlcv_paused_symbols
                         ):
                             self._queue_latest(queue, rows)
                     elif message.type in {
@@ -2375,6 +2385,10 @@ class BitunixOrderStream:
         if queue is None:
             queue = asyncio.Queue(maxsize=self.KLINE_QUEUE_SIZE)
             self._ohlcv_queues[symbol] = queue
+        # Consuming fallback hands control to the watcher for its own backoff.
+        # Only a later watch call can re-enable an already delivered fallback.
+        if symbol not in self._ohlcv_fallback_pending:
+            self._ohlcv_paused_symbols.discard(symbol)
         self._ensure_ohlcv_task()
         item = await queue.get()
         if isinstance(item, BaseException):
@@ -2389,6 +2403,7 @@ class BitunixOrderStream:
             raise BadRequest(f"Unsupported Bitunix WebSocket OHLCV timeframe {timeframe!r}")
         queue = self._ohlcv_queues.pop(symbol, None)
         self._ohlcv_fallback_pending.discard(symbol)
+        self._ohlcv_paused_symbols.discard(symbol)
         if queue is not None:
             self._queue_latest(queue, None, clear=True)
         required_shards = self._required_ohlcv_shards()
@@ -2411,6 +2426,7 @@ class BitunixOrderStream:
             self._queue_latest(queue, None, clear=True)
         self._ohlcv_queues.clear()
         self._ohlcv_fallback_pending.clear()
+        self._ohlcv_paused_symbols.clear()
         ohlcv_tasks = tuple(self._ohlcv_tasks.values())
         for task in ohlcv_tasks:
             task.cancel()
