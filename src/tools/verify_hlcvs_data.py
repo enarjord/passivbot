@@ -36,7 +36,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 from tqdm.auto import tqdm
 
-if not __package__:
+if __package__ in (None, "", "src.tools"):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hlcvs_manifest import (

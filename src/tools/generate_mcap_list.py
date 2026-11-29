@@ -9,7 +9,7 @@ from pathlib import Path
 import ccxt
 import requests
 
-if not __package__:
+if __package__ in (None, "", "src.tools"):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pure_funcs import calc_hash

@@ -88,3 +88,58 @@ def test_server_preserves_startup_exit_status(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         dashboard.serve_dash({})
     assert exc.value.code == 7
+
+
+@pytest.mark.parametrize("already_closing", [False, True])
+def test_server_stop_cancels_inflight_refresh_and_waits_for_client_close(
+    monkeypatch, already_closing
+):
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+
+    from tools import fill_events_dash as dashboard
+
+    started = threading.Event()
+    closed = threading.Event()
+    active = {}
+
+    async def prepare(_bot):
+        if already_closing:
+            raise RuntimeError("fixture refresh failure")
+        started.set()
+        await asyncio.Future()
+
+    async def close():
+        if already_closing:
+            started.set()
+            while not dashboard._STOPPING:
+                await asyncio.sleep(0.001)
+        await asyncio.sleep(0.01)
+        closed.set()
+
+    def run_server(*args, **kwargs):
+        assert dashboard._start_background_refresh(accounts, ["fixture"], 1, 100)
+        assert started.wait(2)
+        active.update(
+            future=dashboard._REFRESH_FUTURE,
+            loop=dashboard._EVENT_LOOP,
+            thread=dashboard._LOOP_THREAD,
+        )
+        raise KeyboardInterrupt
+
+    accounts = {"fixture": {"config_path": "fixture", "user": "fixture"}}
+    monkeypatch.setattr(dashboard, "_ensure_loaded", lambda accounts: None)
+    monkeypatch.setattr(dashboard, "load_prepared_config", lambda *a, **kw: {"live": {"account": {}}})
+    monkeypatch.setattr(dashboard, "_instantiate_bot", lambda config: SimpleNamespace(close=close))
+    monkeypatch.setattr(dashboard, "_prepare_cli_fetcher_bot", prepare)
+    monkeypatch.setattr(dashboard.Dash, "run_server", run_server)
+
+    dashboard.serve_dash(accounts)
+
+    assert closed.is_set()
+    assert active["future"].cancelled()
+    assert active["loop"].is_closed()
+    assert not active["thread"].is_alive()
+    assert not dashboard._get_refresh_state()["is_running"]
+    assert not dashboard._start_background_refresh(accounts, ["fixture"], 1, 100)

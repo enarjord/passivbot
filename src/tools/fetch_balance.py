@@ -31,7 +31,7 @@ from typing import Any, Dict
 import ccxt
 
 # Direct script execution adds src/tools, rather than src, to the import path.
-if __package__ in (None, ""):
+if __package__ in (None, "", "src.tools"):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 

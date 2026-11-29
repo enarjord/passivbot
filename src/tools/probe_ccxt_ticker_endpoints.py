@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-if not __package__:
+if __package__ in (None, "", "src.tools"):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from procedures import load_user_info

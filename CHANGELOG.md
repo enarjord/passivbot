@@ -10,7 +10,8 @@ its own version heading. See [release status](docs/releases.md).
   results by their configured metric goals. Verify prepared HLCV manifests and
   historical shard hashes, and rebuild candle index metadata during repair while
   preserving valid shard paths. Route fill refresh and futures balance lookups to
-  the correct account APIs, and fix direct tool launches. Legacy candle padding
+  the correct account APIs, cancel active fill refreshes on dashboard shutdown,
+  and fix direct and source-module tool launches. Legacy candle padding
   now requires `--apply`, and legacy Pareto metrics require replay.
 - Preserve Hyperliquid’s weighted entry price across fills when verified history connects them to a flat opening. Lookback and gap repairs also update affected later cache days.
 

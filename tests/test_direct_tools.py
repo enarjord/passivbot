@@ -74,3 +74,35 @@ def test_streamline_json_preserves_original_if_publish_fails(tmp_path, monkeypat
     assert list(tmp_path.iterdir()) == [target]
     assert streamline_json.main([str(target), "--separators", ",:"]) == 0
     assert target.read_text() == '{"a":1}'
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "capture_ccxt_contracts",
+        "diff_ccxt_contracts",
+        "fetch_balance",
+        "fill_events_dash",
+        "generate_mcap_list",
+        "merge_paretos",
+        "pareto_dash",
+        "pareto_plot",
+        "pareto_transform",
+        "probe_ccxt_ticker_endpoints",
+        "streamline_json",
+        "verify_hlcvs_data",
+    ],
+)
+def test_source_package_module_help_without_pythonpath(script):
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    result = subprocess.run(
+        [sys.executable, "-m", f"src.tools.{script}", "--help"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "usage:" in result.stdout

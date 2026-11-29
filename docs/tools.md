@@ -726,7 +726,10 @@ the shared config pipeline rather than adding a second migration implementation.
 - `passivbot tool candle-doctor` – Audits legacy `caches/ohlcv/...` shards for corruption, stale
   index entries, and legacy-format issues. Add `--fix` to apply automatic repairs before
   importing into the v2 store. Repairs preserve index paths that already point to the scanned
-  shard and use absolute paths for replacement entries. The command exits nonzero when errors remain.
+  shard and resolve the parent directory of replacement paths. If timestamp alignment moves a
+  shard maximum that matches the indexed final candle, repair updates that final timestamp using
+  the aligned maximum and any later verified in-day maxima. The command exits nonzero when
+  errors remain.
 - `passivbot tool ohlcvs-doctor` – Audits current v2 data chunks and their SQLite catalog.
   `--repair-catalog` indexes valid chunks and rebuilds bounds, while `--prune-missing-catalog`
   removes catalog rows for missing chunk files. Opening an existing catalog can initialize its
@@ -829,7 +832,8 @@ validation workflow.
 `passivbot tool fill-events-dash` launches a Dash UI for inspecting cached fill-event history,
 PnL, symbol-level details, cache health, and CSV export. Browsing cached data works offline.
 An explicit refresh uses authenticated read-only exchange endpoints, including account-mode
-detection for Bitget. The dashboard listens on `127.0.0.1` by default.
+detection for Bitget. Stopping the dashboard cancels active refreshes and gives clients a bounded
+window to close. The dashboard listens on `127.0.0.1` by default.
 Use `--host` to change the bind address. The dashboard serves account data and has no built-in
 authentication. For remote access, keep the loopback bind and use a tunnel or an authenticated proxy.
 

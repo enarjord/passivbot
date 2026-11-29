@@ -10,7 +10,7 @@ from typing import Sequence
 
 import numpy as np
 
-if not __package__:
+if __package__ in (None, "", "src.tools"):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pareto_explorer import NoParetoCandidatesError, _raw_objective_matrix, load_candidates

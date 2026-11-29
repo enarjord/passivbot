@@ -67,7 +67,7 @@ def test_repair_builds_index_metadata_from_final_array(tmp_path, capsys, monkeyp
     assert json.loads(capsys.readouterr().out)["issues"] == []
 
 
-@pytest.mark.parametrize("stored_path_kind", ["same", "alias", "missing", "different"])
+@pytest.mark.parametrize("stored_path_kind", ["same", "alias", "missing", "different", "alias_missing", "alias_shard_symlink"])
 def test_scan_shard_index_path_from_relative_cache_dir(
     tmp_path, capsys, monkeypatch, stored_path_kind
 ):
@@ -89,7 +89,11 @@ def test_scan_shard_index_path_from_relative_cache_dir(
     index_path.write_text(json.dumps({"shards": {path.stem: entry}}))
 
     cache_dir = "cache"
-    if stored_path_kind == "alias":
+    if stored_path_kind == "alias_shard_symlink":
+        external_shard = tmp_path / "external.npy"
+        path.rename(external_shard)
+        path.symlink_to(external_shard)
+    if stored_path_kind.startswith("alias"):
         (tmp_path / "alias").symlink_to(cache_dir, target_is_directory=True)
         cache_dir = "alias"
     args = ["--cache-dir", cache_dir, "--json"]
@@ -124,3 +128,28 @@ def test_bad_shards_are_reported_and_return_nonzero(tmp_path, capsys, kind):
     assert issue["check"] == ("corrupted_file" if kind == "npz" else "wrong_format")
     assert issue["severity"] == "error"
     assert path.is_file()
+
+
+@pytest.mark.parametrize("tail_date_mismatch", [False, True])
+def test_realign_tail_updates_final_ts_with_invalid_shards(tmp_path, tail_date_mismatch):
+    path = _shard_path(tmp_path)
+    day = 1_735_689_600_000
+    old_final = day + 60_500
+    if tail_date_mismatch:
+        path = path.with_name("2025-01-02.npy")
+    else:
+        np.save(path.with_name("2025-01-03.npy"), np.zeros(3))
+    np.save(path, np.array([(old_final, 10, 10, 10, 10, 1)], dtype=candle_doctor.CANDLE_DTYPE))
+
+    # This readable sibling has a higher maximum outside its named day.
+    other = np.array([(day + 120_000, 10, 10, 10, 10, 1)], dtype=candle_doctor.CANDLE_DTYPE)
+    np.save(path.with_name("2025-01-04.npy"), other)
+    index = path.with_name("index.json")
+    index.write_text(json.dumps({"meta": {"last_final_ts": old_final, "inception_ts": day}}))
+
+    assert candle_doctor.main(["--cache-dir", str(tmp_path), "--fix", "--json"]) == 1
+    assert np.load(path)["ts"].tolist() == [day + 60_000]
+    assert json.loads(index.read_text())["meta"] == {
+        "last_final_ts": day + 60_000,
+        "inception_ts": day,
+    }

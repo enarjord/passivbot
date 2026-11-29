@@ -19,7 +19,7 @@ import pandas as pd
 import re
 
 # Keep sibling tool entrypoints from shadowing application modules.
-if not __package__:
+if __package__ in (None, "", "src.tools"):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from opt_utils import load_results

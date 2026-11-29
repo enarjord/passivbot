@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 # Keep sibling tool entrypoints from shadowing application modules.
-if not __package__:
+if __package__ in (None, "", "src.tools"):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config.bot_inheritance import get_side_field_catalog, resolve_bot_policy
