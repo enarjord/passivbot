@@ -9304,6 +9304,263 @@ def test_hyperliquid_raw_basis_does_not_propagate_across_timestamps():
     assert events[-1]["pprice"] != pytest.approx(expected_stale_pprice)
 
 
+def _hyperliquid_raw_opening_fill(fill_id, timestamp, before, qty, price):
+    return HyperliquidFetcher._normalize_trade({
+        "id": fill_id, "symbol": "TEST/USDC:USDC", "timestamp": timestamp,
+        "side": "buy", "amount": qty, "price": price,
+        "info": {"startPosition": str(before), "dir": "Open Long"},
+    })
+
+
+@pytest.mark.parametrize(
+    "replay_start,defect,expected_basis",
+    [(2_000, None, 112.0), (2_001, None, 104.0)]
+    + [(2_000, defect, 104.0) for defect in (
+        "partial", "missing_start", "negative_qty", "invalid_price", "size_mismatch",
+        "near_zero", "native_size_mismatch",
+    )],
+)
+def test_hyperliquid_covered_raw_flat_basis(replay_start, defect, expected_basis):
+    old = _hyperliquid_raw_opening_fill("old", 1_000, 0, 10, 100)
+    opening = _hyperliquid_raw_opening_fill("opening", 2_000, 0, 2, 100)
+    add = _hyperliquid_raw_opening_fill("add", 3_000, 2, 3, 120)
+    raw = opening["raw"][0]["data"]
+    if defect == "partial":
+        opening["raw"].append({"data": {}})
+    elif defect == "missing_start":
+        raw["info"]["startPosition"] = None
+    elif defect == "negative_qty":
+        raw["amount"] = -2
+    elif defect == "invalid_price":
+        raw["info"]["px"] = "nan"
+    elif defect == "size_mismatch":
+        raw["amount"] = 4
+    elif defect == "near_zero":
+        raw["info"]["startPosition"] = "0.0000000000001"
+    elif defect == "native_size_mismatch":
+        add["raw"][0]["data"]["info"]["startPosition"] = "2.000000000000001"
+    events = [old, opening, add]
+    compute_psize_pprice(events)
+    apply_hyperliquid_raw_psize_overrides(events, flat_replay_start_ms=replay_start)
+    assert add["pprice"] == pytest.approx(expected_basis)
+
+
+@pytest.mark.parametrize("side,sign", [("buy", 1), ("sell", -1)])
+def test_hyperliquid_covered_flip_open_leg_starts_new_basis(side, sign):
+    def trade(fill_id, timestamp, before, qty, price):
+        return HyperliquidFetcher._normalize_trade_components({
+            "id": fill_id, "timestamp": timestamp, "symbol": "TEST/USDC:USDC",
+            "side": side, "amount": qty, "price": price,
+            "info": {"startPosition": str(before), "closedPnl": "0"},
+        })
+
+    events = [
+        *trade("old", 1_000, 0, 10, 100),
+        *trade("flip", 2_000, -sign, 3, 100),
+        *trade("add", 3_000, sign * 2, 3, 120),
+    ]
+    ensure_qty_signage(events)
+    order_same_timestamp_fills(events)
+    compute_psize_pprice(events)
+    apply_hyperliquid_raw_psize_overrides(events, flat_replay_start_ms=2_000)
+    assert [event["id"] for event in events] == ["old", "flip:close", "flip:open", "add"]
+    assert events[-1]["pprice"] == 112
+
+
+@pytest.mark.parametrize("break_chain", ["reduction", "ambiguous_cohort"])
+def test_hyperliquid_covered_basis_stops_at_unproven_chain(break_chain):
+    old = _hyperliquid_raw_opening_fill("old", 1_000, 0, 10, 100)
+    opening = _hyperliquid_raw_opening_fill("opening", 2_000, 0, 2, 100)
+    if break_chain == "reduction":
+        boundary = HyperliquidFetcher._normalize_trade({
+            "id": "reduce", "timestamp": 3_000, "symbol": opening["symbol"],
+            "side": "sell", "amount": 1, "price": 100,
+            "info": {"startPosition": "2", "closedPnl": "0"},
+        })
+        before = 1
+    else:
+        boundary = _hyperliquid_raw_opening_fill("second-open", 2_000, 0, 3, 105)
+        before = 3
+    add = _hyperliquid_raw_opening_fill("add", 4_000, before, 3, 120)
+    events = [old, opening, boundary, add]
+    ensure_qty_signage(events)
+    compute_psize_pprice(events)
+    expected = add["pprice"]
+    apply_hyperliquid_raw_psize_overrides(events, flat_replay_start_ms=2_000)
+    assert add["pprice"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("coverage_change", ["bootstrap", "widen", "repair_gap", "duplicate_gap"])
+async def test_hyperliquid_refresh_replays_with_new_coverage(tmp_path, coverage_change):
+    day_ms = 86_400_000
+    opening_ms = 2 * day_ms
+    add_ms = 3 * day_ms
+
+    old = _hyperliquid_raw_opening_fill("old", day_ms, 0, 10.0, 100.0)
+    opening = _hyperliquid_raw_opening_fill("opening", opening_ms, 0, 2.0, 100.0)
+    add = _hyperliquid_raw_opening_fill("add", add_ms, 2.0, 3.0, 120.0)
+    repairing_gap = coverage_change in {"repair_gap", "duplicate_gap"}
+    cache = FillEventCache(tmp_path)
+    cached = [old, opening, add] if repairing_gap else [old, add]
+    cache.save([FillEvent.from_dict(fill) for fill in cached])
+    if coverage_change == "widen":
+        cache.mark_covered_start(opening_ms + 1)
+    if repairing_gap:
+        cache.mark_covered_start(opening_ms)
+        cache.add_known_gap(opening_ms, opening_ms + 1, reason=GAP_REASON_FETCH_FAILED)
+
+    fetcher = _StaticFetcher([])
+    manager = FillEventsManager(
+        exchange="hyperliquid", user="default", fetcher=fetcher, cache_path=tmp_path,
+    )
+    await manager.ensure_loaded()
+    assert manager.get_events()[-1].pprice != pytest.approx(112.0)
+
+    await manager.refresh()
+    assert (await manager.refresh()).replay_reused
+    fetcher.calls.clear()
+    if coverage_change != "repair_gap":
+        fetcher.events = [opening]
+
+    if repairing_gap:
+        work = await manager.refresh(
+            start_ms=opening_ms, end_ms=opening_ms + 1, mark_refreshed=False,
+        )
+        assert not work.replay_reused
+        assert work.duplicate_rows == int(coverage_change == "duplicate_gap")
+        assert fetcher.calls == [(opening_ms, opening_ms + 1)]
+        assert manager.cache.get_known_gaps() == []
+    else:
+        await manager.refresh_for_lookback(opening_ms)
+        assert fetcher.calls == [(opening_ms, None)]
+    assert manager.cache.get_covered_start_ms() == opening_ms
+    assert manager.get_events()[-1].pprice == pytest.approx(112.0)
+    assert FillEventCache(tmp_path).load()[-1].pprice == pytest.approx(112.0)
+
+    restarted = FillEventsManager(
+        exchange="hyperliquid", user="default", fetcher=_StaticFetcher([]), cache_path=tmp_path,
+    )
+    await restarted.ensure_loaded()
+    assert restarted.get_events()[-1].pprice == pytest.approx(112.0)
+
+
+@pytest.mark.asyncio
+async def test_hyperliquid_partial_gap_repair_only_proves_structurally_traversed_suffix(tmp_path):
+    day = 86_400_000
+    opening_ms = 2 * day
+    rows = [
+        _hyperliquid_raw_opening_fill("old", day, 0, 10, 100),
+        _hyperliquid_raw_opening_fill("opening", opening_ms, 0, 2, 100),
+        _hyperliquid_raw_opening_fill("add", 3 * day, 2, 3, 120),
+    ]
+    cache = FillEventCache(tmp_path)
+    cache.save([FillEvent.from_dict(fill) for fill in rows])
+    cache.mark_covered_start(day)
+    cache.add_known_gap(day, opening_ms + 100, reason=GAP_REASON_FETCH_FAILED)
+    manager = FillEventsManager(
+        exchange="hyperliquid", user="test", fetcher=_StaticFetcher([]), cache_path=tmp_path,
+    )
+    await manager.ensure_loaded()
+    checkpoint = manager.cache.load_metadata()["last_refresh_ms"]
+    retry = dict(start_ms=opening_ms, end_ms=opening_ms + 100, mark_refreshed=False)
+    await manager.refresh(**retry, degraded_pnl_aux_range=(day, opening_ms))
+    assert manager.get_events()[-1].pprice == 104
+    assert manager.cache.get_known_gaps()[0]["end_ts"] == opening_ms + 100
+
+    await manager.refresh(**retry)
+    assert manager.get_events()[-1].pprice == 112
+    assert manager.cache.load()[-1].pprice == 112
+    assert manager.cache.load_metadata()["last_refresh_ms"] == checkpoint
+    assert manager.cache.get_known_gaps()[0]["end_ts"] == opening_ms
+    assert manager.get_coverage_status(start_ms=opening_ms)["ready"]
+    assert not manager.get_coverage_status(start_ms=day)["ready"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_phase", ["annotation", "day_publication", "coverage_write"])
+async def test_failed_lookback_retains_saved_fills_without_proving_coverage(
+    tmp_path, monkeypatch, failure_phase
+):
+    cached = _hyperliquid_raw_opening_fill("old", 1_000, 0, 10.0, 100.0)
+    opening = _hyperliquid_raw_opening_fill("opening", 2_000, 0, 2.0, 100.0)
+    add = _hyperliquid_raw_opening_fill("add", 3_000, 2.0, 3.0, 120.0)
+    cache = FillEventCache(tmp_path)
+    cache.save([FillEvent.from_dict(fill) for fill in (cached, add)])
+    fetcher = _StaticFetcher([])
+    manager = FillEventsManager(
+        exchange="hyperliquid", user="default", fetcher=fetcher, cache_path=tmp_path,
+    )
+    await manager.ensure_loaded()
+    await manager.refresh()
+    assert (await manager.refresh()).replay_reused
+    fetcher.events = [opening]
+    replace_file = fem.os.replace
+
+    def fail_coverage_write(src, dst):
+        if dst == manager.cache.metadata_path and json.loads(src.read_text()).get("covered_start_ms"):
+            raise OSError("coverage write failed")
+        return replace_file(src, dst)
+
+    def fail_annotation(_payload):
+        raise OSError("annotation failed")
+
+    with monkeypatch.context() as patch:
+        if failure_phase == "annotation":
+            patch.setattr(fem, "compute_psize_pprice", fail_annotation)
+        elif failure_phase == "day_publication":
+            def fail_annotated_days(src, dst):
+                if dst != manager.cache.metadata_path:
+                    if any(row.get("pprice") == 112.0 for row in json.loads(src.read_text())):
+                        raise OSError("day publication failed")
+                return replace_file(src, dst)
+
+            patch.setattr(fem.os, "replace", fail_annotated_days)
+        else:
+            patch.setattr(fem.os, "replace", fail_coverage_write)
+        with pytest.raises(OSError, match="(annotation|day publication|coverage write) failed"):
+            await manager.refresh_for_lookback(2_000)
+
+    assert [fill.id for fill in FillEventCache(tmp_path).load()] == ["old", "opening", "add"]
+    assert [fill.id for fill in manager.get_events()] == ["old", "add"]
+    assert manager.cache.get_covered_start_ms() == 0
+    assert FillEventCache(tmp_path).get_covered_start_ms() == 0
+    assert not manager.get_coverage_status(start_ms=2_000)["ready"]
+    assert manager.get_events()[-1].pprice != pytest.approx(112.0)
+    assert manager._empty_refresh_proof is None
+
+    fetcher.events.clear()
+    await manager.refresh_latest()
+    assert [fill.id for fill in manager.get_events()] == ["old", "opening", "add"]
+    assert manager.get_events()[-1].pprice == pytest.approx(104.0)
+    cold = FillEventsManager(
+        exchange="hyperliquid", user="default", fetcher=_StaticFetcher([]), cache_path=tmp_path,
+    )
+    await cold.ensure_loaded()
+    assert cold.get_events() == manager.get_events()
+    await manager.refresh_for_lookback(2_000)
+    assert manager.get_coverage_status(start_ms=2_000)["ready"]
+    assert manager.get_events()[-1].pprice == pytest.approx(112.0)
+
+
+def test_hyperliquid_raw_flat_basis_coverage_starts_after_unresolved_gap():
+    manager = FillEventsManager.__new__(FillEventsManager)
+    manager.exchange = "hyperliquid"
+    manager.cache = types.SimpleNamespace(
+        load_metadata=lambda: {
+            "covered_start_ms": 1_000,
+            "known_gaps": [
+                {"start_ts": 1_200, "end_ts": 1_500, "reason": GAP_REASON_FETCH_FAILED},
+                {"start_ts": 2_100, "end_ts": 2_300, "reason": fem.GAP_REASON_CONFIRMED},
+            ],
+        }
+    )
+
+    assert manager._hyperliquid_flat_replay_start_ms() == 1_500
+    assert manager._hyperliquid_flat_replay_start_ms(repaired_range=(1_300, 1_500)) == 1_300
+    assert manager._hyperliquid_flat_replay_start_ms(repaired_range=(1_200, 1_400)) == 1_500
+
+
 def test_expand_hyperliquid_coalesced_event_restores_component_boundaries():
     buy_1, sell_1 = _hyperliquid_same_millisecond_events()
     buy_1["id"] = "buy-1"

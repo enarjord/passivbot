@@ -9,6 +9,8 @@ its own version heading. See [release status](docs/releases.md).
   stall. Record each discarded ordinary attempt in diagnostics while keeping staged readiness
   reminders throttled.
 
+- Preserve Hyperliquid’s weighted entry price across fills when verified history connects them to a flat opening. Lookback and gap repairs also update affected later cache days.
+
 - When Hyperliquid candidates exceed the create batch cap, prioritize admitted limit
   closes for confirmed uncovered positions after risk-critical orders. The realized-loss
   gate preserves native allocation ordering. Capacity events explain deferred ordinary closes.
