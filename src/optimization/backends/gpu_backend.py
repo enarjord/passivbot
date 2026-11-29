@@ -205,10 +205,10 @@ class _Search:
         # Recheck live headroom against the new width before a pool can reuse it.
         available_rows = min(self.session.max_candidates, pending_count)
         device = self._preparation_device
+        from optimization import native_planner_capacity as capacity
+
         workers = self._preparation_workers
         if workers is not None:
-            from optimization import native_planner_capacity as capacity
-
             if workers.pending_count:
                 raise RuntimeError("GPU optimizer CPU preparation left pending rows across cohorts")
             if device == "cuda":
@@ -234,7 +234,7 @@ class _Search:
                 device=device, available_rows=available_rows, interrupt_check=self.interrupt_check,
                 prepare_record_sources=getattr(self, "_reuse_record_configs", False),
             )
-            if self._preparation_workers is None:
+            if self._preparation_workers is None and available_rows >= capacity.minimum_parallel_window(device):
                 self._preparation_cooldown = 1
         workers = self._preparation_workers
         return workers if workers is not None and available_rows >= workers.worker_count else None

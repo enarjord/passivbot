@@ -1,5 +1,6 @@
 from concurrent.futures import Future
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -89,6 +90,8 @@ def test_prepared_record_matches_rebuilt_effective_candidate(monkeypatch, policy
             kwargs["build_config_fn"] = forbidden
             actual = build_pymoo_record_entry(**kwargs, prepared_config=plan.record_config)
             assert actual == expected
+            without_config = replace(plan, record_config=None)
+            assert without_config.for_recording() is without_config
             recording = plan.for_recording()
             assert build_pymoo_record_entry(**kwargs, prepared_config=recording.record_config) == expected
             assert recording.record_policy is None

@@ -26,7 +26,7 @@ def file_backed_planner(monkeypatch):
 @pytest.mark.parametrize("mode,iters,expected_capacity", [
     ("conservative", 8, []),
     ("max", 1, []),
-    ("max", 8, [4]),
+    ("max", 8, [4, 4]),
 ])
 def test_cuda_worker_selection_is_bounded_and_keeps_serial_fallback(
     monkeypatch, tmp_path, file_backed_planner, mode, iters, expected_capacity,
@@ -176,8 +176,11 @@ def test_existing_worker_pool_retires_before_next_cohort_on_host_pressure(monkey
     assert search._workers_for_window(128) is pool
 
     search._preparation_workers = None
-    answers = iter([None, pool])
+    answers = iter([None, pool, None, pool])
     monkeypatch.setattr(gpu_backend, "_open_preparation_workers", lambda *a, **kw: next(answers))
+    assert search._workers_for_window(3) is None
+    assert search._workers_for_window(128) is pool
+    search._preparation_workers = None
     assert search._workers_for_window(128) is None
     assert search._workers_for_window(128) is None
     assert search._workers_for_window(128) is pool

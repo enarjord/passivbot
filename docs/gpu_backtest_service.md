@@ -190,7 +190,8 @@ admitted footprint includes its maximum window. One-minute hourly ranges use los
 boundary rows with virtual access at their original indices; full bars and clamped
 market-execution prices remain resident for historical access. Other candle intervals retain
 dense hourly ranges. Smaller histories retain resident
-inputs when they fit the initial device and host memory budgets. The run captures its preference
+inputs when they fit the initial device and host memory budgets. On Linux, unreadable cgroup
+memory limits give CUDA a zero host allowance for resident inputs. The run captures its preference
 before reading cache pages and passes it to the owner thread. After packing, clean read-only
 raw file pages receive an optional OS reclaim hint in both parent and worker mappings;
 future reads remain valid. Large Metal device uploads copy bounded contiguous slices and
@@ -462,7 +463,7 @@ The `conservative`, `refresh` and `max` modes all start with fresh observations.
 Native CPU preparation retains canonical policy validation and lowering. Its optional
 static-identity projection compares the same top-level input boundary as the full key,
 excluding bookkeeping metadata while preserving typed activation, universe and bound
-authority. CUDA and Metal `max` also uses this guard for multicoin views. Other modes use it
+authority. CUDA and Metal `max` also use this guard for multicoin views. Other modes use it
 when every registered variant for a scenario and exchange selects one coin.
 GPU parameter compilation omits only the recording snapshots `_raw`,
 `_raw_effective` and `_transform_log` for ordinary dictionary inputs; execution fields and

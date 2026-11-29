@@ -327,7 +327,7 @@ class CandidatePlan:
 
     def for_recording(self):
         """Project candidate pins when the execution owner hands off its private plan."""
-        if self.record_policy is None:
+        if self.record_policy is None or self.record_config is None:
             return self
         config = {key: value for key, value in self.record_config.items()
                   if key not in {"_raw", "_raw_effective", "_transform_log"}}

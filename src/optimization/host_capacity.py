@@ -1,5 +1,7 @@
 """Process-visible scheduler capacity and effective host memory headroom."""
 
+from functools import lru_cache
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -51,24 +53,25 @@ def _read_optional(path):
         return None  # An undelegated controller has no limit at this level.
 
 
-def _read_cgroup_limits(proc):
+def _read_cgroup_limits(proc, *, include_cpu=True):
     lines = (proc / "cgroup").read_text().splitlines()
     mounts = (proc / "mountinfo").read_text().splitlines()
-    cpu_v1 = _cgroup_root(lines, mounts, filesystem="cgroup", controller="cpu")
+    cpu_v1 = _cgroup_root(lines, mounts, filesystem="cgroup", controller="cpu") if include_cpu else None
     memory_v1 = _cgroup_root(lines, mounts, filesystem="cgroup", controller="memory")
-    # A controller belongs to at most one hierarchy. Verified v1 CPU and
-    # memory roots therefore leave no CPU/memory limits in cgroup v2.
+    # Only consult v2 for requested controllers not already accounted for by v1.
     unified = (
-        None if cpu_v1 is not None and memory_v1 is not None
+        None if (not include_cpu or cpu_v1 is not None) and memory_v1 is not None
         else _cgroup_root(lines, mounts, filesystem="cgroup2", controller="")
     )
     cpu_limits, memory_limits = [], []
     for directory in _ancestors(unified):
-        cpu = _read_optional(directory / "cpu.max")
+        cpu = _read_optional(directory / "cpu.max") if include_cpu and cpu_v1 is None else None
         if cpu is not None:
             quota, period = cpu.split()
             if quota != "max":
                 cpu_limits.append(int(quota) / int(period))
+        if memory_v1 is not None:
+            continue
         limits = [_read_optional(directory / name) for name in ("memory.max", "memory.high")]
         numeric = [int(limit) for limit in limits if limit not in (None, "max")]
         if numeric:
@@ -85,19 +88,28 @@ def _read_cgroup_limits(proc):
             max(0, min(memory_limits)) if memory_limits else None)
 
 
-def _host_limits():
+def _host_limits(*, include_cpu=True):
     import psutil
 
-    quota, cgroup_available = (
-        _read_cgroup_limits(Path("/proc/self")) if sys.platform.startswith("linux") else (None, None)
-    )
+    quota, cgroup_available = None, None
+    if sys.platform.startswith("linux"):
+        quota, cgroup_available = _read_cgroup_limits(Path("/proc/self"), include_cpu=include_cpu)
     available = int(psutil.virtual_memory().available)
     return quota, min(available, cgroup_available) if cgroup_available is not None else available
 
 
+@lru_cache(maxsize=1)
+def _warn_memory_unavailable():
+    logging.warning("Cannot read host memory headroom; using zero CUDA resident-input allowance")
+
+
 def effective_host_headroom_bytes():
-    """Read the transport allowance from the same host and cgroup sample as admission."""
-    return _host_limits()[1]
+    """Read memory headroom independently of CPU admission telemetry."""
+    try:
+        return _host_limits(include_cpu=False)[1]
+    except (OSError, ValueError):
+        _warn_memory_unavailable()
+        return 0
 
 
 def host_capacity():

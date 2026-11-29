@@ -21,7 +21,7 @@ from .universe import ResolvedCoinList
 
 
 SIDES = ("long", "short")
-SOURCE_FIELDS = frozenset({("universe", "approved_coins"), ("universe", "ignored_coins")})
+SOURCE_FIELDS = (("universe", "approved_coins"), ("universe", "ignored_coins"))
 Path = tuple[str, ...]
 
 
@@ -527,7 +527,7 @@ def resolve_bot_policy(source: Mapping, catalog: SideFieldCatalog) -> BotPolicy:
                     _set(values, suffix, deepcopy(value.source))
                 else:
                     values[suffix[0]].pop(suffix[1])
-    return BotPolicy(catalog, _freeze(source), tuple(prepared))
+    return BotPolicy(catalog, _freeze(source), tuple(sorted(prepared, key=lambda entry: entry.path)))
 
 
 class PreparedBotPolicy(dict):
@@ -709,7 +709,7 @@ def with_prepared_bot_sources(policy: BotPolicy, prepared_bot: Mapping) -> BotPo
                 _freeze(shared if inherited else value.shared_source), value.acquired_members,
                 value.market_aliases, value.available_members, present,
             )
-    return replace(policy, _prepared=tuple(prepared.values()))
+    return replace(policy, _prepared=tuple(prepared[path] for path in sorted(prepared)))
 
 
 def apply_bot_policy_patch(policy: BotPolicy, replacements: Mapping[str, Any], *, channel="authored") -> BotPolicy:

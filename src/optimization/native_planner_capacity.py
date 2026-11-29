@@ -18,7 +18,11 @@ _WINDOW_WORKER_TARGET = 8
 # Metal tests these cohort sizes against shared host headroom before spawning.
 _MPS_WORKER_COUNTS = (6, 4, 2)
 _MINIMUM_CANDIDATES_PER_WORKER = 16
-_MINIMUM_PARALLEL_WINDOW = min(_WORKER_COUNTS) * _MINIMUM_CANDIDATES_PER_WORKER
+
+
+def minimum_parallel_window(device):
+    counts = _WORKER_COUNTS if device == "cuda" else _MPS_WORKER_COUNTS
+    return min(counts) * _MINIMUM_CANDIDATES_PER_WORKER
 
 
 def _plan_preparation_memory(planner, admission_slots, *, device):
@@ -73,7 +77,7 @@ def _worker_count(planner, admission_slots, available_rows, capacity):
 
 def cuda_plan_worker_count(planner, *, admission_slots, available_rows):
     """Admit a measured worker count within current host and scheduler headroom."""
-    if available_rows < _MINIMUM_PARALLEL_WINDOW:
+    if available_rows < minimum_parallel_window("cuda"):
         return 0
     return _worker_count(planner, admission_slots, available_rows, _host_capacity())
 
@@ -84,7 +88,7 @@ def cuda_plan_parallel_window(planner, maximum):
     if capacity is None:
         return None
     upper, selected, largest_pool = maximum, None, 0
-    while upper >= _MINIMUM_PARALLEL_WINDOW:
+    while upper >= minimum_parallel_window("cuda"):
         for window in (upper, upper * 3 // 4):
             workers = _worker_count(planner, window, window, capacity)
             if workers > largest_pool:
@@ -108,7 +112,7 @@ def cuda_plan_pool_fits(*, parent_bytes, workers):
 
 def mps_plan_worker_count(planner, *, admission_slots, available_rows):
     """Admit Metal's measured batch preparers against shared host headroom."""
-    if not _MPS_WORKER_COUNTS or available_rows < min(_MPS_WORKER_COUNTS) * _MINIMUM_CANDIDATES_PER_WORKER:
+    if not _MPS_WORKER_COUNTS or available_rows < minimum_parallel_window("mps"):
         return 0
     capacity = _host_capacity()
     if capacity is None:

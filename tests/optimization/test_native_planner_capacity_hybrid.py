@@ -105,7 +105,8 @@ def test_cuda_transport_budget_uses_ancestor_memory(tmp_path, monkeypatch, versi
     from optimization.gpu.residency import capture_cuda_input_memory_budget
 
     if version == 1:
-        _, mount = v1_fixture(tmp_path)
+        _, mount = v1_fixture(tmp_path, cpu=False)
+        # The process lists a CPU controller with no visible mount.
         (mount / "child").mkdir()
         (tmp_path / "cgroup").write_text("3:cpu,cpuacct:/docker/test\n9:memory:/docker/test/child\n")
     else:
@@ -113,6 +114,7 @@ def test_cuda_transport_budget_uses_ancestor_memory(tmp_path, monkeypatch, versi
         (mount / "child").mkdir(parents=True)
         (tmp_path / "cgroup").write_text("0::/child\n")
         (tmp_path / "mountinfo").write_text(f"35 27 0:32 / {mount} rw - cgroup2 cgroup rw\n")
+        (mount / "cpu.max").write_text("malformed")
         (mount / "memory.high").write_text(str(8 * GIB))
         (mount / "memory.max").write_text("max")
         (mount / "memory.current").write_text(str(GIB))
@@ -123,3 +125,24 @@ def test_cuda_transport_budget_uses_ancestor_memory(tmp_path, monkeypatch, versi
     budget = capture_cuda_input_memory_budget(torch, max_throughput=max_throughput)
     assert budget.host_bytes == int(7 * GIB * (0.85 if max_throughput else 0.7))
     assert budget.initial_free_bytes == 16 * GIB
+
+
+@pytest.mark.parametrize("failure", ["unmounted", "missing_usage", "malformed_limit"])
+def test_cuda_transport_budget_fails_closed_on_unknown_memory(tmp_path, monkeypatch, caplog, failure):
+    from optimization.gpu.residency import capture_cuda_input_memory_budget
+
+    (tmp_path / "cgroup").write_text("0::/\n")
+    mount = tmp_path / "unified"
+    mount.mkdir()
+    (tmp_path / "mountinfo").write_text(
+        "" if failure == "unmounted" else f"35 27 0:32 / {mount} rw - cgroup2 cgroup rw\n"
+    )
+    (mount / "memory.max").write_text("bad" if failure == "malformed_limit" else str(GIB))
+    monkeypatch.setattr(host, "Path", lambda value: tmp_path if value == "/proc/self" else Path(value))
+    monkeypatch.setattr(host.sys, "platform", "linux")
+    torch = SimpleNamespace(cuda=SimpleNamespace(mem_get_info=lambda: (16 * GIB, 24 * GIB)))
+    host._warn_memory_unavailable.cache_clear()
+    for max_throughput in (False, True):
+        budget = capture_cuda_input_memory_budget(torch, max_throughput=max_throughput)
+        assert budget.host_bytes == 0
+    assert caplog.messages.count("Cannot read host memory headroom; using zero CUDA resident-input allowance") == 1

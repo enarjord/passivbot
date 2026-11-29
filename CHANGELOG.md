@@ -5,7 +5,7 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
-- Align CUDA input budgeting with ancestor cgroup headroom, retry preparation worker admission after transient pressure, and distinguish ROCm in saved GPU fitness.
+- Align CUDA input budgeting with ancestor memory cgroup headroom independently of CPU quotas, use a zero resident-input allowance when memory limits cannot be read, retry preparation worker admission after transient pressure, and distinguish ROCm in saved GPU fitness.
 
 - When Hyperliquid candidates exceed the create batch cap, prioritize admitted limit
   closes for confirmed uncovered positions after risk-critical orders. The realized-loss
