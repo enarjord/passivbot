@@ -93,7 +93,7 @@ def main() -> None:
         args.poll_interval_ms,
         args.ws_replay_limit,
     )
-    web.run_app(app, host=args.host, port=args.port)
+    web.run_app(app, host=args.host, port=args.port, access_log=None)
 
 
 if __name__ == "__main__":

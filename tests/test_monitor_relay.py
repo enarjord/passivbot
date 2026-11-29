@@ -584,7 +584,7 @@ async def test_monitor_relay_websocket_sends_snapshot_then_live_updates(tmp_path
 
     await relay.start()
     try:
-        task = asyncio.create_task(_handle_ws(_make_request(app, "/ws")))
+        task = asyncio.create_task(_handle_ws(_make_request(app, "/ws?exchange=bybit&user=user01")))
 
         for _ in range(50):
             if len(fake_ws.messages) >= 1 and any(
@@ -695,6 +695,38 @@ async def test_monitor_relay_websocket_without_filter_streams_all_active_bots(tm
             "bitget/user02",
         }
     finally:
+        await relay.stop()
+
+
+@pytest.mark.asyncio
+async def test_aggregate_websocket_receives_events_from_later_bot(tmp_path, monkeypatch):
+    root = _make_monitor_root(tmp_path, exchange="bybit", user="user01")
+    app = create_monitor_relay_app(monitor_root=str(root))
+    relay = app[RELAY_APP_KEY]
+    fake_ws = FakeWebSocket(close_after_messages=2)
+    monkeypatch.setattr(monitor_relay.web, "WebSocketResponse", lambda **_kwargs: fake_ws)
+    await relay.start()
+    task = asyncio.create_task(_handle_ws(_make_request(app, "/ws")))
+    try:
+        for _ in range(50):
+            if fake_ws.messages:
+                break
+            await asyncio.sleep(0.01)
+        assert fake_ws.messages[0]["type"] == "snapshot"
+
+        _make_monitor_root(tmp_path, exchange="bitget", user="user02")
+        _append_json_line(root / "bitget" / "user02" / "events" / "current.ndjson", {
+            "ts": 2100, "seq": 6, "kind": "bot.ready", "tags": ["bot"],
+            "exchange": "bitget", "user": "user02", "payload": {},
+        })
+        await relay.poll_once()
+        await asyncio.wait_for(task, timeout=1.0)
+        assert fake_ws.messages[1]["type"] == "event"
+        assert fake_ws.messages[1]["exchange"] == "bitget"
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         await relay.stop()
 
 
@@ -840,7 +872,7 @@ def test_monitor_relay_keeps_stale_bots_visible_before_pruning(tmp_path, monkeyp
     relay = monitor_relay.MonitorRelay(monitor_root=str(monitor_root), poll_interval_ms=10)
     key = ("bybit", "user01")
 
-    monkeypatch.setattr(relay, "_key_last_activity_ts_ms", lambda current_key: 1000)
+    monkeypatch.setattr(relay, "_path_mtime_ms", lambda _path: 1000)
     monkeypatch.setattr(relay, "_key_stale_after_ms", lambda current_key: 1000)
     monkeypatch.setattr(relay, "_key_prune_after_ms", lambda current_key: 5000)
     monkeypatch.setattr(monitor_relay.time, "time", lambda: 1.0)
@@ -881,3 +913,43 @@ def test_monitor_relay_uses_current_event_activity_when_manifest_is_stale(tmp_pa
 
     assert relay.active_keys() == [("bybit", "user01")]
     assert relay.build_health_payload()["bots"][0]["status"] == "active"
+
+
+
+def test_relay_presence_reuses_json_until_file_identity_changes(tmp_path, monkeypatch):
+    root = _make_monitor_root(tmp_path)
+    relay = create_monitor_relay_app(monitor_root=str(root))[RELAY_APP_KEY]
+    reads = []
+    path_class = type(root)
+    original = path_class.read_text
+
+    def count_reads(path, *args, **kwargs):
+        reads.append(path.name)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(path_class, "read_text", count_reads)
+    relay._refresh_presence()
+    relay._refresh_presence()
+    assert relay.load_snapshot(("bybit", "user01"))["meta"]["seq"] == 5
+    assert reads == ["manifest.json", "state.latest.json"]
+    manifest = root / "bybit" / "user01" / "manifest.json"
+    replacement = manifest.with_suffix(".tmp")
+    replacement.write_bytes(manifest.read_bytes())
+    previous = manifest.stat()
+    os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    replacement.replace(manifest)
+    relay._refresh_presence()
+    assert reads == ["manifest.json", "state.latest.json", "manifest.json"]
+
+
+def test_relay_tail_matches_binary_line_iteration_across_utf8_chunks(tmp_path):
+    root = _make_monitor_root(tmp_path)
+    relay = create_monitor_relay_app(monitor_root=str(root))[RELAY_APP_KEY]
+    tail = tmp_path / "tail.ndjson"
+    large_row = {"payload": "é" * 65_536}
+    rows = [{"payload": "old"}, large_row, {"payload": "final"}]
+    tail.write_bytes(b"\n".join(json.dumps(row, ensure_ascii=False).encode() for row in rows))
+    assert relay._read_recent_entries(tail, 2) == rows[-2:]
+    with tail.open("ab") as handle:
+        handle.write(b"\n" + b'{"partial"')
+    assert relay._read_recent_entries(tail, 2) == rows[-1:]

@@ -5,7 +5,6 @@ import json
 import logging
 import os
 import time
-from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Optional
@@ -84,6 +83,7 @@ class MonitorRelay:
         self.started_at_monotonic = time.monotonic()
         self._path_states: dict[Path, _PathState] = {}
         self._subscribers: dict[asyncio.Queue, Optional[MonitorKey]] = {}
+        self._json_cache: dict[Path, tuple[tuple[int, int, int, int], Any, Optional[str]]] = {}
         self._bot_presence: dict[MonitorKey, _BotPresence] = {}
         self._poll_task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
@@ -125,12 +125,33 @@ class MonitorRelay:
     def _current_paths_for_key(self, key: MonitorKey) -> list[Path]:
         return [self._events_current_path(key), *self._history_current_paths(key)]
 
-    def _load_json(self, path: Path) -> dict[str, Any]:
-        if not path.exists():
-            return {}
+    def _read_cached_json(self, path: Path) -> Any:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
+            file_stat = path.stat()
+        except OSError:
+            self._json_cache.pop(path, None)
+            raise
+        signature = (
+            file_stat.st_dev, file_stat.st_ino, file_stat.st_mtime_ns, file_stat.st_size
+        )
+        cached = self._json_cache.get(path)
+        if cached is not None and cached[0] == signature:
+            _, data, error = cached
+        else:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                error = None
+            except ValueError as exc:
+                data, error = None, str(exc)
+            self._json_cache[path] = (signature, data, error)
+        if error is not None:
+            raise ValueError(error)
+        return data
+
+    def _load_json(self, path: Path) -> dict[str, Any]:
+        try:
+            data = self._read_cached_json(path)
+        except (OSError, ValueError):
             return {}
         return data if isinstance(data, dict) else {}
 
@@ -147,19 +168,6 @@ class MonitorRelay:
         except Exception:
             value = 0.0
         return max(0, int(value * 1000.0))
-
-    def _key_last_activity_ts_ms(self, key: MonitorKey) -> int:
-        manifest = self._load_json(self._manifest_path(key))
-        snapshot = self._load_json(self._snapshot_path(key))
-        candidates = [
-            self._path_mtime_ms(self._manifest_path(key)),
-            self._path_mtime_ms(self._snapshot_path(key)),
-            int(manifest.get("updated_ts_ms", 0) or 0),
-            int(snapshot.get("meta", {}).get("snapshot_ts_ms", 0) or 0),
-        ]
-        for path in self._current_paths_for_key(key):
-            candidates.append(self._path_mtime_ms(path))
-        return max(candidates or [0])
 
     def _key_stale_after_ms(self, key: MonitorKey) -> int:
         manifest = self._load_json(self._manifest_path(key))
@@ -224,7 +232,13 @@ class MonitorRelay:
             entry.last_seen_ts_ms = now_ms
             manifest = self._load_json(self._manifest_path(key))
             snapshot = self._load_json(self._snapshot_path(key))
-            last_activity_ts_ms = self._key_last_activity_ts_ms(key)
+            last_activity_ts_ms = max(
+                (self._path_mtime_ms(path) for path in (
+                    self._manifest_path(key), self._snapshot_path(key),
+                    *self._current_paths_for_key(key),
+                )),
+                default=0,
+            )
             if last_activity_ts_ms > entry.last_activity_ts_ms:
                 entry.last_activity_ts_ms = last_activity_ts_ms
             snapshot_meta = snapshot.get("meta", {}) if isinstance(snapshot, dict) else {}
@@ -314,9 +328,10 @@ class MonitorRelay:
 
     def load_snapshot(self, key: MonitorKey) -> dict:
         path = self._snapshot_path(key)
-        if not path.exists():
-            raise FileNotFoundError(f"snapshot not found for {key[0]}/{key[1]}")
-        return json.loads(path.read_text(encoding="utf-8"))
+        try:
+            return self._read_cached_json(path)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"snapshot not found for {key[0]}/{key[1]}") from exc
 
     def load_snapshot_messages(
         self,
@@ -593,11 +608,30 @@ class MonitorRelay:
         return [message for _, _, message in messages]
 
     def _read_recent_entries(self, path: Path, limit: int) -> list[dict]:
-        if limit <= 0 or not path.exists():
+        if limit <= 0:
             return []
         try:
             with open(path, "rb") as f:
-                lines = list(deque(f, maxlen=limit))
+                position = f.seek(0, 2)
+                blocks = []
+                newline_count = 0
+                while position and newline_count <= limit:
+                    size = min(position, 64 * 1024)
+                    position -= size
+                    f.seek(position)
+                    block = f.read(size)
+                    blocks.append(block)
+                    newline_count += block.count(b"\n")
+                # Include an unterminated final row, as binary iteration does.
+                lines = b"".join(reversed(blocks)).split(b"\n")
+                terminated = not lines[-1]
+                if terminated:
+                    lines.pop()
+                lines = lines[-limit:]
+                lines = [
+                    line + b"\n" if terminated or index < len(lines) - 1 else line
+                    for index, line in enumerate(lines)
+                ]
         except FileNotFoundError:
             return []
         entries: list[dict] = []
@@ -794,7 +828,7 @@ async def _handle_ws(request: web.Request) -> web.StreamResponse:
 
     ws = web.WebSocketResponse(heartbeat=30.0)
     await ws.prepare(request)
-    subscription = keys[0] if len(keys) == 1 else None
+    subscription = keys[0] if exchange and user else None
     queue = relay.subscribe(subscription)
     sender_finishing = False
 

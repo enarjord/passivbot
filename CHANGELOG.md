@@ -5,6 +5,10 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Reduce monitor probe, WebSocket replay, and archive maintenance overhead. Keep aggregate
+  WebSockets subscribed as bots come online, and bound completed-candle catch-up to 48 hours.
+  Record build-time Git identity in installed wheels and Rust source fingerprints in direct builds.
+
 - Retry unfinished monitor rows after append, including split UTF-8 characters. Preserve row
   boundaries on relay startup and resume rotated event and history files from the beginning even
   when the filesystem reuses an inode. The publisher recreates current files before compression.

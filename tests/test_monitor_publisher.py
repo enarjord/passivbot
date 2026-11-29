@@ -203,8 +203,9 @@ def test_monitor_publisher_record_error_contains_hostile_type_metadata(tmp_path)
     assert secret not in publisher.current_events_path.read_text()
 
 
-def test_monitor_publisher_records_fills_ticks_and_completed_candles(tmp_path):
+def test_monitor_publisher_records_fills_ticks_and_completed_candles(tmp_path, monkeypatch):
     publisher = _make_publisher(tmp_path, price_tick_min_interval_ms=500)
+    monkeypatch.setattr(publisher, "_now_ms", lambda: 300_000)
 
     publisher.record_fill(
         {"id": "fill-1", "qty": 0.01, "price": 100000.0},
@@ -254,8 +255,9 @@ def test_monitor_publisher_records_fills_ticks_and_completed_candles(tmp_path):
     assert [entry["payload"]["ts"] for entry in candles] == [180_000, 240_000, 300_000]
 
 
-def test_monitor_hour_rollup_preserves_delayed_native_hours(tmp_path):
+def test_monitor_hour_rollup_preserves_delayed_native_hours(tmp_path, monkeypatch):
     publisher = _make_publisher(tmp_path, event_rotation_minutes=240.0)
+    monkeypatch.setattr(publisher, "_now_ms", lambda: 4 * 3_600_000)
     symbol = "BTC/USDT:USDT"
     earlier, missing, latest = (
         {"ts": hour * 3_600_000, "o": 1.0, "h": 2.0, "l": 0.5, "c": 1.5, "bv": 3.0}
@@ -342,7 +344,8 @@ def test_monitor_publisher_creates_current_segment_before_gzip(tmp_path, monkeyp
         assert rotated.stat().st_ino == old_inode
         current_stat = current.stat()
         assert current_stat.st_ino != old_inode
-        assert current_stat.st_size == 0
+        assert not publisher._lock._is_owned()
+        assert json.loads(current.read_bytes())["kind"] == "two"
         started_ms = (
             publisher.current_segment_started_ms
             if stream == "events"
@@ -1502,7 +1505,6 @@ def test_monitor_retention_counts_nested_unknown_files_but_never_deletes_them(tm
     nested_unknown = publisher.root / "unknown" / "nested" / "keep.bin"
     _write_retention_file(direct_candidate, size=10, mtime_ms=1)
     _write_retention_file(nested_unknown, size=40, mtime_ms=2)
-    total_bytes = sum(path.stat().st_size for path in publisher.root.rglob("*") if path.is_file())
     publisher.max_total_bytes = 0
 
     publisher._prune_retention(now_ms=100_000)
@@ -1909,3 +1911,32 @@ async def test_cancelled_snapshot_worker_cannot_publish_into_replacement_root(
     manifest = json.loads(new.manifest_path.read_text())
     assert snapshot["account"]["balance_raw"] == 20.0
     assert snapshot["meta"]["seq"] == manifest["last_seq"] == 1
+
+
+
+def test_monitor_candle_replay_bounds_cold_start_and_catch_up(tmp_path, monkeypatch):
+    publisher = _make_publisher(tmp_path)
+    hour = 3_600_000
+    candles = [{"ts": index * hour} for index in range(1, 104)]
+    monkeypatch.setattr(publisher, "_now_ms", lambda: 100 * hour)
+    assert publisher.record_completed_candles("BTC", "1h", candles[:51]) == []
+    cold = publisher.record_completed_candles("BTC", "1h", candles[:52])
+    assert [entry["ts"] for entry in cold] == [52 * hour]
+
+    monkeypatch.setattr(publisher, "_now_ms", lambda: 103 * hour)
+    warm = publisher.record_completed_candles("BTC", "1h", candles)
+    assert [entry["ts"] for entry in warm] == [index * hour for index in range(55, 104)]
+
+
+def test_monitor_event_retention_scans_outside_publisher_lock(tmp_path, monkeypatch):
+    publisher = _make_publisher(tmp_path)
+    inventory = publisher._retention_inventory
+    scanned = []
+
+    def check_inventory(**kwargs):
+        scanned.append(publisher._lock._is_owned())
+        return inventory(**kwargs)
+
+    monkeypatch.setattr(publisher, "_retention_inventory", check_inventory)
+    assert publisher.record_event("test.event", ("test",)) is not None
+    assert scanned == [False]
