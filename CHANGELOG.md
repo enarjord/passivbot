@@ -12,6 +12,7 @@ its own version heading. See [release status](docs/releases.md).
   preserving valid shard paths. Route fill refresh and futures balance lookups to
   the correct account APIs, and fix direct tool launches. Legacy candle padding
   now requires `--apply`, and legacy Pareto metrics require replay.
+- Preserve Hyperliquid’s weighted entry price across fills when verified history connects them to a flat opening. Lookback and gap repairs also update affected later cache days.
 
 - When Hyperliquid candidates exceed the create batch cap, prioritize admitted limit
   closes for confirmed uncovered positions after risk-critical orders. The realized-loss

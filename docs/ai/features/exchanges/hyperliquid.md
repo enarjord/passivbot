@@ -5,6 +5,12 @@ Venue-specific contract. Shared exchange rules, validation, and broker attributi
 in [the error contract](../../error_contract.md).
 
 
+## Fill replay
+
+The [fill events manager](../fill_events_manager.md#fill-refresh-replay-reuse) uses native
+execution boundaries and verified history coverage to reconstruct weighted entry prices.
+A raw flat opening can establish the basis of later additions on the same position side.
+
 ## Delayed sparse-tail candles
 
 Hyperliquid may initially omit a recent no-trade minute and later publish an
