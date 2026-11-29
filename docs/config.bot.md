@@ -183,7 +183,7 @@ exhausted or the close ladder is complete. If `close.retracement_base_fraction <
 `close.threshold_exposure_ratio_coefficient == 0`, all recursive closes would have the same price, so Rust emits one
 full-position close instead of redundant same-price slices. The removed v7
 `close_grid_markup_start` / `close_grid_markup_end` linear TP grid is intentionally not part of the
-V8 strategy contract.
+v9 strategy contract.
 
 ## Auto-Unstucking
 
@@ -203,7 +203,7 @@ below the lower band times `1 - ema_distance_fraction` (rounded down). These are
 unstuck conditions and account-wide candidate selection still apply.
 
 Both spans support coin overrides and optimizer bounds under
-`optimize.bounds.<side>.unstuck`. For a composed portfolio with a shared unstucker, set global
+`optimize.bounds.<side>.risk.unstuck` or `optimize.bounds.global.risk.unstuck`. For a composed portfolio with a shared unstucker, set global
 unstuck spans and leave these leaves out of the coin overrides.
 
 During explicit released-v8 conversion, missing spans are copied from each side's effective active strategy,
@@ -369,7 +369,7 @@ repair target. Exchange min-qty, min-cost, rounding, or a lack of managed
 candidates can leave the account above target.
 
 Setting `total_exposure_enforcer.enabled = false` disables this enforcer. When it
-is enabled, `total_exposure_enforcer.threshold_ratio` must be finite and greater than
+is enabled, `risk.total_exposure_enforcer.threshold_ratio` must be finite and greater than
 zero.
 
 Manual and panic positions are outside normal bot management: the bot does not
@@ -410,17 +410,20 @@ intervention:
 
 ## Parameter Interactions at a Glance
 
+Paths are relative to the bot profile. The `entry.*` and `close.*` rows are relative
+to `strategy.trailing_martingale` within that profile.
+
 | Parameter                                      | Primary effect                                             | Key equations |
 | ---------------------------------------------- | -----------------------------------------------------------| ------------- |
-| `strategy.<kind>.ema_span_*`                    | Defines the strategy's price EMA band                      | `EMA_low`, `EMA_high` |
-| `unstuck.ema_span_*`                            | Defines the independent auto-unstuck EMA band              | `EMA_low`, `EMA_high` |
+| `strategy.trailing_martingale.entry.ema_span_*_minutes`, `strategy.ema_anchor.ema_span_*_minutes`                    | Defines the strategy's price EMA band                      | `EMA_low`, `EMA_high` |
+| `risk.unstuck.ema_span_*_minutes`                            | Defines the independent auto-unstuck EMA band              | `EMA_low`, `EMA_high` |
 | `entry.threshold_base_fraction`, `entry.reentry_qty_multiplier` | Controls grid spacing and growth of re-entry quantities | `next_grid_price`, `next_grid_qty` |
 | `entry.retracement_base_fraction`, `entry.*_exposure_ratio_coefficient`                             | Adjust trailing entry triggers via exposure & volatility  | `exposure_trigger_ratio`, `retracement` |
 | `close.threshold_base_fraction`, `close.qty_fraction`    | Sizes and places recursive closes                                          | `tp_prices`, `tp_qty` |
 | `close.retracement_base_fraction`, `close.threshold_exposure_ratio_coefficient`                             | Mirrors trailing entries but for exits                    | `threshold_close`, `retracement_close` |
-| `unstuck_*`, `unstuck_enabled`                 | Loss realization rules                                    | `unstuck_allowed`, `close_price` |
-| `position_exposure_enforcer.threshold_ratio`, `risk_we_excess_allowance_fraction` | Per-position exposure cap                                | `target_i`, `qty` |
-| `total_exposure_enforcer.threshold_ratio`             | Same-side portfolio exposure repair target               | `overweight_i`, `qty` |
+| `risk.unstuck.*`                 | Loss realization rules                                    | `unstuck_allowed`, `close_price` |
+| `risk.position_exposure_enforcer.threshold_ratio`, `risk.we_excess_allowance_fraction` | Per-position exposure cap                                | `target_i`, `qty` |
+| `risk.total_exposure_enforcer.threshold_ratio`             | Same-side portfolio exposure repair target               | `overweight_i`, `qty` |
 
 For worked examples on a per-parameter basis, see the comments sprinkled in
 `passivbot-rust/src/entries.rs` and the optimiser notebooks under `notebooks/`.

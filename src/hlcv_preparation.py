@@ -15,7 +15,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 from uuid import uuid4
 
 import numpy as np
@@ -122,7 +122,7 @@ from warmup_utils import compute_backtest_warmup_minutes, compute_per_coin_warmu
 from backtest_universe import effective_backtest_data_coins
 
 
-HLCV_PREPARATION_ALGORITHM_VERSION = 12
+HLCV_PREPARATION_ALGORITHM_VERSION = 13
 VOLUME_NORMALIZATION_LOOKBACK_DAYS = 60
 VOLUME_NORMALIZATION_MIN_COMMON_FRACTION = 0.95
 VOLUME_NORMALIZATION_MIN_ELIGIBLE_DAYS_FRACTION = 0.80
@@ -1265,6 +1265,12 @@ def _btc_candidate_covers_range(frame, exchange, start_ts, end_ts):
     return False
 
 
+def _external_stock_perp_gap_coins(config: dict, exchange: str, coins: Iterable[str]) -> set[str]:
+    if exchange == "hyperliquid" and config.get("backtest", {}).get("ohlcv_source_dir"):
+        return {coin for coin in coins if coin.startswith("xyz:")}
+    return set()
+
+
 async def _try_direct_btc_candidate(om, start_ts, end_ts):
     om.update_timestamp_range(start_ts, end_ts)
     try:
@@ -1410,10 +1416,8 @@ async def prepare_hlcvs(
 
         if isinstance(prepared_hlcvs, dict):
             coins_sorted = sorted([coin for coin in mss.keys() if not coin.startswith("__")])
-            synthetic_gaps_tradable = (
-                bool(config.get("backtest", {}).get("ohlcv_source_dir"))
-                and to_standard_exchange_name(exchange) == "hyperliquid"
-                and any(coin.startswith("xyz:") for coin in coins_sorted)
+            synthetic_gap_tradable_coins = _external_stock_perp_gap_coins(
+                config, to_standard_exchange_name(exchange), coins_sorted
             )
             handle = materialize_frames(
                 output_root=Path("caches") / "ohlcvs" / "materialized",
@@ -1424,7 +1428,7 @@ async def prepare_hlcvs(
                 btc_usd_prices=btc_usd_prices,
                 mss={coin: mss[coin] for coin in coins_sorted},
                 run_id=f"{to_standard_exchange_name(exchange)}_{uuid4().hex[:12]}",
-                synthetic_gaps_tradable=synthetic_gaps_tradable,
+                synthetic_gap_tradable_coins=synthetic_gap_tradable_coins,
             )
             enriched_mss = handle.mss
             enriched_mss["__meta__"] = mss["__meta__"]
@@ -1590,10 +1594,8 @@ async def try_prepare_hlcvs_v2_local(
             return None
 
         run_id = f"{store_exchange}_{uuid4().hex[:12]}"
-        synthetic_gaps_tradable = (
-            bool(config.get("backtest", {}).get("ohlcv_source_dir"))
-            and store_exchange == "hyperliquid"
-            and any(coin.startswith("xyz:") for coin in coin_symbols)
+        synthetic_gap_tradable_coins = _external_stock_perp_gap_coins(
+            config, store_exchange, coin_symbols
         )
         handle = BacktestDatasetMaterializer(
             store, Path("caches") / "ohlcvs" / "materialized"
@@ -1610,7 +1612,7 @@ async def try_prepare_hlcvs_v2_local(
             mss={coin: mss[coin] for coin in sorted(coin_symbols)},
             run_id=run_id,
             fill_edge_gaps=True,
-            synthetic_gaps_tradable=synthetic_gaps_tradable,
+            synthetic_gap_tradable_coins=synthetic_gap_tradable_coins,
         )
         enriched_mss = handle.mss
         warmup_provided = max(0, int(max(0, requested_start_ts - int(global_start_ts)) // minute_ms))

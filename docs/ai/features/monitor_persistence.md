@@ -6,9 +6,11 @@
 retention, and recovery. Persistence failures stay visible and trading decisions remain independent.
 The [relay](monitor_relay.md) reads the published files.
 
-Native completed candle observations follow the candle persistence hook. A minute persistence
-notification also offers the latest completed UTC hour to monitor history when the in-memory
-minute cache covers all 60 opens and contains observed rows throughout. The monitor marks this
+Native completed candle observations follow the candle persistence hook. An empty native cursor
+publishes only the latest eligible candle. Native catch-up covers the 48 hours ending at the
+latest candle in the batch. A minute persistence notification also offers the latest completed UTC
+hour to monitor history when the in-memory minute cache covers all 60 opens and contains observed
+rows throughout. The monitor marks this
 OHLCV rollup with `source=minute_rollup` and keeps its cursor separate from the native candles.
 Native observations can arrive later, including for an hour already represented by a rollup.
 When reading retained history, prefer the native observation for a symbol and hour with both
@@ -141,7 +143,10 @@ rotation boundaries, successful snapshots, and close force checkpoints. Failed d
 remain dirty for retry.
 
 Rotation creates and timestamps the new current event or history segment before compressing the
-previous segment. The previous inode remains linked until the new file exists.
+previous segment. The previous inode remains linked until the new file exists. Compression runs outside the
+publisher lock and atomically publishes the finished archive before removing the uncompressed
+segment. Retention skips archives being compressed and inventories files outside the publisher lock.
+Retention removes abandoned compression temporary files after a one-hour grace period.
 
 Retention protects current files, counts regular files in managed roots, and deletes only direct
 non-current candidates using strict age and oldest-first cap pruning. Races must preserve that
@@ -150,6 +155,10 @@ deletion domain.
 Window-bounded smoke selection may use `current_segment_started_ms` from a bounded manifest as
 coverage proof when no rotated predecessor exists. Missing, oversized, malformed, or
 later-than-window evidence makes coverage unavailable.
+
+Runtime identity uses checkout Git metadata when available and build-time Git metadata from
+installed wheels otherwise. Direct Rust extension builds embed the canonical Rust source
+fingerprint.
 
 ## Validation
 

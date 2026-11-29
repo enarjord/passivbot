@@ -6,7 +6,6 @@ import hashlib
 import json
 import math
 import os
-import subprocess
 import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -14,6 +13,7 @@ from typing import Any, Mapping, Optional
 
 import passivbot_rust as pbr
 
+from build_git_identity import WHEEL_GIT_IDENTITY, git_identity
 from passivbot_version import __version__
 from rust_utils import collect_runtime_provenance
 
@@ -69,18 +69,13 @@ def config_sha256(config: Mapping[str, Any]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def _git_value(repo_root: Path, *args: str) -> Optional[str]:
+def _wheel_git_identity() -> tuple[Optional[str], Optional[bool]]:
+    path = Path(__file__).parent / WHEEL_GIT_IDENTITY
     try:
-        completed = subprocess.run(
-            ["git", "-C", str(repo_root), *args],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return completed.stdout.strip()
+        metadata = json.loads(path.read_text(encoding="utf-8"))
+        return metadata["commit"], metadata["dirty"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None
 
 
 def _rust_build_info() -> dict[str, str]:
@@ -129,8 +124,9 @@ def build_runtime_identity(
     repo_root = (
         Path(__file__).resolve().parents[1] if repo_root is None else Path(repo_root).resolve()
     )
-    commit = _git_value(repo_root, "rev-parse", "HEAD") or "unknown"
-    status = _git_value(repo_root, "status", "--porcelain", "--untracked-files=no")
+    commit, dirty = git_identity(repo_root)
+    if commit is None:
+        commit, dirty = _wheel_git_identity()
     try:
         config_digest = config_sha256(config)
     except Exception:
@@ -145,8 +141,8 @@ def build_runtime_identity(
         run_id=uuid.uuid4().hex,
         started_at_ms=int(started_at_ms),
         passivbot_version=str(__version__),
-        python_git_commit=commit,
-        python_git_dirty=None if status is None else bool(status),
+        python_git_commit=commit or "unknown",
+        python_git_dirty=dirty,
         config_sha256=config_digest,
         rust_crate_version=str(rust_build.get("crate_version") or "unknown"),
         rust_source_sha256=str(

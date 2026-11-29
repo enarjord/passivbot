@@ -1779,6 +1779,7 @@ async def test_force_overlap_refresh_fetches_when_canonical_tail_is_fresh(
         merge_cache=True,
         last_refresh_ms=ONE_MIN_MS,
     )
+    cm._record_verified_gap(symbol, 2 * ONE_MIN_MS, 2 * ONE_MIN_MS)
     calls = []
 
     async def fetch(symbol_arg, start_ts, end_ts, **kwargs):
@@ -1802,7 +1803,7 @@ async def test_force_overlap_refresh_fetches_when_canonical_tail_is_fresh(
         force_overlap=True,
     )
 
-    assert len(calls) == 1
+    assert calls == [(symbol, 0, 5 * ONE_MIN_MS)]
     disk = cm._load_from_disk(
         symbol,
         4 * ONE_MIN_MS,

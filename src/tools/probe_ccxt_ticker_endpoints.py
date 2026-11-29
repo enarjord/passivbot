@@ -5,9 +5,13 @@ import asyncio
 import json
 import math
 import statistics
+import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
+
+if __package__ in (None, "", "src.tools"):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from procedures import load_user_info
 from live.smoke_report import _redact_log_text
@@ -2414,3 +2418,7 @@ async def async_main() -> int:
 
 def main() -> int:
     return asyncio.run(async_main())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

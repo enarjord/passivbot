@@ -116,7 +116,7 @@ fn runtime_build_info(py: Python<'_>) -> PyResult<PyObject> {
     info.set_item("crate_version", env!("CARGO_PKG_VERSION"))?;
     info.set_item(
         "source_fingerprint",
-        option_env!("PASSIVBOT_RUST_SOURCE_FINGERPRINT").unwrap_or("unknown"),
+        env!("PASSIVBOT_RUST_SOURCE_FINGERPRINT"),
     )?;
     Ok(info.into())
 }

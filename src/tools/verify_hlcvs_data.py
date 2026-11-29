@@ -21,17 +21,32 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
-import json
 import io
+import json
+import os
+import stat
+import sys
 import textwrap
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
-from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from datetime import UTC, datetime
+from pathlib import Path, PureWindowsPath
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 from tqdm.auto import tqdm
-from datetime import datetime, UTC
 
+if __package__ in (None, "", "src.tools"):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from hlcvs_manifest import (
+    hash_logical_array,
+    numpy_artifact_loader,
+    verify_hlcvs_manifest,
+    verify_hlcvs_manifest_metadata,
+)
+
+HISTORICAL_HASH_VERSION = 2
 DEFAULT_ROOT = Path("caches/hlcvs_data")
 
 
@@ -45,13 +60,14 @@ class DatasetSummary:
     timestamps_len: Optional[int]
     timestamp_start: Optional[int]
     timestamp_end: Optional[int]
-    timestamp_monotonic: Optional[bool]
-    btc_prices_hash: Optional[str]
+    timestamp_monotonic: bool
+    btc_prices_hash: str
     coins_count: Optional[int]
 
     def to_display_dict(self) -> Dict[str, Any]:
         display = asdict(self)
         display["path"] = str(self.path)
+        display["status"] = "verified"
         return display
 
 
@@ -82,125 +98,107 @@ class ProblemFile:
     reason: str
 
 
-def iter_dataset_paths(paths: Iterable[Path], follow_root: bool) -> List[Path]:
-    resolved: List[Path] = []
-    for path in paths:
-        if path.is_dir() and (path / "hlcvs.npy.gz").exists():
-            resolved.append(path)
-        elif path.is_dir() and follow_root:
-            for candidate in sorted(path.iterdir()):
-                if candidate.is_dir() and (candidate / "hlcvs.npy.gz").exists():
-                    resolved.append(candidate)
-        else:
-            raise FileNotFoundError(f"Dataset directory not found or invalid: {path}")
-    return resolved
+@dataclass
+class DatasetProblem:
+    path: Path
+    status: str
+    error: str
+
+    def to_display_dict(self) -> Dict[str, Any]:
+        return {**asdict(self), "path": str(self.path)}
 
 
-def compute_sha256(path: Path, chunk_size: int = 1 << 20) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        while True:
-            data = fh.read(chunk_size)
-            if not data:
-                break
-            digest.update(data)
-    return digest.hexdigest()
-
-
-def load_npy_gz(path: Path) -> np.ndarray:
-    with gzip.open(path, "rb") as fh:
-        return np.load(fh, allow_pickle=False)
-
-
-def load_json(path: Path) -> Any:
-    if not path.exists():
-        return None
-    with path.open("r", encoding="utf-8") as fh:
-        return json.load(fh)
-
-
-def _summarize_dataset(path: Path, skip_stats: bool) -> DatasetSummary:
-    hlcvs_path = path / "hlcvs.npy.gz"
-    timestamps_path = path / "timestamps.npy.gz"
-    btc_prices_path = path / "btc_usd_prices.npy.gz"
-    coins_path = path / "coins.json"
-
-    if not hlcvs_path.exists():
-        raise FileNotFoundError(f"{path} is missing hlcvs.npy.gz")
-    if not timestamps_path.exists():
-        raise FileNotFoundError(f"{path} is missing timestamps.npy.gz")
-
-    hlcvs_hash = compute_sha256(hlcvs_path)
-    timestamps_hash = compute_sha256(timestamps_path)
-    btc_prices_hash = compute_sha256(btc_prices_path) if btc_prices_path.exists() else None
-
-    if skip_stats:
-        return DatasetSummary(
-            path=path,
-            hlcvs_hash=hlcvs_hash,
-            hlcvs_shape=None,
-            hlcvs_nan_count=None,
-            timestamps_hash=timestamps_hash,
-            timestamps_len=None,
-            timestamp_start=None,
-            timestamp_end=None,
-            timestamp_monotonic=None,
-            btc_prices_hash=btc_prices_hash,
-            coins_count=None,
+def _looks_like_dataset(path: Path) -> bool:
+    return any(
+        (path / name).exists()
+        for name in (
+            "manifest.json", "coins.json", "market_specific_settings.json",
+            "hlcvs.npy", "hlcvs.npy.gz", "timestamps.npy", "timestamps.npy.gz",
+            "btc_usd_prices.npy", "btc_usd_prices.npy.gz",
         )
-
-    hlcvs = load_npy_gz(hlcvs_path)
-    timestamps = load_npy_gz(timestamps_path)
-
-    if timestamps.ndim != 1:
-        raise ValueError(f"{timestamps_path} expected 1D array, got shape {timestamps.shape}")
-    if hlcvs.shape[0] != timestamps.shape[0]:
-        raise ValueError(
-            f"{path}: hlcvs rows ({hlcvs.shape[0]}) != timestamps length ({timestamps.shape[0]})"
-        )
-
-    nan_count = int(np.isnan(hlcvs).sum())
-    timestamps_len = int(timestamps.shape[0])
-    timestamp_start = int(timestamps[0]) if timestamps_len else None
-    timestamp_end = int(timestamps[-1]) if timestamps_len else None
-    timestamp_monotonic = bool(np.all(np.diff(timestamps) >= 0))
-    coins_meta = load_json(coins_path)
-    coins_count = len(coins_meta) if isinstance(coins_meta, list) else None
-
-    return DatasetSummary(
-        path=path,
-        hlcvs_hash=hlcvs_hash,
-        hlcvs_shape=tuple(int(dim) for dim in hlcvs.shape),
-        hlcvs_nan_count=nan_count,
-        timestamps_hash=timestamps_hash,
-        timestamps_len=timestamps_len,
-        timestamp_start=timestamp_start,
-        timestamp_end=timestamp_end,
-        timestamp_monotonic=timestamp_monotonic,
-        btc_prices_hash=btc_prices_hash,
-        coins_count=coins_count,
     )
 
 
-def summarize(paths: List[Path], fast: bool) -> List[DatasetSummary]:
-    dataset_paths = iter_dataset_paths(paths, follow_root=True)
+def _load_prepared_array(path: Path) -> np.ndarray:
+    if path.suffix == ".gz":
+        with gzip.open(path, "rb") as stream:
+            array = np.load(stream, allow_pickle=False)
+    else:
+        array = np.load(path, mmap_mode="r", allow_pickle=False)
+    if isinstance(array, np.lib.npyio.NpzFile):
+        array.close()
+        raise ValueError(f"expected an NPY array in {path}, found an NPZ archive")
+    return array
+
+
+def _summarize_dataset(path: Path, skip_stats: bool) -> DatasetSummary:
+    arrays = {}
+    with numpy_artifact_loader(_load_prepared_array):
+        manifest = verify_hlcvs_manifest(path, out_arrays=arrays)
+    files = manifest["files"]
+    hlcvs = arrays["hlcvs"]
+    timestamps = arrays["timestamps"]
+    prices = arrays["btc_usd_prices"]
+    if timestamps.ndim != 1 or not np.issubdtype(timestamps.dtype, np.integer):
+        raise ValueError("expected a one-dimensional integer timestamp array")
+    if not np.all(timestamps[1:] > timestamps[:-1]):
+        raise ValueError("timestamps are not strictly increasing")
+    if hlcvs.ndim != 3 or prices.ndim != 1:
+        raise ValueError("expected three-dimensional HLCVs and one-dimensional BTC prices")
+    if hlcvs.shape[0] != timestamps.size or prices.size != timestamps.size:
+        raise ValueError("HLCVs, BTC prices and timestamps disagree on row count")
+    coins = verify_hlcvs_manifest_metadata(path, manifest)["coins"]
+    if hlcvs.shape[1] != len(coins):
+        raise ValueError("HLCVs and coins metadata disagree on coin count")
+    return DatasetSummary(
+        path=path,
+        hlcvs_hash=files["hlcvs"]["sha256"],
+        hlcvs_shape=None if skip_stats else hlcvs.shape,
+        hlcvs_nan_count=None if skip_stats else int(np.isnan(hlcvs).sum()),
+        timestamps_hash=files["timestamps"]["sha256"],
+        timestamps_len=None if skip_stats else timestamps.size,
+        timestamp_start=int(timestamps[0]) if timestamps.size and not skip_stats else None,
+        timestamp_end=int(timestamps[-1]) if timestamps.size and not skip_stats else None,
+        timestamp_monotonic=True,
+        btc_prices_hash=files["btc_usd_prices"]["sha256"],
+        coins_count=None if skip_stats else len(coins),
+    )
+
+
+def _verify_dataset(path: Path, fast: bool) -> DatasetSummary | DatasetProblem:
+    try:
+        return _summarize_dataset(path, skip_stats=fast)
+    except Exception as exc:
+        # A corrupt artifact must be visible without suppressing reports for other datasets.
+        return DatasetProblem(path, "invalid", str(exc))
+
+
+def summarize(paths: List[Path], fast: bool) -> List[DatasetSummary | DatasetProblem]:
     summaries = []
-    for dataset in dataset_paths:
-        try:
-            summaries.append(_summarize_dataset(dataset, skip_stats=fast))
-        except Exception as exc:
-            print(f"[ERROR] Failed to summarise {dataset}: {exc}")
+    for path in paths:
+        if not path.is_dir():
+            summaries.append(DatasetProblem(path, "skipped", "directory not found"))
+        elif _looks_like_dataset(path):
+            summaries.append(_verify_dataset(path, fast))
+        else:
+            try:
+                children = sorted(child for child in path.iterdir() if child.is_dir())
+            except OSError as exc:
+                summaries.append(DatasetProblem(path, "skipped", str(exc)))
+                continue
+            if not children:
+                summaries.append(DatasetProblem(path, "skipped", "no prepared datasets found"))
+            for child in children:
+                if _looks_like_dataset(child):
+                    summaries.append(_verify_dataset(child, fast))
+                else:
+                    summaries.append(DatasetProblem(child, "skipped", "no prepared dataset artifacts"))
     return summaries
 
 
-def print_summaries(summaries: List[DatasetSummary], json_output: bool) -> None:
+def print_summaries(summaries: List[DatasetSummary | DatasetProblem], json_output: bool) -> None:
     if json_output:
-        payload = [summary.to_display_dict() for summary in summaries]
-        print(json.dumps(payload, indent=2, sort_keys=True))
-        return
-
-    if not summaries:
-        print("No datasets summarised.")
+        print(json.dumps([summary.to_display_dict() for summary in summaries], indent=2, sort_keys=True))
         return
 
     col_headers = [
@@ -217,45 +215,46 @@ def print_summaries(summaries: List[DatasetSummary], json_output: bool) -> None:
     ]
     print("\t".join(col_headers))
     for summary in summaries:
+        if isinstance(summary, DatasetProblem):
+            print(f"[{summary.status.upper()}] {summary.path}: {summary.error}", file=sys.stderr)
+            continue
         rows = summary.hlcvs_shape[0] if summary.hlcvs_shape else "-"
         cols = summary.hlcvs_shape[1] if summary.hlcvs_shape and len(summary.hlcvs_shape) > 1 else "-"
-        if summary.timestamp_monotonic is None:
-            monotonic = "-"
-        else:
-            monotonic = "yes" if summary.timestamp_monotonic else "no"
         line = [
             str(summary.path),
             str(rows),
             str(cols),
             summary.hlcvs_hash[:16],
             summary.timestamps_hash[:16],
-            summary.btc_prices_hash[:16] if summary.btc_prices_hash else "-",
+            summary.btc_prices_hash[:16],
             str(summary.hlcvs_nan_count) if summary.hlcvs_nan_count is not None else "-",
             str(summary.timestamp_start or "-"),
             str(summary.timestamp_end or "-"),
-            monotonic,
+            "yes" if summary.timestamp_monotonic else "no",
         ]
         print("\t".join(line))
 
 
-def compare(path_a: Path, path_b: Path, fast: bool) -> None:
-    summaries = summarize([path_a, path_b], fast=fast)
-    if len(summaries) != 2:
-        print("Comparison failed: unable to summarise both datasets.")
-        return
-    a, b = summaries
+def compare(path_a: Path, path_b: Path, fast: bool) -> int:
+    a, b = (_verify_dataset(path, fast) for path in (path_a, path_b))
+    if isinstance(a, DatasetProblem) or isinstance(b, DatasetProblem):
+        print_summaries([a, b], json_output=False)
+        return 1
     print(f"Comparing {a.path} ↔ {b.path}")
     differences = []
     for field in asdict(a):
+        if field == "path":
+            continue
         val_a = getattr(a, field)
         val_b = getattr(b, field)
         if val_a != val_b:
             differences.append((field, val_a, val_b))
     if not differences:
         print("Datasets are identical across all tracked metrics.")
-        return
+        return 0
     for field, val_a, val_b in differences:
         print(f"- {field}: {val_a} ≠ {val_b}")
+    return 0
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
@@ -290,7 +289,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     summary_parser.add_argument(
         "--fast",
         action="store_true",
-        help="Skip expensive statistics (only compute file hashes).",
+        help="Skip expensive statistics (still verify manifest hashes).",
     )
     summary_parser.add_argument(
         "--json",
@@ -307,7 +306,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     compare_parser.add_argument(
         "--fast",
         action="store_true",
-        help="Skip expensive statistics (only compute file hashes).",
+        help="Skip expensive statistics (still verify manifest hashes).",
     )
 
     historical_parser = subparsers.add_parser(
@@ -366,7 +365,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
 
     hash_parser = subparsers.add_parser(
         "hash-historical",
-        help="Compute float32 hashes for historical files (--progress, --output).",
+        help="Compute lossless array hashes for historical files (--progress, --output).",
     )
     hash_parser.add_argument(
         "paths",
@@ -401,7 +400,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     compare_hash_parser.add_argument(
         "--apply",
         action="store_true",
-        help="Delete local files that differ between manifests.",
+        help="Delete mismatched files that still match the first manifest (version 2 required).",
     )
 
     return parser
@@ -429,9 +428,7 @@ def _summarize_coin_dir(
         data = file.read_bytes()
         if digest is not None:
             digest.update(data)
-        arr = np.load(io.BytesIO(data), allow_pickle=False)
-        if arr.ndim != 2 or arr.shape[1] < 6:
-            raise ValueError(f"Unexpected array shape {arr.shape} in {file}")
+        arr = _load_historical_array(io.BytesIO(data))
         ts = arr[:, 0].astype(np.int64)
         if ts.size == 0:
             continue
@@ -477,14 +474,16 @@ def _scan_problem_files(
     iterator = files if not show_progress else tqdm(files, desc=f"{exchange}/{coin_dir.name}")
     for file in iterator:
         try:
-            arr = np.load(file, allow_pickle=False, mmap_mode="r")
+            if file.is_symlink():
+                raise ValueError("historical shard is a symlink")
+            arr = _load_historical_array(file, mmap_mode="r")
         except Exception as exc:
             problems.append(
                 ProblemFile(exchange, coin_dir.name, file, rows=0, reason=f"failed to load: {exc}")
             )
             continue
         reasons: List[str] = []
-        rows = int(arr.shape[0]) if arr.ndim >= 1 else 0
+        rows = arr.shape[0]
         if rows != 1440:
             reasons.append(f"rows={rows}")
         if rows > 1:
@@ -533,21 +532,22 @@ def clean_historical(
     for root in paths:
         if not root.is_dir():
             raise FileNotFoundError(f"Historical data directory not found: {root}")
+        if root.is_symlink():
+            raise ValueError(f"Historical root is a symlink: {root}")
         exchange = root.name
-        coin_dirs = sorted([p for p in root.iterdir() if p.is_dir()])
+        coin_dirs = sorted([p for p in root.iterdir() if p.is_dir() and not p.is_symlink()])
         iterator = tqdm(coin_dirs, desc=f"{exchange}", disable=not show_progress)
         for coin_dir in iterator:
             problems = _scan_problem_files(exchange, coin_dir, show_progress=False)
             for problem in problems:
+                if apply_changes:
+                    key = problem.file.relative_to(root).as_posix()
+                    with _open_historical_parent(root, key) as (parent_fd, name):
+                        os.unlink(name, dir_fd=parent_fd)
                 action = "REMOVED" if apply_changes else "FOUND"
                 print(
                     f"[{action}] {problem.exchange}/{problem.coin}/{problem.file.name} -> {problem.reason}"
                 )
-                if apply_changes:
-                    try:
-                        problem.file.unlink(missing_ok=True)
-                    except Exception as exc:
-                        print(f"[ERROR] failed to delete {problem.file}: {exc}")
                 all_problems.append(problem)
     if apply_changes:
         print(f"Deleted {len(all_problems)} files in total.")
@@ -556,26 +556,78 @@ def clean_historical(
     return all_problems
 
 
+def _load_historical_array(source, *, mmap_mode=None) -> np.ndarray:
+    arr = np.load(source, allow_pickle=False, mmap_mode=mmap_mode)
+    if isinstance(arr, np.lib.npyio.NpzFile):
+        arr.close()
+        raise ValueError("expected an NPY array, found an NPZ archive")
+    if arr.ndim != 2 or arr.shape[1] < 6 or arr.dtype.kind not in "iuf":
+        raise ValueError(f"unexpected historical shard shape or dtype: {arr.shape}, {arr.dtype}")
+    return arr
+
+
+def _historical_key_parts(key: str) -> tuple[str, ...]:
+    parts = tuple(key.split("/"))
+    if (
+        any(part in {"", ".", ".."} for part in parts)
+        or "\\" in key
+        or PureWindowsPath(key).drive
+        or not parts[-1].endswith(".npy")
+    ):
+        raise ValueError(f"Unsafe historical manifest key: {key!r}")
+    return parts
+
+
+@contextmanager
+def _open_historical_parent(root: Path, key: str):
+    *parents, name = _historical_key_parts(key)
+    if root.is_symlink():
+        raise ValueError(f"Historical root is a symlink: {root}")
+    root = root.resolve(strict=True)
+    parent = root.joinpath(*parents)
+    if not parent.resolve().is_relative_to(root):
+        raise ValueError(f"Historical path escapes the local root: {key}")
+    # Pin the directories and refuse symlinks at each component, even if a path
+    # changes between validation and the filesystem operation.
+    if not all(hasattr(os, name) for name in ("O_DIRECTORY", "O_NOFOLLOW")):
+        raise ValueError("Applying historical changes requires POSIX directory handles")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        fd = os.open(root, flags)
+        stack.callback(os.close, fd)
+        for part in parents:
+            fd = os.open(part, flags, dir_fd=fd)
+            stack.callback(os.close, fd)
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Historical path is not a regular file: {key}")
+        yield fd, name
+
+
 def hash_historical(paths: List[Path], show_progress: bool) -> Dict[str, str]:
     mapping: Dict[str, str] = {}
     for root in paths:
-        if not root.is_dir():
-            raise FileNotFoundError(f"Historical data directory not found: {root}")
+        if not root.is_dir() or root.is_symlink():
+            raise ValueError(f"Historical root must be a directory: {root}")
         files = sorted(root.rglob("*.npy"))
         iterator = tqdm(files, desc=f"hash {root.name}", disable=not show_progress)
         for file in iterator:
-            rel_path = file.relative_to(root)
-            digest = hashlib.sha256()
-            arr = np.load(file, allow_pickle=False, mmap_mode="r")
-            data = arr.astype(np.float32, copy=False).tobytes()
-            digest.update(data)
-            key = str(rel_path).replace("\\", "/")
-            mapping[key] = digest.hexdigest()
+            relative = file.relative_to(root)
+            # A parent root already includes the exchange in exchange/coin/day.
+            key = (Path(root.name) / relative if len(relative.parts) == 2 else relative).as_posix()
+            _historical_key_parts(key)
+            if key in mapping:
+                raise ValueError(f"Duplicate historical manifest key: {key}")
+            if file.is_symlink() or not file.is_file():
+                raise ValueError(f"Historical path is not a regular file: {file}")
+            arr = _load_historical_array(file, mmap_mode="r")
+            mapping[key] = hash_logical_array(arr)
     return mapping
 
 
 def save_hash_manifest(output: Path, roots: List[Path], mapping: Dict[str, str]) -> None:
     data = {
+        "hash_version": HISTORICAL_HASH_VERSION,
         "generated_at": datetime.now(UTC).isoformat(),
         "roots": [str(p.resolve()) for p in roots],
         "files": mapping,
@@ -589,8 +641,10 @@ def save_hash_manifest(output: Path, roots: List[Path], mapping: Dict[str, str])
 def load_hash_manifest(path: Path) -> Dict[str, Any]:
     with path.open("r", encoding="utf-8") as fh:
         data = json.load(fh)
-    if "files" not in data or not isinstance(data["files"], dict):
+    if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
         raise ValueError(f"Invalid manifest format: {path}")
+    for key in data["files"]:
+        _historical_key_parts(key)
     return data
 
 
@@ -602,6 +656,9 @@ def compare_historical_hashes(
 ) -> None:
     data_a = load_hash_manifest(manifest_a)
     data_b = load_hash_manifest(manifest_b)
+    version = data_a.get("hash_version")
+    if version != data_b.get("hash_version"):
+        raise ValueError("Hash manifest versions differ. Regenerate them with the same tool version.")
     files_a = data_a["files"]
     files_b = data_b["files"]
 
@@ -621,24 +678,35 @@ def compare_historical_hashes(
     if only_b:
         print(f"Files only in {manifest_b}: {len(only_b)}")
 
-    if apply_changes and mismatched:
+    if apply_changes:
         if local_root is None:
             raise ValueError("--local-root is required when --apply is used")
-        deleted = 0
+        if version != HISTORICAL_HASH_VERSION:
+            raise ValueError("--apply requires two current hash manifests. Regenerate them first.")
+        targets = []
         for key in mismatched:
-            target = local_root / key
-            if target.exists():
-                try:
-                    target.unlink()
-                    deleted += 1
-                    print(f"Deleted {target}")
-                except Exception as exc:
-                    print(f"[ERROR] failed to delete {target}: {exc}")
-            else:
-                print(f"[WARN] {target} not found locally")
-        print(f"Deleted {deleted} files locally.")
-
-    print("Comparison complete. Remove the same files on the other host to keep datasets aligned.")
+            try:
+                with _open_historical_parent(local_root, key) as (parent_fd, name):
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+                    with os.fdopen(fd, "rb") as stream:
+                        info = os.fstat(stream.fileno())
+                        if not stat.S_ISREG(info.st_mode):
+                            raise ValueError(f"Historical path is not a regular file: {key}")
+                        if hash_logical_array(_load_historical_array(stream)) != files_a[key]:
+                            raise ValueError(f"Local file differs from the first manifest: {key}")
+                        targets.append((key, info))
+            except FileNotFoundError:
+                print(f"[WARN] {key} not found locally")
+        for key, info in targets:
+            with _open_historical_parent(local_root, key) as (parent_fd, name):
+                current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                if (current.st_dev, current.st_ino, current.st_ctime_ns) != (
+                    info.st_dev, info.st_ino, info.st_ctime_ns
+                ):
+                    raise ValueError(f"Local file changed during comparison: {key}")
+                os.unlink(name, dir_fd=parent_fd)
+                print(f"Deleted {local_root / key}")
+        print(f"Deleted {len(targets)} files locally.")
 
 
 def print_historical_summaries(summaries: List[HistoricalCoinSummary], json_output: bool) -> None:
@@ -691,19 +759,15 @@ def print_historical_summaries(summaries: List[HistoricalCoinSummary], json_outp
         print(format_row(row))
 
 
-def main(argv: Optional[List[str]] = None) -> None:
-    parser = build_argument_parser()
-    args = parser.parse_args(argv)
-
+def _run(args: argparse.Namespace) -> int:
     if args.command in (None, "summarize"):
         paths = args.paths if hasattr(args, "paths") else [DEFAULT_ROOT]
         summaries = summarize(paths, fast=getattr(args, "fast", False))
         print_summaries(summaries, json_output=getattr(args, "json", False))
-        return
+        return int(any(isinstance(item, DatasetProblem) for item in summaries))
 
     if args.command == "compare":
-        compare(args.path_a, args.path_b, fast=args.fast)
-        return
+        return compare(args.path_a, args.path_b, fast=args.fast)
 
     if args.command == "summarize-historical":
         summaries = summarize_historical(
@@ -713,7 +777,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             show_progress=getattr(args, "progress", False),
         )
         print_historical_summaries(summaries, json_output=getattr(args, "json", False))
-        return
+        return 0
 
     if args.command == "clean-historical":
         clean_historical(
@@ -721,12 +785,12 @@ def main(argv: Optional[List[str]] = None) -> None:
             apply_changes=getattr(args, "apply", False),
             show_progress=getattr(args, "progress", False),
         )
-        return
+        return 0
 
     if args.command == "hash-historical":
         mapping = hash_historical(args.paths, show_progress=getattr(args, "progress", False))
         save_hash_manifest(args.output, args.paths, mapping)
-        return
+        return 0
 
     if args.command == "compare-historical-hashes":
         compare_historical_hashes(
@@ -735,10 +799,19 @@ def main(argv: Optional[List[str]] = None) -> None:
             local_root=getattr(args, "local_root", None),
             apply_changes=getattr(args, "apply", False),
         )
-        return
+        return 0
 
-    parser.print_help()
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_argument_parser().parse_args(argv)
+    try:
+        return _run(args)
+    except (OSError, ValueError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

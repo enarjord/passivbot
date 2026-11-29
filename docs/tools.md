@@ -382,10 +382,13 @@ results private. Large fronts produce larger HTML files.
 
 ## Pareto transformations / static plots
 
-`src/tools/pareto_transform.py` converts `all_results.bin` or individual Pareto JSON entries into CSV/JSON summaries for external analysis. The legacy `src/pareto_store.py` still produces quick matplotlib scatter plots if you prefer static images.
+`pareto-transform --prune` previews which candidate files to remove from a saved front.
+Add `--apply` to remove them. Replay saved configurations to obtain current metrics from
+legacy results. The retired `--convert-metrics` flag leaves the original artifacts intact.
+The legacy `src/pareto_store.py` produces quick matplotlib scatter plots.
 
 ```shell
-passivbot tool pareto-transform optimize_results/.../all_results.bin --out summary.csv
+passivbot tool pareto-transform optimize_results/.../pareto --prune 100 --seed 0
 python3 src/pareto_store.py optimize_results/.../pareto/
 ```
 
@@ -455,8 +458,12 @@ passivbot tool iterative-backtester configs/examples/default_trailing_martingale
   --override backtest.start_date=2022-01-01 \
   --override backtest.end_date=now \
   --quit-after-run
-passivbot tool iterative-history-plot backtests/.../fills.csv
+passivbot tool iterative-history-plot backtests/iterative/SESSION/history.jsonl
 ```
+
+Pass either the session directory or its `history.jsonl` file to the plotter.
+Choose stored scoring or limit metrics with `--x-metric` and `--y-metric` when the
+session did not collect the defaults.
 
 Iterative sessions use the [shared session naming format](backtesting.md#backtest-results)
 under `backtests/iterative/`. The setup fingerprint describes the initial configuration,
@@ -704,11 +711,25 @@ the shared config pipeline rather than adding a second migration implementation.
 
 - `passivbot download` – Pre-warm the v2 OHLCV store using the same config/date/exchange selection as backtesting.
 - `passivbot tool inspect-ohlcvs` – Inspect v2 OHLCV cache metadata and gaps.
-- `passivbot tool pad-historical-daily` – Ensures daily OHLCV shards are present for the downloader when new coins are added.
-- `passivbot tool verify-hlcvs-data` – Validates prepared HLCV datasets and coverage metadata before long optimizations/backtests.
+- `passivbot tool pad-historical-daily` – Legacy daily OHLCV conversion that fills missing minutes
+  with synthetic rows. It previews by default and writes only with `--apply`. Keep padded files
+  out of v2 imports that treat input rows as observed candles.
+- `passivbot tool verify-hlcvs-data summarize PATH --json` – Verifies prepared v9 dataset
+  manifests and artifacts in plain or gzip-compressed NPY form, including strict timestamp order.
+  Reports invalid and skipped paths and exits nonzero when verification is incomplete.
+  `--fast` skips extra statistics while still verifying the artifacts.
+  For historical daily shards, generate current manifests with `hash-historical`.
+  `compare-historical-hashes --apply --local-root PATH` requires two current manifests
+  and removes only mismatched files whose hashes still match the first manifest.
 - `passivbot tool streamline-json` – Normalizes/compacts JSON configs (`passivbot tool streamline-json configs/examples/default_trailing_martingale_long.json`).
 - `passivbot tool cache-integrity-doctor` – Read-only local cache smoke report for missing roots, file counts/sizes, cache-family summaries, report-only warm-cache readiness evidence, v2 candle coverage/gap evidence with interior/boundary gap summaries, fill/HSL metadata evidence, and empty or corrupt JSON/NDJSON/NPY artifacts.
-- `passivbot tool candle-doctor` – Audits legacy `caches/ohlcv/...` shards for corruption, stale index entries, and legacy-format issues; add `--fix` to apply automatic repairs before importing into the v2 store.
+- `passivbot tool candle-doctor` – Audits legacy `caches/ohlcv/...` shards for corruption, stale
+  index entries, and legacy-format issues. Add `--fix` to apply automatic repairs before
+  importing into the v2 store. Repairs preserve index paths that already point to the scanned
+  shard and resolve the parent directory of replacement paths. If timestamp alignment moves a
+  shard maximum that matches the indexed final candle, repair updates that final timestamp using
+  the aligned maximum and any later verified in-day maxima. The command exits nonzero when
+  errors remain.
 - `passivbot tool ohlcvs-doctor` – Audits current v2 data chunks and their SQLite catalog.
   `--repair-catalog` indexes valid chunks and rebuilds bounds, while `--prune-missing-catalog`
   removes catalog rows for missing chunk files. Opening an existing catalog can initialize its
@@ -809,7 +830,10 @@ validation workflow.
 ## Fill Events Tooling
 
 `passivbot tool fill-events-dash` launches a Dash UI for inspecting cached fill-event history,
-PnL, symbol-level details, cache health, and CSV export. It listens on `127.0.0.1` by default.
+PnL, symbol-level details, cache health, and CSV export. Browsing cached data works offline.
+An explicit refresh uses authenticated read-only exchange endpoints, including account-mode
+detection for Bitget. Stopping the dashboard cancels active refreshes and gives clients a bounded
+window to close. The dashboard listens on `127.0.0.1` by default.
 Use `--host` to change the bind address. The dashboard serves account data and has no built-in
 authentication. For remote access, keep the loopback bind and use a tunnel or an authenticated proxy.
 
@@ -1027,11 +1051,10 @@ Monitor commands are documented in detail in [monitor.md](monitor.md). The CLI s
   40-character Git commit, zero tracked changes while preserving untracked
   artifacts, the expected fingerprint recorded by the repository-owned Rust
   build verification, and a loaded Rust extension whose source stamp exactly
-  matches that fingerprint and the checked-out Rust build inputs. This explicit
-  fingerprint matters because the build inputs include the host-local ignored
-  `Cargo.lock`, so identical Git heads need not produce the same fingerprint.
-  Each runtime check rehashes those inputs after extension verification so an
-  ignored input cannot change inside the check unnoticed. It repeats that
+  matches that fingerprint and the checked-out Rust build inputs. Those inputs include
+  the tracked `passivbot-rust/Cargo.lock`, which Rust builds use with `--locked`.
+  Each runtime check rehashes the inputs after extension verification to detect changes
+  made during the check. It repeats that
   runtime contract immediately before the first signal and before relaunch. It
   also requires the caller-confirmed
   full-command fingerprint, takes an immediate action snapshot, and sends one
@@ -1051,8 +1074,8 @@ Monitor commands are documented in detail in [monitor.md](monitor.md). The CLI s
   both exact fingerprints; command content is never emitted.
 - `passivbot tool live-repository-prepare --expected-current-head COMMIT
   --expected-target-head COMMIT --expected-rust-source-fingerprint SHA256
-  --execute` prepares the local canonical checkout before target sampling or
-  restart execution. It runs only on tracked-clean `master` with no merge,
+  --execute` prepares the local canonical `master` checkout before target sampling or
+  restart execution. It requires a tracked-clean `master` with no merge,
   rebase, cherry-pick, revert, or bisect in progress; requires `origin` to be
   the pinned public canonical HTTPS repository; fetches only `origin/master`;
   requires the fetched commit to equal the caller-confirmed
@@ -1192,7 +1215,8 @@ Monitor commands are documented in detail in [monitor.md](monitor.md). The CLI s
 ## Exchange Helpers
 
 `passivbot tool fetch-balance` is a lightweight credential smoke test that loads one user from
-`api-keys.json`, instantiates the matching ccxt exchange, and prints the raw balance payload.
+`api-keys.json`, constructs the corresponding perpetual-futures client, and prints the raw
+balance payload.
 
 ```shell
 passivbot tool fetch-balance --user bybit_01
@@ -1290,7 +1314,8 @@ the matched values. `--summary` also omits per-file paths and hashes.
 PYTHONPATH=src python3 src/repro_harness.py optimize_results/.../pareto/<hash>.json --json
 ```
 
-`src/tools/capture_optimize_memory.py` samples process-tree RSS, `/dev/shm`, and host memory state while an optimizer run is active.
+`src/tools/capture_optimize_memory.py` runs on Linux with procps `ps` and `free`.
+It samples process-tree RSS, `/dev/shm`, and host memory state while an optimizer run is active.
 
 ```shell
 PYTHONPATH=src python3 src/tools/capture_optimize_memory.py --wait --output tmp/optimize_memory.json
@@ -1310,7 +1335,9 @@ The archive helper also supports symmetric `pull` and local `extract` modes, inc
 
 ## Market-cap based approved coins
 
-`src/tools/generate_mcap_list.py` emits a JSON list of coins filtered by market cap and optionally by exchange availability.
+`src/tools/generate_mcap_list.py` emits a JSON list of coins filtered by market cap and optionally
+by exchange availability. The companion `_full.json` file contains market metadata. A failed
+required fetch exits nonzero and preserves the existing files.
 
 ```shell
 passivbot tool generate-mcap-list -n 80 -m 200 -e binance,bybit -o configs/approved_coins_top80.json

@@ -1,5 +1,6 @@
 from pathlib import Path
 from functools import lru_cache
+import json
 import os
 from runpy import run_path
 
@@ -18,6 +19,7 @@ MONITOR_DASHBOARD_ASSETS = tuple(
 )
 VERSION_NS = {}
 exec((SRC_DIR / "passivbot_version.py").read_text(encoding="utf-8"), VERSION_NS)
+GIT_IDENTITY = run_path(str(SRC_DIR / "build_git_identity.py"))
 RUST_UTILS = run_path(str(SRC_DIR / "rust_utils.py"))
 
 
@@ -37,6 +39,9 @@ class BuildPyWithResources(build_py):
         stamp = Path(self.build_lib) / RUST_UTILS["WHEEL_SOURCE_STAMP"]
         self.mkpath(str(stamp.parent))
         stamp.write_text(f"{build_source_fingerprint()}\n", encoding="utf-8")
+        git_stamp = Path(self.build_lib) / GIT_IDENTITY["WHEEL_GIT_IDENTITY"]
+        commit, dirty = GIT_IDENTITY["git_identity"](ROOT)
+        git_stamp.write_text(json.dumps({"commit": commit, "dirty": dirty}) + "\n", encoding="utf-8")
         for asset in MONITOR_DASHBOARD_ASSETS:
             destination = Path(self.build_lib) / asset
             self.mkpath(str(destination.parent))
@@ -46,6 +51,7 @@ class BuildPyWithResources(build_py):
         return super().get_outputs(include_bytecode) + [
             str(Path(self.build_lib) / "tools" / "schemas" / "config-v9.schema.json"),
             str(Path(self.build_lib) / RUST_UTILS["WHEEL_SOURCE_STAMP"]),
+            str(Path(self.build_lib) / GIT_IDENTITY["WHEEL_GIT_IDENTITY"]),
         ] + [str(Path(self.build_lib) / asset) for asset in MONITOR_DASHBOARD_ASSETS]
 
 

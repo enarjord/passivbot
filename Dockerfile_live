@@ -14,10 +14,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Rust
-RUN curl https://sh.rustup.rs -sSf | sh -s -- -y
-
 WORKDIR /app
+COPY rust-toolchain.toml rust-toolchain.toml
+
+# Install rustup without a default toolchain, then install the repository pin.
+RUN curl https://sh.rustup.rs -sSf | sh -s -- -y --default-toolchain none --profile minimal
+RUN rustup toolchain install --profile minimal --no-self-update \
+    && rustc --version \
+    && cargo --version
 
 # Copy only files needed to build the live package wheel
 COPY pyproject.toml pyproject.toml
@@ -29,7 +33,6 @@ COPY requirements-full.txt requirements-full.txt
 COPY requirements-live.txt requirements-live.txt
 COPY requirements-rust.txt requirements-rust.txt
 COPY src src
-COPY rust-toolchain.toml rust-toolchain.toml
 COPY passivbot-rust/Cargo.toml passivbot-rust/Cargo.toml
 COPY passivbot-rust/Cargo.lock passivbot-rust/Cargo.lock
 COPY passivbot-rust/build.rs passivbot-rust/build.rs

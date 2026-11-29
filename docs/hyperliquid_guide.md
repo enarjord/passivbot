@@ -2,7 +2,7 @@
 
 ### Hyperliquid account creation
 
-1. Go to https://app.hyperliquid.xyz/ and create an account by connecting a third party wallet wallet (more secure) or using email (less secure).
+1. Go to https://app.hyperliquid.xyz/ and create an account by connecting a third party wallet (more secure) or using email (less secure).
 2. Click the "Deposit" button to transfer USDC (not USDT, USDC.E or any other stablecoin) via the Arbitrum network to your account's address.
 3. Navigate to "More" -> "API" and follow instructions to create an API wallet (agent wallet).
 

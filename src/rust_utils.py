@@ -317,19 +317,18 @@ def latest_compiled_mtime(paths: Iterable[Path]) -> Optional[float]:
 
 def _tracked_source_files(root: Path = Path("passivbot-rust")) -> list[Path]:
     tracked_files: list[Path] = []
-    for file_path in (root / "Cargo.toml", root / "Cargo.lock"):
-        if file_path.exists():
+    for name in ("Cargo.toml", "Cargo.lock"):
+        file_path = root / name
+        if file_path.is_file():
             tracked_files.append(file_path)
-    for file_path in root.glob("*.rs"):
-        if file_path.exists():
-            tracked_files.append(file_path)
+    tracked_files.extend(path for path in root.glob("*.rs") if path.suffix == ".rs" and path.is_file())
     src_root = root / "src"
     if src_root.exists():
         for pattern in ("*.rs", "*.metal"):
             tracked_files.extend(
-                path for path in src_root.rglob(pattern) if path.exists()
+                path for path in src_root.rglob(pattern) if path.suffix == pattern[1:] and path.is_file()
             )
-    return sorted(set(tracked_files))
+    return sorted(tracked_files, key=lambda path: path.relative_to(root).as_posix())
 
 
 def latest_source_mtime(root: Path = Path("passivbot-rust")) -> Optional[float]:

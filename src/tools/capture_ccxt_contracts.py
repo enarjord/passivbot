@@ -1,5 +1,11 @@
 import argparse
+import sys
+from pathlib import Path
 import asyncio
+
+# Keep sibling tool entrypoints from shadowing application modules.
+if __package__ in (None, "", "src.tools"):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ccxt_contracts import (
     DEFAULT_CAPTURE_SECTIONS,

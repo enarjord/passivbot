@@ -78,9 +78,9 @@ for the distinction between schema, package version and tags.
   equity `<= 50`. The value must satisfy `0.0 <= equity_floor_fraction < 1.0`.
   Completion measures observation coverage and can equal `1.0` when replay stops
   at the final observation. Check liquidation status separately.
-- **maker_fee_override_fraction**: Optional signed maker fee override (scale one; negative values are rebates; use `0.0002` for 0.02%). Leave `null` to use exchange-derived per-coin maker fees. CLI: `--maker-fee-override-fraction`.
-- **taker_fee_override_fraction**: Optional signed taker fee override (scale one; negative values are rebates; use `0.00055` for 0.055%). Leave `null` to use exchange-derived per-coin taker fees. CLI: `--taker-fee-override-fraction`.
-- **limit_order_fill_buffer_fraction**: Backtest-only fill buffer, expressed as a fraction of the limit price (`0.0001` = 0.01%). A buy fills only when `low < limit_price * (1 - buffer)`; a sell fills only when `high > limit_price * (1 + buffer)`. Equality does not fill. Successful fills retain the original limit price and maker fee. Applies to all limit entries and closes, including protective limit closes, but not market execution. Default `0.0` preserves the original strict-crossing behavior. Must be finite and in `[0, 1)`. CPU and GPU optimization support this fixed simulation setting. GPU screening precomputes buffered fill boundaries without altering raw candles or adding per-candidate kernel work. Higher values may skip losing entries as well as profitable exits, so they do not guarantee worse performance.
+- **maker_fee_override_fraction**: Optional signed maker fee override (scale one; negative values are rebates; use `0.0002` for 0.02%). Defaults to `0.0004`. Set `null` to use exchange-derived per-coin maker fees. CLI: `--maker-fee-override-fraction`.
+- **taker_fee_override_fraction**: Optional signed taker fee override (scale one; negative values are rebates; use `0.00055` for 0.055%). Defaults to `0.00055`. Set `null` to use exchange-derived per-coin taker fees. CLI: `--taker-fee-override-fraction`.
+- **limit_order_fill_buffer_fraction**: Backtest-only fill buffer, expressed as a fraction of the limit price (`0.0001` = 0.01%). A buy fills only when `low < limit_price * (1 - buffer)`; a sell fills only when `high > limit_price * (1 + buffer)`. Equality does not fill. Successful fills retain the original limit price and maker fee. Applies to all limit entries and closes, including protective limit closes, but not market execution. Defaults to `0.0005`. Use `0.0` for strict crossing with no buffer. Must be finite and in `[0, 1)`. CPU and GPU optimization support this fixed simulation setting. GPU screening precomputes buffered fill boundaries without altering raw candles or adding per-candidate kernel work. Higher values may skip losing entries as well as profitable exits, so they do not guarantee worse performance.
 - **market_order_slippage_fraction**: Backtest-only slippage for simulated market orders.
   This applies to ordinary orders promoted by `bot.portfolio.execution.market_orders_allowed`
   and to panic closes when the effective HSL policy uses `panic_close_order_type: "market"`.
@@ -89,7 +89,7 @@ for the distinction between schema, package version and tags.
   Simulated market fills use taker fees. The default is `0.0005` (5 bps).
   Live orders follow the exchange adapter's order semantics and slippage controls.
   Core activity quantities include `fills_gap_max_days` and `gross_turnover_ratio_per_day`; supporting clocks and counts belong to metric metadata.
-- **balance_sample_divider**: Plot-only minutes per balance/equity bucket. `1` keeps every observed point in plots; higher values thin plots. `balance_and_equity.csv.gz` always retains full-precision values at every native observation, including USD/BTC account balances and collateral-agnostic `strategy_equity`. This setting does not change metric populations or CSV precision.
+- **balance_sample_divider**: Plot-only minutes per balance/equity bucket. `1` keeps every observed point in plots; higher values thin plots. The default `balance_and_equity.npz` and the optional `balance_and_equity.csv.gz` written with `--equity-csv` retain full-precision values at every native observation, including USD/BTC account balances and collateral-agnostic `strategy_equity`. This setting does not change metric populations or export precision.
 - **btc_collateral_target_ratio**: Target BTC collateral value divided by total wallet value in USD: current BTC market value plus USD cash, excluding unrealized trading PnL. `0` keeps the account fully in USD; `1.0` targets fully-BTC collateral; values `>1` allow leveraged BTC collateral, accepting negative USD balances. Backtests initialize the BTC collateral position at the first active trading step, not during EMA warmup.
 - **max_usd_debt_to_wallet_value_ratio**: Optional USD debt divided by the same total wallet value, enforced when topping up BTC. `null` (default) or a nonpositive value leaves top-up debt uncapped. A positive value such as `0.6` limits additional BTC purchases using `max(-USD cash, 0) ÷ total wallet value`; the initial collateral allocation still follows the target ratio.
 ### Suite Scenarios
@@ -153,14 +153,14 @@ The monitor publisher writes a read-only dashboard data root to disk when enable
 - **root_dir**: Base directory for monitor output. Per-bot data is written under `root_dir/{exchange}/{user}`.
 - **snapshot_interval_seconds**: Best-effort minimum interval between `state.latest.json` writes.
 - **checkpoint_interval_minutes**: Interval between compressed checkpoint snapshots. Set `0` to disable checkpoints.
-- **event_rotation_mib**: Rotate `events/current.ndjson` after it exceeds this size in mebibytes (MiB).
-- **event_rotation_minutes**: Rotate `events/current.ndjson` after this elapsed time even if size threshold is not reached.
+- **event_rotation_mib**: Rotate `events/current.ndjson` and each `history/*.current.ndjson` stream after it exceeds this size in mebibytes (MiB).
+- **event_rotation_minutes**: Rotate `events/current.ndjson` and each `history/*.current.ndjson` stream after this elapsed time even if size threshold is not reached.
 - **retain_days**: Age-based retention for rotated event/history/checkpoint files.
 - **max_total_bytes**: Retention target in bytes for each bot's monitor directory. Pruning removes older
   rotated event, history, and checkpoint files. Protected current files may leave the root
   above the target.
 - **retain_price_ticks**, **retain_candles**, **retain_fills**: Enable or disable the current history streams for price ticks, completed candles, and normalized fills.
-- **compress_rotated_segments**: If `true`, gzip rotated event segments and checkpoints.
+- **compress_rotated_segments**: If `true`, gzip rotated event and history segments and checkpoints.
 - **price_tick_min_interval_milliseconds**: Minimum per-symbol interval for emitting `history/price_ticks.current.ndjson` entries.
 - **emit_completed_candles**: Enable or disable completed 1m/1h candle history publication.
 - **include_raw_fill_payloads**: If `true`, include exchange/raw fill payloads alongside the normalized fill history payload.
@@ -381,7 +381,7 @@ Close threshold/retracement mirrors entries, but close threshold is additive so 
 - **strategy.trailing_martingale.close.retracement_log_range_1h_coefficient**, **retracement_log_range_1m_coefficient**:
   - Close retracement is widened multiplicatively by log range only. There is intentionally no close retracement wallet-exposure weight.
 
-The V8 `trailing_martingale` schema is a clean break from the v7 `trailing_grid` schema. Removed concepts include `entry_trailing_grid_ratio`, `close_trailing_grid_ratio`, `close_grid_markup_start`, and `close_grid_markup_end`. The old `markup_start`/`markup_end` linear TP grid is not part of `trailing_martingale` behavior; recursive closes are now driven by `close.threshold_*`, `close.retracement_*`, and `close.qty_fraction`. The v7 compatibility strategy is removed.
+The v9 `trailing_martingale` schema is a clean break from the v7 `trailing_grid` schema. Removed concepts include `entry_trailing_grid_ratio`, `close_trailing_grid_ratio`, `close_grid_markup_start`, and `close_grid_markup_end`. The old `markup_start`/`markup_end` linear TP grid is not part of `trailing_martingale` behavior; recursive closes are now driven by `close.threshold_*`, `close.retracement_*`, and `close.qty_fraction`. The v7 compatibility strategy is removed.
 
 ### Unstuck Parameters
 
@@ -434,42 +434,73 @@ See [docs/forager.md](forager.md) for a full description of motivation, ranking 
   - Specific override parameters take precedence over override parameters loaded from an external config.
   - Only a subset of config parameters are eligible for overriding master config:
     - `config.bot.long/short.strategy.trailing_martingale`:
+      ```text
+      entry.ema_span_0_minutes
+      entry.ema_span_1_minutes
+      entry.reentry_qty_multiplier
+      entry.initial_qty_fraction
+      entry.initial_ema_distance_fraction
+      entry.threshold_base_fraction
+      entry.threshold_exposure_ratio_coefficient
+      entry.threshold_log_range_1h_coefficient
+      entry.threshold_log_range_1m_coefficient
+      entry.retracement_base_fraction
+      entry.retracement_exposure_ratio_coefficient
+      entry.retracement_log_range_1h_coefficient
+      entry.retracement_log_range_1m_coefficient
+      entry.ema_gate_mode
+      log_range_ema_span_1h_candles
+      log_range_ema_span_minutes
+      close.qty_fraction
+      close.threshold_base_fraction
+      close.threshold_exposure_ratio_coefficient
+      close.threshold_log_range_1h_coefficient
+      close.threshold_log_range_1m_coefficient
+      close.retracement_base_fraction
+      close.retracement_log_range_1h_coefficient
+      close.retracement_log_range_1m_coefficient
       ```
-      [
-        entry.ema_span_0_minutes, entry.ema_span_1_minutes, log_range_ema_span_1h_candles, log_range_ema_span_minutes,
-        entry.reentry_qty_multiplier, entry.initial_ema_distance_fraction, entry.initial_qty_fraction,
-        entry.threshold_base_fraction, entry.threshold_exposure_ratio_coefficient,
-        entry.threshold_log_range_1h_coefficient, entry.threshold_log_range_1m_coefficient,
-        entry.retracement_base_fraction, entry.retracement_exposure_ratio_coefficient,
-        entry.retracement_log_range_1h_coefficient, entry.retracement_log_range_1m_coefficient,
-        close.qty_fraction, close.threshold_base_fraction, close.threshold_exposure_ratio_coefficient,
-        close.threshold_log_range_1h_coefficient, close.threshold_log_range_1m_coefficient,
-        close.retracement_base_fraction,
-        close.retracement_log_range_1h_coefficient, close.retracement_log_range_1m_coefficient
-      ]
+    - `config.bot.long/short.strategy.ema_anchor`:
+      ```text
+      base_qty_fraction
+      ema_span_0_minutes
+      ema_span_1_minutes
+      entry_qty_exposure_coefficient
+      offset_fraction
+      offset_log_range_ema_span_minutes
+      offset_log_range_1m_coefficient
+      offset_log_range_ema_span_1h_candles
+      offset_log_range_1h_coefficient
+      inventory_offset_exposure_coefficient
       ```
     - `config.bot.long/short` shared fields:
-      ```
-      [
-        risk.position_exposure_enforcer.enabled,
-        risk.position_exposure_enforcer.threshold_ratio,
-        entry_cooldown.base_duration_minutes,
-        risk.we_excess_allowance_fraction,
-        risk.hsl.cooldown_after_red_minutes,
-        risk.hsl.drawdown_fraction_ema_span_minutes,
-        risk.hsl.enabled,
-        risk.hsl.panic_close_order_type,
-        risk.hsl.drawdown_threshold_fraction,
-        risk.unstuck.ema_distance_fraction,
-        risk.unstuck.ema_gating_enabled,
-        risk.unstuck.enabled,
-        risk.unstuck.loss_allowance_fraction,
-        risk.unstuck.exposure_trigger_ratio,
-        wallet_exposure_limit_ratio
-      ]
+      ```text
+      entry_cooldown.base_duration_minutes
+      entry_cooldown.max_duration_minutes
+      entry_cooldown.min_duration_minutes
+      entry_cooldown.weights_minutes.adverse_directionality
+      entry_cooldown.weights_minutes.exposure_ratio
+      risk.hsl.cooldown_after_red_minutes
+      risk.hsl.drawdown_fraction_ema_span_minutes
+      risk.hsl.drawdown_threshold_fraction
+      risk.hsl.enabled
+      risk.hsl.memory_ema_span_minutes
+      risk.hsl.panic_close_order_type
+      risk.hsl.scale_budget_with_excess_allowance
+      risk.position_exposure_enforcer.enabled
+      risk.position_exposure_enforcer.threshold_ratio
+      risk.unstuck.ema_distance_fraction
+      risk.unstuck.ema_gating_enabled
+      risk.unstuck.ema_span_0_minutes
+      risk.unstuck.ema_span_1_minutes
+      risk.unstuck.enabled
+      risk.unstuck.exposure_trigger_ratio
+      risk.unstuck.loss_allowance_fraction
+      risk.we_excess_allowance_fraction
+      wallet_exposure_limit_ratio
       ```
       The `risk.hsl.*` entries are eligible only when the main config's global
-      `bot.portfolio.risk.hsl.scope` is `"coin"`. The signal mode is not itself overridable.
+      `bot.portfolio.risk.hsl.scope` is `"coin"`. Set the signal scope on the main config.
     - `config.live`:
     ```
     [live.modes.long, live.modes.short, live.account.leverage]
@@ -478,7 +509,7 @@ See [docs/forager.md](forager.md) for a full description of motivation, ranking 
     - `{"COIN1": {"override_config_path": "path/to/override_config.json"}}` -- Loads the required file and applies all explicitly present eligible parameters from it for COIN1
     - `{"COIN2": {"override_config_path": "path/to/other_override_config.json", "bot": {"long": {"strategy": {"trailing_martingale": {"close": {"threshold_base_fraction": 0.005}}}}}}}` -- Will attempt to load `"path/to/other_override_config.json"` first, and apply the given close threshold override after.
     - `{"COIN3": {"bot": {"short": {"strategy": {"trailing_martingale": {"entry": {"initial_qty_fraction": 0.01}}}}}, "live": {"modes": {"long": "panic"}}}}` -- Will apply given overrides for COIN3.
-- **forced_modes**:
+- **live.modes.long** / **live.modes.short**:
   - Choices: `[n (normal), m (manual), gs (graceful_stop), t (tp_only), p (panic)]`.
     - **Normal mode**: Passivbot manages the position as normal.
     - **Manual mode**: Passivbot ignores the position.
@@ -683,7 +714,7 @@ Operational controls use eight groups. Shared strategy and selection policy live
 
 
 - **live.candles.max_active_candle_tail_gap_minutes**: Maximum open-ended 1m candle tail gap tolerated for active symbols before staged live planning blocks that symbol's trading-critical candle surface. Default is `10`. Within this bound, Passivbot projects provisional no-trade EMA inputs for close, quote-volume, and log-range without persisting synthetic candles or normal EMA cache entries. Real candles returned later always replace prior projections on the next read; bounded historical gaps still need real candles before and after before synthetic no-trade candles are replayed.
-- **live.candles.max_ohlcv_fetches_per_minute**: Live OHLCV/network budget for candle-backed indicators such as forager ranking and warm-up maintenance. Default is `24`. Set lower to reduce REST pressure; set to `0` to disallow new fetches and rely only on what is already cached.
+- **live.candles.max_ohlcv_fetches_per_minute**: Live OHLCV network budget for background forager candidate refresh. The default is `30`. Lower it to reduce REST pressure. Set it to `0` for cache-only candidate ranking and to disable the background candidate REST and WebSocket paths. Urgent active-symbol candle reads may still fetch remotely.
 - **live.candles.max_forager_candle_staleness_minutes**: Optional cap on acceptable completed-candle staleness for broad forager-candidate ranking and refresh budgeting. `null` lets Passivbot derive the target from `max_ohlcv_fetches_per_minute` and candidate count, with `max_active_candle_tail_gap_minutes` as the minimum grace period so the refresh budget cannot make flat candidates nontradable earlier than active symbols. Setting an explicit positive value is an operator override and may shorten that grace period.
   - Within the cap, stale flat candidates remain rankable: close EMA readiness may use bounded flat-close projection, while quote-volume and log-range EMA inputs should carry forward the latest known values rather than append synthetic zero-volume or zero-range tails.
   - Beyond the cap, or without any prior feature basis, a candidate is unavailable for new forager entries until refreshed.
@@ -691,7 +722,7 @@ Operational controls use eight groups. Shared strategy and selection policy live
 - **live.startup.defer_broad_candle_warmup**: If `true`, startup warms only trading-critical symbols first and catches up broad approved-coin candles in the background. Set `false` to block startup until broad candle warmup completes.
 - **live.account.balance_override**: Optional numeric override for wallet balance used by the live bot (useful for dry-runs and debugging). When set, the bot will not fetch balance from the exchange. Can also be useful when using BTC collateral and you want to keep an effectively “fixed USD balance” for sizing, instead of having the USD-denominated balance fluctuate with the BTC/USD price.
 - **live.account.balance_hysteresis_snap_fraction**: Relative change from the absolute previous hysteresis balance required to snap to a new balance. Set `0.0` to disable hysteresis. Snapped balance is used for sizing and entry-gating surfaces where hysteresis is intentional; raw balance remains the basis for exact exposure-repair surfaces such as WEL/TWEL auto-reduce. Values above roughly `0.05` can make near-boundary behavior less intuitive and are surfaced by `passivbot tool live-config-preflight`.
-- **live.api.recv_window_milliseconds**: Millisecond tolerance for authenticated REST calls (default `10000`). Increase if your exchange intermittently rejects requests with `invalid request ... recv_window` errors due to clock drift.
+- **live.api.recv_window_milliseconds**: Millisecond tolerance for authenticated REST calls (default `5000`). Increase if your exchange intermittently rejects requests with `invalid request ... recv_window` errors due to clock drift.
 - Candlestick management is handled by the CandlestickManager with on-disk caching and TTL-based refresh. Legacy settings `ohlcvs_1m_rolling_window_days` and `ohlcvs_1m_update_after_minutes` are no longer used.
 - **live.fills.fills_recent_overlap_minutes**: Time overlap used for routine incremental live fill refreshes once the fill cache is warm. Default is `10.0`, which keeps ordinary minute-by-minute fill checks narrow to reduce private REST load.
 - **live.fills.fills_confirmation_overlap_minutes**: Time overlap used when fills are explicitly required to confirm an account-critical state change, such as a suspected fill or pending staged confirmation. Default is `60.0`, preserving the wider safety window for confirmation refreshes.
@@ -867,11 +898,12 @@ depend on the risk model. Recompute fitness after migration.
 ### Other Optimization Parameters
 
 - **compress_results_file**: If `true`, compresses optimize output results file to save space.
-- **enable_overrides**: List of constraint overrides applied during optimization to enforce specific parameter relationships. The optimizer evaluator checks these conditions and apply the overrides before running each backtest (defaults to none):
-  - **"lossless_close_trailing"**: Ensures trailing closes are profitable by enforcing `strategy.trailing_martingale.close.threshold_base_fraction` > `strategy.trailing_martingale.close.retracement_base_fraction`. This prevents retracement from triggering before reaching the minimum profit threshold.
-  - **"forward_tp_grid"**, **"backward_tp_grid"**: Legacy v7 override names. They are not part of the V8 `trailing_martingale` close contract because `close_grid_markup_start` / `close_grid_markup_end` no longer define a linear TP grid. These retired overrides are rejected.
-  - **"mirror_short_from_long"**: Mirrors `bot.short` from `bot.long` for the shared side groups (`risk`, `forager`, `hsl`, `unstuck`) plus the active strategy selected by `bot.portfolio.strategy_kind`. This is useful when optimizing a mirrored long/short strategy while only searching the long-side parameter space.
-- **fixed_params**: List of dotted config-path selectors to freeze at the current config value for the whole run. A selector matching one effective target of a shared coordinate freezes that entire coordinate; independent side variation requires explicit side bounds. Selectors match full path segments by prefix or suffix, not partial substrings. The leading `bot.` may be omitted for side-local paths, so `long.strategy` freezes `bot.long.strategy.<active_strategy>.*` and leaves `bot.long.risk` and `bot.long.forager` tunable. A leaf selector such as `we_excess_allowance_fraction` matches every optimizer bound whose config path ends with that parameter name. A `*` path segment is a one-segment wildcard. `--fine_tune_params` uses the same selector contract for the inverse operation.
+- **enable_overrides**: List of constraint overrides applied during optimization to enforce specific parameter relationships. The optimizer applies the selected overrides before each backtest (defaults to none):
+  - **"lossless_close_trailing"**: Raises each trailing-martingale side’s `close.threshold_base_fraction` to at least its `close.retracement_base_fraction`.
+  - **"forward_tp_grid"**, **"backward_tp_grid"**: Legacy v7 override names. They are not part of the v9 `trailing_martingale` close contract because `close_grid_markup_start` / `close_grid_markup_end` no longer define a linear TP grid. These retired overrides are rejected.
+  - **"mirror_short_from_long"**: Mirrors `bot.short` from `bot.long` for the shared side groups (`entry_cooldown`, `risk`, and `forager`) plus the active strategy selected by `bot.portfolio.strategy_kind`. The short side keeps its own `forager.always_include` list.
+  - **"couple_unstuck_ema_spans"**: Derives the effective `risk.unstuck.ema_span_*_minutes` for each coin and side from its active strategy EMA spans, including strategy coin overrides.
+- **fixed_params**: List of dotted config-path selectors to freeze at the current config value for the whole run. A selector matching one effective target of a shared coordinate freezes that entire coordinate; independent side variation requires explicit side bounds. Selectors match full path segments by prefix or suffix, not partial substrings. The leading `bot.` may be omitted for side-local paths, so `long.strategy` freezes `bot.long.strategy.<active_strategy>.*` and leaves `bot.long.risk` and `bot.long.forager` tunable. A leaf selector such as `we_excess_allowance_fraction` matches every optimizer bound whose config path ends with that parameter name. A `*` path segment is a one-segment wildcard. `--fine-tune-params` uses the same selector contract for the inverse operation.
 - **fixed_runtime_overrides**: Runtime-only overrides applied during optimize evaluations without mutating the stored config. Use canonical config paths for evaluation-only settings while retaining the stored proposal.
 - **iters**: Nominal evaluation budget for an optimize session. Default is `2048`.
 - **n_cpus**: Number of CPU cores utilized in parallel.

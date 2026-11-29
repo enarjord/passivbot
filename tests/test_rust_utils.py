@@ -1,9 +1,8 @@
 import sys
-import tempfile
 import time
 import types
 from types import SimpleNamespace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -11,7 +10,6 @@ import rust_utils
 from rust_utils import (
     _installed_extension_candidates,
     acquire_lock,
-    compiled_extension_paths,
     is_stale,
     latest_compiled_mtime,
     latest_source_mtime,
@@ -599,3 +597,24 @@ def test_installed_wheel_binds_source_to_artifact_record(tmp_path, monkeypatch, 
         message = "source fingerprint" if changed == "embedded_stamp" else "wheel RECORD"
         with pytest.raises(RuntimeError, match=message):
             verify_loaded_runtime_extension()
+
+
+def test_tracked_source_files_use_case_sensitive_posix_order_on_windows():
+    class SourcePath(PureWindowsPath):
+        def is_file(self):
+            return True
+
+        def exists(self):
+            return True
+
+        def glob(self, pattern):
+            return [self / "build.rs"]
+
+        def rglob(self, pattern):
+            return [self / "gpu" / "screen.metal"] if pattern == "*.metal" else [self / "lib.rs"]
+
+    root = SourcePath(r"C:\checkout\passivbot-rust")
+    paths = rust_utils._tracked_source_files(root)
+    assert [path.relative_to(root).as_posix() for path in paths] == [
+        "Cargo.lock", "Cargo.toml", "build.rs", "src/gpu/screen.metal", "src/lib.rs"
+    ]

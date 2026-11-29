@@ -6,7 +6,7 @@ import errno
 import json
 import logging
 import os
-import re
+import shutil
 import stat
 import threading
 import time
@@ -217,6 +217,10 @@ class MonitorPublisher:
         self._disk_full_last_log_ms = 0
         self._disk_full_suppressed = 0
         self._lock = threading.RLock()
+        self._history_cursor_lock = threading.RLock()
+        self._retention_lock = threading.Lock()
+        self._compressing_paths: set[Path] = set()
+        self._compression_temp_paths: set[Path] = set()
         self._snapshot_write_lock = threading.Lock()
         self._pending_retention_timing = {
             key: 0 for key in _RETENTION_TIMING_KEYS
@@ -542,11 +546,45 @@ class MonitorPublisher:
 
     def _gzip_file(self, path: Path) -> Path:
         gz_path = path.with_suffix(path.suffix + ".gz")
-        with open(path, "rb") as src:
-            with gzip.open(gz_path, "wb") as dst:
-                dst.write(src.read())
-        path.unlink()
-        return gz_path
+        temp_path = self.root / f".compression-{uuid.uuid4().hex}.tmp"
+        with self._lock:
+            self._compression_temp_paths.add(temp_path)
+        try:
+            with path.open("rb") as src, temp_path.open("xb") as temp:
+                with gzip.GzipFile(filename=path.name, mode="wb", fileobj=temp) as dst:
+                    shutil.copyfileobj(src, dst)
+            with self._lock:
+                os.replace(temp_path, gz_path)
+                path.unlink()
+            return gz_path
+        finally:
+            try:
+                temp_path.unlink(missing_ok=True)
+            finally:
+                with self._lock:
+                    self._compression_temp_paths.discard(temp_path)
+
+    def _compress_rotated(self, path: Optional[Path]) -> None:
+        if path is None:
+            return
+        try:
+            self._gzip_file(path)
+        except Exception as exc:
+            logging.error("[monitor] archive compression failed: %s", exc)
+        finally:
+            with self._lock:
+                self._compressing_paths.discard(path)
+
+    def _unlink_retention_candidate(self, path: Path) -> bool:
+        with self._lock:
+            if (
+                path in self._compressing_paths
+                or path in self._compression_temp_paths
+                or path in self._current_history_paths.values()
+            ):
+                return False
+            path.unlink()
+            return True
 
     def _retention_inventory(
         self,
@@ -560,9 +598,12 @@ class MonitorPublisher:
             self.manifest_path,
             self.state_latest_path,
             self.current_events_path,
-            *self._current_history_paths.values(),
         }
+        with self._lock:
+            protected.update(self._current_history_paths.values())
+            protected.update(self._compressing_paths)
         candidate_dirs = {self.events_dir, self.history_dir, self.checkpoints_dir}
+        compression_temp_cutoff = time.time() - 60 * 60
         total_bytes = 0
         candidates: list[tuple[Path, int, float]] = []
         pending_dirs = deque([self.root])
@@ -594,8 +635,24 @@ class MonitorPublisher:
                         continue
                     if not stat.S_ISREG(file_stat.st_mode):
                         continue
+                    if (
+                        directory == self.root
+                        and path.name.startswith(".compression-")
+                        and path.suffix == ".tmp"
+                        and file_stat.st_mtime < compression_temp_cutoff
+                        and not entry.is_symlink()
+                    ):
+                        try:
+                            if self._unlink_retention_candidate(path):
+                                continue
+                        except FileNotFoundError:
+                            continue
                     total_bytes += file_stat.st_size
-                    if path.parent in candidate_dirs and path not in protected:
+                    if (
+                        path.parent in candidate_dirs
+                        and path not in protected
+                        and not path.name.endswith(".current.ndjson")
+                    ):
                         candidates.append((path, file_stat.st_size, file_stat.st_mtime))
                         if on_candidate is not None:
                             on_candidate()
@@ -706,7 +763,9 @@ class MonitorPublisher:
         if on_run is None and on_phase is None and on_counter is None:
             self._record_pending_retention_timing(now_ms)
             return
-        with self._lock:
+        if not self._retention_lock.acquire(blocking=False):
+            return
+        try:
             now_ms = self._now_ms() if now_ms is None else int(now_ms)
             if not self._retention_due(now_ms):
                 return
@@ -746,7 +805,8 @@ class MonitorPublisher:
                                     time.monotonic_ns() if on_phase is not None else None
                                 )
                                 try:
-                                    path.unlink()
+                                    if not self._unlink_retention_candidate(path):
+                                        continue
                                 except FileNotFoundError:
                                     total_bytes -= size
                                     continue
@@ -784,7 +844,11 @@ class MonitorPublisher:
                             time.monotonic_ns() if on_phase is not None else None
                         )
                         try:
-                            path.unlink()
+                            if not self._unlink_retention_candidate(path):
+                                continue
+                        except FileNotFoundError:
+                            total_bytes -= size
+                            continue
                         finally:
                             if cap_unlink_started_ns is not None:
                                 on_phase(
@@ -803,6 +867,9 @@ class MonitorPublisher:
             except Exception as exc:
                 logging.error("[monitor] retention pruning failed: %s", exc)
 
+        finally:
+            self._retention_lock.release()
+
     def _rotated_path(self, directory: Path, stem: str, suffix: str) -> Path:
         path = directory / f"{stem}{suffix}"
         if not path.exists() and not path.with_suffix(path.suffix + ".gz").exists():
@@ -815,37 +882,39 @@ class MonitorPublisher:
                 return candidate
         return directory / f"{stem}.{uuid.uuid4().hex}{suffix}"
 
-    def _rotate_events_if_needed(self, now_ms: Optional[int] = None) -> None:
+    def _rotate_events_if_needed(self, now_ms: Optional[int] = None) -> Optional[Path]:
         with self._lock:
             now_ms = self._now_ms() if now_ms is None else int(now_ms)
             try:
                 if not self.current_events_path.exists():
                     self.current_events_path.touch()
                     self.current_segment_started_ms = now_ms
-                    return
+                    return None
                 size_bytes = self.current_events_path.stat().st_size
                 age_ms = now_ms - self.current_segment_started_ms
                 if size_bytes <= 0:
-                    return
+                    return None
                 if size_bytes < self.event_rotation_bytes and age_ms < self.event_rotation_interval_ms:
-                    return
+                    return None
                 rotated = self._rotated_path(
                     self.events_dir, self._segment_label(now_ms), ".ndjson"
                 )
                 # Preserve the current sequence before the active segment moves.
                 if not self._write_manifest(now_ms=now_ms):
-                    return
+                    return None
                 os.replace(self.current_events_path, rotated)
                 # Create the new current file while the old inode is still linked.
                 self.current_events_path.touch()
                 self.current_segment_started_ms = now_ms
                 self._mark_manifest_dirty()
-                if self.compress_rotated_segments:
-                    self._gzip_file(rotated)
                 self._write_manifest(now_ms=now_ms)
-                self._prune_retention(now_ms=now_ms)
+                if self.compress_rotated_segments:
+                    self._compressing_paths.add(rotated)
+                    return rotated
+                return None
             except Exception as exc:
                 logging.error("[monitor] event rotation failed: %s", exc)
+                return None
 
     def _history_current_path(self, stream: str) -> Path:
         path = self._current_history_paths.get(stream)
@@ -854,7 +923,7 @@ class MonitorPublisher:
             self._current_history_paths[stream] = path
         return path
 
-    def _rotate_history_if_needed(self, stream: str, *, now_ms: int) -> None:
+    def _rotate_history_if_needed(self, stream: str, *, now_ms: int) -> Optional[Path]:
         with self._lock:
             try:
                 current_path = self._history_current_path(stream)
@@ -862,13 +931,13 @@ class MonitorPublisher:
                 if not current_path.exists():
                     current_path.touch()
                     self.history_segment_started_ms[stream] = now_ms
-                    return
+                    return None
                 size_bytes = current_path.stat().st_size
                 age_ms = now_ms - started_ms
                 if size_bytes <= 0:
-                    return
+                    return None
                 if size_bytes < self.event_rotation_bytes and age_ms < self.event_rotation_interval_ms:
-                    return
+                    return None
                 rotated = self._rotated_path(
                     self.history_dir, f"{stream}.{self._segment_label(now_ms)}", ".ndjson"
                 )
@@ -877,12 +946,14 @@ class MonitorPublisher:
                 current_path.touch()
                 self.history_segment_started_ms[stream] = now_ms
                 self._mark_manifest_dirty()
-                if self.compress_rotated_segments:
-                    self._gzip_file(rotated)
                 self._write_manifest(now_ms=now_ms)
-                self._prune_retention(now_ms=now_ms)
+                if self.compress_rotated_segments:
+                    self._compressing_paths.add(rotated)
+                    return rotated
+                return None
             except Exception as exc:
                 logging.error("[monitor] history rotation failed for %s: %s", stream, exc)
+                return None
 
     def record_history_entry(
         self,
@@ -895,6 +966,7 @@ class MonitorPublisher:
         pside: Optional[str] = None,
         timeframe: Optional[str] = None,
     ) -> Optional[dict]:
+        rotated = None
         with self._lock:
             now_ms = self._now_ms() if ts is None else int(ts)
             try:
@@ -919,7 +991,7 @@ class MonitorPublisher:
                     default=_json_default,
                     allow_nan=False,
                 )
-                self._rotate_history_if_needed(stream, now_ms=now_ms)
+                rotated = self._rotate_history_if_needed(stream, now_ms=now_ms)
                 current_path = self._history_current_path(stream)
                 if not current_path.exists():
                     current_path.touch()
@@ -928,11 +1000,13 @@ class MonitorPublisher:
                     f.write(line + "\n")
                 self._mark_manifest_dirty()
                 self._write_manifest_if_due(now_ms=now_ms)
-                self._prune_retention(now_ms=now_ms)
-                return envelope
             except Exception as exc:
                 self._log_write_failure(f"recording history entry {stream}/{kind}", exc)
-                return None
+                envelope = None
+        self._compress_rotated(rotated)
+        if envelope is not None:
+            self._prune_retention(now_ms=now_ms)
+        return envelope
 
     def record_fill(
         self,
@@ -967,7 +1041,7 @@ class MonitorPublisher:
         ask: Optional[float] = None,
         source: Optional[str] = None,
     ) -> Optional[dict]:
-        with self._lock:
+        with self._history_cursor_lock:
             if not self.retain_price_ticks:
                 return None
             now_ms = self._now_ms() if ts is None else int(ts)
@@ -999,7 +1073,7 @@ class MonitorPublisher:
 
     def completed_hour_rollup_due(self, symbol: str, ts: int) -> bool:
         """Allow a minute observer to skip work for an already published hour."""
-        with self._lock:
+        with self._history_cursor_lock:
             if not (self.retain_candles and self.emit_completed_candles):
                 return False
             symbol = str(symbol)
@@ -1009,7 +1083,7 @@ class MonitorPublisher:
 
     def record_completed_hour_rollup(self, symbol: str, candle: dict) -> Optional[dict]:
         """Append a derived hour while retaining the independent native cursor."""
-        with self._lock:
+        with self._history_cursor_lock:
             symbol = str(symbol)
             ts = int(candle["ts"])
             if not self.completed_hour_rollup_due(symbol, ts):
@@ -1032,37 +1106,43 @@ class MonitorPublisher:
         timeframe: str,
         candles: Iterable[dict],
     ) -> list[dict]:
-        with self._lock:
+        with self._history_cursor_lock:
             if not (self.retain_candles and self.emit_completed_candles):
                 return []
             timeframe = str(timeframe)
             stream = f"candles_{timeframe}"
-            candles_list = list(candles)
-            if not candles_list:
-                return []
             key = (str(symbol), timeframe)
-            sorted_candles = sorted(candles_list, key=lambda candle: int(candle["ts"]))
             last_known_ts = self._last_candle_ts_by_key.get(key)
+            eligible = []
+            for candle in candles:
+                ts = int(candle["ts"])
+                if last_known_ts is None or ts > last_known_ts:
+                    eligible.append((ts, candle))
+            if not eligible:
+                return []
+            latest_ts, latest_candle = max(reversed(eligible), key=lambda row: row[0])
+            cutoff_ts = latest_ts - 48 * 60 * 60 * 1000
             if last_known_ts is None:
-                to_emit = [sorted_candles[-1]]
+                to_emit = [(latest_ts, latest_candle)]
             else:
-                to_emit = [
-                    candle for candle in sorted_candles if int(candle["ts"]) > last_known_ts
-                ]
+                to_emit = sorted(
+                    (row for row in eligible if row[0] >= cutoff_ts),
+                    key=lambda row: row[0],
+                )
             emitted: list[dict] = []
-            for candle in to_emit:
+            for ts, candle in to_emit:
                 entry = self.record_history_entry(
                     stream,
                     "completed_candle",
                     dict(candle),
-                    ts=int(candle["ts"]),
+                    ts=ts,
                     symbol=symbol,
                     timeframe=timeframe,
                 )
                 if entry is None:
                     break
                 emitted.append(entry)
-                self._last_candle_ts_by_key[key] = int(candle["ts"])
+                self._last_candle_ts_by_key[key] = ts
             return emitted
 
     def record_event(
@@ -1099,6 +1179,7 @@ class MonitorPublisher:
     ) -> tuple[Optional[dict], dict[str, int]]:
         timing = _empty_monitor_event_phase_timing()
         lock_wait_started_ns = time.monotonic_ns()
+        rotated = None
         with self._lock:
             timing["lock_wait_ns"] = max(0, time.monotonic_ns() - lock_wait_started_ns)
             now_ms = self._now_ms() if ts is None else int(ts)
@@ -1124,7 +1205,7 @@ class MonitorPublisher:
 
                 rotation_started_ns = time.monotonic_ns()
                 try:
-                    self._rotate_events_if_needed(now_ms=now_ms)
+                    rotated = self._rotate_events_if_needed(now_ms=now_ms)
                 finally:
                     timing["rotation_ns"] = max(
                         0, time.monotonic_ns() - rotation_started_ns
@@ -1162,82 +1243,88 @@ class MonitorPublisher:
                             timing["manifest_checkpoint_ns_max"] = max(
                                 timing["manifest_checkpoint_ns_max"], manifest_checkpoint_ns
                             )
-                    retention_started_ns: int | None = None
-                    retention_thread_cpu_started_ns: int | None = None
-
-                    def on_retention_run() -> None:
-                        nonlocal retention_started_ns, retention_thread_cpu_started_ns
-                        retention_started_ns = time.monotonic_ns()
-                        retention_thread_cpu_started_ns = self._thread_cpu_time_ns()
-                        timing["retention_run_count"] += 1
-
-                    def on_retention_phase(phase: str, duration_ns: int) -> None:
-                        total_key = f"retention_{phase}_ns_total"
-                        max_key = f"retention_{phase}_ns_max"
-                        duration_ns = max(0, int(duration_ns))
-                        timing[total_key] += duration_ns
-                        timing[max_key] = max(timing[max_key], duration_ns)
-
-                    def on_retention_counter(counter: str) -> None:
-                        timing[f"retention_{counter}"] += 1
-
-                    if consume_pending_retention_timing:
-                        self._prune_retention(
-                            now_ms=now_ms,
-                            on_run=on_retention_run,
-                            on_phase=on_retention_phase,
-                            on_counter=on_retention_counter,
-                        )
-                    else:
-                        self._prune_retention(now_ms=now_ms)
-                    if consume_pending_retention_timing:
-                        if retention_started_ns is not None:
-                            retention_thread_cpu_finished_ns = (
-                                self._thread_cpu_time_ns()
-                                if retention_thread_cpu_started_ns is not None
-                                else None
-                            )
-                            retention_ns = max(
-                                0, time.monotonic_ns() - retention_started_ns
-                            )
-                            timing["retention_ns_total"] += retention_ns
-                            timing["retention_ns_max"] = max(
-                                timing["retention_ns_max"], retention_ns
-                            )
-                            if retention_thread_cpu_finished_ns is not None:
-                                retention_thread_cpu_ns = max(
-                                    0,
-                                    retention_thread_cpu_finished_ns
-                                    - int(retention_thread_cpu_started_ns),
-                                )
-                                retention_non_cpu_ns = max(
-                                    0, retention_ns - retention_thread_cpu_ns
-                                )
-                                timing["retention_thread_cpu_ns_total"] += (
-                                    retention_thread_cpu_ns
-                                )
-                                timing["retention_thread_cpu_ns_max"] = max(
-                                    timing["retention_thread_cpu_ns_max"],
-                                    retention_thread_cpu_ns,
-                                )
-                                timing["retention_non_cpu_ns_total"] += (
-                                    retention_non_cpu_ns
-                                )
-                                timing["retention_non_cpu_ns_max"] = max(
-                                    timing["retention_non_cpu_ns_max"],
-                                    retention_non_cpu_ns,
-                                )
                 finally:
                     timing["maintenance_ns"] = max(
                         0, time.monotonic_ns() - maintenance_started_ns
                     )
-                return envelope, timing
             except Exception as exc:
                 self._log_write_failure(f"recording event {kind}", exc)
-                return None, timing
-            finally:
-                if consume_pending_retention_timing:
-                    self._consume_pending_retention_timing(timing)
+                envelope = None
+        if rotated is not None:
+            rotation_started_ns = time.monotonic_ns()
+            self._compress_rotated(rotated)
+            timing["rotation_ns"] += time.monotonic_ns() - rotation_started_ns
+        if envelope is not None:
+            maintenance_started_ns = time.monotonic_ns()
+            retention_started_ns: int | None = None
+            retention_thread_cpu_started_ns: int | None = None
+
+            def on_retention_run() -> None:
+                nonlocal retention_started_ns, retention_thread_cpu_started_ns
+                retention_started_ns = time.monotonic_ns()
+                retention_thread_cpu_started_ns = self._thread_cpu_time_ns()
+                timing["retention_run_count"] += 1
+
+            def on_retention_phase(phase: str, duration_ns: int) -> None:
+                total_key = f"retention_{phase}_ns_total"
+                max_key = f"retention_{phase}_ns_max"
+                duration_ns = max(0, int(duration_ns))
+                timing[total_key] += duration_ns
+                timing[max_key] = max(timing[max_key], duration_ns)
+
+            def on_retention_counter(counter: str) -> None:
+                timing[f"retention_{counter}"] += 1
+
+            if consume_pending_retention_timing:
+                self._prune_retention(
+                    now_ms=now_ms,
+                    on_run=on_retention_run,
+                    on_phase=on_retention_phase,
+                    on_counter=on_retention_counter,
+                )
+            else:
+                self._prune_retention(now_ms=now_ms)
+            if consume_pending_retention_timing:
+                if retention_started_ns is not None:
+                    retention_thread_cpu_finished_ns = (
+                        self._thread_cpu_time_ns()
+                        if retention_thread_cpu_started_ns is not None
+                        else None
+                    )
+                    retention_ns = max(
+                        0, time.monotonic_ns() - retention_started_ns
+                    )
+                    timing["retention_ns_total"] += retention_ns
+                    timing["retention_ns_max"] = max(
+                        timing["retention_ns_max"], retention_ns
+                    )
+                    if retention_thread_cpu_finished_ns is not None:
+                        retention_thread_cpu_ns = max(
+                            0,
+                            retention_thread_cpu_finished_ns
+                            - int(retention_thread_cpu_started_ns),
+                        )
+                        retention_non_cpu_ns = max(
+                            0, retention_ns - retention_thread_cpu_ns
+                        )
+                        timing["retention_thread_cpu_ns_total"] += (
+                            retention_thread_cpu_ns
+                        )
+                        timing["retention_thread_cpu_ns_max"] = max(
+                            timing["retention_thread_cpu_ns_max"],
+                            retention_thread_cpu_ns,
+                        )
+                        timing["retention_non_cpu_ns_total"] += (
+                            retention_non_cpu_ns
+                        )
+                        timing["retention_non_cpu_ns_max"] = max(
+                            timing["retention_non_cpu_ns_max"],
+                            retention_non_cpu_ns,
+                        )
+            timing["maintenance_ns"] += time.monotonic_ns() - maintenance_started_ns
+        if consume_pending_retention_timing:
+            self._consume_pending_retention_timing(timing)
+        return envelope, timing
 
     def record_error(
         self,
@@ -1296,6 +1383,7 @@ class MonitorPublisher:
                                 os.replace(temp_path, final_path)
 
                     _atomic_write_json(self.state_latest_path, payload, publish=publish)
+                rotated = None
                 with self._lock:
                     if cancelled is not None and cancelled.is_set():
                         return False
@@ -1311,9 +1399,11 @@ class MonitorPublisher:
                         )
                         _atomic_write_json(checkpoint, payload)
                         if self.compress_rotated_segments:
-                            self._gzip_file(checkpoint)
+                            self._compressing_paths.add(checkpoint)
+                            rotated = checkpoint
                         self.last_checkpoint_ms = now_ms
-                    self._prune_retention(now_ms=now_ms)
+                self._compress_rotated(rotated)
+                self._prune_retention(now_ms=now_ms)
                 return True
             except Exception as exc:
                 with self._lock:
