@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -9,9 +10,11 @@ from ccxt.base.errors import NetworkError
 
 from exchanges.bitunix import BitunixClient
 from exchanges.ccxt_bot import CCXTBot
-from live import executor, hsl_live, hsl_runtime
+from live import executor, hsl_live, hsl_runtime, position_fill_sync, realized_close_admission
 from live.event_bus import EventTypes, ReasonCodes
+from live.freshness import FreshnessLedger
 from live.order_churn_gate import OrderChurnGateState
+from live.planning_snapshot import PlanningSnapshot
 from passivbot import Passivbot
 
 
@@ -742,6 +745,324 @@ async def test_risk_first_capacity_applies_after_exchange_config_writes(
     assert bot.configured == [[critical["symbol"], ordinary["symbol"]]]
     assert bot.created == [critical]
     assert ordinary["_churn_gate_reason"] == "batch_capacity"
+
+
+def _limit_close(name, *, pside="long"):
+    return dict(
+        _order(name), position_side=pside, reduce_only=True,
+        side={"long": "sell", "short": "buy"}[pside],
+        pb_order_type=f"close_grid_{pside}",
+    )
+
+
+def _hyperliquid_capacity_bot(*, cap=1):
+    bot = _PlanBot()
+    bot.exchange = "hyperliquid"
+    bot.hedge_mode = False
+    bot.live_value = {"max_n_creations_per_batch": cap}.__getitem__
+    bot.positions = {"BTC/USDT:USDT": {"long": {"size": 2.0}}}
+    bot.fetched_open_orders = []
+    bot._account_invalidation_generation = 0
+    ledger = FreshnessLedger()
+    bot._ensure_freshness_ledger = lambda: ledger
+    return bot, ledger
+
+
+def _capture_close_capacity_snapshot(bot, ledger, **overrides):
+    epoch = ledger.begin_epoch()
+    signatures = {
+        "balance": 100.0,
+        "positions": tuple(
+            (symbol, side, position.get("size"))
+            for symbol, sides in bot.positions.items() for side, position in sides.items()
+        ),
+        "open_orders": tuple(
+            (order.get("symbol"), order.get("position_side"), order.get("side"))
+            for order in bot.fetched_open_orders
+            if isinstance(order, dict)
+        ),
+        "fills": (),
+    }
+    for surface, signature in signatures.items():
+        ledger.stamp(surface, signature, now_ms=epoch * 100)
+    kwargs = {
+        "required_surfaces": signatures,
+        "min_epochs": dict.fromkeys(signatures, epoch),
+        **overrides,
+    }
+    bot._current_planning_snapshot = PlanningSnapshot.capture(
+        ts_ms=epoch * 100, exchange=bot.exchange, user="test", ledger=ledger,
+        symbols=(), market_snapshots={}, market_snapshot_max_age_ms=1000,
+        account_invalidation_generation=bot._account_invalidation_generation,
+        **kwargs,
+    )
+    return bot._current_planning_snapshot
+
+
+@pytest.mark.parametrize(
+    "case, eligibility, proof_reason, surface",
+    [
+        ("uncovered", None, None, None),
+        ("resting_entry", None, None, None),
+        ("covered", "resting_close_present", "account_snapshot_confirmed", None),
+        ("opposite_side_close", "resting_close_present", "account_snapshot_confirmed", None),
+        ("ambiguous", "ambiguous_resting_order", "account_snapshot_confirmed", None),
+        ("flat", "position_not_held", "account_snapshot_confirmed", None),
+        ("missing_size", "position_size_unavailable", "account_snapshot_confirmed", None),
+        ("null_size", "position_size_unavailable", "account_snapshot_confirmed", None),
+        ("nan_size", "position_size_unavailable", "account_snapshot_confirmed", None),
+        ("infinite_size", "position_size_unavailable", "account_snapshot_confirmed", None),
+        ("fill_sync", "position_fill_settling", "account_snapshot_confirmed", None),
+        ("no_snapshot", None, "planning_snapshot_missing", None),
+        ("missing_generation", None, "account_generation_missing", None),
+        ("generation", None, "account_generation_changed", None),
+        ("missing_stamp", None, "missing_snapshot_surfaces", None),
+        ("account_epoch", None, "account_epoch_changed", None),
+        ("surface_epoch", None, "surface_epoch_changed", "positions"),
+        ("unconfirmed_stamp", None, "snapshot_surface_unconfirmed", "positions"),
+        ("stale_signature", None, "surface_signature_changed", "open_orders"),
+        ("missing_signature", None, "surface_signature_missing", "positions"),
+        ("pending_fill", None, "authoritative_confirmation_pending", "fills"),
+        ("pending_unknown", None, "authoritative_confirmation_pending", "other"),
+        ("missing_committed", None, "committed_open_orders_unavailable", None),
+        ("malformed_committed", None, "committed_open_order_malformed", None),
+    ],
+)
+def test_hyperliquid_capacity_uses_confirmed_uncovered_close(
+    execution_shell, case, eligibility, proof_reason, surface
+):
+    _, events = execution_shell
+    bot, ledger = _hyperliquid_capacity_bot()
+    close = _limit_close("close")
+    entry = dict(_order("entry"), symbol="ETH/USDT:USDT")
+    position = bot.positions[close["symbol"]]["long"]
+    if case in {"flat", "null_size", "nan_size", "infinite_size"}:
+        position["size"] = {
+            "flat": 0.0, "null_size": None, "nan_size": float("nan"),
+            "infinite_size": float("inf"),
+        }[case]
+    elif case == "missing_size":
+        position.clear()
+    if case == "covered":
+        bot.fetched_open_orders = [close.copy()]
+        bot.open_orders = {}
+    elif case == "opposite_side_close":
+        bot.fetched_open_orders = [_limit_close("resting", pside="short")]
+    elif case == "ambiguous":
+        bot.fetched_open_orders = [close.copy(), {"symbol": close["symbol"], "side": "sell"}]
+    elif case == "resting_entry":
+        bot.fetched_open_orders = [_order("resting")]
+        bot.open_orders = {close["symbol"]: [close.copy()]}
+    elif case == "malformed_committed":
+        bot.fetched_open_orders = [{"side": "sell"}]
+
+    snapshot = _capture_close_capacity_snapshot(bot, ledger)
+    if case == "no_snapshot":
+        snapshot = None
+    elif case == "missing_generation":
+        snapshot = SimpleNamespace(epoch=snapshot.epoch, surfaces=snapshot.surfaces)
+    elif case == "generation":
+        bot._account_invalidation_generation += 1
+    elif case == "missing_stamp":
+        snapshot = replace(
+            snapshot, surfaces=tuple(stamp for stamp in snapshot.surfaces if stamp.name != "positions")
+        )
+    elif case == "account_epoch":
+        ledger.begin_epoch()
+    elif case == "surface_epoch":
+        ledger.stamp("positions", ledger.surface_signature("positions"), now_ms=101, epoch=2)
+    elif case == "unconfirmed_stamp":
+        snapshot = _capture_close_capacity_snapshot(
+            bot, ledger, min_epochs=dict.fromkeys(snapshot.required_surfaces, ledger.epoch + 2)
+        )
+    elif case == "stale_signature":
+        ledger.stamp("open_orders", ("changed",), now_ms=101)
+    elif case == "missing_signature":
+        ledger.stamp("positions", now_ms=101)
+        snapshot = replace(
+            snapshot, surfaces=tuple(
+                replace(stamp, signature=None) if stamp.name == "positions" else stamp
+                for stamp in snapshot.surfaces
+            )
+        )
+    elif case in {"pending_fill", "pending_unknown"}:
+        bot._authoritative_pending_confirmations = {
+            "fills" if case == "pending_fill" else "private-surface": ledger.epoch + 1
+        }
+        ledger.stamp("open_orders", ("also changed",), now_ms=101)
+    elif case == "missing_committed":
+        del bot.fetched_open_orders
+    elif case == "fill_sync":
+        bot.config = {"bot": {"portfolio": {"risk": {"hsl": {"scope": "coin"}}}}}
+        bot._position_fill_sync = position_fill_sync.PositionFillSync(clock=lambda: 0.0)
+        bot._position_fill_sync.observe({})
+        bot._position_fill_sync.observe({(close["symbol"], "long"): (2.0, 100.0)})
+
+    selected = executor._apply_creation_batch_capacity(
+        bot, [entry, close], planning_snapshot=snapshot
+    )
+    (event,) = events
+    assert event["event_type"] == EventTypes.EXECUTION_CREATE_DEFERRED
+    assert event["reason_code"] == ReasonCodes.BATCH_CAPACITY
+    if proof_reason is None:
+        assert selected == [close]
+        assert entry["_churn_gate_reason"] == "batch_capacity"
+        assert "uncovered_close_priority" not in event["data"]
+    else:
+        assert selected == [entry]
+        assert event["data"]["uncovered_close_priority"] == {
+            "proof": {"reason": proof_reason, **({"surface": surface} if surface else {})},
+            "selected_risk_critical": 0,
+            "selected_uncovered": 0,
+            "selected_ordinary": 1,
+            "deferred_ordinary_closes": 1,
+            "deferred_sample": [{
+                "symbol": close["symbol"], "position_side": "long",
+                "eligibility": eligibility or proof_reason,
+            }],
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lose_sink", [False, True])
+async def test_hyperliquid_close_capacity_stable_tiers_and_bounded_sample(
+    execution_shell, monkeypatch, lose_sink
+):
+    _, events = execution_shell
+    bot, ledger = _hyperliquid_capacity_bot(cap=4)
+    close_orders = [_limit_close(f"close-{i}") for i in range(11)]
+    for i, order in enumerate(close_orders):
+        order["symbol"] = f"COIN{i}/USDT:USDT"
+        bot.positions[order["symbol"]] = {"long": {"size": 2.0}}
+    risk_orders = [
+        _order("panic", panic=True),
+        _limit_close("protective-close"),
+    ]
+    risk_orders[1]["execution_priority"] = "risk_critical"
+    entry = dict(_order("entry"), symbol="ETH/USDT:USDT")
+    _capture_close_capacity_snapshot(bot, ledger)
+
+    if lose_sink:
+        def fail_capacity_event(_bot, **event):
+            events.append(event)
+            raise RuntimeError("unavailable diagnostic sink")
+
+        monkeypatch.setattr(Passivbot, "_emit_execution_create_filter_event", fail_capacity_event)
+
+    await executor.execute_order_plan(
+        bot, [], [entry, close_orders[0], risk_orders[0], *close_orders[1:], risk_orders[1]]
+    )
+
+    assert bot.created == [*risk_orders, *close_orders[:2]]
+    assert all(order["_churn_gate_reason"] == "batch_capacity" for order in close_orders[2:])
+    (event,) = events
+    diagnostic = event["data"]["uncovered_close_priority"]
+    assert diagnostic["selected_risk_critical"] == 2
+    assert diagnostic["selected_uncovered"] == 2
+    assert diagnostic["selected_ordinary"] == 0
+    assert diagnostic["deferred_ordinary_closes"] == 9
+    assert diagnostic["deferred_sample"] == [
+        {"symbol": order["symbol"], "position_side": "long", "eligibility": "eligible_for_priority"}
+        for order in close_orders[2:10]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_hyperliquid_capacity_preserves_native_realized_loss_order(execution_shell):
+    _, events = execution_shell
+    bot, ledger = _hyperliquid_capacity_bot(cap=2)
+    bot._loss_gate_enabled = lambda: True
+    snapshot = _capture_close_capacity_snapshot(bot, ledger)
+    uncovered = _limit_close("uncovered")
+    allocated = dict(_limit_close("allocated"), symbol="ETH/USDT:USDT")
+    risk = _order("risk", panic=True)
+    bot._realized_close_allocation = SimpleNamespace(
+        snapshot=snapshot, headroom=1, priority={realized_close_admission._order_key(allocated): 0}
+    )
+    await executor.execute_order_plan(bot, [], [uncovered, risk, allocated])
+
+    assert bot.created == [risk, allocated]
+    (event,) = events
+    diagnostic = event["data"]["uncovered_close_priority"]
+    assert diagnostic["proof"] == {"reason": "realized_loss_order_preserved"}
+    assert diagnostic["deferred_sample"][0]["eligibility"] == "realized_loss_order_preserved"
+
+
+@pytest.mark.parametrize("exchange, cap, ordinary_close", [
+    ("bybit", 1, True), ("hyperliquid", 2, True), ("hyperliquid", 1, False),
+])
+def test_uncovered_close_capacity_payload_absent_when_inapplicable(
+    execution_shell, exchange, cap, ordinary_close
+):
+    _, events = execution_shell
+    bot, ledger = _hyperliquid_capacity_bot(cap=cap)
+    bot.exchange = exchange
+    entry = _order("entry")
+    close = _limit_close("close")
+    if not ordinary_close:
+        close["type"] = "market"
+    orders = [entry, close]
+    snapshot = _capture_close_capacity_snapshot(bot, ledger)
+    assert executor._apply_creation_batch_capacity(bot, orders, planning_snapshot=snapshot) == orders[:cap]
+    assert len(events) == 2 - cap
+    assert all("uncovered_close_priority" not in event["data"] for event in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalidate_generation", [False, True])
+async def test_unrelated_hyperliquid_cancel_defers_priority_until_fresh_cohort(
+    execution_shell, invalidate_generation
+):
+    from live import reconciler
+
+    _, events = execution_shell
+    bot, ledger = _hyperliquid_capacity_bot()
+    bot._order_churn_gate_enabled_for_connector = True
+    bot._request_authoritative_confirmation = Passivbot._request_authoritative_confirmation.__get__(bot)
+    entry = dict(_order("entry"), symbol="ETH/USDT:USDT")
+    close = _limit_close("uncovered-close")
+    stale = dict(_limit_close("stale"), symbol="LTC/USDT:USDT")
+    replacement = dict(stale, name="replacement", price=102.0)
+    bot.fetched_open_orders = [stale]
+    _capture_close_capacity_snapshot(bot, ledger)
+    cancel = bot.execute_cancellations_parent
+
+    async def cancel_orders(orders):
+        result = await cancel(orders)
+        if result and invalidate_generation:
+            reconciler.mark_account_critical_state_dirty(
+                bot, reason="test_order_update", symbols=[stale["symbol"]]
+            )
+        return result
+
+    bot.execute_cancellations_parent = cancel_orders
+    await executor.execute_order_plan(bot, [stale], [entry, close, replacement])
+
+    assert bot.cancelled == [stale]
+    barrier, capacity, *remaining = events
+    assert barrier["reason_code"] == ReasonCodes.ACCOUNT_CANCEL_FIRST_BARRIER
+    assert barrier["symbols"] == [stale["symbol"]]
+    assert capacity["reason_code"] == ReasonCodes.BATCH_CAPACITY
+    diagnostic = capacity["data"]["uncovered_close_priority"]
+    assert diagnostic["deferred_ordinary_closes"] == 1
+    if invalidate_generation:
+        assert diagnostic["proof"] == {"reason": "account_generation_changed"}
+        assert bot.created == []
+        assert [event["reason_code"] for event in remaining] == [ReasonCodes.STATE_CHANGE_DETECTED]
+    else:
+        assert diagnostic["proof"]["reason"] == "authoritative_confirmation_pending"
+        assert diagnostic["proof"]["surface"] in bot._authoritative_pending_confirmations
+        assert bot.created == [entry]
+        assert not remaining
+
+    events.clear()
+    bot.state_change_detected_by_symbol.clear()
+    bot.fetched_open_orders = []
+    _capture_close_capacity_snapshot(bot, ledger)
+    await executor.execute_order_plan(bot, [], [entry, close])
+    assert bot.created == [close]
+    (event,) = events
+    assert "uncovered_close_priority" not in event["data"]
 
 
 @pytest.mark.asyncio

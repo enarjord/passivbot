@@ -11,6 +11,10 @@ its own version heading. See [release status](docs/releases.md).
   balances, and missing Bitunix fill quantities. Use Binance book midpoints and report
   Hyperliquid minimum-cost rejections after adjusting the next plan.
 
+- When Hyperliquid candidates exceed the create batch cap, prioritize admitted limit
+  closes for confirmed uncovered positions after risk-critical orders. The realized-loss
+  gate preserves native allocation ordering. Capacity events explain deferred ordinary closes.
+
 - Reduce native GPU CPU-preparation overhead by sharing exact immutable declarations and bindings, avoiding discarded policy-origin projections, and reusing operation-scoped universe views. Preserve mutable/foreign copy isolation, including custom resolvers before inactive-strategy pruning, and source reconciliation.
 
 - Own canonical export declarations per native GPU run and prepare optional validated result sources on the existing CPU planners. Compact record transport retains parent-side authority, fallback/error behavior, ordered records, counters and checkpoints.

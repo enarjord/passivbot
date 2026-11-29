@@ -13,10 +13,14 @@ from live import close_replacement_diagnostics, hsl_live, position_fill_sync, re
 from live.diagnostic_safety import bounded_exception_type
 from live.event_bus import EventTypes, ReasonCodes
 from live.events import run_diagnostic_step
+from live.freshness import ACCOUNT_SURFACES
 from live.fresh_entry_eligibility import FreshEntryEligibilityTrace
 from live.order_churn_gate import connector_supports_order_churn_gate
 from pure_funcs import shorten_custom_id
 from utils import utc_ms as _utils_utc_ms
+
+
+_CLOSE_SIDES = {"long": "sell", "short": "buy"}
 
 
 @dataclass(frozen=True)
@@ -256,6 +260,62 @@ def _filter_connector_deferred_creations(bot, passivbot_cls, orders, wave) -> li
     return admitted
 
 
+def _is_reduce_only_close(order: dict) -> bool:
+    position_side = order.get("position_side")
+    return (
+        order.get("reduce_only") is True
+        and isinstance(position_side, str)
+        and position_side in _CLOSE_SIDES
+        and order.get("side") == _CLOSE_SIDES[position_side]
+    )
+
+
+def _is_ordinary_limit_close(order: dict) -> bool:
+    return (
+        _is_reduce_only_close(order)
+        and order.get("type") == "limit"
+        and not _order_is_risk_critical(order)
+    )
+
+
+def _hyperliquid_close_priority(bot, orders: list[dict], snapshot) -> tuple[dict, dict]:
+    """Return the account proof and per-order verdict used for capacity priority."""
+    if snapshot is not None and bot._loss_gate_enabled():
+        # Keep the native order when Rust allocated the realized-loss budget.
+        reason = "realized_loss_order_preserved"
+        return {"reason": reason}, dict.fromkeys(map(id, orders), reason)
+
+    groups, proof, resting_reasons = _confirmed_uncovered_close_groups(bot, orders, snapshot)
+    if proof["reason"] != "account_snapshot_confirmed":
+        return proof, dict.fromkeys(map(id, orders), proof["reason"])
+
+    positions = getattr(bot, "positions", {})
+    reasons = {}
+    for order in orders:
+        scope = _cancel_first_scope(bot, order)
+        if scope is None:
+            reason = "close_scope_unavailable"
+        elif scope not in groups:
+            reason = resting_reasons[scope]
+        else:
+            position = positions.get(order["symbol"], {}).get(order["position_side"], {})
+            size = position.get("size")
+            if (
+                not isinstance(size, (int, float))
+                or isinstance(size, bool)
+                or not math.isfinite(size)
+            ):
+                reason = "position_size_unavailable"
+            elif size == 0.0:
+                reason = "position_not_held"
+            elif not position_fill_sync.permits(bot, order, "create"):
+                reason = "position_fill_settling"
+            else:
+                reason = "eligible_for_priority"
+        reasons[id(order)] = reason
+    return proof, reasons
+
+
 def _apply_creation_batch_capacity(
     bot,
     orders: list[dict],
@@ -272,12 +332,12 @@ def _apply_creation_batch_capacity(
         if callable(live_value)
         else len(orders)
     )
-    # Keep the Rust close allocation order when the caller applied the loss gate.
+    exchange = getattr(bot, "exchange", None)
     uncovered = {
         id(order) for order in orders
-        if order.get("_churn_gate_reason") == "uncovered_close_exempt"
+        if exchange != "hyperliquid"
+        and order.get("_churn_gate_reason") == "uncovered_close_exempt"
     }
-    exchange = getattr(bot, "exchange", None)
     mixed_close_and_entry = (
         exchange in {"binance", "bitunix", "okx"}
         and any(order.get("reduce_only") is False for order in orders)
@@ -291,7 +351,7 @@ def _apply_creation_batch_capacity(
     if exchange in {"binance", "okx"} and (
         mixed_close_and_entry or (exchange == "binance" and len(orders) > max_batch)
     ):
-        groups = _confirmed_uncovered_close_groups(bot, orders, planning_snapshot)
+        groups, _, _ = _confirmed_uncovered_close_groups(bot, orders, planning_snapshot)
         uncovered.update(
             id(order) for closes in groups.values() for order in closes
             if order.get("type") == "limit" and _order_scope_is_held(bot, order)
@@ -315,6 +375,18 @@ def _apply_creation_batch_capacity(
                 and position_fill_sync.permits(bot, order, "create")
             }
 
+    proof, close_reasons = {}, {}
+    if exchange == "hyperliquid" and len(orders) > max_batch:
+        ordinary_closes = [order for order in orders if _is_ordinary_limit_close(order)]
+        if ordinary_closes:
+            proof, close_reasons = _hyperliquid_close_priority(
+                bot, ordinary_closes, planning_snapshot
+            )
+            uncovered = {
+                order_id for order_id, reason in close_reasons.items()
+                if reason == "eligible_for_priority"
+            }
+
     def creation_priority(order):
         if _order_is_risk_critical(order):
             return 0
@@ -329,74 +401,120 @@ def _apply_creation_batch_capacity(
         _record_fresh_entry_orders(
             bot, "record_blocked_orders", deferred, "batch_capacity"
         )
-        _pb_attr("Passivbot")._emit_execution_create_filter_event(
-            bot,
-            event_type=EventTypes.EXECUTION_CREATE_DEFERRED,
-            status="deferred",
-            reason_code=ReasonCodes.BATCH_CAPACITY,
-            order_count=len(deferred),
-            symbols=_symbols_from_orders(deferred),
-            wave=getattr(bot, "_order_wave_in_progress", None),
-            data={"max_n_creations_per_batch": max_batch},
+        data = {"max_n_creations_per_batch": max_batch}
+        deferred_closes = [order for order in deferred if id(order) in close_reasons]
+        if deferred_closes:
+            risk_count = sum(_order_is_risk_critical(order) for order in selected)
+            uncovered_count = sum(id(order) in uncovered for order in selected)
+            data["uncovered_close_priority"] = {
+                "proof": proof,
+                "selected_risk_critical": risk_count,
+                "selected_uncovered": uncovered_count,
+                "selected_ordinary": len(selected) - risk_count - uncovered_count,
+                "deferred_ordinary_closes": len(deferred_closes),
+                "deferred_sample": [
+                    {
+                        "symbol": order.get("symbol"),
+                        "position_side": order["position_side"],
+                        "eligibility": close_reasons[id(order)],
+                    }
+                    for order in deferred_closes[:8]
+                ],
+            }
+        run_diagnostic_step(
+            "emit create capacity deferral",
+            lambda: _pb_attr("Passivbot")._emit_execution_create_filter_event(
+                bot,
+                event_type=EventTypes.EXECUTION_CREATE_DEFERRED,
+                status="deferred",
+                reason_code=ReasonCodes.BATCH_CAPACITY,
+                order_count=len(deferred),
+                symbols=_symbols_from_orders(deferred),
+                wave=getattr(bot, "_order_wave_in_progress", None),
+                data=data,
+            ),
         )
     return selected
 
 
-def _confirmed_uncovered_close_groups(bot, orders: list[dict], snapshot) -> dict:
-    """Group reduce-only orders for held scopes with a confirmed empty close side."""
-    if snapshot is None or snapshot.account_invalidation_generation != getattr(
-        bot, "_account_invalidation_generation", 0
-    ):
-        return {}
+def _confirmed_uncovered_close_groups(
+    bot, orders: list[dict], snapshot
+) -> tuple[dict, dict, dict]:
+    """Return uncovered scope groups, account proof, and resting coverage verdicts."""
 
-    surfaces = {"positions", "open_orders"}
-    stamps = {stamp.name: stamp for stamp in snapshot.surfaces if stamp.name in surfaces}
+    def blocked(reason, *, surface=None):
+        proof = {"reason": reason}
+        if surface is not None:
+            proof["surface"] = surface
+        return {}, proof, {}
+
+    if snapshot is None:
+        return blocked("planning_snapshot_missing")
+    generation = getattr(snapshot, "account_invalidation_generation", None)
+    if generation is None:
+        return blocked("account_generation_missing")
+    if generation != getattr(bot, "_account_invalidation_generation", 0):
+        return blocked("account_generation_changed")
+
+    surfaces = ("positions", "open_orders")
+    stamps = {stamp.name: stamp for stamp in getattr(snapshot, "surfaces", ())}
+    if any(name not in stamps for name in surfaces):
+        return blocked("missing_snapshot_surfaces")
     ledger = bot._ensure_freshness_ledger()
+    if ledger.epoch != getattr(snapshot, "epoch", None):
+        return blocked("account_epoch_changed")
     pending = getattr(bot, "_authoritative_pending_confirmations", {}) or {}
-    if (
-        set(stamps) != surfaces
-        or ledger.epoch != snapshot.epoch
-        or any(ledger.surface_epoch(name) < epoch for name, epoch in pending.items())
-        or any(
-            stamp.updated_ms <= 0
-            or stamp.epoch < max(1, stamp.min_epoch)
-            or ledger.surface_epoch(name) != stamp.epoch
-            or ledger.surface_signature(name) != stamp.signature
-            for name, stamp in stamps.items()
-        )
-    ):
-        return {}
+    for name, epoch in pending.items():
+        if ledger.surface_epoch(name) < epoch:
+            return blocked(
+                "authoritative_confirmation_pending",
+                surface=name if name in ACCOUNT_SURFACES else "other",
+            )
+    for name in surfaces:
+        stamp = stamps[name]
+        if stamp.updated_ms <= 0 or stamp.epoch < max(1, stamp.min_epoch):
+            return blocked("snapshot_surface_unconfirmed", surface=name)
+        if ledger.surface_epoch(name) != stamp.epoch:
+            return blocked("surface_epoch_changed", surface=name)
+        if getattr(bot, "exchange", None) == "hyperliquid" and stamp.signature is None:
+            return blocked("surface_signature_missing", surface=name)
+        if ledger.surface_signature(name) != stamp.signature:
+            return blocked("surface_signature_changed", surface=name)
 
-    close_sides = {"long": "sell", "short": "buy"}
     by_scope = defaultdict(list)
     for order in orders:
-        pside = order.get("position_side")
         if (
-            order.get("reduce_only") is True
-            and pside in close_sides
-            and order.get("side") == close_sides[pside]
+            _is_reduce_only_close(order)
             and (scope := _cancel_first_scope(bot, order)) is not None
         ):
             by_scope[scope].append(order)
-    if not by_scope:
-        return {}
 
     # Use the committed exchange snapshot rather than the local order list,
     # which can include optimistic changes from recent cancel/create responses.
+    coverage = {}
+    proof = {"reason": "account_snapshot_confirmed"}
+    if not by_scope:
+        return by_scope, proof, coverage
     resting_orders = getattr(bot, "fetched_open_orders", None)
     if not isinstance(resting_orders, list):
-        return {}
+        return blocked("committed_open_orders_unavailable")
     for order in resting_orders:
-        if not isinstance(order, dict) or not order.get("symbol"):
-            return {}
-        symbol, pside, side = order["symbol"], order.get("position_side"), order.get("side")
-        if pside not in close_sides or side not in {"buy", "sell"}:
+        if not isinstance(order, dict):
+            return blocked("committed_open_order_malformed")
+        symbol, pside, side = order.get("symbol"), order.get("position_side"), order.get("side")
+        if not isinstance(symbol, str) or not symbol:
+            return blocked("committed_open_order_malformed")
+        if not isinstance(pside, str) or pside not in _CLOSE_SIDES or side not in ("buy", "sell"):
             for possible_pside in ("long", "short", ""):
-                by_scope.pop((symbol, possible_pside), None)
-        elif side == close_sides[pside]:
-            by_scope.pop(_cancel_first_scope(bot, order), None)
+                scope = (symbol, possible_pside)
+                if by_scope.pop(scope, None) or scope in coverage:
+                    coverage[scope] = "ambiguous_resting_order"
+        elif side == _CLOSE_SIDES[pside]:
+            scope = _cancel_first_scope(bot, order)
+            if by_scope.pop(scope, None):
+                coverage[scope] = "resting_close_present"
 
-    return by_scope
+    return by_scope, proof, coverage
 
 
 def _order_scope_is_held(bot, order: dict) -> bool:
@@ -409,7 +527,7 @@ def _bitunix_uncovered_close_candidates(bot, orders: list[dict], snapshot) -> se
     """Find sole Rust close candidates in confirmed, uncovered Bitunix scopes."""
     if getattr(bot, "exchange", None) != "bitunix" or not getattr(bot, "hedge_mode", False):
         return set()
-    groups = _confirmed_uncovered_close_groups(bot, orders, snapshot)
+    groups, _, _ = _confirmed_uncovered_close_groups(bot, orders, snapshot)
     return {
         id(closes[0]) for closes in groups.values()
         if len(closes) == 1
