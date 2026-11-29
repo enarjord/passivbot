@@ -6,6 +6,27 @@ since the latest release tag; these features may already be available when insta
 
 ## Unreleased
 
+## v8.2.0 - 2026-11-29
+
+The final v8 feature release ships package `8.2.0` and config schema `v8.6.0`. Supported
+v8.0.0–v8.5.0 configs migrate on load, with explicit `passivbot tool migrate-hsl`
+conversion required for older configs with HSL enabled. Config loading rejects
+`we_excess_allowance_mode: "legacy_raw"`. Re-backtest after either change and
+reevaluate saved HSL optimizer fitness. See the
+[v8.2.0 release notes](docs/release_notes_v8.2.0.md) for the upgrade checklist.
+Earlier post-v8.1.0 changes are recorded in the
+[development history](docs/development_history_since_v8.1.0.md).
+
+This release adds a shared Rust HSL controller, Lighter and Binance Portfolio Margin support,
+stricter live execution safeguards, and experimental
+[Apple Silicon and NVIDIA GPU screening](docs/optimizing.md#gpu-backend-experimental).
+External NumPy candle loading rejects pickle objects, archive extraction filters unsafe paths
+and links, and the monitor relay rejects foreign or malformed browser WebSocket origins.
+
+### Detailed changes
+
+- Limit each supplied live Docker Compose service to five restarts after a failed exit.
+
 - Speed up CPU backtests with HSL enabled when a scope stays exposed longer than
   `live.pnls_max_lookback_days`. Minutes without a selected fill entering or leaving the
   lookback window now reuse the previous minute's exact HSL trace instead of rebuilding
@@ -20,6 +41,9 @@ since the latest release tag; these features may already be available when insta
 - On Hyperliquid, prioritize eligible reduce-only limit orders for positions without
   confirmed resting close coverage ahead of ordinary entries when the create batch
   is full. Risk-critical orders and realized-loss allocation retain priority.
+  When batch capacity defers a limit close, `execution.create_deferred` includes
+  bounded `uncovered_close_priority` diagnostics for account proof, close coverage,
+  and selected priority tiers.
 
 - Preserve the entry price of a Hyperliquid position opened from a raw flat boundary when
   later additions are proven by covered fill history and matching exchange position sizes.
@@ -100,10 +124,6 @@ since the latest release tag; these features may already be available when insta
   pending. Historical fills and PnL are preserved; successful recovery emits
   `fill.position_open_boundary_recovery_used` with
   `recovery=position_update_fresh_single_fill`.
-
-- Authorize routine, evidence-backed replies in existing PR review threads for assigned
-  implementation and review work without per-reply approval, preserving explicit user restrictions,
-  privacy boundaries and disputed-thread resolution requirements.
 
 - Distinguish runtime crashes from startup failures, report recovery only after ordinary execution resumes, and show the last bounded failure context when the restart budget is exhausted. Retry limits and terminal-stop behavior are unchanged.
 
@@ -203,8 +223,6 @@ since the latest release tag; these features may already be available when insta
   still requires migration, including override files, optimizer fixed overrides and suite
   scenarios. Fresh optimizer seeds accept legacy HSL parameter values best effort under
   the main config's current policy and reevaluate fitness.
-- Add `passivbot tool migrate-hsl input.json --in-place` to atomically replace a config
-  after complete validation, preserving ownership and permissions and leaving the input unchanged on failure.
 
 - Format generated configs, dashboard config exports and crash-suite configs more compactly,
   keeping short objects and lists on one line while retaining indentation for larger sections.
@@ -267,7 +285,6 @@ since the latest release tag; these features may already be available when insta
   selection, terminal-threshold and recovery-grace controls and their implementations.
   Update public examples, migration guidance, tests and HSL documentation. Migrate
   and re-backtest existing HSL configurations; saved optimizer fitness is invalidated.
-  Development package version is `8.2.0.dev0`, with config schema `v8.6.0`.
   The v8 package line does not imply compatibility with previous HSL semantics.
   Validate public examples through effective optimizer policies; the BTC example now
   uses supported BTC equity peak-recovery hours for its 28-day recovery limit
@@ -365,12 +382,13 @@ since the latest release tag; these features may already be available when insta
 - Reduce live candle ingestion CPU use for ordered appends and open-candle replacements, and
   avoid searching historical gaps outside incoming rows while preserving overwrite and retry rules.
 
-- Add an offline `passivbot tool migrate-hsl` helper that validates a separately saved HSL
-  configuration, requires explicit replacement of unsupported enabled restart policies, and
-  refuses input/output overwrite. Resolve and validate file-backed coin policies into inline
-  overrides including scenario-local patches, validate effective optimizer/scenario policies,
-  preserve explicit restart choices through optimization, and reject inactive fixed
-  parameter selectors.
+- Add the offline `passivbot tool migrate-hsl` helper. It validates the converted config
+  before writing a separate output without overwriting it, or atomically updating the input
+  with `--in-place`. In-place replacement preserves ownership and permissions.
+  Require explicit replacements for unsupported enabled restart policies. Resolve file-backed
+  coin policies into inline overrides, including scenario-local patches. Validate effective
+  optimizer and scenario policies, preserve explicit restart choices through optimization,
+  and reject inactive fixed parameter selectors.
 
 - Fix forager WebSocket candle ingestion at UTC day rollover when the new day's shard
   does not exist yet. Reject unavailable existing shards, preserve finality and verified
@@ -558,22 +576,9 @@ since the latest release tag; these features may already be available when insta
   Repair previously inferred contract multipliers on cache reload so fully closed positions
   leave no phantom dust that can block trailing fill confirmation after a new entry.
 
-- Batch compatible Apple GPU suite scenarios together during Trailing Martingale successive
-  halving so small survivor sets share dispatches. Preserve scenario defaults, reducers,
-  exact validation, and existing GPU work limits. Add a bounded synthetic batching benchmark.
-
-- Identify GPU temporal replays with suite scenario labels, suite-pass position, history
-  fraction, and a replay ID. Explicit start and completion messages distinguish new
+- Identify GPU temporal replays with suite scenario labels, suite-pass position, and a
+  replay ID. Explicit start and completion messages distinguish new
   scenario or candidate-batch passes from a stalled or restarting evaluation.
-
-- Allow GPU successive halving to screen named suite scenarios on partial-history rungs.
-  Full-history screens and exact validation retain the complete suite; scenario-specific
-  objectives and limits must remain represented in the early subset.
-
-- Extend opt-in GPU successive halving to Trailing Martingale suites and multicoin runs.
-  Recent-history windows share candle tensors, preserve indicator warmup and suite reducers,
-  and keep partial results out of exact validation and drift evidence. Compatible NVIDIA
-  single-side scenarios share batches so small survivor sets use the GPU more effectively.
 
 - Increase NVIDIA Trailing Martingale multi-coin temporal replay batches to at most
   1,024 candidates, with shorter history chunks preserving per-dispatch work limits.
@@ -622,94 +627,6 @@ since the latest release tag; these features may already be available when insta
 
 - Accept `long_short_profit_ratio` as an alias for `pnl_ratio_long_short` in optimizer scoring
   and limits, including GPU optimization, reusing the existing metric calculation.
-
-Changes since [v8.1.0](https://github.com/enarjord/passivbot/releases/tag/v8.1.0).
-The earlier incremental entries are preserved in the
-[detailed development history](docs/development_history_since_v8.1.0.md).
-
-### Upgrade notes
-
-- Current configs use schema `v8.6.0`; package/release versions and config-schema versions are
-  separate. Supported v8.0.0–v8.5.0 configs migrate on load. Review migration warnings and the
-  normalized result before live use; do not relabel an old config to bypass migration.
-- Auto-unstuck owns independent `bot.<side>.unstuck.ema_span_0/1` horizons. Migration derives
-  missing values from the effective strategy where possible. Trailing Martingale entry spans
-  moved to `bot.<side>.strategy.trailing_martingale.entry.ema_span_0/1`; explicit new paths win
-  conflicts with warnings. Legacy CLI paths and optimizer selectors remain accepted.
-- Start a fresh optimizer run when upgrading from results/checkpoints without the current
-  evaluation identity or GPU parameter layout. Resume now verifies policy, resolved overrides,
-  prepared data, dependencies, and Rust source/binary identity before reusing fitness. Existing
-  configs can still seed a fresh run; see [optimizer compatibility](docs/optimizing.md).
-- Stop older backtest/optimizer workers before sharing caches with the new concurrent-writer
-  lock protocol. Ambiguous legacy locks require explicit cleanup after those workers stop.
-- Bitget fill caches missing external fills require a history refresh covering the omitted fills.
-  KuCoin caches with trade-derived PnL mislabeled as authoritative are backed up and reconstructed
-  on load. Legacy Hyperliquid aggregates with unknown component fees require cache repair.
-
-### Optimization and analysis
-
-- Added an experimental Apple Silicon MPS optimizer for EMA Anchor and Trailing Martingale,
-  including long/short, shared-account multi-coin, compatible suites, and modeled coin overrides.
-  Metal screens candidates; only exact Rust backtests populate accepted results and the Pareto
-  store. Classification and drift checks stop materially inconsistent screening.
-- GPU screening covers modeled HSL, auto-unstuck, exposure repair, realized-loss gates, ordinary
-  market execution, aggregated candles, and supported incomplete-history windows. Unsupported
-  settings fail explicitly. CPU optimization remains available without PyTorch. Current limits
-  include 64 coins per prepared scenario, zero BTC collateral, supported metrics/override paths,
-  and no `trailing_grid_v7`; see the [GPU guide](docs/optimizing.md#apple-mps-gpu-backend-experimental).
-- Bounded GPU dispatches and temporal replay improve long-history throughput and interruption
-  handling. Shared market tensors, strategy-specific kernels, overlapped exact validation, and
-  reuse of screened seeds reduce repeated work. Optional profiling, a deterministic benchmark,
-  and opt-in successive halving support performance investigation.
-- GPU seed bootstrap exact-evaluates up to 128 deduplicated seeds by default and screens larger
-  pools before capped exact validation. CPU optimizers exact-evaluate every starting config.
-  GPU bootstrap work is additional to `optimize.iters`.
-- Added `couple_unstuck_ema_spans` to search strategy and unstuck horizons together; independent
-  search remains the default. Pymoo exposes separate per-individual `mutation_prob` and
-  `mutation_prob_per_variable`; legacy `mutation_prob_var` migrates without changing its meaning.
-- Added duration-weighted fill-gap and position-holding objectives, rolling-harmonic and
-  time-integrated ADG, and positive-gain-participation strategy-equity metrics. Result payloads
-  include `n_days` and effective UTC analysis dates. See the [metrics reference](docs/metrics.md).
-- Corrected balance/equity sample alignment after warmup, side-specific approved-coin eligibility,
-  per-coin zero-exposure entry disabling, suite exchange routing, and nested scenario overrides.
-  Suite configuration emits `reducer`; supported legacy aliases remain readable.
-
-### Live trading, risk, and exchanges
-
-- KuCoin partial closes contribute realized PnL before the whole position closes. KuCoin and
-  Gate.io reject incomplete fill-history pagination; OKX reads every pending-order page before
-  reconciliation. Bitget retains fills without client order IDs. KuCoin also refreshes expired
-  private WebSocket tokens and uses millisecond ranges for market-age discovery.
-- Bitunix balance handling distinguishes realized wallet funds, unrealized PnL, and locked funds;
-  inconsistent account snapshots defer exchange actions. Live balance overrides must be positive
-  finite numbers.
-- Fee accounting preserves explicit zero fees and resolved zero-sum fee lists, retries stale or
-  temporarily unavailable conversion quotes, and retains observability of fallback accounting.
-- Live startup skips unavailable coin overrides with a bounded notice and retries on market
-  refresh while preserving inactive-market and held-position protection. Forager ranking inputs
-  are required only when selection needs ranking; bounded continuity remains explicit.
-- Resolve plain underlying coin names across recognized venue denomination conventions such as
-  `1000SHIB`, `SHIB1000`, and `kSHIB`, while preserving exact contract identifiers and compatible
-  candle/market-setting denominations. This change landed after the v8.1.0 tag and was previously
-  listed under that release in error.
-
-### Tools, data, and operations
-
-- Added `compose-coin-overrides` with external master selection, lean/verbose output, selected
-  parameter pinning, and optional backtest/optimizer settings. Expanded `trailing-inspect` with a
-  config-first overview of both sides, price examples, and exposure/volatility scenarios. Pareto
-  selection can save the selected member or filtered set. See [tools](docs/tools.md).
-- Restored `-ltwel`/`-stwel` and `-lnp`/`-snp` CLI shortcuts for grouped risk settings.
-- Strengthened concurrent OHLCV publication and scratch-cache locks; bounded validation scans
-  and hashing during cache writes reduce data-preparation work. Normal backtests reject
-  non-finite prices inside declared valid windows and require held-position valuation candles.
-- External NumPy candle loading rejects pickle objects, and archive extraction filters unsafe
-  paths and links. The monitor relay rejects foreign or malformed browser WebSocket origins.
-- Windows live logging uses a pointer file when symlinks are unavailable. Aborted runs report
-  bounded traceback context and the failing phase, with suppression for repeated startup errors.
-  Wrapped configs preserve CLI overrides and keep incomplete-HSL-history waivers per-run only.
-- Clarified tagged releases versus `master`, corrected current schema and installation guidance,
-  and consolidated the changelog's superseded implementation entries.
 
 - Reuse available position-log prices for passive balance equity diagnostics, including
   the existing 60-second candle fallback. Label older/candle valuations as estimates and

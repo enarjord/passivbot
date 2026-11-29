@@ -4,7 +4,7 @@
 
 :warning: **Used at one's own risk** :warning:
 
-Latest tagged release: **[v8.1.0](docs/release_notes_v8.1.0.md)**.
+Latest tagged release: **[v8.2.0](docs/release_notes_v8.2.0.md)**.
 A clone of `master` includes subsequent changes listed under
 [Unreleased](CHANGELOG.md#unreleased). See [release status and version meanings](docs/releases.md)
 before choosing a revision; these docs describe the revision you are viewing.
@@ -25,6 +25,7 @@ It operates on perpetual futures derivatives markets, automatically creating and
 Order planning is computed by a shared Rust orchestrator used by both live trading and backtesting for speed and consistency. Also included is an optimizer, which finds better configurations by iterating thousands of backtests with different candidates, converging on the optimal ones with an evolutionary algorithm.  
 
 Lighter users: see [signer setup and exchange-specific behavior](docs/exchanges/lighter.md).
+Binance Portfolio Margin users: see [setup and supported collateral](docs/exchanges/binance_portfolio_margin.md).
 
 ## Strategy
 
@@ -45,7 +46,7 @@ For trailing entries, the bot waits for the price to move beyond a specified thr
 Grid and trailing orders may be combined, such that the robot enters or closes a whole or a part of the position as grid orders and/or as trailing orders.
 
 ### Forager
-The Forager feature dynamically chooses which approved markets may open positions. It first prunes low relative-volume candidates, then ranks the remaining markets with configurable weights for quote volume, EMA readiness, and 1m log-range volatility.
+The Forager feature dynamically chooses which approved markets may open positions. It first prunes low relative-volume candidates, then ranks the remaining markets with configurable weights for quote volume, EMA readiness, 1m log-range volatility, and optional [unilateralness](docs/forager.md#unilateralness).
 
 ### Unstucking Mechanism
 Passivbot manages underperforming, or "stuck", positions by realizing small losses over time. If multiple positions are stuck, the bot prioritizes positions with the smallest gap between the entry price and current market price for "unstucking". Losses are limited by ensuring that the account balance does not fall under a set percentage below the past peak balance.  
