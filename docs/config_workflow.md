@@ -7,7 +7,9 @@ This is the recommended way to work with Passivbot configs on the current config
 - The canonical hardcoded defaults live in `src/config/schema.py`.
 - The example config `configs/examples/default_trailing_martingale_long.json` provides the maintained default strategy profile.
 - New configs use top-level `config_version: "v8.6.0"`. Supported v8.0.0–v8.5.0 configs migrate
-  on load; review warnings and the normalized result rather than manually relabeling an old file.
+  on load. Older configs with HSL enabled require explicit conversion with
+  [`passivbot tool migrate-hsl`](equity_hard_stop_loss.md#signals-and-scopes) before loading.
+  Review warnings and the normalized result before using a migrated config.
   Config-schema versions are separate from [package versions and release tags](releases.md).
   V7 and pre-v8 configs require explicit migration.
 - The legacy `pb_multi` root shape, identified by fields such as `TWE_long`, `TWE_short`, and `universal_live_config`, is not a supported V8 input or migration format. Residual flavor-detection and formatter code is stale internal compatibility code and must not be treated as an end-to-end or live-trading support contract. Start from a canonical V8 config; for a normalized V7 trailing-grid config, use the explicit migration helper below.

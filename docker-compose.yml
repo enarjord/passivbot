@@ -12,10 +12,7 @@ services:
       - ./:/app/
     working_dir: /app
     # Default command runs src/main.py; override as needed
-    #command: python src/main.py configs/examples/forager_long_only.json
-    #command: python src/backtest.py configs/examples/top20mcap.json
-    #command: python src/optimize.py configs/examples/forager_long_only.json
-    
+
   passivbot-live:
     profiles:
      - live
@@ -24,7 +21,7 @@ services:
       dockerfile: Dockerfile_live
     image: passivbot-live:latest
     container_name: passivbot-live
-    restart: unless-stopped
+    restart: on-failure:5
     environment:
       PB_USER: ${PB_USER:-}
       PB_CONFIG_PATH: ${PB_CONFIG_PATH:-/data/configs/live.json}

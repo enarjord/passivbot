@@ -947,7 +947,7 @@ mod tests {
         }
         let btc = Array1::from_elem(ROWS, 50_000.0);
         // (bar, coin, side, quantity); closes are clipped to the held size.
-        let mut schedule = vec![
+        let mut schedule: Vec<(usize, usize, PositionSide, f64)> = vec![
             (5, 0, PositionSide::Long, 10.0),
             (5, 1, PositionSide::Long, 5.0),
             (6, 2, PositionSide::Short, -4.0),
@@ -993,8 +993,10 @@ mod tests {
                             } else {
                                 bt.positions.short[coin].size
                             };
-                            let entry = quantity * held.signum() >= 0.0
-                                && (quantity > 0.0) == (side == PositionSide::Long);
+                            let entry = match side {
+                                PositionSide::Long => quantity > 0.0,
+                                PositionSide::Short => quantity < 0.0,
+                            };
                             let quantity = if entry {
                                 quantity
                             } else if quantity.abs() >= held.abs() {
@@ -1005,6 +1007,9 @@ mod tests {
                             if quantity != 0.0 {
                                 fill(&mut bt, k, coin, side, quantity, c[[k, coin, CLOSE]]);
                             }
+                        }
+                        if k == 6 {
+                            assert_eq!(bt.positions.short[2].size, -4.0);
                         }
                         bt.update_hsl(k).unwrap();
                     }
