@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import platform
+import sys
 
 from config.ew import EW_DEFINITION_VERSION, validate_ew_half_life_days
 from config.overrides import parse_overrides
@@ -158,9 +159,20 @@ def build_evaluation_contract(config: dict) -> dict:
         # Authoritative GPU fitness must never inherit CPU/proxy-validation
         # compatibility. Source and dependency identities above include the
         # replay shader, CUDA lowering and host metric implementation.
-        metal = platform.system() == "Darwin" and platform.machine() == "arm64"
+        vendor = config.get("_optimizer_gpu_vendor")
+        if vendor is None:
+            # Direct callers may already own a runtime. CPU preparation workers
+            # inherit the run vendor without importing torch or probing hardware.
+            if platform.system() == "Linux" and getattr(
+                getattr(sys.modules.get("torch"), "version", None), "hip", None
+            ):
+                vendor = "amd"
+            elif platform.system() == "Darwin" and platform.machine() == "arm64":
+                vendor = "apple"
+        metal = vendor == "apple"
+        engine = {"apple": "metal_native", "amd": "rocm_native"}.get(vendor, "cuda_native")
         contract["execution"] = {
-            "engine": "metal_native" if metal else "cuda_native",
+            "engine": engine,
             "version": 2,
             "precision": ("f32_replay_integer_tick_boundaries_f32_ew_f64_compact_host"
                           if metal else "f32_replay_integer_tick_boundaries_f64_host"),

@@ -560,3 +560,40 @@ def test_native_backtest_rejects_retired_producer_field(old_value):
     args[2][0]["long"]["risk_we_excess_allowance_mode"] = old_value
     with pytest.raises(ValueError, match="retired.*current loader.*re-backtest"):
         run(args)
+
+
+def test_later_btc_close_preserves_fill_decisions_budgets_and_cooldown():
+    args = payload("portfolio")
+    args[-1].update(btc_collateral_target_ratio=0.5, hsl_detailed_report=True)
+    fills, _, _, reference = run(args)
+    # A panic close fixes a real cooldown deadline within the compared prefix.
+    panic = next(fill for fill in fills if "panic" in str(fill[13]))
+    step, timestamp = int(panic[0]), int(panic[1])
+    args[1][step] *= 4
+    changed_fills, _, _, changed = run(args)
+    np.testing.assert_array_equal(
+        [f for f in fills if int(f[1]) <= timestamp],
+        [f for f in changed_fills if int(f[1]) <= timestamp],
+    )
+    for key, clock in (("samples", "timestamp"), ("events", "observed_at")):
+        earlier = lambda report: [row for row in report["hsl"][key] if row[clock] <= timestamp]
+        assert earlier(reference) == earlier(changed)
+    assert any(e["kind"] == "flat" and e["observed_at"] == timestamp
+               for e in reference["hsl"]["events"])
+    before, after = reference["hsl_trace"], changed["hsl_trace"]
+    for key in ("timestamp", "sequence", "action", "budget_usd", "signal_ema_fraction"):
+        np.testing.assert_equal(before[key][before["timestamp"] <= timestamp],
+                                after[key][after["timestamp"] <= timestamp])
+
+
+def test_collateral_mark_depletion_retains_completed_close_boundary():
+    args = payload("portfolio")
+    args[-1].update(btc_collateral_target_ratio=2.0, hsl_detailed_report=True)
+    args[1][70:] = 10_000.0
+    result = run(args)
+    close_time = args[-1]["first_timestamp_ms"] + 71 * 60_000
+    assert result[2]["liquidated"]
+    assert result[1][-1, 0] == close_time
+    assert result[1][-1, 1] < 0
+    final = result[3]["hsl"]["samples"][-1]
+    assert final["timestamp"] == close_time and final["phase"] == "bar_close"

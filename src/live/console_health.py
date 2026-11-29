@@ -85,12 +85,22 @@ def observe_ordinary_defer(bot, details, now_ms):
     return True
 
 
+def _ordinary_pending_age_ms(bot, now_ms):
+    owner = getattr(bot, "_hsl_live", None)
+    task = getattr(owner, "_ordinary", None)
+    started = getattr(owner, "_ordinary_started_ms", None)
+    if task is not None and not task.done() and started is not None:
+        return max(0, now_ms - started)
+    return None
+
+
 def observe_ordinary_acceptance(bot, now_ms):
     """An accepted ordinary plan returned from reconciliation, possibly as a no-op."""
     first_plan = getattr(bot, "_console_ordinary_accepted_ms", None) is None
     bot._console_ordinary_accepted_ms = now_ms
     bot._console_ordinary_wait_started_ms = None
     bot._console_ordinary_last_defer = None
+    bot._console_ordinary_slow_reported = False
     episode = getattr(bot, "_console_ordinary_defer_episode", None)
     bot._console_ordinary_defer_episode = None
     if getattr(bot, "_console_ordinary_stalled", False):
@@ -118,8 +128,17 @@ def observe_ordinary_outer_cycle(bot, now_ms, *, accepted):
         return
     if now_ms - started < _ORDINARY_STALL_MS:
         return
-    bot._console_ordinary_stalled = True
     defer = getattr(bot, "_console_ordinary_last_defer", None) or {}
+    pending_age = _ordinary_pending_age_ms(bot, now_ms)
+    if pending_age is not None and not defer:
+        if not getattr(bot, "_console_ordinary_slow_reported", False):
+            logging.warning(
+                "[health] ordinary preparation still running | pending_age=%.1fs",
+                pending_age / 1000.0,
+            )
+            bot._console_ordinary_slow_reported = True
+        return
+    bot._console_ordinary_stalled = True
     logging.warning(
         "[health] ordinary planning stalled | no_accepted_plan=%.1fs "
         "last_defer_phase=%s reason=%s missing=%s",
@@ -209,11 +228,6 @@ def readiness_payload(bot, now_ms):
         latest_write = None
     last_ack = getattr(bot, "_console_last_order_ack_ms", None)
     completed = getattr(bot, '_console_last_cycle_completed_ms', None)
-    owner = getattr(bot, '_hsl_live', None)
-    ordinary = getattr(owner, '_ordinary', None)
-    ordinary_started = getattr(owner, '_ordinary_started_ms', None)
-    ordinary_pending_age = (max(0, now_ms - ordinary_started)
-        if ordinary is not None and not ordinary.done() and ordinary_started is not None else None)
     from live.ordinary_diagnostics import snapshot
     ordinary_observation = snapshot(bot, now_ms=now_ms)
     restricted = [row for row in ordinary_observation.get('scopes', [])
@@ -222,7 +236,7 @@ def readiness_payload(bot, now_ms):
                 trailing_wait_overflow_count=len({symbol for symbol, _ in blocked} - set(waits)),
                 trailing_wait_samples=details,
                 trailing_wait_max_ms=max((row['age_ms'] for row in details), default=None),
-                ordinary_pending_age_ms=ordinary_pending_age,
+                ordinary_pending_age_ms=_ordinary_pending_age_ms(bot, now_ms),
                 ordinary_plan_status=ordinary_observation['observation_status'],
                 ordinary_plan_age_ms=ordinary_observation.get('age_ms'),
                 ordinary_restricted_held_count=ordinary_observation.get('restricted_held_count'),

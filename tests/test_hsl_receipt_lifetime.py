@@ -229,7 +229,8 @@ async def test_discard_reason_is_bounded_and_diagnostic_failure_cannot_admit(sin
         change_receipt(bot, instance, "fill")
         return result
 
-    def observe(details):
+    def observe(details, *, ordinary_discard=False):
+        assert ordinary_discard
         observed.append(details)
         if sink_fails:
             raise OSError("unavailable diagnostic sink")

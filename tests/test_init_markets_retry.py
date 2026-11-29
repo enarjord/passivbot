@@ -682,6 +682,8 @@ async def test_bitget_protective_snapshot_checks_mode_after_routing(
         row = {
             "symbol": "BTCUSDT",
             "total": str(contracts),
+            "openPriceAvg": "100",
+            "holdSide": "long",
             "holdMode" if uta else "posMode": position_mode,
         }
         market = {

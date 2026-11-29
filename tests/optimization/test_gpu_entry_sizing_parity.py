@@ -733,3 +733,22 @@ kernel void compound_fallback_probe(constant float* values, constant float* meta
     # Neither proves a correction; physical float32 fallback remains approximate
     # (4347/1113/4536 ticks), not the Rust f64 result 4348/1112/4537.
     assert output.cpu().tolist() == [-1, 4347, -1, 1113, -1, 4536]
+
+
+@pytest.mark.parametrize("high,expected_fills", [(97.595, 1), (97.61, 2)])
+def test_recursive_close_grid_keeps_proven_decimal_tick(high, expected_fills):
+    inputs = _decimal_boundary_inputs("long", 1, price=97.33, balance=1000.0,
+                                      initial_pct=.1, qty_step=.001, factor=1.,
+                                      threshold=.5, low=97.33, high=97.33)
+    config, candles, _, _, _ = inputs
+    config["bot"]["long"]["strategy"]["trailing_martingale"]["close"].update(
+        threshold_base_fraction=.002671348, retracement_base_fraction=0.)
+    candles[5, 0, 0] = high
+    # 97.59000230084 rounds up to 97.60 on the venue grid. The first
+    # high only crosses the adjacent f32 tick, the second crosses both.
+    out, fills = _evaluate("long", inputs)
+    assert len(fills) == expected_fills
+    assert out["fill_count"].item() == expected_fills
+    if expected_fills == 2:
+        assert fills[-1][10] == 97.60
+        assert out["balance"].item() == pytest.approx(fills[-1][5], abs=.0001, rel=0)

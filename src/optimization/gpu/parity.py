@@ -90,6 +90,21 @@ def compare_metrics(
     return {"passed": passed, "metrics": rows}
 
 
+def _available(value):
+    return isinstance(value, Real) and not isinstance(value, bool) and not math.isnan(value)
+
+
+def singleton_limit_surface(metrics):
+    values = dict(metrics)
+    for name, value in metrics.items():
+        for reducer in ("mean", "min", "max", "median"):
+            values[f"{name}_{reducer}"] = value if _available(value) else math.nan
+        # Infinite singleton means/order statistics are defined, but their
+        # dispersion is unavailable. Missing/invalid inputs never become zero.
+        values[f"{name}_std"] = 0.0 if _available(value) and math.isfinite(value) else math.nan
+    return values
+
+
 def compare_limits(cpu, gpu, checks):
     """Apply canonical scalar/single-scenario limits, reporting feasibility flips.
 
@@ -100,20 +115,7 @@ def compare_limits(cpu, gpu, checks):
     from limit_utils import compute_limit_violation
     from metrics_schema import encode_metric_values
 
-    def available(value):
-        return isinstance(value, Real) and not isinstance(value, bool) and not math.isnan(value)
-
-    def surface(metrics):
-        values = dict(metrics)
-        for name, value in metrics.items():
-            for reducer in ("mean", "min", "max", "median"):
-                values[f"{name}_{reducer}"] = value if available(value) else math.nan
-            # Infinite singleton means/order statistics are defined, but their
-            # dispersion is unavailable. Missing/invalid inputs never become zero.
-            values[f"{name}_std"] = 0.0 if available(value) and math.isfinite(value) else math.nan
-        return values
-
-    references, observations = surface(cpu), surface(gpu)
+    references, observations = singleton_limit_surface(cpu), singleton_limit_surface(gpu)
     rows = []
     cpu_penalty = gpu_penalty = 0.0
     assessed = True
@@ -124,7 +126,7 @@ def compare_limits(cpu, gpu, checks):
         if check.get("scenario") is not None:
             row["status"] = "suite_required"
             assessed = False
-        elif not available(reference) or not available(observed):
+        elif not _available(reference) or not _available(observed):
             row["status"] = "unavailable"
             assessed = False
         else:

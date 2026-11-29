@@ -263,9 +263,10 @@ class CCXTBot(Passivbot):
             return normalized
 
         # 1. Exchange provides positionSide directly
-        pos_side = str(info.get("positionSide") or "").lower()
-        if pos_side in {"long", "short"}:
-            return pos_side
+        for key in ("positionSide", "posSide"):
+            pos_side = str(info.get(key) or "").lower()
+            if pos_side in {"long", "short"}:
+                return pos_side
 
         # 2. Derive from CCXT unified clientOrderId
         custom_id = (
@@ -1311,7 +1312,7 @@ class CCXTBot(Passivbot):
         Args:
             symbol: Trading pair symbol.
             since: Start timestamp in milliseconds.
-            limit: Maximum number of candles.
+            limit: Maximum number of candles per request.
 
         Returns:
             list: Sorted OHLCV candles by timestamp.
@@ -1339,13 +1340,20 @@ class CCXTBot(Passivbot):
         for _ in range(5):  # Max 5 paginated requests
             fetched = await self.cca.fetch_ohlcv(symbol, timeframe="1m", since=since, limit=n_limit)
             page_count += 1
-            if not fetched:
-                break
-            for candle in fetched:
-                all_candles[candle[0]] = candle
+            if not isinstance(fetched, list):
+                raise AuthoritativeSurfaceUnavailable("ohlcv", "invalid_page")
+            if fetched:
+                newest = max(candle[0] for candle in fetched)
+                if newest < since:
+                    raise AuthoritativeSurfaceUnavailable("ohlcv", "pagination_did_not_advance")
+                for candle in fetched:
+                    if candle[0] >= since:
+                        all_candles[candle[0]] = candle
+                since = newest + 60_000
             if len(fetched) < n_limit:
                 break
-            since = fetched[-1][0]
+        else:
+            raise AuthoritativeSurfaceUnavailable("ohlcv", "pagination_limit_exceeded")
 
         elapsed_ms = (time.time() - t0) * 1000
         logging.debug(

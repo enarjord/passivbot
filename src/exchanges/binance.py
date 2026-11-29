@@ -6,7 +6,7 @@ from passivbot import logging
 from passivbot_exceptions import FatalBotException
 
 import asyncio
-import random
+import math
 import re
 from ccxt.base.errors import MarginModeAlreadySet
 from utils import symbol_to_coin, ts_to_date, utc_ms
@@ -387,11 +387,9 @@ class BinanceBot(CCXTBot):
             if symbol in self.markets_dict:
                 bid = float(elm["bidPrice"])
                 ask = float(elm["askPrice"])
-                tickers[symbol] = {
-                    "bid": bid,
-                    "ask": ask,
-                    "last": random.choice([bid, ask]),
-                }
+                if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask > 0):
+                    continue
+                tickers[symbol] = {"bid": bid, "ask": ask, "last": 0.5 * bid + 0.5 * ask}
         return tickers
 
     async def fetch_pnls(
@@ -600,46 +598,42 @@ class BinanceBot(CCXTBot):
         return params
 
     async def update_exchange_config_by_symbols(self, symbols):
-        coros_to_call_lev, coros_to_call_margin_mode = {}, {}
         for symbol in symbols:
             margin_mode = self._get_margin_mode_for_symbol(symbol)
-            coros_to_call_margin_mode[symbol] = asyncio.create_task(
-                self.cca.set_margin_mode(margin_mode, symbol=symbol)
-            )
-            coros_to_call_lev[symbol] = asyncio.create_task(
-                self.cca.set_leverage(
-                    self._calc_leverage_for_symbol(symbol), symbol=symbol
-                )
-            )
-        for symbol in symbols:
+            leverage = self._calc_leverage_for_symbol(symbol)
             log_symbol = symbol_to_coin(symbol, verbose=False) or symbol
-            res = None
-            to_print = ""
             try:
-                res = await coros_to_call_lev[symbol]
-                to_print += f"leverage={format_exchange_config_response(res)} "
-            except Exception as e:
-                logging.error(
-                    "[config] %s leverage update failed | %s",
-                    log_symbol,
-                    self._format_exchange_config_error(e),
-                )
-            try:
-                res_margin = await coros_to_call_margin_mode[symbol]
-                to_print += f"margin={format_exchange_config_response(res_margin)}"
+                margin = await self.cca.set_margin_mode(margin_mode, symbol=symbol)
+                margin_result = format_exchange_config_response(margin)
             except MarginModeAlreadySet:
+                margin_result = "ok (unchanged)"
                 logging.debug(
                     "[config] %s margin mode unchanged | error_type=MarginModeAlreadySet",
                     log_symbol,
                 )
             except Exception as e:
                 logging.error(
-                    "[config] %s cross-margin update failed | %s",
+                    "[config] %s %s-margin update failed | %s",
+                    log_symbol,
+                    margin_mode,
+                    self._format_exchange_config_error(e),
+                )
+                raise
+            try:
+                response = await self.cca.set_leverage(leverage, symbol=symbol)
+            except Exception as e:
+                logging.error(
+                    "[config] %s leverage update failed | %s",
                     log_symbol,
                     self._format_exchange_config_error(e),
                 )
-            if to_print:
-                logging.info(f"{log_symbol}: {to_print}")
+                raise
+            logging.info(
+                "%s: leverage=%s margin=%s",
+                log_symbol,
+                format_exchange_config_response(response),
+                margin_result,
+            )
 
     async def _prepare_protective_account(self):
         current = await self.cca.fetch_position_mode()
