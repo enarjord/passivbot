@@ -6,6 +6,7 @@ import logging
 import math
 import socket
 import types
+from unittest.mock import AsyncMock
 
 import pytest
 import ccxt.pro as ccxt_pro
@@ -577,24 +578,20 @@ async def test_update_exchange_config_by_symbols_treats_missing_max_leverage_as_
 
 
 @pytest.mark.asyncio
-async def test_update_exchange_config_by_symbols_bounds_failure_logs(caplog):
-    class FailingCCA:
-        async def set_margin_mode(self, **_params):
-            raise RuntimeError("SECRET_MARGIN")
-
-        async def set_leverage(self, **_params):
-            raise ValueError("SECRET_LEVERAGE")
-
+@pytest.mark.parametrize("operation", ["set_margin_mode", "set_leverage"])
+async def test_update_exchange_config_by_symbols_bounds_failure_logs(caplog, operation):
     bot = make_bot()
-    bot.cca = FailingCCA()
     bot.max_leverage = {"BTC/USDT:USDT": 10}
     bot.config_get = lambda path, *, symbol=None: 5
+    error = RuntimeError("SECRET")
+    failing_method = AsyncMock(side_effect=error)
+    setattr(bot.cca, operation, failing_method)
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.WARNING), pytest.raises(RuntimeError) as failure:
         await bot.update_exchange_config_by_symbols(["BTC/USDT:USDT"])
 
-    assert "error_type=RuntimeError" in caplog.text
-    assert "error_type=ValueError" in caplog.text
+    assert failure.value is error
+    assert f"{operation} failed | error_type=RuntimeError" in caplog.text
     assert "SECRET" not in caplog.text
 
 

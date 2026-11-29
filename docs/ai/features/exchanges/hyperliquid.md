@@ -5,6 +5,23 @@ Venue-specific contract. Shared exchange rules, validation, and broker attributi
 in [the error contract](../../error_contract.md).
 
 
+## Fill replay
+
+The [fill events manager](../fill_events_manager.md#fill-refresh-replay-reuse) uses native
+execution boundaries and verified history coverage to reconstruct weighted entry prices.
+A raw flat opening can establish the basis of later additions on the same position side.
+
+## Authoritative positions and minimum order value
+
+Validate unified core and HIP-3 CCXT position rows before using exposure or unrealized PnL.
+Explicit zero-contract rows contribute their required finite unrealized PnL to the unified
+wallet calculation and are omitted from exposure. Held rows require positive finite contracts
+and entry price and an explicit long or short side. Duplicate positions for the same symbol
+and side make the snapshot unavailable.
+
+When Hyperliquid rejects an order for its $10 minimum value, update the cached minimum cost
+for subsequent plans and report the current submission as a failed create.
+
 ## Delayed sparse-tail candles
 
 Hyperliquid may initially omit a recent no-trade minute and later publish an

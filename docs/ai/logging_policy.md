@@ -282,12 +282,17 @@ restriction count, with one bounded effective-mode/cause example. Strategy close
 do not imply ordinary order permission. Pending confirmation epochs describe current waits;
 historical cancel-first outcomes retain their own age and cannot be displayed as active gates.
 
-The heartbeat also reports `ordinary_accepted_age`. The health observer logs a warning once when
-outer cycles keep completing for five minutes without an accepted ordinary plan, and one recovery
-when an accepted plan returns from reconciliation. Before a stall is declared, a gap of at least
-five minutes between outer cycle completions restarts the observation window. The warning includes
-the latest observed ordinary deferral classification when available. The alert and its age do not
-grant write permission or imply that an exchange order was due.
+The heartbeat also reports `ordinary_accepted_age`. After five minutes of continuing outer cycles
+without an accepted ordinary plan, a pending preparation with no observed defer gets one slow
+preparation warning with its pending age. A stall reports the last observed ordinary deferral when
+available. A later discard can trigger that warning while a replacement preparation is pending.
+Acceptance clears the episode, with one recovery line if a stall was reported. Before a stall is
+declared, a gap of at least five minutes between completions restarts the observation window.
+
+An [explicit ordinary discard](features/live_events/lifecycle_and_health.md#planning-snapshot-readiness)
+always submits its bounded structured deferral. Recurring staged readiness diagnostics keep the
+15-second same-key throttle. Ordinary delay notices, reminders, and console throttles retain
+their existing cadence.
 
 A prior GREEN/inactive HSL observation may expire immediately before an unchanged fresh observation
 replaces it. The producer marks only this proven replacement case; both events retain their durable

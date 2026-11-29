@@ -7,6 +7,20 @@ its own version heading. See [release status](docs/releases.md).
 
 - Value BTC collateral at the last completed quote for backtest fills, index coin HSL scopes, and align live and GPU cooldown rounding with Rust. Recursive GPU closes retain proven venue ticks. GPU parity checks now compare liquidation outcomes and optimizer benchmarks apply singleton limit reducers.
 
+- Fix OKX hedge-close attribution and keep failed leverage or margin setup retryable on Binance,
+  Bitget, OKX, and KuCoin while allowing eligible reduce-only closes. Recognize the OKX
+  Portfolio Margin cross-leverage restriction. Validate Bitget and Hyperliquid positions,
+  use Bitget's realized wallet balance, and include flat-position unrealized PnL in the
+  Hyperliquid unified wallet calculation. Reject incomplete KuCoin order or CCXT candle
+  pages, invalid KuCoin balances, and missing Bitunix fill quantities. Use Binance book
+  midpoints and report Hyperliquid minimum-cost rejections after adjusting the next plan.
+
+- Report the time since the last accepted ordinary plan and distinguish slow preparation from a
+  stall. Record each discarded ordinary attempt in diagnostics while keeping staged readiness
+  reminders throttled.
+
+- Preserve Hyperliquid’s weighted entry price across fills when verified history connects them to a flat opening. Lookback and gap repairs also update affected later cache days.
+
 - When Hyperliquid candidates exceed the create batch cap, prioritize admitted limit
   closes for confirmed uncovered positions after risk-critical orders. The realized-loss
   gate preserves native allocation ordering. Capacity events explain deferred ordinary closes.
@@ -576,10 +590,6 @@ its own version heading. See [release status](docs/releases.md).
   Keep unused log-range dimensions explicitly optional per branch and derive ordinary computation
   expiry from its consumed account and complete quote receipts under their respective freshness limits.
   Distinguish completed ordinary execution paths from skipped plans even when integer timing is zero.
-
-- Report how long it has been since the last accepted ordinary plan. Warn when outer cycles
-  keep completing for five minutes without ordinary reconciliation, with the last observed defer
-  phase and reason when available.
 
 - Add optional `--disabled-sides` and `--bot-layout` refactoring to `migrate-config-v9`
   and `clean-config`, allowing dormant profiles to be retained or omitted and directional
