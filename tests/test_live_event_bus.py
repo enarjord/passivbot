@@ -759,7 +759,6 @@ def test_route_table_keeps_data_events_off_console_by_default():
         EventTypes.CACHE_WARMUP_DECISION,
         EventTypes.EXCHANGE_CONFIG_REFRESH,
         EventTypes.WEBSOCKET_RECONNECT,
-        EventTypes.FILLS_REFRESH_SUMMARY,
         EventTypes.PLANNING_DEFER_SUMMARY,
         EventTypes.HSL_RAW_RED_PENDING,
         EventTypes.HSL_RED_TRIGGERED,
@@ -3522,7 +3521,7 @@ def test_console_format_summarizes_periodic_health():
     )
 
     assert format_console_event(event) == (
-        "[health] last_accepted_plan=? last_order_ack=? pos=2L/1S "
+        "[health] last_accepted_plan=? last_order_ack=? pos=2L/1S ws_reconn=2 rl=3 loop=1.2s "
         "execution_errors_1h=1/10 event_drop=2 sink_err=1"
     )
 
@@ -3557,7 +3556,7 @@ def test_console_health_keeps_cumulative_activity_in_durable_event():
     )
 
     assert format_console_event(event) == (
-        "[health] last_accepted_plan=? last_order_ack=? pos=0L/0S"
+        "[health] last_accepted_plan=? last_order_ack=? pos=0L/0S loop=39.5s"
     )
 
 
@@ -3593,7 +3592,7 @@ def test_console_format_periodic_health_compacts_representative_longest_payload(
     rendered = format_console_event(event)
 
     assert rendered == (
-        "[health] last_accepted_plan=? last_order_ack=? pos=0L/0S "
+        "[health] last_accepted_plan=? last_order_ack=? pos=0L/0S ws_reconn=4 rl=5 loop=39.5s summary_late=2.3s "
         "slow=maintenance:5.0s,account:3.0s,market:1.0s"
     )
     from live.event_bus import split_health_console
@@ -4573,3 +4572,27 @@ def test_authoritative_duration_is_numeric_only_and_context_scoped():
     for value in ('secret', {'secret': 'value'}, True, -1, 10**1000, float('inf'), float('nan')):
         assert redact_payload({'timings_ms': {'authoritative': value}})['timings_ms']['authoritative'] == REDACTED
         assert LiveEvent(EventTypes.CYCLE_COMPLETED, data={'timings_ms': {'authoritative': value}}).data['timings_ms']['authoritative'] == REDACTED
+
+
+def test_slow_fill_refresh_console_threshold_and_throttle():
+    console = ListEventSink()
+    structured = ListEventSink()
+    pipeline = LiveEventPipeline(structured_sinks=[structured], console_sink=console)
+    for stamp, elapsed in ((1, 9999), (2, 10000), (3, 20000), (900002, 10000)):
+        pipeline.emit(LiveEvent(EventTypes.FILLS_REFRESH_SUMMARY, ts_ms=stamp,
+                                level="warning", data={"elapsed_ms": elapsed}))
+    assert pipeline.close(timeout=2)
+    assert [event.ts_ms for event in console.events] == [2, 900002]
+    assert len(structured.events) == 4
+
+
+def test_realized_close_warning_throttle_preserves_other_skip_reasons():
+    console = ListEventSink()
+    pipeline = LiveEventPipeline(console_sink=console)
+    for stamp, reason in ((1, ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED),
+                          (2, ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED),
+                          (3, ReasonCodes.STATE_CHANGE_DETECTED)):
+        pipeline.emit(LiveEvent(EventTypes.EXECUTION_CREATE_SKIPPED, reason_code=reason,
+                                ts_ms=stamp, level="warning"))
+    assert pipeline.close(timeout=2)
+    assert [event.ts_ms for event in console.events] == [1, 3]

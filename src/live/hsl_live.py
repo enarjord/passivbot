@@ -2071,8 +2071,14 @@ class Owner:
                 self._retired_ordinary_receipts.add(completed_receipts)
             self._running = was_running
             self._cycle_running = False
-            for wave in reports:
-                self.report(wave)
+            # Keep expired samples until the newest queued observation is projected.
+            self.bot._hsl_pending_diagnostic_samples = []
+            try:
+                for wave in reports:
+                    self.report(wave)
+            finally:
+                from live.hsl_diagnostics import flush_pending_samples
+                run_diagnostic_step("flush queued HSL status", lambda: flush_pending_samples(self.bot))
             if (
                 history_after_ordinary
                 and (completed_cycle or recoverable_io_failure)

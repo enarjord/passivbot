@@ -1419,7 +1419,7 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.EXECUTION_CONFIRMATION_REQUESTED: EventRoute(console=False),
     EventTypes.EXECUTION_CONFIRMATION_SATISFIED: EventRoute(console=True, text=True),
     EventTypes.EXECUTION_CONFIRMATION_TIMEOUT: EventRoute(console=True, text=True),
-    EventTypes.FILLS_REFRESH_SUMMARY: EventRoute(console=False, text=False),
+    EventTypes.FILLS_REFRESH_SUMMARY: EventRoute(console=True, text=False, throttle_interval_ms=900_000),
     EventTypes.FILL_INGESTED: EventRoute(console=True, text=True),
     EventTypes.FILLS_INGESTED_SUMMARY: EventRoute(console=True, text=True),
     EventTypes.FILL_POSITION_OPEN_BOUNDARY_RECOVERY_USED: EventRoute(
@@ -1658,11 +1658,23 @@ def _console_order_wave_summary(event: LiveEvent) -> list[str]:
         value = _data_int(data, key)
         if value:
             parts.append(f"{key}={value}")
+    counts = data.get("filter_counts")
+    if isinstance(counts, Mapping):
+        for reason, label in (
+            (ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED, "rcad"),
+            (ReasonCodes.BATCH_CAPACITY, "batch_cap"),
+            (ReasonCodes.ACCOUNT_CANCEL_FIRST_BARRIER, "cancel_first"),
+            (ReasonCodes.STATE_CHANGE_DETECTED, "state_chg"),
+            (ReasonCodes.WRITE_CONFIRMATION_PENDING, "write_confirm"),
+        ):
+            count = _data_int(counts, reason)
+            if count:
+                parts.append(f"{label}={count}")
     elapsed = _data_int(data, "elapsed_ms")
     if elapsed is not None:
         parts.append(f"elapsed={elapsed}ms")
     symbols = _compact_csv(data.get("symbols"), limit=2)
-    if symbols and len(" ".join(parts)) + len(symbols) <= 105:
+    if symbols and len(" ".join(parts)) + len(symbols) <= 220:
         parts.append(f"symbols={symbols}")
     return parts
 
@@ -2450,6 +2462,23 @@ def format_periodic_health_summary(data: Mapping[str, Any]) -> str:
         f"last_order_ack={ack_age / 1000.:.1f}s" if ack_age is not None else "last_order_ack=?",
         f"pos={long_count or 0}L/{short_count or 0}S",
     ]
+    for key, label in (("open_order_count", "orders"), ("ws_reconnects", "ws_reconn"), ("rate_limits", "rl")):
+        value = _data_int(data, key)
+        if value or (value == 0 and label == "orders"):
+            parts.append(f"{label}={value}")
+    for key, label, minimum in (
+        ("last_loop_duration_ms", "loop", 0), ("account_age_ms", "acct_age", 0),
+        ("health_summary_lag_ms", "summary_late", 1000), ("event_queue_wait_ms_max", "ev_stall", 1000),
+    ):
+        value = _data_int(data, key)
+        if value is not None and value >= minimum:
+            parts.append(f"{label}={value / 1000:.1f}s")
+        elif key == "account_age_ms" and key in data and value is None:
+            parts.append("acct_age=?")
+    if data.get("ordinary_plan_status") == "stale":
+        parts.append("plan=stale")
+    if "equity" in data and data["equity"] is None:
+        parts.append("equity=unavail")
     coverage = data.get("close_coverage")
     if isinstance(coverage, Mapping):
         parts.append(
@@ -2777,6 +2806,8 @@ def _console_data_summary(event: LiveEvent) -> list[str]:
         ]
     if event.event_type == EventTypes.BOT_STARTUP_TIMING:
         return _console_startup_timing_summary(event)
+    if event.event_type == EventTypes.FILLS_REFRESH_SUMMARY:
+        return [f"elapsed={(_data_int(event.data, 'elapsed_ms') or 0) / 1000:.1f}s"]
     if event.event_type == EventTypes.ORDER_WAVE_COMPLETED:
         return _console_order_wave_summary(event)
     if event.event_type == EventTypes.OPEN_ORDERS_SNAPSHOT_DELTA:
@@ -2841,6 +2872,8 @@ def _operator_sink_event_visible(event: LiveEvent) -> bool:
     data = event.data if isinstance(event.data, Mapping) else {}
     if data.get("operator_visible") is False:
         return False
+    if event.event_type == EventTypes.FILLS_REFRESH_SUMMARY:
+        return (_data_int(data, "elapsed_ms") or 0) >= 10_000
     if event.event_type == EventTypes.STATE_REFRESH_TIMING:
         return (
             data.get("summary") is True or _state_refresh_timing_wall_ms(data) >= 10_000
@@ -3665,14 +3698,21 @@ class ConsoleSummarySink:
                 emit,
                 reminder_seconds=(
                     300.0
-                    if event.status == "degraded" or key in self._replaced_hsl
+                    if event.status == "degraded"
                     else None
                 ),
             )
             if written is not None:
                 self._replaced_hsl.pop(key, None)
             return written
-        if (
+        counts = event.data.get("filter_counts")
+        cancel_first_only = (
+            event.event_type == EventTypes.ORDER_WAVE_COMPLETED
+            and isinstance(counts, Mapping)
+            and counts == {ReasonCodes.ACCOUNT_CANCEL_FIRST_BARRIER: event.data.get("deferred_create")}
+            and not any(event.data.get(key) for key in ("create_posted", "cancel_posted", "skipped_create", "skipped_cancel"))
+        )
+        if cancel_first_only or (
             event.event_type == EventTypes.STATE_REFRESH_TIMING
             and event.data.get("summary") is True
         ):
@@ -4530,6 +4570,8 @@ class LiveEventPipeline:
         self, sink_name: str, event: LiveEvent, route: EventRoute
     ) -> bool:
         interval_ms = int(route.throttle_interval_ms or 0)
+        if event.event_type == EventTypes.EXECUTION_CREATE_SKIPPED and event.reason_code == ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED:
+            interval_ms = 900_000
         if interval_ms <= 0 or (
             event.event_type == EventTypes.FORAGER_SELECTION and event.level == "warning"
         ):

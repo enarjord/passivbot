@@ -263,10 +263,12 @@ tracebacks. See `features/equity_hard_stop_loss.md` for the episode and terminal
 
 ## Console Health And Refresh Boundaries
 
+Fill refreshes lasting at least 10 seconds and close submissions deferred by realized-close admission each warn at most once per 15 minutes. Order-wave summaries include bounded filter counts and symbol samples.
+
 The periodic heartbeat reports current open orders, last-loop duration, account observation age,
 and held close coverage (resting, waiting on a proven native trailing diagnostic, blocked, or
 unknown). A zero order count never implies either waiting or failure. Account age is unknown while
-required observations or confirmations are missing. Summary scheduling lateness is labelled
+required observations or confirmations are missing. Summary scheduling lateness of at least one second is labelled
 `summary_late`; reconnect/rate-limit counts are process totals. `execution_errors_1h`
 counts only failures charged to the execution restart budget; `async_errors_total` separately
 counts asyncio background failures without changing that budget. Asyncio diagnostics use the
@@ -296,8 +298,7 @@ their existing cadence.
 
 A prior GREEN/inactive HSL observation may expire immediately before an unchanged fresh observation
 replaces it. The producer marks only this proven replacement case; both events retain their durable
-severity and freshness. Its console projection uses DEBUG and a bounded five-minute aggregate of
-replacement count and maximum prior-sample age. This age is not an outage duration. Current stale
+severity and freshness. Its console projection uses DEBUG for replaced samples and retains a bounded count and maximum sample age until the next visible transition. This age is not an outage duration. Current stale
 observations, RED, unavailable scopes and changed semantic state remain immediate. Estimation
 provenance is labelled separately from freshness reasons. No trading authority uses these fields.
 

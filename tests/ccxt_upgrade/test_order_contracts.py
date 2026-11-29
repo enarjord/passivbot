@@ -925,7 +925,12 @@ def test_gateio_order_params_use_client_order_id_for_ccxt_text_prefix():
     assert params["reduce_only"] is False
     assert params["timeInForce"] == "poc"
 
+    from live.event_emitters import _event_client_order_id
+
+    bot.exchange = "gateio"
     gateio_text = "t-" + params["clientOrderId"]
+    assert _event_client_order_id(bot, {"custom_id": params["clientOrderId"]}) == gateio_text
+    assert _event_client_order_id(bot, {"info": {"text": gateio_text}}) == gateio_text
     assert custom_id_has_explicit_passivbot_marker(gateio_text)
     assert custom_id_to_snake(gateio_text) == "entry_grid_normal_long"
 

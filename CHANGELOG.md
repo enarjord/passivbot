@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Live console summaries show delayed fill refreshes, deferred close submissions and heartbeat anomalies. Routine order and startup diagnostics are quieter, and fill telemetry includes available exchange order IDs.
+
 - Prioritize uncovered position closes during ordinary execution and preserve reduce-only orders when venue order caps bind. Keep postponed cancels behind account confirmation when a priority create may have placed or filled an order. Reuse prepared market inputs across compatible account updates.
 - Tighten fill-history coverage checks and preserve individual Bybit executions and their first-ingestion provenance for risk accounting.
   Retry OKX rate limits per page and reject contradictory KuCoin reduce-only cache evidence.

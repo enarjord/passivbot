@@ -230,9 +230,11 @@ def _matches_attempt(attempt, order):
     )
 
 
-def _fill_exchange_order_ids(fill):
+def fill_exchange_order_ids(fill):
     # A trade's id is its execution identity, separate from its order identity.
     for source in getattr(fill, "raw", ()) or ():
+        if not isinstance(source, dict):
+            continue
         data = source.get("data") or {}
         if not isinstance(data, dict):
             continue
@@ -451,7 +453,7 @@ def _reservations(bot, allocation):
         client_id = reconciler.canonical_passivbot_custom_id(fill.client_order_id)
         key = (fill.symbol, client_id)
         if attempts_by_order_id and (not client_id or key in attempts):
-            order_ids = set(_fill_exchange_order_ids(fill))
+            order_ids = set(fill_exchange_order_ids(fill))
             if not client_id and len(order_ids) == 1:
                 key = attempts_by_order_id.get((fill.symbol, next(iter(order_ids))))
             elif key in attempts and attempts[key].exchange_id and order_ids:

@@ -4504,6 +4504,7 @@ def test_log_new_fill_events_emits_fill_ingested_event():
     source_derived_fill_id = "+".join(source_ids)
     event = SimpleNamespace(
         id=source_derived_fill_id,
+        raw=[{"data": {"order": "order-a"}}],
         timestamp=1_782_271_234_000,
         symbol="ETH/USDT:USDT",
         side="sell",
@@ -4528,6 +4529,7 @@ def test_log_new_fill_events_emits_fill_ingested_event():
     assert bot._live_event_pipeline.flush(timeout=2.0) is True
     live_event = sink.events[-1]
     assert live_event.event_type == EventTypes.FILL_INGESTED
+    assert live_event.order_id == "order-a"
     assert live_event.cycle_id == "cy_21"
     assert live_event.symbol == "ETH/USDT:USDT"
     assert live_event.pside == "long"
@@ -5183,7 +5185,7 @@ async def test_execute_orders_parent_records_order_opened_event(monkeypatch):
             return None
 
         async def execute_orders(self, orders):
-            assert self.candidate_summary[1] == "create candidate"
+            assert not hasattr(self, "candidate_summary")
             assert self._health_orders_placed == 0  # no acknowledgement yet
             context = self._execution_connector_call_context
             assert context["action"] == "create"
@@ -5222,6 +5224,7 @@ async def test_execute_orders_parent_records_order_opened_event(monkeypatch):
 
     assert len(res) == 1
     assert bot._execution_connector_call_context is None
+    assert bot.candidate_summary == ({order["symbol"]: [order]}, "create candidate")
     assert bot._health_orders_placed == 1
     assert bot.monitor_publisher.events[-1]["kind"] == "order.opened"
     assert bot.monitor_publisher.events[-1]["symbol"] == "BTC/USDT:USDT"

@@ -1034,8 +1034,9 @@ def test_raw_pending_changes_emit_status_without_changing_green_permission(obser
     native["decision"].update(
         action="normal", red_at=None, flat_at=None, signal_raw_fraction=0.02, signal_ema_fraction=0.02
     )
-    decision = replace(wave.decisions[0], action="normal", payload=json.dumps(native))
+    decision = replace(wave.decisions[0], action="normal", reasons=("snapshot_skew",), payload=json.dumps(native))
     owner.report(replace(wave, decisions=(decision,)))
+    assert events[-1][1]["status"] == "succeeded"
     count = len(events)
     native["decision"].update(signal_raw_fraction=0.1, signal_ema_fraction=0.02)
     pending = replace(decision, payload=json.dumps(native))
@@ -1080,3 +1081,20 @@ def test_pending_scope_is_prioritized_before_estimated_green_samples(observed):
     assert data["action_counts"] == {"normal": 11}
     assert data["scopes"][0]["symbol"] == "Z/USDT:USDT"
     assert data["omitted_scopes"] == 8
+
+
+def test_queued_expired_wave_superseded_by_current_equivalent(observed, monkeypatch):
+    import utils
+
+    bot, owner, wave, events = observed(flat=True)
+    now = NOW + 20_000
+    monkeypatch.setattr(utils, "utc_ms", lambda: now)
+    for surface in ("balance", "positions", "open_orders"):
+        bot.freshness_ledger.stamp(surface, now_ms=now)
+    events.clear()
+    bot._hsl_pending_diagnostic_samples = []
+    owner.report(wave)
+    owner.report(replace(wave, captured_ms=now, position_observed_ms=now, mark_observed_ms=(now,)))
+    diagnostics.flush_pending_samples(bot)
+    assert [row[1]["data"]["observation_status"] for row in events] == ["stale", "current"]
+    assert events[0][1]["data"]["console_replaced_observation"]

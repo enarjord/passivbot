@@ -7350,7 +7350,7 @@ class Passivbot:
     def _log_market_execution_notice(
         self, order, *, context: str | None = None
     ) -> None:
-        """Flag market orders selected before final connector admission."""
+        """Flag market order attempts after connector admission."""
 
         def _fmt(val):
             try:
@@ -10278,7 +10278,7 @@ class Passivbot:
                 "data_packet.updated",
                 ("diagnostic", "data_packet", surface),
                 packet.to_dict(),
-                ts_ms=packet.response_received_ts_ms or utc_ms(),
+                ts_ms=utc_ms(),
             ),
         )
 
@@ -11160,6 +11160,9 @@ class Passivbot:
             }
         )
         status_set = set(statuses)
+        if getattr(self, "exchange", None) == "weex":
+            aliases = {"pending": "open", "canceling": "canceled"}
+            status_set = {aliases.get(status, status) for status in statuses}
         if status_set == {"closed"}:
             cause = "fill_hint"
         elif status_set and status_set <= {"canceled", "cancelled"}:
@@ -11201,6 +11204,11 @@ class Passivbot:
             if order.get("_pb_order_update_requires_authoritative_refresh") is True:
                 return False
             status = str(order.get("status") or "").lower()
+            if getattr(self, "exchange", None) == "weex" and status in {"pending", "canceling"}:
+                if cancel_wave is not None or not ws_presentation_self_echo(self, [order]):
+                    return False
+                recognized += 1
+                continue
             if status == "open":
                 if cancel_wave is not None or not self.order_matches_recent_execution(order):
                     return False
@@ -11232,7 +11240,14 @@ class Passivbot:
                     if isinstance(order, dict) and order.get("symbol")
                 }
             )
-            if not self._ws_order_update_is_self_echo(upd_list):
+            # Provisional venue states are useful console hints. They still require
+            # the authoritative refresh that resolves the final order state.
+            provisional = getattr(self, "exchange", None) == "weex" and any(
+                isinstance(order, dict) and str(order.get("status", "")).lower() in {"pending", "canceling"}
+                for order in upd_list
+            )
+            self_echo = self._ws_order_update_is_self_echo(upd_list)
+            if provisional or not self_echo:
                 _log_key, _log_msg, _cause = self._summarize_order_update_batch(
                     upd_list
                 )
@@ -11242,8 +11257,8 @@ class Passivbot:
                     getattr(self, "_ws_order_update_last_log_ts", 0.0) or 0.0
                 )
                 if _log_key != last_log_key or now - last_log_ts >= 5.0:
-                    presentation_echo = ws_presentation_self_echo(self, upd_list)
-                    routine_hint = _cause in {"open_hint", "cancel_hint", "replace_hint"}
+                    presentation_echo = self_echo or ws_presentation_self_echo(self, upd_list)
+                    routine_hint = not provisional and _cause in {"open_hint", "cancel_hint", "replace_hint"}
                     (logging.debug if presentation_echo or routine_hint else logging.info)(_log_msg)
                     self._ws_order_update_last_log_key = _log_key
                     self._ws_order_update_last_log_ts = now
@@ -15535,7 +15550,7 @@ class Passivbot:
         def required_ema_log_level(symbol: str) -> int:
             return (
                 logging.DEBUG
-                if candidate_only_forager_symbol(symbol)
+                if required_ema_can_mark_nontradable(symbol)
                 else logging.WARNING
             )
 
