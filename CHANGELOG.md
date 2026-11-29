@@ -5,6 +5,14 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Fix OKX hedge-close attribution and keep failed leverage or margin setup retryable on Binance,
+  Bitget, OKX, and KuCoin while allowing eligible reduce-only closes. Recognize the OKX
+  Portfolio Margin cross-leverage restriction. Validate Bitget and Hyperliquid positions,
+  use Bitget's realized wallet balance, and include flat-position unrealized PnL in the
+  Hyperliquid unified wallet calculation. Reject incomplete KuCoin order or CCXT candle
+  pages, invalid KuCoin balances, and missing Bitunix fill quantities. Use Binance book
+  midpoints and report Hyperliquid minimum-cost rejections after adjusting the next plan.
+
 - Report the time since the last accepted ordinary plan and distinguish slow preparation from a
   stall. Record each discarded ordinary attempt in diagnostics while keeping staged readiness
   reminders throttled.

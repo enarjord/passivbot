@@ -4,6 +4,15 @@ Venue-specific contract. Shared exchange rules, validation, and broker attributi
 [exchange integrations](../exchange_integrations.md); trading-critical failure semantics live
 in [the error contract](../../error_contract.md).
 
+## USD-M book quotes and symbol setup
+
+Use the midpoint of the finite positive bid and ask from the book-ticker endpoint as the
+reference price. A row without two valid endpoints does not supply a book reference price.
+
+Apply the requested margin mode before setting leverage. Accept CCXT's explicit
+`MarginModeAlreadySet` outcome and propagate other margin-mode and leverage failures so
+the symbol remains eligible for configuration retry.
+
 ## Portfolio Margin
 
 `account_type=portfolio_margin` (or `pm`) selects the Binance PM adapter while

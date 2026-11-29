@@ -9722,7 +9722,7 @@ class Passivbot:
 
     def _order_requires_exchange_config_before_create(self, order: dict) -> bool:
         """Return whether this creation requires successful per-symbol setup."""
-        return True
+        return order.get("reduce_only") is not True
 
     def _pending_exchange_config_consumes_error_budget(
         self, blocked_orders: list[dict]
