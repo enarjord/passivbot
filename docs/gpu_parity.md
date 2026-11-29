@@ -22,7 +22,9 @@ slippage and venue steps before replay inputs become f32. The prepared SELL/BUY 
 must be unique positive int32 values for active cells; unsupported prices fail before
 replay. This avoids choosing an adjacent tick solely because a slipped price was already
 rounded to f32. Replay state and decoded physical prices still use the declared GPU
-precision, and comparisons retain their metric tolerances and independent feasibility checks.
+precision. Passing requires matching explicit CPU and GPU liquidation flags, metric
+agreement under the requested tolerances, and matching assessed feasibility. The
+report includes both liquidation flags even when diagnostics are disabled.
 
 GPU replay requires a real completed-hour EMA basis before the first planning boundary
 of an active policy that configures hourly volatility inputs. This dataset capability

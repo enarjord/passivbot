@@ -48,9 +48,8 @@ Current health-gate task:
 Required parity command:
 
 ```bash
-VIRTUAL_ENV=/Users/eiriknarjord/repos/passivbot-4/venv \
-PATH=/Users/eiriknarjord/repos/passivbot-4/venv/bin:$PATH \
-passivbot backtest configs/refactor_test.json
+source venv/bin/activate
+passivbot backtest path/to/benchmark-config.json
 ```
 
 Legacy frozen baseline artifact:
@@ -104,7 +103,7 @@ Comparison rule after every behavior-affecting pass:
 
 1. Run targeted tests for the touched area.
 2. Rebuild the Rust extension if Rust changed.
-3. Re-run `passivbot backtest configs/refactor_test.json`.
+3. Re-run `passivbot backtest path/to/benchmark-config.json`.
 4. Compare `analysis.json` and `fills.csv` to the current accepted post-merge baseline.
 5. If any discrepancy appears, stop and identify the first behavioral divergence before proceeding.
 6. If the divergence reveals a pre-existing bug, decide explicitly which behavior is correct, fix
@@ -272,7 +271,7 @@ Verification:
 - config pipeline tests
 - strategy spec tests
 - orchestrator JSON API tests
-- parity backtest against `configs/refactor_test.json`
+- parity backtest against `path/to/benchmark-config.json`
 
 ### Pass 2: Fix Strategy-Specific Order Tags
 

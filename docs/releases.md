@@ -1,7 +1,7 @@
 # Releases and development versions
 
-The latest tagged release is **[v8.1.0](https://github.com/enarjord/passivbot/releases/tag/v8.1.0)**,
-published on 2026-08-10. The [release notes](release_notes_v8.1.0.md) describe that tag.
+The latest tagged v8 release is **[v8.2.0](https://github.com/enarjord/passivbot/releases/tag/v8.2.0)**,
+published on 2026-11-29. The [release notes](release_notes_v8.2.0.md) describe that tag.
 
 Development branches contain subsequent changes and can differ in config compatibility. Read
 `CHANGELOG.md` under **Unreleased** at the revision you intend to install. The v9 development
@@ -10,7 +10,7 @@ alongside `passivbot --version` when comparing development checkouts.
 
 | Version surface | Meaning |
 |---|---|
-| Release tag, such as `v8.1.0` | A fixed published revision with release notes |
+| Release tag, such as `v8.2.0` | A fixed published revision with release notes |
 | Package version (`passivbot --version`) | The package's declared version; record the Git commit too when using `master` |
 | `config_version` | Config schema compatibility, independent of the package/release number |
 
@@ -32,7 +32,7 @@ migration, validation, and rollback checklist.
 ### v8 rollback reference
 
 The v8 `master` revision integrated into this candidate is
-[commit `15d6404f3`](https://github.com/enarjord/passivbot/tree/15d6404f33bd5623d46a46e04ea694188ea7acea).
+[v8.2.0 (`d409dfe46e`)](https://github.com/enarjord/passivbot/tree/d409dfe46e89f009d6eef0d080ce0ceb60cf5685).
 For an individual installation, retain the exact commit or tag that ran it together with its
 matching configuration, native extension, environment, and launch command.
 
@@ -53,7 +53,7 @@ select the tag before installing dependencies.
 ```bash
 git clone https://github.com/enarjord/passivbot.git
 cd passivbot
-git switch --detach v8.1.0
+git switch --detach v8.2.0
 ```
 
 Then follow [Installation](installation.md), using the guide and examples at that revision.
@@ -72,6 +72,7 @@ Review status output before sharing it; include only relevant public code change
 
 ## Release history
 
+- [v8.2.0 — 2026-11-29](release_notes_v8.2.0.md)
 - [v8.1.0 — 2026-08-10](release_notes_v8.1.0.md)
 - [v8.0.0 — 2026-07-14](release_notes_v8.0.0.md), including the v7 upgrade boundary
 - [Complete changelog](https://github.com/enarjord/passivbot/blob/master/CHANGELOG.md)

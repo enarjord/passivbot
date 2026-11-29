@@ -1391,7 +1391,7 @@ async def execute_order_plan(
                     order_wave["skipped_create"] += max(
                         0, before_config_filter - len(to_create_mod)
                     )
-        elif to_create_mod:
+        elif to_create_mod and not configure_creations:
             logging.info(
                 "[risk] executing protective order plan without exchange config sync | symbols=%s orders=%d",
                 passivbot_cls._log_symbols(
