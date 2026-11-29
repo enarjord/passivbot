@@ -807,9 +807,23 @@ def _create_response_statuses(result: dict) -> tuple[str, str]:
     info_status = ""
     if isinstance(info, dict):
         info_status = str(
-            info.get("status") or info.get("ordStatus") or info.get("state") or ""
+            info.get("status") or info.get("state") or info.get("ordStatus") or info.get("orderStatus") or ""
         ).lower()
     return status, info_status
+
+
+def definitive_create_rejection(result):
+    from ccxt.base.errors import ExchangeError, InsufficientFunds, InvalidOrder
+
+    if isinstance(result, dict):
+        status, raw_status = _create_response_statuses(result)
+        return (status or raw_status).strip() in {"rejected", "failed", "expired", "canceled", "cancelled"}
+    if isinstance(result, (InvalidOrder, InsufficientFunds)):
+        return True
+    return type(result) is ExchangeError and any(
+        phrase in str(result).lower()
+        for phrase in ("too many open orders", "open order limit", "open order cap")
+    )
 
 
 def _create_rejection_reason(result) -> str:
@@ -1502,63 +1516,64 @@ async def execute_order_plan(
                     "[order] account state changed after planning; skipped %d creates until refresh and replanning",
                     len(blocked),
                 )
-        release_cancels = not to_create_mod
-        if to_create_mod:
-            for order in to_create_mod:
-                order["_planned_account_invalidation_generation"] = planned_generation
-                order["_dedicated_protective_market_panic"] = (
-                    _is_dedicated_protective_market_panic(
-                        bot, order, configure_creations=configure_creations
-                    )
-                )
-            res = None
-            try:
-                create_started_ms = _utc_ms()
-                bot._order_wave_in_progress = order_wave
-                create_wave = None
-                try:
-                    if may_create_wave and len(to_create_mod) >= 2:
-                        create_wave = hsl_live.bind_ordinary_create_wave(
-                            bot, to_create_mod, snapshot
+        with hsl_live.priority_confirmation_scope(bot, postponed_cancels, to_create_mod):
+            release_cancels = not to_create_mod
+            if to_create_mod:
+                for order in to_create_mod:
+                    order["_planned_account_invalidation_generation"] = planned_generation
+                    order["_dedicated_protective_market_panic"] = (
+                        _is_dedicated_protective_market_panic(
+                            bot, order, configure_creations=configure_creations
                         )
-                        if create_wave is not None:
-                            bot._hsl_live._ordinary_create_wave = create_wave
-                    res = await bot.execute_orders_parent(to_create_mod)
-                    release_cancels = isinstance(res, _AllCreatesDeferredOrRejected)
-                finally:
-                    try:
-                        if create_wave is not None:
-                            bot._hsl_live._ordinary_create_wave = None
-                            create_wave.confirm(bot)
-                    finally:
-                        bot._order_wave_in_progress = None
-                if order_wave is not None:
-                    order_wave["create_ms"] = int(max(0, _utc_ms() - create_started_ms))
-                    order_wave["create_posted"] = len(res or [])
-            except (RestartBotException, FatalBotException):
-                raise
-            except Exception as exc:
-                if not _live_event_console_available(bot, passivbot_cls):
-                    logging.error(
-                        "[order] create batch raised before completion | count=%d error_type=%s",
-                        len(to_create_mod),
-                        bounded_exception_type(exc),
                     )
+                res = None
+                try:
+                    create_started_ms = _utc_ms()
+                    bot._order_wave_in_progress = order_wave
+                    create_wave = None
+                    try:
+                        if may_create_wave and len(to_create_mod) >= 2:
+                            create_wave = hsl_live.bind_ordinary_create_wave(
+                                bot, to_create_mod, snapshot
+                            )
+                            if create_wave is not None:
+                                bot._hsl_live._ordinary_create_wave = create_wave
+                        res = await bot.execute_orders_parent(to_create_mod)
+                        release_cancels = isinstance(res, _AllCreatesDeferredOrRejected)
+                    finally:
+                        try:
+                            if create_wave is not None:
+                                bot._hsl_live._ordinary_create_wave = None
+                                create_wave.confirm(bot)
+                        finally:
+                            bot._order_wave_in_progress = None
+                    if order_wave is not None:
+                        order_wave["create_ms"] = int(max(0, _utc_ms() - create_started_ms))
+                        order_wave["create_posted"] = len(res or [])
+                except (RestartBotException, FatalBotException):
+                    raise
+                except Exception as exc:
+                    if not _live_event_console_available(bot, passivbot_cls):
+                        logging.error(
+                            "[order] create batch raised before completion | count=%d error_type=%s",
+                            len(to_create_mod),
+                            bounded_exception_type(exc),
+                        )
+                    await bot.restart_bot_on_too_many_errors()
+                if postponed_cancels and not release_cancels and not res:
+                    _request_authoritative_confirmation(
+                        bot, passivbot_cls, {"open_orders", "positions", "fills", "balance"}
+                    )
+            if pending_config_error_budget:
                 await bot.restart_bot_on_too_many_errors()
-            if postponed_cancels and not release_cancels and not res:
-                _request_authoritative_confirmation(
-                    bot, passivbot_cls, {"open_orders", "positions", "fills", "balance"}
-                )
-        if pending_config_error_budget:
-            await bot.restart_bot_on_too_many_errors()
-        if (
-            postponed_cancels and release_cancels
-            and planned_generation == int(getattr(bot, "_account_invalidation_generation", 0) or 0)
-            and not bot.state_change_detected_by_symbol
-            and not passivbot_cls._shutdown_requested(bot)
-        ):
-            to_cancel = postponed_cancels
-            await execute_cancels()
+            if (
+                postponed_cancels and release_cancels
+                and planned_generation == int(getattr(bot, "_account_invalidation_generation", 0) or 0)
+                and not bot.state_change_detected_by_symbol
+                and not passivbot_cls._shutdown_requested(bot)
+            ):
+                to_cancel = postponed_cancels
+                await execute_cancels()
         if prioritize_panic:
             await execute_cancels()
     _emit_fresh_entry_eligibility(bot, passivbot_cls, order_wave)
@@ -1875,8 +1890,9 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
             _record_create_submission_skip(bot, passivbot_cls, order, ex, wave)
             continue
         if not bot.did_create_order(ex):
+            definitive = definitive_create_rejection(ex)
             extra = None
-            if isinstance(ex, Exception):
+            if isinstance(ex, Exception) and not definitive:
                 reason_code = "result_exception"
                 passivbot_cls._emit_execution_order_event(
                     bot,
@@ -1900,7 +1916,7 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
                     error=ex,
                 )
             else:
-                reason_code = _create_rejection_reason(ex)
+                reason_code = "terminal_rejection" if definitive else _create_rejection_reason(ex)
                 event_type = (
                     EventTypes.EXECUTION_CREATE_REJECTED
                     if reason_code == "terminal_rejection"
@@ -1930,10 +1946,7 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
                     result=ex if isinstance(ex, dict) else None,
                     extra=extra,
                 )
-            all_definitive &= (
-                reason_code == "terminal_rejection"
-                and "rejected" in _create_response_statuses(ex)
-            )
+            all_definitive &= definitive
             if not _live_event_console_available(bot, passivbot_cls):
                 logging.warning(
                     "[order] create not acknowledged | symbol=%s type=%s reason=%s error_type=%s%s",

@@ -6,7 +6,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from ccxt.base.errors import NetworkError
+from ccxt.base.errors import ExchangeError, InvalidOrder, NetworkError, RequestTimeout
 
 from exchanges.bitunix import BitunixClient
 from exchanges.ccxt_bot import CCXTBot
@@ -1430,3 +1430,79 @@ async def test_postponed_cancel_after_priority_submission(execution_shell, monke
     assert bot.cancelled == ([stale] if outcome in {"rejected", "raw_rejection"} else [])
     if outcome in {"rejected", "uncertain"}:
         assert "fills" in bot.confirmations[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome, cancels", [
+    ({"info": {"orderStatus": "Rejected"}}, 1),
+    (InvalidOrder("order cap"), 1),
+    (ExchangeError("Too many open orders"), 1),
+    (NetworkError("offline"), 0),
+    (RequestTimeout("timeout"), 0),
+    ({}, 0),
+    ({"status": "open"}, 0),
+])
+async def test_priority_close_connector_confirmation(execution_shell, monkeypatch, outcome, cancels):
+    from test_hsl_runtime import NOW, bot as make_account
+
+    bot, ledger = _hyperliquid_capacity_bot()
+    vars(bot).update(vars(make_account()))
+    bot._ensure_freshness_ledger = lambda: ledger
+    bot.config["bot"]["long"]["risk"]["hsl"]["enabled"] = False
+    close = dict(_limit_close("priority"), symbol=next(iter(bot.positions)))
+    bot.add_to_recent_order_cancellations = lambda order: None
+    bot.add_to_recent_order_executions = lambda order: bot.created.append(order)
+    stale = dict(_limit_close("stale"), symbol="LTC/USDT:USDT", id="stale")
+    bot.open_orders = {stale["symbol"]: [stale]}
+    bot.fetched_open_orders = [stale]
+    _capture_close_capacity_snapshot(bot, ledger)
+    bot._live_market_snapshot_max_age_ms = lambda: 10_000
+    for surface, state in ledger.surfaces.items():
+        ledger.stamp(surface, state.signature, now_ms=NOW)
+    monkeypatch.setattr("utils.utc_ms", lambda: NOW)
+    owner = hsl_live.owner(bot)
+    wave = hsl_live.Wave(
+        NOW, NOW, (), (), (), hsl_runtime.observe_positions(bot).payload,
+        hsl_runtime.observe_open_orders(bot), bot.get_raw_balance(), 0,
+    )
+    owner.capture = lambda **kwargs: wave
+    owner.bind(wave, [stale], [close])
+    calls = []
+    async def fetch(action, method):
+        calls.append(action)
+        if action == "cancel":
+            assert not getattr(bot, "_authoritative_pending_confirmations", {})
+            return {"id": "stale"}
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    bot.cca = SimpleNamespace(fetch=fetch)
+    bot._request_authoritative_confirmation = Passivbot._request_authoritative_confirmation.__get__(bot)
+    bot.log_order_action = bot._log_order_action_summary = lambda *a, **kw: None
+    bot.did_create_order = Passivbot.did_create_order.__get__(bot)
+    bot._resolve_pb_order_type = lambda order: order["pb_order_type"]
+    monkeypatch.setattr(Passivbot, "_emit_execution_order_event", lambda *a, **kw: None)
+    bot.execute_orders_parent = lambda orders: executor.execute_orders_parent(bot, orders)
+
+    @hsl_live.connector_write("create")
+    async def create(bot, order):
+        return await bot.cca.fetch("create", "POST")
+
+    @hsl_live.connector_write("cancel")
+    async def cancel(bot, order):
+        return await bot.cca.fetch("cancel", "DELETE")
+
+    async def submit(orders):
+        results = await asyncio.gather(*(create(bot, order) for order in orders), return_exceptions=True)
+        assert bool(getattr(bot, "_authoritative_pending_confirmations", {})) == (cancels == 0)
+        return results
+
+    async def cancel_orders(orders):
+        return [await cancel(bot, order) for order in orders]
+
+    bot.execute_orders = submit
+    bot.execute_cancellations_parent = cancel_orders
+    await executor.execute_order_plan(bot, [stale], [close])
+    assert calls == ["create"] + ["cancel"] * cancels
+    assert bot._authoritative_pending_confirmations["open_orders"] > ledger.epoch

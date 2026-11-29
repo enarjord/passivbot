@@ -4,6 +4,8 @@ Nothing in this module persists a permission: a wave carries an immutable observ
 must be admitted again from current facts immediately before a connector write.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import wraps
 import logging
@@ -87,6 +89,24 @@ async def _submit_before_wave_deadline(operation, bot, order, transport, deadlin
         raise
 
 
+_priority_confirmations = ContextVar("priority_confirmations", default=None)
+
+
+@contextmanager
+def priority_confirmation_scope(bot, postponed, creates):
+    if not postponed:
+        yield
+        return
+    confirmations = set()
+    token = _priority_confirmations.set((bot, {id(order) for order in creates}, confirmations))
+    try:
+        yield
+    finally:
+        _priority_confirmations.reset(token)
+        if confirmations:
+            bot._request_authoritative_confirmation(confirmations)
+
+
 def connector_write(action):
     """Serialize connector admission, using a fresh cohort for each ordinary write."""
 
@@ -157,6 +177,7 @@ def connector_write(action):
                         if create_wave is not None or bot._orchestrator_uses_realized_pnl():
                             surfaces.add("fills")
                         needs_confirmation = True
+                        rejected = False
                         try:
                             if ordinary_wave is not None and ordinary_wave.continuing:
                                 result = await _submit_before_wave_deadline(
@@ -164,6 +185,7 @@ def connector_write(action):
                                 )
                             else:
                                 result = await operation(bot, order)
+                            rejected = action == "create" and executor.definitive_create_rejection(result)
                             if action == "create" and transport.submitted:
                                 realized_close_admission.result(bot, order, response=result)
                             if batch is not None:
@@ -183,6 +205,7 @@ def connector_write(action):
                             needs_confirmation = False
                             raise
                         except BaseException as exc:
+                            rejected = action == "create" and executor.definitive_create_rejection(exc)
                             if action == "create" and transport.submitted:
                                 realized_close_admission.result(bot, order, error=exc)
                             if batch is not None:
@@ -191,7 +214,10 @@ def connector_write(action):
                         finally:
                             # A read made during submission cannot confirm its result.
                             if needs_confirmation:
-                                if ordinary_wave is not None:
+                                scope = _priority_confirmations.get()
+                                if rejected and scope and scope[0] is bot and id(order) in scope[1]:
+                                    scope[2].update(surfaces)
+                                elif ordinary_wave is not None:
                                     if transport.submitted:
                                         if (
                                             active_ordinary_cancel_wave(bot) is cancel_wave
