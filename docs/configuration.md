@@ -1,7 +1,7 @@
 # Passivbot Parameters Explanation
 
 For editor completion and early structure/type checks, see the generated
-[v9 JSON Schema](https://github.com/enarjord/passivbot/blob/v9/schemas/config-v9.schema.json) and the
+[v9 JSON Schema](https://github.com/enarjord/passivbot/blob/master/schemas/config-v9.schema.json) and the
 [editor setup guide](config_editor.md). Runtime validators still enforce context-dependent
 trading, dataset and optimizer rules.
 
@@ -9,7 +9,7 @@ This document explains the canonical config schema used by Passivbot.
 
 - The canonical schema defaults hydrate omitted fields in explicit configs.
 - The runnable starter in `src/config/schema.py` matches the
-  [shipped example](https://github.com/enarjord/passivbot/blob/v9/configs/examples/default_trailing_martingale_long.json). It supplies
+  [shipped example](https://github.com/enarjord/passivbot/blob/master/configs/examples/default_trailing_martingale_long.json). It supplies
   the full policy for bare `backtest` and `optimize`, and for bare `live` after local account setup.
 
 For the recommended user workflow, examples, and best practices, see [Config Workflow](config_workflow.md).

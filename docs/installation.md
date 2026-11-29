@@ -27,9 +27,8 @@ source venv/bin/activate  # Windows: venv\Scripts\activate
 python --version
 ```
 
-A plain clone checks out the default branch. To evaluate the v9 branch explicitly, add
-`--branch v9` to the clone command. Select a development revision or
-[tagged release](releases.md) before installing, then read the guide at that revision.
+A plain clone checks out `master`, the released v9 line. To pin an installation, select a
+[tagged release](releases.md) before installing and follow the guide at that revision.
 
 Replace `python3.14` with `python3.12` as needed. Do not assume the system `python3` changed when
 a versioned interpreter was installed alongside it.

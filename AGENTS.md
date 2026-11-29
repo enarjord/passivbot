@@ -19,9 +19,8 @@ operator-only evidence off public surfaces. The intentional templates under
 
 ## Branches
 
-`master` is the default branch and released v8 line; `v9` is the v9 development line. These
-documents describe the branch they are checked out on. Choose bases and port changes with
-`docs/ai/runbooks/branches.md`.
+`master` is the default branch and the single active release line for v9.0.0 and later.
+`v8.2.0` is the final v8 tag. Choose bases with [the branch runbook](docs/ai/runbooks/branches.md).
 
 ## Contract Routing
 

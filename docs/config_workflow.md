@@ -8,7 +8,7 @@ This is the recommended way to work with Passivbot configs on the current config
   activation flag leaves its side disabled, an omitted approval source does not grant coin
   approval, and an omitted optimizer bound fixes its effective parameter value.
 - The in-code starter in `src/config/schema.py` matches the
-  [shipped example](https://github.com/enarjord/passivbot/blob/v9/configs/examples/default_trailing_martingale_long.json). It declares
+  [shipped example](https://github.com/enarjord/passivbot/blob/master/configs/examples/default_trailing_martingale_long.json). It declares
   activation, approval, and optimizer bounds explicitly.
 - New configs use the final `config_version: "v9.0.0"` layout. Normal loading rejects
   unknown/retired fields and never migrates policy implicitly. Use the explicit
@@ -40,7 +40,7 @@ passivbot live configs/private/my_config.json
 ```
 
 For EMA Anchor, copy
-[`ema_anchor_long.json`](https://github.com/enarjord/passivbot/blob/v9/configs/examples/ema_anchor_long.json) instead.
+[`ema_anchor_long.json`](https://github.com/enarjord/passivbot/blob/master/configs/examples/ema_anchor_long.json) instead.
 It enables longs with three position slots and its own 39-coin universe. Backtests use a
 rolling end date. Add `--suite y` to run the base case, three coin subsets, and a higher-cost
 scenario. The example includes EMA Anchor search bounds for the CPU `pymoo` optimizer.

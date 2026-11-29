@@ -1,4 +1,6 @@
-# Passivbot v9 release preview
+# Passivbot v9.0.0
+
+Released 2026-11-29.
 
 V9 changes the authored config, live risk behavior, and the inputs and metrics that define
 a backtest or optimizer run. Follow [release status](releases.md) when selecting a revision.
@@ -58,11 +60,18 @@ a backtest or optimizer run. Follow [release status](releases.md) when selecting
    preserve the persistent data root. Check exchange positions, resting orders, and readiness
    against the intended policy.
 
+## Validation
+
+Check the installed package with `passivbot --version` and record the source revision and
+native runtime identity. Run the [offline fake-live smoke](fake_live.md), then backtest the
+migrated configuration on the intended markets and data. Follow the
+[HSL validation procedure](hsl_live_validation.md) for configurations that enable HSL.
+
 ## Rollback
 
 Use the exact v8 revision that last ran the account, together with its matching native extension,
-configuration, launch command, and environment. The [v8 cutover reference](releases.md#v8-rollback-reference)
-identifies the master snapshot used for this upgrade review. Resolve outstanding Bitunix create
+configuration, launch command, and environment. The [final v8 release](releases.md#v8-rollback-reference) is `v8.2.0`
+(commit `d409dfe46e89f009d6eef0d080ce0ceb60cf5685`). Resolve outstanding Bitunix create
 attempts before returning to a build that cannot read the journal, and verify positions, resting
 orders, and protection readiness during rollback.
 [Bitunix recovery](ai/features/exchanges/bitunix.md#recovery-of-ordinary-creations)
