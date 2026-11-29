@@ -5,6 +5,10 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Report the time since the last accepted ordinary plan and distinguish slow preparation from a
+  stall. Record each discarded ordinary attempt in diagnostics while keeping staged readiness
+  reminders throttled.
+
 - Preserve Hyperliquid’s weighted entry price across fills when verified history connects them to a flat opening. Lookback and gap repairs also update affected later cache days.
 
 - When Hyperliquid candidates exceed the create batch cap, prioritize admitted limit
@@ -576,10 +580,6 @@ its own version heading. See [release status](docs/releases.md).
   Keep unused log-range dimensions explicitly optional per branch and derive ordinary computation
   expiry from its consumed account and complete quote receipts under their respective freshness limits.
   Distinguish completed ordinary execution paths from skipped plans even when integer timing is zero.
-
-- Report how long it has been since the last accepted ordinary plan. Warn when outer cycles
-  keep completing for five minutes without ordinary reconciliation, with the last observed defer
-  phase and reason when available.
 
 - Add optional `--disabled-sides` and `--bot-layout` refactoring to `migrate-config-v9`
   and `clean-config`, allowing dormant profiles to be retained or omitted and directional

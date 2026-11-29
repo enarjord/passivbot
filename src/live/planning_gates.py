@@ -256,8 +256,8 @@ def handle_staged_execution_precondition_error(
     return True, details
 
 
-def log_staged_execution_defer(bot, details: dict) -> None:
-    """Log a throttled non-trading defer while staged inputs settle."""
+def log_staged_execution_defer(bot, details: dict, *, ordinary_discard: bool = False) -> None:
+    """Coalesce staged waits and keep one structured event per ordinary discard."""
     now_ms = _utc_ms()
     ordinary = run_diagnostic_step(
         "record ordinary planning defer",
@@ -271,19 +271,23 @@ def log_staged_execution_defer(bot, details: dict) -> None:
     log_key = (context, missing, required, tuple(sorted(invalid)), changed_account_facts)
     last_log_ms = int(getattr(bot, "_staged_execution_defer_last_log_ms", 0) or 0)
     throttle_ms = 15_000
-    if (
+    throttled = (
         log_key == getattr(bot, "_staged_execution_defer_last_log_key", None)
         and now_ms - last_log_ms < throttle_ms
-    ):
-        return
-    bot._staged_execution_defer_last_log_key = log_key
-    bot._staged_execution_defer_last_log_ms = now_ms
+    )
+    if not throttled:
+        bot._staged_execution_defer_last_log_key = log_key
+        bot._staged_execution_defer_last_log_ms = now_ms
     emitter = getattr(bot, "_emit_planning_unavailable_diagnostic", None)
-    if callable(emitter):
+    if callable(emitter) and (ordinary_discard or not throttled):
+        # Extra durable records must not advance the console or text throttle.
+        event_details = dict(details, operator_visible=False) if throttled else details
         run_diagnostic_step(
             "emit planning_unavailable diagnostic",
-            lambda: emitter(details),
+            lambda: emitter(event_details),
         )
+    if throttled:
+        return
     level = logging.DEBUG if ordinary else logging.INFO
     if logging.getLogger().isEnabledFor(level):
         logging.log(level, "[state] %s", bot._format_staged_execution_defer_message(details))
