@@ -20,7 +20,7 @@ current task.
 
 | Task | Read |
 |---|---|
-| Base branch, porting between v8 and v9, integrating `master` | `runbooks/branches.md` |
+| Base branch and release line | `runbooks/branches.md` |
 | Exchange/API integration, pagination, broker attribution | `features/exchange_integrations.md`, `features/exchanges/<venue>.md` |
 | CCXT dependency upgrade | `runbooks/ccxt_upgrade.md` |
 | Rust/PyO3 build, extension loading, Rust tests | `runbooks/rust_extension.md` |

@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+## v9.0.0 - 2026-11-29
+
 - Live console summaries show delayed fill refreshes, deferred close submissions and heartbeat anomalies. Routine order and startup diagnostics are quieter, and fill telemetry includes available exchange order IDs.
 - Reduce monitor probe, WebSocket replay, and archive maintenance overhead. Keep aggregate
   WebSockets subscribed as bots come online, and bound completed-candle catch-up to 48 hours.

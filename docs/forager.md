@@ -89,7 +89,7 @@ Authored bounds use `optimize.bounds.<side>.forager.score_weights.<feature>` and
 
 Missing RMS directionality weight and span bounds are hydrated as
 `[configured_value, configured_value]` using each side's normalized weight and floating-point
-span. The default template and shipped examples supply explicit search ranges. When
+span. The starter config and shipped examples supply explicit search ranges. When
 authored bounds omit these fields, widen the derived pins explicitly to search them.
 
 ## Live Candle Readiness

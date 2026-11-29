@@ -4,7 +4,7 @@ Passivbot is a Python and Rust trading bot for perpetual futures markets. Start 
 [Installation](installation.md), then use [Config Workflow](config_workflow.md) and
 [Configuration](configuration.md) when creating or updating configs.
 
-These guides describe the v9 development revision. See
+These guides describe the v9.0.0 release. See
 [Releases and development versions](releases.md) to select a checkout, or the
 [v8 migration guide](v8_to_v9_migration.md) to prepare an existing configuration for v9.
 

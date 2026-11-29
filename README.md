@@ -4,14 +4,15 @@
 
 :warning: **Used at one's own risk** :warning:
 
-Latest tagged release: **[v8.1.0](docs/release_notes_v8.1.0.md)**.
-These instructions describe the v9 development revision. See
-[release status and revision selection](docs/releases.md) for the tagged release and
+Latest tagged release: **[v9.0.0](docs/release_notes_v9.0.0.md)** (2026-11-29).
+See [release selection](docs/releases.md) for pinned tags and
 [Unreleased](CHANGELOG.md#unreleased) for development changes.
 
 > **V9 configuration transition:** this revision accepts the final canonical v9 layout.
 > Use the [explicit released-v8 converter](docs/v8_to_v9_migration.md), review semantic
-> choices and backtest the result. The v7 strategy and its migration command are removed.
+> choices and backtest the result. For rollback, see the
+> [v8.2.0 reference](docs/releases.md#v8-rollback-reference). The v7 strategy and its
+> migration command are removed.
 
 ## Overview
 
@@ -70,9 +71,8 @@ git clone https://github.com/enarjord/passivbot.git
 cd passivbot
 ```
 
-This checks out the default branch. Use `git clone --branch v9 https://github.com/enarjord/passivbot.git`
-to select the v9 development branch explicitly, or follow
-[release selection](docs/releases.md) for a fixed tag. Read the docs from the revision you install.
+This checks out `master`, the released v9 line. Follow
+[release selection](docs/releases.md) for a fixed tag and use the docs from that revision.
 
 
 ### Step 2: Install Rust

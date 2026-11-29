@@ -25,13 +25,9 @@ control live processes merely because the threshold was crossed.
 
 ## Release Lines
 
-The advisory trigger applies to the released line on `master`. On `v9`, `Unreleased` holds the
-whole v9 development history, so its entry count does not indicate release readiness; do not
-prompt for a release from `v9` on that basis. The v9.0.0 release is the cutover: follow
-[branches](branches.md#cutover) and the qualification checklist in
-[release status](../../releases.md#v8-rollback-reference), and prompt only when the maintainer
-asks about cutover readiness. Its curated summary is the `###` subsections at the end of v9's
-`Unreleased` section.
+`master` is the single active v9 release line. Apply the advisory trigger to its
+`Unreleased` entries and latest stable tag. Prepare release PRs against `master`.
+[`v8.2.0`](../../releases.md#v8-rollback-reference) is the final v8 tag.
 
 ## Choose The Version
 
