@@ -1,4 +1,4 @@
-"""Exercise schema resources through offline source/archive/wheel packaging."""
+"""Exercise application resources through offline source/archive/wheel packaging."""
 
 import json
 from email.parser import BytesParser
@@ -15,6 +15,16 @@ from passivbot_version import __version__
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = Path("schemas/config-v9.schema.json")
+STATIC_ASSETS = (
+    "monitor_dashboard_static/index.html",
+    "monitor_dashboard_static/dashboard.css",
+    "monitor_dashboard_static/dashboard.js",
+    "tools/backtest_dashboard_static/index.html",
+    "tools/backtest_dashboard_static/app.js",
+    "tools/backtest_dashboard_static/style.css",
+    "tools/fills_report_static/template.html",
+    "tools/fills_report_static/app.js",
+)
 
 # Isolate Python packaging from the unchanged Rust build. The resulting test
 # wheel is used only to verify package resources, never as a native artifact.
@@ -54,7 +64,7 @@ def run_offline_python(code, *args, cwd, pythonpath):
     )
 
 
-def test_source_archive_and_wheel_ship_checked_schema_and_installed_cli_is_offline(tmp_path):
+def test_source_archive_and_wheel_ship_resources_and_installed_cli_is_offline(tmp_path):
     project = tmp_path / "source"
     project.mkdir()
     shutil.copytree(ROOT / "src", project / "src", ignore=shutil.ignore_patterns(
@@ -67,11 +77,7 @@ def test_source_archive_and_wheel_ship_checked_schema_and_installed_cli_is_offli
     (project / "schemas").mkdir()
     shutil.copy2(ROOT / SCHEMA, project / SCHEMA)
     expected = (ROOT / SCHEMA).read_bytes()
-    dashboard_assets = {
-        f"tools/backtest_dashboard_static/{name}":
-            (ROOT / "src/tools/backtest_dashboard_static" / name).read_bytes()
-        for name in ("index.html", "app.js", "style.css")
-    }
+    assets = {path: (ROOT / "src" / path).read_bytes() for path in STATIC_ASSETS}
 
     archives = tmp_path / "archives"
     built = run_offline_python(
@@ -85,7 +91,7 @@ def test_source_archive_and_wheel_ship_checked_schema_and_installed_cli_is_offli
         schema_member = next(member for member in source.getmembers()
                              if member.name.endswith("/" + SCHEMA.as_posix()))
         assert source.extractfile(schema_member).read() == expected
-        for path, contents in dashboard_assets.items():
+        for path, contents in assets.items():
             member = next(member for member in source.getmembers()
                           if member.name.endswith("/src/" + path))
             assert source.extractfile(member).read() == contents
@@ -103,7 +109,7 @@ def test_source_archive_and_wheel_ship_checked_schema_and_installed_cli_is_offli
         metadata = BytesParser().parsebytes(wheel.read(metadata_path))
         assert metadata["Version"] == __version__
         assert wheel.read("tools/schemas/config-v9.schema.json") == expected
-        for path, contents in dashboard_assets.items():
+        for path, contents in assets.items():
             assert wheel.read(path) == contents
         wheel.extractall(installed)
     shutil.rmtree(project)
@@ -139,3 +145,9 @@ assert main(["tool", "config-schema", "--field", "bot.long.risk.unstuck.ema_span
     assert resource.read_bytes() == expected
     assert resource.stat().st_mtime_ns == before
     assert json.loads(destination.read_text())["title"] == "Passivbot authored v9 configuration"
+
+
+def test_docker_context_allowlists_static_resources():
+    rules = set((ROOT / ".dockerignore").read_text().splitlines())
+    for path in map(Path, STATIC_ASSETS):
+        assert f"!src/{path.parent}/*{path.suffix}" in rules

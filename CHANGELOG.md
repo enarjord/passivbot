@@ -5,6 +5,13 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Retry unfinished monitor rows after append, including split UTF-8 characters. Preserve row
+  boundaries on relay startup and resume rotated event and history files from the beginning even
+  when the filesystem reuses an inode. The publisher recreates current files before compression.
+
+- Ship the monitor dashboard and fills-report assets in wheel and Docker builds. Native wheels
+  declare the stable Python 3.12 ABI.
+
 - Align CUDA input budgeting with ancestor memory cgroup headroom independently of CPU quotas, use a zero resident-input allowance when memory limits cannot be read, retry preparation worker admission after transient pressure, and distinguish ROCm in saved GPU fitness.
 
 - Value BTC collateral at the last completed quote for backtest fills, index coin HSL scopes, and align live and GPU cooldown rounding with Rust. Recursive GPU closes retain proven venue ticks. GPU parity checks now compare liquidation outcomes and optimizer benchmarks apply singleton limit reducers.
@@ -185,10 +192,6 @@ its own version heading. See [release status](docs/releases.md).
 
 - Buffer live monitor messages during connection replay so events published while
   initial data is being sent reach the connected client.
-
-- Retry unfinished monitor event and history rows after an append completes,
-  preserving split UTF-8 characters and live relay offsets. Preserve row boundaries
-  during relay startup and reset the read offset when current files rotate.
 
 - Keep hourly monitor candle history current from complete cached minute windows when
   native hourly candles have not been published. Tag these observations as minute rollups

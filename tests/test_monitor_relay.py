@@ -508,6 +508,38 @@ def test_monitor_relay_reads_rotation_from_new_file_start(tmp_path, monkeypatch,
     assert not caplog.records
 
 
+@pytest.mark.parametrize("growth", [0, 80])
+@pytest.mark.parametrize("prime", [False, True])
+def test_monitor_relay_resets_cursor_on_reused_file_identity(tmp_path, growth, prime, caplog):
+    monitor_root = _make_monitor_root(tmp_path)
+    relay = create_monitor_relay_app(monitor_root=str(monitor_root))[RELAY_APP_KEY]
+    path = monitor_root / "bybit" / "user01" / "events" / "current.ndjson"
+
+    def row(seq, payload_length):
+        return (json.dumps({"payload": {"label": "a" * payload_length}, "seq": seq}) + "\n").encode()
+
+    first = row(1, 300)
+    path.write_bytes(first)
+    os.utime(path, (1, 1))
+    if prime:
+        relay._prime_offsets()
+    relay._initial_prime_completed = True
+    assert [message["seq"] for message in relay._read_updates(path)] == ([] if prime else [1])
+    assert relay._path_states[path].offset == len(first)
+    before = path.stat()
+
+    # Overwrite in place to reproduce inode reuse without depending on the
+    # filesystem's allocation policy. The first 256 bytes are identical.
+    path.write_bytes(row(2, 300 + growth))
+    after = path.stat()
+    assert (before.st_dev, before.st_ino) == (after.st_dev, after.st_ino)
+    assert after.st_size == len(first) + growth
+
+    assert [message["seq"] for message in relay._read_updates(path)] == [2]
+    assert relay._read_updates(path) == []
+    assert not caplog.records
+
+
 @pytest.mark.asyncio
 async def test_monitor_relay_responds_to_ping_and_releases_idle_subscription(tmp_path, monkeypatch):
     monitor_root = _make_monitor_root(tmp_path)
