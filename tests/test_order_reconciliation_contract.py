@@ -1458,7 +1458,7 @@ def test_rust_risk_active_pairs_cover_risk_orders_and_loss_gate_blocks():
     ) == (("ETH/USDT:USDT", "short"), ("SOL/USDT:USDT", "long"))
 
 
-@pytest.mark.parametrize("field", ["id", "clientOid", "reduceOnly", "remaining", "filled", "price", "side", "status", "execution_type", "execution_priority"])
+@pytest.mark.parametrize("field", ["id", "clientOid", "reduceOnly", "remaining", "filled", "price", "side", "status", "execution_type", "execution_priority", "posSide", "positionIdx", "ps", "is_reduce_only", "posMode", "holdMode", "holdSide"])
 def test_order_observation_projects_reconciliation_fields(field):
     from live.hsl_runtime import observe_open_orders
 
@@ -1469,3 +1469,13 @@ def test_order_observation_projects_reconciliation_fields(field):
     assert observe_open_orders(bot) == before
     row["info"][field] = 1
     assert observe_open_orders(bot) != before
+
+
+def test_order_observation_distinguishes_empty_info_from_venue_metadata():
+    from live.hsl_runtime import observe_open_orders
+
+    order = {"info": {}}
+    bot = SimpleNamespace(open_orders={"symbol": [order]})
+    empty = observe_open_orders(bot)
+    order["info"]["updatedAt"] = 123
+    assert observe_open_orders(bot) != empty

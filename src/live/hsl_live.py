@@ -642,7 +642,6 @@ class Owner:
         return self._account_mismatch_reason(wave, now) is None
 
     def _account_mismatch_reason(self, wave, now):
-        bot = self.bot
         if self._shutdown_requested():
             return "shutdown"
         if self._refresh_lock.locked():
@@ -1086,7 +1085,6 @@ class Owner:
 
     async def wait_for_ordinary_fill_refresh(self):
         """Give the owned fill refresh a bounded head start before ordinary capture."""
-        import asyncio
 
         if self._refresh_lock.locked():
             # Join the account read before selecting the current fill task.
@@ -1379,6 +1377,10 @@ class Owner:
                 getter = getattr(bot, "_get_last_increase_fill_timestamps", None)
                 return getter(symbols) if getter is not None else {}
 
+            def open_order_symbols():
+                return {symbol for symbol, orders in bot.open_orders.items() if orders}
+
+            initial_open_order_symbols = open_order_symbols()
             initial_entry_anchors = entry_anchors()
             initial_anchors = bot._get_last_position_change_anchors()
             strategy = await bot._prepare_orchestrator_inputs(symbols)
@@ -1388,6 +1390,7 @@ class Owner:
             if changed := self._ordinary_account_fact_changes(account):
                 if (
                     "positions" in changed
+                    or open_order_symbols() - initial_open_order_symbols
                     or symbols != sorted(set(bot.active_symbols))
                     or initial_entry_anchors != entry_anchors()
                     or initial_anchors != anchors

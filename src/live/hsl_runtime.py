@@ -60,7 +60,7 @@ _ORDER_FACT_FIELDS = frozenset((
     "client_oid clientOid order_link_id orderLinkId clOrdId cloid text symbol side "
     "position_side positionSide qty size amount remaining filled price reduceOnly reduce_only "
     "type execution_type execution_priority order_type pb_order_type status timeInForce postOnly triggerPrice stopPrice "
-    "positionId tradeQty dealAmount executedQty leavesQty clientId positionMode orderType tradeSide effect ctime orderStatus"
+    "posSide positionIdx ps is_reduce_only posMode holdMode holdSide positionId tradeQty dealAmount executedQty leavesQty clientId positionMode orderType tradeSide effect ctime orderStatus"
 ).split())
 
 
@@ -73,7 +73,7 @@ def observe_open_orders(bot):
             if isinstance(info, dict) else {}
         )
         normalized = {key: order[key] for key in _ORDER_FACT_FIELDS.intersection(order)}
-        return order.get("timestamp"), normalized, raw
+        return order.get("timestamp"), normalized, isinstance(info, dict) and bool(info), raw
 
     return tuple(
         sorted(

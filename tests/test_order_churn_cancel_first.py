@@ -1394,3 +1394,39 @@ async def test_account_invalidation_rechecked_inside_each_connector_task(
 ])
 def test_cancel_fill_evidence_controls_full_confirmation(response, requires_fills):
     assert Passivbot._cancel_result_requires_full_authoritative_confirmation(None, response) is requires_fills
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["rejected", "raw_rejection", "uncertain", "generation", "symbol"])
+async def test_postponed_cancel_after_priority_submission(execution_shell, monkeypatch, outcome):
+    bot, ledger = _hyperliquid_capacity_bot()
+    close = _limit_close("priority")
+    stale = dict(_limit_close("stale"), symbol="LTC/USDT:USDT")
+    bot.fetched_open_orders = [stale]
+    _capture_close_capacity_snapshot(bot, ledger)
+    bot.log_order_action = bot._log_order_action_summary = lambda *a, **kw: None
+    bot.did_create_order = lambda result: False
+    bot._resolve_pb_order_type = lambda order: order["pb_order_type"]
+    monkeypatch.setattr(Passivbot, "_emit_execution_order_event", lambda *a, **kw: None)
+    bot.execute_orders_parent = lambda orders: executor.execute_orders_parent(bot, orders)
+
+    async def submit(orders):
+        assert orders == [close]
+        if outcome == "generation":
+            bot._account_invalidation_generation += 1
+        if outcome == "symbol":
+            bot.state_change_detected_by_symbol.add(close["symbol"])
+        if outcome == "raw_rejection":
+            return [{"info": {"ordStatus": "Rejected"}}]
+        return [{} if outcome == "uncertain" else {"status": "rejected"}]
+
+    async def unacknowledged_cancel(orders):
+        bot.cancelled.extend(orders)
+        return []
+
+    bot.execute_orders = submit
+    bot.execute_cancellations_parent = unacknowledged_cancel
+    await executor.execute_order_plan(bot, [stale], [close])
+    assert bot.cancelled == ([stale] if outcome in {"rejected", "raw_rejection"} else [])
+    if outcome in {"rejected", "uncertain"}:
+        assert "fills" in bot.confirmations[-1]

@@ -530,7 +530,8 @@ def _close_first_creations(bot, cancels, creates, snapshot):
     if recovery_pending is not None and recovery_pending():
         return []
     scopes = {_cancel_first_scope(bot, order) for order in cancels}
-    if None in scopes or bot._loss_gate_enabled():
+    loss_gate = getattr(bot, "_loss_gate_enabled", None)
+    if None in scopes or not callable(loss_gate) or loss_gate():
         return []
     candidates = _uncovered_close_candidates(bot, creates, snapshot)
     return [
@@ -800,11 +801,7 @@ def _emit_fresh_entry_eligibility(bot, passivbot_cls, wave) -> None:
         )
 
 
-def _create_rejection_reason(result) -> str:
-    if isinstance(result, BaseException):
-        return "result_exception"
-    if not isinstance(result, dict):
-        return "create_not_acknowledged"
+def _create_response_statuses(result: dict) -> tuple[str, str]:
     status = str(result.get("status") or "").lower()
     info = result.get("info")
     info_status = ""
@@ -812,6 +809,15 @@ def _create_rejection_reason(result) -> str:
         info_status = str(
             info.get("status") or info.get("ordStatus") or info.get("state") or ""
         ).lower()
+    return status, info_status
+
+
+def _create_rejection_reason(result) -> str:
+    if isinstance(result, BaseException):
+        return "result_exception"
+    if not isinstance(result, dict):
+        return "create_not_acknowledged"
+    status, info_status = _create_response_statuses(result)
     terminal = {
         "canceled",
         "cancelled",
@@ -1034,13 +1040,15 @@ async def execute_order_plan(
         try:
             res = await bot.execute_cancellations_parent(to_cancel)
         finally:
-            if cancel_first_barrier and protective_batch is None and (
+            if (connector_cancel_barrier or account_close_barrier) and protective_batch is None and (
                 ordinary_cancel_wave is None or ordinary_cancel_wave.confirmations
             ):
+                uses_realized_pnl = getattr(bot, "_orchestrator_uses_realized_pnl", None)
                 surfaces = {"balance", "positions", "open_orders"}
                 if (
-                    res is None or not configure_creations
-                    or account_close_barrier or bot._orchestrator_uses_realized_pnl()
+                    res is None or (postponed_cancels and len(res) != len(to_cancel))
+                    or not configure_creations
+                    or account_close_barrier or not callable(uses_realized_pnl) or uses_realized_pnl()
                     or bot.state_change_detected_by_symbol
                 ):
                     surfaces.add("fills")
@@ -1494,6 +1502,7 @@ async def execute_order_plan(
                     "[order] account state changed after planning; skipped %d creates until refresh and replanning",
                     len(blocked),
                 )
+        release_cancels = not to_create_mod
         if to_create_mod:
             for order in to_create_mod:
                 order["_planned_account_invalidation_generation"] = planned_generation
@@ -1515,6 +1524,7 @@ async def execute_order_plan(
                         if create_wave is not None:
                             bot._hsl_live._ordinary_create_wave = create_wave
                     res = await bot.execute_orders_parent(to_create_mod)
+                    release_cancels = isinstance(res, _AllCreatesDeferredOrRejected)
                 finally:
                     try:
                         if create_wave is not None:
@@ -1535,9 +1545,18 @@ async def execute_order_plan(
                         bounded_exception_type(exc),
                     )
                 await bot.restart_bot_on_too_many_errors()
+            if postponed_cancels and not release_cancels and not res:
+                _request_authoritative_confirmation(
+                    bot, passivbot_cls, {"open_orders", "positions", "fills", "balance"}
+                )
         if pending_config_error_budget:
             await bot.restart_bot_on_too_many_errors()
-        if postponed_cancels and not to_create_mod:
+        if (
+            postponed_cancels and release_cancels
+            and planned_generation == int(getattr(bot, "_account_invalidation_generation", 0) or 0)
+            and not bot.state_change_detected_by_symbol
+            and not passivbot_cls._shutdown_requested(bot)
+        ):
             to_cancel = postponed_cancels
             await execute_cancels()
         if prioritize_panic:
@@ -1665,6 +1684,10 @@ async def _execute_ordinary_creates_serially(bot, orders, wave):
     return results
 
 
+class _AllCreatesDeferredOrRejected(list):
+    """Empty acknowledged list with definitive non-submission or rejection for every order."""
+
+
 async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
     """Submit a batch of orders after throttling and bookkeeping."""
     passivbot_cls = _pb_attr("Passivbot")
@@ -1701,12 +1724,12 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
         "position_fill_settling",
     )
     if not orders:
-        return []
+        return _AllCreatesDeferredOrRejected()
     wave = getattr(bot, "_order_wave_in_progress", None)
     orders = _filter_connector_deferred_creations(bot, passivbot_cls, orders, wave)
     if not orders:
         _emit_fresh_entry_eligibility(bot, passivbot_cls, wave)
-        return []
+        return _AllCreatesDeferredOrRejected()
     requested_orders = orders
     orders = orders[: int(bot.live_value("max_n_creations_per_batch"))]
     _record_fresh_entry_orders(
@@ -1845,6 +1868,7 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
             )
         _emit_fresh_entry_eligibility(bot, passivbot_cls, wave)
         return []
+    all_definitive = True
     to_return = []
     for idx, (ex, order) in enumerate(zip(res, orders)):
         if isinstance(ex, DeferredOrderCreation):
@@ -1906,6 +1930,10 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
                     result=ex if isinstance(ex, dict) else None,
                     extra=extra,
                 )
+            all_definitive &= (
+                reason_code == "terminal_rejection"
+                and "rejected" in _create_response_statuses(ex)
+            )
             if not _live_event_console_available(bot, passivbot_cls):
                 logging.warning(
                     "[order] create not acknowledged | symbol=%s type=%s reason=%s error_type=%s%s",
@@ -1957,7 +1985,7 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
         bot._health_orders_placed += len(to_return)
         _request_authoritative_confirmation(bot, passivbot_cls, {"open_orders"})
     _emit_fresh_entry_eligibility(bot, passivbot_cls, wave)
-    return to_return
+    return _AllCreatesDeferredOrRejected() if all_definitive and not to_return else to_return
 
 
 async def _execute_ordinary_cancels_serially(bot, orders, wave):

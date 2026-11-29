@@ -1290,7 +1290,7 @@ async def test_late_history_failure_preserves_protective_report(owner_handoff):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["order", "position", "universe", "mode", "minute", "entry_anchor", "close_anchor"])
+@pytest.mark.parametrize("change", ["order", "first_order", "position", "universe", "mode", "minute", "entry_anchor", "close_anchor"])
 async def test_changes_during_strategy_acquisition(owner_handoff, change):
     from live.hsl_live import OrdinaryPlanDeferred
 
@@ -1298,11 +1298,15 @@ async def test_changes_during_strategy_acquisition(owner_handoff, change):
     bot = fixture.bot
     fixture.ledger.begin_epoch(now_ms=NOW)
     fixture.ledger.stamp("fills", now_ms=NOW, signature=("confirmed",))
+    order_symbol = OTHER if change == "first_order" else SYMBOL
+    if change == "first_order":
+        bot.positions.pop(OTHER, None)
+    bot.open_orders[order_symbol] = [] if change == "first_order" else [{"id": "old"}]
     entry = {}
     bot._get_last_increase_fill_timestamps = lambda symbols: dict(entry)
     task = asyncio.create_task(fixture.owner._acquire_ordinary_inputs())
     await asyncio.wait_for(fixture.entered.wait(), 1)
-    bot.open_orders[SYMBOL] = [{"id": "new", "price": 100}]
+    bot.open_orders[order_symbol] = [{"id": "new", "price": 100}]
     if change == "position":
         bot.positions[SYMBOL]["long"]["size"] += 1
     elif change == "universe":

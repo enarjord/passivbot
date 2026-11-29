@@ -54,7 +54,7 @@ strategy policy.
 `graceful_stop` blocks new initial entries once flat, but does not disable management of an existing
 position, including configured DCA and closes.
 
-Ordinary preparation can bind current account facts after strategy acquisition when position facts, the prepared universe, mode overrides, trailing anchors and the strategy minute remain compatible. Consumption and connector admission still validate current account receipts.
+Ordinary preparation can bind current account facts after strategy acquisition when position facts, the prepared universe, mode overrides, trailing anchors and the strategy minute remain compatible. A symbol gaining its first open order during acquisition requires fresh strategy preparation. Consumption and connector admission still validate current account receipts.
 
 ## Backtest And Optimize Flows
 

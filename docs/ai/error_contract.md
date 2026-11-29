@@ -77,7 +77,9 @@ requirement.
 A confirmed uncovered held position can take the first ordinary write ahead of unrelated
 cancellations and entries. Priority applies only to an existing Rust reduce-only limit close.
 Same-scope cancellations, realized-loss allocation, protection and unresolved submission
-reservations retain precedence. Clean ordinary cancels require account confirmation. Fill-bearing
+reservations retain precedence. Postponed cancellations may proceed from the same current plan
+when every priority close was withheld before submission or explicitly rejected. An acknowledged
+or uncertain submission retains the confirmation barrier. Clean ordinary cancels require account confirmation. Fill-bearing
 or ambiguous terminal outcomes and realized-PnL consumers also require fresh fills.
 
 A connector may explicitly support a bounded ordinary cancellation wave while HSL
