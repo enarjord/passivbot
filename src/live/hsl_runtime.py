@@ -13,7 +13,7 @@ import struct
 
 import passivbot_rust as pbr
 
-from config.hsl import FIELDS, engine, native_hsl_mode, require_live_balance_support, require_live_runtime_support
+from config.hsl import FIELDS, engine, minutes_to_ms_half_up, native_hsl_mode, require_live_balance_support, require_live_runtime_support
 from config.risk_memory import risk_bootstrap_horizon_minutes
 from live.hsl_budget import BudgetObservations
 from live.hsl_continuity import FactualReplays, continuity_status_decoded
@@ -123,7 +123,7 @@ def history_start_ms(bot, now):
     # and lifecycle checkpoints preserve normal forward continuity.
     minutes, _ = risk_bootstrap_horizon_minutes(bot.config)
     minutes = max(minutes, require_live_runtime_support(bot.config))
-    return max(0, int(now) - math.floor(minutes * 60_000 + 0.5))
+    return max(0, int(now) - minutes_to_ms_half_up(minutes))
 
 
 def observed_fill_interval(bot, tape, start, now):
@@ -709,7 +709,7 @@ def capture(
             memory_ema_span_minutes=policy["memory_ema_span_minutes"],
             drawdown_fraction_ema_span_minutes=policy["drawdown_fraction_ema_span_minutes"],
             drawdown_threshold_fraction=policy["drawdown_threshold_fraction"],
-            cooldown_ms=math.floor(policy["cooldown_after_red_minutes"] * 60_000 + 0.5),
+            cooldown_ms=minutes_to_ms_half_up(policy["cooldown_after_red_minutes"]),
         )
         payload["scale_budget_with_excess_allowance"] = policy[
             "scale_budget_with_excess_allowance"

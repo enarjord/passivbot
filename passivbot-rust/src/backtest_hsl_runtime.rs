@@ -109,12 +109,6 @@ pub(super) struct Scope {
     state: ScopeState,
     pub result: evaluator::Output,
 }
-impl Scope {
-    fn contains(&self, side: usize, coin: usize) -> bool {
-        self.side.is_none_or(|s| s == side) && self.coin.is_none_or(|c| c == coin)
-    }
-}
-
 impl<const ORGANILLO: bool> super::BacktestEngine<'_, ORGANILLO> {
     pub(super) fn hsl_fill_is_terminal(&self, k: usize) -> bool {
         let balance = if self.balance.use_btc_collateral {
@@ -209,6 +203,20 @@ impl<const ORGANILLO: bool> super::BacktestEngine<'_, ORGANILLO> {
                 },
             });
         }
+        let mut indices = vec![[None; 2]; self.n_coins];
+        for (index, scope) in scopes.iter().enumerate() {
+            let coins = match scope.coin {
+                Some(c) => &mut indices[c..=c],
+                None => indices.as_mut_slice(),
+            };
+            for sides in coins {
+                match scope.side {
+                    Some(s) => sides[s] = Some(index),
+                    None => *sides = [Some(index); 2],
+                }
+            }
+        }
+        self.hsl_scope_indices = indices;
         self.hsl_scopes = scopes;
         self.hsl_initialized = true;
         Ok(())
@@ -538,10 +546,9 @@ impl<const ORGANILLO: bool> super::BacktestEngine<'_, ORGANILLO> {
     }
 
     pub(super) fn hsl_action(&self, side: usize, coin: usize) -> Action {
-        self.hsl_scopes
-            .iter()
-            .find(|s| s.contains(side, coin))
-            .and_then(|s| s.result.decision.as_ref())
+        self.hsl_scope_indices.get(coin)
+            .and_then(|indices| indices[side])
+            .and_then(|i| self.hsl_scopes[i].result.decision.as_ref())
             .map_or(Action::Normal, |d| d.action)
     }
 
@@ -702,6 +709,47 @@ mod tests {
         bt.update_hsl(1).unwrap();
         assert_eq!(bt.hsl_action(LONG, 0), Action::Panic);
         assert!(bt.hsl_scopes[0].state.current(120_000).drawdown_memory_usd > 99.0);
+    }
+
+    #[test]
+    fn cooldown_rounds_adjacent_half_millisecond_values() {
+        let half = 0.5_f64 / 60_000.0;
+        for (minutes, expected) in [(half.next_down(), 0), (half, 1), (half.next_up(), 1)] {
+            let mut p = params("portfolio", 1);
+            p.equity_hard_stop_loss.hsl.as_mut().unwrap().portfolio.as_mut().unwrap()
+                .cooldown_minutes_after_red = minutes;
+            let values = candles(1, 100.0);
+            let btc = Array1::from_elem(6, 20_000.0);
+            let mut bt = Backtest::new(values.view(), btc.view(), bots(1),
+                vec![ExchangeParams::default()], &p);
+            bt.initialize_hsl().unwrap();
+            assert_eq!(bt.hsl_scopes[0].policy.cooldown_ms, expected);
+        }
+    }
+
+    #[test]
+    fn fill_wallet_and_hsl_use_only_completed_btc_closes() {
+        let mut budgets = Vec::new();
+        for future in [10_000.0, 80_000.0] {
+            let values = candles(1, 100.0);
+            let mut btc = Array1::from_elem(6, 20_000.0);
+            btc[1] = future;
+            let mut p = params("portfolio", 1);
+            p.btc_collateral_target_ratio = 0.5;
+            let mut bt = Backtest::new(values.view(), btc.view(), bots(1),
+                vec![ExchangeParams::default()], &p);
+            bt.initialize_btc_collateral_if_needed(0);
+            bt.process_entry_fill_long(1, 0, &order(1.0, OrderType::EntryInitialNormalLong),
+                execution(100.0)).unwrap();
+            assert_eq!(bt.balance.usd_total_balance, 999.9);
+            assert_eq!(bt.fills[0].btc_price, 20_000.0);
+            let decision = bt.hsl_scopes[0].state.current(60_000);
+            assert_eq!(decision.cooldown_until, None);
+            assert_eq!(decision.action, Action::Normal);
+            bt.update_rounded_balance(1);
+            budgets.push(bt.balance.usd_total_balance);
+        }
+        assert!(budgets[0] < budgets[1]);
     }
 
     #[test]
@@ -1005,14 +1053,14 @@ mod tests {
         assert!(bt.realized_loss_memory_enabled);
         assert!(!bt.hsl_enabled());
         bt.process_entry_fill_long(
-            0,
+            1,
             0,
             &order(1.0, OrderType::EntryInitialNormalLong),
             execution(100.0),
         )
         .unwrap();
         bt.process_entry_fill_short(
-            0,
+            1,
             1,
             &order(-1.0, OrderType::EntryInitialNormalShort),
             execution(100.0),
@@ -1022,14 +1070,14 @@ mod tests {
         // Profit clips only the already-realized loss. The later loss is fully
         // debited; netting this same-time pair would incorrectly hide it.
         bt.process_close_fill_short(
-            0,
+            1,
             1,
             &order(1.0, OrderType::CloseGridShort),
             execution(80.0),
         )
         .unwrap();
         bt.process_close_fill_long(
-            0,
+            1,
             0,
             &order(-1.0, OrderType::CloseGridLong),
             execution(80.0),
@@ -1042,7 +1090,7 @@ mod tests {
         assert_eq!(bt.pnl_cumsum_running_net, net_ledger);
         assert_eq!(bt.pnl_cumsum_running_net_pside[LONG], -20.2 + 0.02);
         assert_eq!(bt.pnl_cumsum_running_net_pside[SHORT], 19.8 + 0.02);
-        let before = bt.get_orchestrator_input_cached(0, None, None);
+        let before = bt.get_orchestrator_input_cached(1, None, None);
         assert_eq!(
             before.global.realized_pnl_drawdown,
             20.08_f32 as f64
@@ -1052,8 +1100,8 @@ mod tests {
         // Cash balance and HSL episode state never mutate the realized memory.
         bt.balance.usd_total_balance += 100.0;
         assert_eq!(bt.realized_loss_memory.drawdown(), 20.08_f32 as f64);
-        bt.realized_loss_memory.advance_to(60_000).unwrap();
-        let after = bt.get_orchestrator_input_cached(1, None, None);
+        bt.realized_loss_memory.advance_to(120_000).unwrap();
+        let after = bt.get_orchestrator_input_cached(2, None, None);
         assert_eq!(
             after.global.realized_pnl_drawdown,
             10.04_f32 as f64
@@ -1063,7 +1111,7 @@ mod tests {
         // account or a newly opened position to zero.
         let mut rebate = execution(100.0);
         rebate.fee_fraction = -0.001;
-        bt.process_entry_fill_long(1, 0, &order(1.0, OrderType::EntryInitialNormalLong), rebate)
+        bt.process_entry_fill_long(2, 0, &order(1.0, OrderType::EntryInitialNormalLong), rebate)
             .unwrap();
         assert_eq!(bt.realized_loss_memory.drawdown(), (10.04_f32 - 0.1_f32) as f64);
     }
@@ -1095,14 +1143,14 @@ mod tests {
         );
         let mut entry = execution(100.0);
         entry.fee_fraction = 0.0;
-        bt.process_entry_fill_long(0, 0, &order(10.0, OrderType::EntryInitialNormalLong), entry)
+        bt.process_entry_fill_long(1, 0, &order(10.0, OrderType::EntryInitialNormalLong), entry)
             .unwrap();
         let mut exit = execution(50.0);
         exit.fee_fraction = 0.0;
-        bt.process_close_fill_long(0, 0, &order(-1.0, OrderType::CloseGridLong), exit)
+        bt.process_close_fill_long(1, 0, &order(-1.0, OrderType::CloseGridLong), exit)
             .unwrap();
         assert_eq!(bt.realized_loss_memory.drawdown(), 50.0);
-        let input = bt.get_orchestrator_input_cached(0, None, None);
+        let input = bt.get_orchestrator_input_cached(1, None, None);
         assert_eq!(input.balance_raw, 950.0);
         assert_eq!(input.global.realized_pnl_drawdown, 50.0);
         assert_eq!(bt.unstuck_allowance_for_position(0, LONG).unwrap(), 0.0);
@@ -1151,10 +1199,12 @@ mod tests {
                 &p,
             );
             let mut entry = execution(100.0);
+            entry.at_bar_close = true;
             entry.fee_fraction = 0.0;
             bt.process_entry_fill_long(0, 0, &order(1.0, OrderType::EntryInitialNormalLong), entry)
                 .unwrap();
             let mut exit = execution(36.0);
+            exit.at_bar_close = true;
             exit.fee_fraction = 0.0;
             bt.process_close_fill_long(0, 0, &order(-1.0, OrderType::CloseGridLong), exit)
                 .unwrap();
@@ -1164,7 +1214,7 @@ mod tests {
             let mut expected = 64.0_f32;
             // The last row is next-candle lookahead; k=4 is the last
             // completed row in this six-row ordinary backtest fixture.
-            for _ in 0..5 * interval {
+            for _ in 0..4 * interval {
                 expected = 0.5_f32.mul_add(expected, 0.0);
             }
             assert_eq!(bt.realized_loss_memory.drawdown(), expected as f64);
