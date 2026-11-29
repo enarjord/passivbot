@@ -135,7 +135,7 @@ def test_current_shared_replay_rejects_retired_layout_before_input_access():
 def test_gpu_metric_contract_rejects_retired_weighted_suffixes(metric):
     pytest.importorskip("torch")
     from optimization.gpu.metrics import validate_gpu_metric_names
-    with pytest.raises(ValueError, match="retired"):
+    with pytest.raises(ValueError, match=f"GPU core metrics are not implemented:.*{metric}"):
         validate_gpu_metric_names([metric])
 
 
