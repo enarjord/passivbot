@@ -30,3 +30,19 @@ after the fill is not locally present; wider-timeframe candles or an
 earliest-available reset are not parity-safe substitutes. Once that range is
 dense, only the bounded non-persistent open-tail projection described in the
 candlestick-manager contract may bridge delayed current candles.
+
+## Create batch capacity
+
+When locally admitted creates exceed the configured cap, Hyperliquid selects risk-critical
+orders first, then eligible ordinary reduce-only limit closes for uncovered positions, then
+the remaining orders. Each tier retains its input order. An uncovered close needs a finite,
+nonzero held size and position/fill synchronization permission for creation. Coverage uses
+committed fetched open orders and the one-way symbol scope. Any resting close or ambiguous
+order direction in that scope blocks priority.
+
+Priority requires the captured account generation, epoch, and confirmed positions and
+open-orders stamps to match the current account state, with required confirmations satisfied.
+With the realized-loss gate enabled, native allocation determines the ordinary order.
+The capacity rule runs after cancel-first and local admission. Selected orders still pass
+the final transport checks. See [execution events](../live_events/execution.md#order-replacement-churn)
+for deferred-close diagnostics.
