@@ -10498,6 +10498,10 @@ class Passivbot:
                     "min_epochs": dict(details.get("min_epochs") or {}),
                     "invalid": details.get("invalid") or {},
                     **(
+                        {"operator_visible": False}
+                        if details.get("operator_visible") is False else {}
+                    ),
+                    **(
                         {"invalid_counts": dict(details["invalid_counts"])}
                         if details.get("invalid_counts") else {}
                     ),
@@ -11088,9 +11092,13 @@ class Passivbot:
         """
         return planning_gates.handle_staged_execution_precondition_error(self, exc)
 
-    def _log_staged_execution_defer(self, details: dict) -> None:
-        """Log a throttled non-trading defer while staged inputs settle."""
-        return planning_gates.log_staged_execution_defer(self, details)
+    def _log_staged_execution_defer(
+        self, details: dict, *, ordinary_discard: bool = False
+    ) -> None:
+        """Report a staged defer or an explicit ordinary discard."""
+        return planning_gates.log_staged_execution_defer(
+            self, details, ordinary_discard=ordinary_discard
+        )
 
     async def _defer_staged_execution_cycle(
         self, details: dict, loop_start_ms: int

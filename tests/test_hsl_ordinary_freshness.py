@@ -38,7 +38,7 @@ def planning_bot(monkeypatch, *, mode="coin", stage="ema", change=None, refresh_
     bot._staged_execution_ready_state = lambda **kwargs: (True, {})
     entered, release = asyncio.Event(), asyncio.Event()
     calls, defers, captures = [], [], []
-    bot._log_staged_execution_defer = defers.append
+    bot._log_staged_execution_defer = lambda details, *, ordinary_discard: defers.append(details)
     instance = hsl_live.owner(bot)
 
     async def preparation(name):

@@ -677,7 +677,7 @@ class Owner:
             details["changed_account_facts"] = changed_account_facts
         run_diagnostic_step(
             "observe ordinary plan discard",
-            lambda: bot._log_staged_execution_defer(details),
+            lambda: bot._log_staged_execution_defer(details, ordinary_discard=True),
         )
 
     async def prepare_ordinary_consumption(
@@ -1662,7 +1662,7 @@ class Owner:
             handled, details = self.bot._handle_staged_execution_precondition_error(exc)
             if not handled:
                 raise
-            self.bot._log_staged_execution_defer(details)
+            self.bot._log_staged_execution_defer(details, ordinary_discard=True)
             return None, elapsed_ms
 
     async def _service_ordinary(self, plan, timings, *, now):
@@ -1919,7 +1919,7 @@ class Owner:
                         handled, details = bot._handle_staged_execution_precondition_error(exc)
                         if not handled:
                             raise
-                        bot._log_staged_execution_defer(details)
+                        bot._log_staged_execution_defer(details, ordinary_discard=True)
                     finally:
                         timings["ordinary_calculate"] = int((perf_counter() - phase_started) * 1000)
                     if plan is not None:
