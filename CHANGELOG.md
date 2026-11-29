@@ -2139,11 +2139,11 @@ conversion required for older configs with HSL enabled. Config loading rejects
 reevaluate saved HSL optimizer fitness. See the
 [v8.2.0 release notes](docs/release_notes_v8.2.0.md) for the upgrade checklist.
 Earlier post-v8.1.0 changes are recorded in the
-[development history](docs/development_history_since_v8.1.0.md).
+[development history](https://github.com/enarjord/passivbot/blob/v8.2.0/docs/development_history_since_v8.1.0.md).
 
 This release adds a shared Rust HSL controller, Lighter and Binance Portfolio Margin support,
 stricter live execution safeguards, and experimental
-[Apple Silicon and NVIDIA GPU screening](docs/optimizing.md#gpu-backend-experimental).
+[Apple Silicon and NVIDIA GPU screening](https://github.com/enarjord/passivbot/blob/v8.2.0/docs/optimizing.md#gpu-backend-experimental).
 External NumPy candle loading rejects pickle objects, archive extraction filters unsafe paths
 and links, and the monitor relay rejects foreign or malformed browser WebSocket origins.
 
