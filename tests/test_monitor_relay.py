@@ -953,3 +953,16 @@ def test_relay_tail_matches_binary_line_iteration_across_utf8_chunks(tmp_path):
     with tail.open("ab") as handle:
         handle.write(b"\n" + b'{"partial"')
     assert relay._read_recent_entries(tail, 2) == rows[-1:]
+
+
+def test_presence_refresh_evicts_json_for_vanished_bot(tmp_path):
+    root = _make_monitor_root(tmp_path)
+    relay = create_monitor_relay_app(monitor_root=str(root))[RELAY_APP_KEY]
+    key = ("bybit", "user01")
+    relay._refresh_presence()
+    assert set(relay._json_cache) == {relay._manifest_path(key), relay._snapshot_path(key)}
+
+    relay._manifest_path(key).unlink()
+    relay._refresh_presence()
+
+    assert not relay._json_cache

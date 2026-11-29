@@ -220,6 +220,7 @@ class MonitorPublisher:
         self._history_cursor_lock = threading.RLock()
         self._retention_lock = threading.Lock()
         self._compressing_paths: set[Path] = set()
+        self._compression_temp_paths: set[Path] = set()
         self._snapshot_write_lock = threading.Lock()
         self._pending_retention_timing = {
             key: 0 for key in _RETENTION_TIMING_KEYS
@@ -546,6 +547,8 @@ class MonitorPublisher:
     def _gzip_file(self, path: Path) -> Path:
         gz_path = path.with_suffix(path.suffix + ".gz")
         temp_path = self.root / f".compression-{uuid.uuid4().hex}.tmp"
+        with self._lock:
+            self._compression_temp_paths.add(temp_path)
         try:
             with path.open("rb") as src, temp_path.open("xb") as temp:
                 with gzip.GzipFile(filename=path.name, mode="wb", fileobj=temp) as dst:
@@ -555,7 +558,11 @@ class MonitorPublisher:
                 path.unlink()
             return gz_path
         finally:
-            temp_path.unlink(missing_ok=True)
+            try:
+                temp_path.unlink(missing_ok=True)
+            finally:
+                with self._lock:
+                    self._compression_temp_paths.discard(temp_path)
 
     def _compress_rotated(self, path: Optional[Path]) -> None:
         if path is None:
@@ -570,7 +577,11 @@ class MonitorPublisher:
 
     def _unlink_retention_candidate(self, path: Path) -> bool:
         with self._lock:
-            if path in self._compressing_paths or path in self._current_history_paths.values():
+            if (
+                path in self._compressing_paths
+                or path in self._compression_temp_paths
+                or path in self._current_history_paths.values()
+            ):
                 return False
             path.unlink()
             return True
@@ -592,6 +603,7 @@ class MonitorPublisher:
             protected.update(self._current_history_paths.values())
             protected.update(self._compressing_paths)
         candidate_dirs = {self.events_dir, self.history_dir, self.checkpoints_dir}
+        compression_temp_cutoff = time.time() - 60 * 60
         total_bytes = 0
         candidates: list[tuple[Path, int, float]] = []
         pending_dirs = deque([self.root])
@@ -623,6 +635,18 @@ class MonitorPublisher:
                         continue
                     if not stat.S_ISREG(file_stat.st_mode):
                         continue
+                    if (
+                        directory == self.root
+                        and path.name.startswith(".compression-")
+                        and path.suffix == ".tmp"
+                        and file_stat.st_mtime < compression_temp_cutoff
+                        and not entry.is_symlink()
+                    ):
+                        try:
+                            if self._unlink_retention_candidate(path):
+                                continue
+                        except FileNotFoundError:
+                            continue
                     total_bytes += file_stat.st_size
                     if (
                         path.parent in candidate_dirs
@@ -822,6 +846,9 @@ class MonitorPublisher:
                         try:
                             if not self._unlink_retention_candidate(path):
                                 continue
+                        except FileNotFoundError:
+                            total_bytes -= size
+                            continue
                         finally:
                             if cap_unlink_started_ns is not None:
                                 on_phase(
@@ -1086,28 +1113,36 @@ class MonitorPublisher:
             stream = f"candles_{timeframe}"
             key = (str(symbol), timeframe)
             last_known_ts = self._last_candle_ts_by_key.get(key)
-            cutoff_ts = self._now_ms() - 48 * 60 * 60 * 1000
-            to_emit = sorted(
-                (candle for candle in candles if int(candle["ts"]) >= cutoff_ts
-                 and (last_known_ts is None or int(candle["ts"]) > last_known_ts)),
-                key=lambda candle: int(candle["ts"]),
-            )
+            eligible = []
+            for candle in candles:
+                ts = int(candle["ts"])
+                if last_known_ts is None or ts > last_known_ts:
+                    eligible.append((ts, candle))
+            if not eligible:
+                return []
+            latest_ts, latest_candle = max(reversed(eligible), key=lambda row: row[0])
+            cutoff_ts = latest_ts - 48 * 60 * 60 * 1000
             if last_known_ts is None:
-                to_emit = to_emit[-1:]
+                to_emit = [(latest_ts, latest_candle)]
+            else:
+                to_emit = sorted(
+                    (row for row in eligible if row[0] >= cutoff_ts),
+                    key=lambda row: row[0],
+                )
             emitted: list[dict] = []
-            for candle in to_emit:
+            for ts, candle in to_emit:
                 entry = self.record_history_entry(
                     stream,
                     "completed_candle",
                     dict(candle),
-                    ts=int(candle["ts"]),
+                    ts=ts,
                     symbol=symbol,
                     timeframe=timeframe,
                 )
                 if entry is None:
                     break
                 emitted.append(entry)
-                self._last_candle_ts_by_key[key] = int(candle["ts"])
+                self._last_candle_ts_by_key[key] = ts
             return emitted
 
     def record_event(

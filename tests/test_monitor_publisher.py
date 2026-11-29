@@ -1914,18 +1914,57 @@ async def test_cancelled_snapshot_worker_cannot_publish_into_replacement_root(
 
 
 
-def test_monitor_candle_replay_bounds_cold_start_and_catch_up(tmp_path, monkeypatch):
+def test_monitor_candle_replay_bounds_cold_start_and_catch_up(tmp_path):
     publisher = _make_publisher(tmp_path)
     hour = 3_600_000
-    candles = [{"ts": index * hour} for index in range(1, 104)]
-    monkeypatch.setattr(publisher, "_now_ms", lambda: 100 * hour)
-    assert publisher.record_completed_candles("BTC", "1h", candles[:51]) == []
-    cold = publisher.record_completed_candles("BTC", "1h", candles[:52])
-    assert [entry["ts"] for entry in cold] == [52 * hour]
+    last_hour = 187 * 24
+    candles = [{"ts": index * hour} for index in range(1, last_hour + 1)]
 
-    monkeypatch.setattr(publisher, "_now_ms", lambda: 103 * hour)
-    warm = publisher.record_completed_candles("BTC", "1h", candles)
-    assert [entry["ts"] for entry in warm] == [index * hour for index in range(55, 104)]
+    cold = publisher.record_completed_candles("BTC", "1h", [{"ts": 60_000}])
+    assert [entry["ts"] for entry in cold] == [60_000]
+
+    warm = publisher.record_completed_candles("BTC", "1h", reversed(candles))
+    assert [entry["ts"] for entry in warm] == [
+        index * hour for index in range(last_hour - 48, last_hour + 1)
+    ]
+
+
+def test_monitor_retention_cap_continues_after_candidate_disappears(tmp_path, monkeypatch):
+    publisher = _make_publisher(tmp_path, retain_days=-1.0)
+    oldest = publisher.events_dir / "oldest.ndjson"
+    newer = publisher.events_dir / "newer.ndjson"
+    _write_retention_file(oldest, size=10, mtime_ms=1)
+    _write_retention_file(newer, size=10, mtime_ms=2)
+    total_bytes, _ = publisher._retention_inventory()
+    publisher.max_total_bytes = total_bytes - 20
+    unlink = publisher._unlink_retention_candidate
+
+    def unlink_after_compression(path):
+        if path == oldest:
+            path.unlink()
+        return unlink(path)
+
+    monkeypatch.setattr(publisher, "_unlink_retention_candidate", unlink_after_compression)
+    publisher._prune_retention(now_ms=100_000)
+
+    assert not oldest.exists()
+    assert not newer.exists()
+
+
+def test_monitor_retention_removes_only_abandoned_compression_temps(tmp_path):
+    publisher = _make_publisher(tmp_path, retain_days=-1.0)
+    orphan = publisher.root / ".compression-orphan.tmp"
+    active = publisher.root / ".compression-active.tmp"
+    recent = publisher.root / ".compression-recent.tmp"
+    _write_retention_file(orphan, size=10, mtime_ms=1)
+    _write_retention_file(active, size=10, mtime_ms=1)
+    recent.write_bytes(b"recent")
+    publisher._compression_temp_paths.add(active)
+    publisher._prune_retention(now_ms=100_000)
+
+    assert not orphan.exists()
+    assert active.exists()
+    assert recent.exists()
 
 
 def test_monitor_event_retention_scans_outside_publisher_lock(tmp_path, monkeypatch):

@@ -227,7 +227,12 @@ class MonitorRelay:
 
     def _refresh_presence(self, *, now_ms: Optional[int] = None) -> None:
         now_ms = self._now_ms() if now_ms is None else int(now_ms)
-        for key in self.discover_keys():
+        keys = self.discover_keys()
+        roots = {self._bot_root(key) for key in keys}
+        for path in list(self._json_cache):
+            if path.parent not in roots:
+                del self._json_cache[path]
+        for key in keys:
             entry = self._ensure_presence_entry(key, now_ms=now_ms)
             entry.last_seen_ts_ms = now_ms
             manifest = self._load_json(self._manifest_path(key))

@@ -4,47 +4,50 @@ use std::{env, fs, io, path::Path};
 fn collect_sources(
     dir: &Path,
     recursive: bool,
-    files: &mut Vec<std::path::PathBuf>,
+    files: &mut Vec<(String, std::path::PathBuf)>,
 ) -> io::Result<()> {
-    println!("cargo:rerun-if-changed={}", dir.display());
+    if recursive {
+        println!("cargo:rerun-if-changed={}", dir.display());
+    }
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         if recursive && entry.file_type()?.is_dir() {
             collect_sources(&path, true, files)?;
         } else if path.is_file()
-            && (path.extension().is_some_and(|ext| ext == "rs")
-                || (recursive && path.extension().is_some_and(|ext| ext == "metal")))
+            && path
+                .extension()
+                .is_some_and(|ext| ext == "rs" || (recursive && ext == "metal"))
         {
-            files.push(path.strip_prefix(".").unwrap_or(&path).to_owned());
+            let relative = path
+                .strip_prefix(".")
+                .unwrap_or(&path)
+                .components()
+                .map(|part| part.as_os_str().to_str().expect("UTF-8 source path"))
+                .collect::<Vec<_>>()
+                .join("/");
+            files.push((relative, path));
         }
     }
     Ok(())
 }
 
 fn source_fingerprint() -> io::Result<String> {
-    // Work with relative paths so the digest is independent of the checkout path.
     let mut files = Vec::new();
     for name in ["Cargo.toml", "Cargo.lock"] {
         if Path::new(name).is_file() {
-            files.push(name.into());
+            files.push((name.to_owned(), name.into()));
         }
     }
     collect_sources(Path::new("."), false, &mut files)?;
     collect_sources(Path::new("src"), true, &mut files)?;
-    files.sort();
+    files.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     let mut digest = Sha256::new();
-    for path in files {
-        println!("cargo:rerun-if-changed={}", path.display());
-        let relative = path
-            .iter()
-            .filter(|part| *part != ".")
-            .map(|part| part.to_str().expect("UTF-8 source path"))
-            .collect::<Vec<_>>()
-            .join("/");
+    for (relative, path) in files {
+        println!("cargo:rerun-if-changed={relative}");
         digest.update(relative.as_bytes());
         digest.update(b"\0");
-        digest.update(fs::read(&path)?);
+        digest.update(fs::read(path)?);
         digest.update(b"\0");
     }
     Ok(format!("{:x}", digest.finalize()))
