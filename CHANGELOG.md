@@ -6,7 +6,7 @@ since the latest release tag; these features may already be available when insta
 
 ## Unreleased
 
-## [v8.2.0] - 2026-11-29
+## v8.2.0 - 2026-11-29
 
 The final v8 feature release ships package `8.2.0` and config schema `v8.6.0`. Supported
 v8.0.0–v8.5.0 configs migrate on load, with explicit `passivbot tool migrate-hsl`
