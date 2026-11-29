@@ -58,8 +58,13 @@ Handling in Passivbot:
 Propagate unexpected margin or leverage errors so the symbol stays eligible for configuration
 retry. When pending cross-margin orders block the write with code `59107`, treat the setup
 as unchanged only after a fresh leverage read confirms the requested mode and leverage on both
-hedge sides. Code `51039` propagates because OKX does not expose cross derivatives leverage
-readback for the portfolio margin mode that returns it.
+hedge sides. Pending setup defers entries while eligible reduce-only closes can proceed.
+
+OKX governs cross derivatives leverage at the account level in Portfolio Margin. When account
+configuration identifies Portfolio Margin (`acctLv: "4"` or the legacy `"pm"` marker),
+cross-margin setup error `51039` emits a warning and completes symbol setup as a no-op.
+The normal hedge-mode requirement still applies. On other account modes or isolated setup,
+`51039` propagates and remains retryable.
 
 See [OKX leverage readback and error codes](https://www.okx.com/docs-v5/en/#trading-account-rest-api-get-leverage).
 

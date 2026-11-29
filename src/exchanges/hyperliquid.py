@@ -479,7 +479,7 @@ class HyperliquidBot(CCXTBot):
         positions[key] = position
 
     async def _fetch_hip3_positions(self, *, include_raw: bool = False):
-        """Fetch HIP-3 positions via dex-scoped CCXT routes."""
+        """Fetch HIP-3 positions, deferring scope consumption for combined reads."""
         positions_by_key = {}
         raw_payloads = []
         dex_names, full_sweep = self._hl_select_dex_names_for_state("positions")
@@ -512,11 +512,11 @@ class HyperliquidBot(CCXTBot):
                     continue
                 self._store_hl_position(positions_by_key, normalized)
         normalized_positions = list(positions_by_key.values())
+        if include_raw:
+            return raw_payloads, normalized_positions, full_sweep
         for position in normalized_positions:
             self._record_hl_live_margin_mode(position["symbol"], position["margin_mode"])
         self._hl_mark_dex_scope_consumed("positions", full_sweep=full_sweep)
-        if include_raw:
-            return raw_payloads, normalized_positions
         return normalized_positions
 
     def _filter_approved_symbols(self, pside: str, symbols: set[str]) -> set[str]:
@@ -1269,29 +1269,14 @@ class HyperliquidBot(CCXTBot):
         return normalize_hyperliquid_unified_balance_composition(fetched)
 
     def _hl_position_unrealized_pnl(self, position: dict) -> float:
-        """Exchange-reported unrealized PnL for a CCXT Hyperliquid position payload.
-
-        Trading-critical: raises on missing/invalid uPNL rather than defaulting to 0.0,
-        mirroring the non-unified balance path's ``float(...["unrealizedPnl"])``. Used to
-        derive balance from the unified account equity (see ``_fetch_positions_and_balance``).
-        """
-        raw = None
-        if isinstance(position, dict):
-            raw = position.get("unrealizedPnl")
-            if raw is None and isinstance(position.get("info"), dict):
-                raw = (position["info"].get("position") or {}).get("unrealizedPnl")
+        """Require finite exchange-reported uPNL for unified wallet derivation."""
+        raw = position.get("unrealizedPnl")
         if raw is None:
-            symbol = position.get("symbol") if isinstance(position, dict) else position
-            raise KeyError(
-                f"Hyperliquid position payload missing unrealizedPnl for {symbol!r}"
-            )
-        value = float(raw)
-        if not math.isfinite(value):
-            symbol = position.get("symbol") if isinstance(position, dict) else position
-            raise ValueError(
-                f"Hyperliquid position unrealizedPnl is not finite for {symbol!r}: {raw!r}"
-            )
-        return value
+            info = position.get("info")
+            nested_position = info.get("position") if isinstance(info, dict) else None
+            if isinstance(nested_position, dict):
+                raw = nested_position.get("unrealizedPnl")
+        return self._authoritative_position_number(raw, "unrealized_pnl")
 
     @staticmethod
     def _hl_normalize_derived_balance(balance: float) -> float:
@@ -1347,10 +1332,12 @@ class HyperliquidBot(CCXTBot):
                     raise AuthoritativeSurfaceUnavailable("positions", "invalid_payload")
                 for position in raw_core_positions:
                     normalized = self._normalize_ccxt_position(position)
-                    if normalized is None or self._get_hl_dex_for_symbol(normalized["symbol"]):
+                    symbol = position.get("symbol")
+                    if isinstance(symbol, str) and self._get_hl_dex_for_symbol(symbol):
                         continue
-                    self._store_hl_position(positions, normalized)
                     unified_core_upnl += self._hl_position_unrealized_pnl(position)
+                    if normalized is not None:
+                        self._store_hl_position(positions, normalized)
                 # Unified `total[USDC]` is the cross-margined account equity: it already
                 # includes perp uPNL for core *and* every HIP-3 dex (all perp margin is held
                 # in the unified USDC wallet). Passivbot balance is equity minus uPNL, so core
@@ -1386,7 +1373,7 @@ class HyperliquidBot(CCXTBot):
                     await asyncio.gather(
                         speculative_core_positions_task, return_exceptions=True
                     )
-            hip3_raw, hip3_positions = await hip3_positions_task
+            hip3_raw, hip3_positions, hip3_full_sweep = await hip3_positions_task
             for position in hip3_positions:
                 self._store_hl_position(positions, position)
             if self._hl_balance_payload_mode == "unified_total":
@@ -1395,8 +1382,6 @@ class HyperliquidBot(CCXTBot):
                     for raw_position in hip3_payload.get("response") or []:
                         if not self._get_hl_dex_for_symbol(raw_position.get("symbol")):
                             continue
-                        if self._authoritative_position_number(raw_position.get("contracts"), "contracts") == 0.0:
-                            continue
                         unified_hip3_upnl += self._hl_position_unrealized_pnl(
                             raw_position
                         )
@@ -1404,6 +1389,7 @@ class HyperliquidBot(CCXTBot):
             balance = self._hl_normalize_derived_balance(balance)
             for position in positions.values():
                 self._record_hl_live_margin_mode(position["symbol"], position["margin_mode"])
+            self._hl_mark_dex_scope_consumed("positions", full_sweep=hip3_full_sweep)
             raw_snapshot = {
                 "balance": deepcopy(info),
                 "positions": {

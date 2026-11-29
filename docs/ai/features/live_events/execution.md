@@ -309,6 +309,8 @@ and distinguish the observed result in `data.outcome`:
 
 - `confirmed`: the exchange returned normally; this does not claim that a setting changed
 - `unchanged`: the exchange explicitly reported that the requested setting already matched
+- `portfolio_margin_noop`: OKX governs cross leverage for a detected Portfolio Margin account
+  and returned `51039`; symbol setup completes with a degraded warning
 - `failed`: the request raised or returned a connector-classified failure
 
 Failure payloads include only bounded `context`, `operation`, `outcome`, optional digit-only

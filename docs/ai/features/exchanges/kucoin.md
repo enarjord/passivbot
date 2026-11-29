@@ -33,8 +33,8 @@ new ideal orders. The authoritative snapshot is unavailable if paging reaches it
 limit without completion or returns missing or duplicate order IDs. The balance snapshot
 requires a finite native `marginBalance`.
 
-Set margin mode before leverage. The explicit same-mode result can advance to leverage
-setup. Propagate unexpected margin and leverage failures so the symbol stays eligible for
+Set margin mode before leverage. Proceed to leverage setup after the margin-mode call returns
+successfully. Propagate unexpected margin and leverage failures so the symbol stays eligible for
 configuration retry.
 
 The shared CCXT 1m fetch helper advances by one minute beyond the newest returned candle on

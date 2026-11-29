@@ -8,7 +8,8 @@ in [the error contract](../../error_contract.md).
 ## Authoritative positions and minimum order value
 
 Validate unified core and HIP-3 CCXT position rows before using exposure or unrealized PnL.
-An explicit finite zero contract count is flat. Held rows require positive finite contracts
+Explicit zero-contract rows contribute their required finite unrealized PnL to the unified
+wallet calculation and are omitted from exposure. Held rows require positive finite contracts
 and entry price and an explicit long or short side. Duplicate positions for the same symbol
 and side make the snapshot unavailable.
 

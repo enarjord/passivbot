@@ -71,9 +71,7 @@ class OKXBot(CCXTBot):
             pos_mode = str(
                 data0.get("posMode", "")
             ).lower()  # "long_short_mode" or "net_mode"
-            acct_lv = str(
-                data0.get("acctLv", "")
-            ).lower()  # "pm" for portfolio margin accounts
+            acct_lv = str(data0.get("acctLv", "")).lower()
             if pos_mode == "net_mode":
                 self.okx_dual_side = False
                 self.hedge_mode = False
@@ -88,7 +86,7 @@ class OKXBot(CCXTBot):
                 raise ValueError(
                     "OKX account configuration missing explicit position mode"
                 )
-            self.okx_pm_account = acct_lv == "pm"
+            self.okx_pm_account = acct_lv in {"4", "pm"}
             if self.okx_pm_account:
                 logging.info(
                     "OKX account detected as Portfolio Margin (PM); mode/leverage changes may be restricted."
@@ -414,6 +412,25 @@ class OKXBot(CCXTBot):
                         level="debug",
                     )
                     logging.debug("%s: margin=ok (unchanged)", log_symbol)
+                    continue
+
+                if (
+                    response_code == "51039"
+                    and margin_mode == "cross"
+                    and self.okx_pm_account
+                ):
+                    self._emit_exchange_config_outcome_event(
+                        symbol=symbol,
+                        status="degraded",
+                        outcome="portfolio_margin_noop",
+                        response_code=response_code,
+                        level="warning",
+                    )
+                    logging.warning(
+                        "[config] %s: OKX Portfolio Margin governs cross leverage; "
+                        "skipping per-symbol leverage setup | code=51039",
+                        log_symbol,
+                    )
                     continue
 
                 if response_code == "51039":

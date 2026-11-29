@@ -27,6 +27,7 @@ SYMBOL = "BTC/USDT:USDT"
 def _make_bot(cca, emitter=None):
     bot = OKXBot.__new__(OKXBot)
     bot.cca = cca
+    bot.okx_pm_account = False
     bot._get_margin_mode_for_symbol = lambda symbol: "cross"
     bot._calc_leverage_for_symbol = lambda symbol: 5
     bot._emit_exchange_config_refresh_event = emitter or Mock()
@@ -116,12 +117,19 @@ async def test_okx_59107_requires_matching_leverage_on_both_sides(short_leverage
 
 
 @pytest.mark.asyncio
-async def test_okx_51039_emits_warning_failure_outcome_and_raises(caplog):
+@pytest.mark.parametrize(
+    ("portfolio_margin", "margin_mode"), [(False, "cross"), (True, "isolated")]
+)
+async def test_okx_51039_emits_warning_failure_outcome_and_raises(
+    caplog, portfolio_margin, margin_mode
+):
     exc = RuntimeError('{"code":"51039","apiKey":"SECRET"}')
     cca = types.SimpleNamespace(
         set_margin_mode=AsyncMock(side_effect=exc)
     )
     bot = _make_bot(cca)
+    bot.okx_pm_account = portfolio_margin
+    bot._get_margin_mode_for_symbol = lambda symbol: margin_mode
 
     with caplog.at_level(logging.WARNING):
         with pytest.raises(RuntimeError) as failure:
@@ -139,6 +147,39 @@ async def test_okx_51039_emits_warning_failure_outcome_and_raises(caplog):
         "level": "warning",
     }
     assert "unable to adjust margin mode/leverage" in caplog.text
+    assert "SECRET" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("account_level", ["4", "pm"])
+async def test_okx_portfolio_margin_51039_completes_symbol_setup(account_level, caplog):
+    cca = types.SimpleNamespace(
+        private_get_account_config=AsyncMock(
+            return_value={"data": [{"posMode": "long_short_mode", "acctLv": account_level}]}
+        ),
+        set_margin_mode=AsyncMock(side_effect=RuntimeError('{"code":"51039","apiKey":"SECRET"}')),
+    )
+    bot = _make_bot(cca)
+
+    with caplog.at_level(logging.WARNING):
+        await bot._detect_account_config()
+        assert await bot.update_exchange_configs([SYMBOL]) == {SYMBOL}
+        assert await bot.update_exchange_configs([SYMBOL]) == {SYMBOL}
+
+    assert bot.already_updated_exchange_config_symbols == {SYMBOL}
+    assert bot._last_exchange_config_failed_attempt_symbols == set()
+    cca.set_margin_mode.assert_awaited_once_with("cross", symbol=SYMBOL, params={"lever": 5})
+    assert _outcome_event_kwargs(bot) == {
+        "context": "update_exchange_config_by_symbols",
+        "operation": "set_margin_mode",
+        "status": "degraded",
+        "symbol": SYMBOL,
+        "outcome": "portfolio_margin_noop",
+        "response_code": "51039",
+        "error": None,
+        "level": "warning",
+    }
+    assert "OKX Portfolio Margin governs cross leverage" in caplog.text
     assert "SECRET" not in caplog.text
 
 

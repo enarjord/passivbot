@@ -2446,7 +2446,7 @@ class BitunixBot(CCXTBot):
         return None
 
     def _order_requires_exchange_config_before_create(self, order: dict) -> bool:
-        """Keep a product-entry cooldown from blocking an existing position's close."""
+        """Require symbol setup except for a close during a product-entry cooldown."""
         symbol = order.get("symbol")
         if (
             order.get("reduce_only") is True
@@ -2456,7 +2456,7 @@ class BitunixBot(CCXTBot):
             # CLOSE uses the authoritative positionId; it does not need a
             # leverage or margin-mode change postponed by the entry cooldown.
             return False
-        return super()._order_requires_exchange_config_before_create(order)
+        return True
 
     def create_ccxt_sessions(self) -> None:
         ccxt_config = self._build_ccxt_config()

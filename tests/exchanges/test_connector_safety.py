@@ -166,6 +166,48 @@ def test_hyperliquid_skips_explicit_flat_position(contracts):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hip3", [False, True], ids=["unified-core", "hip3"])
+@pytest.mark.parametrize("flat_upnl", ["5", "NaN", None], ids=["finite", "nan", "missing"])
+async def test_hyperliquid_unified_balance_accounts_for_flat_row(hip3, flat_upnl):
+    bot = HyperliquidBot.__new__(HyperliquidBot)
+    bot.quote = "USDC"
+    bot._hl_unified_enabled = True
+    bot._hl_select_dex_names_for_state = Mock(return_value=(["xyz"] if hip3 else [], hip3))
+    bot._hl_mark_dex_scope_consumed = Mock()
+    bot._hl_last_dex_scope_summary = Mock(return_value="")
+    bot._record_hl_live_margin_mode = Mock()
+    core_symbol = "BTC/USDC:USDC"
+    dex_symbol = "XYZ-SP500/USDC:USDC"
+    bot._get_hl_dex_for_symbol = lambda symbol: "xyz" if symbol == dex_symbol else None
+    held = dict(symbol=core_symbol, side="long", contracts=1, entryPrice=12, unrealizedPnl=2)
+    flat = dict(symbol=dex_symbol if hip3 else core_symbol, contracts=0)
+    if flat_upnl is not None:
+        flat["unrealizedPnl"] = flat_upnl
+    bot.cca = SimpleNamespace(
+        fetch_balance=AsyncMock(return_value={
+            "total": {"USDC": "100"},
+            "info": {"balances": [{"coin": "USDC", "total": "100"}]},
+        }),
+        fetch_positions=AsyncMock(
+            side_effect=lambda **kwargs: (
+                [flat] if kwargs.get("params") else [held] if hip3 else [held, flat]
+            )
+        ),
+    )
+
+    if flat_upnl in {"NaN", None}:
+        with pytest.raises(AuthoritativeSurfaceUnavailable, match="invalid_unrealized_pnl"):
+            await bot._fetch_positions_and_balance()
+        bot._hl_mark_dex_scope_consumed.assert_not_called()
+        bot._record_hl_live_margin_mode.assert_not_called()
+    else:
+        _, positions, balance = await bot._fetch_positions_and_balance()
+        assert [(p["symbol"], p["size"]) for p in positions] == [(core_symbol, 1)]
+        assert balance == 93
+        bot._hl_mark_dex_scope_consumed.assert_called_once_with("positions", full_sweep=hip3)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("bot_class", "operation", "message"),
     [
@@ -181,6 +223,8 @@ def test_hyperliquid_skips_explicit_flat_position(contracts):
 )
 async def test_failed_exchange_setup_stays_unconfigured(bot_class, operation, message):
     bot = bot_class.__new__(bot_class)
+    if bot_class is OKXBot:
+        bot.okx_pm_account = False
     bot._get_margin_mode_for_symbol = Mock(return_value="cross")
     bot._calc_leverage_for_symbol = Mock(return_value=5)
     bot._activate_exchange_symbol_unavailable_cooldown = Mock(return_value=False)
@@ -193,6 +237,8 @@ async def test_failed_exchange_setup_stays_unconfigured(bot_class, operation, me
     assert await bot.update_exchange_configs([SYMBOL]) == set()
     assert bot.already_updated_exchange_config_symbols == set()
     assert bot._last_exchange_config_failed_attempt_symbols == {SYMBOL}
+    assert bot._order_requires_exchange_config_before_create({"reduce_only": False})
+    assert not bot._order_requires_exchange_config_before_create({"reduce_only": True})
     getattr(bot.cca, operation).assert_awaited_once()
 
 

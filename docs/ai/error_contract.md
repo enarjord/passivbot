@@ -184,6 +184,10 @@ candles; it does not retain per-span contexts or consecutive-use counters.
 
 Protective panic and reduce-only actions may proceed when their own account-critical and
 symbol-scoped requirements are fresh, even if unrelated strategy surfaces are unavailable.
+For ordinary creates, pending per-symbol leverage or margin setup defers exposure-increasing
+orders. An explicitly reduce-only create can proceed through its normal admission checks.
+Connectors with an explicit close prerequisite retain their documented scope, including
+[Bitunix symbol configuration](features/exchanges/bitunix.md).
 
 Current HSL fact availability and best-effort historical reconstruction follow
 `features/equity_hard_stop_loss.md`. Fresh current balance, positions and required marks
