@@ -8,10 +8,10 @@ its own version heading. See [release status](docs/releases.md).
 - Protect Pareto inputs and existing market-cap lists during tool failures, keep
   the requested number of valid Pareto members during pruning, and rank dashboard
   results by their configured metric goals. Verify prepared HLCV manifests and
-  historical shard hashes, rebuild candle index metadata during repair, route
-  fill refresh and futures balance lookups to the correct account APIs, and fix
-  direct tool launches. Legacy candle padding now requires `--apply`, and legacy
-  Pareto metrics require replay.
+  historical shard hashes, and rebuild candle index metadata during repair while
+  preserving valid shard paths. Route fill refresh and futures balance lookups to
+  the correct account APIs, and fix direct tool launches. Legacy candle padding
+  now requires `--apply`, and legacy Pareto metrics require replay.
 
 - When Hyperliquid candidates exceed the create batch cap, prioritize admitted limit
   closes for confirmed uncovered positions after risk-critical orders. The realized-loss

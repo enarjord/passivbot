@@ -723,7 +723,10 @@ the shared config pipeline rather than adding a second migration implementation.
   and removes only mismatched files whose hashes still match the first manifest.
 - `passivbot tool streamline-json` – Normalizes/compacts JSON configs (`passivbot tool streamline-json configs/examples/default_trailing_martingale_long.json`).
 - `passivbot tool cache-integrity-doctor` – Read-only local cache smoke report for missing roots, file counts/sizes, cache-family summaries, report-only warm-cache readiness evidence, v2 candle coverage/gap evidence with interior/boundary gap summaries, fill/HSL metadata evidence, and empty or corrupt JSON/NDJSON/NPY artifacts.
-- `passivbot tool candle-doctor` – Audits legacy `caches/ohlcv/...` shards for corruption, stale index entries, and legacy-format issues; add `--fix` to apply automatic repairs before importing into the v2 store. The command exits nonzero when errors remain.
+- `passivbot tool candle-doctor` – Audits legacy `caches/ohlcv/...` shards for corruption, stale
+  index entries, and legacy-format issues. Add `--fix` to apply automatic repairs before
+  importing into the v2 store. Repairs preserve index paths that already point to the scanned
+  shard and use absolute paths for replacement entries. The command exits nonzero when errors remain.
 - `passivbot tool ohlcvs-doctor` – Audits current v2 data chunks and their SQLite catalog.
   `--repair-catalog` indexes valid chunks and rebuilds bounds, while `--prune-missing-catalog`
   removes catalog rows for missing chunk files. Opening an existing catalog can initialize its

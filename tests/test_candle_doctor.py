@@ -12,14 +12,15 @@ def _shard_path(tmp_path):
     return path
 
 
-def test_repair_builds_index_metadata_from_final_array(tmp_path, capsys):
+def test_repair_builds_index_metadata_from_final_array(tmp_path, capsys, monkeypatch):
     path = _shard_path(tmp_path)
+    monkeypatch.chdir(tmp_path)
     day = 1_735_689_600_000
     arr = np.array(
         [
             [day + 500, 10, 10, 10, 10, 1],
             [day + 1_000, 20, 20, 20, 20, 1],
-            [day + 60_000, 30, 30, 30, 30, 1],
+            [day + 60_500, 30, 30, 30, 30, 1],
         ]
     )
     np.save(path, arr)
@@ -35,12 +36,13 @@ def test_repair_builds_index_metadata_from_final_array(tmp_path, capsys):
                         "max_ts": 0,
                         "crc32": 0,
                     }
-                }
+                },
+                "meta": {"last_final_ts": day + 60_500, "inception_ts": day - 60_000},
             }
         )
     )
 
-    args = ["--cache-dir", str(tmp_path), "--json"]
+    args = ["--cache-dir", ".", "--json"]
     assert candle_doctor.main(args) == 1
     capsys.readouterr()
     assert candle_doctor.main([*args, "--fix"]) == 0
@@ -49,15 +51,58 @@ def test_repair_builds_index_metadata_from_final_array(tmp_path, capsys):
     assert repaired.dtype == candle_doctor.CANDLE_DTYPE
     assert repaired["ts"].tolist() == [day, day + 60_000]
     assert repaired["c"].tolist() == [20, 30]
-    assert json.loads(index.read_text())["shards"][path.stem] == {
+    repaired_index = json.loads(index.read_text())
+    assert repaired_index["shards"][path.stem] == {
         "path": str(path),
         "min_ts": day,
         "max_ts": day + 60_000,
         "count": 2,
         "crc32": candle_doctor._compute_crc(repaired),
     }
+    assert repaired_index["meta"] == {
+        "last_final_ts": day + 60_000,
+        "inception_ts": day - 60_000,
+    }
     assert candle_doctor.main(args) == 0
     assert json.loads(capsys.readouterr().out)["issues"] == []
+
+
+@pytest.mark.parametrize("stored_path_kind", ["same", "alias", "missing", "different"])
+def test_scan_shard_index_path_from_relative_cache_dir(
+    tmp_path, capsys, monkeypatch, stored_path_kind
+):
+    monkeypatch.chdir(tmp_path)
+    path = _shard_path(tmp_path / "cache")
+    arr = np.array([(1_735_689_600_000, 10, 10, 10, 10, 1)], dtype=candle_doctor.CANDLE_DTYPE)
+    np.save(path, arr)
+    stored_path = path if stored_path_kind in {"same", "alias"} else tmp_path / "other.npy"
+    if stored_path_kind == "different":
+        np.save(stored_path, arr)
+    index_path = path.with_name("index.json")
+    entry = {
+        "path": str(stored_path),
+        "min_ts": int(arr["ts"][0]),
+        "max_ts": int(arr["ts"][0]),
+        "count": 1,
+        "crc32": candle_doctor._compute_crc(arr),
+    }
+    index_path.write_text(json.dumps({"shards": {path.stem: entry}}))
+
+    cache_dir = "cache"
+    if stored_path_kind == "alias":
+        (tmp_path / "alias").symlink_to(cache_dir, target_is_directory=True)
+        cache_dir = "alias"
+    args = ["--cache-dir", cache_dir, "--json"]
+    expected_checks = [] if stored_path_kind in {"same", "alias"} else ["index_inconsistency"]
+    assert candle_doctor.main(args) == int(bool(expected_checks))
+    assert [issue["check"] for issue in json.loads(capsys.readouterr().out)["issues"]] == (
+        expected_checks
+    )
+    assert candle_doctor.main([*args, "--fix"]) == 0
+    issues = json.loads(capsys.readouterr().out)["issues"]
+    assert [issue["check"] for issue in issues] == expected_checks
+    assert all(issue["fixed"] for issue in issues)
+    assert json.loads(index_path.read_text())["shards"][path.stem]["path"] == str(path)
 
 
 @pytest.mark.parametrize("kind", ["numeric_1d", "strings_2d", "structured_2d", "npz"])

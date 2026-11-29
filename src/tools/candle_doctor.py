@@ -235,6 +235,15 @@ def _shard_metadata(path: str, arr: np.ndarray) -> dict:
     }
 
 
+def _same_shard_file(stored_path: object, scanned_path: str) -> bool:
+    if not isinstance(stored_path, str) or not os.path.isfile(stored_path):
+        return False
+    try:
+        return os.path.samefile(stored_path, scanned_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
 def fix_timestamp_alignment(path: str, arr: np.ndarray) -> np.ndarray:
     """Floor timestamps to minute boundary, dedup, resave."""
     arr["ts"] = (arr["ts"] // ONE_MIN_MS) * ONE_MIN_MS
@@ -304,6 +313,11 @@ def scan_symbol(
             index_modified = do_fix
 
     shards_meta = index.setdefault("shards", {})
+    meta = index.get("meta")
+    last_final_ts = meta.get("last_final_ts") if isinstance(meta, dict) else None
+    final_ts_realigned = False
+    verified_max_ts = 0
+    all_remaining_shards_verified = True
     orphan_keys = shards_meta.keys() - npy_files.keys()
     if orphan_keys:
         issues.append(
@@ -349,6 +363,7 @@ def scan_symbol(
         legacy = is_legacy_format(arr)
         native = arr.ndim == 1 and arr.dtype == CANDLE_DTYPE
         if not (native or legacy) or arr.size == 0:
+            all_remaining_shards_verified = False
             issues.append(
                 Issue(exchange, timeframe, symbol, date_key, "wrong_format", "error",
                       f"Unexpected shard shape or dtype: {arr.shape}, {arr.dtype}", False)
@@ -388,7 +403,11 @@ def scan_symbol(
                 fixable=True,
             )
             if do_fix:
+                previous_max_ts = int(arr["ts"].max())
                 arr = fix_timestamp_alignment(npy_path, arr)
+                final_ts_realigned |= (
+                    previous_max_ts == last_final_ts and previous_max_ts % ONE_MIN_MS != 0
+                )
                 issue.fixed = True
                 index_modified = True
             issues.append(issue)
@@ -414,6 +433,7 @@ def scan_symbol(
 
         # Check shard date mismatch
         if check_shard_date_mismatch(arr, date_key):
+            all_remaining_shards_verified = False
             ts_min = int(arr["ts"].min())
             ts_max = int(arr["ts"].max())
             issue = Issue(
@@ -459,11 +479,17 @@ def scan_symbol(
                     iss.fixed = True
             continue
 
-        expected_meta = _shard_metadata(npy_path, arr)
+        expected_meta = _shard_metadata(str(Path(npy_path).absolute()), arr)
+        verified_max_ts = max(verified_max_ts, expected_meta["max_ts"])
         shard_meta = shards_meta.get(date_key)
         if not isinstance(shard_meta, dict):
             changed_fields = list(expected_meta)
         else:
+            stored_path = shard_meta.get("path")
+            if stored_path in (npy_path, expected_meta["path"]) or _same_shard_file(
+                stored_path, npy_path
+            ):
+                expected_meta["path"] = stored_path
             changed_fields = [
                 name for name, value in expected_meta.items() if shard_meta.get(name) != value
             ]
@@ -522,6 +548,10 @@ def scan_symbol(
 
     # --- Save modified index ---
     if do_fix and index_modified:
+        # Recompute the tail when alignment changed the shard that supplied it.
+        # History-start metadata can describe candles outside these shards.
+        if final_ts_realigned and all_remaining_shards_verified:
+            meta["last_final_ts"] = verified_max_ts
         _atomic_save_json(index_path, index)
 
     return issues, shards_scanned
