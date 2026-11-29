@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Tighten fill-history coverage checks and preserve individual Bybit executions for risk accounting.
+
 - Preserve Hyperliquid’s weighted entry price across fills when verified history connects them to a flat opening. Lookback and gap repairs also update affected later cache days.
 
 - When Hyperliquid candidates exceed the create batch cap, prioritize admitted limit

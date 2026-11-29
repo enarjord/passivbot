@@ -1,6 +1,6 @@
 # Equity Hard Stop Loss contract
 
-Rust owns one v9 forward risk core across live, CPU backtests and supported GPU paths.
+Live and CPU backtests share Rust `ScopeState`. Metal, CUDA and ROCm execute an independently implemented device recurrence. Changes require parity checks across both implementations.
 Python acquires immutable facts and enforces execution admission. The
 [numerical contract](../../v9_risk_model.md) freezes arithmetic, sampling and bootstrap;
 the [user guide](../../equity_hard_stop_loss.md) covers configuration.

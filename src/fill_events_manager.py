@@ -1742,8 +1742,8 @@ def compute_realized_pnls_from_trades(
 
 def _coalesce_events(events: List[Dict[str, object]]) -> List[Dict[str, object]]:
     """Group events sharing timestamp/symbol/pb_type/side/position."""
-    aggregated: Dict[Tuple, Dict[str, object]] = {}
-    order: List[Tuple] = []
+    groups = []
+    previous_key = None
 
     def _event_source_ids(ev: Dict[str, object]) -> List[str]:
         ids = ev.get("source_ids")
@@ -1759,28 +1759,29 @@ def _coalesce_events(events: List[Dict[str, object]]) -> List[Dict[str, object]]
             ev.get("side"),
             ev.get("position_side"),
         )
-        if key not in aggregated:
-            aggregated[key] = dict(ev)
-            aggregated[key]["id"] = str(ev.get("id", ""))
+        if key != previous_key:
+            previous_key = key
+            agg = dict(ev)
+            agg["id"] = str(ev.get("id", ""))
             src_ids = _event_source_ids(ev)
             if src_ids:
-                aggregated[key]["source_ids"] = src_ids
-            aggregated[key]["qty"] = float(ev.get("qty", 0.0))
-            aggregated[key]["pnl"] = float(ev.get("pnl", 0.0))
-            aggregated[key]["fee_paid"] = signed_fee_paid_from_payload(ev)
-            aggregated[key]["pnl_status"] = _payload_pnl_status(ev)
-            aggregated[key]["pnl_source"] = _payload_pnl_source(ev)
-            aggregated[key]["pnl_synthetic_reason"] = str(ev.get("pnl_synthetic_reason") or "")
-            aggregated[key]["fees"] = _merge_fee_lists(
+                agg["source_ids"] = src_ids
+            agg["qty"] = float(ev.get("qty", 0.0))
+            agg["pnl"] = float(ev.get("pnl", 0.0))
+            agg["fee_paid"] = signed_fee_paid_from_payload(ev)
+            agg["pnl_status"] = _payload_pnl_status(ev)
+            agg["pnl_source"] = _payload_pnl_source(ev)
+            agg["pnl_synthetic_reason"] = str(ev.get("pnl_synthetic_reason") or "")
+            agg["fees"] = _merge_fee_lists(
                 _fee_entries(ev.get("fees")) or [{"cost": None}], None
             )
-            aggregated[key]["raw"] = _normalize_raw_field(ev.get("raw"))
-            aggregated[key]["_price_numerator"] = float(ev.get("price", 0.0)) * float(
+            agg["raw"] = _normalize_raw_field(ev.get("raw"))
+            agg["_price_numerator"] = float(ev.get("price", 0.0)) * float(
                 ev.get("qty", 0.0)
             )
-            order.append(key)
+            groups.append(agg)
         else:
-            agg = aggregated[key]
+            agg = groups[-1]
             agg["id"] = f"{agg['id']}+{ev.get('id', '')}".strip("+")
             src_ids = _event_source_ids(ev)
             if src_ids:
@@ -1809,8 +1810,7 @@ def _coalesce_events(events: List[Dict[str, object]]) -> List[Dict[str, object]]
             if not agg.get("pb_order_type"):
                 agg["pb_order_type"] = ev.get("pb_order_type")
     coalesced: List[Dict[str, object]] = []
-    for key in order:
-        agg = aggregated[key]
+    for agg in groups:
         qty = float(agg.get("qty", 0.0))
         price_numerator = float(agg.get("_price_numerator", 0.0))
         if qty > 0:
@@ -3979,6 +3979,8 @@ class FillEventsManager:
         coverage_contract = None
         if exchange.lower() == "bitget":
             coverage_contract = BITGET_UTA_COVERAGE_CONTRACT if self.bitget_uta_history else BITGET_FILL_COVERAGE_CONTRACT
+        elif exchange.lower() in {"bybit", "okx", "kucoin"}:
+            coverage_contract = f"{exchange.lower()}_execution_pages_v1"
         self.cache = FillEventCache(cache_path, coverage_contract=coverage_contract)
         self.fallback_fee_fraction = float(fallback_fee_fraction)
         self.max_abs_fee_fraction = float(max_abs_fee_fraction)
@@ -4072,13 +4074,19 @@ class FillEventsManager:
             symbols = [sym for sym in symbols if sym in markets] + [
                 sym
                 for sym in market_symbols
-                if sym.upper().startswith(f"{fee_currency}/{quote_currency}")
+                if sym.partition(":")[0].upper() == f"{fee_currency}/{quote_currency}"
             ]
         seen: set[str] = set()
         for symbol in symbols:
             if not symbol or symbol in seen:
                 continue
             seen.add(symbol)
+            market = markets.get(symbol) if isinstance(markets, dict) else None
+            if isinstance(market, dict) and (
+                market.get("base", fee_currency) != fee_currency
+                or market.get("quote", quote_currency) != quote_currency
+            ):
+                continue
             try:
                 ticker = await fetch_ticker(symbol)
             except Exception as exc:
@@ -4092,7 +4100,7 @@ class FillEventsManager:
                     bounded_exception_type(exc),
                 )
                 continue
-            if not isinstance(ticker, dict):
+            if not isinstance(ticker, dict) or ticker.get("symbol", symbol) != symbol:
                 continue
             ticker_ts = int(ticker.get("timestamp") or 0)
             quote_ts = ticker_ts if ticker_ts > 0 else now_ms
@@ -4255,6 +4263,21 @@ class FillEventsManager:
             # operate on the original files.
             if events and not allow_legacy_contract:
                 if self.exchange.lower() == "kucoin":
+                    for index, ev in enumerate(events):
+                        for item in ev.raw:
+                            if item.get("source") != "fetch_my_trades":
+                                continue
+                            trade = item.get("data") or {}
+                            side = str((trade.get("info") or {}).get("positionSide") or "").lower()
+                            if side in {"long", "short"} and side != ev.position_side:
+                                close = (ev.side, side) in {("buy", "short"), ("sell", "long")}
+                                events[index] = replace(
+                                    ev,
+                                    position_side=side,
+                                    pnl=0.0,
+                                    pnl_status="pending" if close else "complete",
+                                    pnl_source=PNL_SOURCE_PENDING if close else PNL_SOURCE_AUTHORITATIVE,
+                                )
                     self._events = events
                     self._run_kucoin_doctor({}, auto_repair=True)
                     events = self._events
@@ -4262,6 +4285,8 @@ class FillEventsManager:
                 is_hyperliquid = self.exchange.lower() == "hyperliquid"
                 if is_hyperliquid:
                     payload = _expand_hyperliquid_coalesced_events(payload)
+                elif self.exchange.lower() == "bybit":
+                    payload = BybitFetcher.expand_cached_executions(payload)
                 elif self.exchange.lower() == "bitget":
                     _restore_cached_bitget_fill_sides(payload)
                 elif self.exchange.lower() == "okx":
@@ -5451,6 +5476,14 @@ class FillEventsManager:
                 raise ValueError(
                     f"malformed fill event(s) fetched from {self.exchange}: {preview}{extra}"
                 ) from malformed_events[0][1]
+            if self.exchange.lower() == "bybit":
+                singles = {ev.id for _, ev in parsed_events if ev.source_ids == [ev.id]}
+                candidates = {eid for sid in singles for eid in source_id_index.get(sid, ())}
+                for eid in candidates:
+                    old = updated_map[eid]
+                    if len(old.source_ids) > 1 and singles.issuperset(old.source_ids):
+                        _drop_indexed_event(eid)
+                        days_touched.add(_day_key(old.timestamp))
             for raw, event in parsed_events:
                 source_ids = {str(source_id) for source_id in event.source_ids or [] if source_id}
                 replaced_ids: set[str] = set()
@@ -6617,7 +6650,6 @@ class BybitFetcher(BaseFetcher):
             and ev["timestamp"] <= trade_end_ms
         ]
         events.sort(key=lambda ev: ev["timestamp"])
-        events = _coalesce_events(events)
 
         if on_batch and events:
             day_map = defaultdict(list)
@@ -6649,6 +6681,7 @@ class BybitFetcher(BaseFetcher):
         results: List[Dict[str, object]] = []
         max_fetches = 200
         fetch_count = 0
+        seen_cursors = set()
         prev_params = None
         while True:
             if fetch_count >= max_fetches:
@@ -6666,7 +6699,10 @@ class BybitFetcher(BaseFetcher):
                 break
             prev_params = new_key
             fetch_count += 1
-            batch = await self.api.fetch_my_trades(params=params)
+            params["startTime"] = max(start_ms, params["endTime"] - self._max_span_ms)
+            batch = await self.api.fetch_my_trades(params=dict(params))
+            if not isinstance(batch, list):
+                raise AuthoritativeSurfaceUnavailable("fills", "Bybit execution page unavailable")
             if fetch_count > 1:
                 logger.debug(
                     "BybitFetcher._fetch_my_trades: fetch #%d endTime=%s size=%d",
@@ -6674,6 +6710,26 @@ class BybitFetcher(BaseFetcher):
                     _format_ms(params.get("endTime")),
                     len(batch) if batch else 0,
                 )
+            cursors = {
+                tr["info"]["nextPageCursor"] for tr in batch or []
+                if (tr.get("info") or {}).get("nextPageCursor")
+            }
+            if cursors:
+                if len(cursors) != 1 or cursors & seen_cursors:
+                    raise AuthoritativeSurfaceUnavailable("fills", "Bybit cursor did not progress")
+                seen_cursors.update(cursors)
+                params["cursor"] = cursors.pop()
+                results.extend(batch)
+                continue
+            params.pop("cursor", None)
+            if batch and any(
+                (tr.get("info") or {}).get("nextPageCursor") == "" for tr in batch
+            ):
+                results.extend(batch)
+                if params["endTime"] - start_ms < self._max_span_ms:
+                    break
+                params["endTime"] -= self._max_span_ms
+                continue
             if not batch:
                 if params["endTime"] - start_ms < self._max_span_ms:
                     break
@@ -6684,7 +6740,7 @@ class BybitFetcher(BaseFetcher):
             batch.sort(key=lambda x: x["timestamp"])
             results.extend(batch)
             first_ts = batch[0]["timestamp"]
-            if first_ts <= start_ms:
+            if first_ts < start_ms or (first_ts == start_ms and len(batch) < self.trade_limit):
                 break
             if len(batch) < self.trade_limit:
                 if params["endTime"] - start_ms < self._max_span_ms:
@@ -6692,7 +6748,7 @@ class BybitFetcher(BaseFetcher):
                 params["endTime"] = max(start_ms, params["endTime"] - self._max_span_ms)
                 continue
             if params["endTime"] == first_ts:
-                break
+                raise AuthoritativeSurfaceUnavailable("fills", "Bybit execution millisecond saturated")
             params["endTime"] = int(first_ts)
         ordered = sorted(
             results,
@@ -6933,6 +6989,33 @@ class BybitFetcher(BaseFetcher):
 
         return events
 
+    @classmethod
+    def expand_cached_executions(cls, events):
+        """Recover individual fills when retained executions identify every child."""
+        counts = defaultdict(int)
+        for event in events:
+            for identity in event["source_ids"]:
+                counts[identity] += 1
+        expanded = []
+        decoder = cls(None)
+        for event in events:
+            identities = set(event["source_ids"])
+            if len(identities) < 2 or any(counts[key] > 1 for key in identities):
+                expanded.append(event)
+                continue
+            raw = _normalize_raw_field(event.get("raw"))
+            trades = [r["data"] for r in raw if r.get("source") == "fetch_my_trades"]
+            positions = [r["data"] for r in raw if r.get("source") == "positions_history"]
+            trade_ids = {str(t.get("id") or (t.get("info") or {}).get("execId")) for t in trades}
+            if trade_ids != identities or len(trades) != len(identities):
+                expanded.append(event)
+                continue
+            for child in decoder._combine(trades, positions, {}):
+                child["c_mult"] = event["c_mult"]
+                child["provenance"] = event.get("provenance")
+                expanded.append(child)
+        return expanded
+
     @staticmethod
     def _normalize_trade(trade: Dict[str, object]) -> Dict[str, object]:
         info = trade.get("info", {})
@@ -6951,6 +7034,7 @@ class BybitFetcher(BaseFetcher):
 
         return {
             "id": trade_id,
+            "source_ids": [trade_id],
             "order_id": order_id,
             "timestamp": timestamp,
             "datetime": _fill_datetime(timestamp),
@@ -8054,17 +8138,19 @@ class KucoinFetcher(BaseFetcher):
 
         collected: Dict[str, Dict[str, object]] = {}
         max_fetches = 400
+        page = 1
         start_at = since_ts
         prev_params = None
         fetch_count = 0
 
-        while start_at < until_ts and fetch_count < max_fetches:
+        while start_at <= until_ts and fetch_count < max_fetches:
             fetch_count += 1
             end_at = min(start_at + buffer_ms, until_ts)
             params: Dict[str, object] = {
                 "startAt": int(start_at),
                 "endAt": int(end_at),
-                "limit": limit,
+                "pageSize": limit,
+                "currentPage": page,
             }
             key = _check_pagination_progress(prev_params, dict(params), "KucoinFetcher._fetch_trades")
             if key is None:
@@ -8079,9 +8165,8 @@ class KucoinFetcher(BaseFetcher):
                     _format_ms(params["endAt"]),
                     len(batch) if batch else 0,
                 )
-            if not batch:
-                start_at += buffer_ms
-                continue
+            if not isinstance(batch, list):
+                raise AuthoritativeSurfaceUnavailable("fills", "KuCoin history page unavailable")
 
             batch_sorted = sorted(batch, key=lambda x: _fill_float(x.get("timestamp", 0)))
             for trade in batch_sorted:
@@ -8090,17 +8175,19 @@ class KucoinFetcher(BaseFetcher):
                 if ts < since_ts or ts > until_ts:
                     continue
                 key = (event.get("id") or "", event.get("order_id") or "")
+                if not key[0] or key in collected:
+                    raise AuthoritativeSurfaceUnavailable("fills", "KuCoin trade pages overlap")
                 collected[key] = event
 
-            last_ts = _fill_int(batch_sorted[-1].get("timestamp", start_at))
-            if last_ts <= start_at:
-                start_at = start_at + buffer_ms
-            else:
-                start_at = last_ts + 1
+            if len(batch) >= limit:
+                page += 1
+                continue
+            page = 1
+            start_at = end_at + 1
 
-        if start_at < until_ts:
-            raise RuntimeError(
-                "KucoinFetcher._fetch_trades: incomplete history after "
+        if start_at <= until_ts:
+            raise AuthoritativeSurfaceUnavailable(
+                "fills", "KucoinFetcher._fetch_trades: incomplete history after "
                 f"{fetch_count} fetches"
             )
 
@@ -8116,11 +8203,12 @@ class KucoinFetcher(BaseFetcher):
         until_ts = int(end_ms) if end_ms is not None else now_ms + 3_600_000
         since_ts = int(start_ms) if start_ms is not None else until_ts - 24 * 60 * 60 * 1000
 
+        page = 1
         start_at = since_ts
         prev_params = None
-        while start_at < until_ts and fetch_count < max_fetches:
+        while start_at <= until_ts and fetch_count < max_fetches:
             end_at = min(start_at + buffer_ms, until_ts)
-            params: Dict[str, object] = {"from": int(start_at), "to": int(end_at), "limit": limit}
+            params: Dict[str, object] = {"from": int(start_at), "to": int(end_at), "limit": limit, "pageId": page}
             key = _check_pagination_progress(
                 prev_params, dict(params), "KucoinFetcher._fetch_positions_history"
             )
@@ -8137,22 +8225,23 @@ class KucoinFetcher(BaseFetcher):
                     _format_ms(params.get("to")),
                     len(batch) if batch else 0,
                 )
-            if not batch:
-                start_at += buffer_ms
-                continue
+            if not isinstance(batch, list):
+                raise AuthoritativeSurfaceUnavailable("fills", "KuCoin history page unavailable")
             batch_sorted = sorted(batch, key=lambda x: x.get("lastUpdateTimestamp", 0))
             for pos in batch_sorted:
                 close_id = str(pos.get("info", {}).get("closeId") or pos.get("id") or "")
+                if not close_id or close_id in results:
+                    raise AuthoritativeSurfaceUnavailable("fills", "KuCoin position pages overlap")
                 results[close_id] = pos
-            last_ts = int(batch_sorted[-1].get("lastUpdateTimestamp", end_at))
-            if last_ts <= start_at:
-                start_at += buffer_ms
-            else:
-                start_at = last_ts + 1
+            if len(batch) >= limit:
+                page += 1
+                continue
+            page = 1
+            start_at = end_at + 1
 
-        if start_at < until_ts:
-            raise RuntimeError(
-                "KucoinFetcher._fetch_positions_history: incomplete history after "
+        if start_at <= until_ts:
+            raise AuthoritativeSurfaceUnavailable(
+                "fills", "KucoinFetcher._fetch_positions_history: incomplete history after "
                 f"{fetch_count} fetches"
             )
 
@@ -8392,9 +8481,13 @@ class KucoinFetcher(BaseFetcher):
         qty = abs(_fill_float(trade.get("amount") or info.get("size") or info.get("amount") or 0.0))
         price = _fill_float(trade.get("price") or info.get("price") or 0.0)
         fee = trade.get("fees") or trade.get("fee")
-        reduce_only = bool(trade.get("reduceOnly") or info.get("closeOrder") or False)
-        close_fee_pay = _fill_float(info.get("closeFeePay") or 0.0)
-        position_side = KucoinFetcher._determine_position_side(side, reduce_only, close_fee_pay)
+        reduce_only = any(str(value).lower() == "true" for value in (trade.get("reduceOnly"), info.get("closeOrder")))
+        position_side = str(info.get("positionSide") or "").lower()
+        if position_side not in {"long", "short"}:
+            close_fee_pay = _fill_float(info.get("closeFeePay") or 0.0)
+            position_side = KucoinFetcher._determine_position_side(side, reduce_only, close_fee_pay)
+        elif reduce_only and (side, position_side) in {("buy", "long"), ("sell", "short")}:
+            raise FillEventDataError("KuCoin reduce-only fill contradicts positionSide")
         raw_payload = [{"source": "fetch_my_trades", "data": dict(trade)}]
 
         event = {
@@ -8652,14 +8745,14 @@ def _okx_net_fill_position_side(raw: Dict[str, object], side: str, pnl: float) -
 
 
 def _restore_cached_okx_net_position_sides(events: List[Dict[str, object]]) -> None:
-    """Recheck cached net fills written before zero PnL required side evidence."""
+    """Recheck cached side and reduction PnL evidence before replay."""
     for event in events:
         raw_fills = [
             item["data"]
             for item in _normalize_raw_field(event.get("raw"))
             if item.get("source") == "okx_fills" and isinstance(item.get("data"), dict)
         ]
-        if not any(str(raw.get("posSide") or "").lower() == "net" for raw in raw_fills):
+        if not raw_fills:
             continue
         sides = set()
         try:
@@ -8674,6 +8767,9 @@ def _restore_cached_okx_net_position_sides(events: List[Dict[str, object]]) -> N
                     )
                 if position_side not in {"long", "short"}:
                     raise FillEventDataError("cached OKX fill has invalid position-side evidence")
+                if (side, position_side) in {("sell", "long"), ("buy", "short")}:
+                    if isinstance(raw.get("fillPnl"), bool) or not math.isfinite(_fill_float(raw.get("fillPnl"))):
+                        raise FillEventDataError("OKX reduction requires finite fillPnl")
                 sides.add(position_side)
             if len(sides) != 1:
                 raise FillEventDataError("cached OKX fill combines different position sides")
@@ -8750,7 +8846,6 @@ class OkxFetcher(BaseFetcher):
                 collected=collected,
                 max_fetches=max_fetches,
                 start_fetch_count=fetch_count,
-                on_batch=on_batch,
                 detail_cache=detail_cache,
             )
 
@@ -8764,7 +8859,6 @@ class OkxFetcher(BaseFetcher):
                 collected=collected,
                 max_fetches=max_fetches,
                 start_fetch_count=fetch_count,
-                on_batch=on_batch,
                 detail_cache=detail_cache,
             )
 
@@ -8776,6 +8870,9 @@ class OkxFetcher(BaseFetcher):
             events = [ev for ev in events if ev["timestamp"] >= since_ms]
         if until_ms is not None:
             events = [ev for ev in events if ev["timestamp"] <= until_ms]
+
+        if on_batch and events:
+            on_batch(events)
 
         # Coalesce duplicate events
         events = _coalesce_events(events)
@@ -8808,11 +8905,12 @@ class OkxFetcher(BaseFetcher):
         collected: Dict[str, Dict[str, object]],
         max_fetches: int,
         start_fetch_count: int,
-        on_batch: Optional[Callable[[List[Dict[str, object]]], None]],
         detail_cache: Dict[str, Tuple[str, str]],
     ) -> Tuple[int, Dict[str, Dict[str, object]]]:
         """Fetch fills from either /fills (recent) or /fills-history (history) endpoint."""
         fetch_count = start_fetch_count
+        visited_cursors = set()
+        retries = 0
         after_cursor: Optional[str] = None
 
         endpoint_name = "fills" if endpoint == "recent" else "fills-history"
@@ -8849,11 +8947,16 @@ class OkxFetcher(BaseFetcher):
                     "OkxFetcher: rate limit hit, sleeping error_type=%s",
                     bounded_exception_type(exc),
                 )
+                retries += 1
+                if retries >= 3:
+                    raise AuthoritativeSurfaceUnavailable("fills", "OKX rate limit persisted") from exc
                 await asyncio.sleep(2.0)
                 continue
 
             fetch_count += 1
-            fills = response.get("data", [])
+            fills = response.get("data") if isinstance(response, dict) else None
+            if not isinstance(fills, list):
+                raise AuthoritativeSurfaceUnavailable("fills", "OKX fill data must be a list")
 
             if fetch_count > 1:
                 logger.debug(
@@ -8867,11 +8970,10 @@ class OkxFetcher(BaseFetcher):
             if not fills:
                 break
 
-            batch_events = []
             oldest_ts = None
             for raw in fills:
-                if not raw.get("tradeId"):
-                    continue
+                if not isinstance(raw, dict):
+                    raise FillEventDataError("OKX fill must be an object")
                 # An out-of-range row can prove pagination progress without
                 # requiring position-side evidence for the unrequested fill.
                 ts = _okx_fill_timestamp(raw)
@@ -8882,6 +8984,9 @@ class OkxFetcher(BaseFetcher):
                 if until_ms is not None and ts > until_ms:
                     continue
 
+                identity = raw.get("tradeId")
+                if type(identity) not in (int, str) or not str(identity).strip():
+                    raise FillEventDataError("OKX fill missing tradeId")
                 event = self._normalize_fill(raw)
                 event_id = event["id"]
                 # Ensure client_order_id/pb_order_type are populated before batch callbacks
@@ -8908,14 +9013,9 @@ class OkxFetcher(BaseFetcher):
                     event["client_order_id"], event["pb_order_type"] = detail_cache[event_id]
 
                 collected[event_id] = event
-                batch_events.append(event)
-
-            # Callback for incremental processing
-            if on_batch and batch_events:
-                on_batch(batch_events)
 
             # Check if we've reached the start boundary
-            if since_ms is not None and oldest_ts is not None and oldest_ts <= since_ms:
+            if since_ms is not None and oldest_ts is not None and oldest_ts < since_ms:
                 logger.debug("OkxFetcher: reached since_ms boundary, stopping")
                 break
 
@@ -8925,9 +9025,17 @@ class OkxFetcher(BaseFetcher):
 
             # Get pagination cursor for next batch (use billId from oldest fill)
             last_fill = fills[-1]
-            after_cursor = last_fill.get("billId")
-            if not after_cursor:
-                break
+            previous_cursor = after_cursor
+            after_cursor = str(last_fill.get("billId") or "").strip()
+            wrong_direction = (
+                previous_cursor is not None
+                and previous_cursor.isdecimal()
+                and after_cursor.isdecimal()
+                and int(after_cursor) >= int(previous_cursor)
+            )
+            if not after_cursor or after_cursor in visited_cursors or wrong_direction:
+                raise AuthoritativeSurfaceUnavailable("fills", "OKX billId cursor unavailable")
+            visited_cursors.add(after_cursor)
         else:
             raise AuthoritativeSurfaceUnavailable(
                 "fills",
@@ -8971,6 +9079,10 @@ class OkxFetcher(BaseFetcher):
             position_side = _okx_net_fill_position_side(raw, side, pnl)
         elif pos_side_raw in ("long", "short"):
             position_side = pos_side_raw
+            if (side, position_side) in {("sell", "long"), ("buy", "short")}:
+                pnl = _fill_float(raw.get("fillPnl"))
+                if isinstance(raw.get("fillPnl"), bool) or not math.isfinite(pnl):
+                    raise FillEventDataError("OKX reduction requires finite fillPnl")
         else:
             raise FillEventDataError("OKX fill posSide must be long, short, or net")
 

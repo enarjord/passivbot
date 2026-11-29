@@ -218,7 +218,7 @@ logs, runtime windows, and immutable manifests.
 | Bybit | `fetch_my_trades` | closed-pnl (explicit time windows + cursor pagination) |
 | Bitget | Classic `fill-history` or UTA `trade/fills` | embedded in trade payload |
 | Hyperliquid | fill events | embedded |
-| OKX | `fetch_my_trades` | positions history |
+| OKX | `fills` / `fills-history` | gross `fillPnl` on each fill |
 | KuCoin | trades + positions history | positions history |
 | Gate.io | `fetch_my_trades` | embedded |
 | Lighter | account-wide perpetual trades with cursor pagination | account-side PnL and raw pre-fill position evidence |
@@ -231,6 +231,11 @@ logs, runtime windows, and immutable manifests.
    endpoint's seven-day maximum. Every window is cursor-paginated to exhaustion
    before moving to the next older window; sparse pages do not determine window
    boundaries.
+   Executions remain separate through persistence and risk capture. For a saturated
+   timestamp without a usable cursor, defer coverage. KuCoin pages trades and
+   position history within fixed inclusive windows. OKX exhausts the bill cursor
+   across the inclusive start and requires finite gross PnL on reductions.
+   Existing coverage certificates from before these checks require a fresh lookback.
 3. Historical retention limits can make old PnL records unavailable.
 4. WEEX trade-detail queries are limited to 100 rows and seven days per request,
    with up to 365 days of retention; its client order id may require an order-detail lookup.
