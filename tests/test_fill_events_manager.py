@@ -10412,3 +10412,83 @@ def test_bybit_legacy_aggregate_expands_from_retained_executions():
     expanded = BybitFetcher.expand_cached_executions([legacy])
     assert [(row["id"], row["price"]) for row in expanded] == [("0", 90), ("1", 91)]
     assert all(row["pnl_status"] == "pending" for row in expanded)
+
+
+@pytest.mark.asyncio
+async def test_okx_rate_limit_retries_reset_after_each_page(monkeypatch):
+    now = int(datetime.now(timezone.utc).timestamp() * 1000)
+    fills = [_make_okx_fill(f"trade-{i}", now - i) for i in range(4)]
+    responses = [
+        response
+        for fill in fills
+        for response in (fem.RateLimitExceeded(), {"data": [fill]})
+    ] + [{"data": []}]
+
+    class API:
+        async def private_get_trade_fills(self, params):
+            response = responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+    async def no_delay(_):
+        pass
+
+    monkeypatch.setattr(fem.asyncio, "sleep", no_delay)
+    events = await OkxFetcher(API(), trade_limit=1).fetch(now - 1000, now, {})
+    assert {row["id"] for row in events} == {f"trade-{i}" for i in range(4)}
+    assert not responses
+
+
+@pytest.mark.asyncio
+async def test_bybit_refresh_preserves_first_ingestion_when_replacing_aggregate(tmp_path):
+    ts = 1_700_000_000_000
+    trades = [
+        {
+            "id": str(i), "side": "buy", "timestamp": ts, "price": 100, "amount": 1,
+            "symbol": "BTC/USDT:USDT", "info": {"closedSize": "0"},
+        }
+        for i in range(2)
+    ]
+    children = BybitFetcher(None)._combine(trades, [], {})
+    aggregate, = fem._coalesce_events(children)
+    provenance = {
+        "schema_version": 1,
+        "attribution": "first_ingested_by_runtime",
+        "runtime": {"run_id": "original"},
+        "first_ingested_at_ms": ts + 1,
+    }
+    # The retained payload cannot expand on load. The fresh executions can.
+    aggregate.update(raw=[], provenance=provenance)
+    FillEventCache(tmp_path).save([FillEvent.from_dict(aggregate)])
+    manager = FillEventsManager(
+        exchange="bybit", user="test", fetcher=_StaticFetcher(children),
+        cache_path=tmp_path, runtime_identity={"run_id": "refresh"},
+    )
+    await manager.ensure_loaded()
+    assert len(manager.get_events()) == 1
+    await manager.refresh(start_ms=ts - 1000, end_ms=ts + 1000)
+    persisted = manager.cache.load()
+    assert {event.id for event in persisted} == {"0", "1"}
+    assert all(event.provenance == provenance for event in persisted)
+
+
+@pytest.mark.asyncio
+async def test_kucoin_cache_rejects_contradictory_reduce_only_execution(tmp_path):
+    trade = {
+        "id": "manual", "timestamp": 1_700_000_000_000, "side": "sell",
+        "symbol": "BTC/USDT:USDT", "price": 100, "amount": 1,
+        "info": {"positionSide": "SHORT"},
+    }
+    row = KucoinFetcher._normalize_trade(trade)
+    row["position_side"] = "long"
+    row["raw"][0]["data"]["reduceOnly"] = True
+    cached = FillEvent.from_dict(row)
+    cache = FillEventCache(tmp_path)
+    cache.save([cached])
+    manager = FillEventsManager(
+        exchange="kucoin", user="test", fetcher=_StaticFetcher([]), cache_path=tmp_path,
+    )
+    with pytest.raises(fem.FillEventDataError, match="reduce-only fill contradicts positionSide"):
+        await manager.ensure_loaded()
+    assert cache.load() == [cached]

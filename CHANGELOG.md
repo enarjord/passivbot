@@ -5,7 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
-- Tighten fill-history coverage checks and preserve individual Bybit executions for risk accounting.
+- Tighten fill-history coverage checks and preserve individual Bybit executions and their first-ingestion provenance for risk accounting.
+  Retry OKX rate limits per page and reject contradictory KuCoin reduce-only cache evidence.
 - Report the time since the last accepted ordinary plan and distinguish slow preparation from a
   stall. Record each discarded ordinary attempt in diagnostics while keeping staged readiness
   reminders throttled.

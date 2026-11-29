@@ -231,10 +231,12 @@ logs, runtime windows, and immutable manifests.
    endpoint's seven-day maximum. Every window is cursor-paginated to exhaustion
    before moving to the next older window; sparse pages do not determine window
    boundaries.
-   Executions remain separate through persistence and risk capture. For a saturated
+   Executions remain separate through persistence and risk capture. When refresh splits
+   a cached Bybit aggregate, each execution inherits its first-ingestion provenance. For a saturated
    timestamp without a usable cursor, defer coverage. KuCoin pages trades and
    position history within fixed inclusive windows. OKX exhausts the bill cursor
-   across the inclusive start and requires finite gross PnL on reductions.
+   across the inclusive start and requires finite gross PnL on reductions. The OKX
+   rate-limit retry budget resets after each successful page.
    Existing coverage certificates from before these checks require a fresh lookback.
 3. Historical retention limits can make old PnL records unavailable.
 4. WEEX trade-detail queries are limited to 100 rows and seven days per request,
@@ -260,6 +262,7 @@ logs, runtime windows, and immutable manifests.
    are pending until reconstruction against the cached basis or cycle reconciliation.
    On ordinary current-contract cache load, use the KuCoin doctor to back up and repair
    trade-derived reductions mislabeled as `authoritative`, including nonzero estimates.
+   Reject retained explicit position sides that contradict reduce-only evidence, as with fresh fills.
    Preserve explicit synthetic and cycle-reconciled sources, raw data, provenance, coverage,
    and the incremental refresh checkpoint. This accounting normalization is automatic;
    standalone doctor check mode remains read-only. An incomplete basis remains degraded

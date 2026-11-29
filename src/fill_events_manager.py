@@ -4268,7 +4268,7 @@ class FillEventsManager:
                             if item.get("source") != "fetch_my_trades":
                                 continue
                             trade = item.get("data") or {}
-                            side = str((trade.get("info") or {}).get("positionSide") or "").lower()
+                            side, _ = KucoinFetcher._explicit_position_side(trade, ev.side)
                             if side in {"long", "short"} and side != ev.position_side:
                                 close = (ev.side, side) in {("buy", "short"), ("sell", "long")}
                                 events[index] = replace(
@@ -5476,12 +5476,15 @@ class FillEventsManager:
                 raise ValueError(
                     f"malformed fill event(s) fetched from {self.exchange}: {preview}{extra}"
                 ) from malformed_events[0][1]
+            split_parents: Dict[str, FillEvent] = {}
             if self.exchange.lower() == "bybit":
                 singles = {ev.id for _, ev in parsed_events if ev.source_ids == [ev.id]}
                 candidates = {eid for sid in singles for eid in source_id_index.get(sid, ())}
-                for eid in candidates:
+                for eid in sorted(candidates):
                     old = updated_map[eid]
                     if len(old.source_ids) > 1 and singles.issuperset(old.source_ids):
+                        for source_id in old.source_ids:
+                            split_parents.setdefault(source_id, old)
                         _drop_indexed_event(eid)
                         days_touched.add(_day_key(old.timestamp))
             for raw, event in parsed_events:
@@ -5491,6 +5494,8 @@ class FillEventsManager:
                 same_id_event = updated_map.get(event.id)
                 if same_id_event is not None:
                     existing_events.append(same_id_event)
+                if event.id in split_parents:
+                    existing_events.append(split_parents[event.id])
                 if source_ids:
                     overlapping_ids: set[str] = set()
                     for source_id in source_ids:
@@ -8481,13 +8486,10 @@ class KucoinFetcher(BaseFetcher):
         qty = abs(_fill_float(trade.get("amount") or info.get("size") or info.get("amount") or 0.0))
         price = _fill_float(trade.get("price") or info.get("price") or 0.0)
         fee = trade.get("fees") or trade.get("fee")
-        reduce_only = any(str(value).lower() == "true" for value in (trade.get("reduceOnly"), info.get("closeOrder")))
-        position_side = str(info.get("positionSide") or "").lower()
+        position_side, reduce_only = KucoinFetcher._explicit_position_side(trade, side)
         if position_side not in {"long", "short"}:
             close_fee_pay = _fill_float(info.get("closeFeePay") or 0.0)
             position_side = KucoinFetcher._determine_position_side(side, reduce_only, close_fee_pay)
-        elif reduce_only and (side, position_side) in {("buy", "long"), ("sell", "short")}:
-            raise FillEventDataError("KuCoin reduce-only fill contradicts positionSide")
         raw_payload = [{"source": "fetch_my_trades", "data": dict(trade)}]
 
         event = {
@@ -8510,6 +8512,18 @@ class KucoinFetcher(BaseFetcher):
         if event["fee_paid"] == 0.0:
             event["fee_paid"] = signed_fee_paid_from_payload(event)
         return event
+
+    @staticmethod
+    def _explicit_position_side(trade: Dict[str, object], side: str) -> tuple[str, bool]:
+        info = trade.get("info") or {}
+        reduce_only = any(
+            str(value).lower() == "true"
+            for value in (trade.get("reduceOnly"), info.get("closeOrder"))
+        )
+        position_side = str(info.get("positionSide") or "").lower()
+        if reduce_only and (side, position_side) in {("buy", "long"), ("sell", "short")}:
+            raise FillEventDataError("KuCoin reduce-only fill contradicts positionSide")
+        return position_side, reduce_only
 
     @staticmethod
     def _determine_position_side(side: str, reduce_only: bool, close_fee_pay: float) -> str:
@@ -8953,6 +8967,7 @@ class OkxFetcher(BaseFetcher):
                 await asyncio.sleep(2.0)
                 continue
 
+            retries = 0
             fetch_count += 1
             fills = response.get("data") if isinstance(response, dict) else None
             if not isinstance(fills, list):
