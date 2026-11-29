@@ -185,7 +185,9 @@ def connector_write(action):
                                 )
                             else:
                                 result = await operation(bot, order)
-                            rejected = action == "create" and executor.definitive_create_rejection(result)
+                            rejected = action == "create" and executor.definitive_create_rejection(
+                                bot, result
+                            )
                             if action == "create" and transport.submitted:
                                 realized_close_admission.result(bot, order, response=result)
                             if batch is not None:
@@ -205,7 +207,9 @@ def connector_write(action):
                             needs_confirmation = False
                             raise
                         except BaseException as exc:
-                            rejected = action == "create" and executor.definitive_create_rejection(exc)
+                            rejected = action == "create" and executor.definitive_create_rejection(
+                                bot, exc
+                            )
                             if action == "create" and transport.submitted:
                                 realized_close_admission.result(bot, order, error=exc)
                             if batch is not None:

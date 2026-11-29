@@ -55,5 +55,8 @@ Priority requires the captured account generation, epoch, and confirmed position
 open-orders stamps to match the current account state, with required confirmations satisfied.
 With the realized-loss gate enabled, native allocation determines the ordinary order.
 Same-scope cancels retain precedence. An uncovered close can use the first ordinary write ahead of unrelated cancels. Capacity applies after local admission. Selected orders still pass
-the final transport checks. See [execution events](../live_events/execution.md#order-replacement-churn)
+the final transport checks. Postponed unrelated cancels can proceed before write confirmation
+only when every priority create was deferred or its result proves no execution. Canceled and
+expired creates require explicit zero executed quantity. Duplicate IDs, pending connector
+recovery and uncertain execution keep the confirmation barrier in place. See [execution events](../live_events/execution.md#order-replacement-churn)
 for deferred-close diagnostics.

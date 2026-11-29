@@ -413,7 +413,7 @@ class BitunixClient:
         }
 
     @staticmethod
-    def _raise_api_error(code: Any, message: Any) -> None:
+    def _raise_api_error(code: Any, message: Any, *, placement_rejected: bool = False) -> None:
         code_text = str(code)
         safe_message = str(message or "Bitunix API error")[:240]
         text = f"Bitunix error {code_text}: {safe_message}"
@@ -444,6 +444,8 @@ class BitunixClient:
         # Retaining the numeric/code token here makes failed writes actionable
         # without publishing the response message or payload.
         error.code = code_text
+        if placement_rejected:
+            error._passivbot_create_rejected = True
         raise error
 
     async def _request(
@@ -528,13 +530,14 @@ class BitunixClient:
             raise ExchangeError("Bitunix returned a non-object response")
         code = payload.get("code")
         if code not in (0, "0"):
-            if (
+            placement_rejected = (
                 attempt is not None
                 and str(code) in self.PLACE_ORDER_REJECTED
                 and payload.get("data") in (None, {}, [])
-            ):
+            )
+            if placement_rejected:
                 recovery.resolve(attempt, "rejected")
-            self._raise_api_error(code, payload.get("msg"))
+            self._raise_api_error(code, payload.get("msg"), placement_rejected=placement_rejected)
         if "data" not in payload:
             raise ExchangeError("Bitunix success response missing data")
         if create_wave is not None:

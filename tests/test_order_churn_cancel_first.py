@@ -6,10 +6,15 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from ccxt.base.errors import ExchangeError, InvalidOrder, NetworkError, RequestTimeout
+from ccxt.base.errors import (
+    DDoSProtection, DuplicateOrderId, ExchangeError, ExchangeNotAvailable, InsufficientFunds,
+    InvalidOrder, NetworkError, OperationRejected, OrderNotCached, OrderNotFound,
+    RateLimitExceeded, RequestTimeout,
+)
 
 from exchanges.bitunix import BitunixClient
 from exchanges.ccxt_bot import CCXTBot
+from exchanges.gateio import GateIOBot
 from live import executor, hsl_live, hsl_runtime, position_fill_sync, realized_close_admission
 from live.event_bus import EventTypes, ReasonCodes
 from live.freshness import FreshnessLedger
@@ -1435,14 +1440,50 @@ async def test_postponed_cancel_after_priority_submission(execution_shell, monke
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome, cancels", [
     ({"info": {"orderStatus": "Rejected"}}, 1),
-    (InvalidOrder("order cap"), 1),
+    ({"status": "rejected"}, 1),
+    ({"id": "1", "status": "canceled", "filled": 0.0}, 1),
+    ({"id": "1", "status": "failed", "info": {"cumExecQty": "0"}}, 1),
+    ({"id": "1", "status": "canceled", "filled": 0.5}, 0),
+    ({"id": "1", "status": "expired", "filled": "0.25"}, 0),
+    ({"id": "1", "status": "canceled"}, 0),
+    ({"id": "1", "status": "rejected"}, 0),
+    ({"status": "rejected", "info": {"ordId": "1"}}, 0),
+    ({"status": "failed", "info": {"cumQty": "NaN"}}, 0),
+    ({"status": "rejected", "filled": "Infinity"}, 0),
+    ({"status": "canceled", "filled": "0", "info": {"accFillSz": "0.01"}}, 0),
+    ({"status": "canceled", "filled": "0", "info": {"status": "PART_FILLED_CANCELED"}}, 0),
+    (InvalidOrder('okx {"code":"51016","msg":"too many orders"}'), 0),
+    (InvalidOrder('okx {"sCode":"51011"}'), 0),
+    (InvalidOrder('binanceusdm {"code":-4116}'), 0),
+    (InvalidOrder('bybit {"retCode":170141}'), 0),
+    (InvalidOrder('bybit {"retCode":110072}'), 0),
+    (DuplicateOrderId("Too many open orders"), 0),
+    (OrderNotFound("Order was never placed, already canceled, or filled."), 0),
+    (OrderNotCached("too many orders"), 0),
+    (InvalidOrder("unknown order error"), 0),
+    (ExchangeError("unclassified exchange error"), 0),
+    (InsufficientFunds("client order id already exists"), 0),
+    (ExchangeNotAvailable("too many orders"), 0),
+    (DDoSProtection("too many orders"), 0),
+    (RateLimitExceeded("too many orders"), 0),
+    pytest.param(InvalidOrder("Bitunix error 30099"), 0, id="pending-unrecognized-bitunix"),
+    pytest.param(InsufficientFunds("Bitunix error 20003"), 0, id="pending-bitunix-veto"),
+    pytest.param({"status": "expired", "id": "1", "filled": 0}, 0, id="gateio-ack"),
+    (ExchangeError('okx {"sCode":"51025"}'), 1),
+    (ExchangeError('kucoin {"code":"126011"}'), 1),
+    (OperationRejected('binanceusdm {"code":-2025}'), 1),
+    (InvalidOrder("order count exceeds the limit"), 1),
+    (InsufficientFunds("insufficient funds"), 1),
+    pytest.param(None, 1, id="proven-bitunix-rejection"),
     (ExchangeError("Too many open orders"), 1),
     (NetworkError("offline"), 0),
     (RequestTimeout("timeout"), 0),
     ({}, 0),
     ({"status": "open"}, 0),
 ])
-async def test_priority_close_connector_confirmation(execution_shell, monkeypatch, outcome, cancels):
+async def test_priority_close_connector_confirmation(
+    execution_shell, monkeypatch, request, outcome, cancels
+):
     from test_hsl_runtime import NOW, bot as make_account
 
     bot, ledger = _hyperliquid_capacity_bot()
@@ -1468,19 +1509,37 @@ async def test_priority_close_connector_confirmation(execution_shell, monkeypatc
     owner.capture = lambda **kwargs: wave
     owner.bind(wave, [stale], [close])
     calls = []
+    recovery = SimpleNamespace(pending=False)
+    pending_bitunix = isinstance(outcome, Exception) and "Bitunix" in str(outcome)
+    confirmations = []
+
+    def request_confirmation(surfaces):
+        confirmations.append((list(calls), set(surfaces)))
+        Passivbot._request_authoritative_confirmation(bot, surfaces)
+
     async def fetch(action, method):
         calls.append(action)
         if action == "cancel":
             assert not getattr(bot, "_authoritative_pending_confirmations", {})
             return {"id": "stale"}
+        if outcome is None:
+            BitunixClient._raise_api_error("30003", "placement rejected", placement_rejected=True)
         if isinstance(outcome, Exception):
+            recovery.pending = pending_bitunix
             raise outcome
         return outcome
 
-    bot.cca = SimpleNamespace(fetch=fetch)
-    bot._request_authoritative_confirmation = Passivbot._request_authoritative_confirmation.__get__(bot)
+    bot.cca = SimpleNamespace(fetch=fetch, ordinary_create_recovery=recovery)
+    bot._ordinary_create_recovery_pending = lambda: recovery.pending
+    bot._request_authoritative_confirmation = request_confirmation
     bot.log_order_action = bot._log_order_action_summary = lambda *a, **kw: None
-    bot.did_create_order = Passivbot.did_create_order.__get__(bot)
+    gateio_ack = request.node.callspec.id == "gateio-ack"
+    did_create_order = GateIOBot.did_create_order if gateio_ack else Passivbot.did_create_order
+    bot.did_create_order = did_create_order.__get__(bot)
+    bot._health_orders_placed = 0
+    bot.add_new_order = lambda order, *, source: None
+    bot._monitor_record_event = lambda *args, **kwargs: None
+    bot._monitor_order_payload = lambda order, *, source: order
     bot._resolve_pb_order_type = lambda order: order["pb_order_type"]
     monkeypatch.setattr(Passivbot, "_emit_execution_order_event", lambda *a, **kw: None)
     bot.execute_orders_parent = lambda orders: executor.execute_orders_parent(bot, orders)
@@ -1505,4 +1564,18 @@ async def test_priority_close_connector_confirmation(execution_shell, monkeypatc
     bot.execute_cancellations_parent = cancel_orders
     await executor.execute_order_plan(bot, [stale], [close])
     assert calls == ["create"] + ["cancel"] * cancels
+    expected_surfaces = {"balance", "positions", "open_orders"}
+    matching_confirmations = [
+        attempted for attempted, surfaces in confirmations if expected_surfaces <= surfaces
+    ]
+    assert matching_confirmations
+    if cancels:
+        # Cancel transport, cancel-wave finalization, then deferred create confirmation.
+        assert matching_confirmations == [["create", "cancel"]] * 3
+    else:
+        assert matching_confirmations[0] == ["create"]
+    if isinstance(outcome, Exception):
+        assert bot.created == ([] if cancels else [close])
+    if gateio_ack:
+        assert bot._health_orders_placed == 1
     assert bot._authoritative_pending_confirmations["open_orders"] > ledger.epoch

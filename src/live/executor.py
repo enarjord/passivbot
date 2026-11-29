@@ -3,13 +3,15 @@ from __future__ import annotations
 import inspect
 import logging
 import math
+import re
 import sys
 import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 
 from passivbot_exceptions import RestartBotException, FatalBotException
-from live import close_replacement_diagnostics, hsl_live, position_fill_sync, realized_close_admission
+from live import close_replacement_diagnostics, hsl_live, position_fill_sync, realized_close_admission, reconciler
 from live.diagnostic_safety import bounded_exception_type
 from live.event_bus import EventTypes, ReasonCodes
 from live.events import run_diagnostic_step
@@ -812,17 +814,80 @@ def _create_response_statuses(result: dict) -> tuple[str, str]:
     return status, info_status
 
 
-def definitive_create_rejection(result):
-    from ccxt.base.errors import ExchangeError, InsufficientFunds, InvalidOrder
+def _definitive_create_response(result: dict) -> bool:
+    terminal_without_execution = {"canceled", "cancelled", "expired"}
+    statuses = {status.strip() for status in _create_response_statuses(result) if status.strip()}
+    if not statuses or not statuses <= terminal_without_execution | {"rejected", "failed"}:
+        return False
 
+    zero_fill = False
+    fill_fields = (
+        "filled", "cumExecQty", "accFillSz", "executedQty", "dealSize", "fillSz",
+        "cumQty", "filledQty", "sizeFilled", "tradeQty", "dealAmount",
+    )
+    for source in (result, result.get("info")):
+        if not isinstance(source, dict):
+            continue
+        if any(
+            str(source.get(key, "")).strip().lower() == "part_filled_canceled"
+            for key in ("status", "state", "ordStatus", "orderStatus")
+        ):
+            return False
+        for key in fill_fields:
+            if key not in source:
+                continue
+            try:
+                quantity = Decimal(str(source[key]))
+            except InvalidOperation:
+                return False
+            if not quantity.is_finite() or quantity != 0:
+                return False
+            zero_fill = True
+
+    if statuses & terminal_without_execution or reconciler.extract_order_exchange_id(result):
+        return zero_fill
+    return True
+
+
+def definitive_create_rejection(bot, result) -> bool:
+    from ccxt.base.errors import (
+        DuplicateOrderId, ExchangeError, InsufficientFunds, NetworkError,
+        OrderNotCached, OrderNotFound,
+    )
+
+    recovery_pending = getattr(bot, "_ordinary_create_recovery_pending", None)
+    if callable(recovery_pending) and recovery_pending():
+        return False
     if isinstance(result, dict):
-        status, raw_status = _create_response_statuses(result)
-        return (status or raw_status).strip() in {"rejected", "failed", "expired", "canceled", "cancelled"}
-    if isinstance(result, (InvalidOrder, InsufficientFunds)):
-        return True
-    return type(result) is ExchangeError and any(
-        phrase in str(result).lower()
-        for phrase in ("too many open orders", "open order limit", "open order cap")
+        return _definitive_create_response(result) and not bot.did_create_order(result)
+    if not isinstance(result, ExchangeError) or isinstance(
+        result, (DuplicateOrderId, OrderNotFound, OrderNotCached, NetworkError)
+    ):
+        return False
+
+    message = str(result).lower()
+    code = str(getattr(result, "code", ""))
+    if (
+        code in {"51016", "51011", "-4116", "110072", "170141"}
+        or re.search(r"(?<![\w-])(?:51016|51011|-4116|110072|170141)(?!\w)", message)
+        or any(phrase in message for phrase in ("duplicate", "already exists", "client order id"))
+    ):
+        return False
+    return (
+        isinstance(result, InsufficientFunds)
+        or getattr(result, "_passivbot_create_rejected", False) is True
+        or code in {"51025", "126011", "-2025"}
+        or bool(re.search(
+            r"""(?:^|["']?(?:code|scode)["']?\s*[:=]\s*["']?)(?:51025|126011|-2025)(?!\w)""",
+            message,
+        ))
+        or any(
+            phrase in message
+            for phrase in (
+                "too many open orders", "open order limit", "open order cap",
+                "order count exceeds the limit", "too many orders",
+            )
+        )
     )
 
 
@@ -1890,7 +1955,7 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
             _record_create_submission_skip(bot, passivbot_cls, order, ex, wave)
             continue
         if not bot.did_create_order(ex):
-            definitive = definitive_create_rejection(ex)
+            definitive = definitive_create_rejection(bot, ex)
             extra = None
             if isinstance(ex, Exception) and not definitive:
                 reason_code = "result_exception"
