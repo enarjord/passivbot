@@ -22,3 +22,6 @@ num_enum = "0.7"
 strum = "0.26"
 strum_macros = "0.26"
 log = "0.4"
+
+[build-dependencies]
+sha2 = "0.10"

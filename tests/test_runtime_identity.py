@@ -1,5 +1,7 @@
 from dataclasses import FrozenInstanceError
 import json
+import os
+from pathlib import Path
 
 import pytest
 
@@ -74,8 +76,8 @@ def test_build_runtime_identity_records_loaded_binary_without_exposing_config(
 ):
     monkeypatch.setattr(
         runtime_identity_module,
-        "_git_value",
-        lambda _root, *args: "f" * 40 if args[0] == "rev-parse" else "",
+        "git_identity",
+        lambda _root: ("f" * 40, False),
     )
     monkeypatch.setattr(
         runtime_identity_module,
@@ -110,7 +112,7 @@ def test_runtime_manifest_is_exclusive_and_fill_attribution_is_precise(tmp_path)
 
 
 def test_runtime_identity_collection_failure_degrades_to_unknown(monkeypatch, tmp_path):
-    monkeypatch.setattr(runtime_identity_module, "_git_value", lambda *_args: None)
+    monkeypatch.setattr(runtime_identity_module, "git_identity", lambda _root: (None, None))
     monkeypatch.setattr(runtime_identity_module, "_rust_build_info", lambda: {})
     monkeypatch.setattr(
         runtime_identity_module,
@@ -130,3 +132,27 @@ def test_runtime_identity_collection_failure_degrades_to_unknown(monkeypatch, tm
     assert identity.config_sha256 == "unknown"
     assert identity.rust_source_sha256 == "unknown"
     assert identity.rust_artifact_sha256 == "unknown"
+
+
+
+def test_runtime_identity_uses_wheel_git_stamp_when_checkout_is_absent(tmp_path, monkeypatch):
+    stamp = tmp_path / runtime_identity_module.WHEEL_GIT_IDENTITY
+    stamp.parent.mkdir()
+    stamp.write_text(json.dumps({"commit": "a" * 40, "dirty": True}))
+    monkeypatch.setattr(runtime_identity_module, "__file__", str(tmp_path / "runtime_identity.py"))
+
+    identity = build_runtime_identity({}, started_at_ms=123, repo_root=tmp_path)
+    assert (identity.python_git_commit, identity.python_git_dirty) == ("a" * 40, True)
+
+
+@pytest.mark.skipif(
+    os.getenv("PASSIVBOT_VERIFY_RUST_SOURCE") != "1",
+    reason="requires a native extension built from the current Rust sources",
+)
+def test_direct_rust_build_fingerprint_matches_python():
+    from rust_utils import source_fingerprint
+
+    rust_root = Path(__file__).resolve().parents[1] / "passivbot-rust"
+    assert runtime_identity_module._rust_build_info()["source_fingerprint"] == source_fingerprint(
+        rust_root
+    )

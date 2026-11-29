@@ -5,6 +5,10 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Reduce monitor probe, WebSocket replay, and archive maintenance overhead. Keep aggregate
+  WebSockets subscribed as bots come online, and bound completed-candle catch-up to 48 hours.
+  Record build-time Git identity in installed wheels and Rust source fingerprints in direct builds.
+
 - Protect Pareto inputs and existing market-cap lists during tool failures, keep
   the requested number of valid Pareto members during pruning, and rank dashboard
   results by their configured metric goals. Verify prepared HLCV manifests and
