@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Prioritize uncovered position closes during ordinary execution and preserve reduce-only orders when venue order caps bind. Reuse prepared market inputs across compatible account updates.
+
 - Fix OKX hedge-close attribution and keep failed leverage or margin setup retryable on Binance,
   Bitget, OKX, and KuCoin while allowing eligible reduce-only closes. Recognize the OKX
   Portfolio Margin cross-leverage restriction. Validate Bitget and Hyperliquid positions,

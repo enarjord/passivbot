@@ -224,6 +224,8 @@ def _record_create_submission_skip(bot, passivbot_cls, order, deferred, wave) ->
     data = None
     if reason_code == ReasonCodes.ORDINARY_CREATE_WAVE_STOPPED:
         message = "create order skipped because an earlier create stopped the wave"
+    elif reason_code == ReasonCodes.WRITE_CONFIRMATION_PENDING:
+        message = "create order deferred until the previous write is confirmed"
     elif reason_code == ReasonCodes.EXCHANGE_MARGIN_RETRY:
         message = "entry order deferred during the exchange margin retry interval"
         data = {
@@ -338,30 +340,9 @@ def _apply_creation_batch_capacity(
         if exchange != "hyperliquid"
         and order.get("_churn_gate_reason") == "uncovered_close_exempt"
     }
-    mixed_close_and_entry = (
-        exchange in {"binance", "bitunix", "okx"}
-        and any(order.get("reduce_only") is False for order in orders)
-        and any(
-            order.get("reduce_only") is True and order.get("type") == "limit"
-            for order in orders
-        )
-    )
-    # A serial create can request confirmation before its ordinary siblings submit,
-    # so the configured batch cap is not the only limit on useful create slots.
-    if exchange in {"binance", "okx"} and (
-        mixed_close_and_entry or (exchange == "binance" and len(orders) > max_batch)
-    ):
-        groups, _, _ = _confirmed_uncovered_close_groups(bot, orders, planning_snapshot)
-        uncovered.update(
-            id(order) for closes in groups.values() for order in closes
-            if order.get("type") == "limit" and _order_scope_is_held(bot, order)
-        )
-    elif exchange == "bitunix" and mixed_close_and_entry:
-        # Keep Bitunix's sole-close requirement over the entire Rust plan.
-        candidates = _bitunix_uncovered_close_candidates(
-            bot,
-            orders if planned_creations is None else planned_creations,
-            planning_snapshot,
+    if exchange != "hyperliquid":
+        candidates = _uncovered_close_candidates(
+            bot, orders if planned_creations is None else planned_creations, planning_snapshot
         )
         uncovered.update(id(order) for order in orders if id(order) in candidates)
     if uncovered:
@@ -376,7 +357,7 @@ def _apply_creation_batch_capacity(
             }
 
     proof, close_reasons = {}, {}
-    if exchange == "hyperliquid" and len(orders) > max_batch:
+    if exchange == "hyperliquid":
         ordinary_closes = [order for order in orders if _is_ordinary_limit_close(order)]
         if ordinary_closes:
             proof, close_reasons = _hyperliquid_close_priority(
@@ -520,20 +501,43 @@ def _confirmed_uncovered_close_groups(
 def _order_scope_is_held(bot, order: dict) -> bool:
     position = bot.positions.get(order["symbol"], {}).get(order["position_side"], {})
     size = position.get("size", 0.0)
-    return math.isfinite(size) and size != 0.0
+    return type(size) in (float, int) and math.isfinite(size) and size != 0.0
 
 
-def _bitunix_uncovered_close_candidates(bot, orders: list[dict], snapshot) -> set[int]:
-    """Find sole Rust close candidates in confirmed, uncovered Bitunix scopes."""
-    if getattr(bot, "exchange", None) != "bitunix" or not getattr(bot, "hedge_mode", False):
+def _uncovered_close_candidates(bot, orders: list[dict], snapshot) -> set[int]:
+    """Keep Bitunix recovery restricted to a sole close in hedge mode."""
+    if not any(_is_ordinary_limit_close(order) for order in orders):
+        return set()
+    bitunix = getattr(bot, "exchange", None) == "bitunix"
+    if bitunix and not getattr(bot, "hedge_mode", False):
         return set()
     groups, _, _ = _confirmed_uncovered_close_groups(bot, orders, snapshot)
     return {
-        id(closes[0]) for closes in groups.values()
-        if len(closes) == 1
-        and closes[0].get("type") == "limit"
-        and _order_scope_is_held(bot, closes[0])
+        id(order) for closes in groups.values()
+        if not bitunix or len(closes) == 1
+        for order in closes
+        if _is_ordinary_limit_close(order) and _order_scope_is_held(bot, order)
     }
+
+
+def _close_first_creations(bot, cancels, creates, snapshot):
+    """Identify uncovered closes independent of every planned cancellation."""
+    if not cancels or not creates or bot.debug_mode:
+        return []
+    if any(_order_is_risk_critical(o) or _order_is_panic(o) for o in (*cancels, *creates)):
+        return []
+    recovery_pending = getattr(bot, "_ordinary_create_recovery_pending", None)
+    if recovery_pending is not None and recovery_pending():
+        return []
+    scopes = {_cancel_first_scope(bot, order) for order in cancels}
+    if None in scopes or bot._loss_gate_enabled():
+        return []
+    candidates = _uncovered_close_candidates(bot, creates, snapshot)
+    return [
+        order for order in creates if id(order) in candidates
+        and _cancel_first_scope(bot, order) not in scopes
+        and position_fill_sync.permits(bot, order, "create")
+    ]
 
 
 def _apply_order_churn_admission(
@@ -621,7 +625,7 @@ def _apply_order_churn_admission(
             and projected_usage + 1 > activation_count
         ):
             if uncovered_close_candidates is None:
-                uncovered_close_candidates = _bitunix_uncovered_close_candidates(
+                uncovered_close_candidates = _uncovered_close_candidates(
                     bot, planned_creations, planning_snapshot
                 )
             if id(order) not in uncovered_close_candidates:
@@ -907,6 +911,12 @@ async def execute_order_plan(
                 bot, order_wave, to_cancel, to_create, _utc_ms()
             ),
         )
+    postponed_cancels = []
+    if configure_creations and hsl_live.active_ordinary_cancel_wave(bot) is None:
+        priority = _close_first_creations(bot, to_cancel, to_create, snapshot)
+        if priority:
+            postponed_cancels, to_cancel = to_cancel, []
+            to_create = priority
     close_cancels = [
         order for order in to_cancel
         if _order_is_reduce_only(order) and not _order_is_panic(order)
@@ -1019,6 +1029,7 @@ async def execute_order_plan(
                 )
     async def execute_cancels():
         cancel_started_ms = _utc_ms()
+        res = None
         bot._order_wave_in_progress = order_wave
         try:
             res = await bot.execute_cancellations_parent(to_cancel)
@@ -1026,10 +1037,17 @@ async def execute_order_plan(
             if cancel_first_barrier and protective_batch is None and (
                 ordinary_cancel_wave is None or ordinary_cancel_wave.confirmations
             ):
+                surfaces = {"balance", "positions", "open_orders"}
+                if (
+                    res is None or not configure_creations
+                    or account_close_barrier or bot._orchestrator_uses_realized_pnl()
+                    or bot.state_change_detected_by_symbol
+                ):
+                    surfaces.add("fills")
                 _request_authoritative_confirmation(
                     bot,
                     passivbot_cls,
-                    _authoritative_full_confirmation_surfaces(bot, passivbot_cls),
+                    surfaces,
                 )
             if ordinary_cancel_wave is not None:
                 ordinary_cancel_wave.confirm(bot)
@@ -1043,7 +1061,7 @@ async def execute_order_plan(
             logging.info(
                 "[order] debug mode would cancel orders | count=%d", len(to_cancel)
             )
-    elif not prioritize_panic:
+    elif to_cancel and not prioritize_panic:
         await execute_cancels()
     if protective_batch is not None:
         unacknowledged_cancels = [
@@ -1168,9 +1186,7 @@ async def execute_order_plan(
                         and not must_wait_for_cancel_confirmation(order)
                         for order in to_create
                     ),
-                    "required_surfaces": sorted(
-                        _authoritative_full_confirmation_surfaces(bot, passivbot_cls)
-                    ),
+                    "required_surfaces": sorted(getattr(bot, "_authoritative_pending_confirmations", {})),
                 },
             )
         to_create = bypass_creates
@@ -1521,6 +1537,9 @@ async def execute_order_plan(
                 await bot.restart_bot_on_too_many_errors()
         if pending_config_error_budget:
             await bot.restart_bot_on_too_many_errors()
+        if postponed_cancels and not to_create_mod:
+            to_cancel = postponed_cancels
+            await execute_cancels()
         if prioritize_panic:
             await execute_cancels()
     _emit_fresh_entry_eligibility(bot, passivbot_cls, order_wave)

@@ -54,6 +54,8 @@ strategy policy.
 `graceful_stop` blocks new initial entries once flat, but does not disable management of an existing
 position, including configured DCA and closes.
 
+Ordinary preparation can bind current account facts after strategy acquisition when position facts, the prepared universe, mode overrides, trailing anchors and the strategy minute remain compatible. Consumption and connector admission still validate current account receipts.
+
 ## Backtest And Optimize Flows
 
 Backtest loads config and OHLCV, invokes the Rust simulation, and emits results. Optimize generates

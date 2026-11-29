@@ -111,6 +111,21 @@ async def test_supplied_market_prices_preserve_exchange_order_cap(connector, con
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("connector", [OKXBot, BitgetBot, KucoinBot])
+async def test_cap_retains_nonactive_close_without_a_quote(connector):
+    entries = [{"side": "buy", "price": 99.0} for _ in range(160)]
+    close = {"side": "sell", "price": 500.0, "reduce_only": True}
+    bot = SimpleNamespace(active_symbols=["active"])
+    result = await connector._finalize_exchange_ideal_orders(
+        bot, {"active": entries, "held": [close], "other": entries},
+        market_prices={"active": 100.0},
+    )
+    assert result["held"][0]["reduce_only"]
+    assert result["other"] == []
+    assert sum(map(len, result.values())) == (150 if connector is KucoinBot else 100)
+
+
+@pytest.mark.asyncio
 async def test_supplied_market_prices_preserve_hyperliquid_price_rounding():
     symbol = "BTC/USDC:USDC"
     ideal_orders = {
@@ -1441,3 +1456,16 @@ def test_rust_risk_active_pairs_cover_risk_orders_and_loss_gate_blocks():
     assert reconciler.order_churn_risk_active_pairs_from_rust_output(
         out, idx_to_symbol
     ) == (("ETH/USDT:USDT", "short"), ("SOL/USDT:USDT", "long"))
+
+
+@pytest.mark.parametrize("field", ["id", "clientOid", "reduceOnly", "remaining", "filled", "price", "side", "status", "execution_type", "execution_priority"])
+def test_order_observation_projects_reconciliation_fields(field):
+    from live.hsl_runtime import observe_open_orders
+
+    row = {"symbol": "symbol", "info": {"updatedAt": 123}}
+    bot = SimpleNamespace(open_orders={"symbol": [row]})
+    before = observe_open_orders(bot)
+    row["info"]["updatedAt"] += 1
+    assert observe_open_orders(bot) == before
+    row["info"][field] = 1
+    assert observe_open_orders(bot) != before

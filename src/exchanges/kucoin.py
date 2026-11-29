@@ -7,7 +7,7 @@ import ccxt.async_support as ccxt_async
 from ccxt.base.errors import InvalidNonce, MarginModeAlreadySet
 from live.state_refresh import AuthoritativeSurfaceUnavailable
 import math
-import passivbot_rust as pbr
+from live.order_cap import trim_to_order_cap
 from utils import symbol_to_coin, ts_to_date, utc_ms
 from procedures import assert_correct_ccxt_version
 from collections import defaultdict
@@ -16,7 +16,6 @@ import hashlib
 import base64
 from urllib.parse import parse_qs, urlsplit
 
-calc_order_price_gap_fraction = pbr.calc_order_price_gap_fraction
 
 # ---------------------------------------------------------------------------
 # Broker mixin classes for injecting KC-BROKER-NAME on KuCoin futures requests.
@@ -395,7 +394,6 @@ class KucoinBot(CCXTBot):
         return balance
 
     async def _finalize_exchange_ideal_orders(self, ideal_orders, *, market_prices=None):
-        # KuCoin enforces a 150 open-order cap; keep only the closest price targets.
         if market_prices is None:
             market_prices = await self._get_live_last_prices(
                 ideal_orders.keys(),
@@ -403,23 +401,7 @@ class KucoinBot(CCXTBot):
                 context="kucoin_order_cap_sort",
                 allow_completed_candle_fallback=True,
             )
-        flattened = []
-        for symbol, orders in ideal_orders.items():
-            if not orders:
-                continue
-            market_price = market_prices[symbol]
-            for order in orders:
-                price_diff = calc_order_price_gap_fraction(order["side"], order["price"], market_price)
-                flattened.append((price_diff, symbol, order))
-        limit = getattr(self, "MAX_OPEN_ORDERS", 150)
-        flattened.sort(key=lambda x: x[0])
-        trimmed = flattened[:limit] if limit and limit > 0 else flattened
-        filtered: dict[str, list] = {symbol: [] for symbol in self.active_symbols}
-        for _, symbol, order in trimmed:
-            filtered.setdefault(symbol, []).append(order)
-        for symbol in ideal_orders:
-            filtered.setdefault(symbol, ideal_orders[symbol])
-        return filtered
+        return trim_to_order_cap(ideal_orders, market_prices, self.active_symbols, getattr(self, "MAX_OPEN_ORDERS", 150))
 
     async def fetch_fills(self, start_time=None, end_time=None, limit=None):
         if start_time is None:

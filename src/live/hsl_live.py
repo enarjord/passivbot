@@ -118,6 +118,11 @@ def connector_write(action):
                     ):
                         return deferred()
                     if not instance.admit(order):
+                        if (
+                            action == "create" and order.get("_hsl_wave")
+                            and instance.waiting_for_local_write(order)
+                        ):
+                            return deferred(executor.ReasonCodes.WRITE_CONFIRMATION_PENDING)
                         return deferred()
                     if action == "create" and not realized_close_admission.permits(bot, order):
                         from live.event_bus import ReasonCodes
@@ -198,6 +203,8 @@ def connector_write(action):
                                 elif batch is not None and active_protective_batch(bot) is batch:
                                     batch.confirmations.update(surfaces)
                                 else:
+                                    if transport.submitted:
+                                        instance._last_write_wave = order.get("_hsl_wave")
                                     bot._request_authoritative_confirmation(surfaces)
             except position_fill_sync.WriteDeferred:
                 return deferred()
@@ -605,6 +612,31 @@ class Owner:
         from live.hsl_diagnostics import record
 
         record(self.bot, wave)
+
+    def waiting_for_local_write(self, order):
+        from utils import utc_ms
+
+        token = order.get("_hsl_wave")
+        if token is None or token != getattr(self, "_last_write_wave", None):
+            return False
+        wave = self._waves.get(token)
+        now = int(utc_ms())
+        if wave is None or self._account_facts_mismatch_reason(wave) is not None:
+            return False
+        reason = self._account_mismatch_reason(wave, now)
+        if reason not in {"current_account_inputs_unavailable", "required_fill_facts_changed"}:
+            return False
+        if reason == "required_fill_facts_changed":
+            current = self.required_fill_facts()
+            if current is None or current[0] != wave.required_fills[0] or current[1]:
+                return False
+        ledger = self.bot._ensure_freshness_ledger()
+        max_age = self.bot._live_market_snapshot_max_age_ms()
+        pending = getattr(self.bot, "_authoritative_pending_confirmations", {})
+        return all(
+            0 <= now - ledger.surfaces[name].updated_ms <= max_age
+            for name in ("balance", "positions", "open_orders")
+        ) and any(ledger.surfaces[name].epoch < epoch for name, epoch in pending.items())
 
     def _account_matches(self, wave, now):
         return self._account_mismatch_reason(wave, now) is None
@@ -1342,14 +1374,34 @@ class Owner:
         try:
             symbols = sorted(set(bot.active_symbols))
             strategy_minute = bot._completed_candle_health_now_ms() // 60_000
+
+            def entry_anchors():
+                getter = getattr(bot, "_get_last_increase_fill_timestamps", None)
+                return getter(symbols) if getter is not None else {}
+
+            initial_entry_anchors = entry_anchors()
+            initial_anchors = bot._get_last_position_change_anchors()
             strategy = await bot._prepare_orchestrator_inputs(symbols)
             await self.wait_for_ordinary_fill_refresh()
             anchors = bot._get_last_position_change_anchors()
             quotes = await self._acquire_ordinary_quotes(symbols)
             if changed := self._ordinary_account_fact_changes(account):
-                raise OrdinaryPlanDeferred(
-                    "account_facts_changed_during_preparation", changed_account_facts=changed
-                )
+                if (
+                    "positions" in changed
+                    or symbols != sorted(set(bot.active_symbols))
+                    or initial_entry_anchors != entry_anchors()
+                    or initial_anchors != anchors
+                    or anchors != bot._get_last_position_change_anchors()
+                    or strategy_minute != bot._completed_candle_health_now_ms() // 60_000
+                    or not bot._orchestrator_preparation_is_current(strategy)
+                ):
+                    raise OrdinaryPlanDeferred(
+                        "account_facts_changed_during_preparation", changed_account_facts=changed
+                    )
+                account = self.account_facts()
+                if account[3] is not None and not account[3][1]:
+                    raise OrdinaryPlanDeferred("current_account_inputs_unavailable", ("fills",))
+                self.require_ordinary_account(account)
             return _OrdinaryPreparation(account, strategy, strategy_minute, anchors, quotes)
         except Exception:
             reconciler.record_ordinary_planning_failure(bot)
@@ -1690,9 +1742,13 @@ class Owner:
             from live import executor
             from live.order_churn_gate import connector_supports_order_churn_gate
 
-            if connector_supports_order_churn_gate(bot) and not any(
-                executor._order_is_risk_critical(order) or executor._order_is_panic(order)
-                for order in creates
+            if (
+                connector_supports_order_churn_gate(bot)
+                and not any(
+                    executor._order_is_risk_critical(order) or executor._order_is_panic(order)
+                    for order in creates
+                )
+                and not executor._close_first_creations(bot, cancels, creates, snapshot)
             ):
                 # Only siblings get the extra time bound. The first cancel keeps
                 # the established timeout even when the transport limiter is busy.

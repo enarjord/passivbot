@@ -403,6 +403,7 @@ class ReasonCodes:
     STARTUP_PHASE_READY = "startup_phase_ready"
     STAGED_REFRESH_PROGRESS = "staged_refresh_progress"
     STAGED_REFRESH_TIMING = "staged_refresh_timing"
+    WRITE_CONFIRMATION_PENDING = "write_confirmation_pending"
     STATE_CHANGE_DETECTED = "state_change_detected"
     SUBMITTED_TO_EXCHANGE = "submitted_to_exchange"
     CREATE_FAILURE_STREAK = "create_failure_streak"

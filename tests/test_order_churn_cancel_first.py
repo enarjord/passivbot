@@ -364,7 +364,10 @@ async def test_bitunix_ordinary_cancel_wave(
     assert bot.created == []
     assert hsl_live.active_ordinary_cancel_wave(bot) is None
     if not legacy:
-        assert bot.confirmations == [{"balance", "positions", "open_orders", "fills"}]
+        expected = {"balance", "positions", "open_orders"}
+        if scenario in {"ambiguous", "contradictory_ack", "response_count_mismatch", "denied_submitted_retry"}:
+            expected.add("fills")
+        assert bot.confirmations == [expected]
     if scenario == "response_count_mismatch":
         assert [
             event["order"]["id"]
@@ -444,7 +447,7 @@ async def test_stale_actual_defers_normal_create_for_same_symbol_and_pside(
 
     assert bot.cancelled == [stale]
     assert bot.created == []
-    assert bot.confirmations == [{"balance", "positions", "open_orders", "fills"}]
+    assert bot.confirmations == [{"balance", "positions", "open_orders"}]
     [barrier] = [
         event
         for event in events
@@ -477,7 +480,7 @@ async def test_cancel_first_allows_creates_for_unaffected_position_scopes(
 
     assert bot.cancelled == [stale]
     assert bot.created == [other_pside, other_symbol]
-    assert bot.confirmations == [{"balance", "positions", "open_orders", "fills"}]
+    assert bot.confirmations == [{"balance", "positions", "open_orders"}]
     [barrier] = [
         event
         for event in events
@@ -1003,66 +1006,25 @@ def test_uncovered_close_capacity_payload_absent_when_inapplicable(
         close["type"] = "market"
     orders = [entry, close]
     snapshot = _capture_close_capacity_snapshot(bot, ledger)
-    assert executor._apply_creation_batch_capacity(bot, orders, planning_snapshot=snapshot) == orders[:cap]
+    expected = [close, entry] if ordinary_close else orders
+    assert executor._apply_creation_batch_capacity(bot, orders, planning_snapshot=snapshot) == expected[:cap]
     assert len(events) == 2 - cap
     assert all("uncovered_close_priority" not in event["data"] for event in events)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invalidate_generation", [False, True])
-async def test_unrelated_hyperliquid_cancel_defers_priority_until_fresh_cohort(
-    execution_shell, invalidate_generation
-):
-    from live import reconciler
-
-    _, events = execution_shell
+@pytest.mark.parametrize("exchange", ["hyperliquid", "kucoin", "bitget", "bybit"])
+async def test_uncovered_close_precedes_unrelated_cancel(execution_shell, exchange):
     bot, ledger = _hyperliquid_capacity_bot()
-    bot._order_churn_gate_enabled_for_connector = True
-    bot._request_authoritative_confirmation = Passivbot._request_authoritative_confirmation.__get__(bot)
+    bot.exchange = exchange
     entry = dict(_order("entry"), symbol="ETH/USDT:USDT")
     close = _limit_close("uncovered-close")
     stale = dict(_limit_close("stale"), symbol="LTC/USDT:USDT")
-    replacement = dict(stale, name="replacement", price=102.0)
     bot.fetched_open_orders = [stale]
     _capture_close_capacity_snapshot(bot, ledger)
-    cancel = bot.execute_cancellations_parent
-
-    async def cancel_orders(orders):
-        result = await cancel(orders)
-        if result and invalidate_generation:
-            reconciler.mark_account_critical_state_dirty(
-                bot, reason="test_order_update", symbols=[stale["symbol"]]
-            )
-        return result
-
-    bot.execute_cancellations_parent = cancel_orders
-    await executor.execute_order_plan(bot, [stale], [entry, close, replacement])
-
-    assert bot.cancelled == [stale]
-    barrier, capacity, *remaining = events
-    assert barrier["reason_code"] == ReasonCodes.ACCOUNT_CANCEL_FIRST_BARRIER
-    assert barrier["symbols"] == [stale["symbol"]]
-    assert capacity["reason_code"] == ReasonCodes.BATCH_CAPACITY
-    diagnostic = capacity["data"]["uncovered_close_priority"]
-    assert diagnostic["deferred_ordinary_closes"] == 1
-    if invalidate_generation:
-        assert diagnostic["proof"] == {"reason": "account_generation_changed"}
-        assert bot.created == []
-        assert [event["reason_code"] for event in remaining] == [ReasonCodes.STATE_CHANGE_DETECTED]
-    else:
-        assert diagnostic["proof"]["reason"] == "authoritative_confirmation_pending"
-        assert diagnostic["proof"]["surface"] in bot._authoritative_pending_confirmations
-        assert bot.created == [entry]
-        assert not remaining
-
-    events.clear()
-    bot.state_change_detected_by_symbol.clear()
-    bot.fetched_open_orders = []
-    _capture_close_capacity_snapshot(bot, ledger)
-    await executor.execute_order_plan(bot, [], [entry, close])
+    await executor.execute_order_plan(bot, [stale], [entry, close])
+    assert bot.cancelled == []
     assert bot.created == [close]
-    (event,) = events
-    assert "uncovered_close_priority" not in event["data"]
 
 
 @pytest.mark.asyncio
@@ -1166,7 +1128,7 @@ async def test_confirmed_uncovered_bitunix_close_executes_after_replan(
     await executor.execute_order_plan(bot, [old], [close])
     assert bot.cancelled == [old]
     assert bot.created == []
-    assert bot.confirmations == [{"balance", "positions", "open_orders", "fills"}]
+    assert bot.confirmations == [{"balance", "positions", "open_orders"}]
 
     bot.fetched_open_orders = []
     capture_account()
@@ -1420,3 +1382,15 @@ async def test_account_invalidation_rechecked_inside_each_connector_task(
         )
         == 2 - expected_calls
     )
+
+
+@pytest.mark.parametrize("response, requires_fills", [
+    ({"status": "canceled", "filled": "0"}, False),
+    ({"status": "canceled", "filled": "0.25"}, True),
+    ({"status": "closed"}, True),
+    ({"status": "partially_filled"}, True),
+    ({"filled": "unavailable"}, True),
+    ({"_passivbot_cancel_requires_full_authoritative_confirmation": True}, True),
+])
+def test_cancel_fill_evidence_controls_full_confirmation(response, requires_fills):
+    assert Passivbot._cancel_result_requires_full_authoritative_confirmation(None, response) is requires_fills

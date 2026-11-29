@@ -74,6 +74,12 @@ does not record an attempt or itself request post-write confirmation.
 A later denial cannot erase a prior submission attempt or its confirmation
 requirement.
 
+A confirmed uncovered held position can take the first ordinary write ahead of unrelated
+cancellations and entries. Priority applies only to an existing Rust reduce-only limit close.
+Same-scope cancellations, realized-loss allocation, protection and unresolved submission
+reservations retain precedence. Clean ordinary cancels require account confirmation. Fill-bearing
+or ambiguous terminal outcomes and realized-PnL consumers also require fresh fills.
+
 A connector may explicitly support a bounded ordinary cancellation wave while HSL
 is disabled and no panic or risk-critical create is planned. Submit the selected
 cancels serially from one confirmed ordinary plan,
