@@ -21,6 +21,8 @@
 !src/tools/backtest_dashboard_static/*.css
 !src/tools/backtest_dashboard_static/*.html
 !src/tools/backtest_dashboard_static/*.js
+!src/tools/fills_report_static/*.html
+!src/tools/fills_report_static/*.js
 !passivbot-rust/Cargo.toml
 !passivbot-rust/Cargo.lock
 !passivbot-rust/build.rs

@@ -17,6 +17,8 @@ from aiohttp import web
 MonitorKey = tuple[str, str]
 DASHBOARD_STATIC_DIR = Path(__file__).resolve().parent / "monitor_dashboard_static"
 _PRIME_SCAN_BYTES = 64 * 1024
+_ANCHOR_HEAD_BYTES = 256
+_ANCHOR_TAIL_BYTES = 64
 _POLL_YIELD_MESSAGES = 32
 _DASHBOARD_ASSETS = {
     "dashboard.css": ("dashboard.css", "text/css"),
@@ -29,6 +31,30 @@ class _PathState:
     dev: int
     ino: int
     offset: int
+    mtime_ns: int
+    ctime_ns: int
+    anchor: tuple[bytes, bytes]
+
+    @staticmethod
+    def content_anchor(file: BinaryIO, offset: int) -> tuple[bytes, bytes]:
+        file.seek(0)
+        head = file.read(min(offset, _ANCHOR_HEAD_BYTES))
+        if offset <= len(head):
+            return head, head[-_ANCHOR_TAIL_BYTES:]
+        tail_size = min(offset, _ANCHOR_TAIL_BYTES)
+        file.seek(offset - tail_size)
+        return head, file.read(tail_size)
+
+    @classmethod
+    def capture(cls, file: BinaryIO, stat: os.stat_result, offset: int) -> _PathState:
+        return cls(
+            stat.st_dev,
+            stat.st_ino,
+            offset,
+            stat.st_mtime_ns,
+            stat.st_ctime_ns,
+            cls.content_anchor(file, offset),
+        )
 
 
 @dataclass
@@ -441,9 +467,9 @@ class MonitorRelay:
                     with open(path, "rb") as file:
                         stat = os.fstat(file.fileno())
                         offset = self._prime_offset(file, stat.st_size)
+                        self._path_states[path] = _PathState.capture(file, stat, offset)
                 except FileNotFoundError:
                     continue
-                self._path_states[path] = _PathState(stat.st_dev, stat.st_ino, offset)
 
     async def _run_poll_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -490,7 +516,12 @@ class MonitorRelay:
         state = self._path_states.get(path)
         try:
             stat = path.stat()
-            if state is not None and state == _PathState(stat.st_dev, stat.st_ino, stat.st_size):
+            if (
+                state is not None
+                and (state.dev, state.ino) == (stat.st_dev, stat.st_ino)
+                and state.offset == stat.st_size
+                and (state.mtime_ns, state.ctime_ns) == (stat.st_mtime_ns, stat.st_ctime_ns)
+            ):
                 return []
             with open(path, "rb") as file:
                 # The pathname may have rotated since the stat above. Use the
@@ -498,13 +529,14 @@ class MonitorRelay:
                 stat = os.fstat(file.fileno())
                 if state is None and not self._initial_prime_completed:
                     offset = self._prime_offset(file, stat.st_size)
-                    self._path_states[path] = _PathState(stat.st_dev, stat.st_ino, offset)
+                    self._path_states[path] = _PathState.capture(file, stat, offset)
                     return []
                 read_from = 0
                 if (
                     state is not None
                     and (state.dev, state.ino) == (stat.st_dev, stat.st_ino)
-                    and state.offset <= stat.st_size
+                    and 0 < state.offset <= stat.st_size
+                    and state.anchor == _PathState.content_anchor(file, state.offset)
                 ):
                     read_from = state.offset
                 file.seek(read_from)
@@ -516,9 +548,9 @@ class MonitorRelay:
                     except ValueError:
                         # Retry an unfinished append, including a split UTF-8 character.
                         new_offset -= len(lines.pop())
+                self._path_states[path] = _PathState.capture(file, stat, new_offset)
         except FileNotFoundError:
             return []
-        self._path_states[path] = _PathState(stat.st_dev, stat.st_ino, new_offset)
         messages: list[dict] = []
         for raw_line in lines:
             line = raw_line.strip()

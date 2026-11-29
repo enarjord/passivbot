@@ -29,16 +29,16 @@ must preserve backtest outputs exactly.
 Primary parity/performance command:
 
 ```bash
-VIRTUAL_ENV=/Users/eiriknarjord/repos/passivbot-4/venv \
-PATH=/Users/eiriknarjord/repos/passivbot-4/venv/bin:$PATH \
+VIRTUAL_ENV=/path/to/passivbot/venv \
+PATH=/path/to/passivbot/venv/bin:$PATH \
 passivbot backtest configs/refactor_test.json
 ```
 
 Secondary performance command for the new strategy seam:
 
 ```bash
-VIRTUAL_ENV=/Users/eiriknarjord/repos/passivbot-4/venv \
-PATH=/Users/eiriknarjord/repos/passivbot-4/venv/bin:$PATH \
+VIRTUAL_ENV=/path/to/passivbot/venv \
+PATH=/path/to/passivbot/venv/bin:$PATH \
 passivbot backtest configs/examples/ema_anchor.json -sd 2022-01-01 -ed 2026-04-02
 ```
 
@@ -46,8 +46,8 @@ Profiler command:
 
 ```bash
 PASSIVBOT_ORCH_PROFILE=1 \
-VIRTUAL_ENV=/Users/eiriknarjord/repos/passivbot-4/venv \
-PATH=/Users/eiriknarjord/repos/passivbot-4/venv/bin:$PATH \
+VIRTUAL_ENV=/path/to/passivbot/venv \
+PATH=/path/to/passivbot/venv/bin:$PATH \
 passivbot backtest configs/refactor_test.json
 ```
 
@@ -308,8 +308,8 @@ Command:
 
 ```bash
 PASSIVBOT_ORCH_PROFILE=1 \
-VIRTUAL_ENV=/Users/eiriknarjord/repos/passivbot-4/venv \
-PATH=/Users/eiriknarjord/repos/passivbot-4/venv/bin:$PATH \
+VIRTUAL_ENV=/path/to/passivbot/venv \
+PATH=/path/to/passivbot/venv/bin:$PATH \
 passivbot backtest configs/refactor_test.json
 ```
 
@@ -347,8 +347,8 @@ Notes:
 Command:
 
 ```bash
-VIRTUAL_ENV=/Users/eiriknarjord/repos/passivbot-4/venv \
-PATH=/Users/eiriknarjord/repos/passivbot-4/venv/bin:$PATH \
+VIRTUAL_ENV=/path/to/passivbot/venv \
+PATH=/path/to/passivbot/venv/bin:$PATH \
 passivbot backtest configs/examples/ema_anchor.json -sd 2022-01-01 -ed 2026-04-02
 ```
 

@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import gzip
 import json
 import logging
 import os
@@ -312,6 +313,50 @@ def test_monitor_publisher_rotates_event_segments(tmp_path):
     assert json.loads(rotated_lines[0])["kind"] == "one"
     assert len(current_lines) == 1
     assert json.loads(current_lines[0])["kind"] == "two"
+
+
+@pytest.mark.parametrize("stream", ["events", "fills"])
+def test_monitor_publisher_creates_current_segment_before_gzip(tmp_path, monkeypatch, stream):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.00001,
+        compress_rotated_segments=True,
+    )
+    if stream == "events":
+        current = publisher.current_events_path
+
+        def record(kind, ts):
+            return publisher.record_event(kind, ("test",), {"label": kind}, ts=ts)
+    else:
+        current = publisher.history_dir / "fills.current.ndjson"
+
+        def record(kind, ts):
+            return publisher.record_history_entry(stream, kind, {"label": kind}, ts=ts)
+
+    assert record("one", 1000) is not None
+    old_inode = current.stat().st_ino
+    gzip_file = publisher._gzip_file
+    archived = []
+
+    def gzip_after_current_exists(rotated):
+        assert rotated.stat().st_ino == old_inode
+        current_stat = current.stat()
+        assert current_stat.st_ino != old_inode
+        assert current_stat.st_size == 0
+        started_ms = (
+            publisher.current_segment_started_ms
+            if stream == "events"
+            else publisher.history_segment_started_ms[stream]
+        )
+        assert started_ms == 2000
+        archived.append(gzip_file(rotated))
+
+    monkeypatch.setattr(publisher, "_gzip_file", gzip_after_current_exists)
+
+    assert record("two", 2000) is not None
+    (archive,) = archived
+    assert json.loads(gzip.decompress(archive.read_bytes()))["kind"] == "one"
+    assert json.loads(current.read_bytes())["kind"] == "two"
 
 
 def test_monitor_publisher_concurrent_event_writes_keep_seq_and_manifest(tmp_path):

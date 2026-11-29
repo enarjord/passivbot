@@ -58,7 +58,8 @@ from the checkout root with the intended environment active.
 
 The Rust crate's default features include `abi3-py312`, so one extension build
 targets the stable Python 3.12 ABI and remains loadable by newer supported
-interpreters, including Python 3.14. Do not use `--no-default-features` to test
+interpreters, including Python 3.14. Native wheels use the `cp312-abi3` tag.
+Do not use `--no-default-features` to test
 the supported installation path: that disables the ABI3 compatibility feature.
 
 Common errors:

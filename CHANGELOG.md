@@ -5,6 +5,13 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Retry unfinished monitor rows after append, including split UTF-8 characters. Preserve row
+  boundaries on relay startup and resume rotated event and history files from the beginning even
+  when the filesystem reuses an inode. The publisher recreates current files before compression.
+
+- Ship the monitor dashboard and fills-report assets in wheel and Docker builds. Native wheels
+  declare the stable Python 3.12 ABI.
+
 - Reduce native GPU CPU-preparation overhead by sharing exact immutable declarations and bindings, avoiding discarded policy-origin projections, and reusing operation-scoped universe views. Preserve mutable/foreign copy isolation, including custom resolvers before inactive-strategy pruning, and source reconciliation.
 
 - Own canonical export declarations per native GPU run and prepare optional validated result sources on the existing CPU planners. Compact record transport retains parent-side authority, fallback/error behavior, ordered records, counters and checkpoints.
@@ -163,10 +170,6 @@ its own version heading. See [release status](docs/releases.md).
 
 - Buffer live monitor messages during connection replay so events published while
   initial data is being sent reach the connected client.
-
-- Retry unfinished monitor event and history rows after an append completes,
-  preserving split UTF-8 characters and live relay offsets. Preserve row boundaries
-  during relay startup and reset the read offset when current files rotate.
 
 - Keep hourly monitor candle history current from complete cached minute windows when
   native hourly candles have not been published. Tag these observations as minute rollups

@@ -48,8 +48,8 @@ Current health-gate task:
 Required parity command:
 
 ```bash
-VIRTUAL_ENV=/Users/eiriknarjord/repos/passivbot-4/venv \
-PATH=/Users/eiriknarjord/repos/passivbot-4/venv/bin:$PATH \
+VIRTUAL_ENV=/path/to/passivbot/venv \
+PATH=/path/to/passivbot/venv/bin:$PATH \
 passivbot backtest configs/refactor_test.json
 ```
 
