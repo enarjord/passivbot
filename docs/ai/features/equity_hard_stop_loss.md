@@ -1,6 +1,8 @@
 # Equity Hard Stop Loss contract
 
-Rust owns one v9 forward risk core across live, CPU backtests and supported GPU paths.
+Live and CPU backtests share Rust’s forward `ScopeState`. GPU replay maintains an
+independent device recurrence in the Metal shader source. Changes to either
+implementation require device parity verification.
 Python acquires immutable facts and enforces execution admission. The
 [numerical contract](../../v9_risk_model.md) freezes arithmetic, sampling and bootstrap;
 the [user guide](../../equity_hard_stop_loss.md) covers configuration.
@@ -18,6 +20,8 @@ the [user guide](../../equity_hard_stop_loss.md) covers configuration.
   overflowing required inputs are errors. GREEN retires unfinished panic intent.
 - Completed minute marks, genuine fill boundaries, observed budget changes and factual
   account reconciliations commit economic samples.
+  Backtest fill accounting, conversions and risk budgets use the last completed BTC
+  collateral close. The next close revalues the wallet at the completed-bar boundary.
   Completed marks precede next-bar executions at equal timestamps. A current quote
   previews cloned state and cannot become a later D/EMA baseline. Repeated queries
   never reapply fees or decay. Terminal completed marks remain observations even

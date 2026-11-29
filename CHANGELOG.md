@@ -6,6 +6,7 @@ its own version heading. See [release status](docs/releases.md).
 ## Unreleased
 
 - Prioritize uncovered position closes during ordinary execution and preserve reduce-only orders when venue order caps bind. Reuse prepared market inputs across compatible account updates.
+- Value BTC collateral at the last completed quote for backtest fills, index coin HSL scopes, and align live and GPU cooldown rounding with Rust. Recursive GPU closes retain proven venue ticks. GPU parity checks now compare liquidation outcomes and optimizer benchmarks apply singleton limit reducers.
 
 - Fix OKX hedge-close attribution and keep failed leverage or margin setup retryable on Binance,
   Bitget, OKX, and KuCoin while allowing eligible reduce-only closes. Recognize the OKX

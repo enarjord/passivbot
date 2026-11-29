@@ -7,6 +7,8 @@ import math
 
 import numpy as np
 
+from config.hsl import minutes_to_ms_half_up
+
 
 V9_NATIVE_SERVICE_REQUIRED = (
     "v9 GPU replay requires the shared-account NativeBacktestService "
@@ -40,7 +42,7 @@ def pack_cooldown_ms(minutes):
     scaled = minutes * 60000.0
     if not math.isfinite(scaled):
         raise ValueError("GPU HSL cooldown exceeds the exact 48-bit millisecond capability")
-    duration = math.floor(scaled + 0.5)
+    duration = minutes_to_ms_half_up(minutes)
     if duration > (1 << 48) - 1:
         raise ValueError("GPU HSL cooldown exceeds the exact 48-bit millisecond capability")
     return float(duration & ((1 << 24) - 1)), float(duration >> 24)

@@ -73,19 +73,6 @@ impl<const ORGANILLO: bool> BacktestEngine<'_, ORGANILLO> {
             .ok_or_else(|| "core metrics are unavailable before completed replay".into())
     }
 
-    /// BTC inputs are candle closes. At the opening/fill boundary only the
-    /// preceding close is complete; a completed-bar observation admits close k.
-    /// This quote is observational and never replaces the trading wallet quote.
-    fn core_btc_price(&self, k: usize, at_bar_close: bool) -> Result<f64, String> {
-        let completed_index = if at_bar_close {
-            k
-        } else {
-            k.checked_sub(1)
-                .ok_or("opening metric observation has no completed BTC close")?
-        };
-        Ok(self.btc_usd_prices[completed_index])
-    }
-
     pub(super) fn core_raw_account_balance(
         &self,
         k: usize,
@@ -93,7 +80,7 @@ impl<const ORGANILLO: bool> BacktestEngine<'_, ORGANILLO> {
     ) -> Result<f64, String> {
         if self.balance.use_btc_collateral {
             Ok(
-                self.balance.btc_cash_wallet * self.core_btc_price(k, at_bar_close)?
+                self.balance.btc_cash_wallet * self.completed_btc_price(k, at_bar_close)?
                     + self.balance.usd_cash_wallet,
             )
         } else {
@@ -142,7 +129,7 @@ impl<const ORGANILLO: bool> BacktestEngine<'_, ORGANILLO> {
         if self.backtest_params.metrics_only {
             return Ok(());
         }
-        let btc = self.core_btc_price(k, at_bar_close)?;
+        let btc = self.completed_btc_price(k, at_bar_close)?;
         if !btc.is_finite() || btc <= 0.0 {
             return Err("invalid BTC conversion for equity artifact".into());
         }
@@ -934,13 +921,13 @@ mod tests {
                             bt.fills[0].timestamp_ms,
                             (2 + u64::from(at_bar_close)) * MINUTE_MS
                         );
-                        // Actual trading wallet/revaluation still uses its original quote.
+                        // Trading and metric accounting share the completed quote.
                         let net_pnl = if closing { -20.0 } else { 0.0 };
                         close(bt.balance.btc_cash_wallet, 0.02);
                         close(bt.balance.usd_cash_wallet, 600.0 + net_pnl);
                         close(
                             bt.balance.usd_total_balance,
-                            0.02 * current_btc_close + 600.0 + net_pnl,
+                            pre_balance + net_pnl,
                         );
                     }
                 }
