@@ -179,7 +179,7 @@ start. Failed writes propagate to the existing caller policy.
 ## Fill refresh replay reuse
 
 A successful empty or exact-duplicate-only fetch may skip reconstruction after a full replay proves
-the complete ordered history is unchanged under the same fee policy. Check duplicate rows after
+the complete ordered history is unchanged under the same fee policy and Hyperliquid replay suffix. Check duplicate rows after
 normalization, fee enrichment, source-ID replacement, and provenance handling. Only omitted
 replay-derived position annotations may be copied from the matching cached row for comparison.
 Changes to facts, explicit annotations, raw evidence, fees, or any PnL observation take the full
@@ -190,6 +190,12 @@ Duplicate days are verified once using final annotated rows, so a missing or par
 file can be repaired without rewriting unchanged data. Fetches, failure propagation, coverage repair,
 metadata, and refresh checkpoints still run. Restart or loss of the proof requires a full replay
 before reuse.
+
+A completed Hyperliquid lookback or structural gap repair supplies coverage for its own replay.
+The usable suffix begins at the covered start or immediately after the latest unresolved gap,
+whichever is later. Persist affected days, including later cached fills, before committing
+coverage and publishing the normalized tape. If publication fails, synchronous readers keep
+the previous tape. The next load reconstructs durable rows using committed coverage.
 
 ## Runtime Provenance
 
@@ -262,7 +268,10 @@ logs, runtime windows, and immutable manifests.
    chained additions in the same nonzero timestamp cohort only when the raw close component
    explicitly reports PnL. A normalized default of zero does not prove zero realized PnL. A matching
    position size at a later timestamp does not prove continuity across a potentially incomplete
-   history window. If the chain is ambiguous, keep the existing order and do not choose a different
+   history window. An explicitly covered suffix can carry a raw flat opening's basis through
+   consecutive additive fills with matching exchange sizes and complete raw components. An
+   incomplete component, a size mismatch, or a reduction breaks that proof.
+   If the chain is ambiguous, keep the existing order and do not choose a different
    anchor from mutable exchange position state. Hyperliquid's incremental overlap counts timestamp
    cohorts rather than individual executions and uses the earlier of that cohort anchor and the
    time-based refresh checkpoint. A same-millisecond burst or an older cohort therefore cannot be
