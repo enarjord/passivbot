@@ -10521,12 +10521,17 @@ class Passivbot:
                 self._cancel_result_requires_full_authoritative_confirmation(elm)
                 for elm in executed
             )
-        return bool(
-            isinstance(executed, dict)
-            and executed.get(
-                "_passivbot_cancel_requires_full_authoritative_confirmation"
-            )
-        )
+        if not isinstance(executed, dict):
+            return False
+        if executed.get("_passivbot_cancel_requires_full_authoritative_confirmation"):
+            return True
+        try:
+            filled = float(executed.get("filled") or 0)
+        except (ValueError, TypeError):
+            return True
+        return not math.isfinite(filled) or filled != 0 or str(executed.get("status")).lower() in {
+            "filled", "closed", "partially_filled",
+        }
 
     def _ambiguous_cancel_success_result(self, order: dict) -> dict:
         result = {

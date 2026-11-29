@@ -110,8 +110,8 @@ The account-wide replacement-churn policy emits structured, monitor-only summari
 - `order.churn_admission` reports one bounded final-admission aggregation after exchange
   configuration and the final fresh-market check, including rolling create-attempt count, threshold,
   decision reasons, and sampled market distances. The `uncovered_close_exempt`
-  decision identifies the sole reduce-only limit close in a Bitunix cancel-first
-  scope admitted over the economy allowance with confirmed zero resting close coverage.
+  decision identifies a reduce-only limit close admitted over the economy allowance with
+  confirmed zero resting coverage. Bitunix requires a sole planned close in its scope.
 - `order.churn_actions_accounted` records logical create attempts debited immediately before the
   connector create call, plus the resulting rolling count. Configuration writes and cancellations
   are excluded from the window; the retained `action_kind` field is therefore `create`.
@@ -220,6 +220,8 @@ unavailable. Event or sink failure must not change refresh attempts, entry-block
 returned create list, or any planning, execution, order, and risk decision.
 
 ## Connector Call Boundary
+
+An ordinary create withheld pending confirmation of an earlier local write in the same wave reports `write_confirmation_pending`. An observed account generation change reports `state_change_detected`. Confirmed uncovered limit closes take precedence over unrelated ordinary work when risk and same-scope cancellation barriers permit.
 
 The console create-candidate summary lists orders selected before final write admission.
 Candidates can still be skipped. Use the connector call and outcome events to distinguish

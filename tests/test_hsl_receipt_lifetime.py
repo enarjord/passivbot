@@ -243,3 +243,34 @@ async def test_discard_reason_is_bounded_and_diagnostic_failure_cannot_admit(sin
     assert observed[-1]["invalid"] == {
         "ordinary_plan": [{"reason": "hsl_fill_receipt_replaced"}]
     }
+
+
+@pytest.mark.asyncio
+async def test_local_write_confirmation_and_external_change_have_distinct_reasons(monkeypatch):
+    import utils
+    from live import position_fill_sync
+    from live.event_bus import ReasonCodes
+
+    monkeypatch.setattr(utils, "utc_ms", lambda: NOW)
+    bot, instance = planning_bot(empty=False)
+    bot.approved_coins_minus_ignored_coins = {"long": {SYMBOL}, "short": set()}
+    plan = await instance._ordinary_plan()
+    order = dict(symbol=SYMBOL, position_side="long")
+    wave = instance.capture(quotes(), ordinary_receipts=plan[3].ordinary_receipts)
+    instance.bind(wave, (), (order,), ordinary=True)
+    instance.quotes.update(quotes())
+    bot._orchestrator_uses_realized_pnl = lambda: False
+    bot._request_authoritative_confirmation = lambda surfaces: setattr(
+        bot, "_authoritative_pending_confirmations",
+        {surface: bot._ensure_freshness_ledger().epoch + 1 for surface in surfaces},
+    )
+
+    @hsl_live.connector_write("create")
+    async def submit(bot, order):
+        position_fill_sync.check_transport_admission()
+        return {"id": "created"}
+
+    assert await submit(bot, order) == {"id": "created"}
+    assert (await submit(bot, order)).reason_code == ReasonCodes.WRITE_CONFIRMATION_PENDING
+    bot._account_invalidation_generation = 1
+    assert (await submit(bot, order)).reason_code == ReasonCodes.STATE_CHANGE_DETECTED

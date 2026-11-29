@@ -55,16 +55,29 @@ def observe_positions(bot):
     )
 
 
-def observe_open_orders(bot):
-    """Immutable complete order facts, ignoring bucket/order iteration and flat padding.
+_ORDER_FACT_FIELDS = frozenset((
+    "id order_id orderId orderID ordId custom_id customId client_order_id clientOrderId "
+    "client_oid clientOid order_link_id orderLinkId clOrdId cloid text symbol side "
+    "position_side positionSide qty size amount remaining filled price reduceOnly reduce_only "
+    "type execution_type execution_priority order_type pb_order_type status timeInForce postOnly triggerPrice stopPrice "
+    "posSide positionIdx ps is_reduce_only posMode holdMode holdSide positionId tradeQty dealAmount executedQty leavesQty clientId positionMode orderType tradeSide effect ctime orderStatus"
+).split())
 
-    Keep the complete normalized row rather than inferring a venue-independent
-    subset of reconciliation inputs. A harmless metadata change may defer a plan;
-    it must never let changed resting orders inherit its permission.
-    """
+
+def observe_open_orders(bot):
+    """Compare normalized order facts and the raw aliases used by reconciliation."""
+    def projection(order):
+        info = order.get("info")
+        raw = (
+            {key: info[key] for key in _ORDER_FACT_FIELDS.intersection(info)}
+            if isinstance(info, dict) else {}
+        )
+        normalized = {key: order[key] for key in _ORDER_FACT_FIELDS.intersection(order)}
+        return order.get("timestamp"), normalized, isinstance(info, dict) and bool(info), raw
+
     return tuple(
         sorted(
-            (symbol, json.dumps(order, sort_keys=True, allow_nan=False))
+            (symbol, json.dumps(projection(order), sort_keys=True, allow_nan=False))
             for symbol, orders in bot.open_orders.items()
             for order in orders
         )

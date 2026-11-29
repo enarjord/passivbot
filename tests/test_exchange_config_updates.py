@@ -733,7 +733,8 @@ async def test_execute_to_exchange_stops_after_exchange_config_shutdown(monkeypa
 
         async def calc_orders_to_cancel_and_create(self):
             self.calc_called = True
-            return [], [
+            return [{"id": "stale", "symbol": "SOL/USDT:USDT", "side": "buy",
+                     "position_side": "long", "qty": 1.0, "price": 1.0}], [
                 {
                     "symbol": "ETH/USDT:USDT",
                     "side": "buy",
@@ -744,7 +745,7 @@ async def test_execute_to_exchange_stops_after_exchange_config_shutdown(monkeypa
             ]
 
         async def execute_cancellations_parent(self, orders):
-            self.cancel_called = True
+            self.cancel_called = [order["id"] for order in orders] == ["stale"]
             return []
 
         def get_raw_balance(self):
@@ -757,6 +758,7 @@ async def test_execute_to_exchange_stops_after_exchange_config_shutdown(monkeypa
             self.create_called = True
             return []
 
+        _ensure_freshness_ledger = pb_mod.Passivbot._ensure_freshness_ledger
         _shutdown_requested = pb_mod.Passivbot._shutdown_requested
 
     bot = FakeBot()
@@ -994,7 +996,8 @@ async def test_execute_to_exchange_allows_reduce_only_create_when_balance_too_lo
             return None
 
         async def calc_orders_to_cancel_and_create(self):
-            return [], [
+            return [{"id": "stale", "symbol": "SOL/USDT:USDT", "side": "buy",
+                     "position_side": "long", "qty": 1.0, "price": 1.0}], [
                 {
                     "symbol": "BTC/USDT:USDT",
                     "side": "sell",
@@ -1011,7 +1014,7 @@ async def test_execute_to_exchange_allows_reduce_only_create_when_balance_too_lo
             return 0.0
 
         async def execute_cancellations_parent(self, orders):
-            self.cancel_called = True
+            self.cancel_called = [order["id"] for order in orders] == ["stale"]
             return []
 
         async def update_exchange_configs(self, symbols=None):

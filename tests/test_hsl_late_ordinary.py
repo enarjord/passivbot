@@ -1287,3 +1287,42 @@ async def test_late_history_failure_preserves_protective_report(owner_handoff):
         assert reports == [wave]
     finally:
         await stop_preparation(owner, ordinary, fills)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["order", "first_order", "position", "universe", "mode", "minute", "entry_anchor", "close_anchor"])
+async def test_changes_during_strategy_acquisition(owner_handoff, change):
+    from live.hsl_live import OrdinaryPlanDeferred
+
+    fixture = owner_handoff
+    bot = fixture.bot
+    fixture.ledger.begin_epoch(now_ms=NOW)
+    fixture.ledger.stamp("fills", now_ms=NOW, signature=("confirmed",))
+    order_symbol = OTHER if change == "first_order" else SYMBOL
+    if change == "first_order":
+        bot.positions.pop(OTHER, None)
+    bot.open_orders[order_symbol] = [] if change == "first_order" else [{"id": "old"}]
+    entry = {}
+    bot._get_last_increase_fill_timestamps = lambda symbols: dict(entry)
+    task = asyncio.create_task(fixture.owner._acquire_ordinary_inputs())
+    await asyncio.wait_for(fixture.entered.wait(), 1)
+    bot.open_orders[order_symbol] = [{"id": "new", "price": 100}]
+    if change == "position":
+        bot.positions[SYMBOL]["long"]["size"] += 1
+    elif change == "universe":
+        bot.active_symbols = [SYMBOL]
+    elif change == "mode":
+        bot._orchestrator_preparation_is_current = lambda strategy: False
+    elif change == "minute":
+        bot._completed_candle_health_now_ms = lambda: NOW + 60_000
+    elif change == "entry_anchor":
+        entry[SYMBOL] = NOW
+    elif change == "close_anchor":
+        fixture.anchors = {SYMBOL: {"long": NOW}}
+    fixture.release.set()
+    if change == "order":
+        preparation = await task
+        assert preparation.account == fixture.owner.account_facts()
+    else:
+        with pytest.raises(OrdinaryPlanDeferred, match="account_facts_changed"):
+            await task
