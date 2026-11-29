@@ -402,6 +402,8 @@ this acquisition optimization does not relax full-coverage EMA readiness or fabr
     stamps every unresolved remainder before later repair stages run, preventing a
     second attempt in the same request. Historical pagination flushes deferred
     partial-page index writes before propagating terminal-empty failure.
+    Historical 1m reads retain loaded and successfully persisted archive and REST rows for
+    the result and its gap scan, even when RAM and disk retention evict them during the read.
     Gap normalization also preserves proof-specific subranges: verified terminal
     reasons never expand into adjacent retryable minutes, and an overlap gives
     terminal evidence authority only over the timestamps it actually covers.

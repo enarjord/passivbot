@@ -4948,6 +4948,60 @@ async def test_historical_fetch_splits_around_deferred_gap(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["rest", "cached_prefix", "archive"])
+async def test_historical_query_keeps_rows_evicted_by_retention(tmp_path, monkeypatch, source):
+    day = 1440 * ONE_MIN_MS
+    start = 1725321600000  # UTC midnight
+    end = start + 2 * day - ONE_MIN_MS
+    symbol = "BTC/USDT:USDT"
+    cache_dir = str(tmp_path)
+    expected = np.array(
+        [(ts, 100, 101, 99, 100, 1) for ts in range(start, end + ONE_MIN_MS, ONE_MIN_MS)],
+        dtype=CANDLE_DTYPE,
+    )
+    served = []
+
+    class Exchange:
+        id = "binanceusdm" if source == "archive" else "demo"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            assert source != "archive"
+            offset = (since - start) // ONE_MIN_MS
+            candles = expected[offset : offset + min(limit, 400)]
+            served.extend(candles["ts"])
+            return candles.tolist()
+
+    exchange = Exchange()
+    caps = dict(max_disk_candles_per_symbol_per_tf=1440, max_memory_candles_per_symbol=3)
+    cm = CandlestickManager(exchange=exchange, cache_dir=cache_dir, **caps)
+    cm._now_ms_callback = lambda: end + 5 * day
+    monkeypatch.setattr(candlestick_manager, "_utc_now_ms", cm._now_ms_callback)
+    if source == "cached_prefix":
+        cm._persist_batch(symbol, expected[:1440], timeframe="1m")
+    elif source == "archive":
+        async def fetch_archive(_symbol, day_key):
+            day_start, day_end = cm._date_range_of_key(day_key)
+            candles = cm._slice_ts_range(expected, day_start, day_end)
+            served.extend(candles["ts"])
+            return candles
+
+        monkeypatch.setattr(cm, "_archive_fetch_day", fetch_archive)
+
+    rows = await cm.get_candles(symbol, start_ts=start, end_ts=end, strict=True)
+
+    first_fetched = 1440 if source == "cached_prefix" else 0
+    assert sorted(set(served)) == expected["ts"][first_fetched:].tolist()
+    np.testing.assert_array_equal(rows, expected)
+    np.testing.assert_array_equal(cm._cache[symbol], expected[-3:])
+    assert cm._get_known_gaps_enhanced(symbol) == []
+
+    restarted = CandlestickManager(exchange_name=exchange.id, cache_dir=cache_dir, **caps)
+    disk = restarted._load_from_disk(symbol, start, end, merge_memory_cache=False)
+    np.testing.assert_array_equal(disk, expected[-1440:])
+    assert restarted._get_known_gaps_enhanced(symbol) == []
+
+
+@pytest.mark.asyncio
 async def test_historical_partial_terminal_empty_flushes_deferred_index(
     monkeypatch, tmp_path
 ):

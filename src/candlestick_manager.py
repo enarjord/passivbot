@@ -7974,7 +7974,13 @@ class CandlestickManager:
         return out
 
     async def _prefetch_archives_for_range(
-        self, symbol: str, start_ts: int, end_ts: int, *, parallel_days: int = 5
+        self,
+        symbol: str,
+        start_ts: int,
+        end_ts: int,
+        *,
+        parallel_days: int = 5,
+        on_batch: Optional[Callable[[np.ndarray], None]] = None,
     ) -> None:
         """Try to materialize missing full-day shards using external archives.
 
@@ -7983,6 +7989,7 @@ class CandlestickManager:
             start_ts: Start timestamp (ms)
             end_ts: End timestamp (ms)
             parallel_days: Number of days to fetch in parallel (default 5)
+            on_batch: Optional receiver for each successfully persisted day
         """
         if not self._archive_supported():
             return
@@ -8319,6 +8326,8 @@ class CandlestickManager:
                         )
                         completed += 1
                         batch_had_saves = True
+                        if on_batch is not None:
+                            on_batch(arr)
 
                 batch_elapsed = round(time.monotonic() - batch_start_time, 2)
                 if len(batch) > 1:
@@ -8828,17 +8837,32 @@ class CandlestickManager:
                     allow_fetch_present = False
                     skip_present_fetch_due_to_ttl = True
 
+        historical_query_rows = np.empty((0,), dtype=CANDLE_DTYPE)
+        historical_batches: List[np.ndarray] = []
+
         def load_query_rows() -> np.ndarray:
-            # Disk merges cap persistent RAM independently of this read's
-            # history window. Keep the complete merged rows local to the read.
+            nonlocal historical_query_rows
+            if historical_batches:
+                acquired = historical_batches[0]
+                if len(historical_batches) > 1:
+                    acquired = self._merge_overwrite(
+                        acquired, np.concatenate(historical_batches[1:])
+                    )
+                historical_query_rows = self._merge_overwrite(historical_query_rows, acquired)
+                historical_batches.clear()
+
+            # Retention can evict loaded and fetched rows during this query.
+            # Preserve those rows locally, with current cache data winning overlaps.
             rows = self._load_from_disk(symbol, start_ts, end_ts, timeframe="1m")
-            if rows is not None:
-                return rows
-            cached = self._cache.get(symbol)
-            return (
-                _sorted_candle_copy(cached) if cached is not None
-                else np.empty((0,), dtype=CANDLE_DTYPE)
-            )
+            if rows is None:
+                cached = self._cache.get(symbol)
+                rows = (
+                    _sorted_candle_copy(cached) if cached is not None
+                    else np.empty((0,), dtype=CANDLE_DTYPE)
+                )
+            if historical_query_rows.size:
+                return self._merge_overwrite(historical_query_rows, rows)
+            return rows
 
         arr = load_query_rows()
         sub = self._slice_ts_range(arr, start_ts, end_ts)
@@ -8940,7 +8964,10 @@ class CandlestickManager:
                     start_ts=start_ts,
                     archive_end_ts=archive_end_ts,
                 )
-                await self._prefetch_archives_for_range(symbol, start_ts, archive_end_ts)
+                historical_query_rows = arr
+                await self._prefetch_archives_for_range(
+                    symbol, start_ts, archive_end_ts, on_batch=historical_batches.append
+                )
                 # Reload from disk after archive fetch
                 arr = load_query_rows()
                 sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
@@ -9055,6 +9082,7 @@ class CandlestickManager:
                 if unknown_missing:
                     end_excl = min(end_ts + ONE_MIN_MS, end_finalized + ONE_MIN_MS)
                     if adj_start_ts < end_excl:
+                        historical_query_rows = arr
                         async with self._acquire_fetch_lock(symbol, "1m"):
                             arr = load_query_rows()
                             sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
@@ -9062,19 +9090,23 @@ class CandlestickManager:
                             unknown_after = fetchable_missing_spans(missing_after)
                             if unknown_after:
                                 # Only attempt archive prefetch for genuinely missing full days.
-                                await self._prefetch_archives_for_range(symbol, adj_start_ts, end_ts)
+                                historical_query_rows = arr
+                                await self._prefetch_archives_for_range(
+                                    symbol, adj_start_ts, end_ts, on_batch=historical_batches.append
+                                )
                                 arr = load_query_rows()
                                 sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
                                 missing_after = self._missing_spans(sub, start_ts, end_ts)
                                 unknown_after = fetchable_missing_spans(missing_after)
                             if unknown_after:
-                                persisted_batches = False
+                                historical_query_rows = arr
+                                batch_callback_called = False
                                 deferred_index_any = False
                                 flush_failed_once = False
 
                                 def _persist_hist_batch(batch: np.ndarray) -> None:
-                                    nonlocal persisted_batches, deferred_index_any
-                                    persisted_batches = True
+                                    nonlocal batch_callback_called, deferred_index_any
+                                    batch_callback_called = True
                                     deferred_index_any = True
                                     self._persist_batch(
                                         symbol,
@@ -9084,6 +9116,7 @@ class CandlestickManager:
                                         last_refresh_ms=now,
                                         defer_index=True,
                                     )
+                                    historical_batches.append(batch)
 
                                 def _flush_hist_deferred_index() -> None:
                                     nonlocal deferred_index_any, flush_failed_once
@@ -9176,6 +9209,7 @@ class CandlestickManager:
                                     )
                                     if s2 >= span_end_excl:
                                         continue
+                                    batch_callback_called = False
                                     try:
                                         try:
                                             fetched = await self._fetch_ohlcv_paginated(
@@ -9191,18 +9225,9 @@ class CandlestickManager:
                                                 s2,
                                                 span_end_excl,
                                             )
+                                        if fetched.size and not batch_callback_called:
+                                            _persist_hist_batch(fetched)
                                     finally:
-                                        _flush_hist_deferred_index()
-                                    if fetched.size and not persisted_batches:
-                                        self._persist_batch(
-                                            symbol,
-                                            fetched,
-                                            timeframe="1m",
-                                            merge_cache=True,
-                                            last_refresh_ms=now,
-                                            defer_index=True,
-                                        )
-                                        deferred_index_any = True
                                         _flush_hist_deferred_index()
                             arr = load_query_rows()
                             sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
