@@ -5,6 +5,10 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Report the time since the last accepted ordinary plan and distinguish slow preparation from a
+  stall. Record each discarded ordinary attempt in diagnostics while keeping staged readiness
+  reminders throttled.
+
 - Reduce native GPU CPU-preparation overhead by sharing exact immutable declarations and bindings, avoiding discarded policy-origin projections, and reusing operation-scoped universe views. Preserve mutable/foreign copy isolation, including custom resolvers before inactive-strategy pruning, and source reconciliation.
 
 - Own canonical export declarations per native GPU run and prepare optional validated result sources on the existing CPU planners. Compact record transport retains parent-side authority, fallback/error behavior, ordered records, counters and checkpoints.
@@ -570,10 +574,6 @@ its own version heading. See [release status](docs/releases.md).
   Keep unused log-range dimensions explicitly optional per branch and derive ordinary computation
   expiry from its consumed account and complete quote receipts under their respective freshness limits.
   Distinguish completed ordinary execution paths from skipped plans even when integer timing is zero.
-
-- Report how long it has been since the last accepted ordinary plan. Warn when outer cycles
-  keep completing for five minutes without ordinary reconciliation, with the last observed defer
-  phase and reason when available.
 
 - Add optional `--disabled-sides` and `--bot-layout` refactoring to `migrate-config-v9`
   and `clean-config`, allowing dormant profiles to be retained or omitted and directional
