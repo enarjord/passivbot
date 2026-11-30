@@ -17,17 +17,39 @@ from optimization.interrupts import OptimizerInterruptRequested
 from optimization.native_results import CandidateCompletion
 
 
+DEFAULT_CACHE_SIZE = 1024
+MAX_AUTO_CACHE_SIZE = 8192
+DEFAULT_MAX_SCREENING_ROWS = 32768
+
+
 class CandidateQueueFull(RuntimeError):
     """CPU candidate admission would exceed its bounded collection window."""
 
 
 class NativeEvaluationSession:
-    def __init__(self, service, scorer, *, max_candidates=128, cache_size=1024):
-        for name, value in (("max_candidates", max_candidates), ("cache_size", cache_size)):
+    def __init__(
+        self,
+        service,
+        scorer,
+        *,
+        max_candidates=128,
+        cache_size=None,
+        max_screening_rows=DEFAULT_MAX_SCREENING_ROWS,
+    ):
+        for name, value in (
+            ("max_candidates", max_candidates),
+            ("max_screening_rows", max_screening_rows),
+        ):
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
+        if cache_size is not None and (
+            isinstance(cache_size, bool) or not isinstance(cache_size, int) or cache_size < 1
+        ):
+            raise ValueError("cache_size must be a positive integer")
         self.service, self.scorer = service, scorer
-        self.max_candidates, self.cache_size = max_candidates, cache_size
+        self._max_candidates = max_candidates
+        self._explicit_cache_size = cache_size
+        self.max_screening_rows = max_screening_rows
         self._active, self._primary, self._aliases = {}, {}, {}
         self._queued = deque()
         self._futures = {}
@@ -38,6 +60,10 @@ class NativeEvaluationSession:
         self._ready = deque()
         self._cache = OrderedDict()
         self._row_cache = OrderedDict()
+        # Bounded, cohort-scoped pinning for validated screening-stage rows so
+        # wide screening cohorts do not evict early candidates before promotion.
+        self._screening_rows = OrderedDict()
+        self._retaining_screening_rows = False
         self._stopped = False
         self._failure = None
         self._submission_failure = None
@@ -46,6 +72,87 @@ class NativeEvaluationSession:
         self._diagnostics = dict(admitted_attempts=0, cache_attempts=0, alias_attempts=0,
                                  submitted_rows=0, replay_rows=0, reused_rows=0,
                                  delivered_attempts=0)
+
+    @property
+    def max_candidates(self):
+        return self._max_candidates
+
+    @max_candidates.setter
+    def max_candidates(self, value):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError("max_candidates must be a positive integer")
+        self._max_candidates = value
+        self._trim_caches()
+
+    @property
+    def cache_size(self):
+        if self._explicit_cache_size is not None:
+            return self._explicit_cache_size
+        return max(DEFAULT_CACHE_SIZE, min(self._max_candidates, MAX_AUTO_CACHE_SIZE))
+
+    @cache_size.setter
+    def cache_size(self, value):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError("cache_size must be a positive integer")
+        self._explicit_cache_size = value
+        self._trim_caches()
+
+    def _trim_caches(self):
+        limit = self.cache_size
+        while len(self._cache) > limit:
+            self._cache.popitem(last=False)
+        while len(self._row_cache) > limit:
+            self._row_cache.popitem(last=False)
+
+    @property
+    def retained_screening_row_count(self):
+        return len(self._screening_rows)
+
+    def begin_screening_retention(self):
+        """Pin validated screening rows for the active cohort until promotion."""
+        self._screening_rows.clear()
+        if not self._stopped:
+            self._retaining_screening_rows = True
+
+    def retain_screening_rows(self, effective_keys):
+        """Keep only pinned screening rows for promoted candidate effective keys.
+
+        Stops pinning new screening rows and immediately releases non-survivor
+        rows so memory drops to the promoted survivor set before full evaluation.
+        """
+        self._retaining_screening_rows = False
+        keep = frozenset(effective_keys)
+        if not keep:
+            self._screening_rows.clear()
+            return 0
+        self._screening_rows = OrderedDict(
+            (row_key, row)
+            for row_key, row in self._screening_rows.items()
+            if row_key[0] in keep
+        )
+        return len(self._screening_rows)
+
+    def release_screening_rows(self):
+        """Release all pinned screening rows and end screening retention."""
+        self._retaining_screening_rows = False
+        self._screening_rows.clear()
+
+    def _pin_screening_row(self, key, snapshot):
+        self._screening_rows[key] = snapshot
+        self._screening_rows.move_to_end(key)
+        while len(self._screening_rows) > self.max_screening_rows:
+            self._screening_rows.popitem(last=False)
+
+    def _lookup_cached_row(self, key):
+        row = self._row_cache.get(key)
+        if row is not None:
+            self._row_cache.move_to_end(key)
+            return row
+        row = self._screening_rows.get(key)
+        if row is not None:
+            self._screening_rows.move_to_end(key)
+            return row
+        return None
 
     @property
     def active_candidate_ids(self):
@@ -104,6 +211,13 @@ class NativeEvaluationSession:
         if key in self._cache:
             self._diagnostics["cache_attempts"] += 1
             self._cache.move_to_end(key)
+            if self._retaining_screening_rows and plan.stage == "screening":
+                for request in snapshots:
+                    row_key = self._row_key(plan, request)
+                    if row_key in self._screening_rows:
+                        self._screening_rows.move_to_end(row_key)
+                    elif row_key in self._row_cache:
+                        self._pin_screening_row(row_key, self._row_cache[row_key])
             self._ready.append(self._reuse(plan, self._cache[key]))
         elif key in self._primary:
             self._diagnostics["alias_attempts"] += 1
@@ -138,12 +252,11 @@ class NativeEvaluationSession:
             try:
                 plan, _collector = self._active[candidate_id]
                 key = self._row_key(plan, request)
-                reused = key in self._row_cache
+                row = self._lookup_cached_row(key)
+                reused = row is not None
                 if reused:
                     # Reuse identified simulator evidence, never a partial score.
                     # Full collection must still validate every required slot.
-                    self._row_cache.move_to_end(key)
-                    row = self._row_cache[key]
                     future = Future()
                     future.set_result(BacktestResult(
                         request.request_id, request.dataset_id, deepcopy(row.metrics), row.liquidated,
@@ -258,10 +371,13 @@ class NativeEvaluationSession:
                 # run-local cache. Keys include the complete effective candidate
                 # identity and prepared dataset, independent of screening stage.
                 key = self._row_key(plan, _request)
-                self._row_cache[key] = deepcopy(row)
+                snapshot = deepcopy(row)
+                self._row_cache[key] = snapshot
                 self._row_cache.move_to_end(key)
                 while len(self._row_cache) > self.cache_size:
                     self._row_cache.popitem(last=False)
+                if self._retaining_screening_rows and plan.stage == "screening":
+                    self._pin_screening_row(key, snapshot)
                 if complete is not None:
                     self._complete(complete)
                 self._pump()
@@ -291,5 +407,6 @@ class NativeEvaluationSession:
         self.set_preparing(())
         self._outstanding_request_ids.difference_update(request.request_id for _, request in self._queued)
         self._queued.clear()
+        self.release_screening_rows()
         for future in tuple(self._futures):
             future.cancel()

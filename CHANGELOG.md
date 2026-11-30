@@ -5,6 +5,12 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Preserve validated screening-stage rows across wide GPU screening cohorts until promotion
+  consumes them, pruning non-survivor rows at promotion and releasing retained rows after
+  full-stage evaluation so promoted survivors avoid redundant GPU re-simulation while memory
+  stays bounded across generations. Scale default session duplicate caches with wide cohort
+  windows up to a bounded cap.
+
 ## v9.0.0 - 2026-11-29
 
 - Live console summaries show delayed fill refreshes, deferred close submissions and heartbeat anomalies. Routine order and startup diagnostics are quieter, and fill telemetry includes available exchange order IDs.

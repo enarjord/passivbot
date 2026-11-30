@@ -321,8 +321,12 @@ already simulated scenarios; it still collects and validates every required full
 storage. A partial score is never reused as complete fitness. Reused rows receive the current
 request identity and are consumed on the CPU poller. Future results must match their actual
 submitted request before entering either collection or this cache. Each candidate-payload and
-simulator-row LRU is independently limited by `cache_size`; eviction or loss only repeats GPU
-work. These snapshots are run-local, without device handles or checkpoint state.
+simulator-row LRU is independently limited by `cache_size` (defaulting to `1024` and
+scaling up to the active cohort window, capped at `8192`, when omitted); eviction or loss
+only repeats GPU work. During a screening cohort, the session additionally pins validated
+screening rows up to its bounded `max_screening_rows` safety cap, prunes them to promoted
+survivors at promotion, and releases them when full-stage evaluation completes or stops.
+These snapshots are run-local, without device handles or checkpoint state.
 
 GPU requests are submitted after the first prepared candidate. The CPU session advises
 the service which phase datasets can receive more work without waiting for a completion;
