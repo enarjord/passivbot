@@ -40,15 +40,20 @@ def cuda_initial_candidate_width():
 def max_candidate_widths(device):
     """Return the optimizer startup width and physical ceiling for max tuning."""
     from optimization.gpu.model import (
-        CUDA_MAX_BATCH_CANDIDATES, MPS_MAX_BATCH_CANDIDATES, MPS_MAX_INITIAL_BATCH_CANDIDATES,
+        CUDA_MAX_BATCH_CANDIDATES, CUDA_MAX_INITIAL_BATCH_CANDIDATES,
+        MPS_MAX_BATCH_CANDIDATES, MPS_MAX_INITIAL_BATCH_CANDIDATES,
         ROCM_MAX_BATCH_CANDIDATES, ROCM_MAX_INITIAL_BATCH_CANDIDATES,
     )
 
     if device == "mps":
         return MPS_MAX_INITIAL_BATCH_CANDIDATES, MPS_MAX_BATCH_CANDIDATES
     if device == "cuda":
-        import torch
+        import sys
 
+        torch = sys.modules.get("torch")
+        if torch is None:
+            # Callers without torch still need a deterministic CUDA default.
+            return CUDA_MAX_INITIAL_BATCH_CANDIDATES, CUDA_MAX_BATCH_CANDIDATES
         if getattr(getattr(torch, "version", None), "hip", None):
             # ROCm packed replay is bounded by the AMD card's compute units.
             return ROCM_MAX_INITIAL_BATCH_CANDIDATES, ROCM_MAX_BATCH_CANDIDATES
