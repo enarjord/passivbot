@@ -80,7 +80,7 @@ def test_cuda_global_replay_preserves_candidate_packets_and_reuse(
 
     def capture(runner, *args, **kwargs):
         assert runner.bars.device.type == "cuda"
-        raw = run(runner, *args, **kwargs)
+        raw = run(runner, *args, **{**kwargs, "decode_outputs": True})
         assert runner._last_temporal_dispatch["dispatch_count"] > 1
         assert runner._last_temporal_dispatch["threads_per_threadgroup"] == (block_size if use_global else 1)
         captures.append({key: (value.detach().cpu().clone() if isinstance(value, torch.Tensor)
@@ -172,7 +172,7 @@ def test_cuda_streamed_ticks_and_compact_hours_preserve_every_output_and_reset(
 
     def capture(runner, *args, **kwargs):
         assert runner.bars.device.type == "cuda"
-        result = original_run(runner, *args, **kwargs)
+        result = original_run(runner, *args, **{**kwargs, "decode_outputs": True})
         raw_outputs.append({key: (value.detach().cpu().clone() if isinstance(value, torch.Tensor)
                                  else deepcopy(value)) for key, value in result.items()})
         dispatches.append(deepcopy(runner._last_temporal_dispatch))
@@ -260,7 +260,7 @@ def test_cuda_max_pressure_reuses_dense_packing_and_preserves_replay(
         return data
 
     def capture(runner, *args, **kwargs):
-        raw = original_run(runner, *args, **kwargs)
+        raw = original_run(runner, *args, **{**kwargs, "decode_outputs": True})
         captures.append((bool(runner._streamed_tick_paths), runner.compact_hourly_ranges,
                          {key: (value.detach().cpu().clone() if isinstance(value, torch.Tensor)
                                 else deepcopy(value)) for key, value in raw.items()}))

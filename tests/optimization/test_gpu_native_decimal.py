@@ -67,7 +67,7 @@ def test_native_decimal_boundaries_match_rust_without_cpu_substitution(
     captured = []
 
     def capture(*args, **kwargs):
-        output = original(*args, **kwargs)
+        output = original(*args, **{**kwargs, "decode_outputs": True})
         captured.append(output)
         return output
 

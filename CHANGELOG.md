@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Reduce GPU optimizer replay overhead with compact chunk status transfers, core-only result
+  decoding, and native array-based decimal and metric processing.
 - Reduce Metal and CUDA replay work for coin-level equity hard stops, decimal rounding,
   adaptive timing, recursive closes, and continuation chunks.
 - Preserve validated screening-stage rows across wide GPU screening cohorts until promotion

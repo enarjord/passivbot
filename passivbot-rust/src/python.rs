@@ -4,6 +4,7 @@ use crate::closes::{
     calc_trailing_martingale_close_diagnostic,
 };
 use crate::constants::{LONG, SHORT};
+use crate::core_metrics::{CoreMetricsResult, Metric, MetricRequest, MetricStatus};
 use crate::entries::{
     calc_entries_long, calc_entries_short, calc_next_entry_long, calc_next_entry_short,
 };
@@ -238,62 +239,103 @@ pub fn core_metrics_from_gpu_observations(
     let rows = array.as_slice().ok_or_else(|| {
         PyValueError::new_err("GPU core observations must be a contiguous float32 matrix")
     })?;
-    let results = crate::core_metrics_gpu::finalize_observations(
-        rows, array.nrows(), &metric_names, origin_timestamp_ms,
-        observation_interval_ms, intended_end_timestamp_ms,
-        Some(half_life),
-        hsl_effective_policy_enabled.as_deref(),
-    ).map_err(PyValueError::new_err)?;
+    // The replay owns this host packet and keeps it immutable during finalization.
+    let batch_size = array.nrows();
+    let (request, results) = py
+        .allow_threads(|| {
+            crate::core_metrics_gpu::finalize_observations(
+                rows,
+                batch_size,
+                &metric_names,
+                origin_timestamp_ms,
+                observation_interval_ms,
+                intended_end_timestamp_ms,
+                Some(half_life),
+                hsl_effective_policy_enabled.as_deref(),
+            )
+        })
+        .map_err(PyValueError::new_err)?;
     let output = PyList::empty_bound(py);
     for (result, liquidated) in results {
-        output.append(core_metrics_to_py(py, &result, liquidated)?)?;
+        output.append(core_metrics_to_py(py, &result, liquidated, request)?)?;
     }
     Ok(output.into_py(py))
 }
 
 /// Keep raw mathematical status separate from standard-JSON-safe scalar values.
-pub(crate) fn core_metrics_to_py(
+fn core_metrics_to_py(
     py: Python<'_>,
-    result: &crate::core_metrics::CoreMetricsResult,
+    result: &CoreMetricsResult,
     liquidated: bool,
+    request: MetricRequest,
 ) -> PyResult<Py<PyDict>> {
-    use crate::core_metrics::MetricStatus;
     let analysis = PyDict::new_bound(py);
     let statuses = PyDict::new_bound(py);
     for (name, value) in &result.metrics {
-        if value.status == MetricStatus::Finite {
-            let numeric = value.value.filter(|x| x.is_finite()).ok_or_else(|| {
-                PyValueError::new_err(format!("finite core metric {name} has no finite value"))
-            })?;
-            analysis.set_item(*name, numeric)?;
-        } else {
-            analysis.set_item(*name, py.None())?;
-            let status = struct_to_py_dict(py, value)?;
-            status.bind(py).del_item("value")?;
-            statuses.set_item(*name, status)?;
+        let status_name = match value.status {
+            MetricStatus::Finite => {
+                let numeric = value.value.filter(|x| x.is_finite()).ok_or_else(|| {
+                    PyValueError::new_err(format!("finite core metric {name} has no finite value"))
+                })?;
+                analysis.set_item(*name, numeric)?;
+                continue;
+            }
+            MetricStatus::PositiveInfinity => "positive_infinity",
+            MetricStatus::NegativeInfinity => "negative_infinity",
+            MetricStatus::Undefined => "undefined",
+            MetricStatus::Invalid => "invalid",
+        };
+        analysis.set_item(*name, py.None())?;
+        let status = PyDict::new_bound(py);
+        if let Some(reason) = value.reason {
+            status.set_item(pyo3::intern!(py, "reason"), reason)?;
         }
+        status.set_item(pyo3::intern!(py, "status"), status_name)?;
+        statuses.set_item(*name, status)?;
     }
-    analysis.set_item("metric_status", statuses)?;
-    let metadata = struct_to_py_dict(py, &result.metadata)?;
-    let request = crate::core_metrics::MetricRequest::from_names(result.metrics.keys().copied())
-        .map_err(PyValueError::new_err)?;
-    if !request.needs_daily_returns() {
-        for field in ["daily_return_count", "daily_first_close_timestamp_ms", "daily_last_close_timestamp_ms"] {
-            metadata.bind(py).del_item(field)?;
-        }
+    analysis.set_item(pyo3::intern!(py, "metric_status"), statuses)?;
+
+    let metadata = PyDict::new_bound(py);
+    let facts = &result.metadata;
+    macro_rules! field {
+        ($name:ident) => {
+            metadata.set_item(pyo3::intern!(py, stringify!($name)), facts.$name)?
+        };
     }
-    if !request.contains(crate::core_metrics::Metric::PeakRecoveryMax)
-        && metadata.bind(py).contains("peak_recovery_tail_censored")? {
-        metadata.bind(py).del_item("peak_recovery_tail_censored")?;
+    // Keep the same key order and nulls as the serialized representation.
+    field!(actual_end_timestamp_ms);
+    if request.needs_daily_returns() {
+        field!(daily_first_close_timestamp_ms);
+        field!(daily_last_close_timestamp_ms);
+        field!(daily_return_count);
     }
-    if !request.needs_holding() {
-        metadata.bind(py).del_item("holding_episode_count")?;
+    field!(definition_version);
+    field!(equity_observation_count);
+    if request.contains(Metric::CagrEw) {
+        metadata.set_item(
+            pyo3::intern!(py, "ew_half_life_days"),
+            facts.ew_half_life_days.filter(|value| value.is_finite()),
+        )?;
     }
-    if !request.contains(crate::core_metrics::Metric::CagrEw) {
-        metadata.bind(py).del_item("ew_half_life_days")?;
+    field!(fill_count);
+    if request.needs_holding() {
+        field!(holding_episode_count);
     }
-    analysis.set_item("metric_metadata", metadata)?;
-    analysis.set_item("liquidated", liquidated)?;
+    field!(hsl_enabled);
+    field!(hsl_execution_episode_count);
+    field!(hsl_trigger_count);
+    field!(intended_end_timestamp_ms);
+    field!(observation_interval_ms);
+    if request.contains(Metric::PeakRecoveryMax) {
+        field!(peak_recovery_tail_censored);
+    }
+    field!(start_timestamp_ms);
+    metadata.set_item(
+        pyo3::intern!(py, "year_days"),
+        facts.year_days.is_finite().then_some(facts.year_days),
+    )?;
+    analysis.set_item(pyo3::intern!(py, "metric_metadata"), metadata)?;
+    analysis.set_item(pyo3::intern!(py, "liquidated"), liquidated)?;
     Ok(analysis.unbind())
 }
 
@@ -1575,10 +1617,10 @@ fn run_backtest_core<'py, const ORGANILLO: bool>(
         let (fills, equities) = run_result.map_err(PyValueError::new_err)?;
         profile_add(&mut rust_profile, "rust_simulation_ms", simulation_start);
         let analysis_start = profile_start(profile_enabled);
-        let py_analysis = core_metrics_to_py(
-            py, backtest.core_metrics_result().map_err(PyValueError::new_err)?,
-            backtest.liquidated(),
-        )?;
+        let core_result = backtest.core_metrics_result().map_err(PyValueError::new_err)?;
+        let request = MetricRequest::from_names(core_result.metrics.keys().copied())
+            .map_err(PyValueError::new_err)?;
+        let py_analysis = core_metrics_to_py(py, core_result, backtest.liquidated(), request)?;
         profile_add(&mut rust_profile, "rust_core_metrics_finalize_ms", analysis_start);
         let py_extra = PyDict::new_bound(py);
         if metrics_only {
