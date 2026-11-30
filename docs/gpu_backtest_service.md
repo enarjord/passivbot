@@ -371,12 +371,17 @@ of how many execution variants are registered. Dispatch and device-memory ceilin
 independently.
 
 Request accumulation adapts independently of width in `conservative`, `refresh` and `max`. The
-service retains the last 32 within-active-work arrival gaps for each dataset, including
-gaps between CPU preparation bursts. A doubled 90th-percentile gap supplies the idle
-tail; successful replay duration supplies the total allowance, capped at 0.5 seconds.
-Scheduling learns from the first validated replay, including first-use setup cost;
-a new batch count does not restart that learning. Until completed timing and three
-gaps exist, the fixed 5 ms accumulation policy remains.
+service retains the last 32 within-active-work arrival gaps for each dataset alongside recent
+inter-burst pauses (`>= 5 ms`), so dense intra-burst submissions do not evict preparation-burst
+cadence. A doubled 90th-percentile gap supplies the idle tail, with a bounded active-stream jitter
+cushion (up to 5% of observed replay duration, capped at 50 ms; 25 ms while cold with ongoing
+arrivals) when multiple requests are actively streaming in; successful replay duration supplies the
+total allowance, capped at 0.5 seconds. Scheduling learns from the first validated replay,
+including first-use setup cost; a new batch count does not restart that learning. Single or idle
+requests without ongoing arrivals retain the 5 ms floor. When multiple datasets are queued, the
+service prefers draining compatible queued work for the currently active dataset up to a bounded
+consecutive-batch cap (default 8) while another dataset waits before switching back to the oldest
+queued dataset, preserving within-dataset order and preventing starvation.
 This is a bounded heuristic, not a guarantee of optimal scheduling for every workload.
 
 While the CPU producer can prepare more work, automatic accumulation can continue beyond

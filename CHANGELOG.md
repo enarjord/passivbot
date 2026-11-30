@@ -5,6 +5,10 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Improve GPU backtest executor throughput with bounded active-dataset locality to reduce
+  multi-scenario residency switches without starving waiting datasets, active-stream coalescing
+  that avoids premature partial-batch flushes on brief host jitter, and fast immutable-safe
+  request/metadata snapshotting in place of per-candidate `deepcopy`.
 - Reduce GPU optimizer replay overhead with compact chunk status transfers, core-only result
   decoding, and native array-based decimal and metric processing.
 - Reduce Metal and CUDA replay work for coin-level equity hard stops, decimal rounding,

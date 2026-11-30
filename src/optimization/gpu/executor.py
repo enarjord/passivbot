@@ -23,6 +23,7 @@ import math
 import logging
 from threading import Condition, Thread, current_thread
 import time
+from types import MappingProxyType
 from typing import ContextManager, Protocol
 
 from optimization.gpu.coalescing import BatchCoalescer
@@ -69,6 +70,76 @@ class _Pending:
     future: Future
 
 
+_IMMUTABLE_SCALARS = frozenset((float, int, str, bool, bytes, type(None)))
+_SNAPSHOT_MAX_DEPTH = 16
+DEFAULT_MAX_CONSECUTIVE_DATASET_BATCHES = 8
+
+
+def _snapshot_value(value, depth: int = 0):
+    """Isolate caller/producer payloads without deepcopy overhead on immutable scalars."""
+    value_type = type(value)
+    if value_type in _IMMUTABLE_SCALARS:
+        return value
+    if depth >= _SNAPSHOT_MAX_DEPTH:
+        return deepcopy(value)
+    if value_type is dict:
+        return _snapshot_dict(value, depth + 1)
+    if value_type is list:
+        return [_snapshot_value(item, depth + 1) for item in value]
+    if value_type is tuple:
+        if not value:
+            return ()
+        scalars = _IMMUTABLE_SCALARS
+        if all(type(item) in scalars for item in value):
+            return value
+        return tuple(_snapshot_value(item, depth + 1) for item in value)
+    if value_type is set:
+        return {_snapshot_value(item, depth + 1) for item in value}
+    if value_type is frozenset:
+        if not value:
+            return value
+        scalars = _IMMUTABLE_SCALARS
+        if all(type(item) in scalars for item in value):
+            return value
+        return frozenset(_snapshot_value(item, depth + 1) for item in value)
+    return deepcopy(value)
+
+
+def _snapshot_dict(mapping: Mapping, depth: int = 0) -> dict:
+    scalars = _IMMUTABLE_SCALARS
+    mapping_type = type(mapping)
+    if mapping_type is dict and len(mapping) >= 4:
+        if (
+            scalars.issuperset(map(type, mapping.values()))
+            and scalars.issuperset(map(type, mapping.keys()))
+        ):
+            return mapping.copy()
+    elif mapping_type is MappingProxyType and len(mapping) >= 4:
+        if (
+            scalars.issuperset(map(type, mapping.values()))
+            and scalars.issuperset(map(type, mapping.keys()))
+        ):
+            return dict(mapping)
+    if depth >= _SNAPSHOT_MAX_DEPTH:
+        return deepcopy(dict(mapping))
+    result = {}
+    for key, value in mapping.items():
+        if type(key) not in scalars:
+            key = _snapshot_value(key, depth + 1)
+        if type(value) not in scalars:
+            value = _snapshot_value(value, depth + 1)
+        result[key] = value
+    return result
+
+
+def _snapshot_metadata(metadata: Mapping | None):
+    if metadata is None:
+        return None
+    if type(metadata) is dict:
+        return _snapshot_dict(metadata)
+    return deepcopy(metadata)
+
+
 def _remove_dataset_count(counts: Counter[str], dataset_id: str) -> None:
     counts[dataset_id] -= 1
     if counts[dataset_id] == 0:
@@ -103,6 +174,7 @@ class GpuBacktestService:
         batch_policy=None,
         accumulate_after_preparation: bool = False,
         diagnostics: bool = False,
+        max_consecutive_dataset_batches: int = DEFAULT_MAX_CONSECUTIVE_DATASET_BATCHES,
     ):
         if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
@@ -110,6 +182,12 @@ class GpuBacktestService:
             raise ValueError("max_pending must be a positive integer")
         if max_batch_delay is not None and (not math.isfinite(max_batch_delay) or max_batch_delay < 0):
             raise ValueError("max_batch_delay must be finite and non-negative")
+        if (
+            isinstance(max_consecutive_dataset_batches, bool)
+            or not isinstance(max_consecutive_dataset_batches, int)
+            or max_consecutive_dataset_batches < 1
+        ):
+            raise ValueError("max_consecutive_dataset_batches must be a positive integer")
         if worker_context is not None and not callable(worker_context):
             raise TypeError("worker_context must be a resource-context factory")
         if batch_policy is not None and any(
@@ -119,6 +197,7 @@ class GpuBacktestService:
         self.batch_size = min(batch_size, max_pending)
         self.max_pending = max_pending
         self.max_batch_delay = None if max_batch_delay is None else float(max_batch_delay)
+        self.max_consecutive_dataset_batches = max_consecutive_dataset_batches
         self._coalescing = BatchCoalescer() if max_batch_delay is None else None
         self._accumulate_after_preparation = accumulate_after_preparation and self._coalescing is not None
         self._condition = Condition()
@@ -126,10 +205,13 @@ class GpuBacktestService:
         self._factories: dict[str, Callable[[], ContextManager[BatchReplay]]] = {}
         self._queue: deque[_Pending] = deque()
         self._outstanding: dict[str, _Pending] = {}
-        # Maintain demand under the admission lock. Queue order still owns
-        # dataset selection; claimed work is outstanding but no longer queued.
+        # Maintain demand under the admission lock. Bounded dataset locality
+        # prefers draining the currently active dataset up to the fairness cap
+        # before switching residency back to the oldest queued dataset.
         self._queued_by_dataset: Counter[str] = Counter()
         self._outstanding_by_dataset: Counter[str] = Counter()
+        self._last_dataset_id: str | None = None
+        self._consecutive_dataset_batches = 0
         self._closing = False
         self._failure: BaseException | None = None
         self._cleanup_failure: BaseException | None = None
@@ -239,7 +321,7 @@ class GpuBacktestService:
             raise TypeError("parameters must be a mapping")
         # Caller mutation after admission must not change a queued simulation.
         snapshot = BacktestRequest(
-            request.request_id, request.dataset_id, deepcopy(dict(request.parameters))
+            request.request_id, request.dataset_id, _snapshot_dict(request.parameters)
         )
         with self._condition:
             self._require_open()
@@ -358,6 +440,29 @@ class GpuBacktestService:
                 break
             self._condition.wait(remaining)
 
+    def _select_dataset(self) -> str:
+        """Prefer draining the active dataset up to the bounded fairness cap."""
+        oldest = self._queue[0].request.dataset_id
+        active = self._last_dataset_id
+        if (
+            active is not None
+            and active != oldest
+            and self._queued_by_dataset[active] > 0
+            and self._consecutive_dataset_batches < self.max_consecutive_dataset_batches
+        ):
+            return active
+        return oldest
+
+    def _record_dataset_dispatch(self, dataset_id: str) -> None:
+        other_waiting = any(other != dataset_id for other in self._queued_by_dataset)
+        if dataset_id != self._last_dataset_id:
+            self._last_dataset_id = dataset_id
+            self._consecutive_dataset_batches = 1
+        elif other_waiting:
+            self._consecutive_dataset_batches += 1
+        else:
+            self._consecutive_dataset_batches = 1
+
     def _next_batch(self) -> tuple[list[_Pending], float]:
         with self._condition:
             while True:
@@ -365,15 +470,17 @@ class GpuBacktestService:
                     if self._closing:
                         return [], 0.0
                     self._condition.wait()
-                dataset_id = self._queue[0].request.dataset_id
+                dataset_id = self._select_dataset()
                 width = self._batch_width(dataset_id)
                 started = time.monotonic()
-                # The oldest request chooses the dataset, so locality grouping can
-                # never starve another dataset behind newly arriving requests.
+                # Prefer the active dataset while below the fairness cap so
+                # single-active residency avoids unnecessary evictions without
+                # starving older queued datasets.
                 self._await_batch(dataset_id, width, started)
                 batch = []
                 self._claim_batch(dataset_id, width, batch)
                 if batch:
+                    self._record_dataset_dispatch(dataset_id)
                     self._diagnostic_duration("accumulation_seconds", started, time.monotonic)
                     return batch, started
 
@@ -415,7 +522,7 @@ class GpuBacktestService:
                     metrics[name] = number
             results.append(
                 BacktestResult(entry.request.request_id, entry.request.dataset_id, metrics, liquidated,
-                               deepcopy(metadata))
+                               _snapshot_metadata(metadata))
             )
         return results
 
@@ -461,7 +568,8 @@ class GpuBacktestService:
                 compilation = collect_compilation() if self._batch_policy is not None else nullcontext()
                 with compilation:
                     try:
-                        rows = replay.evaluate([dict(item.request.parameters) for item in batch])
+                        # Each queued request already owns an isolated dict snapshot.
+                        rows = replay.evaluate([item.request.parameters for item in batch])
                     finally:
                         del replay
                     # Validate the whole producer batch before releasing any success.
