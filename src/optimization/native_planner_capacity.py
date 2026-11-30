@@ -5,6 +5,7 @@ from math import prod
 import numpy as np
 
 from optimization.host_capacity import host_capacity as _host_capacity
+from optimization.host_capacity import performance_core_count
 from optimization.gpu.residency import mps_system_headroom_bytes, multicoin_invariant_bytes
 
 
@@ -44,12 +45,8 @@ def _plan_preparation_memory(planner, admission_slots, *, device):
     # overlapping wire representations. Candidate requests carry scalar
     # parameters. The registered market snapshots are shared on the parent.
     dataset_metadata = config_metadata + market_metadata
-    # Keep the measured unified-memory allowance for Metal plans.
-    parent_metadata, candidate_metadata = (
-        (dataset_metadata, config_metadata) if device == "cuda" else (0, dataset_metadata)
-    )
-    candidate_bytes = max(256 * 1024, candidate_metadata * 2)
-    parent_bytes = packing + parent_metadata + admission_slots * candidate_bytes + 1024 * _MIB
+    candidate_bytes = max(256 * 1024, config_metadata * 2)
+    parent_bytes = packing + dataset_metadata + admission_slots * candidate_bytes + 1024 * _MIB
     worker_plan_bytes = max(256 * 1024, dataset_metadata * 2)
     worker_bytes = 320 * _MIB + dataset_metadata * 8 + worker_plan_bytes * 4
     return parent_bytes, worker_bytes
@@ -110,26 +107,56 @@ def cuda_plan_pool_fits(*, parent_bytes, workers):
     return workers <= cpus - _CPU_RESERVE and available >= parent_bytes
 
 
-def mps_plan_worker_count(planner, *, admission_slots, available_rows):
-    """Admit Metal's measured batch preparers against shared host headroom."""
-    if not _MPS_WORKER_COUNTS or available_rows < minimum_parallel_window("mps"):
-        return 0
+def _mps_preparation_capacity():
     capacity = _host_capacity()
     if capacity is None:
-        return 0
+        return 0, 0
     cpus, _ = capacity
-    parent_bytes, worker_bytes = mps_plan_preparation_memory(planner, admission_slots)
+    # Ordered plan consumption makes a slower worker delay results behind it.
+    cpu_workers = min(performance_core_count(), cpus - _CPU_RESERVE)
     available = mps_system_headroom_bytes(require_system_telemetry=False)
-    memory_workers = max(0, available - parent_bytes) // worker_bytes
+    return cpu_workers, available
+
+
+def _mps_worker_count(planner, admission_slots, available_rows, capacity):
+    cpu_workers, available = capacity
     demand_workers = available_rows // _MINIMUM_CANDIDATES_PER_WORKER
-    feasible = min(memory_workers, cpus - _CPU_RESERVE, demand_workers)
+    feasible = min(cpu_workers, demand_workers)
+    if feasible < _MPS_WORKER_COUNTS[-1] or available <= 0:
+        return 0
+    parent_bytes, worker_bytes = mps_plan_preparation_memory(planner, admission_slots)
+    memory_workers = max(0, available - parent_bytes) // worker_bytes
+    feasible = min(feasible, memory_workers)
     return next((workers for workers in _MPS_WORKER_COUNTS if workers <= feasible), 0)
 
 
+def mps_plan_worker_count(planner, *, admission_slots, available_rows):
+    """Admit Metal's measured batch preparers against shared host headroom."""
+    if available_rows < minimum_parallel_window("mps"):
+        return 0
+    return _mps_worker_count(planner, admission_slots, available_rows, _mps_preparation_capacity())
+
+
+def mps_plan_parallel_window(planner, maximum):
+    """Prefer the widest tested window for the largest feasible Metal pool."""
+    minimum = minimum_parallel_window("mps")
+    capacity = _mps_preparation_capacity()
+    cpu_workers, _ = capacity
+    target = next((workers for workers in _MPS_WORKER_COUNTS if workers <= cpu_workers), 0)
+    if not target:
+        return None
+    upper, selected, largest_pool = maximum, None, 0
+    while upper >= minimum:
+        for window in (upper, max(minimum, upper * 3 // 4)):
+            workers = _mps_worker_count(planner, window, window, capacity)
+            if workers > largest_pool:
+                selected, largest_pool = window, workers
+                if workers >= target:
+                    return selected
+        upper //= 2
+    return selected
+
+
 def mps_plan_pool_fits(*, parent_bytes, workers):
-    capacity = _host_capacity()
-    if capacity is None:
-        return False
-    cpus, _ = capacity
-    available = mps_system_headroom_bytes(require_system_telemetry=False)
-    return workers <= cpus - _CPU_RESERVE and available >= parent_bytes
+    cpu_workers, available = _mps_preparation_capacity()
+    return workers <= cpu_workers and available >= parent_bytes
