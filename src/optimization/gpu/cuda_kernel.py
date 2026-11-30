@@ -95,8 +95,13 @@ template <typename T, int Slot>
 struct PBReplaySideStorage<T, Slot, true> {
     static_assert(Slot >= 0 && Slot < 2, "CUDA replay supports two directional slots");
     __device__ __forceinline__ T& get() {
+#if PB_REPLAY_LANES == 1
+        __shared__ T value;
+        return value;
+#else
         __shared__ T value[PB_REPLAY_LANES];
         return value[threadIdx.x];
+#endif
     }
 };
 template <typename T, int Slot>

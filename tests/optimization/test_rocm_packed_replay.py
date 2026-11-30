@@ -32,12 +32,13 @@ def test_hip_packed_state_does_not_alias_candidates(lanes):
         with pytest.raises(ValueError, match='4 candidates'):
             library.state_probe(output, threads=5, group_size=(1, 1, 1))
 
+@pytest.mark.parametrize('candidate_count', [7, 8])
 @pytest.mark.parametrize('strategy,sides,coins', [
     ('trailing_martingale', ('long',), 15),
     ('trailing_martingale', ('long', 'short'), 3),
     ('ema_anchor', ('long',), 3),
 ])
-def test_hip_packed_replay_preserves_output_bits(strategy, sides, coins):
+def test_hip_packed_replay_preserves_output_bits(strategy, sides, coins, candidate_count):
     torch = pytest.importorskip('torch')
     if not torch.cuda.is_available() or not torch.version.hip:
         pytest.skip('HIP required')
@@ -50,10 +51,91 @@ def test_hip_packed_replay_preserves_output_bits(strategy, sides, coins):
         runner.hip_replay_lanes = lanes
         runner.max_dispatch_candidate_bars = 8 * coins * len(sides) * 37
         _, output = raw(proxy, [
-            {'hsl_drawdown_threshold_fraction': threshold}
-            for threshold in (1e-6, .01, .03, .05, .1, .2, .5, .9)
+            {f'{side}_hsl_drawdown_threshold_fraction': threshold for side in sides}
+            for threshold in (1e-6, .01, .03, .05, .1, .2, .5, .9)[:candidate_count]
         ])
+        assert any(
+            isinstance(value, torch.Tensor) and value.ndim > 0
+            and value.shape[0] == candidate_count
+            and not torch.equal(value[0].expand_as(value), value)
+            for value in output.values()
+        ), "HSL thresholds must produce distinct candidate outputs"
         outputs.append({key: value.detach().cpu().numpy().tobytes()
                         if isinstance(value, torch.Tensor) else value
                         for key, value in output.items()})
     assert outputs[0] == outputs[1]
+
+
+def test_single_lane_codegen_retains_scalar_shared_storage():
+    assert '''#if PB_REPLAY_LANES == 1
+        __shared__ T value;
+        return value;
+#else
+        __shared__ T value[PB_REPLAY_LANES];
+        return value[threadIdx.x];
+#endif''' in cuda_kernel._CUDA_PREAMBLE
+
+
+@pytest.mark.parametrize('max_throughput,expected', [(False, 1024), (True, 2048)])
+def test_rocm_dispatch_candidate_ceiling(monkeypatch, max_throughput, expected):
+    from optimization.gpu import runtime, service
+
+    monkeypatch.setattr(runtime, 'gpu_vendor', lambda: 'amd')
+    _, width, _ = service._mps_multicoin_dispatch_plan(
+        'trailing_martingale', 8192, n_bars=512, n_coins=1, n_sides=1,
+        max_candidate_bars=500_000_000, device='cuda', max_throughput=max_throughput,
+    )
+    assert width == expected
+
+
+@pytest.mark.parametrize('max_mode,steps', [(False, 2_097_152), (True, 8_388_608)])
+def test_hip_wide_temporal_envelope_is_max_only(monkeypatch, max_mode, steps):
+    runner = mps_kernel._MulticoinReplayRunner.__new__(mps_kernel._MulticoinReplayRunner)
+    runner.native_factual_hsl = True
+    runner.bars = SimpleNamespace(device=SimpleNamespace(type='cuda'))
+    runner.cuda_max_scratch_policy = max_mode
+    runner.replay_kernel_name = 'replay'
+    runner.temporal_chunk_bar_limit = 65536
+    runner.max_dispatch_candidate_bars = 500_000_000
+    runner.n_coins = runner.replay_sides = 1
+    runner._history_batch_bytes = lambda _: 0
+    runner.hsl_scratch_budget_bytes = 1024
+    runner._replay_state_bytes = 32
+    runner._replay_states = {(256, 32): 'state'}
+    monkeypatch.setattr(mps_kernel, 'gpu_vendor', lambda *_: 'amd')
+    class Observed(Exception):
+        pass
+    def controller(ceiling):
+        assert ceiling == steps // 256
+        raise Observed
+    monkeypatch.setattr(mps_kernel, 'ReplayDurationController', controller)
+    with pytest.raises(Observed):
+        runner._dispatch_replay(SimpleNamespace(replay=lambda: None), (),
+                               mps_kernel.torch.tensor([1]), batch_size=256, scalars=None)
+
+
+@pytest.mark.parametrize('capacity,lanes', [(512, 1), (1024, 4), (2048, 4)])
+def test_rocm_max_keeps_accounting_without_global_state(monkeypatch, capacity, lanes):
+    from optimization.gpu import autotune, service
+
+    proxy = service.SharedAccountReplay.__new__(service.SharedAccountReplay)
+    proxy.run = proxy.data = None
+    proxy._automatic_scratch_budget = proxy._max_throughput = True
+    proxy.batch_size = capacity
+    proxy.strategy_kind = 'trailing_martingale'
+    proxy.shared_account_fused = False
+    proxy.sides = ['long']
+    proxy._torch = SimpleNamespace(cuda=SimpleNamespace(mem_get_info=lambda: (8 * 2**30, 16 * 2**30)))
+    runner = SimpleNamespace(bars=SimpleNamespace(device='unused'), n_coins=15,
+                             replay_sides=1, parameter_keys=('threshold',),
+                             hip_replay_lanes=1, cuda_global_replay_side_state=False)
+    runner.bars.device = SimpleNamespace(type='cuda')
+    monkeypatch.setattr(service, 'gpu_vendor', lambda *_: 'amd')
+    monkeypatch.setattr(mps_kernel.torch.cuda, 'get_device_properties',
+                        lambda *_: SimpleNamespace(gcnArchName='gfx1030'))
+    monkeypatch.setattr(autotune, 'cuda_history_budget', lambda *_args, **_kwargs: 12345)
+    proxy._construct_runner('long', lambda *_args, **_kwargs: runner, {})
+    assert runner.cuda_max_scratch_policy
+    assert not runner.cuda_global_replay_side_state
+    assert runner.hip_replay_lanes == lanes
+    assert runner._max_mode_scratch_ceiling_bytes == 12345

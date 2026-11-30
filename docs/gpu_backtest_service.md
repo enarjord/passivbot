@@ -211,6 +211,23 @@ least 128 blocks and two blocks per streaming multiprocessor. Smaller batches
 and kernels with block-owned replay state use one thread per block.
 Single-sided EMA Anchor also uses 16-thread blocks when that layout supplies
 at least twice and fewer than four times the minimum block count.
+AMD ROCm `max` starts at 512 candidates and caps physical batches at 2048.
+It seeds temporal replay with at most 8192 bars and an 8,388,608 candidate-step
+envelope; conservative/off retain the existing 2,097,152-step envelope.
+On gfx1030, single-side Trailing Martingale with at most 16 coins uses four
+independent lanes when service allocation capacity (`self.batch_size`) is at
+least 1024, including automatic sizing via `max_pending`. The four-lane shader
+uses shared storage only when `4 * sizeof(T) <= 48 KiB`; larger specializations
+use thread-private storage, and the second directional HIP slot stays private.
+ROCm keeps global replay side-state specialization disabled but retains max-mode
+scratch accounting: parameter/output buffers, streamed tick windows, compiled
+state and pending stack growth all count before replay. Scratch pressure narrows
+candidate batches or switches resident tick inputs to streaming rather than
+bypassing admission. The VRAM reserve is the larger of 512 MiB and 10% of total
+VRAM. Resident inputs are limited to the smaller of 60% of initial free VRAM
+and free VRAM minus that reserve and another 512 MiB. Host input admission uses
+at most 70% of available RAM while leaving 1.5 GiB free.
+
 CUDA retains its signed-byte relation table, while other tick fields remain int32.
 Both devices choose resident inputs for smaller
 histories and streaming when it reduces memory and full inputs exceed the captured

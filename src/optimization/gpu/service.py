@@ -60,7 +60,6 @@ from optimization.gpu.model import (
     MPS_TM_MULTICOIN_CHUNK_CANDIDATES,
     MPS_MAX_BATCH_CANDIDATES,
     CUDA_TM_MULTICOIN_CHUNK_CANDIDATES,
-    CUDA_MAX_BATCH_CANDIDATES,
     CUDA_MAX_INITIAL_CHUNK_BARS,
     ROCM_MAX_INITIAL_CHUNK_BARS,
     CUDA_FACTUAL_HSL_REPLAY_CHUNK_BARS,
@@ -663,7 +662,12 @@ def _mps_multicoin_dispatch_plan(
     temporal_chunking = True
     chunk_candidates = MPS_MAX_BATCH_CANDIDATES if max_throughput else MPS_TM_MULTICOIN_CHUNK_CANDIDATES
     if device == "cuda":
-        chunk_candidates = CUDA_MAX_BATCH_CANDIDATES if max_throughput else CUDA_TM_MULTICOIN_CHUNK_CANDIDATES
+        if max_throughput:
+            from optimization.gpu.native import max_candidate_limits
+
+            chunk_candidates = max_candidate_limits(device)[1]
+        else:
+            chunk_candidates = CUDA_TM_MULTICOIN_CHUNK_CANDIDATES
     dispatch_candidates = (
         min(requested_batch_size, chunk_candidates)
         if temporal_chunking
@@ -1666,13 +1670,12 @@ class SharedAccountReplay:
                     if getattr(getattr(_torch, "version", None), "hip", None)
                     else CUDA_MAX_INITIAL_CHUNK_BARS
                 )
-                # ROCm: the CUDA-only packed max path (global side state + max
-                # scratch policy) is measurably slower on gfx10/11. Keep bounded
-                # shared state instead of the global specialization.
-                rocm = bool(getattr(getattr(_torch, "version", None), "hip", None))
-                runner.cuda_max_scratch_policy = not rocm
-                # gfx1030 needs a wide cohort to amortize four independent LDS
-                # slots; smaller conservative batches retain the original shape.
+                # Allocation accounting is independent of the CUDA-only global
+                # side-state specialization; HIP also needs narrowing/streaming.
+                rocm = gpu_vendor(_torch) == "amd"
+                runner.cuda_max_scratch_policy = True
+                # This is service allocation capacity, including automatic sizing,
+                # not just an explicitly configured dispatch width.
                 if (rocm and self.batch_size >= 1024
                         and runner.n_coins <= 16 and runner.replay_sides == 1
                         and self.strategy_kind == "trailing_martingale"

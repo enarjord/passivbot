@@ -316,7 +316,7 @@ retired GPU-specific population field. See [v8 migration](v8_to_v9_migration.md)
 can keep the `"auto"` alias. `"refresh"` uses the same policy and starts with fresh
 observations, as measurements are run-local.
 
-`"max"` is an opt-in for unattended runs on CUDA and Apple Metal. It allows wider
+`"max"` is an opt-in for unattended runs on NVIDIA CUDA, AMD ROCm and Apple Metal. It allows wider
 automatic batches. CUDA checks host RAM and VRAM. Metal checks both shared system
 headroom and the MPS working set. Desktop graphics can become sluggish. The service
 bounds work by compatible demand, available memory and dispatch limits.
@@ -340,9 +340,13 @@ GPU dispatch. The dispatch limit and memory policy still use the existing GPU
 settings. Null or `"auto"` follows the existing width policy.
 
 On AMD gfx1030, single-side trailing-martingale replay with at most 16 coins
-uses four independent shared-state slots per block in `max` when the configured
-`optimize.gpu.batch_size` is at least 1024. Offer at least that many candidates
-with `search_cohort_size` to fill the dispatch. Smaller/conservative batches keep
+uses four independent shared-state slots per block in `max` when the service's
+allocation capacity (`self.batch_size`) is at least 1024. Automatic sizing can
+activate this guard via `max_pending`; it does not require an explicit
+`optimize.gpu.batch_size`. Offer at least that many candidates with
+`search_cohort_size` to fill the dispatch. Larger shader specializations fall
+back to thread-private storage when `4 * sizeof(T) > 48 KiB`.
+Smaller-capacity/conservative batches keep
 the original one-candidate block shape. This does not change replay precision;
 qualify throughput and full-history metric parity before changing a campaign.
 

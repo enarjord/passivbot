@@ -35,6 +35,7 @@ from optimization.gpu.autotune import (
 )
 from optimization.gpu.runtime import (
     gpu_close_sizing_vendor,
+    gpu_vendor,
     gpu_device,
     compile_shader,
     synchronize,
@@ -1951,7 +1952,7 @@ class _MulticoinReplayRunner:
             # Match the maximum resident window admitted before preparation.
             history_limit = min(history_limit, MPS_TM_MULTICOIN_CHUNK_BARS)
         candidate_steps = MPS_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS
-        if getattr(getattr(torch, "version", None), "hip", None):
+        if self.cuda_max_scratch_policy and gpu_vendor(torch) == "amd":
             # gfx10/11 need a wider bar window per dispatch to keep the
             # history stream amortized; the CUDA envelope under-fills it.
             from optimization.gpu.model import ROCM_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS

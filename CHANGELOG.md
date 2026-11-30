@@ -5,6 +5,12 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Enable bounded AMD ROCm `max` replay with vendor-specific candidate limits,
+  scratch-pressure narrowing and streaming, and guarded four-lane gfx1030
+  single-side Trailing Martingale replay. Preserve conservative ROCm and NVIDIA
+  shared-state code generation; validate independent candidate thresholds and
+  partial replay blocks.
+
 - Preserve validated screening-stage rows across wide GPU screening cohorts until promotion
   consumes them. Retain up to 32,768 rows and an estimated 64 MiB per cohort, prune to
   survivors at promotion, and release retained rows after full-stage evaluation. Promotion
