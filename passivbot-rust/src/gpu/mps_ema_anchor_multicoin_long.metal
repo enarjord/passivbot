@@ -1073,29 +1073,16 @@ inline bool update_ema_multicoin_side_selection(
         }
         volume_min = fmin(volume_min, forager_volume_ema[c]);
         volume_max = fmax(volume_max, forager_volume_ema[c]);
+        // Reuse the score slots for readiness until normalization.
+        score[c] = readiness;
         ready_min = fmin(ready_min, readiness);
         ready_max = fmax(ready_max, readiness);
         log_range_min = fmin(log_range_min, forager_log_range_ema[c]);
         log_range_max = fmax(log_range_max, forager_log_range_ema[c]);
     }
     for (int c = 0; c < coin_count; ++c) {
-        score[c] = -INFINITY;
         if (!survivor[c]) continue;
-        int bar_offset = (k * coin_count + c) * 4;
-        float close = bars[bar_offset + 2];
-        float lower = fmin(ema0[c], fmin(ema1[c], ema2[c]));
-        float upper = fmax(ema0[c], fmax(ema1[c], ema2[c]));
-        float coin_offset_pct = coin_override_or(
-            coin_overrides, c, 4, config.offset_fraction
-        );
-        float threshold = short_side
-            ? upper * (1.0f + coin_offset_pct)
-            : lower * (1.0f - coin_offset_pct);
-        float readiness = threshold > 0.0f
-            ? (short_side
-                ? 1.0f - close / threshold
-                : close / threshold - 1.0f)
-            : INFINITY;
+        const float readiness = score[c];
         float volume_component = volume_max > volume_min
             ? (forager_volume_ema[c] - volume_min) / (volume_max - volume_min)
             : 1.0f;
@@ -2659,6 +2646,7 @@ inline void passivbot_ema_anchor_multicoin_impl(
     const float starting_balance = run_settings[0];
     const float liquidation_floor = run_settings[1];
     const float interval_ms = run_settings[2];
+    const int interval_minutes = multicoin_interval_minutes(interval_ms);
     const float score_hysteresis = fmax(run_settings[4], 0.0f);
     const float loss_gate_max_drawdown_fraction = params[po + 47];
     const bool loss_gate_enabled = run_settings[14] > 0.5f;
@@ -2757,7 +2745,7 @@ inline void passivbot_ema_anchor_multicoin_impl(
 #endif
 #endif
     configure_joint_realized_memory(account, params[po + 46],
-        PASSIVBOT_UNSTUCK_ENABLED || loss_gate_enabled, multicoin_interval_minutes(interval_ms));
+        PASSIVBOT_UNSTUCK_ENABLED || loss_gate_enabled, interval_minutes);
     for (int k = begin_k; k < chunk_stop_k; ++k) {
         if (alive && (held_positions_have_missing_prices(side.psize, bars, coin_settings ORGANILLO_PASS, k, C))) {
             // The decoder rejects -2 as unavailable held-position valuation.
@@ -2766,7 +2754,7 @@ inline void passivbot_ema_anchor_multicoin_impl(
         }
 
         const int day_index = multicoin_utc_day_index(
-            start_day_minute, k, interval_ms
+            start_day_minute, k, interval_minutes
         );
 
         prepare_coin_hsl_budgets(
@@ -2987,6 +2975,8 @@ inline void passivbot_ema_anchor_multicoin_impl(
                 && k <= int(coin_settings[coin_offset + 7])
                 && isfinite(close);
             if (psize[c] > 0.0f) {
+                const float position_scale = psize[c] * coin_settings[coin_offset + 4];
+                const float close_upnl = position_scale * (short_side ? pprice[c] - close : close - pprice[c]);
 #if PASSIVBOT_CORE_REQUEST_MASK != 0
                 // A fill-boundary terminal sees completed marks and actual executions only.
                 const float core_price = post_fill_balance_depleted
@@ -2994,8 +2984,9 @@ inline void passivbot_ema_anchor_multicoin_impl(
                         ? account.core.fill_mark_price[c] : bars[((k - 1) * C + c) * 4 + 2])
                     : close;
                 core_gross_notional += fabs(psize[c] * core_price * coin_settings[coin_offset + 4]);
-                const float core_upnl = psize[c] * coin_settings[coin_offset + 4]
-                    * (short_side ? pprice[c] - core_price : core_price - pprice[c]);
+                const float core_upnl = post_fill_balance_depleted
+                    ? position_scale * (short_side ? pprice[c] - core_price : core_price - pprice[c])
+                    : close_upnl;
                 if (short_side) core_unrealized_short += core_upnl;
                 else core_unrealized_long += core_upnl;
 #endif
@@ -3007,8 +2998,7 @@ inline void passivbot_ema_anchor_multicoin_impl(
                     exposure_rms.base_wel[int(short_side) * MAX_COINS + c], twel);
 #endif
                 if (mark_valid) {
-                    unrealized += psize[c] * coin_settings[coin_offset + 4]
-                        * (short_side ? pprice[c] - close : close - pprice[c]);
+                    unrealized += close_upnl;
                 }
             }
         }
@@ -3446,6 +3436,7 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
     const float starting_balance = run_settings[0];
     const float liquidation_floor = run_settings[1];
     const float interval_ms = run_settings[2];
+    const int interval_minutes = multicoin_interval_minutes(interval_ms);
     const float long_score_hysteresis = fmax(run_settings[4], 0.0f);
     const float short_score_hysteresis = fmax(run_settings[20], 0.0f);
     const float loss_gate_max_drawdown_fraction = params[po + 47];
@@ -3545,7 +3536,7 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
 #endif
 #endif
     configure_joint_realized_memory(account, params[po + 46],
-        PASSIVBOT_UNSTUCK_ENABLED || loss_gate_enabled, multicoin_interval_minutes(interval_ms));
+        PASSIVBOT_UNSTUCK_ENABLED || loss_gate_enabled, interval_minutes);
     for (int k = begin_k; k < chunk_stop_k; ++k) {
         if (alive && (held_positions_have_missing_prices(long_side.psize, bars, coin_settings ORGANILLO_PASS, k, C)
             || held_positions_have_missing_prices(short_side.psize, bars, coin_settings ORGANILLO_PASS, k, C))) {
@@ -3555,7 +3546,7 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
         }
 
         const int day_index = multicoin_utc_day_index(
-            start_day_minute, k, interval_ms
+            start_day_minute, k, interval_minutes
         );
 
         prepare_coin_hsl_budgets(
@@ -3857,6 +3848,8 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
                 && isfinite(close);
             float c_mult = coin_settings[coin_offset + 4];
             if (long_side.psize[c] > 0.0f) {
+                const float position_scale = long_side.psize[c] * c_mult;
+                const float close_upnl = position_scale * (close - long_side.pprice[c]);
 #if PASSIVBOT_CORE_REQUEST_MASK != 0
                 // A fill-boundary terminal sees completed marks and actual executions only.
                 const float core_price = post_fill_balance_depleted
@@ -3864,8 +3857,9 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
                         ? account.core.fill_mark_price[c] : bars[((k - 1) * C + c) * 4 + 2])
                     : close;
                 core_gross_notional += fabs(long_side.psize[c] * core_price * coin_settings[coin_offset + 4]);
-                const float core_upnl = long_side.psize[c] * coin_settings[coin_offset + 4]
-                    * (false ? long_side.pprice[c] - core_price : core_price - long_side.pprice[c]);
+                const float core_upnl = post_fill_balance_depleted
+                    ? position_scale * (core_price - long_side.pprice[c])
+                    : close_upnl;
                 core_unrealized_long += core_upnl;
 #endif
 
@@ -3876,11 +3870,12 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
                     exposure_rms.base_wel[0 * MAX_COINS + c], long_config.twel);
 #endif
                 if (mark_valid) {
-                    long_unrealized += long_side.psize[c] * c_mult
-                        * (close - long_side.pprice[c]);
+                    long_unrealized += close_upnl;
                 }
             }
             if (short_side.psize[c] > 0.0f) {
+                const float position_scale = short_side.psize[c] * c_mult;
+                const float close_upnl = position_scale * (short_side.pprice[c] - close);
 #if PASSIVBOT_CORE_REQUEST_MASK != 0
                 // A fill-boundary terminal sees completed marks and actual executions only.
                 const float core_price = post_fill_balance_depleted
@@ -3888,8 +3883,9 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
                         ? account.core.fill_mark_price[c] : bars[((k - 1) * C + c) * 4 + 2])
                     : close;
                 core_gross_notional += fabs(short_side.psize[c] * core_price * coin_settings[coin_offset + 4]);
-                const float core_upnl = short_side.psize[c] * coin_settings[coin_offset + 4]
-                    * (true ? short_side.pprice[c] - core_price : core_price - short_side.pprice[c]);
+                const float core_upnl = post_fill_balance_depleted
+                    ? position_scale * (short_side.pprice[c] - core_price)
+                    : close_upnl;
                 core_unrealized_short += core_upnl;
 #endif
 
@@ -3900,8 +3896,7 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
                     exposure_rms.base_wel[1 * MAX_COINS + c], short_config.twel);
 #endif
                 if (mark_valid) {
-                    short_unrealized += short_side.psize[c] * c_mult
-                        * (short_side.pprice[c] - close);
+                    short_unrealized += close_upnl;
                 }
             }
         }

@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Reduce Metal and CUDA replay work for Trailing Martingale order generation on inactive
+  coins, forager scoring, and bar-end accounting.
 - Improve GPU backtest executor throughput with bounded active-dataset locality that gives ready
   full batches precedence over partial resident batches within a cross-switch bypass cap,
   active-stream coalescing that absorbs brief host jitter while preserving the ordinary

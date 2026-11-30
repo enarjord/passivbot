@@ -1537,30 +1537,30 @@ inline void apply_tm_multicoin_recursive_entry_twel_gate(
             && side.entry_gen_balance[c] > 0.0f) {
             generation_balance = side.entry_gen_balance[c];
         }
+        const float executable_qty = side.entry_qty[c];
+        side.entry_qty[c] = 0.0f;
+        side.entry_gate_suffix_keep_count[c] = 0;
+        side.entry_gate_suffix_partial_rank[c] = -1;
+        side.entry_gate_suffix_partial_qty[c] = 0.0f;
+        first_pending[c] = false;
+        suffix_valid[c] = false;
+        if (!(executable_qty > 0.0f)) continue;
         first[c].ticks = side.entry_tick[c];
         first[c].order_type = side.entry_order_type[c];
         first[c].price = float(side.entry_tick[c])
             * coin_settings[coin_offset + 1];
         first[c].strategy_qty = side.entry_strategy_qty[c];
-        first[c].executable_qty = side.entry_qty[c];
+        first[c].executable_qty = executable_qty;
         first[c].market = side.entry_market[c];
         first_pending[c] = first[c].ticks > 1
-            && first[c].strategy_qty > 0.0f
-            && first[c].executable_qty > 0.0f;
-        side.entry_qty[c] = 0.0f;
-        side.entry_gate_suffix_keep_count[c] = 0;
-        side.entry_gate_suffix_partial_rank[c] = -1;
-        side.entry_gate_suffix_partial_qty[c] = 0.0f;
-        suffix_valid[c] = false;
+            && first[c].strategy_qty > 0.0f;
+        if (!first_pending[c] || !side.entry_recursive_mode[c]) continue;
         suffix_rank[c] = 0;
         sim_psize[c] = side.entry_gen_psize[c];
         sim_pprice[c] = side.entry_gen_pprice[c];
         sim_pprice_tick[c] = side.entry_gen_pprice_tick[c];
         sim_touch_tick[c] = side.entry_gen_touch_tick[c];
         previous_tick[c] = first[c].ticks;
-        if (!first_pending[c] || !side.entry_recursive_mode[c]) {
-            continue;
-        }
         // Exact Rust retains the already generated next entry in the global
         // TWEL gate, but NextCandle.tradable=false prevents recursively
         // expanding its market-fill suffix outside this coin's valid window.
@@ -1635,6 +1635,7 @@ inline void apply_tm_multicoin_recursive_entry_twel_gate(
         best.executable_qty = 0.0f;
         best.market = false;
         for (int c = 0; c < C; ++c) {
+            if (!first_pending[c] && !suffix_valid[c]) continue;
             float market_price = side.entry_gen_market_price[c];
             if (first_pending[c]
                 && recursive_entry_gate_candidate_preferred(
@@ -3755,29 +3756,16 @@ inline bool update_tm_multicoin_side_selection(
         }
         volume_min = fmin(volume_min, forager_volume_ema[c]);
         volume_max = fmax(volume_max, forager_volume_ema[c]);
+        // Reuse the score slots for readiness until normalization.
+        score[c] = readiness;
         ready_min = fmin(ready_min, readiness);
         ready_max = fmax(ready_max, readiness);
         log_range_min = fmin(log_range_min, forager_log_range_ema[c]);
         log_range_max = fmax(log_range_max, forager_log_range_ema[c]);
     }
     for (int c = 0; c < coin_count; ++c) {
-        score[c] = -INFINITY;
         if (!survivor[c]) continue;
-        int bar_offset = (k * coin_count + c) * 4;
-        float close = bars[bar_offset + 2];
-        float lower = fmin(ema0[c], fmin(ema1[c], ema2[c]));
-        float upper = fmax(ema0[c], fmax(ema1[c], ema2[c]));
-        float coin_initial_ema_distance_fraction = coin_override_or(
-            coin_overrides, c, 5, config.initial_ema_distance_fraction
-        );
-        float threshold = short_side
-            ? upper * (1.0f + coin_initial_ema_distance_fraction)
-            : lower * (1.0f - coin_initial_ema_distance_fraction);
-        float readiness = threshold > 0.0f
-            ? (short_side
-                ? 1.0f - close / threshold
-                : close / threshold - 1.0f)
-            : INFINITY;
+        const float readiness = score[c];
         float volume_component = volume_max > volume_min
             ? (forager_volume_ema[c] - volume_min) / (volume_max - volume_min)
             : 1.0f;
@@ -4311,10 +4299,22 @@ inline void generate_tm_multicoin_side_orders(
     }
 
     for (int c = 0; c < C; ++c) {
+        // Fill processing and admission may still visit a deselected coin.
+        // Clear its order sentinels and the deferred gate's balance input.
         entry_qty[c] = 0.0f;
-        entry_strategy_qty[c] = 0.0f;
         entry_recursive_mode[c] = false;
         entry_gen_balance[c] = 0.0f;
+        side.entry_gate_suffix_keep_count[c] = 0;
+#if PASSIVBOT_TM_CLOSE_ADMISSION
+        side.close_admission[c].valid = false;
+#endif
+        close_qty[c] = 0.0f;
+        secondary_close_qty[c] = 0.0f;
+        close_is_hsl_panic[c] = false;
+        entry_candidate[c] = false;
+        if (!selected[c] && psize[c] <= 0.0f) continue;
+
+        entry_strategy_qty[c] = 0.0f;
         entry_gen_allowed_wel[c] = 0.0f;
         entry_gen_market_price[c] = 0.0f;
         entry_gen_psize[c] = 0.0f;
@@ -4322,15 +4322,11 @@ inline void generate_tm_multicoin_side_orders(
         entry_gen_initial_price[c] = 0;
         entry_gen_touch_tick[c] = 0;
         entry_order_type[c] = 0;
-        side.entry_gate_suffix_keep_count[c] = 0;
         side.entry_gate_suffix_partial_rank[c] = -1;
         side.entry_gate_suffix_partial_qty[c] = 0.0f;
 #if PASSIVBOT_TM_CLOSE_ADMISSION
-        side.close_admission[c].valid = false;
         side.close_admission[c].expanded = false;
 #endif
-        close_qty[c] = 0.0f;
-        secondary_close_qty[c] = 0.0f;
         entry_market[c] = false;
         close_market[c] = false;
         secondary_close_market[c] = false;
@@ -4339,7 +4335,6 @@ inline void generate_tm_multicoin_side_orders(
         secondary_close_tick[c] = 0;
         close_reconstruct_after_reducer[c] = false;
         close_recursive_mode[c] = false;
-        close_is_hsl_panic[c] = false;
         side.close_hsl_origin[c] = 0u;
         close_grid_gen_psize[c] = 0.0f;
         close_grid_prefix_qty[c] = 0.0f;
@@ -4347,7 +4342,6 @@ inline void generate_tm_multicoin_side_orders(
         close_grid_max_rungs[c] = 500;
         close_grid_prefix_tick[c] = 0;
         contribution[c] = 0.0f;
-        entry_candidate[c] = false;
         int coin_offset = c * COIN_COLS;
         int bar_offset = (k * C + c) * 4;
         int tick_offset = (k * C + c) * 2;
@@ -4443,9 +4437,6 @@ inline void generate_tm_multicoin_side_orders(
                 ? psize[c] * pprice[c] * c_mult / balance / fmax(coin_wel, 1.0e-12f) : 0.0f,
             short_side);
         side.effective_cooldown[c] = coin_cooldown_min;
-        // Old orders were cleared above. A flat unselected coin has no entry
-        // intent or protective close; keep its cooldown current for future picks.
-        if (!selected[c] && psize[c] <= 0.0f) continue;
         int touch_down = touch_ticks[tick_offset + 0];
         int touch_up = touch_ticks[tick_offset + 1];
         int entry_touch = short_side ? touch_up : touch_down;
@@ -4531,7 +4522,7 @@ inline void generate_tm_multicoin_side_orders(
             : (short_side
                 ? int(ceil(reentry_target / price_step - 1.0e-6f))
                 : int(floor(reentry_target / price_step + 1.0e-6f)));
-        if (!reentry_is_touch && tm_static_decimal_distance(config.decimal_entry_modifiers, coin_overrides, c, 0) && coin_entry_threshold_we == 0.0f
+        if (!flat && !reentry_is_touch && tm_static_decimal_distance(config.decimal_entry_modifiers, coin_overrides, c, 0) && coin_entry_threshold_we == 0.0f
             && coin_entry_threshold_v1h == 0.0f && coin_entry_threshold_v1m == 0.0f
             && (!(trailing_entry && coin_entry_retracement_base > 0.0f)
                 || tm_static_decimal_distance(config.decimal_entry_retracement_modifiers, coin_overrides, c, 1))) {
@@ -4562,7 +4553,7 @@ inline void generate_tm_multicoin_side_orders(
             : min_entry_qty(reentry_sizing_price, qty_step, min_qty, min_cost, c_mult);
         float rq = fmax(iq_effective, fmax(min_rq, round_step(
             fmax(
-                rounded_gpu_reentry_product(psize[c], coin_ddf, qty_step,
+                flat ? 0.0f : rounded_gpu_reentry_product(psize[c], coin_ddf, qty_step,
                     tm_decimal_override(coin_overrides, c, 4, 0, config.decimals[0])),
                 balance * allowed_coin_wel * coin_initial_qty_fraction
                     / fmax(reentry_sizing_price * c_mult, 1.0e-12f)
@@ -5327,6 +5318,7 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
     const float starting_balance = run_settings[0];
     const float liquidation_floor = run_settings[1];
     const float interval_ms = run_settings[2];
+    const int interval_minutes = multicoin_interval_minutes(interval_ms);
     const float long_score_hysteresis = fmax(run_settings[4], 0.0f);
     const float short_score_hysteresis = fmax(run_settings[20], 0.0f);
     const bool loss_gate_enabled = !PASSIVBOT_TM_LOSS_GATE_DISABLED
@@ -5430,7 +5422,7 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
 #endif
 #endif
     configure_joint_realized_memory(account, params[po + 63],
-        PASSIVBOT_UNSTUCK_ENABLED || loss_gate_enabled, multicoin_interval_minutes(interval_ms));
+        PASSIVBOT_UNSTUCK_ENABLED || loss_gate_enabled, interval_minutes);
     for (int k = begin_k; k < chunk_stop_k; ++k) {
         if (alive && (held_positions_have_missing_prices(long_side.psize, bars, coin_settings ORGANILLO_PASS, k, C)
             || held_positions_have_missing_prices(short_side.psize, bars, coin_settings ORGANILLO_PASS, k, C))) {
@@ -5440,7 +5432,7 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
         }
 
         const int day_index = multicoin_utc_day_index(
-            start_day_minute, k, interval_ms
+            start_day_minute, k, interval_minutes
         );
 
         prepare_coin_hsl_budgets(
@@ -5797,6 +5789,8 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
                 && isfinite(close);
             float c_mult = coin_settings[coin_offset + 4];
             if (long_side.psize[c] > 0.0f) {
+                const float position_scale = long_side.psize[c] * c_mult;
+                const float close_upnl = position_scale * (close - long_side.pprice[c]);
 #if PASSIVBOT_CORE_REQUEST_MASK != 0
                 // A fill-boundary terminal sees completed marks and actual executions only.
                 const float core_price = post_fill_balance_depleted
@@ -5804,8 +5798,9 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
                         ? account.core.fill_mark_price[c] : bars[((k - 1) * C + c) * 4 + 2])
                     : close;
                 core_gross_notional += fabs(long_side.psize[c] * core_price * coin_settings[coin_offset + 4]);
-                const float core_upnl = long_side.psize[c] * coin_settings[coin_offset + 4]
-                    * (false ? long_side.pprice[c] - core_price : core_price - long_side.pprice[c]);
+                const float core_upnl = post_fill_balance_depleted
+                    ? position_scale * (core_price - long_side.pprice[c])
+                    : close_upnl;
                 core_unrealized_long += core_upnl;
 #endif
 
@@ -5816,11 +5811,12 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
                     exposure_rms.base_wel[0 * MAX_COINS + c], long_config.twel);
 #endif
                 if (mark_valid) {
-                    long_unrealized += long_side.psize[c] * c_mult
-                        * (close - long_side.pprice[c]);
+                    long_unrealized += close_upnl;
                 }
             }
             if (short_side.psize[c] > 0.0f) {
+                const float position_scale = short_side.psize[c] * c_mult;
+                const float close_upnl = position_scale * (short_side.pprice[c] - close);
 #if PASSIVBOT_CORE_REQUEST_MASK != 0
                 // A fill-boundary terminal sees completed marks and actual executions only.
                 const float core_price = post_fill_balance_depleted
@@ -5828,8 +5824,9 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
                         ? account.core.fill_mark_price[c] : bars[((k - 1) * C + c) * 4 + 2])
                     : close;
                 core_gross_notional += fabs(short_side.psize[c] * core_price * coin_settings[coin_offset + 4]);
-                const float core_upnl = short_side.psize[c] * coin_settings[coin_offset + 4]
-                    * (true ? short_side.pprice[c] - core_price : core_price - short_side.pprice[c]);
+                const float core_upnl = post_fill_balance_depleted
+                    ? position_scale * (short_side.pprice[c] - core_price)
+                    : close_upnl;
                 core_unrealized_short += core_upnl;
 #endif
 
@@ -5840,8 +5837,7 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
                     exposure_rms.base_wel[1 * MAX_COINS + c], short_config.twel);
 #endif
                 if (mark_valid) {
-                    short_unrealized += short_side.psize[c] * c_mult
-                        * (short_side.pprice[c] - close);
+                    short_unrealized += close_upnl;
                 }
             }
         }
@@ -6168,6 +6164,7 @@ inline void passivbot_trailing_martingale_multicoin_impl(
     const float starting_balance = run_settings[0];
     const float liquidation_floor = run_settings[1];
     const float interval_ms = run_settings[2];
+    const int interval_minutes = multicoin_interval_minutes(interval_ms);
     const float score_hysteresis = fmax(run_settings[4], 0.0f);
     const bool loss_gate_enabled = !PASSIVBOT_TM_LOSS_GATE_DISABLED
         && run_settings[14] > 0.5f;
@@ -6268,7 +6265,7 @@ inline void passivbot_trailing_martingale_multicoin_impl(
 #endif
 #endif
     configure_joint_realized_memory(account, params[po + 63],
-        PASSIVBOT_UNSTUCK_ENABLED || loss_gate_enabled, multicoin_interval_minutes(interval_ms));
+        PASSIVBOT_UNSTUCK_ENABLED || loss_gate_enabled, interval_minutes);
     for (int k = begin_k; k < chunk_stop_k; ++k) {
         if (alive && (held_positions_have_missing_prices(side.psize, bars, coin_settings ORGANILLO_PASS, k, C))) {
             // The decoder rejects -2 as unavailable held-position valuation.
@@ -6277,7 +6274,7 @@ inline void passivbot_trailing_martingale_multicoin_impl(
         }
 
         const int day_index = multicoin_utc_day_index(
-            start_day_minute, k, interval_ms
+            start_day_minute, k, interval_minutes
         );
 
         prepare_coin_hsl_budgets(
@@ -6525,6 +6522,8 @@ inline void passivbot_trailing_martingale_multicoin_impl(
                 && k <= int(coin_settings[coin_offset + 7])
                 && isfinite(close);
             if (psize[c] > 0.0f) {
+                const float position_scale = psize[c] * coin_settings[coin_offset + 4];
+                const float close_upnl = position_scale * (short_side ? pprice[c] - close : close - pprice[c]);
 #if PASSIVBOT_CORE_REQUEST_MASK != 0
                 // A fill-boundary terminal sees completed marks and actual executions only.
                 const float core_price = post_fill_balance_depleted
@@ -6532,8 +6531,9 @@ inline void passivbot_trailing_martingale_multicoin_impl(
                         ? account.core.fill_mark_price[c] : bars[((k - 1) * C + c) * 4 + 2])
                     : close;
                 core_gross_notional += fabs(psize[c] * core_price * coin_settings[coin_offset + 4]);
-                const float core_upnl = psize[c] * coin_settings[coin_offset + 4]
-                    * (short_side ? pprice[c] - core_price : core_price - pprice[c]);
+                const float core_upnl = post_fill_balance_depleted
+                    ? position_scale * (short_side ? pprice[c] - core_price : core_price - pprice[c])
+                    : close_upnl;
                 if (short_side) core_unrealized_short += core_upnl;
                 else core_unrealized_long += core_upnl;
 #endif
@@ -6545,8 +6545,7 @@ inline void passivbot_trailing_martingale_multicoin_impl(
                     exposure_rms.base_wel[int(short_side) * MAX_COINS + c], twel);
 #endif
                 if (mark_valid) {
-                    unrealized += psize[c] * coin_settings[coin_offset + 4]
-                        * (short_side ? pprice[c] - close : close - pprice[c]);
+                    unrealized += close_upnl;
                 }
             }
         }

@@ -549,10 +549,9 @@ inline bool multicoin_tail_indicates_delisting(
 }
 
 inline int multicoin_utc_day_index(
-    int start_day_minute, int k, float interval_ms
+    int start_day_minute, int k, int interval_minutes
 ) {
-    return (start_day_minute + k * multicoin_interval_minutes(interval_ms))
-        / 1440;
+    return (start_day_minute + k * interval_minutes) / 1440;
 }
 
 inline int multicoin_active_fill_day(
