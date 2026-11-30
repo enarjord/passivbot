@@ -427,6 +427,17 @@ def test_revised_hsl_engine_uses_v86_restart_semantics(version, best_effort, tmp
         with pytest.raises(ValueError, match="no v9 policy equivalent"):
             migrate(invalid, acknowledge_never_removal=True, **kwargs)
 
+    # Unified revised-engine config with explicit bot.hsl "always" ignores dormant side HSL omissions.
+    unified_revised = sparse(version)
+    unified_revised["live"].update(hsl_engine="revised", hsl_signal_mode="unified")
+    unified_revised["bot"]["hsl"] = {
+        "enabled": True, "red_threshold": 0.2, "ema_span_minutes": 60.0,
+        "cooldown_minutes_after_red": 20.0, "panic_close_order_type": "limit",
+        "restart_after_red_policy": "always",
+    }
+    unified_revised["bot"]["long"]["hsl"] = {"enabled": True}
+    assert migrate(unified_revised, **kwargs).config["bot"]["portfolio"]["risk"]["hsl"]["enabled"] is True
+
     # Nested-dict scenario enabling revised HSL inherits root "always" cleanly.
     nested_revised = sparse(version)
     nested_revised["live"]["hsl_engine"] = "revised"

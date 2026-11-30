@@ -332,8 +332,9 @@ def _extract_hsl_layer(node, *, prefix="", skip_downstream=False):
     policies = {}
     coins = set()
     replaced_prefixes = set()
+    signal_mode = None
     if not isinstance(node, dict):
-        return enabled, policies, coins, replaced_prefixes
+        return enabled, policies, coins, replaced_prefixes, signal_mode
     if not skip_downstream:
         from config.scenario_overrides import normalize_scenario_overrides
 
@@ -358,6 +359,8 @@ def _extract_hsl_layer(node, *, prefix="", skip_downstream=False):
             prefix_parts = tuple(re.sub(r"\[(\d+)\]", r".\1", prefix).split("."))
             if rel[:len(prefix_parts)] == prefix_parts:
                 rel = rel[len(prefix_parts):]
+        if rel == ("live", "hsl_signal_mode") and isinstance(value, str):
+            signal_mode = value.strip().lower()
         if rel[:1] == ("coin_overrides",) and len(rel) >= 2:
             coins.add(rel[1])
         if rel[-2:] == ("hsl", "enabled"):
@@ -369,6 +372,7 @@ def _extract_hsl_layer(node, *, prefix="", skip_downstream=False):
         {k: tuple(v) for k, v in policies.items()},
         coins,
         replaced_prefixes,
+        signal_mode,
     )
 
 
@@ -382,7 +386,7 @@ def _analyze_effective_hsl_policies(
     revised_hsl_engine=False,
 ):
     """Resolve effective (enabled, restart_after_red_policy) in every runtime context."""
-    root_en, root_pol, root_coins, _ = _extract_hsl_layer(config, skip_downstream=True)
+    root_en, root_pol, root_coins, _, root_mode = _extract_hsl_layer(config, skip_downstream=True)
     for key, values in (extra_enablement or {}).items():
         if key[-2:] == ("hsl", "enabled"):
             block = key[:-1]
@@ -398,7 +402,7 @@ def _analyze_effective_hsl_policies(
         if block[:1] == ("coin_overrides",) and len(block) >= 2:
             root_coins.add(block[1])
 
-    root_layer = (root_en, root_pol, root_coins, set())
+    root_layer = (root_en, root_pol, root_coins, set(), root_mode)
     contexts = [[root_layer]]
 
     optimize = config.get("optimize") if isinstance(config.get("optimize"), dict) else {}
@@ -414,19 +418,19 @@ def _analyze_effective_hsl_policies(
         short_key = ("bot", "short", "hsl")
         mirrored_en = {}
         mirrored_pol = {}
-        for layer_en, _, _, replaced_prefixes in reversed(base_layers):
+        for layer_en, _, _, replaced_prefixes, _ in reversed(base_layers):
             if long_key in layer_en:
                 mirrored_en[short_key] = layer_en[long_key]
                 break
             if any(long_key[:len(p)] == p for p in replaced_prefixes):
                 break
-        for _, layer_pol, _, replaced_prefixes in reversed(base_layers):
+        for _, layer_pol, _, replaced_prefixes, _ in reversed(base_layers):
             if long_key in layer_pol:
                 mirrored_pol[short_key] = layer_pol[long_key]
                 break
             if any(long_key[:len(p)] == p for p in replaced_prefixes):
                 break
-        return (mirrored_en, mirrored_pol, set(), {short_key})
+        return (mirrored_en, mirrored_pol, set(), {short_key}, None)
 
     opt_base = None
     if fixed_layer is not None or mirror_short:
@@ -457,11 +461,15 @@ def _analyze_effective_hsl_policies(
 
     for layers in contexts:
         coins = set()
-        for _, _, layer_coins, replaced_prefixes in layers:
+        effective_mode = "coin"
+        for _, _, layer_coins, replaced_prefixes, layer_mode in layers:
+            if layer_mode is not None:
+                effective_mode = layer_mode
             if ("coin_overrides",) in replaced_prefixes:
                 coins = set(layer_coins)
             else:
                 coins |= layer_coins
+        portfolio_scope = effective_mode in {"unified", "portfolio"}
         targets = [("bot", "hsl"), ("bot", "long", "hsl"), ("bot", "short", "hsl")]
         for coin in sorted(coins):
             targets.append(("coin_overrides", coin, "bot", "long", "hsl"))
@@ -474,7 +482,7 @@ def _analyze_effective_hsl_policies(
 
             enabled_facts = None
             for candidate in lookup_chain:
-                for layer_en, _, _, replaced_prefixes in reversed(layers):
+                for layer_en, _, _, replaced_prefixes, _ in reversed(layers):
                     if candidate in layer_en:
                         enabled_facts = layer_en[candidate]
                         break
@@ -488,7 +496,7 @@ def _analyze_effective_hsl_policies(
 
             policy_entries = None
             for candidate in lookup_chain:
-                for _, layer_pol, _, replaced_prefixes in reversed(layers):
+                for _, layer_pol, _, replaced_prefixes, _ in reversed(layers):
                     if candidate in layer_pol:
                         policy_entries = layer_pol[candidate]
                         break
@@ -497,15 +505,20 @@ def _analyze_effective_hsl_policies(
                 if policy_entries is not None:
                     break
 
+            target_active_in_revised = (
+                (target == ("bot", "hsl")) if portfolio_scope else (target != ("bot", "hsl"))
+            )
             if not policy_entries:
-                if revised_hsl_engine:
+                if revised_hsl_engine and target_active_in_revised:
                     active_invalid_revised_paths.append(".".join((*target, "restart_after_red_policy")))
                 continue
             for authored_path, val in policy_entries:
                 norm = val.strip().lower() if isinstance(val, str) else None
                 if legacy_default_threshold and (val is None or norm == "threshold"):
                     active_threshold_paths.add(authored_path)
-                if revised_hsl_engine and (val is None or norm not in {"always", "never"}):
+                if revised_hsl_engine and target_active_in_revised and (
+                    val is None or norm not in {"always", "never"}
+                ):
                     active_invalid_revised_paths.append(authored_path)
 
     return active_threshold_paths, active_invalid_revised_paths
