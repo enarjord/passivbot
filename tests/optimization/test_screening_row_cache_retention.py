@@ -15,8 +15,8 @@ from optimization.native_planning import CandidatePlan
 from optimization.native_results import CanonicalResultScorer, ResultSlot
 from optimization.native_session import (
     DEFAULT_CACHE_SIZE,
+    DEFAULT_MAX_SCREENING_BYTES,
     DEFAULT_MAX_SCREENING_ROWS,
-    MAX_AUTO_CACHE_SIZE,
     NativeEvaluationSession,
 )
 from optimize import Evaluator, SuiteEvaluator
@@ -329,7 +329,7 @@ def test_max_screening_rows_safety_cap_bounds_memory_and_falls_back_cleanly():
     assert session.retained_screening_row_count == 0
 
 
-def test_wide_cohort_cache_sizing_eliminates_duplicates_while_staying_bounded():
+def test_wide_cohort_keeps_the_default_completion_and_row_cache_bounds():
     scorer = _make_suite_scorer(labels=("base",), exchanges=("binance",))
     service = ImmediateService()
 
@@ -338,17 +338,17 @@ def test_wide_cohort_cache_sizing_eliminates_duplicates_while_staying_bounded():
     assert default_session.max_candidates == 128
     assert default_session.cache_size == DEFAULT_CACHE_SIZE == 1024
     assert default_session.max_screening_rows == DEFAULT_MAX_SCREENING_ROWS
+    assert default_session.max_screening_bytes == DEFAULT_MAX_SCREENING_BYTES == 64 * 1024 * 1024
 
     # Explicit cache_size stays pinned even when max_candidates grows.
     explicit_session = NativeEvaluationSession(service, scorer, max_candidates=256, cache_size=64)
     explicit_session.max_candidates = 4096
     assert explicit_session.cache_size == 64
 
-    # Omitted cache_size scales with wide max_candidates, capped at MAX_AUTO_CACHE_SIZE.
     wide_session = NativeEvaluationSession(service, scorer, max_candidates=1600)
-    assert wide_session.cache_size == 1600
+    assert wide_session.cache_size == DEFAULT_CACHE_SIZE
 
-    for index in range(1500):
+    for index in range(DEFAULT_CACHE_SIZE + 1):
         wide_session.admit(
             _make_suite_plan(
                 f"c:{index}",
@@ -361,33 +361,16 @@ def test_wide_cohort_cache_sizing_eliminates_duplicates_while_staying_bounded():
         )
         _drain_session(wide_session)
 
-    # Duplicate of the very first candidate (index 0) still hits _cache past 1,024 entries.
-    submitted_before = len(service.submitted)
-    wide_session.admit(
-        _make_suite_plan(
-            "c:dup0",
-            effective_key="k:0",
-            vector_value=9999.0,
-            labels=("base",),
-            full_labels=("base",),
-            exchanges=("binance",),
-        )
-    )
-    dup = _drain_session(wide_session)[0]
-    assert len(service.submitted) == submitted_before
-    assert dup.payload["evaluation_vector"] == [9999.0]
-    assert wide_session.diagnostics_snapshot()["cache_attempts"] == 1
-
-    # Cap auto cache_size at MAX_AUTO_CACHE_SIZE and trim when max_candidates shrinks.
-    wide_session.max_candidates = MAX_AUTO_CACHE_SIZE * 4
-    assert wide_session.cache_size == MAX_AUTO_CACHE_SIZE
-    wide_session.max_candidates = 64
-    assert wide_session.cache_size == DEFAULT_CACHE_SIZE
-    assert len(wide_session._cache) == DEFAULT_CACHE_SIZE
-    assert len(wide_session._row_cache) == DEFAULT_CACHE_SIZE
+    for window in (1600, 8192, 64):
+        wide_session.max_candidates = window
+        assert wide_session.cache_size == DEFAULT_CACHE_SIZE
+        assert len(wide_session._cache) == DEFAULT_CACHE_SIZE
+        assert len(wide_session._row_cache) == DEFAULT_CACHE_SIZE
 
 
-@pytest.mark.parametrize("param", ["max_candidates", "cache_size", "max_screening_rows"])
+@pytest.mark.parametrize(
+    "param", ["max_candidates", "cache_size", "max_screening_rows", "max_screening_bytes"]
+)
 @pytest.mark.parametrize("bad_value", [0, -1, True, 1.5])
 def test_session_rejects_invalid_capacity_bounds(param, bad_value):
     scorer = _make_suite_scorer(labels=("base",), exchanges=("binance",))
@@ -542,6 +525,93 @@ def test_screening_duplicate_reuses_and_pins_rows_through_promotion():
     assert all(req.dataset_id.startswith("stress:") for req in new_submissions)
 
 
+def test_screening_score_cache_hit_replays_evicted_rows_only_on_promotion():
+    full_labels = ("base", "stress")
+    scorer = _make_suite_scorer(labels=full_labels)
+    service = ImmediateService()
+    session = NativeEvaluationSession(service, scorer)
+    last_index = DEFAULT_CACHE_SIZE // 2
+
+    def plan(candidate_id, index, labels=("base",)):
+        return _make_suite_plan(
+            candidate_id,
+            effective_key=f"cand:{index}",
+            vector_value=index,
+            labels=labels,
+            full_labels=full_labels,
+        )
+
+    session.begin_screening_retention()
+    for index in range(last_index + 1):
+        session.admit(plan(f"first:{index}", index))
+        (completion,) = _drain_session(session)
+        if index == 0:
+            first_score = completion.payload
+    assert len(service.submitted) == session.retained_screening_row_count == DEFAULT_CACHE_SIZE + 2
+
+    assert session.retain_screening_rows({f"cand:{last_index}"}) == 2
+    submitted_before = len(service.submitted)
+    session.admit(plan("last:full", last_index, full_labels))
+    _drain_session(session)
+    assert [request.dataset_id for request in service.submitted[submitted_before:]] == [
+        "stress:binance", "stress:bybit"
+    ]
+    session.release_screening_rows()
+
+    session.begin_screening_retention()
+    submitted_before = len(service.submitted)
+    session.admit(plan("second:0", 0))
+    (cached,) = _drain_session(session)
+    assert cached.payload == first_score
+    assert session.diagnostics_snapshot()["cache_attempts"] == 1
+    assert len(service.submitted) == submitted_before
+    assert session.retained_screening_row_count == 0
+
+    assert session.retain_screening_rows({"cand:0"}) == 0
+    full = plan("second:full", 0, full_labels)
+    session.admit(full)
+    (promoted,) = _drain_session(session)
+    assert service.submitted[submitted_before:] == list(full.requests)
+
+    reference = NativeEvaluationSession(ImmediateService(), scorer)
+    reference.admit(full)
+    (uncached,) = _drain_session(reference)
+    assert promoted.require_full() == uncached.require_full()
+
+
+def test_screening_byte_budget_evicts_old_rows_and_skips_oversized_rows():
+    class WideMetadataService(ImmediateService):
+        def submit(self, request):
+            row = super().submit(request).result()
+            size = request.parameters["metadata_size"]
+            future = Future()
+            future.set_result(replace(row, metadata={**row.metadata, "details": ["x" * size]}))
+            return future
+
+    labels = ("base", "stress")
+    scorer = _make_suite_scorer(labels=labels, exchanges=("binance",))
+    service = WideMetadataService()
+    session = NativeEvaluationSession(service, scorer, cache_size=1, max_screening_bytes=12_000)
+    session.begin_screening_retention()
+
+    for index, size in enumerate((7_000, 7_000, 20_000)):
+        session.admit(_make_suite_plan(
+            f"screen:{index}",
+            effective_key=f"cand:{index}",
+            vector_value=index,
+            labels=("base",),
+            full_labels=labels,
+            exchanges=("binance",),
+            parameters={"seed": index, "metadata_size": size},
+        ))
+        _drain_session(session)
+        assert session.retained_screening_row_count == 1
+        assert 7_000 < session._screening_bytes <= session.max_screening_bytes
+
+    assert session.retain_screening_rows({"cand:0", "cand:2"}) == 0
+    assert session._screening_bytes == 0
+
+
 def test_gpu_backend_wide_screening_cohort_avoids_resimulating_promoted_survivors(monkeypatch, tmp_path):
     """End-to-end backend test with >1,024 screened candidates and promotion."""
     import optimization.backends.gpu_backend as gpu_backend
@@ -642,8 +712,7 @@ def test_gpu_backend_wide_screening_cohort_avoids_resimulating_promoted_survivor
     with managed_arrays() as manager:
         base = inputs(manager, n_obj=2)
         # 2 screening scenarios ("base", "mid") x 1,200 candidates = 2,400 screening rows,
-        # which exceeds both 1,024 and the auto-scaled 1,200-entry _row_cache LRU so early
-        # survivors MUST come from retained screening rows rather than _row_cache.
+        # which exceeds the 1,024-entry row LRU. Early survivors use retained screening rows.
         base.config["backtest"]["scenarios"] = [{"label": "base"}, {"label": "mid"}, {"label": "stress"}]
         base.config["optimize"]["limits"] = []
         base.build_limit_checks()

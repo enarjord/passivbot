@@ -6,10 +6,9 @@ its own version heading. See [release status](docs/releases.md).
 ## Unreleased
 
 - Preserve validated screening-stage rows across wide GPU screening cohorts until promotion
-  consumes them, pruning non-survivor rows at promotion and releasing retained rows after
-  full-stage evaluation so promoted survivors avoid redundant GPU re-simulation while memory
-  stays bounded across generations. Scale default session duplicate caches with wide cohort
-  windows up to a bounded cap.
+  consumes them. Retain up to 32,768 rows and an estimated 64 MiB per cohort, prune to
+  survivors at promotion, and release retained rows after full-stage evaluation. Promotion
+  replays any missing rows. The two session caches each default to 1,024 entries.
 
 ## v9.0.0 - 2026-11-29
 

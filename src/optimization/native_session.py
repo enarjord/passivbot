@@ -8,9 +8,11 @@ The service is exclusively borrowed and its lifetime belongs to the caller.
 from collections import OrderedDict, deque
 from concurrent.futures import CancelledError, Future
 from copy import deepcopy
+from hashlib import sha256
 import json
 import math
 from queue import Empty, SimpleQueue
+from sys import getsizeof
 
 from optimization.gpu.executor import BacktestQueueFull, BacktestRequest, BacktestResult
 from optimization.interrupts import OptimizerInterruptRequested
@@ -18,8 +20,27 @@ from optimization.native_results import CandidateCompletion
 
 
 DEFAULT_CACHE_SIZE = 1024
-MAX_AUTO_CACHE_SIZE = 8192
 DEFAULT_MAX_SCREENING_ROWS = 32768
+DEFAULT_MAX_SCREENING_BYTES = 64 * 1024 * 1024
+# Allow for the OrderedDict entry and the (snapshot, size) wrapper.
+_SCREENING_ROW_ENTRY_BYTES = 256
+
+
+def _screening_object_bytes(value, depth=0):
+    """Estimate retained plain data, charging shared objects to each row."""
+    if depth >= 32:
+        return math.inf
+    size = getsizeof(value)
+    if type(value) is dict:
+        return size + sum(
+            _screening_object_bytes(key, depth + 1) + _screening_object_bytes(item, depth + 1)
+            for key, item in value.items()
+        )
+    if type(value) in (list, tuple):
+        return size + sum(_screening_object_bytes(item, depth + 1) for item in value)
+    if type(value) in (str, bytes, bool, int, float, type(None)):
+        return size
+    return math.inf
 
 
 class CandidateQueueFull(RuntimeError):
@@ -33,23 +54,25 @@ class NativeEvaluationSession:
         scorer,
         *,
         max_candidates=128,
-        cache_size=None,
+        cache_size=DEFAULT_CACHE_SIZE,
         max_screening_rows=DEFAULT_MAX_SCREENING_ROWS,
+        max_screening_bytes=DEFAULT_MAX_SCREENING_BYTES,
     ):
+        if cache_size is None:
+            cache_size = DEFAULT_CACHE_SIZE
         for name, value in (
             ("max_candidates", max_candidates),
+            ("cache_size", cache_size),
             ("max_screening_rows", max_screening_rows),
+            ("max_screening_bytes", max_screening_bytes),
         ):
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
-        if cache_size is not None and (
-            isinstance(cache_size, bool) or not isinstance(cache_size, int) or cache_size < 1
-        ):
-            raise ValueError("cache_size must be a positive integer")
         self.service, self.scorer = service, scorer
         self._max_candidates = max_candidates
-        self._explicit_cache_size = cache_size
+        self._cache_size = cache_size
         self.max_screening_rows = max_screening_rows
+        self.max_screening_bytes = max_screening_bytes
         self._active, self._primary, self._aliases = {}, {}, {}
         self._queued = deque()
         self._futures = {}
@@ -63,6 +86,7 @@ class NativeEvaluationSession:
         # Bounded, cohort-scoped pinning for validated screening-stage rows so
         # wide screening cohorts do not evict early candidates before promotion.
         self._screening_rows = OrderedDict()
+        self._screening_bytes = 0
         self._retaining_screening_rows = False
         self._stopped = False
         self._failure = None
@@ -82,19 +106,16 @@ class NativeEvaluationSession:
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError("max_candidates must be a positive integer")
         self._max_candidates = value
-        self._trim_caches()
 
     @property
     def cache_size(self):
-        if self._explicit_cache_size is not None:
-            return self._explicit_cache_size
-        return max(DEFAULT_CACHE_SIZE, min(self._max_candidates, MAX_AUTO_CACHE_SIZE))
+        return self._cache_size
 
     @cache_size.setter
     def cache_size(self, value):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError("cache_size must be a positive integer")
-        self._explicit_cache_size = value
+        self._cache_size = value
         self._trim_caches()
 
     def _trim_caches(self):
@@ -110,7 +131,7 @@ class NativeEvaluationSession:
 
     def begin_screening_retention(self):
         """Pin validated screening rows for the active cohort until promotion."""
-        self._screening_rows.clear()
+        self.release_screening_rows()
         if not self._stopped:
             self._retaining_screening_rows = True
 
@@ -123,35 +144,52 @@ class NativeEvaluationSession:
         self._retaining_screening_rows = False
         keep = frozenset(effective_keys)
         if not keep:
-            self._screening_rows.clear()
+            self.release_screening_rows()
             return 0
         self._screening_rows = OrderedDict(
-            (row_key, row)
-            for row_key, row in self._screening_rows.items()
+            (row_key, entry)
+            for row_key, entry in self._screening_rows.items()
             if row_key[0] in keep
         )
+        self._screening_bytes = sum(size for _, size in self._screening_rows.values())
         return len(self._screening_rows)
 
     def release_screening_rows(self):
         """Release all pinned screening rows and end screening retention."""
         self._retaining_screening_rows = False
         self._screening_rows.clear()
+        self._screening_bytes = 0
 
     def _pin_screening_row(self, key, snapshot):
-        self._screening_rows[key] = snapshot
-        self._screening_rows.move_to_end(key)
-        while len(self._screening_rows) > self.max_screening_rows:
-            self._screening_rows.popitem(last=False)
+        size = (
+            _SCREENING_ROW_ENTRY_BYTES
+            + _screening_object_bytes(key)
+            + getsizeof(snapshot)
+            + _screening_object_bytes(vars(snapshot))
+        )
+        previous = self._screening_rows.pop(key, None)
+        if previous is not None:
+            self._screening_bytes -= previous[1]
+        if size > self.max_screening_bytes:
+            return
+        while (
+            len(self._screening_rows) >= self.max_screening_rows
+            or self._screening_bytes + size > self.max_screening_bytes
+        ):
+            _, (_, evicted_size) = self._screening_rows.popitem(last=False)
+            self._screening_bytes -= evicted_size
+        self._screening_rows[key] = (snapshot, size)
+        self._screening_bytes += size
 
     def _lookup_cached_row(self, key):
         row = self._row_cache.get(key)
         if row is not None:
             self._row_cache.move_to_end(key)
             return row
-        row = self._screening_rows.get(key)
-        if row is not None:
+        entry = self._screening_rows.get(key)
+        if entry is not None:
             self._screening_rows.move_to_end(key)
-            return row
+            return entry[0]
         return None
 
     @property
@@ -237,8 +275,8 @@ class NativeEvaluationSession:
     def _row_key(plan, request):
         # Keep request parameters explicit: future scenario plans may share one
         # prepared dataset while overriding different dynamic execution values.
-        return (plan.effective_key, request.dataset_id,
-                json.dumps(dict(request.parameters), sort_keys=True, allow_nan=False))
+        parameters = json.dumps(dict(request.parameters), sort_keys=True, allow_nan=False)
+        return plan.effective_key, request.dataset_id, sha256(parameters.encode("utf-8")).digest()
 
     def _pump(self):
         if self._submission_failure is not None:

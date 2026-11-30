@@ -321,12 +321,21 @@ already simulated scenarios; it still collects and validates every required full
 storage. A partial score is never reused as complete fitness. Reused rows receive the current
 request identity and are consumed on the CPU poller. Future results must match their actual
 submitted request before entering either collection or this cache. Each candidate-payload and
-simulator-row LRU is independently limited by `cache_size` (defaulting to `1024` and
-scaling up to the active cohort window, capped at `8192`, when omitted); eviction or loss
-only repeats GPU work. During a screening cohort, the session additionally pins validated
-screening rows up to its bounded `max_screening_rows` safety cap, prunes them to promoted
-survivors at promotion, and releases them when full-stage evaluation completes or stops.
-These snapshots are run-local, without device handles or checkpoint state.
+simulator-row LRU is independently limited to `cache_size` entries. Both default to
+1,024 entries regardless of the active cohort window. Row keys use a SHA-256 digest of
+the canonical request parameters. The session pins validated screening rows within both
+`max_screening_rows` (32,768 by default) and `max_screening_bytes` (64 MiB by default).
+The byte budget estimates retained key, metric, metadata, and entry storage. It evicts
+the oldest retained rows as needed and skips rows whose estimated size exceeds the budget
+or whose storage cannot be estimated.
+At promotion, the session prunes retained rows to the survivors and releases them when
+full-stage evaluation completes or stops. These snapshots are run-local, without device
+handles or checkpoint state.
+
+A screening score may still hit the candidate-payload LRU in a later cohort after its
+simulator rows have been evicted or released. Screening uses that score immediately.
+If the candidate is promoted, full-suite collection replays any missing screening rows
+along with the other missing suite rows before computing complete fitness.
 
 GPU requests are submitted after the first prepared candidate. The CPU session advises
 the service which phase datasets can receive more work without waiting for a completion;
