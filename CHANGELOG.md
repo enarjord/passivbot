@@ -5,6 +5,9 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Reduce Metal and CUDA replay work for coin-level equity hard stops, decimal rounding,
+  adaptive timing, recursive closes, and continuation chunks.
+
 ## v9.0.0 - 2026-11-29
 
 - Live console summaries show delayed fill refreshes, deferred close submissions and heartbeat anomalies. Routine order and startup diagnostics are quieter, and fill telemetry includes available exchange order IDs.

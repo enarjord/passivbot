@@ -396,10 +396,7 @@ def test_disabled_hsl_source_removes_hsl_portfolio_scans():
         / "passivbot-rust/src/gpu/mps_ema_anchor_multicoin_long.metal"
     ).read_text()
 
-    assert (
-        "#if PASSIVBOT_HSL_DISABLED\n        float hsl_equity_before_fills = 0.0f;"
-        in source
-    )
+    assert "hsl_equity_before_fills" not in source
     assert (
         "#if !PASSIVBOT_HSL_DISABLED\n        if (ORGANILLO_ACCOUNTING_GATE("
         "can_generate, (equity_started && past_activation_guard))\n            && alive"

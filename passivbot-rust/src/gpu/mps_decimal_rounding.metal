@@ -28,8 +28,20 @@ inline bool gpu_decimal_valid(GpuDecimal value) {
 }
 
 inline ulong gpu_decimal_power(int exponent) {
-    ulong result = 1;
-    for (int i = 0; i < exponent; ++i) result *= 10;
+    constexpr ulong powers[] = {
+        1ul, 10ul, 100ul, 1000ul, 10000ul, 100000ul, 1000000ul,
+        10000000ul, 100000000ul, 1000000000ul, 10000000000ul,
+        100000000000ul, 1000000000000ul, 10000000000000ul,
+        100000000000000ul, 1000000000000000ul, 10000000000000000ul,
+        100000000000000000ul, 1000000000000000000ul
+    };
+    if (exponent <= 0) return powers[0];
+    if (exponent <= 18) return powers[exponent];
+    // Valid decimal callers stay within the table. Preserve unsigned wrapping
+    // for larger exponents and avoid iterating once the result is zero.
+    if (exponent >= 64) return 0ul;
+    ulong result = powers[18];
+    for (int i = 18; i < exponent; ++i) result *= 10;
     return result;
 }
 
