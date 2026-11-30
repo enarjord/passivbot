@@ -385,11 +385,12 @@ inline void finalize_tm_close_grid_group(
 }
 
 // Select a generated-order group without changing its arithmetic or fill ordering.
-// Callers that need every group can stream the same iterator in linear rung time.
+// Counting callers consume the full ladder. Selection-only callers stop at their group.
 inline int recursive_grid_close_groups_after_reducer(
     thread const TmCloseGridContext& context,
     int wanted_group,
-    thread CloseGroup& selected
+    thread CloseGroup& selected,
+    bool count_all_groups = true
 ) {
     selected = {0, 0.0f, 0.0f, false};
     TmCloseGridIterator iterator = tm_close_grid_iterator(context);
@@ -398,11 +399,14 @@ inline int recursive_grid_close_groups_after_reducer(
     while (next_tm_close_grid_group(context, iterator, group)) {
         if (group_count == wanted_group) {
             selected = group;
-            finalize_tm_close_grid_group(context, selected);
-            return group_count + 1;
+            if (!count_all_groups) {
+                finalize_tm_close_grid_group(context, selected);
+                return group_count + 1;
+            }
         }
         ++group_count;
     }
+    finalize_tm_close_grid_group(context, selected);
     return group_count;
 }
 
@@ -2438,7 +2442,7 @@ inline bool process_tm_multicoin_side_fills(
                 for (int trim_rank = 0; trim_rank < group_count; ++trim_rank) {
                     int wanted = reverse
                         ? group_count - trim_rank - 1 : trim_rank;
-                    recursive_grid_close_groups_after_reducer(grid_context, wanted, group);
+                    recursive_grid_close_groups_after_reducer(grid_context, wanted, group, false);
                     float trimmed_qty = fmin(group.qty, remaining_budget);
                     float group_min = min_entry_qty(
                         group.market ? close_gen_market_price[c] : group.price,
@@ -2493,7 +2497,7 @@ inline bool process_tm_multicoin_side_fills(
             remaining_budget = ordinary_budget;
             for (int rank = 0; rank < group_count; ++rank) {
                 int wanted = reverse ? group_count - rank - 1 : rank;
-                recursive_grid_close_groups_after_reducer(grid_context, wanted, group);
+                recursive_grid_close_groups_after_reducer(grid_context, wanted, group, false);
                 if (group.qty <= 0.0f) break;
                 float group_min = min_entry_qty(
                     group.market ? close_gen_market_price[c] : group.price,
