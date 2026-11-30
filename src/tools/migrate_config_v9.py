@@ -315,6 +315,7 @@ def _materialize_files(source, *, source_schema_version, base_config_path, span,
         revised_hsl_engine = _is_revised_hsl_engine(result, source_schema_version)
         root_policies = _hsl_policy_facts({"bot": result.get("bot", {})})
         file_policies = _hsl_policy_facts(loaded)
+        inline_override_policies = _hsl_policy_facts(inline)
         envelope = {"config_version": result["config_version"], "bot": {}, **loaded}
         file_result = migrate_v8_to_v9(
             envelope, memory_span_minutes=span,
@@ -322,12 +323,13 @@ def _materialize_files(source, *, source_schema_version, base_config_path, span,
             _null_policy_enablement=enablement,
             _coin_patch=True, _revised_hsl_engine=revised_hsl_engine,
             _coin_policy_facts=root_policies,
+            _overriding_policy_facts=inline_override_policies,
             best_effort=best_effort,
             _guess_log_prefix=(f"{_change_prefix}coin_overrides.{coin}.override_config_path::"
                                if _emit_guesses else None),
         )
         if _coin_policy_facts is not None:
-            for block, entries in file_policies.items():
+            for block, entries in {**file_policies, **inline_override_policies}.items():
                 if block[:1] == ("bot",):
                     _coin_policy_facts[("coin_overrides", str(coin), *block)] = entries
         # Coin-only conversion deliberately avoids hydrating a full config.

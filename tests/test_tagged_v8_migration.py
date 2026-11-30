@@ -225,6 +225,36 @@ def test_legacy_threshold_ack_is_scoped_to_each_policy_target(version, tmp_path)
     with pytest.raises(ValueError, match="threshold requires --acknowledge-permanent-stop-removal"):
         migrate(inline_over_file, memory_span_minutes=123.5, base_config_path=str(tmp_path / "src.json"))
 
+    # Inline "always" relaxing a coin file's "threshold" needs no permanent-stop ack.
+    inline_relaxes_file = sparse(version)
+    inline_relaxes_file["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "always"}
+    inline_relaxes_file["coin_overrides"] = {
+        "AAA": {
+            "override_config_path": thresh_file.name,
+            "bot": {"long": {"hsl": {"restart_after_red_policy": "always"}}},
+        }
+    }
+    assert migrate(
+        inline_relaxes_file, memory_span_minutes=123.5, base_config_path=str(tmp_path / "src.json")
+    ).config["config_version"] == "v9.0.0"
+
+    # Per-coin replacement ("coin_overrides.AAA") must also stop inheriting discarded root coin enabled=False.
+    per_coin_replace = sparse(version)
+    per_coin_replace["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "always"}
+    per_coin_replace["coin_overrides"] = {"AAA": {"bot": {"long": {"hsl": {"enabled": False}}}}}
+    per_coin_replace["backtest"]["scenarios"] = [{
+        "label": "replace-one-coin",
+        "overrides": {
+            "bot.long.hsl.enabled": True,
+            "coin_overrides.AAA": {"bot": {"long": {"hsl": {"restart_after_red_policy": "threshold"}}}},
+        },
+    }]
+    with pytest.raises(ValueError, match="threshold requires --acknowledge-permanent-stop-removal"):
+        migrate(per_coin_replace, memory_span_minutes=123.5)
+    assert migrate(
+        per_coin_replace, memory_span_minutes=123.5, acknowledge_never_removal=True
+    ).config["config_version"] == "v9.0.0"
+
     # Scenario whole-map coin_overrides replacement must NOT inherit discarded root coin enabled=False.
     map_replace = sparse(version)
     map_replace["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "always"}
@@ -358,6 +388,23 @@ def test_revised_hsl_engine_uses_v86_restart_semantics(version, best_effort, tmp
         invalid["bot"]["long"]["hsl"] = hsl
         with pytest.raises(ValueError, match="no v9 policy equivalent"):
             migrate(invalid, acknowledge_never_removal=True, **kwargs)
+
+    # Revised strategy-only coin file + inline enabled "always" succeeds.
+    strategy_only_file = tmp_path / f"strat_only_{version}_{best_effort}.json"
+    strategy_only_file.write_text(json.dumps({
+        "bot": {"long": {"wallet_exposure_limit": 0.4}}
+    }))
+    strat_file_inline_always = sparse(version)
+    strat_file_inline_always["live"]["hsl_engine"] = "revised"
+    strat_file_inline_always["coin_overrides"] = {
+        "AAA": {
+            "override_config_path": strategy_only_file.name,
+            "bot": {"long": {"hsl": {"enabled": True, "restart_after_red_policy": "always"}}},
+        }
+    }
+    assert migrate(
+        strat_file_inline_always, base_config_path=str(tmp_path / "src.json"), **kwargs
+    ).config["config_version"] == "v9.0.0"
 
     # Coin override file with explicit "always" under disabled root null succeeds.
     root_null_coin_file = sparse(version)

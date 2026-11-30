@@ -331,13 +331,16 @@ def _extract_hsl_layer(node, *, prefix="", skip_downstream=False):
     enabled = {}
     policies = {}
     coins = set()
-    replaces_coins = False
+    replaced_prefixes = set()
     if not isinstance(node, dict):
-        return enabled, policies, coins, replaces_coins
+        return enabled, policies, coins, replaced_prefixes
     if not skip_downstream:
-        replaces_coins = "coin_overrides" in node or "live.coin_flags" in node
-        if isinstance(node.get("live"), dict) and "coin_flags" in node["live"]:
-            replaces_coins = True
+        for key, value in node.items():
+            parts = tuple(str(key).split("."))
+            if key == "live.coin_flags" or (key == "live" and isinstance(value, dict) and "coin_flags" in value):
+                replaced_prefixes.add(("coin_overrides",))
+            if isinstance(value, dict):
+                replaced_prefixes.add(parts)
     for path, _, value in _walk(node, prefix):
         parts = _semantic_hsl_path(path)
         if skip_downstream and (
@@ -363,7 +366,7 @@ def _extract_hsl_layer(node, *, prefix="", skip_downstream=False):
         {k: tuple(v) for k, v in enabled.items()},
         {k: tuple(v) for k, v in policies.items()},
         coins,
-        replaces_coins,
+        replaced_prefixes,
     )
 
 
@@ -372,6 +375,7 @@ def _analyze_effective_hsl_policies(
     *,
     extra_enablement=None,
     extra_policies=None,
+    override_policies=None,
     legacy_default_threshold=False,
     revised_hsl_engine=False,
 ):
@@ -387,8 +391,12 @@ def _analyze_effective_hsl_policies(
         root_pol.setdefault(block, tuple(entries))
         if block[:1] == ("coin_overrides",) and len(block) >= 2:
             root_coins.add(block[1])
+    for block, entries in (override_policies or {}).items():
+        root_pol[block] = tuple(entries)
+        if block[:1] == ("coin_overrides",) and len(block) >= 2:
+            root_coins.add(block[1])
 
-    root_layer = (root_en, root_pol, root_coins, False)
+    root_layer = (root_en, root_pol, root_coins, set())
     contexts = [[root_layer]]
 
     fixed = config.get("optimize", {}).get("fixed_runtime_overrides") if isinstance(config.get("optimize"), dict) else None
@@ -417,8 +425,8 @@ def _analyze_effective_hsl_policies(
 
     for layers in contexts:
         coins = set()
-        for _, _, layer_coins, replaces_coins in layers:
-            if replaces_coins:
+        for _, _, layer_coins, replaced_prefixes in layers:
+            if ("coin_overrides",) in replaced_prefixes:
                 coins = set(layer_coins)
             else:
                 coins |= layer_coins
@@ -434,12 +442,11 @@ def _analyze_effective_hsl_policies(
 
             enabled_facts = None
             for candidate in lookup_chain:
-                is_coin = candidate[:1] == ("coin_overrides",)
-                for layer_en, _, _, replaces_coins in reversed(layers):
+                for layer_en, _, _, replaced_prefixes in reversed(layers):
                     if candidate in layer_en:
                         enabled_facts = layer_en[candidate]
                         break
-                    if is_coin and replaces_coins:
+                    if any(candidate[:len(p)] == p for p in replaced_prefixes):
                         break
                 if enabled_facts is not None:
                     break
@@ -449,12 +456,11 @@ def _analyze_effective_hsl_policies(
 
             policy_entries = None
             for candidate in lookup_chain:
-                is_coin = candidate[:1] == ("coin_overrides",)
-                for _, layer_pol, _, replaces_coins in reversed(layers):
+                for _, layer_pol, _, replaced_prefixes in reversed(layers):
                     if candidate in layer_pol:
                         policy_entries = layer_pol[candidate]
                         break
-                    if is_coin and replaces_coins:
+                    if any(candidate[:len(p)] == p for p in replaced_prefixes):
                         break
                 if policy_entries is not None:
                     break
@@ -495,6 +501,7 @@ def migrate_v8_to_v9(
     _coin_patch=False,
     _revised_hsl_engine=None,
     _coin_policy_facts=None,
+    _overriding_policy_facts=None,
     best_effort=False,
     _guess_log_prefix="",
     base_config_path="",
@@ -639,6 +646,7 @@ def migrate_v8_to_v9(
         result,
         extra_enablement=_null_policy_enablement,
         extra_policies=_coin_policy_facts,
+        override_policies=_overriding_policy_facts,
         legacy_default_threshold=legacy_default_threshold,
         revised_hsl_engine=revised_hsl_engine,
     )
