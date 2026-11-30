@@ -448,7 +448,9 @@ def run_backend(*, config, evaluator_for_pool, recorder, overrides_list,
             device = "mps"
         else:
             device = gpu_device()
-        initial_width, candidate_limit = max_candidate_limits(device)
+        initial_width, candidate_limit = (
+            max_candidate_limits(device) if device == "cuda" else max_candidate_widths(device)
+        )
         device_label = "CUDA" if device == "cuda" else "Metal"
     dispatch_budget = resolve_gpu_sizing(
         gpu.get("max_dispatch_candidate_bars"), field="max_dispatch_candidate_bars",

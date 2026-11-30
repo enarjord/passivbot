@@ -117,6 +117,7 @@ def guard_cpu(monkeypatch):
     monkeypatch.setattr(native, "NativeBacktestService", FakeService)
     # The mocked service has no device. Default to CUDA for legacy max tests.
     monkeypatch.setattr(runtime, "gpu_device", lambda _torch=None: "cuda")
+    monkeypatch.setattr(runtime, "gpu_vendor", lambda _torch=None: "nvidia")
     FakeService.rows = []
     FakeService.failure = None
 
