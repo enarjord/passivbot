@@ -2,7 +2,9 @@
 from types import SimpleNamespace
 import numpy as np
 import pytest
-from optimization.gpu import cuda_kernel, mps_kernel
+pytest.importorskip("torch")
+
+from optimization.gpu import cuda_kernel, mps_kernel  # noqa: E402
 
 @pytest.mark.parametrize('lanes', [1, 4])
 def test_hip_dispatch_width(monkeypatch, lanes):

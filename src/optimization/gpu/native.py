@@ -52,8 +52,8 @@ def max_candidate_widths(device):
 
         torch = sys.modules.get("torch")
         if torch is None:
-            # Callers without torch still need a deterministic CUDA default.
-            return CUDA_MAX_INITIAL_BATCH_CANDIDATES, CUDA_MAX_BATCH_CANDIDATES
+            # No torch: keep the upstream CUDA calibration path untouched.
+            return cuda_initial_candidate_width(), CUDA_MAX_BATCH_CANDIDATES
         if getattr(getattr(torch, "version", None), "hip", None):
             # ROCm packed replay is bounded by the AMD card's compute units.
             return ROCM_MAX_INITIAL_BATCH_CANDIDATES, ROCM_MAX_BATCH_CANDIDATES
