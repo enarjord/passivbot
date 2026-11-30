@@ -71,65 +71,19 @@ class _Pending:
 
 
 _IMMUTABLE_SCALARS = frozenset((float, int, str, bool, bytes, type(None)))
-_SNAPSHOT_MAX_DEPTH = 16
 DEFAULT_MAX_CONSECUTIVE_DATASET_BATCHES = 8
 
 
-def _snapshot_value(value, depth: int = 0):
-    """Isolate caller/producer payloads without deepcopy overhead on immutable scalars."""
-    value_type = type(value)
-    if value_type in _IMMUTABLE_SCALARS:
-        return value
-    if depth >= _SNAPSHOT_MAX_DEPTH:
-        return deepcopy(value)
-    if value_type is dict:
-        return _snapshot_dict(value, depth + 1)
-    if value_type is list:
-        return [_snapshot_value(item, depth + 1) for item in value]
-    if value_type is tuple:
-        if not value:
-            return ()
-        scalars = _IMMUTABLE_SCALARS
-        if all(type(item) in scalars for item in value):
-            return value
-        return tuple(_snapshot_value(item, depth + 1) for item in value)
-    if value_type is set:
-        return {_snapshot_value(item, depth + 1) for item in value}
-    if value_type is frozenset:
-        if not value:
-            return value
-        scalars = _IMMUTABLE_SCALARS
-        if all(type(item) in scalars for item in value):
-            return value
-        return frozenset(_snapshot_value(item, depth + 1) for item in value)
-    return deepcopy(value)
-
-
-def _snapshot_dict(mapping: Mapping, depth: int = 0) -> dict:
+def _snapshot_dict(mapping: Mapping) -> dict:
+    """Copy flat scalar mappings cheaply and use one memo for other payloads."""
+    source_is_dict = type(mapping) is dict
+    source = mapping if source_is_dict else dict(mapping)
     scalars = _IMMUTABLE_SCALARS
-    mapping_type = type(mapping)
-    if mapping_type is dict and len(mapping) >= 4:
-        if (
-            scalars.issuperset(map(type, mapping.values()))
-            and scalars.issuperset(map(type, mapping.keys()))
-        ):
-            return mapping.copy()
-    elif mapping_type is MappingProxyType and len(mapping) >= 4:
-        if (
-            scalars.issuperset(map(type, mapping.values()))
-            and scalars.issuperset(map(type, mapping.keys()))
-        ):
-            return dict(mapping)
-    if depth >= _SNAPSHOT_MAX_DEPTH:
-        return deepcopy(dict(mapping))
-    result = {}
-    for key, value in mapping.items():
-        if type(key) not in scalars:
-            key = _snapshot_value(key, depth + 1)
-        if type(value) not in scalars:
-            value = _snapshot_value(value, depth + 1)
-        result[key] = value
-    return result
+    if scalars.issuperset(map(type, source.values())) and scalars.issuperset(
+        map(type, source.keys())
+    ):
+        return source.copy() if source_is_dict else source
+    return deepcopy(source)
 
 
 def _snapshot_metadata(metadata: Mapping | None):
@@ -416,12 +370,32 @@ class GpuBacktestService:
                 batch.append(entry)
         self._queue = remaining_queue
 
-    def _await_batch(self, dataset_id, width, started, *, claimed=0):
-        """Wait under the admission condition for compatible requests or a deadline."""
+    def _oldest_full_dataset(self, exclude: str) -> str | None:
+        """Use queue order, since counts do not track the oldest remaining request."""
+        if len(self._queued_by_dataset) <= 1:
+            return None
+        ready = {
+            dataset_id
+            for dataset_id, count in self._queued_by_dataset.items()
+            if dataset_id != exclude and count >= self._batch_width(dataset_id)
+        }
+        if ready:
+            return next(
+                entry.request.dataset_id for entry in self._queue
+                if entry.request.dataset_id in ready
+            )
+        return None
+
+    def _await_batch(self, dataset_id, width, started, *, claimed=0) -> bool:
+        """Wait under the admission condition. Return false to reselect an unclaimed batch."""
         while not self._closing:
             compatible = self._queued_by_dataset[dataset_id]
-            if (claimed + compatible >= width or claimed + len(self._queue) >= self.max_pending
-                    or (compatible == 0 and claimed == 0)):
+            if claimed + compatible >= width or (compatible == 0 and claimed == 0):
+                break
+            if (claimed == 0 and dataset_id == self._last_dataset_id
+                    and self._oldest_full_dataset(dataset_id) is not None):
+                return False
+            if claimed + len(self._queue) >= self.max_pending:
                 break
             if self._coalescing is None:
                 until = started + self.max_batch_delay
@@ -439,18 +413,19 @@ class GpuBacktestService:
             if remaining <= 0:
                 break
             self._condition.wait(remaining)
+        return True
 
     def _select_dataset(self) -> str:
-        """Prefer draining the active dataset up to the bounded fairness cap."""
+        """Prefer ready work over a partial resident batch, with bounded locality."""
         oldest = self._queue[0].request.dataset_id
         active = self._last_dataset_id
-        if (
-            active is not None
-            and active != oldest
-            and self._queued_by_dataset[active] > 0
-            and self._consecutive_dataset_batches < self.max_consecutive_dataset_batches
-        ):
-            return active
+        if len(self._queued_by_dataset) > 1 and active in self._queued_by_dataset:
+            if self._queued_by_dataset[active] < self._batch_width(active):
+                ready = self._oldest_full_dataset(active)
+                if ready is not None:
+                    return ready
+            if self._consecutive_dataset_batches < self.max_consecutive_dataset_batches:
+                return active
         return oldest
 
     def _record_dataset_dispatch(self, dataset_id: str) -> None:
@@ -473,10 +448,8 @@ class GpuBacktestService:
                 dataset_id = self._select_dataset()
                 width = self._batch_width(dataset_id)
                 started = time.monotonic()
-                # Prefer the active dataset while below the fairness cap so
-                # single-active residency avoids unnecessary evictions without
-                # starving older queued datasets.
-                self._await_batch(dataset_id, width, started)
+                if not self._await_batch(dataset_id, width, started):
+                    continue
                 batch = []
                 self._claim_batch(dataset_id, width, batch)
                 if batch:

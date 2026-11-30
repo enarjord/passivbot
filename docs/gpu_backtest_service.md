@@ -380,8 +380,9 @@ total allowance, capped at 0.5 seconds. Scheduling learns from the first validat
 including first-use setup cost; a new batch count does not restart that learning. Single or idle
 requests without ongoing arrivals retain the 5 ms floor. When multiple datasets are queued, the
 service prefers draining compatible queued work for the currently active dataset up to a bounded
-consecutive-batch cap (default 8) while another dataset waits before switching back to the oldest
-queued dataset, preserving within-dataset order and preventing starvation.
+consecutive-batch cap (default 8) while another dataset waits. The oldest ready full batch takes
+precedence over a partial active-dataset batch, including when it becomes ready during
+accumulation. Requests within each dataset retain their queue order.
 This is a bounded heuristic, not a guarantee of optimal scheduling for every workload.
 
 While the CPU producer can prepare more work, automatic accumulation can continue beyond
@@ -629,10 +630,10 @@ policy is distinct from capacity preventing trades. Metric observation never cha
 controller permission, order arithmetic or account sizing.
 
 Admission bounds queued plus running work. The oldest waiting request chooses the next
-dataset; compatible queued requests form a bounded microbatch in their original relative
-order. Other datasets retain their relative queue order, preventing starvation by newly
-arriving work. A full queue dispatches available compatible work without waiting for more
-admission. Each request receives an identified future rather than a generation-wide barrier.
+dataset subject to the batch-readiness and locality policy above. Compatible queued requests
+form a bounded microbatch in their original relative order. A full queue dispatches available
+compatible work without waiting for more admission. Each request receives an identified future
+rather than a generation-wide barrier.
 `close()` drains accepted work and joins the owner. `close(cancel_pending=True)` cancels
 queued work and waits for the running dispatch. An optional interrupt callback is checked
 by replay execution to stop at its safe boundaries. Device, preparation and interrupt

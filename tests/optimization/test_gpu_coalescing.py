@@ -72,10 +72,29 @@ def test_completed_cohort_gaps_and_other_datasets_do_not_pollute_cadence():
     prior = tuple(policy._streams["a"].gaps)
     policy.arrived("a", 100.0, active=False)
     assert tuple(policy._streams["a"].gaps) == prior
-    assert policy.deadline("a", 100.0) == pytest.approx(100.1)
+    assert policy.deadline("a", 100.0) == pytest.approx(100.005)
     policy.arrived("b", 100.0, active=False)
     assert policy.deadline("b", 100.0) == pytest.approx(100.005)
     assert policy._streams["b"].replay_seconds is None
+
+
+def test_fresh_singleton_flushes_in_five_ms_after_slow_burst_history():
+    policy = BatchCoalescer()
+    now = 1.0
+    policy.arrived("a", now, active=False)
+    for _ in range(4):
+        now += 0.4
+        policy.arrived("a", now, active=True)
+    # Dense submissions leave the long pauses only in the retained burst window.
+    for _ in range(40):
+        now += 0.0001
+        policy.arrived("a", now, active=True)
+    warm(policy)
+    assert policy.deadline("a", now) - now == pytest.approx(0.5)
+
+    started = 100.0
+    policy.arrived("a", started, active=False)
+    assert policy.deadline("a", started) - started == pytest.approx(0.005)
 
 
 def test_sparse_initial_stream_and_faster_work_retain_bounded_latency():

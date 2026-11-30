@@ -8,6 +8,7 @@ from threading import Event
 import time
 from types import MappingProxyType, SimpleNamespace
 
+import numpy as np
 import pytest
 
 from optimization.gpu.coalescing import BatchCoalescer
@@ -224,6 +225,65 @@ def test_locality_keeps_per_dataset_batch_policy_and_coalescer_accounting_accura
     assert service._coalescing._streams["b"].seen_counts == {3}
 
 
+@pytest.mark.parametrize("ready_before_selection", [True, False])
+def test_full_dataset_does_not_wait_behind_partial_resident_batch(
+    monkeypatch, ready_before_selection
+):
+    import optimization.gpu.executor as executor_module
+
+    clock = [100.0]
+    monkeypatch.setattr(
+        executor_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0], perf_counter=time.perf_counter),
+    )
+    calls = []
+    a_waiting = Event()
+    service = GpuBacktestService(batch_size=2, max_pending=16, max_batch_delay=0.5)
+    for name in ("a", "b", "c"):
+        service.register_dataset(name, _RecordingReplay(name, calls))
+
+    original_wait = service._condition.wait
+
+    def observe_wait(timeout=None):
+        if timeout is not None:
+            a_waiting.set()
+        return original_wait(timeout)
+
+    monkeypatch.setattr(service._condition, "wait", observe_wait)
+    try:
+        with service._condition:
+            first_a = [service.submit(_req(i, "a")) for i in range(2)]
+        for future in first_a:
+            future.result(timeout=2)
+
+        if ready_before_selection:
+            with service._condition:
+                first_b = service.submit(_req(0, "b"))
+                # C fills first, but B holds the oldest ready request.
+                full_c = [service.submit(_req(i, "c")) for i in range(2)]
+                full_b = [first_b, service.submit(_req(1, "b"))]
+                partial_a = service.submit(_req(2, "a"))
+        else:
+            partial_a = service.submit(_req(2, "a"))
+            assert a_waiting.wait(2)
+            with service._condition:
+                clock[0] += 0.1
+                full_b = [service.submit(_req(i, "b")) for i in range(2)]
+
+        # B finishes while the clock is still short of A's accumulation deadline.
+        assert [future.result(timeout=2).request_id for future in full_b] == ["b:0", "b:1"]
+        expected = [("a", [0, 1]), ("b", [0, 1])]
+        if ready_before_selection:
+            for future in full_c:
+                future.result(timeout=2)
+            expected.append(("c", [0, 1]))
+        assert not partial_a.done()
+        assert calls == expected
+    finally:
+        service.close(cancel_pending=True)
+
+
 def test_locality_cancellation_of_active_dataset_switches_cleanly_to_waiting_dataset(monkeypatch):
     """Cancelling all remaining rows of the active dataset immediately dispatches the waiting dataset."""
     calls: list[tuple[str, list[int]]] = []
@@ -297,8 +357,8 @@ def test_coalescer_retains_inter_burst_gaps_across_dense_intra_burst_submissions
         for _ in range(64):
             now += 0.00005
             policy.arrived("a", now, active=True)
-        # 20 ms inter-burst pause (e.g. CPU preparation chunk or GC).
-        now += 0.020
+        # 40 ms inter-burst pause (e.g. CPU preparation chunk or GC).
+        now += 0.040
         policy.arrived("a", now, active=True)
     # 64 more tight submits so stream.gaps holds only 50 us values.
     for _ in range(64):
@@ -306,9 +366,8 @@ def test_coalescer_retains_inter_burst_gaps_across_dense_intra_burst_submissions
         policy.arrived("a", now, active=True)
     policy.observe("a", 256, 1.5)
 
-    # Without burst_gaps retention, 2*p90(stream.gaps) would be 0.0001 -> clamped to 0.005 s.
-    # Retaining inter-burst pauses keeps idle >= 0.04 s (and active jitter floor 0.05 s).
-    assert policy.deadline("a", now) >= now + 0.04
+    # The retained pause yields an 80 ms idle tail, above the 50 ms jitter floor.
+    assert policy.deadline("a", now) - now == pytest.approx(0.080)
 
 
 def test_coalescer_cold_and_warm_active_streams_absorb_jitter_while_idle_flushes_fast():
@@ -490,13 +549,13 @@ def test_snapshot_helpers_isolate_all_mutable_shapes_and_custom_objects():
     assert snap["imm_tuple"] is immutable_tuple
     assert isinstance(snap["custom"], CustomValue) and snap["custom"].x == 42
 
-    # Cyclic container falls back safely to deepcopy without RecursionError.
+    # A cycle that points to the root still points to the root after copying.
     cyclic = {"a": 1}
     cyclic["self"] = cyclic
     snap_cyclic = _snapshot_dict(cyclic)
     cyclic["a"] = 2
     assert snap_cyclic["a"] == 1
-    assert snap_cyclic["self"]["a"] == 1
+    assert snap_cyclic["self"] is snap_cyclic
 
     # Metadata snapshot preserves None and isolates nested dicts.
     assert _snapshot_metadata(None) is None
@@ -505,6 +564,44 @@ def test_snapshot_helpers_isolate_all_mutable_shapes_and_custom_objects():
     meta["metric_status"]["m"]["status"] = "mutated"
     meta["metric_metadata"]["version"] = 99
     assert snap_meta == {"metric_status": {"m": {"status": "undefined"}}, "metric_metadata": {"version": 2}}
+
+
+@pytest.mark.parametrize("snapshot", [_snapshot_dict, _snapshot_metadata])
+def test_snapshot_preserves_shared_arrays(snapshot):
+    shared = np.array([3])
+    source = {"left": shared, "right": shared}
+
+    copied = snapshot(source)
+    shared[0] = 9
+
+    assert copied is not source
+    assert copied["left"] is copied["right"]
+    assert copied["left"] is not shared
+    assert copied["left"][0] == 3
+
+
+def test_metadata_snapshot_preserves_root_cycle():
+    metadata = {"label": "before"}
+    metadata["self"] = metadata
+
+    copied = _snapshot_metadata(metadata)
+    metadata["label"] = "after"
+
+    assert copied["self"] is copied
+    assert copied["label"] == "before"
+
+
+def test_snapshot_deep_copies_scalar_subclasses():
+    class Label(str):
+        pass
+
+    label = Label("custom")
+    label.tags = ["original"]
+    copied = _snapshot_dict({"label": label, "int": 1, "float": 2.5, "bool": True})
+    label.tags.append("new")
+
+    assert type(copied["label"]) is Label
+    assert copied["label"].tags == ["original"]
 
 
 def test_executor_isolates_submit_parameters_and_result_metadata_end_to_end():

@@ -90,6 +90,9 @@ class BatchCoalescer:
                 )
                 return min(started + ceiling, stream.last_arrival + idle)
             return started + self.minimum_delay
+        if stream.burst_count == 1:
+            # A fresh singleton keeps the short tail regardless of prior cohorts.
+            return min(started, stream.last_arrival) + self.minimum_delay
         ceiling = min(self.maximum_delay, max(self.minimum_delay, stream.replay_seconds))
         # A high quantile sees gaps between CPU preparation bursts instead of
         # treating their near-zero intra-burst gaps as the whole arrival cadence.
@@ -98,16 +101,11 @@ class BatchCoalescer:
         if stream.burst_gaps:
             burst = sorted(stream.burst_gaps)
             gap = max(gap, burst[math.ceil(len(burst) * 0.9) - 1])
-        idle = min(ceiling, max(self.minimum_delay, gap * 2.0))
-        if (
-            stream.last_arrival is not None
-            and (stream.last_arrival > started or stream.burst_count > 1)
-        ):
-            jitter_floor = min(
-                self.active_jitter_max,
-                stream.replay_seconds * self.active_jitter_fraction,
-            )
-            idle = min(ceiling, max(idle, jitter_floor))
+        jitter_floor = min(
+            self.active_jitter_max,
+            stream.replay_seconds * self.active_jitter_fraction,
+        )
+        idle = min(ceiling, max(self.minimum_delay, gap * 2.0, jitter_floor))
         # Keep a hard accumulation bound even while arrivals continue. Stop early
         # after a stream stalls, or when work already waited through another replay.
         return min(started + ceiling, stream.last_arrival + idle)
