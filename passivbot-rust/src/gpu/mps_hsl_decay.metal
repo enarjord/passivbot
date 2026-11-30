@@ -170,12 +170,12 @@ inline int hsl_decay_action(thread const HslDecayScope& scope, long now_ms) {
 // A query uses hsl_decay_action and cannot consume this function again.
 inline bool hsl_decay_observe_inner(
     thread HslDecayScope& scope, thread const HslDecayPolicy& policy,
-    long timestamp_ms, float budget, float upnl, float net_realized_pnl, bool exposed
+    long timestamp_ms, long minute, float budget, float upnl, float net_realized_pnl,
+    bool exposed
 ) {
     if (timestamp_ms < 0 || timestamp_ms < scope.last_timestamp_ms
         || !isfinite(budget) || !isfinite(upnl) || !isfinite(net_realized_pnl)
         || (!exposed && upnl != 0.0f)) return false;
-    const long minute = timestamp_ms / 60000;
     const bool was_exposed = scope.exposed;
     const bool pre_final_red = was_exposed && scope.red;
     const bool opening = exposed && !was_exposed;
@@ -218,15 +218,24 @@ inline bool hsl_decay_observe_inner(
     return true;
 }
 
+inline bool hsl_decay_observe_at(
+    thread HslDecayScope& scope, thread const HslDecayPolicy& policy,
+    long timestamp_ms, long minute, float budget, float upnl, float net_realized_pnl,
+    bool exposed
+) {
+    HslDecayScope next = scope;
+    if (!hsl_decay_observe_inner(next, policy, timestamp_ms, minute, budget, upnl,
+                                 net_realized_pnl, exposed)) return false;
+    scope = next;
+    return true;
+}
+
 inline bool hsl_decay_observe(
     thread HslDecayScope& scope, thread const HslDecayPolicy& policy,
     long timestamp_ms, float budget, float upnl, float net_realized_pnl, bool exposed
 ) {
-    HslDecayScope next = scope;
-    if (!hsl_decay_observe_inner(next, policy, timestamp_ms, budget, upnl,
-                                 net_realized_pnl, exposed)) return false;
-    scope = next;
-    return true;
+    return hsl_decay_observe_at(scope, policy, timestamp_ms, timestamp_ms / 60000,
+                               budget, upnl, net_realized_pnl, exposed);
 }
 
 #pragma STDC FP_CONTRACT ON

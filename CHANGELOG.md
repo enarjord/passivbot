@@ -7,6 +7,12 @@ its own version heading. See [release status](docs/releases.md).
 
 - Reduce GPU optimizer replay overhead with compact chunk status transfers, core-only result
   decoding, and native array-based decimal and metric processing.
+- Reduce Metal and CUDA replay work for coin-level equity hard stops, decimal rounding,
+  adaptive timing, recursive closes, and continuation chunks.
+- Preserve validated screening-stage rows across wide GPU screening cohorts until promotion
+  consumes them. Retain up to 32,768 rows and an estimated 64 MiB per cohort, prune to
+  survivors at promotion, and release retained rows after full-stage evaluation. Promotion
+  replays any missing rows. The two session caches each default to 1,024 entries.
 
 ## v9.0.0 - 2026-11-29
 

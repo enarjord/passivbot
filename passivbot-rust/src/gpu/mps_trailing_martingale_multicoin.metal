@@ -385,18 +385,25 @@ inline void finalize_tm_close_grid_group(
 }
 
 // Select a generated-order group without changing its arithmetic or fill ordering.
-// Callers that need every group can stream the same iterator in linear rung time.
+// Counting callers consume the full ladder. Selection-only callers stop at their group.
 inline int recursive_grid_close_groups_after_reducer(
     thread const TmCloseGridContext& context,
     int wanted_group,
-    thread CloseGroup& selected
+    thread CloseGroup& selected,
+    bool count_all_groups = true
 ) {
     selected = {0, 0.0f, 0.0f, false};
     TmCloseGridIterator iterator = tm_close_grid_iterator(context);
     CloseGroup group;
     int group_count = 0;
     while (next_tm_close_grid_group(context, iterator, group)) {
-        if (group_count == wanted_group) selected = group;
+        if (group_count == wanted_group) {
+            selected = group;
+            if (!count_all_groups) {
+                finalize_tm_close_grid_group(context, selected);
+                return group_count + 1;
+            }
+        }
         ++group_count;
     }
     finalize_tm_close_grid_group(context, selected);
@@ -1785,12 +1792,9 @@ inline void record_tm_multicoin_close_fill(
     float fill_fee,
     float actual_size_after,
     float position_price,
-    float mark_price,
-    float c_mult,
     bool short_side,
     bool is_hsl_panic,
     bool collect_coin_fill_counts,
-    thread float& hsl_equity_before_fills,
     thread HslState* opposite_hsl = nullptr,
     bool opposite_has_position = false,
     bool at_bar_close = false
@@ -1842,13 +1846,6 @@ inline void record_tm_multicoin_close_fill(
     side.coin_realized_pnl[coin] += net_pnl;
     hsl_after_fill(side.coin_hsl[coin], account.balance, net_pnl, actual_size_after,
         position_price, fill_price, event_minute);
-    if (coin_hsl_mode) {
-        advance_coin_hsl_equity_after_close_fill(
-            hsl_equity_before_fills,
-            net_pnl, qty, position_price, mark_price,
-            c_mult, short_side
-        );
-    }
     if (collect_coin_fill_counts) {
         coin_fill_counts[candidate_index * coin_count + coin] += 1.0f;
     }
@@ -1885,16 +1882,10 @@ inline void record_tm_multicoin_entry_fill(
     int coin,
     int k,
     float fee,
-    float qty,
     float fill_price,
-    float mark_price,
-    float c_mult,
     bool short_side,
-    bool collect_coin_fill_counts,
-    thread float& hsl_equity_before_fills
+    bool collect_coin_fill_counts
 ) {
-    const bool coin_hsl_mode =
-        side.hsl.signal_mode == HSL_SIGNAL_COIN;
     hsl_before_fill(side.coin_hsl[coin], account.balance, fill_price, k);
     record_realized_net(
         -fee, account,
@@ -1903,13 +1894,6 @@ inline void record_tm_multicoin_entry_fill(
         float(k), true, !short_side
     );
     side.coin_realized_pnl[coin] -= fee;
-    if (coin_hsl_mode) {
-        advance_coin_hsl_equity_after_entry_fill(
-            hsl_equity_before_fills,
-            fee, qty, fill_price, mark_price,
-            c_mult, short_side
-        );
-    }
     if (collect_coin_fill_counts) {
         coin_fill_counts[candidate_index * coin_count + coin] += 1.0f;
     }
@@ -2052,7 +2036,6 @@ inline bool force_close_tm_multicoin_delisted_position(
     bool short_side,
     bool collect_coin_fill_counts,
     float market_order_slippage_fraction,
-    thread float& hsl_equity_before_close,
     thread HslState* opposite_hsl = nullptr,
     bool opposite_has_position = false
 ) {
@@ -2078,23 +2061,14 @@ inline bool force_close_tm_multicoin_delisted_position(
     );
     const float net_pnl = pnl
         - close_qty * close_price * c_mult * taker_fee_fraction;
-    const bool coin_hsl_mode =
-        side.hsl.signal_mode == HSL_SIGNAL_COIN;
     record_tm_multicoin_close_fill(
         side, account, fills, coin_fill_counts,
         candidate_index, coin_count, coin, k, pnl, net_pnl,
         close_qty, close_price, close_qty * close_price * c_mult * taker_fee_fraction,
-        0.0f, position_price, close, c_mult, short_side,
-        true, collect_coin_fill_counts, hsl_equity_before_close,
+        0.0f, position_price, short_side,
+        true, collect_coin_fill_counts,
         opposite_hsl, opposite_has_position, true
     );
-    if (!coin_hsl_mode) {
-        advance_coin_hsl_equity_after_close_fill(
-            hsl_equity_before_close,
-            net_pnl, close_qty, position_price, close,
-            c_mult, short_side
-        );
-    }
     side.psize[coin] = 0.0f;
     record_tm_multicoin_volume(fills, account, side, coin, k + 1, close_qty, close_price, account.balance, c_mult);
     finalize_tm_multicoin_close_position(side, fills, coin, k);
@@ -2117,8 +2091,7 @@ inline bool force_close_tm_multicoin_delisted_one_side(
     int coin_count,
     bool short_side,
     bool collect_coin_fill_counts,
-    float market_order_slippage_fraction,
-    thread float& hsl_equity_before_close
+    float market_order_slippage_fraction
 ) {
     bool any_close = false;
     for (int c = 0; c < coin_count; ++c) {
@@ -2128,8 +2101,7 @@ inline bool force_close_tm_multicoin_delisted_one_side(
             market_execution_ticks,
             side, account, fills, bars, coin_settings ORGANILLO_PASS, coin_fill_counts,
             candidate_index, k, coin_count, c, short_side,
-            collect_coin_fill_counts, market_order_slippage_fraction,
-            hsl_equity_before_close
+            collect_coin_fill_counts, market_order_slippage_fraction
         );
         if (closed) clear_tm_multicoin_coin_orders(side, c);
         any_close = any_close || closed;
@@ -2152,8 +2124,7 @@ inline bool force_close_tm_multicoin_delisted_fused(
     float interval_ms,
     int coin_count,
     bool collect_coin_fill_counts,
-    float market_order_slippage_fraction,
-    thread float& hsl_equity_before_close
+    float market_order_slippage_fraction
 ) {
     bool any_close = false;
     for (int c = 0; c < coin_count; ++c) {
@@ -2168,7 +2139,7 @@ inline bool force_close_tm_multicoin_delisted_fused(
             long_side, account, fills, bars, coin_settings ORGANILLO_PASS, coin_fill_counts,
             candidate_index, k, coin_count, c, false,
             collect_coin_fill_counts, market_order_slippage_fraction,
-            hsl_equity_before_close, &short_side.hsl, short_has_position
+            &short_side.hsl, short_has_position
         );
         bool long_has_position = false;
         for (int other_coin = 0; other_coin < coin_count; ++other_coin) {
@@ -2179,7 +2150,7 @@ inline bool force_close_tm_multicoin_delisted_fused(
             short_side, account, fills, bars, coin_settings ORGANILLO_PASS, coin_fill_counts,
             candidate_index, k, coin_count, c, true,
             collect_coin_fill_counts, market_order_slippage_fraction,
-            hsl_equity_before_close, &long_side.hsl, long_has_position
+            &long_side.hsl, long_has_position
         );
         if (long_closed || short_closed) {
             clear_tm_multicoin_coin_orders(long_side, c);
@@ -2216,7 +2187,6 @@ inline bool process_tm_multicoin_side_fills(
     float market_order_slippage_fraction,
     float market_order_near_touch_fraction,
     bool hsl_panic_market,
-    thread float& hsl_equity_before_fills,
     thread HslState* opposite_hsl = nullptr,
     bool opposite_has_position = false
 ) {
@@ -2472,7 +2442,7 @@ inline bool process_tm_multicoin_side_fills(
                 for (int trim_rank = 0; trim_rank < group_count; ++trim_rank) {
                     int wanted = reverse
                         ? group_count - trim_rank - 1 : trim_rank;
-                    recursive_grid_close_groups_after_reducer(grid_context, wanted, group);
+                    recursive_grid_close_groups_after_reducer(grid_context, wanted, group, false);
                     float trimmed_qty = fmin(group.qty, remaining_budget);
                     float group_min = min_entry_qty(
                         group.market ? close_gen_market_price[c] : group.price,
@@ -2527,7 +2497,7 @@ inline bool process_tm_multicoin_side_fills(
             remaining_budget = ordinary_budget;
             for (int rank = 0; rank < group_count; ++rank) {
                 int wanted = reverse ? group_count - rank - 1 : rank;
-                recursive_grid_close_groups_after_reducer(grid_context, wanted, group);
+                recursive_grid_close_groups_after_reducer(grid_context, wanted, group, false);
                 if (group.qty <= 0.0f) break;
                 float group_min = min_entry_qty(
                     group.market ? close_gen_market_price[c] : group.price,
@@ -2599,9 +2569,9 @@ inline bool process_tm_multicoin_side_fills(
                         int(b), C, c, k, pnl, net_pnl, qty,
                         fill_price, qty * fill_price * c_mult * reducer_fee_fraction,
                         fmax(round_step(psize[c] - qty, qty_step), 0.0f),
-                        pprice[c], close, c_mult, short_side,
+                        pprice[c], short_side,
                         false, collect_coin_fill_counts,
-                        hsl_equity_before_fills, opposite_hsl, opposite_has_position
+                        opposite_hsl, opposite_has_position
                     );
                     psize[c] = fmax(
                         round_step(psize[c] - qty, qty_step), 0.0f
@@ -2636,9 +2606,9 @@ inline bool process_tm_multicoin_side_fills(
                     int(b), C, c, k, grid_pnl, grid_net_pnl,
                     grid_qty, group_fill_price, grid_qty * group_fill_price * c_mult * group_fee_fraction,
                     fmax(round_step(psize[c] - grid_qty, qty_step), 0.0f),
-                    pprice[c], close, c_mult, short_side,
+                    pprice[c], short_side,
                     false, collect_coin_fill_counts,
-                    hsl_equity_before_fills, opposite_hsl, opposite_has_position
+                    opposite_hsl, opposite_has_position
                 );
                 psize[c] = fmax(
                     round_step(psize[c] - grid_qty, qty_step), 0.0f
@@ -2688,9 +2658,9 @@ inline bool process_tm_multicoin_side_fills(
                     int(b), C, c, k, pnl, net_pnl, qty,
                     price, qty * price * c_mult * fee_fraction,
                     fmax(round_step(psize[c] - qty, qty_step), 0.0f),
-                    pprice[c], close, c_mult, short_side,
+                    pprice[c], short_side,
                     is_hsl_panic, collect_coin_fill_counts,
-                    hsl_equity_before_fills, opposite_hsl, opposite_has_position
+                    opposite_hsl, opposite_has_position
                 );
                 psize[c] = fmax(
                     round_step(psize[c] - qty, qty_step), 0.0f
@@ -2788,10 +2758,8 @@ inline bool process_tm_multicoin_side_fills(
                         * (candidate.market ? taker_fee_fraction : maker_fee_fraction);
                     record_tm_multicoin_entry_fill(
                         side, account, fills, coin_fill_counts,
-                        int(b), C, c, k, fee, adjusted, fill_price,
-                        close, c_mult, short_side,
-                        collect_coin_fill_counts,
-                        hsl_equity_before_fills
+                        int(b), C, c, k, fee, fill_price, short_side,
+                        collect_coin_fill_counts
                     );
                     apply_tm_multicoin_entry_position(
                         side, fills, account, c, k, adjusted, fill_price,
@@ -2871,9 +2839,7 @@ inline bool process_tm_multicoin_side_fills(
                     * (candidate.market ? taker_fee_fraction : maker_fee_fraction);
                 record_tm_multicoin_entry_fill(
                     side, account, fills, coin_fill_counts,
-                    int(b), C, c, k, fee, adjusted, fill_price,
-                    close, c_mult, short_side, collect_coin_fill_counts,
-                    hsl_equity_before_fills
+                    int(b), C, c, k, fee, fill_price, short_side, collect_coin_fill_counts
                 );
                 apply_tm_multicoin_entry_position(
                     side, fills, account, c, k, adjusted, fill_price,
@@ -2913,9 +2879,7 @@ inline bool process_tm_multicoin_side_fills(
                 * (entry_market[c] ? taker_fee_fraction : maker_fee_fraction);
             record_tm_multicoin_entry_fill(
                 side, account, fills, coin_fill_counts,
-                int(b), C, c, k, fee, adjusted, fill_price,
-                close, c_mult, short_side, collect_coin_fill_counts,
-                hsl_equity_before_fills
+                int(b), C, c, k, fee, fill_price, short_side, collect_coin_fill_counts
             );
             apply_tm_multicoin_entry_position(
                 side, fills, account, c, k, adjusted, fill_price,
@@ -3236,7 +3200,8 @@ inline void update_tm_multicoin_side_indicators(
         }
         if (!valid) continue;
         update_adaptive_rms(side.adaptive[c], bars, k, first_valid, coin_count * 4, c * 4 + 2);
-        float log_range = log(high / low);
+        float log_range = side.alpha_1m_coin[c] > 0.0f || config.alpha_forager_log_range > 0.0f
+            ? log(high / low) : 0.0f;
 #if PASSIVBOT_UNSTUCK_EMA_ENABLED
         update_unstuck_ema_band(side.unstuck_ema[c], close);
 #endif
@@ -3492,6 +3457,7 @@ inline bool update_tm_multicoin_dual_side_hsl(
     if (long_config.coin_hsl_mode) {
         const bool long_active = long_effective_n_positions > 0;
         const bool short_active = short_effective_n_positions > 0;
+        if (long_active || short_active) hsl_completed_marks(*long_side.hsl.replay, k);
         for (int c = 0; c < coin_count; ++c) {
             int coin_offset = c * COIN_COLS;
             int bar_offset = (k * coin_count + c) * 4;
@@ -3535,11 +3501,9 @@ inline bool update_tm_multicoin_dual_side_hsl(
                     long_effective_n_positions, long_coin_overrides, c,
                     24, 25, long_config.allowance_fraction
                 );
-                update_coin_hsl(
-                    long_side.coin_hsl[c], account.balance,
-                    long_side.coin_realized_pnl[c], long_coin_unrealized,
-                    long_side.psize[c] > 0.0f,
-                    long_side.position_last_fill_k[c], k
+                observe_hsl_event(
+                    long_side.coin_hsl[c], account.balance, 0.0f, long_coin_unrealized,
+                    long_side.psize[c] > 0.0f, k + 1, false
                 );
             }
             if (short_active) {
@@ -3551,11 +3515,9 @@ inline bool update_tm_multicoin_dual_side_hsl(
                     short_effective_n_positions, short_coin_overrides, c,
                     24, 25, short_config.allowance_fraction
                 );
-                update_coin_hsl(
-                    short_side.coin_hsl[c], account.balance,
-                    short_side.coin_realized_pnl[c], short_coin_unrealized,
-                    short_side.psize[c] > 0.0f,
-                    short_side.position_last_fill_k[c], k
+                observe_hsl_event(
+                    short_side.coin_hsl[c], account.balance, 0.0f, short_coin_unrealized,
+                    short_side.psize[c] > 0.0f, k + 1, false
                 );
             }
         }
@@ -5300,7 +5262,13 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
 #if PASSIVBOT_CUDA_GLOBAL_REPLAY_SIDE_STATE
     device TrailingMartingaleMulticoinSideState& long_side = replay_states[b].common.side;
     device TrailingMartingaleMulticoinSideState& short_side = replay_states[b].short_side;
-    if (begin_k == 1) {
+    const bool init_side_state = begin_k == 1;
+#else
+    PASSIVBOT_GPU_SIDE_STATE(TrailingMartingaleMulticoinSideState, long_side, 0);
+    PASSIVBOT_GPU_SIDE_STATE(TrailingMartingaleMulticoinSideState, short_side, 1);
+    const bool init_side_state = begin_k <= 1;
+#endif
+    if (init_side_state) {
         init_trailing_martingale_multicoin_side_state(
             long_side, long_config, coin_settings ORGANILLO_PASS,
             long_coin_overrides, C
@@ -5310,18 +5278,6 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
             short_coin_overrides, C
         );
     }
-#else
-    PASSIVBOT_GPU_SIDE_STATE(TrailingMartingaleMulticoinSideState, long_side, 0);
-    PASSIVBOT_GPU_SIDE_STATE(TrailingMartingaleMulticoinSideState, short_side, 1);
-    init_trailing_martingale_multicoin_side_state(
-        long_side, long_config, coin_settings ORGANILLO_PASS,
-        long_coin_overrides, C
-    );
-    init_trailing_martingale_multicoin_side_state(
-        short_side, short_config, coin_settings ORGANILLO_PASS,
-        short_coin_overrides, C
-    );
-#endif
 
     const float starting_balance = run_settings[0];
     const float liquidation_floor = run_settings[1];
@@ -5449,17 +5405,6 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
                 short_config.n_positions, short_side.max_tradable_seen),
             short_coin_overrides, C, 24, 25, short_config.allowance_fraction
         );
-        float long_hsl_equity_before_fills = account.balance;
-        long_hsl_equity_before_fills =
-            accumulate_tm_multicoin_side_unrealized_pnl(
-                long_side, bars, coin_settings ORGANILLO_PASS, k, C, false,
-                long_hsl_equity_before_fills
-            );
-        long_hsl_equity_before_fills =
-            accumulate_tm_multicoin_side_unrealized_pnl(
-                short_side, bars, coin_settings ORGANILLO_PASS, k, C, true,
-                long_hsl_equity_before_fills
-            );
         bool long_fill = process_tm_multicoin_side_fills(
             market_execution_ticks,
             long_side, long_config, account, fills,
@@ -5471,20 +5416,9 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
             collect_coin_fill_counts, close_admission_enabled, market_orders_allowed,
             market_order_slippage_fraction,
             market_order_near_touch_fraction,
-            long_hsl_panic_market, long_hsl_equity_before_fills,
+            long_hsl_panic_market,
             &short_side.hsl, tm_multicoin_side_has_position(short_side, C)
         );
-        float short_hsl_equity_before_fills = account.balance;
-        short_hsl_equity_before_fills =
-            accumulate_tm_multicoin_side_unrealized_pnl(
-                long_side, bars, coin_settings ORGANILLO_PASS, k, C, false,
-                short_hsl_equity_before_fills
-            );
-        short_hsl_equity_before_fills =
-            accumulate_tm_multicoin_side_unrealized_pnl(
-                short_side, bars, coin_settings ORGANILLO_PASS, k, C, true,
-                short_hsl_equity_before_fills
-            );
         bool short_fill = process_tm_multicoin_side_fills(
             market_execution_ticks,
             short_side, short_config, account, fills,
@@ -5496,7 +5430,7 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
             collect_coin_fill_counts, close_admission_enabled, market_orders_allowed,
             market_order_slippage_fraction,
             market_order_near_touch_fraction,
-            short_hsl_panic_market, short_hsl_equity_before_fills,
+            short_hsl_panic_market,
             &long_side.hsl, tm_multicoin_side_has_position(long_side, C)
         );
         bool any_fill = long_fill || short_fill;
@@ -5765,17 +5699,6 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
         }
 #endif
 
-        float forced_delist_equity = account.balance;
-        forced_delist_equity =
-            accumulate_tm_multicoin_side_unrealized_pnl(
-                long_side, bars, coin_settings ORGANILLO_PASS, k, C, false,
-                forced_delist_equity
-            );
-        forced_delist_equity =
-            accumulate_tm_multicoin_side_unrealized_pnl(
-                short_side, bars, coin_settings ORGANILLO_PASS, k, C, true,
-                forced_delist_equity
-            );
         bool forced_delist_fill = false;
         if (alive && account.balance > 0.0f) {
             forced_delist_fill = force_close_tm_multicoin_delisted_fused(
@@ -5783,7 +5706,7 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
                 long_side, short_side, account, fills,
                 bars, coin_settings ORGANILLO_PASS, coin_fill_counts,
                 int(b), k, T, interval_ms, C, collect_coin_fill_counts,
-                market_order_slippage_fraction, forced_delist_equity
+                market_order_slippage_fraction
             );
         }
         any_fill = any_fill || forced_delist_fill;
@@ -6172,17 +6095,16 @@ inline void passivbot_trailing_martingale_multicoin_impl(
     const float allowance_fraction = config.allowance_fraction;
 #if PASSIVBOT_CUDA_GLOBAL_REPLAY_SIDE_STATE
     device TrailingMartingaleMulticoinSideState& side = replay_states[b].side;
-    if (begin_k == 1) {
+    const bool init_side_state = begin_k == 1;
+#else
+    PASSIVBOT_GPU_SIDE_STATE(TrailingMartingaleMulticoinSideState, side, 0);
+    const bool init_side_state = begin_k <= 1;
+#endif
+    if (init_side_state) {
         init_trailing_martingale_multicoin_side_state(
             side, config, coin_settings ORGANILLO_PASS, coin_overrides, C
         );
     }
-#else
-    PASSIVBOT_GPU_SIDE_STATE(TrailingMartingaleMulticoinSideState, side, 0);
-    init_trailing_martingale_multicoin_side_state(
-        side, config, coin_settings ORGANILLO_PASS, coin_overrides, C
-    );
-#endif
     thread HslState& hsl = side.hsl;
     const bool coin_hsl_mode = config.coin_hsl_mode;
     thread HslState* coin_hsl = side.coin_hsl;
@@ -6295,10 +6217,6 @@ inline void passivbot_trailing_martingale_multicoin_impl(
             start_day_minute, k, interval_ms
         );
 
-        float hsl_equity_before_fills =
-            accumulate_tm_multicoin_side_unrealized_pnl(
-                side, bars, coin_settings ORGANILLO_PASS, k, C, short_side, balance
-            );
         prepare_coin_hsl_budgets(
             side.coin_hsl, config.coin_hsl_mode, config.scale_hsl_budget,
             config.twel, wallet_exposure_denominator_n_positions(
@@ -6315,7 +6233,7 @@ inline void passivbot_trailing_martingale_multicoin_impl(
             collect_coin_fill_counts, close_admission_enabled, market_orders_allowed,
             market_order_slippage_fraction,
             market_order_near_touch_fraction,
-            hsl_panic_market, hsl_equity_before_fills
+            hsl_panic_market
         );
         update_tm_multicoin_side_indicators(
             side, config, bars, hour_log_ranges, coin_settings ORGANILLO_PASS, k, C, coin_overrides,
@@ -6382,6 +6300,7 @@ inline void passivbot_trailing_martingale_multicoin_impl(
                     balance, balance + hsl_unrealized, liquidation_floor,
                     hsl_report_at_fill_boundary))) {
             if (coin_hsl_mode) {
+                if (effective_n_positions > 0) hsl_completed_marks(factual_context, k);
                 for (int c = 0; c < C; ++c) {
                     if (!hsl_coin_scope_active(coin_hsl[c], effective_n_positions,
                             psize[c] != 0.0f)) continue;
@@ -6409,10 +6328,9 @@ inline void passivbot_trailing_martingale_multicoin_impl(
                         config.scale_hsl_budget, config.twel, effective_n_positions,
                         coin_overrides, c, 24, 25, config.allowance_fraction
                     );
-                    update_coin_hsl(
-                        coin_hsl[c], balance,
-                        coin_realized_pnl[c], coin_hsl_unrealized,
-                        psize[c] > 0.0f, position_last_fill_k[c], k
+                    observe_hsl_event(
+                        coin_hsl[c], balance, 0.0f, coin_hsl_unrealized,
+                        psize[c] > 0.0f, k + 1, false
                     );
                 }
             } else {
@@ -6509,18 +6427,13 @@ inline void passivbot_trailing_martingale_multicoin_impl(
         }
 #endif
 
-        float forced_delist_equity =
-            accumulate_tm_multicoin_side_unrealized_pnl(
-                side, bars, coin_settings ORGANILLO_PASS, k, C, short_side, balance
-            );
         bool forced_delist_fill = false;
         if (alive && balance > 0.0f) {
             forced_delist_fill = force_close_tm_multicoin_delisted_one_side(
                 market_execution_ticks,
                 side, account, fills, bars, coin_settings ORGANILLO_PASS,
                 coin_fill_counts, int(b), k, T, interval_ms, C, short_side,
-                collect_coin_fill_counts, market_order_slippage_fraction,
-                forced_delist_equity
+                collect_coin_fill_counts, market_order_slippage_fraction
             );
         }
         any_fill = any_fill || forced_delist_fill;

@@ -215,6 +215,8 @@ mod tests {
             for definition in [
                 "inline bool hsl_decay_policy(",
                 "inline bool hsl_decay_observe(",
+                "inline bool hsl_decay_observe_at(",
+                "inline bool accumulate_hsl_scope_pair(",
                 "inline bool hsl_decay_auto_allowance(",
                 "inline bool hsl_current_scope_facts(",
                 "inline void observe_hsl_event(",
@@ -585,7 +587,7 @@ mod tests {
             "const EmaMulticoinSideConfig config = load_ema_multicoin_side_config(params, po)"
         ));
         assert!(source.contains(
-            "init_ema_multicoin_side_state(\n        side, config, coin_settings, coin_overrides, C"
+            "init_ema_multicoin_side_state(\n            side, config, coin_settings, coin_overrides, C"
         ));
         assert!(source.contains(
             "update_ema_multicoin_side_indicators(\n            side, config, bars, hour_log_ranges,"
@@ -620,18 +622,8 @@ mod tests {
         assert!(source.contains("load_hsl(params, po, 30)"));
         assert!(source.contains("write_one_side_hsl_outputs("));
         assert!(source.contains("record_hsl_panic_fill("));
-        assert_eq!(
-            MPS_EMA_ANCHOR_MULTICOIN_BODY
-                .matches("advance_coin_hsl_equity_after_close_fill(")
-                .count(),
-            2
-        );
-        assert_eq!(
-            MPS_EMA_ANCHOR_MULTICOIN_BODY
-                .matches("advance_coin_hsl_equity_after_entry_fill(")
-                .count(),
-            1
-        );
+        assert!(!source.contains("hsl_equity_before_fills"));
+        assert!(!source.contains("forced_delist_equity"));
         assert!(source.contains("coin_hsl_entry_blocked_mask"));
         assert!(source.contains("market_execution ? taker_fee_fraction : maker_fee_fraction"));
         assert!(source.contains("const bool market_orders_allowed = run_settings[9] > 0.5f"));
@@ -805,7 +797,7 @@ mod tests {
         assert!(source.contains("picked_unstuck"));
         assert!(source.contains("const TrailingMartingaleMulticoinSideConfig config ="));
         assert!(source.contains(
-            "init_trailing_martingale_multicoin_side_state(\n        side, config, coin_settings, coin_overrides, C"
+            "init_trailing_martingale_multicoin_side_state(\n            side, config, coin_settings, coin_overrides, C"
         ));
         assert!(source.contains(
             "update_tm_multicoin_side_indicators(\n            side, config, bars, hour_log_ranges, coin_settings, k, C"
@@ -874,18 +866,8 @@ mod tests {
                 .count(),
             3
         );
-        assert_eq!(
-            MPS_TRAILING_MARTINGALE_MULTICOIN_BODY
-                .matches("advance_coin_hsl_equity_after_close_fill(")
-                .count(),
-            2
-        );
-        assert_eq!(
-            MPS_TRAILING_MARTINGALE_MULTICOIN_BODY
-                .matches("advance_coin_hsl_equity_after_entry_fill(")
-                .count(),
-            1
-        );
+        assert!(!source.contains("hsl_equity_before_fills"));
+        assert!(!source.contains("forced_delist_equity"));
         assert!(source.contains("coin_hsl_entry_blocked_mask"));
         assert!(source.contains("market_execution ? taker_fee_fraction : maker_fee_fraction"));
         assert!(source.contains("bool entry_market[MAX_COINS]"));

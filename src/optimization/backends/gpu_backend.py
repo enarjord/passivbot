@@ -91,6 +91,9 @@ class _Search:
         # Ephemeral candidate-owned CPU configs never enter checkpoints, result
         # caches or the service. Admission bounds their lifetime and count.
         self._record_configs = {}
+        # Ephemeral index -> effective_key map for the active screening cohort
+        # so promotion can retain only survivor rows. Never enters checkpoints.
+        self._screening_effective_keys = {}
         from optimize import individual_to_config
         self._reuse_record_configs = build_config_fn is individual_to_config
         from config_utils import new_config_cleaner
@@ -186,6 +189,9 @@ class _Search:
             session=self.session,
         )
         status = "interrupted"
+        if screening:
+            self._screening_effective_keys.clear()
+            self.session.begin_screening_retention()
         try:
             self._evaluate_population(datasets, diagnostics)
             status = "complete"
@@ -196,6 +202,9 @@ class _Search:
             try:
                 self.session.set_preparing(())
             finally:
+                if not screening or status != "complete":
+                    self.session.release_screening_rows()
+                    self._screening_effective_keys.clear()
                 diagnostics.finish(status)
 
     def _workers_for_window(self, pending_count):
@@ -340,6 +349,8 @@ class _Search:
                 with diagnostics.measure("prepare"):
                     self.session.admit(replace(plan, record_config=None, record_source=None, record_policy=None))
                 self._pending[candidate_id] = index
+                if screening:
+                    self._screening_effective_keys[index] = plan.effective_key
                 if self._reuse_record_configs and (plan.record_config is not None or type(plan.record_source) is _RecordEnvelope):
                     self._record_configs[candidate_id] = (plan.vector, plan.record_config, plan.record_source)
                 if initial or time.perf_counter() - started >= self._cadence.budget_seconds:
@@ -359,8 +370,9 @@ class _Search:
         population = self.state["population"]
         rejected = population[[index for index, individual in enumerate(population)
                                if getattr(individual, "prefilter_rejected", False)]]
-        partial = population[[index for index, individual in enumerate(population)
-                              if not getattr(individual, "prefilter_rejected", False)]]
+        partial_indices = [index for index, individual in enumerate(population)
+                           if not getattr(individual, "prefilter_rejected", False)]
+        partial = population[partial_indices]
         scores = [individual.screening_payload for individual in partial]
         count = screening_survivor_count(len(partial), self.screening_policy) if len(partial) else 0
         survivors = screening_survivor_indices(
@@ -368,11 +380,18 @@ class _Search:
             np.asarray([score["constraint_violation"] for score in scores]), count=count,
         ) if count else []
         promoted = partial[survivors]
+        survivor_keys = {
+            self._screening_effective_keys[partial_indices[int(index)]]
+            for index in survivors
+            if partial_indices[int(index)] in self._screening_effective_keys
+        }
+        self._screening_effective_keys.clear()
         for individual in promoted:
             del individual.screening_payload
         # Rejected partial observations never enter evolutionary survival. The
         # existing complete parent population remains available to pymoo.
         self.state.update(phase="generation", population=Population.merge(rejected, promoted))
+        self.session.retain_screening_rows(survivor_keys)
         self.checkpoint(force=True)
         logging.info("GPU scenario screening | candidates=%d full_suite=%d scenarios=%s",
                      len(population), len(promoted), self.screening_policy["scenarios"])
@@ -689,5 +708,7 @@ def run_backend(*, config, evaluator_for_pool, recorder, overrides_list,
             raise
         finally:
             search._record_configs.clear()
+            search._screening_effective_keys.clear()
+            session.release_screening_rows()
     logging.info("GPU native optimization complete.")
     return {"pool": None, "pool_terminated": False}

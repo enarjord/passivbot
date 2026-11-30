@@ -620,23 +620,24 @@ kernel void passivbot_tm_multicoin_close_fill_probe(
     short_side.pprice[0] = 90.0f;
     long_side.coin_hsl[0].red_active_now = true;
     short_side.hsl.red_active_now = true;
+    // Panic orders carry the nonzero HSL generation that created them.
+    long_side.close_hsl_origin[0] = 1u;
+    short_side.close_hsl_origin[0] = 1u;
     long_side.coin_realized_pnl[0] = 0.0f;
     short_side.coin_realized_pnl[0] = 0.0f;
     JointPortfolioAccount account = init_joint_portfolio_account(1000.0f);
     TrailingMartingaleMulticoinFillState fills =
         init_trailing_martingale_multicoin_fill_state();
-    float long_equity = 1000.0f;
-    float short_equity = 989.0f;
     coin_fill_counts[0] = 0.0f;
     record_tm_multicoin_close_fill(
         long_side, account, fills, coin_fill_counts,
         0, 1, 0, 10, -10.0f, -11.0f, 1.0f,
-        100.0f, 1.0f, 1.0f, 110.0f, 100.0f, 1.0f, false, true, true, long_equity
+        100.0f, 1.0f, 1.0f, 110.0f, false, true, true
     );
     record_tm_multicoin_close_fill(
         short_side, account, fills, coin_fill_counts,
         0, 1, 0, 11, -10.0f, -11.0f, 1.0f,
-        100.0f, 1.0f, 1.0f, 90.0f, 100.0f, 1.0f, true, true, true, short_equity
+        100.0f, 1.0f, 1.0f, 90.0f, true, true, true
     );
     output[0] = account.balance;
     output[1] = account.realized_pnl_total;
@@ -645,16 +646,14 @@ kernel void passivbot_tm_multicoin_close_fill_probe(
     output[4] = fills.fill_count;
     output[5] = fills.fill_count_entry;
     output[6] = fills.fill_count_long;
-    output[7] = long_equity;
-    output[8] = short_equity;
+    output[7] = long_side.coin_realized_pnl[0];
+    output[8] = short_side.coin_realized_pnl[0];
     output[9] = long_side.coin_realized_pnl[0];
-    output[10] = short_side.coin_realized_pnl[0];
-    output[11] = long_side.coin_realized_pnl[0];
-    output[12] = long_side.coin_hsl[0].panic_event_start_equity;
-    output[13] = long_side.coin_hsl[0].panic_event_loss;
-    output[14] = short_side.hsl.panic_event_start_equity;
-    output[15] = short_side.hsl.panic_event_loss;
-    output[16] = coin_fill_counts[0];
+    output[10] = long_side.coin_hsl[0].panic_event_start_equity;
+    output[11] = long_side.coin_hsl[0].panic_event_loss;
+    output[12] = short_side.hsl.panic_event_start_equity;
+    output[13] = short_side.hsl.panic_event_loss;
+    output[14] = coin_fill_counts[0];
 }
 """
 
@@ -679,7 +678,7 @@ kernel void passivbot_tm_multicoin_close_fill_probe(
         device=gpu_device(),
     )
     coin_fill_counts = torch.zeros(1, dtype=torch.float32, device=gpu_device())
-    output = torch.zeros(17, dtype=torch.float32, device=gpu_device())
+    output = torch.zeros(15, dtype=torch.float32, device=gpu_device())
     library = compile_shader(
         passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel,
         mps_coin_capacity=1, cuda_coin_capacity=1,
@@ -697,8 +696,6 @@ kernel void passivbot_tm_multicoin_close_fill_probe(
         2.0,
         0.0,
         1.0,
-        999.0,
-        989.0,
         -11.0,
         -11.0,
         -11.0,
@@ -733,18 +730,14 @@ kernel void passivbot_tm_multicoin_entry_fill_probe(
     JointPortfolioAccount account = init_joint_portfolio_account(1000.0f);
     TrailingMartingaleMulticoinFillState fills =
         init_trailing_martingale_multicoin_fill_state();
-    float long_equity = 1000.0f;
-    float short_equity = 990.0f;
     coin_fill_counts[0] = 0.0f;
     record_tm_multicoin_entry_fill(
         long_side, account, fills, coin_fill_counts,
-        0, 1, 0, 10, 10.0f, 1.0f,
-        110.0f, 100.0f, 1.0f, false, true, long_equity
+        0, 1, 0, 10, 10.0f, 110.0f, false, true
     );
     record_tm_multicoin_entry_fill(
         short_side, account, fills, coin_fill_counts,
-        0, 1, 0, 11, 10.0f, 1.0f,
-        90.0f, 100.0f, 1.0f, true, true, short_equity
+        0, 1, 0, 11, 10.0f, 90.0f, true, true
     );
     output[0] = account.balance;
     output[1] = account.realized_pnl_total;
@@ -753,12 +746,10 @@ kernel void passivbot_tm_multicoin_entry_fill_probe(
     output[4] = fills.fill_count;
     output[5] = fills.fill_count_entry;
     output[6] = fills.fill_count_long;
-    output[7] = long_equity;
-    output[8] = short_equity;
+    output[7] = long_side.coin_realized_pnl[0];
+    output[8] = short_side.coin_realized_pnl[0];
     output[9] = long_side.coin_realized_pnl[0];
-    output[10] = short_side.coin_realized_pnl[0];
-    output[11] = long_side.coin_realized_pnl[0];
-    output[12] = coin_fill_counts[0];
+    output[10] = coin_fill_counts[0];
 }
 """
 
@@ -783,7 +774,7 @@ kernel void passivbot_tm_multicoin_entry_fill_probe(
         device=gpu_device(),
     )
     coin_fill_counts = torch.zeros(1, dtype=torch.float32, device=gpu_device())
-    output = torch.zeros(13, dtype=torch.float32, device=gpu_device())
+    output = torch.zeros(11, dtype=torch.float32, device=gpu_device())
     library = compile_shader(
         passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel,
         mps_coin_capacity=1, cuda_coin_capacity=1,
@@ -801,8 +792,6 @@ kernel void passivbot_tm_multicoin_entry_fill_probe(
         2.0,
         2.0,
         1.0,
-        980.0,
-        990.0,
         -10.0,
         -10.0,
         -10.0,
@@ -985,8 +974,6 @@ kernel void passivbot_tm_multicoin_side_fill_pass_probe(
     TrailingMartingaleMulticoinFillState fills =
         init_trailing_martingale_multicoin_fill_state();
     coin_fill_counts[0] = 0.0f;
-    float long_equity = 1000.0f;
-    float short_equity = 1000.0f;
     bool long_entry = process_tm_multicoin_side_fills(
         market_execution_ticks,
         long_side, long_config, account, fills,
@@ -994,7 +981,7 @@ kernel void passivbot_tm_multicoin_side_fill_pass_probe(
         touch_min_qty_bits, touch_min_qty_relation,
         coin_settings, coin_overrides, coin_fill_counts,
         0, 1, 1, false, true, true, false,
-        false, 0.0f, 0.0f, false, long_equity
+        false, 0.0f, 0.0f, false
     );
     bool short_entry = process_tm_multicoin_side_fills(
         market_execution_ticks,
@@ -1003,14 +990,12 @@ kernel void passivbot_tm_multicoin_side_fill_pass_probe(
         touch_min_qty_bits, touch_min_qty_relation,
         coin_settings, coin_overrides, coin_fill_counts,
         0, 1, 1, true, true, true, false,
-        false, 0.0f, 0.0f, false, short_equity
+        false, 0.0f, 0.0f, false
     );
     long_side.close_qty[0] = 1.0f;
     short_side.close_qty[0] = 1.0f;
     long_side.close_tick[0] = 100;
     short_side.close_tick[0] = 100;
-    long_equity = 1000.0f;
-    short_equity = 1000.0f;
     bool long_close = process_tm_multicoin_side_fills(
         market_execution_ticks,
         long_side, long_config, account, fills,
@@ -1018,7 +1003,7 @@ kernel void passivbot_tm_multicoin_side_fill_pass_probe(
         touch_min_qty_bits, touch_min_qty_relation,
         coin_settings, coin_overrides, coin_fill_counts,
         0, 2, 1, false, true, true, false,
-        false, 0.0f, 0.0f, false, long_equity
+        false, 0.0f, 0.0f, false
     );
     bool short_close = process_tm_multicoin_side_fills(
         market_execution_ticks,
@@ -1027,7 +1012,7 @@ kernel void passivbot_tm_multicoin_side_fill_pass_probe(
         touch_min_qty_bits, touch_min_qty_relation,
         coin_settings, coin_overrides, coin_fill_counts,
         0, 2, 1, true, true, true, false,
-        false, 0.0f, 0.0f, false, short_equity
+        false, 0.0f, 0.0f, false
     );
     output[0] = long_entry && short_entry && long_close && short_close
         ? 1.0f : 0.0f;
@@ -1791,7 +1776,7 @@ kernel void passivbot_ema_multicoin_shared_fill_phase_probe(
         long_side, account, fills,
         bars, fill_ticks, coin_settings, coin_overrides,
         coin_fill_counts, 0, 1, 1, false, true,
-        false, 0.0f, false, 1000.0f
+        false, 0.0f, false
     );
     float balance_after_long = account.balance;
     bool short_filled = process_ema_multicoin_side_fills(
@@ -1799,7 +1784,7 @@ kernel void passivbot_ema_multicoin_shared_fill_phase_probe(
         short_side, account, fills,
         bars, fill_ticks, coin_settings, coin_overrides,
         coin_fill_counts, 0, 1, 1, true, true,
-        false, 0.0f, false, balance_after_long
+        false, 0.0f, false
     );
 
     output[0] = long_filled ? 1.0f : 0.0f;
@@ -8766,7 +8751,6 @@ kernel void passivbot_tm_multicoin_market_reducer_dust_probe(
     JointPortfolioAccount account = init_joint_portfolio_account(1000.0f);
     TrailingMartingaleMulticoinFillState fills =
         init_trailing_martingale_multicoin_fill_state();
-    float hsl_equity_before_fills = 1000.0f;
     process_tm_multicoin_side_fills(
         market_execution_ticks,
         side, config, account, fills,
@@ -8774,7 +8758,7 @@ kernel void passivbot_tm_multicoin_market_reducer_dust_probe(
         touch_min_qty_bits, touch_min_qty_relation,
         coin_settings, coin_overrides, coin_fill_counts,
         0, 1, 1, false, true, false, false,
-        true, 0.0f, 0.001f, false, hsl_equity_before_fills
+        true, 0.0f, 0.001f, false
     );
     output[0] = side.psize[0];
     output[1] = fills.fill_count;
