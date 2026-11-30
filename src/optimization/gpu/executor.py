@@ -69,6 +69,30 @@ class _Pending:
     future: Future
 
 
+_IMMUTABLE_SCALARS = frozenset((float, int, str, bool, bytes, type(None)))
+DEFAULT_MAX_CONSECUTIVE_DATASET_BATCHES = 8
+
+
+def _snapshot_dict(mapping: Mapping) -> dict:
+    """Copy flat scalar mappings cheaply and use one memo for other payloads."""
+    source_is_dict = type(mapping) is dict
+    source = mapping if source_is_dict else dict(mapping)
+    scalars = _IMMUTABLE_SCALARS
+    if scalars.issuperset(map(type, source.values())) and scalars.issuperset(
+        map(type, source.keys())
+    ):
+        return source.copy() if source_is_dict else source
+    return deepcopy(source)
+
+
+def _snapshot_metadata(metadata: Mapping | None):
+    if metadata is None:
+        return None
+    if type(metadata) is dict:
+        return _snapshot_dict(metadata)
+    return deepcopy(metadata)
+
+
 def _remove_dataset_count(counts: Counter[str], dataset_id: str) -> None:
     counts[dataset_id] -= 1
     if counts[dataset_id] == 0:
@@ -103,6 +127,7 @@ class GpuBacktestService:
         batch_policy=None,
         accumulate_after_preparation: bool = False,
         diagnostics: bool = False,
+        max_consecutive_dataset_batches: int = DEFAULT_MAX_CONSECUTIVE_DATASET_BATCHES,
     ):
         if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
@@ -110,6 +135,12 @@ class GpuBacktestService:
             raise ValueError("max_pending must be a positive integer")
         if max_batch_delay is not None and (not math.isfinite(max_batch_delay) or max_batch_delay < 0):
             raise ValueError("max_batch_delay must be finite and non-negative")
+        if (
+            isinstance(max_consecutive_dataset_batches, bool)
+            or not isinstance(max_consecutive_dataset_batches, int)
+            or max_consecutive_dataset_batches < 1
+        ):
+            raise ValueError("max_consecutive_dataset_batches must be a positive integer")
         if worker_context is not None and not callable(worker_context):
             raise TypeError("worker_context must be a resource-context factory")
         if batch_policy is not None and any(
@@ -119,6 +150,7 @@ class GpuBacktestService:
         self.batch_size = min(batch_size, max_pending)
         self.max_pending = max_pending
         self.max_batch_delay = None if max_batch_delay is None else float(max_batch_delay)
+        self.max_consecutive_dataset_batches = max_consecutive_dataset_batches
         self._coalescing = BatchCoalescer() if max_batch_delay is None else None
         self._accumulate_after_preparation = accumulate_after_preparation and self._coalescing is not None
         self._condition = Condition()
@@ -126,10 +158,14 @@ class GpuBacktestService:
         self._factories: dict[str, Callable[[], ContextManager[BatchReplay]]] = {}
         self._queue: deque[_Pending] = deque()
         self._outstanding: dict[str, _Pending] = {}
-        # Maintain demand under the admission lock. Queue order still owns
-        # dataset selection; claimed work is outstanding but no longer queued.
+        # Maintain demand under the admission lock. Bounded dataset locality
+        # prefers draining the currently active dataset up to the fairness cap
+        # before switching residency back to the oldest queued dataset.
         self._queued_by_dataset: Counter[str] = Counter()
         self._outstanding_by_dataset: Counter[str] = Counter()
+        self._last_dataset_id: str | None = None
+        self._consecutive_dataset_batches = 0
+        self._head_bypasses = 0
         self._closing = False
         self._failure: BaseException | None = None
         self._cleanup_failure: BaseException | None = None
@@ -239,7 +275,7 @@ class GpuBacktestService:
             raise TypeError("parameters must be a mapping")
         # Caller mutation after admission must not change a queued simulation.
         snapshot = BacktestRequest(
-            request.request_id, request.dataset_id, deepcopy(dict(request.parameters))
+            request.request_id, request.dataset_id, _snapshot_dict(request.parameters)
         )
         with self._condition:
             self._require_open()
@@ -282,8 +318,13 @@ class GpuBacktestService:
             raise RuntimeError("GPU backtest service is closed")
 
     def _remove_queued(self, entry: _Pending) -> None:
+        was_head = bool(self._queue) and self._queue[0] is entry
         self._queue.remove(entry)
         _remove_dataset_count(self._queued_by_dataset, entry.request.dataset_id)
+        if was_head and (
+            not self._queue or self._queue[0].request.dataset_id != entry.request.dataset_id
+        ):
+            self._head_bypasses = 0
 
     def _remove_outstanding(self, entry: _Pending) -> None:
         del self._outstanding[entry.request.request_id]
@@ -334,12 +375,36 @@ class GpuBacktestService:
                 batch.append(entry)
         self._queue = remaining_queue
 
-    def _await_batch(self, dataset_id, width, started, *, claimed=0):
-        """Wait under the admission condition for compatible requests or a deadline."""
+    def _oldest_full_dataset(self, exclude: str) -> str | None:
+        """Use queue order, since counts do not track the oldest remaining request."""
+        if len(self._queued_by_dataset) <= 1:
+            return None
+        ready = {
+            dataset_id
+            for dataset_id, count in self._queued_by_dataset.items()
+            if dataset_id != exclude and count >= self._batch_width(dataset_id)
+        }
+        if ready:
+            return next(
+                entry.request.dataset_id for entry in self._queue
+                if entry.request.dataset_id in ready
+            )
+        return None
+
+    def _await_batch(self, dataset_id, width, started, *, claimed=0) -> bool:
+        """Wait under the admission condition. Return false to reselect an unclaimed batch."""
         while not self._closing:
             compatible = self._queued_by_dataset[dataset_id]
-            if (claimed + compatible >= width or claimed + len(self._queue) >= self.max_pending
-                    or (compatible == 0 and claimed == 0)):
+            if claimed + compatible >= width or (compatible == 0 and claimed == 0):
+                break
+            if claimed == 0:
+                if self._head_is_forced():
+                    if dataset_id != self._queue[0].request.dataset_id:
+                        return False
+                elif (dataset_id == self._last_dataset_id
+                        and self._oldest_full_dataset(dataset_id) is not None):
+                    return False
+            if claimed + len(self._queue) >= self.max_pending:
                 break
             if self._coalescing is None:
                 until = started + self.max_batch_delay
@@ -357,23 +422,61 @@ class GpuBacktestService:
             if remaining <= 0:
                 break
             self._condition.wait(remaining)
+        return True
+
+    def _head_is_forced(self) -> bool:
+        return self._head_bypasses >= self.max_consecutive_dataset_batches
+
+    def _select_dataset(self) -> str:
+        """Prefer ready work over a partial resident batch, with bounded locality."""
+        oldest = self._queue[0].request.dataset_id
+        if self._head_is_forced():
+            return oldest
+        active = self._last_dataset_id
+        if len(self._queued_by_dataset) > 1 and active in self._queued_by_dataset:
+            if self._queued_by_dataset[active] < self._batch_width(active):
+                ready = self._oldest_full_dataset(active)
+                if ready is not None:
+                    return ready
+            if self._consecutive_dataset_batches < self.max_consecutive_dataset_batches:
+                return active
+        return oldest
+
+    def _record_dataset_dispatch(self, dataset_id: str, oldest: str) -> None:
+        # A residency switch does not give a bypassed head a fresh allowance.
+        if dataset_id == oldest or not self._queue:
+            self._head_bypasses = 0
+        else:
+            self._head_bypasses += 1
+        other_waiting = any(other != dataset_id for other in self._queued_by_dataset)
+        if dataset_id != self._last_dataset_id:
+            self._last_dataset_id = dataset_id
+            self._consecutive_dataset_batches = 1
+        elif other_waiting:
+            self._consecutive_dataset_batches += 1
+        else:
+            self._consecutive_dataset_batches = 1
 
     def _next_batch(self) -> tuple[list[_Pending], float]:
         with self._condition:
+            started = None
             while True:
                 while not self._queue:
+                    started = None
                     if self._closing:
                         return [], 0.0
                     self._condition.wait()
-                dataset_id = self._queue[0].request.dataset_id
+                if started is None:
+                    started = time.monotonic()
+                dataset_id = self._select_dataset()
                 width = self._batch_width(dataset_id)
-                started = time.monotonic()
-                # The oldest request chooses the dataset, so locality grouping can
-                # never starve another dataset behind newly arriving requests.
-                self._await_batch(dataset_id, width, started)
+                if not self._await_batch(dataset_id, width, started) or not self._queue:
+                    continue
+                oldest = self._queue[0].request.dataset_id
                 batch = []
                 self._claim_batch(dataset_id, width, batch)
                 if batch:
+                    self._record_dataset_dispatch(dataset_id, oldest)
                     self._diagnostic_duration("accumulation_seconds", started, time.monotonic)
                     return batch, started
 
@@ -415,7 +518,7 @@ class GpuBacktestService:
                     metrics[name] = number
             results.append(
                 BacktestResult(entry.request.request_id, entry.request.dataset_id, metrics, liquidated,
-                               deepcopy(metadata))
+                               _snapshot_metadata(metadata))
             )
         return results
 
@@ -461,7 +564,8 @@ class GpuBacktestService:
                 compilation = collect_compilation() if self._batch_policy is not None else nullcontext()
                 with compilation:
                     try:
-                        rows = replay.evaluate([dict(item.request.parameters) for item in batch])
+                        # Each queued request already owns an isolated dict snapshot.
+                        rows = replay.evaluate([item.request.parameters for item in batch])
                     finally:
                         del replay
                     # Validate the whole producer batch before releasing any success.
@@ -515,6 +619,7 @@ class GpuBacktestService:
             abandoned = list(self._queue)
             self._queue.clear()
             self._queued_by_dataset.clear()
+            self._head_bypasses = 0
             self._condition.notify_all()
         for entry in batch:
             if not entry.future.done():
@@ -536,6 +641,7 @@ class GpuBacktestService:
             if cancel_pending:
                 self._queue.clear()
                 self._queued_by_dataset.clear()
+                self._head_bypasses = 0
             self._condition.notify_all()
         # User callbacks run outside the service lock. These detached entries
         # cannot be claimed by the worker, and still need executor notification.

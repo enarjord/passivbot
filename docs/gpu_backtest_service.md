@@ -379,12 +379,21 @@ of how many execution variants are registered. Dispatch and device-memory ceilin
 independently.
 
 Request accumulation adapts independently of width in `conservative`, `refresh` and `max`. The
-service retains the last 32 within-active-work arrival gaps for each dataset, including
-gaps between CPU preparation bursts. A doubled 90th-percentile gap supplies the idle
-tail; successful replay duration supplies the total allowance, capped at 0.5 seconds.
-Scheduling learns from the first validated replay, including first-use setup cost;
-a new batch count does not restart that learning. Until completed timing and three
-gaps exist, the fixed 5 ms accumulation policy remains.
+service retains the last 32 within-active-work arrival gaps for each dataset alongside recent
+inter-burst pauses (`>= 5 ms`), so dense intra-burst submissions do not evict preparation-burst
+cadence. A doubled 90th-percentile gap supplies the idle tail, with a bounded active-stream jitter
+cushion (up to 5% of observed replay duration, capped at 50 ms; 25 ms while cold with ongoing
+arrivals) when multiple requests are actively streaming in; successful replay duration supplies the
+total allowance, capped at 0.5 seconds. Scheduling learns from the first validated replay,
+including first-use setup cost; a new batch count does not restart that learning. A fresh single
+request uses the ordinary 32-gap history with a 5 ms floor. Retained inter-burst pauses and the
+jitter cushion apply once multiple requests arrive. When multiple datasets are queued, the service
+prefers draining compatible queued work for the currently active dataset up to a consecutive-batch
+cap (default 8) while another dataset waits. The oldest ready full batch takes precedence over a
+partial active-dataset batch, including when it becomes ready during accumulation. The same cap
+limits how many dispatches may bypass the oldest queued dataset across residency switches. Once
+that dataset reaches the cap, it has priority even if another dataset has a full batch ready.
+Requests within each dataset retain their queue order.
 This is a bounded heuristic, not a guarantee of optimal scheduling for every workload.
 
 While the CPU producer can prepare more work, automatic accumulation can continue beyond
@@ -642,10 +651,10 @@ policy is distinct from capacity preventing trades. Metric observation never cha
 controller permission, order arithmetic or account sizing.
 
 Admission bounds queued plus running work. The oldest waiting request chooses the next
-dataset; compatible queued requests form a bounded microbatch in their original relative
-order. Other datasets retain their relative queue order, preventing starvation by newly
-arriving work. A full queue dispatches available compatible work without waiting for more
-admission. Each request receives an identified future rather than a generation-wide barrier.
+dataset subject to the batch-readiness and locality policy above. Compatible queued requests
+form a bounded microbatch in their original relative order. A full queue dispatches available
+compatible work without waiting for more admission. Each request receives an identified future
+rather than a generation-wide barrier.
 `close()` drains accepted work and joins the owner. `close(cancel_pending=True)` cancels
 queued work and waits for the running dispatch. An optional interrupt callback is checked
 by replay execution to stop at its safe boundaries. Device, preparation and interrupt

@@ -10,6 +10,11 @@ its own version heading. See [release status](docs/releases.md).
   performance cores and shared metadata, narrowing the startup window only when no parallel
   pool fits and guarding growth beyond that window when the pool cannot fit at the ceiling.
   Batch Metal dataset upload waits into staging windows of up to 64 MiB.
+- Improve GPU backtest executor throughput with bounded active-dataset locality that gives ready
+  full batches precedence over partial resident batches within a cross-switch bypass cap,
+  active-stream coalescing that absorbs brief host jitter while preserving the ordinary
+  arrival-gap tail for fresh single requests, and fast flat-scalar
+  snapshots that preserve aliases and cycles when copying nested request or result data.
 - Reduce Metal and CUDA replay memory for EMA Anchor and Trailing Martingale with smaller
   coin capacity buckets and compact state for aggregate or disabled equity hard stops.
   Specialize single-side Metal replays and omit EMA Anchor coin override lookups when all
