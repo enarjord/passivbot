@@ -382,11 +382,14 @@ def _analyze_effective_hsl_policies(
     extra_enablement=None,
     extra_policies=None,
     override_policies=None,
+    default_signal_mode=None,
     legacy_default_threshold=False,
     revised_hsl_engine=False,
 ):
     """Resolve effective (enabled, restart_after_red_policy) in every runtime context."""
     root_en, root_pol, root_coins, _, root_mode = _extract_hsl_layer(config, skip_downstream=True)
+    if root_mode is None and isinstance(default_signal_mode, str):
+        root_mode = default_signal_mode.strip().lower()
     for key, values in (extra_enablement or {}).items():
         if key[-2:] == ("hsl", "enabled"):
             block = key[:-1]
@@ -547,6 +550,7 @@ def migrate_v8_to_v9(
     _revised_hsl_engine=None,
     _coin_policy_facts=None,
     _overriding_policy_facts=None,
+    _hsl_signal_mode=None,
     best_effort=False,
     _guess_log_prefix="",
     base_config_path="",
@@ -692,6 +696,7 @@ def migrate_v8_to_v9(
         extra_enablement=_null_policy_enablement,
         extra_policies=_coin_policy_facts,
         override_policies=_overriding_policy_facts,
+        default_signal_mode=_hsl_signal_mode,
         legacy_default_threshold=legacy_default_threshold,
         revised_hsl_engine=revised_hsl_engine,
     )

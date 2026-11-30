@@ -427,7 +427,10 @@ def test_revised_hsl_engine_uses_v86_restart_semantics(version, best_effort, tmp
         with pytest.raises(ValueError, match="no v9 policy equivalent"):
             migrate(invalid, acknowledge_never_removal=True, **kwargs)
 
-    # Unified revised-engine config with explicit bot.hsl "always" ignores dormant side HSL omissions.
+    # Unified revised-engine config with explicit bot.hsl "always" ignores dormant side HSL omissions,
+    # even when a strategy-only referenced coin file is present.
+    unified_coin_file = tmp_path / f"unified_strat_{version}_{best_effort}.json"
+    unified_coin_file.write_text(json.dumps({"bot": {"long": {"wallet_exposure_limit": 0.4}}}))
     unified_revised = sparse(version)
     unified_revised["live"].update(hsl_engine="revised", hsl_signal_mode="unified")
     unified_revised["bot"]["hsl"] = {
@@ -436,7 +439,10 @@ def test_revised_hsl_engine_uses_v86_restart_semantics(version, best_effort, tmp
         "restart_after_red_policy": "always",
     }
     unified_revised["bot"]["long"]["hsl"] = {"enabled": True}
-    assert migrate(unified_revised, **kwargs).config["bot"]["portfolio"]["risk"]["hsl"]["enabled"] is True
+    unified_revised["coin_overrides"] = {"AAA": {"override_config_path": unified_coin_file.name}}
+    assert migrate(
+        unified_revised, base_config_path=str(tmp_path / "src.json"), **kwargs
+    ).config["bot"]["portfolio"]["risk"]["hsl"]["enabled"] is True
 
     # Nested-dict scenario enabling revised HSL inherits root "always" cleanly.
     nested_revised = sparse(version)
