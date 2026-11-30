@@ -32,8 +32,22 @@ constant int HSL_SIGNAL_UNIFIED = 0;
 constant int HSL_SIGNAL_PSIDE = 1;
 constant int HSL_SIGNAL_COIN = 2;
 
-// V9 retains current causal position/mark facts only. History replay belongs
-// exclusively to live bootstrap/repair, never to an ordinary GPU observation.
+// Raw shader consumers default to the general controller layout.
+#ifndef PASSIVBOT_HSL_DISABLED
+#define PASSIVBOT_HSL_DISABLED 0
+#endif
+#ifndef PASSIVBOT_HSL_COIN_SCOPES
+#define PASSIVBOT_HSL_COIN_SCOPES (!PASSIVBOT_HSL_DISABLED)
+#endif
+
+// Only the current causal position and mark are needed for aggregate scopes.
+struct HslCoinRisk {
+    float risk_size;
+    float risk_basis;
+    float risk_mark;
+    float risk_multiplier;
+};
+
 struct HslReplayContext;
 struct HslState {
     HslDecayPolicy decay_policy;
@@ -84,8 +98,14 @@ struct HslState {
     float panic_loss_drawdown_count;
 };
 
+#if PASSIVBOT_HSL_COIN_SCOPES
+typedef HslState HslReplayCoin;
+#else
+typedef HslCoinRisk HslReplayCoin;
+#endif
+
 struct HslReplayContext {
-    thread HslState* coins[2];
+    thread HslReplayCoin* coins[2];
     thread HslState* aggregates[2];
     bool short_side[2];
     int side_count;
@@ -109,14 +129,16 @@ inline HslReplayContext hsl_replay_context(
 
 inline void attach_hsl_replay_side(
     thread HslReplayContext& context, thread HslState& aggregate,
-    thread HslState* coins, int side, bool short_side
+    thread HslReplayCoin* coins, int side, bool short_side
 ) {
     context.coins[side] = coins; context.aggregates[side] = &aggregate;
     context.short_side[side] = short_side;
     context.side_count = max(context.side_count, side + 1);
     aggregate.replay = &context; aggregate.replay_side = side; aggregate.replay_coin = -1;
     for (int c = 0; c < context.coin_count; ++c) {
+#if PASSIVBOT_HSL_COIN_SCOPES
         coins[c].replay = &context; coins[c].replay_side = side; coins[c].replay_coin = c;
+#endif
         coins[c].risk_multiplier = context.settings[c * context.coin_columns + 4];
     }
 }
@@ -140,14 +162,16 @@ inline void bind_hsl_multicoin_hsl(
     bool initialize, bool owner, int fact_capacity = 0
 ) {
     bind_hsl(aggregate, trees, rows, scope_base, 0, 0, 0, initialize, owner);
+#if PASSIVBOT_HSL_COIN_SCOPES
     for (int c = 0; c < coin_count; ++c)
         bind_hsl(coins[c], trees, rows, scope_base + 1 + c, 0, 0, 0, initialize, true);
+#endif
 }
 
 inline bool valid_hsl_multicoin_hsl(
     thread HslState& aggregate, thread HslState* coins, int coin_count
 ) {
-    if (aggregate.signal_mode != HSL_SIGNAL_COIN)
+    if (!PASSIVBOT_HSL_COIN_SCOPES || aggregate.signal_mode != HSL_SIGNAL_COIN)
         return !aggregate.enabled || aggregate.hsl_valid;
     for (int c = 0; c < coin_count; ++c)
         if (coins[c].enabled && !coins[c].hsl_valid) return false;
@@ -263,7 +287,7 @@ inline void hsl_completed_marks(thread HslReplayContext& context, int bar) {
 }
 
 inline bool accumulate_hsl_scope_pair(
-    thread const HslState& pair, bool short_side, thread float& upnl, thread bool& exposed
+    thread const HslReplayCoin& pair, bool short_side, thread float& upnl, thread bool& exposed
 ) {
     if (pair.risk_size == 0.0f) return true;
     if (!isfinite(pair.risk_size) || pair.risk_size < 0.0f
@@ -326,6 +350,7 @@ inline void hsl_observe_fill_context(
             if (s != owner) mirror_hsl(*context.aggregates[owner], *context.aggregates[s]);
     } else {
         for (int s = 0; s < context.side_count; ++s) {
+#if PASSIVBOT_HSL_COIN_SCOPES
             if (mode == HSL_SIGNAL_COIN) {
                 // Every fill changes the shared balance and therefore every
                 // coin's current budget. Only the traded pair consumes its
@@ -336,54 +361,63 @@ inline void hsl_observe_fill_context(
                         hsl_observe_current_scope(controller, context, s, c,
                             balance, s == fill_side && c == coin ? net : 0.0f, minute);
                 }
-            } else {
-                thread HslState& controller = *context.aggregates[s];
-                if (controller.enabled && controller.hsl_valid)
-                    hsl_observe_current_scope(controller, context, s, -1,
-                        balance, s == fill_side ? net : 0.0f, minute);
+                continue;
             }
+#endif
+            thread HslState& controller = *context.aggregates[s];
+            if (controller.enabled && controller.hsl_valid)
+                hsl_observe_current_scope(controller, context, s, -1,
+                    balance, s == fill_side ? net : 0.0f, minute);
         }
     }
 }
 
+// Production passes its side controller and coin index. A bound coin
+// controller also carries its own index for callers observing a single pair.
 inline void hsl_before_fill(
-    thread HslState& pair, float balance, float fill_price, int minute
+    thread HslState& state, float balance, float fill_price, int minute, int coin = -1
 ) {
-    if (pair.replay == nullptr) return;
-    thread HslReplayContext& context = *pair.replay;
-    hsl_causal_mark(context, pair.replay_coin, fill_price);
-    hsl_observe_fill_context(context, pair.replay_side, pair.replay_coin,
-        balance, 0.0f, minute);
+    if (state.replay == nullptr) return;
+    thread HslReplayContext& context = *state.replay;
+    const int coin_index = coin < 0 ? state.replay_coin : coin;
+    hsl_causal_mark(context, coin_index, fill_price);
+    hsl_observe_fill_context(context, state.replay_side, coin_index, balance, 0.0f, minute);
 }
 
 inline void hsl_after_fill(
-    thread HslState& pair, float balance, float net, float size_after,
-    float basis_after, float fill_price, int minute
+    thread HslState& state, float balance, float net, float size_after,
+    float basis_after, float fill_price, int minute, int coin = -1
 ) {
-    if (pair.replay == nullptr) return;
+    if (state.replay == nullptr) return;
+    thread HslReplayContext& context = *state.replay;
+    const int coin_index = coin < 0 ? state.replay_coin : coin;
+    thread HslReplayCoin& pair = context.coins[state.replay_side][coin_index];
     pair.risk_size = size_after;
     pair.risk_basis = size_after == 0.0f ? 0.0f : basis_after;
-    hsl_observe_fill_context(*pair.replay, pair.replay_side, pair.replay_coin,
-        balance, net, minute);
+    hsl_observe_fill_context(context, state.replay_side, coin_index, balance, net, minute);
 }
 
 // A preceding fill can change permission within the same candle. Match the CPU
 // check before each outstanding entry, including each recursive entry rung.
 // The entry's own pre-fill mark is consumed only after this admission check.
-inline bool hsl_entry_allowed(thread HslState& pair) {
-    if (pair.replay == nullptr) return true;
-    thread HslReplayContext& context = *pair.replay;
-    thread const HslState& controller = context.aggregates[0]->signal_mode == HSL_SIGNAL_COIN
-        ? pair : *context.aggregates[pair.replay_side];
-    return !controller.enabled || (controller.hsl_valid && controller.hsl.action == 0);
+inline bool hsl_entry_allowed(thread HslState& aggregate, int coin) {
+    if (aggregate.replay == nullptr) return true;
+#if PASSIVBOT_HSL_COIN_SCOPES
+    thread HslReplayContext& context = *aggregate.replay;
+    if (context.aggregates[0]->signal_mode == HSL_SIGNAL_COIN) {
+        thread const HslState& controller = context.coins[aggregate.replay_side][coin];
+        return !controller.enabled || (controller.hsl_valid && controller.hsl.action == 0);
+    }
+#endif
+    return !aggregate.enabled || (aggregate.hsl_valid && aggregate.hsl.action == 0);
 }
 
 inline uint hsl_panic_order_origin(
-    thread const HslState& aggregate, thread const HslState& coin
+    thread const HslState& aggregate, thread const HslState* coins, int coin
 ) {
     // Unified views mirror their actual owner's generation, not its counters.
-    return aggregate.signal_mode == HSL_SIGNAL_COIN
-        ? coin.panic_generation : aggregate.panic_generation;
+    return PASSIVBOT_HSL_COIN_SCOPES && aggregate.signal_mode == HSL_SIGNAL_COIN
+        ? coins[coin].panic_generation : aggregate.panic_generation;
 }
 
 inline void observe_hsl(
@@ -421,7 +455,7 @@ inline int record_multicoin_hsl_report(
     thread HslState& aggregate, thread HslState* coins, int coin_count,
     int effective_n_positions
 ) {
-    if (aggregate.signal_mode != HSL_SIGNAL_COIN)
+    if (!PASSIVBOT_HSL_COIN_SCOPES || aggregate.signal_mode != HSL_SIGNAL_COIN)
         return aggregate.enabled ? hsl_report_tier(aggregate) : -1;
     if (effective_n_positions <= 0) return -1;
     bool enabled = false;
@@ -712,7 +746,7 @@ inline HslFillTimeReport observed_multicoin_hsl_fill_time(
 ) {
     HslFillTimeReport result;
     result.tier = -1; result.observed = false;
-    if (aggregate.signal_mode == HSL_SIGNAL_COIN) {
+    if (PASSIVBOT_HSL_COIN_SCOPES && aggregate.signal_mode == HSL_SIGNAL_COIN) {
         if (effective_n_positions > 0) {
             for (int c = 0; c < coin_count; ++c) {
                 if (!coins[c].enabled) continue;
