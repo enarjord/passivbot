@@ -450,8 +450,9 @@ def run_backend(*, config, evaluator_for_pool, recorder, overrides_list,
         else:
             device = gpu_device()
         if device == "cuda":
-            import torch as _torch
+            import sys as _sys
 
+            _torch = _sys.modules.get("torch")
             candidate_limit = (
                 max_candidate_widths(device)[1]
                 if getattr(getattr(_torch, "version", None), "hip", None)
