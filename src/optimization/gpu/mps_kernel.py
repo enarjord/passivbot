@@ -73,6 +73,7 @@ from optimization.gpu.model import (
 MPS_MULTICOIN_DAILY_COLS = 9
 MPS_MULTICOIN_SCALAR_COLS = 62
 MPS_MULTICOIN_FUSED_SCALAR_COLS = 67
+_MULTICOIN_CAPACITY_BUCKETS = (1, 2, 4, 8, 12, 16, 20, 24, 32, 40, 48, 64)
 _HSL_DISABLED_DEFINE = "#define PASSIVBOT_HSL_DISABLED 1\n"
 _FIXED_WEL_DENOMINATOR_DEFINE = "#define PASSIVBOT_DYNAMIC_WEL_BY_TRADABILITY 0\n"
 _TM_LOSS_GATE_DISABLED_DEFINE = "#define PASSIVBOT_TM_LOSS_GATE_DISABLED 1\n"
@@ -139,6 +140,14 @@ def _with_hsl_disabled(source: str, disabled: bool) -> str:
     return _HSL_DISABLED_DEFINE + source
 
 
+
+
+def _with_hsl_layout(source: str, *, disabled: bool, coin_scopes: bool) -> str:
+    if disabled:
+        return _with_hsl_disabled(source, True)
+    if not coin_scopes:
+        return "#define PASSIVBOT_HSL_COIN_SCOPES 0\n" + source
+    return source
 
 
 def _with_dynamic_wel_by_tradability(source: str, enabled: bool) -> str:
@@ -765,6 +774,8 @@ def _ema_anchor_multicoin_shader_library(
     cuda_tick_windows: bool = False,
     compact_hourly_ranges: bool = False,
     cuda_global_replay_side_state: bool = False,
+    coin_overrides_absent: bool = False,
+    hsl_coin_scopes: bool = True,
 ):
     device = gpu_device(torch)
     if cuda_tick_windows and (device != "cuda" or not temporal_chunking):
@@ -780,6 +791,7 @@ def _ema_anchor_multicoin_shader_library(
 
     source = passivbot_rust.mps_ema_anchor_multicoin_source_py()
     source = (
+        f"#define PASSIVBOT_COIN_OVERRIDES_ABSENT {int(coin_overrides_absent)}\n"
         f"#define PASSIVBOT_HSL_NATIVE_CACHE_ENABLED {int(bool(hsl_native_cache_capacity))}\n"
         f"#define PASSIVBOT_HSL_NATIVE_CACHE_CAPACITY {hsl_native_cache_capacity}\n"
         f"#define PASSIVBOT_EXPOSURE_RMS_ENABLED {int(exposure_rms_enabled)}\n"
@@ -794,9 +806,7 @@ def _ema_anchor_multicoin_shader_library(
         source = "#define PASSIVBOT_EMA_MULTICOIN_CHUNKED 1\n" + source
     if cuda_global_replay_side_state:
         source = _with_cuda_global_replay_side_state(source)
-    # Keep diagnostics for forced delist panic-loss parity even when the HSL
-    # controllers and their per-candle scans are compiled away.
-    source = _with_hsl_disabled(source, hsl_disabled)
+    source = _with_hsl_layout(source, disabled=hsl_disabled, coin_scopes=hsl_coin_scopes)
     if organillo_enabled:
         source = "#define PASSIVBOT_ORGANILLO 1\n" + source
     source = _with_dynamic_wel_by_tradability(source, dynamic_wel_by_tradability)
@@ -851,6 +861,8 @@ def _trailing_martingale_multicoin_shader_library(
     core_metric_mask: int = 0,
     core_ew_half_life_days: float = 180.0,
     cuda_global_replay_side_state: bool = False,
+    hsl_disabled: bool = False,
+    hsl_coin_scopes: bool = True,
 ):
     device = gpu_device(torch)
     if metal_tick_windows and (device not in {"mps", "cuda"} or not temporal_chunking):
@@ -878,6 +890,7 @@ def _trailing_martingale_multicoin_shader_library(
     source = _with_unstuck_ema(source, unstuck_ema_enabled)
     source = _with_unstuck(source, unstuck_enabled)
     source = _with_multicoin_side(source, side)
+    source = _with_hsl_layout(source, disabled=hsl_disabled, coin_scopes=hsl_coin_scopes)
     if organillo_enabled:
         source = "#define PASSIVBOT_ORGANILLO 1\n" + source
     source = _with_dynamic_wel_by_tradability(source, dynamic_wel_by_tradability)
@@ -1198,12 +1211,40 @@ class _MulticoinReplayRunner:
     mps_max_scratch_policy = False
     _validate_hsl_params = _validate_hsl_params
 
+    hsl_disabled_specialization = True
+    hsl_coin_scope_specialization = True
+
+    def _has_only_aggregate_hsl_scopes(self, matrix):
+        width = len(self.parameter_keys)
+        mode = self.parameter_keys.index("hsl_signal_mode")
+        return np.isin(matrix[:, mode::width], [0, 1]).all()
+
+    def _use_hsl_coin_scopes(self, matrix):
+        return (
+            not self.hsl_coin_scope_specialization
+            or bool(getattr(self, "hsl_fact_capacity", 0))
+            or not self._has_only_aggregate_hsl_scopes(matrix)
+        )
+
     def _use_disabled_hsl_specialization(self, matrix):
-        return False
+        # Keep coin topology even for disabled controllers. Coin overrides can
+        # enable a scope and its forced-delist reporting remains coin-scoped.
+        width = len(self.parameter_keys)
+        enabled = self.parameter_keys.index("hsl_enabled")
+        return bool(
+            self.hsl_disabled_specialization
+            and not self.coin_hsl_may_enable
+            and not getattr(self, "hsl_fact_capacity", 0)
+            and np.all(matrix[:, enabled::width] <= 0.5)
+            and self._has_only_aggregate_hsl_scopes(matrix)
+        )
 
     def _compiled_side(self):
-        # Preserve the existing Metal path until its runtime is validated.
-        if self.replay_sides == 1 and self.side_specialization and self.bars.device.type == "cuda":
+        if (
+            self.replay_sides == 1
+            and self.side_specialization
+            and self.bars.device.type in {"mps", "cuda"}
+        ):
             return self.side
         return None
 
@@ -1312,19 +1353,16 @@ class _MulticoinReplayRunner:
         self.bars = data["bars"]
         self.cuda_coin_capacity = None
         self.mps_coin_capacity = None
-        if (
-            self.hsl_capacity
-            and self.bars.device.type == "mps"
-            and (self.specialize_metal_coin_capacity or self.native_factual_hsl)
-        ):
+        device_type = self.bars.device.type
+        if device_type in {"mps", "cuda"}:
             if not 1 <= self.n_coins <= MPS_MULTICOIN_MAX_COINS:
-                raise ValueError("Metal coin count exceeds the multicoin shader limit")
-            self.mps_coin_capacity = 1 << (self.n_coins - 1).bit_length()
-        if self.bars.device.type == "cuda":
-            if not 1 <= self.n_coins <= MPS_MULTICOIN_MAX_COINS:
-                raise ValueError("CUDA coin count exceeds the multicoin shader limit")
-            # Bound CUDA private arrays while sharing compiled variants within buckets.
-            self.cuda_coin_capacity = 1 << (self.n_coins - 1).bit_length()
+                backend = "Metal" if device_type == "mps" else "CUDA"
+                raise ValueError(f"{backend} coin count exceeds the multicoin shader limit")
+            capacity = next(bucket for bucket in _MULTICOIN_CAPACITY_BUCKETS if bucket >= self.n_coins)
+            if device_type == "cuda":
+                self.cuda_coin_capacity = capacity
+            elif self.specialize_metal_coin_capacity or self.native_factual_hsl:
+                self.mps_coin_capacity = capacity
         self.fill_ticks = data["fill_ticks"]
         self.touch_ticks = data["touch_ticks"]
         self.touch_nearest_ticks = data["touch_nearest_ticks"]
@@ -2164,6 +2202,9 @@ class _MulticoinReplayRunner:
         # additionally carries private decimal operands after each side block.
         policy_matrix = np.asarray(params, dtype=np.float32)
         self.dispatch_hsl_disabled = self._use_disabled_hsl_specialization(policy_matrix)
+        self.dispatch_hsl_coin_scopes = (
+            not self.dispatch_hsl_disabled and self._use_hsl_coin_scopes(policy_matrix)
+        )
         from config.gpu import require_gpu_close_sizing_support
 
         self.dispatch_unstuck_enabled = unstuck_required(
@@ -2418,20 +2459,6 @@ class MpsEmaAnchorMulticoinRunner(_MulticoinReplayRunner):
             library, kernel_args, end_step_summary, batch_size=batch_size, scalars=scalars,
         )
 
-    def _use_disabled_hsl_specialization(self, matrix):
-        if getattr(self, "hsl_fact_capacity", 0):
-            return False
-        # Coin-mode forced delists still report per-coin panic segments when
-        # HSL is disabled. The compact layout preserves only aggregate state.
-        # Fused and TM kernels do not implement this one-side EMA layout.
-        keys = EMA_ANCHOR_MULTICOIN_PARAM_KEYS
-        return bool(
-            getattr(self, "hsl_disabled_specialization", True)
-            and not self.coin_hsl_may_enable
-            and np.all(matrix[:, keys.index("hsl_enabled")] <= 0.5)
-            and np.isin(matrix[:, keys.index("hsl_signal_mode")], [0, 1]).all()
-        )
-
     def _library_cache_call(self):
         return _ema_anchor_multicoin_shader_library, (
             self.dynamic_wel_by_tradability,
@@ -2453,6 +2480,8 @@ class MpsEmaAnchorMulticoinRunner(_MulticoinReplayRunner):
             bool(getattr(self, "_streamed_tick_paths", {})),
             bool(getattr(self, "compact_hourly_ranges", False)),
             self.cuda_global_replay_side_state,
+            getattr(self, "coin_overrides_absent", False),
+            getattr(self, "dispatch_hsl_coin_scopes", True),
         )
 
 
@@ -2463,10 +2492,6 @@ class MpsEmaAnchorMulticoinFusedRunner(MpsEmaAnchorMulticoinRunner):
     replay_sides = 2
     replay_kernel_name = "passivbot_ema_anchor_multicoin_fused"
     replay_state_size_kernel_name = "passivbot_ema_multicoin_fused_replay_state_bytes"
-    # The compact disabled-HSL layout specializes the one-side kernel. Keep
-    # the fused dual-side kernel on its full state layout until every fused
-    # HSL access has its own compile-time specialization.
-    hsl_disabled_specialization = False
 
     def __init__(
         self,
@@ -2554,6 +2579,9 @@ class MpsEmaAnchorMulticoinFusedRunner(MpsEmaAnchorMulticoinRunner):
         ]].copy(),)
         unstuck_start = EMA_ANCHOR_COIN_OVERRIDE_UNSTUCK_START_COLUMN
         self._unstuck_ema_overrides += (short_coin_overrides[:, [unstuck_start, unstuck_start + 1]].copy(),)
+        self.coin_overrides_absent = (
+            self.coin_overrides_absent and not bool(np.isfinite(short_coin_overrides).any())
+        )
         self.short_coin_overrides = torch.as_tensor(
             self._prepare_coin_overrides(short_coin_overrides), device=gpu_device()
         )
@@ -2802,6 +2830,8 @@ class MpsTrailingMartingaleMulticoinRunner(_MulticoinReplayRunner):
             bool(getattr(self, "compact_hourly_ranges", False)),
             self.core_metric_mask, self.core_ew_half_life_days,
             self.cuda_global_replay_side_state,
+            getattr(self, "dispatch_hsl_disabled", False),
+            getattr(self, "dispatch_hsl_coin_scopes", True),
         )
         return _trailing_martingale_multicoin_shader_library, args
 

@@ -10,6 +10,10 @@ its own version heading. See [release status](docs/releases.md).
   active-stream coalescing that absorbs brief host jitter while preserving the ordinary
   arrival-gap tail for fresh single requests, and fast flat-scalar
   snapshots that preserve aliases and cycles when copying nested request or result data.
+- Reduce Metal and CUDA replay memory for EMA Anchor and Trailing Martingale with smaller
+  coin capacity buckets and compact state for aggregate or disabled equity hard stops.
+  Specialize single-side Metal replays and omit EMA Anchor coin override lookups when all
+  overrides are absent.
 - Reduce GPU optimizer replay overhead with compact chunk status transfers, core-only result
   decoding, and native array-based decimal and metric processing.
 - Reduce Metal and CUDA replay work for coin-level equity hard stops, decimal rounding,
