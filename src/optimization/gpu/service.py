@@ -1885,6 +1885,7 @@ class SharedAccountReplay:
             dispatch_batch_size,
             adaptive=max_throughput,
         )
+        metric_names = sorted(self.needed_metrics)
         start = 0
         narrowing_attempts = 0
         while start < len(candidates):
@@ -1913,7 +1914,9 @@ class SharedAccountReplay:
                 parameters = parameter_matrices[self.sides[0]]
             pressure = False
             try:
-                raw_output = runner.run(parameters, profile=self.profile_enabled)
+                raw_output = runner.run(
+                    parameters, profile=self.profile_enabled, decode_outputs=self.profile_enabled,
+                )
             except ReplayScratchLimit as error:
                 if (not max_throughput or narrowing_attempts >= (1 if cuda_max else 2)
                         or not 1 <= error.limit < len(chunk)):
@@ -1951,7 +1954,7 @@ class SharedAccountReplay:
             except KeyError as error:
                 raise RuntimeError("GPU replay omitted requested versioned core observations") from error
             rows = finalize_observations(
-                packet, sorted(self.needed_metrics), origin_timestamp_ms=int(self.metrics_data["ts0"]),
+                packet, metric_names, origin_timestamp_ms=int(self.metrics_data["ts0"]),
                 observation_interval_ms=int(self.run.interval_ms),
                 intended_end_timestamp_ms=int(self.metrics_data["ts0"]) + (int(self.metrics_data["n"]) - 1) * int(self.run.interval_ms),
                 ew_half_life_days=self.core_ew_half_life_days,

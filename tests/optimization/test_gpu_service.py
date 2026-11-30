@@ -2373,7 +2373,8 @@ def test_max_scratch_rejection_bounds_retries_and_preserves_atomic_results(monke
     device_error = MemoryError("device allocation failed")
     metal = failure == "metal_moving"
 
-    def run(parameters, *, profile):
+    def run(parameters, *, profile, decode_outputs):
+        assert not profile and not decode_outputs
         rows = tuple(row[0] for row in parameters)
         attempts.append(rows)
         if metal and len(rows) > 1:
@@ -2455,7 +2456,8 @@ def test_cuda_max_streaming_pressure_resumes_at_first_unlaunched_slice(monkeypat
         if pressure == "precheck" and not streamed:
             raise CudaReplayMemoryPressure("dense reserve")
 
-    def run(parameters, *, profile):
+    def run(parameters, *, profile, decode_outputs):
+        assert not profile and not decode_outputs
         rows = tuple(row[0] for row in parameters)
         attempts.append((streamed, rows))
         if pressure == "cold_stack_fails":

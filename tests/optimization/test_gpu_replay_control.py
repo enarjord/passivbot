@@ -104,7 +104,8 @@ def test_temporal_dispatch_repackages_stops_and_preserves_core_argument_order(mo
     for ends in stops:
         start = len(calls)
         runner._dispatch(library, params, bootstrap, sizes, torch.tensor(ends, dtype=torch.int32),
-                         daily, scalars, counts, batch_size=2)
+                         daily, scalars, counts, batch_size=2,
+                         end_step_summary=(max(ends), sum(k - 1 for k in ends)))
         attempt = calls[start:]
         assert [row[1] for row in attempt] == ([[1, 3], [3, 5]] if ends[-1] == 5 else [[1, 3], [3, 5], [5, 6]])
         assert all(row[0][:offset].tolist() == sizes.tolist() and row[0][offset:].tolist() == ends for row in attempt)

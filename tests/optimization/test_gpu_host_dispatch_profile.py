@@ -102,7 +102,7 @@ def test_cuda_max_tunes_warmup_without_growing_first_trading_chunk(monkeypatch):
     scalars = SimpleNamespace(detach=lambda: SimpleNamespace(cpu=lambda: None))
     runner._dispatch_replay(
         SimpleNamespace(replay=dispatch), ("input",),
-        torch.full((width,), 92, dtype=torch.int32), batch_size=width, scalars=scalars,
+        (92, width * 91), batch_size=width, scalars=scalars,
     )
 
     assert max(end - start for start, end in ranges if end <= trading_start) == 16
@@ -171,7 +171,7 @@ def test_temporal_host_split_keeps_dispatches_waits_and_tuner_samples(monkeypatc
     scalars = SimpleNamespace(detach=lambda: SimpleNamespace(cpu=lambda: None))
     mps_kernel._MulticoinReplayRunner._dispatch_replay(
         runner, SimpleNamespace(replay=Kernel()), ("input",),
-        torch.full((batch_size,), 7, dtype=torch.int32), batch_size=batch_size, scalars=scalars,
+        (7, batch_size * 6), batch_size=batch_size, scalars=scalars,
     )
 
     assert ranges == [[1, 4], [4, 7]]
@@ -277,8 +277,8 @@ def test_history_profiles_keep_physical_temporal_children(monkeypatch):
     runner._history_batch_limit = lambda: 2
     physical = []
 
-    def run(params, *, profile, end_steps):
-        assert profile and end_steps is None
+    def run(params, *, profile, end_steps, decode_outputs):
+        assert profile and decode_outputs and end_steps is None
         width = len(params)
         temporal = dict(dispatch_count=2, temporal_chunk_bars=3, max_dispatch_seconds=float(width),
                         dispatch_host_timings_seconds={"submission": float(width), "synchronization_wait": 1.0})

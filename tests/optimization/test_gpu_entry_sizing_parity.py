@@ -124,7 +124,7 @@ def _evaluate(side, inputs):
     original = runner.run
 
     def capture(*args, **kwargs):
-        out = original(*args, **kwargs)
+        out = original(*args, **{**kwargs, "decode_outputs": True})
         outputs.append(out)
         return out
 

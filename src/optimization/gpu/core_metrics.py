@@ -73,8 +73,10 @@ def finalize_observations(packet, metric_names, *, origin_timestamp_ms,
     if (values.ndim != 2 or values.dtype != np.dtype(np.float32)
             or values.shape[1] != len(observation_catalog()["fields"])):
         raise RuntimeError("Malformed GPU core observation packet")
+    # The normal host packet is contiguous and Rust borrows it during the call.
+    values = np.ascontiguousarray(values)
     rows = passivbot_rust.core_metrics_from_gpu_observations(
-        np.ascontiguousarray(values), list(metric_names), int(origin_timestamp_ms),
+        values, list(metric_names), int(origin_timestamp_ms),
         int(observation_interval_ms), int(intended_end_timestamp_ms), ew_half_life_days,
         hsl_effective_policy_enabled,
     )

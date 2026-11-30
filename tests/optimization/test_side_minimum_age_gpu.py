@@ -57,7 +57,7 @@ def test_actual_gpu_age_admission_matches_native_counts(monkeypatch, kind, topol
     execute = runner.run
     captures = []
     def capture(*args, **kwargs):
-        output = execute(*args, **kwargs)
+        output = execute(*args, **{**kwargs, "decode_outputs": True})
         captures.append(output)
         return output
     monkeypatch.setattr(runner, "run", capture)
@@ -168,7 +168,7 @@ def test_actual_gpu_one_way_combines_age_and_cost(monkeypatch, kind, eligible_si
     execute = runner.run
     captures = []
     def capture(*args, **kwargs):
-        output = execute(*args, **kwargs)
+        output = execute(*args, **{**kwargs, "decode_outputs": True})
         captures.append(output)
         return output
     monkeypatch.setattr(runner, "run", capture)

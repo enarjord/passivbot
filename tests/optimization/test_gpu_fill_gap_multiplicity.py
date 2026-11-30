@@ -97,7 +97,7 @@ def test_native_fill_gap_results_reuse_compact_counts_without_cpu_simulation(
     observed = []
     original_run = _MulticoinReplayRunner.run
     def capture(self, *args, **kwargs):
-        output = original_run(self, *args, **kwargs)
+        output = original_run(self, *args, **{**kwargs, "decode_outputs": True})
         assert "gap_hist" not in output
         assert "entry_interval_native_metrics" not in output
         assert output["core_observations"].ndim == 2
