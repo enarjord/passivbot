@@ -5,6 +5,10 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Reduce Metal and CUDA replay memory for EMA Anchor and Trailing Martingale with smaller
+  coin capacity buckets and compact state for aggregate or disabled equity hard stops.
+  Specialize single-side Metal replays and omit EMA Anchor coin override lookups when all
+  overrides are absent.
 - Reduce GPU optimizer replay overhead with compact chunk status transfers, core-only result
   decoding, and native array-based decimal and metric processing.
 - Reduce Metal and CUDA replay work for coin-level equity hard stops, decimal rounding,
