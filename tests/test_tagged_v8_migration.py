@@ -238,6 +238,35 @@ def test_legacy_threshold_ack_is_scoped_to_each_policy_target(version, tmp_path)
         inline_relaxes_file, memory_span_minutes=123.5, base_config_path=str(tmp_path / "src.json")
     ).config["config_version"] == "v9.0.0"
 
+    # Nested-dict scenario and fixed overrides flatten leaf-by-leaf and still inherit root threshold.
+    nested_scenario = sparse(version)
+    nested_scenario["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "threshold"}
+    nested_scenario["backtest"]["scenarios"] = [
+        {"label": "nested-on", "overrides": {"bot": {"long": {"hsl": {"enabled": True}}}}}
+    ]
+    with pytest.raises(ValueError, match="threshold requires --acknowledge-permanent-stop-removal"):
+        migrate(nested_scenario, memory_span_minutes=123.5)
+
+    nested_fixed = sparse(version)
+    nested_fixed["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "threshold"}
+    nested_fixed["optimize"]["fixed_runtime_overrides"] = {"bot": {"long": {"hsl": {"enabled": True}}}}
+    with pytest.raises(ValueError, match="threshold requires --acknowledge-permanent-stop-removal"):
+        migrate(nested_fixed, memory_span_minutes=123.5)
+
+    # Optimizer mirror_short_from_long activates inline short coin threshold.
+    mirrored = sparse(version)
+    mirrored["bot"]["long"]["hsl"] = {"enabled": True, "restart_after_red_policy": "always"}
+    mirrored["bot"]["short"]["hsl"] = {"enabled": False, "restart_after_red_policy": "always"}
+    mirrored["optimize"]["enable_overrides"] = ["mirror_short_from_long"]
+    mirrored["coin_overrides"] = {
+        "AAA": {"bot": {"short": {"hsl": {"restart_after_red_policy": "threshold"}}}}
+    }
+    with pytest.raises(ValueError, match="threshold requires --acknowledge-permanent-stop-removal"):
+        migrate(mirrored, memory_span_minutes=123.5)
+    assert migrate(
+        mirrored, memory_span_minutes=123.5, acknowledge_never_removal=True
+    ).config["config_version"] == "v9.0.0"
+
     # Per-coin replacement ("coin_overrides.AAA") must also stop inheriting discarded root coin enabled=False.
     per_coin_replace = sparse(version)
     per_coin_replace["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "always"}
@@ -388,6 +417,15 @@ def test_revised_hsl_engine_uses_v86_restart_semantics(version, best_effort, tmp
         invalid["bot"]["long"]["hsl"] = hsl
         with pytest.raises(ValueError, match="no v9 policy equivalent"):
             migrate(invalid, acknowledge_never_removal=True, **kwargs)
+
+    # Nested-dict scenario enabling revised HSL inherits root "always" cleanly.
+    nested_revised = sparse(version)
+    nested_revised["live"]["hsl_engine"] = "revised"
+    nested_revised["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "always"}
+    nested_revised["backtest"]["scenarios"] = [
+        {"label": "nested-on", "overrides": {"bot": {"long": {"hsl": {"enabled": True}}}}}
+    ]
+    assert migrate(nested_revised, **kwargs).config["config_version"] == "v9.0.0"
 
     # Revised strategy-only coin file + inline enabled "always" succeeds.
     strategy_only_file = tmp_path / f"strat_only_{version}_{best_effort}.json"

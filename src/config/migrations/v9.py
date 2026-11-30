@@ -335,9 +335,11 @@ def _extract_hsl_layer(node, *, prefix="", skip_downstream=False):
     if not isinstance(node, dict):
         return enabled, policies, coins, replaced_prefixes
     if not skip_downstream:
-        for key, value in node.items():
-            parts = tuple(str(key).split("."))
-            if key == "live.coin_flags" or (key == "live" and isinstance(value, dict) and "coin_flags" in value):
+        from config.scenario_overrides import normalize_scenario_overrides
+
+        for key, value in normalize_scenario_overrides(node).items():
+            parts = tuple(key.split("."))
+            if key == "live.coin_flags":
                 replaced_prefixes.add(("coin_overrides",))
             if isinstance(value, dict):
                 replaced_prefixes.add(parts)
@@ -399,11 +401,41 @@ def _analyze_effective_hsl_policies(
     root_layer = (root_en, root_pol, root_coins, set())
     contexts = [[root_layer]]
 
-    fixed = config.get("optimize", {}).get("fixed_runtime_overrides") if isinstance(config.get("optimize"), dict) else None
+    optimize = config.get("optimize") if isinstance(config.get("optimize"), dict) else {}
+    fixed = optimize.get("fixed_runtime_overrides")
     fixed_layer = None
     if isinstance(fixed, dict) and fixed:
         fixed_layer = _extract_hsl_layer(fixed, prefix="optimize.fixed_runtime_overrides")
-        contexts.append([root_layer, fixed_layer])
+    enable_overrides = optimize.get("enable_overrides") or []
+    mirror_short = isinstance(enable_overrides, list) and "mirror_short_from_long" in enable_overrides
+
+    def _mirror_layer(base_layers):
+        long_key = ("bot", "long", "hsl")
+        short_key = ("bot", "short", "hsl")
+        mirrored_en = {}
+        mirrored_pol = {}
+        for layer_en, _, _, replaced_prefixes in reversed(base_layers):
+            if long_key in layer_en:
+                mirrored_en[short_key] = layer_en[long_key]
+                break
+            if any(long_key[:len(p)] == p for p in replaced_prefixes):
+                break
+        for _, layer_pol, _, replaced_prefixes in reversed(base_layers):
+            if long_key in layer_pol:
+                mirrored_pol[short_key] = layer_pol[long_key]
+                break
+            if any(long_key[:len(p)] == p for p in replaced_prefixes):
+                break
+        return (mirrored_en, mirrored_pol, set(), {short_key})
+
+    opt_base = None
+    if fixed_layer is not None or mirror_short:
+        opt_base = [root_layer]
+        if fixed_layer is not None:
+            opt_base.append(fixed_layer)
+        if mirror_short:
+            opt_base.append(_mirror_layer(opt_base))
+        contexts.append(opt_base)
 
     backtest = config.get("backtest") if isinstance(config.get("backtest"), dict) else {}
     for prefix, container in (("backtest", backtest), ("backtest.suite", backtest.get("suite"))):
@@ -417,8 +449,8 @@ def _analyze_effective_hsl_policies(
                 continue
             scen_layer = _extract_hsl_layer(overrides, prefix=f"{prefix}.scenarios[{index}].overrides")
             contexts.append([root_layer, scen_layer])
-            if fixed_layer is not None:
-                contexts.append([root_layer, fixed_layer, scen_layer])
+            if opt_base is not None:
+                contexts.append([*opt_base, scen_layer])
 
     active_threshold_paths = set()
     active_invalid_revised_paths = []
