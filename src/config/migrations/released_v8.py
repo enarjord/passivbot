@@ -10,7 +10,6 @@ from copy import deepcopy
 
 RELEASED_V8_SCHEMA_VERSION = "v8.6.0"
 RELEASED_V8_SOURCE_COMMIT = "772abadc10a5bbf258a84aa8209a9084699fa1bd"
-TAGGED_V8_SCHEMA_VERSIONS = ("v8.0.0", "v8.1.0")
 PRE_V86_SCHEMA_VERSIONS = ("v8.0.0", "v8.1.0", "v8.2.0", "v8.3.0", "v8.4.0", "v8.5.0")
 RELEASED_V8_SCHEMA_VERSIONS = (*PRE_V86_SCHEMA_VERSIONS, RELEASED_V8_SCHEMA_VERSION)
 
@@ -1052,7 +1051,7 @@ def resolve_released_v8_defaults(source):
     return result
 
 
-def materialize_released_v8_bot_defaults(config, *, changes):
+def materialize_released_v8_bot_defaults(config, *, changes, revised_hsl_engine=False, enablement=None):
     """Pin root omissions to historical policy before current v9 consumers run.
 
     Alias conflicts are audited by the caller first. Canonical leaf presence
@@ -1077,6 +1076,23 @@ def materialize_released_v8_bot_defaults(config, *, changes):
             "live": {"strategy_kind": kind},
         }
     )["bot"]
+    if revised_hsl_engine:
+        enablement_facts = enablement or {}
+        for side in ("long", "short"):
+            hsl_defaults = defaults[side].get("hsl", {})
+            for legacy_key in ("no_restart_drawdown_threshold", "orange_tier_mode", "tier_ratios"):
+                hsl_defaults.pop(legacy_key, None)
+            target = ("bot", side, "hsl", "enabled")
+            may_be_active = any(
+                value is not False
+                for key, facts in enablement_facts.items()
+                if key[-len(target):] == target
+                for value in facts
+            )
+            if may_be_active:
+                hsl_defaults["restart_after_red_policy"] = None
+            else:
+                hsl_defaults.pop("restart_after_red_policy", None)
     present = set()
 
     def remember(node, path):

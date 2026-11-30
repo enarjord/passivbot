@@ -12,7 +12,8 @@ before backtesting a proposed replacement.
 ## Supported source schemas
 
 The converter uses the source defaults and optimizer domains for the verified
-`v8.0.0` through `v8.6.0` schemas.
+`v8.0.0` through `v8.6.0` schemas (using the final commit of each intermediate
+schema version on `master`).
 Schema versions are independent of the package version and Git tag. Sparse
 strategy and risk settings keep the defaults from their verified source.
 The converter materializes the legacy date and fill-buffer defaults, search budget,
@@ -226,12 +227,17 @@ choice also apply in best-effort mode. The old off sentinel becomes
 
 HSL resumes after a qualified finite cooldown and the ordinary admission gates.
 Use `--acknowledge-permanent-stop-removal` to adopt that policy in place of
-an authored `never` or a tagged `threshold` policy that could become active.
-Tagged v8 resolves omitted or null restart policy to `threshold`. Review stored
-scenarios, optimizer pins and coin overrides before accepting removal. The
-flag is required in strict and best-effort modes, including for dormant
-authored `never` policies. The previous flag `--acknowledge-never-removal`
-is an alias. An enabled null policy in v8.6 requires an explicit choice.
+an authored `never` or a pre-`v8.6.0` legacy-engine `threshold` policy that
+could become active. Pre-`v8.6.0` legacy-engine configs resolve omitted or null
+restart policy to `threshold`. In `v8.4.0` and `v8.5.0`, configs with
+`live.hsl_engine: "revised"` follow `v8.6.0` restart-policy rules instead:
+disabled `null` or omitted policies are removed without acknowledgment, while
+active `null` or `threshold` policies are rejected. Review stored scenarios,
+optimizer pins and coin overrides before accepting removal. The flag is
+required in strict and best-effort modes, including for dormant authored
+`never` policies. The previous flag `--acknowledge-never-removal` is an alias.
+An enabled null policy in `v8.6.0` (or revised-engine `v8.4.0`/`v8.5.0`)
+requires an explicit choice.
 
 Tagged `unified` HSL shared a signal across directional controllers. V9
 portfolio scope has one controller and requires an explicit policy. In a

@@ -174,6 +174,62 @@ def test_intermediate_v8_active_hsl_requires_permanent_stop_ack(version):
     assert result.config["bot"]["long"]["risk"]["hsl"]["enabled"] is True
 
 
+@pytest.mark.parametrize("version", ["v8.2.0", "v8.4.0"])
+def test_legacy_threshold_ack_is_scoped_to_each_policy_target(version):
+    source = sparse(version)
+    source["bot"]["long"]["hsl"] = {"enabled": True, "restart_after_red_policy": "always"}
+    source["bot"]["short"]["hsl"] = {"enabled": False, "restart_after_red_policy": "threshold"}
+    result = migrate(source, memory_span_minutes=123.5)
+    assert result.config["bot"]["long"]["risk"]["hsl"]["enabled"] is True
+    assert result.config["bot"]["short"]["risk"]["hsl"]["enabled"] is False
+    assert "restart_after_red_policy" not in json.dumps(result.config)
+
+
+@pytest.mark.parametrize("version", ["v8.4.0", "v8.5.0"])
+@pytest.mark.parametrize("best_effort", [False, True])
+def test_revised_hsl_engine_uses_v86_restart_semantics(version, best_effort, tmp_path):
+    kwargs = {"best_effort": True} if best_effort else {"memory_span_minutes": 123.5}
+
+    # Active long "always" with omitted short migrates cleanly without permanent-stop ack.
+    valid_omitted = sparse(version)
+    valid_omitted["live"]["hsl_engine"] = "revised"
+    valid_omitted["bot"] = {"long": {"hsl": {"enabled": True, "restart_after_red_policy": "always"}}}
+    migrated = migrate(valid_omitted, **kwargs)
+    assert migrated.config["bot"]["long"]["risk"]["hsl"]["enabled"] is True
+    assert any(row["path"] == "live.hsl_engine" and "retired HSL engine selector" in row["reason"]
+               for row in migrated.changes)
+
+    # Active long "always" with explicitly disabled short null migrates cleanly without ack.
+    valid_disabled_null = sparse(version)
+    valid_disabled_null["live"]["hsl_engine"] = "revised"
+    valid_disabled_null["bot"]["long"]["hsl"] = {"enabled": True, "restart_after_red_policy": "always"}
+    valid_disabled_null["bot"]["short"]["hsl"] = {"enabled": False, "restart_after_red_policy": None}
+    migrated = migrate(valid_disabled_null, **kwargs)
+    assert migrated.config["bot"]["long"]["risk"]["hsl"]["enabled"] is True
+    assert migrated.config["bot"]["short"]["risk"]["hsl"]["enabled"] is False
+
+    # Active revised null, threshold, or omitted policy is rejected even with permanent-stop ack.
+    for policy in (None, "threshold", "OMITTED"):
+        invalid = sparse(version)
+        invalid["live"]["hsl_engine"] = "revised"
+        hsl = {"enabled": True}
+        if policy != "OMITTED":
+            hsl["restart_after_red_policy"] = policy
+        invalid["bot"]["long"]["hsl"] = hsl
+        with pytest.raises(ValueError, match="no v9 policy equivalent"):
+            migrate(invalid, acknowledge_never_removal=True, **kwargs)
+
+    # Coin override file inherits revised engine semantics too.
+    coin_file = tmp_path / f"coin_{version}_{best_effort}.json"
+    coin_file.write_text(json.dumps({"bot": {"long": {"hsl": {"enabled": True, "restart_after_red_policy": None}}}}))
+    with_coin = sparse(version)
+    with_coin["live"]["hsl_engine"] = "revised"
+    with_coin["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": None}
+    with_coin["coin_overrides"] = {"AAA": {"override_config_path": coin_file.name}}
+    with pytest.raises(ValueError, match="no v9 policy equivalent"):
+        migrate(with_coin, acknowledge_never_removal=True, base_config_path=str(tmp_path / "src.json"), **kwargs)
+
+
 @pytest.mark.parametrize("location", ["root", "legacy_flags", "core_legacy_flags", "scenario", "fixed"])
 @pytest.mark.parametrize("best_effort", [False, True])
 def test_v8_0_coin_files_require_materialization_before_opening(location, best_effort, monkeypatch):

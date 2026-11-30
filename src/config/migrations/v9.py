@@ -314,6 +314,14 @@ def _require_v8_0_inline_coin_override(patch, path):
                 )
 
 
+def _is_revised_hsl_engine(config, schema_version):
+    if schema_version not in {"v8.4.0", "v8.5.0"}:
+        return False
+    live = config.get("live")
+    engine = live.get("hsl_engine") if isinstance(live, dict) else None
+    return isinstance(engine, str) and engine.strip().lower() == "revised"
+
+
 def migrate_v8_to_v9(
     source,
     *,
@@ -326,6 +334,7 @@ def migrate_v8_to_v9(
     acknowledge_metric_formula_change=False,
     _null_policy_enablement=None,
     _coin_patch=False,
+    _revised_hsl_engine=None,
     best_effort=False,
     _guess_log_prefix="",
     base_config_path="",
@@ -395,6 +404,11 @@ def migrate_v8_to_v9(
                 _require_v8_0_inline_coin_override(patch, f"coin_overrides.{coin}")
     reject_v8_alias_conflicts(result)
     pre_v86 = schema_version in PRE_V86_SCHEMA_VERSIONS
+    revised_hsl_engine = (
+        bool(_revised_hsl_engine)
+        if _revised_hsl_engine is not None
+        else _is_revised_hsl_engine(result, schema_version)
+    )
     # Default hydration cannot authorize removing an explicitly null restart
     # policy: that audit needs the original authored enablement facts.
     enablement = _hsl_enablement_facts(result)
@@ -406,7 +420,12 @@ def migrate_v8_to_v9(
         from .final_v9 import replace_retired_metrics
 
         materialize_released_v8_minimum_cost_defaults(result, changes=inferred_changes)
-        materialize_released_v8_bot_defaults(result, changes=inferred_changes)
+        materialize_released_v8_bot_defaults(
+            result,
+            changes=inferred_changes,
+            revised_hsl_engine=revised_hsl_engine,
+            enablement={**enablement, **(_null_policy_enablement or {})},
+        )
         metric_changes = inferred_changes
         replace_retired_metrics(result, replacements=metric_replacements,
                                 acknowledge=acknowledge_metric_formula_change, changes=metric_changes,
@@ -456,18 +475,11 @@ def migrate_v8_to_v9(
     # filtering/canonicalization merges aliases. Only the tool supplies this
     # private exact-path context; no inherited leaf is added to the output.
     enablement.update(_null_policy_enablement or {})
-    # A tagged threshold controller can become active through a stored scenario,
-    # optimizer policy or referenced coin patch even when the root is dormant.
-    # Absence inherits the tagged disabled default. Invalid/conflicting facts
-    # cannot prove that removal is harmless.
-    threshold_may_halt = any(
-        value is not False for facts in enablement.values() for value in facts
-    )
 
-    def disabled_null_policy(path):
+    def _split_hsl_policy_path(path):
         parts = _semantic_hsl_path(path)
         if parts[-2:] != ("hsl", "restart_after_red_policy") or "bounds" in parts:
-            return False
+            return None, None
         relative = (*parts[:-1], "enabled")
         context = ()
         if relative[:2] == ("backtest", "scenarios") and relative[3:4] == ("overrides",):
@@ -476,6 +488,9 @@ def migrate_v8_to_v9(
             context, relative = relative[:5], relative[5:]
         elif relative[:2] == ("optimize", "fixed_runtime_overrides"):
             context, relative = relative[:2], relative[2:]
+        return context, relative
+
+    def _enablement_candidates(context, relative):
         candidates = [(*context, *relative)]
         if relative[:1] == ("coin_overrides",) and len(relative) > 2:
             # A coin policy inherits its side's global policy. A scenario coin
@@ -487,7 +502,43 @@ def migrate_v8_to_v9(
             candidates.extend([(*context, *side_policy), side_policy])
         elif context:
             candidates.append(relative)
-        for candidate in candidates:
+        return candidates
+
+    def threshold_may_halt_for(path):
+        # A pre-v8.6 threshold controller can become active through its own
+        # target at root, coin overrides, scenarios, or fixed optimizer overrides.
+        # Absence inherits the disabled default; invalid/conflicting facts
+        # cannot prove that removal is harmless.
+        context, relative = _split_hsl_policy_path(path)
+        if relative is None:
+            return False
+        if not context and relative[:1] == ("bot",):
+            return any(
+                value is not False
+                for key, facts in enablement.items()
+                if key[-len(relative):] == relative
+                for value in facts
+            )
+        if context == ("optimize", "fixed_runtime_overrides"):
+            if any(
+                value is not False
+                for key, facts in enablement.items()
+                if (key[:2] == ("backtest", "scenarios") or key[:3] == ("backtest", "suite", "scenarios"))
+                and key[-len(relative):] == relative
+                for value in facts
+            ):
+                return True
+        for candidate in _enablement_candidates(context, relative):
+            values = enablement.get(candidate)
+            if values is not None:
+                return any(value is not False for value in values)
+        return False
+
+    def disabled_null_policy(path):
+        context, relative = _split_hsl_policy_path(path)
+        if relative is None:
+            return False
+        for candidate in _enablement_candidates(context, relative):
             values = enablement.get(candidate)
             if values is not None:
                 return bool(values) and all(value is False for value in values)
@@ -538,21 +589,22 @@ def migrate_v8_to_v9(
                     raise ValueError(f"{current} targets removed v8 fields; edit selectors explicitly")
             if "restart_after_red_policy" in str(key):
                 parts = _semantic_hsl_path(current)
-                pre_v86_restart = (
-                    pre_v86 and parts[-2:] == ("hsl", "restart_after_red_policy")
+                legacy_hsl_restart = (
+                    pre_v86 and not revised_hsl_engine
+                    and parts[-2:] == ("hsl", "restart_after_red_policy")
                     and "bounds" not in parts
                 )
-                if value is None and not pre_v86_restart and disabled_null_policy(current):
+                if value is None and not legacy_hsl_restart and disabled_null_policy(current):
                     del node[key]
                     record(current, value, None, "removed null restart field from a disabled v8 HSL policy")
                     continue
                 policy = value.strip().lower() if isinstance(value, str) else None
-                if pre_v86_restart and value is None:
+                if legacy_hsl_restart and value is None:
                     policy = "threshold"
-                threshold = pre_v86_restart and policy == "threshold"
+                threshold = legacy_hsl_restart and policy == "threshold"
                 if policy not in {"always", "never"} and not threshold:
                     raise ValueError(f"{current} has no v9 policy equivalent; remove it explicitly")
-                permanent_halt = policy == "never" or (threshold and threshold_may_halt)
+                permanent_halt = policy == "never" or (threshold and threshold_may_halt_for(current))
                 if permanent_halt and not acknowledge_never_removal:
                     raise ValueError(
                         f"{current}={policy} requires --acknowledge-permanent-stop-removal "
@@ -563,14 +615,14 @@ def migrate_v8_to_v9(
                     record(current, value, None,
                            "explicitly acknowledged permanent stop removal; v9 resumes after finite cooldown")
                 elif threshold:
-                    record(current, value, None, "removed dormant tagged threshold restart policy")
+                    record(current, value, None, "removed dormant legacy threshold restart policy")
                 else:
                     record(current, value, None, "removed restart policy; only finite cooldown remains")
                 del node[key]
                 continue
             if "hsl_engine" in str(key):
                 del node[key]
-                record(current, value, None, "removed legacy engine selector")
+                record(current, value, None, "removed retired HSL engine selector")
                 continue
             if "pnls_max_lookback_days" in str(key):
                 if ".bounds" in current or ".fixed_params" in current or isinstance(value, (list, dict)):

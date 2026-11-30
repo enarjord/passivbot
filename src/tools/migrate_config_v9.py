@@ -310,12 +310,16 @@ def _materialize_files(source, *, source_schema_version, base_config_path, span,
         })
         # Migrate the raw document before filtering allowed coin leaves, so a
         # dormant Never policy cannot disappear as an unrecognized current field.
+        from config.migrations.v9 import _is_revised_hsl_engine
+
+        revised_hsl_engine = _is_revised_hsl_engine(result, source_schema_version)
         envelope = {"config_version": result["config_version"], "bot": {}, **loaded}
         file_result = migrate_v8_to_v9(
             envelope, memory_span_minutes=span,
             acknowledge_never_removal=acknowledge,
             _null_policy_enablement=enablement,
-            _coin_patch=True, best_effort=best_effort,
+            _coin_patch=True, _revised_hsl_engine=revised_hsl_engine,
+            best_effort=best_effort,
             _guess_log_prefix=(f"{_change_prefix}coin_overrides.{coin}.override_config_path::"
                                if _emit_guesses else None),
         )
@@ -340,7 +344,8 @@ def _materialize_files(source, *, source_schema_version, base_config_path, span,
             {"config_version": result["config_version"], "bot": {}, **inline}, memory_span_minutes=span,
             acknowledge_never_removal=acknowledge,
             _null_policy_enablement=enablement,
-            _coin_patch=True, best_effort=best_effort,
+            _coin_patch=True, _revised_hsl_engine=revised_hsl_engine,
+            best_effort=best_effort,
             _guess_log_prefix=f"{_change_prefix}coin_overrides.{coin}." if _emit_guesses else None,
         )
         for side in ("long", "short"):
