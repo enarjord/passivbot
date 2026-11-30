@@ -11,7 +11,8 @@ from copy import deepcopy
 RELEASED_V8_SCHEMA_VERSION = "v8.6.0"
 RELEASED_V8_SOURCE_COMMIT = "772abadc10a5bbf258a84aa8209a9084699fa1bd"
 TAGGED_V8_SCHEMA_VERSIONS = ("v8.0.0", "v8.1.0")
-RELEASED_V8_SCHEMA_VERSIONS = (*TAGGED_V8_SCHEMA_VERSIONS, RELEASED_V8_SCHEMA_VERSION)
+PRE_V86_SCHEMA_VERSIONS = ("v8.0.0", "v8.1.0", "v8.2.0", "v8.3.0", "v8.4.0", "v8.5.0")
+RELEASED_V8_SCHEMA_VERSIONS = (*PRE_V86_SCHEMA_VERSIONS, RELEASED_V8_SCHEMA_VERSION)
 
 _RELEASED_V8_DEFAULTS = {'config_version': 'v8.6.0',
  'backtest': {'reducer': {'default': 'mean'},
@@ -949,7 +950,7 @@ def get_released_v8_defaults(*, strategy_kind=None, schema_version=RELEASED_V8_S
     """
     schema_version = require_released_v8_schema_version(schema_version)
     result = deepcopy(_RELEASED_V8_DEFAULTS)
-    if schema_version in TAGGED_V8_SCHEMA_VERSIONS:
+    if schema_version in PRE_V86_SCHEMA_VERSIONS:
         from .released_v8_tag_defaults import apply_tag_defaults
 
         apply_tag_defaults(result, schema_version)

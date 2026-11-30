@@ -28,6 +28,10 @@ def sparse(version="v8.1.0"):
 @pytest.mark.parametrize("version,positions,repair,unstuck,initial,span,count_bounds", [
     ("v8.0.0", 5, True, 0.105, 0.0727, 120.0, [4, 12, 1]),
     ("v8.1.0", 7, False, 0.041, 0.0081, 790.0, [7, 7, 1]),
+    ("v8.2.0", 7, False, 0.041, 0.0081, 790.0, [7, 7, 1]),
+    ("v8.3.0", 7, False, 0.041, 0.0081, 790.0, [7, 7, 1]),
+    ("v8.4.0", 7, False, 0.041, 0.0081, 790.0, [7, 7, 1]),
+    ("v8.5.0", 7, False, 0.041, 0.0081, 790.0, [7, 7, 1]),
     ("v8.6.0", 7, False, 0.041, 0.0081, 790.0, [7, 7, 1]),
 ])
 def test_sparse_config_uses_its_source_trading_defaults_and_domains(
@@ -91,12 +95,83 @@ def test_sparse_migration_keeps_previous_optimizer_metric_fallbacks():
     ]
 
 
-@pytest.mark.parametrize("version", ["v8.2.0", "v8.3.0", "v8.4.0", "v8.5.0", "v8.99.0"])
+@pytest.mark.parametrize("version", ["v8.7.0", "v8.99.0"])
 def test_unverified_schema_fails_before_opening_overrides(version):
     source = sparse(version)
     source["coin_overrides"] = {"AAA": {"override_config_path": "missing.json"}}
     with pytest.raises(ValueError, match="not a verified versioned v8 schema.*original runtime"):
         migrate(source, best_effort=True)
+
+
+@pytest.mark.parametrize("version", ["v8.2.0", "v8.3.0", "v8.4.0", "v8.5.0"])
+def test_intermediate_v8_schema_defaults_and_best_effort_cli(version, tmp_path):
+    frozen = get_released_v8_defaults(schema_version=version)
+    assert frozen["config_version"] == version
+    assert frozen["bot"]["long"]["hsl"]["restart_after_red_policy"] == "threshold"
+    assert frozen["bot"]["long"]["risk"]["we_excess_allowance_mode"] == "bounded"
+    assert ("ema_span_0" in frozen["bot"]["long"]["unstuck"]) is (version >= "v8.3.0")
+    assert ("ema_span_0" in frozen["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]) is (
+        version >= "v8.4.0"
+    )
+    assert ("entry_cooldown" in frozen["bot"]["long"]) is (version >= "v8.5.0")
+    assert ("entry_cooldown_minutes" in frozen["bot"]["long"]["risk"]) is (version < "v8.5.0")
+
+    source = sparse(version)
+    source["bot"]["long"]["risk"] = {
+        "n_positions": 5,
+        "total_wallet_exposure_limit": 1.2,
+        "we_excess_allowance_mode": "bounded",
+        "we_excess_allowance_pct": 0.25,
+    }
+    if version < "v8.5.0":
+        source["bot"]["long"]["risk"]["entry_cooldown_minutes"] = 12.5
+    else:
+        source["bot"]["long"]["entry_cooldown"] = {"base_duration_minutes": 12.5}
+    if version >= "v8.4.0":
+        source["live"].update({
+            "hsl_engine": "legacy",
+            "hsl_unavailable_grace_seconds": 120.0,
+            "risk_input_max_attempts": 10,
+        })
+        source["bot"]["long"]["strategy"] = {
+            "trailing_martingale": {"entry": {"ema_span_0": 500.0, "ema_span_1": 900.0}}
+        }
+    else:
+        source["bot"]["long"]["strategy"] = {
+            "trailing_martingale": {"ema_span_0": 500.0, "ema_span_1": 900.0}
+        }
+    source["bot"]["long"]["hsl"] = {
+        "enabled": False,
+        "red_threshold": 0.15,
+        "restart_after_red_policy": "threshold",
+        "no_restart_drawdown_threshold": 1.0,
+        "orange_tier_mode": "tp_only_with_active_entry_cancellation",
+        "tier_ratios": {"orange": 0.75, "yellow": 0.5},
+    }
+
+    input_path = tmp_path / f"input_{version}.json"
+    output_path = tmp_path / f"output_{version}.json"
+    input_path.write_text(json.dumps(source))
+    assert main([str(input_path), str(output_path), "--best-effort"]) == 0
+    migrated = json.loads(output_path.read_text())
+    prepared = prepare_config(migrated, verbose=False)
+    assert prepared["config_version"] == "v9.0.0"
+    assert prepared["bot"]["long"]["risk"]["max_positions"] == 5
+    assert prepared["bot"]["long"]["entry_cooldown"]["base_duration_minutes"] == 12.5
+    assert prepared["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]["ema_span_0_minutes"] == 500.0
+    assert prepared["bot"]["long"]["risk"]["unstuck"]["ema_span_0_minutes"] == 500.0
+    assert "restart_after_red_policy" not in json.dumps(migrated)
+    assert "we_excess_allowance_mode" not in json.dumps(migrated)
+
+
+@pytest.mark.parametrize("version", ["v8.2.0", "v8.3.0", "v8.4.0", "v8.5.0"])
+def test_intermediate_v8_active_hsl_requires_permanent_stop_ack(version):
+    source = sparse(version)
+    source["bot"]["long"]["hsl"] = {"enabled": True, "no_restart_drawdown_threshold": 0.3}
+    with pytest.raises(ValueError, match="threshold requires --acknowledge-permanent-stop-removal"):
+        migrate(source, best_effort=True)
+    result = migrate(source, best_effort=True, acknowledge_never_removal=True)
+    assert result.config["bot"]["long"]["risk"]["hsl"]["enabled"] is True
 
 
 @pytest.mark.parametrize("location", ["root", "legacy_flags", "core_legacy_flags", "scenario", "fixed"])

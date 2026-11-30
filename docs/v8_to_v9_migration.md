@@ -11,8 +11,8 @@ before backtesting a proposed replacement.
 
 ## Supported source schemas
 
-The converter uses the source defaults and optimizer domains for the tagged
-`v8.0.0` and `v8.1.0` schemas and the final public `v8.6.0` schema.
+The converter uses the source defaults and optimizer domains for the verified
+`v8.0.0` through `v8.6.0` schemas.
 Schema versions are independent of the package version and Git tag. Sparse
 strategy and risk settings keep the defaults from their verified source.
 The converter materializes the legacy date and fill-buffer defaults, search budget,
@@ -242,7 +242,7 @@ and pins that no longer apply. Put any new portfolio domains under
 `optimize.bounds.hsl` before converting. The converter carries those to
 `bot.portfolio.risk.hsl` and `optimize.bounds.portfolio.risk.hsl`.
 
-For v8.1.0 and v8.6.0, the converter preserves sparse file inheritance and reports
+For `v8.1.0` through `v8.6.0`, the converter preserves sparse file inheritance and reports
 materialized referenced coin patches. Inline values take precedence over file values.
 Conflicting aliases fail rather than choosing one by insertion order.
 

@@ -381,7 +381,7 @@ def migrate_v8_to_v9(
         if re.search(r"(?:^|\.)bot\.(?:global|long|short)\.enabled$", path):
             raise ValueError(f"{path} is not a released-v8 field; activation is chosen and reported by migration")
     from .final_v9 import reject_v8_alias_conflicts
-    from .released_v8 import TAGGED_V8_SCHEMA_VERSIONS
+    from .released_v8 import PRE_V86_SCHEMA_VERSIONS
 
     if schema_version == "v8.0.0" and not _coin_patch:
         coin_overrides = result.get("coin_overrides")
@@ -394,7 +394,7 @@ def migrate_v8_to_v9(
             for coin, patch in coin_overrides.items():
                 _require_v8_0_inline_coin_override(patch, f"coin_overrides.{coin}")
     reject_v8_alias_conflicts(result)
-    tagged_v8 = schema_version in TAGGED_V8_SCHEMA_VERSIONS
+    pre_v86 = schema_version in PRE_V86_SCHEMA_VERSIONS
     # Default hydration cannot authorize removing an explicitly null restart
     # policy: that audit needs the original authored enablement facts.
     enablement = _hsl_enablement_facts(result)
@@ -512,14 +512,14 @@ def migrate_v8_to_v9(
                 continue
             value = node[key]
             current = f"{path}.{key}" if path else str(key)
-            if (best_effort or tagged_v8) and str(key).split(".")[-1] in {
+            if (best_effort or pre_v86) and str(key).split(".")[-1] in {
                 "we_excess_allowance_mode", "risk_we_excess_allowance_mode",
             }:
                 if not isinstance(value, str) or value.strip().lower() != "bounded":
                     raise ValueError(f"{current}: only retired bounded allowance mode can be removed automatically")
                 del node[key]
                 reason = "remove retired bounded-mode selector; v9 always uses bounded excess allowance"
-                if tagged_v8:
+                if pre_v86:
                     record(current, value, None, reason)
                 else:
                     from .best_effort_v9 import record_guess
@@ -538,18 +538,18 @@ def migrate_v8_to_v9(
                     raise ValueError(f"{current} targets removed v8 fields; edit selectors explicitly")
             if "restart_after_red_policy" in str(key):
                 parts = _semantic_hsl_path(current)
-                tagged_restart = (
-                    tagged_v8 and parts[-2:] == ("hsl", "restart_after_red_policy")
+                pre_v86_restart = (
+                    pre_v86 and parts[-2:] == ("hsl", "restart_after_red_policy")
                     and "bounds" not in parts
                 )
-                if value is None and not tagged_restart and disabled_null_policy(current):
+                if value is None and not pre_v86_restart and disabled_null_policy(current):
                     del node[key]
                     record(current, value, None, "removed null restart field from a disabled v8 HSL policy")
                     continue
                 policy = value.strip().lower() if isinstance(value, str) else None
-                if tagged_restart and value is None:
+                if pre_v86_restart and value is None:
                     policy = "threshold"
-                threshold = tagged_restart and policy == "threshold"
+                threshold = pre_v86_restart and policy == "threshold"
                 if policy not in {"always", "never"} and not threshold:
                     raise ValueError(f"{current} has no v9 policy equivalent; remove it explicitly")
                 permanent_halt = policy == "never" or (threshold and threshold_may_halt)

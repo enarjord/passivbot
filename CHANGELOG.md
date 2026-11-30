@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Support verified intermediate v8 config schemas (`v8.2.0`, `v8.3.0`, `v8.4.0`, and `v8.5.0`)
+  directly in `passivbot tool migrate-config-v9`, including `--best-effort` conversions.
 - Target 50 ms GPU replay slices for desktop use on Metal and CUDA and one-second
   slices in max mode. Reuse slice calibration within each compiled kernel variant and
   cap the predicted rate for narrower batches at the measured rate. Pack wide CUDA
