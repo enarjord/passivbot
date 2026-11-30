@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping
 from queue import Queue
 from threading import Event
@@ -239,7 +240,9 @@ def test_full_dataset_does_not_wait_behind_partial_resident_batch(
     )
     calls = []
     a_waiting = Event()
-    service = GpuBacktestService(batch_size=2, max_pending=16, max_batch_delay=0.5)
+    service = GpuBacktestService(
+        batch_size=2, max_pending=16, max_batch_delay=0.5, diagnostics=True
+    )
     for name in ("a", "b", "c"):
         service.register_dataset(name, _RecordingReplay(name, calls))
 
@@ -278,8 +281,91 @@ def test_full_dataset_does_not_wait_behind_partial_resident_batch(
             for future in full_c:
                 future.result(timeout=2)
             expected.append(("c", [0, 1]))
+        else:
+            assert service.diagnostics_snapshot()["accumulation_seconds"] == pytest.approx(0.1)
         assert not partial_a.done()
         assert calls == expected
+    finally:
+        service.close(cancel_pending=True)
+
+
+@pytest.mark.parametrize("cap", [1, None], ids=["one", "default-eight"])
+def test_oldest_dataset_dispatches_within_bypass_cap_across_switches(monkeypatch, cap):
+    import optimization.gpu.executor as executor_module
+
+    clock = [100.0]
+    monkeypatch.setattr(
+        executor_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0], perf_counter=time.perf_counter),
+    )
+    options = {} if cap is None else {"max_consecutive_dataset_batches": cap}
+    service = GpuBacktestService(batch_size=2, max_batch_delay=0.5, **options)
+    limit = 8 if cap is None else cap
+    calls = []
+    next_row = 3
+
+    def submit(dataset):
+        nonlocal next_row
+        service.submit(_req(next_row, dataset))
+        next_row += 1
+
+    def other(dataset):
+        return "d" if dataset == "b" else "b"
+
+    class ReplenishingReplay(_RecordingReplay):
+        def evaluate(self, candidates):
+            results = super().evaluate(candidates)
+            bypasses = len(calls) - 1
+            if 1 <= bypasses <= limit:
+                # Leave the resident dataset partial. At the cap, the other
+                # dataset is already full when the next selection begins.
+                submit(self.name)
+                if bypasses == limit:
+                    submit(other(self.name))
+            return results
+
+    for name in ("b", "d"):
+        service.register_dataset(name, ReplenishingReplay(name, calls))
+    service.register_dataset("c", _RecordingReplay("c", calls))
+
+    original_wait = service._condition.wait
+    original_select = service._select_dataset
+    selections = 0
+
+    def select():
+        nonlocal selections
+        selections += 1
+        assert selections <= 2 * limit + 6, "dataset reselection spun without dispatching"
+        return original_select()
+
+    def wait(timeout=None):
+        if timeout is None:
+            return original_wait()
+        if len(calls) <= limit:
+            # Fill the rival while the resident is waiting on its second row.
+            submit(other(calls[-1][0]))
+        else:
+            clock[0] += timeout
+        return True
+
+    monkeypatch.setattr(service, "_select_dataset", select)
+    monkeypatch.setattr(service._condition, "wait", wait)
+    try:
+        with service._condition:
+            service.submit(_req(0, "b"))
+            service.submit(_req(1, "b"))
+            oldest = service.submit(_req(0, "c"))
+            service.submit(_req(2, "b"))
+            service.submit(_req(0, "d"))
+            if cap == 1:
+                # The consecutive cap already applies to B. D must be ready
+                # at selection time to bypass C.
+                service.submit(_req(1, "d"))
+        assert oldest.result(timeout=2).request_id == "c:0"
+        assert [dataset for dataset, _ in calls[:limit + 2]] == [
+            "b", *("d" if i % 2 == 0 else "b" for i in range(limit)), "c"
+        ]
     finally:
         service.close(cancel_pending=True)
 
@@ -472,6 +558,70 @@ def test_coalescer_does_not_split_active_cohort_on_brief_producer_jitter(monkeyp
         service.close(cancel_pending=True)
 
     assert calls == [("a", list(range(8)))]
+
+
+def test_coalescer_keeps_warm_unhinted_steady_producer_cohorts_full(monkeypatch):
+    import optimization.gpu.executor as executor_module
+
+    clock = [100.0]
+    replay_clock = [0.0]
+    monkeypatch.setattr(
+        executor_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0], perf_counter=lambda: replay_clock[0]),
+    )
+    calls = []
+
+    class SteadyReplay(_RecordingReplay):
+        def evaluate(self, candidates):
+            replay_clock[0] += 1.0
+            return super().evaluate(candidates)
+
+    service = GpuBacktestService(batch_size=8, max_batch_delay=None)
+    service.register_dataset("a", SteadyReplay("a", calls))
+    arrivals = deque()
+    futures = []
+    cohort_submitted = Event()
+    original_wait = service._condition.wait
+
+    def submit_next():
+        clock[0], index = arrivals.popleft()
+        futures.append(service.submit(_req(index)))
+        if not arrivals:
+            cohort_submitted.set()
+
+    def wait(timeout=None):
+        if timeout is None and not arrivals:
+            return original_wait()
+        if timeout is None or (arrivals and arrivals[0][0] <= clock[0] + timeout):
+            submit_next()
+        else:
+            clock[0] += timeout
+        return True
+
+    monkeypatch.setattr(service._condition, "wait", wait)
+    try:
+        with service._condition:
+            # The first full batch is ready before the worker starts accumulating.
+            arrivals.extend((100.0 + index * 0.05, index) for index in range(8))
+            while arrivals:
+                submit_next()
+        futures[-1].result(timeout=2)
+        for cohort in range(1, 4):
+            cohort_submitted.clear()
+            with service._condition:
+                arrivals.extend(
+                    (100.0 + cohort * 2 + index * 0.05, cohort * 8 + index)
+                    for index in range(8)
+                )
+                submit_next()
+            # Wait for the worker to finish the cohort before resuming the producer.
+            assert cohort_submitted.wait(2)
+            futures[-1].result(timeout=2)
+    finally:
+        service.close(cancel_pending=True)
+
+    assert [len(rows) for _, rows in calls[1:]] == [8, 8, 8]
 
 
 def test_coalescer_burst_gaps_age_out_after_pause_free_replays():

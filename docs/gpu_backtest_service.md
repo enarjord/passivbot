@@ -377,12 +377,15 @@ cadence. A doubled 90th-percentile gap supplies the idle tail, with a bounded ac
 cushion (up to 5% of observed replay duration, capped at 50 ms; 25 ms while cold with ongoing
 arrivals) when multiple requests are actively streaming in; successful replay duration supplies the
 total allowance, capped at 0.5 seconds. Scheduling learns from the first validated replay,
-including first-use setup cost; a new batch count does not restart that learning. Single or idle
-requests without ongoing arrivals retain the 5 ms floor. When multiple datasets are queued, the
-service prefers draining compatible queued work for the currently active dataset up to a bounded
-consecutive-batch cap (default 8) while another dataset waits. The oldest ready full batch takes
-precedence over a partial active-dataset batch, including when it becomes ready during
-accumulation. Requests within each dataset retain their queue order.
+including first-use setup cost; a new batch count does not restart that learning. A fresh single
+request uses the ordinary 32-gap history with a 5 ms floor. Retained inter-burst pauses and the
+jitter cushion apply once multiple requests arrive. When multiple datasets are queued, the service
+prefers draining compatible queued work for the currently active dataset up to a consecutive-batch
+cap (default 8) while another dataset waits. The oldest ready full batch takes precedence over a
+partial active-dataset batch, including when it becomes ready during accumulation. The same cap
+limits how many dispatches may bypass the oldest queued dataset across residency switches. Once
+that dataset reaches the cap, it has priority even if another dataset has a full batch ready.
+Requests within each dataset retain their queue order.
 This is a bounded heuristic, not a guarantee of optimal scheduling for every workload.
 
 While the CPU producer can prepare more work, automatic accumulation can continue beyond

@@ -72,7 +72,7 @@ def test_completed_cohort_gaps_and_other_datasets_do_not_pollute_cadence():
     prior = tuple(policy._streams["a"].gaps)
     policy.arrived("a", 100.0, active=False)
     assert tuple(policy._streams["a"].gaps) == prior
-    assert policy.deadline("a", 100.0) == pytest.approx(100.005)
+    assert policy.deadline("a", 100.0) == pytest.approx(100.1)
     policy.arrived("b", 100.0, active=False)
     assert policy.deadline("b", 100.0) == pytest.approx(100.005)
     assert policy._streams["b"].replay_seconds is None

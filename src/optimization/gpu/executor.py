@@ -23,7 +23,6 @@ import math
 import logging
 from threading import Condition, Thread, current_thread
 import time
-from types import MappingProxyType
 from typing import ContextManager, Protocol
 
 from optimization.gpu.coalescing import BatchCoalescer
@@ -166,6 +165,7 @@ class GpuBacktestService:
         self._outstanding_by_dataset: Counter[str] = Counter()
         self._last_dataset_id: str | None = None
         self._consecutive_dataset_batches = 0
+        self._head_bypasses = 0
         self._closing = False
         self._failure: BaseException | None = None
         self._cleanup_failure: BaseException | None = None
@@ -318,8 +318,13 @@ class GpuBacktestService:
             raise RuntimeError("GPU backtest service is closed")
 
     def _remove_queued(self, entry: _Pending) -> None:
+        was_head = bool(self._queue) and self._queue[0] is entry
         self._queue.remove(entry)
         _remove_dataset_count(self._queued_by_dataset, entry.request.dataset_id)
+        if was_head and (
+            not self._queue or self._queue[0].request.dataset_id != entry.request.dataset_id
+        ):
+            self._head_bypasses = 0
 
     def _remove_outstanding(self, entry: _Pending) -> None:
         del self._outstanding[entry.request.request_id]
@@ -392,9 +397,13 @@ class GpuBacktestService:
             compatible = self._queued_by_dataset[dataset_id]
             if claimed + compatible >= width or (compatible == 0 and claimed == 0):
                 break
-            if (claimed == 0 and dataset_id == self._last_dataset_id
-                    and self._oldest_full_dataset(dataset_id) is not None):
-                return False
+            if claimed == 0:
+                if self._head_is_forced():
+                    if dataset_id != self._queue[0].request.dataset_id:
+                        return False
+                elif (dataset_id == self._last_dataset_id
+                        and self._oldest_full_dataset(dataset_id) is not None):
+                    return False
             if claimed + len(self._queue) >= self.max_pending:
                 break
             if self._coalescing is None:
@@ -415,9 +424,14 @@ class GpuBacktestService:
             self._condition.wait(remaining)
         return True
 
+    def _head_is_forced(self) -> bool:
+        return self._head_bypasses >= self.max_consecutive_dataset_batches
+
     def _select_dataset(self) -> str:
         """Prefer ready work over a partial resident batch, with bounded locality."""
         oldest = self._queue[0].request.dataset_id
+        if self._head_is_forced():
+            return oldest
         active = self._last_dataset_id
         if len(self._queued_by_dataset) > 1 and active in self._queued_by_dataset:
             if self._queued_by_dataset[active] < self._batch_width(active):
@@ -428,7 +442,12 @@ class GpuBacktestService:
                 return active
         return oldest
 
-    def _record_dataset_dispatch(self, dataset_id: str) -> None:
+    def _record_dataset_dispatch(self, dataset_id: str, oldest: str) -> None:
+        # A residency switch does not give a bypassed head a fresh allowance.
+        if dataset_id == oldest or not self._queue:
+            self._head_bypasses = 0
+        else:
+            self._head_bypasses += 1
         other_waiting = any(other != dataset_id for other in self._queued_by_dataset)
         if dataset_id != self._last_dataset_id:
             self._last_dataset_id = dataset_id
@@ -440,20 +459,24 @@ class GpuBacktestService:
 
     def _next_batch(self) -> tuple[list[_Pending], float]:
         with self._condition:
+            started = None
             while True:
                 while not self._queue:
+                    started = None
                     if self._closing:
                         return [], 0.0
                     self._condition.wait()
+                if started is None:
+                    started = time.monotonic()
                 dataset_id = self._select_dataset()
                 width = self._batch_width(dataset_id)
-                started = time.monotonic()
-                if not self._await_batch(dataset_id, width, started):
+                if not self._await_batch(dataset_id, width, started) or not self._queue:
                     continue
+                oldest = self._queue[0].request.dataset_id
                 batch = []
                 self._claim_batch(dataset_id, width, batch)
                 if batch:
-                    self._record_dataset_dispatch(dataset_id)
+                    self._record_dataset_dispatch(dataset_id, oldest)
                     self._diagnostic_duration("accumulation_seconds", started, time.monotonic)
                     return batch, started
 
@@ -596,6 +619,7 @@ class GpuBacktestService:
             abandoned = list(self._queue)
             self._queue.clear()
             self._queued_by_dataset.clear()
+            self._head_bypasses = 0
             self._condition.notify_all()
         for entry in batch:
             if not entry.future.done():
@@ -617,6 +641,7 @@ class GpuBacktestService:
             if cancel_pending:
                 self._queue.clear()
                 self._queued_by_dataset.clear()
+                self._head_bypasses = 0
             self._condition.notify_all()
         # User callbacks run outside the service lock. These detached entries
         # cannot be claimed by the worker, and still need executor notification.
