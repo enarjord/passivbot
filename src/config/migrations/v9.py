@@ -53,7 +53,7 @@ def _walk(node, path=""):
 
 
 def _semantic_hsl_path(path):
-    parts = tuple(re.sub(r"\[(\d+)\]", r".\1", path).split("."))
+    parts = tuple(part.strip() for part in re.sub(r"\[(\d+)\]", r".\1", path).split("."))
     if parts[-1] in {"hsl_enabled", "hsl_restart_after_red_policy"}:
         parts = (*parts[:-1], "hsl", parts[-1].removeprefix("hsl_"))
     return parts

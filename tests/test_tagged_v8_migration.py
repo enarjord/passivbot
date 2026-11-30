@@ -238,6 +238,15 @@ def test_legacy_threshold_ack_is_scoped_to_each_policy_target(version, tmp_path)
         inline_relaxes_file, memory_span_minutes=123.5, base_config_path=str(tmp_path / "src.json")
     ).config["config_version"] == "v9.0.0"
 
+    # Whitespace-padded override keys are normalized identically to trimmed keys.
+    padded_scenario = sparse(version)
+    padded_scenario["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "threshold"}
+    padded_scenario["backtest"]["scenarios"] = [
+        {"label": "padded-on", "overrides": {" bot.long.hsl.enabled ": True}}
+    ]
+    with pytest.raises(ValueError, match="threshold requires --acknowledge-permanent-stop-removal"):
+        migrate(padded_scenario, memory_span_minutes=123.5)
+
     # Nested-dict scenario and fixed overrides flatten leaf-by-leaf and still inherit root threshold.
     nested_scenario = sparse(version)
     nested_scenario["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "threshold"}
