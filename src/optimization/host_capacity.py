@@ -4,8 +4,26 @@ from functools import lru_cache
 import logging
 import os
 from pathlib import Path, PurePosixPath
+import platform
 import re
+import subprocess
 import sys
+
+
+@lru_cache(maxsize=1)
+def performance_core_count():
+    """Return Apple Silicon performance cores, or the logical CPU count."""
+    if sys.platform == "darwin" and platform.machine() == "arm64":
+        try:
+            count = int(subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "hw.perflevel0.physicalcpu"],
+                stderr=subprocess.DEVNULL, timeout=1,
+            ))
+            if count > 0:
+                return count
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    return os.cpu_count() or 1
 
 
 def _mount_path(value):

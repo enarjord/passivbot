@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,6 +16,8 @@ import numpy as np
 
 
 PREPARATION_CHUNK_BYTES = 8 * 2**20
+MPS_UPLOAD_WINDOW_BYTES = 64 * 2**20
+_MPS_INPUT_SCRATCH_MARGIN_BYTES = 512 * 2**20
 
 
 @dataclass
@@ -23,11 +25,11 @@ class _MpsUploadSource:
     """Own aliases until the device has finished reading a mapped upload source."""
 
     mapped: object
-    cpu: object = None
+    cpu_slices: list = field(default_factory=list)
     destination: object = None
 
     def close(self):
-        self.cpu = None
+        self.cpu_slices.clear()
         self.destination = None
         self.mapped._mmap.close()
 
@@ -283,7 +285,7 @@ def multicoin_resident_bytes(candles, coins, *, device, include_hourly_ranges=Tr
 
 @dataclass(frozen=True)
 class MpsInputMemoryBudget:
-    """Run-start transport preferences, fixed before file-cache pages are touched."""
+    """Run-start device allowance and transport threshold before touching file-cache pages."""
 
     device_bytes: int
     host_bytes: int
@@ -296,11 +298,22 @@ def capture_mps_input_memory_budget(torch, *, max_throughput=False):
 
     recommended = int(torch.mps.recommended_max_memory())
     driver = int(torch.mps.driver_allocated_memory())
-    available = int(psutil.virtual_memory().available)
+    memory = psutil.virtual_memory()
+    available = int(memory.available)
+    device_available = max(0, recommended - driver)
+    if max_throughput:
+        # Leave room for mapped pages and preparation in the transport preference.
+        margin = MPS_UPLOAD_WINDOW_BYTES + _MPS_INPUT_SCRATCH_MARGIN_BYTES
+        system_headroom = max(0, available - mps_system_reserve_bytes(memory.total))
+        device_headroom = _mps_max_working_set_headroom(recommended, driver)
+        return MpsInputMemoryBudget(
+            device_bytes=min(int(device_available * 0.70), device_headroom, system_headroom),
+            host_bytes=max(0, min(int(available * 0.85), min(system_headroom, device_headroom) - margin)),
+            max_throughput=True,
+        )
     return MpsInputMemoryBudget(
-        device_bytes=int(max(0, recommended - driver) * 0.45),
+        device_bytes=int(device_available * 0.45),
         host_bytes=max(0, min(int(available * 0.7), available - 2**30)),
-        max_throughput=max_throughput,
     )
 
 
@@ -311,6 +324,10 @@ class MetalReplayMemoryPressure(MemoryError):
 def mps_system_reserve_bytes(total):
     """Keep space for macOS and the desktop in Metal max mode."""
     return max(2**30, total // 10)
+
+
+def _mps_max_working_set_headroom(recommended, driver):
+    return max(0, recommended - driver - max(256 * 2**20, recommended // 10))
 
 
 def mps_system_headroom_bytes(*, pending_host_bytes=0, require_system_telemetry=True):
@@ -342,7 +359,7 @@ def mps_max_available_bytes(torch, *, pending_host_bytes=0, require_system_telem
     system_headroom = mps_system_headroom_bytes(
         pending_host_bytes=pending_host_bytes, require_system_telemetry=require_system_telemetry,
     )
-    device_headroom = max(0, recommended - driver - max(256 * 2**20, recommended // 5))
+    device_headroom = _mps_max_working_set_headroom(recommended, driver)
     # Current MPS and worker allocations are already visible in system memory.
     # Compare the two remaining limits instead of charging GPU allocations twice.
     return min(device_headroom, system_headroom)
@@ -443,9 +460,9 @@ def check_mps_invariant_memory(
                 "Rejected before packing or device allocation."
             )
         if require_free:
-            # Large active histories copy one bounded source slice at a time.
+            # Activation holds at most one window of mapped source pages.
             available = mps_max_available_bytes(
-                torch, pending_host_bytes=min(PREPARATION_CHUNK_BYTES, invariant_bytes),
+                torch, pending_host_bytes=min(MPS_UPLOAD_WINDOW_BYTES, invariant_bytes),
             )
             if invariant_bytes > available:
                 raise MetalReplayMemoryPressure(
@@ -787,8 +804,8 @@ class MetalSuiteResidency(CudaSuiteResidency):
         """Upload one packed file without keeping all touched CPU pages active.
 
         A single destination owns the complete immutable device array. Large
-        inputs copy bounded contiguous slices from a CPU alias, then discard
-        consumed clean source pages after each completed copy. These startup
+        inputs queue bounded contiguous slices, then discard consumed clean
+        source pages after each completed staging window. These startup
         waits do not change replay dispatch synchronization.
         """
         source = _MpsUploadSource(np.load(path, mmap_mode="c", allow_pickle=False))
@@ -797,9 +814,10 @@ class MetalSuiteResidency(CudaSuiteResidency):
             array = source.mapped
             if not array.flags.c_contiguous:
                 raise ValueError("Packed Metal input must be C-contiguous")
-            if PREPARATION_CHUNK_BYTES < array.dtype.itemsize:
+            chunk_bytes = min(PREPARATION_CHUNK_BYTES, MPS_UPLOAD_WINDOW_BYTES)
+            if chunk_bytes < array.dtype.itemsize:
                 raise ValueError("Metal upload chunk budget is smaller than one input value")
-            if array.nbytes <= PREPARATION_CHUNK_BYTES:
+            if array.nbytes <= chunk_bytes:
                 queued = True
                 source.destination = torch.as_tensor(array, device=self.device).contiguous()
                 self._synchronize(torch)
@@ -816,20 +834,24 @@ class MetalSuiteResidency(CudaSuiteResidency):
                 )
                 destination = source.destination.reshape(-1)
                 row_values = int(np.prod(array.shape[1:])) if array.ndim else 1
-                chunk_values = PREPARATION_CHUNK_BYTES // array.dtype.itemsize
+                chunk_values = chunk_bytes // array.dtype.itemsize
                 if row_values <= chunk_values:
                     chunk_values = (chunk_values // row_values) * row_values
+                window_chunks = MPS_UPLOAD_WINDOW_BYTES // (chunk_values * array.dtype.itemsize)
+                window_values = window_chunks * chunk_values
                 discarded = 0
-                for start in range(0, array.size, chunk_values):
-                    end = min(start + chunk_values, array.size)
-                    source.cpu = torch.from_numpy(flat[start:end])
-                    queued = True
-                    destination[start:end].copy_(source.cpu)
+                for window_start in range(0, array.size, window_values):
+                    window_end = min(window_start + window_values, array.size)
+                    for start in range(window_start, window_end, chunk_values):
+                        end = min(start + chunk_values, window_end)
+                        source.cpu_slices.append(torch.from_numpy(flat[start:end]))
+                        queued = True
+                        destination[start:end].copy_(source.cpu_slices[-1], non_blocking=True)
                     self._synchronize(torch)
                     queued = False
-                    source.cpu = None
+                    source.cpu_slices.clear()
                     discarded = _discard_completed_upload_pages(
-                        array, end * array.dtype.itemsize, discarded,
+                        array, window_end * array.dtype.itemsize, discarded,
                     )
             return source.destination
         except BaseException:

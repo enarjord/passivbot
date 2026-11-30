@@ -5,6 +5,11 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Let Metal `max` retain larger GPU inputs while leaving room for upload staging,
+  preparation, and scratch when choosing resident transport. Size parallel preparation using
+  performance cores and shared metadata, narrowing the startup window only when no parallel
+  pool fits and guarding growth beyond that window when the pool cannot fit at the ceiling.
+  Batch Metal dataset upload waits into staging windows of up to 64 MiB.
 - Improve GPU backtest executor throughput with bounded active-dataset locality that gives ready
   full batches precedence over partial resident batches within a cross-switch bypass cap,
   active-stream coalescing that absorbs brief host jitter while preserving the ordinary

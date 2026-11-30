@@ -194,10 +194,11 @@ inputs when they fit the initial device and host memory budgets. On Linux, unrea
 memory limits give CUDA a zero host allowance for resident inputs. The run captures its preference
 before reading cache pages and passes it to the owner thread. After packing, clean read-only
 raw file pages receive an optional OS reclaim hint in both parent and worker mappings;
-future reads remain valid. Large Metal device uploads copy bounded contiguous slices and
-release completed source pages, avoiding an additional active copy of the packed history.
-Startup upload waits bound source lifetime. The default invariant admission allowance is 45% of
-the initial available working set. CUDA `max` uses a larger allowance for resident inputs, a
+future reads remain valid. Large Metal device uploads queue contiguous slices of up to
+8 MiB in staging windows of up to 64 MiB. Each window waits for the copies to finish
+before releasing the CPU aliases and advising the OS to reclaim completed source pages.
+The default invariant admission allowance is 45% of the initial available working set.
+CUDA `max` uses a larger allowance for resident inputs, a
 higher host-RAM threshold when choosing between resident and streamed inputs, and a smaller
 reserve when sizing candidate scratch. After compiling the selected replay kernel, CUDA
 `max` deducts estimated context stack growth from free VRAM before allocating candidate scratch.
@@ -222,9 +223,16 @@ resident tick tensors and stream the same packed tick files for the rest of the
 run. The existing hourly table stays in its original layout. Streaming does not split the account
 into separate date scenarios: positions, balances, indicators and metric state
 continue across temporal replay chunks. Other strategy layouts are unchanged.
-Metal `max` applies the captured input preference across cache preparation and
-residency. Activation and scratch admission use the smaller remaining margin from
-shared system memory and the recommended MPS working set. Before changing
+Metal `conservative` and `refresh` use a 45% device allowance and a host transport
+threshold of up to 70% of available RAM, leaving at least 1 GiB. Metal `max` uses up
+to 70% of the available MPS working set as its initial admission ceiling, bounded
+by the remaining system and MPS headroom after their reserves. The transport preference
+also caps resident inputs at 85% of available host RAM and leaves an additional 64 MiB
+for upload staging and 512 MiB for preparation and scratch within the smaller headroom.
+Metal applies the captured input preference across cache preparation and residency.
+Activation and scratch admission use the smaller remaining margin from shared system
+memory and the recommended MPS working set.
+Activation also budgets one staging window for mapped source pages. Before changing
 scratch shape, Metal releases the old buffers and checks available space for the
 replacement. A narrower width can run if its whole replay fits.
 
@@ -424,9 +432,13 @@ automatic CUDA `max` starts admission and dispatch in a window that fits the lar
 preparation pool. It checks powers of two and three-quarter widths between them.
 The CUDA planner's budget counts registered market metadata once on
 the parent and reserves per-candidate space for queued plans. Authored seeds and pending checkpoint
-candidates are evaluated through that window. Metal `max` starts at 3,072 candidates with
-an upper bound of 4,096. Prepared memory and dispatch bounds apply to both devices. The GPU
-owner creates a controller for each prepared dataset. Explicit widths and
+candidates are evaluated through that window. Metal `max` starts at up to 3,072 candidates with
+an upper bound of 4,096. Automatic sizing keeps the startup window whenever at least two
+preparation workers fit. If none of the tested pools fit, it checks smaller windows in
+descending order. If a pool fits at startup but cannot fit at 4,096, trials beyond the
+startup window must meet the serial preparation rate requirement below. Prepared memory
+and dispatch bounds apply to both devices. The GPU owner creates a controller for each
+prepared dataset. Explicit widths and
 tuning-off defaults retain their fixed limits. Separate per-dataset
 controllers measure successful replay, reductions and host results using actual candidate
 counts, including partial request cohorts. Failed work and replays reporting a compiled
@@ -457,14 +469,15 @@ the same comparison rate. Generic tuning callers retain their own plateau and gr
 thresholds. Existing cooldown and rollback apply. Growth also requires
 compatible work and device memory headroom. Metal `conservative` and `refresh`
 require available system RAM of at least 256 MiB or 10% of physical RAM,
+whichever is greater, and at least 256 MiB or 20% of the recommended MPS working set,
 whichever is greater. Metal `max` reserves the greater of 1 GiB and 10% of
-physical RAM in system memory and the greater of 256 MiB and 20% in the
+physical RAM in system memory and the greater of 256 MiB and 10% in the
 recommended MPS working set. Both remaining margins must be positive. Missing or invalid OS telemetry
 denies a growth trial without failing completed replay work.
 A growth trial normally uses the largest compatible demand observed in that evidence
 window, so it can try an intermediate width when demand is less than twice the current
 width. Repeated full-width warm observations in the GPU `max` optimizer can propose a wider
-cohort to supply the next trial. CUDA trials beyond the parallel preparation window require
+cohort to supply the next trial. Trials beyond the parallel preparation window require
 repeatable full-width observations and enough estimated serial preparation capacity to feed
 twice the observed replay rate. The estimate times the candidate plan already used for
 startup validation. Growth in this mode requires a three-percent increase
@@ -498,6 +511,11 @@ On Linux, CUDA worker admission and the dense-versus-streamed input budget both 
 the minimum of host availability and remaining memory under visible ancestor cgroup
 limits. Device memory and its replay reserve are checked separately.
 Metal probes admission for six, four, then two workers against shared system headroom.
+On Apple Silicon, worker counts are capped by the number of performance cores, with
+the logical CPU count as a fallback if the topology probe is unavailable. The
+planner also leaves two usable CPUs for the optimizer and GPU owner. Registered
+market metadata is charged once on the parent, with per-candidate space reserved
+for queued plans and separate memory reserved for each worker.
 If headroom falls below the required allowance between cohorts, it retires the pool
 and continues serially. After a skipped cohort it can recheck admission using
 current headroom and remaining work, including after an initial refusal. Other GPU modes prepare candidates serially.
@@ -614,7 +632,7 @@ Other packed inputs and reusable coin subsets live in run-local disk files. Scen
 switches evict device buffers while keeping reusable immutable packing. Initial invariant
 input admission follows the [input memory policy](#input-memory-and-admission).
 The default allowance is 45% of free VRAM on CUDA and 45% of the available
-recommended working set on Metal. CUDA `max` uses a larger allowance while reserving
+recommended working set on Metal. `max` uses a larger allowance while reserving
 scratch and driver headroom. Out-of-budget allocations can still fail and propagate.
 
 Core observations use the declared post-warmup trading boundary, before its first

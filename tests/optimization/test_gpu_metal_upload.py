@@ -29,7 +29,8 @@ class _Tensor:
     def untyped_storage(self):
         return SimpleNamespace(nbytes=lambda: self.storage_bytes)
 
-    def copy_(self, source):
+    def copy_(self, source, *, non_blocking):
+        assert non_blocking
         assert self.device == "mps" and source.device == "cpu"
         assert source.values.flags.c_contiguous
         self.state.source_storages.append(source.untyped_storage().nbytes())
@@ -185,7 +186,8 @@ def test_real_cpu_storage_is_bounded_before_any_device_upload(tmp_path, monkeypa
         def __getitem__(self, indices):
             return Destination(self.array[indices])
 
-        def copy_(self, source):
+        def copy_(self, source, *, non_blocking):
+            assert non_blocking
             source_storages.append(source.untyped_storage().nbytes())
             np.copyto(self.array, source.numpy())
             return self
