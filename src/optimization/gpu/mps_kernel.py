@@ -30,7 +30,8 @@ from optimization.gpu.decimal import (
 )
 from optimization.gpu.replay_progress import TemporalReplayProgress
 from optimization.gpu.autotune import (
-    CudaReplayScratchLimit, ReplayDurationController, ReplayScratchLimit, cuda_max_initial_chunk_bars,
+    DESKTOP_INITIAL_REPLAY_BARS, DESKTOP_REPLAY_TARGET_SECONDS, MAX_REPLAY_TARGET_SECONDS,
+    CudaReplayScratchLimit, ReplayDurationController, ReplayScratchLimit, initial_replay_chunk_bars,
     record_compilation, record_replay_chunk,
 )
 from optimization.gpu.runtime import (
@@ -60,6 +61,7 @@ from optimization.gpu.model import (
     MPS_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS,
     CUDA_FACTUAL_HSL_REPLAY_CHUNK_BARS,
     CUDA_MAX_PACKED_REPLAY_THREADS,
+    MAX_INITIAL_REPLAY_BARS,
     ProxyMarket,
     ProxyRun,
     TRAILING_MARTINGALE_COIN_OVERRIDE_COOLDOWN_COLUMN,
@@ -939,21 +941,30 @@ class HslFactHistoryOverflow(RuntimeError):
     """A rejected GPU attempt may be repeated with larger worker-owned storage."""
 
 
-def _metal_replay_group_options(kernel, batch_size, *, profile_capabilities=None):
-    if gpu_device(torch) != "mps":
-        return {}
+@lru_cache(maxsize=32)
+def _metal_replay_pipeline_limits(kernel):
     maximum = int(kernel.max_threads_per_threadgroup)
     width = int(kernel.thread_execution_width)
+    if maximum < 1 or width < 1:
+        raise RuntimeError("Metal replay has invalid dispatch limits")
+    return maximum, width
+
+
+def _metal_replay_group_options(kernel, batch_size, *, profile_capabilities=None, temporal=False):
+    if gpu_device(torch) != "mps":
+        return {}
+    maximum, width = _metal_replay_pipeline_limits(kernel)
     if profile_capabilities is not None:
         profile_capabilities.update(
             max_threads_per_threadgroup=maximum, thread_execution_width=width,
         )
-    if maximum < 1 or width < 1 or batch_size < 1:
+    if batch_size < 1:
         raise RuntimeError("Metal replay has invalid dispatch limits")
-    # The API's implicit group may reserve private state for many inactive
-    # lanes. Bound a state-heavy portfolio group by its actual candidates and
-    # one execution width, retaining the compiled pipeline's limit as well.
-    return {"group_size": (min(batch_size, maximum, width), 1, 1)}
+    # Two execution widths gave the best overall warm temporal replay time
+    # on M3 at 1,024 candidates across EMA Anchor and Trailing Martingale.
+    waves = 2 if temporal else 1
+    aligned_maximum = maximum // width * width or maximum
+    return {"group_size": (min(batch_size, aligned_maximum, waves * width), 1, 1)}
 
 
 def _replay_launch_profile(kernel, name, threads, group_size, *, capabilities=None):
@@ -1206,7 +1217,7 @@ class _MulticoinReplayRunner:
     supports_metal_tick_windows = False
     supports_cuda_tick_windows = False
     windowed_tick_fields = _METAL_WINDOWED_TICKS
-    initial_cuda_chunk_bars = None
+    replay_tuning_mode = "off"
     cuda_max_scratch_policy = False
     mps_max_scratch_policy = False
     _validate_hsl_params = _validate_hsl_params
@@ -1682,12 +1693,12 @@ class _MulticoinReplayRunner:
         # the command completes. Only the extra source pages are host-only.
         pending_host_bytes = self._mps_window_bytes()
         available = mps_max_available_bytes(torch, pending_host_bytes=pending_host_bytes)
-        if available + retained_bytes < min(requested_bytes, self._max_mode_scratch_ceiling_bytes):
+        if available + retained_bytes < requested_bytes:
             # Previous shapes can leave unused allocator reservations. One
             # reclaim makes the subsequent sample authoritative for this retry.
             torch.mps.empty_cache()
             available = mps_max_available_bytes(torch, pending_host_bytes=pending_host_bytes)
-        self.hsl_scratch_budget_bytes = min(self._max_mode_scratch_ceiling_bytes, available + retained_bytes)
+        self.hsl_scratch_budget_bytes = available + retained_bytes
         limit = self._history_batch_limit()
         if limit < requested_width:
             if retained_bytes:
@@ -1695,9 +1706,8 @@ class _MulticoinReplayRunner:
                 # and calculate the actual capacity before returning a limit.
                 self._clear_scratch()
                 torch.mps.empty_cache()
-                self.hsl_scratch_budget_bytes = min(
-                    self._max_mode_scratch_ceiling_bytes,
-                    mps_max_available_bytes(torch, pending_host_bytes=pending_host_bytes),
+                self.hsl_scratch_budget_bytes = mps_max_available_bytes(
+                    torch, pending_host_bytes=pending_host_bytes,
                 )
                 limit = self._history_batch_limit()
             if limit < 1:
@@ -1922,13 +1932,14 @@ class _MulticoinReplayRunner:
         self._replay_state_bytes = state_bytes
         if self._replay_state_bytes < 1:
             raise RuntimeError("GPU replay state has an invalid compiled size")
+        self._replay_library_args = library_args
 
     def _cuda_temporal_block_size(self, batch_size):
         if not self.cuda_global_replay_side_state:
             return 1
         if self.cuda_global_replay_block_size is not None:
             return self.cuda_global_replay_block_size
-        if not self.cuda_max_scratch_policy or batch_size < 512:
+        if batch_size < 512:
             return 1
         # Packed blocks improve lane use. Keep enough blocks to cover the
         # device with two waves before choosing a wider block.
@@ -1955,9 +1966,16 @@ class _MulticoinReplayRunner:
         # Metal creates the compute pipeline lazily at kernel lookup. Keep its
         # first-use cost separate from device execution, including unchunked replay.
         profile_pipeline = getattr(self, "_profile_pipeline", False)
-        kernel, pipeline_seconds, _prepared = _lookup_replay_kernel(
-            library, self.replay_kernel_name, profile=profile_pipeline
-        )
+        cached_metal_kernel = getattr(self, "_metal_replay_kernel", None)
+        if cached_metal_kernel is not None and cached_metal_kernel[0] is library:
+            kernel, pipeline_seconds = cached_metal_kernel[1], 0.0
+        else:
+            kernel, pipeline_seconds, _prepared = _lookup_replay_kernel(
+                library, self.replay_kernel_name, profile=profile_pipeline,
+            )
+            # PyTorch can return a fresh wrapper for the same Metal kernel.
+            if gpu_device(torch) == "mps":
+                self._metal_replay_kernel = (library, kernel)
         if profile_pipeline:
             self._pipeline_seconds += pipeline_seconds
         if not self._temporal_replay_enabled():
@@ -1987,10 +2005,13 @@ class _MulticoinReplayRunner:
         self, kernel, kernel_args, end_step_summary, *, batch_size, scalars,
         tick_paths, profile_pipeline,
     ) -> bool:
-        adaptive = self.native_factual_hsl and self.bars.device.type == "cuda"
+        device = self.bars.device.type
+        mode = self.replay_tuning_mode
+        adaptive = mode != "off"
+        metal_max = device == "mps" and mode == "max"
         history_limit = (
             CUDA_FACTUAL_HSL_REPLAY_CHUNK_BARS
-            if adaptive and getattr(self, "hsl_fact_capacity", 0)
+            if device == "cuda" and self.native_factual_hsl and getattr(self, "hsl_fact_capacity", 0)
             else self.temporal_chunk_bar_limit
         )
         if tick_paths:
@@ -1998,9 +2019,10 @@ class _MulticoinReplayRunner:
             history_limit = min(history_limit, MPS_TM_MULTICOIN_CHUNK_BARS)
         chunk_bars = min(
             history_limit,
-            MPS_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS // batch_size,
             self.max_dispatch_candidate_bars // (batch_size * self.n_coins * self.replay_sides),
         )
+        if not metal_max:
+            chunk_bars = min(chunk_bars, MPS_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS // batch_size)
         if chunk_bars < 1:
             raise ValueError("MPS replay batch exceeds the per-dispatch work envelope")
         if self._history_batch_bytes(batch_size) > self.hsl_scratch_budget_bytes:
@@ -2022,16 +2044,45 @@ class _MulticoinReplayRunner:
         dispatch_count = 0
         max_dispatch_seconds = 0.0
         submission_seconds = synchronization_wait_seconds = 0.0
-        initial_bars = chunk_bars
         controller = None
         trading_start = None
         if adaptive:
-            if self.initial_cuda_chunk_bars is None:
-                controller = ReplayDurationController(chunk_bars)
-            else:
-                initial_bars = cuda_max_initial_chunk_bars(chunk_bars, self.initial_cuda_chunk_bars, batch_size)
-                controller = ReplayDurationController(chunk_bars, initial_bars=initial_bars)
-                trading_start = max(self.requested_start_idx, max(self.run_config.warmup_bars, 1) + 1)
+            trading_start = max(self.requested_start_idx, max(self.run_config.warmup_bars, 1) + 1)
+            desktop_responsive = mode != "max"
+            target_seconds = (
+                DESKTOP_REPLAY_TARGET_SECONDS if desktop_responsive else MAX_REPLAY_TARGET_SECONDS
+            )
+            cold_bars = initial_replay_chunk_bars(
+                chunk_bars, DESKTOP_INITIAL_REPLAY_BARS if desktop_responsive else MAX_INITIAL_REPLAY_BARS,
+                batch_size,
+            )
+            rates = getattr(self, "_replay_duration_rates", {})
+            phase_controllers = {}
+            # Censored candidates can stop contributing work midway through a
+            # chunk. Their lighter rate would overestimate a full next batch.
+            calibrate = candidate_steps == batch_size * (stop_k - 1)
+
+            def start_phase(warming_up, cold_seed):
+                key = (
+                    self._replay_library_args, self.replay_kernel_name, mode,
+                    bool(tick_paths), warming_up,
+                )
+                calibration = rates.get(key) if calibrate else None
+                initial = cold_seed
+                if calibration is not None:
+                    bars_per_second, calibrated_batch_size = calibration
+                    # Wider batches may cost more per bar. Narrower ones may
+                    # cost just as much, so never scale their rate upwards.
+                    width_scale = min(1.0, calibrated_batch_size / batch_size)
+                    initial = max(1, int(min(chunk_bars, bars_per_second * target_seconds * width_scale)))
+                phase_controllers[key] = ReplayDurationController(
+                    chunk_bars, initial_bars=initial, target_seconds=target_seconds,
+                    desktop_responsive=desktop_responsive,
+                )
+                return phase_controllers[key]
+
+            controller = start_phase(trading_start > 1, cold_bars)
+        initial_bars = controller.bars if controller is not None else chunk_bars
         adaptive_adjustments = 0
         min_processed_bars, max_processed_bars = chunk_bars, 0
         replay_progress = TemporalReplayProgress(batch_size, stop_k - 1, history_chunk_bars=initial_bars)
@@ -2039,14 +2090,19 @@ class _MulticoinReplayRunner:
         next_progress = replay_started + 30.0
         # Shared replay state has one candidate owner per CUDA block. The
         # global replay specialization can group independent candidates.
-        if self.bars.device.type == "cuda":
+        capabilities = {} if profile_pipeline else None
+        if device == "cuda":
             threads_per_threadgroup = self._cuda_temporal_block_size(batch_size)
+        elif adaptive:
+            threads_per_threadgroup = _metal_replay_group_options(
+                kernel, batch_size, profile_capabilities=capabilities, temporal=True,
+            )["group_size"][0]
         else:
             threads_per_threadgroup = min(batch_size, 32)
         if profile_pipeline:
             launch_profile = _replay_launch_profile(
                 kernel, self.replay_kernel_name, (batch_size, 1, 1),
-                (threads_per_threadgroup, 1, 1),
+                (threads_per_threadgroup, 1, 1), capabilities=capabilities,
             )
             self._profile_dispatch_launches = [launch_profile]
         begin_k = 1
@@ -2113,17 +2169,15 @@ class _MulticoinReplayRunner:
             if now >= next_progress and completed_k < stop_k:
                 replay_progress.log("progress", completed_k - 1, now - replay_started, kernel_dispatches=dispatch_count)
                 next_progress = now + 30.0
-            if completed_k >= stop_k:
-                break
             if controller is not None:
                 controller.observe(processed_bars, dispatch_seconds)
-                if warming_up and completed_k == trading_start:
+                adaptive_adjustments += int(completed_k < stop_k and controller.bars != dispatch_bars)
+                if warming_up and completed_k == trading_start and completed_k < stop_k:
                     # Warmup may run faster than trading. Start the active
                     # phase within the original cold-launch work allowance.
-                    controller = ReplayDurationController(
-                        chunk_bars, initial_bars=min(initial_bars, controller.bars)
-                    )
-                adaptive_adjustments += int(controller.bars != dispatch_bars)
+                    controller = start_phase(False, min(cold_bars, controller.bars))
+            if completed_k >= stop_k:
+                break
             begin_k = completed_k
         self.interrupt_check()
         replay_progress.log("complete", stop_k - 1, time.perf_counter() - replay_started, kernel_dispatches=dispatch_count)
@@ -2160,6 +2214,12 @@ class _MulticoinReplayRunner:
             )
         if deferred_overflow is not None:
             raise deferred_overflow
+        if adaptive and calibrate:
+            for key, phase in phase_controllers.items():
+                rate = phase.bars_per_second
+                if np.isfinite(rate) and (phase.rate_samples >= 2 or (phase.rate_samples and key in rates)):
+                    rates[key] = (rate, batch_size)
+            self._replay_duration_rates = rates
         # The final chunk's status has already been copied and validated.
         return True
 
@@ -2479,7 +2539,7 @@ class MpsEmaAnchorMulticoinRunner(_MulticoinReplayRunner):
             self.core_metric_mask, self.core_ew_half_life_days,
             bool(getattr(self, "_streamed_tick_paths", {})),
             bool(getattr(self, "compact_hourly_ranges", False)),
-            self.cuda_global_replay_side_state,
+            self.cuda_global_replay_side_state and self._temporal_replay_enabled(),
             getattr(self, "coin_overrides_absent", False),
             getattr(self, "dispatch_hsl_coin_scopes", True),
         )
@@ -2829,7 +2889,7 @@ class MpsTrailingMartingaleMulticoinRunner(_MulticoinReplayRunner):
             bool(getattr(self, "_streamed_tick_paths", {})),
             bool(getattr(self, "compact_hourly_ranges", False)),
             self.core_metric_mask, self.core_ew_half_life_days,
-            self.cuda_global_replay_side_state,
+            self.cuda_global_replay_side_state and self._temporal_replay_enabled(),
             getattr(self, "dispatch_hsl_disabled", False),
             getattr(self, "dispatch_hsl_coin_scopes", True),
         )

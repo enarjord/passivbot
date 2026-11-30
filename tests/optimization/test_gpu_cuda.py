@@ -1090,7 +1090,7 @@ def test_cuda_completion_wait_yields_until_ready(monkeypatch, pending_queries):
         ),
     )
     monkeypatch.setitem(sys.modules, "torch", torch)
-    ticks = iter([0.0] + [0.5] * pending_queries)
+    ticks = iter([0.0] + [0.0015] * pending_queries)
     monkeypatch.setattr(
         runtime,
         "time",
@@ -1100,7 +1100,7 @@ def test_cuda_completion_wait_yields_until_ready(monkeypatch, pending_queries):
         ),
     )
     runtime.synchronize()
-    assert calls == ["record", *([0.001] * pending_queries), "device_sync"]
+    assert calls == ["record", *([0.0005] * pending_queries), "device_sync"]
 
 
 def test_cuda_completion_error_propagates(monkeypatch):
@@ -1168,7 +1168,7 @@ def test_cuda_completion_keeps_short_wait_active(monkeypatch):
 
     calls = []
     ready = iter([False, False, True])
-    ticks = iter([0.0, 0.1, 0.49])
+    ticks = iter([0.0, 0.0001, 0.0014])
     torch = SimpleNamespace(
         backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),
         cuda=SimpleNamespace(

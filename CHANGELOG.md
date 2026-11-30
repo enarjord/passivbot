@@ -5,6 +5,11 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Target 50 ms GPU replay slices for desktop use on Metal and CUDA and one-second
+  slices in max mode. Reuse slice calibration within each compiled kernel variant and
+  cap the predicted rate for narrower batches at the measured rate. Pack wide CUDA
+  desktop batches, admit Metal max scratch from live memory headroom, and try at most
+  one Metal max midpoint after a failed growth trial.
 - Let Metal `max` retain larger GPU inputs while leaving room for upload staging,
   preparation, and scratch when choosing resident transport. Size parallel preparation using
   performance cores and shared metadata, narrowing the startup window only when no parallel

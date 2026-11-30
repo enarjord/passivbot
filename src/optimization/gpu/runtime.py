@@ -60,12 +60,12 @@ def wait_for_cuda_stream() -> None:
         return
     completed = torch.cuda.Event()
     completed.record()
-    # Keep short kernels on the active-wait path to avoid host wake-up latency.
-    # Longer waits yield so CUDA screening does not occupy an exact-worker core.
-    active_until = time.perf_counter() + 0.5
+    # Avoid a host wake-up for very short commands. Poll slowly thereafter so
+    # Python can handle signals while the caller waits for safe buffer reuse.
+    active_until = time.perf_counter() + 0.0015
     while not completed.query():
         if time.perf_counter() >= active_until:
-            time.sleep(0.001)
+            time.sleep(0.0005)
 
 
 def synchronize() -> None:

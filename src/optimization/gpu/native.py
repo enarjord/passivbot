@@ -87,6 +87,7 @@ class NativeBacktestService:
         from optimization.gpu.model import CUDA_MAX_BATCH_CANDIDATES, CUDA_MAX_INITIAL_BATCH_CANDIDATES
 
         tuning_mode = resolve_gpu_tuning_mode(tuning_mode)
+        self._tuning_mode = tuning_mode
         self._max_throughput = tuning_mode == "max"
         self._max_cohort_width = max_cohort_width
         if batch_size is _DEFAULT:
@@ -287,6 +288,7 @@ class NativeBacktestService:
                     factual_capacity_hints=capacity_hints,
                     automatic_scratch_budget=self._batch_tuner is not None,
                     max_throughput=self._max_throughput,
+                    tuning_mode=self._tuning_mode,
                 )
                 try:
                     def constrain(*, split=False):

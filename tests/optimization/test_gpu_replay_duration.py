@@ -3,7 +3,7 @@ import math
 
 import pytest
 
-from optimization.gpu.autotune import ReplayDurationController, cuda_max_initial_chunk_bars
+from optimization.gpu.autotune import ReplayDurationController, initial_replay_chunk_bars
 
 
 def test_slow_dispatch_reduces_next_linear_work_duration():
@@ -41,7 +41,7 @@ def test_short_initial_command_can_grow_to_the_same_bound():
     (8192, 8192, 4), (19, 1024, 19), (1, 8192, 1),
 ])
 def test_cuda_max_cold_work_stays_at_reference_candidate_bars(ceiling, width, expected):
-    assert cuda_max_initial_chunk_bars(ceiling, 128, width) == expected
+    assert initial_replay_chunk_bars(ceiling, 128, width) == expected
 
 
 def test_disabled_growth_still_backs_off_a_slow_warmup():

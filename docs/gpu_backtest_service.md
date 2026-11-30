@@ -203,11 +203,12 @@ higher host-RAM threshold when choosing between resident and streamed inputs, an
 reserve when sizing candidate scratch. After compiling the selected replay kernel, CUDA
 `max` deducts estimated context stack growth from free VRAM before allocating candidate scratch.
 The estimate uses the compiled kernel's local memory, the context's current per-thread stack
-limit, and the device's maximum resident threads. Trailing Martingale and EMA Anchor in CUDA
-`max` reuse each candidate's persistent replay state for directional workspace across commands.
+limit, and the device's maximum resident threads. Trailing Martingale and EMA Anchor on NVIDIA
+CUDA in `conservative`, `refresh`, and `max` reuse each candidate's persistent replay state
+for directional workspace across commands.
 This reduces driver stack use and preserves position, risk and metric calculations.
-For wide physical batches, CUDA `max` groups independent candidates into four-
-or eight-thread blocks. It picks the widest of those sizes that can supply at
+For wide physical batches, these CUDA modes group independent candidates into four-
+or eight-thread blocks. They pick the widest of those sizes that can supply at
 least 128 blocks and two blocks per streaming multiprocessor. Smaller batches
 and kernels with block-owned replay state use one thread per block.
 Single-sided EMA Anchor also uses 16-thread blocks when that layout supplies
@@ -232,9 +233,11 @@ for upload staging and 512 MiB for preparation and scratch within the smaller he
 Metal applies the captured input preference across cache preparation and residency.
 Activation and scratch admission use the smaller remaining margin from shared system
 memory and the recommended MPS working set.
-Activation also budgets one staging window for mapped source pages. Before changing
+Activation also budgets one staging window for mapped source pages. In Metal `max`,
+replay scratch can use live headroom plus reusable buffers of the same shape. Before changing
 scratch shape, Metal releases the old buffers and checks available space for the
-replacement. A narrower width can run if its whole replay fits.
+replacement. A narrower width can run if its whole replay fits. The default 512 MiB
+Metal scratch budget applies in `conservative` and `refresh`.
 
 Validation uses bounded conversion and mask buffers without changing
 accepted candle values or the first reported invalid location.
@@ -487,7 +490,8 @@ proposed width. The existing conservative evidence rule requires a smaller trial
 its width or a larger trial to exceed the previous width. GPU `max` requires at least two
 warm completed replays at the trial width. An underfilled trial rolls back and can retry
 after cooldown. GPU `max` can use a repeatedly observed intermediate width for its next trial.
-Metal `max` can also try a midpoint after a fully supplied doubling fails to improve throughput.
+Metal `max` can also try one midpoint after a fully supplied growth trial fails to improve
+throughput. If that midpoint fails, the next trial probes in the other direction.
 Tuning uses completed production work and preserves simulation precision. GPU `max`
 can increase the initial and subsequent evaluation cohorts while preserving the selected
 parent population size. The optimizer checkpoints the pending population and the
@@ -521,16 +525,23 @@ and continues serially. After a skipped cohort it can recheck admission using
 current headroom and remaining work, including after an initial refusal. Other GPU modes prepare candidates serially.
 `optimize.n_cpus` controls the CPU optimizer pool.
 
-Native CUDA temporal replay separately adapts history-chunk length from completed command
-durations, targeting one second within existing candle/work/history ceilings. It shrinks
-slow chunks and grows only after repeated fast full chunks; partial tails do not train it.
-CUDA `max` starts with up to 128 candles at widths of 256 or below and reduces the initial
-range for wider launches. Warmup adapts within its own candle range. The first trading
-chunk uses the cold-launch range or a narrower range if warmup had to shrink below it.
-The controller resets for each physical replay and submits no extra simulations. Replay
-state survives each boundary, and only complete accepted simulations produce results.
-This internal duration control remains active with `tuning_mode: "off"`; that setting fixes
-batch-width and accumulation policies. CPU result-consumption cadence is also independent.
+Native CUDA and Metal temporal replay adapt history-chunk length from completed command
+durations. `conservative` and `refresh` target about 50 ms for desktop responsiveness.
+They shrink above 75 ms and grow after repeated full chunks below 30 ms. Cold launches
+start with up to eight candles, scaled down above 256 candidates. `max` targets about
+one second for unattended throughput and starts with up to 128 candles, also scaled
+down for wider launches. Metal `max` uses the history, streamed-window and configured
+work caps for the duration controller's maximum range.
+
+Each runner remembers observed bars per second and the measured batch width separately
+for each compiled kernel variant, replay phase and input transport. A later replay uses
+that rate to choose its first chunk within the current work limits. It scales the rate
+down for wider batches and caps narrower batches at the measured rate. Partial tails and
+batches with unequal endpoints do not train the saved rate. The controller submits
+no extra simulations. These durations are scheduling targets. Replay state survives
+each boundary, and only complete accepted simulations produce results. With
+`tuning_mode: "off"`, chunks use a fixed size within the dispatch caps. CPU
+result-consumption cadence adapts independently.
 One candle or a first command can exceed the duration target, so it is not a preemption or
 worst-case cancellation guarantee.
 
