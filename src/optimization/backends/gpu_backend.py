@@ -529,13 +529,22 @@ def run_backend(*, config, evaluator_for_pool, recorder, overrides_list,
     ) as registry:
         startup_limit = candidate_limit
         if max_throughput and batch_size is None:
-            from optimization.native_planner_capacity import cuda_plan_parallel_window, mps_plan_parallel_window
+            from optimization.native_planner_capacity import (
+                cuda_plan_parallel_window,
+                mps_plan_parallel_window,
+                mps_plan_worker_count,
+            )
 
             plan_window = cuda_plan_parallel_window if device == "cuda" else mps_plan_parallel_window
             planning_limit = candidate_limit if device == "cuda" else initial_width
             parallel_window = plan_window(registry.planner, planning_limit)
             if parallel_window is not None and parallel_window < planning_limit:
                 startup_limit = parallel_window
+            elif device == "mps" and parallel_window is not None and not mps_plan_worker_count(
+                registry.planner, admission_slots=candidate_limit, available_rows=candidate_limit,
+            ):
+                startup_limit = initial_width
+            if startup_limit < candidate_limit:
                 logging.info(
                     "%s max host admission | startup_limit=%d serial_candidate_s=%.3f",
                     device_label, startup_limit, registry.serial_preparation_seconds,

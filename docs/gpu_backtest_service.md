@@ -225,12 +225,13 @@ into separate date scenarios: positions, balances, indicators and metric state
 continue across temporal replay chunks. Other strategy layouts are unchanged.
 Metal `conservative` and `refresh` use a 45% device allowance and a host transport
 threshold of up to 70% of available RAM, leaving at least 1 GiB. Metal `max` uses up
-to 70% of the available MPS working set and up to 85% of available host RAM.
-Both max-mode allowances preserve the system RAM reserve, and the device allowance
-also preserves the MPS working-set reserve. Both leave an additional 64 MiB for upload
-staging and 512 MiB for preparation and scratch. Metal applies the captured input preference
-across cache preparation and residency. Activation and scratch admission use the
-smaller remaining margin from shared system memory and the recommended MPS working set.
+to 70% of the available MPS working set as its initial admission ceiling, bounded
+by the remaining system and MPS headroom after their reserves. The transport preference
+also caps resident inputs at 85% of available host RAM and leaves an additional 64 MiB
+for upload staging and 512 MiB for preparation and scratch within the smaller headroom.
+Metal applies the captured input preference across cache preparation and residency.
+Activation and scratch admission use the smaller remaining margin from shared system
+memory and the recommended MPS working set.
 Activation also budgets one staging window for mapped source pages. Before changing
 scratch shape, Metal releases the old buffers and checks available space for the
 replacement. A narrower width can run if its whole replay fits.
@@ -425,8 +426,10 @@ the parent and reserves per-candidate space for queued plans. Authored seeds and
 candidates are evaluated through that window. Metal `max` starts at up to 3,072 candidates with
 an upper bound of 4,096. Automatic sizing keeps the startup window whenever at least two
 preparation workers fit. If none of the tested pools fit, it checks smaller windows in
-descending order. Prepared memory and dispatch bounds apply to
-both devices. The GPU owner creates a controller for each prepared dataset. Explicit widths and
+descending order. If a pool fits at startup but cannot fit at 4,096, trials beyond the
+startup window must meet the serial preparation rate requirement below. Prepared memory
+and dispatch bounds apply to both devices. The GPU owner creates a controller for each
+prepared dataset. Explicit widths and
 tuning-off defaults retain their fixed limits. Separate per-dataset
 controllers measure successful replay, reductions and host results using actual candidate
 counts, including partial request cohorts. Failed work and replays reporting a compiled

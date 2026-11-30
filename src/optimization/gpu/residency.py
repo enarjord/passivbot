@@ -285,7 +285,7 @@ def multicoin_resident_bytes(candles, coins, *, device, include_hourly_ranges=Tr
 
 @dataclass(frozen=True)
 class MpsInputMemoryBudget:
-    """Run-start transport preferences, fixed before file-cache pages are touched."""
+    """Run-start device allowance and transport threshold before touching file-cache pages."""
 
     device_bytes: int
     host_bytes: int
@@ -302,13 +302,13 @@ def capture_mps_input_memory_budget(torch, *, max_throughput=False):
     available = int(memory.available)
     device_available = max(0, recommended - driver)
     if max_throughput:
-        # Leave room for mapped upload pages and work between capture and activation.
+        # Leave room for mapped pages and preparation in the transport preference.
         margin = MPS_UPLOAD_WINDOW_BYTES + _MPS_INPUT_SCRATCH_MARGIN_BYTES
-        system_headroom = max(0, available - mps_system_reserve_bytes(memory.total) - margin)
-        device_headroom = max(0, _mps_max_working_set_headroom(recommended, driver) - margin)
+        system_headroom = max(0, available - mps_system_reserve_bytes(memory.total))
+        device_headroom = _mps_max_working_set_headroom(recommended, driver)
         return MpsInputMemoryBudget(
             device_bytes=min(int(device_available * 0.70), device_headroom, system_headroom),
-            host_bytes=min(int(max(0, available) * 0.85), system_headroom),
+            host_bytes=max(0, min(int(available * 0.85), min(system_headroom, device_headroom) - margin)),
             max_throughput=True,
         )
     return MpsInputMemoryBudget(

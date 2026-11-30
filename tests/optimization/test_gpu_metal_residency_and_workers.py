@@ -19,13 +19,14 @@ MIB = 2**20
 @pytest.mark.parametrize(
     "total,available,recommended,driver,max_device,max_host",
     [
-        (16 * GIB, 15 * GIB, 12 * GIB, GIB, int(11 * GIB * 0.70), int(15 * GIB * 0.85)),
-        (16 * GIB, 5 * GIB, 12 * GIB, GIB, 5 * GIB - (16 * GIB) // 10 - 576 * MIB,
+        (16 * GIB, 15 * GIB, 12 * GIB, GIB, int(11 * GIB * 0.70),
+         11 * GIB - (12 * GIB) // 10 - 576 * MIB),
+        (16 * GIB, 5 * GIB, 12 * GIB, GIB, 5 * GIB - (16 * GIB) // 10,
          5 * GIB - (16 * GIB) // 10 - 576 * MIB),
-        (8 * GIB, 6 * GIB, 5 * GIB, 3 * GIB, 960 * MIB, 5 * GIB - 576 * MIB),
-        (8 * GIB, 6 * GIB, 5 * GIB, 4 * GIB, 0, 5 * GIB - 576 * MIB),
+        (8 * GIB, 6 * GIB, 5 * GIB, 3 * GIB, int(2 * GIB * 0.70), 960 * MIB),
+        (8 * GIB, 6 * GIB, 5 * GIB, 4 * GIB, GIB // 2, 0),
         (8 * GIB, GIB, 5 * GIB, GIB, 0, 0),
-        (8 * GIB, 6 * GIB, GIB, 900 * MIB, 0, 5 * GIB - 576 * MIB),
+        (8 * GIB, 6 * GIB, GIB, 900 * MIB, 0, 0),
     ],
 )
 def test_metal_input_budgets_keep_mode_specific_headroom(
@@ -43,6 +44,35 @@ def test_metal_input_budgets_keep_mode_specific_headroom(
     assert residency.capture_mps_input_memory_budget(torch, max_throughput=True) == (
         residency.MpsInputMemoryBudget(max_device, max_host, max_throughput=True)
     )
+
+
+@pytest.mark.parametrize(
+    "total_gib,recommended,available_mib,candles,coins,streamed",
+    [
+        (8, 533 * GIB // 100, 1500, 43_200, 5, True),
+        (16, 118 * GIB // 10, 2150, 43_200, 5, True),
+        (8, 533 * GIB // 100, 1900, 525_600, 20, False),
+    ],
+)
+def test_metal_max_admits_inputs_at_low_availability(
+    monkeypatch, total_gib, recommended, available_mib, candles, coins, streamed,
+):
+    torch = SimpleNamespace(mps=SimpleNamespace(
+        recommended_max_memory=lambda: recommended, driver_allocated_memory=lambda: 0,
+    ))
+    memory = SimpleNamespace(total=total_gib * GIB, available=available_mib * MIB)
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: memory)
+
+    budget = residency.capture_mps_input_memory_budget(torch, max_throughput=True)
+    if streamed:
+        assert residency.prefer_streamed_ticks(candles, coins, budget, interval_ms=60_000)
+    resident_bytes = residency.multicoin_resident_bytes(
+        candles, coins, device="mps", stream_tick_inputs=streamed, compact_hourly_ranges=streamed,
+    )
+    residency.check_mps_invariant_memory(
+        torch, resident_bytes, input_memory_budget=budget, require_free=False,
+    )
+    residency.check_mps_invariant_memory(torch, resident_bytes, input_memory_budget=budget)
 
 
 @pytest.mark.parametrize("candles,streamed", [(2_800_000, True), (2_500_000, False)])
@@ -192,6 +222,40 @@ def test_metal_automatic_window_bounds_bootstrap_and_worker_admission(monkeypatc
             execute(base, recorder, checkpoint)
         state = load_checkpoint(checkpoint, base.config)
         assert len(state["population"]) == state["max_search_allocated"] == 48
+
+
+@pytest.mark.parametrize("headroom_mib,guarded", [(2450, True), (2800, False)])
+def test_metal_startup_window_guards_growth_when_ceiling_cannot_keep_workers(
+    monkeypatch, tmp_path, headroom_mib, guarded,
+):
+    from optimization.gpu import native
+    from test_native_backend import execute, guard_cpu, inputs, managed_arrays
+
+    class ServiceOptionsChecked(Exception):
+        pass
+
+    def service(**kwargs):
+        assert kwargs["max_cohort_width"] == 3072
+        assert kwargs["max_pending"] == 4096
+        if guarded:
+            window, serial_seconds = kwargs["host_preparation"]
+            assert window == 3072 and serial_seconds > 0
+        else:
+            assert "host_preparation" not in kwargs
+        raise ServiceOptionsChecked
+
+    guard_cpu(monkeypatch)
+    monkeypatch.setattr("optimization.gpu.runtime.gpu_device", lambda: "mps")
+    monkeypatch.setattr(native, "NativeBacktestService", service)
+    monkeypatch.setattr(capacity, "_host_capacity", lambda: (10, 8 * GIB))
+    monkeypatch.setattr(capacity, "performance_core_count", lambda: 8)
+    monkeypatch.setattr(capacity, "mps_system_headroom_bytes", lambda **_: headroom_mib * MIB)
+    with managed_arrays() as arrays:
+        base = inputs(arrays)
+        base.config["optimize"]["gpu"].update(tuning_mode="max", batch_size=None)
+        recorder = SimpleNamespace(record=lambda _: pytest.fail("stopped before evaluation"))
+        with pytest.raises(ServiceOptionsChecked):
+            execute(base, recorder, tmp_path / "metal-max.pkl")
 
 
 def test_metal_upload_drains_each_window_before_advising_consumed_pages(tmp_path, monkeypatch):
