@@ -92,7 +92,18 @@ def cuda_max_initial_chunk_bars(ceiling, startup_bars, width):
     """Keep the first launch's candidate-bar work within the startup reference."""
     from optimization.gpu.model import CUDA_MAX_INITIAL_BATCH_CANDIDATES
 
-    return min(ceiling, startup_bars, max(1, startup_bars * CUDA_MAX_INITIAL_BATCH_CANDIDATES // width))
+    try:
+        import torch
+
+        hip = bool(getattr(getattr(torch, "version", None), "hip", None))
+    except Exception:
+        hip = False
+    reference_width = CUDA_MAX_INITIAL_BATCH_CANDIDATES
+    if hip:
+        from optimization.gpu.model import ROCM_MAX_INITIAL_BATCH_CANDIDATES
+
+        reference_width = ROCM_MAX_INITIAL_BATCH_CANDIDATES
+    return min(ceiling, startup_bars, max(1, startup_bars * reference_width // width))
 
 
 class ReplayEvidence(deque):

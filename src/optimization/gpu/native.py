@@ -41,11 +41,17 @@ def max_candidate_widths(device):
     """Return the optimizer startup width and physical ceiling for max tuning."""
     from optimization.gpu.model import (
         CUDA_MAX_BATCH_CANDIDATES, MPS_MAX_BATCH_CANDIDATES, MPS_MAX_INITIAL_BATCH_CANDIDATES,
+        ROCM_MAX_BATCH_CANDIDATES, ROCM_MAX_INITIAL_BATCH_CANDIDATES,
     )
 
     if device == "mps":
         return MPS_MAX_INITIAL_BATCH_CANDIDATES, MPS_MAX_BATCH_CANDIDATES
     if device == "cuda":
+        import torch
+
+        if getattr(getattr(torch, "version", None), "hip", None):
+            # ROCm packed replay is bounded by the AMD card's compute units.
+            return ROCM_MAX_INITIAL_BATCH_CANDIDATES, ROCM_MAX_BATCH_CANDIDATES
         return cuda_initial_candidate_width(), CUDA_MAX_BATCH_CANDIDATES
     raise ValueError(f"Unsupported max GPU device {device!r}")
 

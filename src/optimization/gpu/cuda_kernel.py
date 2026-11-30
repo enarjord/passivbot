@@ -4,7 +4,7 @@ Only address-space qualifiers, the grid index, and the few Metal vector operatio
 used by these kernels differ. Multi-coin private arrays may use a smaller validated
 capacity, and the immutable ternary quantity-relation table uses signed bytes.
 Native temporal replay uses bounded block-owned side state when it fits in shared
-memory; its launch contract gives each block exactly one candidate.
+memory; its launch contract assigns a distinct slot to each candidate in the block.
 The global side-state specialization uses each candidate's existing replay row.
 Strategy expressions remain in the Rust-owned source.
 CuPy compiles with NVRTC and shares PyTorch tensors and its current CUDA stream.
@@ -83,15 +83,20 @@ constexpr bool PBShareSecondaryReplaySlot = false;
 #else
 constexpr bool PBShareSecondaryReplaySlot = true;
 #endif
+#ifndef PB_REPLAY_LANES
+#define PB_REPLAY_LANES 1
+#endif
 template <typename T, int Slot,
-          bool Shared = (sizeof(T) <= 24 * 1024 && (Slot == 0 || PBShareSecondaryReplaySlot))>
+          bool Shared = (sizeof(T) * PB_REPLAY_LANES <=
+                         ((PB_REPLAY_LANES > 1 && !PBShareSecondaryReplaySlot) ? 48 : 24) * 1024
+                         && (Slot == 0 || PBShareSecondaryReplaySlot))>
 struct PBReplaySideStorage;
 template <typename T, int Slot>
 struct PBReplaySideStorage<T, Slot, true> {
     static_assert(Slot >= 0 && Slot < 2, "CUDA replay supports two directional slots");
     __device__ __forceinline__ T& get() {
-        __shared__ T value;
-        return value;
+        __shared__ T value[PB_REPLAY_LANES];
+        return value[threadIdx.x];
     }
 };
 template <typename T, int Slot>
@@ -243,6 +248,10 @@ class CudaShaderLibrary:
         self._cupy = cupy
         self._vendor = shader_vendor(cupy)
         self._shared_side_replay = _shared_side_replay(source)
+        lanes = re.search(r"^#define PASSIVBOT_HIP_REPLAY_LANES (\d+)$", source, re.M)
+        self._replay_lanes = int(lanes[1]) if lanes and self._vendor == "hip" else 1
+        if self._replay_lanes not in (1, 4):
+            raise ValueError("HIP replay supports one or four candidates per block")
         self._scalar_parameters = {}
         self._byte_parameters = {}
         for name, signature in re.findall(r"kernel\s+void\s+(\w+)\((.*?)\)\s*\{", source, re.S):
@@ -257,7 +266,10 @@ class CudaShaderLibrary:
             }
         code = cuda_source(source, coin_capacity=coin_capacity)
         self._module = cupy.RawModule(
-            code=_hipify(code) if self._vendor == "hip" else code,
+            code=(
+                f"#define PB_REPLAY_LANES {self._replay_lanes}\n" + _hipify(code)
+                if self._vendor == "hip" else code
+            ),
             options=(
                 # hipRTC rejects NVRTC's --fmad=false; clang's FP contraction
                 # default would still change rounding, so pin it explicitly.
@@ -301,8 +313,9 @@ class CudaShaderLibrary:
             block = 64 if group_size is None else int(group_size[0])
             if not 1 <= block <= 1024:
                 raise ValueError("Invalid CUDA thread block size")
-            if single_owner and block != 1:
-                raise ValueError("CUDA shared replay state requires one candidate per thread block")
+            if single_owner and block != self._replay_lanes:
+                required = "one candidate" if self._replay_lanes == 1 else f"{self._replay_lanes} candidates"
+                raise ValueError(f"CUDA shared replay state requires {required} per thread block")
             scalar_parameters = self._scalar_parameters.get(name, {})
             if scalar_parameters:
                 device = next(

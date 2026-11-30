@@ -339,6 +339,13 @@ steps for the same proposal budget, with fewer candidates available to fill each
 GPU dispatch. The dispatch limit and memory policy still use the existing GPU
 settings. Null or `"auto"` follows the existing width policy.
 
+On AMD gfx1030, single-side trailing-martingale replay with at most 16 coins
+uses four independent shared-state slots per block in `max` when the configured
+`optimize.gpu.batch_size` is at least 1024. Offer at least that many candidates
+with `search_cohort_size` to fill the dispatch. Smaller/conservative batches keep
+the original one-candidate block shape. This does not change replay precision;
+qualify throughput and full-history metric parity before changing a campaign.
+
 GPU `max` can prepare candidates in several CPU processes while the GPU
 replays queued work. The optimizer applies plans in candidate order and retains
 scoring and checkpoint ownership. Worker admission depends on the cohort,

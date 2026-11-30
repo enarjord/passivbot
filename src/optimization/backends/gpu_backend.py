@@ -450,7 +450,13 @@ def run_backend(*, config, evaluator_for_pool, recorder, overrides_list,
         else:
             device = gpu_device()
         if device == "cuda":
-            candidate_limit = CUDA_MAX_BATCH_CANDIDATES
+            import torch as _torch
+
+            candidate_limit = (
+                max_candidate_widths(device)[1]
+                if getattr(getattr(_torch, "version", None), "hip", None)
+                else CUDA_MAX_BATCH_CANDIDATES
+            )
         else:
             initial_width, candidate_limit = max_candidate_widths(device)
         device_label = "CUDA" if device == "cuda" else "Metal"

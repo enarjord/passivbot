@@ -62,6 +62,7 @@ from optimization.gpu.model import (
     CUDA_TM_MULTICOIN_CHUNK_CANDIDATES,
     CUDA_MAX_BATCH_CANDIDATES,
     CUDA_MAX_INITIAL_CHUNK_BARS,
+    ROCM_MAX_INITIAL_CHUNK_BARS,
     CUDA_FACTUAL_HSL_REPLAY_CHUNK_BARS,
     ProxyMarket,
     ProxyRun,
@@ -1658,9 +1659,28 @@ class SharedAccountReplay:
             runner.automatic_scratch_budget = True
             max_throughput = getattr(self, "_max_throughput", False)
             if max_throughput:
-                runner.initial_cuda_chunk_bars = CUDA_MAX_INITIAL_CHUNK_BARS
-                runner.cuda_max_scratch_policy = True
-                if (getattr(self, "strategy_kind", None) in {"trailing_martingale", "ema_anchor"}
+                import torch as _torch
+
+                runner.initial_cuda_chunk_bars = (
+                    ROCM_MAX_INITIAL_CHUNK_BARS
+                    if getattr(getattr(_torch, "version", None), "hip", None)
+                    else CUDA_MAX_INITIAL_CHUNK_BARS
+                )
+                # ROCm: the CUDA-only packed max path (global side state + max
+                # scratch policy) is measurably slower on gfx10/11. Keep bounded
+                # shared state instead of the global specialization.
+                rocm = bool(getattr(getattr(_torch, "version", None), "hip", None))
+                runner.cuda_max_scratch_policy = not rocm
+                # gfx1030 needs a wide cohort to amortize four independent LDS
+                # slots; smaller conservative batches retain the original shape.
+                if (rocm and self.batch_size >= 1024
+                        and runner.n_coins <= 16 and runner.replay_sides == 1
+                        and self.strategy_kind == "trailing_martingale"
+                        and getattr(_torch.cuda.get_device_properties(runner.bars.device),
+                                    "gcnArchName", "").split(":")[0] == "gfx1030"):
+                    runner.hip_replay_lanes = 4
+                if (not rocm
+                        and getattr(self, "strategy_kind", None) in {"trailing_martingale", "ema_anchor"}
                         and runner.max_dispatch_candidate_bars is not None):
                     runner.cuda_global_replay_side_state = True
                 # `_pack_params` can expand the input shape. The runner updates

@@ -765,6 +765,7 @@ def _ema_anchor_multicoin_shader_library(
     cuda_tick_windows: bool = False,
     compact_hourly_ranges: bool = False,
     cuda_global_replay_side_state: bool = False,
+    hip_replay_lanes: int = 1,
 ):
     device = gpu_device(torch)
     if cuda_tick_windows and (device != "cuda" or not temporal_chunking):
@@ -792,6 +793,10 @@ def _ema_anchor_multicoin_shader_library(
         if "#if PASSIVBOT_EMA_MULTICOIN_CHUNKED" not in source:
             raise RuntimeError("GPU source is missing the EMA replay-state contract")
         source = "#define PASSIVBOT_EMA_MULTICOIN_CHUNKED 1\n" + source
+    if hip_replay_lanes != 1:
+        if hip_replay_lanes != 4:
+            raise ValueError("HIP replay supports one or four candidates per block")
+        source = f"#define PASSIVBOT_HIP_REPLAY_LANES {hip_replay_lanes}\n" + source
     if cuda_global_replay_side_state:
         source = _with_cuda_global_replay_side_state(source)
     # Keep diagnostics for forced delist panic-loss parity even when the HSL
@@ -851,6 +856,7 @@ def _trailing_martingale_multicoin_shader_library(
     core_metric_mask: int = 0,
     core_ew_half_life_days: float = 180.0,
     cuda_global_replay_side_state: bool = False,
+    hip_replay_lanes: int = 1,
 ):
     device = gpu_device(torch)
     if metal_tick_windows and (device not in {"mps", "cuda"} or not temporal_chunking):
@@ -887,6 +893,10 @@ def _trailing_martingale_multicoin_shader_library(
                 "MPS source is missing the multicoin replay-state contract"
             )
         source = "#define PASSIVBOT_TM_MULTICOIN_CHUNKED 1\n" + source
+    if hip_replay_lanes != 1:
+        if hip_replay_lanes != 4:
+            raise ValueError("HIP replay supports one or four candidates per block")
+        source = f"#define PASSIVBOT_HIP_REPLAY_LANES {hip_replay_lanes}\n" + source
     if cuda_global_replay_side_state:
         source = _with_cuda_global_replay_side_state(source)
     if hsl_capacity:
@@ -1178,6 +1188,7 @@ class _MulticoinReplayRunner:
     side_specialization = True
     cuda_whole_group_size = None
     cuda_global_replay_side_state = False
+    hip_replay_lanes = 1
     cuda_global_replay_block_size = None
     cuda_dense_replay_block_size = None
     temporal_chunk_bar_limit = MPS_TM_MULTICOIN_CHUNK_BARS
@@ -1875,6 +1886,8 @@ class _MulticoinReplayRunner:
             raise RuntimeError("GPU replay state has an invalid compiled size")
 
     def _cuda_temporal_block_size(self, batch_size):
+        if getattr(torch.version, "hip", None) and self.hip_replay_lanes != 1:
+            return self.hip_replay_lanes
         if not self.cuda_global_replay_side_state:
             return 1
         if self.cuda_global_replay_block_size is not None:
@@ -1937,9 +1950,16 @@ class _MulticoinReplayRunner:
         if tick_paths:
             # Match the maximum resident window admitted before preparation.
             history_limit = min(history_limit, MPS_TM_MULTICOIN_CHUNK_BARS)
+        candidate_steps = MPS_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS
+        if getattr(getattr(torch, "version", None), "hip", None):
+            # gfx10/11 need a wider bar window per dispatch to keep the
+            # history stream amortized; the CUDA envelope under-fills it.
+            from optimization.gpu.model import ROCM_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS
+
+            candidate_steps = ROCM_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS
         chunk_bars = min(
             history_limit,
-            MPS_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS // batch_size,
+            candidate_steps // batch_size,
             self.max_dispatch_candidate_bars // (batch_size * self.n_coins * self.replay_sides),
         )
         if chunk_bars < 1:
@@ -2415,6 +2435,7 @@ class MpsEmaAnchorMulticoinRunner(_MulticoinReplayRunner):
             bool(getattr(self, "_streamed_tick_paths", {})),
             bool(getattr(self, "compact_hourly_ranges", False)),
             self.cuda_global_replay_side_state,
+            self.hip_replay_lanes,
         )
 
 
@@ -2760,6 +2781,7 @@ class MpsTrailingMartingaleMulticoinRunner(_MulticoinReplayRunner):
             bool(getattr(self, "compact_hourly_ranges", False)),
             self.core_metric_mask, self.core_ew_half_life_days,
             self.cuda_global_replay_side_state,
+            self.hip_replay_lanes,
         )
         return _trailing_martingale_multicoin_shader_library, args
 
