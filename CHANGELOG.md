@@ -5,6 +5,9 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Target 50 ms GPU replay slices for desktop use on Metal and CUDA and one-second
+  slices in max mode. Reuse slice calibration across replays, pack wide CUDA desktop
+  batches, and admit Metal max scratch from live memory headroom.
 - Reduce Metal and CUDA replay memory for EMA Anchor and Trailing Martingale with smaller
   coin capacity buckets and compact state for aggregate or disabled equity hard stops.
   Specialize single-side Metal replays and omit EMA Anchor coin override lookups when all

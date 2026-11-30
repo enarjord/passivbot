@@ -61,7 +61,6 @@ from optimization.gpu.model import (
     MPS_MAX_BATCH_CANDIDATES,
     CUDA_TM_MULTICOIN_CHUNK_CANDIDATES,
     CUDA_MAX_BATCH_CANDIDATES,
-    CUDA_MAX_INITIAL_CHUNK_BARS,
     CUDA_FACTUAL_HSL_REPLAY_CHUNK_BARS,
     ProxyMarket,
     ProxyRun,
@@ -682,9 +681,12 @@ def _mps_multicoin_dispatch_plan(
         dispatch_history = min(
             n_bars,
             MPS_TM_MULTICOIN_CHUNK_BARS,
-            MPS_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS // dispatch_batch_size,
             max_candidate_bars // (dispatch_batch_size * n_coins * n_sides),
         )
+        if device != "mps" or not max_throughput:
+            dispatch_history = min(
+                dispatch_history, MPS_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS // dispatch_batch_size,
+            )
         return temporal_chunking, dispatch_batch_size, dispatch_history
 
     dispatch_history = (
@@ -1102,10 +1104,15 @@ class SharedAccountReplay:
         max_throughput: bool = False,
         input_memory_budget=None,
         selection=None,
+        tuning_mode: str = "conservative",
     ):
         if factual_hsl is not True:
             raise ValueError("Retired GPU replay layout; current shared-account replay requires factual_hsl=True")
-        from config.gpu import validate_gpu_backtest_config, validate_gpu_realized_close_policies
+        from config.gpu import (
+            resolve_gpu_tuning_mode, validate_gpu_backtest_config, validate_gpu_realized_close_policies,
+        )
+        self._tuning_mode = "max" if max_throughput else resolve_gpu_tuning_mode(tuning_mode)
+        max_throughput = self._tuning_mode == "max"
         validate_gpu_backtest_config(config)
         try:
             import torch
@@ -1116,6 +1123,7 @@ class SharedAccountReplay:
                 "or `pip install -e '.[full,gpu-cuda]'` (NVIDIA)"
             ) from exc
         device = gpu_device(torch)
+        self._device = device
         validate_gpu_realized_close_policies(config, target_vendor=gpu_vendor(torch))
         from optimization.gpu.metrics import validate_gpu_metric_names
 
@@ -1652,31 +1660,39 @@ class SharedAccountReplay:
 
     def _construct_runner(self, key, runner_cls, kwargs):
         runner = runner_cls(self.run, self.data, **kwargs)
-        if self._automatic_scratch_budget and runner.bars.device.type == "cuda":
+        device = getattr(self, "_device", None) or runner.bars.device.type
+        max_throughput = getattr(self, "_max_throughput", False)
+        runner.replay_tuning_mode = getattr(self, "_tuning_mode", "max" if max_throughput else "off")
+        packed_cuda = (
+            device == "cuda" and runner.replay_tuning_mode != "off"
+            and not getattr(getattr(self._torch, "version", None), "hip", None)
+            and getattr(self, "strategy_kind", None) in {"trailing_martingale", "ema_anchor"}
+            and runner.max_dispatch_candidate_bars is not None
+        )
+        if packed_cuda:
+            runner.cuda_global_replay_side_state = True
+        if device == "cuda" and (self._automatic_scratch_budget or packed_cuda):
             from optimization.gpu.autotune import cuda_history_budget
 
             runner.automatic_scratch_budget = True
-            max_throughput = getattr(self, "_max_throughput", False)
             if max_throughput:
-                runner.initial_cuda_chunk_bars = CUDA_MAX_INITIAL_CHUNK_BARS
                 runner.cuda_max_scratch_policy = True
-                if (getattr(self, "strategy_kind", None) in {"trailing_martingale", "ema_anchor"}
-                        and runner.max_dispatch_candidate_bars is not None):
-                    runner.cuda_global_replay_side_state = True
                 # `_pack_params` can expand the input shape. The runner updates
                 # this floor with the exact packed columns before allocating.
                 runner._max_mode_parameter_cols = len(runner.parameter_keys) * runner.replay_sides
             free, total = map(int, self._torch.cuda.mem_get_info())
-            runner.hsl_scratch_budget_bytes = cuda_history_budget(
+            budget = cuda_history_budget(
                 runner, free, total,
                 owners=1 if self.shared_account_fused else len(self.sides),
                 max_throughput=max_throughput,
             )
+            runner.hsl_scratch_budget_bytes = (
+                budget if self._automatic_scratch_budget else min(budget, runner.hsl_scratch_budget_bytes)
+            )
             if max_throughput:
                 runner._max_mode_scratch_ceiling_bytes = runner.hsl_scratch_budget_bytes
-        elif getattr(self, "_max_throughput", False) and runner.bars.device.type == "mps":
+        elif max_throughput and device == "mps":
             runner.mps_max_scratch_policy = True
-            runner._max_mode_scratch_ceiling_bytes = runner.hsl_scratch_budget_bytes
             runner._max_mode_parameter_cols = len(runner.parameter_keys) * runner.replay_sides
         return runner
 
