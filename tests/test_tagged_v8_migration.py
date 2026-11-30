@@ -175,7 +175,7 @@ def test_intermediate_v8_active_hsl_requires_permanent_stop_ack(version):
 
 
 @pytest.mark.parametrize("version", ["v8.2.0", "v8.4.0"])
-def test_legacy_threshold_ack_is_scoped_to_each_policy_target(version):
+def test_legacy_threshold_ack_is_scoped_to_each_policy_target(version, tmp_path):
     # Active long "always" + disabled short "threshold" needs no permanent-stop ack.
     source = sparse(version)
     source["bot"]["long"]["hsl"] = {"enabled": True, "restart_after_red_policy": "always"}
@@ -193,6 +193,56 @@ def test_legacy_threshold_ack_is_scoped_to_each_policy_target(version):
     }
     migrated = migrate(coin_always, memory_span_minutes=123.5)
     assert migrated.config["coin_overrides"]["AAA"]["bot"]["long"]["risk"]["hsl"]["enabled"] is True
+
+    # Coin file "threshold" under root "always" REQUIRES ack (coin file wins over root).
+    thresh_file = tmp_path / f"thresh_{version}.json"
+    thresh_file.write_text(json.dumps({
+        "bot": {"long": {"hsl": {"enabled": True, "restart_after_red_policy": "threshold"}}}
+    }))
+    coin_file_thresh = sparse(version)
+    coin_file_thresh["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "always"}
+    coin_file_thresh["coin_overrides"] = {"AAA": {"override_config_path": thresh_file.name}}
+    with pytest.raises(ValueError, match="threshold requires --acknowledge-permanent-stop-removal"):
+        migrate(coin_file_thresh, memory_span_minutes=123.5, base_config_path=str(tmp_path / "src.json"))
+    assert migrate(
+        coin_file_thresh, memory_span_minutes=123.5, acknowledge_never_removal=True,
+        base_config_path=str(tmp_path / "src.json"),
+    ).config["config_version"] == "v9.0.0"
+
+    # Inline "threshold" over coin file "always" REQUIRES ack (inline wins over file).
+    always_file = tmp_path / f"always_{version}.json"
+    always_file.write_text(json.dumps({
+        "bot": {"long": {"hsl": {"enabled": True, "restart_after_red_policy": "always"}}}
+    }))
+    inline_over_file = sparse(version)
+    inline_over_file["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "always"}
+    inline_over_file["coin_overrides"] = {
+        "AAA": {
+            "override_config_path": always_file.name,
+            "bot": {"long": {"hsl": {"restart_after_red_policy": "threshold"}}},
+        }
+    }
+    with pytest.raises(ValueError, match="threshold requires --acknowledge-permanent-stop-removal"):
+        migrate(inline_over_file, memory_span_minutes=123.5, base_config_path=str(tmp_path / "src.json"))
+
+    # Scenario whole-map coin_overrides replacement must NOT inherit discarded root coin enabled=False.
+    map_replace = sparse(version)
+    map_replace["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "always"}
+    map_replace["coin_overrides"] = {"AAA": {"bot": {"long": {"hsl": {"enabled": False}}}}}
+    map_replace["backtest"]["scenarios"] = [{
+        "label": "replace-map",
+        "overrides": {
+            "bot.long.hsl.enabled": True,
+            "coin_overrides": {
+                "AAA": {"bot": {"long": {"hsl": {"restart_after_red_policy": "threshold"}}}}
+            },
+        },
+    }]
+    with pytest.raises(ValueError, match="threshold requires --acknowledge-permanent-stop-removal"):
+        migrate(map_replace, memory_span_minutes=123.5)
+    assert migrate(
+        map_replace, memory_span_minutes=123.5, acknowledge_never_removal=True
+    ).config["config_version"] == "v9.0.0"
 
     # Root inline coin "threshold" activated by a scenario enabling parent side REQUIRES ack.
     coin_threshold_via_scenario = sparse(version)
@@ -308,6 +358,31 @@ def test_revised_hsl_engine_uses_v86_restart_semantics(version, best_effort, tmp
         invalid["bot"]["long"]["hsl"] = hsl
         with pytest.raises(ValueError, match="no v9 policy equivalent"):
             migrate(invalid, acknowledge_never_removal=True, **kwargs)
+
+    # Coin override file with explicit "always" under disabled root null succeeds.
+    root_null_coin_file = sparse(version)
+    root_null_coin_file["live"]["hsl_engine"] = "revised"
+    root_null_coin_file["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": None}
+    root_null_coin_file["coin_overrides"] = {"AAA": {"override_config_path": valid_coin_file.name}}
+    assert migrate(
+        root_null_coin_file, base_config_path=str(tmp_path / "src.json"), **kwargs
+    ).config["config_version"] == "v9.0.0"
+
+    # Scenario whole-map coin_overrides replacement must NOT inherit discarded root coin "always".
+    revised_map_replace = sparse(version)
+    revised_map_replace["live"]["hsl_engine"] = "revised"
+    revised_map_replace["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": None}
+    revised_map_replace["coin_overrides"] = {
+        "AAA": {"bot": {"long": {"hsl": {"enabled": False, "restart_after_red_policy": "always"}}}}
+    }
+    revised_map_replace["backtest"]["scenarios"] = [{
+        "label": "replace-map-no-policy",
+        "overrides": {
+            "coin_overrides": {"AAA": {"bot": {"long": {"hsl": {"enabled": True}}}}}
+        },
+    }]
+    with pytest.raises(ValueError, match="no v9 policy equivalent"):
+        migrate(revised_map_replace, acknowledge_never_removal=True, **kwargs)
 
     # Coin override file inherits revised engine semantics too.
     coin_file = tmp_path / f"coin_{version}_{best_effort}.json"

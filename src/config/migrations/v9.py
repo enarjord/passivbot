@@ -384,7 +384,7 @@ def _analyze_effective_hsl_policies(
             if block[:1] == ("coin_overrides",) and len(block) >= 2:
                 root_coins.add(block[1])
     for block, entries in (extra_policies or {}).items():
-        root_pol[block] = tuple(entries)
+        root_pol.setdefault(block, tuple(entries))
         if block[:1] == ("coin_overrides",) and len(block) >= 2:
             root_coins.add(block[1])
 
@@ -434,9 +434,12 @@ def _analyze_effective_hsl_policies(
 
             enabled_facts = None
             for candidate in lookup_chain:
-                for layer_en, _, _, _ in reversed(layers):
+                is_coin = candidate[:1] == ("coin_overrides",)
+                for layer_en, _, _, replaces_coins in reversed(layers):
                     if candidate in layer_en:
                         enabled_facts = layer_en[candidate]
+                        break
+                    if is_coin and replaces_coins:
                         break
                 if enabled_facts is not None:
                     break
@@ -446,9 +449,12 @@ def _analyze_effective_hsl_policies(
 
             policy_entries = None
             for candidate in lookup_chain:
-                for _, layer_pol, _, _ in reversed(layers):
+                is_coin = candidate[:1] == ("coin_overrides",)
+                for _, layer_pol, _, replaces_coins in reversed(layers):
                     if candidate in layer_pol:
                         policy_entries = layer_pol[candidate]
+                        break
+                    if is_coin and replaces_coins:
                         break
                 if policy_entries is not None:
                     break
