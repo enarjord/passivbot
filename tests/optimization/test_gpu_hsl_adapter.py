@@ -125,16 +125,15 @@ kernel void v9_pending_entry_probe(
     TrailingMartingaleMulticoinFillState fills = init_trailing_martingale_multicoin_fill_state();
     TrailingMartingaleMulticoinSideConfig config = {};
     config.coin_hsl_mode = side.hsl.signal_mode == HSL_SIGNAL_COIN;
-    float hsl_equity = initial_balance;
     bool filled = process_tm_multicoin_side_fills(market_execution_ticks, side, config, account, fills,
         bars, ticks, ticks, ticks, ticks, touch_min_qty_relation, settings, overrides, output,
         0, 0, 2, false, true, false, false, false, 0.0f, 0.0f,
-        false, hsl_equity);
+        false);
 #else
     EmaMulticoinFillState fills = init_ema_multicoin_fill_state();
     bool filled = process_ema_multicoin_side_fills(market_execution_ticks, side, account, fills,
         bars, ticks, settings, overrides, output, 0, 0, 2, false, true,
-        false, 0.0f, false, 400.0f);
+        false, 0.0f, false);
 #endif
     output[0] = side.psize[1];
     output[1] = fills.fill_count;

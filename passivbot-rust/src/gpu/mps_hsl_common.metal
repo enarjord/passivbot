@@ -215,12 +215,13 @@ inline void observe_hsl_event(
     int prior = h.hsl.action;
     const float budget = balance / (h.signal_mode == HSL_SIGNAL_COIN ? h.slot_count : 1.0f)
         * (h.signal_mode == HSL_SIGNAL_COIN ? h.budget_multiplier : 1.0f);
-    h.hsl_valid = hsl_decay_observe(h.decay, h.decay_policy,
-        long(minute) * 60000, budget, upnl, net_realized, exposed);
+    const long timestamp_ms = long(minute) * 60000;
+    h.hsl_valid = hsl_decay_observe_at(h.decay, h.decay_policy, timestamp_ms,
+        long(minute), budget, upnl, net_realized, exposed);
     if (!h.hsl_valid) return;
     h.hsl.raw = h.decay.ratio;
     h.hsl.ema = h.decay.ema;
-    h.hsl.action = hsl_decay_action(h.decay, long(minute) * 60000);
+    h.hsl.action = hsl_decay_action(h.decay, timestamp_ms);
     h.hsl.last_observed = minute;
     h.hsl.exposed = exposed;
     if (terminal) h.hsl.flat_minute = minute;
@@ -261,26 +262,38 @@ inline void hsl_completed_marks(thread HslReplayContext& context, int bar) {
     }
 }
 
+inline bool accumulate_hsl_scope_pair(
+    thread const HslState& pair, bool short_side, thread float& upnl, thread bool& exposed
+) {
+    if (pair.risk_size == 0.0f) return true;
+    if (!isfinite(pair.risk_size) || pair.risk_size < 0.0f
+        || !isfinite(pair.risk_basis) || !(pair.risk_basis > 0.0f)
+        || !isfinite(pair.risk_mark) || !(pair.risk_mark > 0.0f)
+        || !isfinite(pair.risk_multiplier) || !(pair.risk_multiplier > 0.0f))
+        return false;
+    exposed = true;
+    const float difference = short_side
+        ? pair.risk_basis - pair.risk_mark : pair.risk_mark - pair.risk_basis;
+    upnl += pair.risk_size * pair.risk_multiplier * difference;
+    return true;
+}
+
 inline bool hsl_current_scope_facts(
     thread HslReplayContext& context, int selected_side, int selected_coin,
     thread float& upnl, thread bool& exposed
 ) {
     upnl = 0.0f; exposed = false;
+    if (selected_side >= 0 && selected_coin >= 0) {
+        return accumulate_hsl_scope_pair(context.coins[selected_side][selected_coin],
+            context.short_side[selected_side], upnl, exposed) && isfinite(upnl);
+    }
     for (int s = 0; s < context.side_count; ++s) {
         if (selected_side >= 0 && s != selected_side) continue;
         for (int c = 0; c < context.coin_count; ++c) {
             if (selected_coin >= 0 && c != selected_coin) continue;
-            thread const HslState& pair = context.coins[s][c];
-            if (pair.risk_size == 0.0f) continue;
-            if (!isfinite(pair.risk_size) || pair.risk_size < 0.0f
-                || !isfinite(pair.risk_basis) || !(pair.risk_basis > 0.0f)
-                || !isfinite(pair.risk_mark) || !(pair.risk_mark > 0.0f)
-                || !isfinite(pair.risk_multiplier) || !(pair.risk_multiplier > 0.0f))
+            if (!accumulate_hsl_scope_pair(context.coins[s][c], context.short_side[s],
+                    upnl, exposed))
                 return false;
-            exposed = true;
-            const float difference = context.short_side[s]
-                ? pair.risk_basis - pair.risk_mark : pair.risk_mark - pair.risk_basis;
-            upnl += pair.risk_size * pair.risk_multiplier * difference;
         }
     }
     return isfinite(upnl);
@@ -290,7 +303,6 @@ inline void hsl_observe_current_scope(
     thread HslState& controller, thread HslReplayContext& context,
     int selected_side, int selected_coin, float balance, float net, int minute
 ) {
-    if (!controller.enabled || !controller.hsl_valid) return;
     float upnl; bool exposed;
     if (!hsl_current_scope_facts(context, selected_side, selected_coin, upnl, exposed)) {
         controller.hsl_valid = false;
@@ -307,8 +319,9 @@ inline void hsl_observe_fill_context(
     const int mode = context.aggregates[0]->signal_mode;
     if (mode == HSL_SIGNAL_UNIFIED) {
         int owner = context.aggregates[0]->hsl_owner ? 0 : context.side_count - 1;
-        hsl_observe_current_scope(*context.aggregates[owner], context, -1, -1,
-            balance, net, minute);
+        thread HslState& controller = *context.aggregates[owner];
+        if (controller.enabled && controller.hsl_valid)
+            hsl_observe_current_scope(controller, context, -1, -1, balance, net, minute);
         for (int s = 0; s < context.side_count; ++s)
             if (s != owner) mirror_hsl(*context.aggregates[owner], *context.aggregates[s]);
     } else {
@@ -317,12 +330,17 @@ inline void hsl_observe_fill_context(
                 // Every fill changes the shared balance and therefore every
                 // coin's current budget. Only the traded pair consumes its
                 // cashflow; other scopes replace R/M without new economics.
-                for (int c = 0; c < context.coin_count; ++c)
-                    hsl_observe_current_scope(context.coins[s][c], context, s, c,
-                        balance, s == fill_side && c == coin ? net : 0.0f, minute);
+                for (int c = 0; c < context.coin_count; ++c) {
+                    thread HslState& controller = context.coins[s][c];
+                    if (controller.enabled && controller.hsl_valid)
+                        hsl_observe_current_scope(controller, context, s, c,
+                            balance, s == fill_side && c == coin ? net : 0.0f, minute);
+                }
             } else {
-                hsl_observe_current_scope(*context.aggregates[s], context, s, -1,
-                    balance, s == fill_side ? net : 0.0f, minute);
+                thread HslState& controller = *context.aggregates[s];
+                if (controller.enabled && controller.hsl_valid)
+                    hsl_observe_current_scope(controller, context, s, -1,
+                        balance, s == fill_side ? net : 0.0f, minute);
             }
         }
     }
@@ -372,6 +390,7 @@ inline void observe_hsl(
     thread HslState& h, float balance, float realized, float upnl,
     bool exposed, int minute, bool terminal
 ) {
+    if (!h.enabled || !h.hsl_valid) return;
     if (h.replay != nullptr) hsl_completed_marks(*h.replay, minute - 1);
     observe_hsl_event(h, balance, 0.0f, upnl, exposed, minute, terminal);
 }
@@ -489,36 +508,6 @@ inline int hsl_mode(thread HslState& h, bool has_position) {
     return h.enabled ? h.hsl.action : 0;
 }
 
-inline void advance_coin_hsl_equity_after_close_fill(
-    thread float& equity,
-    float net_pnl,
-    float qty,
-    float position_price,
-    float mark_price,
-    float c_mult,
-    bool short_side
-) {
-    float removed_unrealized = qty * c_mult * (
-        short_side ? position_price - mark_price : mark_price - position_price
-    );
-    equity += net_pnl - removed_unrealized;
-}
-
-inline void advance_coin_hsl_equity_after_entry_fill(
-    thread float& equity,
-    float fee,
-    float qty,
-    float fill_price,
-    float mark_price,
-    float c_mult,
-    bool short_side
-) {
-    float added_unrealized = qty * c_mult * (
-        short_side ? fill_price - mark_price : mark_price - fill_price
-    );
-    equity += added_unrealized - fee;
-}
-
 inline void update_hsl(
     thread HslState& h,
     float balance,
@@ -532,13 +521,6 @@ inline void update_hsl(
 ) {
     observe_hsl(h, balance, realized_pnl, unrealized_pnl,
         has_position, int(kf) + 1, false);
-}
-
-inline void update_coin_hsl(
-    thread HslState& h, float balance, float realized_pnl, float unrealized_pnl,
-    bool has_position, float last_fill_k, int k
-) {
-    observe_hsl(h, balance, realized_pnl, unrealized_pnl, has_position, k + 1, false);
 }
 
 // A real closing fill samples its final fee-inclusive drawdown before an ordinary
