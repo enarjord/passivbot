@@ -839,7 +839,11 @@ def test_capacity_covers_running_work_and_cancellation_releases_queued_payloads(
 
 
 @pytest.mark.parametrize("delay", [0, None])
-def test_interleaved_requests_group_by_oldest_dataset_without_starving_other_work(delay):
+@pytest.mark.parametrize("cap,expected", [
+    (None, [("a", [1, 3]), ("a", [5, 6]), ("b", [2, 4]), ("b", [7])]),
+    (1, [("a", [1, 3]), ("b", [2, 4]), ("a", [5, 6]), ("b", [7])]),
+])
+def test_interleaved_requests_group_by_oldest_dataset_without_starving_other_work(delay, cap, expected):
     calls = []
 
     class OrderedReplay(Replay):
@@ -851,7 +855,10 @@ def test_interleaved_requests_group_by_oldest_dataset_without_starving_other_wor
             calls.append((self.name, [item["value"] for item in candidates]))
             return super().evaluate(candidates)
 
-    service = GpuBacktestService(batch_size=2, max_batch_delay=delay)
+    options = {"batch_size": 2, "max_batch_delay": delay}
+    if cap is not None:
+        options["max_consecutive_dataset_batches"] = cap
+    service = GpuBacktestService(**options)
     for name in ("a", "b"):
         service.register_dataset(name, OrderedReplay(name))
     try:
@@ -861,7 +868,7 @@ def test_interleaved_requests_group_by_oldest_dataset_without_starving_other_wor
         assert [future.result(timeout=3).request_id for future in futures] == list(map(str, range(1, 8)))
     finally:
         service.close()
-    assert calls == [("a", [1, 3]), ("b", [2, 4]), ("a", [5, 6]), ("b", [7])]
+    assert calls == expected
 
 
 def test_full_mixed_queue_dispatches_partial_batch_without_waiting_for_more_admission():
