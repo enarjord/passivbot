@@ -528,7 +528,14 @@ struct TrailingMartingaleMulticoinSideState {
     UnstuckEmaBand unstuck_ema[MAX_COINS];
 #endif
     HslState hsl;
+#if PASSIVBOT_HSL_COIN_SCOPES
     HslState coin_hsl[MAX_COINS];
+#else
+    HslState coin_hsl[1]; // Never indexed in aggregate-only or HSL-off replays.
+#if !PASSIVBOT_HSL_DISABLED
+    HslCoinRisk coin_risk[MAX_COINS];
+#endif
+#endif
 
     bool market_ema_bootstrapped[MAX_COINS];
     bool hourly_ema_bootstrapped[MAX_COINS];
@@ -606,7 +613,11 @@ struct TrailingMartingaleMulticoinSideState {
     float alpha2_coin[MAX_COINS];
     float alpha_1h_coin[MAX_COINS];
     float alpha_1m_coin[MAX_COINS];
+#if PASSIVBOT_HSL_COIN_SCOPES
     float coin_realized_pnl[MAX_COINS];
+#else
+    float coin_realized_pnl[1];
+#endif
 #if PASSIVBOT_TM_CLOSE_ADMISSION
     TmCloseAdmission close_admission[MAX_COINS];
 #endif
@@ -1805,11 +1816,12 @@ inline void record_tm_multicoin_close_fill(
         core_complete_holding(account.core, side.position_open_k[coin], float(event_minute));
 #endif
 #if !PASSIVBOT_HSL_DISABLED
-    hsl_before_fill(side.coin_hsl[coin], account.balance, fill_price, event_minute);
+    hsl_before_fill(side.hsl, account.balance, fill_price, event_minute, coin);
 #endif
 
-    const bool coin_hsl_mode =
-        side.hsl.signal_mode == HSL_SIGNAL_COIN;
+#if !PASSIVBOT_HSL_DISABLED
+    const bool coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES
+        && side.hsl.signal_mode == HSL_SIGNAL_COIN;
     // Delist closes share a panic order label but are not controller executions.
     if (is_hsl_panic && !at_bar_close) {
         if (coin_hsl_mode) {
@@ -1827,6 +1839,7 @@ inline void record_tm_multicoin_close_fill(
             );
         }
     }
+#endif
 #if PASSIVBOT_HSL_FACTS_ENABLED > 0
     HslPairFact fact;
     fact.delta = short_side ? qty : -qty;
@@ -1843,13 +1856,18 @@ inline void record_tm_multicoin_close_fill(
         fills.fill_count_entry, fills.fill_count_long,
         float(event_minute), false, !short_side
     );
+#if PASSIVBOT_HSL_COIN_SCOPES
     side.coin_realized_pnl[coin] += net_pnl;
-    hsl_after_fill(side.coin_hsl[coin], account.balance, net_pnl, actual_size_after,
-        position_price, fill_price, event_minute);
+#endif
+#if !PASSIVBOT_HSL_DISABLED
+    hsl_after_fill(side.hsl, account.balance, net_pnl, actual_size_after,
+        position_price, fill_price, event_minute, coin);
+#endif
     if (collect_coin_fill_counts) {
         coin_fill_counts[candidate_index * coin_count + coin] += 1.0f;
     }
 
+#if !PASSIVBOT_HSL_DISABLED
     // The caller applies the position reduction immediately after accounting.
     // Test the pre-fill size so a complete close ends the episode before reentry.
     if (qty >= side.psize[coin]) {
@@ -1870,6 +1888,7 @@ inline void record_tm_multicoin_close_fill(
             account.realized_pnl_total, realized_scope, float(k), 0.0f
         );
     }
+#endif
 }
 
 inline void record_tm_multicoin_entry_fill(
@@ -1886,14 +1905,18 @@ inline void record_tm_multicoin_entry_fill(
     bool short_side,
     bool collect_coin_fill_counts
 ) {
-    hsl_before_fill(side.coin_hsl[coin], account.balance, fill_price, k);
+#if !PASSIVBOT_HSL_DISABLED
+    hsl_before_fill(side.hsl, account.balance, fill_price, k, coin);
+#endif
     record_realized_net(
         -fee, account,
         fills.fill_count,
         fills.fill_count_entry, fills.fill_count_long,
         float(k), true, !short_side
     );
+#if PASSIVBOT_HSL_COIN_SCOPES
     side.coin_realized_pnl[coin] -= fee;
+#endif
     if (collect_coin_fill_counts) {
         coin_fill_counts[candidate_index * coin_count + coin] += 1.0f;
     }
@@ -1950,7 +1973,9 @@ inline void apply_tm_multicoin_entry_position(
     side.psize[coin] = new_size;
     side.pprice[coin] = new_price;
     side.pprice_tick[coin] = was_flat ? passive_tick : -1;
-    hsl_after_fill(side.coin_hsl[coin], balance, -fee, new_size, new_price, fill_price, k);
+#if !PASSIVBOT_HSL_DISABLED
+    hsl_after_fill(side.hsl, balance, -fee, new_size, new_price, fill_price, k, coin);
+#endif
 #if PASSIVBOT_HSL_FACTS_ENABLED > 0
     HslPairFact fact;
     fact.delta = short_side ? -qty : qty;
@@ -2190,7 +2215,7 @@ inline bool process_tm_multicoin_side_fills(
     thread HslState* opposite_hsl = nullptr,
     bool opposite_has_position = false
 ) {
-    const bool coin_hsl_mode = config.coin_hsl_mode;
+    const bool coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode;
     const float close_qty_fraction = config.close_qty_fraction;
     const float close_threshold_base_fraction = config.close_threshold_base_fraction;
     const float close_threshold_exposure_ratio_coefficient = config.close_threshold_exposure_ratio_coefficient;
@@ -2265,6 +2290,9 @@ inline bool process_tm_multicoin_side_fills(
         const float taker_fee_fraction = coin_settings[coin_offset + 11];
 
         bool close_ready = close_qty[c] > 0.0f && psize[c] > 0.0f;
+#if PASSIVBOT_HSL_DISABLED
+        const bool primary_market_panic = false;
+#else
         bool coin_hsl_panic_market = coin_hsl_mode
             ? coin_override_or(
                 coin_overrides, c, HSL_OVERRIDE_START + 5,
@@ -2273,6 +2301,7 @@ inline bool process_tm_multicoin_side_fills(
             : hsl_panic_market;
         bool primary_market_panic = close_is_hsl_panic[c]
             && coin_hsl_panic_market;
+#endif
         bool primary_market = primary_market_panic || close_market[c];
         bool filled_close = close_ready
             && (primary_market || (short_side
@@ -2684,11 +2713,13 @@ inline bool process_tm_multicoin_side_fills(
             side.entry_gate_suffix_keep_count[c] = 0;
         }
 #endif
-        if (!hsl_entry_allowed(side.coin_hsl[c])) {
+#if !PASSIVBOT_HSL_DISABLED
+        if (!hsl_entry_allowed(side.hsl, c)) {
             entry_qty[c] = 0.0f;
             entry_market[c] = false;
             side.entry_gate_suffix_keep_count[c] = 0;
         }
+#endif
         bool first_entry_passive_reachable = entry_qty[c] > 0.0f
             && (short_side
                 ? entry_tick[c] <= fill_ticks[tick_offset + 0]
@@ -2714,7 +2745,9 @@ inline bool process_tm_multicoin_side_fills(
             float suffix_partial_qty =
                 side.entry_gate_suffix_partial_qty[c];
             for (int rung = 0; rung <= suffix_keep_count; ++rung) {
-                if (!hsl_entry_allowed(side.coin_hsl[c])) break;
+#if !PASSIVBOT_HSL_DISABLED
+                if (!hsl_entry_allowed(side.hsl, c)) break;
+#endif
                 RecursiveEntryCandidate candidate;
                 if (rung == 0) {
                     candidate.ticks = entry_tick[c];
@@ -2799,7 +2832,9 @@ inline bool process_tm_multicoin_side_fills(
             int sim_touch_tick = entry_gen_touch_tick[c];
             int previous_ticks = 0;
             for (int rung = 0; rung < 500; ++rung) {
-                if (!hsl_entry_allowed(side.coin_hsl[c])) break;
+#if !PASSIVBOT_HSL_DISABLED
+                if (!hsl_entry_allowed(side.hsl, c)) break;
+#endif
                 RecursiveEntryCandidate candidate;
                 if (rung == 0) {
                     candidate.ticks = entry_tick[c];
@@ -2975,7 +3010,11 @@ load_trailing_martingale_multicoin_side_config(
         : 0.0f;
     config.hsl_template = load_hsl(params, po, 47);
     config.hsl_template.slot_count = float(max(config.n_positions, 1));
-    config.coin_hsl_mode = config.hsl_template.signal_mode == HSL_SIGNAL_COIN;
+#if PASSIVBOT_HSL_DISABLED
+    config.hsl_template.enabled = false;
+#endif
+    config.coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES
+        && config.hsl_template.signal_mode == HSL_SIGNAL_COIN;
     return config;
 }
 
@@ -3081,6 +3120,7 @@ inline void init_trailing_martingale_multicoin_side_state(
         side.close_is_unstuck_reducer[c] = false;
         side.close_is_hsl_panic[c] = false;
         side.close_hsl_origin[c] = 0u;
+#if PASSIVBOT_HSL_COIN_SCOPES
         side.coin_realized_pnl[c] = 0.0f;
         side.coin_hsl[c] = config.hsl_template;
         if (config.coin_hsl_mode && c < coin_count) {
@@ -3091,6 +3131,9 @@ inline void init_trailing_martingale_multicoin_side_state(
         } else {
             side.coin_hsl[c].enabled = false;
         }
+#elif !PASSIVBOT_HSL_DISABLED
+        side.coin_risk[c] = HslCoinRisk{0.0f, 0.0f, 0.0f, 1.0f};
+#endif
         float coin_span_a = c < coin_count
             ? coin_override_or(coin_overrides, c, 0, config.entry_ema_span_0_candles)
             : config.entry_ema_span_0_candles;
@@ -3379,9 +3422,9 @@ inline bool tm_multicoin_side_has_blocking_orders(
     int k,
     int coin_count
 ) {
-    bool side_has_position = config.coin_hsl_mode
+    bool side_has_position = (PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode)
         ? false : tm_multicoin_side_has_position(side, coin_count);
-    int side_mode = config.coin_hsl_mode
+    int side_mode = (PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode)
         ? 0 : hsl_mode(side.hsl, side_has_position);
     for (int c = 0; c < coin_count; ++c) {
         int coin_offset = c * COIN_COLS;
@@ -3390,7 +3433,7 @@ inline bool tm_multicoin_side_has_blocking_orders(
             && k <= int(coin_settings[coin_offset + 7])
             && finite_positive(bars[bar_offset + 2]);
         if (!valid) continue;
-        int mode = config.coin_hsl_mode
+        int mode = (PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode)
             ? hsl_mode(side.coin_hsl[c], side.psize[c] > 0.0f)
             : side_mode;
         if (mode != 3 && (
@@ -3454,7 +3497,7 @@ inline bool update_tm_multicoin_dual_side_hsl(
         short_side, short_config, bars, coin_settings ORGANILLO_PASS, k, coin_count
     );
 
-    if (long_config.coin_hsl_mode) {
+    if (PASSIVBOT_HSL_COIN_SCOPES && long_config.coin_hsl_mode) {
         const bool long_active = long_effective_n_positions > 0;
         const bool short_active = short_effective_n_positions > 0;
         if (long_active || short_active) hsl_completed_marks(*long_side.hsl.replay, k);
@@ -3570,7 +3613,7 @@ inline bool update_tm_multicoin_side_selection(
     // Rankings and incumbent hysteresis evolve every minute, even without a
     // fill. Refresh flat candidates just as exact Rust does; held positions
     // remain selected below.
-    if (config.coin_hsl_mode) {
+    if (PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode) {
         for (int c = 0; c < coin_count; ++c) {
             if (hsl_mode(coin_hsl[c], false) != 0) {
                 coin_hsl_entry_blocked_mask |= 1ul << ulong(c);
@@ -3633,7 +3676,7 @@ inline bool update_tm_multicoin_side_selection(
             && coin_wel != 0.0f
             && (psize[c] > 0.0f || passes_multicoin_age(coin_settings, coin_offset, k, short_side))
             && (psize[c] > 0.0f || min_cost_eligible)
-            && (!config.coin_hsl_mode || (
+            && (!(PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode) || (
                 coin_hsl_entry_blocked_mask & (1ul << ulong(c))
             ) == 0ul);
         bool forced_normal = coin_override_or(
@@ -3961,9 +4004,9 @@ inline void compute_tm_multicoin_one_way_initial_blocks(
                 ),
                 bars[(k * coin_count + c) * 4 + 2], coin_settings ORGANILLO_PASS, coin_offset
             );
-        const int long_coin_mode = long_config.coin_hsl_mode
+        const int long_coin_mode = (PASSIVBOT_HSL_COIN_SCOPES && long_config.coin_hsl_mode)
             ? hsl_mode(long_side.coin_hsl[c], false) : long_hsl_mode;
-        const int short_coin_mode = short_config.coin_hsl_mode
+        const int short_coin_mode = (PASSIVBOT_HSL_COIN_SCOPES && short_config.coin_hsl_mode)
             ? hsl_mode(short_side.coin_hsl[c], false) : short_hsl_mode;
         const bool coin_tradable =
 #ifdef PASSIVBOT_ORGANILLO
@@ -4077,7 +4120,7 @@ inline void generate_tm_multicoin_side_orders(
     const bool twel_enforcer_enabled = config.twel_enforcer_enabled;
     const bool twel_enforcer_reduce_portfolio =
         config.twel_enforcer_reduce_portfolio;
-    const bool coin_hsl_mode = config.coin_hsl_mode;
+    const bool coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode;
     thread HslState* coin_hsl = side.coin_hsl;
     thread float* ema0 = side.ema0;
     thread float* ema1 = side.ema1;
@@ -5096,6 +5139,7 @@ inline void generate_tm_multicoin_side_orders(
         }
     }
     for (int c = 0; c < C; ++c) {
+#if !PASSIVBOT_HSL_DISABLED
         int coin_mode = coin_hsl_mode
             ? hsl_mode(coin_hsl[c], psize[c] > 0.0f)
             : current_hsl_mode;
@@ -5125,8 +5169,9 @@ inline void generate_tm_multicoin_side_orders(
             close_grid_prefix_tick[c] = 0;
             close_is_unstuck_reducer[c] = false;
             close_is_hsl_panic[c] = true;
-            side.close_hsl_origin[c] = hsl_panic_order_origin(side.hsl, side.coin_hsl[c]);
+            side.close_hsl_origin[c] = hsl_panic_order_origin(side.hsl, side.coin_hsl, c);
         }
+#endif
         if (!(entry_qty[c] > 0.0f)) entry_market[c] = false;
         if (!(close_qty[c] > 0.0f)) close_market[c] = false;
         if (!(secondary_close_qty[c] > 0.0f)) {
@@ -5357,6 +5402,7 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
     }
 #endif
 
+#if !PASSIVBOT_HSL_DISABLED
     const bool hsl_long_owner = long_config.twel > 0.0f && long_config.n_positions > 0;
     const bool hsl_unified = long_side.hsl.signal_mode == HSL_SIGNAL_UNIFIED;
     bind_hsl_multicoin_hsl(long_side.hsl, long_side.coin_hsl,
@@ -5375,8 +5421,14 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
     );
     HslReplayContext factual_context = hsl_replay_context(
         bars, coin_settings, C, COIN_COLS, run_settings[15] > 0.5f);
+#if PASSIVBOT_HSL_COIN_SCOPES
     attach_hsl_replay_side(factual_context, long_side.hsl, long_side.coin_hsl, 0, false);
     attach_hsl_replay_side(factual_context, short_side.hsl, short_side.coin_hsl, 1, true);
+#else
+    attach_hsl_replay_side(factual_context, long_side.hsl, long_side.coin_risk, 0, false);
+    attach_hsl_replay_side(factual_context, short_side.hsl, short_side.coin_risk, 1, true);
+#endif
+#endif
     configure_joint_realized_memory(account, params[po + 63],
         PASSIVBOT_UNSTUCK_ENABLED || loss_gate_enabled, multicoin_interval_minutes(interval_ms));
     for (int k = begin_k; k < chunk_stop_k; ++k) {
@@ -5392,14 +5444,14 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
         );
 
         prepare_coin_hsl_budgets(
-            long_side.coin_hsl, long_config.coin_hsl_mode,
+            long_side.coin_hsl, (PASSIVBOT_HSL_COIN_SCOPES && long_config.coin_hsl_mode),
             long_config.scale_hsl_budget, long_config.twel,
             wallet_exposure_denominator_n_positions(
                 long_config.n_positions, long_side.max_tradable_seen),
             long_coin_overrides, C, 24, 25, long_config.allowance_fraction
         );
         prepare_coin_hsl_budgets(
-            short_side.coin_hsl, short_config.coin_hsl_mode,
+            short_side.coin_hsl, (PASSIVBOT_HSL_COIN_SCOPES && short_config.coin_hsl_mode),
             short_config.scale_hsl_budget, short_config.twel,
             wallet_exposure_denominator_n_positions(
                 short_config.n_positions, short_side.max_tradable_seen),
@@ -5552,20 +5604,25 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
 
 #endif
 
+#if PASSIVBOT_HSL_DISABLED
+        const int long_hsl_mode = 0;
+        const int short_hsl_mode = 0;
+#else
         const bool long_has_position =
             tm_multicoin_side_has_position(long_side, C);
         const bool short_has_position =
             tm_multicoin_side_has_position(short_side, C);
-        int long_hsl_mode = long_config.coin_hsl_mode ? 0
+        int long_hsl_mode = (PASSIVBOT_HSL_COIN_SCOPES && long_config.coin_hsl_mode) ? 0
             : hsl_mode(
                 long_side.hsl,
                 long_has_position
             );
-        int short_hsl_mode = short_config.coin_hsl_mode ? 0
+        int short_hsl_mode = (PASSIVBOT_HSL_COIN_SCOPES && short_config.coin_hsl_mode) ? 0
             : hsl_mode(
                 short_side.hsl,
                 short_has_position
             );
+#endif
         ulong long_one_way_selection_blocked_mask = 0ul;
         ulong short_one_way_selection_blocked_mask = 0ul;
         ulong long_one_way_order_blocked_mask = 0ul;
@@ -5925,7 +5982,7 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
     scalars[scalar_offset + 25] = fills.fill_count_entry;
     scalars[scalar_offset + 26] = fills.fill_count_long;
 
-    if (long_config.coin_hsl_mode) {
+    if (PASSIVBOT_HSL_COIN_SCOPES && long_config.coin_hsl_mode) {
         write_dual_side_coin_hsl_outputs(
             long_side.coin_hsl, short_side.coin_hsl, C,
             hsl_time.observed_steps,
@@ -6106,7 +6163,7 @@ inline void passivbot_trailing_martingale_multicoin_impl(
         );
     }
     thread HslState& hsl = side.hsl;
-    const bool coin_hsl_mode = config.coin_hsl_mode;
+    const bool coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode;
     thread HslState* coin_hsl = side.coin_hsl;
     const float starting_balance = run_settings[0];
     const float liquidation_floor = run_settings[1];
@@ -6195,6 +6252,7 @@ inline void passivbot_trailing_martingale_multicoin_impl(
     }
 #endif
 
+#if !PASSIVBOT_HSL_DISABLED
     bind_hsl_multicoin_hsl(side.hsl, side.coin_hsl,
         hsl_trees, hsl_rows, int(b) * (C + 1), C, begin_k <= 1, true
 #if PASSIVBOT_HSL_FACTS_ENABLED > 0
@@ -6203,7 +6261,12 @@ inline void passivbot_trailing_martingale_multicoin_impl(
     );
     HslReplayContext factual_context = hsl_replay_context(
         bars, coin_settings, C, COIN_COLS, run_settings[13] > 0.5f);
+#if PASSIVBOT_HSL_COIN_SCOPES
     attach_hsl_replay_side(factual_context, side.hsl, side.coin_hsl, 0, short_side);
+#else
+    attach_hsl_replay_side(factual_context, side.hsl, side.coin_risk, 0, short_side);
+#endif
+#endif
     configure_joint_realized_memory(account, params[po + 63],
         PASSIVBOT_UNSTUCK_ENABLED || loss_gate_enabled, multicoin_interval_minutes(interval_ms));
     for (int k = begin_k; k < chunk_stop_k; ++k) {
@@ -6218,7 +6281,7 @@ inline void passivbot_trailing_martingale_multicoin_impl(
         );
 
         prepare_coin_hsl_budgets(
-            side.coin_hsl, config.coin_hsl_mode, config.scale_hsl_budget,
+            side.coin_hsl, (PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode), config.scale_hsl_budget,
             config.twel, wallet_exposure_denominator_n_positions(
                 config.n_positions, side.max_tradable_seen),
             coin_overrides, C, 24, 25, config.allowance_fraction
