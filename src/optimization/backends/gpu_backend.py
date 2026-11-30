@@ -532,8 +532,9 @@ def run_backend(*, config, evaluator_for_pool, recorder, overrides_list,
             from optimization.native_planner_capacity import cuda_plan_parallel_window, mps_plan_parallel_window
 
             plan_window = cuda_plan_parallel_window if device == "cuda" else mps_plan_parallel_window
-            parallel_window = plan_window(registry.planner, candidate_limit)
-            if parallel_window is not None and parallel_window < candidate_limit:
+            planning_limit = candidate_limit if device == "cuda" else initial_width
+            parallel_window = plan_window(registry.planner, planning_limit)
+            if parallel_window is not None and parallel_window < planning_limit:
                 startup_limit = parallel_window
                 logging.info(
                     "%s max host admission | startup_limit=%d serial_candidate_s=%.3f",

@@ -20,10 +20,12 @@ MIB = 2**20
     "total,available,recommended,driver,max_device,max_host",
     [
         (16 * GIB, 15 * GIB, 12 * GIB, GIB, int(11 * GIB * 0.70), int(15 * GIB * 0.85)),
-        (16 * GIB, 5 * GIB, 12 * GIB, GIB, 5 * GIB - (16 * GIB) // 10, 5 * GIB - (16 * GIB) // 10),
-        (8 * GIB, 6 * GIB, 5 * GIB, 4 * GIB, GIB // 2, 5 * GIB),
+        (16 * GIB, 5 * GIB, 12 * GIB, GIB, 5 * GIB - (16 * GIB) // 10 - 576 * MIB,
+         5 * GIB - (16 * GIB) // 10 - 576 * MIB),
+        (8 * GIB, 6 * GIB, 5 * GIB, 3 * GIB, 960 * MIB, 5 * GIB - 576 * MIB),
+        (8 * GIB, 6 * GIB, 5 * GIB, 4 * GIB, 0, 5 * GIB - 576 * MIB),
         (8 * GIB, GIB, 5 * GIB, GIB, 0, 0),
-        (8 * GIB, 6 * GIB, GIB, 900 * MIB, 0, 5 * GIB),
+        (8 * GIB, 6 * GIB, GIB, 900 * MIB, 0, 5 * GIB - 576 * MIB),
     ],
 )
 def test_metal_input_budgets_keep_mode_specific_headroom(
@@ -41,6 +43,28 @@ def test_metal_input_budgets_keep_mode_specific_headroom(
     assert residency.capture_mps_input_memory_budget(torch, max_throughput=True) == (
         residency.MpsInputMemoryBudget(max_device, max_host, max_throughput=True)
     )
+
+
+@pytest.mark.parametrize("candles,streamed", [(2_800_000, True), (2_500_000, False)])
+@pytest.mark.parametrize("activation_available", [746 * GIB // 100, 745 * GIB // 100])
+def test_metal_max_selected_input_transport_fits_activation(
+    monkeypatch, candles, streamed, activation_available,
+):
+    torch = SimpleNamespace(mps=SimpleNamespace(
+        recommended_max_memory=lambda: 118 * GIB // 10, driver_allocated_memory=lambda: 0,
+    ))
+    memory = SimpleNamespace(total=16 * GIB, available=746 * GIB // 100)
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: memory)
+
+    budget = residency.capture_mps_input_memory_budget(torch, max_throughput=True)
+    coin_count = 40
+    stream_ticks = residency.prefer_streamed_ticks(candles, coin_count, budget, interval_ms=60_000)
+    assert stream_ticks is streamed
+    resident_bytes = residency.multicoin_resident_bytes(
+        candles, coin_count, device="mps", stream_tick_inputs=stream_ticks, compact_hourly_ranges=stream_ticks,
+    )
+    memory.available = activation_available
+    residency.check_mps_invariant_memory(torch, resident_bytes, input_memory_budget=budget)
 
 
 @pytest.mark.parametrize("output,expected", [(b"4\n", 4), (b"0\n", 8), (b"bad", 8), (None, 8)])
@@ -106,15 +130,28 @@ def test_automatic_metal_window_can_shrink_to_keep_workers(monkeypatch):
     monkeypatch.setattr(capacity, "mps_system_headroom_bytes", lambda **_: available)
 
     assert capacity.mps_plan_worker_count(planner, admission_slots=4096, available_rows=4096) == 2
-    assert capacity.mps_plan_parallel_window(planner, 4096) == 3072
+    assert capacity.mps_plan_parallel_window(planner, 4096) == 4096
     assert capacity.mps_plan_worker_count(planner, admission_slots=3072, available_rows=3072) == 4
     available = parent + 2 * worker
     assert capacity.mps_plan_worker_count(planner, admission_slots=4096, available_rows=4096) == 0
     small_window = capacity.mps_plan_parallel_window(planner, 4096)
-    assert 32 <= small_window < 4096
-    assert capacity.mps_plan_worker_count(planner, admission_slots=small_window, available_rows=small_window) >= 2
+    assert small_window == 3072
+    assert capacity.mps_plan_worker_count(planner, admission_slots=small_window, available_rows=small_window) == 2
     available = GIB
     assert capacity.mps_plan_parallel_window(planner, 4096) is None
+
+
+@pytest.mark.parametrize(
+    "headroom_mib,expected_window",
+    [(2200, 1536), (2300, 2304), (2450, 3072), (2800, 3072), (3050, 3072), (3100, 3072), (3700, 3072)],
+)
+def test_automatic_metal_window_is_monotonic_with_headroom(monkeypatch, headroom_mib, expected_window):
+    planner = SimpleNamespace(bindings=())
+    monkeypatch.setattr(capacity, "_host_capacity", lambda: (10, 8 * GIB))
+    monkeypatch.setattr(capacity, "performance_core_count", lambda: 8)
+    monkeypatch.setattr(capacity, "mps_system_headroom_bytes", lambda **_: headroom_mib * MIB)
+
+    assert capacity.mps_plan_parallel_window(planner, 3072) == expected_window
 
 
 def test_metal_automatic_window_bounds_bootstrap_and_worker_admission(monkeypatch, tmp_path):
@@ -126,7 +163,7 @@ def test_metal_automatic_window_bounds_bootstrap_and_worker_admission(monkeypatc
         pass
 
     def plan_window(planner, maximum):
-        assert planner.bindings and maximum == 96
+        assert planner.bindings and maximum == 64
         return 48
 
     def service(**kwargs):

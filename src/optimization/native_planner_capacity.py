@@ -138,23 +138,16 @@ def mps_plan_worker_count(planner, *, admission_slots, available_rows):
 
 
 def mps_plan_parallel_window(planner, maximum):
-    """Prefer the widest tested window for the largest feasible Metal pool."""
+    """Keep the widest tested window that can support a Metal pool."""
     minimum = minimum_parallel_window("mps")
     capacity = _mps_preparation_capacity()
-    cpu_workers, _ = capacity
-    target = next((workers for workers in _MPS_WORKER_COUNTS if workers <= cpu_workers), 0)
-    if not target:
-        return None
-    upper, selected, largest_pool = maximum, None, 0
+    upper = maximum
     while upper >= minimum:
         for window in (upper, max(minimum, upper * 3 // 4)):
-            workers = _mps_worker_count(planner, window, window, capacity)
-            if workers > largest_pool:
-                selected, largest_pool = window, workers
-                if workers >= target:
-                    return selected
+            if _mps_worker_count(planner, window, window, capacity):
+                return window
         upper //= 2
-    return selected
+    return None
 
 
 def mps_plan_pool_fits(*, parent_bytes, workers):

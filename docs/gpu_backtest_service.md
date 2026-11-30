@@ -227,7 +227,8 @@ Metal `conservative` and `refresh` use a 45% device allowance and a host transpo
 threshold of up to 70% of available RAM, leaving at least 1 GiB. Metal `max` uses up
 to 70% of the available MPS working set and up to 85% of available host RAM.
 Both max-mode allowances preserve the system RAM reserve, and the device allowance
-also preserves the MPS working-set reserve. Metal applies the captured input preference
+also preserves the MPS working-set reserve. Both leave an additional 64 MiB for upload
+staging and 512 MiB for preparation and scratch. Metal applies the captured input preference
 across cache preparation and residency. Activation and scratch admission use the
 smaller remaining margin from shared system memory and the recommended MPS working set.
 Activation also budgets one staging window for mapped source pages. Before changing
@@ -422,8 +423,9 @@ preparation pool. It checks powers of two and three-quarter widths between them.
 The CUDA planner's budget counts registered market metadata once on
 the parent and reserves per-candidate space for queued plans. Authored seeds and pending checkpoint
 candidates are evaluated through that window. Metal `max` starts at up to 3,072 candidates with
-an upper bound of 4,096. Automatic sizing can narrow the startup window to retain a
-preparation pool under shared memory pressure. Prepared memory and dispatch bounds apply to
+an upper bound of 4,096. Automatic sizing keeps the startup window whenever at least two
+preparation workers fit. If none of the tested pools fit, it checks smaller windows in
+descending order. Prepared memory and dispatch bounds apply to
 both devices. The GPU owner creates a controller for each prepared dataset. Explicit widths and
 tuning-off defaults retain their fixed limits. Separate per-dataset
 controllers measure successful replay, reductions and host results using actual candidate
@@ -455,6 +457,7 @@ the same comparison rate. Generic tuning callers retain their own plateau and gr
 thresholds. Existing cooldown and rollback apply. Growth also requires
 compatible work and device memory headroom. Metal `conservative` and `refresh`
 require available system RAM of at least 256 MiB or 10% of physical RAM,
+whichever is greater, and at least 256 MiB or 20% of the recommended MPS working set,
 whichever is greater. Metal `max` reserves the greater of 1 GiB and 10% of
 physical RAM in system memory and the greater of 256 MiB and 10% in the
 recommended MPS working set. Both remaining margins must be positive. Missing or invalid OS telemetry

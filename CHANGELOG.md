@@ -5,9 +5,10 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
-- Let Metal `max` retain larger GPU inputs within unified-memory reserves and size parallel
-  candidate preparation using performance cores and shared metadata. Batch Metal dataset upload
-  waits into staging windows of up to 64 MiB.
+- Let Metal `max` retain larger GPU inputs while reserving space for upload staging,
+  preparation, and scratch. Size parallel preparation using performance cores and shared metadata,
+  narrowing the startup window only when no parallel pool fits. Batch Metal dataset upload waits
+  into staging windows of up to 64 MiB.
 - Reduce GPU optimizer replay overhead with compact chunk status transfers, core-only result
   decoding, and native array-based decimal and metric processing.
 - Reduce Metal and CUDA replay work for coin-level equity hard stops, decimal rounding,

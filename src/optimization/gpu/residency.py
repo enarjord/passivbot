@@ -17,6 +17,7 @@ import numpy as np
 
 PREPARATION_CHUNK_BYTES = 8 * 2**20
 MPS_UPLOAD_WINDOW_BYTES = 64 * 2**20
+_MPS_INPUT_SCRATCH_MARGIN_BYTES = 512 * 2**20
 
 
 @dataclass
@@ -301,10 +302,12 @@ def capture_mps_input_memory_budget(torch, *, max_throughput=False):
     available = int(memory.available)
     device_available = max(0, recommended - driver)
     if max_throughput:
-        system_headroom = max(0, available - mps_system_reserve_bytes(memory.total))
+        # Leave room for mapped upload pages and work between capture and activation.
+        margin = MPS_UPLOAD_WINDOW_BYTES + _MPS_INPUT_SCRATCH_MARGIN_BYTES
+        system_headroom = max(0, available - mps_system_reserve_bytes(memory.total) - margin)
+        device_headroom = max(0, _mps_max_working_set_headroom(recommended, driver) - margin)
         return MpsInputMemoryBudget(
-            device_bytes=min(int(device_available * 0.70),
-                             _mps_max_working_set_headroom(recommended, driver), system_headroom),
+            device_bytes=min(int(device_available * 0.70), device_headroom, system_headroom),
             host_bytes=min(int(max(0, available) * 0.85), system_headroom),
             max_throughput=True,
         )
