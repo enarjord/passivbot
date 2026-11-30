@@ -232,7 +232,7 @@ could become active. Pre-`v8.6.0` legacy-engine configs resolve omitted or null
 restart policy to `threshold`. In `v8.4.0` and `v8.5.0`, configs with
 `live.hsl_engine: "revised"` follow `v8.6.0` restart-policy rules instead:
 disabled `null` or omitted policies are removed without acknowledgment, while
-active `null` or `threshold` policies are rejected. Review stored scenarios,
+active `null` and `threshold` policies are rejected. Review stored scenarios,
 optimizer pins and coin overrides before accepting removal. The flag is
 required in strict and best-effort modes, including for dormant authored
 `never` policies. The previous flag `--acknowledge-never-removal` is an alias.

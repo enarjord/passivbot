@@ -176,6 +176,7 @@ def test_intermediate_v8_active_hsl_requires_permanent_stop_ack(version):
 
 @pytest.mark.parametrize("version", ["v8.2.0", "v8.4.0"])
 def test_legacy_threshold_ack_is_scoped_to_each_policy_target(version):
+    # Active long "always" + disabled short "threshold" needs no permanent-stop ack.
     source = sparse(version)
     source["bot"]["long"]["hsl"] = {"enabled": True, "restart_after_red_policy": "always"}
     source["bot"]["short"]["hsl"] = {"enabled": False, "restart_after_red_policy": "threshold"}
@@ -183,6 +184,47 @@ def test_legacy_threshold_ack_is_scoped_to_each_policy_target(version):
     assert result.config["bot"]["long"]["risk"]["hsl"]["enabled"] is True
     assert result.config["bot"]["short"]["risk"]["hsl"]["enabled"] is False
     assert "restart_after_red_policy" not in json.dumps(result.config)
+
+    # Disabled root "threshold" + enabled coin explicitly selecting "always" needs no ack.
+    coin_always = sparse(version)
+    coin_always["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "threshold"}
+    coin_always["coin_overrides"] = {
+        "AAA": {"bot": {"long": {"hsl": {"enabled": True, "restart_after_red_policy": "always"}}}}
+    }
+    migrated = migrate(coin_always, memory_span_minutes=123.5)
+    assert migrated.config["coin_overrides"]["AAA"]["bot"]["long"]["risk"]["hsl"]["enabled"] is True
+
+    # Root inline coin "threshold" activated by a scenario enabling parent side REQUIRES ack.
+    coin_threshold_via_scenario = sparse(version)
+    coin_threshold_via_scenario["bot"]["long"]["hsl"] = {
+        "enabled": False, "restart_after_red_policy": "always",
+    }
+    coin_threshold_via_scenario["coin_overrides"] = {
+        "AAA": {"bot": {"long": {"hsl": {
+            "restart_after_red_policy": "threshold", "no_restart_drawdown_threshold": 0.3,
+        }}}}
+    }
+    coin_threshold_via_scenario["backtest"]["scenarios"] = [
+        {"label": "enable-long", "overrides": {"bot.long.hsl.enabled": True}}
+    ]
+    with pytest.raises(ValueError, match="threshold requires --acknowledge-permanent-stop-removal"):
+        migrate(coin_threshold_via_scenario, memory_span_minutes=123.5)
+    assert migrate(
+        coin_threshold_via_scenario, memory_span_minutes=123.5, acknowledge_never_removal=True
+    ).config["config_version"] == "v9.0.0"
+
+    # Scenario "threshold" activated by fixed_runtime_overrides enabling parent side REQUIRES ack.
+    scenario_via_fixed = sparse(version)
+    scenario_via_fixed["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "always"}
+    scenario_via_fixed["optimize"]["fixed_runtime_overrides"] = {"bot.long.hsl.enabled": True}
+    scenario_via_fixed["backtest"]["scenarios"] = [
+        {"label": "thresh", "overrides": {"bot.long.hsl.restart_after_red_policy": "threshold"}}
+    ]
+    with pytest.raises(ValueError, match="threshold requires --acknowledge-permanent-stop-removal"):
+        migrate(scenario_via_fixed, memory_span_minutes=123.5)
+    assert migrate(
+        scenario_via_fixed, memory_span_minutes=123.5, acknowledge_never_removal=True
+    ).config["config_version"] == "v9.0.0"
 
 
 @pytest.mark.parametrize("version", ["v8.4.0", "v8.5.0"])
@@ -207,6 +249,54 @@ def test_revised_hsl_engine_uses_v86_restart_semantics(version, best_effort, tmp
     migrated = migrate(valid_disabled_null, **kwargs)
     assert migrated.config["bot"]["long"]["risk"]["hsl"]["enabled"] is True
     assert migrated.config["bot"]["short"]["risk"]["hsl"]["enabled"] is False
+
+    # Omitted root HSL with scenario / inline coin / coin file explicitly selecting "always" succeeds.
+    omitted_root_scenario = sparse(version)
+    omitted_root_scenario["live"]["hsl_engine"] = "revised"
+    omitted_root_scenario["backtest"]["scenarios"] = [{
+        "label": "active",
+        "overrides": {"bot.long.hsl.enabled": True, "bot.long.hsl.restart_after_red_policy": "always"},
+    }]
+    assert migrate(omitted_root_scenario, **kwargs).config["config_version"] == "v9.0.0"
+
+    omitted_root_coin = sparse(version)
+    omitted_root_coin["live"]["hsl_engine"] = "revised"
+    omitted_root_coin["coin_overrides"] = {
+        "AAA": {"bot": {"long": {"hsl": {"enabled": True, "restart_after_red_policy": "always"}}}}
+    }
+    assert migrate(omitted_root_coin, **kwargs).config["config_version"] == "v9.0.0"
+
+    valid_coin_file = tmp_path / f"coin_always_{version}_{best_effort}.json"
+    valid_coin_file.write_text(json.dumps({
+        "bot": {"long": {"hsl": {"enabled": True, "restart_after_red_policy": "always"}}}
+    }))
+    omitted_root_coin_file = sparse(version)
+    omitted_root_coin_file["live"]["hsl_engine"] = "revised"
+    omitted_root_coin_file["coin_overrides"] = {"AAA": {"override_config_path": valid_coin_file.name}}
+    assert migrate(
+        omitted_root_coin_file, base_config_path=str(tmp_path / "src.json"), **kwargs
+    ).config["config_version"] == "v9.0.0"
+
+    # Disabled root null/omitted activated downstream without explicit policy is REJECTED.
+    for activator in ("scenario", "suite", "coin", "fixed"):
+        inherited_null = sparse(version)
+        inherited_null["live"]["hsl_engine"] = "revised"
+        inherited_null["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": None}
+        if activator == "scenario":
+            inherited_null["backtest"]["scenarios"] = [
+                {"label": "on", "overrides": {"bot.long.hsl.enabled": True}}
+            ]
+        elif activator == "suite":
+            inherited_null["backtest"]["suite"] = {
+                "enabled": True,
+                "scenarios": [{"label": "on", "overrides": {"bot.long.hsl.enabled": True}}],
+            }
+        elif activator == "coin":
+            inherited_null["coin_overrides"] = {"AAA": {"bot": {"long": {"hsl": {"enabled": True}}}}}
+        else:
+            inherited_null["optimize"]["fixed_runtime_overrides"] = {"bot.long.hsl.enabled": True}
+        with pytest.raises(ValueError, match="no v9 policy equivalent"):
+            migrate(inherited_null, acknowledge_never_removal=True, **kwargs)
 
     # Active revised null, threshold, or omitted policy is rejected even with permanent-stop ack.
     for policy in (None, "threshold", "OMITTED"):
