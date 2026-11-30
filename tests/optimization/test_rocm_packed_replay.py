@@ -111,7 +111,7 @@ def test_hip_wide_temporal_envelope_is_max_only(monkeypatch, max_mode, steps):
     monkeypatch.setattr(mps_kernel, 'ReplayDurationController', controller)
     with pytest.raises(Observed):
         runner._dispatch_replay(SimpleNamespace(replay=lambda: None), (),
-                               mps_kernel.torch.tensor([1]), batch_size=256, scalars=None)
+                               (1, 0), batch_size=256, scalars=None)
 
 
 @pytest.mark.parametrize('capacity,lanes', [(512, 1), (1024, 4), (2048, 4)])
