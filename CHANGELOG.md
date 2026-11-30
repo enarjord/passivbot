@@ -5,6 +5,9 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Reduce GPU optimizer replay overhead with compact chunk status transfers, core-only result
+  decoding, and native array-based decimal and metric processing.
+
 ## v9.0.0 - 2026-11-29
 
 - Live console summaries show delayed fill refreshes, deferred close submissions and heartbeat anomalies. Routine order and startup diagnostics are quieter, and fill telemetry includes available exchange order IDs.

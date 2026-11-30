@@ -8,10 +8,10 @@ from optimization.gpu import mps_kernel
 from optimization.gpu.autotune import history_dispatch_ceiling
 
 
-def _dispatch(monkeypatch, markers, device="cuda"):
+def _dispatch(monkeypatch, markers, device="cuda", *, stop=101):
     runner = object.__new__(mps_kernel.MpsTrailingMartingaleMulticoinRunner)
     runner.bars = SimpleNamespace(device=SimpleNamespace(type=device))
-    runner.n = 101
+    runner.n = stop + 1
     runner.native_factual_hsl = False
     runner.max_dispatch_candidate_bars = 4
     runner.n_coins = 1
@@ -23,7 +23,7 @@ def _dispatch(monkeypatch, markers, device="cuda"):
     monkeypatch.setattr(mps_kernel, "gpu_device", lambda *_: "cpu")
     monkeypatch.setattr(mps_kernel, "synchronize", lambda: None)
     monkeypatch.setattr(mps_kernel, "record_replay_chunk", lambda *args, **kwargs: None)
-    scalars = torch.zeros((2, 10))
+    scalars = torch.zeros((2, 67))
     scalars[:, 9] = -1
     calls = []
     def kernel(*args, **kwargs):
@@ -31,7 +31,7 @@ def _dispatch(monkeypatch, markers, device="cuda"):
         scalars[:, 9] = torch.tensor(markers(len(calls)) if callable(markers) else markers)
     library = SimpleNamespace(**{runner.replay_kernel_name: kernel})
     def run():
-        runner._dispatch_replay(library, (), torch.tensor([101, 101]),
+        runner._dispatch_replay(library, (), (stop, 2 * (stop - 1)),
                                 batch_size=2, scalars=scalars)
         return scalars
     return runner, calls, run

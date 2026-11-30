@@ -41,13 +41,13 @@ def test_success_executes_one_attempt_and_discards_retired_tape_controls():
     calls = []
     result = {"identified_fake": "complete producer result"}
 
-    def attempt(params, *, profile, end_steps):
-        calls.append((runner.hsl_fact_capacity, profile, end_steps))
+    def attempt(params, *, profile, end_steps, decode_outputs):
+        calls.append((runner.hsl_fact_capacity, profile, end_steps, decode_outputs))
         return result
 
     runner._run_factual_attempt = attempt
-    assert runner.run(np.zeros((2, 1)), profile=True) is result
-    assert calls == [(0, True, None)]
+    assert runner.run(np.zeros((2, 1)), profile=True, decode_outputs=False) is result
+    assert calls == [(0, True, None, True)]
     assert runner.last_hsl_fact_retries == 0
 
 

@@ -94,19 +94,26 @@ fn gpu_ema_bootstrap_counts_py<'py>(
             "GPU EMA bootstrap requires eight original-f64 span columns",
         ));
     }
-    let mut counts =
-        numpy::ndarray::Array2::zeros((spans.nrows(), gpu::MARKET_EMA_BOOTSTRAP_COUNT_COLS));
-    for (mut output, input) in counts.outer_iter_mut().zip(spans.outer_iter()) {
-        let row = gpu::market_ema_bootstrap_counts(
-            std::array::from_fn(|i| input[i]),
-            interval_minutes,
-            available,
-        )
+    let spans = spans.to_owned();
+    let counts = py
+        .allow_threads(|| -> Result<_, &'static str> {
+            let mut counts = numpy::ndarray::Array2::zeros((
+                spans.nrows(),
+                gpu::MARKET_EMA_BOOTSTRAP_COUNT_COLS,
+            ));
+            for (mut output, input) in counts.outer_iter_mut().zip(spans.outer_iter()) {
+                let row = gpu::market_ema_bootstrap_counts(
+                    std::array::from_fn(|i| input[i]),
+                    interval_minutes,
+                    available,
+                )?;
+                for (value, count) in output.iter_mut().zip(row) {
+                    *value = count;
+                }
+            }
+            Ok(counts)
+        })
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        for (value, count) in output.iter_mut().zip(row) {
-            *value = count;
-        }
-    }
     Ok(counts.into_pyarray_bound(py))
 }
 
@@ -192,6 +199,7 @@ fn passivbot_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(wrap_pyfunction!(utils::gpu_decimal_metadata_py, m)?)?;
+    m.add_function(wrap_pyfunction!(utils::gpu_decimal_metadata_array_py, m)?)?;
     m.add_function(wrap_pyfunction!(gpu_ema_bootstrap_counts_py, m)?)?;
     m.add_function(wrap_pyfunction!(prepare_gpu_market_execution_ticks, m)?)?;
     m.add(

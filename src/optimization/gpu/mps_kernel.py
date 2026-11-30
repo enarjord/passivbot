@@ -969,31 +969,37 @@ def _replay_launch_profile(kernel, name, threads, group_size, *, capabilities=No
 
 
 def _require_available_held_valuation(scalars):
+    _validate_replay_status(scalars[:, 9].detach().cpu())
+
+
+def _validate_replay_status(status):
     # Scalar 9 normally holds -1 (not liquidated) or a liquidation day >= 0.
     # Metal writes -2 and returns immediately if a held coin has no price.
-    if bool((scalars[:, 9] == -9.0).any()):
+    # The checks below are ordered across the entire candidate batch.
+    status = status.numpy()
+    if bool((status == -9.0).any()):
         raise RuntimeError("GPU forager received a non-finite RMS score after warmup")
-    if bool((scalars[:, 9] == -8.0).any()):
+    if bool((status == -8.0).any()):
         raise ValueError("GPU v9 realized-loss memory or allowance received invalid risk inputs")
-    if bool((scalars[:, 9] == -3.0).any()):
+    if bool((status == -3.0).any()):
         raise RuntimeError("GPU fill-PnL history overflow")
-    if bool((scalars[:, 9] == -5.0).any()):
+    if bool((status == -5.0).any()):
         raise RuntimeError("GPU close-admission invariant failed")
-    if bool((scalars[:, 9] == -7.0).any()):
+    if bool((status == -7.0).any()):
         raise RuntimeError("GPU HSL malformed factual history")
-    invalid_hsl = scalars[:, 9] == -4.0
+    invalid_hsl = status == -4.0
     if bool(invalid_hsl.any()):
-        indices = invalid_hsl.nonzero().flatten()
-        rows = indices[:8].cpu().tolist()
-        suffix = f" (+{indices.numel() - 8} more)" if indices.numel() > 8 else ""
+        indices = np.flatnonzero(invalid_hsl)
+        rows = indices[:8].tolist()
+        suffix = f" (+{indices.size - 8} more)" if indices.size > 8 else ""
         raise ValueError(
             f"GPU proxy unavailable HSL controller inputs; candidate rows {rows}{suffix}"
         )
-    invalid = scalars[:, 9] == -2.0
+    invalid = status == -2.0
     if bool(invalid.any()):
-        indices = invalid.nonzero().flatten()
-        rows = indices[:8].cpu().tolist()
-        suffix = f" (+{indices.numel() - 8} more)" if indices.numel() > 8 else ""
+        indices = np.flatnonzero(invalid)
+        rows = indices[:8].tolist()
+        suffix = f" (+{indices.size - 8} more)" if indices.size > 8 else ""
         raise ValueError(
             "GPU proxy unavailable held-position valuation: candle outside its declared "
             "valid range or missing finite positive H/L/C; "
@@ -1002,13 +1008,13 @@ def _require_available_held_valuation(scalars):
 
     # Capacity is recoverable only when every other candidate is valid. Never
     # retry a mixed batch containing an unavailable input or malformed fact.
-    if bool((scalars[:, 9] == -6.0).any()):
+    if bool((status == -6.0).any()):
         raise HslFactHistoryOverflow("GPU HSL factual history overflow")
 
 
 def _decode_outputs(
     daily, scalars, *, native_factual_hsl=True,
-    interval_ms=60_000,
+    interval_ms=60_000, status_validated=False,
 ) -> dict:
     """Decode raw replay facts; versioned quantities live in core_observations."""
     if native_factual_hsl is not True:
@@ -1016,7 +1022,8 @@ def _decode_outputs(
     scalar_width = scalars.shape[1] if scalars.ndim == 2 else -1
     if scalar_width not in {MPS_MULTICOIN_SCALAR_COLS, MPS_MULTICOIN_FUSED_SCALAR_COLS}:
         raise ValueError(f"Unsupported current GPU scalar layout: {tuple(scalars.shape)}")
-    _require_available_held_valuation(scalars)
+    if not status_validated:
+        _require_available_held_valuation(scalars)
 
     def timestamp_column(index):
         values = scalars[:, index]
@@ -1053,14 +1060,14 @@ def _decode_outputs(
 
 def _decode_multicoin_fused_outputs(
     daily, scalars, *, native_factual_hsl=True,
-    interval_ms=60_000,
+    interval_ms=60_000, status_validated=False,
 ) -> dict:
     width = scalars.shape[1] if scalars.ndim == 2 else -1
     if width != MPS_MULTICOIN_FUSED_SCALAR_COLS:
         raise ValueError(f"Unsupported current fused GPU scalar layout: {tuple(scalars.shape)}")
     output = _decode_outputs(daily, scalars,
         native_factual_hsl=native_factual_hsl,
-        interval_ms=interval_ms)
+        interval_ms=interval_ms, status_validated=status_validated)
     return output
 
 
@@ -1482,10 +1489,12 @@ class _MulticoinReplayRunner:
                 self._full_end_steps[batch_size] = torch.full(
                     (batch_size,), self.n - 1, dtype=torch.int32, device=gpu_device()
                 )
-            return self._full_end_steps[batch_size]
+            stop = self.n - 1
+            return self._full_end_steps[batch_size], (stop, max(0, stop - 1) * batch_size)
         values = effective_end_steps(end_steps, candidates=batch_size, available=self.n)
-        return torch.as_tensor(
-            np.ascontiguousarray(values), dtype=torch.int32, device=gpu_device()
+        return (
+            torch.as_tensor(values, dtype=torch.int32, device=gpu_device()),
+            (int(values.max()), int(values.sum()) - batch_size),
         )
 
     def _library(self):
@@ -1758,7 +1767,7 @@ class _MulticoinReplayRunner:
             }
         return self._hsl_scratch_buffers[key]
 
-    def _run_history_batches(self, params, *, profile, end_steps):
+    def _run_history_batches(self, params, *, profile, end_steps, decode_outputs=True):
         limit = self._history_batch_limit()
         if limit < 1:
             raise ValueError("GPU history exceeds the scratch budget")
@@ -1769,6 +1778,7 @@ class _MulticoinReplayRunner:
             result = self.run(
                 params[start : start + limit],
                 profile=profile,
+                decode_outputs=decode_outputs,
                 end_steps=(
                     None if end_steps is None else end_steps[start : start + limit]
                 ),
@@ -1822,10 +1832,11 @@ class _MulticoinReplayRunner:
                 )
         return combined
 
-    def _decode(self, daily, scalars) -> dict:
+    def _decode(self, daily, scalars, *, status_validated=False) -> dict:
         return _decode_outputs(daily, scalars,
                              native_factual_hsl=getattr(self, "native_factual_hsl", True),
-                             interval_ms=self.run_config.interval_ms)
+                             interval_ms=self.run_config.interval_ms,
+                             status_validated=status_validated)
 
 
 
@@ -1897,7 +1908,8 @@ class _MulticoinReplayRunner:
             return CUDA_MAX_PACKED_REPLAY_THREADS
         return 4 if max_block_size >= 4 else 1
 
-    def _dispatch_replay(self, library, kernel_args, end_steps, *, batch_size, scalars):
+    def _dispatch_replay(self, library, kernel_args, end_step_summary, *, batch_size, scalars) -> bool:
+        """Dispatch replay and report whether terminal status has already been validated."""
         self._last_temporal_dispatch = None
         tick_paths = getattr(self, "_streamed_tick_paths", {})
         if tick_paths and not self._temporal_replay_enabled():
@@ -1927,7 +1939,16 @@ class _MulticoinReplayRunner:
             kernel(
                 *kernel_args, **dispatch_options
             )
-            return
+            return False
+        return self._dispatch_temporal_replay(
+            kernel, kernel_args, end_step_summary, batch_size=batch_size, scalars=scalars,
+            tick_paths=tick_paths, profile_pipeline=profile_pipeline,
+        )
+
+    def _dispatch_temporal_replay(
+        self, kernel, kernel_args, end_step_summary, *, batch_size, scalars,
+        tick_paths, profile_pipeline,
+    ) -> bool:
         adaptive = self.native_factual_hsl and self.bars.device.type == "cuda"
         history_limit = (
             CUDA_FACTUAL_HSL_REPLAY_CHUNK_BARS
@@ -1959,7 +1980,7 @@ class _MulticoinReplayRunner:
                 )
             }
         replay_states = self._replay_states[state_key]
-        stop_k = int(end_steps.max().item())
+        stop_k, candidate_steps = end_step_summary
         dispatch_count = 0
         max_dispatch_seconds = 0.0
         submission_seconds = synchronization_wait_seconds = 0.0
@@ -2038,9 +2059,10 @@ class _MulticoinReplayRunner:
             # Read compact producer statuses only after the completed chunk.
             # Fatal inputs/malformed facts still take precedence over capacity
             # growth across the entire batch; rejected work publishes no output.
+            deferred_overflow = None
             try:
-                _require_available_held_valuation(scalars.detach().cpu())
-            except HslFactHistoryOverflow:
+                _require_available_held_valuation(scalars)
+            except HslFactHistoryOverflow as error:
                 if not getattr(self, "_defer_hsl_overflow", False):
                     self._last_temporal_dispatch = {
                         "dispatch_count": dispatch_count,
@@ -2048,6 +2070,7 @@ class _MulticoinReplayRunner:
                         "threads_per_threadgroup": threads_per_threadgroup,
                     }
                     raise
+                deferred_overflow = error
             now = time.perf_counter()
             if now >= next_progress and completed_k < stop_k:
                 replay_progress.log("progress", completed_k - 1, now - replay_started, kernel_dispatches=dispatch_count)
@@ -2071,7 +2094,7 @@ class _MulticoinReplayRunner:
             "temporal_chunk_bars": chunk_bars,
             "threads_per_threadgroup": threads_per_threadgroup,
             "max_dispatch_seconds": max_dispatch_seconds,
-            "kernel_candidate_steps": int((end_steps - 1).clamp(min=0).sum().item()),
+            "kernel_candidate_steps": candidate_steps,
             "replay_state_bytes_per_candidate": self._replay_state_bytes,
         }
         if tick_paths:
@@ -2097,16 +2120,22 @@ class _MulticoinReplayRunner:
                 temporal_chunk_bars_min=min_processed_bars,
                 temporal_chunk_bars_max=max_processed_bars,
             )
+        if deferred_overflow is not None:
+            raise deferred_overflow
+        # The final chunk's status has already been copied and validated.
+        return True
 
     def _temporal_replay_enabled(self):
         return self.max_dispatch_candidate_bars is not None
 
-    def run(self, params, *, profile=False, end_steps=None):
+    def run(self, params, *, profile=False, end_steps=None, decode_outputs=True):
         """Run once with constant retained risk state; rejected work is fatal."""
         self._last_temporal_dispatch = None
         self._prepare_native_factual_hsl(params)
         self.last_hsl_fact_retries = 0
-        return self._run_factual_attempt(params, profile=profile, end_steps=end_steps)
+        return self._run_factual_attempt(
+            params, profile=profile, end_steps=end_steps, decode_outputs=decode_outputs or profile,
+        )
 
     def _run_factual_attempt(
         self,
@@ -2114,6 +2143,7 @@ class _MulticoinReplayRunner:
         *,
         profile: bool = False,
         end_steps: np.ndarray | None = None,
+        decode_outputs: bool = True,
     ) -> dict:
         started = time.perf_counter() if profile else 0.0
         matrix = self._pack_params(params)
@@ -2177,7 +2207,7 @@ class _MulticoinReplayRunner:
             self._admit_mps_max_scratch(len(matrix))
         elif self._history_bytes_per_candidate():
             split = self._run_history_batches(
-                params, profile=profile, end_steps=end_steps
+                params, profile=profile, end_steps=end_steps, decode_outputs=decode_outputs,
             )
             if split is not None:
                 if profile:
@@ -2211,7 +2241,7 @@ class _MulticoinReplayRunner:
         self._prepare_scratch_shape(batch_size)
         params_mps = torch.as_tensor(matrix, device=gpu_device())
         bootstrap_counts_mps = torch.as_tensor(bootstrap_counts, device=gpu_device())
-        end_steps_mps = self._end_steps(end_steps, batch_size)
+        end_steps_mps, end_step_summary = self._end_steps(end_steps, batch_size)
         daily, scalars, coin_fill_counts = self._output_buffers(batch_size)
         if self.core_metric_mask:
             if batch_size not in self._core_buffers:
@@ -2245,7 +2275,7 @@ class _MulticoinReplayRunner:
             dispatched = time.perf_counter()
         else:
             dispatched = prepared
-        self._dispatch(
+        status_validated = self._dispatch(
             library,
             params_mps,
             bootstrap_counts_mps,
@@ -2255,6 +2285,7 @@ class _MulticoinReplayRunner:
             scalars,
             coin_fill_counts,
             batch_size=batch_size,
+            end_step_summary=end_step_summary,
         )
         if profile:
             synchronize()
@@ -2268,9 +2299,7 @@ class _MulticoinReplayRunner:
                 "kernel_seconds": max(0.0, finished - dispatched - self._pipeline_seconds),
                 "batch_size": batch_size,
                 "dispatch_count": 1,
-                "kernel_candidate_steps": int(
-                    (end_steps_mps - 1).clamp(min=0).sum().item()
-                ),
+                "kernel_candidate_steps": end_step_summary[1],
                 "cold": cold,
                 "timing_scope": "host_wall",
                 "dispatch_launches": self._profile_dispatch_launches,
@@ -2280,8 +2309,14 @@ class _MulticoinReplayRunner:
                 self.last_profile["temporal_dispatches"] = [dict(self._last_temporal_dispatch)]
         else:
             self.last_profile = {}
-            wait_for_cuda_stream()
-        output = self._decode(daily, scalars)
+            if not status_validated:
+                wait_for_cuda_stream()
+        if decode_outputs:
+            output = self._decode(daily, scalars, status_validated=status_validated)
+        else:
+            if not status_validated:
+                _require_available_held_valuation(scalars)
+            output = {}
         if self.core_metric_mask:
             output["core_observations"] = self._core_output
         if self.collect_coin_fill_counts:
@@ -2354,7 +2389,8 @@ class MpsEmaAnchorMulticoinRunner(_MulticoinReplayRunner):
         coin_fill_counts,
         *,
         batch_size: int,
-    ) -> None:
+        end_step_summary: tuple[int, int] | None = None,
+    ) -> bool:
         kernel_args = (
             self.market_execution_ticks,
             self.bars,
@@ -2378,7 +2414,9 @@ class MpsEmaAnchorMulticoinRunner(_MulticoinReplayRunner):
             kernel_args += (self._core_output,)
         if self.hsl_capacity:
             kernel_args += self._hsl_buffers(batch_size)
-        self._dispatch_replay(library, kernel_args, end_steps, batch_size=batch_size, scalars=scalars)
+        return self._dispatch_replay(
+            library, kernel_args, end_step_summary, batch_size=batch_size, scalars=scalars,
+        )
 
     def _use_disabled_hsl_specialization(self, matrix):
         if getattr(self, "hsl_fact_capacity", 0):
@@ -2589,7 +2627,8 @@ class MpsEmaAnchorMulticoinFusedRunner(MpsEmaAnchorMulticoinRunner):
         coin_fill_counts,
         *,
         batch_size: int,
-    ) -> None:
+        end_step_summary: tuple[int, int] | None = None,
+    ) -> bool:
         kernel_args = (
             self.market_execution_ticks,
             self.bars,
@@ -2614,12 +2653,15 @@ class MpsEmaAnchorMulticoinFusedRunner(MpsEmaAnchorMulticoinRunner):
             kernel_args += (self._core_output,)
         if self.hsl_capacity:
             kernel_args += self._hsl_buffers(batch_size)
-        self._dispatch_replay(library, kernel_args, end_steps, batch_size=batch_size, scalars=scalars)
+        return self._dispatch_replay(
+            library, kernel_args, end_step_summary, batch_size=batch_size, scalars=scalars,
+        )
 
-    def _decode(self, daily, scalars) -> dict:
+    def _decode(self, daily, scalars, *, status_validated=False) -> dict:
         return _decode_multicoin_fused_outputs(daily, scalars,
                              native_factual_hsl=getattr(self, "native_factual_hsl", True),
-                             interval_ms=self.run_config.interval_ms)
+                             interval_ms=self.run_config.interval_ms,
+                             status_validated=status_validated)
 
 
 
@@ -2775,7 +2817,8 @@ class MpsTrailingMartingaleMulticoinRunner(_MulticoinReplayRunner):
         coin_fill_counts,
         *,
         batch_size: int,
-    ) -> None:
+        end_step_summary: tuple[int, int] | None = None,
+    ) -> bool:
         kernel_args = (
             self.market_execution_ticks,
             self.bars,
@@ -2802,7 +2845,9 @@ class MpsTrailingMartingaleMulticoinRunner(_MulticoinReplayRunner):
             kernel_args += (self._core_output,)
         if self.hsl_capacity:
             kernel_args += self._hsl_buffers(batch_size)
-        self._dispatch_replay(library, kernel_args, end_steps, batch_size=batch_size, scalars=scalars)
+        return self._dispatch_replay(
+            library, kernel_args, end_step_summary, batch_size=batch_size, scalars=scalars,
+        )
 
 
 
@@ -2970,7 +3015,8 @@ class MpsTrailingMartingaleMulticoinFusedRunner(MpsTrailingMartingaleMulticoinRu
         coin_fill_counts,
         *,
         batch_size: int,
-    ) -> None:
+        end_step_summary: tuple[int, int] | None = None,
+    ) -> bool:
         kernel_args = (
             self.market_execution_ticks,
             self.bars,
@@ -2998,9 +3044,12 @@ class MpsTrailingMartingaleMulticoinFusedRunner(MpsTrailingMartingaleMulticoinRu
             kernel_args += (self._core_output,)
         if self.hsl_capacity:
             kernel_args += self._hsl_buffers(batch_size)
-        self._dispatch_replay(library, kernel_args, end_steps, batch_size=batch_size, scalars=scalars)
+        return self._dispatch_replay(
+            library, kernel_args, end_step_summary, batch_size=batch_size, scalars=scalars,
+        )
 
-    def _decode(self, daily, scalars) -> dict:
+    def _decode(self, daily, scalars, *, status_validated=False) -> dict:
         return _decode_multicoin_fused_outputs(daily, scalars,
                              native_factual_hsl=getattr(self, "native_factual_hsl", True),
-                             interval_ms=self.run_config.interval_ms)
+                             interval_ms=self.run_config.interval_ms,
+                             status_validated=status_validated)

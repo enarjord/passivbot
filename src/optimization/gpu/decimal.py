@@ -45,8 +45,8 @@ def _tm_decimal_metadata(values):
     import passivbot_rust
 
     flat = np.asarray(values, dtype=np.float64)
-    metadata = passivbot_rust.gpu_decimal_metadata_py(flat.reshape(-1).tolist())
-    return np.asarray(metadata, dtype=np.float32).reshape(*flat.shape, 4)
+    metadata = passivbot_rust.gpu_decimal_metadata_array_py(flat.reshape(-1))
+    return metadata.reshape(*flat.shape, 4)
 
 
 def _pack_tm_parameter_matrix(

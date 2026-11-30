@@ -1,6 +1,6 @@
 use crate::constants::{LONG, SHORT};
 use crate::types::ExchangeParams;
-use numpy::PyReadonlyArray1;
+use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -184,27 +184,47 @@ impl DecimalParts {
 /// Lossless finite-limb transport for the canonical decimal operands used by
 /// GPU venue proofs. The sentinel declines a proof; physical arithmetic remains
 /// available for coefficients/exponents outside the checked GPU integer domain.
+fn gpu_decimal_metadata(value: f64) -> (u32, u32, u32, i32) {
+    let Some(parts) = DecimalParts::from_float(value) else {
+        return (0, 0, 0, 2048);
+    };
+    let coefficient = parts.coefficient.unsigned_abs();
+    if coefficient >= 1_u128 << 60 || !(-18..=18).contains(&parts.exponent) {
+        return (0, 0, 0, 2048);
+    }
+    let mask = (1_u128 << 20) - 1;
+    (
+        (coefficient & mask) as u32,
+        ((coefficient >> 20) & mask) as u32,
+        ((coefficient >> 40) & mask) as u32,
+        parts.exponent + if parts.coefficient < 0 { 1024 } else { 0 },
+    )
+}
+
 #[pyfunction]
 pub fn gpu_decimal_metadata_py(values: Vec<f64>) -> Vec<(u32, u32, u32, i32)> {
-    values
-        .into_iter()
-        .map(|value| {
-            let Some(parts) = DecimalParts::from_float(value) else {
-                return (0, 0, 0, 2048);
-            };
-            let coefficient = parts.coefficient.unsigned_abs();
-            if coefficient >= 1_u128 << 60 || !(-18..=18).contains(&parts.exponent) {
-                return (0, 0, 0, 2048);
-            }
-            let mask = (1_u128 << 20) - 1;
-            (
-                (coefficient & mask) as u32,
-                ((coefficient >> 20) & mask) as u32,
-                ((coefficient >> 40) & mask) as u32,
-                parts.exponent + if parts.coefficient < 0 { 1024 } else { 0 },
-            )
-        })
-        .collect()
+    values.into_iter().map(gpu_decimal_metadata).collect()
+}
+
+/// The caller keeps the input immutable until packing completes.
+#[pyfunction]
+pub fn gpu_decimal_metadata_array_py<'py>(
+    py: Python<'py>,
+    values: PyReadonlyArray1<'py, f64>,
+) -> Bound<'py, PyArray2<f32>> {
+    let values = values.as_array();
+    let metadata = py.allow_threads(|| {
+        let encoded = values
+            .iter()
+            .flat_map(|&value| {
+                let (lo, mid, hi, exponent) = gpu_decimal_metadata(value);
+                [lo as f32, mid as f32, hi as f32, exponent as f32]
+            })
+            .collect();
+        numpy::ndarray::Array2::from_shape_vec((values.len(), 4), encoded)
+            .expect("four metadata words per value")
+    });
+    metadata.into_pyarray_bound(py)
 }
 
 // The smallest exact decimal scale keeps ordinary venue steps on a cheap
