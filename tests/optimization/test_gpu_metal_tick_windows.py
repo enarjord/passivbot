@@ -483,7 +483,7 @@ def test_metal_service_streamed_ticks_match_resident_outputs_and_reset(
         return result
 
     def capture(runner, *args, **kwargs):
-        result = original_run(runner, *args, **kwargs)
+        result = original_run(runner, *args, **{**kwargs, "decode_outputs": True})
         raw_outputs.append({key: (value.detach().cpu().clone() if isinstance(value, torch.Tensor)
                                  else deepcopy(value)) for key, value in result.items()})
         dispatches.append(deepcopy(runner._last_temporal_dispatch))

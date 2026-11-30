@@ -106,7 +106,7 @@ def test_actual_gpu_asymmetric_replay_matches_native_counts(monkeypatch, kind, p
     execute = runner.run
     captures = []
     def capture(*args, **kwargs):
-        output = execute(*args, **kwargs)
+        output = execute(*args, **{**kwargs, "decode_outputs": True})
         captures.append(output)
         return output
     monkeypatch.setattr(runner, "run", capture)
