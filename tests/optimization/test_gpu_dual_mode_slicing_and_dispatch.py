@@ -38,16 +38,25 @@ def temporal_replay(monkeypatch):
             nonlocal clock
             begin, end = replay_range[:2]
             rate = 4_000_000 if begin < runner.requested_start_idx else 1_000_000
-            clock += (end - begin) * threads[0] / rate
+            seconds_per_bar = self.seconds_per_bar
+            if seconds_per_bar is None:
+                seconds_per_bar = threads[0] / rate
+            clock += (end - begin) * seconds_per_bar
             ranges.append((begin, end))
 
-    def run(device, mode, width, *, streamed=False):
+    def run(device, mode, width, *, streamed=False, seconds_per_bar=None, variant="default"):
         ranges.clear()
+        runner.n = 12_000 if seconds_per_bar is not None else 2000
+        stop = runner.n - 400
         runner.bars = SimpleNamespace(device=torch.device(device))
         runner.replay_tuning_mode = mode
+        runner._replay_state_sizes = {(variant,): 32}
+        runner._prepare_replay_state_layout(None, (variant,))
         runner._replay_states = {(width, 32): "state"}
+        kernel = Kernel()
+        kernel.seconds_per_bar = seconds_per_bar
         runner._dispatch_temporal_replay(
-            Kernel(), (), (1600, 1599 * width), batch_size=width,
+            kernel, (), (stop, (stop - 1) * width), batch_size=width,
             scalars=None, tick_paths={"prices": "fixture"} if streamed else {}, profile_pipeline=False,
         )
         return list(ranges), dict(runner._last_temporal_dispatch)
@@ -88,14 +97,39 @@ def test_desktop_controller_grows_below_30ms_and_shrinks_above_75ms():
 
 @pytest.mark.parametrize("device", ["mps", "cuda"])
 def test_warm_start_uses_phase_rate_and_scales_to_new_width(temporal_replay, device):
-    cold, _ = temporal_replay(device, "max", 4096)
-    warm, _ = temporal_replay(device, "max", 2048)
-    assert cold[0] == (1, 9)
-    assert (257, 265) in cold
+    cold, _ = temporal_replay(device, "max", 2048)
+    warm, _ = temporal_replay(device, "max", 4096)
+    assert cold[0] == (1, 17)
+    assert (257, 273) in cold
     assert warm[0] == (1, 257)  # Warmup rate saturates the phase boundary.
     assert warm[1][0] == 257
-    assert abs((warm[1][1] - warm[1][0]) - 488) <= 1
-    assert len(warm) < len(cold) / 2
+    assert abs((warm[1][1] - warm[1][0]) - 244) <= 1
+
+
+@pytest.mark.parametrize("mode,target_seconds", [("conservative", 0.05), ("max", 1.0)])
+def test_narrow_replay_warm_start_does_not_extrapolate_measured_rate(
+    temporal_replay, mode, target_seconds,
+):
+    seconds_per_bar = 0.0005
+    temporal_replay("mps", mode, 4096, seconds_per_bar=seconds_per_bar)
+    ranges, _ = temporal_replay("mps", mode, 64, seconds_per_bar=seconds_per_bar)
+
+    assert ranges[0][1] - 1 <= target_seconds / seconds_per_bar
+    trading_begin, trading_end = next((begin, end) for begin, end in ranges if begin == 257)
+    initial_trading_bars = trading_end - trading_begin
+    target_bars = target_seconds / seconds_per_bar
+    assert target_bars - 1 <= initial_trading_bars <= target_bars
+
+
+def test_compiled_kernel_variants_calibrate_independently(temporal_replay):
+    temporal_replay("mps", "max", 4096, seconds_per_bar=0.0005, variant="fast")
+    cold, _ = temporal_replay("mps", "max", 4096, seconds_per_bar=0.005, variant="slow")
+    warm, _ = temporal_replay("mps", "max", 4096, seconds_per_bar=0.005, variant="slow")
+    fast, _ = temporal_replay("mps", "max", 4096, seconds_per_bar=0.0005, variant="fast")
+
+    assert cold[0] == (1, 9)
+    assert 199 <= warm[0][1] - 1 <= 200
+    assert fast[0] == (1, 257)
 
 
 def test_streamed_replay_calibration_is_independent_of_resident_replay(temporal_replay):
@@ -204,24 +238,30 @@ def test_metal_max_plan_removes_legacy_candidate_step_cap_but_keeps_work_cap():
         ) == (True, 4096, bars)
 
 
-def test_rejected_metal_ceiling_growth_probes_midpoint_without_doubling():
+@pytest.mark.parametrize("initial,midpoint", [(2048, 3072), (3072, 3584)])
+def test_rejected_metal_ceiling_growth_probes_one_midpoint(initial, midpoint):
     controller = BatchController(
-        4096, 3072, probe_inner_growth=True, min_seconds=0, window_samples=2,
+        4096, initial, probe_inner_growth=True, min_seconds=0, window_samples=2,
         require_repeatable_width=True, rate_aggregation="per_count",
     )
 
-    def observe_window(seconds):
+    def observe_window():
         width = controller.width
         for _ in range(2):
-            controller.observe(width, seconds, cold=False)
+            controller.observe(width, width / 4096, cold=False)
 
-    observe_window(1.0)
+    observe_window()
     assert controller.width == 4096
-    observe_window(3.0)
-    assert controller.width == 3072
+    observe_window()
+    assert controller.width == initial
     for _ in range(4):
-        observe_window(1.0)
-    assert controller.width == 3584
+        observe_window()
+    assert controller.width == midpoint
+    observe_window()
+    assert controller.width == initial
+    for _ in range(4):
+        observe_window()
+    assert controller.width == initial // 2
 
 
 def test_cuda_stream_wait_spins_only_briefly_then_yields(monkeypatch):

@@ -1932,6 +1932,7 @@ class _MulticoinReplayRunner:
         self._replay_state_bytes = state_bytes
         if self._replay_state_bytes < 1:
             raise RuntimeError("GPU replay state has an invalid compiled size")
+        self._replay_library_args = library_args
 
     def _cuda_temporal_block_size(self, batch_size):
         if not self.cuda_global_replay_side_state:
@@ -2062,10 +2063,18 @@ class _MulticoinReplayRunner:
             calibrate = candidate_steps == batch_size * (stop_k - 1)
 
             def start_phase(warming_up, cold_seed):
-                key = (mode, bool(tick_paths), warming_up)
-                rate = rates.get(key) if calibrate else None
-                initial = (cold_seed if rate is None else
-                           max(1, int(min(chunk_bars, rate * target_seconds / batch_size))))
+                key = (
+                    self._replay_library_args, self.replay_kernel_name, mode,
+                    bool(tick_paths), warming_up,
+                )
+                calibration = rates.get(key) if calibrate else None
+                initial = cold_seed
+                if calibration is not None:
+                    bars_per_second, calibrated_batch_size = calibration
+                    # Wider batches may cost more per bar. Narrower ones may
+                    # cost just as much, so never scale their rate upwards.
+                    width_scale = min(1.0, calibrated_batch_size / batch_size)
+                    initial = max(1, int(min(chunk_bars, bars_per_second * target_seconds * width_scale)))
                 phase_controllers[key] = ReplayDurationController(
                     chunk_bars, initial_bars=initial, target_seconds=target_seconds,
                     desktop_responsive=desktop_responsive,
@@ -2207,9 +2216,9 @@ class _MulticoinReplayRunner:
             raise deferred_overflow
         if adaptive and calibrate:
             for key, phase in phase_controllers.items():
-                rate = phase.bars_per_second * batch_size
+                rate = phase.bars_per_second
                 if np.isfinite(rate) and (phase.rate_samples >= 2 or (phase.rate_samples and key in rates)):
-                    rates[key] = rate
+                    rates[key] = (rate, batch_size)
             self._replay_duration_rates = rates
         # The final chunk's status has already been copied and validated.
         return True

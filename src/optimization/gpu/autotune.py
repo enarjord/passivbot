@@ -222,6 +222,7 @@ class BatchController:
         self.seen = set()
         self.baseline = None
         self._retry_growth_width = None
+        self._trial_is_growth_retry = False
         self.direction = -1 if self.width == self.ceiling else 1
         self.cooldown = 0
 
@@ -306,9 +307,12 @@ class BatchController:
             # generic tuning retains its legacy plateau/growth thresholds.
             ratio = self.shrink_min_rate_ratio if shrinking else self.growth_min_rate_ratio
             effective = True
+            # Metal's intermediate probe gets one evidence window before
+            # reversing on failure, even if it did not fill its width.
+            final_growth_probe = self.probe_inner_growth and self._trial_is_growth_retry
             if self.require_repeatable_width:
                 effective = count_frequencies.get(self.width, 0) >= 2
-                if not effective and not shrinking:
+                if not effective and not shrinking and not final_growth_probe:
                     # An underfilled trial can identify a feasible intermediate
                     # probe. Accept it only after it has its own warm window.
                     self._retry_growth_width = max(
@@ -340,10 +344,10 @@ class BatchController:
                     *self._comparison_tokens("trial_"),
                 ])
                 midpoint = (old_width + self.width) // 2
-                if (self.probe_inner_growth and effective and midpoint > old_width
+                if (self.probe_inner_growth and not final_growth_probe and effective and midpoint > old_width
                         and self.last_comparison_count == self.width):
                     self._retry_growth_width = midpoint
-                elif effective:
+                elif effective or final_growth_probe:
                     self.direction *= -1
                 self.width = old_width
                 self.cooldown = 3
@@ -386,6 +390,7 @@ class BatchController:
             return True
         self.direction = -1 if trial < self.width else 1
         self.baseline = (self.width, rate)
+        self._trial_is_growth_retry = trial > self.width and self._retry_growth_width is not None
         self.width = trial
         self._retry_growth_width = None
         log_tokens("GPU auto-tune trial |", [

@@ -468,7 +468,8 @@ proposed width. The existing conservative evidence rule requires a smaller trial
 its width or a larger trial to exceed the previous width. GPU `max` requires at least two
 warm completed replays at the trial width. An underfilled trial rolls back and can retry
 after cooldown. GPU `max` can use a repeatedly observed intermediate width for its next trial.
-Metal `max` can also try a midpoint after a fully supplied growth trial fails to improve throughput.
+Metal `max` can also try one midpoint after a fully supplied growth trial fails to improve
+throughput. If that midpoint fails, the next trial probes in the other direction.
 Tuning uses completed production work and preserves simulation precision. GPU `max`
 can increase the initial and subsequent evaluation cohorts while preserving the selected
 parent population size. The optimizer checkpoints the pending population and the
@@ -505,9 +506,10 @@ one second for unattended throughput and starts with up to 128 candles, also sca
 down for wider launches. Metal `max` uses the history, streamed-window and configured
 work caps for the duration controller's maximum range.
 
-Each runner remembers observed candidate-bars per second separately for warmup and
-trading, and for resident and streamed inputs. A later replay uses that rate to
-choose its first chunk within the current width and work limits. Partial tails and
+Each runner remembers observed bars per second and the measured batch width separately
+for each compiled kernel variant, replay phase and input transport. A later replay uses
+that rate to choose its first chunk within the current work limits. It scales the rate
+down for wider batches and caps narrower batches at the measured rate. Partial tails and
 batches with unequal endpoints do not train the saved rate. The controller submits
 no extra simulations. These durations are scheduling targets. Replay state survives
 each boundary, and only complete accepted simulations produce results. With
