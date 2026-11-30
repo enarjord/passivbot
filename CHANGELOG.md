@@ -5,6 +5,11 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Preserve validated screening-stage rows across wide GPU screening cohorts until promotion
+  consumes them. Retain up to 32,768 rows and an estimated 64 MiB per cohort, prune to
+  survivors at promotion, and release retained rows after full-stage evaluation. Promotion
+  replays any missing rows. The two session caches each default to 1,024 entries.
+
 ## v9.0.0 - 2026-11-29
 
 - Live console summaries show delayed fill refreshes, deferred close submissions and heartbeat anomalies. Routine order and startup diagnostics are quieter, and fill telemetry includes available exchange order IDs.
