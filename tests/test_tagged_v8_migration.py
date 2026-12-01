@@ -462,6 +462,7 @@ def test_revised_hsl_engine_uses_v86_restart_semantics(version, best_effort, tmp
         "restart_after_red_policy": "always",
     }
     unified_revised["bot"]["long"]["hsl"] = {"enabled": True}
+    unified_revised["bot"]["short"]["hsl"] = {"enabled": True, "restart_after_red_policy": None}
     unified_revised["coin_overrides"] = {"AAA": {"override_config_path": unified_coin_file.name}}
     assert migrate(
         unified_revised, base_config_path=str(tmp_path / "src.json"), **kwargs

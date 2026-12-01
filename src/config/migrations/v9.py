@@ -467,6 +467,8 @@ def _analyze_effective_hsl_policies(
 
     active_threshold_paths = set()
     active_invalid_revised_paths = []
+    active_revised_scope_paths = set()
+    inactive_revised_null_paths = set()
 
     for layers in contexts:
         coins = set()
@@ -489,6 +491,26 @@ def _analyze_effective_hsl_policies(
             if target[:1] == ("coin_overrides",) and len(target) > 2:
                 lookup_chain.append(target[2:])
 
+            target_active_in_revised = (
+                (target == ("bot", "hsl")) if portfolio_scope else (target != ("bot", "hsl"))
+            )
+            policy_entries = None
+            for candidate in lookup_chain:
+                for _, layer_pol, _, replaced_prefixes, _ in reversed(layers):
+                    if candidate in layer_pol:
+                        policy_entries = layer_pol[candidate]
+                        break
+                    if any(candidate[:len(p)] == p for p in replaced_prefixes):
+                        break
+                if policy_entries is not None:
+                    break
+            if revised_hsl_engine and policy_entries:
+                for authored_path, val in policy_entries:
+                    if target_active_in_revised:
+                        active_revised_scope_paths.add(authored_path)
+                    elif val is None:
+                        inactive_revised_null_paths.add(authored_path)
+
             enabled_facts = None
             for candidate in lookup_chain:
                 for layer_en, _, _, replaced_prefixes, _ in reversed(layers):
@@ -503,20 +525,6 @@ def _analyze_effective_hsl_policies(
             if not is_active:
                 continue
 
-            policy_entries = None
-            for candidate in lookup_chain:
-                for _, layer_pol, _, replaced_prefixes, _ in reversed(layers):
-                    if candidate in layer_pol:
-                        policy_entries = layer_pol[candidate]
-                        break
-                    if any(candidate[:len(p)] == p for p in replaced_prefixes):
-                        break
-                if policy_entries is not None:
-                    break
-
-            target_active_in_revised = (
-                (target == ("bot", "hsl")) if portfolio_scope else (target != ("bot", "hsl"))
-            )
             if not policy_entries:
                 if revised_hsl_engine and target_active_in_revised:
                     active_invalid_revised_paths.append(".".join((*target, "restart_after_red_policy")))
@@ -530,7 +538,11 @@ def _analyze_effective_hsl_policies(
                 ):
                     active_invalid_revised_paths.append(authored_path)
 
-    return active_threshold_paths, active_invalid_revised_paths
+    return (
+        active_threshold_paths,
+        active_invalid_revised_paths,
+        inactive_revised_null_paths - active_revised_scope_paths,
+    )
 
 
 def _is_revised_hsl_engine(config, schema_version):
@@ -697,14 +709,16 @@ def migrate_v8_to_v9(
     # private exact-path context; no inherited leaf is added to the output.
     enablement.update(_null_policy_enablement or {})
     legacy_default_threshold = pre_v86 and not revised_hsl_engine
-    active_threshold_paths, active_invalid_revised_paths = _analyze_effective_hsl_policies(
-        result,
-        extra_enablement=_null_policy_enablement,
-        extra_policies=_coin_policy_facts,
-        override_policies=_overriding_policy_facts,
-        default_signal_mode=_hsl_signal_mode,
-        legacy_default_threshold=legacy_default_threshold,
-        revised_hsl_engine=revised_hsl_engine,
+    active_threshold_paths, active_invalid_revised_paths, inactive_revised_null_paths = (
+        _analyze_effective_hsl_policies(
+            result,
+            extra_enablement=_null_policy_enablement,
+            extra_policies=_coin_policy_facts,
+            override_policies=_overriding_policy_facts,
+            default_signal_mode=_hsl_signal_mode,
+            legacy_default_threshold=legacy_default_threshold,
+            revised_hsl_engine=revised_hsl_engine,
+        )
     )
     if active_invalid_revised_paths:
         raise ValueError(
@@ -799,7 +813,9 @@ def migrate_v8_to_v9(
                     and parts[-2:] == ("hsl", "restart_after_red_policy")
                     and "bounds" not in parts
                 )
-                if value is None and not legacy_hsl_restart and disabled_null_policy(current):
+                if value is None and not legacy_hsl_restart and (
+                    disabled_null_policy(current) or current in inactive_revised_null_paths
+                ):
                     del node[key]
                     record(current, value, None, "removed null restart field from a disabled v8 HSL policy")
                     continue
