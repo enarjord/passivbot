@@ -339,7 +339,9 @@ def _extract_hsl_layer(node, *, prefix="", skip_downstream=False):
         from config.scenario_overrides import normalize_scenario_overrides
 
         for key, value in normalize_scenario_overrides(node).items():
-            parts = tuple(key.split("."))
+            parts = tuple(part.strip() for part in key.split("."))
+            if parts[:1] in {("long",), ("short",), ("hsl",)}:
+                parts = ("bot", *parts)
             if key == "live.coin_flags":
                 replaced_prefixes.add(("coin_overrides",))
             if isinstance(value, dict):
@@ -359,6 +361,8 @@ def _extract_hsl_layer(node, *, prefix="", skip_downstream=False):
             prefix_parts = tuple(re.sub(r"\[(\d+)\]", r".\1", prefix).split("."))
             if rel[:len(prefix_parts)] == prefix_parts:
                 rel = rel[len(prefix_parts):]
+        if rel[:1] in {("long",), ("short",), ("hsl",)}:
+            rel = ("bot", *rel)
         if rel == ("live", "hsl_signal_mode") and isinstance(value, str):
             signal_mode = value.strip().lower()
         if rel[:1] == ("coin_overrides",) and len(rel) >= 2:

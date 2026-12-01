@@ -238,6 +238,15 @@ def test_legacy_threshold_ack_is_scoped_to_each_policy_target(version, tmp_path)
         inline_relaxes_file, memory_span_minutes=123.5, base_config_path=str(tmp_path / "src.json")
     ).config["config_version"] == "v9.0.0"
 
+    # Side-relative scenario selector ("long.hsl.enabled") is canonicalized under bot.
+    side_relative = sparse(version)
+    side_relative["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "threshold"}
+    side_relative["backtest"]["scenarios"] = [
+        {"label": "side-rel-on", "overrides": {"long.hsl.enabled": True}}
+    ]
+    with pytest.raises(ValueError, match="threshold requires --acknowledge-permanent-stop-removal"):
+        migrate(side_relative, memory_span_minutes=123.5)
+
     # Whitespace-padded override keys are normalized identically to trimmed keys.
     padded_scenario = sparse(version)
     padded_scenario["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "threshold"}
@@ -443,6 +452,17 @@ def test_revised_hsl_engine_uses_v86_restart_semantics(version, best_effort, tmp
     assert migrate(
         unified_revised, base_config_path=str(tmp_path / "src.json"), **kwargs
     ).config["bot"]["portfolio"]["risk"]["hsl"]["enabled"] is True
+
+    # Revised config with mirror_short_from_long + strategy-only coin file mirrors long "always" to short.
+    mirrored_revised = sparse(version)
+    mirrored_revised["live"]["hsl_engine"] = "revised"
+    mirrored_revised["bot"]["long"]["hsl"] = {"enabled": True, "restart_after_red_policy": "always"}
+    mirrored_revised["bot"]["short"]["hsl"] = {"enabled": False, "restart_after_red_policy": None}
+    mirrored_revised["optimize"]["enable_overrides"] = ["mirror_short_from_long"]
+    mirrored_revised["coin_overrides"] = {"AAA": {"override_config_path": unified_coin_file.name}}
+    assert migrate(
+        mirrored_revised, base_config_path=str(tmp_path / "src.json"), **kwargs
+    ).config["config_version"] == "v9.0.0"
 
     # Nested-dict scenario enabling revised HSL inherits root "always" cleanly.
     nested_revised = sparse(version)

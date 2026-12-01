@@ -225,8 +225,8 @@ def _materialized_coin_patch(overrides, effective):
 
 
 def _materialize_files(source, *, source_schema_version, base_config_path, span, acknowledge, changes,
-                       _null_policy_enablement=None, _root_enablement=None, _coin_policy_facts=None,
-                       best_effort=False, _emit_guesses=True, _change_prefix=""):
+                       _null_policy_enablement=None, _root_enablement=None, _root_policies=None,
+                       _coin_policy_facts=None, best_effort=False, _emit_guesses=True, _change_prefix=""):
     """Use normal file resolution and file-then-inline precedence without simulation."""
     from config.overrides import (
         _extract_allowed_patch,
@@ -313,7 +313,11 @@ def _materialize_files(source, *, source_schema_version, base_config_path, span,
         from config.migrations.v9 import _hsl_policy_facts, _is_revised_hsl_engine
 
         revised_hsl_engine = _is_revised_hsl_engine(result, source_schema_version)
-        root_policies = _hsl_policy_facts({"bot": result.get("bot", {})})
+        root_policies = (
+            dict(_root_policies)
+            if _root_policies is not None
+            else _hsl_policy_facts({"bot": result.get("bot", {})})
+        )
         file_policies = _hsl_policy_facts(loaded)
         inline_override_policies = _hsl_policy_facts(inline)
         envelope = {"config_version": result["config_version"], "bot": {}, **loaded}
@@ -510,10 +514,20 @@ def migrate(source, *, memory_span_minutes=None, memory_span_choices=None,
         enable_overrides = payload.get("optimize", {}).get("enable_overrides") or []
         audit_optimized = bool(fixed) or "mirror_short_from_long" in enable_overrides
         optimized_root_enablement = _hsl_enablement_facts(root_policy, fixed)
+        from config.migrations.v9 import _hsl_policy_facts
+
+        optimized_root_policies = _hsl_policy_facts(root_policy, fixed)
         if audit_optimized:
             optimized_root_enablement = _optimizer_root_enablement(
                 optimized_payload, enable_overrides, optimized_root_enablement,
             )
+            if "mirror_short_from_long" in enable_overrides:
+                if ("bot", "long", "hsl") in optimized_root_policies:
+                    optimized_root_policies[("bot", "short", "hsl")] = optimized_root_policies[
+                        ("bot", "long", "hsl")
+                    ]
+                else:
+                    optimized_root_policies.pop(("bot", "short", "hsl"), None)
             materialize_fixed_coins = any(
                 key == root or key.startswith(root + ".") for key in fixed for root in roots
             )
@@ -524,7 +538,8 @@ def migrate(source, *, memory_span_minutes=None, memory_span_choices=None,
                 acknowledge=acknowledge_never_removal,
                 changes=file_changes if materialize_fixed_coins else [],
                 _null_policy_enablement=fixed_enablement,
-                _root_enablement=optimized_root_enablement, best_effort=best_effort,
+                _root_enablement=optimized_root_enablement,
+                _root_policies=optimized_root_policies, best_effort=best_effort,
                 _emit_guesses=materialize_fixed_coins,
                 _change_prefix="optimize.fixed_runtime_overrides." if best_effort else "",
             )
@@ -569,11 +584,14 @@ def migrate(source, *, memory_span_minutes=None, memory_span_choices=None,
                     _set_patch(optimized_scenario, overrides, authored=True, scenario=True)
                     scenario_optimized_enablement = dict(optimized_root_enablement)
                     scenario_optimized_enablement.update(_hsl_enablement_facts(overrides))
+                    scenario_optimized_policies = dict(optimized_root_policies)
+                    scenario_optimized_policies.update(_hsl_policy_facts(overrides))
                     _materialize_files(
                         optimized_scenario, source_schema_version=source_schema_version,
                         base_config_path=base_config_path, span=span,
                         acknowledge=acknowledge_never_removal, changes=[],
-                        _root_enablement=scenario_optimized_enablement, best_effort=best_effort,
+                        _root_enablement=scenario_optimized_enablement,
+                        _root_policies=scenario_optimized_policies, best_effort=best_effort,
                         _emit_guesses=False,
                     )
                 if materialize_coin_patch:
