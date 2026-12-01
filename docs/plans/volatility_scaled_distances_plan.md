@@ -856,6 +856,25 @@ Follow [the error contract](../ai/error_contract.md).
   fill sequence. Fixtures cover both strategies, the supported sides, near-equality thresholds,
   zero retracement, exposure above one, `base = 0` and a young EMA.
 
+## Implementation Notes
+
+- **First implementation PR scope:** rollout steps 2 and 3. That covers the runtime formula, the
+  renames, bias-corrected EMAs, the converter and load-time rejection, the GPU kernels, the
+  prefilter, converted public templates and examples, docs and tests. Converted templates keep their
+  converted values and use product-envelope bounds. The template gate (step 4) and EA measurement
+  (step 5) are separate follow-ups.
+- **Verify before relying on these statements:**
+  - Where trailing-enabled predicates read base fractions, and whether a zero base disables
+    trailing today.
+  - Where live log-range EMA state is held and updated, in Rust and in Python, and which helper
+    each path uses.
+  - That the Implementation Surface list is complete. Search for every reader of the renamed fields
+    and of `calc_dynamic_distance_multiplier`, including tools, diagnostics, fixtures and docs.
+  - That every released v8 source schema reaches the pre-change v9 names before the new
+    conversion runs.
+- **Ordering:** implement the converter and the formula-equivalence property tests first. They
+  pin down exactness before the runtime and GPU changes.
+
 ## Rollout
 
 1. **This plan.**
