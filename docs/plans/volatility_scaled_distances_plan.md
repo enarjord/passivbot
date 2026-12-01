@@ -6,50 +6,60 @@ override [the strategy runtime contract](../ai/features/strategy_runtime.md).
 ## Summary
 
 Trailing Martingale (TM) and EMA Anchor (EA) widen price distances with EMAs of 1h and 1m log
-ranges. The current form is affine: a fixed base fraction times `1 + c1h * L1h + c1m * L1m + ...`.
-Distances therefore grow much more slowly than a coin's volatility.
-
-Public 1m candle data shows that future price excursions scale almost exactly in proportion to a
-coin's slow 1h volatility. So one universal config behaves very differently on calm and volatile
-coins. With the public TM template, an entry threshold that equals 5.9 typical hourly ranges on
-BTC equals only 2.1 on ENA.
-
-This plan evaluates an opt-in `proportional` volatility-scaling mode, in which every
-volatility-scaled distance is a multiple of the coin's own slow hourly range:
+ranges. Today each multiplicative distance is a base fraction times
+`1 + c1h * L1h + c1m * L1m + cWE * w`. Multiplied out, this is already an additive formula:
 
 ```text
-S = L1h   (bias-corrected EMA of hourly ln(high / low), the strategy's existing 1h span)
-distance = range_multiple * S   (exposure terms as specified below)
+base * (1 + c1h * L1h + c1m * L1m + cWE * w)
+  = base + (base * c1h) * L1h + (base * c1m) * L1m + (base * cWE) * w
 ```
 
-Follow-up experiments confirm `S = L1h` with `beta = 1` for barrier-touch and two-leg trailing
-invariance across exchanges, held-out coins and time splits (E6–E7). They also support deferring a
-short-term regime term (E8).
+The slopes are tied to the base. A config cannot have a small base and a steep volatility slope
+without huge coefficients, and the public bounds cannot reach the distances that scale with a
+coin's volatility. Public 1m candle data shows that future price excursions scale almost exactly
+in proportion to a coin's slow 1h volatility (E1–E3, E6–E7). Distances that grow much more slowly
+than volatility make one universal config behave very differently on calm and volatile coins. With
+the public TM template, an entry threshold of 5.9 typical hourly ranges on BTC is only 2.1 on ENA.
 
-A small native prototype optimization (E5: CPU, 512 evaluations per arm, 2 seeds) is mixed at the
-strategy level:
+This plan replaces the multiplicative form with **one additive formula**, with independent
+absolute slopes:
 
-- **Cross-coin consistency.** Both volatility-scaled arms reliably reduce per-coin dispersion.
-  Fill-count CV and the IQR of per-coin CAGR are roughly halved on every split.
-- **Portfolio stability.** In a 4-position Forager check on held-out coins, every `additive`
-  config and 5 of 6 `proportional` configs had positive EW CAGR, versus 3 of 6 for `affine`.
-- **Return/risk hypervolume.** `affine` keeps the larger hypervolume at the looser ulcer cap
-  (`u <= 0.20`) on 4 of 5 evaluation splits, including the earlier year. The volatility-scaled
-  arms win only at tighter caps on some splits.
-- **Intercepts.** The decoupled `additive` form contains `proportional` at `a = 0`:
-  `(a + k * S) * (1 + c * w)` on entries, and `a + S * (k + b * w)` or `a + k * S` on closes. It
-  beats `a = 0` on the 16 held-out coins at every cap, and its optimizer kept non-zero intercepts.
+```text
+distance = base + max(0, s1h * L1h + s1m * L1m + sWE * w)
+```
 
-So `beta = 1` scaling is well supported as a consistency property. A return/risk advantage over
-`affine` is not yet established. The rollout gate compares all three arms at full budget before
-any template switch, and before fixing whether intercepts are kept.
+- **Applies to TM entry thresholds and retracements, the TM close retracement and the EA offset.**
+  The TM close threshold is already additive and signed. Only its fields are renamed.
+- **No modes and no legacy runtime path.** The current formula is an exact special case. Every
+  existing config converts by algebra: `slope = coefficient * base`.
+- **Proportional scaling becomes reachable:** set `base = 0` and `s1m = 0`, and the distance is
+  `s1h * L1h`. Decoupled intercepts, which E5 favored on held-out coins, need no new parameters.
+- **Both 1h and 1m terms stay,** so migration is exact. Bounds of `[0, 0]` disable the 1m term.
+- **Affected fields are renamed** from `*_coefficient` to `*_slope`. A config written for either
+  formula can then be identified from its field names alone. One shipped converter,
+  `migrate-config-v9`, handles released v8 configs and v9 configs written before this change.
+- **Log-range EMAs become truly bias-corrected.** This is a deliberate, documented behavior
+  change for every config during EMA warmup.
+- **Optimizer bounds convert best effort,** because a slope's range is a product of two
+  optimized ranges.
 
-The existing `affine` mode stays the default and keeps its exact behavior for released configs.
+The strategy-level evidence is mixed (E5: CPU, 512 evaluations per arm, 2 seeds):
 
-A short-term regime term, a tunable scale exponent and a close-side fee floor were evaluated.
-The regime term and tunable `beta` remain deferred; the intercept evidence in E5 and calm-coin fee
-evidence in E8 motivate testing decoupled intercepts alongside `a = 0` in the rollout gate (see
-[Deferred Extensions](#deferred-extensions)).
+- **Cross-coin consistency.** Volatility-scaled settings roughly halve fill-count CV and the
+  per-coin CAGR IQR on every split.
+- **Portfolio stability.** In a 4-position Forager check on held-out coins, every config with free
+  intercepts and 5 of 6 with zero intercepts had positive EW CAGR, versus 3 of 6 for today's
+  settings.
+- **Return/risk hypervolume.** Today's settings keep the larger hypervolume at the looser ulcer
+  cap (`u <= 0.20`) on 4 of 5 evaluation splits.
+
+Because the new formula contains today's behavior exactly, the open question is no longer which
+formula ships. It is which **bounds and template** to use. The rollout gate re-optimizes the
+template inside the new bounds and switches it only on an out-of-sample win over the migrated
+current template.
+
+Short-term regime terms, a tunable scale exponent, an exposure-volatility interaction and a
+close-side fee floor stay deferred (see [Deferred Extensions](#deferred-extensions)).
 
 ## Current Behavior
 
@@ -77,7 +87,7 @@ M = max(1, 1 + c1h * L1h + c1m * L1m + cWE * we_ratio)
 | EA offset | `offset_fraction * M(offset coefficients)` |
 | EA inventory shift | `inventory_offset_exposure_coefficient * signed_we_ratio` (absolute price fraction, not volatility-scaled) |
 
-Branch semantics that any new mode must preserve:
+Branch semantics that the new formula must preserve:
 
 - **Trailing close:** a close threshold at or below zero waives the threshold gate (trailing
   starts immediately). The reversal is still required.
@@ -251,11 +261,17 @@ supporting two arms through one code path alongside untouched `affine`:
 - **`affine`**: existing runtime formulas and public template bounds, with 1h span bounds matched to
   `[24, 3000]`.
 - **`proportional` (`a = 0`)**: `entry = k * S * (1 + c * w)`, `close_thr = S * (k + b * w)`,
-  `close_ret = k * S`, with the proposed bounds below.
+  `close_ret = k * S`, with bounds `k_et in [0.5, 20]`, `k_er in [0, 5]`, `k_ct in [-2, 4]`,
+  `b_ct in [-4, 0]`, `k_cr in [0, 3]` and current exposure-coefficient bounds.
 - **`additive` (decoupled intercept + slope)**: `entry_thr = (a_et + k_et * S) * (1 + c_et * w)`,
   `entry_ret = (a_er + k_er * S) * (1 + c_er * w)`, `close_thr = a_ct + S * (k_ct + b_ct * w)`,
   `close_ret = a_cr + k_cr * S`, with identical `k`, `c`, `b` and span bounds plus `a_et in [0, 0.05]`,
   `a_er in [0, 0.02]`, `a_cr in [0, 0.01]` and signed `a_ct in [-0.03, 0.03]`.
+
+In this experiment, `affine` is today's formula with today's bounds. That is exactly the additive
+formula with converted values and product-envelope bounds, apart from bias correction. The
+`proportional` and `additive` arms used a prototype formula with an exposure interaction, which
+this plan defers (see [Deferred Extensions](#deferred-extensions)).
 
 #### Setup
 
@@ -498,121 +514,117 @@ zero.
   - The fixed-`L1h`-multiple rule equalizes both barrier touches and two-leg trailing fill rates
     and times-to-fill.
   - Fixing `beta = 1` matches or beats a Half-1-fitted `beta` out of sample.
-- **Intercepts (`a = 0` vs decoupled `additive`).** Zero intercepts are not self-evidently
-  optimal at the strategy level.
-  - Pure `proportional` (`a = 0`) minimizes fill-count dispersion.
-  - In E5's small-budget runs, a free decoupled intercept beat `a = 0` on 16 held-out coins: +57%
-    at `HV(u<=0.05)` and +27% at `HV(u<=0.10)`. The intercept form is `(a + k * S) * (1 + c * w)`
-    on entries, and `a_ct + S * (k_ct + b_ct * w)` or `a_cr + k_cr * S` on closes.
+- **Intercepts.** Zero intercepts are not self-evidently optimal at the strategy level.
+  - Pure proportional distances (`base = 0`) minimize fill-count dispersion.
+  - In E5's small-budget runs, a free intercept beat `base = 0` on 16 held-out coins: +57% at
+    `HV(u<=0.05)` and +27% at `HV(u<=0.10)`.
   - The optimizer placed about 30–40% intercept share on calm coins (TRX, BTC, BNB) and about
     15–20% on volatile coins (AVAX, NEAR, ZEC).
   - Fixed trading costs, minimum grid spacing on calm coins and mildly sub-linear tail excursions
     are plausible explanations, not established ones.
-  - The full-budget rollout gate decides whether the shipped mode keeps optional intercepts or
-    fixes `a = 0`.
-- **Return/risk versus `affine`.** This is not established. In E5, `affine` keeps the larger
-  return/ulcer hypervolume at the loosest cap on 4 of 5 splits. The robust advantage of
-  volatility-scaled arms is cross-coin consistency and lower dispersion, plus a suggestive
-  portfolio-stability result.
+  - The additive formula keeps the base as a free parameter, so the optimizer decides. Bounds
+    that include `base = 0` make the proportional corner reachable.
+- **Return/risk versus today's settings.** This is not established. In E5, today's settings keep
+  the larger return/ulcer hypervolume at the loosest cap on 4 of 5 splits. The robust advantage of
+  volatility-scaled settings is cross-coin consistency and lower dispersion, plus a suggestive
+  portfolio-stability result. Because the new formula contains today's behavior exactly, this
+  question is settled by bounds and template selection (rollout step 4), not by the formula.
 - **Short-term regime response.** E8 confirms this should remain deferred. At 24h, simply tuning
   the single `L1h` span (`168h`) beats every two-span same-unit regime ratio out of sample on both
   entry MAE and close MFE.
 - **Fees.** E8 shows that calm-coin close distances stay safely above 8 bps round-trip maker fees
   for net close multiples `>= 0.4`, breaching 8 bps only at very tight net multiples (`<= 0.2`,
-  such as `0.6 - 0.4`, in `14%–34%` of TRX hours). Any floor belongs either in a close-only floor
-  or in the decoupled intercept tested in E5, not in lowering `beta`.
+  such as `0.6 - 0.4`, in `14%–34%` of TRX hours). The free base already acts as a floor. A
+  separate close-only fee floor is deferred.
 
 ## Proposed Design
 
-### Scale
+### One formula
+
+Every volatility-scaled distance becomes a base plus independent absolute slopes:
 
 ```text
-S = L1h_bc
+distance = base + max(0, s1h * L1h + s1m * L1m + sWE * w)
 ```
 
-- `L1h_bc` is the bias-corrected EMA of hourly `ln(high / low)` over the strategy's
-  `log_range_ema_span_1h_candles`.
-- `beta` is fixed at 1.
-- There is no `sigma_ref`, `kappa`, clamp or 1m dependency.
-- The 1h span stays tunable. Proposed `proportional` bounds are [24, 3000] hourly candles.
-
-**Bias correction is required.** The runtime log-range EMAs start at numerator 0 and denominator
-1, and the update keeps the denominator at 1. They are plain zero-seeded EMAs. Affine mode hides
-this inside its `1 + ...` term. In proportional mode a zero-seeded scale would open distances
-too tight. At the public warmup `activation_span_fraction` of 0.3, about 55% of the EMA weight
-still sits on the zero seed when trading starts.
-
-Proportional mode must use a **true** bias-corrected value: `new_num = alpha * x + (1 - alpha) *
-num`, `new_den = alpha + (1 - alpha) * den` starting from `num = 0, den = 0`, returning `new_num /
-new_den` (equivalently dividing a zero-seeded EMA by `1 - (1 - alpha)^n`). Note that the existing
-`update_adjusted_ema` helper in `passivbot-rust/src/backtest.rs` has an early branch `if
-*denominator <= 0.0 { *numerator = value; *denominator = 1.0; return value; }`, which produces
-first-value seeding rather than bias correction (relRMSE `0.33–0.47` vs `0.12–0.14` at warmup
-fraction `0.3`, E8). The implementation must not reuse that shortcut. It should keep the existing
-warmup gate, and released affine behavior must not change.
+- `L1h` and `L1m` are the bias-corrected log-range EMAs (see [Bias correction](#bias-correction)).
+- `w` is the existing exposure ratio: wallet exposure divided by the effective wallet exposure
+  limit.
+- Slopes are in absolute distance units: the price fraction added per unit of log range or
+  exposure ratio.
+- `max(0, ...)` reproduces today's `max(1, ...)` multiplier floor exactly. For any `base >= 0`,
+  `base * max(1, 1 + X) = base + max(0, base * X)`. Every current bound and template keeps
+  multiplicative coefficients non-negative, so the floor never binds for them. It only preserves
+  exact conversion of configs with negative coefficients. It adds no restriction the current
+  formula does not already have.
+- The TM close threshold keeps its existing signed, unclamped form. It is already additive, and
+  only its fields are renamed.
+- Proportional scaling is the corner `base = 0, s1m = 0`, which gives `distance = s1h * L1h`.
+- `beta` is fixed at 1. There is no `sigma_ref`, `kappa`, regime ratio or exposure-volatility
+  interaction (see [Deferred Extensions](#deferred-extensions)).
 
 ### Trailing Martingale
 
-`w` is the existing exposure ratio, the wallet exposure divided by the effective wallet exposure
-limit.
-
-| Distance | `proportional` formula | Fields |
-|---|---|---|
-| Entry threshold | `threshold_range_multiple * S * (1 + threshold_exposure_ratio_coefficient * w)` | new multiple; existing dimensionless exposure coefficient |
-| Entry retracement | `retracement_range_multiple * S * (1 + retracement_exposure_ratio_coefficient * w)` | new multiple; existing exposure coefficient |
-| Close threshold | `S * (threshold_range_multiple + threshold_exposure_ratio_range_multiple * w)` | new signed multiple; renamed exposure slope in range-multiple units |
-| Close retracement | `retracement_range_multiple * S` | new multiple |
-
-Rules:
-
-- **No `max(1, ...)` floor** in proportional mode. Distances can tighten in calm regimes.
-- **Branches are preserved:**
-  - A close threshold at or below zero means immediate trailing when retracement is positive. It
-    sets a signed grid limit when retracement is at or below zero.
-  - A retracement multiple at or below zero means passive or grid behavior.
-  - `threshold_exposure_ratio_range_multiple == 0` keeps the existing full-close-quantity rule.
-  - Trailing-enabled predicates test the range multiples instead of the base fractions.
-- **Position averaging stays scale-free.** All price distances use the same `S` and the
-  quantity multipliers are dimensionless, so a calm coin and a volatile coin trace the same grid
-  in units of `S`.
-
-Proposed initial optimizer bounds for the long side, to be confirmed in the implementation PR:
-
-| Field | Bounds |
+| Distance | New formula |
 |---|---|
-| entry `threshold_range_multiple` | [0.5, 20] |
-| entry `retracement_range_multiple` | [0, 5] |
-| close `threshold_range_multiple` | [-2, 4] |
-| close `threshold_exposure_ratio_range_multiple` | [-4, 0] |
-| close `retracement_range_multiple` | [0, 3] |
+| Entry threshold | `threshold_base_fraction + max(0, threshold_log_range_1h_slope * L1h + threshold_log_range_1m_slope * L1m + threshold_exposure_ratio_slope * w)` |
+| Entry retracement | `retracement_base_fraction + max(0, retracement_log_range_1h_slope * L1h + retracement_log_range_1m_slope * L1m + retracement_exposure_ratio_slope * w)` |
+| Close threshold | `threshold_base_fraction + threshold_log_range_1h_slope * L1h + threshold_log_range_1m_slope * L1m + threshold_exposure_ratio_slope * w` (signed, unclamped, unchanged apart from names) |
+| Close retracement | `retracement_base_fraction + max(0, retracement_log_range_1h_slope * L1h + retracement_log_range_1m_slope * L1m)` |
 
-The entry exposure coefficients keep their current bounds.
+Branch semantics are preserved unchanged:
 
-Per side, TM's volatility parameters drop from 4 base fractions, 8 log-range coefficients and a
-fractional close exposure slope to 4 range multiples and 1 close exposure multiple.
+- A close threshold at or below zero means immediate trailing when retracement is positive. It
+  sets a signed grid limit when retracement is at or below zero.
+- A retracement at or below zero means passive or grid behavior.
+- A close exposure slope of exactly zero keeps the existing full-close-quantity rule.
+- Trailing-enabled predicates test the effective distance instead of only the base fraction.
+  With `base = 0`, a positive slope must still enable trailing. Today a zero base disables it,
+  and conversion preserves that: a zero base converts to zero slopes.
 
 ### EMA Anchor
 
-EA quotes are offsets from EMA bands. Two terms move them:
+| Term | New formula |
+|---|---|
+| Offset | `offset_base_fraction + max(0, offset_log_range_1h_slope * L1h_EA + offset_log_range_1m_slope * L1m_EA)` |
+| Inventory shift | `inventory_offset_exposure_coefficient * signed_we_ratio` (unchanged) |
 
-```text
-offset          = offset_range_multiple * S_EA
-inventory_shift = inventory_offset_exposure_range_multiple * S_EA * signed_we_ratio
-```
-
-- `S_EA` is the bias-corrected EMA over `offset_log_range_ema_span_1h_candles`.
-- In the public EA template, the inventory shift at full exposure is 0.258. The effective offset
-  is about 0.027 on BTC and 0.041 on ENA, from `0.0195 * (1 + 52 * L1h + 7.5 * L1m)` at mean
-  ranges. The inventory term dominates once a position is open. Scaling only the offset would
-  leave quotes coin-dependent, so in proportional mode both terms must scale with `S_EA`.
-- Every site that reads `offset_fraction` directly must use the effective offset `offset_range_multiple * S_EA`:
+- `L1h_EA` and `L1m_EA` use the existing EA spans and become bias-corrected.
+- Every site that reads `offset_fraction` directly must use the effective offset:
   - Forager EMA-readiness scoring
   - one-way long/short arbitration
   - the EA Metal kernel's equivalents
+- The inventory shift stays an absolute price fraction. At full exposure it dominates the public
+  EA template's offset (0.258 versus about 0.027 on BTC and 0.041 on ENA). Scaling it with
+  volatility would need a new term. That is deferred until an EA-specific measurement shows it
+  helps (rollout step 5).
 - For `offset_log_range_ema_span_1h_candles`, the Rust parameter seed bounds are [1, 672]. The
   public EA template uses 3,452, with optimizer bounds [24, 3600]. The implementation PR must
   reconcile these.
-- EA ships after TM, and only after an EA-specific measurement (rollout step 5).
+
+### Bias correction
+
+The runtime log-range EMAs start at numerator 0 and denominator 1, and the update keeps the
+denominator at 1. They are plain zero-seeded EMAs. At the public warmup `activation_span_fraction`
+of 0.3, about 55% of the EMA weight still sits on the zero seed when trading starts. Long spans
+open distances too tight for a long time after a start or restart (E8: about 0.42 of the intended
+volatility term).
+
+All 1h and 1m log-range EMAs, for TM and EA, live, backtest and GPU, switch to a **true**
+bias-corrected value:
+
+- `new_num = alpha * x + (1 - alpha) * num` and `new_den = alpha + (1 - alpha) * den`, starting from
+  `num = 0, den = 0` and returning `new_num / new_den`.
+- Equivalently, divide a zero-seeded EMA by `1 - (1 - alpha)^n`.
+- The existing `update_adjusted_ema` helper in `passivbot-rust/src/backtest.rs` has an early branch
+  `if *denominator <= 0.0 { *numerator = value; *denominator = 1.0; return value; }`. That gives
+  first-value seeding, not bias correction (relRMSE `0.33–0.47` versus `0.12–0.14` at warmup
+  fraction `0.3`, E8). The implementation must not reuse that shortcut.
+- The existing warmup gate stays.
+
+This is a deliberate behavior change for every config. Converted configs reproduce today's
+distances exactly once the zero seed's weight has decayed, not during warmup. The changelog and
+the migration report must say so.
 
 ### Out Of Scope
 
@@ -622,171 +634,310 @@ These distances stay as they are:
 - unstuck EMA distances
 - the Forager `log_range` score weight
 
-They can be considered after proportional mode is validated. The Forager weight was tuned when a
-larger log range meant a tighter relative grid, so it needs retuning if templates switch.
+The Forager weight was tuned when a larger log range meant a tighter relative grid, so it needs
+retuning if templates switch to steeper slopes.
+
+### Known limitation: candle intervals above 1 minute
+
+When `candle_interval_minutes > 1`, the "1m" EMA measures base-candle ranges. These are larger
+than 1m ranges, and not by a fixed factor across coins. A `*_log_range_1m_slope` tuned on 1m
+candles therefore does not transfer to coarser backtests, and the reverse is also true. This
+limitation exists today and this plan does not fix it. It needs a follow-up, either per-interval
+normalization of the 1m term or rejecting non-zero 1m slopes above a 1-minute interval. Until
+then, compare results only between runs with the same candle interval.
+
+## Field Renames
+
+Fields are renamed so that the field names alone identify which formula a config was written
+for. Each generation has distinct names: v8 used `*_weight`, v9 before this change uses
+`*_coefficient`, and v9 after this change uses `*_slope`. Base fractions keep their names because
+their meaning does not change.
+
+| Section | Current field | New field | Conversion |
+|---|---|---|---|
+| TM entry | `threshold_log_range_1h_coefficient` | `threshold_log_range_1h_slope` | `× threshold_base_fraction` |
+| TM entry | `threshold_log_range_1m_coefficient` | `threshold_log_range_1m_slope` | `× threshold_base_fraction` |
+| TM entry | `threshold_exposure_ratio_coefficient` | `threshold_exposure_ratio_slope` | `× threshold_base_fraction` |
+| TM entry | `retracement_log_range_1h_coefficient` | `retracement_log_range_1h_slope` | `× retracement_base_fraction` |
+| TM entry | `retracement_log_range_1m_coefficient` | `retracement_log_range_1m_slope` | `× retracement_base_fraction` |
+| TM entry | `retracement_exposure_ratio_coefficient` | `retracement_exposure_ratio_slope` | `× retracement_base_fraction` |
+| TM close | `threshold_log_range_1h_coefficient` | `threshold_log_range_1h_slope` | copy (already additive) |
+| TM close | `threshold_log_range_1m_coefficient` | `threshold_log_range_1m_slope` | copy (already additive) |
+| TM close | `threshold_exposure_ratio_coefficient` | `threshold_exposure_ratio_slope` | copy (already additive) |
+| TM close | `retracement_log_range_1h_coefficient` | `retracement_log_range_1h_slope` | `× retracement_base_fraction` |
+| TM close | `retracement_log_range_1m_coefficient` | `retracement_log_range_1m_slope` | `× retracement_base_fraction` |
+| EA | `offset_fraction` | `offset_base_fraction` | copy |
+| EA | `offset_log_range_1h_coefficient` | `offset_log_range_1h_slope` | `× offset_fraction` |
+| EA | `offset_log_range_1m_coefficient` | `offset_log_range_1m_slope` | `× offset_fraction` |
+
+Unchanged:
+- `threshold_base_fraction` and `retracement_base_fraction`
+- `inventory_offset_exposure_coefficient`, which is already an absolute shift
+- all log-range EMA span fields
+- other `*_coefficient` fields that are not distance terms, such as `entry_qty_exposure_coefficient`
+
+The same renames apply to optimizer bound keys and to coin-override paths. The TM close threshold
+is renamed even though its value is copied, so that every additive distance term in the schema
+reads the same way.
+
+Example: the public TM template's long entry, converted.
+
+| Field | Before | After |
+|---|---|---|
+| `threshold_base_fraction` | 0.037889696 | 0.037889696 |
+| threshold 1h | `coefficient` 5.2149163 | `slope` 0.19759159 |
+| threshold 1m | `coefficient` 18.159537 | `slope` 0.68805934 |
+| threshold exposure ratio | `coefficient` 2.1248844 | `slope` 0.080511224 |
+| `retracement_base_fraction` | 0.00087551751 | 0.00087551751 |
+| retracement 1h | `coefficient` 23.252683 | `slope` 0.020358131 |
+| retracement 1m | `coefficient` 33.653735 | `slope` 0.029464434 |
+| retracement exposure ratio | `coefficient` 0.32397689 | `slope` 0.00028364744 |
+
+With `L1h = 0.012`, `L1m = 0.0013` and `w = 0.5`, both forms give an entry threshold of 0.0814109
+and an entry retracement of 0.00129994.
+
+## Migration
+
+One shipped converter, `migrate-config-v9`, handles every supported input:
+
+1. **Released v8 configs.** These go through the existing v8 conversion to the pre-change v9
+   layout, then step 2. Users see one command and one report.
+2. **v9 configs written before this change.** Users may already have optimized v9 configs with the
+   `*_coefficient` names, so this conversion ships inside the same tool instead of as a separate
+   development script.
+
+Conversion rules:
+
+- **Detection is by field names.** A strategy section with pre-change names is converted. A
+  section that mixes pre-change and new names for the same distance is rejected with both field
+  paths. `config_version` stays `v9.0.0`. The field names are the discriminator, so no second
+  version axis is needed.
+- **Values.** Each multiplicative coefficient is multiplied by its own base, as in the table
+  above. Close-threshold terms are renamed only.
+- **Inheritance and coin overrides.** A slope depends on its base. When global, side or coin
+  layers override a base or a coefficient independently, the converter resolves the effective
+  base and coefficients per layer. It writes the full converted distance group (base and slopes)
+  into every layer that touched any member of that group. This keeps per-coin behavior exact when,
+  for example, a coin overrides only its base.
+- **Negative coefficients.** These convert exactly through the `max(0, ...)` floor. A negative
+  base on a multiplicative distance cannot be converted exactly and is rejected with its field
+  path. Current bounds do not allow one.
+- **Optimizer bounds (best effort).** Slope bounds become the envelope of the four corner products
+  of the base bounds and the coefficient bounds. That covers every config the old bounds could
+  produce. A fixed base (equal bounds) gives exact slope bounds. Otherwise the report warns that
+  the new bounds are an approximation to review before optimizing.
+- **Report.** The change report lists every converted field with its old and new value. It flags
+  the bias-correction behavior change and recommends fresh backtests.
+- **Exactness.** The conversion is exact in real arithmetic. In floating point,
+  `base * (1 + X)` and `base + base * X` can differ in the last bit. A price exactly on a rounding
+  boundary can therefore round differently in rare cases. Regression tests compare distances
+  within a tight relative tolerance, and backtests are compared on metrics, not bytes.
+
+Normal loading never converts. A config with pre-change field names fails to load, and the error
+prints:
+
+- which fields use the pre-change formula
+- that the volatility-scaling formula changed
+- the exact `migrate-config-v9` command to run
+- a reminder to backtest the converted config before live use
+
+This follows [the error contract](../ai/error_contract.md): it fails loudly with actionable
+instructions and has no silent fallback.
+
+Stored optimizer results and Pareto configs are ordinary configs and convert the same way.
+Resuming an optimization started before the change is not supported. The optimizer rejects it
+with the same instructions.
+
+## Optimizer Bounds
+
+Converted bounds for the public TM and EA templates, using the product envelope, are the starting
+point. The rollout gate also tests bounds that admit `base = 0` and the steeper `L1h` slopes the
+evidence supports:
+
+| Field (long side) | Product envelope of current bounds | Gate candidate |
+|---|---|---|
+| entry `threshold_base_fraction` | [0.001, 0.05] | [0, 0.05] |
+| entry `threshold_log_range_1h_slope` | [1e-5, 5] | [0, 20] |
+| entry `threshold_log_range_1m_slope` | [1e-5, 5] | [0, 5] |
+| entry `threshold_exposure_ratio_slope` | [0, 0.25] | [0, 0.25] |
+| entry `retracement_base_fraction` | [0.0001, 0.02] | [0, 0.02] |
+| entry `retracement_log_range_1h_slope` | [1e-6, 2] | [0, 5] |
+| entry `retracement_log_range_1m_slope` | [1e-6, 2] | [0, 2] |
+| entry `retracement_exposure_ratio_slope` | [0, 0.1] | [0, 0.1] |
+| close threshold fields | unchanged (renamed) | unchanged |
+| close `retracement_base_fraction` | [0.0001, 0.01] | [0, 0.01] |
+| close `retracement_log_range_1h_slope` | [1e-6, 1] | [0, 3] |
+| close `retracement_log_range_1m_slope` | [1e-6, 1] | [0, 1] |
+| EA `offset_base_fraction` | [0.001, 0.04] | [0, 0.04] |
+| EA `offset_log_range_1h_slope` | [0, 4.8] | [0, 4.8] |
+| EA `offset_log_range_1m_slope` | [0, 4.8] | [0, 4.8] |
+
+The gate-candidate `L1h` slope ranges come from the proportional multiples measured in E2–E7 and
+E5. Final template bounds are set by the rollout gate. Bounds of `[0, 0]` on a 1m slope disable the
+1m term.
 
 ## Readiness And Error Handling
 
 Follow [the error contract](../ai/error_contract.md).
 
-- **Required inputs.** Proportional mode requires a positive 1h span and a ready, bias-corrected
-  `L1h` for every volatility-scaled distance. It does not require `L1m` for distances.
-- **Validation.** The scale function rejects negative or non-finite `L1h` before use.
-- **Flat input.** A finite `L1h == 0` after warmup, from a genuinely flat series, defers only the
-  volatility-dependent order intents, with an observable `StrategyInputUnavailable` reason.
+- **Required inputs.** A ready, bias-corrected `L1h` is required when any 1h slope is non-zero. A
+  ready `L1m` is required when any 1m slope is non-zero. Live warmup and candle requirements derive
+  from the non-zero slopes, not from field presence. Spans up to 3,000 hours must work with
+  exchange pagination.
+- **Validation.** Negative or non-finite log-range EMAs are rejected before use.
+- **Zero distance.** With `base = 0`, a finite zero log range from a genuinely flat series gives a
+  zero entry distance or retracement. That defers only the volatility-dependent order intents, with
+  an observable `StrategyInputUnavailable` reason.
   - Protective and risk paths, such as unstuck, equity hard stop and exposure enforcers, continue
     unchanged.
   - Backtests must not abort on a flat hour. They record the deferral.
   - Orders resume on the next positive range.
-- **Live warmup.** Live warmup and candle requirements are derived from the mode, not from the
-  presence of affine coefficients. Spans up to 3,000 hours must work with exchange pagination.
-
-## Config Schema
-
-```json
-"trailing_martingale": {
-  "volatility_scaling": {"mode": "proportional"},
-  "log_range_ema_span_1h_candles": 720,
-  "entry": {
-    "threshold_range_multiple": 4.0,
-    "threshold_exposure_ratio_coefficient": 2.0,
-    "retracement_range_multiple": 0.2,
-    "retracement_exposure_ratio_coefficient": 0.3
-  },
-  "close": {
-    "threshold_range_multiple": 0.6,
-    "threshold_exposure_ratio_range_multiple": 0.0,
-    "retracement_range_multiple": 0.4
-  }
-}
-```
-
-- **The mode belongs to the strategy side.** Omitted means `affine`. Coin overrides may change
-  range multiples and exposure terms, but not the mode.
-- **Hydration is mode-aware.** Hydration resolves global and side inheritance, then inserts only
-  the active mode's defaults. The inactive mode's fields and optimizer bounds are rejected with
-  their full field path.
-- **Affine is untouched.** Released v9 configs and migrated v8 configs keep `affine` and
-  byte-identical behavior. `migrate-config-v9` is unchanged.
-- **No automatic conversion.** No exact affine-to-proportional mapping exists. A helper may
-  suggest starting multiples from a config's distances at a chosen reference volatility.
-- **Optimizer and caches.** Optimizer candidate encoding, GPU parameter packing, cache keys and
-  result resume include the mode.
 
 ## Implementation Surface
 
 - **Rust runtime:**
-  - `dynamic.rs`: a proportional scale helper.
+  - `dynamic.rs`: replace the multiplier with the additive distance helper.
   - `entries.rs`: entry distances and trailing/passive predicates.
-  - `closes.rs`: threshold and retracement, the grid/trailing dispatcher, close quantity
-    selection, and the threshold-term diagnostics.
-  - `strategies/mod.rs`: EMA requirement and trailing predicates, and the effective initial
-    entry offset.
-  - `strategies/ema_anchor.rs`: offset and inventory shift.
-  - `strategies/spec.rs`: parameters, defaults and bounds by mode.
+  - `closes.rs`: retracement, renamed threshold terms, the grid/trailing dispatcher, close quantity
+    selection and the threshold-term diagnostics.
+  - `strategies/mod.rs`: EMA requirement and trailing predicates, and the effective initial entry
+    offset.
+  - `strategies/ema_anchor.rs`: offset.
+  - `strategies/spec.rs`: parameter names, defaults and bounds.
   - `orchestrator.rs`: readiness, Forager EA readiness and one-way arbitration.
-  - `backtest.rs`: bias-corrected log-range EMA state for proportional mode.
-  - `config_prefilter.rs`: distance estimates, and requiring a positive probe `L1h` in
-    proportional mode.
+  - `backtest.rs` and the live EMA state: true bias-corrected log-range EMAs.
+  - `config_prefilter.rs`: distance estimates.
   - `types.rs`, `python.rs`: plumbing and quote-series helpers.
 - **GPU:**
   - TM Metal kernel: inline threshold, retracement and close formulas, the static decimal-proof
     masks, and the parameter and override column layouts.
-  - EA Metal kernel: offset, inventory shift and readiness.
+  - EA Metal kernel: offset and readiness.
+  - Bias-corrected EMA state in both kernels.
   - `src/optimization/gpu/model.py`: packing.
   - CUDA is generated from the Metal source by `src/optimization/gpu/cuda_kernel.py`.
 - **Python:**
-  - config field registry and metadata, strategy hydration and inheritance, prefilter defaults
+  - config field registry and metadata, hydration and inheritance, prefilter defaults
+  - `src/config/migrations/`: the pre-change v9 conversion, chained after the v8 conversion
+  - the normal-load rejection message for pre-change field names
+  - optimizer resume rejection
   - live warmup requirement derivation in `src/passivbot.py`
   - monitor and trailing inspection or diagnostics tools
   - `src/ema_anchor_analysis.py`
-- **Docs:** the strategy runtime contract, the generated config reference, the configuration
-  guide and `CHANGELOG.md`.
+- **Configs and docs:**
+  - converted public templates and examples
+  - the strategy runtime contract, the generated config reference, the configuration guide,
+    `docs/v8_to_v9_migration.md` and `CHANGELOG.md`
 
 ## Validation
 
-- **Unit tests** for the scale helper:
-  - proportionality
-  - bias correction against a reference EMA
-  - zero and non-finite handling
-  - exposure terms
-  - close sign and branch semantics, including grid close and full-close-quantity selection
-- **Affine regression.** Golden fixtures from released configs must stay byte-identical.
-- **Parity.** CPU, Metal and generated-CUDA parity must match on order type, rounded price,
-  quantity and fill sequence. Fixtures cover both strategies, the supported sides, near-equality
-  thresholds, zero retracement, exposure above one and a young EMA. Unsupported combinations are
-  rejected explicitly.
-- **Config tests:**
-  - omitted-mode v9 configs
-  - migrated v8 configs
-  - mode inheritance and coin overrides
-  - round-trips
-  - optimizer encoding and resume
+- **Formula equivalence.** Property tests over random bases, coefficients (including negative
+  ones), log ranges and exposure ratios check that the old formula on old values matches the new
+  formula on converted values. They compare within a tight relative tolerance for TM entry, TM
+  close and EA.
+- **Converter tests:**
+  - released v8 configs (all supported source schemas)
+  - pre-change v9 configs
+  - inheritance and coin overrides that change only a base or only a coefficient
+  - mixed-name rejection
+  - negative-base rejection
+  - bounds envelopes
+  - report content
+  - idempotence: converting an already-converted config is a no-op
+- **Loading.** A pre-change config fails with the documented message, and the optimizer rejects
+  resume across the change.
+- **Bias correction.** Unit tests compare the EMAs against a reference bias-corrected EMA, cover
+  zero and non-finite handling, and fail if first-value seeding is reintroduced.
+- **Branch semantics.** Tests cover close sign, grid close, full-close-quantity selection, passive
+  entries and trailing predicates with `base = 0`.
+- **Backtest regression.** Converted public templates are backtested against the pre-change build
+  with EMA warmup long enough for the zero seed to decay. Metrics must match within tolerance.
+  Differences during warmup are documented, not hidden.
+- **Parity.** CPU, Metal and generated CUDA must match on order type, rounded price, quantity and
+  fill sequence. Fixtures cover both strategies, the supported sides, near-equality thresholds,
+  zero retracement, exposure above one, `base = 0` and a young EMA.
 
 ## Rollout
 
 1. **This plan.**
-2. **TM long proportional mode** in Rust, with bias-corrected `L1h`, readiness and the tests
-   above.
-3. **GPU kernels, optimizer bounds and the prefilter** for TM.
-4. **Equal-budget GPU optimization A/B/C.** This gate is required before any template switch or
-   finalizing whether intercepts stay free:
-   - Native `affine` against native `proportional` (`a = 0`) and native decoupled `additive`
-     (free intercepts on the same bias-corrected `L1h` code path, motivated by E5), with identical
-     coins, windows, objectives, limits and full GPU evaluation budgets, and repeated optimizer
-     seeds.
+2. **Runtime change** in Rust, for TM and EA on both sides at once: the additive formula, the
+   renames and bias-corrected EMAs, with the tests above. The formula change is a
+   reparameterization, so there is no reason to stage it by strategy or side.
+3. **Converter, load-time message, GPU kernels, prefilter and converted templates.** Steps 2 and 3
+   land together or behind one release boundary, so no build accepts the new names without the
+   converter.
+4. **Template gate:** an equal-budget GPU optimization comparison before any template switch.
+   - Arms:
+     - the converted current template, unchanged
+     - re-optimization within the product-envelope bounds
+     - re-optimization within the gate-candidate bounds, which make `base = 0` and steeper `L1h`
+       slopes reachable
+   - Use identical coins, windows, objectives, limits and full GPU budgets, with repeated
+     optimizer seeds.
    - Report full return/risk fronts and per-coin dispersion (min and IQR of CAGR, ulcer, fill
-     count) on the training window, on held-out coins, on an earlier out-of-sample window, and once
-     on a sealed later window.
+     count) on the training window, on held-out coins, on an earlier out-of-sample window, and
+     once on a sealed later window.
    - Include portfolio scenarios with Forager and several positions, and unstuck enabled.
-   - Switch the TM template only if the winning volatility-scaled arm beats `affine` out of sample.
-5. **EA proportional mode.** First measure, across the same coins:
-   - lower-band distance in hourly ranges
-   - the inventory share of quote shift
-
-   Then implement, and run the same A/B for EA.
-6. **Short side** after long-side validation.
-7. **Move durable rules** into the strategy runtime contract and generated config reference.
+   - Switch template values and bounds only if a re-optimized arm beats the converted template out
+     of sample.
+5. **EA measurement.** Across the same coins, measure lower-band distance in hourly ranges and the
+   inventory share of quote shift. Then run the same gate for the EA template and decide whether a
+   volatility-scaled inventory term is worth adding.
+6. **Move durable rules** into the strategy runtime contract and the generated config reference.
    Mark this plan historical.
 
 ## Deferred Extensions
 
-Each extension needs a strategy-level out-of-sample win over plain `S = L1h` before it is added.
+Each extension needs a strategy-level out-of-sample win before it is added.
 
+- **Exposure-volatility interaction.** E5's free-intercept arm used `(a + k * S) * (1 + c * w)` on
+  entries, so the exposure escalation itself scaled with volatility. The additive formula's
+  `sWE * w` term does not. An interaction slope, `x * L1h * w`, would contain both forms. Today's
+  configs convert with `x = 0`, so it can be added later without breaking conversion. Test it
+  only if the rollout gate shows calm and volatile coins need different exposure escalation.
 - **Regime term.** `S = L1h * clamp(R, 0.25, 4)^gamma`, where `R` is a same-unit ratio:
   - either `L1m_fast / L1m_slow`, which needs an additional slow 1m EMA,
   - or `L1h_fast / L1h_slow`.
 
   Requirements:
-  - Use separate `gamma_entry` and `gamma_close`, defaulting to 0. Shared widening of closes
-    during spikes raises the rebound needed to exit at peak exposure.
+  - Use separate `gamma_entry` and `gamma_close`, defaulting to 0. Shared widening of closes during
+    spikes raises the rebound needed to exit at peak exposure.
   - Hold the `L1h` span matched across arms so the span cannot imitate `gamma`.
-  - Do not use the fixed `L1m / (0.11 * L1h)` ratio. It leaks cross-coin elasticity (E3), and it
-    is biased when `candle_interval_minutes > 1`, because the "1m" EMA then measures base-candle
-    ranges.
-- **Tunable `beta`.** Add it only if a free `beta` beats `beta = 1` out of sample. Do not allow
-  it as a coin override.
-- **Decoupled intercepts (`additive` generalization) and close fee floor.** E5 provides initial
-  CPU-budget evidence that free decoupled intercepts (`(a + k * S) * (1 + c * w)` on entries,
-  `a_ct + S * (k_ct + b_ct * w)` and `a_cr + k_cr * S` on closes) beat `a = 0` out of sample on 16
-  held-out coins and in 4-position Forager portfolios, and E8 shows that tight close multiples
-  (`<= 0.2`) otherwise breach 8 bps round-trip maker fees in 14%–34% of calm TRX hours. Rollout
-  step 4 tests decoupled intercepts directly against `a = 0` at full GPU budget. If an explicit
-  close-only fee floor is instead used with `a = 0`, apply it only when the configured threshold is
-  positive so immediate-trailing and signed grid semantics are preserved, using the rounded
-  executable price after retracement and fees when a guaranteed net profit is required.
+  - Do not use the fixed `L1m / (0.11 * L1h)` ratio. It leaks cross-coin elasticity (E3), and it is
+    biased when `candle_interval_minutes > 1`.
+- **Tunable `beta`.** Add it only if a free `beta` beats `beta = 1` out of sample. Do not allow it
+  as a coin override.
+- **Volatility-scaled EA inventory shift.** Decided after the EA measurement in rollout step 5.
+- **Close fee floor.** E8 shows that tight close multiples (`<= 0.2`) breach 8 bps round-trip maker
+  fees in 14%–34% of calm TRX hours when `base = 0`. The free base covers this. If an explicit
+  floor is still wanted, apply it only when the configured threshold is positive. That preserves
+  immediate-trailing and signed grid semantics. When a guaranteed net profit is required, base the
+  floor on the rounded executable price after retracement and fees.
+- **1m term with coarser candles.** Normalize the 1m term per candle interval, or reject non-zero 1m
+  slopes above a 1-minute interval (see
+  [Known limitation](#known-limitation-candle-intervals-above-1-minute)).
 - **Robust scale.** A rolling median or quantile of hourly range, to resist single crash candles.
   This needs new state in live, backtest and GPU code. The slow EMA span already damps single
   candles.
 
 ## Rejected Alternatives
 
+- **A separate opt-in `proportional` mode alongside today's formula.** An earlier draft of this
+  plan proposed it. It keeps two code paths, mode-aware hydration and a permanent legacy runtime.
+  The additive formula contains both today's behavior and proportional scaling, so no mode is
+  needed.
+- **Lossy conversion** to a proportional or decoupled formula without a 1m term, fitted at a
+  reference volatility. Converted configs would trade differently. The `L1m / L1h` ratio drifts
+  with volatility (correlation +0.67), so no fixed fold of the 1m term into the 1h term is exact.
+- **Keeping the field names with the new meaning.** A config that was not converted would load
+  with slopes `1 / base` times too large, with no error. For the public template's entry
+  threshold, that is about 26 times too large.
+- **Refusing to convert** configs with non-zero volatility coefficients. Exact conversion exists,
+  so forcing re-optimization is unnecessary.
 - **Per-coin parameter overrides fitted to each coin's history.** These capture scale with many
   free values, overfit, and go stale when a coin's volatility changes.
 - **A new strategy kind.** The order logic is unchanged and only distance scaling differs.
-- **Wider affine coefficient bounds.** These can approximate proportional entries with a tiny
-  base and huge coefficients. They keep weakly identified coefficient pairs and cannot scale the
-  exposure terms with volatility.
+- **Wider multiplicative coefficient bounds.** These can approximate proportional entries with a
+  tiny base and huge coefficients, but they keep weakly identified, base-coupled parameters.
 - **The first draft's power law** `sigma_ref * (L1h / sigma_ref)^beta * clamp(L1m / (kappa *
   L1h))^gamma`. It has more parameters than the evidence supports, and its fixed `kappa` worsens
   cross-coin invariance.
