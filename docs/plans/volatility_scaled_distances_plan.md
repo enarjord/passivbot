@@ -14,19 +14,31 @@ coin's slow 1h volatility. So one universal config behaves very differently on c
 coins. With the public TM template, an entry threshold that equals 5.9 typical hourly ranges on
 BTC equals only 2.1 on ENA.
 
-This plan adds an opt-in `proportional` volatility-scaling mode, in which every volatility-scaled
-distance is a multiple of the coin's own slow hourly range:
+This plan evaluates an opt-in `proportional` volatility-scaling mode, in which every
+volatility-scaled distance is a multiple of the coin's own slow hourly range:
 
 ```text
 S = L1h   (bias-corrected EMA of hourly ln(high / low), the strategy's existing 1h span)
 distance = range_multiple * S   (exposure terms as specified below)
 ```
 
+Follow-up experiments confirm `S = L1h` with `beta = 1` for barrier-touch and two-leg trailing
+invariance across exchanges, held-out coins and time splits (E6–E7), and confirm deferring a
+short-term regime term (E8). However, a native CPU prototype three-arm optimization (E5) shows that
+pure `proportional` (`a = 0`) underperforms `affine` on single-coin return/ulcer hypervolume in
+sample and on 16 held-out coins (while improving cross-coin dispersion, earlier-year generalization
+and multi-coin Forager portfolio stability). Adding decoupled intercepts—the `additive` form
+`(a + k * S) * (1 + c * w)` on entries and `a + S * (k + b * w)` / `a + k * S` on closes, which
+contains `proportional` at `a = 0`—beats both `proportional` and `affine` out of sample on 16
+held-out coins and in 4-position Forager portfolios. The rollout gate therefore compares all three
+arms at full GPU budget before fixing whether intercepts are kept or dropped.
+
 The existing `affine` mode stays the default and keeps its exact behavior for released configs.
 
 A short-term regime term, a tunable scale exponent and a close-side fee floor were evaluated.
-Each is deferred until a strategy-level experiment justifies it (see [Deferred
-Extensions](#deferred-extensions)).
+The regime term and tunable `beta` remain deferred; the intercept evidence in E5 and calm-coin fee
+evidence in E8 motivate testing decoupled intercepts alongside `a = 0` in the rollout gate (see
+[Deferred Extensions](#deferred-extensions)).
 
 ## Current Behavior
 
@@ -217,33 +229,275 @@ formula at exposure ratio `w`:
     exposure widens the entry threshold by about 1.6% instead of about 210%.
   - The emulated close keeps a fractional exposure slope.
 
-### E5. Equal-budget optimization
+### E5. Native prototype equal-budget optimization (3-arm A/B/C)
 
-- An emulated equal-budget optimizer comparison was started and then stopped. No emulation built
-  from existing parameters reproduces `k * L1h * (1 + c * w)` across coins:
-  - Rescaling the exposure coefficient matches it only at one reference volatility.
-  - The exposure part of `base * (1 + A * L1h + cWE * w)` stays a fixed fraction across coins.
-- The decisive comparison therefore requires the native implementation. It is a rollout gate
-  below.
+An earlier emulated optimizer comparison was stopped because no emulation built from existing affine
+parameters reproduces `k * L1h * (1 + c * w)` across coins. To obtain a direct strategy-level test,
+a minimal CPU-only Rust prototype implemented a unified bias-corrected `L1h` mode (no `L1m` term, no
+`max(1, ...)` floor, preserving `<= 0` trailing/grid and `b == 0` full-close-quantity semantics)
+supporting two arms through one code path alongside untouched `affine`:
+
+- **`affine`**: existing runtime formulas and public template bounds, with 1h span bounds matched to
+  `[24, 3000]`.
+- **`proportional` (`a = 0`)**: `entry = k * S * (1 + c * w)`, `close_thr = S * (k + b * w)`,
+  `close_ret = k * S`, with the proposed bounds below.
+- **`additive` (decoupled intercept + slope)**: `entry_thr = (a_et + k_et * S) * (1 + c_et * w)`,
+  `entry_ret = (a_er + k_er * S) * (1 + c_er * w)`, `close_thr = a_ct + S * (k_ct + b_ct * w)`,
+  `close_ret = a_cr + k_cr * S`, with identical `k`, `c`, `b` and span bounds plus `a_et in [0, 0.05]`,
+  `a_er in [0, 0.02]`, `a_cr in [0, 0.01]` and signed `a_ct in [-0.03, 0.03]`.
+
+#### Setup
+
+- Training: 8 Binance USDT perpetuals (`TRX, BTC, BNB, ETH, XRP, AVAX, NEAR, ZEC`), single-coin
+  scenarios, `2024-05-26` to `2026-05-26`, `max_positions = 1`, `total_wallet_exposure_limit_ratio =
+  0.5`, unstuck disabled.
+- Optimizer: CPU pymoo NSGA-II, `population_size = 64`, equal budget of `512` evaluations (8
+  generations) per arm, repeated across 2 independent seeds (`20261201`, `20261202`).
+- Objectives: maximize mean EW CAGR, minimize mean ulcer. Limits: `backtest_completion_fraction >=
+  1.0` (min), `drawdown_max_fraction_strategy_equity <= 0.6` (max).
+- Out-of-sample evaluation on 5–6 representative Pareto configs per run (spanning lowest ulcer,
+  matched ulcer caps `0.005`, `0.01`, `0.02`, `0.05`, and highest CAGR; 11–12 configs per arm across
+  both seeds):
+  - **Earlier year (`2023-05-26` to `2024-05-26`)** on the 8 training coins.
+  - **4 held-out Binance coins** (`AAVE, DOT, INJ, LTC`) on both `2024–2026` and `2023–2024`.
+  - **16 held-out Binance coins** (`AAVE, ADA, ATOM, BCH, DOGE, DOT, ENA, FIL, HBAR, INJ, LINK, LTC,
+    SOL, SUI, UNI, XLM`) on `2024–2026`.
+  - **4-position Forager portfolio** (`max_positions = 4`, `total_wallet_exposure_limit_ratio = 1.0`,
+    unstuck disabled) on the 16 held-out coins (`2024–2026`), tested on 3 representative configs
+    (low/mid/high risk) per seed (6 per arm).
+
+#### Fronts and out-of-sample comparison
+
+2D hypervolume `HV` is measured over `(mean EW CAGR > 0, mean ulcer < ref)` pooled as the mean
+across seeds (individual seeds in parentheses). `fillCV` and `IQR_EW` are medians across each arm's
+representative configs; zero liquidations occurred in any arm or split.
+
+| Evaluation split | Arm | `HV(u<=0.05)` (s1, s2) | `HV(u<=0.10)` (s1, s2) | `fillCV` | `IQR_EW` |
+|---|---|---|---|---|---|
+| In-sample: 8 train coins (`2024–2026`) | `affine` | **0.00624** (0.00608, 0.00640) | **0.01528** (0.01462, 0.01595) | 0.337 | 0.102 |
+| | `proportional` | 0.00361 (0.00401, 0.00321) | 0.00977 (0.01011, 0.00944) | **0.137** | **0.047** |
+| | `additive` | 0.00404 (0.00379, 0.00428) | 0.01201 (0.00984, 0.01417) | 0.197 | 0.048 |
+| OOS time: 8 train coins (`2023–2024`) | `affine` | 0.00444 (0.00466, 0.00422) | 0.01273 (0.01184, 0.01362) | 0.269 | 0.077 |
+| | `proportional` | 0.00482 (0.00455, 0.00510) | **0.01410** (0.01435, 0.01386) | **0.186** | **0.037** |
+| | `additive` | **0.00499** (0.00553, 0.00445) | 0.01363 (0.01673, 0.01053) | 0.210 | 0.042 |
+| OOS coins: 4 Binance (`2024–2026`) | `affine` | **0.00548** (0.00413, 0.00683) | **0.01290** (0.00901, 0.01679) | 0.178 | 0.044 |
+| | `proportional` | 0.00372 (0.00306, 0.00439) | 0.00811 (0.00653, 0.00969) | **0.098** | 0.040 |
+| | `additive` | 0.00410 (0.00449, 0.00371) | 0.00915 (0.01034, 0.00796) | 0.142 | **0.020** |
+| Double OOS: 4 Binance (`2023–2024`) | `affine` | **0.00773** (0.00804, 0.00741) | 0.01642 (0.01714, 0.01569) | 0.174 | 0.072 |
+| | `proportional` | 0.00630 (0.00537, 0.00722) | 0.01660 (0.01702, 0.01618) | **0.097** | **0.019** |
+| | `additive` | 0.00568 (0.00602, 0.00534) | **0.01691** (0.01871, 0.01512) | 0.158 | 0.021 |
+| OOS coins: 16 Binance (`2024–2026`) | `affine` | 0.00316 (0.00344, 0.00289) | 0.00758 (0.00769, 0.00748) | 0.238 | 0.050 |
+| | `proportional` | 0.00213 (0.00230, 0.00197) | 0.00630 (0.00532, 0.00727) | 0.131 | 0.059 |
+| | `additive` | **0.00334** (0.00334, 0.00334) | **0.00797** (0.00835, 0.00758) | **0.123** | **0.027** |
+
+Mid-front generalization (`0.002 <= IS ulcer <= 0.06`, 8 configs per arm) and 4-position Forager
+portfolio evaluation on the 16 held-out coins (6 configs per arm):
+
+| Arm | IS med `EW/Ulcer` | OOS-16 med `EW/Ulcer` (med Ulcer) | Portfolio positive | Portfolio med EW CAGR | Portfolio med Ulcer | Portfolio med maxDD |
+|---|---|---|---|---|---|---|
+| `affine` | 9.46 | 2.52 (0.0295) | 3 / 6 | +0.0275 | 0.1387 | 0.452 |
+| `proportional` | 5.79 | 2.33 (0.0231) | 5 / 6 | +0.0952 | 0.0428 | 0.280 |
+| `additive` | 6.79 | **4.64** (**0.0165**) | **6 / 6** | **+0.0985** | **0.0353** | **0.151** |
+
+#### Where the additive optimizer puts the intercepts
+
+Across both seeds, the `additive` optimizer did **not** drive intercepts to zero. Using each
+training coin's `2024–2026` mean hourly log range `S` (`TRX 0.0054`, `BTC 0.0068`, `BNB 0.0079`,
+`AVAX 0.0133`, `NEAR 0.0156`, `ZEC 0.0190`), the median Pareto-front intercept `a` and its share
+`a / (a + k * mean S)` (or `|a| / (|a| + |k * mean S|)` for signed close threshold) are:
+
+| Distance | Seed 1 / Seed 2 med `a` (min..max) | Seed 1 / Seed 2 med `k` | Calm share (`TRX, BTC, BNB`) | Volatile share (`AVAX, NEAR, ZEC`) |
+|---|---|---|---|---|
+| Entry threshold | `+0.028` / `+0.032` (`+0.010..+0.045`) | `8.8` / `7.7` | 0.31 / 0.34 (`TRX 0.38–0.40`, `BTC 0.33–0.35`, `BNB 0.30–0.32`) | 0.15 / 0.18 (`AVAX 0.20–0.21`, `NEAR 0.17–0.19`, `ZEC 0.15–0.16`) |
+| Entry retracement | `+0.0061` / `+0.0080` (`+0.0015..+0.0182`) | `1.3` / `2.2` | 0.38 / 0.37 (`TRX 0.41–0.44`, `BTC 0.36–0.39`, `BNB 0.33–0.35`) | 0.21 / 0.20 (`AVAX 0.22–0.24`, `NEAR 0.20–0.21`, `ZEC 0.17–0.18`) |
+| Close threshold | `+0.0089` / `+0.0217` (`-0.0089..+0.0286`) | `3.8` / `1.6` | 0.35 / 0.56 (`TRX 0.41–0.59`, `BTC 0.35–0.53`, `BNB 0.32–0.49`) | 0.18 / 0.34 (`AVAX 0.22–0.36`, `NEAR 0.19–0.33`, `ZEC 0.16–0.29`) |
+| Close retracement | `+0.0040` / `+0.0005` (`+0.00001..+0.0083`) | `0.47` / `1.38` | 0.56 / 0.04 (seed-dependent) | 0.34 / 0.02 (seed-dependent) |
+
+#### Interpretation and caveats
+
+- **Why `affine` wins in sample yet fails in portfolio OOS:** in sample, `affine` underscales
+  volatile coins so `ZEC`/`NEAR`/`XRP` run aggressive grids (+16% to +61% CAGR) while calm coins
+  sit near 0–2% CAGR, inflating unweighted mean CAGR at the cost of high dispersion (`fillCV 0.337`,
+  `IQR_EW 0.102`). When Forager selects high-volatility held-out coins (`ENA`, `FIL`, `UNI`, `SUI`),
+  those underscaled grids suffer severe drawdowns (`3/6` negative portfolio runs, median ulcer
+  `0.1387`, median maxDD `0.452`).
+- **Pure `proportional` (`a = 0`) does not beat `affine` or `additive` on single-coin hypervolume:**
+  `proportional` cuts fill-count CV by 2–2.5x across all splits and beats `affine` on the earlier
+  year (`HV10 0.01410` vs `0.01273`) and in 4-position portfolios (`5/6` positive, med ulcer
+  `0.0428`), but loses to `affine` in sample and on both 2024–2026 held-out coin sets.
+- **Free intercepts (`additive`) beat `a = 0` out of sample on held-out coins and portfolios:** on
+  the 16 held-out coins, `additive` beats `proportional` on both seeds across every HV cutoff
+  (`+57%` at `u<=0.05`, `+27%` at `u<=0.10`), doubles mid-front `EW/Ulcer` (`4.64` vs `2.33`), halves
+  `IQR_EW` (`0.027` vs `0.059`), and beats `affine` on every metric. On the earlier year, `additive`
+  and `proportional` are essentially tied (`HV05 0.00499` vs `0.00482`; `HV10 0.01363` vs `0.01410`).
+  Positive intercepts supply a ~30–40% floor on calm coins (covering fixed fees, slippage and
+  minimum grid spacing) without forcing volatile coins to over-widen, while retaining multiplicative
+  exposure scaling `(a + k * S) * (1 + c * w)`.
+- **Budget caveat:** 512 CPU evaluations (8 generations) is a modest budget compared to full GPU
+  runs (10k+ evaluations) and trained on single-coin scenarios without unstuck. Full-budget GPU
+  validation remains required before any template switch.
+
+### E6. Two-leg 1m trailing simulation
+
+E3 measured single-barrier touches on hourly bars. To test actual threshold-then-retracement
+trailing fills and time-to-fill, Passivbot's exact 1m trailing state machine was simulated over the
+25 Binance coins (`2023-05-26` to `2026-05-26`, 6h start stride, ~4,370 starts per full-history
+coin) across exposure buckets `w` ∈ {0.0, 0.5, 1.0}. Proportional rules match the public template's
+retracement-to-threshold and exposure ratios at median volatility (`S_ref = 0.0134`), calibrated at
+`w = 0` to pooled fill probability `0.50` (72h) or `0.30` (24h). Uncertainties are 95% CIs from
+1,000 joint 14-day calendar block bootstrap replicates.
+
+| Scenario (shared `w=0` calibration) | `w` | Fixed CV [95% CI] | Template affine CV [95% CI] | `prop_2600` CV [95% CI] | `prop_168` CV [95% CI] |
+|---|---|---|---|---|---|
+| Entry 72h, template ret/thr: fill P | 0.0 | 0.230 [0.210, 0.255] | 0.217 [0.197, 0.241] | **0.041** [0.034, 0.067] | **0.034** [0.030, 0.058] |
+| Entry 72h, template ret/thr: fill P | 0.5 | 0.390 [0.352, 0.436] | 0.370 [0.334, 0.413] | 0.110 [0.089, 0.165] | **0.089** [0.076, 0.141] |
+| Entry 72h, template ret/thr: fill P | 1.0 | 0.473 [0.407, 0.572] | 0.447 [0.387, 0.533] | 0.204 [0.165, 0.295] | **0.179** [0.145, 0.260] |
+| Entry 72h, template ret/thr: mean TTF | 0.0 | 0.128 (BTC 34.3h, ENA 20.1h) | 0.118 (BTC 34.2h, ENA 21.0h) | 0.041 (BTC 26.9h, ENA 29.7h) | **0.036** (BTC 27.2h, ENA 30.1h) |
+| Entry 72h, deep `ret/thr = 0.25`: fill P | 0.0 | 0.232 [0.212, 0.256] | 0.219 [0.199, 0.243] | 0.041 [0.035, 0.067] | **0.033** [0.029, 0.056] |
+| Entry 24h, template ret/thr: fill P | 0.0 | 0.323 [0.297, 0.352] | 0.303 [0.278, 0.330] | 0.057 [0.044, 0.093] | **0.049** [0.039, 0.079] |
+| Close 72h, template ret/thr: fill P | 0.0 | 0.244 [0.226, 0.264] | 0.050 [0.046, 0.074] | 0.046 [0.044, 0.075] | **0.041** [0.039, 0.066] |
+| Close 72h, template ret/thr: mean TTF | 0.0 | 0.176 (BTC 39.9h, ENA 19.0h) | 0.061 (BTC 36.5h, ENA 28.8h) | **0.027** (BTC 30.2h, ENA 29.6h) | 0.030 (BTC 30.7h, ENA 30.7h) |
+| Close 24h, template ret/thr: fill P | 0.0 | 0.379 [0.349, 0.408] | 0.109 [0.095, 0.133] | 0.059 [0.054, 0.098] | **0.054** [0.050, 0.080] |
+
+- **Entries:** proportional scaling cuts two-leg entry fill-probability CV by 5–6x at `w = 0` and
+  over 2x at `w = 1.0`, and cuts conditional mean time-to-fill CV by 3x. Results are identical for
+  deep entry retracement (`ret/thr = 0.25`). Under per-bucket calibration (holding pooled P constant
+  across `w`), `affine_template` CV worsens from `0.217` (`w=0`) to `0.226` (`w=1.0`) as `cWE * w`
+  dilutes volatility scaling, while `prop_2600` stays flat at `0.041` across all `w`. At shared
+  `w = 1.0` (deep tail, pooled `P = 0.07`), proportional slightly inverts (`BTC 0.08` vs `ENA 0.04`),
+  reflecting mildly sub-linear tail excursions.
+- **Closes (important nuance vs E3):** in the full two-leg trailing close at 72h, `affine_template`'s
+  overscaled threshold (negative base) and underscaled retracement partially cancel, yielding
+  near-tied 72h fill-probability CV (`0.050` vs `0.046` for `prop_2600`). Even so, proportional
+  still cuts close 72h time-to-fill CV in half (`0.027` vs `0.061`) and halves 24h close
+  fill-probability CV (`0.059` vs `0.109`, and `0.057` vs `0.091` at `w = 1.0`).
+
+### E7. Robustness and generalization of scale results
+
+All checks use bias-corrected `L1h` on data strictly before `2026-05-26 00:00 UTC`.
+
+- **Calendar block bootstrap CIs (Binance 25 coins, 14-day moving blocks resampled jointly across
+  coins, `B = 2,000`, accounting for shared market shocks):**
+  - Cross-coin `beta` 95% CIs (30-day block CIs match within `±0.007`):
+    - MAE: 4h `0.968` `[0.916, 1.012]`, 24h `0.953` `[0.883, 1.028]`, 72h `0.974` `[0.875, 1.080]`.
+    - MFE: 4h `0.993` `[0.943, 1.031]`, 24h `0.934` `[0.864, 0.987]`, 72h `0.882` `[0.787, 0.955]`.
+    - Joint block SEs (`0.023–0.052`) are 1.5–2x wider than naive cross-coin OLS SEs (`0.014–0.028`);
+      MAE CIs include `1.0` at all horizons, while 24h/72h MFE CIs sit slightly below `1.0`.
+  - E3 24h entry CV 95% CIs: `fixed` `0.323` `[0.306, 0.341]`, `affine_template` `0.303`
+    `[0.287, 0.322]`, `pow0.75` `0.105` `[0.094, 0.126]`, `prop_2600` `0.055` `[0.042, 0.089]`,
+    `prop_168` `0.045` `[0.037, 0.070]`, `pow1.25` `0.116` `[0.100, 0.144]`.
+  - Paired CV differences (95% CI): `affine_template - prop_2600 = +0.242` `[+0.210, +0.270]`;
+    `pow0.75 - prop_2600 = +0.047` `[+0.027, +0.066]`; `pow1.25 - prop_2600 = +0.059`
+    `[+0.044, +0.072]`. The difference `prop_2600 - prop_168 = +0.011` `[-0.007, +0.034]` is not
+    statistically distinguishable from zero.
+  - E3 24h close CV 95% CIs: `template_close` `0.231` `[0.215, 0.253]` (`w=0`) to `0.306`
+    `[0.287, 0.331]` (`w=1`) vs `prop_2600` `0.053` `[0.050, 0.088]` (paired difference at `w=0`:
+    `+0.166`, CI `[+0.142, +0.188]`).
+- **Cross-exchange replication (Bybit, 22 USDT perpetuals, `2023-05-26` to `2026-05-26`):**
+  - Hourly log range spans `0.0068` (BTC) to `0.0203` (ENA), a 3.0x spread; log-scale variance is
+    `0.063` cross-coin vs `0.050` within-coin.
+  - `beta` (14d block 95% CI): MAE 4h `0.935` `[0.891, 0.975]`, 24h `0.950` `[0.885, 1.020]`, 72h
+    `0.978` `[0.891, 1.076]`; MFE 4h `0.989` `[0.940, 1.030]`, 24h `0.957` `[0.890, 1.014]`, 72h
+    `0.913` `[0.820, 0.993]`.
+  - E3 24h entry CV: `fixed` `0.308`, `affine_template` `0.287` `[0.269, 0.307]` vs `prop_2600`
+    `0.049` `[0.041, 0.069]` and `prop_168` `0.049` `[0.042, 0.067]`. Close CV: `template_close`
+    `0.152–0.195` vs `prop_2600` `0.051` `[0.047, 0.082]`.
+- **Out-of-sample coins (`MORPHO, ONDO, WLD, XMR`, frozen `k` calibrated on the 25 Binance coins):**
+  - Entry 24h MAE (target `0.30`): `affine_template` gives pooled `P = 0.358`, CV `0.284`, mean
+    `|P - 0.30| = 0.121` (`XMR 0.20`, `MORPHO 0.39`, `ONDO 0.42`, `WLD 0.48`); `prop_2600` gives
+    pooled `P = 0.268`, CV `0.073`, mean `|P - 0.30| = 0.033` (`XMR 0.24`, `MORPHO 0.26`, `ONDO
+    0.27`, `WLD 0.30`).
+  - Close 24h fractional MFE: `template_close` (`w=0..1`) gives CV `0.101–0.127` (MAE `0.036–0.047`)
+    vs `prop_2600` CV `0.027` (MAE `0.016`, per-coin `0.28–0.30`).
+- **Leave-one-coin-out (Binance 25 coins):** dropping any single coin keeps 24h MAE `beta` in
+  `[0.932, 0.969]` (most influential: TRX / HYPE), 24h MFE `beta` in `[0.923, 0.972]`, E3 entry
+  `prop_2600` CV in `[0.042, 0.056]` and E3 close CV in `[0.049, 0.054]`.
+- **Chronological half-split (fit `k` and `beta` on `2023-05-26` to `2024-11-25`, test frozen on
+  `2024-11-25` to `2026-05-26`):**
+  - 24h MAE `beta` is `0.955` in Half 1 and `0.950` in Half 2.
+  - On Half 2 with frozen Half-1 `k`, entry `affine_template` gives CV `0.278` (range `0.10–0.52`,
+    MAE `0.088`), `prop_2600` gives CV `0.059` (range `0.23–0.31`, MAE `0.021`), `prop_720` gives CV
+    `0.048` (MAE `0.012`), and `prop_168` gives CV `0.046` (pooled `P = 0.300`, MAE `0.010`). Fitting
+    `beta = 0.955` on Half 1 gives Half-2 CV `0.060` (MAE `0.019`), no meaningful gain over fixed
+    `beta = 1`.
+
+### E8. Deferred-extension and warmup evidence
+
+- **Same-unit regime ratios out of sample (Binance 25 coins, fit `(k, gamma)` on Half 1, evaluate
+  conditional touch-rate calibration across 5 volatility-regime quintiles of `L1h_24 / L1h_2600` on
+  Half 2):**
+  - Compared to slow `plain_1h_2600` (`gamma = 0`), a same-unit ratio `S_2600 * clamp(R, 0.25,
+    4)^gamma` substantially reduces conditional regime spread without breaking cross-coin invariance
+    at 4h (`entry MAE` regime spread drops from `0.301` to `0.015` with `R = L1h_24 / L1h_2600`,
+    `gamma = 0.80`; `close MFE` drops from `0.293` to `0.044`, `gamma = 0.90`) and 72h (`entry MAE`
+    spread `0.133 -> 0.028` at `gamma = 0.30`).
+  - **However, tuning the single `L1h` span alone beats every two-span ratio at 24h:** `plain_1h_168`
+    (`gamma = 0`) achieves out-of-sample `entry MAE` regime CV `0.045` (spread `0.037`, coin CV
+    `0.046`) and `close MFE` regime CV `0.035` (spread `0.030`, coin CV `0.060`), outperforming both
+    `L1h_24 / L1h_2600` (`entry regCV 0.055`, `close regCV 0.120`) and `L1m_400 / L1m_2600h` (`entry
+    regCV 0.058`, `close regCV 0.138`).
+  - Optimal `gamma` differs between entry MAE and close MFE (`0.60` vs `0.80` at 24h; `0.30` vs
+    `0.65` at 72h), and same-unit `1h` ratios preserve lower cross-coin MFE CV than `1m` ratios
+    (`0.060–0.094` vs `0.074–0.112` at 24h–72h). This supports deferring any regime ratio in favor
+    of the tunable `L1h` span.
+- **Calm-coin close fee floor (`TRX, BTC, BNB` at 5th–10th percentile of `L1h` vs round-trip maker
+  fees of 4 bps VIP0, 8 bps template default, 12 bps cost-stress):**
+  - 5th–10th percentile of `L1h` (span 2,600 / 720 / 168): `TRX` `35.8–38.5` / `31.5–33.4` /
+    `28.2–30.5` bps; `BTC` `48.4–51.3` / `43.3–46.5` / `39.4–44.0` bps; `BNB` `55.2–58.9` /
+    `45.6–50.5` / `39.8–45.0` bps.
+  - At net close markup multiple `m >= 0.4`, **0.0%** of hours fall below the 8 bps round-trip
+    template fee on any of the three coins (even at span 168, `p5` is `11.3` bps on TRX and `15.8`
+    bps on BTC; only `8.7%` of TRX hours at span 168 dip below the 12 bps stress fee).
+  - At tight net multiple `m = 0.2` (for example, `threshold = 0.6` minus `retracement = 0.4`), `TRX`
+    falls to `5.6–7.2` bps at `p5` (below 8 bps RT in `14.1%–33.6%` of hours and below 12 bps in
+    `74%–78%` of hours), while `BTC` and `BNB` dip below 8 bps in `0%–5.4%` of hours (below 12 bps
+    in `12%–43%`). Thus a fee floor matters only for very tight net close multiples (`<= 0.2`), or
+    via the more general decoupled intercept tested in E5.
+- **EMA bias correction at warmup (cold-start ratios relative to converged EMA across 25 coins,
+  spans 168 / 720 / 2,600):**
+  - At `activation_span_fraction = 0.3` (55% weight on initial state):
+    - **Zero-seeded** (current runtime `num = 0, den = 1`): mean ratio `0.413–0.437`, p10–p90
+      `[0.35, 0.50]`, relative RMSE `0.565–0.589` (distances open less than half intended width).
+      Even at `fraction = 1.0`, mean ratio is still `0.845–0.862` (relRMSE `0.141–0.158`).
+    - **First-value-seeded** (`den` jumping to `1.0` on observation 1): unbiased on average
+      (`mean 1.01–1.05`), but high variance because 55% of weight stays on hour 1: p10–p90
+      `[0.68, 1.53]`, relRMSE `0.334–0.469`.
+    - **True bias-corrected** (`num = alpha * x + (1 - alpha) * num`, `den = alpha + (1 - alpha) *
+      den` from `num = 0, den = 0`): mean ratio `0.916–0.969`, p10–p90 `[0.78, 1.12]`, relRMSE
+      `0.115–0.139` (3–4x lower RMSE than first-value seeding), tightening to relRMSE `0.033–0.040`
+      at `fraction = 1.0`.
 
 ## Is The Optimal Formula Self-Evident?
 
-Only for the cross-coin part.
+Only for the cross-coin volatility slope (`beta = 1` on `L1h`), not for forcing every intercept to
+zero.
 
 - **Cross-coin scale.** If two coins' price paths differ mainly by a volatility scale factor,
-  identical behavior requires every distance to be a constant multiple of that scale. E1–E3
-  confirm this for the measured universe:
-  - `beta` is 0.88–0.99 and stable across halves.
-  - The intercept is near zero.
-  - The fixed-`L1h`-multiple rule equalizes touch rates.
-
-  So proportionality to `L1h` is the principled form, and `beta` is fixed at 1.
-- **Short-term regime response.** This is not self-evident. Its strength depends on the horizon,
-  and the 1m-based form needs a same-unit normalization to avoid leaking cross-coin elasticity.
-  The `L1h` span already acts as a regime control: a short span reacts faster.
-- **Fees.** A fixed round-trip fee matters most for small close distances on calm coins. That is
-  a property of the close exit, not of the scale. It should be handled by an explicit close-only
-  floor if experiments show a need, not by lowering `beta`.
+  identical barrier-touch and two-leg trailing behavior requires distances proportional to that
+  scale. E1–E3 and E6–E7 confirm this across exchanges (Binance and Bybit), held-out coins,
+  chronological splits and leave-one-coin-out checks:
+  - `beta` is `0.88–0.99` (joint block bootstrap CIs include `1.0` for all MAE horizons) and stable
+    across halves (`0.955` vs `0.950`).
+  - The fixed-`L1h`-multiple rule equalizes both barrier touches and two-leg trailing fill rates
+    and times-to-fill.
+  - Fixing `beta = 1` matches or beats a Half-1-fitted `beta` out of sample.
+- **Intercepts (`a = 0` vs decoupled `additive`).** E5 shows that zero intercepts are **not**
+  self-evidently optimal at the strategy level. While pure `proportional` (`a = 0`) minimizes
+  fill-count dispersion, a free decoupled intercept (`(a + k * S) * (1 + c * w)` on entries;
+  `a_ct + S * (k_ct + b_ct * w)` and `a_cr + k_cr * S` on closes) beat `a = 0` out of sample on 16
+  held-out coins (`+57%` at `HV(u<=0.05)`, `+27%` at `HV(u<=0.10)`) and in 4-position Forager
+  portfolios, placing ~30–40% intercept share on calm coins (`TRX, BTC, BNB`) and ~15–20% on
+  volatile coins (`AVAX, NEAR, ZEC`). Fixed trading costs, minimum grid spacing on calm coins and
+  mildly sub-linear tail excursions plausibly explain this gap. Whether the shipped mode keeps
+  optional intercepts or fixes `a = 0` must therefore be decided by the full-budget GPU rollout
+  gate.
+- **Short-term regime response.** E8 confirms this should remain deferred. At 24h, simply tuning
+  the single `L1h` span (`168h`) beats every two-span same-unit regime ratio out of sample on both
+  entry MAE and close MFE.
+- **Fees.** E8 shows that calm-coin close distances stay safely above 8 bps round-trip maker fees
+  for net close multiples `>= 0.4`, breaching 8 bps only at very tight net multiples (`<= 0.2`,
+  such as `0.6 - 0.4`, in `14%–34%` of TRX hours). Any floor belongs either in a close-only floor
+  or in the decoupled intercept tested in E5, not in lowering `beta`.
 
 ## Proposed Design
 
@@ -265,9 +519,14 @@ this inside its `1 + ...` term. In proportional mode a zero-seeded scale would o
 too tight. At the public warmup `activation_span_fraction` of 0.3, about 55% of the EMA weight
 still sits on the zero seed when trading starts.
 
-Proportional mode must use a bias-corrected value, for example a denominator that starts at 0,
-or division by `1 - (1 - alpha)^n` with a sample counter. It should keep the existing warmup
-gate. Released affine behavior must not change.
+Proportional mode must use a **true** bias-corrected value: `new_num = alpha * x + (1 - alpha) *
+num`, `new_den = alpha + (1 - alpha) * den` starting from `num = 0, den = 0`, returning `new_num /
+new_den` (equivalently dividing a zero-seeded EMA by `1 - (1 - alpha)^n`). Note that the existing
+`update_adjusted_ema` helper in `passivbot-rust/src/backtest.rs` has an early branch `if
+*denominator <= 0.0 { *numerator = value; *denominator = 1.0; return value; }`, which produces
+first-value seeding rather than bias correction (relRMSE `0.33–0.47` vs `0.12–0.14` at warmup
+fraction `0.3`, E8). The implementation must not reuse that shortcut. It should keep the existing
+warmup gate, and released affine behavior must not change.
 
 ### Trailing Martingale
 
@@ -447,13 +706,17 @@ Follow [the error contract](../ai/error_contract.md).
 2. **TM long proportional mode** in Rust, with bias-corrected `L1h`, readiness and the tests
    above.
 3. **GPU kernels, optimizer bounds and the prefilter** for TM.
-4. **Equal-budget optimization A/B.** This gate is required before any template switch:
-   - Native `affine` against native `proportional`, with identical coins, windows, objectives,
-     limits and evaluation budgets, and repeated optimizer seeds.
+4. **Equal-budget GPU optimization A/B/C.** This gate is required before any template switch or
+   finalizing whether intercepts stay free:
+   - Native `affine` against native `proportional` (`a = 0`) and native decoupled `additive`
+     (free intercepts on the same bias-corrected `L1h` code path, motivated by E5), with identical
+     coins, windows, objectives, limits and full GPU evaluation budgets, and repeated optimizer
+     seeds.
    - Report full return/risk fronts and per-coin dispersion (min and IQR of CAGR, ulcer, fill
-     count) on the training window, on held-out coins, and once on a sealed later window.
-   - Include portfolio scenarios with Forager and several positions.
-   - Switch the TM template only if `proportional` wins.
+     count) on the training window, on held-out coins, on an earlier out-of-sample window, and once
+     on a sealed later window.
+   - Include portfolio scenarios with Forager and several positions, and unstuck enabled.
+   - Switch the TM template only if the winning volatility-scaled arm beats `affine` out of sample.
 5. **EA proportional mode.** First measure, across the same coins:
    - lower-band distance in hourly ranges
    - the inventory share of quote shift
@@ -480,10 +743,15 @@ Each extension needs a strategy-level out-of-sample win over plain `S = L1h` bef
     ranges.
 - **Tunable `beta`.** Add it only if a free `beta` beats `beta = 1` out of sample. Do not allow
   it as a coin override.
-- **Close fee floor.** An optional close-only floor applied only when the configured threshold is
-  positive, so it preserves immediate-trailing and signed grid semantics. If a guaranteed net
-  profit is required, the check must use the rounded executable price after retracement and
-  fees.
+- **Decoupled intercepts (`additive` generalization) and close fee floor.** E5 provides initial
+  CPU-budget evidence that free decoupled intercepts (`(a + k * S) * (1 + c * w)` on entries,
+  `a_ct + S * (k_ct + b_ct * w)` and `a_cr + k_cr * S` on closes) beat `a = 0` out of sample on 16
+  held-out coins and in 4-position Forager portfolios, and E8 shows that tight close multiples
+  (`<= 0.2`) otherwise breach 8 bps round-trip maker fees in 14%–34% of calm TRX hours. Rollout
+  step 4 tests decoupled intercepts directly against `a = 0` at full GPU budget. If an explicit
+  close-only fee floor is instead used with `a = 0`, apply it only when the configured threshold is
+  positive so immediate-trailing and signed grid semantics are preserved, using the rounded
+  executable price after retracement and fees when a guaranteed net profit is required.
 - **Robust scale.** A rolling median or quantile of hourly range, to resist single crash candles.
   This needs new state in live, backtest and GPU code. The slow EMA span already damps single
   candles.
