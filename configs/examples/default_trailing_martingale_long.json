@@ -102,7 +102,10 @@
                 "base_duration_minutes": 4.2367604,
                 "max_duration_minutes": 360.0,
                 "min_duration_minutes": 1.0,
-                "weights_minutes": {"adverse_directionality": 10.345851, "exposure_ratio": 14.078595}
+                "weights_minutes": {
+                    "adverse_directionality": 10.345851,
+                    "exposure_ratio": 14.078595
+                }
             },
             "forager": {
                 "always_include": [],
@@ -151,12 +154,12 @@
                     "close": {
                         "qty_fraction": 0.96744324,
                         "retracement_base_fraction": 0.0057398883,
-                        "retracement_log_range_1h_coefficient": 21.225923,
-                        "retracement_log_range_1m_coefficient": 56.269795,
+                        "retracement_log_range_1h_slope": 0.1218344270844009,
+                        "retracement_log_range_1m_slope": 0.3229823379638985,
                         "threshold_base_fraction": -0.0023059504,
-                        "threshold_exposure_ratio_coefficient": -0.00059250011,
-                        "threshold_log_range_1h_coefficient": 0.48374635,
-                        "threshold_log_range_1m_coefficient": 4.8845369
+                        "threshold_exposure_ratio_slope": -0.00059250011,
+                        "threshold_log_range_1h_slope": 0.48374635,
+                        "threshold_log_range_1m_slope": 4.8845369
                     },
                     "entry": {
                         "ema_gate_mode": "all",
@@ -166,13 +169,13 @@
                         "initial_qty_fraction": 0.0081143155,
                         "reentry_qty_multiplier": 1.0673422,
                         "retracement_base_fraction": 0.00087551751,
-                        "retracement_exposure_ratio_coefficient": 0.32397689,
-                        "retracement_log_range_1h_coefficient": 23.252683,
-                        "retracement_log_range_1m_coefficient": 33.653735,
+                        "retracement_exposure_ratio_slope": 0.0002836474400303439,
+                        "retracement_log_range_1h_slope": 0.02035813112097933,
+                        "retracement_log_range_1m_slope": 0.02946443426939985,
                         "threshold_base_fraction": 0.037889696,
-                        "threshold_exposure_ratio_coefficient": 2.1248844,
-                        "threshold_log_range_1h_coefficient": 5.2149163,
-                        "threshold_log_range_1m_coefficient": 18.159537
+                        "threshold_exposure_ratio_slope": 0.0805112239511424,
+                        "threshold_log_range_1h_slope": 0.1975915932724448,
+                        "threshold_log_range_1m_slope": 0.688059336430752
                     },
                     "log_range_ema_span_1h_candles": 954.84237,
                     "log_range_ema_span_minutes": 543.84367
@@ -232,7 +235,10 @@
             "hedge_mode": false,
             "risk": {
                 "hsl": {"scope": "coin"},
-                "loss_realization": {"loss_gate": {"enabled": false}, "memory_ema_span_minutes": 85511.137}
+                "loss_realization": {
+                    "loss_gate": {"enabled": false},
+                    "memory_ema_span_minutes": 85511.137
+                }
             },
             "strategy_kind": "trailing_martingale",
             "warmup": {"activation_span_fraction": 0.3, "max_minutes": null}
@@ -287,7 +293,11 @@
             "fills_recent_overlap_minutes": 10.0,
             "max_abs_fee_fraction": 0.001
         },
-        "modes": {"disapproved_position": "graceful_stop", "long": null, "short": null},
+        "modes": {
+            "disapproved_position": "graceful_stop",
+            "long": null,
+            "short": null
+        },
         "recovery": {
             "exchange_symbol_unavailable_cooldown_hours": 6.0,
             "max_n_restarts_per_day": 10
@@ -337,7 +347,10 @@
                 "entry_cooldown": {
                     "base_duration_minutes": [1.0, 60.0],
                     "min_duration_minutes": [1.0, 1.0],
-                    "weights_minutes": {"adverse_directionality": [1.0, 100.0], "exposure_ratio": [1.0, 100.0]}
+                    "weights_minutes": {
+                        "adverse_directionality": [1.0, 100.0],
+                        "exposure_ratio": [1.0, 100.0]
+                    }
                 },
                 "forager": {
                     "log_range_ema_span_minutes": [10.0, 3000.0],
@@ -375,12 +388,12 @@
                         "close": {
                             "qty_fraction": [0.05, 1.0],
                             "retracement_base_fraction": [0.0001, 0.01],
-                            "retracement_log_range_1h_coefficient": [0.01, 100.0],
-                            "retracement_log_range_1m_coefficient": [0.01, 100.0],
+                            "retracement_log_range_1h_slope": [1e-06, 1.0],
+                            "retracement_log_range_1m_slope": [1e-06, 1.0],
                             "threshold_base_fraction": [-0.03, 0.03],
-                            "threshold_exposure_ratio_coefficient": [-0.1, 0.0],
-                            "threshold_log_range_1h_coefficient": [0.01, 10.0],
-                            "threshold_log_range_1m_coefficient": [0.01, 25.0]
+                            "threshold_exposure_ratio_slope": [-0.1, 0.0],
+                            "threshold_log_range_1h_slope": [0.01, 10.0],
+                            "threshold_log_range_1m_slope": [0.01, 25.0]
                         },
                         "entry": {
                             "ema_span_0_minutes": [10.0, 3000.0],
@@ -389,13 +402,13 @@
                             "initial_qty_fraction": [0.005, 0.05],
                             "reentry_qty_multiplier": [0.1, 1.7],
                             "retracement_base_fraction": [0.0001, 0.02],
-                            "retracement_exposure_ratio_coefficient": [0.0, 5.0],
-                            "retracement_log_range_1h_coefficient": [0.01, 100.0],
-                            "retracement_log_range_1m_coefficient": [0.01, 100.0],
+                            "retracement_exposure_ratio_slope": [0.0, 0.1],
+                            "retracement_log_range_1h_slope": [1e-06, 2.0],
+                            "retracement_log_range_1m_slope": [1e-06, 2.0],
                             "threshold_base_fraction": [0.001, 0.05],
-                            "threshold_exposure_ratio_coefficient": [0.0, 5.0],
-                            "threshold_log_range_1h_coefficient": [0.01, 100.0],
-                            "threshold_log_range_1m_coefficient": [0.01, 100.0]
+                            "threshold_exposure_ratio_slope": [0.0, 0.25],
+                            "threshold_log_range_1h_slope": [1e-05, 5.0],
+                            "threshold_log_range_1m_slope": [1e-05, 5.0]
                         },
                         "log_range_ema_span_1h_candles": [10.0, 3000.0],
                         "log_range_ema_span_minutes": [10.0, 3000.0]
@@ -403,7 +416,9 @@
                 }
             },
             "portfolio": {
-                "risk": {"loss_realization": {"memory_ema_span_minutes": [10080.0, 129600.0]}}
+                "risk": {
+                    "loss_realization": {"memory_ema_span_minutes": [10080.0, 129600.0]}
+                }
             }
         },
         "compress_results_file": true,
@@ -414,7 +429,11 @@
             "batch_size": null,
             "checkpoint_interval_seconds": 5.0,
             "max_dispatch_candidate_bars": null,
-            "screening": {"min_survivors": 64, "scenarios": [], "survival_fraction": 0.1},
+            "screening": {
+                "min_survivors": 64,
+                "scenarios": [],
+                "survival_fraction": 0.1
+            },
             "search_cohort_size": null,
             "tuning_mode": "conservative"
         },
@@ -459,7 +478,9 @@
             "algorithm": "auto",
             "algorithms": {
                 "nsga2": {},
-                "nsga3": {"ref_dirs": {"method": "das_dennis", "n_partitions": "auto"}}
+                "nsga3": {
+                    "ref_dirs": {"method": "das_dennis", "n_partitions": "auto"}
+                }
             },
             "shared": {
                 "crossover_distribution_index": 20.0,

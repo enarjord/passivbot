@@ -155,9 +155,9 @@
                     "ema_span_1_minutes": 191.0,
                     "entry_qty_exposure_coefficient": 3.42,
                     "inventory_offset_exposure_coefficient": 0.258,
-                    "offset_fraction": 0.0195,
-                    "offset_log_range_1h_coefficient": 52.0,
-                    "offset_log_range_1m_coefficient": 7.5,
+                    "offset_base_fraction": 0.0195,
+                    "offset_log_range_1h_slope": 1.014,
+                    "offset_log_range_1m_slope": 0.14625,
                     "offset_log_range_ema_span_1h_candles": 3452.0,
                     "offset_log_range_ema_span_minutes": 1288.0
                 }
@@ -276,7 +276,11 @@
             "fills_recent_overlap_minutes": 10.0,
             "max_abs_fee_fraction": 0.001
         },
-        "modes": {"disapproved_position": "graceful_stop", "long": null, "short": null},
+        "modes": {
+            "disapproved_position": "graceful_stop",
+            "long": null,
+            "short": null
+        },
         "recovery": {
             "exchange_symbol_unavailable_cooldown_hours": 6.0,
             "max_n_restarts_per_day": 10
@@ -354,9 +358,9 @@
                         "ema_span_1_minutes": [60.0, 2400.0, 1.0],
                         "entry_qty_exposure_coefficient": [0.0, 4.0, 0.02],
                         "inventory_offset_exposure_coefficient": [0.0, 0.4, 0.001],
-                        "offset_fraction": [0.001, 0.04, 0.00025],
-                        "offset_log_range_1h_coefficient": [0.0, 120.0, 0.5],
-                        "offset_log_range_1m_coefficient": [0.0, 120.0, 0.5],
+                        "offset_base_fraction": [0.001, 0.04, 0.00025],
+                        "offset_log_range_1h_slope": [0.0, 4.8],
+                        "offset_log_range_1m_slope": [0.0, 4.8],
                         "offset_log_range_ema_span_1h_candles": [24.0, 3600.0, 1.0],
                         "offset_log_range_ema_span_minutes": [30.0, 4320.0, 1.0]
                     }
@@ -379,7 +383,11 @@
             "batch_size": null,
             "checkpoint_interval_seconds": 5.0,
             "max_dispatch_candidate_bars": null,
-            "screening": {"min_survivors": 64, "scenarios": [], "survival_fraction": 0.1},
+            "screening": {
+                "min_survivors": 64,
+                "scenarios": [],
+                "survival_fraction": 0.1
+            },
             "search_cohort_size": null,
             "tuning_mode": "conservative"
         },
@@ -452,7 +460,9 @@
             "algorithm": "auto",
             "algorithms": {
                 "nsga2": {},
-                "nsga3": {"ref_dirs": {"method": "das_dennis", "n_partitions": "auto"}}
+                "nsga3": {
+                    "ref_dirs": {"method": "das_dennis", "n_partitions": "auto"}
+                }
             },
             "shared": {
                 "crossover_distribution_index": 20.0,

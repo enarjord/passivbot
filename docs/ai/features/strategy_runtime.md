@@ -8,9 +8,11 @@ paths are rejected. Optimizer IDs flatten the canonical field owner, including T
 owns its frozen source vocabulary independently of current Rust names and reports path changes
 across all authored layers. Normal loading accepts one public spelling.
 
-Candle-range inputs use `log_range`: the indicator is the EMA of `ln(high / low)`, not a return
-standard deviation. Strategy sensitivities use `_coefficient`; forager
-`score_weights.log_range` remains a relative ranking weight.
+Candle-range inputs use `log_range`: the indicator is the true bias-corrected EMA (`num / den` from
+`0 / 0`) of `ln(high / low)`, not a return standard deviation. Additive distance sensitivities use
+`_slope` (while EMA Anchor `entry_qty_exposure_coefficient` and
+`inventory_offset_exposure_coefficient` keep `_coefficient`); forager `score_weights.log_range`
+remains a relative ranking weight.
 
 Fraction denominators are declared in the generated configuration reference. In particular,
 Trailing Martingale `close.qty_fraction` uses a budget-derived full-position quantity at the
@@ -268,10 +270,18 @@ horizons to candle counts for kernels that consume them; decoded Metal fields us
 `entry_ema_span_0_candles` / `entry_ema_span_1_candles` or `ema_span_0_candles` /
 `ema_span_1_candles` accordingly, preserving the parameter-column positions.
 
-Entries and closes use threshold/retracement fields.
+Entries and closes use threshold/retracement fields with one additive volatility-scaling formula:
+`distance = base + max(0, s1h * L1h + s1m * L1m + sWE * w)` for TM entry threshold, TM entry
+retracement, TM close retracement (no exposure term), and EMA Anchor offset (no exposure term).
+TM close threshold remains additive, signed, and unclamped (`base + sWE * w + s1m * L1m + s1h * L1h`).
 
-- `retracement_base_fraction <= 0.0`: trailing disabled, use passive recursive limit-order behavior.
-- `retracement_base_fraction > 0.0`: threshold is the required excursion, retracement is the confirmation move.
+- Effective retracement `<= 0.0`: trailing disabled, use passive recursive limit-order behavior.
+- Effective retracement `> 0.0` (including `retracement_base_fraction == 0.0` with a positive slope):
+  threshold is the required excursion, retracement is the confirmation move.
+- When a volatility-dependent distance (`base <= 0.0` with an active positive log-range slope)
+  collapses to `<= 0.0` on a genuinely flat series, defer only the affected ordinary order intent
+  with `StrategyInputUnavailable` (protective and risk paths continue unchanged, backtests record
+  the deferral without aborting, and orders resume on the next positive range).
 - Trailing extrema reset after any fill for the same coin+pside.
 - Passivbot tracks trailing state itself from candle inputs; exchange-native trailing order types are not part of the core contract.
 
@@ -283,8 +293,10 @@ panic, and independent risk reducers continue when their own inputs are complete
 Rust ideal set remains authoritative: reconciliation cancels resting orders absent from that set
 and never preserves them merely because trailing reconstruction is pending.
 
-Entry thresholds and retracements are multiplicative distances. Positive log-range or wallet
-exposure weights widen them.
+Entry thresholds and retracements are additive distances (`base + max(0, ...)`). Positive log-range
+or wallet exposure slopes widen them independently of the base fraction. EMA Anchor Forager
+readiness and one-way arbitration use the effective additive offset rather than `offset_base_fraction`
+alone.
 
 `bot.<side>.strategy.trailing_martingale.entry.ema_gate_mode` controls which entry orders are
 capped/floored by the EMA entry band:
@@ -303,7 +315,7 @@ band distance even when `ema_gate_mode = "disabled"`. Candles and EMA bands are 
 for that tie-break, and missing EMA inputs must fail loudly.
 
 Close thresholds are additive so they can intentionally cross through break-even or negative markup
-as wallet exposure rises. Close retracement is scaled by log-range coefficients and intentionally has no
+as wallet exposure rises. Close retracement is scaled additively by log-range slopes and intentionally has no
 wallet-exposure modifier.
 
 TM grid and trailing re-entry/close distance targets use a fused base-plus-distance expression.
@@ -445,7 +457,7 @@ Close orders are computed recursively when the close threshold depends on wallet
 4. Recompute wallet-exposure ratio.
 5. Repeat until the position is exhausted or the ladder is complete.
 
-If `close.retracement_base_fraction <= 0.0` and `close.threshold_exposure_ratio_coefficient == 0.0`, recursive closes all
+If effective `close` retracement `<= 0.0` and `close.threshold_exposure_ratio_slope == 0.0`, recursive closes all
 have the same price. Rust intentionally emits one full-position close in that case; `close.qty_fraction`
 is effectively moot because multiple same-price slices would be redundant.
 

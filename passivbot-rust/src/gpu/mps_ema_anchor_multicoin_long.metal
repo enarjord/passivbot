@@ -31,6 +31,10 @@ constant int FUSED_SCALAR_COLS = 67;
 
 // PASSIVBOT_MULTICOIN_COMMON
 
+inline float calc_ea_effective_offset(float base, float s1h, float s1m, float vol1h, float vol1m) {
+    return base + fmax(0.0f, vol1h * s1h + vol1m * s1m);
+}
+
 inline float finalized_reducer_qty_with_ordinary(
     float psize, float ordinary_qty, float ordinary_price,
     float reducer_qty, float reducer_price,
@@ -89,7 +93,11 @@ struct EmaMulticoinSideState {
     float ema1[MAX_COINS];
     float ema2[MAX_COINS];
     float volatility_1m[MAX_COINS];
+    float volatility_1m_num[MAX_COINS];
+    float volatility_1m_den[MAX_COINS];
     float volatility_1h[MAX_COINS];
+    float volatility_1h_num[MAX_COINS];
+    float volatility_1h_den[MAX_COINS];
     AdaptiveTiming adaptive[MAX_COINS];
     float effective_cooldown[MAX_COINS];
     float forager_volume_ema[MAX_COINS];
@@ -153,10 +161,10 @@ struct EmaMulticoinSideConfig {
     float alpha1;
     float alpha2;
     float entry_qty_exposure_coefficient;
-    float offset_fraction;
+    float offset_base_fraction;
     float inventory_offset_exposure_coefficient;
-    float offset_log_range_1h_coefficient;
-    float offset_log_range_1m_coefficient;
+    float offset_log_range_1h_slope;
+    float offset_log_range_1m_slope;
     float offset_log_range_ema_span_1h_candles;
     float offset_log_range_ema_span_candles;
     float alpha_1h;
@@ -346,10 +354,10 @@ inline EmaMulticoinSideConfig load_ema_multicoin_side_config(
     config.alpha1 = clamp(2.0f / (span_mid + 1.0f), 0.0f, 1.0f);
     config.alpha2 = clamp(2.0f / (span_hi + 1.0f), 0.0f, 1.0f);
     config.entry_qty_exposure_coefficient = params[po + 3];
-    config.offset_fraction = params[po + 4];
+    config.offset_base_fraction = params[po + 4];
     config.inventory_offset_exposure_coefficient = params[po + 5];
-    config.offset_log_range_1h_coefficient = params[po + 6];
-    config.offset_log_range_1m_coefficient = params[po + 7];
+    config.offset_log_range_1h_slope = params[po + 6];
+    config.offset_log_range_1m_slope = params[po + 7];
     config.offset_log_range_ema_span_1h_candles = params[po + 8];
     config.offset_log_range_ema_span_candles = params[po + 9];
     config.alpha_1h = config.offset_log_range_ema_span_1h_candles > 0.0f
@@ -429,7 +437,11 @@ inline void init_ema_multicoin_side_state(
         side.ema1[c] = seed_close;
         side.ema2[c] = seed_close;
         side.volatility_1m[c] = 0.0f;
+        side.volatility_1m_num[c] = 0.0f;
+        side.volatility_1m_den[c] = 0.0f;
         side.volatility_1h[c] = 0.0f;
+        side.volatility_1h_num[c] = 0.0f;
+        side.volatility_1h_den[c] = 0.0f;
         side.forager_volume_ema[c] = seed_volume;
         side.forager_log_range_ema[c] = 0.0f;
         side.adaptive[c] = config.adaptive;
@@ -584,11 +596,8 @@ inline void update_ema_multicoin_side_indicators(
             && finite_positive(close);
         const float hour_range = hour_log_ranges[k * coin_count + c];
         if (hour_range >= 0.0f && side.alpha_1h_coin[c] > 0.0f) {
-            side.volatility_1h[c] = fma(
-                side.alpha_1h_coin[c],
-                hour_range - side.volatility_1h[c],
-                side.volatility_1h[c]
-            );
+            side.volatility_1h[c] = update_bias_corrected_ema(
+                hour_range, side.alpha_1h_coin[c], side.volatility_1h_num[c], side.volatility_1h_den[c]);
         }
         if (!valid) continue;
         update_adaptive_rms(side.adaptive[c], bars, k, first_valid, coin_count * 4, c * 4 + 2);
@@ -606,12 +615,9 @@ inline void update_ema_multicoin_side_indicators(
         side.ema2[c] = fma(
             side.alpha2_coin[c], close - side.ema2[c], side.ema2[c]
         );
-        if (side.alpha_1m_coin[c] > 0.0f) {
-            side.volatility_1m[c] = fma(
-                side.alpha_1m_coin[c],
-                log_range - side.volatility_1m[c],
-                side.volatility_1m[c]
-            );
+        if (side.alpha_1m_coin[c] > 0.0f && high >= low) {
+            side.volatility_1m[c] = update_bias_corrected_ema(
+                log_range, side.alpha_1m_coin[c], side.volatility_1m_num[c], side.volatility_1m_den[c]);
         }
         if (config.alpha_forager_log_range > 0.0f) {
             side.forager_log_range_ema[c] = fma(
@@ -632,9 +638,10 @@ inline void update_ema_multicoin_side_indicators(
         const bool can_bootstrap = planning_ready && k >= int(coin_settings[coin_offset + 8]);
         if (can_bootstrap && !side.hourly_ema_bootstrapped[c] && side.alpha_1h_coin[c] > 0.0f) {
             bool observed;
-            side.volatility_1h[c] = bootstrap_market_ema(
+            side.volatility_1h[c] = bootstrap_bias_corrected_ema(
                 bars, hour_log_ranges, k, first_valid, c, coin_count,
-                coin_override_or(coin_overrides, c, 8, config.offset_log_range_ema_span_1h_candles), bootstrap_counts[c * 10 + 7], 3, observed);
+                coin_override_or(coin_overrides, c, 8, config.offset_log_range_ema_span_1h_candles), bootstrap_counts[c * 10 + 7], 3,
+                side.volatility_1h_num[c], side.volatility_1h_den[c], observed);
             side.hourly_ema_bootstrapped[c] = observed;
         }
         if (can_bootstrap && !side.market_ema_bootstrapped[c]) {
@@ -649,8 +656,9 @@ inline void update_ema_multicoin_side_indicators(
             side.ema1[c] = bootstrap_market_ema(bars, hour_log_ranges, k, first_valid, c, coin_count, mid, bootstrap_counts[c * 10 + 1], 0, observed);
             side.ema2[c] = bootstrap_market_ema(bars, hour_log_ranges, k, first_valid, c, coin_count, hi, bootstrap_counts[c * 10 + 2], 0, observed);
             if (side.alpha_1m_coin[c] > 0.0f)
-                side.volatility_1m[c] = bootstrap_market_ema(bars, hour_log_ranges, k, first_valid, c, coin_count,
-                    coin_override_or(coin_overrides, c, 9, config.offset_log_range_ema_span_candles), bootstrap_counts[c * 10 + 6], 1, observed);
+                side.volatility_1m[c] = bootstrap_bias_corrected_ema(bars, hour_log_ranges, k, first_valid, c, coin_count,
+                    coin_override_or(coin_overrides, c, 9, config.offset_log_range_ema_span_candles), bootstrap_counts[c * 10 + 6], 1,
+                side.volatility_1m_num[c], side.volatility_1m_den[c], observed);
             if (config.alpha_forager_log_range > 0.0f)
                 side.forager_log_range_ema[c] = bootstrap_market_ema(bars, hour_log_ranges, k, first_valid, c, coin_count,
                     config.forager_log_range_ema_span_candles, bootstrap_counts[c * 10 + 9], 1, observed);
@@ -902,6 +910,28 @@ inline bool update_ema_multicoin_dual_side_hsl(
         && valid_hsl_multicoin_hsl(short_side.hsl, short_side.coin_hsl, coin_count);
 }
 
+struct EmaQuoteOffset {
+    float distance;
+    bool deferred;
+};
+
+inline EmaQuoteOffset ea_coin_quote_offset(
+    thread const EmaMulticoinSideState& side, thread const EmaMulticoinSideConfig& config,
+    constant float* coin_overrides, int c
+) {
+    float base = coin_override_or(coin_overrides, c, 4, config.offset_base_fraction);
+    float hour = coin_override_or(coin_overrides, c, 6, config.offset_log_range_1h_slope);
+    float minute = coin_override_or(coin_overrides, c, 7, config.offset_log_range_1m_slope);
+    float distance = calc_ea_effective_offset(base, hour, minute, side.volatility_1h[c], side.volatility_1m[c]);
+    const bool pos_1h = side.alpha_1h_coin[c] > 0.0f && hour > 0.0f;
+    const bool pos_1m = side.alpha_1m_coin[c] > 0.0f && minute > 0.0f;
+    bool deferred = base <= 0.0f && distance <= 0.0f
+        && (pos_1h || pos_1m)
+        && (!pos_1h || side.volatility_1h[c] <= 0.0f)
+        && (!pos_1m || side.volatility_1m[c] <= 0.0f);
+    return EmaQuoteOffset{distance, deferred};
+}
+
 inline bool update_ema_multicoin_side_selection(
     thread EmaMulticoinSideState& side,
     thread const EmaMulticoinSideConfig& config,
@@ -1056,9 +1086,12 @@ inline bool update_ema_multicoin_side_selection(
         float close = bars[bar_offset + 2];
         float lower = fmin(ema0[c], fmin(ema1[c], ema2[c]));
         float upper = fmax(ema0[c], fmax(ema1[c], ema2[c]));
-        float coin_offset_pct = coin_override_or(
-            coin_overrides, c, 4, config.offset_fraction
-        );
+        EmaQuoteOffset offset = ea_coin_quote_offset(side, config, coin_overrides, c);
+        if (offset.deferred && config.w_ready != 0.0f) {
+            survivor[c] = false;
+            continue;
+        }
+        float coin_offset_pct = offset.distance;
         float threshold = short_side
             ? upper * (1.0f + coin_offset_pct)
             : lower * (1.0f - coin_offset_pct);
@@ -1085,9 +1118,7 @@ inline bool update_ema_multicoin_side_selection(
         float close = bars[bar_offset + 2];
         float lower = fmin(ema0[c], fmin(ema1[c], ema2[c]));
         float upper = fmax(ema0[c], fmax(ema1[c], ema2[c]));
-        float coin_offset_pct = coin_override_or(
-            coin_overrides, c, 4, config.offset_fraction
-        );
+        float coin_offset_pct = ea_coin_quote_offset(side, config, coin_overrides, c).distance;
         float threshold = short_side
             ? upper * (1.0f + coin_offset_pct)
             : lower * (1.0f - coin_offset_pct);
@@ -1188,10 +1219,7 @@ inline void generate_ema_multicoin_side_orders(
     const int C = coin_count;
     const float base_qty_fraction = config.base_qty_fraction;
     const float entry_qty_exposure_coefficient = config.entry_qty_exposure_coefficient;
-    const float offset_fraction = config.offset_fraction;
     const float inventory_offset_exposure_coefficient = config.inventory_offset_exposure_coefficient;
-    const float offset_log_range_1h_coefficient = config.offset_log_range_1h_coefficient;
-    const float offset_log_range_1m_coefficient = config.offset_log_range_1m_coefficient;
     const float cooldown_min = config.cooldown_min;
     const float twel = config.twel;
     const int n_positions = config.n_positions;
@@ -1498,17 +1526,6 @@ inline void generate_ema_multicoin_side_orders(
         float c_mult = coin_settings[coin_offset + 4];
         float lower = fmin(ema0[c], fmin(ema1[c], ema2[c]));
         float upper = fmax(ema0[c], fmax(ema1[c], ema2[c]));
-        float coin_weight_1h = coin_override_or(
-            coin_overrides, c, 6, offset_log_range_1h_coefficient
-        );
-        float coin_weight_1m = coin_override_or(
-            coin_overrides, c, 7, offset_log_range_1m_coefficient
-        );
-        float multiplier = fmax(
-            1.0f + volatility_1h[c] * coin_weight_1h
-                + volatility_1m[c] * coin_weight_1m,
-            1.0f
-        );
         float wallet_ratio = psize[c] > 0.0f && balance > 0.0f
             ? (psize[c] * price_now * c_mult / balance)
                 / fmax(coin_wel, 1.0e-12f) : 0.0f;
@@ -1516,20 +1533,18 @@ inline void generate_ema_multicoin_side_orders(
         float coin_psize_weight = coin_override_or(
             coin_overrides, c, 5, inventory_offset_exposure_coefficient
         );
-        float coin_offset_pct = coin_override_or(
-            coin_overrides, c, 4, offset_fraction
-        );
+        EmaQuoteOffset offset = ea_coin_quote_offset(side, config, coin_overrides, c);
         float inventory_shift = signed_wallet_ratio * coin_psize_weight;
         int bid_tick = min(
             int(floor(
-                lower * (1.0f - coin_offset_pct * multiplier - inventory_shift)
+                lower * (1.0f - offset.distance - inventory_shift)
                     / price_step + 1.0e-6f
             )),
             touch_ticks[tick_offset + 0]
         );
         int ask_tick = max(
             int(ceil(
-                upper * (1.0f + coin_offset_pct * multiplier - inventory_shift)
+                upper * (1.0f + offset.distance - inventory_shift)
                     / price_step - 1.0e-6f
             )),
             touch_ticks[tick_offset + 1]
@@ -1571,7 +1586,7 @@ inline void generate_ema_multicoin_side_orders(
         bool initial_entry_allowed = psize[c] > 0.0f
             || (passes_multicoin_age(coin_settings, coin_offset, k, short_side)
                 && (one_way_initial_blocked_mask & (1ul << ulong(c))) == 0ul);
-        if (entries_enabled && selected[c] && initial_entry_allowed
+        if (!offset.deferred && entries_enabled && selected[c] && initial_entry_allowed
             && !cooldown && entry_price > 0.0f && balance > 0.0f
             && coin_base_qty_fraction > 0.0f) {
             float base_qty = fmax(minimum, round_step(
@@ -1597,7 +1612,7 @@ inline void generate_ema_multicoin_side_orders(
             contribution[c] = quantity * entry_exposure_price * c_mult
                 / balance;
         }
-        if (psize[c] > 0.0f && close_price > 0.0f) {
+        if (!offset.deferred && psize[c] > 0.0f && close_price > 0.0f) {
             float minimum_close_steps;
             float minimum_close = min_entry_qty(
                 close_price, qty_step, min_qty, min_cost, c_mult, &minimum_close_steps
@@ -3322,16 +3337,20 @@ inline void compute_ema_multicoin_one_way_initial_blocks(
         const float short_upper = fmax(
             short_side.ema0[c], fmax(short_side.ema1[c], short_side.ema2[c])
         );
-        const float long_offset = coin_override_or(
-            long_coin_overrides, c, 4, long_config.offset_fraction
-        );
-        const float short_offset = coin_override_or(
-            short_coin_overrides, c, 4, short_config.offset_fraction
-        );
-        const float dist_long = long_lower * (1.0f - long_offset)
+        const EmaQuoteOffset long_offset = ea_coin_quote_offset(long_side, long_config, long_coin_overrides, c);
+        const EmaQuoteOffset short_offset = ea_coin_quote_offset(short_side, short_config, short_coin_overrides, c);
+        if (long_offset.deferred) {
+            long_order_blocked_mask |= bit;
+            continue;
+        }
+        if (short_offset.deferred) {
+            short_order_blocked_mask |= bit;
+            continue;
+        }
+        const float dist_long = long_lower * (1.0f - long_offset.distance)
             / close - 1.0f;
         const float dist_short = 1.0f
-            - short_upper * (1.0f + short_offset) / close;
+            - short_upper * (1.0f + short_offset.distance) / close;
         // Exact Rust blocks the side farther from triggering; stable ties
         // favor long.
         if (dist_long >= dist_short) {

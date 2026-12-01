@@ -66,8 +66,8 @@ def write_offline_fixture():
     store.write_rows("binance", "1m", SYMBOL, timestamps, candles[:, 0].astype(np.float32))
 
     no_hourly_volatility = {
-        "threshold_log_range_1h_coefficient": 0.0,
-        "retracement_log_range_1h_coefficient": 0.0,
+        "threshold_log_range_1h_slope": 0.0,
+        "retracement_log_range_1h_slope": 0.0,
     }
     config = {
         "config_version": "v9.0.0",

@@ -48,15 +48,15 @@ ADAPTIVE_STRATEGY_KEYS = {
     "close_trailing_retracement_base_fraction",
     "close_trailing_qty_fraction",
     "close_trailing_threshold_base_fraction",
-    "close_log_range_1h_coefficient",
-    "close_log_range_1m_coefficient",
+    "close_log_range_1h_slope",
+    "close_log_range_1m_slope",
     "entry_grid_reentry_qty_multiplier",
     "entry_grid_threshold_base_fraction",
     "entry_log_range_ema_span_1h_candles",
     "entry_log_range_ema_span_minutes",
-    "entry_log_range_1h_coefficient",
-    "entry_log_range_1m_coefficient",
-    "entry_exposure_ratio_coefficient",
+    "entry_log_range_1h_slope",
+    "entry_log_range_1m_slope",
+    "entry_exposure_ratio_slope",
     "entry_initial_ema_distance_fraction",
     "entry_initial_qty_fraction",
     "entry_trailing_reentry_qty_multiplier",
@@ -79,15 +79,15 @@ LEGACY_STRATEGY_KEY_MAP = {
     "close_trailing_retracement_base_fraction": ("close", "retracement_base_fraction"),
     "close_trailing_qty_fraction": ("close", "qty_fraction"),
     "close_trailing_threshold_base_fraction": ("close", "threshold_base_fraction"),
-    "close_log_range_1h_coefficient": ("close", "threshold_log_range_1h_coefficient"),
-    "close_log_range_1m_coefficient": ("close", "threshold_log_range_1m_coefficient"),
+    "close_log_range_1h_slope": ("close", "threshold_log_range_1h_slope"),
+    "close_log_range_1m_slope": ("close", "threshold_log_range_1m_slope"),
     "entry_grid_reentry_qty_multiplier": ("entry", "reentry_qty_multiplier"),
     "entry_grid_threshold_base_fraction": ("entry", "threshold_base_fraction"),
     "entry_log_range_ema_span_1h_candles": ("log_range_ema_span_1h_candles",),
     "entry_log_range_ema_span_minutes": ("log_range_ema_span_minutes",),
-    "entry_log_range_1h_coefficient": ("entry", "threshold_log_range_1h_coefficient"),
-    "entry_log_range_1m_coefficient": ("entry", "threshold_log_range_1m_coefficient"),
-    "entry_exposure_ratio_coefficient": ("entry", "threshold_exposure_ratio_coefficient"),
+    "entry_log_range_1h_slope": ("entry", "threshold_log_range_1h_slope"),
+    "entry_log_range_1m_slope": ("entry", "threshold_log_range_1m_slope"),
+    "entry_exposure_ratio_slope": ("entry", "threshold_exposure_ratio_slope"),
     "entry_initial_ema_distance_fraction": ("entry", "initial_ema_distance_fraction"),
     "entry_initial_qty_fraction": ("entry", "initial_qty_fraction"),
     "entry_trailing_reentry_qty_multiplier": ("entry", "reentry_qty_multiplier"),
@@ -108,23 +108,23 @@ def adaptive_strategy_params(**overrides):
             "initial_ema_distance_fraction": 0.0,
             "initial_qty_fraction": 0.1,
             "threshold_base_fraction": 0.02,
-            "threshold_exposure_ratio_coefficient": 0.0,
-            "threshold_log_range_1h_coefficient": 0.0,
-            "threshold_log_range_1m_coefficient": 0.0,
+            "threshold_exposure_ratio_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
+            "threshold_log_range_1m_slope": 0.0,
             "retracement_base_fraction": 0.0,
-            "retracement_exposure_ratio_coefficient": 0.0,
-            "retracement_log_range_1h_coefficient": 0.0,
-            "retracement_log_range_1m_coefficient": 0.0,
+            "retracement_exposure_ratio_slope": 0.0,
+            "retracement_log_range_1h_slope": 0.0,
+            "retracement_log_range_1m_slope": 0.0,
         },
         "close": {
             "qty_fraction": 1.0,
             "threshold_base_fraction": 0.01,
-            "threshold_exposure_ratio_coefficient": 0.0,
-            "threshold_log_range_1h_coefficient": 0.0,
-            "threshold_log_range_1m_coefficient": 0.0,
+            "threshold_exposure_ratio_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
+            "threshold_log_range_1m_slope": 0.0,
             "retracement_base_fraction": 0.0,
-            "retracement_log_range_1h_coefficient": 0.0,
-            "retracement_log_range_1m_coefficient": 0.0,
+            "retracement_log_range_1h_slope": 0.0,
+            "retracement_log_range_1m_slope": 0.0,
         },
     }
     for key, value in overrides.items():
@@ -801,7 +801,7 @@ def test_live_authorized_missing_entry_volatility_preserves_independent_closes()
 
     strategy = adaptive_strategy_params(
         entry_log_range_ema_span_1h_candles=4.0,
-        entry_log_range_1h_coefficient=1.0,
+        entry_log_range_1h_slope=1.0,
     )
     symbol = make_symbol(
         0,
@@ -973,7 +973,7 @@ def test_live_authorized_missing_ema_does_not_scope_unaffected_pside():
         short_bp=enabled_short,
         long_strategy=adaptive_strategy_params(
             entry_log_range_ema_span_1h_candles=4.0,
-            entry_log_range_1h_coefficient=1.0,
+            entry_log_range_1h_slope=1.0,
         ),
         short_strategy=adaptive_strategy_params(),
         emas=ema_bundle(h1_log_range=[]),
@@ -1015,7 +1015,7 @@ def test_trailing_martingale_close_only_ignores_entry_only_emas():
     import passivbot_rust as pbr
 
     strategy = adaptive_strategy_params(
-        entry_log_range_1h_coefficient=1.0,
+        entry_log_range_1h_slope=1.0,
         entry_log_range_ema_span_1h_candles=4.0,
     )
     symbol = make_symbol(
@@ -1887,14 +1887,14 @@ def test_ema_anchor_long_position_emits_single_entry_and_close():
                     "base_qty_fraction": 0.1,
                     "ema_span_0_minutes": 10.0,
                     "ema_span_1_minutes": 20.0,
-                    "offset_fraction": 0.01,
+                    "offset_base_fraction": 0.01,
                     "inventory_offset_exposure_coefficient": 0.0,
                 },
                 short_strategy={
                     "base_qty_fraction": 0.1,
                     "ema_span_0_minutes": 10.0,
                     "ema_span_1_minutes": 20.0,
-                    "offset_fraction": 0.01,
+                    "offset_base_fraction": 0.01,
                     "inventory_offset_exposure_coefficient": 0.0,
                 },
             )
@@ -1959,7 +1959,7 @@ def test_ema_anchor_final_close_preserves_only_valid_minimum_remainders(
         "base_qty_fraction": 1.0,
         "ema_span_0_minutes": 10.0,
         "ema_span_1_minutes": 20.0,
-        "offset_fraction": 0.0,
+        "offset_base_fraction": 0.0,
         "inventory_offset_exposure_coefficient": 0.0,
     }
     bp = {
@@ -2010,7 +2010,7 @@ def test_ema_anchor_market_close_uses_executable_touch_minimum():
         "base_qty_fraction": 0.1,
         "ema_span_0_minutes": 10.0,
         "ema_span_1_minutes": 20.0,
-        "offset_fraction": 0.0,
+        "offset_base_fraction": 0.0,
         "inventory_offset_exposure_coefficient": 0.0,
     }
     symbol = make_symbol(
@@ -2062,7 +2062,7 @@ def test_grid_market_close_uses_executable_touch_minimum(strategy_kind):
             close={
                 "qty_fraction": 0.1,
                 "threshold_base_fraction": 0.005,
-                "threshold_exposure_ratio_coefficient": 0.001,
+                "threshold_exposure_ratio_slope": 0.001,
             }
         )
     )
@@ -2104,7 +2104,7 @@ def test_off_tick_ema_anchor_touch_prices_pass_live_validation():
         "base_qty_fraction": 0.1,
         "ema_span_0_minutes": 10.0,
         "ema_span_1_minutes": 20.0,
-        "offset_fraction": 0.0,
+        "offset_base_fraction": 0.0,
         "inventory_offset_exposure_coefficient": 0.0,
     }
     inp = make_input(
@@ -2352,7 +2352,7 @@ def test_sub_tick_ema_anchor_bid_keeps_short_close_at_lowest_positive_tick():
         "base_qty_fraction": 0.1,
         "ema_span_0_minutes": 10.0,
         "ema_span_1_minutes": 20.0,
-        "offset_fraction": 0.0,
+        "offset_base_fraction": 0.0,
         "inventory_offset_exposure_coefficient": 0.0,
     }
     inp = make_input(
@@ -2402,7 +2402,7 @@ def test_sub_tick_ema_anchor_bid_suppresses_long_entry_above_the_book():
         "base_qty_fraction": 0.1,
         "ema_span_0_minutes": 10.0,
         "ema_span_1_minutes": 20.0,
-        "offset_fraction": 0.0,
+        "offset_base_fraction": 0.0,
         "inventory_offset_exposure_coefficient": 0.0,
     }
     symbol = make_symbol(
@@ -2439,7 +2439,7 @@ def test_genuinely_above_tick_ema_anchor_ask_rounds_up():
         "base_qty_fraction": 0.1,
         "ema_span_0_minutes": 10.0,
         "ema_span_1_minutes": 20.0,
-        "offset_fraction": 0.0,
+        "offset_base_fraction": 0.0,
         "inventory_offset_exposure_coefficient": 0.0,
     }
     symbol = make_symbol(
@@ -2488,7 +2488,7 @@ def test_ema_anchor_entry_qty_exposure_coefficient_scales_same_side_qty_only():
         "base_qty_fraction": 0.1,
         "ema_span_0_minutes": 10.0,
         "ema_span_1_minutes": 20.0,
-        "offset_fraction": 0.0,
+        "offset_base_fraction": 0.0,
         "inventory_offset_exposure_coefficient": 0.0,
         "entry_qty_exposure_coefficient": 2.0,
     }
@@ -2583,14 +2583,14 @@ def test_ema_anchor_respects_runtime_budget_for_base_clip_size():
                     "base_qty_fraction": 0.1,
                     "ema_span_0_minutes": 10.0,
                     "ema_span_1_minutes": 20.0,
-                    "offset_fraction": 0.0,
+                    "offset_base_fraction": 0.0,
                     "inventory_offset_exposure_coefficient": 0.0,
                 },
                 short_strategy={
                     "base_qty_fraction": 0.1,
                     "ema_span_0_minutes": 10.0,
                     "ema_span_1_minutes": 20.0,
-                    "offset_fraction": 0.0,
+                    "offset_base_fraction": 0.0,
                     "inventory_offset_exposure_coefficient": 0.0,
                 },
             )
@@ -2765,11 +2765,11 @@ def test_ema_anchor_volatility_weights_widen_quotes():
         "base_qty_fraction": 0.1,
         "ema_span_0_minutes": 10.0,
         "ema_span_1_minutes": 20.0,
-        "offset_fraction": 0.01,
+        "offset_base_fraction": 0.01,
         "offset_log_range_ema_span_minutes": 15.0,
-        "offset_log_range_1m_coefficient": 2.0,
+        "offset_log_range_1m_slope": 2.0,
         "offset_log_range_ema_span_1h_candles": 8.0,
-        "offset_log_range_1h_coefficient": 3.0,
+        "offset_log_range_1h_slope": 3.0,
         "inventory_offset_exposure_coefficient": 0.0,
     }
     calm = make_input(
@@ -2851,14 +2851,14 @@ def test_ema_anchor_one_way_mode_blocks_short_entries_while_long_position_exists
                     "base_qty_fraction": 0.1,
                     "ema_span_0_minutes": 10.0,
                     "ema_span_1_minutes": 20.0,
-                    "offset_fraction": 0.01,
+                    "offset_base_fraction": 0.01,
                     "inventory_offset_exposure_coefficient": 0.0,
                 },
                 short_strategy={
                     "base_qty_fraction": 0.1,
                     "ema_span_0_minutes": 10.0,
                     "ema_span_1_minutes": 20.0,
-                    "offset_fraction": 0.01,
+                    "offset_base_fraction": 0.01,
                     "inventory_offset_exposure_coefficient": 0.0,
                 },
             )
@@ -2906,14 +2906,14 @@ def test_ema_anchor_one_way_mode_blocks_long_entries_while_short_position_exists
                     "base_qty_fraction": 0.1,
                     "ema_span_0_minutes": 10.0,
                     "ema_span_1_minutes": 20.0,
-                    "offset_fraction": 0.01,
+                    "offset_base_fraction": 0.01,
                     "inventory_offset_exposure_coefficient": 0.0,
                 },
                 short_strategy={
                     "base_qty_fraction": 0.1,
                     "ema_span_0_minutes": 10.0,
                     "ema_span_1_minutes": 20.0,
-                    "offset_fraction": 0.01,
+                    "offset_base_fraction": 0.01,
                     "inventory_offset_exposure_coefficient": 0.0,
                 },
             )
@@ -5521,3 +5521,19 @@ def test_next_candle_missing_fill_buffer_matches_zero():
     expected = compute(pbr, inp)
     symbol["next_candle"]["limit_order_fill_buffer_fraction"] = 0.0
     assert compute(pbr, inp) == expected
+
+
+@pytest.mark.parametrize("leg", ["entry", "close"])
+def test_reconciler_positive_retracement_slope_enables_zero_base_leg(leg):
+    symbol = make_symbol(0, bid=100.0, ask=101.0)
+    inp = make_input(balance=1000.0, symbols=[symbol])
+    strategy = symbol["long"]["strategy_params"]
+    strategy["log_range_ema_span_minutes"] = 60.0
+    for name in ("entry", "close"):
+        params = strategy[name]
+        params.update(retracement_base_fraction=0.0, retracement_log_range_1h_slope=0.0,
+                      retracement_log_range_1m_slope=float(name == leg))
+    strategy["entry"]["retracement_exposure_ratio_slope"] = 0.0
+    *_, entry_staging, close_trailing, _policy = reconciler._submitted_rust_input_context(inp, {0})
+    assert entry_staging[(0, "long")] == ("dynamic" if leg == "entry" else "grid")
+    assert close_trailing[(0, "long")] == ("dynamic" if leg == "close" else "grid")

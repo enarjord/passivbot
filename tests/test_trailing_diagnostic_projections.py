@@ -144,7 +144,7 @@ def test_native_null_fraction_is_unavailable_instead_of_disabling_condition(monk
     def overflow_fraction(inputs):
         inputs["state"]["log_range_ema_1m"] = 1.0
         inputs["close_params"][f"{field}_base_fraction"] = 1e308
-        inputs["close_params"][f"{field}_log_range_1m_coefficient"] = 1e308
+        inputs["close_params"][f"{field}_log_range_1m_slope"] = 1e308
 
     payload = _native_case(
         monkeypatch, "martingale_close", "long", FINITE_EXTREMA, amend=overflow_fraction

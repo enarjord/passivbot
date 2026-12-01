@@ -37,7 +37,7 @@ def _flat_inputs(strategy, sides):
         bot = config["bot"][side]
         bot["risk"]["unstuck"]["enabled"] = False
         if strategy == "ema_anchor":
-            bot["strategy"][strategy]["offset_fraction"] = .01
+            bot["strategy"][strategy]["offset_base_fraction"] = .01
         else:
             bot["strategy"][strategy]["entry"]["initial_ema_distance_fraction"] = .01
     return inputs
@@ -160,7 +160,7 @@ def _red_delist_inputs(strategy, side, prior_partial):
         bot["risk"]["position_exposure_enforcer"]["enabled"] = False
         bot["entry_cooldown"]["base_duration_minutes"] = 10000.0
         bot["strategy"]["ema_anchor"].update(
-            base_qty_fraction=.5, offset_fraction=.01, ema_span_0_minutes=2.0,
+            base_qty_fraction=.5, offset_base_fraction=.01, ema_span_0_minutes=2.0,
             ema_span_1_minutes=3.0, inventory_offset_exposure_coefficient=0.0,
             entry_qty_exposure_coefficient=0.0)
         bot["strategy"]["trailing_martingale"]["entry"].update(

@@ -120,11 +120,11 @@ def _calc_quote_series(
         price_step=price_step,
         ema_span_0_minutes=float(params["ema_span_0_minutes"]),
         ema_span_1_minutes=float(params["ema_span_1_minutes"]),
-        offset_fraction=float(params["offset_fraction"]),
+        offset_base_fraction=float(params["offset_base_fraction"]),
         offset_log_range_ema_span_minutes=float(params["offset_log_range_ema_span_minutes"]),
-        offset_log_range_1m_coefficient=float(params["offset_log_range_1m_coefficient"]),
+        offset_log_range_1m_slope=float(params["offset_log_range_1m_slope"]),
         offset_log_range_ema_span_1h_candles=float(params["offset_log_range_ema_span_1h_candles"]),
-        offset_log_range_1h_coefficient=float(params["offset_log_range_1h_coefficient"]),
+        offset_log_range_1h_slope=float(params["offset_log_range_1h_slope"]),
         inventory_offset_exposure_coefficient=float(params["inventory_offset_exposure_coefficient"]),
     )
     return np.asarray(bids, dtype=float), np.asarray(asks, dtype=float)

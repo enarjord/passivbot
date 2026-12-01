@@ -40,10 +40,10 @@ def _fixture(side, coin_count, entry_kind):
         bot["risk"]["unstuck"]["enabled"] = False
         # These short sizing fixtures have no completed hourly observation.
         # Declare a strategy that does not consume an unavailable hourly EMA.
-        bot["strategy"]["ema_anchor"]["offset_log_range_1h_coefficient"] = 0.0
+        bot["strategy"]["ema_anchor"]["offset_log_range_1h_slope"] = 0.0
         for section in ("entry", "close"):
-            bot["strategy"]["trailing_martingale"][section]["threshold_log_range_1h_coefficient"] = 0.0
-            bot["strategy"]["trailing_martingale"][section]["retracement_log_range_1h_coefficient"] = 0.0
+            bot["strategy"]["trailing_martingale"][section]["threshold_log_range_1h_slope"] = 0.0
+            bot["strategy"]["trailing_martingale"][section]["retracement_log_range_1h_slope"] = 0.0
         bot['risk'].update({'max_positions': coin_count if direction == side else 0, 'total_wallet_exposure_limit_ratio': float(coin_count) if direction == side else 0.0, 'we_excess_allowance_fraction': 0.0, 'position_exposure_enforcer': {**bot['risk']['position_exposure_enforcer'], 'enabled': False}, 'total_exposure_enforcer': {**bot['risk']['total_exposure_enforcer'], 'enabled': False}})
         strategy = bot["strategy"]["trailing_martingale"]
         strategy["entry"].update(
@@ -60,12 +60,12 @@ def _fixture(side, coin_count, entry_kind):
             threshold_base_fraction=0.01,
             retracement_base_fraction=0.001,
             reentry_qty_multiplier=0.1,
-            threshold_exposure_ratio_coefficient=0.0,
-            threshold_log_range_1h_coefficient=0.0,
-            threshold_log_range_1m_coefficient=0.0,
-            retracement_log_range_1h_coefficient=0.0,
-            retracement_log_range_1m_coefficient=0.0,
-            retracement_exposure_ratio_coefficient=0.0,
+            threshold_exposure_ratio_slope=0.0,
+            threshold_log_range_1h_slope=0.0,
+            threshold_log_range_1m_slope=0.0,
+            retracement_log_range_1h_slope=0.0,
+            retracement_log_range_1m_slope=0.0,
+            retracement_exposure_ratio_slope=0.0,
         )
     elif entry_kind == "minimum":
         entry = config["bot"][side]["strategy"]["trailing_martingale"]["entry"]
@@ -202,8 +202,8 @@ def test_partial_initial_top_up_preserves_venue_steps(side, coin_count, retracem
     # Exposure-dependent close prices retain separate ladder rungs. A zero
     # exposure weight would intentionally collapse to a full-position close.
     strategy["close"].update(qty_fraction=case["close_pct"], threshold_base_fraction=case["threshold"],
-        retracement_base_fraction=0.0, threshold_exposure_ratio_coefficient=-0.1,
-        threshold_log_range_1h_coefficient=0.0, threshold_log_range_1m_coefficient=0.0)
+        retracement_base_fraction=0.0, threshold_exposure_ratio_slope=-0.1,
+        threshold_log_range_1h_slope=0.0, threshold_log_range_1m_slope=0.0)
     candles = np.tile(candles[:1], (12, 1, 1))
     price = case["price"]
     candles[:, :, :3] = price
@@ -294,13 +294,13 @@ def test_passive_recursive_ladders_do_not_require_market_permission(
     strategy = config["bot"][side]["strategy"]["trailing_martingale"]
     strategy["entry"].update(initial_qty_fraction=0.1, threshold_base_fraction=0.01 if ladder == "entry" else 0.5,
                              retracement_base_fraction=0.0, reentry_qty_multiplier=1.0,
-                             threshold_exposure_ratio_coefficient=0.0, threshold_log_range_1h_coefficient=0.0,
-                             threshold_log_range_1m_coefficient=0.0)
+                             threshold_exposure_ratio_slope=0.0, threshold_log_range_1h_slope=0.0,
+                             threshold_log_range_1m_slope=0.0)
     strategy["close"].update(threshold_base_fraction=(0.02 if close_on_tick else 0.02005) if is_close else 0.5,
                              retracement_base_fraction=0.0, qty_fraction=0.01,
-                             threshold_exposure_ratio_coefficient=-0.1 if is_close else 0.0,
-                             threshold_log_range_1h_coefficient=0.0,
-                             threshold_log_range_1m_coefficient=0.0)
+                             threshold_exposure_ratio_slope=-0.1 if is_close else 0.0,
+                             threshold_log_range_1h_slope=0.0,
+                             threshold_log_range_1m_slope=0.0)
     # Keep both events away from warmup and the final trading bar.
     candles = np.tile(candles[:1], (12, 1, 1))
     candles[:, :, :3] = 100.0
@@ -356,8 +356,8 @@ def test_unfilled_forager_incumbent_survives_entry_gate(side, hysteresis):
     bot["strategy"]["trailing_martingale"]["entry"].update(
         initial_qty_fraction=0.1, initial_ema_distance_fraction=0.25, ema_gate_mode="initial",
         threshold_base_fraction=0.5, retracement_base_fraction=0.0,
-        threshold_exposure_ratio_coefficient=0.0, threshold_log_range_1h_coefficient=0.0,
-        threshold_log_range_1m_coefficient=0.0)
+        threshold_exposure_ratio_slope=0.0, threshold_log_range_1h_slope=0.0,
+        threshold_log_range_1m_slope=0.0)
     candles = np.tile(candles[:1], (12, 1, 1))
     candles[:, :, :3] = 100.0
     # BTC owns the resting entry before ETH becomes slightly more attractive.
@@ -465,11 +465,11 @@ def _decimal_boundary_inputs(side, coin_count, *, price, balance, initial_pct, q
                              taker_fee_override_fraction=0.0, market_order_slippage_fraction=0.0)
     strategy = config["bot"][side]["strategy"]["trailing_martingale"]
     strategy["entry"].update(initial_qty_fraction=initial_pct, threshold_base_fraction=threshold,
-        retracement_base_fraction=0.0, reentry_qty_multiplier=factor, threshold_exposure_ratio_coefficient=0.0,
-        threshold_log_range_1h_coefficient=0.0, threshold_log_range_1m_coefficient=0.0)
+        retracement_base_fraction=0.0, reentry_qty_multiplier=factor, threshold_exposure_ratio_slope=0.0,
+        threshold_log_range_1h_slope=0.0, threshold_log_range_1m_slope=0.0)
     strategy["close"].update(threshold_base_fraction=0.5, retracement_base_fraction=0.0,
-        threshold_exposure_ratio_coefficient=0.0, threshold_log_range_1h_coefficient=0.0,
-        threshold_log_range_1m_coefficient=0.0)
+        threshold_exposure_ratio_slope=0.0, threshold_log_range_1h_slope=0.0,
+        threshold_log_range_1m_slope=0.0)
     candles = np.tile(candles[:1], (12, 1, 1))
     candles[:, :, :3] = price
     short = side == "short"
@@ -488,11 +488,11 @@ def _compound_boundary_inputs(side, coin_count, kind, offset, coin_pin):
         initial_pct=.1, qty_step=.001, factor=1., threshold=.9, low=43.19, high=43.21)
     config, candles, markets, _, _ = inputs
     values = dict(threshold_base_fraction=.1 + offset, retracement_base_fraction=.09375,
-        retracement_log_range_1h_coefficient=0., retracement_log_range_1m_coefficient=0.)
+        retracement_log_range_1h_slope=0., retracement_log_range_1m_slope=0.)
     target = config["bot"][side]["strategy"]["trailing_martingale"][kind]
     target.update(values)
     if kind == "entry":
-        target["retracement_exposure_ratio_coefficient"] = 0.
+        target["retracement_exposure_ratio_slope"] = 0.
     else:
         target["qty_fraction"] = 1.
     if coin_pin != "none":
@@ -573,10 +573,10 @@ def test_canonical_entry_ticks_keep_authored_off_grid_distances(side, coin_count
         }
         if coin_pin == "zeroed_modifiers":
             entry = config["bot"][side]["strategy"]["trailing_martingale"]["entry"]
-            entry.update(threshold_exposure_ratio_coefficient=0.25, threshold_log_range_1h_coefficient=1e-100)
+            entry.update(threshold_exposure_ratio_slope=0.25, threshold_log_range_1h_slope=1e-100)
             for override in config["coin_overrides"].values():
                 override["bot"][side]["strategy"]["trailing_martingale"]["entry"].update(
-                    threshold_exposure_ratio_coefficient=0.0, threshold_log_range_1h_coefficient=0.0)
+                    threshold_exposure_ratio_slope=0.0, threshold_log_range_1h_slope=0.0)
     out, fills = _evaluate(side, inputs)
     expected_count = (1 if offset > 0 else 2) * coin_count
     assert len(fills) == expected_count
@@ -654,11 +654,11 @@ def test_tm_decimal_packing_declines_original_nonzero_modifiers():
             if key.endswith("_weight"):
                 params[:, side * len(keys) + column] = 0.0
     # Underflow in the public float32 column does not license a static proof.
-    params[0, keys.index("entry_threshold_exposure_ratio_coefficient")] = 1e-100
-    params[0, len(keys) + keys.index("close_retracement_log_range_1m_coefficient")] = 1e-100
+    params[0, keys.index("entry_threshold_exposure_ratio_slope")] = 1e-100
+    params[0, len(keys) + keys.index("close_retracement_log_range_1m_slope")] = 1e-100
     packed = _pack_tm_parameter_matrix(params, keys, sides=2)
     width = len(keys) + _TM_DECIMAL_WORDS
-    assert packed[0, keys.index("entry_threshold_exposure_ratio_coefficient")] == 0.0
+    assert packed[0, keys.index("entry_threshold_exposure_ratio_slope")] == 0.0
     assert packed[0, len(keys) + 20:len(keys) + 24].tolist() == [1, 0, 0, 0]
     assert packed[0, width + len(keys) + 20:width + len(keys) + 24].tolist() == [0, 0, 0, 2]
 

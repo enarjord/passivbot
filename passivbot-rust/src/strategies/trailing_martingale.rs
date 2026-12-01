@@ -435,7 +435,7 @@ mod tests {
             close: TrailingMartingaleCloseParams {
                 qty_fraction: 0.1,
                 threshold_base_fraction: 0.01,
-                threshold_exposure_ratio_coefficient: 0.01,
+                threshold_exposure_ratio_slope: 0.01,
                 ..Default::default()
             },
             ..Default::default()
@@ -494,7 +494,7 @@ mod tests {
             close: TrailingMartingaleCloseParams {
                 qty_fraction: 0.1,
                 threshold_base_fraction: 0.01,
-                threshold_exposure_ratio_coefficient: 0.01,
+                threshold_exposure_ratio_slope: 0.01,
                 ..Default::default()
             },
             ..Default::default()

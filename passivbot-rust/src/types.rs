@@ -567,9 +567,9 @@ pub struct BotParams {
     #[serde(default)]
     pub close_trailing_threshold_base_fraction: f64,
     #[serde(default)]
-    pub close_log_range_1h_coefficient: f64,
+    pub close_log_range_1h_slope: f64,
     #[serde(default)]
-    pub close_log_range_1m_coefficient: f64,
+    pub close_log_range_1m_slope: f64,
     #[serde(default)]
     pub entry_grid_reentry_qty_multiplier: f64,
     #[serde(default)]
@@ -579,11 +579,11 @@ pub struct BotParams {
     #[serde(default)]
     pub entry_log_range_ema_span_minutes: f64,
     #[serde(default)]
-    pub entry_log_range_1h_coefficient: f64,
+    pub entry_log_range_1h_slope: f64,
     #[serde(default)]
-    pub entry_log_range_1m_coefficient: f64,
+    pub entry_log_range_1m_slope: f64,
     #[serde(default)]
-    pub entry_exposure_ratio_coefficient: f64,
+    pub entry_exposure_ratio_slope: f64,
     #[serde(default)]
     pub entry_initial_ema_distance_fraction: f64,
     #[serde(default)]
@@ -655,15 +655,15 @@ impl Default for BotParams {
             close_trailing_retracement_base_fraction: 0.0,
             close_trailing_qty_fraction: 0.0,
             close_trailing_threshold_base_fraction: 0.0,
-            close_log_range_1h_coefficient: 0.0,
-            close_log_range_1m_coefficient: 0.0,
+            close_log_range_1h_slope: 0.0,
+            close_log_range_1m_slope: 0.0,
             entry_grid_reentry_qty_multiplier: 0.0,
             entry_grid_threshold_base_fraction: 0.0,
             entry_log_range_ema_span_1h_candles: 0.0,
             entry_log_range_ema_span_minutes: 0.0,
-            entry_log_range_1h_coefficient: 0.0,
-            entry_log_range_1m_coefficient: 0.0,
-            entry_exposure_ratio_coefficient: 0.0,
+            entry_log_range_1h_slope: 0.0,
+            entry_log_range_1m_slope: 0.0,
+            entry_exposure_ratio_slope: 0.0,
             entry_initial_ema_distance_fraction: 0.0,
             entry_initial_qty_fraction: 0.0,
             entry_trailing_reentry_qty_multiplier: 0.0,

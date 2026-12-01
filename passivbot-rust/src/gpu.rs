@@ -424,6 +424,25 @@ mod tests {
     }
 
     #[test]
+    fn volatility_distances_share_bias_corrected_history_and_additive_offsets() {
+        let ea = mps_ema_anchor_multicoin_source();
+        let tm = mps_trailing_martingale_multicoin_source();
+        for source in [ea, tm] {
+            for horizon in ["1h", "1m"] {
+                for helper in ["update_bias_corrected_ema", "bootstrap_bias_corrected_ema"] {
+                    assert!(source.contains(&format!("side.volatility_{horizon}[c] = {helper}(")));
+                }
+            }
+        }
+        assert!(tm.contains("entry_threshold = coin_entry_threshold_base + fmax("));
+        assert!(tm.contains("entry_retracement = coin_entry_retracement_base + fmax("));
+        assert!(tm.contains("close_retracement = coin_close_retracement_base + fmax("));
+        assert_eq!(ea.matches("ea_coin_quote_offset(side, config, coin_overrides, c)").count(), 3);
+        assert!(ea.contains("long_offset = ea_coin_quote_offset("));
+        assert!(ea.contains("short_offset = ea_coin_quote_offset("));
+    }
+
+    #[test]
     fn market_emas_bootstrap_at_the_first_causal_usable_boundary() {
         assert!(!MPS_MULTICOIN_COMMON_SOURCE.contains("ceil(2.0f * span)"));
         assert!(MPS_MULTICOIN_COMMON_SOURCE.contains("min(requested_count, k - first_valid + 1)"));

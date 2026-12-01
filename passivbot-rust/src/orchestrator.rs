@@ -340,6 +340,10 @@ mod core {
         RmsDirectionalityUnavailable {
             symbol_idx: usize,
         },
+        ZeroVolatilityDistance {
+            symbol_idx: usize,
+            field: &'static str,
+        },
         MissingEma {
             symbol_idx: usize,
         },
@@ -1017,10 +1021,17 @@ mod core {
     }
 
     fn ema_lookup(map: &EmaBySpan, span: f64) -> Option<f64> {
+        ema_lookup_iter(map.iter(), span)
+    }
+
+    fn ema_lookup_iter<'a>(
+        samples: impl Iterator<Item = &'a (f64, f64)>,
+        span: f64,
+    ) -> Option<f64> {
         if !span.is_finite() {
             return None;
         }
-        for (k, v) in map.iter().copied() {
+        for &(k, v) in samples {
             let diff = (k - span).abs();
             let allowed = 1e-9_f64.max(span.abs() * 1e-12);
             if diff <= allowed {
@@ -1112,7 +1123,8 @@ mod core {
         if span <= 0.0 {
             return Ok(0.0);
         }
-        let v = ema_lookup(&emas.m1.log_range, span)
+        // Backtests append strategy ranges after forager ranges, which have different seed state.
+        let v = ema_lookup_iter(emas.m1.log_range.iter().rev(), span)
             .ok_or(OrchestratorError::MissingEma { symbol_idx })?;
         if !(v.is_finite() && v >= 0.0) {
             return Err(OrchestratorError::NonFiniteInput {
@@ -1300,6 +1312,32 @@ mod core {
         let ema_bands = derive_ema_bands(symbol_idx, emas, strategy_params)?;
         cache[symbol_idx].ema_bands = Some(ema_bands);
         Ok(ema_bands)
+    }
+
+    fn cached_initial_entry_basis(
+        cache: &mut [CachedSideDerived],
+        symbol_idx: usize,
+        emas: &EmaBundle,
+        params: &StrategyParams,
+    ) -> Result<(EMABands, f64), OrchestratorError> {
+        let bands = cached_ema_bands(cache, symbol_idx, emas, params)?;
+        let (hour, minute) = if matches!(params, StrategyParams::EmaAnchor(_)) {
+            (
+                cached_log_range_ema_1h(cache, symbol_idx, emas, params)?,
+                cached_log_range_ema_1m(cache, symbol_idx, emas, params)?,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let offset = strategy_initial_entry_offset_fraction(params, hour, minute);
+        if matches!(params, StrategyParams::EmaAnchor(ea) if ea.offset_deferred(offset, hour, minute))
+        {
+            return Err(OrchestratorError::ZeroVolatilityDistance {
+                symbol_idx,
+                field: "offset",
+            });
+        }
+        Ok((bands, offset))
     }
 
     fn cached_log_range_ema_1h(
@@ -2552,61 +2590,85 @@ mod core {
             } else {
                 0.0
             };
-            let (bid, ask, ema_lower, ema_upper, entry_initial_ema_distance_fraction) = if ema_readiness_required
-            {
-                let ema_bands = match cached_ema_bands(
-                    derived_cache,
-                    s.symbol_idx,
-                    &s.emas,
-                    &strategy_params,
-                ) {
-                    Ok(v) => v,
-                    Err(OrchestratorError::MissingEma { .. }) => {
-                        out.push(unavailable_forager_candidate(
+            let (bid, ask, ema_lower, ema_upper, entry_initial_ema_distance_fraction) =
+                if ema_readiness_required {
+                    let (ema_bands, entry_initial_ema_distance_fraction) =
+                        match cached_initial_entry_basis(
+                            derived_cache,
                             s.symbol_idx,
-                            ForagerExclusionReason::MissingEmaBands,
-                            &mut exclusions,
-                        ));
-                        continue;
-                    }
-                    Err(OrchestratorError::NonFiniteInput {
-                        field: "ema_bands", ..
-                    }) => {
-                        out.push(unavailable_forager_candidate(
+                            &s.emas,
+                            &strategy_params,
+                        ) {
+                            Ok(v) => v,
+                            Err(err @ OrchestratorError::ZeroVolatilityDistance { .. }) => {
+                                handle_strategy_input_error(
+                                    err,
+                                    s,
+                                    pside,
+                                    StrategyInputScope::ForagerSelection,
+                                    diagnostics,
+                                )?;
+                                out.push(unavailable_forager_candidate(
+                                    s.symbol_idx,
+                                    ForagerExclusionReason::InvalidEntryOffset,
+                                    &mut exclusions,
+                                ));
+                                continue;
+                            }
+                            Err(OrchestratorError::MissingEma { .. }) => {
+                                out.push(unavailable_forager_candidate(
+                                    s.symbol_idx,
+                                    ForagerExclusionReason::MissingEmaBands,
+                                    &mut exclusions,
+                                ));
+                                continue;
+                            }
+                            Err(OrchestratorError::NonFiniteInput {
+                                field: "ema_bands",
+                                ..
+                            }) => {
+                                out.push(unavailable_forager_candidate(
+                                    s.symbol_idx,
+                                    ForagerExclusionReason::InvalidEmaBands,
+                                    &mut exclusions,
+                                ));
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        };
+                    let entry_initial_ema_distance_fraction = match require_forager_input(
+                        s.symbol_idx,
+                        "entry_initial_ema_distance_fraction",
+                        entry_initial_ema_distance_fraction,
+                    ) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            out.push(unavailable_forager_candidate(
+                                s.symbol_idx,
+                                ForagerExclusionReason::InvalidEntryOffset,
+                                &mut exclusions,
+                            ));
+                            continue;
+                        }
+                    };
+                    (
+                        require_forager_input(
                             s.symbol_idx,
-                            ForagerExclusionReason::InvalidEmaBands,
-                            &mut exclusions,
-                        ));
-                        continue;
-                    }
-                    Err(err) => return Err(err),
+                            "forager_market_bid",
+                            s.order_book.bid,
+                        )?,
+                        require_forager_input(
+                            s.symbol_idx,
+                            "forager_market_ask",
+                            s.order_book.ask,
+                        )?,
+                        ema_bands.lower,
+                        ema_bands.upper,
+                        entry_initial_ema_distance_fraction,
+                    )
+                } else {
+                    (0.0, 0.0, 0.0, 0.0, 0.0)
                 };
-                let entry_initial_ema_distance_fraction = strategy_initial_entry_offset_fraction(&strategy_params);
-                let entry_initial_ema_distance_fraction = match require_forager_input(
-                    s.symbol_idx,
-                    "entry_initial_ema_distance_fraction",
-                    entry_initial_ema_distance_fraction,
-                ) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        out.push(unavailable_forager_candidate(
-                            s.symbol_idx,
-                            ForagerExclusionReason::InvalidEntryOffset,
-                            &mut exclusions,
-                        ));
-                        continue;
-                    }
-                };
-                (
-                    require_forager_input(s.symbol_idx, "forager_market_bid", s.order_book.bid)?,
-                    require_forager_input(s.symbol_idx, "forager_market_ask", s.order_book.ask)?,
-                    ema_bands.lower,
-                    ema_bands.upper,
-                    entry_initial_ema_distance_fraction,
-                )
-            } else {
-                (0.0, 0.0, 0.0, 0.0, 0.0)
-            };
             out.push(ForagerCandidate {
                 index: s.symbol_idx,
                 enabled: true,
@@ -2871,7 +2933,8 @@ mod core {
     ) -> Result<(), OrchestratorError> {
         let explicitly_unavailable = match &err {
             OrchestratorError::MissingEma { .. } => symbol.allow_missing_strategy_inputs,
-            OrchestratorError::RmsDirectionalityUnavailable { .. } => true,
+            OrchestratorError::RmsDirectionalityUnavailable { .. }
+            | OrchestratorError::ZeroVolatilityDistance { .. } => true,
             OrchestratorError::MissingTrailing { .. } => {
                 !symbol_side_input(symbol, pside).trailing_available
             }
@@ -3232,6 +3295,57 @@ mod core {
             log_range_ema_1m,
             log_range_ema_1h,
         };
+        let deferred = match &strategy_params {
+            StrategyParams::TrailingMartingale(tm)
+                if side.position.size != 0.0 && tm.can_defer_volatility_distance() =>
+            {
+                let close = tm.close_params();
+                if wants_closes
+                    && crate::closes::close_retracement_deferred(
+                        &state,
+                        &close,
+                        crate::closes::calc_close_retracement_fraction(&state, &close),
+                    )
+                {
+                    Some("close.retracement")
+                } else if wants_entries {
+                    let limit = wallet_exposure_limit_ratio_with_allowance_from_base(
+                        &side.bot_params,
+                        runtime_budget.effective_wallet_exposure_limit_ratio,
+                    );
+                    crate::entries::entry_branch_distances(
+                        &symbol.exchange,
+                        &state,
+                        &tm.entry_params(),
+                        &side.position,
+                        limit,
+                    )
+                    .1
+                } else {
+                    None
+                }
+            }
+            StrategyParams::EmaAnchor(ea)
+                if ea.offset_deferred(
+                    strategy_initial_entry_offset_fraction(
+                        &strategy_params,
+                        log_range_ema_1h,
+                        log_range_ema_1m,
+                    ),
+                    log_range_ema_1h,
+                    log_range_ema_1m,
+                ) =>
+            {
+                Some("offset")
+            }
+            _ => None,
+        };
+        if let Some(field) = deferred {
+            return Err(OrchestratorError::ZeroVolatilityDistance {
+                symbol_idx: symbol.symbol_idx,
+                field,
+            });
+        }
         let cooldown_minutes = if wants_entries {
             effective_cooldown(symbol, pside, input.balance, runtime_budget)?
         } else {
@@ -3307,15 +3421,35 @@ mod core {
                     .rms_directionality_unavailable
                     .current
                     .contains(&side.bot_params.rms_directionality_ema_span_minutes));
-        let requests =
-            if (symbol.allow_missing_strategy_inputs || !side.trailing_available || rms_warming)
-                && wants_entries
-                && wants_closes
-            {
-                [(true, false), (false, true)]
-            } else {
-                [(wants_entries, wants_closes), (false, false)]
+        let flat_range_can_defer = if wants_entries && wants_closes {
+            let strategy_side = match pside {
+                PositionSide::Long => StrategySide::Long,
+                PositionSide::Short => StrategySide::Short,
             };
+            match cached_strategy_params_for_symbol_side(
+                cache,
+                symbol.symbol_idx,
+                input.global.strategy_kind,
+                strategy_side,
+                side,
+            )? {
+                StrategyParams::TrailingMartingale(tm) => tm.can_defer_volatility_distance(),
+                StrategyParams::EmaAnchor(ea) => ea.volatility_dependent_offset(),
+            }
+        } else {
+            false
+        };
+        let requests = if (symbol.allow_missing_strategy_inputs
+            || !side.trailing_available
+            || rms_warming
+            || flat_range_can_defer)
+            && wants_entries
+            && wants_closes
+        {
+            [(true, false), (false, true)]
+        } else {
+            [(wants_entries, wants_closes), (false, false)]
+        };
         let mut entries = Vec::new();
         let mut closes = Vec::new();
         let mut close_inputs_unavailable = false;
@@ -4090,7 +4224,7 @@ mod core {
                     );
                     let params_long = strategy_params_long?;
                     let params_short = strategy_params_short?;
-                    let bands_long = match cached_ema_bands(
+                    let (bands_long, offset_long) = match cached_initial_entry_basis(
                         &mut workspace.derived_long,
                         idx,
                         &s.emas,
@@ -4098,6 +4232,8 @@ mod core {
                     ) {
                         Ok(value) => value,
                         Err(err) => {
+                            let zero_distance =
+                                matches!(err, OrchestratorError::ZeroVolatilityDistance { .. });
                             handle_strategy_input_error(
                                 err,
                                 s,
@@ -4106,11 +4242,11 @@ mod core {
                                 &mut diagnostics,
                             )?;
                             workspace.one_way_block_initial_long[idx] = true;
-                            workspace.one_way_block_initial_short[idx] = true;
+                            workspace.one_way_block_initial_short[idx] = !zero_distance;
                             continue;
                         }
                     };
-                    let bands_short = match cached_ema_bands(
+                    let (bands_short, offset_short) = match cached_initial_entry_basis(
                         &mut workspace.derived_short,
                         idx,
                         &s.emas,
@@ -4118,6 +4254,8 @@ mod core {
                     ) {
                         Ok(value) => value,
                         Err(err) => {
+                            let zero_distance =
+                                matches!(err, OrchestratorError::ZeroVolatilityDistance { .. });
                             handle_strategy_input_error(
                                 err,
                                 s,
@@ -4125,16 +4263,14 @@ mod core {
                                 StrategyInputScope::OneWayArbitration,
                                 &mut diagnostics,
                             )?;
-                            workspace.one_way_block_initial_long[idx] = true;
+                            workspace.one_way_block_initial_long[idx] = !zero_distance;
                             workspace.one_way_block_initial_short[idx] = true;
                             continue;
                         }
                     };
 
-                    let entry_threshold_long =
-                        bands_long.lower * (1.0 - strategy_initial_entry_offset_fraction(&params_long));
-                    let entry_threshold_short =
-                        bands_short.upper * (1.0 + strategy_initial_entry_offset_fraction(&params_short));
+                    let entry_threshold_long = bands_long.lower * (1.0 - offset_long);
+                    let entry_threshold_short = bands_short.upper * (1.0 + offset_short);
 
                     let dist_long = entry_threshold_long / s.order_book.bid - 1.0;
                     let dist_short = 1.0 - entry_threshold_short / s.order_book.ask;
@@ -5131,22 +5267,22 @@ mod core {
                     initial_ema_distance_fraction: bot_params.entry_initial_ema_distance_fraction,
                     initial_qty_fraction: bot_params.entry_initial_qty_fraction,
                     threshold_base_fraction: bot_params.entry_grid_threshold_base_fraction,
-                    threshold_exposure_ratio_coefficient: bot_params.entry_exposure_ratio_coefficient,
-                    threshold_log_range_1h_coefficient: bot_params.entry_log_range_1h_coefficient,
-                    threshold_log_range_1m_coefficient: bot_params.entry_log_range_1m_coefficient,
+                    threshold_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
+                    threshold_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
+                    threshold_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
                     retracement_base_fraction: bot_params.entry_trailing_retracement_base_fraction,
-                    retracement_exposure_ratio_coefficient: bot_params.entry_exposure_ratio_coefficient,
-                    retracement_log_range_1h_coefficient: bot_params.entry_log_range_1h_coefficient,
-                    retracement_log_range_1m_coefficient: bot_params.entry_log_range_1m_coefficient,
+                    retracement_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
+                    retracement_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
+                    retracement_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
                 },
                 close: crate::strategies::TrailingMartingaleCloseParams {
                     qty_fraction: bot_params.close_grid_qty_fraction,
                     threshold_base_fraction: bot_params.close_trailing_threshold_base_fraction,
-                    threshold_log_range_1h_coefficient: bot_params.close_log_range_1h_coefficient,
-                    threshold_log_range_1m_coefficient: bot_params.close_log_range_1m_coefficient,
+                    threshold_log_range_1h_slope: bot_params.close_log_range_1h_slope,
+                    threshold_log_range_1m_slope: bot_params.close_log_range_1m_slope,
                     retracement_base_fraction: bot_params.close_trailing_retracement_base_fraction,
-                    retracement_log_range_1h_coefficient: bot_params.close_log_range_1h_coefficient,
-                    retracement_log_range_1m_coefficient: bot_params.close_log_range_1m_coefficient,
+                    retracement_log_range_1h_slope: bot_params.close_log_range_1h_slope,
+                    retracement_log_range_1m_slope: bot_params.close_log_range_1m_slope,
                     ..Default::default()
                 },
             }
@@ -5425,6 +5561,215 @@ mod core {
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             }
+        }
+
+        #[test]
+        fn flat_volatility_defers_only_dependent_intents_and_recovers() {
+            let mut input = unstuck_diagnostic_test_input();
+            input.global.side_activation.short = false;
+            let symbol = &mut input.symbols[0];
+            symbol.long.position.size = 2.0;
+            symbol.long.bot_params.entry_initial_qty_fraction = 0.01;
+            symbol.long.bot_params.entry_grid_reentry_qty_multiplier = 1.0;
+            symbol
+                .long
+                .bot_params
+                .close_trailing_threshold_base_fraction = 0.01;
+            sync_trailing_martingale_strategy_params(symbol);
+            let mut tm = tm_params_for_test(&symbol.long.bot_params);
+            tm.entry.threshold_log_range_1h_slope = 1.0;
+            tm.entry.threshold_base_fraction = 0.0;
+            symbol.long.parsed_strategy_params = Some(StrategyParams::TrailingMartingale(tm));
+            symbol.emas.h1.log_range = vec![(1.0, 0.0)];
+            let warning = OrchestratorWarning::StrategyInputUnavailable {
+                symbol_idx: 0,
+                pside: PositionSide::Long,
+                scope: StrategyInputScope::StrategyOrders,
+            };
+            let flat = compute_ideal_orders(&input).unwrap();
+            assert!(flat.diagnostics.warnings.contains(&warning));
+            assert!(flat
+                .orders
+                .iter()
+                .all(|o| is_close_order_type(o.order_type)));
+            assert!(flat
+                .orders
+                .iter()
+                .any(|o| o.order_type == OrderType::CloseGridLong));
+            input.symbols[0].emas.h1.log_range[0].1 = 0.02;
+            let ready = compute_ideal_orders(&input).unwrap();
+            assert!(!ready.diagnostics.warnings.contains(&warning));
+            assert!(ready
+                .orders
+                .iter()
+                .any(|o| !is_close_order_type(o.order_type)));
+
+            tm.entry.threshold_log_range_1h_slope = 0.0;
+            tm.entry.threshold_base_fraction = 0.01;
+            tm.log_range_ema_span_minutes = 10.0;
+            tm.close.retracement_log_range_1m_slope = 1.0;
+            input.symbols[0].long.parsed_strategy_params =
+                Some(StrategyParams::TrailingMartingale(tm));
+            input.symbols[0].emas.m1.log_range = vec![(10.0, 0.0)];
+            let close_deferred = compute_ideal_orders(&input).unwrap();
+            assert!(close_deferred.diagnostics.warnings.contains(&warning));
+            assert!(close_deferred
+                .orders
+                .iter()
+                .any(|o| !is_close_order_type(o.order_type)));
+            assert!(!close_deferred
+                .orders
+                .iter()
+                .any(|o| o.order_type == OrderType::CloseGridLong));
+
+            input.symbols[0].long.position.size = 10.0;
+            let unstuck = compute_ideal_orders(&input).unwrap();
+            assert!(unstuck
+                .orders
+                .iter()
+                .any(|o| o.order_type == OrderType::CloseUnstuckLong));
+            input.symbols[0].long.bot_params.wallet_exposure_limit_ratio = 0.5;
+            input.symbols[0].long.bot_params.unstuck_enabled = false;
+            input.symbols[0]
+                .long
+                .bot_params
+                .risk_wel_enforcer_threshold_ratio = 1.0;
+            let wel = compute_ideal_orders(&input).unwrap();
+            assert!(wel
+                .orders
+                .iter()
+                .any(|o| o.order_type == OrderType::CloseAutoReduceWelLong));
+
+            // Signed slopes that cancel a positive log-range EMA on a moving market
+            // must NOT trigger flat-series deferral; TM retracement takes the grid branch.
+            tm.entry.threshold_base_fraction = 0.01;
+            tm.entry.threshold_log_range_1h_slope = 0.0;
+            tm.entry.threshold_log_range_1m_slope = 0.0;
+            tm.entry.retracement_base_fraction = 0.0;
+            tm.entry.retracement_log_range_1h_slope = 1.0;
+            tm.entry.retracement_log_range_1m_slope = -2.0;
+            tm.close.retracement_log_range_1m_slope = 0.0;
+            tm.log_range_ema_span_1h_candles = 1.0;
+            tm.log_range_ema_span_minutes = 10.0;
+            input.symbols[0].long.position.size = 2.0;
+            input.symbols[0].long.bot_params.wallet_exposure_limit_ratio = 1.0;
+            input.symbols[0].long.bot_params.risk_wel_enforcer_threshold_ratio = 0.0;
+            input.symbols[0].long.parsed_strategy_params =
+                Some(StrategyParams::TrailingMartingale(tm));
+            input.symbols[0].emas.h1.log_range = vec![(1.0, 0.01)];
+            input.symbols[0].emas.m1.log_range = vec![(10.0, 0.01)];
+            let cancelled = compute_ideal_orders(&input).unwrap();
+            assert!(!cancelled.diagnostics.warnings.contains(&warning));
+            assert!(cancelled
+                .orders
+                .iter()
+                .any(|o| o.order_type == OrderType::EntryGridNormalLong));
+        }
+
+        #[test]
+        fn ema_anchor_volatility_offset_selects_forager_symbol_and_one_way_side() {
+            let mut input = forager_rms_input(&[0.0, 0.0]);
+            input.global.strategy_kind = StrategyKind::EmaAnchor;
+            let weights = &mut input.global.global_bot_params.long.forager_score_weights;
+            weights.rms_directionality = 0.0;
+            weights.ema_readiness = 1.0;
+            let ea = crate::strategies::EmaAnchorParams {
+                ema_span_0_minutes: 10.0,
+                ema_span_1_minutes: 20.0,
+                offset_base_fraction: 0.001,
+                offset_log_range_ema_span_minutes: 10.0,
+                offset_log_range_1m_slope: 1.0,
+                base_qty_fraction: 0.1,
+                ..Default::default()
+            };
+            for symbol in &mut input.symbols {
+                symbol.long.parsed_strategy_params = Some(StrategyParams::EmaAnchor(ea));
+                symbol.short.parsed_strategy_params = Some(StrategyParams::EmaAnchor(ea));
+                symbol.emas.m1.log_range =
+                    vec![(10.0, if symbol.symbol_idx == 0 { 0.1 } else { 0.01 })];
+            }
+            let ranked = compute_ideal_orders(&input).unwrap();
+            assert!(ranked
+                .orders
+                .iter()
+                .any(|o| o.symbol_idx == 1 && o.order_type == OrderType::EntryEmaAnchorLong));
+            input.symbols.truncate(1);
+            input.global.hedge_mode = false;
+            input.global.side_activation.short = true;
+            input.global.global_bot_params.short = input.global.global_bot_params.long.clone();
+            input.symbols[0].short.parsed_strategy_params = Some(StrategyParams::EmaAnchor(
+                crate::strategies::EmaAnchorParams {
+                    offset_log_range_1m_slope: 0.0,
+                    ..ea
+                },
+            ));
+            let one_way = compute_ideal_orders(&input).unwrap();
+            assert!(one_way
+                .orders
+                .iter()
+                .any(|o| o.order_type == OrderType::EntryEmaAnchorShort));
+
+            // Negative or non-finite strategy log-range EMA must fail loudly in Forager EA
+            // readiness rather than being masked as InvalidEmaBands.
+            let mut invalid_forager = forager_rms_input(&[0.0, 0.0]);
+            invalid_forager.global.strategy_kind = StrategyKind::EmaAnchor;
+            let fw = &mut invalid_forager.global.global_bot_params.long.forager_score_weights;
+            fw.rms_directionality = 0.0;
+            fw.ema_readiness = 1.0;
+            for symbol in &mut invalid_forager.symbols {
+                symbol.long.parsed_strategy_params = Some(StrategyParams::EmaAnchor(ea));
+                symbol.short.parsed_strategy_params = Some(StrategyParams::EmaAnchor(ea));
+                symbol.emas.m1.log_range =
+                    vec![(10.0, if symbol.symbol_idx == 0 { -0.01 } else { 0.01 })];
+            }
+            let err = compute_ideal_orders(&invalid_forager).unwrap_err();
+            assert!(matches!(
+                err,
+                OrchestratorError::NonFiniteInput {
+                    field: "log_range_ema_1m",
+                    ..
+                }
+            ));
+            assert!(!one_way
+                .orders
+                .iter()
+                .any(|o| o.order_type == OrderType::EntryEmaAnchorLong));
+        }
+
+        #[test]
+        fn ema_anchor_flat_offset_defers_and_recovers() {
+            let mut input = forager_rms_input(&[0.0]);
+            input.global.strategy_kind = StrategyKind::EmaAnchor;
+            let ea = crate::strategies::EmaAnchorParams {
+                ema_span_0_minutes: 10.0,
+                ema_span_1_minutes: 20.0,
+                offset_base_fraction: 0.0,
+                offset_log_range_ema_span_minutes: 10.0,
+                offset_log_range_1m_slope: 1.0,
+                base_qty_fraction: 0.1,
+                ..Default::default()
+            };
+            input.symbols[0].long.parsed_strategy_params = Some(StrategyParams::EmaAnchor(ea));
+            input.symbols[0].short.parsed_strategy_params = Some(StrategyParams::EmaAnchor(ea));
+            input.symbols[0].emas.m1.log_range = vec![(10.0, 0.0)];
+            let flat = compute_ideal_orders(&input).unwrap();
+            assert!(flat.orders.is_empty());
+            assert!(flat.diagnostics.warnings.contains(
+                &OrchestratorWarning::StrategyInputUnavailable {
+                    symbol_idx: 0,
+                    pside: PositionSide::Long,
+                    scope: StrategyInputScope::StrategyOrders,
+                }
+            ));
+            input.symbols[0].emas.m1.log_range = vec![(10.0, 0.001), (10.0, 0.02)];
+            let recovered = compute_ideal_orders(&input).unwrap();
+            let entry = recovered
+                .orders
+                .iter()
+                .find(|o| o.order_type == OrderType::EntryEmaAnchorLong)
+                .unwrap();
+            // The first tuple holds the independently seeded forager EMA.
+            assert_eq!(entry.price, 98.0);
         }
 
         #[test]

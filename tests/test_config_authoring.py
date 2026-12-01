@@ -509,7 +509,7 @@ def test_explain_default_activation_and_normalized_weights_are_visible():
     assert report["sources"][-1]["kind"] == "normalization"
 
 
-@pytest.mark.parametrize("path", ["live.unknown", "bot.long.strategy.ema_anchor.offset_fraction"])
+@pytest.mark.parametrize("path", ["live.unknown", "bot.long.strategy.ema_anchor.offset_base_fraction"])
 def test_explain_rejects_unknown_or_inactive_fields(path):
     with pytest.raises(KeyError, match="unknown or inactive"):
         explain_config(policy(), path)

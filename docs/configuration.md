@@ -323,21 +323,23 @@ Released v8 inputs require the [explicit v9 converter](v8_to_v9_migration.md).
     - `next_reentry_price_long = pos_price * (1 - effective_threshold)`
     - `next_reentry_price_short = pos_price * (1 + effective_threshold)`
   - If entry retracement is enabled, price must first move at least this far in the favorable direction before the retracement condition may place an order.
-- **strategy.trailing_martingale.entry.threshold_exposure_ratio_coefficient**, **threshold_log_range_1h_coefficient**, **threshold_log_range_1m_coefficient**:
-  - Entry threshold is widened multiplicatively:
-    - `effective_threshold = threshold_base_fraction * max(1, 1 + we_ratio * threshold_exposure_ratio_coefficient + log_range_1h * threshold_log_range_1h_coefficient + log_range_1m * threshold_log_range_1m_coefficient)`
+- **strategy.trailing_martingale.entry.threshold_exposure_ratio_slope**, **threshold_log_range_1h_slope**, **threshold_log_range_1m_slope**:
+  - Entry threshold is widened additively:
+    - `effective_threshold = threshold_base_fraction + max(0, we_ratio * threshold_exposure_ratio_slope + log_range_1h * threshold_log_range_1h_slope + log_range_1m * threshold_log_range_1m_slope)`
   - `we_ratio = wallet_exposure / effective_wallet_exposure_limit_ratio`.
-  - Positive coefficients make entries less eager as exposure or log range rises.
+  - Positive slopes add price distance as exposure or log range rises.
 - **strategy.trailing_martingale.entry.retracement_base_fraction**:
-  - If `<= 0.0`, trailing confirmation is disabled and entries are passive recursive limit orders.
-  - If `> 0.0`, the bot waits for a favorable excursion past the threshold and then for a pullback by the effective retracement before placing the entry.
-- **strategy.trailing_martingale.entry.retracement_exposure_ratio_coefficient**, **retracement_log_range_1h_coefficient**, **retracement_log_range_1m_coefficient**:
-  - Entry retracement is widened multiplicatively with the same `max(1, 1 + ...)` style as entry threshold.
+  - Base entry retracement fraction.
+  - When `effective_retracement <= 0.0`, trailing confirmation is disabled and entries are passive recursive limit orders.
+  - When `effective_retracement > 0.0` (including `retracement_base_fraction == 0.0` with a positive slope), the bot waits for a favorable excursion past the threshold and then for a pullback by the effective retracement before placing the entry.
+- **strategy.trailing_martingale.entry.retracement_exposure_ratio_slope**, **retracement_log_range_1h_slope**, **retracement_log_range_1m_slope**:
+  - Entry retracement is widened additively with the same `base + max(0, ...)` form as entry threshold.
 - **strategy.trailing_martingale.log_range_ema_span_1h_candles**, **log_range_ema_span_minutes**:
-  - Volatility is the EMA of per-candle log range `ln(high / low)` on 1h and 1m candles.
+  - Volatility is the true bias-corrected EMA (`num / den` starting from `0 / 0`) of per-candle log range `ln(high / low)` on 1h and 1m candles.
   - The hourly horizon is a floating count of calendar-hour candle samples. The minute horizon
     is converted to base-candle periods when backtests aggregate their input candles.
-  - A log-range coefficient of `0` disables that horizon for the affected threshold or retracement.
+  - A log-range slope of `0` disables that horizon for the affected threshold or retracement.
+  - Known limitation: when `candle_interval_minutes > 1`, the 1m log-range EMA tracks base-candle ranges rather than 1m ranges; compare runs only at the same candle interval.
 - **strategy.trailing_martingale.entry.initial_ema_distance_fraction**:
   - Offset from lower/upper EMA band.
   - Long initial entries use the lower EMA band times `1 - initial_ema_distance_fraction`.
@@ -368,18 +370,19 @@ Close threshold/retracement mirrors entries, but close threshold is additive so 
     - `close_price_long = pos_price * (1 + effective_threshold)`
     - `close_price_short = pos_price * (1 - effective_threshold)`
   - With retracement enabled, this is the first trailing condition: market price must first reach the threshold before retracement can trigger the close.
-- **strategy.trailing_martingale.close.threshold_exposure_ratio_coefficient**:
-  - Close threshold is adjusted additively by exposure:
-    - `effective_threshold = threshold_base_fraction + we_ratio * threshold_exposure_ratio_coefficient + log_range_1h * threshold_log_range_1h_coefficient + log_range_1m * threshold_log_range_1m_coefficient`
+- **strategy.trailing_martingale.close.threshold_exposure_ratio_slope**:
+  - Close threshold is adjusted additively and remains signed and unclamped:
+    - `effective_threshold = threshold_base_fraction + we_ratio * threshold_exposure_ratio_slope + log_range_1h * threshold_log_range_1h_slope + log_range_1m * threshold_log_range_1m_slope`
   - Negative values make closes more eager as position exposure grows, including break-even or negative-markup closes.
   - Positive values make closes less eager as exposure grows.
-- **strategy.trailing_martingale.close.threshold_log_range_1h_coefficient**, **threshold_log_range_1m_coefficient**:
+- **strategy.trailing_martingale.close.threshold_log_range_1h_slope**, **threshold_log_range_1m_slope**:
   - Positive values shift close thresholds farther from position price during volatile periods.
 - **strategy.trailing_martingale.close.retracement_base_fraction**:
-  - If `<= 0.0`, close trailing is disabled and closes are resting limit orders.
-  - If `> 0.0`, the bot waits for price to reach the close threshold and then retrace by the effective retracement.
-- **strategy.trailing_martingale.close.retracement_log_range_1h_coefficient**, **retracement_log_range_1m_coefficient**:
-  - Close retracement is widened multiplicatively by log range only. There is intentionally no close retracement wallet-exposure weight.
+  - Base close retracement fraction.
+  - When `effective_retracement <= 0.0`, close trailing is disabled and closes are resting limit orders.
+  - When `effective_retracement > 0.0` (including `retracement_base_fraction == 0.0` with a positive slope), the bot waits for price to reach the close threshold and then retrace by the effective retracement.
+- **strategy.trailing_martingale.close.retracement_log_range_1h_slope**, **retracement_log_range_1m_slope**:
+  - Close retracement is widened additively by log range only: `retracement_base_fraction + max(0, log_range_1h * retracement_log_range_1h_slope + log_range_1m * retracement_log_range_1m_slope)`. There is intentionally no close retracement wallet-exposure slope.
 
 The v9 `trailing_martingale` schema is a clean break from the v7 `trailing_grid` schema. Removed concepts include `entry_trailing_grid_ratio`, `close_trailing_grid_ratio`, `close_grid_markup_start`, and `close_grid_markup_end`. The old `markup_start`/`markup_end` linear TP grid is not part of `trailing_martingale` behavior; recursive closes are now driven by `close.threshold_*`, `close.retracement_*`, and `close.qty_fraction`. The v7 compatibility strategy is removed.
 
@@ -441,24 +444,24 @@ See [docs/forager.md](forager.md) for a full description of motivation, ranking 
       entry.initial_qty_fraction
       entry.initial_ema_distance_fraction
       entry.threshold_base_fraction
-      entry.threshold_exposure_ratio_coefficient
-      entry.threshold_log_range_1h_coefficient
-      entry.threshold_log_range_1m_coefficient
+      entry.threshold_exposure_ratio_slope
+      entry.threshold_log_range_1h_slope
+      entry.threshold_log_range_1m_slope
       entry.retracement_base_fraction
-      entry.retracement_exposure_ratio_coefficient
-      entry.retracement_log_range_1h_coefficient
-      entry.retracement_log_range_1m_coefficient
+      entry.retracement_exposure_ratio_slope
+      entry.retracement_log_range_1h_slope
+      entry.retracement_log_range_1m_slope
       entry.ema_gate_mode
       log_range_ema_span_1h_candles
       log_range_ema_span_minutes
       close.qty_fraction
       close.threshold_base_fraction
-      close.threshold_exposure_ratio_coefficient
-      close.threshold_log_range_1h_coefficient
-      close.threshold_log_range_1m_coefficient
+      close.threshold_exposure_ratio_slope
+      close.threshold_log_range_1h_slope
+      close.threshold_log_range_1m_slope
       close.retracement_base_fraction
-      close.retracement_log_range_1h_coefficient
-      close.retracement_log_range_1m_coefficient
+      close.retracement_log_range_1h_slope
+      close.retracement_log_range_1m_slope
       ```
     - `config.bot.long/short.strategy.ema_anchor`:
       ```text
@@ -466,11 +469,11 @@ See [docs/forager.md](forager.md) for a full description of motivation, ranking 
       ema_span_0_minutes
       ema_span_1_minutes
       entry_qty_exposure_coefficient
-      offset_fraction
+      offset_base_fraction
       offset_log_range_ema_span_minutes
-      offset_log_range_1m_coefficient
+      offset_log_range_1m_slope
       offset_log_range_ema_span_1h_candles
-      offset_log_range_1h_coefficient
+      offset_log_range_1h_slope
       inventory_offset_exposure_coefficient
       ```
     - `config.bot.long/short` shared fields:

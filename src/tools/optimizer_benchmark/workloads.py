@@ -14,9 +14,9 @@ CORE_METRICS = ["cagr_fraction_strategy_equity", "ulcer_index_fraction_strategy_
 
 
 def _is_distance_sensitivity(key):
-    return "weight" in key or ("log_range" in key and key.endswith("_coefficient")) or key in {
-        "threshold_exposure_ratio_coefficient",
-        "retracement_exposure_ratio_coefficient",
+    return "weight" in key or ("log_range" in key and key.endswith("_slope")) or key in {
+        "threshold_exposure_ratio_slope",
+        "retracement_exposure_ratio_slope",
         "inventory_offset_exposure_coefficient",
     }
 
@@ -120,11 +120,13 @@ def apply_features(config, case, coins, markets, bars):
             if "volatility" in flags:
                 for leg in ("entry", "close"):
                     for key in strategy[leg]:
+                        if key.startswith("retracement_") and f"{leg}_trailing" not in flags:
+                            continue
                         if "log_range" in key and _is_distance_sensitivity(key):
                             strategy[leg][key] = 0.1
             if "exposure_weight" in flags:
-                strategy["entry"]["threshold_exposure_ratio_coefficient"] = 0.01
-                strategy["close"]["threshold_exposure_ratio_coefficient"] = -0.01
+                strategy["entry"]["threshold_exposure_ratio_slope"] = 0.01
+                strategy["close"]["threshold_exposure_ratio_slope"] = -0.01
         elif case.strategy == "ema_anchor":
             for key in strategy:
                 if _is_distance_sensitivity(key):

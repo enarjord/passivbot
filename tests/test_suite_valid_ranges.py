@@ -87,12 +87,12 @@ def _inputs(interval=1, offset=0):
         )
         config["bot"][side]["strategy"]["ema_anchor"].update(
             ema_span_0_minutes=2.0, ema_span_1_minutes=3.0,
-            base_qty_fraction=0.2, offset_fraction=0.001,
+            base_qty_fraction=0.2, offset_base_fraction=0.001,
             inventory_offset_exposure_coefficient=0.0,
             entry_qty_exposure_coefficient=0.0,
             offset_log_range_ema_span_minutes=2.0,
             offset_log_range_ema_span_1h_candles=2.0,
-            offset_log_range_1m_coefficient=0.0, offset_log_range_1h_coefficient=0.0,
+            offset_log_range_1m_slope=0.0, offset_log_range_1h_slope=0.0,
         )
     return dataset, config
 

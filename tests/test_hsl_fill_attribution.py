@@ -53,7 +53,7 @@ def recovered_panic_inputs(side, mode, strategy_kind, outcome="fee_red"):
         )
         bot["strategy"]["ema_anchor"].update(
             base_qty_fraction=0.5, ema_span_0_minutes=2.0, ema_span_1_minutes=3.0,
-            offset_fraction=0.01, offset_log_range_1h_coefficient=0.0,
+            offset_base_fraction=0.01, offset_log_range_1h_slope=0.0,
             inventory_offset_exposure_coefficient=0.0, entry_qty_exposure_coefficient=0.0,
         )
         tm = bot["strategy"]["trailing_martingale"]
@@ -65,8 +65,8 @@ def recovered_panic_inputs(side, mode, strategy_kind, outcome="fee_red"):
         tm["close"].update(threshold_base_fraction=0.5, retracement_base_fraction=0.0)
         for branch in ("entry", "close"):
             tm[branch].update(
-                threshold_log_range_1h_coefficient=0.0,
-                retracement_log_range_1h_coefficient=0.0,
+                threshold_log_range_1h_slope=0.0,
+                retracement_log_range_1h_slope=0.0,
             )
     if mode == "portfolio":
         config["bot"]["portfolio"]["risk"]["hsl"].update(

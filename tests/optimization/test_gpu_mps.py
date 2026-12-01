@@ -1891,8 +1891,8 @@ kernel void passivbot_ema_multicoin_selection_phase_probe(
     short_config.w_ready = 0.0f;
     long_config.w_log_range = 0.0f;
     short_config.w_log_range = 0.0f;
-    long_config.offset_fraction = 0.0f;
-    short_config.offset_fraction = 0.0f;
+    long_config.offset_base_fraction = 0.0f;
+    short_config.offset_base_fraction = 0.0f;
     long_config.n_positions = 1;
     short_config.n_positions = 1;
     for (int c = 0; c < 3; ++c) {
@@ -2089,7 +2089,7 @@ kernel void passivbot_ema_multicoin_order_phase_probe(
     _, row = _multicoin_exposure_fixture(
         "ema_anchor", "long", count=3, closes=(100.0, 100.0)
     )
-    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_fraction")] = 0.01
+    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_base_fraction")] = 0.01
     short_row = list(row)
     short_row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("base_qty_fraction")] = 0.5
     params = torch.tensor([row, short_row], dtype=torch.float32, device=gpu_device())
@@ -2612,7 +2612,7 @@ def test_mps_multicoin_service_dispatches_forced_delist_tail(strategy_kind, topo
         sections = (strategy_policy,) if strategy_kind == "ema_anchor" else (strategy_policy["entry"], strategy_policy["close"])
         for section in sections:
             for key in section:
-                if key.endswith("_coefficient"):
+                if key.endswith(("_slope", "_coefficient")):
                     section[key] = 0.0
         if strategy_kind == "ema_anchor":
             config["bot"][side]["strategy"]["ema_anchor"].update(
@@ -2620,7 +2620,7 @@ def test_mps_multicoin_service_dispatches_forced_delist_tail(strategy_kind, topo
                     "base_qty_fraction": 1.0,
                     "ema_span_0_minutes": 2.0,
                     "ema_span_1_minutes": 3.0,
-                    "offset_fraction": 0.1,
+                    "offset_base_fraction": 0.1,
                     "inventory_offset_exposure_coefficient": 0.0,
                 }
             )
@@ -2758,7 +2758,7 @@ def test_mps_multicoin_service_matches_exact_declared_all_invalid_time(
         sections = (strategy_policy,) if strategy_kind == "ema_anchor" else (strategy_policy["entry"], strategy_policy["close"])
         for section in sections:
             for key in section:
-                if key.endswith("_coefficient"):
+                if key.endswith(("_slope", "_coefficient")):
                     section[key] = 0.0
         if strategy_kind == "ema_anchor":
             config["bot"][side]["strategy"]["ema_anchor"].update(
@@ -2766,7 +2766,7 @@ def test_mps_multicoin_service_matches_exact_declared_all_invalid_time(
                     "base_qty_fraction": 1.0,
                     "ema_span_0_minutes": 2.0,
                     "ema_span_1_minutes": 3.0,
-                    "offset_fraction": 0.1,
+                    "offset_base_fraction": 0.1,
                     "inventory_offset_exposure_coefficient": 0.0,
                 }
             )
@@ -2923,10 +2923,10 @@ def _multicoin_exposure_fixture(
             "ema_span_0_minutes": 2.0,
             "ema_span_1_minutes": 3.0,
             "entry_qty_exposure_coefficient": 0.0,
-            "offset_fraction": 0.0,
+            "offset_base_fraction": 0.0,
             "inventory_offset_exposure_coefficient": 0.0,
-            "offset_log_range_1h_coefficient": 0.0,
-            "offset_log_range_1m_coefficient": 0.0,
+            "offset_log_range_1h_slope": 0.0,
+            "offset_log_range_1m_slope": 0.0,
             "offset_log_range_ema_span_1h_candles": 2.0,
             "offset_log_range_ema_span_minutes": 2.0,
             "entry_cooldown_minutes": 0.0,
@@ -2980,21 +2980,21 @@ def _multicoin_exposure_fixture(
             "entry_initial_ema_distance_fraction": 0.0,
             "entry_initial_qty_fraction": 1.0,
             "entry_threshold_base_fraction": 10.0,
-            "entry_threshold_exposure_ratio_coefficient": 0.0,
-            "entry_threshold_log_range_1h_coefficient": 0.0,
-            "entry_threshold_log_range_1m_coefficient": 0.0,
+            "entry_threshold_exposure_ratio_slope": 0.0,
+            "entry_threshold_log_range_1h_slope": 0.0,
+            "entry_threshold_log_range_1m_slope": 0.0,
             "entry_retracement_base_fraction": 0.0,
-            "entry_retracement_exposure_ratio_coefficient": 0.0,
-            "entry_retracement_log_range_1h_coefficient": 0.0,
-            "entry_retracement_log_range_1m_coefficient": 0.0,
+            "entry_retracement_exposure_ratio_slope": 0.0,
+            "entry_retracement_log_range_1h_slope": 0.0,
+            "entry_retracement_log_range_1m_slope": 0.0,
             "close_qty_fraction": 1.0,
             "close_threshold_base_fraction": 10.0,
-            "close_threshold_exposure_ratio_coefficient": 0.0,
-            "close_threshold_log_range_1h_coefficient": 0.0,
-            "close_threshold_log_range_1m_coefficient": 0.0,
+            "close_threshold_exposure_ratio_slope": 0.0,
+            "close_threshold_log_range_1h_slope": 0.0,
+            "close_threshold_log_range_1m_slope": 0.0,
             "close_retracement_base_fraction": 0.0,
-            "close_retracement_log_range_1h_coefficient": 0.0,
-            "close_retracement_log_range_1m_coefficient": 0.0,
+            "close_retracement_log_range_1h_slope": 0.0,
+            "close_retracement_log_range_1m_slope": 0.0,
             "entry_cooldown_minutes": 0.0,
             "total_wallet_exposure_limit_ratio": 1.0,
             "gate_initial": 0.0,
@@ -3540,7 +3540,7 @@ def test_mps_multicoin_forced_normal_service_matches_exact_active_symbols(
         sections = (strategy_policy,) if strategy_kind == "ema_anchor" else (strategy_policy["entry"], strategy_policy["close"])
         for section in sections:
             for key in section:
-                if key.endswith("_coefficient"):
+                if key.endswith(("_slope", "_coefficient")):
                     section[key] = 0.0
         if strategy_kind == "ema_anchor":
             config["bot"][side]["strategy"]["ema_anchor"].update(
@@ -3549,7 +3549,7 @@ def test_mps_multicoin_forced_normal_service_matches_exact_active_symbols(
                     "ema_span_0_minutes": 2.0,
                     "ema_span_1_minutes": 3.0,
                     "entry_qty_exposure_coefficient": 0.0,
-                    "offset_fraction": 0.1,
+                    "offset_base_fraction": 0.1,
                     "inventory_offset_exposure_coefficient": 0.0,
                 }
             )
@@ -5687,7 +5687,7 @@ def test_mps_ema_anchor_multicoin_directional_shader_smoke(side):
         ema_span_0_minutes=10.0,
         ema_span_1_minutes=30.0,
         entry_qty_exposure_coefficient=1.5,
-        offset_fraction=0.01,
+        offset_base_fraction=0.01,
         offset_log_range_ema_span_1h_candles=60.0,
         offset_log_range_ema_span_minutes=60.0,
         total_wallet_exposure_limit_ratio=1.0,
@@ -5861,7 +5861,7 @@ def test_mps_ema_multicoin_market_entry_uses_stored_next_close_intent(side):
         market_order_near_touch_fraction=0.001,
         market_order_slippage_fraction=0.01,
     )
-    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_fraction")] = 0.0005
+    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_base_fraction")] = 0.0005
     row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("entry_cooldown_minutes")] = 100.0
     params = np.asarray([row], dtype=np.float64)
 
@@ -6599,7 +6599,7 @@ def test_mps_tm_multicoin_expanded_recursive_close_promotes_each_group(side, mar
         "entry_retracement_base_fraction": 0.001,
         "close_qty_fraction": 0.25,
         "close_threshold_base_fraction": 0.005,
-        "close_threshold_exposure_ratio_coefficient": 0.01,
+        "close_threshold_exposure_ratio_slope": 0.01,
         "close_retracement_base_fraction": 0.0,
         "entry_cooldown_minutes": 100.0,
     }.items():
@@ -6703,7 +6703,7 @@ def test_mps_tm_multicoin_recursive_market_close_uses_executable_minimum(side):
         "entry_retracement_base_fraction": 0.001,
         "close_qty_fraction": 0.1,
         "close_threshold_base_fraction": 0.0005,
-        "close_threshold_exposure_ratio_coefficient": 0.01,
+        "close_threshold_exposure_ratio_slope": 0.01,
         "close_retracement_base_fraction": 0.0,
         "entry_cooldown_minutes": 100.0,
     }.items():
@@ -6759,7 +6759,7 @@ def test_mps_tm_multicoin_recursive_market_close_preserves_below_min_position():
         "entry_retracement_base_fraction": 0.001,
         "close_qty_fraction": 0.1,
         "close_threshold_base_fraction": 0.0005,
-        "close_threshold_exposure_ratio_coefficient": 0.01,
+        "close_threshold_exposure_ratio_slope": 0.01,
         "close_retracement_base_fraction": 0.0,
         "entry_cooldown_minutes": 100.0,
     }.items():
@@ -6805,7 +6805,7 @@ def test_mps_ema_multicoin_short_market_entry_uses_executable_minimum():
         market_order_near_touch_fraction=0.001,
     )
     row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("base_qty_fraction")] = 0.0001
-    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_fraction")] = 0.0005
+    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_base_fraction")] = 0.0005
     params = np.asarray([row], dtype=np.float64)
 
     output = runner.run(params)
@@ -6883,7 +6883,7 @@ def test_mps_ema_multicoin_market_entry_cap_uses_market_touch(side):
         market_order_near_touch_fraction=0.003,
     )
     row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("base_qty_fraction")] = 1.0
-    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_fraction")] = 0.002
+    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_base_fraction")] = 0.002
     row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("total_wallet_exposure_limit_ratio")] = 0.2
     row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("n_positions")] = 2.0
     params = np.asarray([row], dtype=np.float64)
@@ -6989,7 +6989,7 @@ def test_mps_ema_multicoin_market_close_uses_stored_next_close_intent(side):
         market_order_near_touch_fraction=0.001,
         market_order_slippage_fraction=0.01,
     )
-    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_fraction")] = 0.0005
+    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_base_fraction")] = 0.0005
     row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("entry_cooldown_minutes")] = 100.0
     params = np.asarray([row], dtype=np.float64)
 
@@ -7039,7 +7039,7 @@ def test_mps_ema_multicoin_fused_market_execution_covers_both_sides():
         return_context=True,
         market_order_slippage_fraction=0.01,
     )
-    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_fraction")] = 0.0005
+    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_base_fraction")] = 0.0005
     row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("entry_cooldown_minutes")] = 100.0
     params = np.asarray([row + row, row + row], dtype=np.float64)
     overrides = np.full((2, EMA_ANCHOR_COIN_OVERRIDE_COLS), np.nan, dtype=np.float32)
@@ -7298,7 +7298,7 @@ def test_mps_tm_multicoin_fused_recursive_market_closes_respect_position_mode(
         "entry_retracement_base_fraction": 0.001,
         "close_qty_fraction": 0.25,
         "close_threshold_base_fraction": 0.005,
-        "close_threshold_exposure_ratio_coefficient": 0.01,
+        "close_threshold_exposure_ratio_slope": 0.01,
         "close_retracement_base_fraction": 0.0,
         "entry_cooldown_minutes": 100.0,
     }.items():
@@ -7382,7 +7382,7 @@ def test_mps_ema_anchor_multicoin_fused_kernel_smoke_all_hsl_modes():
 
     candidate_values = {key: 0.0 for key in EMA_ANCHOR_MULTICOIN_PARAM_KEYS}
     candidate_values.update(base_qty_fraction=.1, ema_span_0_minutes=10., ema_span_1_minutes=30.,
-        entry_qty_exposure_coefficient=1.5, offset_fraction=.01,
+        entry_qty_exposure_coefficient=1.5, offset_base_fraction=.01,
         offset_log_range_ema_span_1h_candles=60., offset_log_range_ema_span_minutes=60.,
         total_wallet_exposure_limit_ratio=1., forager_volume_ema_span_minutes=60.,
         forager_log_range_ema_span_minutes=60., forager_score_weights_ema_readiness=1.,
@@ -7669,7 +7669,7 @@ def test_mps_fused_multicoin_one_way_arbitrates_each_flat_symbol(
                 "base_qty_fraction": 0.1,
                 "ema_span_0_minutes": 2.0,
                 "ema_span_1_minutes": 3.0,
-                "offset_fraction": 0.01,
+                "offset_base_fraction": 0.01,
             }
         )
     else:
@@ -7783,21 +7783,21 @@ def test_mps_trailing_martingale_multicoin_fused_kernel_smoke_all_hsl_modes():
         "entry_initial_ema_distance_fraction": 0.01,
         "entry_initial_qty_fraction": 0.1,
         "entry_threshold_base_fraction": 0.02,
-        "entry_threshold_exposure_ratio_coefficient": 0.0,
-        "entry_threshold_log_range_1h_coefficient": 0.0,
-        "entry_threshold_log_range_1m_coefficient": 0.0,
+        "entry_threshold_exposure_ratio_slope": 0.0,
+        "entry_threshold_log_range_1h_slope": 0.0,
+        "entry_threshold_log_range_1m_slope": 0.0,
         "entry_retracement_base_fraction": 0.0,
-        "entry_retracement_exposure_ratio_coefficient": 0.0,
-        "entry_retracement_log_range_1h_coefficient": 0.0,
-        "entry_retracement_log_range_1m_coefficient": 0.0,
+        "entry_retracement_exposure_ratio_slope": 0.0,
+        "entry_retracement_log_range_1h_slope": 0.0,
+        "entry_retracement_log_range_1m_slope": 0.0,
         "close_qty_fraction": 0.2,
         "close_threshold_base_fraction": 0.01,
-        "close_threshold_exposure_ratio_coefficient": 0.0,
-        "close_threshold_log_range_1h_coefficient": 0.0,
-        "close_threshold_log_range_1m_coefficient": 0.0,
+        "close_threshold_exposure_ratio_slope": 0.0,
+        "close_threshold_log_range_1h_slope": 0.0,
+        "close_threshold_log_range_1m_slope": 0.0,
         "close_retracement_base_fraction": 0.0,
-        "close_retracement_log_range_1h_coefficient": 0.0,
-        "close_retracement_log_range_1m_coefficient": 0.0,
+        "close_retracement_log_range_1h_slope": 0.0,
+        "close_retracement_log_range_1m_slope": 0.0,
         "entry_cooldown_minutes": 0.0,
         "total_wallet_exposure_limit_ratio": 1.0,
         "gate_initial": 1.0,
@@ -8134,21 +8134,21 @@ def test_mps_trailing_martingale_multicoin_directional_shader_smoke(side):
         "entry_initial_ema_distance_fraction": 0.01,
         "entry_initial_qty_fraction": 0.1,
         "entry_threshold_base_fraction": 0.02,
-        "entry_threshold_exposure_ratio_coefficient": 0.0,
-        "entry_threshold_log_range_1h_coefficient": 0.0,
-        "entry_threshold_log_range_1m_coefficient": 0.0,
+        "entry_threshold_exposure_ratio_slope": 0.0,
+        "entry_threshold_log_range_1h_slope": 0.0,
+        "entry_threshold_log_range_1m_slope": 0.0,
         "entry_retracement_base_fraction": 0.0,
-        "entry_retracement_exposure_ratio_coefficient": 0.0,
-        "entry_retracement_log_range_1h_coefficient": 0.0,
-        "entry_retracement_log_range_1m_coefficient": 0.0,
+        "entry_retracement_exposure_ratio_slope": 0.0,
+        "entry_retracement_log_range_1h_slope": 0.0,
+        "entry_retracement_log_range_1m_slope": 0.0,
         "close_qty_fraction": 0.2,
         "close_threshold_base_fraction": 0.01,
-        "close_threshold_exposure_ratio_coefficient": 0.0,
-        "close_threshold_log_range_1h_coefficient": 0.0,
-        "close_threshold_log_range_1m_coefficient": 0.0,
+        "close_threshold_exposure_ratio_slope": 0.0,
+        "close_threshold_log_range_1h_slope": 0.0,
+        "close_threshold_log_range_1m_slope": 0.0,
         "close_retracement_base_fraction": 0.0,
-        "close_retracement_log_range_1h_coefficient": 0.0,
-        "close_retracement_log_range_1m_coefficient": 0.0,
+        "close_retracement_log_range_1h_slope": 0.0,
+        "close_retracement_log_range_1m_slope": 0.0,
         "entry_cooldown_minutes": 0.0,
         "total_wallet_exposure_limit_ratio": 1.0,
         "gate_initial": 1.0,
@@ -8399,21 +8399,21 @@ def _tm_row(*, initial_ema_distance_fraction=0.01, gate_initial=1.0, gate_reentr
         initial_ema_distance_fraction,
         0.1,  # entry_initial_qty_fraction
         0.01,  # entry_threshold_base_fraction
-        0.0,  # entry_threshold_exposure_ratio_coefficient
-        0.0,  # entry_threshold_log_range_1h_coefficient
-        0.0,  # entry_threshold_log_range_1m_coefficient
+        0.0,  # entry_threshold_exposure_ratio_slope
+        0.0,  # entry_threshold_log_range_1h_slope
+        0.0,  # entry_threshold_log_range_1m_slope
         0.001,  # entry_retracement_base_fraction
-        0.0,  # entry_retracement_exposure_ratio_coefficient
-        0.0,  # entry_retracement_log_range_1h_coefficient
-        0.0,  # entry_retracement_log_range_1m_coefficient
+        0.0,  # entry_retracement_exposure_ratio_slope
+        0.0,  # entry_retracement_log_range_1h_slope
+        0.0,  # entry_retracement_log_range_1m_slope
         1.0,  # close_qty_fraction
         0.01,  # close_threshold_base_fraction
-        0.0,  # close_threshold_exposure_ratio_coefficient
-        0.0,  # close_threshold_log_range_1h_coefficient
-        0.0,  # close_threshold_log_range_1m_coefficient
+        0.0,  # close_threshold_exposure_ratio_slope
+        0.0,  # close_threshold_log_range_1h_slope
+        0.0,  # close_threshold_log_range_1m_slope
         0.001,  # close_retracement_base_fraction
-        0.0,  # close_retracement_log_range_1h_coefficient
-        0.0,  # close_retracement_log_range_1m_coefficient
+        0.0,  # close_retracement_log_range_1h_slope
+        0.0,  # close_retracement_log_range_1m_slope
         0.0,  # entry_cooldown_minutes
         1.0,  # total_wallet_exposure_limit_ratio
         gate_initial,
@@ -8537,7 +8537,7 @@ def _tm_multicoin_off_tick_reducer_case(
             "n_positions": 1.0,
             "close_qty_fraction": close_qty_fraction,
             "close_threshold_base_fraction": close_threshold_base,
-            "close_threshold_exposure_ratio_coefficient": close_threshold_we,
+            "close_threshold_exposure_ratio_slope": close_threshold_we,
             "close_retracement_base_fraction": 0.0,
             "wel_enforcer_enabled": 1.0,
             "wel_enforcer_threshold_ratio": 0.5,
@@ -8620,7 +8620,7 @@ kernel void passivbot_tm_multicoin_market_wel_reservation_probe(
         {
             "entry_initial_qty_fraction": 0.0,
             "close_threshold_base_fraction": 10.0,
-            "close_threshold_exposure_ratio_coefficient": 0.0,
+            "close_threshold_exposure_ratio_slope": 0.0,
             "close_retracement_base_fraction": 0.0,
             "n_positions": 1.0,
             "total_wallet_exposure_limit_ratio": 1.0,
@@ -8740,8 +8740,8 @@ kernel void passivbot_tm_multicoin_market_reducer_dust_probe(
         false, 0.4f, 40.0f, 1000.0f, 0.016f,
         390, 400, 400, 0.0f, 0,
         config.close_qty_fraction, config.close_threshold_base_fraction,
-        config.close_threshold_exposure_ratio_coefficient, config.close_threshold_log_range_1h_coefficient,
-        config.close_threshold_log_range_1m_coefficient, 0.0f, 0.0f,
+        config.close_threshold_exposure_ratio_slope, config.close_threshold_log_range_1h_slope,
+        config.close_threshold_log_range_1m_slope, 0.0f, 0.0f,
         0.1f, 0.1f, 0.1f, 40.0f, 1.0f, 0, 0.0f, 1,
         100.0f, true, 0.001f, 0.4f
     };
@@ -8779,7 +8779,7 @@ kernel void passivbot_tm_multicoin_market_reducer_dust_probe(
         {
             "close_qty_fraction": 1.0,
             "close_threshold_base_fraction": 2.75,
-            "close_threshold_exposure_ratio_coefficient": 0.0,
+            "close_threshold_exposure_ratio_slope": 0.0,
             "close_retracement_base_fraction": 0.0,
         }
     )
@@ -9129,7 +9129,7 @@ def test_mps_tm_multicoin_same_tick_wel_unexpanded_market_only_fill_parity(side)
         strategy = config["bot"][s]["strategy"]["trailing_martingale"]
         for section in (strategy["entry"], strategy["close"]):
             for key in section:
-                if key.endswith("_coefficient"):
+                if key.endswith(("_slope", "_coefficient")):
                     section[key] = 0.0
         strategy["entry"]["ema_span_0_minutes"] = 2.0
         strategy["entry"]["ema_span_1_minutes"] = 3.0
@@ -9140,7 +9140,7 @@ def test_mps_tm_multicoin_same_tick_wel_unexpanded_market_only_fill_parity(side)
         strategy["entry"]["reentry_qty_multiplier"] = 0.0
         strategy["close"]["qty_fraction"] = 0.1
         strategy["close"]["threshold_base_fraction"] = 0.01
-        strategy["close"]["threshold_exposure_ratio_coefficient"] = -0.02
+        strategy["close"]["threshold_exposure_ratio_slope"] = -0.02
         strategy["close"]["retracement_base_fraction"] = 0.0
 
     btc_prices = np.full(count, 50_000.0)
@@ -9400,7 +9400,7 @@ def test_mps_fused_dual_multicoin_exposure_repair(
     baseline = list(baseline)
     baseline[param_keys.index("entry_cooldown_minutes")] = 100.0
     if strategy_kind == "ema_anchor":
-        baseline[param_keys.index("offset_fraction")] = 0.01
+        baseline[param_keys.index("offset_base_fraction")] = 0.01
     else:
         baseline[param_keys.index("entry_initial_ema_distance_fraction")] = 0.01
     repaired = list(baseline)
@@ -9564,7 +9564,7 @@ def test_mps_ema_multicoin_total_exposure_repair_policy(side):
         lows=lows,
     )
     overweight = list(baseline)
-    overweight[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_fraction")] = 0.01
+    overweight[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_base_fraction")] = 0.01
     overweight[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("entry_cooldown_minutes")] = 100.0
     overweight[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("twel_entry_gate_enabled")] = 0.0
     overweight[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("twel_enforcer_threshold_ratio")] = 0.5
@@ -9681,7 +9681,7 @@ def test_mps_ema_multicoin_rejects_held_tails_before_twel_repair(side):
     values = dict(zip(EMA_ANCHOR_MULTICOIN_PARAM_KEYS, row))
     values.update(
         {
-            "offset_fraction": 0.2,
+            "offset_base_fraction": 0.2,
             "entry_cooldown_minutes": 100.0,
             "twel_entry_gate_enabled": 0.0,
             "twel_enforcer_threshold_ratio": 0.75,
@@ -9779,7 +9779,7 @@ def test_mps_tm_multicoin_reducer_retains_reachable_post_repair_grid(side):
         TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_threshold_base_fraction")
     ] = 0.0
     repaired_grid[
-        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_threshold_exposure_ratio_coefficient")
+        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_threshold_exposure_ratio_slope")
     ] = 0.0
     output = runner.run(np.asarray([reducer_only, repaired_grid], dtype=np.float64))
     synchronize()
@@ -9830,7 +9830,7 @@ def test_mps_tm_multicoin_grid_can_fill_without_off_tick_reducer(side):
             "gate_initial": 1.0,
             "n_positions": 1.0,
             "close_threshold_base_fraction": 0.0,
-            "close_threshold_exposure_ratio_coefficient": 0.0,
+            "close_threshold_exposure_ratio_slope": 0.0,
             "wel_enforcer_enabled": 1.0,
             "wel_enforcer_threshold_ratio": 0.5,
         }
@@ -9947,7 +9947,7 @@ def test_mps_tm_multicoin_short_post_repair_grid_uses_negative_target_tick():
             "entry_cooldown_minutes": 100.0,
             "n_positions": 1.0,
             "close_threshold_base_fraction": -0.01,
-            "close_threshold_exposure_ratio_coefficient": 0.0,
+            "close_threshold_exposure_ratio_slope": 0.0,
             "wel_enforcer_enabled": 1.0,
             "wel_enforcer_threshold_ratio": 0.5,
         }
@@ -9990,7 +9990,7 @@ def test_mps_tm_multicoin_post_repair_grid_volume_uses_per_fill_balance(side):
         {
             "entry_cooldown_minutes": 100.0,
             "close_threshold_base_fraction": 0.009,
-            "close_threshold_exposure_ratio_coefficient": 0.0,
+            "close_threshold_exposure_ratio_slope": 0.0,
             "wel_enforcer_enabled": 1.0,
             "wel_enforcer_threshold_ratio": 0.5,
         }
@@ -10621,7 +10621,7 @@ def test_market_entries_use_original_precision_execution_tick(strategy_kind, sid
     )
     keys = EMA_ANCHOR_MULTICOIN_PARAM_KEYS if strategy_kind == "ema_anchor" else TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
     row[keys.index("entry_cooldown_minutes")] = 100.0
-    if strategy_kind == "ema_anchor": row[keys.index("offset_fraction")] = 0.0
+    if strategy_kind == "ema_anchor": row[keys.index("offset_base_fraction")] = 0.0
     else: row[keys.index("entry_initial_ema_distance_fraction")] = 0.0
     # First planning is k=2; stored intent fills at k=3. Stops are exclusive.
     output = runner.run(np.asarray([row], dtype=np.float64), end_steps=np.asarray([4], dtype=np.int32))

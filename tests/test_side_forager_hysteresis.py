@@ -137,16 +137,16 @@ def replay_inputs(kind, topology, margins):
         band = strategy["entry"] if kind == "trailing_martingale" else strategy
         band.update(ema_span_0_minutes=2.0, ema_span_1_minutes=3.0)
         if kind == "ema_anchor":
-            strategy.update(base_qty_fraction=0.01, offset_fraction=0.01,
-                            inventory_offset_exposure_coefficient=0.0, offset_log_range_1m_coefficient=0.0,
-                            offset_log_range_1h_coefficient=0.0, entry_qty_exposure_coefficient=0.0)
+            strategy.update(base_qty_fraction=0.01, offset_base_fraction=0.01,
+                            inventory_offset_exposure_coefficient=0.0, offset_log_range_1m_slope=0.0,
+                            offset_log_range_1h_slope=0.0, entry_qty_exposure_coefficient=0.0)
         else:
             strategy["entry"].update(initial_qty_fraction=0.01, initial_ema_distance_fraction=0.01,
                                       reentry_qty_multiplier=0.0, threshold_base_fraction=0.01,
                                       retracement_base_fraction=0.0)
             for leg in ("entry", "close"):
-                for name in ("threshold_log_range_1h_coefficient", "retracement_log_range_1h_coefficient",
-                             "threshold_log_range_1m_coefficient", "retracement_log_range_1m_coefficient"):
+                for name in ("threshold_log_range_1h_slope", "retracement_log_range_1h_slope",
+                             "threshold_log_range_1m_slope", "retracement_log_range_1m_slope"):
                     strategy[leg][name] = 0.0
     config["backtest"].update(exchanges=["binance"], starting_balance=1000.0,
                                btc_collateral_target_ratio=0.0, filter_by_min_effective_cost=False,

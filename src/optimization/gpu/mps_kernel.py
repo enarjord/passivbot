@@ -24,6 +24,8 @@ from optimization.gpu.parameters import validate_global_risk_params
 from optimization.gpu.decimal import (
     _TM_DECIMAL_KEYS,
     _TM_DECIMAL_WORDS,
+    _preserve_ea_branch_signs,
+    _preserve_tm_branch_signs,
     _pack_tm_parameter_matrix,
     _tm_decimal_metadata,
     _tm_modifier_masks,
@@ -398,7 +400,7 @@ def _scale_ema_multicoin_coin_overrides(
 ) -> np.ndarray:
     """Convert finite exact-last EMA coin overrides to candle periods."""
 
-    return _scale_multicoin_coin_overrides(
+    scaled = _scale_multicoin_coin_overrides(
         coin_overrides,
         interval_minutes,
         expected_cols=EMA_ANCHOR_COIN_OVERRIDE_COLS,
@@ -415,6 +417,10 @@ def _scale_ema_multicoin_coin_overrides(
         },
         hsl_start_column=EMA_ANCHOR_COIN_OVERRIDE_HSL_START_COLUMN,
     )
+    _preserve_ea_branch_signs(
+        scaled, np.asarray(coin_overrides, dtype=np.float64), EMA_ANCHOR_COIN_OVERRIDE_STRATEGY_KEYS
+    )
+    return scaled
 
 
 def _scale_tm_multicoin_coin_overrides(
@@ -568,7 +574,7 @@ struct PassivbotTickWindow {
 def _with_compact_metal_hourly_ranges(source, *, strategy="trailing_martingale"):
     """Decode exact sparse 1m hour observations at their original absolute indices."""
     pattern = r"\bconstant float\* hour_log_ranges\b"
-    if len(re.findall(pattern, source)) != 7:
+    if len(re.findall(pattern, source)) != 8:
         raise RuntimeError("Metal compact-hourly declaration contract changed")
     source = re.sub(pattern, "PassivbotHourlyRangeView hour_log_ranges", source)
     for suffix in ("", "_fused", "_long"):
@@ -2455,20 +2461,20 @@ class MpsEmaAnchorMulticoinRunner(_MulticoinReplayRunner):
             raise ValueError(
                 f"expected multicoin EMA parameter matrix with {expected} columns, got {got}"
             )
-        return np.ascontiguousarray(
-            _scale_directional_minute_parameters(
-                params,
-                EMA_ANCHOR_MULTICOIN_PARAM_KEYS,
-                sides=1,
-                interval_minutes=self.interval_minutes,
-                ranking_coin_counts=getattr(self, "rms_ranking_coin_counts", None),
-                cooldown_coin_overrides=getattr(self, "rms_cooldown_coin_overrides", None),
-                dynamic_wel_by_tradability=self.dynamic_wel_by_tradability,
-                side_activation=tuple(self.side_activation[side] for side in
-                                      (("long", "short") if self.replay_sides == 2 else (self.side,))),
-            ),
-            dtype=np.float32,
+        scaled = _scale_directional_minute_parameters(
+            params,
+            EMA_ANCHOR_MULTICOIN_PARAM_KEYS,
+            sides=1,
+            interval_minutes=self.interval_minutes,
+            ranking_coin_counts=getattr(self, "rms_ranking_coin_counts", None),
+            cooldown_coin_overrides=getattr(self, "rms_cooldown_coin_overrides", None),
+            dynamic_wel_by_tradability=self.dynamic_wel_by_tradability,
+            side_activation=tuple(self.side_activation[side] for side in
+                                  (("long", "short") if self.replay_sides == 2 else (self.side,))),
         )
+        packed = np.ascontiguousarray(scaled, dtype=np.float32)
+        _preserve_ea_branch_signs(packed, np.asarray(scaled, dtype=np.float64), EMA_ANCHOR_MULTICOIN_PARAM_KEYS)
+        return packed
 
     replay_kernel_name = "passivbot_ema_anchor_multicoin"
     cuda_dense_replay_block_size = 16
@@ -2688,20 +2694,25 @@ class MpsEmaAnchorMulticoinFusedRunner(MpsEmaAnchorMulticoinRunner):
                 "expected fused multicoin EMA parameter matrix with "
                 f"{expected} columns, got {got}"
             )
-        return np.ascontiguousarray(
-            _scale_directional_minute_parameters(
-                params,
-                EMA_ANCHOR_MULTICOIN_PARAM_KEYS,
-                sides=2,
-                interval_minutes=self.interval_minutes,
-                ranking_coin_counts=getattr(self, "rms_ranking_coin_counts", None),
-                cooldown_coin_overrides=getattr(self, "rms_cooldown_coin_overrides", None),
-                dynamic_wel_by_tradability=self.dynamic_wel_by_tradability,
-                side_activation=tuple(self.side_activation[side] for side in
-                                      (("long", "short") if self.replay_sides == 2 else (self.side,))),
-            ),
-            dtype=np.float32,
+        scaled = _scale_directional_minute_parameters(
+            params,
+            EMA_ANCHOR_MULTICOIN_PARAM_KEYS,
+            sides=2,
+            interval_minutes=self.interval_minutes,
+            ranking_coin_counts=getattr(self, "rms_ranking_coin_counts", None),
+            cooldown_coin_overrides=getattr(self, "rms_cooldown_coin_overrides", None),
+            dynamic_wel_by_tradability=self.dynamic_wel_by_tradability,
+            side_activation=tuple(self.side_activation[side] for side in
+                                  (("long", "short") if self.replay_sides == 2 else (self.side,))),
         )
+        packed = np.ascontiguousarray(scaled, dtype=np.float32)
+        side_width = len(EMA_ANCHOR_MULTICOIN_PARAM_KEYS)
+        _preserve_ea_branch_signs(
+            packed.reshape(len(packed), 2, side_width),
+            np.asarray(scaled, dtype=np.float64).reshape(len(packed), 2, side_width),
+            EMA_ANCHOR_MULTICOIN_PARAM_KEYS,
+        )
+        return packed
 
     def _dispatch(
         self,
@@ -2784,10 +2795,7 @@ class MpsTrailingMartingaleMulticoinRunner(_MulticoinReplayRunner):
         columns = [keys.index(key) for key in _TM_DECIMAL_KEYS]
         metadata = _tm_decimal_metadata(coin_overrides[:, columns]).reshape(len(scaled), -1)
         flags = _tm_modifier_masks(coin_overrides, keys, overrides=True)
-        for key in ("entry_retracement_base_fraction", "close_retracement_base_fraction"):
-            column = keys.index(key)
-            underflow = (coin_overrides[:, column] > 0.0) & (scaled[:, column] == 0.0)
-            scaled[underflow, column] = np.finfo(np.float32).tiny
+        _preserve_tm_branch_signs(scaled, coin_overrides, keys)
         return np.ascontiguousarray(np.concatenate((scaled, metadata, flags), axis=1), dtype=np.float32)
 
     def __init__(

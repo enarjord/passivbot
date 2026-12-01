@@ -8,6 +8,7 @@ import pickle
 from pymoo.algorithms.moo.nsga2 import NSGA2
 from pymoo.algorithms.moo.nsga3 import NSGA3
 
+from config.migrations.additive_volatility import reject_pre_additive_volatility_fields
 from optimization.evaluation_contract import CONTRACT_KEY, recorded_evaluation_contract
 
 
@@ -40,6 +41,8 @@ def load_checkpoint(path, config):
         raise ValueError(
             "pymoo checkpoint classes are incompatible; start a fresh run with saved configs as seeds"
         ) from exc
+    snapshot = state.get("resume_config") if isinstance(state, dict) else None
+    reject_pre_additive_volatility_fields(snapshot, resume=True)
     if (
         not isinstance(state, dict)
         or state.get("backend") != "pymoo"
@@ -53,7 +56,6 @@ def load_checkpoint(path, config):
         raise ValueError("pymoo checkpoint is missing its supported NSGA-II or NSGA-III algorithm")
     if state.get(CONTRACT_KEY) != recorded_evaluation_contract(config):
         raise ValueError("pymoo checkpoint evaluation contract changed; start a fresh run")
-    snapshot = state.get("resume_config")
     if not isinstance(snapshot, dict) or snapshot.get(CONTRACT_KEY) != state[CONTRACT_KEY]:
         raise ValueError("pymoo checkpoint is missing its critical run configuration")
     from optimize import _resume_config_mismatches

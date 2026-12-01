@@ -35,6 +35,11 @@ PUBLIC_PAIRS = [(old, tuple(released_risk_path(".".join(new)).split("."))) for o
                 and new[-1] != "close_fraction" and new[:3] != ("bot", "portfolio", "loss_gate")]
 
 
+# The released mapping targets the intermediate v9 spelling for the EA base.
+PUBLIC_PAIRS = [(old, (*new[:-1], "offset_base_fraction") if new[-1] == "offset_fraction" else new)
+                for old, new in PUBLIC_PAIRS]
+
+
 @pytest.mark.parametrize("old,new", PUBLIC_PAIRS, ids=lambda path: ".".join(path))
 def test_old_development_spellings_are_not_normal_loader_aliases(old, new):
     source = get_expanded_config_prototype()
@@ -52,7 +57,7 @@ def test_nondefault_fraction_bounds_keep_stable_native_optimizer_ids(kind):
     config["bot"]["portfolio"]["strategy_kind"] = kind
     keys = ["long_unstuck_loss_allowance_fraction", "long_unstuck_ema_distance_fraction", "long_risk_we_excess_allowance_fraction"]
     keys += (["long_entry_initial_qty_fraction", "long_entry_initial_ema_distance_fraction", "long_close_qty_fraction"]
-             if kind == "trailing_martingale" else ["long_base_qty_fraction", "long_offset_fraction"])
+             if kind == "trailing_martingale" else ["long_base_qty_fraction", "long_offset_base_fraction"])
     bounds = {}
     for index, key in enumerate(keys):
         value = 0.012345678901234567 + index / 1000

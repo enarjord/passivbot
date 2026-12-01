@@ -188,10 +188,10 @@ def test_unstuck_priority_preserves_aligned_and_off_tick_touches(
     candles[:, :, :3] = prices[:, None]
     if strategy == "ema_anchor":
         anchor = config["bot"]["long"]["strategy"][strategy]
-        anchor["offset_fraction"] = 0.001
+        anchor["offset_base_fraction"] = 0.001
         # Warm the anchor high enough to keep ordinary asks outside fill range
         # while the two initial bids still land exactly at 100.30 and 100.40.
-        candles[:3, :, :3] = (prices / (1.0 - anchor["offset_fraction"]))[:, None]
+        candles[:3, :, :3] = (prices / (1.0 - anchor["offset_base_fraction"]))[:, None]
     # 100.306 rounds to the submitted 100.31 ask. It retains a genuine gap
     # to that ask, so ETH at its touch must lead in the off-tick case.
     candles[3:, 0, :3] = btc_touch

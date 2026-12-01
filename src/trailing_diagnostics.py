@@ -22,9 +22,9 @@ ENTRY_CONFIG_KEYS = [
     "entry_trailing_reentry_qty_multiplier",
     "entry_trailing_retracement_base_fraction",
     "entry_trailing_threshold_base_fraction",
-    "entry_log_range_1h_coefficient",
-    "entry_log_range_1m_coefficient",
-    "entry_exposure_ratio_coefficient",
+    "entry_log_range_1h_slope",
+    "entry_log_range_1m_slope",
+    "entry_exposure_ratio_slope",
     "wallet_exposure_limit_ratio",
     "total_wallet_exposure_limit_ratio",
     "risk_we_excess_allowance_fraction",
@@ -36,8 +36,8 @@ CLOSE_CONFIG_KEYS = [
     "close_trailing_qty_fraction",
     "close_trailing_retracement_base_fraction",
     "close_trailing_threshold_base_fraction",
-    "close_log_range_1h_coefficient",
-    "close_log_range_1m_coefficient",
+    "close_log_range_1h_slope",
+    "close_log_range_1m_slope",
     "wallet_exposure_limit_ratio",
     "total_wallet_exposure_limit_ratio",
     "risk_we_excess_allowance_fraction",
@@ -288,6 +288,11 @@ def entry_trailing_limit_cap(
     total_wallet_exposure_limit_ratio: float = 0.0,
     entry_trailing_retracement_base_fraction: float,
     wallet_exposure: float,
+    entry_retracement_log_range_1h_slope: float = 0.0,
+    entry_retracement_log_range_1m_slope: float = 0.0,
+    entry_retracement_exposure_ratio_slope: float = 0.0,
+    h1_log_range_ema: float = 0.0,
+    m1_log_range_ema: float = 0.0,
 ) -> tuple[Optional[float], Optional[str]]:
     allowed_limit = wallet_exposure_limit_ratio_with_allowance(
         wallet_exposure_limit_ratio=wallet_exposure_limit_ratio,
@@ -296,8 +301,27 @@ def entry_trailing_limit_cap(
     )
     if allowed_limit <= 0.0:
         return None, None
-    if float(entry_trailing_retracement_base_fraction) > 0.0:
+    we_ratio = wallet_exposure / allowed_limit if allowed_limit > 0.0 else 0.0
+    base = float(entry_trailing_retracement_base_fraction)
+    s1h = float(entry_retracement_log_range_1h_slope)
+    s1m = float(entry_retracement_log_range_1m_slope)
+    h1 = float(h1_log_range_ema)
+    m1 = float(m1_log_range_ema)
+    effective_retracement = base + max(
+        0.0,
+        h1 * s1h + m1 * s1m + we_ratio * float(entry_retracement_exposure_ratio_slope),
+    )
+    if effective_retracement > 0.0:
         return allowed_limit, "trailing_only"
+    pos_1h = s1h > 0.0
+    pos_1m = s1m > 0.0
+    if (
+        base <= 0.0
+        and (pos_1h or pos_1m)
+        and (not pos_1h or h1 <= 0.0)
+        and (not pos_1m or m1 <= 0.0)
+    ):
+        return None, "deferred"
     return None, "grid_only"
 
 
@@ -320,12 +344,31 @@ def build_trailing_entry_diagnostic(inputs: Mapping[str, Any]) -> Optional[dict[
         position_price=position_price,
         c_mult=c_mult,
     )
+    entry_volatility_1h = _float(inputs.get("h1_log_range_ema"))
+    entry_volatility_1m = _float(inputs.get("m1_log_range_ema"))
+    entry_threshold_1h_slope = _float(inputs.get("entry_log_range_1h_slope"))
+    entry_threshold_1m_slope = _float(inputs.get("entry_log_range_1m_slope"))
+    entry_threshold_we_slope = _float(inputs.get("entry_exposure_ratio_slope"))
+    entry_retracement_1h_slope = _float(
+        inputs.get("entry_retracement_log_range_1h_slope", entry_threshold_1h_slope)
+    )
+    entry_retracement_1m_slope = _float(
+        inputs.get("entry_retracement_log_range_1m_slope", entry_threshold_1m_slope)
+    )
+    entry_retracement_we_slope = _float(
+        inputs.get("entry_retracement_exposure_ratio_slope", entry_threshold_we_slope)
+    )
     limit_cap, mode = entry_trailing_limit_cap(
         wallet_exposure_limit_ratio=_float(inputs.get("wallet_exposure_limit_ratio")),
         risk_we_excess_allowance_fraction=_float(inputs.get("risk_we_excess_allowance_fraction")),
         total_wallet_exposure_limit_ratio=_float(inputs.get("total_wallet_exposure_limit_ratio")),
         entry_trailing_retracement_base_fraction=_float(inputs.get("entry_trailing_retracement_base_fraction")),
         wallet_exposure=wallet_exposure,
+        entry_retracement_log_range_1h_slope=entry_retracement_1h_slope,
+        entry_retracement_log_range_1m_slope=entry_retracement_1m_slope,
+        entry_retracement_exposure_ratio_slope=entry_retracement_we_slope,
+        h1_log_range_ema=entry_volatility_1h,
+        m1_log_range_ema=entry_volatility_1m,
     )
     if limit_cap is None:
         return None
@@ -333,8 +376,6 @@ def build_trailing_entry_diagnostic(inputs: Mapping[str, Any]) -> Optional[dict[
     if ema_reference <= 0.0 or current_price <= 0.0:
         return None
     trailing_bundle = normalize_trailing_extrema(inputs)
-    entry_volatility_1h = _float(inputs.get("h1_log_range_ema"))
-    entry_volatility_1m = _float(inputs.get("m1_log_range_ema"))
     effective_allowance_fraction = effective_we_excess_allowance_fraction(
         wallet_exposure_limit_ratio=_float(inputs.get("wallet_exposure_limit_ratio")),
         risk_we_excess_allowance_fraction=_float(inputs.get("risk_we_excess_allowance_fraction")),
@@ -353,9 +394,9 @@ def build_trailing_entry_diagnostic(inputs: Mapping[str, Any]) -> Optional[dict[
         _float(inputs.get("entry_trailing_reentry_qty_multiplier")),
         _float(inputs.get("entry_trailing_retracement_base_fraction")),
         _float(inputs.get("entry_trailing_threshold_base_fraction")),
-        _float(inputs.get("entry_log_range_1h_coefficient")),
-        _float(inputs.get("entry_log_range_1m_coefficient")),
-        _float(inputs.get("entry_exposure_ratio_coefficient")),
+        entry_threshold_1h_slope,
+        entry_threshold_1m_slope,
+        entry_threshold_we_slope,
         _float(inputs.get("wallet_exposure_limit_ratio")),
         effective_allowance_fraction,
         balance_raw,
@@ -369,6 +410,9 @@ def build_trailing_entry_diagnostic(inputs: Mapping[str, Any]) -> Optional[dict[
         entry_volatility_1h,
         entry_volatility_1m,
         current_price,
+        entry_retracement_1h_slope,
+        entry_retracement_1m_slope,
+        entry_retracement_we_slope,
     ]
     if pside == "long":
         qty, price, order_type = pbr.calc_next_entry_long_py(*common_args)
@@ -378,19 +422,19 @@ def build_trailing_entry_diagnostic(inputs: Mapping[str, Any]) -> Optional[dict[
     has_order = bool(abs(_float(qty)) > 0.0 and _float(price) > 0.0)
     is_trailing_order = "trailing" in order_type.lower()
 
-    entry_multiplier = max(
-        1.0,
-        1.0
-        + entry_volatility_1h * _float(inputs.get("entry_log_range_1h_coefficient"))
-        + entry_volatility_1m * _float(inputs.get("entry_log_range_1m_coefficient"))
-        + (
-            (wallet_exposure / limit_cap) * _float(inputs.get("entry_exposure_ratio_coefficient"))
-            if limit_cap > 0.0
-            else 0.0
-        ),
+    we_ratio = wallet_exposure / limit_cap if limit_cap > 0.0 else 0.0
+    threshold_fraction = _float(inputs.get("entry_trailing_threshold_base_fraction")) + max(
+        0.0,
+        entry_volatility_1h * entry_threshold_1h_slope
+        + entry_volatility_1m * entry_threshold_1m_slope
+        + we_ratio * entry_threshold_we_slope,
     )
-    threshold_fraction = _float(inputs.get("entry_trailing_threshold_base_fraction")) * entry_multiplier
-    retracement_fraction = _float(inputs.get("entry_trailing_retracement_base_fraction")) * entry_multiplier
+    retracement_fraction = _float(inputs.get("entry_trailing_retracement_base_fraction")) + max(
+        0.0,
+        entry_volatility_1h * entry_retracement_1h_slope
+        + entry_volatility_1m * entry_retracement_1m_slope
+        + we_ratio * entry_retracement_we_slope,
+    )
 
     projection = _trailing_projection_fields(
         low_trigger=pside == "long", position_price=position_price, current_price=current_price,
@@ -434,6 +478,15 @@ def build_trailing_close_diagnostic(inputs: Mapping[str, Any]) -> Optional[dict[
         risk_we_excess_allowance_fraction=_float(inputs.get("risk_we_excess_allowance_fraction")),
         total_wallet_exposure_limit_ratio=_float(inputs.get("total_wallet_exposure_limit_ratio")),
     )
+    close_1h_slope = _float(inputs.get("close_log_range_1h_slope"))
+    close_1m_slope = _float(inputs.get("close_log_range_1m_slope"))
+    close_retracement_1h_slope = _float(
+        inputs.get("close_retracement_log_range_1h_slope", close_1h_slope)
+    )
+    close_retracement_1m_slope = _float(
+        inputs.get("close_retracement_log_range_1m_slope", close_1m_slope)
+    )
+    close_we_slope = _float(inputs.get("close_threshold_exposure_ratio_slope", 0.0))
     common_args = [
         _float(inputs.get("qty_step")),
         _float(inputs.get("price_step")),
@@ -458,8 +511,11 @@ def build_trailing_close_diagnostic(inputs: Mapping[str, Any]) -> Optional[dict[
         0.0,
         close_volatility_1h,
         close_volatility_1m,
-        _float(inputs.get("close_log_range_1h_coefficient")),
-        _float(inputs.get("close_log_range_1m_coefficient")),
+        close_1h_slope,
+        close_1m_slope,
+        close_retracement_1h_slope,
+        close_retracement_1m_slope,
+        close_we_slope,
     ]
     if pside == "long":
         qty, price, order_type = pbr.calc_next_close_long_py(*common_args)
@@ -469,14 +525,39 @@ def build_trailing_close_diagnostic(inputs: Mapping[str, Any]) -> Optional[dict[
     has_order = bool(abs(_float(qty)) > 0.0 and _float(price) > 0.0)
     is_trailing_order = "trailing" in order_type.lower()
 
-    close_multiplier = max(
-        1.0,
-        1.0
-        + close_volatility_1h * _float(inputs.get("close_log_range_1h_coefficient"))
-        + close_volatility_1m * _float(inputs.get("close_log_range_1m_coefficient")),
+    allowed_limit = wallet_exposure_limit_ratio_with_allowance(
+        wallet_exposure_limit_ratio=_float(inputs.get("wallet_exposure_limit_ratio")),
+        risk_we_excess_allowance_fraction=_float(inputs.get("risk_we_excess_allowance_fraction")),
+        total_wallet_exposure_limit_ratio=_float(inputs.get("total_wallet_exposure_limit_ratio")),
     )
-    threshold_fraction = _float(inputs.get("close_trailing_threshold_base_fraction")) * close_multiplier
-    retracement_fraction = _float(inputs.get("close_trailing_retracement_base_fraction")) * close_multiplier
+    wallet_exposure = calculate_wallet_exposure(
+        balance_raw=balance_raw,
+        position_size=position_size,
+        position_price=position_price,
+        c_mult=_float(inputs.get("c_mult")),
+    )
+    we_ratio = wallet_exposure / allowed_limit if allowed_limit > 0.0 else 0.0
+    threshold_fraction = (
+        _float(inputs.get("close_trailing_threshold_base_fraction"))
+        + we_ratio * close_we_slope
+        + close_volatility_1h * close_1h_slope
+        + close_volatility_1m * close_1m_slope
+    )
+    close_retracement_base = _float(inputs.get("close_trailing_retracement_base_fraction"))
+    retracement_fraction = close_retracement_base + max(
+        0.0,
+        close_volatility_1h * close_retracement_1h_slope
+        + close_volatility_1m * close_retracement_1m_slope,
+    )
+    pos_1h = close_retracement_1h_slope > 0.0
+    pos_1m = close_retracement_1m_slope > 0.0
+    close_deferred = (
+        close_retracement_base <= 0.0
+        and retracement_fraction <= 0.0
+        and (pos_1h or pos_1m)
+        and (not pos_1h or close_volatility_1h <= 0.0)
+        and (not pos_1m or close_volatility_1m <= 0.0)
+    )
     projection = _trailing_projection_fields(
         low_trigger=pside == "short", position_price=position_price, current_price=current_price,
         threshold_fraction=threshold_fraction, retracement_fraction=retracement_fraction,
@@ -490,7 +571,7 @@ def build_trailing_close_diagnostic(inputs: Mapping[str, Any]) -> Optional[dict[
         "selected_mode": selected_mode_from_order_type(order_type, has_order=has_order),
         "order_type": order_type,
         "triggered": triggered,
-        "status": _projected_trailing_status(triggered, projection),
+        "status": "deferred" if close_deferred else _projected_trailing_status(triggered, projection),
         "qty": float(qty),
         "price": float(price),
         "current_price": float(current_price),
@@ -564,6 +645,17 @@ def build_trailing_diagnostic(inputs: Mapping[str, Any]) -> dict[str, Any]:
         total_wallet_exposure_limit_ratio=_float(inputs.get("total_wallet_exposure_limit_ratio")),
         entry_trailing_retracement_base_fraction=_float(inputs.get("entry_trailing_retracement_base_fraction")),
         wallet_exposure=wallet_exposure,
+        entry_retracement_log_range_1h_slope=_float(
+            inputs.get("entry_retracement_log_range_1h_slope", inputs.get("entry_log_range_1h_slope"))
+        ),
+        entry_retracement_log_range_1m_slope=_float(
+            inputs.get("entry_retracement_log_range_1m_slope", inputs.get("entry_log_range_1m_slope"))
+        ),
+        entry_retracement_exposure_ratio_slope=_float(
+            inputs.get("entry_retracement_exposure_ratio_slope", inputs.get("entry_exposure_ratio_slope"))
+        ),
+        h1_log_range_ema=_float(inputs.get("h1_log_range_ema")),
+        m1_log_range_ema=_float(inputs.get("m1_log_range_ema")),
     )
     return {
         "symbol": str(inputs.get("symbol", "")),
@@ -587,17 +679,17 @@ def snapshot_payload(snapshot: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def log_range_input_required(params: Mapping[str, Any], timeframe: str, *, branch=None) -> Optional[bool]:
-    """Resolve diagnostic consumption from complete canonical strategy coefficients."""
+    """Resolve diagnostic consumption from complete canonical strategy slopes."""
     suffix = {"m1": "1m", "h1": "1h"}[timeframe]
     try:
-        offset = f"offset_log_range_{suffix}_coefficient"
+        offset = f"offset_log_range_{suffix}_slope"
         if offset in params:
             values = [params[offset]]
         else:
             values = []
             for name in ((branch,) if branch is not None else ("entry", "close")):
                 section = params[name]
-                values.extend(section[f"{kind}_log_range_{suffix}_coefficient"]
+                values.extend(section[f"{kind}_log_range_{suffix}_slope"]
                               for kind in ("threshold", "retracement"))
         if any(isinstance(value, bool) for value in values):
             return None

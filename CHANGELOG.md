@@ -5,6 +5,7 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Replace multiplicative volatility-distance scaling with one additive formula (`distance = base + max(0, s1h * L1h + s1m * L1m + sWE * w)`) across Trailing Martingale entries, Trailing Martingale close retracements, and EMA Anchor offsets (CPU, Metal, and generated CUDA). Rename the affected distance parameters from `*_coefficient` to `*_slope` and EMA Anchor `offset_fraction` to `offset_base_fraction`, reconcile EMA Anchor 1h log-range span seed bounds to `[1, 3600]`, switch 1h and 1m strategy log-range EMAs to true bias-corrected `(num, den)` accumulation (changing warmup behavior relative to prior builds), evaluate trailing-enabled predicates and EMA Anchor readiness/one-way arbitration on effective distances, defer volatility-dependent zero distances on flat series with `StrategyInputUnavailable`, extend `passivbot tool migrate-config-v9` to convert both released v8 and pre-change v9 configs with exact inheritance/coin-override resolution and product-envelope optimizer bounds, and reject pre-change configs on normal load and optimizer resume with actionable migration instructions.
 - Support verified intermediate v8 config schemas (`v8.2.0`, `v8.3.0`, `v8.4.0`, and `v8.5.0`)
   directly in `passivbot tool migrate-config-v9`, including `--best-effort` conversions.
 - Target 50 ms GPU replay slices for desktop use on Metal and CUDA and one-second

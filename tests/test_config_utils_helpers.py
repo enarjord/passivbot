@@ -1460,21 +1460,21 @@ def test_update_config_with_args_adds_missing_sparse_leaf_override():
     source_config, base_config_path, raw_snapshot = load_input_config(
         "configs/examples/default_trailing_martingale_long.json", log_info=False
     )
-    assert "threshold_exposure_ratio_coefficient" not in (
+    assert "threshold_exposure_ratio_slope" not in (
         source_config["bot"]["long"].get("strategy", {})
         .get("trailing_martingale", {}).get("close", {})
     )
 
     args = SimpleNamespace()
     vars(args)[
-        "bot.long.strategy.trailing_martingale.close.threshold_exposure_ratio_coefficient"
+        "bot.long.strategy.trailing_martingale.close.threshold_exposure_ratio_slope"
     ] = -0.012
 
     update_config_with_args(source_config, args, verbose=False)
 
     assert (
         source_config["bot"]["long"]["strategy"]["trailing_martingale"]["close"][
-            "threshold_exposure_ratio_coefficient"
+            "threshold_exposure_ratio_slope"
         ]
         == -0.012
     )
@@ -1483,7 +1483,7 @@ def test_update_config_with_args_adds_missing_sparse_leaf_override():
     diff = entry["details"]["diffs"][0]
     assert (
         diff["path"]
-        == "bot.long.strategy.trailing_martingale.close.threshold_exposure_ratio_coefficient"
+        == "bot.long.strategy.trailing_martingale.close.threshold_exposure_ratio_slope"
     )
     assert diff["old"] is None
     assert diff["new"] == -0.012
@@ -1496,7 +1496,7 @@ def test_update_config_with_args_adds_missing_sparse_leaf_override():
     )
     assert (
         prepared["bot"]["long"]["strategy"]["trailing_martingale"]["close"][
-            "threshold_exposure_ratio_coefficient"
+            "threshold_exposure_ratio_slope"
         ]
         == -0.012
     )
@@ -1508,7 +1508,7 @@ def test_prepare_config_preserves_sparse_leaf_cli_override():
     )
     args = SimpleNamespace()
     vars(args)[
-        "bot.long.strategy.trailing_martingale.entry.threshold_log_range_1h_coefficient"
+        "bot.long.strategy.trailing_martingale.entry.threshold_log_range_1h_slope"
     ] = 3.5
 
     update_config_with_args(source_config, args, verbose=False)
@@ -1520,7 +1520,7 @@ def test_prepare_config_preserves_sparse_leaf_cli_override():
         raw_snapshot=raw_snapshot,
     )
     assert prepared["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_log_range_1h_coefficient"
+        "threshold_log_range_1h_slope"
     ] == pytest.approx(3.5)
 
 

@@ -444,6 +444,7 @@ pub struct BacktestEngine<'a, const ORGANILLO: bool> {
     hsl_marks: Vec<f64>,
     realized_loss_memory: crate::hsl_decay::RealizedMemory,
     realized_loss_memory_enabled: bool,
+    pub(crate) strategy_input_unavailable_count: u64,
     hsl_report: hsl_report::Report,
     btc_collateral_initialized: bool,
     strategy_equity_series: Vec<f64>,
@@ -692,22 +693,22 @@ fn test_trailing_martingale_params_value_from_flat(bot_params: &BotParams) -> se
             initial_ema_distance_fraction: bot_params.entry_initial_ema_distance_fraction,
             initial_qty_fraction: bot_params.entry_initial_qty_fraction,
             threshold_base_fraction: bot_params.entry_grid_threshold_base_fraction,
-            threshold_exposure_ratio_coefficient: bot_params.entry_exposure_ratio_coefficient,
-            threshold_log_range_1h_coefficient: bot_params.entry_log_range_1h_coefficient,
-            threshold_log_range_1m_coefficient: bot_params.entry_log_range_1m_coefficient,
+            threshold_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
+            threshold_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
+            threshold_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
             retracement_base_fraction: bot_params.entry_trailing_retracement_base_fraction,
-            retracement_exposure_ratio_coefficient: bot_params.entry_exposure_ratio_coefficient,
-            retracement_log_range_1h_coefficient: bot_params.entry_log_range_1h_coefficient,
-            retracement_log_range_1m_coefficient: bot_params.entry_log_range_1m_coefficient,
+            retracement_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
+            retracement_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
+            retracement_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
         },
         close: crate::strategies::TrailingMartingaleCloseParams {
             qty_fraction: bot_params.close_grid_qty_fraction,
             threshold_base_fraction: bot_params.close_trailing_threshold_base_fraction,
-            threshold_log_range_1h_coefficient: bot_params.close_log_range_1h_coefficient,
-            threshold_log_range_1m_coefficient: bot_params.close_log_range_1m_coefficient,
+            threshold_log_range_1h_slope: bot_params.close_log_range_1h_slope,
+            threshold_log_range_1m_slope: bot_params.close_log_range_1m_slope,
             retracement_base_fraction: bot_params.close_trailing_retracement_base_fraction,
-            retracement_log_range_1h_coefficient: bot_params.close_log_range_1h_coefficient,
-            retracement_log_range_1m_coefficient: bot_params.close_log_range_1m_coefficient,
+            retracement_log_range_1h_slope: bot_params.close_log_range_1h_slope,
+            retracement_log_range_1m_slope: bot_params.close_log_range_1m_slope,
             ..Default::default()
         },
     }
@@ -1525,16 +1526,16 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
                     log_range_short_den: 1.0,
                     log_range_ema_1m_long: 0.0,
                     log_range_ema_1m_long_num: 0.0,
-                    log_range_ema_1m_long_den: 1.0,
+                    log_range_ema_1m_long_den: 0.0,
                     log_range_ema_1m_short: 0.0,
                     log_range_ema_1m_short_num: 0.0,
-                    log_range_ema_1m_short_den: 1.0,
+                    log_range_ema_1m_short_den: 0.0,
                     log_range_ema_1h_long: 0.0,
                     log_range_ema_1h_long_num: 0.0,
-                    log_range_ema_1h_long_den: 1.0,
+                    log_range_ema_1h_long_den: 0.0,
                     log_range_ema_1h_short: 0.0,
                     log_range_ema_1h_short_num: 0.0,
-                    log_range_ema_1h_short_den: 1.0,
+                    log_range_ema_1h_short_den: 0.0,
                 }
             })
             .collect();
@@ -1773,6 +1774,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
                     .expect("risk timestamp exceeds i64"),
             )
             .expect("invalid realized-loss memory span"),
+            strategy_input_unavailable_count: 0,
             hsl_report: hsl_report::Report::new(
                 backtest_params.hsl_detailed_report && !backtest_params.metrics_only,
                 !backtest_params.metrics_only,
@@ -3456,6 +3458,17 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         }
 
         let t0 = profiling.then(Instant::now);
+        self.strategy_input_unavailable_count += res
+            .diagnostics
+            .warnings
+            .iter()
+            .filter(|warning| {
+                matches!(
+                    warning,
+                    orchestrator::OrchestratorWarning::StrategyInputUnavailable { .. }
+                )
+            })
+            .count() as u64;
         for o in res.orders {
             let order = Order {
                 qty: o.qty,
@@ -3707,31 +3720,47 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         if alpha <= 0.0 {
             return 0.0;
         }
-        let count = crate::utils::ema_bootstrap_count(span_samples, usize::MAX as u64) as usize;
-        let first = self.coin_first_valid_idx[coin];
-        let start = k.saturating_add(1).saturating_sub(count).max(first);
         crate::utils::ema_bootstrap_f64(
-            (start..=k).map(|j| {
-                let close = self.hlcvs_value(j, coin, CLOSE);
-                let high = self.hlcvs_value(j, coin, HIGH);
-                let low = self.hlcvs_value(j, coin, LOW);
-                if !(close.is_finite() && high.is_finite() && low.is_finite()) {
-                    return f64::NAN;
-                }
-                match metric {
-                    0 => close,
-                    1 => self.hlcvs_value(j, coin, VOLUME).max(0.0) * (high + low + close) / 3.0,
-                    _ if high > 0.0 && low > 0.0 => (high / low).ln(),
-                    _ => f64::NAN,
-                }
-            }),
+            self.market_ema_samples(coin, k, metric, span_samples),
             alpha,
         )
     }
 
-    fn bootstrap_hour_ema(&self, coin: usize, k: usize, alpha: f64, span_hours: f64) -> f64 {
+    fn market_ema_samples(
+        &self,
+        coin: usize,
+        k: usize,
+        metric: usize,
+        span_samples: f64,
+    ) -> impl Iterator<Item = f64> + use<'_, 'a, ORGANILLO> {
+        let count = crate::utils::ema_bootstrap_count(span_samples, usize::MAX as u64) as usize;
+        let first = self.coin_first_valid_idx[coin];
+        let start = k.saturating_add(1).saturating_sub(count).max(first);
+        (start..=k).map(move |j| {
+            let close = self.hlcvs_value(j, coin, CLOSE);
+            let high = self.hlcvs_value(j, coin, HIGH);
+            let low = self.hlcvs_value(j, coin, LOW);
+            if !(close.is_finite() && high.is_finite() && low.is_finite()) {
+                return f64::NAN;
+            }
+            match metric {
+                0 => close,
+                1 => self.hlcvs_value(j, coin, VOLUME).max(0.0) * (high + low + close) / 3.0,
+                _ if high > 0.0 && low > 0.0 && high >= low => (high / low).ln(),
+                _ => f64::NAN,
+            }
+        })
+    }
+
+    fn bootstrap_hour_ema(
+        &self,
+        coin: usize,
+        k: usize,
+        alpha: f64,
+        span_hours: f64,
+    ) -> (f64, f64, f64) {
         if alpha <= 0.0 {
-            return 0.0;
+            return (0.0, 0.0, 0.0);
         }
         // Replay update_emas's observed hour boundaries, not nominal buckets:
         // floor-based windows overlap crossing candles, the first one-candle
@@ -3786,7 +3815,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         // retained suffix. The second folds only the bounded observed samples.
         let available = ranges().count();
         let count = crate::utils::ema_bootstrap_count(span_hours, available as u64) as usize;
-        crate::utils::ema_bootstrap_f64(ranges().skip(available - count), alpha)
+        crate::utils::ema_bootstrap_bias_corrected_f64(ranges().skip(available - count), alpha)
     }
 
     /// The first usable planning boundary owns bootstrap. Warmup never reads future bars.
@@ -3843,22 +3872,17 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
                     2,
                     bots.short.forager_log_range_ema_span_minutes / interval,
                 ),
-                self.bootstrap_market_ema(
-                    i,
-                    k,
-                    alphas.log_range_ema_1m_alpha_long,
-                    2,
-                    strategy_log_range_ema_span_minutes(&strategies.long).unwrap_or(0.0)
-                        / interval,
-                ),
-                self.bootstrap_market_ema(
-                    i,
-                    k,
-                    alphas.log_range_ema_1m_alpha_short,
-                    2,
-                    strategy_log_range_ema_span_minutes(&strategies.short).unwrap_or(0.0)
-                        / interval,
-                ),
+            ];
+            let minute_state = |params: &StrategyParams, alpha| {
+                let span = strategy_log_range_ema_span_minutes(params).unwrap_or(0.0) / interval;
+                crate::utils::ema_bootstrap_bias_corrected_f64(
+                    self.market_ema_samples(i, k, 2, span),
+                    alpha,
+                )
+            };
+            let ranges = [
+                minute_state(&strategies.long, alphas.log_range_ema_1m_alpha_long),
+                minute_state(&strategies.short, alphas.log_range_ema_1m_alpha_short),
                 self.bootstrap_hour_ema(
                     i,
                     k,
@@ -3909,30 +3933,26 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             scalar!(vol_short, vol_short_num, vol_short_den, 1);
             scalar!(log_range_long, log_range_long_num, log_range_long_den, 2);
             scalar!(log_range_short, log_range_short_num, log_range_short_den, 3);
-            scalar!(
-                log_range_ema_1m_long,
-                log_range_ema_1m_long_num,
-                log_range_ema_1m_long_den,
-                4
-            );
-            scalar!(
-                log_range_ema_1m_short,
-                log_range_ema_1m_short_num,
-                log_range_ema_1m_short_den,
-                5
-            );
-            scalar!(
-                log_range_ema_1h_long,
-                log_range_ema_1h_long_num,
-                log_range_ema_1h_long_den,
-                6
-            );
-            scalar!(
-                log_range_ema_1h_short,
-                log_range_ema_1h_short_num,
-                log_range_ema_1h_short_den,
-                7
-            );
+            (
+                ema.log_range_ema_1m_long,
+                ema.log_range_ema_1m_long_num,
+                ema.log_range_ema_1m_long_den,
+            ) = ranges[0];
+            (
+                ema.log_range_ema_1m_short,
+                ema.log_range_ema_1m_short_num,
+                ema.log_range_ema_1m_short_den,
+            ) = ranges[1];
+            (
+                ema.log_range_ema_1h_long,
+                ema.log_range_ema_1h_long_num,
+                ema.log_range_ema_1h_long_den,
+            ) = ranges[2];
+            (
+                ema.log_range_ema_1h_short,
+                ema.log_range_ema_1h_short_num,
+                ema.log_range_ema_1h_short_den,
+            ) = ranges[3];
             self.ordinary_ema_bootstrapped[i] = true;
         }
     }
@@ -4004,7 +4024,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
                     let alpha_short = self.ema_alphas[i].log_range_ema_1h_alpha_short;
                     let emas = &mut self.emas[i];
                     if self.maintained_emas.strategy_log_range_h1[LONG] && alpha_long > 0.0 {
-                        emas.log_range_ema_1h_long = update_adjusted_ema(
+                        emas.log_range_ema_1h_long = crate::utils::update_bias_corrected_ema(
                             hour_log_range,
                             alpha_long,
                             &mut emas.log_range_ema_1h_long_num,
@@ -4012,7 +4032,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
                         );
                     }
                     if self.maintained_emas.strategy_log_range_h1[SHORT] && alpha_short > 0.0 {
-                        emas.log_range_ema_1h_short = update_adjusted_ema(
+                        emas.log_range_ema_1h_short = crate::utils::update_bias_corrected_ema(
                             hour_log_range,
                             alpha_short,
                             &mut emas.log_range_ema_1h_short_num,
@@ -4128,10 +4148,12 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
                         &mut emas.log_range_short_den,
                     );
                 }
-                if self.maintained_emas.strategy_log_range_m1[LONG] {
+                let valid_strategy_range =
+                    high.is_finite() && low.is_finite() && high > 0.0 && low > 0.0 && high >= low;
+                if valid_strategy_range && self.maintained_emas.strategy_log_range_m1[LONG] {
                     let alpha = self.ema_alphas[i].log_range_ema_1m_alpha_long;
                     if alpha > 0.0 {
-                        emas.log_range_ema_1m_long = update_adjusted_ema(
+                        emas.log_range_ema_1m_long = crate::utils::update_bias_corrected_ema(
                             log_range,
                             alpha,
                             &mut emas.log_range_ema_1m_long_num,
@@ -4139,10 +4161,10 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
                         );
                     }
                 }
-                if self.maintained_emas.strategy_log_range_m1[SHORT] {
+                if valid_strategy_range && self.maintained_emas.strategy_log_range_m1[SHORT] {
                     let alpha = self.ema_alphas[i].log_range_ema_1m_alpha_short;
                     if alpha > 0.0 {
-                        emas.log_range_ema_1m_short = update_adjusted_ema(
+                        emas.log_range_ema_1m_short = crate::utils::update_bias_corrected_ema(
                             log_range,
                             alpha,
                             &mut emas.log_range_ema_1m_short_num,
@@ -4297,22 +4319,22 @@ mod tests {
                 initial_ema_distance_fraction: bot_params.entry_initial_ema_distance_fraction,
                 initial_qty_fraction: bot_params.entry_initial_qty_fraction,
                 threshold_base_fraction: bot_params.entry_grid_threshold_base_fraction,
-                threshold_exposure_ratio_coefficient: bot_params.entry_exposure_ratio_coefficient,
-                threshold_log_range_1h_coefficient: bot_params.entry_log_range_1h_coefficient,
-                threshold_log_range_1m_coefficient: bot_params.entry_log_range_1m_coefficient,
+                threshold_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
+                threshold_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
+                threshold_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
                 retracement_base_fraction: bot_params.entry_trailing_retracement_base_fraction,
-                retracement_exposure_ratio_coefficient: bot_params.entry_exposure_ratio_coefficient,
-                retracement_log_range_1h_coefficient: bot_params.entry_log_range_1h_coefficient,
-                retracement_log_range_1m_coefficient: bot_params.entry_log_range_1m_coefficient,
+                retracement_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
+                retracement_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
+                retracement_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
             },
             close: TrailingMartingaleCloseParams {
                 qty_fraction: bot_params.close_grid_qty_fraction,
                 threshold_base_fraction: bot_params.close_trailing_threshold_base_fraction,
-                threshold_log_range_1h_coefficient: bot_params.close_log_range_1h_coefficient,
-                threshold_log_range_1m_coefficient: bot_params.close_log_range_1m_coefficient,
+                threshold_log_range_1h_slope: bot_params.close_log_range_1h_slope,
+                threshold_log_range_1m_slope: bot_params.close_log_range_1m_slope,
                 retracement_base_fraction: bot_params.close_trailing_retracement_base_fraction,
-                retracement_log_range_1h_coefficient: bot_params.close_log_range_1h_coefficient,
-                retracement_log_range_1m_coefficient: bot_params.close_log_range_1m_coefficient,
+                retracement_log_range_1h_slope: bot_params.close_log_range_1h_slope,
+                retracement_log_range_1m_slope: bot_params.close_log_range_1m_slope,
                 ..Default::default()
             },
         }
@@ -4408,6 +4430,90 @@ mod tests {
     }
 
     #[test]
+    fn flat_strategy_range_records_deferral_and_preserves_hsl_panic_close() {
+        let n = 6;
+        let mut data = Array3::from_elem((n, 1, 4), 100.0);
+        // Flat candles can gap between minutes, triggering HSL with zero minute range.
+        for column in [HIGH, LOW, CLOSE] {
+            data[[2, 0, column]] = 10.0;
+        }
+        let btc = Array1::from_elem(n, 20_000.0);
+        let mut pair = BotParamsPair::default();
+        for bp in [&mut pair.long, &mut pair.short] {
+            bp.n_positions = 1;
+            bp.total_wallet_exposure_limit_ratio = 1.0;
+            bp.ema_span_0_minutes = 1.0;
+            bp.ema_span_1_minutes = 2.0;
+            bp.entry_log_range_ema_span_minutes = 3.0;
+            bp.entry_log_range_1m_slope = 1.0;
+        }
+        let mut params = ordinary_ema_fixture_params(n, 1);
+        params.equity_hard_stop_loss.hsl.as_mut().unwrap().sides[LONG] = hsl_runtime::Policy {
+            enabled: true,
+            drawdown_threshold_fraction: 0.005,
+            memory_ema_span_minutes: 3.0,
+            drawdown_fraction_ema_span_minutes: 1.0,
+            ..Default::default()
+        };
+        let mut bt = Backtest::new(
+            data.view(),
+            btc.view(),
+            vec![pair],
+            vec![ExchangeParams::default()],
+            &params,
+        );
+        bt.bootstrap_ordinary_emas(1);
+        let order = Order {
+            qty: 1.0,
+            price: 100.0,
+            order_type: OrderType::EntryInitialNormalLong,
+        };
+        let execution = OrderFillExecution {
+            hsl_origin: None,
+            at_bar_close: false,
+            price: 100.0,
+            fee_fraction: 0.0,
+            liquidity: "maker",
+        };
+        bt.process_entry_fill_long(1, 0, &order, execution).unwrap();
+        bt.update_hsl(1).unwrap();
+        bt.update_open_orders_all_orchestrator(1).unwrap();
+        assert!(bt.strategy_input_unavailable_count > 0);
+        bt.update_emas(2);
+        assert_eq!(bt.emas[0].log_range_ema_1m_long, 0.0);
+        bt.update_hsl(2).unwrap();
+        bt.update_open_orders_all_orchestrator(2).unwrap();
+        assert!(bt.open_orders.long[0]
+            .closes
+            .iter()
+            .any(|o| o.order.order_type == OrderType::ClosePanicLong));
+    }
+
+    #[test]
+    fn minute_strategy_range_retains_bias_correction_across_bootstrap() {
+        let mut data = Array3::from_elem((4, 1, 4), 1.0);
+        data[[1, 0, HIGH]] = 2.0;
+        data[[2, 0, HIGH]] = 4.0;
+        let btc = Array1::from_elem(4, 20_000.0);
+        let mut pair = BotParamsPair::default();
+        pair.long.entry_log_range_ema_span_minutes = 3.0;
+        pair.long.entry_log_range_1m_slope = 1.0;
+        let params = ordinary_ema_fixture_params(4, 1);
+        let mut bt = Backtest::new(
+            data.view(),
+            btc.view(),
+            vec![pair],
+            vec![ExchangeParams::default()],
+            &params,
+        );
+        bt.bootstrap_ordinary_emas(1);
+        assert_eq!(bt.emas[0].log_range_ema_1m_long_den, 0.75);
+        assert!((bt.emas[0].log_range_ema_1m_long - 2.0_f64.ln() / 1.5).abs() < 1e-12);
+        bt.update_emas(2);
+        assert!((bt.emas[0].log_range_ema_1m_long - 10.0 / 7.0 * 2.0_f64.ln()).abs() < 1e-12);
+    }
+
+    #[test]
     fn ordinary_hour_ema_bootstrap_preserves_completed_bucket_cadence() {
         let n = 182;
         let mut data = Array3::from_elem((n, 1, 4), 1.0);
@@ -4426,7 +4532,7 @@ mod tests {
         let params = ordinary_ema_fixture_params(n, 1);
         let mut pair = BotParamsPair::default();
         pair.long.entry_log_range_ema_span_1h_candles = 3.0;
-        pair.long.entry_log_range_1h_coefficient = 1.0;
+        pair.long.entry_log_range_1h_slope = 1.0;
         let mut bt = Backtest::new(
             data.view(),
             btc.view(),
@@ -4445,7 +4551,8 @@ mod tests {
         }
         assert_eq!(bt.emas[0].log_range_ema_1h_long, seed);
         bt.update_emas(180);
-        assert!((bt.emas[0].log_range_ema_1h_long - 13.0 / 3.0 * 2.0_f64.ln()).abs() < 1e-12);
+        // Three completed buckets carry normalized weights 1:2:4.
+        assert!((bt.emas[0].log_range_ema_1h_long - 33.0 / 7.0 * 2.0_f64.ln()).abs() < 1e-12);
     }
 
     #[test]
@@ -4467,7 +4574,7 @@ mod tests {
         let params = ordinary_ema_fixture_params(n, 7);
         let mut pair = BotParamsPair::default();
         pair.long.entry_log_range_ema_span_1h_candles = 1.0;
-        pair.long.entry_log_range_1h_coefficient = 1.0;
+        pair.long.entry_log_range_1h_slope = 1.0;
         let mut bt = Backtest::new(
             data.view(),
             btc.view(),
@@ -4481,7 +4588,7 @@ mod tests {
         assert_eq!(bt.latest_hour[0].high, 200.0);
         assert_eq!(bt.latest_hour[0].low, 50.0);
         assert!((bt.emas[0].log_range_ema_1h_long - 4.0_f64.ln()).abs() < 1e-12);
-        assert!((bt.bootstrap_hour_ema(0, 18, 0.5, 3.0) - 4.0_f64.ln()).abs() < 1e-12);
+        assert!((bt.bootstrap_hour_ema(0, 18, 0.5, 3.0).0 - 4.0_f64.ln()).abs() < 1e-12);
     }
 
     #[test]
@@ -4498,7 +4605,7 @@ mod tests {
             params.first_timestamp_ms = first_timestamp_ms;
             let mut pair = BotParamsPair::default();
             pair.long.entry_log_range_ema_span_1h_candles = 3.0;
-            pair.long.entry_log_range_1h_coefficient = 1.0;
+            pair.long.entry_log_range_1h_slope = 1.0;
             let mut bt = Backtest::new(
                 data.view(),
                 btc.view(),
@@ -4510,7 +4617,7 @@ mod tests {
                 bt.update_emas(j);
             }
             assert_eq!(bt.latest_hour[0].high, 0.0);
-            assert!(bt.bootstrap_hour_ema(0, k, 0.5, 3.0).is_nan());
+            assert!(bt.bootstrap_hour_ema(0, k, 0.5, 3.0).0.is_nan());
         }
     }
 
@@ -4524,7 +4631,7 @@ mod tests {
         pair.long.entry_initial_qty_fraction = 0.1;
         pair.long.entry_grid_threshold_base_fraction = 0.02;
         pair.long.entry_log_range_ema_span_1h_candles = 3.0;
-        pair.long.entry_log_range_1h_coefficient = 1.0;
+        pair.long.entry_log_range_1h_slope = 1.0;
         pair.long.close_grid_qty_fraction = 1.0;
         pair.long.close_trailing_threshold_base_fraction = 0.01;
         pair
@@ -4683,8 +4790,8 @@ mod tests {
         pair.long.forager_log_range_ema_span_minutes = 20.0;
         pair.short.forager_log_range_ema_span_minutes = 10.0;
         pair.long.entry_log_range_ema_span_minutes = 10.0;
-        pair.long.entry_log_range_1m_coefficient = 1.0;
-        pair.long.entry_log_range_1h_coefficient = 0.0;
+        pair.long.entry_log_range_1m_slope = 1.0;
+        pair.long.entry_log_range_1h_slope = 0.0;
 
         let mut bt = Backtest::new(
             data.view(),
@@ -4852,7 +4959,7 @@ mod tests {
             bt.update_emas(j);
         }
         assert_eq!(bt.latest_hour[0].high, 8.0);
-        assert!((bt.bootstrap_hour_ema(0, 240, 0.8, 1.5) - 8.0_f64.ln()).abs() < 1e-12);
+        assert!((bt.bootstrap_hour_ema(0, 240, 0.8, 1.5).0 - 8.0_f64.ln()).abs() < 1e-12);
     }
 
     #[test]
@@ -4873,12 +4980,12 @@ mod tests {
             vec![ExchangeParams::default()],
             &params,
         );
-        assert!(bt.bootstrap_hour_ema(0, 60, 0.5, 3.0).is_nan());
+        assert!(bt.bootstrap_hour_ema(0, 60, 0.5, 3.0).0.is_nan());
         for j in 1..=180 {
             bt.update_emas(j);
         }
         assert_eq!(bt.latest_hour[0].high, 4.0);
-        assert!((bt.bootstrap_hour_ema(0, 180, 0.5, 3.0) - 4.0_f64.ln()).abs() < 1e-12);
+        assert!((bt.bootstrap_hour_ema(0, 180, 0.5, 3.0).0 - 4.0_f64.ln()).abs() < 1e-12);
     }
 
     #[test]
@@ -4905,11 +5012,11 @@ mod tests {
         );
         // Nine completed observations exist. Span 3 retains six buckets with
         // range ln(2); the next float also retains the seventh bucket ln(1024).
-        assert!((bt.bootstrap_hour_ema(0, 540, 0.5, 3.0) - 2.0_f64.ln()).abs() < 1e-12);
+        assert!((bt.bootstrap_hour_ema(0, 540, 0.5, 3.0).0 - 2.0_f64.ln()).abs() < 1e-12);
         let span = f64::from_bits(3.0_f64.to_bits() + 1);
         let alpha = 2.0 / (span + 1.0);
         let expected = 136.0 / 127.0 * 2.0_f64.ln();
-        assert!((bt.bootstrap_hour_ema(0, 540, alpha, span) - expected).abs() < 1e-12);
+        assert!((bt.bootstrap_hour_ema(0, 540, alpha, span).0 - expected).abs() < 1e-12);
     }
 
     #[test]
@@ -7217,16 +7324,16 @@ mod tests {
         let strategy_pair = StrategyParamsPair {
             long: StrategyParams::EmaAnchor(crate::strategies::EmaAnchorParams {
                 offset_log_range_ema_span_minutes: 30.0,
-                offset_log_range_1m_coefficient: 2.0,
+                offset_log_range_1m_slope: 2.0,
                 offset_log_range_ema_span_1h_candles: 12.0,
-                offset_log_range_1h_coefficient: 1.0,
+                offset_log_range_1h_slope: 1.0,
                 ..Default::default()
             }),
             short: StrategyParams::EmaAnchor(crate::strategies::EmaAnchorParams {
                 offset_log_range_ema_span_minutes: 45.0,
-                offset_log_range_1m_coefficient: 3.0,
+                offset_log_range_1m_slope: 3.0,
                 offset_log_range_ema_span_1h_candles: 18.0,
-                offset_log_range_1h_coefficient: 0.5,
+                offset_log_range_1h_slope: 0.5,
                 ..Default::default()
             }),
         };

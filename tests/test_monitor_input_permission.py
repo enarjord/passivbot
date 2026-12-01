@@ -38,7 +38,7 @@ def test_canonical_spans_missing_inputs_zero_and_recovery(kind):
     bot = strategy_bot(kind)
     if kind == "ema_anchor":
         for timeframe in ("1m", "1h"):
-            bot.config["bot"]["long"]["strategy"][kind][f"offset_log_range_{timeframe}_coefficient"] = .1
+            bot.config["bot"]["long"]["strategy"][kind][f"offset_log_range_{timeframe}_slope"] = .1
     params = bot._strategy_params_to_rust_dict("long", "BTC")
     h1_key = "log_range_ema_span_1h_candles" if kind == "trailing_martingale" else "offset_log_range_ema_span_1h_candles"
     m1_key = "log_range_ema_span_minutes" if kind == "trailing_martingale" else "offset_log_range_ema_span_minutes"
@@ -255,10 +255,10 @@ def native_diagnostic_bot(unused="1m"):
     }
     for branch in ("entry", "close"):
         strategy[branch].update(
-            threshold_log_range_1m_coefficient=0.0,
-            retracement_log_range_1m_coefficient=0.0,
-            threshold_log_range_1h_coefficient=0.0 if unused == "1h" else 1.0,
-            retracement_log_range_1h_coefficient=0.0,
+            threshold_log_range_1m_slope=0.0,
+            retracement_log_range_1m_slope=0.0,
+            threshold_log_range_1h_slope=0.0 if unused == "1h" else 1.0,
+            retracement_log_range_1h_slope=0.0,
         )
     bot.config = prepare_config(
         {
@@ -314,10 +314,10 @@ def test_unused_log_range_keeps_real_native_diagnostics():
 @pytest.mark.parametrize("branch", ["entry", "close"])
 @pytest.mark.parametrize("consumer", ["threshold", "retracement"])
 @pytest.mark.parametrize("timeframe", ["1m", "1h"])
-@pytest.mark.parametrize("coefficient", [-.25, .25])
-def test_each_branch_requires_its_nonzero_consumers_independently(branch, consumer, timeframe, coefficient):
+@pytest.mark.parametrize("slope", [-.25, .25])
+def test_each_branch_requires_its_nonzero_consumers_independently(branch, consumer, timeframe, slope):
     bot, symbol = native_diagnostic_bot(unused=timeframe)
-    bot.config["bot"]["long"]["strategy"]["trailing_martingale"][branch][f"{consumer}_log_range_{timeframe}_coefficient"] = coefficient
+    bot.config["bot"]["long"]["strategy"]["trailing_martingale"][branch][f"{consumer}_log_range_{timeframe}_slope"] = slope
     payloads = diagnostic_payloads(bot, symbol)
     assert payloads[0 if branch == "entry" else 1] is None
     assert payloads[1 if branch == "entry" else 0] is not None

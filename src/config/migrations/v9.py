@@ -134,6 +134,10 @@ def reject_retired_v9_fields(config, *, additional_inputs=()):
 
     from .operational_live import RELEASED_V8_LIVE_OPERATIONAL_PATHS
 
+    from .additive_volatility import reject_pre_additive_volatility_fields
+
+    additional_inputs = tuple(additional_inputs)
+    reject_pre_additive_volatility_fields(config, additional_inputs=additional_inputs)
     moved = (*LIVE_POLICY_PATHS, "filter_by_min_effective_cost", *COIN_SOURCE_FIELDS)
     moved_pattern = re.compile(
         r"(?:^|\.)live\.(?:" + "|".join(map(re.escape, moved)) + r")(?:$|\.)"
@@ -605,7 +609,19 @@ def migrate_v8_to_v9(
             result, inferred_changes, wrapped=wrapped_result, path_prefix="config." if wrapped else "",
             base_config_path=base_config_path, recognized_only=version == V9_SCHEMA_VERSION,
         )
+    from .additive_volatility import convert_pre_additive_volatility_config, nest_converted_volatility_bounds
+
+    additive_warnings = []
     if version == V9_SCHEMA_VERSION:
+        if _coin_patch:
+            # The file extractor validates this sparse document before selection.
+            # Only the assembled parent knows each coin's effective distance base.
+            return MigrationResult(result, inferred_changes, ())
+        result, _, _, did_convert = convert_pre_additive_volatility_config(
+            result, changes=inferred_changes, warnings=additive_warnings, from_v8=False,
+        )
+        if did_convert:
+            nest_converted_volatility_bounds(result, inferred_changes)
         require_v9_runtime_config(result)
         from config.authored import validate_authored_config
         from config.schema import get_template_config
@@ -619,7 +635,7 @@ def migrate_v8_to_v9(
             raise ValueError("memory-span choices do not apply to an already-v9 configuration")
         if metric_replacements:
             raise ValueError("metric replacements apply only to versioned v8 migration")
-        return MigrationResult(result, inferred_changes, ())
+        return MigrationResult(result, inferred_changes, tuple(additive_warnings))
     for path, _, _ in _walk(result):
         if re.search(r"(?:^|\.)bot\.(?:global|long|short)\.enabled$", path):
             raise ValueError(f"{path} is not a released-v8 field; activation is chosen and reported by migration")
@@ -958,12 +974,20 @@ def migrate_v8_to_v9(
         target[parts[-1]] = value
         record(path, previous, value, "explicit independent memory-span choice")
     if not _coin_patch:
+        from config.strategy import sync_canonical_strategy_config
+
+        result, _, _, _ = convert_pre_additive_volatility_config(
+            result, changes=changes, warnings=additive_warnings, from_v8=True,
+        )
+        nest_converted_volatility_bounds(result, changes)
+        sync_canonical_strategy_config(result)
         validate_authored_config(result, get_template_config())
-    require_v9_runtime_config(result)
+        require_v9_runtime_config(result)
     return MigrationResult(
         result,
         changes,
         ("HSL ratios, drawdown memory, cooldown and unstuck replenishment changed. "
          "HSL uses equity memory and both realized-loss policies share one memory span. "
-         "Re-tune spans/allowances/bounds and freshly evaluate every seed; old fitness/checkpoints are invalid.",),
+         "Re-tune spans/allowances/bounds and freshly evaluate every seed; old fitness/checkpoints are invalid.",
+         *additive_warnings),
     )

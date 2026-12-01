@@ -721,6 +721,12 @@ fn validate_ema_anchor_series_inputs(
                 "lows[{i}] must be finite and > 0"
             )));
         }
+        if highs[i] < lows[i] {
+            return Err(PyValueError::new_err(format!(
+                "highs[{i}] ({}) must be >= lows[{i}] ({})",
+                highs[i], lows[i]
+            )));
+        }
         if !closes[i].is_finite() || closes[i] <= 0.0 {
             return Err(PyValueError::new_err(format!(
                 "closes[{i}] must be finite and > 0"
@@ -788,12 +794,15 @@ fn calc_ema_anchor_quote_series(
     let mut ema_1_den = 1.0;
     let mut ema_2_den = 1.0;
 
+    let mut vol_1m = 0.0;
     let mut vol_1m_num = 0.0;
-    let mut vol_1m_den = 1.0;
+    let mut vol_1m_den = 0.0;
 
     let mut vol_1h = 0.0;
     let mut vol_1h_num = 0.0;
-    let mut vol_1h_den = 1.0;
+    let mut vol_1h_den = 0.0;
+    let need_1h = vol_1h_alpha > 0.0 && params.offset_log_range_1h_slope != 0.0;
+    let need_1m = vol_1m_alpha > 0.0 && params.offset_log_range_1m_slope != 0.0;
 
     let first_ts_ms = timestamps[0] as u64;
     let mut current_hour_boundary = (first_ts_ms / 3_600_000u64) * 3_600_000u64;
@@ -811,14 +820,16 @@ fn calc_ema_anchor_quote_series(
         let close = closes[i];
         let hour_boundary = (current_ts / 3_600_000u64) * 3_600_000u64;
         if hour_boundary > current_hour_boundary {
-            if bucket_seen && bucket_high > 0.0 && bucket_low > 0.0 {
+            if bucket_seen && bucket_high > 0.0 && bucket_low > 0.0 && bucket_high >= bucket_low {
                 let hour_log_range = (bucket_high / bucket_low).ln();
-                vol_1h = update_adjusted_ema_py(
-                    hour_log_range,
-                    vol_1h_alpha,
-                    &mut vol_1h_num,
-                    &mut vol_1h_den,
-                );
+                if vol_1h_alpha > 0.0 {
+                    vol_1h = crate::utils::update_bias_corrected_ema(
+                        hour_log_range,
+                        vol_1h_alpha,
+                        &mut vol_1h_num,
+                        &mut vol_1h_den,
+                    );
+                }
             }
             current_hour_boundary = hour_boundary;
             bucket_high = f64::MIN;
@@ -829,26 +840,51 @@ fn calc_ema_anchor_quote_series(
         let ema_1 = update_adjusted_ema_py(close, ema_alpha_1, &mut ema_1_num, &mut ema_1_den);
         let ema_2 = update_adjusted_ema_py(close, ema_alpha_2, &mut ema_2_num, &mut ema_2_den);
 
-        let log_range = (high / low).ln();
-        let vol_1m =
-            update_adjusted_ema_py(log_range, vol_1m_alpha, &mut vol_1m_num, &mut vol_1m_den);
+        if vol_1m_alpha > 0.0 {
+            let log_range = (high / low).ln();
+            vol_1m = crate::utils::update_bias_corrected_ema(
+                log_range,
+                vol_1m_alpha,
+                &mut vol_1m_num,
+                &mut vol_1m_den,
+            );
+        }
 
-        let lower = ema_0.min(ema_1).min(ema_2);
-        let upper = ema_0.max(ema_1).max(ema_2);
-        let state = StateParams {
-            balance: balances[i],
-            order_book: OrderBook {
-                bid: close,
-                ask: close,
-            },
-            ema_bands: EMABands { upper, lower },
-            log_range_ema_1m: vol_1m,
-            log_range_ema_1h: vol_1h,
-        };
-        let (bid, ask) =
-            calc_ema_anchor_quote_prices(&state, &exchange, &params, position_sizes[i], 1.0);
-        bids.push(bid);
-        asks.push(ask);
+        let eff_1h = if vol_1h_den > 0.0 { vol_1h } else { 0.0 };
+        let eff_1m = if vol_1m_den > 0.0 { vol_1m } else { 0.0 };
+        let effective_offset = crate::dynamic::calc_dynamic_distance(crate::dynamic::DynamicDistanceInputs {
+            log_range_ema_1h: eff_1h,
+            log_range_ema_1m: eff_1m,
+            log_range_1h_slope: if vol_1h_alpha > 0.0 { params.offset_log_range_1h_slope } else { 0.0 },
+            log_range_1m_slope: if vol_1m_alpha > 0.0 { params.offset_log_range_1m_slope } else { 0.0 },
+            wallet_exposure_ratio: 0.0,
+            exposure_ratio_slope: 0.0,
+            base: params.offset_base_fraction,
+        });
+        if (need_1h && vol_1h_den <= 0.0)
+            || (need_1m && vol_1m_den <= 0.0)
+            || params.offset_deferred(effective_offset, eff_1h, eff_1m)
+        {
+            bids.push(f64::NAN);
+            asks.push(f64::NAN);
+        } else {
+            let lower = ema_0.min(ema_1).min(ema_2);
+            let upper = ema_0.max(ema_1).max(ema_2);
+            let state = StateParams {
+                balance: balances[i],
+                order_book: OrderBook {
+                    bid: close,
+                    ask: close,
+                },
+                ema_bands: EMABands { upper, lower },
+                log_range_ema_1m: eff_1m,
+                log_range_ema_1h: eff_1h,
+            };
+            let (bid, ask) =
+                calc_ema_anchor_quote_prices(&state, &exchange, &params, position_sizes[i], 1.0);
+            bids.push(bid);
+            asks.push(ask);
+        }
 
         if high > bucket_high {
             bucket_high = high;
@@ -876,11 +912,11 @@ fn calc_ema_anchor_quote_series(
     price_step,
     ema_span_0_minutes,
     ema_span_1_minutes,
-    offset_fraction,
+    offset_base_fraction,
     offset_log_range_ema_span_minutes,
-    offset_log_range_1m_coefficient,
+    offset_log_range_1m_slope,
     offset_log_range_ema_span_1h_candles,
-    offset_log_range_1h_coefficient,
+    offset_log_range_1h_slope,
     inventory_offset_exposure_coefficient
 ))]
 pub fn calc_ema_anchor_quote_series_py<'py>(
@@ -895,11 +931,11 @@ pub fn calc_ema_anchor_quote_series_py<'py>(
     price_step: f64,
     ema_span_0_minutes: f64,
     ema_span_1_minutes: f64,
-    offset_fraction: f64,
+    offset_base_fraction: f64,
     offset_log_range_ema_span_minutes: f64,
-    offset_log_range_1m_coefficient: f64,
+    offset_log_range_1m_slope: f64,
     offset_log_range_ema_span_1h_candles: f64,
-    offset_log_range_1h_coefficient: f64,
+    offset_log_range_1h_slope: f64,
     inventory_offset_exposure_coefficient: f64,
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
     let side = parse_strategy_side_str(side)?;
@@ -908,11 +944,11 @@ pub fn calc_ema_anchor_quote_series_py<'py>(
         ema_span_0_minutes,
         ema_span_1_minutes,
         entry_qty_exposure_coefficient: 0.0,
-        offset_fraction,
+        offset_base_fraction,
         offset_log_range_ema_span_minutes,
-        offset_log_range_1m_coefficient,
+        offset_log_range_1m_slope,
         offset_log_range_ema_span_1h_candles,
-        offset_log_range_1h_coefficient,
+        offset_log_range_1h_slope,
         inventory_offset_exposure_coefficient,
     };
     let (bids, asks) = calc_ema_anchor_quote_series(
@@ -1188,9 +1224,9 @@ mod tests {
             let optional = [
                 "entry_qty_exposure_coefficient",
                 "offset_log_range_ema_span_minutes",
-                "offset_log_range_1m_coefficient",
+                "offset_log_range_1m_slope",
                 "offset_log_range_ema_span_1h_candles",
-                "offset_log_range_1h_coefficient",
+                "offset_log_range_1h_slope",
             ];
             for key in optional {
                 dict.del_item(key).unwrap();
@@ -1220,7 +1256,7 @@ mod tests {
                         (Some("close"), "qty_fraction"),
                     ]
                 } else {
-                    vec![(None, "offset_fraction")]
+                    vec![(None, "offset_base_fraction")]
                 };
                 for pside in ["long", "short"] {
                     for (section, field) in &fields {
@@ -1623,6 +1659,12 @@ fn run_backtest_core<'py, const ORGANILLO: bool>(
         let py_analysis = core_metrics_to_py(py, core_result, backtest.liquidated(), request)?;
         profile_add(&mut rust_profile, "rust_core_metrics_finalize_ms", analysis_start);
         let py_extra = PyDict::new_bound(py);
+        if backtest.strategy_input_unavailable_count > 0 {
+            py_extra.set_item(
+                "strategy_input_unavailable_count",
+                backtest.strategy_input_unavailable_count,
+            )?;
+        }
         if metrics_only {
             if profile_enabled {
                 py_extra.set_item(RUST_PROFILE_KEY,
@@ -2266,23 +2308,23 @@ fn trailing_martingale_strategy_params_from_dict(dict: &PyDict) -> PyResult<Valu
             "initial_ema_distance_fraction": extract_value::<f64>(entry, "initial_ema_distance_fraction")?,
             "initial_qty_fraction": extract_value::<f64>(entry, "initial_qty_fraction")?,
             "threshold_base_fraction": extract_value::<f64>(entry, "threshold_base_fraction")?,
-            "threshold_exposure_ratio_coefficient": extract_value::<f64>(entry, "threshold_exposure_ratio_coefficient")?,
-            "threshold_log_range_1h_coefficient": extract_value::<f64>(entry, "threshold_log_range_1h_coefficient")?,
-            "threshold_log_range_1m_coefficient": extract_value::<f64>(entry, "threshold_log_range_1m_coefficient")?,
+            "threshold_exposure_ratio_slope": extract_value::<f64>(entry, "threshold_exposure_ratio_slope")?,
+            "threshold_log_range_1h_slope": extract_value::<f64>(entry, "threshold_log_range_1h_slope")?,
+            "threshold_log_range_1m_slope": extract_value::<f64>(entry, "threshold_log_range_1m_slope")?,
             "retracement_base_fraction": extract_value::<f64>(entry, "retracement_base_fraction")?,
-            "retracement_exposure_ratio_coefficient": extract_value::<f64>(entry, "retracement_exposure_ratio_coefficient")?,
-            "retracement_log_range_1h_coefficient": extract_value::<f64>(entry, "retracement_log_range_1h_coefficient")?,
-            "retracement_log_range_1m_coefficient": extract_value::<f64>(entry, "retracement_log_range_1m_coefficient")?,
+            "retracement_exposure_ratio_slope": extract_value::<f64>(entry, "retracement_exposure_ratio_slope")?,
+            "retracement_log_range_1h_slope": extract_value::<f64>(entry, "retracement_log_range_1h_slope")?,
+            "retracement_log_range_1m_slope": extract_value::<f64>(entry, "retracement_log_range_1m_slope")?,
         },
         "close": {
             "qty_fraction": extract_value::<f64>(close, "qty_fraction")?,
             "threshold_base_fraction": extract_value::<f64>(close, "threshold_base_fraction")?,
-            "threshold_exposure_ratio_coefficient": extract_value::<f64>(close, "threshold_exposure_ratio_coefficient")?,
-            "threshold_log_range_1h_coefficient": extract_value::<f64>(close, "threshold_log_range_1h_coefficient")?,
-            "threshold_log_range_1m_coefficient": extract_value::<f64>(close, "threshold_log_range_1m_coefficient")?,
+            "threshold_exposure_ratio_slope": extract_value::<f64>(close, "threshold_exposure_ratio_slope")?,
+            "threshold_log_range_1h_slope": extract_value::<f64>(close, "threshold_log_range_1h_slope")?,
+            "threshold_log_range_1m_slope": extract_value::<f64>(close, "threshold_log_range_1m_slope")?,
             "retracement_base_fraction": extract_value::<f64>(close, "retracement_base_fraction")?,
-            "retracement_log_range_1h_coefficient": extract_value::<f64>(close, "retracement_log_range_1h_coefficient")?,
-            "retracement_log_range_1m_coefficient": extract_value::<f64>(close, "retracement_log_range_1m_coefficient")?,
+            "retracement_log_range_1h_slope": extract_value::<f64>(close, "retracement_log_range_1h_slope")?,
+            "retracement_log_range_1m_slope": extract_value::<f64>(close, "retracement_log_range_1m_slope")?,
         },
     });
     validate_strategy_py_dict_keys(dict, "strategy_params.trailing_martingale", &params)?;
@@ -2295,11 +2337,11 @@ fn ema_anchor_strategy_params_from_dict(dict: &PyDict) -> PyResult<Value> {
         "ema_span_0_minutes": extract_value::<f64>(dict, "ema_span_0_minutes")?,
         "ema_span_1_minutes": extract_value::<f64>(dict, "ema_span_1_minutes")?,
         "entry_qty_exposure_coefficient": extract_optional_f64(dict, "entry_qty_exposure_coefficient")?,
-        "offset_fraction": extract_value::<f64>(dict, "offset_fraction")?,
+        "offset_base_fraction": extract_value::<f64>(dict, "offset_base_fraction")?,
         "offset_log_range_ema_span_minutes": extract_optional_f64(dict, "offset_log_range_ema_span_minutes")?,
-        "offset_log_range_1m_coefficient": extract_optional_f64(dict, "offset_log_range_1m_coefficient")?,
+        "offset_log_range_1m_slope": extract_optional_f64(dict, "offset_log_range_1m_slope")?,
         "offset_log_range_ema_span_1h_candles": extract_optional_f64(dict, "offset_log_range_ema_span_1h_candles")?,
-        "offset_log_range_1h_coefficient": extract_optional_f64(dict, "offset_log_range_1h_coefficient")?,
+        "offset_log_range_1h_slope": extract_optional_f64(dict, "offset_log_range_1h_slope")?,
         "inventory_offset_exposure_coefficient": extract_value::<f64>(dict, "inventory_offset_exposure_coefficient")?,
     });
     validate_strategy_py_dict_keys(dict, "strategy_params.ema_anchor", &params)?;
@@ -2487,8 +2529,8 @@ fn bot_params_from_dict(dict: &PyDict, hsl: bool) -> PyResult<BotParams> {
         )?,
         close_trailing_qty_fraction: extract_optional_f64(dict, "close_trailing_qty_fraction")?,
         close_trailing_threshold_base_fraction: extract_optional_f64(dict, "close_trailing_threshold_base_fraction")?,
-        close_log_range_1h_coefficient: extract_optional_f64(dict, "close_log_range_1h_coefficient")?,
-        close_log_range_1m_coefficient: extract_optional_f64(dict, "close_log_range_1m_coefficient")?,
+        close_log_range_1h_slope: extract_optional_f64(dict, "close_log_range_1h_slope")?,
+        close_log_range_1m_slope: extract_optional_f64(dict, "close_log_range_1m_slope")?,
         entry_grid_reentry_qty_multiplier: extract_optional_f64(dict, "entry_grid_reentry_qty_multiplier")?,
         entry_grid_threshold_base_fraction: extract_optional_f64(dict, "entry_grid_threshold_base_fraction")?,
         entry_log_range_ema_span_1h_candles: match dict.get_item("entry_log_range_ema_span_1h_candles")? {
@@ -2499,9 +2541,9 @@ fn bot_params_from_dict(dict: &PyDict, hsl: bool) -> PyResult<BotParams> {
             },
         },
         entry_log_range_ema_span_minutes: extract_optional_f64(dict, "entry_log_range_ema_span_minutes")?,
-        entry_log_range_1h_coefficient: extract_optional_f64(dict, "entry_log_range_1h_coefficient")?,
-        entry_log_range_1m_coefficient: extract_optional_f64(dict, "entry_log_range_1m_coefficient")?,
-        entry_exposure_ratio_coefficient: extract_optional_f64(dict, "entry_exposure_ratio_coefficient")?,
+        entry_log_range_1h_slope: extract_optional_f64(dict, "entry_log_range_1h_slope")?,
+        entry_log_range_1m_slope: extract_optional_f64(dict, "entry_log_range_1m_slope")?,
+        entry_exposure_ratio_slope: extract_optional_f64(dict, "entry_exposure_ratio_slope")?,
         entry_initial_ema_distance_fraction: extract_optional_f64(dict, "entry_initial_ema_distance_fraction")?,
         entry_initial_qty_fraction: extract_optional_f64(dict, "entry_initial_qty_fraction")?,
         entry_trailing_reentry_qty_multiplier: extract_optional_f64(
@@ -2848,9 +2890,9 @@ fn make_trailing_martingale_entry_params(
     entry_trailing_reentry_qty_multiplier: f64,
     entry_trailing_retracement_base_fraction: f64,
     entry_trailing_threshold_base_fraction: f64,
-    entry_log_range_1h_coefficient: f64,
-    entry_log_range_1m_coefficient: f64,
-    entry_exposure_ratio_coefficient: f64,
+    entry_log_range_1h_slope: f64,
+    entry_log_range_1m_slope: f64,
+    entry_exposure_ratio_slope: f64,
 ) -> TrailingMartingaleEntryParams {
     let _ = (
         entry_trailing_reentry_qty_multiplier,
@@ -2864,13 +2906,13 @@ fn make_trailing_martingale_entry_params(
         initial_ema_distance_fraction: entry_initial_ema_distance_fraction,
         initial_qty_fraction: entry_initial_qty_fraction,
         threshold_base_fraction: entry_grid_threshold_base_fraction,
-        threshold_exposure_ratio_coefficient: entry_exposure_ratio_coefficient,
-        threshold_log_range_1h_coefficient: entry_log_range_1h_coefficient,
-        threshold_log_range_1m_coefficient: entry_log_range_1m_coefficient,
+        threshold_exposure_ratio_slope: entry_exposure_ratio_slope,
+        threshold_log_range_1h_slope: entry_log_range_1h_slope,
+        threshold_log_range_1m_slope: entry_log_range_1m_slope,
         retracement_base_fraction: entry_trailing_retracement_base_fraction,
-        retracement_exposure_ratio_coefficient: entry_exposure_ratio_coefficient,
-        retracement_log_range_1h_coefficient: entry_log_range_1h_coefficient,
-        retracement_log_range_1m_coefficient: entry_log_range_1m_coefficient,
+        retracement_exposure_ratio_slope: entry_exposure_ratio_slope,
+        retracement_log_range_1h_slope: entry_log_range_1h_slope,
+        retracement_log_range_1m_slope: entry_log_range_1m_slope,
     }
 }
 
@@ -2878,18 +2920,18 @@ fn make_trailing_martingale_close_params(
     close_grid_qty_fraction: f64,
     close_trailing_retracement_base_fraction: f64,
     close_trailing_threshold_base_fraction: f64,
-    close_log_range_1h_coefficient: f64,
-    close_log_range_1m_coefficient: f64,
+    close_log_range_1h_slope: f64,
+    close_log_range_1m_slope: f64,
 ) -> TrailingMartingaleCloseParams {
     TrailingMartingaleCloseParams {
         qty_fraction: close_grid_qty_fraction,
         threshold_base_fraction: close_trailing_threshold_base_fraction,
-        threshold_exposure_ratio_coefficient: 0.0,
-        threshold_log_range_1h_coefficient: close_log_range_1h_coefficient,
-        threshold_log_range_1m_coefficient: close_log_range_1m_coefficient,
+        threshold_exposure_ratio_slope: 0.0,
+        threshold_log_range_1h_slope: close_log_range_1h_slope,
+        threshold_log_range_1m_slope: close_log_range_1m_slope,
         retracement_base_fraction: close_trailing_retracement_base_fraction,
-        retracement_log_range_1h_coefficient: close_log_range_1h_coefficient,
-        retracement_log_range_1m_coefficient: close_log_range_1m_coefficient,
+        retracement_log_range_1h_slope: close_log_range_1h_slope,
+        retracement_log_range_1m_slope: close_log_range_1m_slope,
     }
 }
 
@@ -3003,7 +3045,39 @@ pub fn calc_trailing_martingale_close_diagnostic_py(input_json: &str) -> PyResul
         .map_err(|err| PyValueError::new_err(format!("failed to serialize diagnostic: {err}")))
 }
 
-#[pyfunction]
+#[pyfunction(signature = (
+    qty_step,
+    price_step,
+    min_qty,
+    min_cost,
+    c_mult,
+    entry_grid_reentry_qty_multiplier,
+    entry_grid_threshold_base_fraction,
+    entry_initial_ema_distance_fraction,
+    entry_initial_qty_fraction,
+    entry_trailing_reentry_qty_multiplier,
+    entry_trailing_retracement_base_fraction,
+    entry_trailing_threshold_base_fraction,
+    entry_log_range_1h_slope,
+    entry_log_range_1m_slope,
+    entry_exposure_ratio_slope,
+    wallet_exposure_limit_ratio,
+    risk_we_excess_allowance_fraction,
+    balance,
+    position_size,
+    position_price,
+    min_since_open,
+    max_since_min,
+    max_since_open,
+    min_since_max,
+    ema_bands_lower,
+    log_range_ema_1h,
+    log_range_ema_1m,
+    order_book_bid,
+    entry_retracement_log_range_1h_slope = None,
+    entry_retracement_log_range_1m_slope = None,
+    entry_retracement_exposure_ratio_slope = None
+))]
 pub fn calc_next_entry_long_py(
     qty_step: f64,
     price_step: f64,
@@ -3017,9 +3091,9 @@ pub fn calc_next_entry_long_py(
     entry_trailing_reentry_qty_multiplier: f64,
     entry_trailing_retracement_base_fraction: f64,
     entry_trailing_threshold_base_fraction: f64,
-    entry_log_range_1h_coefficient: f64,
-    entry_log_range_1m_coefficient: f64,
-    entry_exposure_ratio_coefficient: f64,
+    entry_log_range_1h_slope: f64,
+    entry_log_range_1m_slope: f64,
+    entry_exposure_ratio_slope: f64,
     wallet_exposure_limit_ratio: f64,
     risk_we_excess_allowance_fraction: f64,
     balance: f64,
@@ -3033,6 +3107,9 @@ pub fn calc_next_entry_long_py(
     log_range_ema_1h: f64,
     log_range_ema_1m: f64,
     order_book_bid: f64,
+    entry_retracement_log_range_1h_slope: Option<f64>,
+    entry_retracement_log_range_1m_slope: Option<f64>,
+    entry_retracement_exposure_ratio_slope: Option<f64>,
 ) -> (f64, f64, String) {
     let exchange_params = ExchangeParams {
         qty_step,
@@ -3064,14 +3141,14 @@ pub fn calc_next_entry_long_py(
         entry_trailing_reentry_qty_multiplier,
         entry_trailing_retracement_base_fraction,
         entry_trailing_threshold_base_fraction,
-        entry_log_range_1h_coefficient,
-        entry_log_range_1m_coefficient,
-        entry_exposure_ratio_coefficient,
+        entry_log_range_1h_slope,
+        entry_log_range_1m_slope,
+        entry_exposure_ratio_slope,
         wallet_exposure_limit_ratio,
         risk_we_excess_allowance_fraction,
         ..Default::default()
     };
-    let entry_params = make_trailing_martingale_entry_params(
+    let mut entry_params = make_trailing_martingale_entry_params(
         entry_grid_reentry_qty_multiplier,
         entry_grid_threshold_base_fraction,
         entry_initial_ema_distance_fraction,
@@ -3079,10 +3156,19 @@ pub fn calc_next_entry_long_py(
         entry_trailing_reentry_qty_multiplier,
         entry_trailing_retracement_base_fraction,
         entry_trailing_threshold_base_fraction,
-        entry_log_range_1h_coefficient,
-        entry_log_range_1m_coefficient,
-        entry_exposure_ratio_coefficient,
+        entry_log_range_1h_slope,
+        entry_log_range_1m_slope,
+        entry_exposure_ratio_slope,
     );
+    if let Some(v) = entry_retracement_log_range_1h_slope {
+        entry_params.retracement_log_range_1h_slope = v;
+    }
+    if let Some(v) = entry_retracement_log_range_1m_slope {
+        entry_params.retracement_log_range_1m_slope = v;
+    }
+    if let Some(v) = entry_retracement_exposure_ratio_slope {
+        entry_params.retracement_exposure_ratio_slope = v;
+    }
     let position = Position {
         size: position_size,
         price: position_price,
@@ -3135,8 +3221,11 @@ pub fn calc_next_entry_long_py(
     ema_bands_upper = 0.0,
     log_range_ema_1h = 0.0,
     log_range_ema_1m = 0.0,
-    close_log_range_1h_coefficient = 0.0,
-    close_log_range_1m_coefficient = 0.0
+    close_log_range_1h_slope = 0.0,
+    close_log_range_1m_slope = 0.0,
+    close_retracement_log_range_1h_slope = None,
+    close_retracement_log_range_1m_slope = None,
+    close_threshold_exposure_ratio_slope = 0.0
 ))]
 pub fn calc_next_close_long_py(
     qty_step: f64,
@@ -3162,8 +3251,11 @@ pub fn calc_next_close_long_py(
     ema_bands_upper: f64,
     log_range_ema_1h: f64,
     log_range_ema_1m: f64,
-    close_log_range_1h_coefficient: f64,
-    close_log_range_1m_coefficient: f64,
+    close_log_range_1h_slope: f64,
+    close_log_range_1m_slope: f64,
+    close_retracement_log_range_1h_slope: Option<f64>,
+    close_retracement_log_range_1m_slope: Option<f64>,
+    close_threshold_exposure_ratio_slope: f64,
 ) -> PyResult<(f64, f64, String)> {
     let exchange_params = ExchangeParams {
         qty_step,
@@ -3192,20 +3284,27 @@ pub fn calc_next_close_long_py(
         close_trailing_qty_fraction,
         close_trailing_retracement_base_fraction,
         close_trailing_threshold_base_fraction,
-        close_log_range_1h_coefficient,
-        close_log_range_1m_coefficient,
+        close_log_range_1h_slope,
+        close_log_range_1m_slope,
         wallet_exposure_limit_ratio,
         risk_we_excess_allowance_fraction,
         risk_wel_enforcer_threshold_ratio,
         ..Default::default()
     };
-    let close_params = make_trailing_martingale_close_params(
+    let mut close_params = make_trailing_martingale_close_params(
         close_grid_qty_fraction,
         close_trailing_retracement_base_fraction,
         close_trailing_threshold_base_fraction,
-        close_log_range_1h_coefficient,
-        close_log_range_1m_coefficient,
+        close_log_range_1h_slope,
+        close_log_range_1m_slope,
     );
+    close_params.threshold_exposure_ratio_slope = close_threshold_exposure_ratio_slope;
+    if let Some(v) = close_retracement_log_range_1h_slope {
+        close_params.retracement_log_range_1h_slope = v;
+    }
+    if let Some(v) = close_retracement_log_range_1m_slope {
+        close_params.retracement_log_range_1m_slope = v;
+    }
     let runtime_context = make_runtime_order_context(wallet_exposure_limit_ratio);
     let position = Position {
         size: position_size,
@@ -3233,7 +3332,39 @@ pub fn calc_next_close_long_py(
     ))
 }
 
-#[pyfunction]
+#[pyfunction(signature = (
+    qty_step,
+    price_step,
+    min_qty,
+    min_cost,
+    c_mult,
+    entry_grid_reentry_qty_multiplier,
+    entry_grid_threshold_base_fraction,
+    entry_initial_ema_distance_fraction,
+    entry_initial_qty_fraction,
+    entry_trailing_reentry_qty_multiplier,
+    entry_trailing_retracement_base_fraction,
+    entry_trailing_threshold_base_fraction,
+    entry_log_range_1h_slope,
+    entry_log_range_1m_slope,
+    entry_exposure_ratio_slope,
+    wallet_exposure_limit_ratio,
+    risk_we_excess_allowance_fraction,
+    balance,
+    position_size,
+    position_price,
+    min_since_open,
+    max_since_min,
+    max_since_open,
+    min_since_max,
+    ema_bands_upper,
+    log_range_ema_1h,
+    log_range_ema_1m,
+    order_book_ask,
+    entry_retracement_log_range_1h_slope = None,
+    entry_retracement_log_range_1m_slope = None,
+    entry_retracement_exposure_ratio_slope = None
+))]
 pub fn calc_next_entry_short_py(
     qty_step: f64,
     price_step: f64,
@@ -3247,9 +3378,9 @@ pub fn calc_next_entry_short_py(
     entry_trailing_reentry_qty_multiplier: f64,
     entry_trailing_retracement_base_fraction: f64,
     entry_trailing_threshold_base_fraction: f64,
-    entry_log_range_1h_coefficient: f64,
-    entry_log_range_1m_coefficient: f64,
-    entry_exposure_ratio_coefficient: f64,
+    entry_log_range_1h_slope: f64,
+    entry_log_range_1m_slope: f64,
+    entry_exposure_ratio_slope: f64,
     wallet_exposure_limit_ratio: f64,
     risk_we_excess_allowance_fraction: f64,
     balance: f64,
@@ -3263,6 +3394,9 @@ pub fn calc_next_entry_short_py(
     log_range_ema_1h: f64,
     log_range_ema_1m: f64,
     order_book_ask: f64,
+    entry_retracement_log_range_1h_slope: Option<f64>,
+    entry_retracement_log_range_1m_slope: Option<f64>,
+    entry_retracement_exposure_ratio_slope: Option<f64>,
 ) -> (f64, f64, String) {
     let exchange_params = ExchangeParams {
         qty_step,
@@ -3294,14 +3428,14 @@ pub fn calc_next_entry_short_py(
         entry_trailing_reentry_qty_multiplier,
         entry_trailing_retracement_base_fraction,
         entry_trailing_threshold_base_fraction,
-        entry_log_range_1h_coefficient,
-        entry_log_range_1m_coefficient,
-        entry_exposure_ratio_coefficient,
+        entry_log_range_1h_slope,
+        entry_log_range_1m_slope,
+        entry_exposure_ratio_slope,
         wallet_exposure_limit_ratio,
         risk_we_excess_allowance_fraction,
         ..Default::default()
     };
-    let entry_params = make_trailing_martingale_entry_params(
+    let mut entry_params = make_trailing_martingale_entry_params(
         entry_grid_reentry_qty_multiplier,
         entry_grid_threshold_base_fraction,
         entry_initial_ema_distance_fraction,
@@ -3309,10 +3443,19 @@ pub fn calc_next_entry_short_py(
         entry_trailing_reentry_qty_multiplier,
         entry_trailing_retracement_base_fraction,
         entry_trailing_threshold_base_fraction,
-        entry_log_range_1h_coefficient,
-        entry_log_range_1m_coefficient,
-        entry_exposure_ratio_coefficient,
+        entry_log_range_1h_slope,
+        entry_log_range_1m_slope,
+        entry_exposure_ratio_slope,
     );
+    if let Some(v) = entry_retracement_log_range_1h_slope {
+        entry_params.retracement_log_range_1h_slope = v;
+    }
+    if let Some(v) = entry_retracement_log_range_1m_slope {
+        entry_params.retracement_log_range_1m_slope = v;
+    }
+    if let Some(v) = entry_retracement_exposure_ratio_slope {
+        entry_params.retracement_exposure_ratio_slope = v;
+    }
     let position = Position {
         size: position_size,
         price: position_price,
@@ -3365,8 +3508,11 @@ pub fn calc_next_entry_short_py(
     ema_bands_lower = 0.0,
     log_range_ema_1h = 0.0,
     log_range_ema_1m = 0.0,
-    close_log_range_1h_coefficient = 0.0,
-    close_log_range_1m_coefficient = 0.0
+    close_log_range_1h_slope = 0.0,
+    close_log_range_1m_slope = 0.0,
+    close_retracement_log_range_1h_slope = None,
+    close_retracement_log_range_1m_slope = None,
+    close_threshold_exposure_ratio_slope = 0.0
 ))]
 pub fn calc_next_close_short_py(
     qty_step: f64,
@@ -3392,8 +3538,11 @@ pub fn calc_next_close_short_py(
     ema_bands_lower: f64,
     log_range_ema_1h: f64,
     log_range_ema_1m: f64,
-    close_log_range_1h_coefficient: f64,
-    close_log_range_1m_coefficient: f64,
+    close_log_range_1h_slope: f64,
+    close_log_range_1m_slope: f64,
+    close_retracement_log_range_1h_slope: Option<f64>,
+    close_retracement_log_range_1m_slope: Option<f64>,
+    close_threshold_exposure_ratio_slope: f64,
 ) -> PyResult<(f64, f64, String)> {
     let exchange_params = ExchangeParams {
         qty_step,
@@ -3422,20 +3571,27 @@ pub fn calc_next_close_short_py(
         close_trailing_qty_fraction,
         close_trailing_retracement_base_fraction,
         close_trailing_threshold_base_fraction,
-        close_log_range_1h_coefficient,
-        close_log_range_1m_coefficient,
+        close_log_range_1h_slope,
+        close_log_range_1m_slope,
         wallet_exposure_limit_ratio,
         risk_we_excess_allowance_fraction,
         risk_wel_enforcer_threshold_ratio,
         ..Default::default()
     };
-    let close_params = make_trailing_martingale_close_params(
+    let mut close_params = make_trailing_martingale_close_params(
         close_grid_qty_fraction,
         close_trailing_retracement_base_fraction,
         close_trailing_threshold_base_fraction,
-        close_log_range_1h_coefficient,
-        close_log_range_1m_coefficient,
+        close_log_range_1h_slope,
+        close_log_range_1m_slope,
     );
+    close_params.threshold_exposure_ratio_slope = close_threshold_exposure_ratio_slope;
+    if let Some(v) = close_retracement_log_range_1h_slope {
+        close_params.retracement_log_range_1h_slope = v;
+    }
+    if let Some(v) = close_retracement_log_range_1m_slope {
+        close_params.retracement_log_range_1m_slope = v;
+    }
     let position = Position {
         size: position_size,
         price: position_price,
@@ -3477,9 +3633,9 @@ pub fn calc_entries_long_py(
     entry_trailing_reentry_qty_multiplier: f64,
     entry_trailing_retracement_base_fraction: f64,
     entry_trailing_threshold_base_fraction: f64,
-    entry_log_range_1h_coefficient: f64,
-    entry_log_range_1m_coefficient: f64,
-    entry_exposure_ratio_coefficient: f64,
+    entry_log_range_1h_slope: f64,
+    entry_log_range_1m_slope: f64,
+    entry_exposure_ratio_slope: f64,
     wallet_exposure_limit_ratio: f64,
     risk_we_excess_allowance_fraction: f64,
     balance: f64,
@@ -3526,9 +3682,9 @@ pub fn calc_entries_long_py(
         entry_trailing_reentry_qty_multiplier,
         entry_trailing_retracement_base_fraction,
         entry_trailing_threshold_base_fraction,
-        entry_log_range_1h_coefficient,
-        entry_log_range_1m_coefficient,
-        entry_exposure_ratio_coefficient,
+        entry_log_range_1h_slope,
+        entry_log_range_1m_slope,
+        entry_exposure_ratio_slope,
         wallet_exposure_limit_ratio,
         risk_we_excess_allowance_fraction,
         ..Default::default()
@@ -3541,9 +3697,9 @@ pub fn calc_entries_long_py(
         entry_trailing_reentry_qty_multiplier,
         entry_trailing_retracement_base_fraction,
         entry_trailing_threshold_base_fraction,
-        entry_log_range_1h_coefficient,
-        entry_log_range_1m_coefficient,
-        entry_exposure_ratio_coefficient,
+        entry_log_range_1h_slope,
+        entry_log_range_1m_slope,
+        entry_exposure_ratio_slope,
     );
 
     let position = Position {
@@ -3588,9 +3744,9 @@ pub fn calc_entries_short_py(
     entry_trailing_reentry_qty_multiplier: f64,
     entry_trailing_retracement_base_fraction: f64,
     entry_trailing_threshold_base_fraction: f64,
-    entry_log_range_1h_coefficient: f64,
-    entry_log_range_1m_coefficient: f64,
-    entry_exposure_ratio_coefficient: f64,
+    entry_log_range_1h_slope: f64,
+    entry_log_range_1m_slope: f64,
+    entry_exposure_ratio_slope: f64,
     wallet_exposure_limit_ratio: f64,
     risk_we_excess_allowance_fraction: f64,
     balance: f64,
@@ -3637,9 +3793,9 @@ pub fn calc_entries_short_py(
         entry_trailing_reentry_qty_multiplier,
         entry_trailing_retracement_base_fraction,
         entry_trailing_threshold_base_fraction,
-        entry_log_range_1h_coefficient,
-        entry_log_range_1m_coefficient,
-        entry_exposure_ratio_coefficient,
+        entry_log_range_1h_slope,
+        entry_log_range_1m_slope,
+        entry_exposure_ratio_slope,
         wallet_exposure_limit_ratio,
         risk_we_excess_allowance_fraction,
         ..Default::default()
@@ -3652,9 +3808,9 @@ pub fn calc_entries_short_py(
         entry_trailing_reentry_qty_multiplier,
         entry_trailing_retracement_base_fraction,
         entry_trailing_threshold_base_fraction,
-        entry_log_range_1h_coefficient,
-        entry_log_range_1m_coefficient,
-        entry_exposure_ratio_coefficient,
+        entry_log_range_1h_slope,
+        entry_log_range_1m_slope,
+        entry_exposure_ratio_slope,
     );
 
     let position = Position {
@@ -3739,8 +3895,8 @@ pub fn calc_min_entry_qty_py(
     ema_bands_upper = 0.0,
     log_range_ema_1h = 0.0,
     log_range_ema_1m = 0.0,
-    close_log_range_1h_coefficient = 0.0,
-    close_log_range_1m_coefficient = 0.0
+    close_log_range_1h_slope = 0.0,
+    close_log_range_1m_slope = 0.0
 ))]
 pub fn calc_closes_long_py(
     qty_step: f64,
@@ -3766,8 +3922,8 @@ pub fn calc_closes_long_py(
     ema_bands_upper: f64,
     log_range_ema_1h: f64,
     log_range_ema_1m: f64,
-    close_log_range_1h_coefficient: f64,
-    close_log_range_1m_coefficient: f64,
+    close_log_range_1h_slope: f64,
+    close_log_range_1m_slope: f64,
 ) -> PyResult<Vec<(f64, f64, u16)>> {
     let exchange_params = ExchangeParams {
         qty_step,
@@ -3798,8 +3954,8 @@ pub fn calc_closes_long_py(
         close_trailing_qty_fraction,
         close_trailing_retracement_base_fraction,
         close_trailing_threshold_base_fraction,
-        close_log_range_1h_coefficient,
-        close_log_range_1m_coefficient,
+        close_log_range_1h_slope,
+        close_log_range_1m_slope,
         wallet_exposure_limit_ratio,
         risk_we_excess_allowance_fraction,
         risk_wel_enforcer_threshold_ratio,
@@ -3809,8 +3965,8 @@ pub fn calc_closes_long_py(
         close_grid_qty_fraction,
         close_trailing_retracement_base_fraction,
         close_trailing_threshold_base_fraction,
-        close_log_range_1h_coefficient,
-        close_log_range_1m_coefficient,
+        close_log_range_1h_slope,
+        close_log_range_1m_slope,
     );
     let runtime_context = make_runtime_order_context(wallet_exposure_limit_ratio);
 
@@ -3865,8 +4021,8 @@ pub fn calc_closes_long_py(
     ema_bands_lower = 0.0,
     log_range_ema_1h = 0.0,
     log_range_ema_1m = 0.0,
-    close_log_range_1h_coefficient = 0.0,
-    close_log_range_1m_coefficient = 0.0
+    close_log_range_1h_slope = 0.0,
+    close_log_range_1m_slope = 0.0
 ))]
 pub fn calc_closes_short_py(
     qty_step: f64,
@@ -3892,8 +4048,8 @@ pub fn calc_closes_short_py(
     ema_bands_lower: f64,
     log_range_ema_1h: f64,
     log_range_ema_1m: f64,
-    close_log_range_1h_coefficient: f64,
-    close_log_range_1m_coefficient: f64,
+    close_log_range_1h_slope: f64,
+    close_log_range_1m_slope: f64,
 ) -> PyResult<Vec<(f64, f64, u16)>> {
     let exchange_params = ExchangeParams {
         qty_step,
@@ -3924,8 +4080,8 @@ pub fn calc_closes_short_py(
         close_trailing_qty_fraction,
         close_trailing_retracement_base_fraction,
         close_trailing_threshold_base_fraction,
-        close_log_range_1h_coefficient,
-        close_log_range_1m_coefficient,
+        close_log_range_1h_slope,
+        close_log_range_1m_slope,
         wallet_exposure_limit_ratio,
         risk_we_excess_allowance_fraction,
         risk_wel_enforcer_threshold_ratio,
@@ -3935,8 +4091,8 @@ pub fn calc_closes_short_py(
         close_grid_qty_fraction,
         close_trailing_retracement_base_fraction,
         close_trailing_threshold_base_fraction,
-        close_log_range_1h_coefficient,
-        close_log_range_1m_coefficient,
+        close_log_range_1h_slope,
+        close_log_range_1m_slope,
     );
     let runtime_context = make_runtime_order_context(wallet_exposure_limit_ratio);
     let position = Position {

@@ -34,11 +34,11 @@ def _ema_anchor_config() -> dict:
                         "base_qty_fraction": 0.01,
                         "ema_span_0_minutes": 2.0,
                         "ema_span_1_minutes": 6.0,
-                        "offset_fraction": 0.01,
+                        "offset_base_fraction": 0.01,
                         "offset_log_range_ema_span_minutes": 2.0,
-                        "offset_log_range_1m_coefficient": 0.5,
+                        "offset_log_range_1m_slope": 0.5,
                         "offset_log_range_ema_span_1h_candles": 2.0,
-                        "offset_log_range_1h_coefficient": 0.25,
+                        "offset_log_range_1h_slope": 0.0,
                         "inventory_offset_exposure_coefficient": 0.2,
                     }
                 }
@@ -49,11 +49,11 @@ def _ema_anchor_config() -> dict:
                         "base_qty_fraction": 0.01,
                         "ema_span_0_minutes": 2.0,
                         "ema_span_1_minutes": 6.0,
-                        "offset_fraction": 0.02,
+                        "offset_base_fraction": 0.02,
                         "offset_log_range_ema_span_minutes": 2.0,
-                        "offset_log_range_1m_coefficient": 0.5,
+                        "offset_log_range_1m_slope": 0.5,
                         "offset_log_range_ema_span_1h_candles": 2.0,
-                        "offset_log_range_1h_coefficient": 0.25,
+                        "offset_log_range_1h_slope": 0.0,
                         "inventory_offset_exposure_coefficient": 0.1,
                     }
                 }
@@ -255,3 +255,28 @@ def test_ema_anchor_artifact_helpers_load_dataset_metadata(tmp_path):
     assert list(neutral.columns) == ["timestamp", "high", "low", "close", "bid", "ask"]
     assert "fill_qty_bid" in inventory.columns
     assert inventory.loc[2, "psize"] == pytest.approx(1.0)
+
+
+@requires_extension
+def test_calc_ema_anchor_quote_series_requires_completed_hour_and_valid_candle_order():
+    cfg = _ema_anchor_config()
+    cfg["bot"]["long"]["strategy"]["ema_anchor"]["offset_log_range_1h_slope"] = 0.25
+    candles = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2026-01-01 00:58:00", periods=5, freq="1min"),
+            "high": [101.0, 102.0, 103.0, 104.0, 105.0],
+            "low": [99.0, 100.0, 101.0, 102.0, 103.0],
+            "close": [100.0, 101.0, 102.0, 103.0, 104.0],
+        }
+    )
+    out = calc_ema_anchor_neutral_bands(cfg, candles, side="long", price_step=0.1)
+    assert out.loc[:1, "bid"].isna().all()
+    assert out.loc[:1, "ask"].isna().all()
+    assert out.loc[2:, "bid"].notna().all()
+    assert out.loc[2:, "ask"].notna().all()
+
+    inverted = candles.copy()
+    inverted.loc[0, "high"] = 98.0
+    inverted.loc[0, "low"] = 99.0
+    with pytest.raises(ValueError, match="highs\\[0\\].*>= lows\\[0\\]"):
+        calc_ema_anchor_neutral_bands(cfg, inverted, side="long", price_step=0.1)
