@@ -373,12 +373,12 @@ class TestApplyConfigOverrides:
         config = get_expanded_config_prototype()
         config['bot']["portfolio"]['strategy_kind'] = "trailing_martingale"
         with pytest.raises(KeyError, match="missing"):
-            _apply_config_overrides(config, {"bot.long.entry_threshold_base_fraction": 0.25})
+            _apply_config_overrides(config, {"bot.long.entry_threshold_base": 0.25})
         _apply_config_overrides(config, {
-            "bot.long.strategy.trailing_martingale.entry.threshold_base_fraction": 0.25,
+            "bot.long.strategy.trailing_martingale.entry.threshold_base": 0.25,
         })
         assert config["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-            "threshold_base_fraction"
+            "threshold_base"
         ] == pytest.approx(0.25)
 
     def test_typo_override_path_raises_without_creating_key(self):
@@ -1693,7 +1693,7 @@ class TestIndividualToConfig:
                             "base_qty_fraction": 0.012,
                             "ema_span_0_minutes": 72.0,
                             "ema_span_1_minutes": 432.0,
-                            "offset_base_fraction": 0.009,
+                            "offset_base": 0.009,
                             "inventory_offset_exposure_coefficient": 0.4,
                         }
                     },
@@ -1726,7 +1726,7 @@ class TestIndividualToConfig:
                             "base_qty_fraction": 0.004,
                             "ema_span_0_minutes": 48.0,
                             "ema_span_1_minutes": 288.0,
-                            "offset_base_fraction": 0.02,
+                            "offset_base": 0.02,
                             "inventory_offset_exposure_coefficient": 0.2,
                         }
                     },
@@ -1743,7 +1743,7 @@ class TestIndividualToConfig:
                                 "base_qty_fraction": [0.006, 0.03, 0.0005],
                                 "ema_span_0_minutes": [48, 120, 1],
                                 "ema_span_1_minutes": [288, 720, 1],
-                                "offset_base_fraction": [0.006, 0.02, 0.0005],
+                                "offset_base": [0.006, 0.02, 0.0005],
                                 "inventory_offset_exposure_coefficient": [0.2, 0.8, 0.01],
                             }
                         },
@@ -1755,7 +1755,7 @@ class TestIndividualToConfig:
                                 "base_qty_fraction": [0.004, 0.02, 0.0005],
                                 "ema_span_0_minutes": [48, 120, 1],
                                 "ema_span_1_minutes": [288, 720, 1],
-                                "offset_base_fraction": [0.007, 0.02, 0.0005],
+                                "offset_base": [0.007, 0.02, 0.0005],
                                 "inventory_offset_exposure_coefficient": [0.2, 0.8, 0.01],
                             }
                         },
@@ -1856,21 +1856,21 @@ class TestIndividualToConfig:
         [
             (
                 "trailing_martingale",
-                "long_entry_threshold_base_fraction",
+                "long_entry_threshold_base",
                 (
                     "bot",
                     "long",
                     "strategy",
                     "trailing_martingale",
                     "entry",
-                    "threshold_base_fraction",
+                    "threshold_base",
                 ),
                 0.0123,
             ),
             (
                 "ema_anchor",
-                "long_offset_base_fraction",
-                ("bot", "long", "strategy", "ema_anchor", "offset_base_fraction"),
+                "long_offset_base",
+                ("bot", "long", "strategy", "ema_anchor", "offset_base"),
                 0.0045,
             ),
         ],
@@ -1925,16 +1925,16 @@ class TestIndividualToConfig:
             verbose=False,
         )
         long_strategy = config["bot"]["long"]["strategy"]["trailing_martingale"]
-        long_strategy["close"]["threshold_base_fraction"] = 0.001
-        long_strategy["close"]["retracement_base_fraction"] = 0.004
+        long_strategy["close"]["threshold_base"] = 0.001
+        long_strategy["close"]["retracement_base"] = 0.004
 
         result = optimize.optimizer_overrides(
             ["lossless_close_trailing"], deepcopy(config), "long"
         )
         strategy = result["bot"]["long"]["strategy"]["trailing_martingale"]
 
-        assert strategy["close"]["threshold_base_fraction"] == pytest.approx(0.004)
-        assert strategy["close"]["retracement_base_fraction"] == pytest.approx(0.004)
+        assert strategy["close"]["threshold_base"] == pytest.approx(0.004)
+        assert strategy["close"]["retracement_base"] == pytest.approx(0.004)
 
     def test_optimizer_overrides_reject_unknown_names(self):
         with pytest.raises(ValueError, match="Unknown optimize.enable_overrides value"):
@@ -1989,13 +1989,13 @@ class TestIndividualToConfig:
         template = _independent_close_fixture()
         template["optimize"]["bounds"]["long"]["strategy"]["trailing_martingale"][
             "close"
-        ]["retracement_base_fraction"] = [0.0, 0.01, 0.00001]
+        ]["retracement_base"] = [0.0, 0.01, 0.00001]
         template = prepare_config(template, verbose=False)
         shape = build_optimization_shape(template)
         vector = config_to_individual(template, shape.bounds, optimization_shape=shape)
         key_to_idx = _shape_indices_with_native_ids(template, shape)
 
-        vector[key_to_idx["long_close_retracement_base_fraction"]] = 0.0
+        vector[key_to_idx["long_close_retracement_base"]] = 0.0
         vector[key_to_idx["long_close_retracement_log_range_1h_slope"]] = 0.37
         vector[key_to_idx["long_close_retracement_log_range_1m_slope"]] = 0.38
         vector[key_to_idx["long_close_threshold_log_range_1h_slope"]] = 9.0
@@ -2009,7 +2009,7 @@ class TestIndividualToConfig:
         )
         close = result["bot"]["long"]["strategy"]["trailing_martingale"]["close"]
 
-        assert close["retracement_base_fraction"] == pytest.approx(0.0)
+        assert close["retracement_base"] == pytest.approx(0.0)
         assert close["retracement_log_range_1h_slope"] == pytest.approx(0.37)
         assert close["retracement_log_range_1m_slope"] == pytest.approx(0.38)
         assert close["threshold_log_range_1h_slope"] == pytest.approx(9.0)
@@ -2018,7 +2018,7 @@ class TestIndividualToConfig:
         template = _independent_close_fixture()
         template["optimize"]["bounds"]["long"]["strategy"]["trailing_martingale"][
             "close"
-        ]["retracement_base_fraction"] = [0.0, 0.01, 0.00001]
+        ]["retracement_base"] = [0.0, 0.01, 0.00001]
         template["bot"]["short"].setdefault("risk", {})["max_positions"] = 1.0
         template["bot"]["short"]["risk"]["total_wallet_exposure_limit_ratio"] = 1.0
         template["bot"]["short"]["enabled"] = True
@@ -2038,10 +2038,10 @@ class TestIndividualToConfig:
         vector = config_to_individual(template, shape.bounds, optimization_shape=shape)
         key_to_idx = _shape_indices_with_native_ids(template, shape)
 
-        vector[key_to_idx["long_close_retracement_base_fraction"]] = 0.0
+        vector[key_to_idx["long_close_retracement_base"]] = 0.0
         vector[key_to_idx["long_close_retracement_log_range_1h_slope"]] = 0.37
         vector[key_to_idx["long_close_retracement_log_range_1m_slope"]] = 0.38
-        vector[key_to_idx["short_close_retracement_base_fraction"]] = 0.002
+        vector[key_to_idx["short_close_retracement_base"]] = 0.002
         vector[key_to_idx["short_close_retracement_log_range_1h_slope"]] = 71.0
 
         config = _canonicalize_optimizer_individual(
@@ -2055,7 +2055,7 @@ class TestIndividualToConfig:
         long_close = config["bot"]["long"]["strategy"]["trailing_martingale"]["close"]
         short_close = config["bot"]["short"]["strategy"]["trailing_martingale"]["close"]
 
-        assert vector[key_to_idx["long_close_retracement_base_fraction"]] == pytest.approx(
+        assert vector[key_to_idx["long_close_retracement_base"]] == pytest.approx(
             0.0
         )
         assert vector[
@@ -2064,13 +2064,13 @@ class TestIndividualToConfig:
         assert vector[
             key_to_idx["long_close_retracement_log_range_1m_slope"]
         ] == pytest.approx(0.38)
-        assert vector[key_to_idx["short_close_retracement_base_fraction"]] == pytest.approx(
+        assert vector[key_to_idx["short_close_retracement_base"]] == pytest.approx(
             0.002
         )
         assert vector[
             key_to_idx["short_close_retracement_log_range_1h_slope"]
         ] == pytest.approx(70.0)
-        assert long_close["retracement_base_fraction"] == pytest.approx(0.0)
+        assert long_close["retracement_base"] == pytest.approx(0.0)
         assert short_close["retracement_log_range_1h_slope"] == pytest.approx(70.0)
 
     def test_anchored_fine_tune_materializes_fixed_values_from_anchor(self):
@@ -2718,7 +2718,7 @@ class TestApplyPolishBounds:
                     "long": {
                         "strategy": {
                             "trailing_martingale": {
-                                "entry": {"threshold_base_fraction": [0.01, 0.1, 0.001]},
+                                "entry": {"threshold_base": [0.01, 0.1, 0.001]},
                                 "close": {"threshold_exposure_ratio_slope": [-1.0, 1.0]},
                             }
                         }
@@ -2729,7 +2729,7 @@ class TestApplyPolishBounds:
                 "long": {
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_fraction": 0.05},
+                            "entry": {"threshold_base": 0.05},
                             "close": {"threshold_exposure_ratio_slope": -0.0796},
                         }
                     }
@@ -2743,7 +2743,7 @@ class TestApplyPolishBounds:
         long_tm_bounds = config["optimize"]["bounds"]["long"]["strategy"][
             "trailing_martingale"
         ]
-        assert long_tm_bounds["entry"]["threshold_base_fraction"] == pytest.approx(
+        assert long_tm_bounds["entry"]["threshold_base"] == pytest.approx(
             [0.04, 0.06, 0.001]
         )
         assert long_tm_bounds["close"]["threshold_exposure_ratio_slope"] == pytest.approx(
@@ -2756,7 +2756,7 @@ class TestApplyPolishBounds:
             "optimize": {
                 "bounds": _bounds_from_flat(
                     {
-                        "long_entry_threshold_base_fraction": [0.01, 0.1, 0.001],
+                        "long_entry_threshold_base": [0.01, 0.1, 0.001],
                         "long_close_threshold_exposure_ratio_slope": [-1.0, 1.0],
                     }
                 )
@@ -2765,7 +2765,7 @@ class TestApplyPolishBounds:
                 "long": {
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_fraction": 0.05},
+                            "entry": {"threshold_base": 0.05},
                             "close": {"threshold_exposure_ratio_slope": -0.0796},
                         }
                     }
@@ -2777,7 +2777,7 @@ class TestApplyPolishBounds:
         apply_polish_bounds(config, 0.2)
 
         assert _flat_bounds(config)[
-            "long_entry_threshold_base_fraction"
+            "long_entry_threshold_base"
         ] == pytest.approx([0.04, 0.06, 0.001])
         assert _flat_bounds(config)[
             "long_close_threshold_exposure_ratio_slope"
@@ -2789,7 +2789,7 @@ class TestApplyPolishBounds:
             "optimize": {
                 "bounds": _bounds_from_flat(
                     {
-                        "long_entry_threshold_base_fraction": 0.05,
+                        "long_entry_threshold_base": 0.05,
                         "long_close_threshold_exposure_ratio_slope": [-0.07, -0.07],
                     }
                 )
@@ -2798,7 +2798,7 @@ class TestApplyPolishBounds:
                 "long": {
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_fraction": 0.05},
+                            "entry": {"threshold_base": 0.05},
                             "close": {"threshold_exposure_ratio_slope": -0.07},
                         }
                     }
@@ -2809,7 +2809,7 @@ class TestApplyPolishBounds:
 
         apply_polish_bounds(config, 0.2)
 
-        assert _flat_bounds(config)["long_entry_threshold_base_fraction"] == 0.05
+        assert _flat_bounds(config)["long_entry_threshold_base"] == 0.05
         assert _flat_bounds(config)["long_close_threshold_exposure_ratio_slope"] == [
             -0.07,
             -0.07,
@@ -2819,11 +2819,11 @@ class TestApplyPolishBounds:
         config = {
             "live": {},
             "optimize": {
-                "bounds": _bounds_from_flat({"long_entry_threshold_base_fraction": [0.01, 0.1]})
+                "bounds": _bounds_from_flat({"long_entry_threshold_base": [0.01, 0.1]})
             },
             "bot": {
                 "long": {
-                    "strategy": {"trailing_martingale": {"entry": {"threshold_base_fraction": 1.0}}}
+                    "strategy": {"trailing_martingale": {"entry": {"threshold_base": 1.0}}}
                 },
                 "portfolio": {"strategy_kind": "trailing_martingale"},
             },
@@ -2832,18 +2832,18 @@ class TestApplyPolishBounds:
         apply_polish_bounds(config, 0.2)
 
         assert _flat_bounds(config)[
-            "long_entry_threshold_base_fraction"
+            "long_entry_threshold_base"
         ] == pytest.approx([0.08, 0.1])
 
     def test_override_tunable_allows_tunable_bounds_outside_existing_domain(self):
         config = {
             "live": {},
             "optimize": {
-                "bounds": _bounds_from_flat({"long_entry_threshold_base_fraction": [0.01, 0.1]})
+                "bounds": _bounds_from_flat({"long_entry_threshold_base": [0.01, 0.1]})
             },
             "bot": {
                 "long": {
-                    "strategy": {"trailing_martingale": {"entry": {"threshold_base_fraction": 0.09}}}
+                    "strategy": {"trailing_martingale": {"entry": {"threshold_base": 0.09}}}
                 },
                 "portfolio": {"strategy_kind": "trailing_martingale"},
             },
@@ -2852,18 +2852,18 @@ class TestApplyPolishBounds:
         apply_polish_bounds(config, 0.5, bounds_mode="override-tunable")
 
         assert _flat_bounds(config)[
-            "long_entry_threshold_base_fraction"
+            "long_entry_threshold_base"
         ] == pytest.approx([0.045, 0.135])
 
     def test_override_tunable_uses_current_value_outside_existing_domain(self):
         config = {
             "live": {},
             "optimize": {
-                "bounds": _bounds_from_flat({"long_entry_threshold_base_fraction": [0.01, 0.1]})
+                "bounds": _bounds_from_flat({"long_entry_threshold_base": [0.01, 0.1]})
             },
             "bot": {
                 "long": {
-                    "strategy": {"trailing_martingale": {"entry": {"threshold_base_fraction": 1.0}}}
+                    "strategy": {"trailing_martingale": {"entry": {"threshold_base": 1.0}}}
                 },
                 "portfolio": {"strategy_kind": "trailing_martingale"},
             },
@@ -2872,7 +2872,7 @@ class TestApplyPolishBounds:
         apply_polish_bounds(config, 0.2, bounds_mode="override-tunable")
 
         assert _flat_bounds(config)[
-            "long_entry_threshold_base_fraction"
+            "long_entry_threshold_base"
         ] == pytest.approx([0.8, 1.2])
 
     def test_override_tunable_keeps_fixed_bounds_fixed(self):
@@ -2881,7 +2881,7 @@ class TestApplyPolishBounds:
             "optimize": {
                 "bounds": _bounds_from_flat(
                     {
-                        "long_entry_threshold_base_fraction": 0.05,
+                        "long_entry_threshold_base": 0.05,
                         "long_close_threshold_exposure_ratio_slope": [-0.07, -0.07],
                     }
                 )
@@ -2890,7 +2890,7 @@ class TestApplyPolishBounds:
                 "long": {
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_fraction": 0.05},
+                            "entry": {"threshold_base": 0.05},
                             "close": {"threshold_exposure_ratio_slope": -0.07},
                         }
                     }
@@ -2901,7 +2901,7 @@ class TestApplyPolishBounds:
 
         apply_polish_bounds(config, 0.2, bounds_mode="override-tunable")
 
-        assert _flat_bounds(config)["long_entry_threshold_base_fraction"] == 0.05
+        assert _flat_bounds(config)["long_entry_threshold_base"] == 0.05
         assert _flat_bounds(config)["long_close_threshold_exposure_ratio_slope"] == [
             -0.07,
             -0.07,
@@ -2913,7 +2913,7 @@ class TestApplyPolishBounds:
             "optimize": {
                 "bounds": _bounds_from_flat(
                     {
-                        "long_entry_threshold_base_fraction": 0.05,
+                        "long_entry_threshold_base": 0.05,
                         "long_close_threshold_exposure_ratio_slope": [-0.07, -0.07],
                     }
                 )
@@ -2922,7 +2922,7 @@ class TestApplyPolishBounds:
                 "long": {
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_fraction": 0.05},
+                            "entry": {"threshold_base": 0.05},
                             "close": {"threshold_exposure_ratio_slope": -0.07},
                         }
                     }
@@ -2934,7 +2934,7 @@ class TestApplyPolishBounds:
         apply_polish_bounds(config, 0.2, bounds_mode="override-all")
 
         assert _flat_bounds(config)[
-            "long_entry_threshold_base_fraction"
+            "long_entry_threshold_base"
         ] == pytest.approx([0.04, 0.06])
         assert _flat_bounds(config)[
             "long_close_threshold_exposure_ratio_slope"
@@ -2952,7 +2952,7 @@ class TestApplyPolishBounds:
                         },
                         "strategy": {
                             "trailing_martingale": {
-                                "entry": {"threshold_base_fraction": [0.01, 0.1, 0.001]}
+                                "entry": {"threshold_base": [0.01, 0.1, 0.001]}
                             }
                         },
                     }
@@ -2966,7 +2966,7 @@ class TestApplyPolishBounds:
                 "long": {
                     "risk": {"max_positions": 3, "total_wallet_exposure_limit_ratio": 1.5},
                     "strategy": {
-                        "trailing_martingale": {"entry": {"threshold_base_fraction": 0.05}}
+                        "trailing_martingale": {"entry": {"threshold_base": 0.05}}
                     },
                 },
                 "portfolio": {"strategy_kind": "trailing_martingale"},
@@ -2980,7 +2980,7 @@ class TestApplyPolishBounds:
         assert long_bounds["risk"]["max_positions"] == [3.0, 3.0]
         assert long_bounds["risk"]["total_wallet_exposure_limit_ratio"] == [1.5, 1.5]
         assert long_bounds["strategy"]["trailing_martingale"]["entry"][
-            "threshold_base_fraction"
+            "threshold_base"
         ] == pytest.approx([0.0375, 0.0625, 0.001])
 
     def test_step_dropped_when_polished_range_cannot_support_it(self):
@@ -2988,12 +2988,12 @@ class TestApplyPolishBounds:
             "live": {},
             "optimize": {
                 "bounds": _bounds_from_flat(
-                    {"long_entry_threshold_base_fraction": [0.01, 0.1, 0.05]}
+                    {"long_entry_threshold_base": [0.01, 0.1, 0.05]}
                 )
             },
             "bot": {
                 "long": {
-                    "strategy": {"trailing_martingale": {"entry": {"threshold_base_fraction": 0.05}}}
+                    "strategy": {"trailing_martingale": {"entry": {"threshold_base": 0.05}}}
                 },
                 "portfolio": {"strategy_kind": "trailing_martingale"},
             },
@@ -3002,7 +3002,7 @@ class TestApplyPolishBounds:
         apply_polish_bounds(config, 0.2)
 
         assert _flat_bounds(config)[
-            "long_entry_threshold_base_fraction"
+            "long_entry_threshold_base"
         ] == pytest.approx([0.04, 0.06])
 
     def test_invalid_fraction_raises(self):
@@ -3069,10 +3069,10 @@ class TestApplyFineTuneBounds:
                         "risk": {"unstuck": {"exposure_trigger_ratio": [0.0, 1.0]}},
                         "strategy": {
                             "trailing_martingale": {
-                                "entry": {"threshold_base_fraction": [0.0, 1.0]},
+                                "entry": {"threshold_base": [0.0, 1.0]},
                                 "close": {
                                     "qty_fraction": [0.0, 1.0],
-                                    "threshold_base_fraction": [0.0, 1.0],
+                                    "threshold_base": [0.0, 1.0],
                                 },
                             }
                         },
@@ -3084,8 +3084,8 @@ class TestApplyFineTuneBounds:
                     "risk": {"unstuck": {"exposure_trigger_ratio": 0.44}},
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_fraction": 0.33},
-                            "close": {"qty_fraction": 0.22, "threshold_base_fraction": 0.11},
+                            "entry": {"threshold_base": 0.33},
+                            "close": {"qty_fraction": 0.22, "threshold_base": 0.11},
                         }
                     },
                 },
@@ -3099,8 +3099,8 @@ class TestApplyFineTuneBounds:
             "trailing_martingale"
         ]
         assert tm_bounds["close"]["qty_fraction"] == [0.0, 1.0]
-        assert tm_bounds["close"]["threshold_base_fraction"] == [0.0, 1.0]
-        assert tm_bounds["entry"]["threshold_base_fraction"] == [0.33, 0.33]
+        assert tm_bounds["close"]["threshold_base"] == [0.0, 1.0]
+        assert tm_bounds["entry"]["threshold_base"] == [0.33, 0.33]
         assert config["optimize"]["bounds"]["long"]["risk"]["unstuck"]["exposure_trigger_ratio"] == [0.44, 0.44]
 
     def test_fine_tune_params_accept_leaf_suffix_selectors(self, caplog):
@@ -3184,7 +3184,7 @@ class TestApplyFineTuneBounds:
                         "strategy": {
                             "ema_anchor": {
                                 "base_qty_fraction": [0.006, 0.03, 0.0005],
-                                "offset_base_fraction": [0.006, 0.02, 0.0005],
+                                "offset_base": [0.006, 0.02, 0.0005],
                             }
                         },
                     }
@@ -3193,16 +3193,16 @@ class TestApplyFineTuneBounds:
             "bot": {
                 "long": {
                     "risk": {"total_wallet_exposure_limit_ratio": 0.55},
-                    "strategy": {"ema_anchor": {"base_qty_fraction": 0.012, "offset_base_fraction": 0.009}},
+                    "strategy": {"ema_anchor": {"base_qty_fraction": 0.012, "offset_base": 0.009}},
                 },
                 "portfolio": {"strategy_kind": "ema_anchor"},
             },
         }
 
-        apply_fine_tune_bounds(config, ["long.strategy.ema_anchor.offset_base_fraction"], set())
+        apply_fine_tune_bounds(config, ["long.strategy.ema_anchor.offset_base"], set())
 
         assert config["optimize"]["bounds"]["long"]["strategy"]["ema_anchor"][
-            "offset_base_fraction"
+            "offset_base"
         ] == [
             0.006,
             0.02,
@@ -3297,14 +3297,14 @@ class TestApplyFineTuneBounds:
                         "risk": {"unstuck": {"loss_allowance_fraction": [0.0, 1.0]}},
                         "strategy": {
                             "trailing_martingale": {
-                                "entry": {"threshold_base_fraction": [0.0, 1.0]},
+                                "entry": {"threshold_base": [0.0, 1.0]},
                                 "close": {"qty_fraction": [0.0, 1.0]},
                             }
                         },
                     },
                     "short": {
                         "strategy": {
-                            "trailing_martingale": {"entry": {"threshold_base_fraction": [0.0, 1.0]}}
+                            "trailing_martingale": {"entry": {"threshold_base": [0.0, 1.0]}}
                         }
                     },
                 },
@@ -3315,13 +3315,13 @@ class TestApplyFineTuneBounds:
                     "risk": {"unstuck": {"loss_allowance_fraction": 0.4}},
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_fraction": 0.1},
+                            "entry": {"threshold_base": 0.1},
                             "close": {"qty_fraction": 0.3},
                         }
                     },
                 },
                 "short": {
-                    "strategy": {"trailing_martingale": {"entry": {"threshold_base_fraction": 0.5}}}
+                    "strategy": {"trailing_martingale": {"entry": {"threshold_base": 0.5}}}
                 },
                 "portfolio": {"strategy_kind": "trailing_martingale"},
             },
@@ -3335,17 +3335,17 @@ class TestApplyFineTuneBounds:
         short_tm_bounds = config["optimize"]["bounds"]["short"]["strategy"][
             "trailing_martingale"
         ]
-        assert long_tm_bounds["entry"]["threshold_base_fraction"] == [0.1, 0.1]
+        assert long_tm_bounds["entry"]["threshold_base"] == [0.1, 0.1]
         assert long_tm_bounds["close"]["qty_fraction"] == [0.3, 0.3]
-        assert short_tm_bounds["entry"]["threshold_base_fraction"] == [0.0, 1.0]
+        assert short_tm_bounds["entry"]["threshold_base"] == [0.0, 1.0]
         assert config["optimize"]["bounds"]["long"]["risk"]["unstuck"]["loss_allowance_fraction"] == [
             0.0,
             1.0,
         ]
         assert "  long.strategy ->" in caplog.text
         assert (
-            "    long.entry.threshold_base_fraction "
-            "(bot.long.strategy.trailing_martingale.entry.threshold_base_fraction)"
+            "    long.entry.threshold_base "
+            "(bot.long.strategy.trailing_martingale.entry.threshold_base)"
         ) in caplog.text
         assert (
             "    long.close.qty_fraction "
@@ -3443,14 +3443,14 @@ class TestApplyFineTuneBounds:
                     "long": {
                         "strategy": {
                             "trailing_martingale": {
-                                "entry": {"threshold_base_fraction": [0.0, 1.0]},
+                                "entry": {"threshold_base": [0.0, 1.0]},
                                 "close": {"qty_fraction": [0.0, 1.0]},
                             }
                         }
                     },
                     "short": {
                         "strategy": {
-                            "trailing_martingale": {"entry": {"threshold_base_fraction": [0.0, 1.0]}}
+                            "trailing_martingale": {"entry": {"threshold_base": [0.0, 1.0]}}
                         }
                     },
                 },
@@ -3460,13 +3460,13 @@ class TestApplyFineTuneBounds:
                 "long": {
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_fraction": 0.1},
+                            "entry": {"threshold_base": 0.1},
                             "close": {"qty_fraction": 0.3},
                         }
                     }
                 },
                 "short": {
-                    "strategy": {"trailing_martingale": {"entry": {"threshold_base_fraction": 0.5}}}
+                    "strategy": {"trailing_martingale": {"entry": {"threshold_base": 0.5}}}
                 },
                 "portfolio": {"strategy_kind": "trailing_martingale"},
             },
@@ -3480,8 +3480,8 @@ class TestApplyFineTuneBounds:
         short_tm_bounds = config["optimize"]["bounds"]["short"]["strategy"][
             "trailing_martingale"
         ]
-        assert long_tm_bounds["entry"]["threshold_base_fraction"] == [0.1, 0.1]
-        assert short_tm_bounds["entry"]["threshold_base_fraction"] == [0.5, 0.5]
+        assert long_tm_bounds["entry"]["threshold_base"] == [0.1, 0.1]
+        assert short_tm_bounds["entry"]["threshold_base"] == [0.5, 0.5]
         assert long_tm_bounds["close"]["qty_fraction"] == [0.0, 1.0]
 
     def test_dotted_selector_does_not_match_by_substring(self, caplog):
@@ -3495,7 +3495,7 @@ class TestApplyFineTuneBounds:
                             "trailing_martingale": {
                                 "close": {
                                     "qty_fraction": [0.0, 1.0],
-                                    "threshold_base_fraction": [0.0, 1.0],
+                                    "threshold_base": [0.0, 1.0],
                                 }
                             }
                         }
@@ -3507,7 +3507,7 @@ class TestApplyFineTuneBounds:
                 "long": {
                     "strategy": {
                         "trailing_martingale": {
-                            "close": {"qty_fraction": 0.3, "threshold_base_fraction": 0.1}
+                            "close": {"qty_fraction": 0.3, "threshold_base": 0.1}
                         }
                     }
                 },
@@ -3521,7 +3521,7 @@ class TestApplyFineTuneBounds:
             "trailing_martingale"
         ]["close"]
         assert close_bounds["qty_fraction"] == [0.0, 1.0]
-        assert close_bounds["threshold_base_fraction"] == [0.0, 1.0]
+        assert close_bounds["threshold_base"] == [0.0, 1.0]
         assert "selector matched no optimize bounds: long.strategy.cl" in caplog.text
 
     def test_fine_tune_and_fixed_params_share_single_effective_fixing_path(self):

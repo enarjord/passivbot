@@ -482,7 +482,12 @@ def run_comparison(inputs, exchange, metrics, policies, checks=(), *, diagnostic
             gpu_seconds = time.perf_counter() - started
     # Preparation belongs to this measured cold native request.
     preparation_seconds = None
-    states = {"native_result": {"liquidated": result.liquidated}} if diagnostics else {}
+    gpu_fill_count = (result.metadata or {}).get("metric_metadata", {}).get("fill_count")
+    states = (
+        {"native_result": {"liquidated": result.liquidated, "fill_count": gpu_fill_count}}
+        if diagnostics
+        else {}
+    )
     gpu_payload = dict(result.metrics)
     gpu_payload.update(result.metadata or {})
     gpu = {}

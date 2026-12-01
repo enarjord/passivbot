@@ -42,7 +42,7 @@ def _parse(overrides, *, loaded=None, symbol_normalizer=lambda coin: coin):
 def test_explicit_inline_values_equal_to_global_are_retained():
     template = get_expanded_config_prototype()
     threshold = template["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_base_fraction"
+        "threshold_base"
     ]
     enabled = template["bot"]["long"]["risk"]["unstuck"]["enabled"]
     parsed = _parse(
@@ -52,7 +52,7 @@ def test_explicit_inline_values_equal_to_global_are_retained():
                     "long": {
                         "strategy": {
                             "trailing_martingale": {
-                                "entry": {"threshold_base_fraction": threshold}
+                                "entry": {"threshold_base": threshold}
                             }
                         },
                         "risk": {"unstuck": {"enabled": enabled}},
@@ -64,7 +64,7 @@ def test_explicit_inline_values_equal_to_global_are_retained():
 
     override = parsed["coin_overrides"]["BTC"]["bot"]["long"]
     assert (
-        override["strategy"]["trailing_martingale"]["entry"]["threshold_base_fraction"]
+        override["strategy"]["trailing_martingale"]["entry"]["threshold_base"]
         == threshold
     )
     assert override["risk"]["unstuck"]["enabled"] is enabled
@@ -125,7 +125,7 @@ def test_non_finite_override_values_fail(value):
                         "long": {
                             "strategy": {
                                 "trailing_martingale": {
-                                    "entry": {"threshold_base_fraction": value}
+                                    "entry": {"threshold_base": value}
                                 }
                             }
                         }
@@ -292,7 +292,7 @@ def test_strategy_kind_mismatch_fails_in_inline_patch():
 def test_inactive_strategy_subtrees_in_full_override_file_are_ignored():
     loaded = get_expanded_config_prototype()
     loaded["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_base_fraction"
+        "threshold_base"
     ] = 0.123
     parsed = _parse(
         {"BTC": {"override_config_path": "unused-by-test.json"}},
@@ -301,7 +301,7 @@ def test_inactive_strategy_subtrees_in_full_override_file_are_ignored():
 
     strategy = parsed["coin_overrides"]["BTC"]["bot"]["long"]["strategy"]
     assert set(strategy) == {"trailing_martingale"}
-    assert strategy["trailing_martingale"]["entry"]["threshold_base_fraction"] == 0.123
+    assert strategy["trailing_martingale"]["entry"]["threshold_base"] == 0.123
 
 
 def test_override_file_strategy_kind_mismatch_fails():

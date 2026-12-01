@@ -139,9 +139,9 @@ class TestConfigAdapter:
                 "ema_span_0_minutes"
             ]
         )
-        assert spec["defaults"]["short"]["entry_threshold_base_fraction"] == bot_template[
+        assert spec["defaults"]["short"]["entry_threshold_base"] == bot_template[
             "short"
-        ]["strategy"]["trailing_martingale"]["entry"]["threshold_base_fraction"]
+        ]["strategy"]["trailing_martingale"]["entry"]["threshold_base"]
         assert (
             spec["optimize_bounds"]["long_entry_ema_span_0_minutes"]
             == template["optimize"]["bounds"]["long"]["strategy"][
@@ -171,9 +171,9 @@ class TestConfigAdapter:
 
         assert spec["strategy_kind"] == "ema_anchor"
         assert spec["defaults"]["long"]["base_qty_fraction"] == 0.01
-        assert spec["defaults"]["short"]["offset_base_fraction"] == 0.002
+        assert spec["defaults"]["short"]["offset_base"] == 0.002
         assert spec["defaults"]["long"]["offset_log_range_ema_span_minutes"] == 60.0
-        assert spec["optimize_bounds"]["long_offset_base_fraction"] == [0.0, 0.05, 0.0001]
+        assert spec["optimize_bounds"]["long_offset_base"] == [0.0, 0.05, 0.0001]
         assert spec["optimize_bounds"]["long_offset_log_range_1m_slope"] == [0.0, 2.0]
         assert any(
             param["config_path"] == ["strategy", "long", "base_qty_fraction"]
@@ -188,7 +188,7 @@ class TestConfigAdapter:
                 "ema_span_0_minutes": [200.0, 1440.0, 10.0],
             }}}},
             "short": {"strategy": {"trailing_martingale": {"entry": {
-                "threshold_base_fraction": [0.01, 0.04, 1e-5],
+                "threshold_base": [0.01, 0.04, 1e-5],
             }}}},
         })
 
@@ -199,14 +199,14 @@ class TestConfigAdapter:
             ("bot", "long", "strategy", "trailing_martingale", "entry", "ema_span_0_minutes"),
         ) in key_paths
         assert (
-            "short_entry_threshold_base_fraction",
+            "short_entry_threshold_base",
             (
                 "bot",
                 "short",
                 "strategy",
                 "trailing_martingale",
                 "entry",
-                "threshold_base_fraction",
+                "threshold_base",
             ),
         ) in key_paths
         assert ("long_hsl_drawdown_threshold_fraction", ("bot", "long", "risk", "hsl", "drawdown_threshold_fraction")) in key_paths
@@ -217,7 +217,7 @@ class TestConfigAdapter:
                 "base_qty_fraction": [0.001, 0.05, 0.0001],
                 "offset_log_range_1m_slope": [0.0, 10.0, 0.1],
             }}},
-            "short": {"strategy": {"ema_anchor": {"offset_base_fraction": [0.0, 0.05, 0.0001]}}},
+            "short": {"strategy": {"ema_anchor": {"offset_base": [0.0, 0.05, 0.0001]}}},
         }, strategy_kind="ema_anchor")
 
         key_paths = get_optimization_key_paths(config)
@@ -227,7 +227,7 @@ class TestConfigAdapter:
             "long_offset_log_range_1m_slope",
             ("bot", "long", "strategy", "ema_anchor", "offset_log_range_1m_slope"),
         ) in key_paths
-        assert ("short_offset_base_fraction", ("bot", "short", "strategy", "ema_anchor", "offset_base_fraction")) in key_paths
+        assert ("short_offset_base", ("bot", "short", "strategy", "ema_anchor", "offset_base")) in key_paths
 
     @pytest.mark.parametrize("strategy_kind", list(get_supported_strategy_kinds()))
     def test_strategy_optimizer_key_path_map_is_exhaustive_for_rust_spec(self, strategy_kind):

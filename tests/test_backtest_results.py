@@ -395,7 +395,7 @@ def test_two_coin_long_short_native_reports_keep_controller_scopes(
         cfg["bot"][side]["risk"]["max_positions"] = 2
         # These candles need a shallow retracement to rotate to both sides.
         cfg["bot"][side]["strategy"]["trailing_martingale"]["close"][
-            "retracement_base_fraction"
+            "retracement_base"
         ] = 0.0005
     cfg["bot"]["short"]["risk"]["hsl"] = deepcopy(cfg["bot"]["long"]["risk"]["hsl"])
     markets["BBB"] = deepcopy(markets["AAA"])

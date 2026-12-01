@@ -73,7 +73,7 @@ def _ema_anchor_config(hedge_mode: bool, *, include_dataset: bool = True) -> dic
                 "ema_span_0_minutes": 2.0,
                 "ema_span_1_minutes": 3.0,
                 "base_qty_fraction": 0.2,
-                "offset_base_fraction": 0.001,
+                "offset_base": 0.001,
                 "inventory_offset_exposure_coefficient": 0.0,
                 "entry_qty_exposure_coefficient": 0.0,
                 "offset_log_range_ema_span_minutes": 2.0,

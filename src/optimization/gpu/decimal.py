@@ -10,9 +10,9 @@ import numpy as np
 
 
 # Private shader ABI metadata follows the public candidate/override columns.
-_TM_DECIMAL_KEYS = ("entry_reentry_qty_multiplier", "entry_threshold_base_fraction",
-                    "entry_retracement_base_fraction", "close_threshold_base_fraction",
-                    "close_retracement_base_fraction")
+_TM_DECIMAL_KEYS = ("entry_reentry_qty_multiplier", "entry_threshold_base",
+                    "entry_retracement_base", "close_threshold_base",
+                    "close_retracement_base")
 _TM_DECIMAL_VALUE_WORDS = 4 * len(_TM_DECIMAL_KEYS)
 _TM_DECIMAL_WORDS = _TM_DECIMAL_VALUE_WORDS + 4
 _TM_DECIMAL_MODIFIER_GROUPS = tuple(
@@ -28,14 +28,14 @@ _TM_DECIMAL_MODIFIER_GROUPS = tuple(
 # Preserve signed branch controls in the public float32 columns. The
 # independent metadata masks below still use the authored float64 values.
 _TM_BRANCH_KEYS = (
-    "entry_threshold_base_fraction", "close_threshold_base_fraction",
-    "entry_retracement_base_fraction", "close_retracement_base_fraction",
+    "entry_threshold_base", "close_threshold_base",
+    "entry_retracement_base", "close_retracement_base",
     *_TM_DECIMAL_MODIFIER_GROUPS[1], *_TM_DECIMAL_MODIFIER_GROUPS[3],
     "entry_threshold_log_range_1h_slope", "entry_threshold_log_range_1m_slope",
     "close_threshold_exposure_ratio_slope",
 )
 _EA_BRANCH_KEYS = (
-    "offset_base_fraction",
+    "offset_base",
     "offset_log_range_1h_slope",
     "offset_log_range_1m_slope",
 )

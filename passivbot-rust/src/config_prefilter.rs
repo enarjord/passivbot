@@ -408,11 +408,11 @@ mod tests {
     #[test]
     fn geometry_uses_separate_entry_and_close_weights() {
         let mut p = probe();
-        p.strategy.entry.threshold_base_fraction = 0.03;
+        p.strategy.entry.threshold_base = 0.03;
         p.strategy.entry.threshold_exposure_ratio_slope = 0.15;
-        p.strategy.entry.retracement_base_fraction = 0.001;
+        p.strategy.entry.retracement_base = 0.001;
         p.strategy.entry.retracement_exposure_ratio_slope = 0.0001;
-        p.strategy.close.threshold_base_fraction = 0.01;
+        p.strategy.close.threshold_base = 0.01;
         p.strategy.close.threshold_exposure_ratio_slope = -0.005;
         let result = measure(&p).unwrap();
         assert!((result.observations[0].entry_close_span - 0.156).abs() < 1e-12);
@@ -426,7 +426,7 @@ mod tests {
             p.side = side.into();
             p.strategy.entry.initial_qty_fraction = 0.1;
             p.strategy.entry.reentry_qty_multiplier = 1.0;
-            p.strategy.entry.threshold_base_fraction = 0.05;
+            p.strategy.entry.threshold_base = 0.05;
             let result = measure(&p).unwrap();
             assert!(result.grid_complete);
             assert!(result.grid_entries > 2);
@@ -441,8 +441,8 @@ mod tests {
         let mut p = probe();
         p.calculate_grid = false;
         p.strategy.entry.initial_qty_fraction = 0.9;
-        p.strategy.entry.threshold_base_fraction = 0.5;
-        p.strategy.entry.retracement_base_fraction = 0.1;
+        p.strategy.entry.threshold_base = 0.5;
+        p.strategy.entry.retracement_base = 0.1;
         p.exposure_ratios = vec![0.25];
         let row = &measure(&p).unwrap().observations[0];
         assert_eq!(row.entry_close_span, 0.0);

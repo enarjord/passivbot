@@ -57,11 +57,11 @@ pub struct TrailingMartingaleEntryParams {
     pub ema_gate_mode: EmaGateMode,
     pub initial_ema_distance_fraction: f64,
     pub initial_qty_fraction: f64,
-    pub threshold_base_fraction: f64,
+    pub threshold_base: f64,
     pub threshold_exposure_ratio_slope: f64,
     pub threshold_log_range_1h_slope: f64,
     pub threshold_log_range_1m_slope: f64,
-    pub retracement_base_fraction: f64,
+    pub retracement_base: f64,
     pub retracement_exposure_ratio_slope: f64,
     pub retracement_log_range_1h_slope: f64,
     pub retracement_log_range_1m_slope: f64,
@@ -71,23 +71,23 @@ pub struct TrailingMartingaleEntryParams {
 #[serde(default, deny_unknown_fields)]
 pub struct TrailingMartingaleCloseParams {
     pub qty_fraction: f64,
-    pub threshold_base_fraction: f64,
+    pub threshold_base: f64,
     pub threshold_exposure_ratio_slope: f64,
     pub threshold_log_range_1h_slope: f64,
     pub threshold_log_range_1m_slope: f64,
-    pub retracement_base_fraction: f64,
+    pub retracement_base: f64,
     pub retracement_log_range_1h_slope: f64,
     pub retracement_log_range_1m_slope: f64,
 }
 
 impl TrailingMartingaleEntryParams {
     pub fn volatility_dependent_threshold(&self) -> bool {
-        self.threshold_base_fraction <= 0.0
+        self.threshold_base <= 0.0
             && (self.threshold_log_range_1h_slope > 0.0 || self.threshold_log_range_1m_slope > 0.0)
     }
 
     pub fn volatility_dependent_retracement(&self) -> bool {
-        self.retracement_base_fraction <= 0.0
+        self.retracement_base <= 0.0
             && (self.retracement_log_range_1h_slope > 0.0
                 || self.retracement_log_range_1m_slope > 0.0)
     }
@@ -95,7 +95,7 @@ impl TrailingMartingaleEntryParams {
 
 impl TrailingMartingaleCloseParams {
     pub fn volatility_dependent_retracement(&self) -> bool {
-        self.retracement_base_fraction <= 0.0
+        self.retracement_base <= 0.0
             && (self.retracement_log_range_1h_slope > 0.0
                 || self.retracement_log_range_1m_slope > 0.0)
     }
@@ -149,7 +149,7 @@ pub struct EmaAnchorParams {
     pub ema_span_0_minutes: f64,
     pub ema_span_1_minutes: f64,
     pub entry_qty_exposure_coefficient: f64,
-    pub offset_base_fraction: f64,
+    pub offset_base: f64,
     pub offset_log_range_ema_span_minutes: f64,
     pub offset_log_range_1m_slope: f64,
     pub offset_log_range_ema_span_1h_candles: f64,
@@ -159,7 +159,7 @@ pub struct EmaAnchorParams {
 
 impl EmaAnchorParams {
     pub fn volatility_dependent_offset(&self) -> bool {
-        self.offset_base_fraction <= 0.0
+        self.offset_base <= 0.0
             && ((self.offset_log_range_ema_span_minutes > 0.0
                 && self.offset_log_range_1m_slope > 0.0)
                 || (self.offset_log_range_ema_span_1h_candles > 0.0
@@ -178,7 +178,7 @@ impl EmaAnchorParams {
             0.0
         };
         crate::dynamic::is_flat_volatility_zero_distance(
-            self.offset_base_fraction,
+            self.offset_base,
             offset,
             slope_1h,
             slope_1m,
@@ -195,7 +195,7 @@ impl Default for EmaAnchorParams {
             ema_span_0_minutes: 200.0,
             ema_span_1_minutes: 800.0,
             entry_qty_exposure_coefficient: 0.0,
-            offset_base_fraction: 0.002,
+            offset_base: 0.002,
             offset_log_range_ema_span_minutes: 60.0,
             offset_log_range_1m_slope: 0.0,
             offset_log_range_ema_span_1h_candles: 24.0,
@@ -400,12 +400,12 @@ pub fn strategy_needs_trailing_for_request(
             let entry = params.entry_params();
             let close = params.close_params();
             (wants_entries
-                && (entry.retracement_base_fraction > 0.0
+                && (entry.retracement_base > 0.0
                     || entry.retracement_exposure_ratio_slope > 0.0
                     || entry.retracement_log_range_1h_slope > 0.0
                     || entry.retracement_log_range_1m_slope > 0.0))
                 || (wants_closes
-                    && (close.retracement_base_fraction > 0.0
+                    && (close.retracement_base > 0.0
                         || close.retracement_log_range_1h_slope > 0.0
                         || close.retracement_log_range_1m_slope > 0.0))
         }
@@ -462,7 +462,7 @@ mod tests {
     #[test]
     fn trailing_input_needs_are_request_scoped_for_supported_strategies() {
         let mut martingale = TrailingMartingaleParams::default();
-        martingale.entry.retracement_base_fraction = 0.01;
+        martingale.entry.retracement_base = 0.01;
         let martingale = StrategyParams::TrailingMartingale(martingale);
         assert!(strategy_needs_trailing_for_request(
             &martingale,

@@ -5266,21 +5266,21 @@ mod core {
                     ema_gate_mode: crate::strategies::EmaGateMode::Initial,
                     initial_ema_distance_fraction: bot_params.entry_initial_ema_distance_fraction,
                     initial_qty_fraction: bot_params.entry_initial_qty_fraction,
-                    threshold_base_fraction: bot_params.entry_grid_threshold_base_fraction,
+                    threshold_base: bot_params.entry_grid_threshold_base,
                     threshold_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
                     threshold_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
                     threshold_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
-                    retracement_base_fraction: bot_params.entry_trailing_retracement_base_fraction,
+                    retracement_base: bot_params.entry_trailing_retracement_base,
                     retracement_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
                     retracement_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
                     retracement_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
                 },
                 close: crate::strategies::TrailingMartingaleCloseParams {
                     qty_fraction: bot_params.close_grid_qty_fraction,
-                    threshold_base_fraction: bot_params.close_trailing_threshold_base_fraction,
+                    threshold_base: bot_params.close_trailing_threshold_base,
                     threshold_log_range_1h_slope: bot_params.close_log_range_1h_slope,
                     threshold_log_range_1m_slope: bot_params.close_log_range_1m_slope,
-                    retracement_base_fraction: bot_params.close_trailing_retracement_base_fraction,
+                    retracement_base: bot_params.close_trailing_retracement_base,
                     retracement_log_range_1h_slope: bot_params.close_log_range_1h_slope,
                     retracement_log_range_1m_slope: bot_params.close_log_range_1m_slope,
                     ..Default::default()
@@ -5574,11 +5574,11 @@ mod core {
             symbol
                 .long
                 .bot_params
-                .close_trailing_threshold_base_fraction = 0.01;
+                .close_trailing_threshold_base = 0.01;
             sync_trailing_martingale_strategy_params(symbol);
             let mut tm = tm_params_for_test(&symbol.long.bot_params);
             tm.entry.threshold_log_range_1h_slope = 1.0;
-            tm.entry.threshold_base_fraction = 0.0;
+            tm.entry.threshold_base = 0.0;
             symbol.long.parsed_strategy_params = Some(StrategyParams::TrailingMartingale(tm));
             symbol.emas.h1.log_range = vec![(1.0, 0.0)];
             let warning = OrchestratorWarning::StrategyInputUnavailable {
@@ -5605,7 +5605,7 @@ mod core {
                 .any(|o| !is_close_order_type(o.order_type)));
 
             tm.entry.threshold_log_range_1h_slope = 0.0;
-            tm.entry.threshold_base_fraction = 0.01;
+            tm.entry.threshold_base = 0.01;
             tm.log_range_ema_span_minutes = 10.0;
             tm.close.retracement_log_range_1m_slope = 1.0;
             input.symbols[0].long.parsed_strategy_params =
@@ -5642,10 +5642,10 @@ mod core {
 
             // Signed slopes that cancel a positive log-range EMA on a moving market
             // must NOT trigger flat-series deferral; TM retracement takes the grid branch.
-            tm.entry.threshold_base_fraction = 0.01;
+            tm.entry.threshold_base = 0.01;
             tm.entry.threshold_log_range_1h_slope = 0.0;
             tm.entry.threshold_log_range_1m_slope = 0.0;
-            tm.entry.retracement_base_fraction = 0.0;
+            tm.entry.retracement_base = 0.0;
             tm.entry.retracement_log_range_1h_slope = 1.0;
             tm.entry.retracement_log_range_1m_slope = -2.0;
             tm.close.retracement_log_range_1m_slope = 0.0;
@@ -5676,7 +5676,7 @@ mod core {
             let ea = crate::strategies::EmaAnchorParams {
                 ema_span_0_minutes: 10.0,
                 ema_span_1_minutes: 20.0,
-                offset_base_fraction: 0.001,
+                offset_base: 0.001,
                 offset_log_range_ema_span_minutes: 10.0,
                 offset_log_range_1m_slope: 1.0,
                 base_qty_fraction: 0.1,
@@ -5743,7 +5743,7 @@ mod core {
             let ea = crate::strategies::EmaAnchorParams {
                 ema_span_0_minutes: 10.0,
                 ema_span_1_minutes: 20.0,
-                offset_base_fraction: 0.0,
+                offset_base: 0.0,
                 offset_log_range_ema_span_minutes: 10.0,
                 offset_log_range_1m_slope: 1.0,
                 base_qty_fraction: 0.1,
@@ -6983,7 +6983,7 @@ mod core {
         #[test]
         fn next_candle_peek_expands_only_when_next_would_fill() {
             let mut sym = make_basic_symbol(0);
-            sym.long.bot_params.entry_grid_threshold_base_fraction = 0.01;
+            sym.long.bot_params.entry_grid_threshold_base = 0.01;
             sym.long.bot_params.entry_grid_reentry_qty_multiplier = 1.2;
             sym.long.bot_params.entry_initial_qty_fraction = 0.01;
             sym.long.bot_params.wallet_exposure_limit_ratio = 100.0;
@@ -7081,7 +7081,7 @@ mod core {
             let mut sym = make_basic_symbol(0);
             sym.long.bot_params.entry_initial_ema_distance_fraction = -0.01;
             sym.long.bot_params.entry_initial_qty_fraction = 0.1;
-            sym.long.bot_params.entry_grid_threshold_base_fraction = 0.02;
+            sym.long.bot_params.entry_grid_threshold_base = 0.02;
             sym.long.bot_params.entry_grid_reentry_qty_multiplier = 1.0;
             sym.short.bot_params.total_wallet_exposure_limit_ratio = 0.0;
             sym.short.bot_params.n_positions = 0;
@@ -7153,7 +7153,7 @@ mod core {
             sym.short.bot_params.n_positions = 1;
             sym.short.bot_params.entry_initial_ema_distance_fraction = 0.01;
             sym.short.bot_params.entry_initial_qty_fraction = 0.1;
-            sym.short.bot_params.entry_grid_threshold_base_fraction = 0.02;
+            sym.short.bot_params.entry_grid_threshold_base = 0.02;
             sym.short.bot_params.entry_grid_reentry_qty_multiplier = 1.0;
 
             let mut global = make_basic_global();
@@ -7217,7 +7217,7 @@ mod core {
         #[test]
         fn live_peek_hints_keep_flat_entries_next_only_until_position_exists() {
             let mut sym = make_basic_symbol(0);
-            sym.long.bot_params.entry_grid_threshold_base_fraction = 0.01;
+            sym.long.bot_params.entry_grid_threshold_base = 0.01;
             sym.long.bot_params.entry_grid_reentry_qty_multiplier = 1.2;
             sym.long.bot_params.entry_initial_qty_fraction = 0.01;
             sym.long.bot_params.wallet_exposure_limit_ratio = 100.0;

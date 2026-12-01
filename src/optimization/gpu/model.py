@@ -103,7 +103,7 @@ EMA_ANCHOR_PARAM_KEYS = (
     "ema_span_0_minutes",
     "ema_span_1_minutes",
     "entry_qty_exposure_coefficient",
-    "offset_base_fraction",
+    "offset_base",
     "inventory_offset_exposure_coefficient",
     "offset_log_range_1h_slope",
     "offset_log_range_1m_slope",
@@ -247,20 +247,20 @@ TRAILING_MARTINGALE_PARAM_KEYS = (
     "entry_reentry_qty_multiplier",
     "entry_initial_ema_distance_fraction",
     "entry_initial_qty_fraction",
-    "entry_threshold_base_fraction",
+    "entry_threshold_base",
     "entry_threshold_exposure_ratio_slope",
     "entry_threshold_log_range_1h_slope",
     "entry_threshold_log_range_1m_slope",
-    "entry_retracement_base_fraction",
+    "entry_retracement_base",
     "entry_retracement_exposure_ratio_slope",
     "entry_retracement_log_range_1h_slope",
     "entry_retracement_log_range_1m_slope",
     "close_qty_fraction",
-    "close_threshold_base_fraction",
+    "close_threshold_base",
     "close_threshold_exposure_ratio_slope",
     "close_threshold_log_range_1h_slope",
     "close_threshold_log_range_1m_slope",
-    "close_retracement_base_fraction",
+    "close_retracement_base",
     "close_retracement_log_range_1h_slope",
     "close_retracement_log_range_1m_slope",
     "entry_cooldown_minutes",
@@ -296,7 +296,7 @@ TRAILING_MARTINGALE_COIN_OVERRIDE_PATHS = (
     ("entry_reentry_qty_multiplier", ("entry", "reentry_qty_multiplier")),
     ("entry_initial_ema_distance_fraction", ("entry", "initial_ema_distance_fraction")),
     ("entry_initial_qty_fraction", ("entry", "initial_qty_fraction")),
-    ("entry_threshold_base_fraction", ("entry", "threshold_base_fraction")),
+    ("entry_threshold_base", ("entry", "threshold_base")),
     ("entry_threshold_exposure_ratio_slope", ("entry", "threshold_exposure_ratio_slope")),
     (
         "entry_threshold_log_range_1h_slope",
@@ -306,7 +306,7 @@ TRAILING_MARTINGALE_COIN_OVERRIDE_PATHS = (
         "entry_threshold_log_range_1m_slope",
         ("entry", "threshold_log_range_1m_slope"),
     ),
-    ("entry_retracement_base_fraction", ("entry", "retracement_base_fraction")),
+    ("entry_retracement_base", ("entry", "retracement_base")),
     ("entry_retracement_exposure_ratio_slope", ("entry", "retracement_exposure_ratio_slope")),
     (
         "entry_retracement_log_range_1h_slope",
@@ -317,7 +317,7 @@ TRAILING_MARTINGALE_COIN_OVERRIDE_PATHS = (
         ("entry", "retracement_log_range_1m_slope"),
     ),
     ("close_qty_fraction", ("close", "qty_fraction")),
-    ("close_threshold_base_fraction", ("close", "threshold_base_fraction")),
+    ("close_threshold_base", ("close", "threshold_base")),
     ("close_threshold_exposure_ratio_slope", ("close", "threshold_exposure_ratio_slope")),
     (
         "close_threshold_log_range_1h_slope",
@@ -327,7 +327,7 @@ TRAILING_MARTINGALE_COIN_OVERRIDE_PATHS = (
         "close_threshold_log_range_1m_slope",
         ("close", "threshold_log_range_1m_slope"),
     ),
-    ("close_retracement_base_fraction", ("close", "retracement_base_fraction")),
+    ("close_retracement_base", ("close", "retracement_base")),
     (
         "close_retracement_log_range_1h_slope",
         ("close", "retracement_log_range_1h_slope"),
@@ -381,13 +381,13 @@ TRAILING_MARTINGALE_COIN_OVERRIDE_COLS = (
 )
 
 
-def encode_tm_retracement_base_fraction(value) -> np.float32:
+def encode_tm_retracement_base(value) -> np.float32:
     """Pack a TM retracement base without losing its recursive/trailing mode."""
 
     value = float(value)
     if not math.isfinite(value) or abs(value) > float(np.finfo(np.float32).max):
         raise ValueError(
-            "Trailing Martingale retracement_base_fraction must be finite and "
+            "Trailing Martingale retracement_base must be finite and "
             "representable as float32"
         )
     encoded = np.float32(value)
@@ -436,11 +436,11 @@ def flatten_trailing_martingale_params(strategy: dict, risk: dict) -> dict:
                 "reentry_qty_multiplier",
                 "initial_ema_distance_fraction",
                 "initial_qty_fraction",
-                "threshold_base_fraction",
+                "threshold_base",
                 "threshold_exposure_ratio_slope",
                 "threshold_log_range_1h_slope",
                 "threshold_log_range_1m_slope",
-                "retracement_base_fraction",
+                "retracement_base",
                 "retracement_exposure_ratio_slope",
                 "retracement_log_range_1h_slope",
                 "retracement_log_range_1m_slope",
@@ -451,11 +451,11 @@ def flatten_trailing_martingale_params(strategy: dict, risk: dict) -> dict:
             close,
             (
                 "qty_fraction",
-                "threshold_base_fraction",
+                "threshold_base",
                 "threshold_exposure_ratio_slope",
                 "threshold_log_range_1h_slope",
                 "threshold_log_range_1m_slope",
-                "retracement_base_fraction",
+                "retracement_base",
                 "retracement_log_range_1h_slope",
                 "retracement_log_range_1m_slope",
             ),

@@ -250,7 +250,7 @@ def native_diagnostic_bot(unused="1m"):
     strategy = {
         "log_range_ema_span_minutes": 60.0,
         "log_range_ema_span_1h_candles": 24.0,
-        "entry": {"retracement_base_fraction": 0.01},
+        "entry": {"retracement_base": 0.01},
         "close": {},
     }
     for branch in ("entry", "close"):

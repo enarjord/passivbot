@@ -121,7 +121,7 @@ procedure for inline overrides where those values should continue to inherit.
 | `live.forager_score_hysteresis_pct`, warmup controls | `bot.global.forager.score_hysteresis_margin`, `bot.portfolio.warmup` |
 | Scale-one sizing, allowance, fee, fill and execution `_pct` fields | Public `_fraction` names; values are unchanged |
 | `fee_pct_fallback`, `fee_pct_sanity_abs_max` | `live.fills.fallback_fee_fraction`, `live.fills.max_abs_fee_fraction` |
-| TM `entry.initial_ema_dist`, EMA-anchor `offset` | `entry.initial_ema_distance_fraction`, `offset_base_fraction` |
+| TM `entry.initial_ema_dist`, EMA-anchor `offset` | `entry.initial_ema_distance_fraction`, `offset_base` |
 | Coin-specific `normal` mode | Retained operational mode plus `bot.<side>.forager.always_include` |
 | Flat operational `live` fields | `live.account`, `api`, `candles`, `startup`, `fills`, `execution`, `recovery`, `modes`; long/short mode leaves become `live.modes.long`/`short` |
 | Empty forced modes, zero warmup cap, zero warmup concurrency | `null` modes, `bot.portfolio.warmup.max_minutes: null`, and `live.startup.warmup_concurrency: "auto"`; each conversion is reported in every authored layer |
@@ -422,18 +422,18 @@ Released v8 short entries used a retracement base of `-0.01` to disable trailing
 Migration records this sentinel as a zero base with zero retracement slopes, preserving
 the released engine’s effective distance.
 
-## Pre-additive v9 configurations (`*_coefficient` and `offset_fraction`)
+## Pre-additive v9 configurations
 
 `passivbot tool migrate-config-v9` also converts v9 configurations written before the additive
 volatility-scaling change (configs using `*_log_range_{1h,1m}_coefficient`,
-`*_exposure_ratio_coefficient`, or EMA Anchor `offset_fraction`):
+`*_exposure_ratio_coefficient`, TM `threshold_base_fraction` or `retracement_base_fraction`, or EMA Anchor `offset_fraction`):
 
 - Every multiplicative distance (`entry` threshold and retracement, `close` retracement, and EMA
   Anchor offset) converts by algebra: `slope = coefficient * base`, resolving effective bases and
   coefficients across `bot.global`, `bot.<side>`, `coin_overrides`, `fixed_runtime_overrides`, and
   scenarios, and writing the full converted distance group into every layer that touched any member.
-- Trailing Martingale `close` threshold fields are already additive and signed; their keys are
-  renamed to `*_slope` with values unchanged.
+- Trailing Martingale `close` threshold fields are already additive and signed; the coefficient keys become
+  `*_slope` and the base becomes `threshold_base` with values unchanged.
 - Negative bases on multiplicative entry threshold or EMA Anchor offset distances and mixed
   pre-change/new names (within a section or across inherited layers) are rejected with exact field
   paths. Negative Trailing Martingale entry or close retracement bases (such as released v8 short
@@ -448,11 +448,11 @@ volatility-scaling change (configs using `*_log_range_{1h,1m}_coefficient`,
   coefficient bounds (exact when the base bound is fixed; otherwise a warning asks you to review
   the envelope before optimizing, including when a global coefficient bound splits across differing
   side bases or a `fixed_params` / overlay pin freezes a slope while its base is searched).
-- Sparse pre-change v9 configs that set only a Trailing Martingale `*_base_fraction` with zero
-  `*_coefficient` or `offset_fraction` fields anywhere in the file cannot be distinguished by field
-  names alone (since `config_version` remains `v9.0.0` and base names are unchanged); audit any
-  hand-written compact pre-change v9 files that relied on historical default TM coefficients before
-  live use.
+- Every field in the five affected distance groups has a new name. The TM entry and close
+  bases become `threshold_base` and `retracement_base`, and the EMA Anchor base becomes
+  `offset_base`. Normal loading rejects even a sparse root or referenced coin override
+  that sets only an old base. Migration uses that layer’s base and inherited coefficients,
+  falling back to the historical defaults for omitted coefficients.
 - All 1h and 1m strategy log-range EMAs now use true bias-corrected `(num, den)` accumulation from
   `(0, 0)`. This changes warmup behavior compared to pre-change builds; the migration report flags
   this and recommends fresh backtests before live use.

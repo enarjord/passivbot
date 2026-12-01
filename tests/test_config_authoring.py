@@ -509,7 +509,7 @@ def test_explain_default_activation_and_normalized_weights_are_visible():
     assert report["sources"][-1]["kind"] == "normalization"
 
 
-@pytest.mark.parametrize("path", ["live.unknown", "bot.long.strategy.ema_anchor.offset_base_fraction"])
+@pytest.mark.parametrize("path", ["live.unknown", "bot.long.strategy.ema_anchor.offset_base"])
 def test_explain_rejects_unknown_or_inactive_fields(path):
     with pytest.raises(KeyError, match="unknown or inactive"):
         explain_config(policy(), path)
@@ -570,8 +570,8 @@ def test_public_examples_keep_effective_policy_in_new_views(path, exporter):
      "bot.long.strategy.trailing_martingale.entry.ema_span_0_minutes", 123.5, False),
     ('mirror_short_from_long', 'bot.short.risk.total_wallet_exposure_limit_ratio',
      'bot.long.risk.total_wallet_exposure_limit_ratio', 1.25, True),
-    ('lossless_close_trailing', "bot.long.strategy.trailing_martingale.close.threshold_base_fraction",
-     "bot.long.strategy.trailing_martingale.close.retracement_base_fraction", 0.02, True),
+    ('lossless_close_trailing', "bot.long.strategy.trailing_martingale.close.threshold_base",
+     "bot.long.strategy.trailing_martingale.close.retracement_base", 0.02, True),
 ])
 def test_explain_distinguishes_explicit_relationship_from_target_gene(transform, target, dependency, value, independent):
     from config.param_paths import resolve_dotted_config_path
@@ -607,8 +607,8 @@ def test_explain_distinguishes_explicit_relationship_from_target_gene(transform,
      "bot.long.strategy.trailing_martingale.entry.ema_span_0_minutes", True),
     ('mirror_short_from_long', 'bot.short.risk.total_wallet_exposure_limit_ratio',
      'bot.long.risk.total_wallet_exposure_limit_ratio', False),
-    ('lossless_close_trailing', "bot.long.strategy.trailing_martingale.close.threshold_base_fraction",
-     "bot.long.strategy.trailing_martingale.close.retracement_base_fraction", False),
+    ('lossless_close_trailing', "bot.long.strategy.trailing_martingale.close.threshold_base",
+     "bot.long.strategy.trailing_martingale.close.retracement_base", False),
 ])
 def test_explain_reports_scenario_order_relative_to_optimizer_relationships(transform, target, dependency, late_coupling):
     source = policy()

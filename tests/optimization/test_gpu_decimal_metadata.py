@@ -74,13 +74,13 @@ def test_zero_base_retracement_slope_survives_candidate_and_override_packing():
         raw[0, side, KEYS.index(key)] = 1e-100
     actual = _pack_tm_parameter_matrix(raw.reshape(1, -1), KEYS, sides=2).reshape(1, 2, -1)
     pins = raw.copy()
-    pins[:, :, KEYS.index("entry_threshold_base_fraction")] = np.nan
+    pins[:, :, KEYS.index("entry_threshold_base")] = np.nan
     packed_pins = pins.astype(np.float32)
     _preserve_tm_branch_signs(packed_pins, pins, KEYS)
-    assert np.isnan(packed_pins[..., KEYS.index("entry_threshold_base_fraction")]).all()
+    assert np.isnan(packed_pins[..., KEYS.index("entry_threshold_base")]).all()
     for side, (leg, horizon) in enumerate((("entry", "1m"), ("close", "1h"))):
         slope = KEYS.index(f"{leg}_retracement_log_range_{horizon}_slope")
-        assert actual[0, side, KEYS.index(f"{leg}_retracement_base_fraction")] == 0.0
+        assert actual[0, side, KEYS.index(f"{leg}_retracement_base")] == 0.0
         assert actual[0, side, slope] == packed_pins[0, side, slope] == np.finfo(np.float32).tiny
     assert actual[0, :, -4:].tolist() == [[0, 4, 0, 0], [0, 0, 0, 1]]
 
@@ -93,17 +93,17 @@ def test_tiny_threshold_bases_and_ea_offset_branch_signs_survive_float32_packing
     from optimization.gpu.model import EMA_ANCHOR_MULTICOIN_PARAM_KEYS
 
     tm_raw = np.zeros((1, 2, len(KEYS)), dtype=np.float64)
-    tm_raw[0, 0, KEYS.index("entry_threshold_base_fraction")] = 1e-50
-    tm_raw[0, 1, KEYS.index("close_threshold_base_fraction")] = 1e-50
+    tm_raw[0, 0, KEYS.index("entry_threshold_base")] = 1e-50
+    tm_raw[0, 1, KEYS.index("close_threshold_base")] = 1e-50
     tm_packed = _pack_tm_parameter_matrix(tm_raw.reshape(1, -1), KEYS, sides=2).reshape(1, 2, -1)
-    assert tm_packed[0, 0, KEYS.index("entry_threshold_base_fraction")] == np.finfo(np.float32).tiny
-    assert tm_packed[0, 1, KEYS.index("close_threshold_base_fraction")] == np.finfo(np.float32).tiny
+    assert tm_packed[0, 0, KEYS.index("entry_threshold_base")] == np.finfo(np.float32).tiny
+    assert tm_packed[0, 1, KEYS.index("close_threshold_base")] == np.finfo(np.float32).tiny
 
     ea_keys = EMA_ANCHOR_MULTICOIN_PARAM_KEYS
     ea_raw = np.zeros((1, len(ea_keys)), dtype=np.float64)
-    for key in ("offset_base_fraction", "offset_log_range_1h_slope", "offset_log_range_1m_slope"):
+    for key in ("offset_base", "offset_log_range_1h_slope", "offset_log_range_1m_slope"):
         ea_raw[0, ea_keys.index(key)] = 1e-50
     ea_packed = ea_raw.astype(np.float32)
     _preserve_ea_branch_signs(ea_packed, ea_raw, ea_keys)
-    for key in ("offset_base_fraction", "offset_log_range_1h_slope", "offset_log_range_1m_slope"):
+    for key in ("offset_base", "offset_log_range_1h_slope", "offset_log_range_1m_slope"):
         assert ea_packed[0, ea_keys.index(key)] == np.finfo(np.float32).tiny

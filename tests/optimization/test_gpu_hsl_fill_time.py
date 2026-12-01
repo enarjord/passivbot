@@ -34,11 +34,11 @@ def _recovered_panic_inputs(side, mode, strategy_kind="trailing_martingale"):
                       cooldown_after_red_minutes=5.,
                       panic_close_order_type="market")
         strategy = config["bot"][direction]["strategy"]["trailing_martingale"]
-        strategy["entry"].update(initial_qty_fraction=.5, threshold_base_fraction=.5,
-                                 retracement_base_fraction=0.)
-        strategy["close"].update(threshold_base_fraction=.5, retracement_base_fraction=0.)
+        strategy["entry"].update(initial_qty_fraction=.5, threshold_base=.5,
+                                 retracement_base=0.)
+        strategy["close"].update(threshold_base=.5, retracement_base=0.)
         config["bot"][direction]["strategy"]["ema_anchor"].update(
-            base_qty_fraction=.5, ema_span_0_minutes=2., ema_span_1_minutes=3., offset_base_fraction=.01,
+            base_qty_fraction=.5, ema_span_0_minutes=2., ema_span_1_minutes=3., offset_base=.01,
             inventory_offset_exposure_coefficient=0., entry_qty_exposure_coefficient=0.,
         )
     if mode == "portfolio":

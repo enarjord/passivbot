@@ -214,7 +214,9 @@ def test_all_released_flat_strategy_bounds_precede_missing_unstuck_inference(kin
         name = path[-1]
         final_path, interval = path, value
         if name == "offset_fraction":
-            final_path = (*path[:-1], "offset_base_fraction")
+            final_path = (*path[:-1], "offset_base")
+        elif name.endswith("_base_fraction"):
+            final_path = (*path[:-1], name.removesuffix("_fraction"))
         elif name.endswith(("log_range_1m_coefficient", "log_range_1h_coefficient", "exposure_ratio_coefficient")):
             final_path = (*path[:-1], name.removesuffix("_coefficient") + "_slope")
             if not (path[-2] == "close" and name.startswith("threshold")):

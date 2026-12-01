@@ -276,7 +276,7 @@ retracement, TM close retracement (no exposure term), and EMA Anchor offset (no 
 TM close threshold remains additive, signed, and unclamped (`base + sWE * w + s1m * L1m + s1h * L1h`).
 
 - Effective retracement `<= 0.0`: trailing disabled, use passive recursive limit-order behavior.
-- Effective retracement `> 0.0` (including `retracement_base_fraction == 0.0` with a positive slope):
+- Effective retracement `> 0.0` (including `retracement_base == 0.0` with a positive slope):
   threshold is the required excursion, retracement is the confirmation move.
 - When a volatility-dependent distance (`base <= 0.0` with an active positive log-range slope)
   collapses to `<= 0.0` on a genuinely flat series, defer only the affected ordinary order intent
@@ -295,7 +295,7 @@ and never preserves them merely because trailing reconstruction is pending.
 
 Entry thresholds and retracements are additive distances (`base + max(0, ...)`). Positive log-range
 or wallet exposure slopes widen them independently of the base fraction. EMA Anchor Forager
-readiness and one-way arbitration use the effective additive offset rather than `offset_base_fraction`
+readiness and one-way arbitration use the effective additive offset rather than `offset_base`
 alone.
 
 `bot.<side>.strategy.trailing_martingale.entry.ema_gate_mode` controls which entry orders are

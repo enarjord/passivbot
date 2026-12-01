@@ -317,7 +317,7 @@ Released v8 inputs require the [explicit v9 converter](v8_to_v9_migration.md).
 - **strategy.trailing_martingale.entry.reentry_qty_multiplier**:
   - Additional re-entry quantity starts from absolute current position size times this multiplier, before minimum/initial sizing floors, exchange rounding, and exposure caps.
   - Example: Absolute position size `1.4` and multiplier `0.9` give `1.4 * 0.9 = 1.26` before those safeguards; multiplier `1.0` adds the current position quantity.
-- **strategy.trailing_martingale.entry.threshold_base_fraction**:
+- **strategy.trailing_martingale.entry.threshold_base**:
   - Re-entry threshold from the current position price.
   - If entry retracement is disabled:
     - `next_reentry_price_long = pos_price * (1 - effective_threshold)`
@@ -325,13 +325,13 @@ Released v8 inputs require the [explicit v9 converter](v8_to_v9_migration.md).
   - If entry retracement is enabled, price must first move at least this far in the favorable direction before the retracement condition may place an order.
 - **strategy.trailing_martingale.entry.threshold_exposure_ratio_slope**, **threshold_log_range_1h_slope**, **threshold_log_range_1m_slope**:
   - Entry threshold is widened additively:
-    - `effective_threshold = threshold_base_fraction + max(0, we_ratio * threshold_exposure_ratio_slope + log_range_1h * threshold_log_range_1h_slope + log_range_1m * threshold_log_range_1m_slope)`
+    - `effective_threshold = threshold_base + max(0, we_ratio * threshold_exposure_ratio_slope + log_range_1h * threshold_log_range_1h_slope + log_range_1m * threshold_log_range_1m_slope)`
   - `we_ratio = wallet_exposure / effective_wallet_exposure_limit_ratio`.
   - Positive slopes add price distance as exposure or log range rises.
-- **strategy.trailing_martingale.entry.retracement_base_fraction**:
+- **strategy.trailing_martingale.entry.retracement_base**:
   - Base entry retracement fraction.
   - When `effective_retracement <= 0.0`, trailing confirmation is disabled and entries are passive recursive limit orders.
-  - When `effective_retracement > 0.0` (including `retracement_base_fraction == 0.0` with a positive slope), the bot waits for a favorable excursion past the threshold and then for a pullback by the effective retracement before placing the entry.
+  - When `effective_retracement > 0.0` (including `retracement_base == 0.0` with a positive slope), the bot waits for a favorable excursion past the threshold and then for a pullback by the effective retracement before placing the entry.
 - **strategy.trailing_martingale.entry.retracement_exposure_ratio_slope**, **retracement_log_range_1h_slope**, **retracement_log_range_1m_slope**:
   - Entry retracement is widened additively with the same `base + max(0, ...)` form as entry threshold.
 - **strategy.trailing_martingale.log_range_ema_span_1h_candles**, **log_range_ema_span_minutes**:
@@ -364,7 +364,7 @@ Close threshold/retracement mirrors entries, but close threshold is additive so 
   - Fraction of the budget-derived full position at the position entry price, plus any over-budget remainder; rounding, minimums and the actual position cap still apply.
   - When close retracement is disabled and the close threshold does not depend on wallet exposure, recursive closes collapse to the same price. Rust intentionally emits one full-position close in that case because multiple same-price slices are redundant.
   - When close threshold depends on wallet exposure, `qty_fraction` controls the recursive ladder: each synthetic close fill lowers `we_ratio`, then the next close is recomputed.
-- **strategy.trailing_martingale.close.threshold_base_fraction**:
+- **strategy.trailing_martingale.close.threshold_base**:
   - Base close distance from position price.
   - With retracement disabled, this acts as the resting close markup:
     - `close_price_long = pos_price * (1 + effective_threshold)`
@@ -372,17 +372,17 @@ Close threshold/retracement mirrors entries, but close threshold is additive so 
   - With retracement enabled, this is the first trailing condition: market price must first reach the threshold before retracement can trigger the close.
 - **strategy.trailing_martingale.close.threshold_exposure_ratio_slope**:
   - Close threshold is adjusted additively and remains signed and unclamped:
-    - `effective_threshold = threshold_base_fraction + we_ratio * threshold_exposure_ratio_slope + log_range_1h * threshold_log_range_1h_slope + log_range_1m * threshold_log_range_1m_slope`
+    - `effective_threshold = threshold_base + we_ratio * threshold_exposure_ratio_slope + log_range_1h * threshold_log_range_1h_slope + log_range_1m * threshold_log_range_1m_slope`
   - Negative values make closes more eager as position exposure grows, including break-even or negative-markup closes.
   - Positive values make closes less eager as exposure grows.
 - **strategy.trailing_martingale.close.threshold_log_range_1h_slope**, **threshold_log_range_1m_slope**:
   - Positive values shift close thresholds farther from position price during volatile periods.
-- **strategy.trailing_martingale.close.retracement_base_fraction**:
+- **strategy.trailing_martingale.close.retracement_base**:
   - Base close retracement fraction.
   - When `effective_retracement <= 0.0`, close trailing is disabled and closes are resting limit orders.
-  - When `effective_retracement > 0.0` (including `retracement_base_fraction == 0.0` with a positive slope), the bot waits for price to reach the close threshold and then retrace by the effective retracement.
+  - When `effective_retracement > 0.0` (including `retracement_base == 0.0` with a positive slope), the bot waits for price to reach the close threshold and then retrace by the effective retracement.
 - **strategy.trailing_martingale.close.retracement_log_range_1h_slope**, **retracement_log_range_1m_slope**:
-  - Close retracement is widened additively by log range only: `retracement_base_fraction + max(0, log_range_1h * retracement_log_range_1h_slope + log_range_1m * retracement_log_range_1m_slope)`. There is intentionally no close retracement wallet-exposure slope.
+  - Close retracement is widened additively by log range only: `retracement_base + max(0, log_range_1h * retracement_log_range_1h_slope + log_range_1m * retracement_log_range_1m_slope)`. There is intentionally no close retracement wallet-exposure slope.
 
 The v9 `trailing_martingale` schema is a clean break from the v7 `trailing_grid` schema. Removed concepts include `entry_trailing_grid_ratio`, `close_trailing_grid_ratio`, `close_grid_markup_start`, and `close_grid_markup_end`. The old `markup_start`/`markup_end` linear TP grid is not part of `trailing_martingale` behavior; recursive closes are now driven by `close.threshold_*`, `close.retracement_*`, and `close.qty_fraction`. The v7 compatibility strategy is removed.
 
@@ -443,11 +443,11 @@ See [docs/forager.md](forager.md) for a full description of motivation, ranking 
       entry.reentry_qty_multiplier
       entry.initial_qty_fraction
       entry.initial_ema_distance_fraction
-      entry.threshold_base_fraction
+      entry.threshold_base
       entry.threshold_exposure_ratio_slope
       entry.threshold_log_range_1h_slope
       entry.threshold_log_range_1m_slope
-      entry.retracement_base_fraction
+      entry.retracement_base
       entry.retracement_exposure_ratio_slope
       entry.retracement_log_range_1h_slope
       entry.retracement_log_range_1m_slope
@@ -455,11 +455,11 @@ See [docs/forager.md](forager.md) for a full description of motivation, ranking 
       log_range_ema_span_1h_candles
       log_range_ema_span_minutes
       close.qty_fraction
-      close.threshold_base_fraction
+      close.threshold_base
       close.threshold_exposure_ratio_slope
       close.threshold_log_range_1h_slope
       close.threshold_log_range_1m_slope
-      close.retracement_base_fraction
+      close.retracement_base
       close.retracement_log_range_1h_slope
       close.retracement_log_range_1m_slope
       ```
@@ -469,7 +469,7 @@ See [docs/forager.md](forager.md) for a full description of motivation, ranking 
       ema_span_0_minutes
       ema_span_1_minutes
       entry_qty_exposure_coefficient
-      offset_base_fraction
+      offset_base
       offset_log_range_ema_span_minutes
       offset_log_range_1m_slope
       offset_log_range_ema_span_1h_candles
@@ -510,7 +510,7 @@ See [docs/forager.md](forager.md) for a full description of motivation, ranking 
     ```
   - Examples:
     - `{"COIN1": {"override_config_path": "path/to/override_config.json"}}` -- Loads the required file and applies all explicitly present eligible parameters from it for COIN1
-    - `{"COIN2": {"override_config_path": "path/to/other_override_config.json", "bot": {"long": {"strategy": {"trailing_martingale": {"close": {"threshold_base_fraction": 0.005}}}}}}}` -- Will attempt to load `"path/to/other_override_config.json"` first, and apply the given close threshold override after.
+    - `{"COIN2": {"override_config_path": "path/to/other_override_config.json", "bot": {"long": {"strategy": {"trailing_martingale": {"close": {"threshold_base": 0.005}}}}}}}` -- Will attempt to load `"path/to/other_override_config.json"` first, and apply the given close threshold override after.
     - `{"COIN3": {"bot": {"short": {"strategy": {"trailing_martingale": {"entry": {"initial_qty_fraction": 0.01}}}}}, "live": {"modes": {"long": "panic"}}}}` -- Will apply given overrides for COIN3.
 - **live.modes.long** / **live.modes.short**:
   - Choices: `[n (normal), m (manual), gs (graceful_stop), t (tp_only), p (panic)]`.
@@ -902,7 +902,7 @@ depend on the risk model. Recompute fitness after migration.
 
 - **compress_results_file**: If `true`, compresses optimize output results file to save space.
 - **enable_overrides**: List of constraint overrides applied during optimization to enforce specific parameter relationships. The optimizer applies the selected overrides before each backtest (defaults to none):
-  - **"lossless_close_trailing"**: Raises each trailing-martingale side’s `close.threshold_base_fraction` to at least its `close.retracement_base_fraction`.
+  - **"lossless_close_trailing"**: Raises each trailing-martingale side’s `close.threshold_base` to at least its `close.retracement_base`.
   - **"forward_tp_grid"**, **"backward_tp_grid"**: Legacy v7 override names. They are not part of the v9 `trailing_martingale` close contract because `close_grid_markup_start` / `close_grid_markup_end` no longer define a linear TP grid. These retired overrides are rejected.
   - **"mirror_short_from_long"**: Mirrors `bot.short` from `bot.long` for the shared side groups (`entry_cooldown`, `risk`, and `forager`) plus the active strategy selected by `bot.portfolio.strategy_kind`. The short side keeps its own `forager.always_include` list.
   - **"couple_unstuck_ema_spans"**: Derives the effective `risk.unstuck.ema_span_*_minutes` for each coin and side from its active strategy EMA spans, including strategy coin overrides.

@@ -90,7 +90,7 @@ def test_actual_gpu_asymmetric_replay_matches_native_counts(monkeypatch, kind, p
         spans = strategy["entry"] if kind == "trailing_martingale" else strategy
         spans["ema_span_0_minutes"], spans["ema_span_1_minutes"] = 2.0, 3.0
         if kind == "ema_anchor":
-            strategy.update(base_qty_fraction=0.001, offset_base_fraction=0.0, entry_qty_exposure_coefficient=0.0)
+            strategy.update(base_qty_fraction=0.001, offset_base=0.0, entry_qty_exposure_coefficient=0.0)
         else:
             strategy["entry"].update(initial_qty_fraction=0.001, initial_ema_distance_fraction=0.0, reentry_qty_multiplier=0.0)
     for coin, market in markets.items():

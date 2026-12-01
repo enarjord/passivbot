@@ -153,10 +153,10 @@
                 "trailing_martingale": {
                     "close": {
                         "qty_fraction": 0.96744324,
-                        "retracement_base_fraction": 0.0057398883,
+                        "retracement_base": 0.0057398883,
                         "retracement_log_range_1h_slope": 0.1218344270844009,
                         "retracement_log_range_1m_slope": 0.3229823379638985,
-                        "threshold_base_fraction": -0.0023059504,
+                        "threshold_base": -0.0023059504,
                         "threshold_exposure_ratio_slope": -0.00059250011,
                         "threshold_log_range_1h_slope": 0.48374635,
                         "threshold_log_range_1m_slope": 4.8845369
@@ -168,11 +168,11 @@
                         "initial_ema_distance_fraction": 0.0026543044,
                         "initial_qty_fraction": 0.0081143155,
                         "reentry_qty_multiplier": 1.0673422,
-                        "retracement_base_fraction": 0.00087551751,
+                        "retracement_base": 0.00087551751,
                         "retracement_exposure_ratio_slope": 0.0002836474400303439,
                         "retracement_log_range_1h_slope": 0.02035813112097933,
                         "retracement_log_range_1m_slope": 0.02946443426939985,
-                        "threshold_base_fraction": 0.037889696,
+                        "threshold_base": 0.037889696,
                         "threshold_exposure_ratio_slope": 0.0805112239511424,
                         "threshold_log_range_1h_slope": 0.1975915932724448,
                         "threshold_log_range_1m_slope": 0.688059336430752
@@ -387,10 +387,10 @@
                     "trailing_martingale": {
                         "close": {
                             "qty_fraction": [0.05, 1.0],
-                            "retracement_base_fraction": [0.0001, 0.01],
+                            "retracement_base": [0.0001, 0.01],
                             "retracement_log_range_1h_slope": [1e-06, 1.0],
                             "retracement_log_range_1m_slope": [1e-06, 1.0],
-                            "threshold_base_fraction": [-0.03, 0.03],
+                            "threshold_base": [-0.03, 0.03],
                             "threshold_exposure_ratio_slope": [-0.1, 0.0],
                             "threshold_log_range_1h_slope": [0.01, 10.0],
                             "threshold_log_range_1m_slope": [0.01, 25.0]
@@ -401,11 +401,11 @@
                             "initial_ema_distance_fraction": [-0.05, 0.005],
                             "initial_qty_fraction": [0.005, 0.05],
                             "reentry_qty_multiplier": [0.1, 1.7],
-                            "retracement_base_fraction": [0.0001, 0.02],
+                            "retracement_base": [0.0001, 0.02],
                             "retracement_exposure_ratio_slope": [0.0, 0.1],
                             "retracement_log_range_1h_slope": [1e-06, 2.0],
                             "retracement_log_range_1m_slope": [1e-06, 2.0],
-                            "threshold_base_fraction": [0.001, 0.05],
+                            "threshold_base": [0.001, 0.05],
                             "threshold_exposure_ratio_slope": [0.0, 0.25],
                             "threshold_log_range_1h_slope": [1e-05, 5.0],
                             "threshold_log_range_1m_slope": [1e-05, 5.0]

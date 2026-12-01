@@ -173,7 +173,7 @@ pub(crate) fn calc_entry_threshold_fraction(
         log_range_1h_slope: entry_params.threshold_log_range_1h_slope,
         wallet_exposure_ratio,
         exposure_ratio_slope: entry_params.threshold_exposure_ratio_slope,
-        base: entry_params.threshold_base_fraction,
+        base: entry_params.threshold_base,
     })
 }
 
@@ -196,7 +196,7 @@ pub(crate) fn calc_entry_retracement_fraction(
         log_range_1h_slope: entry_params.retracement_log_range_1h_slope,
         wallet_exposure_ratio,
         exposure_ratio_slope: entry_params.retracement_exposure_ratio_slope,
-        base: entry_params.retracement_base_fraction,
+        base: entry_params.retracement_base,
     })
 }
 
@@ -232,7 +232,7 @@ pub(crate) fn entry_branch_distances(
         state.log_range_ema_1m,
     );
     let deferred = if crate::dynamic::is_flat_volatility_zero_distance(
-        params.threshold_base_fraction,
+        params.threshold_base,
         threshold,
         params.threshold_log_range_1h_slope,
         params.threshold_log_range_1m_slope,
@@ -241,7 +241,7 @@ pub(crate) fn entry_branch_distances(
     ) {
         Some("entry.threshold")
     } else if crate::dynamic::is_flat_volatility_zero_distance(
-        params.retracement_base_fraction,
+        params.retracement_base,
         retracement,
         params.retracement_log_range_1h_slope,
         params.retracement_log_range_1m_slope,
@@ -1399,7 +1399,7 @@ mod tests {
             let entry = TrailingMartingaleEntryParams {
                 initial_qty_fraction: 0.012,
                 ema_gate_mode: EmaGateMode::Disabled,
-                retracement_base_fraction: retracement,
+                retracement_base: retracement,
                 ..Default::default()
             };
             assert_eq!(
@@ -1697,7 +1697,7 @@ mod tests {
         entry.threshold_exposure_ratio_slope = 0.0;
         entry.threshold_log_range_1h_slope = 0.0;
         entry.threshold_log_range_1m_slope = 0.0;
-        entry.threshold_base_fraction = 0.0016;
+        entry.threshold_base = 0.0016;
         // 131.25 * (1 - 0.0016) = 131.04 exactly in decimal arithmetic.
         // The ordinary binary multiplication lands just below that valid tick.
         assert_eq!(
@@ -1721,7 +1721,7 @@ mod tests {
             ),
             131.03
         );
-        entry.threshold_base_fraction = 0.0011;
+        entry.threshold_base = 0.0011;
         // 100 * (1 + 0.0011) = 100.11; binary noise must not add a tick.
         assert_eq!(
             calc_reentry_price_ask(
@@ -1774,8 +1774,8 @@ mod tests {
             let params = TrailingMartingaleEntryParams {
                 initial_qty_fraction: 1.0,
                 ema_gate_mode: EmaGateMode::Disabled,
-                threshold_base_fraction: 0.5,
-                retracement_base_fraction: retracement,
+                threshold_base: 0.5,
+                retracement_base: retracement,
                 ..Default::default()
             };
             for short in [false, true] {
@@ -1977,8 +1977,8 @@ mod tests {
                 for offset in [0.0, 1e-8] {
                     let entry = TrailingMartingaleEntryParams {
                         ema_gate_mode: EmaGateMode::Disabled,
-                        threshold_base_fraction: if short { 0.0011 } else { 0.0016 } + retracement,
-                        retracement_base_fraction: retracement,
+                        threshold_base: if short { 0.0011 } else { 0.0016 } + retracement,
+                        retracement_base: retracement,
                         initial_qty_fraction: 0.0001,
                         reentry_qty_multiplier: 0.2,
                         ..Default::default()
@@ -2069,10 +2069,10 @@ mod tests {
             ema_span_1_minutes: 0.0,
             reentry_qty_multiplier: 1.0,
             ema_gate_mode: EmaGateMode::Initial,
-            threshold_base_fraction: 0.01,
+            threshold_base: 0.01,
             initial_ema_distance_fraction: 0.0,
             initial_qty_fraction: 0.01,
-            retracement_base_fraction: 0.0,
+            retracement_base: 0.0,
             threshold_log_range_1h_slope: 0.25,
             threshold_log_range_1m_slope: 0.15,
             threshold_exposure_ratio_slope: 0.02,

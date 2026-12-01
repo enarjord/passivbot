@@ -161,7 +161,7 @@ struct EmaMulticoinSideConfig {
     float alpha1;
     float alpha2;
     float entry_qty_exposure_coefficient;
-    float offset_base_fraction;
+    float offset_base;
     float inventory_offset_exposure_coefficient;
     float offset_log_range_1h_slope;
     float offset_log_range_1m_slope;
@@ -354,7 +354,7 @@ inline EmaMulticoinSideConfig load_ema_multicoin_side_config(
     config.alpha1 = clamp(2.0f / (span_mid + 1.0f), 0.0f, 1.0f);
     config.alpha2 = clamp(2.0f / (span_hi + 1.0f), 0.0f, 1.0f);
     config.entry_qty_exposure_coefficient = params[po + 3];
-    config.offset_base_fraction = params[po + 4];
+    config.offset_base = params[po + 4];
     config.inventory_offset_exposure_coefficient = params[po + 5];
     config.offset_log_range_1h_slope = params[po + 6];
     config.offset_log_range_1m_slope = params[po + 7];
@@ -919,7 +919,7 @@ inline EmaQuoteOffset ea_coin_quote_offset(
     thread const EmaMulticoinSideState& side, thread const EmaMulticoinSideConfig& config,
     constant float* coin_overrides, int c
 ) {
-    float base = coin_override_or(coin_overrides, c, 4, config.offset_base_fraction);
+    float base = coin_override_or(coin_overrides, c, 4, config.offset_base);
     float hour = coin_override_or(coin_overrides, c, 6, config.offset_log_range_1h_slope);
     float minute = coin_override_or(coin_overrides, c, 7, config.offset_log_range_1m_slope);
     float distance = calc_ea_effective_offset(base, hour, minute, side.volatility_1h[c], side.volatility_1m[c]);

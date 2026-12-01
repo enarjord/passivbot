@@ -86,7 +86,7 @@ Coin keys that normalize to the same ticker are also rejected instead of overwri
     "XRP": {
       "bot": {
         "long": {
-          "strategy": {"trailing_martingale": {"entry": {"threshold_base_fraction": 0.05}}},
+          "strategy": {"trailing_martingale": {"entry": {"threshold_base": 0.05}}},
           "entry_cooldown": {
             "base_duration_minutes": 0.05,
             "min_duration_minutes": 0.0,
@@ -106,7 +106,7 @@ Coin keys that normalize to the same ticker are also rejected instead of overwri
           "wallet_exposure_limit_ratio": 0.18
         },
         "short": {
-          "strategy": {"trailing_martingale": {"entry": {"threshold_base_fraction": 0.055}}}
+          "strategy": {"trailing_martingale": {"entry": {"threshold_base": 0.055}}}
         }
       },
       "live": {"modes": {"long": "normal"}}
@@ -143,7 +143,7 @@ Coin keys that normalize to the same ticker are also rejected instead of overwri
       "strategy": {
         "trailing_martingale": {
           "entry": {
-            "threshold_base_fraction": 0.021,
+            "threshold_base": 0.021,
             "initial_ema_distance_fraction": 0.001
           }
         }
@@ -154,10 +154,10 @@ Coin keys that normalize to the same ticker are also rejected instead of overwri
       "strategy": {
         "trailing_martingale": {
           "entry": {
-            "threshold_base_fraction": 0.019
+            "threshold_base": 0.019
           },
           "close": {
-            "threshold_base_fraction": 0.004
+            "threshold_base": 0.004
           }
         }
       }
@@ -175,7 +175,7 @@ Coin keys that normalize to the same ticker are also rejected instead of overwri
 - Run with `--log-level debug` to see which overrides were initialized and when a per-symbol override
   value is used.
 - Use the main config's location when testing file bindings, for example
-  `passivbot tool config-explain configs/running_config.json bot.long.strategy.trailing_martingale.entry.threshold_base_fraction --coin BCH`.
+  `passivbot tool config-explain configs/running_config.json bot.long.strategy.trailing_martingale.entry.threshold_base --coin BCH`.
 - Verify that inline patches contain only allowed fields. Non-override fields in a complete file are
   filtered after the file is validated.
 - Don’t expect per-override approved coin lists to take effect; keep the master coin list in the

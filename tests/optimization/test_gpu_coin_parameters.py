@@ -29,7 +29,7 @@ from optimization.gpu.model import EMA_ANCHOR_COIN_OVERRIDE_COLS
 policy = dict(enabled=False, drawdown_threshold_fraction=0.1, ema_span_minutes=30,
               cooldown_minutes_after_red=0)
 payload = SimpleNamespace(
-    strategy_params_list=[{"long": {"offset_base_fraction": 0.125}}],
+    strategy_params_list=[{"long": {"offset_base": 0.125}}],
     bot_params_list=[{"long": {"n_positions": 1}}],
     backtest_params={"coins": ["COIN"], "dynamic_wel_by_tradability": True,
                      "realized_loss_memory_ema_span_minutes": 1440.0,
@@ -37,7 +37,7 @@ payload = SimpleNamespace(
                      "equity_hard_stop_loss": {"engine": "hsl", "mode": "coin",
                                                "coins": {"COIN": [policy, policy]}}},
 )
-patch = {"bot": {"long": {"strategy": {"ema_anchor": {"offset_base_fraction": 0.125}}}}}
+patch = {"bot": {"long": {"strategy": {"ema_anchor": {"offset_base": 0.125}}}}}
 matrix, contract = build_coin_override_parameters(
     config={}, mss={}, exchange="binance", coins=["COIN"], payload=payload,
     side="long", strategy_kind="ema_anchor", resolve_override=lambda *args: patch,
@@ -45,8 +45,8 @@ matrix, contract = build_coin_override_parameters(
 assert matrix.shape == (1, EMA_ANCHOR_COIN_OVERRIDE_COLS)
 assert np.count_nonzero(np.isfinite(matrix)) == 1
 assert contract["exact_overrides"] == [patch]
-patch["bot"]["long"]["strategy"]["ema_anchor"]["offset_base_fraction"] = 7
-assert contract["exact_overrides"][0]["bot"]["long"]["strategy"]["ema_anchor"]["offset_base_fraction"] == 0.125
+patch["bot"]["long"]["strategy"]["ema_anchor"]["offset_base"] = 7
+assert contract["exact_overrides"][0]["bot"]["long"]["strategy"]["ema_anchor"]["offset_base"] == 0.125
 assert not any(name in sys.modules for name in forbidden)
 '''
     env = dict(os.environ, PYTHONPATH=str(source), PYTHONDONTWRITEBYTECODE="1")

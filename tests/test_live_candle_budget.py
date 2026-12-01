@@ -1801,6 +1801,8 @@ async def test_orchestrator_ema_bundle_carries_cached_forager_qv_log_range(
                     out["qv"] = 321.0
                 if "log_range" in spans_by_metric:
                     out["log_range"] = 0.006
+                if "forager_log_range" in spans_by_metric:
+                    out["forager_log_range"] = 0.006
             return out
 
         async def get_projected_open_tail_ema_metrics(

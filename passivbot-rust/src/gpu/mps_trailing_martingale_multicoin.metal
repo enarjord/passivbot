@@ -193,7 +193,7 @@ struct TmCloseGridContext {
     float touch_min_qty;
     int touch_min_qty_relation;
     float close_qty_fraction;
-    float close_threshold_base_fraction;
+    float close_threshold_base;
     float close_threshold_exposure_ratio_slope;
     float close_threshold_log_range_1h_slope;
     float close_threshold_log_range_1m_slope;
@@ -239,7 +239,7 @@ inline bool next_tm_close_grid_group_raw(
         float we = iterator.sim_psize * context.pprice * context.c_mult
             / fmax(context.generation_balance, 1.0e-9f);
         float wer = we / fmax(context.allowed_wel, 1.0e-12f);
-        float threshold = context.close_threshold_base_fraction
+        float threshold = context.close_threshold_base
             + wer * context.close_threshold_exposure_ratio_slope
             + context.volatility_1h * context.close_threshold_log_range_1h_slope
             + context.volatility_1m * context.close_threshold_log_range_1m_slope;
@@ -426,7 +426,7 @@ inline bool recursive_grid_close_would_expand(
     float touch_min_qty,
     int touch_min_qty_relation,
     float close_qty_fraction,
-    float close_threshold_base_fraction,
+    float close_threshold_base,
     float close_threshold_exposure_ratio_slope,
     float close_threshold_log_range_1h_slope,
     float close_threshold_log_range_1m_slope,
@@ -447,7 +447,7 @@ inline bool recursive_grid_close_would_expand(
         float we = sim_psize * pprice * c_mult
             / fmax(generation_balance, 1.0e-9f);
         float wer = we / fmax(allowed_wel, 1.0e-12f);
-        float threshold = close_threshold_base_fraction
+        float threshold = close_threshold_base
             + wer * close_threshold_exposure_ratio_slope
             + volatility_1h * close_threshold_log_range_1h_slope
             + volatility_1m * close_threshold_log_range_1m_slope;
@@ -1186,20 +1186,20 @@ struct TrailingMartingaleMulticoinSideConfig {
     float reentry_qty_multiplier;
     float initial_ema_distance_fraction;
     float initial_qty_fraction;
-    float entry_threshold_base_fraction;
+    float entry_threshold_base;
     float entry_threshold_exposure_ratio_slope;
     float entry_threshold_log_range_1h_slope;
     float entry_threshold_log_range_1m_slope;
-    float entry_retracement_base_fraction;
+    float entry_retracement_base;
     float entry_retracement_exposure_ratio_slope;
     float entry_retracement_log_range_1h_slope;
     float entry_retracement_log_range_1m_slope;
     float close_qty_fraction;
-    float close_threshold_base_fraction;
+    float close_threshold_base;
     float close_threshold_exposure_ratio_slope;
     float close_threshold_log_range_1h_slope;
     float close_threshold_log_range_1m_slope;
-    float close_retracement_base_fraction;
+    float close_retracement_base;
     float close_retracement_log_range_1h_slope;
     float close_retracement_log_range_1m_slope;
     AdaptiveTiming adaptive;
@@ -1305,7 +1305,7 @@ inline RecursiveEntryContext recursive_entry_context(
         coin_overrides, coin, 6, config.initial_qty_fraction
     );
     float threshold_base = coin_override_or(
-        coin_overrides, coin, 7, config.entry_threshold_base_fraction
+        coin_overrides, coin, 7, config.entry_threshold_base
     );
     float threshold_we = coin_override_or(
         coin_overrides, coin, 8, config.entry_threshold_exposure_ratio_slope
@@ -2237,7 +2237,7 @@ inline bool process_tm_multicoin_side_fills(
 ) {
     const bool coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode;
     const float close_qty_fraction = config.close_qty_fraction;
-    const float close_threshold_base_fraction = config.close_threshold_base_fraction;
+    const float close_threshold_base = config.close_threshold_base;
     const float close_threshold_exposure_ratio_slope = config.close_threshold_exposure_ratio_slope;
     const float close_threshold_log_range_1h_slope = config.close_threshold_log_range_1h_slope;
     const float close_threshold_log_range_1m_slope = config.close_threshold_log_range_1m_slope;
@@ -2356,7 +2356,7 @@ inline bool process_tm_multicoin_side_fills(
                 touch_min_qty_relation[(k - 1) * C + c],
                 coin_override_or(coin_overrides, c, 15, close_qty_fraction),
                 coin_override_or(
-                    coin_overrides, c, 16, close_threshold_base_fraction
+                    coin_overrides, c, 16, close_threshold_base
                 ),
                 coin_override_or(coin_overrides, c, 17, close_threshold_exposure_ratio_slope),
                 coin_override_or(
@@ -2415,7 +2415,7 @@ inline bool process_tm_multicoin_side_fills(
                     coin_overrides, c, 15, close_qty_fraction
                 );
                 coin_close_threshold_base = coin_override_or(
-                    coin_overrides, c, 16, close_threshold_base_fraction
+                    coin_overrides, c, 16, close_threshold_base
                 );
                 coin_close_threshold_we = coin_override_or(
                     coin_overrides, c, 17, close_threshold_exposure_ratio_slope
@@ -2971,20 +2971,20 @@ load_trailing_martingale_multicoin_side_config(
     config.reentry_qty_multiplier = params[po + 4];
     config.initial_ema_distance_fraction = params[po + 5];
     config.initial_qty_fraction = params[po + 6];
-    config.entry_threshold_base_fraction = params[po + 7];
+    config.entry_threshold_base = params[po + 7];
     config.entry_threshold_exposure_ratio_slope = params[po + 8];
     config.entry_threshold_log_range_1h_slope = params[po + 9];
     config.entry_threshold_log_range_1m_slope = params[po + 10];
-    config.entry_retracement_base_fraction = params[po + 11];
+    config.entry_retracement_base = params[po + 11];
     config.entry_retracement_exposure_ratio_slope = params[po + 12];
     config.entry_retracement_log_range_1h_slope = params[po + 13];
     config.entry_retracement_log_range_1m_slope = params[po + 14];
     config.close_qty_fraction = params[po + 15];
-    config.close_threshold_base_fraction = params[po + 16];
+    config.close_threshold_base = params[po + 16];
     config.close_threshold_exposure_ratio_slope = params[po + 17];
     config.close_threshold_log_range_1h_slope = params[po + 18];
     config.close_threshold_log_range_1m_slope = params[po + 19];
-    config.close_retracement_base_fraction = params[po + 20];
+    config.close_retracement_base = params[po + 20];
     config.close_retracement_log_range_1h_slope = params[po + 21];
     config.close_retracement_log_range_1m_slope = params[po + 22];
     config.cooldown_min = params[po + 23];
@@ -3194,14 +3194,14 @@ inline void init_trailing_martingale_multicoin_side_state(
             ? clamp(2.0f / (coin_span_1m + 1.0f), 0.0f, 1.0f) : 0.0f;
         if (c < coin_count) {
             side.sequential_entries[c] =
-                coin_override_or(coin_overrides, c, 11, config.entry_retracement_base_fraction) > 0.0f
+                coin_override_or(coin_overrides, c, 11, config.entry_retracement_base) > 0.0f
                 || coin_override_or(coin_overrides, c, 12, config.entry_retracement_exposure_ratio_slope) > 0.0f
                 || tm_has_volatility_slope(
                     coin_override_or(coin_overrides, c, 13, config.entry_retracement_log_range_1h_slope),
                     coin_override_or(coin_overrides, c, 14, config.entry_retracement_log_range_1m_slope),
                     side.alpha_1h_coin[c], side.alpha_1m_coin[c]);
             side.track_trailing_extrema[c] = side.sequential_entries[c]
-                || coin_override_or(coin_overrides, c, 20, config.close_retracement_base_fraction) > 0.0f
+                || coin_override_or(coin_overrides, c, 20, config.close_retracement_base) > 0.0f
                 || tm_has_volatility_slope(
                     coin_override_or(coin_overrides, c, 21, config.close_retracement_log_range_1h_slope),
                     coin_override_or(coin_overrides, c, 22, config.close_retracement_log_range_1m_slope),
@@ -4126,20 +4126,20 @@ inline void generate_tm_multicoin_side_orders(
     const float reentry_qty_multiplier = config.reentry_qty_multiplier;
     const float initial_ema_distance_fraction = config.initial_ema_distance_fraction;
     const float initial_qty_fraction = config.initial_qty_fraction;
-    const float entry_threshold_base_fraction = config.entry_threshold_base_fraction;
+    const float entry_threshold_base = config.entry_threshold_base;
     const float entry_threshold_exposure_ratio_slope = config.entry_threshold_exposure_ratio_slope;
     const float entry_threshold_log_range_1h_slope = config.entry_threshold_log_range_1h_slope;
     const float entry_threshold_log_range_1m_slope = config.entry_threshold_log_range_1m_slope;
-    const float entry_retracement_base_fraction = config.entry_retracement_base_fraction;
+    const float entry_retracement_base = config.entry_retracement_base;
     const float entry_retracement_exposure_ratio_slope = config.entry_retracement_exposure_ratio_slope;
     const float entry_retracement_log_range_1h_slope = config.entry_retracement_log_range_1h_slope;
     const float entry_retracement_log_range_1m_slope = config.entry_retracement_log_range_1m_slope;
     const float close_qty_fraction = config.close_qty_fraction;
-    const float close_threshold_base_fraction = config.close_threshold_base_fraction;
+    const float close_threshold_base = config.close_threshold_base;
     const float close_threshold_exposure_ratio_slope = config.close_threshold_exposure_ratio_slope;
     const float close_threshold_log_range_1h_slope = config.close_threshold_log_range_1h_slope;
     const float close_threshold_log_range_1m_slope = config.close_threshold_log_range_1m_slope;
-    const float close_retracement_base_fraction = config.close_retracement_base_fraction;
+    const float close_retracement_base = config.close_retracement_base;
     const float close_retracement_log_range_1h_slope = config.close_retracement_log_range_1h_slope;
     const float close_retracement_log_range_1m_slope = config.close_retracement_log_range_1m_slope;
     const float cooldown_min = config.cooldown_min;
@@ -4425,7 +4425,7 @@ inline void generate_tm_multicoin_side_orders(
             coin_overrides, c, 6, initial_qty_fraction
         );
         float coin_entry_threshold_base = coin_override_or(
-            coin_overrides, c, 7, entry_threshold_base_fraction
+            coin_overrides, c, 7, entry_threshold_base
         );
         float coin_entry_threshold_we = coin_override_or(
             coin_overrides, c, 8, entry_threshold_exposure_ratio_slope
@@ -4437,7 +4437,7 @@ inline void generate_tm_multicoin_side_orders(
             coin_overrides, c, 10, entry_threshold_log_range_1m_slope
         );
         float coin_entry_retracement_base = coin_override_or(
-            coin_overrides, c, 11, entry_retracement_base_fraction
+            coin_overrides, c, 11, entry_retracement_base
         );
         float coin_entry_retracement_we = coin_override_or(
             coin_overrides, c, 12, entry_retracement_exposure_ratio_slope
@@ -4452,7 +4452,7 @@ inline void generate_tm_multicoin_side_orders(
             coin_overrides, c, 15, close_qty_fraction
         );
         float coin_close_threshold_base = coin_override_or(
-            coin_overrides, c, 16, close_threshold_base_fraction
+            coin_overrides, c, 16, close_threshold_base
         );
         float coin_close_threshold_we = coin_override_or(
             coin_overrides, c, 17, close_threshold_exposure_ratio_slope
@@ -4464,7 +4464,7 @@ inline void generate_tm_multicoin_side_orders(
             coin_overrides, c, 19, close_threshold_log_range_1m_slope
         );
         float coin_close_retracement_base = coin_override_or(
-            coin_overrides, c, 20, close_retracement_base_fraction
+            coin_overrides, c, 20, close_retracement_base
         );
         float coin_close_retracement_v1h = coin_override_or(
             coin_overrides, c, 21, close_retracement_log_range_1h_slope

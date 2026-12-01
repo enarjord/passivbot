@@ -516,7 +516,7 @@ passivbot tool trailing-inspect configs/examples/default_trailing_martingale_lon
   --side long --position-price 20 \
   --wallet-exposure 0.6 --effective-wallet-exposure-limit-ratio 0.9 \
   --log-range-ema-1m 0.007 --log-range-ema-1h 0.0033 \
-  --entry-threshold-base-fraction 0.02 --json
+  --entry-threshold-base 0.02 --json
 ```
 
 ## Config cleanup and formatting

@@ -286,7 +286,7 @@ fn close_retracement_inputs(
         log_range_1h_slope: close_params.retracement_log_range_1h_slope,
         wallet_exposure_ratio: 0.0,
         exposure_ratio_slope: 0.0,
-        base: close_params.retracement_base_fraction,
+        base: close_params.retracement_base,
     }
 }
 
@@ -296,7 +296,7 @@ pub(crate) fn close_retracement_deferred(
     distance: f64,
 ) -> bool {
     crate::dynamic::is_flat_volatility_zero_distance(
-        params.retracement_base_fraction,
+        params.retracement_base,
         distance,
         params.retracement_log_range_1h_slope,
         params.retracement_log_range_1m_slope,
@@ -325,7 +325,7 @@ pub(crate) fn calc_close_threshold_fraction(
     } else {
         0.0
     };
-    close_params.threshold_base_fraction
+    close_params.threshold_base
         + wallet_exposure_ratio * close_params.threshold_exposure_ratio_slope
         + state_params.log_range_ema_1m * close_params.threshold_log_range_1m_slope
         + state_params.log_range_ema_1h * close_params.threshold_log_range_1h_slope
@@ -909,7 +909,7 @@ pub fn calc_trailing_martingale_close_diagnostic(
         threshold_fraction,
         threshold_met,
         threshold_terms: TrailingMartingaleCloseThresholdTerms {
-            base: close_params.threshold_base_fraction,
+            base: close_params.threshold_base,
             wallet_exposure: wallet_exposure_ratio * close_params.threshold_exposure_ratio_slope,
             log_range_ema_1m: state_params.log_range_ema_1m
                 * close_params.threshold_log_range_1m_slope,
@@ -951,11 +951,11 @@ mod tests {
     fn make_close_params() -> TrailingMartingaleCloseParams {
         TrailingMartingaleCloseParams {
             qty_fraction: 1.0,
-            threshold_base_fraction: 0.01,
+            threshold_base: 0.01,
             threshold_exposure_ratio_slope: 0.0,
             threshold_log_range_1h_slope: 0.0,
             threshold_log_range_1m_slope: 0.0,
-            retracement_base_fraction: 0.0,
+            retracement_base: 0.0,
             retracement_log_range_1h_slope: 0.0,
             retracement_log_range_1m_slope: 0.0,
         }
@@ -979,7 +979,7 @@ mod tests {
         };
         let mut close = make_close_params();
         close.qty_fraction = 0.01;
-        close.threshold_base_fraction = -0.02;
+        close.threshold_base = -0.02;
         let order = |params| {
             calc_next_close_long(
                 &exchange,
@@ -1233,11 +1233,11 @@ mod tests {
         };
         let runtime = make_runtime_context();
         let close = TrailingMartingaleCloseParams {
-            threshold_base_fraction: 0.0,
+            threshold_base: 0.0,
             threshold_exposure_ratio_slope: 0.0,
             threshold_log_range_1h_slope: 0.0,
             threshold_log_range_1m_slope: 0.0,
-            retracement_base_fraction: 0.0,
+            retracement_base: 0.0,
             ..make_close_params()
         };
         for ulps in 1..=8 {
@@ -1289,11 +1289,11 @@ mod tests {
         };
         let runtime = make_runtime_context();
         let mut close = TrailingMartingaleCloseParams {
-            threshold_base_fraction: 0.0,
+            threshold_base: 0.0,
             threshold_exposure_ratio_slope: 0.0,
             threshold_log_range_1h_slope: 0.0,
             threshold_log_range_1m_slope: 0.0,
-            retracement_base_fraction: 0.0,
+            retracement_base: 0.0,
             ..make_close_params()
         };
         let grid_long = |price, params: &TrailingMartingaleCloseParams| {
@@ -1324,7 +1324,7 @@ mod tests {
         assert_eq!(grid_long(130.08 + 1e-8, &close), 130.09);
         assert_eq!(grid_short(131.04 - 1e-8, &close), 131.03);
         // Decimal reference: 100 * 1.0011 = 100.11.
-        close.threshold_base_fraction = 0.0011;
+        close.threshold_base = 0.0011;
         assert_eq!(grid_long(100.0, &close), 100.11);
         assert_eq!(
             calc_trailing_close_long(
@@ -1343,7 +1343,7 @@ mod tests {
             100.11
         );
         // Decimal reference: 131.25 * (1 - 0.0016) = 131.04.
-        close.threshold_base_fraction = 0.0016;
+        close.threshold_base = 0.0016;
         assert_eq!(grid_short(131.25, &close), 131.04);
         assert_eq!(
             calc_trailing_close_short(
@@ -1362,8 +1362,8 @@ mod tests {
             131.04
         );
         // The threshold/retracement branch uses the same directional contract.
-        close.threshold_base_fraction = 0.0013;
-        close.retracement_base_fraction = 0.0002;
+        close.threshold_base = 0.0013;
+        close.retracement_base = 0.0002;
         close.retracement_log_range_1h_slope = 0.0;
         close.retracement_log_range_1m_slope = 0.0;
         let trail = TrailingPriceBundle {
@@ -1388,7 +1388,7 @@ mod tests {
             .price,
             100.11
         );
-        close.threshold_base_fraction = 0.0018;
+        close.threshold_base = 0.0018;
         assert_eq!(
             calc_trailing_close_short(
                 &exchange,
@@ -1427,7 +1427,7 @@ mod tests {
             ..Default::default()
         };
         let close = TrailingMartingaleCloseParams {
-            threshold_base_fraction: 0.008,
+            threshold_base: 0.008,
             threshold_exposure_ratio_slope: -0.002,
             threshold_log_range_1h_slope: 0.25,
             threshold_log_range_1m_slope: 0.15,
@@ -1482,7 +1482,7 @@ mod tests {
         let bot = make_recursive_close_bot();
         let close = TrailingMartingaleCloseParams {
             qty_fraction: 0.1,
-            threshold_base_fraction: 0.02,
+            threshold_base: 0.02,
             threshold_exposure_ratio_slope: -0.01,
             ..make_close_params()
         };
@@ -1525,7 +1525,7 @@ mod tests {
         let bot = make_recursive_close_bot();
         let close = TrailingMartingaleCloseParams {
             qty_fraction: 0.1,
-            threshold_base_fraction: 0.01,
+            threshold_base: 0.01,
             threshold_exposure_ratio_slope: 0.01,
             ..make_close_params()
         };
@@ -1570,7 +1570,7 @@ mod tests {
         let bot = make_recursive_close_bot();
         let close = TrailingMartingaleCloseParams {
             qty_fraction: 0.1,
-            threshold_base_fraction: 0.01,
+            threshold_base: 0.01,
             threshold_exposure_ratio_slope: 0.0,
             ..make_close_params()
         };
@@ -1602,9 +1602,9 @@ mod tests {
         let bot = make_recursive_close_bot();
         let close = TrailingMartingaleCloseParams {
             qty_fraction: 0.1,
-            threshold_base_fraction: 0.01,
+            threshold_base: 0.01,
             threshold_exposure_ratio_slope: -0.005,
-            retracement_base_fraction: 0.002,
+            retracement_base: 0.002,
             ..make_close_params()
         };
         let pos = Position {
@@ -1673,7 +1673,7 @@ mod tests {
         // Case 1: full position merges at the same price as WEL auto-reduce.
         let full_merge_close = TrailingMartingaleCloseParams {
             qty_fraction: 0.5,
-            threshold_base_fraction: 0.0,
+            threshold_base: 0.0,
             threshold_exposure_ratio_slope: 0.0,
             ..make_close_params()
         };
@@ -1702,7 +1702,7 @@ mod tests {
         };
         let partial_merge_close = TrailingMartingaleCloseParams {
             qty_fraction: 0.5,
-            threshold_base_fraction: 0.015,
+            threshold_base: 0.015,
             threshold_exposure_ratio_slope: -0.01,
             ..make_close_params()
         };
@@ -1766,7 +1766,7 @@ mod tests {
         // Case 1: full position merges at the same price as WEL auto-reduce.
         let full_merge_close = TrailingMartingaleCloseParams {
             qty_fraction: 0.5,
-            threshold_base_fraction: 0.0,
+            threshold_base: 0.0,
             threshold_exposure_ratio_slope: 0.0,
             ..make_close_params()
         };
@@ -1798,7 +1798,7 @@ mod tests {
         };
         let partial_merge_close = TrailingMartingaleCloseParams {
             qty_fraction: 0.5,
-            threshold_base_fraction: 0.015,
+            threshold_base: 0.015,
             threshold_exposure_ratio_slope: -0.01,
             ..make_close_params()
         };

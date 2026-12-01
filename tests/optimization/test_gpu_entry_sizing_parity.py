@@ -51,14 +51,14 @@ def _fixture(side, coin_count, entry_kind):
             ema_span_1_minutes=3.0,
             ema_gate_mode="disabled",
             initial_qty_fraction=0.1,
-            threshold_base_fraction=0.5,
-            retracement_base_fraction=0.1,
+            threshold_base=0.5,
+            retracement_base=0.1,
         )
-        strategy["close"].update(threshold_base_fraction=0.5, retracement_base_fraction=0.1)
+        strategy["close"].update(threshold_base=0.5, retracement_base=0.1)
     if entry_kind == "reentry":
         config["bot"][side]["strategy"]["trailing_martingale"]["entry"].update(
-            threshold_base_fraction=0.01,
-            retracement_base_fraction=0.001,
+            threshold_base=0.01,
+            retracement_base=0.001,
             reentry_qty_multiplier=0.1,
             threshold_exposure_ratio_slope=0.0,
             threshold_log_range_1h_slope=0.0,
@@ -197,12 +197,15 @@ def test_partial_initial_top_up_preserves_venue_steps(side, coin_count, retracem
                              maker_fee_override_fraction=0.0, taker_fee_override_fraction=0.0)
     config["bot"][side]["risk"]["total_wallet_exposure_limit_ratio"] = case["wel"] * coin_count
     strategy = config["bot"][side]["strategy"]["trailing_martingale"]
-    strategy["entry"].update(initial_qty_fraction=case["initial_pct"], threshold_base_fraction=0.5,
-                             retracement_base_fraction=retracement)
+    strategy["entry"].update(initial_qty_fraction=case["initial_pct"], threshold_base=0.5,
+                             retracement_base=retracement,
+                             retracement_exposure_ratio_slope=0.0,
+                             retracement_log_range_1m_slope=0.0)
     # Exposure-dependent close prices retain separate ladder rungs. A zero
     # exposure weight would intentionally collapse to a full-position close.
-    strategy["close"].update(qty_fraction=case["close_pct"], threshold_base_fraction=case["threshold"],
-        retracement_base_fraction=0.0, threshold_exposure_ratio_slope=-0.1,
+    strategy["close"].update(qty_fraction=case["close_pct"], threshold_base=case["threshold"],
+        retracement_base=0.0, retracement_log_range_1m_slope=0.0,
+        threshold_exposure_ratio_slope=-0.1,
         threshold_log_range_1h_slope=0.0, threshold_log_range_1m_slope=0.0)
     candles = np.tile(candles[:1], (12, 1, 1))
     price = case["price"]
@@ -292,12 +295,13 @@ def test_passive_recursive_ladders_do_not_require_market_permission(
     config["backtest"].update(starting_balance=1000.0, maker_fee_override_fraction=0.0,
                              taker_fee_override_fraction=0.0, market_order_slippage_fraction=0.0)
     strategy = config["bot"][side]["strategy"]["trailing_martingale"]
-    strategy["entry"].update(initial_qty_fraction=0.1, threshold_base_fraction=0.01 if ladder == "entry" else 0.5,
-                             retracement_base_fraction=0.0, reentry_qty_multiplier=1.0,
+    strategy["entry"].update(initial_qty_fraction=0.1, threshold_base=0.01 if ladder == "entry" else 0.5,
+                             retracement_base=0.0, retracement_exposure_ratio_slope=0.0,
+                             retracement_log_range_1m_slope=0.0, reentry_qty_multiplier=1.0,
                              threshold_exposure_ratio_slope=0.0, threshold_log_range_1h_slope=0.0,
                              threshold_log_range_1m_slope=0.0)
-    strategy["close"].update(threshold_base_fraction=(0.02 if close_on_tick else 0.02005) if is_close else 0.5,
-                             retracement_base_fraction=0.0, qty_fraction=0.01,
+    strategy["close"].update(threshold_base=(0.02 if close_on_tick else 0.02005) if is_close else 0.5,
+                             retracement_base=0.0, retracement_log_range_1m_slope=0.0, qty_fraction=0.01,
                              threshold_exposure_ratio_slope=-0.1 if is_close else 0.0,
                              threshold_log_range_1h_slope=0.0,
                              threshold_log_range_1m_slope=0.0)
@@ -355,7 +359,7 @@ def test_unfilled_forager_incumbent_survives_entry_gate(side, hysteresis):
                           volume_ema_span_minutes=1.0, log_range_ema_span_minutes=1.0)
     bot["strategy"]["trailing_martingale"]["entry"].update(
         initial_qty_fraction=0.1, initial_ema_distance_fraction=0.25, ema_gate_mode="initial",
-        threshold_base_fraction=0.5, retracement_base_fraction=0.0,
+        threshold_base=0.5, retracement_base=0.0,
         threshold_exposure_ratio_slope=0.0, threshold_log_range_1h_slope=0.0,
         threshold_log_range_1m_slope=0.0)
     candles = np.tile(candles[:1], (12, 1, 1))
@@ -464,10 +468,13 @@ def _decimal_boundary_inputs(side, coin_count, *, price, balance, initial_pct, q
     config["backtest"].update(starting_balance=balance, maker_fee_override_fraction=0.0,
                              taker_fee_override_fraction=0.0, market_order_slippage_fraction=0.0)
     strategy = config["bot"][side]["strategy"]["trailing_martingale"]
-    strategy["entry"].update(initial_qty_fraction=initial_pct, threshold_base_fraction=threshold,
-        retracement_base_fraction=0.0, reentry_qty_multiplier=factor, threshold_exposure_ratio_slope=0.0,
+    strategy["entry"].update(initial_qty_fraction=initial_pct, threshold_base=threshold,
+        retracement_base=0.0, retracement_exposure_ratio_slope=0.0,
+        retracement_log_range_1m_slope=0.0, reentry_qty_multiplier=factor,
+        threshold_exposure_ratio_slope=0.0,
         threshold_log_range_1h_slope=0.0, threshold_log_range_1m_slope=0.0)
-    strategy["close"].update(threshold_base_fraction=0.5, retracement_base_fraction=0.0,
+    strategy["close"].update(threshold_base=0.5, retracement_base=0.0,
+        retracement_log_range_1m_slope=0.0,
         threshold_exposure_ratio_slope=0.0, threshold_log_range_1h_slope=0.0,
         threshold_log_range_1m_slope=0.0)
     candles = np.tile(candles[:1], (12, 1, 1))
@@ -487,7 +494,7 @@ def _compound_boundary_inputs(side, coin_count, kind, offset, coin_pin):
     inputs = _decimal_boundary_inputs(side, coin_count, price=43.2, balance=1000.0,
         initial_pct=.1, qty_step=.001, factor=1., threshold=.9, low=43.19, high=43.21)
     config, candles, markets, _, _ = inputs
-    values = dict(threshold_base_fraction=.1 + offset, retracement_base_fraction=.09375,
+    values = dict(threshold_base=.1 + offset, retracement_base=.09375,
         retracement_log_range_1h_slope=0., retracement_log_range_1m_slope=0.)
     target = config["bot"][side]["strategy"]["trailing_martingale"][kind]
     target.update(values)
@@ -496,10 +503,10 @@ def _compound_boundary_inputs(side, coin_count, kind, offset, coin_pin):
     else:
         target["qty_fraction"] = 1.
     if coin_pin != "none":
-        fields = ("threshold_base_fraction", "retracement_base_fraction") if coin_pin == "both" else (coin_pin + "_base_fraction",)
+        fields = ("threshold_base", "retracement_base") if coin_pin == "both" else (coin_pin + "_base",)
         patch = {key: values[key] for key in fields}
         for key in fields:
-            target[key] = .2 if key == "threshold_base_fraction" else .01
+            target[key] = .2 if key == "threshold_base" else .01
         config["coin_overrides"] = {
             coin: {"bot": {side: {"strategy": {"trailing_martingale": {kind: patch.copy()}}}}}
             for coin in markets if coin != "__meta__"
@@ -565,10 +572,10 @@ def test_canonical_entry_ticks_keep_authored_off_grid_distances(side, coin_count
         low=2.385, high=2.615)
     if coin_pin:
         config, _, markets, _, _ = inputs
-        config["bot"][side]["strategy"]["trailing_martingale"]["entry"]["threshold_base_fraction"] = 0.5
+        config["bot"][side]["strategy"]["trailing_martingale"]["entry"]["threshold_base"] = 0.5
         config["coin_overrides"] = {
             coin: {"bot": {side: {"strategy": {"trailing_martingale": {
-                "entry": {"threshold_base_fraction": .044 + offset}}}}}}
+                "entry": {"threshold_base": .044 + offset}}}}}}
             for coin in markets if coin != "__meta__"
         }
         if coin_pin == "zeroed_modifiers":
@@ -595,10 +602,10 @@ def test_decimal_price_proof_declines_nonzero_sub_ulp_remainders(side, coin_coun
         threshold=threshold, low=6365.175, high=6700.005)
     if coin_pin:
         config, _, markets, _, _ = inputs
-        config["bot"][side]["strategy"]["trailing_martingale"]["entry"]["threshold_base_fraction"] = .5
+        config["bot"][side]["strategy"]["trailing_martingale"]["entry"]["threshold_base"] = .5
         config["coin_overrides"] = {
             coin: {"bot": {side: {"strategy": {"trailing_martingale": {
-                "entry": {"threshold_base_fraction": threshold}}}}}}
+                "entry": {"threshold_base": threshold}}}}}}
             for coin in markets if coin != "__meta__"
         }
     out, fills = _evaluate(side, inputs)
@@ -742,7 +749,7 @@ def test_recursive_close_grid_keeps_proven_decimal_tick(high, expected_fills):
                                       threshold=.5, low=97.33, high=97.33)
     config, candles, _, _, _ = inputs
     config["bot"]["long"]["strategy"]["trailing_martingale"]["close"].update(
-        threshold_base_fraction=.002671348, retracement_base_fraction=0.)
+        threshold_base=.002671348, retracement_base=0.)
     candles[5, 0, 0] = high
     # 97.59000230084 rounds up to 97.60 on the venue grid. The first
     # high only crosses the adjacent f32 tick, the second crosses both.

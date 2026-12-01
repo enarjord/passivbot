@@ -42,16 +42,16 @@ def _compound_trailing_order_price(kind, side, base, threshold, retracement):
         max_since_open=base * 1.4, min_since_max=base * .9,
         log_range_ema_1h=0., log_range_ema_1m=0.)
     if kind == "entry":
-        common.update(entry_grid_reentry_qty_multiplier=.2, entry_grid_threshold_base_fraction=threshold,
+        common.update(entry_grid_reentry_qty_multiplier=.2, entry_grid_threshold_base=threshold,
             entry_initial_ema_distance_fraction=0., entry_initial_qty_fraction=.0001,
-            entry_trailing_reentry_qty_multiplier=.2, entry_trailing_retracement_base_fraction=retracement,
-            entry_trailing_threshold_base_fraction=threshold, entry_log_range_1h_slope=0.,
+            entry_trailing_reentry_qty_multiplier=.2, entry_trailing_retracement_base=retracement,
+            entry_trailing_threshold_base=threshold, entry_log_range_1h_slope=0.,
             entry_log_range_1m_slope=0., entry_exposure_ratio_slope=0.)
         common["ema_bands_upper" if side == "short" else "ema_bands_lower"] = 1. if side == "short" else 100.
         common["order_book_ask" if side == "short" else "order_book_bid"] = base * .6 if side == "short" else base * 1.4
     else:
         common.update(close_grid_qty_fraction=1., close_trailing_qty_fraction=1.,
-            close_trailing_retracement_base_fraction=retracement, close_trailing_threshold_base_fraction=threshold,
+            close_trailing_retracement_base=retracement, close_trailing_threshold_base=threshold,
             risk_wel_enforcer_threshold_ratio=1.)
         common["order_book_bid" if side == "short" else "order_book_ask"] = base * 1.4 if side == "short" else base * .6
     orders = getattr(pbr, f"calc_{'entries' if kind == 'entry' else 'closes'}_{side}_py")(**common)
@@ -116,12 +116,12 @@ def test_calc_entries_long_py_quantizes_results():
         entry_log_range_1h_slope=0.0,
         entry_log_range_1m_slope=0.0,
         entry_exposure_ratio_slope=0.0,
-        entry_grid_threshold_base_fraction=0.0,
+        entry_grid_threshold_base=0.0,
         entry_initial_ema_distance_fraction=-0.01,
         entry_initial_qty_fraction=0.05,
         entry_trailing_reentry_qty_multiplier=1.0,
-        entry_trailing_retracement_base_fraction=0.0,
-        entry_trailing_threshold_base_fraction=0.0,
+        entry_trailing_retracement_base=0.0,
+        entry_trailing_threshold_base=0.0,
         wallet_exposure_limit_ratio=1.0,
         risk_we_excess_allowance_fraction=0.0,
         balance=1000.0,
@@ -156,8 +156,8 @@ def test_calc_closes_long_py_quantizes_results():
         c_mult=1.0,
         close_grid_qty_fraction=0.0,
         close_trailing_qty_fraction=0.0,
-        close_trailing_retracement_base_fraction=0.0,
-        close_trailing_threshold_base_fraction=0.0,
+        close_trailing_retracement_base=0.0,
+        close_trailing_threshold_base=0.0,
         wallet_exposure_limit_ratio=0.5,
         risk_we_excess_allowance_fraction=0.0,
         risk_wel_enforcer_threshold_ratio=1.0,
@@ -187,8 +187,8 @@ def test_calc_closes_long_py_quantizes_threshold_price():
         c_mult=1.0,
         close_grid_qty_fraction=1.0,
         close_trailing_qty_fraction=0.0,
-        close_trailing_retracement_base_fraction=0.0,
-        close_trailing_threshold_base_fraction=0.01,
+        close_trailing_retracement_base=0.0,
+        close_trailing_threshold_base=0.01,
         wallet_exposure_limit_ratio=1.0,
         risk_we_excess_allowance_fraction=0.0,
         risk_wel_enforcer_threshold_ratio=1.0,
@@ -217,8 +217,8 @@ def test_calc_closes_short_py_quantizes_threshold_price():
         c_mult=1.0,
         close_grid_qty_fraction=1.0,
         close_trailing_qty_fraction=0.0,
-        close_trailing_retracement_base_fraction=0.0,
-        close_trailing_threshold_base_fraction=0.01,
+        close_trailing_retracement_base=0.0,
+        close_trailing_threshold_base=0.01,
         wallet_exposure_limit_ratio=1.0,
         risk_we_excess_allowance_fraction=0.0,
         risk_wel_enforcer_threshold_ratio=1.0,
@@ -238,10 +238,9 @@ def test_calc_closes_short_py_quantizes_threshold_price():
 
 @requires_extension
 def test_calc_ema_anchor_quote_series_py_supports_inventory_and_volatility_inputs():
-    timestamps = np.array(
-        [int(ts.value // 1_000_000) for ts in pd.date_range("2026-01-01", periods=4, freq="1min")],
-        dtype=np.int64,
-    )
+    # The 1h slope needs a finalized hourly bucket before quotes are available.
+    minutes = pd.date_range("2026-01-01 00:58", periods=4, freq="1min")
+    timestamps = np.array([ts.value // 1_000_000 for ts in minutes], dtype=np.int64)
     highs = np.array([101.0, 103.0, 104.0, 105.0], dtype=float)
     lows = np.array([99.0, 100.0, 101.0, 102.0], dtype=float)
     closes = np.array([100.0, 101.0, 102.0, 103.0], dtype=float)
@@ -260,7 +259,7 @@ def test_calc_ema_anchor_quote_series_py_supports_inventory_and_volatility_input
         price_step=0.1,
         ema_span_0_minutes=2.0,
         ema_span_1_minutes=6.0,
-        offset_base_fraction=0.01,
+        offset_base=0.01,
         offset_log_range_ema_span_minutes=2.0,
         offset_log_range_1m_slope=0.5,
         offset_log_range_ema_span_1h_candles=2.0,
@@ -278,7 +277,7 @@ def test_calc_ema_anchor_quote_series_py_supports_inventory_and_volatility_input
         price_step=0.1,
         ema_span_0_minutes=2.0,
         ema_span_1_minutes=6.0,
-        offset_base_fraction=0.01,
+        offset_base=0.01,
         offset_log_range_ema_span_minutes=2.0,
         offset_log_range_1m_slope=0.5,
         offset_log_range_ema_span_1h_candles=2.0,
@@ -288,6 +287,9 @@ def test_calc_ema_anchor_quote_series_py_supports_inventory_and_volatility_input
 
     assert len(bid_flat) == 4
     assert len(ask_flat) == 4
+    for quotes in (bid_flat, ask_flat, bid_long, ask_long):
+        assert np.isnan(quotes[:2]).all()
+        assert np.isfinite(quotes[2:]).all()
     assert bid_long[2] < bid_flat[2]
     assert ask_long[2] < ask_flat[2]
 
@@ -333,7 +335,7 @@ def test_single_trailing_close_matches_expanded_price_at_raw_touch(side):
     params = dict(
         qty_step=0.01, price_step=0.01, min_qty=0.01, min_cost=0.0, c_mult=1.0,
         close_grid_qty_fraction=1.0, close_trailing_qty_fraction=1.0,
-        close_trailing_retracement_base_fraction=0.001, close_trailing_threshold_base_fraction=0.001,
+        close_trailing_retracement_base=0.001, close_trailing_threshold_base=0.001,
         wallet_exposure_limit_ratio=1.0, risk_we_excess_allowance_fraction=0.0,
         risk_wel_enforcer_threshold_ratio=1.0, balance=1000.0,
         position_size=1.0 if is_long else -1.0, position_price=100.0,
@@ -360,10 +362,10 @@ def test_partial_initial_entries_preserve_quantity_steps(side, retracement, size
     verify_loaded_runtime_extension()
     params = dict(
         qty_step=0.001, price_step=0.01, min_qty=0.001, min_cost=1.0, c_mult=1.0,
-        entry_grid_reentry_qty_multiplier=0.2, entry_grid_threshold_base_fraction=0.001,
+        entry_grid_reentry_qty_multiplier=0.2, entry_grid_threshold_base=0.001,
         entry_initial_ema_distance_fraction=0.0, entry_initial_qty_fraction=0.012,
-        entry_trailing_reentry_qty_multiplier=0.2, entry_trailing_retracement_base_fraction=retracement,
-        entry_trailing_threshold_base_fraction=0.001, entry_log_range_1h_slope=0.0,
+        entry_trailing_reentry_qty_multiplier=0.2, entry_trailing_retracement_base=retracement,
+        entry_trailing_threshold_base=0.001, entry_log_range_1h_slope=0.0,
         entry_log_range_1m_slope=0.0, entry_exposure_ratio_slope=0.0, wallet_exposure_limit_ratio=0.5,
         risk_we_excess_allowance_fraction=0.0, balance=1102.0,
         position_size=-size if side == "short" else size, position_price=99.85,
@@ -386,10 +388,10 @@ def test_reentry_quantity_recovers_only_half_step_representation_noise(side, fac
     verify_loaded_runtime_extension()
     params = dict(
         qty_step=0.1, price_step=0.01, min_qty=0.1, min_cost=0.0, c_mult=1.0,
-        entry_grid_reentry_qty_multiplier=factor, entry_grid_threshold_base_fraction=0.01,
+        entry_grid_reentry_qty_multiplier=factor, entry_grid_threshold_base=0.01,
         entry_initial_ema_distance_fraction=0.0, entry_initial_qty_fraction=0.0001,
-        entry_trailing_reentry_qty_multiplier=factor, entry_trailing_retracement_base_fraction=0.0,
-        entry_trailing_threshold_base_fraction=0.0, entry_log_range_1h_slope=0.0,
+        entry_trailing_reentry_qty_multiplier=factor, entry_trailing_retracement_base=0.0,
+        entry_trailing_threshold_base=0.0, entry_log_range_1h_slope=0.0,
         entry_log_range_1m_slope=0.0, entry_exposure_ratio_slope=0.0, wallet_exposure_limit_ratio=1.0,
         risk_we_excess_allowance_fraction=0.0, balance=10000.0,
         position_size=-5.0 if side == "short" else 5.0, position_price=100.0,
@@ -413,10 +415,10 @@ def test_trailing_reentry_preserves_exact_ticks_without_absorbing_off_tick_targe
     params = dict(
         qty_step=0.001, price_step=0.01, min_qty=0.001, min_cost=0.0, c_mult=1.0,
         entry_grid_reentry_qty_multiplier=0.2,
-        entry_grid_threshold_base_fraction=0.0021 if short else 0.0026,
+        entry_grid_threshold_base=0.0021 if short else 0.0026,
         entry_initial_ema_distance_fraction=0.0, entry_initial_qty_fraction=0.0001,
-        entry_trailing_reentry_qty_multiplier=0.2, entry_trailing_retracement_base_fraction=0.001,
-        entry_trailing_threshold_base_fraction=0.0021 if short else 0.0026,
+        entry_trailing_reentry_qty_multiplier=0.2, entry_trailing_retracement_base=0.001,
+        entry_trailing_threshold_base=0.0021 if short else 0.0026,
         entry_log_range_1h_slope=0.0, entry_log_range_1m_slope=0.0,
         entry_exposure_ratio_slope=0.0, wallet_exposure_limit_ratio=1.0, risk_we_excess_allowance_fraction=0.0,
         balance=1000.0, position_size=-1.0 if short else 1.0,
@@ -444,10 +446,10 @@ def test_partial_initial_qty_at_power_of_two_uses_inward_spacing(side, retraceme
     short = side == "short"
     params = dict(
         qty_step=1e-12, price_step=0.01, min_qty=1e-12, min_cost=0.0, c_mult=1.0,
-        entry_grid_reentry_qty_multiplier=1.0, entry_grid_threshold_base_fraction=0.5,
+        entry_grid_reentry_qty_multiplier=1.0, entry_grid_threshold_base=0.5,
         entry_initial_ema_distance_fraction=0.0, entry_initial_qty_fraction=1.0,
         entry_trailing_reentry_qty_multiplier=1.0,
-        entry_trailing_retracement_base_fraction=retracement, entry_trailing_threshold_base_fraction=0.5,
+        entry_trailing_retracement_base=retracement, entry_trailing_threshold_base=0.5,
         entry_log_range_1h_slope=0.0, entry_log_range_1m_slope=0.0, entry_exposure_ratio_slope=0.0,
         wallet_exposure_limit_ratio=1.0, risk_we_excess_allowance_fraction=0.0,
         balance=819200.0, position_size=(-1 if short else 1) * 4217.878608603804,

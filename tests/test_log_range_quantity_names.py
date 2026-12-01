@@ -257,21 +257,21 @@ def test_zero_base_never_makes_additive_retracement_genes_dead(side, globally_de
 
     config = source("trailing_martingale")
     root = ("bot", side, "strategy", "trailing_martingale", "close")
-    put(config, (*root, "retracement_base_fraction"), 0.0)
+    put(config, (*root, "retracement_base"), 0.0)
     put(config, (*root, "retracement_log_range_1h_slope"), 0.75)
     put(config, (*root, "retracement_log_range_1m_slope"), 0.875)
     bounds = ("optimize", "bounds", side, "strategy", "trailing_martingale", "close")
-    put(config, (*bounds, "retracement_base_fraction"),
+    put(config, (*bounds, "retracement_base"),
         [0.0, 0.0] if policy == "disabled_domain" else
         [0.0, 0.1] if policy == "reachable" else [0.01, 0.02])
     put(config, (*bounds, "retracement_log_range_1h_slope"), [0.25, 1.0])
     put(config, (*bounds, "retracement_log_range_1m_slope"), [0.5, 1.0])
     if policy == "runtime_disabled":
-        config["optimize"]["fixed_runtime_overrides"] = {".".join((*root, "retracement_base_fraction")): 0.0}
+        config["optimize"]["fixed_runtime_overrides"] = {".".join((*root, "retracement_base")): 0.0}
     prepared = prepare_config(config, verbose=False)
     before = deepcopy(prepared)
     dead = optimizer_dead_param_values(prepared, globally_dead_only=globally_dead_only)
-    for field in ("retracement_base_fraction", "retracement_log_range_1h_slope",
+    for field in ("retracement_base", "retracement_log_range_1h_slope",
                   "retracement_log_range_1m_slope"):
         assert f"{side}_close_{field}" not in dead
     assert prepared == before

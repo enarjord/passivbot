@@ -692,21 +692,21 @@ fn test_trailing_martingale_params_value_from_flat(bot_params: &BotParams) -> se
             ema_gate_mode: crate::strategies::EmaGateMode::Initial,
             initial_ema_distance_fraction: bot_params.entry_initial_ema_distance_fraction,
             initial_qty_fraction: bot_params.entry_initial_qty_fraction,
-            threshold_base_fraction: bot_params.entry_grid_threshold_base_fraction,
+            threshold_base: bot_params.entry_grid_threshold_base,
             threshold_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
             threshold_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
             threshold_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
-            retracement_base_fraction: bot_params.entry_trailing_retracement_base_fraction,
+            retracement_base: bot_params.entry_trailing_retracement_base,
             retracement_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
             retracement_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
             retracement_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
         },
         close: crate::strategies::TrailingMartingaleCloseParams {
             qty_fraction: bot_params.close_grid_qty_fraction,
-            threshold_base_fraction: bot_params.close_trailing_threshold_base_fraction,
+            threshold_base: bot_params.close_trailing_threshold_base,
             threshold_log_range_1h_slope: bot_params.close_log_range_1h_slope,
             threshold_log_range_1m_slope: bot_params.close_log_range_1m_slope,
-            retracement_base_fraction: bot_params.close_trailing_retracement_base_fraction,
+            retracement_base: bot_params.close_trailing_retracement_base,
             retracement_log_range_1h_slope: bot_params.close_log_range_1h_slope,
             retracement_log_range_1m_slope: bot_params.close_log_range_1m_slope,
             ..Default::default()
@@ -4318,21 +4318,21 @@ mod tests {
                 ema_gate_mode: crate::strategies::EmaGateMode::Initial,
                 initial_ema_distance_fraction: bot_params.entry_initial_ema_distance_fraction,
                 initial_qty_fraction: bot_params.entry_initial_qty_fraction,
-                threshold_base_fraction: bot_params.entry_grid_threshold_base_fraction,
+                threshold_base: bot_params.entry_grid_threshold_base,
                 threshold_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
                 threshold_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
                 threshold_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
-                retracement_base_fraction: bot_params.entry_trailing_retracement_base_fraction,
+                retracement_base: bot_params.entry_trailing_retracement_base,
                 retracement_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
                 retracement_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
                 retracement_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
             },
             close: TrailingMartingaleCloseParams {
                 qty_fraction: bot_params.close_grid_qty_fraction,
-                threshold_base_fraction: bot_params.close_trailing_threshold_base_fraction,
+                threshold_base: bot_params.close_trailing_threshold_base,
                 threshold_log_range_1h_slope: bot_params.close_log_range_1h_slope,
                 threshold_log_range_1m_slope: bot_params.close_log_range_1m_slope,
-                retracement_base_fraction: bot_params.close_trailing_retracement_base_fraction,
+                retracement_base: bot_params.close_trailing_retracement_base,
                 retracement_log_range_1h_slope: bot_params.close_log_range_1h_slope,
                 retracement_log_range_1m_slope: bot_params.close_log_range_1m_slope,
                 ..Default::default()
@@ -4629,11 +4629,11 @@ mod tests {
         pair.long.ema_span_0_minutes = 1.0;
         pair.long.ema_span_1_minutes = 1.0;
         pair.long.entry_initial_qty_fraction = 0.1;
-        pair.long.entry_grid_threshold_base_fraction = 0.02;
+        pair.long.entry_grid_threshold_base = 0.02;
         pair.long.entry_log_range_ema_span_1h_candles = 3.0;
         pair.long.entry_log_range_1h_slope = 1.0;
         pair.long.close_grid_qty_fraction = 1.0;
-        pair.long.close_trailing_threshold_base_fraction = 0.01;
+        pair.long.close_trailing_threshold_base = 0.01;
         pair
     }
 

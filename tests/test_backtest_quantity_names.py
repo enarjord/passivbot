@@ -68,7 +68,7 @@ def _inputs(*, target=2.0, debt_cap=0.975):
         bot["risk"].update(max_positions=1, total_wallet_exposure_limit_ratio=1.0)
         bot["strategy"]["ema_anchor"].update(
             base_qty_fraction=0.1, ema_span_0_minutes=1.0, ema_span_1_minutes=1.0,
-            entry_double_down_factor=0.0, offset_base_fraction=0.1,
+            entry_double_down_factor=0.0, offset_base=0.1,
             offset_volatility_1m_weight=0.0, offset_volatility_1h_weight=0.0,
             offset_psize_weight=0.0,
         )

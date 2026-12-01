@@ -622,9 +622,9 @@ def test_retains_gpu_optimizer_with_coin_overrides(tmp_path: Path, strategy_kind
     master["optimize"]["iters"] = 123
     master["backtest"]["start_date"] = "2021-01-01"
     if strategy_kind == "ema_anchor":
-        master["bot"]["long"]["strategy"][strategy_kind]["offset_base_fraction"] = 0.01
-        other["bot"]["long"]["strategy"][strategy_kind]["offset_base_fraction"] = 0.02
-        expected_strategy = {"offset_base_fraction": 0.02}
+        master["bot"]["long"]["strategy"][strategy_kind]["offset_base"] = 0.01
+        other["bot"]["long"]["strategy"][strategy_kind]["offset_base"] = 0.02
+        expected_strategy = {"offset_base": 0.02}
     else:
         master["bot"]["long"]["strategy"][strategy_kind]["entry"][
             "initial_qty_fraction"
@@ -726,7 +726,7 @@ def test_verbose_overrides_survive_master_edits(
         verbose["bot"]["short"]["strategy"][strategy_kind]
     )
     if strategy_kind == "ema_anchor":
-        verbose["bot"]["long"]["strategy"][strategy_kind]["offset_base_fraction"] = 0.15
+        verbose["bot"]["long"]["strategy"][strategy_kind]["offset_base"] = 0.15
     else:
         verbose["bot"]["long"]["strategy"][strategy_kind]["entry"][
             "initial_qty_fraction"

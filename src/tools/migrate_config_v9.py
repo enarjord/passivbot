@@ -226,7 +226,7 @@ def _materialized_coin_patch(overrides, effective):
 
 def _restore_file_distance_pins(patch, raw, strategy_kind):
     """Retain authored pins until the root and inline coin layers supply their bases."""
-    from config.migrations.additive_volatility import DISTANCES
+    from config.migrations.additive_volatility import DISTANCES, _new
     from config.overrides import set_nested_value
     from config.shared_bot import get_grouped_path
 
@@ -236,12 +236,7 @@ def _restore_file_distance_pins(patch, raw, strategy_kind):
                 continue
             path = ("strategy", *distance.section)
             old_names = distance.defaults()
-            fields = set(old_names) | {
-                name.removesuffix("_coefficient") + "_slope"
-                for name in old_names if name.endswith("_coefficient")
-            }
-            if distance.prefix == "offset":
-                fields.add("offset_base_fraction")
+            fields = set(old_names) | {_new(name) for name in old_names}
             target = get_grouped_path(patch, ("bot", side, *path), default={})
             for name in fields:
                 target.pop(name, None)
@@ -284,6 +279,8 @@ def _extract_patch_coin_override_file_refs(container):
         parts = key.split(".")
         if len(parts) == 3 and parts[0] == "coin_overrides" and parts[2] == "override_config_path":
             refs.append((parts[1], val, "dotted", key))
+        elif len(parts) == 2 and parts[0] == "coin_overrides" and isinstance(val, dict) and val.get("override_config_path"):
+            refs.append((parts[1], val["override_config_path"], "whole_coin", key))
     return refs
 
 
@@ -315,6 +312,11 @@ def _materialize_v9_volatility_files(payload, base_config_path):
     validation_base, _, _, _ = convert_pre_additive_volatility_config(context)
     nest_converted_volatility_bounds(validation_base, [])
     kind = context.get("bot", {}).get("portfolio", {}).get("strategy_kind", "trailing_martingale")
+    original_root_inline = {
+        str(coin): {k: deepcopy(v) for k, v in entry.items() if k != "override_config_path"}
+        for coin, entry in (payload.get("coin_overrides") or {}).items()
+        if isinstance(entry, dict)
+    }
     result = deepcopy(payload)
     changes = []
     patch_map = dict(_iter_override_file_patches(result))
@@ -330,6 +332,10 @@ def _materialize_v9_volatility_files(payload, base_config_path):
             inline = container["coin_overrides"][key_ref]
             old = inline.pop("override_config_path")
             container["coin_overrides"][key_ref] = nested_update(patch, inline)
+        elif kind_tag == "whole_coin":
+            inline = container[key_ref]
+            old = inline.pop("override_config_path")
+            container[key_ref] = nested_update(patch, inline)
         elif prefix == "optimize.fixed_runtime_overrides.":
             # Fixed runtime overrides require leaf selector keys, not nested mappings.
             old = container.pop(key_ref)
@@ -344,9 +350,24 @@ def _materialize_v9_volatility_files(payload, base_config_path):
                 container.setdefault(full_key, leaf_val)
         else:
             old = container.pop(key_ref)
-            coin_dict = container.setdefault("coin_overrides", {})
-            existing = coin_dict.get(coin, {}) if isinstance(coin_dict.get(coin), dict) else {}
-            coin_dict[coin] = nested_update(patch, existing)
+            coin_key = f"coin_overrides.{coin}"
+            merged = nested_update(patch, original_root_inline.get(coin, {}))
+            if isinstance(container.get(coin_key), dict):
+                merged = nested_update(merged, container.pop(coin_key))
+            # Place coin_overrides.<coin> ahead of any sibling coin_overrides.<coin>.*
+            # overrides so file-then-inline precedence holds without replacing other coins.
+            rebuilt = {}
+            inserted = False
+            sibling_prefix = f"{coin_key}."
+            for k, v in list(container.items()):
+                if not inserted and isinstance(k, str) and k.startswith(sibling_prefix):
+                    rebuilt[coin_key] = merged
+                    inserted = True
+                rebuilt[k] = v
+            if not inserted:
+                rebuilt[coin_key] = merged
+            container.clear()
+            container.update(rebuilt)
         changes.append(dict(path=source, old=old, new=None,
                             reason="inlined coin parameters before converting effective distances"))
     return result, changes

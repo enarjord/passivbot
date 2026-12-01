@@ -1067,7 +1067,7 @@ def strategy_retracement_mode(strategy, leg, *, context) -> str:
     def number(node, key):
         return _validated_rust_finite_number(node.get(key, 0.0), f"{context} has invalid {leg} {key}")
 
-    if number(params, "retracement_base_fraction") > 0.0:
+    if number(params, "retracement_base") > 0.0:
         return "trailing"
     has_positive_slope = False
     if leg == "entry":

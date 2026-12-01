@@ -41,7 +41,9 @@ DISTANCES = (
 
 def _new(name):
     if name == "offset_fraction":
-        return "offset_base_fraction"
+        return "offset_base"
+    if name.endswith("_base_fraction"):
+        return name.removesuffix("_fraction")
     return name.removesuffix("_coefficient") + "_slope" if name.endswith("_coefficient") else name
 
 
@@ -718,7 +720,7 @@ def convert_pre_additive_volatility_config(config: dict, *, changes: list[dict] 
         replacement = selector.removesuffix(name) + _new(name)
         if replacement != selector:
             converted["optimize"]["fixed_params"][i] = replacement
-            reason = "rename slope selector"
+            reason = "rename volatility field selector"
             if any(
                 not group.signed
                 and name != group.base

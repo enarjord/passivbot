@@ -8,21 +8,21 @@ from tools import trailing_inspect
 def _params():
     return {
         "entry": {
-            "threshold_base_fraction": 0.02,
+            "threshold_base": 0.02,
             "threshold_exposure_ratio_slope": 0.5,
             "threshold_log_range_1h_slope": 2.0,
             "threshold_log_range_1m_slope": 10.0,
-            "retracement_base_fraction": 0.005,
+            "retracement_base": 0.005,
             "retracement_exposure_ratio_slope": 0.1,
             "retracement_log_range_1h_slope": 1.0,
             "retracement_log_range_1m_slope": 3.0,
         },
         "close": {
-            "threshold_base_fraction": 0.01,
+            "threshold_base": 0.01,
             "threshold_exposure_ratio_slope": -0.02,
             "threshold_log_range_1h_slope": 1.0,
             "threshold_log_range_1m_slope": 2.0,
-            "retracement_base_fraction": 0.004,
+            "retracement_base": 0.004,
             "retracement_log_range_1h_slope": 4.0,
             "retracement_log_range_1m_slope": 5.0,
         },
@@ -216,7 +216,7 @@ def test_main_json_applies_parameter_override(monkeypatch, capsys):
                 "0.6",
                 "--effective-wallet-exposure-limit-ratio",
                 "0.9",
-                "--entry-threshold-base-fraction",
+                "--entry-threshold-base",
                 "0.03",
                 "--json",
             ]
@@ -225,8 +225,8 @@ def test_main_json_applies_parameter_override(monkeypatch, capsys):
     )
 
     payload = json.loads(capsys.readouterr().out)
-    assert payload["entry"]["threshold_base_fraction"] == pytest.approx(0.03)
-    assert payload["overridden_parameters"] == ["entry.threshold_base_fraction"]
+    assert payload["entry"]["threshold_base"] == pytest.approx(0.03)
+    assert payload["overridden_parameters"] == ["entry.threshold_base"]
 
 
 def test_main_rejects_non_positive_effective_limit(monkeypatch, capsys):
@@ -457,7 +457,7 @@ def test_extract_side_context_reports_hsl_and_omitted_coin_strategy_overrides():
                         "entry_cooldown": {"base_duration_minutes": 9.0},
                         "strategy": {
                             "trailing_martingale": {
-                                "entry": {"threshold_base_fraction": 0.2}
+                                "entry": {"threshold_base": 0.2}
                             }
                         },
                     }
@@ -841,7 +841,7 @@ def test_overview_marks_entry_exposure_cap_with_exact_rust_boundaries():
 
 def test_overview_marks_long_threshold_at_100_percent_unreachable():
     params = _params()
-    params["entry"]["threshold_base_fraction"] = 1.0
+    params["entry"]["threshold_base"] = 1.0
     result = trailing_inspect.build_overview(
         sources={"long": {"params": params, "context": _context()}},
         parameter_source="test config",
@@ -860,7 +860,7 @@ def test_overview_marks_long_threshold_at_100_percent_unreachable():
 
 def test_overview_marks_short_close_threshold_at_100_percent_unreachable():
     params = _params()
-    params["close"]["threshold_base_fraction"] = 1.0
+    params["close"]["threshold_base"] = 1.0
     params["close"]["threshold_exposure_ratio_slope"] = 0.0
     params["close"]["threshold_log_range_1m_slope"] = 0.0
     params["close"]["threshold_log_range_1h_slope"] = 0.0
@@ -884,7 +884,7 @@ def test_wel_reducer_precedes_unreachable_short_strategy_close():
     params = _params()
     params["close"].update(
         {
-            "threshold_base_fraction": 1.0,
+            "threshold_base": 1.0,
             "threshold_exposure_ratio_slope": 0.0,
             "threshold_log_range_1m_slope": 0.0,
             "threshold_log_range_1h_slope": 0.0,
@@ -924,7 +924,7 @@ def test_overview_marks_100_percent_retracement_unreachable(
     pside, kind, inactive_reason
 ):
     params = _params()
-    params[kind]["retracement_base_fraction"] = 1.0
+    params[kind]["retracement_base"] = 1.0
     params[kind]["retracement_log_range_1m_slope"] = 0.0
     params[kind]["retracement_log_range_1h_slope"] = 0.0
     if kind == "entry":
@@ -1042,7 +1042,7 @@ def test_overview_explains_passive_entry_ladder_and_cooldown(cooldown, expected)
 def test_overview_qualifies_negative_passive_threshold_touch_clamp():
     params = _params()
     disable_retracement(params, "entry")
-    params["entry"].update(threshold_base_fraction=-0.1, threshold_exposure_ratio_slope=0.0,
+    params["entry"].update(threshold_base=-0.1, threshold_exposure_ratio_slope=0.0,
                            threshold_log_range_1m_slope=0.0, threshold_log_range_1h_slope=0.0)
     result = trailing_inspect.build_overview(
         sources={"long": {"params": params, "context": _context(cooldown=0.0)}},
@@ -1060,7 +1060,7 @@ def test_overview_qualifies_negative_passive_threshold_touch_clamp():
 def test_zero_passive_threshold_reports_touch_and_ema_clamp():
     params = _params()
     disable_retracement(params, "entry")
-    params["entry"].update(threshold_base_fraction=0.0, threshold_exposure_ratio_slope=0.0,
+    params["entry"].update(threshold_base=0.0, threshold_exposure_ratio_slope=0.0,
                            threshold_log_range_1m_slope=0.0, threshold_log_range_1h_slope=0.0)
     result = trailing_inspect.build_overview(
         sources={"long": {"params": params, "context": _context(cooldown=0.0)}},
@@ -1246,7 +1246,7 @@ def test_passive_negative_close_threshold_keeps_rust_analytical_reference(
     disable_retracement(params, "close")
     params["close"].update(
         {
-            "threshold_base_fraction": -0.02,
+            "threshold_base": -0.02,
             "threshold_exposure_ratio_slope": 0.0,
             "threshold_log_range_1m_slope": 0.0,
             "threshold_log_range_1h_slope": 0.0,
@@ -1276,7 +1276,7 @@ def test_negative_threshold_exposure_change_uses_absolute_distance():
     disable_retracement(params, "close")
     params["close"].update(
         {
-            "threshold_base_fraction": -0.02,
+            "threshold_base": -0.02,
             "threshold_exposure_ratio_slope": -0.1,
             "threshold_log_range_1m_slope": 0.0,
             "threshold_log_range_1h_slope": 0.0,
@@ -1305,7 +1305,7 @@ def test_passive_negative_entry_threshold_keeps_rust_analytical_reference(
     disable_retracement(params, "entry")
     params["entry"].update(
         {
-            "threshold_base_fraction": -0.02,
+            "threshold_base": -0.02,
             "threshold_exposure_ratio_slope": 0.0,
             "threshold_log_range_1m_slope": 0.0,
             "threshold_log_range_1h_slope": 0.0,
@@ -1335,8 +1335,8 @@ def test_trailing_negative_entry_threshold_skips_threshold_gate():
     params = _params()
     params["entry"].update(
         {
-            "retracement_base_fraction": 0.01,
-            "threshold_base_fraction": -0.02,
+            "retracement_base": 0.01,
+            "threshold_base": -0.02,
             "threshold_exposure_ratio_slope": 0.0,
             "threshold_log_range_1m_slope": 0.0,
             "threshold_log_range_1h_slope": 0.0,
@@ -1353,7 +1353,7 @@ def test_trailing_negative_entry_threshold_skips_threshold_gate():
 
     entry = result["sides"]["long"]["scenarios"][0]["entry"]
     assert entry["trailing_enabled"] is True
-    assert entry["threshold_base_fraction"] == -0.02
+    assert entry["threshold_base"] == -0.02
     assert entry["threshold_fraction"] == -0.02
     assert entry["geometry"]["threshold_price"] is None
 

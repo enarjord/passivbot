@@ -523,7 +523,7 @@ def test_apply_non_live_adjustments_sorts_and_filters():
         "limits"
     ] = "--lower_bound_drawdown_max_fraction_strategy_equity 0.3 --penalize_if_lower_than_gross_turnover_ratio_per_day 0.1"
     config["optimize"]["bounds"]["long"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_base_fraction"
+        "threshold_base"
     ] = [0.1, 0.05]
 
     _apply_non_live_adjustments(config, verbose=False)
@@ -548,7 +548,7 @@ def test_apply_non_live_adjustments_sorts_and_filters():
     assert gain_limit["penalize_if"] == "less_than"
     assert gain_limit["value"] == pytest.approx(0.1)
     assert _bound(
-        config, "long", "strategy", "trailing_martingale", "entry", "threshold_base_fraction"
+        config, "long", "strategy", "trailing_martingale", "entry", "threshold_base"
     ) == [0.05, 0.1]
     assert config['bot']["short"]['universe']['approved_coins'] == ["btc", "eth"]
 
@@ -558,7 +558,7 @@ def test_apply_non_live_adjustments_supports_explicit_coins_file():
     set_side_universe_sources(config, 'approved_coins', "configs/approved_coins.json")
     set_side_universe_sources(config, 'ignored_coins', {"long": [], "short": []})
     config["optimize"]["bounds"]["long"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_base_fraction"
+        "threshold_base"
     ] = [0.1, 0.2]
     config["backtest"]["end_date"] = "2023-01-01"
     _apply_non_live_adjustments(config, verbose=False)
@@ -1778,7 +1778,7 @@ def test_optimize_default_help_groups_common_flags_and_hides_bounds():
     assert "--bot.long.risk.hsl.enabled" not in help_text
     assert "--optimize_population_size" not in help_text
     assert (
-        "--optimize.bounds.long.strategy.trailing_martingale.close.threshold_base_fraction"
+        "--optimize.bounds.long.strategy.trailing_martingale.close.threshold_base"
         not in help_text
     )
     assert "Optimize DEAP:" not in help_text
@@ -1791,7 +1791,7 @@ def test_optimize_help_all_shows_hidden_bounds_flags():
 
     assert "Optimize Bounds:" in help_text
     assert (
-        "--optimize.bounds.long.strategy.trailing_martingale.close.threshold_base_fraction MIN,MAX[,STEP]"
+        "--optimize.bounds.long.strategy.trailing_martingale.close.threshold_base MIN,MAX[,STEP]"
         in help_text
     )
     assert "--limits JSON_OR_HJSON" in help_text

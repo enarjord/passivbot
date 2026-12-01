@@ -82,6 +82,9 @@ conflicting aliases. Normal v9 loading accepts the final paths only. Selecting
 to derive unstuck horizons from
 each coin's effective entry spans during optimization.
 
+The additive distance bases (`threshold_base`, `retracement_base`, and EMA Anchor’s
+`offset_base`) are fractional price distances. A base of `0.01` represents 1%.
+
 ```text
 alpha(span)         = 2 / (span + 1)
 entry_threshold_vol_term =
@@ -107,10 +110,10 @@ initial_qty(balance) =
         balance * wel_allowed * entry.initial_qty_fraction / initial_price)
 
 effective_entry_threshold =
-    entry.threshold_base_fraction + max(0, entry_threshold_vol_term + entry_threshold_we_term)
+    entry.threshold_base + max(0, entry_threshold_vol_term + entry_threshold_we_term)
 
 effective_entry_retracement =
-    entry.retracement_base_fraction + max(0, entry_retracement_vol_term + entry_retracement_we_term)
+    entry.retracement_base + max(0, entry_retracement_vol_term + entry_retracement_we_term)
 
 next_entry_price(pside) =
     long  : pos.price * (1 - effective_entry_threshold)
@@ -132,7 +135,7 @@ next_entry_qty(pos.size) =
   current position quantity. One adds a quantity equal to the current position, before the
   minimum/initial sizing floors, exchange rounding, and exposure cap.
 * When `effective_entry_retracement <= 0`, re-entries are passive recursive limit orders.
-* When `effective_entry_retracement > 0` (including `entry.retracement_base_fraction == 0` with a
+* When `effective_entry_retracement > 0` (including `entry.retracement_base == 0` with a
   positive slope), the threshold condition must be reached first and the order is emitted after
   retracement confirmation.
 * With `base <= 0` and a positive active log-range slope, a finite zero log-range EMA from a
@@ -153,13 +156,13 @@ state from 1m OHLCVs and does not use exchange-native trailing order types.
 
 ```text
 close_threshold =
-    close.threshold_base_fraction
+    close.threshold_base
   + (wel / wel_allowed) * close.threshold_exposure_ratio_slope
   + log_range_ema_1h * close.threshold_log_range_1h_slope
   + log_range_ema_1m * close.threshold_log_range_1m_slope
 
 close_retracement =
-    close.retracement_base_fraction
+    close.retracement_base
   + max(0,
         log_range_ema_1h * close.retracement_log_range_1h_slope
       + log_range_ema_1m * close.retracement_log_range_1m_slope)
@@ -416,10 +419,10 @@ to `strategy.trailing_martingale` within that profile.
 | ---------------------------------------------- | -----------------------------------------------------------| ------------- |
 | `strategy.trailing_martingale.entry.ema_span_*_minutes`, `strategy.ema_anchor.ema_span_*_minutes`                    | Defines the strategy's price EMA band                      | `EMA_low`, `EMA_high` |
 | `risk.unstuck.ema_span_*_minutes`                            | Defines the independent auto-unstuck EMA band              | `EMA_low`, `EMA_high` |
-| `entry.threshold_base_fraction`, `entry.reentry_qty_multiplier` | Controls grid spacing and growth of re-entry quantities | `next_grid_price`, `next_grid_qty` |
-| `entry.retracement_base_fraction`, `entry.*_exposure_ratio_slope`                             | Adjust trailing entry triggers via exposure & volatility  | `exposure_trigger_ratio`, `retracement` |
-| `close.threshold_base_fraction`, `close.qty_fraction`    | Sizes and places recursive closes                                          | `tp_prices`, `tp_qty` |
-| `close.retracement_base_fraction`, `close.threshold_exposure_ratio_slope`                             | Mirrors trailing entries but for exits                    | `threshold_close`, `retracement_close` |
+| `entry.threshold_base`, `entry.reentry_qty_multiplier` | Controls grid spacing and growth of re-entry quantities | `next_grid_price`, `next_grid_qty` |
+| `entry.retracement_base`, `entry.*_exposure_ratio_slope`                             | Adjust trailing entry triggers via exposure & volatility  | `exposure_trigger_ratio`, `retracement` |
+| `close.threshold_base`, `close.qty_fraction`    | Sizes and places recursive closes                                          | `tp_prices`, `tp_qty` |
+| `close.retracement_base`, `close.threshold_exposure_ratio_slope`                             | Mirrors trailing entries but for exits                    | `threshold_close`, `retracement_close` |
 | `risk.unstuck.*`                 | Loss realization rules                                    | `unstuck_allowed`, `close_price` |
 | `risk.position_exposure_enforcer.threshold_ratio`, `risk.we_excess_allowance_fraction` | Per-position exposure cap                                | `target_i`, `qty` |
 | `risk.total_exposure_enforcer.threshold_ratio`             | Same-side portfolio exposure repair target               | `overweight_i`, `qty` |

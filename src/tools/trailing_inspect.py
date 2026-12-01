@@ -26,7 +26,7 @@ class _HelpFormatter(
     pass
 
 PARAMETER_FLAGS = {
-    "entry_threshold_base_fraction": ("entry", "threshold_base_fraction"),
+    "entry_threshold_base": ("entry", "threshold_base"),
     "entry_threshold_exposure_ratio_slope": ("entry", "threshold_exposure_ratio_slope"),
     "entry_threshold_log_range_1h_slope": (
         "entry",
@@ -36,7 +36,7 @@ PARAMETER_FLAGS = {
         "entry",
         "threshold_log_range_1m_slope",
     ),
-    "entry_retracement_base_fraction": ("entry", "retracement_base_fraction"),
+    "entry_retracement_base": ("entry", "retracement_base"),
     "entry_retracement_exposure_ratio_slope": ("entry", "retracement_exposure_ratio_slope"),
     "entry_retracement_log_range_1h_slope": (
         "entry",
@@ -46,7 +46,7 @@ PARAMETER_FLAGS = {
         "entry",
         "retracement_log_range_1m_slope",
     ),
-    "close_threshold_base_fraction": ("close", "threshold_base_fraction"),
+    "close_threshold_base": ("close", "threshold_base"),
     "close_threshold_exposure_ratio_slope": ("close", "threshold_exposure_ratio_slope"),
     "close_threshold_log_range_1h_slope": (
         "close",
@@ -56,7 +56,7 @@ PARAMETER_FLAGS = {
         "close",
         "threshold_log_range_1m_slope",
     ),
-    "close_retracement_base_fraction": ("close", "retracement_base_fraction"),
+    "close_retracement_base": ("close", "retracement_base"),
     "close_retracement_log_range_1h_slope": (
         "close",
         "retracement_log_range_1h_slope",
@@ -491,20 +491,20 @@ def inspect_trailing(
         ),
     )
     entry_threshold_base_configured = _finite_float(
-        entry.get("threshold_base_fraction", 0.0),
-        "entry.threshold_base_fraction",
+        entry.get("threshold_base", 0.0),
+        "entry.threshold_base",
     )
     entry_retracement_base = _finite_float(
-        entry.get("retracement_base_fraction", 0.0),
-        "entry.retracement_base_fraction",
+        entry.get("retracement_base", 0.0),
+        "entry.retracement_base",
     )
     entry_retracement_fraction = entry_retracement_base + entry_retracement_adjustment["effective"]
     entry_trailing_enabled = entry_retracement_fraction > 0.0
     entry_threshold_base = entry_threshold_base_configured
     entry_threshold_fraction = entry_threshold_base + entry_threshold_adjustment["effective"]
     close_threshold_base = _finite_float(
-        close.get("threshold_base_fraction", 0.0),
-        "close.threshold_base_fraction",
+        close.get("threshold_base", 0.0),
+        "close.threshold_base",
     )
     close_threshold_terms = {
         "base": close_threshold_base,
@@ -537,8 +537,8 @@ def inspect_trailing(
         weight_wallet_exposure=0.0,
     )
     close_retracement_base = _finite_float(
-        close.get("retracement_base_fraction", 0.0),
-        "close.retracement_base_fraction",
+        close.get("retracement_base", 0.0),
+        "close.retracement_base",
     )
     close_retracement_fraction = close_retracement_base + close_retracement_adjustment["effective"]
 
@@ -574,10 +574,10 @@ def inspect_trailing(
                 zero_range_deferral(entry, "threshold", entry_threshold_base, entry_threshold_fraction)
                 or zero_range_deferral(entry, "retracement", entry_retracement_base, entry_retracement_fraction)
             ),
-            "threshold_base_fraction": entry_threshold_base,
+            "threshold_base": entry_threshold_base,
             "threshold_adjustment": entry_threshold_adjustment,
             "threshold_fraction": entry_threshold_fraction,
-            "retracement_base_fraction": max(0.0, entry_retracement_base),
+            "retracement_base": max(0.0, entry_retracement_base),
             "retracement_adjustment": entry_retracement_adjustment,
             "retracement_fraction": entry_retracement_fraction,
             "geometry": _geometry(
@@ -595,7 +595,7 @@ def inspect_trailing(
             ),
             "threshold_terms": close_threshold_terms,
             "threshold_fraction": close_threshold_fraction,
-            "retracement_base_fraction": max(0.0, close_retracement_base),
+            "retracement_base": max(0.0, close_retracement_base),
             "retracement_adjustment": close_retracement_adjustment,
             "retracement_fraction": close_retracement_fraction,
             "geometry": _geometry(
@@ -1390,12 +1390,12 @@ def render_report(result: Mapping[str, Any]) -> str:
     lines.extend(["", "ENTRY"])
     lines.extend(_format_adjustment("Threshold", entry["threshold_adjustment"]))
     lines.append(
-        f"  Effective threshold: {_fmt_pct(entry['threshold_base_fraction'])} + "
+        f"  Effective threshold: {_fmt_pct(entry['threshold_base'])} + "
         f"{_fmt_pct(entry['threshold_adjustment']['effective'])} = {_fmt_pct(entry['threshold_fraction'])}"
     )
     lines.extend(_format_adjustment("Retracement", entry["retracement_adjustment"]))
     lines.append(
-        f"  Effective retracement: {_fmt_pct(entry['retracement_base_fraction'])} + "
+        f"  Effective retracement: {_fmt_pct(entry['retracement_base'])} + "
         f"{_fmt_pct(entry['retracement_adjustment']['effective'])} = {_fmt_pct(entry['retracement_fraction'])}"
     )
     lines.extend(_format_geometry("entry", entry))
@@ -1413,7 +1413,7 @@ def render_report(result: Mapping[str, Any]) -> str:
     )
     lines.extend(_format_adjustment("Retracement", close["retracement_adjustment"]))
     lines.append(
-        f"  Effective retracement: {_fmt_pct(close['retracement_base_fraction'])} + "
+        f"  Effective retracement: {_fmt_pct(close['retracement_base'])} + "
         f"{_fmt_pct(close['retracement_adjustment']['effective'])} = {_fmt_pct(close['retracement_fraction'])}"
     )
     lines.extend(_format_geometry("close", close))
@@ -1582,13 +1582,13 @@ def _scenario_rows(side: Mapping[str, Any], kind: str) -> list[list[str]]:
 def _parameter_summary(side: Mapping[str, Any], kind: str) -> list[str]:
     params = side["parameters"][kind]
     threshold = (
-        f"base {_fmt_pct(_finite_float(params.get('threshold_base_fraction', 0.0), 'threshold base'), signed=kind == 'close')}, "
+        f"base {_fmt_pct(_finite_float(params.get('threshold_base', 0.0), 'threshold base'), signed=kind == 'close')}, "
         f"slopes WE {_finite_float(params.get('threshold_exposure_ratio_slope', 0.0), 'threshold WE'):g}, "
         f"1m {_finite_float(params.get('threshold_log_range_1m_slope', 0.0), 'threshold 1m'):g}, "
         f"1h {_finite_float(params.get('threshold_log_range_1h_slope', 0.0), 'threshold 1h'):g}"
     )
     retracement_parts = [
-        f"base {_fmt_pct(_finite_float(params.get('retracement_base_fraction', 0.0), 'retracement base'))}"
+        f"base {_fmt_pct(_finite_float(params.get('retracement_base', 0.0), 'retracement base'))}"
     ]
     if kind == "entry":
         retracement_parts.append(
@@ -1805,22 +1805,22 @@ def build_parser() -> argparse.ArgumentParser:
     state.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     entry_threshold = parser.add_argument_group("entry threshold overrides")
-    entry_threshold.add_argument("--entry-threshold-base-fraction", dest="entry_threshold_base_fraction", type=float)
+    entry_threshold.add_argument("--entry-threshold-base", dest="entry_threshold_base", type=float)
     entry_threshold.add_argument("--entry-threshold-exposure-ratio-slope", type=float)
     entry_threshold.add_argument("--entry-threshold-log-range-1h-slope", type=float)
     entry_threshold.add_argument("--entry-threshold-log-range-1m-slope", type=float)
     entry_retracement = parser.add_argument_group("entry retracement overrides")
-    entry_retracement.add_argument("--entry-retracement-base-fraction", dest="entry_retracement_base_fraction", type=float)
+    entry_retracement.add_argument("--entry-retracement-base", dest="entry_retracement_base", type=float)
     entry_retracement.add_argument("--entry-retracement-exposure-ratio-slope", type=float)
     entry_retracement.add_argument("--entry-retracement-log-range-1h-slope", type=float)
     entry_retracement.add_argument("--entry-retracement-log-range-1m-slope", type=float)
     close_threshold = parser.add_argument_group("close threshold overrides")
-    close_threshold.add_argument("--close-threshold-base-fraction", dest="close_threshold_base_fraction", type=float)
+    close_threshold.add_argument("--close-threshold-base", dest="close_threshold_base", type=float)
     close_threshold.add_argument("--close-threshold-exposure-ratio-slope", type=float)
     close_threshold.add_argument("--close-threshold-log-range-1h-slope", type=float)
     close_threshold.add_argument("--close-threshold-log-range-1m-slope", type=float)
     close_retracement = parser.add_argument_group("close retracement overrides")
-    close_retracement.add_argument("--close-retracement-base-fraction", dest="close_retracement_base_fraction", type=float)
+    close_retracement.add_argument("--close-retracement-base", dest="close_retracement_base", type=float)
     close_retracement.add_argument("--close-retracement-log-range-1h-slope", type=float)
     close_retracement.add_argument("--close-retracement-log-range-1m-slope", type=float)
     return parser

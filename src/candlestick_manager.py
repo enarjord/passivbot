@@ -3659,8 +3659,10 @@ class CandlestickManager:
                 < int(changed_from_ts)
             )
         }
-        for key in cache.keys() - retained.keys():
-            self._ema_bias_state.pop((symbol, key), None)
+        bias_state = getattr(self, "_ema_bias_state", None)
+        if bias_state is not None:
+            for key in cache.keys() - retained.keys():
+                bias_state.pop((symbol, key), None)
         inputs = self._ema_inputs.get(symbol, {})
         if retained:
             self._ema_cache[symbol] = retained
@@ -9923,7 +9925,8 @@ class CandlestickManager:
         metric = str(key[0]).split(":")[0]
         series = self._ema_metric_series(metric, arr) if values is None else values
         bias_corrected = metric == "log_range"
-        state = self._ema_bias_state.get((symbol, key)) if bias_corrected else None
+        bias_state = self.__dict__.setdefault("_ema_bias_state", {}) if bias_corrected else None
+        state = bias_state.get((symbol, key)) if bias_state is not None else None
         samples = np.asarray(series)[-max(1, math.ceil(2 * span)):]
         alpha = min(1.0, 2.0 / (float(span) + 1.0))
         numerator = denominator = 0.0

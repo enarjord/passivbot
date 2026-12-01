@@ -207,17 +207,17 @@ def _bot_metadata(path):
             denominators = {
                 ("entry", "initial_qty_fraction"): "raw balance times effective per-position wallet exposure limit, converted at entry price",
                 ("entry", "initial_ema_distance_fraction"): "entry EMA band reference price",
-                ("entry", "threshold_base_fraction"): "position entry price",
-                ("entry", "retracement_base_fraction"): "trailing price extremum",
+                ("entry", "threshold_base"): "position entry price",
+                ("entry", "retracement_base"): "trailing price extremum",
                 ("close", "qty_fraction"): "budget-derived full-position quantity at position entry price",
-                ("close", "threshold_base_fraction"): "position entry price",
-                ("close", "retracement_base_fraction"): "trailing price extremum",
+                ("close", "threshold_base"): "position entry price",
+                ("close", "retracement_base"): "trailing price extremum",
             }
             if tuple(path[4:]) in denominators:
                 data.update(unit="fraction", denominator=denominators[tuple(path[4:])])
                 if tuple(path[4:]) == ("close", "qty_fraction"):
                     data["description"] = "Close slice uses the budget-derived full position plus any over-budget remainder, rounded and capped by the actual position; static nontrailing full-close mode retains its existing behavior."
-        elif path[3] == "ema_anchor" and name in {"base_qty_fraction", "offset_base_fraction"}:
+        elif path[3] == "ema_anchor" and name in {"base_qty_fraction", "offset_base"}:
             data.update(unit="fraction", denominator=(
                 "raw balance times effective per-position wallet exposure limit, converted at order price"
                 if name == "base_qty_fraction" else "EMA anchor reference price"))

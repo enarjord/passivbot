@@ -28,7 +28,8 @@ def test_native_ema_minimum_remainder_has_matching_fills_and_practical_metrics()
         inputs, "binance", tuple(policies), policies,
         diagnostics=True, gpu_engine="native",
     )
-    assert report["diagnostics"]["cpu"]["fill_count"] == 1020
+    assert report["diagnostics"]["cpu"]["fill_count"] == 1064
+    assert report["diagnostics"]["gpu"]["native_result"]["fill_count"] == 1064
     assert report["gpu_engine"] == "native"
     assert report["gpu_replay"] == "shared_account"
     assert not report["diagnostics"]["gpu"]["native_result"]["liquidated"]

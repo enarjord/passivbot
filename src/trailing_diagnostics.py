@@ -16,12 +16,12 @@ from risk_limits import (
 
 ENTRY_CONFIG_KEYS = [
     "entry_grid_reentry_qty_multiplier",
-    "entry_grid_threshold_base_fraction",
+    "entry_grid_threshold_base",
     "entry_initial_ema_distance_fraction",
     "entry_initial_qty_fraction",
     "entry_trailing_reentry_qty_multiplier",
-    "entry_trailing_retracement_base_fraction",
-    "entry_trailing_threshold_base_fraction",
+    "entry_trailing_retracement_base",
+    "entry_trailing_threshold_base",
     "entry_log_range_1h_slope",
     "entry_log_range_1m_slope",
     "entry_exposure_ratio_slope",
@@ -34,8 +34,8 @@ ENTRY_CONFIG_KEYS = [
 CLOSE_CONFIG_KEYS = [
     "close_grid_qty_fraction",
     "close_trailing_qty_fraction",
-    "close_trailing_retracement_base_fraction",
-    "close_trailing_threshold_base_fraction",
+    "close_trailing_retracement_base",
+    "close_trailing_threshold_base",
     "close_log_range_1h_slope",
     "close_log_range_1m_slope",
     "wallet_exposure_limit_ratio",
@@ -286,7 +286,7 @@ def entry_trailing_limit_cap(
     wallet_exposure_limit_ratio: float,
     risk_we_excess_allowance_fraction: float,
     total_wallet_exposure_limit_ratio: float = 0.0,
-    entry_trailing_retracement_base_fraction: float,
+    entry_trailing_retracement_base: float,
     wallet_exposure: float,
     entry_retracement_log_range_1h_slope: float = 0.0,
     entry_retracement_log_range_1m_slope: float = 0.0,
@@ -302,7 +302,7 @@ def entry_trailing_limit_cap(
     if allowed_limit <= 0.0:
         return None, None
     we_ratio = wallet_exposure / allowed_limit if allowed_limit > 0.0 else 0.0
-    base = float(entry_trailing_retracement_base_fraction)
+    base = float(entry_trailing_retracement_base)
     s1h = float(entry_retracement_log_range_1h_slope)
     s1m = float(entry_retracement_log_range_1m_slope)
     h1 = float(h1_log_range_ema)
@@ -362,7 +362,7 @@ def build_trailing_entry_diagnostic(inputs: Mapping[str, Any]) -> Optional[dict[
         wallet_exposure_limit_ratio=_float(inputs.get("wallet_exposure_limit_ratio")),
         risk_we_excess_allowance_fraction=_float(inputs.get("risk_we_excess_allowance_fraction")),
         total_wallet_exposure_limit_ratio=_float(inputs.get("total_wallet_exposure_limit_ratio")),
-        entry_trailing_retracement_base_fraction=_float(inputs.get("entry_trailing_retracement_base_fraction")),
+        entry_trailing_retracement_base=_float(inputs.get("entry_trailing_retracement_base")),
         wallet_exposure=wallet_exposure,
         entry_retracement_log_range_1h_slope=entry_retracement_1h_slope,
         entry_retracement_log_range_1m_slope=entry_retracement_1m_slope,
@@ -388,12 +388,12 @@ def build_trailing_entry_diagnostic(inputs: Mapping[str, Any]) -> Optional[dict[
         _float(inputs.get("min_cost")),
         c_mult,
         _float(inputs.get("entry_grid_reentry_qty_multiplier")),
-        _float(inputs.get("entry_grid_threshold_base_fraction")),
+        _float(inputs.get("entry_grid_threshold_base")),
         _float(inputs.get("entry_initial_ema_distance_fraction")),
         _float(inputs.get("entry_initial_qty_fraction")),
         _float(inputs.get("entry_trailing_reentry_qty_multiplier")),
-        _float(inputs.get("entry_trailing_retracement_base_fraction")),
-        _float(inputs.get("entry_trailing_threshold_base_fraction")),
+        _float(inputs.get("entry_trailing_retracement_base")),
+        _float(inputs.get("entry_trailing_threshold_base")),
         entry_threshold_1h_slope,
         entry_threshold_1m_slope,
         entry_threshold_we_slope,
@@ -423,13 +423,13 @@ def build_trailing_entry_diagnostic(inputs: Mapping[str, Any]) -> Optional[dict[
     is_trailing_order = "trailing" in order_type.lower()
 
     we_ratio = wallet_exposure / limit_cap if limit_cap > 0.0 else 0.0
-    threshold_fraction = _float(inputs.get("entry_trailing_threshold_base_fraction")) + max(
+    threshold_fraction = _float(inputs.get("entry_trailing_threshold_base")) + max(
         0.0,
         entry_volatility_1h * entry_threshold_1h_slope
         + entry_volatility_1m * entry_threshold_1m_slope
         + we_ratio * entry_threshold_we_slope,
     )
-    retracement_fraction = _float(inputs.get("entry_trailing_retracement_base_fraction")) + max(
+    retracement_fraction = _float(inputs.get("entry_trailing_retracement_base")) + max(
         0.0,
         entry_volatility_1h * entry_retracement_1h_slope
         + entry_volatility_1m * entry_retracement_1m_slope
@@ -495,8 +495,8 @@ def build_trailing_close_diagnostic(inputs: Mapping[str, Any]) -> Optional[dict[
         _float(inputs.get("c_mult")),
         _float(inputs.get("close_grid_qty_fraction")),
         _float(inputs.get("close_trailing_qty_fraction")),
-        _float(inputs.get("close_trailing_retracement_base_fraction")),
-        _float(inputs.get("close_trailing_threshold_base_fraction")),
+        _float(inputs.get("close_trailing_retracement_base")),
+        _float(inputs.get("close_trailing_threshold_base")),
         _float(inputs.get("wallet_exposure_limit_ratio")),
         effective_allowance_fraction,
         _float(inputs.get("risk_wel_enforcer_threshold_ratio")),
@@ -538,12 +538,12 @@ def build_trailing_close_diagnostic(inputs: Mapping[str, Any]) -> Optional[dict[
     )
     we_ratio = wallet_exposure / allowed_limit if allowed_limit > 0.0 else 0.0
     threshold_fraction = (
-        _float(inputs.get("close_trailing_threshold_base_fraction"))
+        _float(inputs.get("close_trailing_threshold_base"))
         + we_ratio * close_we_slope
         + close_volatility_1h * close_1h_slope
         + close_volatility_1m * close_1m_slope
     )
-    close_retracement_base = _float(inputs.get("close_trailing_retracement_base_fraction"))
+    close_retracement_base = _float(inputs.get("close_trailing_retracement_base"))
     retracement_fraction = close_retracement_base + max(
         0.0,
         close_volatility_1h * close_retracement_1h_slope
@@ -643,7 +643,7 @@ def build_trailing_diagnostic(inputs: Mapping[str, Any]) -> dict[str, Any]:
         wallet_exposure_limit_ratio=_float(inputs.get("wallet_exposure_limit_ratio")),
         risk_we_excess_allowance_fraction=_float(inputs.get("risk_we_excess_allowance_fraction")),
         total_wallet_exposure_limit_ratio=_float(inputs.get("total_wallet_exposure_limit_ratio")),
-        entry_trailing_retracement_base_fraction=_float(inputs.get("entry_trailing_retracement_base_fraction")),
+        entry_trailing_retracement_base=_float(inputs.get("entry_trailing_retracement_base")),
         wallet_exposure=wallet_exposure,
         entry_retracement_log_range_1h_slope=_float(
             inputs.get("entry_retracement_log_range_1h_slope", inputs.get("entry_log_range_1h_slope"))

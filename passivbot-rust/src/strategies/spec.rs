@@ -97,8 +97,8 @@ const TRAILING_MARTINGALE_PARAM_SEEDS: &[NestedParamSeed] = &[
         short_bounds: &[-0.1, 0.02, 0.0001],
     },
     NestedParamSeed {
-        name: "entry_threshold_base_fraction",
-        path: &["entry", "threshold_base_fraction"],
+        name: "entry_threshold_base",
+        path: &["entry", "threshold_base"],
         default: 0.037889696,
         long_bounds: &[0.001, 0.05],
         short_bounds: &[0.0, 0.04, 0.0001],
@@ -125,8 +125,8 @@ const TRAILING_MARTINGALE_PARAM_SEEDS: &[NestedParamSeed] = &[
         short_bounds: &[0.0, 2.8],
     },
     NestedParamSeed {
-        name: "entry_retracement_base_fraction",
-        path: &["entry", "retracement_base_fraction"],
+        name: "entry_retracement_base",
+        path: &["entry", "retracement_base"],
         default: 0.00087551751,
         long_bounds: &[0.0001, 0.02],
         short_bounds: &[0.0001, 0.015, 0.0001],
@@ -160,8 +160,8 @@ const TRAILING_MARTINGALE_PARAM_SEEDS: &[NestedParamSeed] = &[
         short_bounds: &[0.05, 1.0, 0.01],
     },
     NestedParamSeed {
-        name: "close_threshold_base_fraction",
-        path: &["close", "threshold_base_fraction"],
+        name: "close_threshold_base",
+        path: &["close", "threshold_base"],
         default: -0.0023059504,
         long_bounds: &[-0.03, 0.03],
         short_bounds: &[-0.05, 0.02, 0.0001],
@@ -188,8 +188,8 @@ const TRAILING_MARTINGALE_PARAM_SEEDS: &[NestedParamSeed] = &[
         short_bounds: &[0.01, 70.0, 0.01],
     },
     NestedParamSeed {
-        name: "close_retracement_base_fraction",
-        path: &["close", "retracement_base_fraction"],
+        name: "close_retracement_base",
+        path: &["close", "retracement_base"],
         default: 0.0057398883,
         long_bounds: &[0.0001, 0.01],
         short_bounds: &[0.0001, 0.01, 0.0001],
@@ -236,7 +236,7 @@ const EMA_ANCHOR_PARAM_SEEDS: &[ParamSeed] = &[
         short_bounds: &[0.0, 2.0, 0.01],
     },
     ParamSeed {
-        name: "offset_base_fraction",
+        name: "offset_base",
         default: 0.002,
         long_bounds: &[0.0, 0.05, 0.0001],
         short_bounds: &[0.0, 0.05, 0.0001],

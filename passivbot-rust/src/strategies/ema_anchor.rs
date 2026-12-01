@@ -35,7 +35,7 @@ pub(super) fn calc_effective_offset_fraction(
         log_range_1h_slope: params.offset_log_range_1h_slope,
         wallet_exposure_ratio: 0.0,
         exposure_ratio_slope: 0.0,
-        base: params.offset_base_fraction,
+        base: params.offset_base,
     })
 }
 
@@ -247,7 +247,7 @@ pub fn generate_orders(side: StrategySide, request: StrategyRequest<'_>) -> Gene
         0.0
     };
     if crate::dynamic::is_flat_volatility_zero_distance(
-        params.offset_base_fraction,
+        params.offset_base,
         effective_offset,
         slope_1h,
         slope_1m,
@@ -431,7 +431,7 @@ mod tests {
     fn base_params() -> EmaAnchorParams {
         EmaAnchorParams {
             base_qty_fraction: 0.01,
-            offset_base_fraction: 0.01,
+            offset_base: 0.01,
             inventory_offset_exposure_coefficient: 0.1,
             ..Default::default()
         }
@@ -826,7 +826,7 @@ mod tests {
             ..Default::default()
         };
         let params = EmaAnchorParams {
-            offset_base_fraction: 0.0,
+            offset_base: 0.0,
             inventory_offset_exposure_coefficient: 0.01,
             ..Default::default()
         };
@@ -867,7 +867,7 @@ mod tests {
         };
         let exchange = base_exchange();
         let params = EmaAnchorParams {
-            offset_base_fraction: 0.0,
+            offset_base: 0.0,
             inventory_offset_exposure_coefficient: 0.0,
             ..base_params()
         };
@@ -893,7 +893,7 @@ mod tests {
         };
         let exchange = base_exchange();
         let params = EmaAnchorParams {
-            offset_base_fraction: 0.0,
+            offset_base: 0.0,
             inventory_offset_exposure_coefficient: 0.0,
             ..base_params()
         };
@@ -917,7 +917,7 @@ mod tests {
         let exchange = base_exchange();
         let bot_params = BotParams::default();
         let strategy_params = StrategyParams::EmaAnchor(EmaAnchorParams {
-            offset_base_fraction: 0.0,
+            offset_base: 0.0,
             inventory_offset_exposure_coefficient: 0.0,
             ..base_params()
         });
@@ -961,7 +961,7 @@ mod tests {
             ..base_exchange()
         };
         let params = EmaAnchorParams {
-            offset_base_fraction: 0.0,
+            offset_base: 0.0,
             inventory_offset_exposure_coefficient: 0.0,
             ..base_params()
         };
@@ -982,7 +982,7 @@ mod tests {
         };
         let exchange = base_exchange();
         let params = EmaAnchorParams {
-            offset_base_fraction: 0.0,
+            offset_base: 0.0,
             inventory_offset_exposure_coefficient: 2.0,
             ..base_params()
         };
@@ -1008,7 +1008,7 @@ mod tests {
             ..base_exchange()
         };
         let params = EmaAnchorParams {
-            offset_base_fraction: 0.0,
+            offset_base: 0.0,
             inventory_offset_exposure_coefficient: 0.0,
             ..base_params()
         };
@@ -1042,7 +1042,7 @@ mod tests {
         };
         let exchange = base_exchange();
         let params = EmaAnchorParams {
-            offset_base_fraction: 0.0,
+            offset_base: 0.0,
             inventory_offset_exposure_coefficient: 0.0,
             ..base_params()
         };
@@ -1072,7 +1072,7 @@ mod tests {
         };
         let exchange = base_exchange();
         let params = EmaAnchorParams {
-            offset_base_fraction: 0.0,
+            offset_base: 0.0,
             inventory_offset_exposure_coefficient: 0.2,
             ..base_params()
         };
@@ -1130,7 +1130,7 @@ mod tests {
         };
         let exchange = base_exchange();
         let params = EmaAnchorParams {
-            offset_base_fraction: 0.01,
+            offset_base: 0.01,
             offset_log_range_1m_slope: 0.02,
             offset_log_range_1h_slope: 0.03,
             ..base_params()

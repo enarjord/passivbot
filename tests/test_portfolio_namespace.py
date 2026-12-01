@@ -220,9 +220,12 @@ def test_released_missing_bounds_use_portfolio_strategy_and_scope_without_changi
         source["bot"]["hsl"] = deepcopy(source["bot"]["long"]["hsl"])
     original = deepcopy(source)
     output = migrate(source, memory_span_minutes=123.5).config
-    defaults = get_released_v8_defaults(strategy_kind=kind)
+    defaults = migrate(
+        without_metric_selection(get_released_v8_defaults(strategy_kind=kind)),
+        memory_span_minutes=123.5,
+    ).config
     for side in ("long", "short"):
-        expected = expected_released_strategy_bounds(kind, defaults["optimize"]["bounds"][side]["strategy"][kind])
+        expected = defaults["optimize"]["bounds"][side]["strategy"][kind]
         assert output["optimize"]["bounds"][side]["strategy"] == {kind: expected}
         assert ("hsl" in output["optimize"]["bounds"][side].get("risk", {})) == (scope != "portfolio")
     assert output["bot"]["portfolio"]["risk"]["hsl"]["scope"] == scope

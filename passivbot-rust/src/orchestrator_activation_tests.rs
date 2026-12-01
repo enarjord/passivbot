@@ -3,9 +3,9 @@ fn activation_input(kind: StrategyKind, side: PositionSide, held: bool) -> Orche
     for params in [&mut symbol.long.bot_params, &mut symbol.short.bot_params] {
         params.entry_initial_qty_fraction = 0.1;
         params.entry_grid_reentry_qty_multiplier = 1.2;
-        params.entry_grid_threshold_base_fraction = 0.01;
+        params.entry_grid_threshold_base = 0.01;
         params.close_grid_qty_fraction = 0.5;
-        params.close_trailing_threshold_base_fraction = 0.01;
+        params.close_trailing_threshold_base = 0.01;
     }
     for input in [&mut symbol.long, &mut symbol.short] {
         input.mode = Some(TradingMode::Normal);

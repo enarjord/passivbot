@@ -224,7 +224,7 @@ async def test_disabled_owner_rebuilds_trailing_after_correction_during_ema(
         cfg["bot"][side]["entry_cooldown"]["base_duration_minutes"] = 0.0
     cfg["bot"]["long"]["universe"]["approved_coins"] = ["BTC"]
     cfg["bot"]["long"]["strategy"]["trailing_martingale"]["close"][
-        "retracement_base_fraction"
+        "retracement_base"
     ] = 0.01
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps({k: v for k, v in cfg.items() if not k.startswith("_")}))
