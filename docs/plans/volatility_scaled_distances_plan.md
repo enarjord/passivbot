@@ -23,15 +23,26 @@ distance = range_multiple * S   (exposure terms as specified below)
 ```
 
 Follow-up experiments confirm `S = L1h` with `beta = 1` for barrier-touch and two-leg trailing
-invariance across exchanges, held-out coins and time splits (E6–E7), and confirm deferring a
-short-term regime term (E8). However, a native CPU prototype three-arm optimization (E5) shows that
-pure `proportional` (`a = 0`) underperforms `affine` on single-coin return/ulcer hypervolume in
-sample and on 16 held-out coins (while improving cross-coin dispersion, earlier-year generalization
-and multi-coin Forager portfolio stability). Adding decoupled intercepts—the `additive` form
-`(a + k * S) * (1 + c * w)` on entries and `a + S * (k + b * w)` / `a + k * S` on closes, which
-contains `proportional` at `a = 0`—beats both `proportional` and `affine` out of sample on 16
-held-out coins and in 4-position Forager portfolios. The rollout gate therefore compares all three
-arms at full GPU budget before fixing whether intercepts are kept or dropped.
+invariance across exchanges, held-out coins and time splits (E6–E7). They also support deferring a
+short-term regime term (E8).
+
+A small native prototype optimization (E5: CPU, 512 evaluations per arm, 2 seeds) is mixed at the
+strategy level:
+
+- **Cross-coin consistency.** Both volatility-scaled arms reliably reduce per-coin dispersion.
+  Fill-count CV and the IQR of per-coin CAGR are roughly halved on every split.
+- **Portfolio stability.** In a 4-position Forager check on held-out coins, every `additive`
+  config and 5 of 6 `proportional` configs had positive EW CAGR, versus 3 of 6 for `affine`.
+- **Return/risk hypervolume.** `affine` keeps the larger hypervolume at the looser ulcer cap
+  (`u <= 0.20`) on 4 of 5 evaluation splits, including the earlier year. The volatility-scaled
+  arms win only at tighter caps on some splits.
+- **Intercepts.** The decoupled `additive` form contains `proportional` at `a = 0`:
+  `(a + k * S) * (1 + c * w)` on entries, and `a + S * (k + b * w)` or `a + k * S` on closes. It
+  beats `a = 0` on the 16 held-out coins at every cap, and its optimizer kept non-zero intercepts.
+
+So `beta = 1` scaling is well supported as a consistency property. A return/risk advantage over
+`affine` is not yet established. The rollout gate compares all three arms at full budget before
+any template switch, and before fixing whether intercepts are kept.
 
 The existing `affine` mode stays the default and keeps its exact behavior for released configs.
 
@@ -272,23 +283,23 @@ supporting two arms through one code path alongside untouched `affine`:
 across seeds (individual seeds in parentheses). `fillCV` and `IQR_EW` are medians across each arm's
 representative configs; zero liquidations occurred in any arm or split.
 
-| Evaluation split | Arm | `HV(u<=0.05)` (s1, s2) | `HV(u<=0.10)` (s1, s2) | `fillCV` | `IQR_EW` |
-|---|---|---|---|---|---|
-| In-sample: 8 train coins (`2024–2026`) | `affine` | **0.00624** (0.00608, 0.00640) | **0.01528** (0.01462, 0.01595) | 0.337 | 0.102 |
-| | `proportional` | 0.00361 (0.00401, 0.00321) | 0.00977 (0.01011, 0.00944) | **0.137** | **0.047** |
-| | `additive` | 0.00404 (0.00379, 0.00428) | 0.01201 (0.00984, 0.01417) | 0.197 | 0.048 |
-| OOS time: 8 train coins (`2023–2024`) | `affine` | 0.00444 (0.00466, 0.00422) | 0.01273 (0.01184, 0.01362) | 0.269 | 0.077 |
-| | `proportional` | 0.00482 (0.00455, 0.00510) | **0.01410** (0.01435, 0.01386) | **0.186** | **0.037** |
-| | `additive` | **0.00499** (0.00553, 0.00445) | 0.01363 (0.01673, 0.01053) | 0.210 | 0.042 |
-| OOS coins: 4 Binance (`2024–2026`) | `affine` | **0.00548** (0.00413, 0.00683) | **0.01290** (0.00901, 0.01679) | 0.178 | 0.044 |
-| | `proportional` | 0.00372 (0.00306, 0.00439) | 0.00811 (0.00653, 0.00969) | **0.098** | 0.040 |
-| | `additive` | 0.00410 (0.00449, 0.00371) | 0.00915 (0.01034, 0.00796) | 0.142 | **0.020** |
-| Double OOS: 4 Binance (`2023–2024`) | `affine` | **0.00773** (0.00804, 0.00741) | 0.01642 (0.01714, 0.01569) | 0.174 | 0.072 |
-| | `proportional` | 0.00630 (0.00537, 0.00722) | 0.01660 (0.01702, 0.01618) | **0.097** | **0.019** |
-| | `additive` | 0.00568 (0.00602, 0.00534) | **0.01691** (0.01871, 0.01512) | 0.158 | 0.021 |
-| OOS coins: 16 Binance (`2024–2026`) | `affine` | 0.00316 (0.00344, 0.00289) | 0.00758 (0.00769, 0.00748) | 0.238 | 0.050 |
-| | `proportional` | 0.00213 (0.00230, 0.00197) | 0.00630 (0.00532, 0.00727) | 0.131 | 0.059 |
-| | `additive` | **0.00334** (0.00334, 0.00334) | **0.00797** (0.00835, 0.00758) | **0.123** | **0.027** |
+| Evaluation split | Arm | `HV(u<=0.05)` (s1, s2) | `HV(u<=0.10)` (s1, s2) | `HV(u<=0.20)` | `fillCV` | `IQR_EW` |
+|---|---|---|---|---|---|---|
+| In-sample: 8 train coins (`2024–2026`) | `affine` | **0.00624** (0.00608, 0.00640) | **0.01528** (0.01462, 0.01595) | **0.03364** | 0.337 | 0.102 |
+| | `proportional` | 0.00361 (0.00401, 0.00321) | 0.00977 (0.01011, 0.00944) | 0.02345 | **0.137** | **0.047** |
+| | `additive` | 0.00404 (0.00379, 0.00428) | 0.01201 (0.00984, 0.01417) | 0.02946 | 0.197 | 0.048 |
+| OOS time: 8 train coins (`2023–2024`) | `affine` | 0.00444 (0.00466, 0.00422) | 0.01273 (0.01184, 0.01362) | **0.05277** | 0.269 | 0.077 |
+| | `proportional` | 0.00482 (0.00455, 0.00510) | **0.01410** (0.01435, 0.01386) | 0.03266 | **0.186** | **0.037** |
+| | `additive` | **0.00499** (0.00553, 0.00445) | 0.01363 (0.01673, 0.01053) | 0.03091 | 0.210 | 0.042 |
+| OOS coins: 4 Binance (`2024–2026`) | `affine` | **0.00548** (0.00413, 0.00683) | **0.01290** (0.00901, 0.01679) | **0.02805** | 0.178 | 0.044 |
+| | `proportional` | 0.00372 (0.00306, 0.00439) | 0.00811 (0.00653, 0.00969) | 0.01689 | **0.098** | 0.040 |
+| | `additive` | 0.00410 (0.00449, 0.00371) | 0.00915 (0.01034, 0.00796) | 0.01961 | 0.142 | **0.020** |
+| Double OOS: 4 Binance (`2023–2024`) | `affine` | **0.00773** (0.00804, 0.00741) | 0.01642 (0.01714, 0.01569) | **0.04907** | 0.174 | 0.072 |
+| | `proportional` | 0.00630 (0.00537, 0.00722) | 0.01660 (0.01702, 0.01618) | 0.03819 | **0.097** | **0.019** |
+| | `additive` | 0.00568 (0.00602, 0.00534) | **0.01691** (0.01871, 0.01512) | 0.04047 | 0.158 | 0.021 |
+| OOS coins: 16 Binance (`2024–2026`) | `affine` | 0.00316 (0.00344, 0.00289) | 0.00758 (0.00769, 0.00748) | 0.01643 | 0.238 | 0.050 |
+| | `proportional` | 0.00213 (0.00230, 0.00197) | 0.00630 (0.00532, 0.00727) | 0.01464 | 0.131 | 0.059 |
+| | `additive` | **0.00334** (0.00334, 0.00334) | **0.00797** (0.00835, 0.00758) | **0.01785** | **0.123** | **0.027** |
 
 Mid-front generalization (`0.002 <= IS ulcer <= 0.06`, 8 configs per arm) and 4-position Forager
 portfolio evaluation on the 16 held-out coins (6 configs per arm):
@@ -315,27 +326,33 @@ training coin's `2024–2026` mean hourly log range `S` (`TRX 0.0054`, `BTC 0.00
 
 #### Interpretation and caveats
 
-- **Why `affine` wins in sample yet fails in portfolio OOS:** in sample, `affine` underscales
-  volatile coins so `ZEC`/`NEAR`/`XRP` run aggressive grids (+16% to +61% CAGR) while calm coins
-  sit near 0–2% CAGR, inflating unweighted mean CAGR at the cost of high dispersion (`fillCV 0.337`,
-  `IQR_EW 0.102`). When Forager selects high-volatility held-out coins (`ENA`, `FIL`, `UNI`, `SUI`),
-  those underscaled grids suffer severe drawdowns (`3/6` negative portfolio runs, median ulcer
-  `0.1387`, median maxDD `0.452`).
-- **Pure `proportional` (`a = 0`) does not beat `affine` or `additive` on single-coin hypervolume:**
-  `proportional` cuts fill-count CV by 2–2.5x across all splits and beats `affine` on the earlier
-  year (`HV10 0.01410` vs `0.01273`) and in 4-position portfolios (`5/6` positive, med ulcer
-  `0.0428`), but loses to `affine` in sample and on both 2024–2026 held-out coin sets.
-- **Free intercepts (`additive`) beat `a = 0` out of sample on held-out coins and portfolios:** on
-  the 16 held-out coins, `additive` beats `proportional` on both seeds across every HV cutoff
-  (`+57%` at `u<=0.05`, `+27%` at `u<=0.10`), doubles mid-front `EW/Ulcer` (`4.64` vs `2.33`), halves
-  `IQR_EW` (`0.027` vs `0.059`), and beats `affine` on every metric. On the earlier year, `additive`
-  and `proportional` are essentially tied (`HV05 0.00499` vs `0.00482`; `HV10 0.01363` vs `0.01410`).
-  Positive intercepts supply a ~30–40% floor on calm coins (covering fixed fees, slippage and
-  minimum grid spacing) without forcing volatile coins to over-widen, while retaining multiplicative
-  exposure scaling `(a + k * S) * (1 + c * w)`.
-- **Budget caveat:** 512 CPU evaluations (8 generations) is a modest budget compared to full GPU
-  runs (10k+ evaluations) and trained on single-coin scenarios without unstuck. Full-budget GPU
-  validation remains required before any template switch.
+- **Return/risk is mixed. `affine` is not dominated.**
+  - `affine` has the larger hypervolume in sample at every cap.
+  - At the loosest cap (`u <= 0.20`) it also leads on the earlier year (`0.0528` vs
+    `0.0327`/`0.0309`), on both 4-coin held-out splits, and in sample. Only on the 16 held-out
+    coins does `additive` lead at that cap (`0.0179` vs `0.0164`).
+  - The volatility-scaled arms lead only at tighter caps on some splits: the earlier year at
+    `u <= 0.05` and `0.10`, and the 16 held-out coins.
+  - Against `affine` on the 16 held-out coins, `additive` wins on seed 2 but not seed 1 at
+    `u <= 0.05` (`0.00334` vs `0.00344` / `0.00289`). Its per-cap advantages there are small.
+- **Dispersion improves consistently.** Both volatility-scaled arms roughly halve fill-count CV
+  and per-coin `IQR_EW` on every split. This matches E3 and E6.
+- **A plausible reading of the affine in-sample lead:** `affine` underscales volatile coins. In
+  sample, `ZEC`, `NEAR` and `XRP` run aggressive grids (+16% to +61% CAGR) while calm coins sit
+  near 0–2%. That lifts unweighted mean CAGR at the cost of high dispersion. In the held-out
+  4-position Forager check, 3 of 6 `affine` configs were negative (median ulcer 0.139, median max
+  DD 0.452). 5 of 6 `proportional` and 6 of 6 `additive` configs were positive. The portfolio
+  check has only 6 configs per arm, so it is suggestive, not conclusive.
+- **Free intercepts versus `a = 0`.**
+  - On the 16 held-out coins, `additive` beats `proportional` on both seeds at every cap,
+    including +57% at `u <= 0.05`.
+  - On the earlier year, the two are essentially tied.
+  - The optimizer kept positive intercepts: about 30–40% of the distance on calm coins and
+    15–20% on volatile coins. That is consistent with fixed costs and minimum spacing mattering
+    on calm coins, but E5 does not establish that cause.
+- **Budget caveat.** 512 CPU evaluations (8 generations) per arm and 2 seeds is far below full
+  optimizer runs. Training used single-coin scenarios without unstuck. These results are
+  directional only. Full-budget validation remains required before any template switch.
 
 ### E6. Two-leg 1m trailing simulation
 
@@ -481,16 +498,22 @@ zero.
   - The fixed-`L1h`-multiple rule equalizes both barrier touches and two-leg trailing fill rates
     and times-to-fill.
   - Fixing `beta = 1` matches or beats a Half-1-fitted `beta` out of sample.
-- **Intercepts (`a = 0` vs decoupled `additive`).** E5 shows that zero intercepts are **not**
-  self-evidently optimal at the strategy level. While pure `proportional` (`a = 0`) minimizes
-  fill-count dispersion, a free decoupled intercept (`(a + k * S) * (1 + c * w)` on entries;
-  `a_ct + S * (k_ct + b_ct * w)` and `a_cr + k_cr * S` on closes) beat `a = 0` out of sample on 16
-  held-out coins (`+57%` at `HV(u<=0.05)`, `+27%` at `HV(u<=0.10)`) and in 4-position Forager
-  portfolios, placing ~30–40% intercept share on calm coins (`TRX, BTC, BNB`) and ~15–20% on
-  volatile coins (`AVAX, NEAR, ZEC`). Fixed trading costs, minimum grid spacing on calm coins and
-  mildly sub-linear tail excursions plausibly explain this gap. Whether the shipped mode keeps
-  optional intercepts or fixes `a = 0` must therefore be decided by the full-budget GPU rollout
-  gate.
+- **Intercepts (`a = 0` vs decoupled `additive`).** Zero intercepts are not self-evidently
+  optimal at the strategy level.
+  - Pure `proportional` (`a = 0`) minimizes fill-count dispersion.
+  - In E5's small-budget runs, a free decoupled intercept beat `a = 0` on 16 held-out coins: +57%
+    at `HV(u<=0.05)` and +27% at `HV(u<=0.10)`. The intercept form is `(a + k * S) * (1 + c * w)`
+    on entries, and `a_ct + S * (k_ct + b_ct * w)` or `a_cr + k_cr * S` on closes.
+  - The optimizer placed about 30–40% intercept share on calm coins (TRX, BTC, BNB) and about
+    15–20% on volatile coins (AVAX, NEAR, ZEC).
+  - Fixed trading costs, minimum grid spacing on calm coins and mildly sub-linear tail excursions
+    are plausible explanations, not established ones.
+  - The full-budget rollout gate decides whether the shipped mode keeps optional intercepts or
+    fixes `a = 0`.
+- **Return/risk versus `affine`.** This is not established. In E5, `affine` keeps the larger
+  return/ulcer hypervolume at the loosest cap on 4 of 5 splits. The robust advantage of
+  volatility-scaled arms is cross-coin consistency and lower dispersion, plus a suggestive
+  portfolio-stability result.
 - **Short-term regime response.** E8 confirms this should remain deferred. At 24h, simply tuning
   the single `L1h` span (`168h`) beats every two-span same-unit regime ratio out of sample on both
   entry MAE and close MFE.
