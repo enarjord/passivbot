@@ -394,7 +394,7 @@ def _analyze_effective_hsl_policies(
 ):
     """Resolve effective (enabled, restart_after_red_policy) in every runtime context."""
     root_en, root_pol, root_coins, _, root_mode = _extract_hsl_layer(config, skip_downstream=True)
-    if root_mode is None and isinstance(default_signal_mode, str):
+    if isinstance(default_signal_mode, str):
         root_mode = default_signal_mode.strip().lower()
     for key, values in (extra_enablement or {}).items():
         if key[-2:] == ("hsl", "enabled"):

@@ -453,7 +453,10 @@ def test_revised_hsl_engine_uses_v86_restart_semantics(version, best_effort, tmp
     # Unified revised-engine config with explicit bot.hsl "always" ignores dormant side HSL omissions,
     # even when a strategy-only referenced coin file is present.
     unified_coin_file = tmp_path / f"unified_strat_{version}_{best_effort}.json"
-    unified_coin_file.write_text(json.dumps({"bot": {"long": {"wallet_exposure_limit": 0.4}}}))
+    unified_coin_file.write_text(json.dumps({
+        "live": {"hsl_signal_mode": "coin"},
+        "bot": {"long": {"wallet_exposure_limit": 0.4}},
+    }))
     unified_revised = sparse(version)
     unified_revised["live"].update(hsl_engine="revised", hsl_signal_mode="unified")
     unified_revised["bot"]["hsl"] = {
