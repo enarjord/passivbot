@@ -45,8 +45,9 @@ distance = base + max(0, s1h * L1h + s1m * L1m + sWE * w)
 
 The strategy-level evidence is mixed (E5: CPU, 512 evaluations per arm, 2 seeds):
 
-- **Cross-coin consistency.** Volatility-scaled settings roughly halve fill-count CV and the
-  per-coin CAGR IQR on every split.
+- **Cross-coin consistency.** Volatility-scaled settings roughly halve fill-count CV on every
+  split. Per-coin CAGR IQR improves on most splits, but not all: `proportional` widens it on the 16
+  held-out coins (0.059 vs 0.050), and narrows it only slightly on the 4 held-out coins.
 - **Portfolio stability.** In a 4-position Forager check on held-out coins, every config with free
   intercepts and 5 of 6 with zero intercepts had positive EW CAGR, versus 3 of 6 for today's
   settings.
@@ -351,8 +352,11 @@ training coin's `2024–2026` mean hourly log range `S` (`TRX 0.0054`, `BTC 0.00
     `u <= 0.05` and `0.10`, and the 16 held-out coins.
   - Against `affine` on the 16 held-out coins, `additive` wins on seed 2 but not seed 1 at
     `u <= 0.05` (`0.00334` vs `0.00344` / `0.00289`). Its per-cap advantages there are small.
-- **Dispersion improves consistently.** Both volatility-scaled arms roughly halve fill-count CV
-  and per-coin `IQR_EW` on every split. This matches E3 and E6.
+- **Fill-count dispersion improves consistently.** Both volatility-scaled arms roughly halve
+  fill-count CV on every split, which matches E3 and E6. Per-coin `IQR_EW` is mixed:
+  - `additive` narrows it on every split.
+  - `proportional` narrows it on 4 of 5 splits. It widens it on the 16 held-out coins (0.059 vs
+    0.050), and on the 4 held-out coins it narrows it only slightly (0.040 vs 0.044).
 - **A plausible reading of the affine in-sample lead:** `affine` underscales volatile coins. In
   sample, `ZEC`, `NEAR` and `XRP` run aggressive grids (+16% to +61% CAGR) while calm coins sit
   near 0–2%. That lifts unweighted mean CAGR at the cost of high dispersion. In the held-out
@@ -604,14 +608,23 @@ Branch semantics are preserved unchanged:
 
 ### Bias correction
 
-The runtime log-range EMAs start at numerator 0 and denominator 1, and the update keeps the
-denominator at 1. They are plain zero-seeded EMAs. At the public warmup `activation_span_fraction`
-of 0.3, about 55% of the EMA weight still sits on the zero seed when trading starts. Long spans
-open distances too tight for a long time after a start or restart (E8: about 0.42 of the intended
-volatility term).
+E8 quantifies three EMA initializations: zero-seeded, first-value-seeded and truly
+bias-corrected. The runtimes do not all match one of them, so the implementation must audit each
+path:
 
-All 1h and 1m log-range EMAs, for TM and EA, live, backtest and GPU, switch to a **true**
-bias-corrected value:
+- **Live.** The live path obtains both log-range timeframes through the candle manager's
+  normalized bootstrap. Numerator and denominator start at zero there, and the ratio is returned.
+  Later samples then use a plain scalar recurrence. Live starts and restarts therefore do not show
+  E8's zero-seed attenuation of about 0.42. The remaining live gap is the discarded denominator
+  after bootstrap.
+- **Backtest and GPU.** These paths have state initialized with denominator 1, and fall back to
+  first-value seeding when the denominator is 0. They can show the zero-seeded or first-value
+  behavior that E8 measures. At the public warmup `activation_span_fraction` of 0.3, about 55% of
+  the EMA weight is still on the initial state when trading starts.
+
+All 1h and 1m log-range EMAs, for TM and EA, live, backtest and GPU, switch to **one** truly
+bias-corrected recurrence. That recurrence continues through any existing bounded bootstrap, so
+live, backtest and GPU share the same state from the first sample:
 
 - `new_num = alpha * x + (1 - alpha) * num` and `new_den = alpha + (1 - alpha) * den`, starting from
   `num = 0, den = 0` and returning `new_num / new_den`.
@@ -623,7 +636,8 @@ bias-corrected value:
 - The existing warmup gate stays.
 
 This is a deliberate behavior change for every config. Converted configs reproduce today's
-distances exactly once the zero seed's weight has decayed, not during warmup. The changelog and
+distances exactly once the initial state's weight has decayed, not during warmup. How large the
+warmup difference is depends on each runtime's current initialization. The changelog and
 the migration report must say so.
 
 ### Out Of Scope
