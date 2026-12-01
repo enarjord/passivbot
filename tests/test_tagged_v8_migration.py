@@ -238,7 +238,8 @@ def test_legacy_threshold_ack_is_scoped_to_each_policy_target(version, tmp_path)
         inline_relaxes_file, memory_span_minutes=123.5, base_config_path=str(tmp_path / "src.json")
     ).config["config_version"] == "v9.0.0"
 
-    # Side-relative scenario selector ("long.hsl.enabled") is canonicalized under bot.
+    # Side-relative scenario selector ("long.hsl.enabled") is canonicalized under bot,
+    # including when activating a referenced coin file's threshold policy.
     side_relative = sparse(version)
     side_relative["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "threshold"}
     side_relative["backtest"]["scenarios"] = [
@@ -246,6 +247,19 @@ def test_legacy_threshold_ack_is_scoped_to_each_policy_target(version, tmp_path)
     ]
     with pytest.raises(ValueError, match="threshold requires --acknowledge-permanent-stop-removal"):
         migrate(side_relative, memory_span_minutes=123.5)
+
+    file_only_thresh = tmp_path / f"file_only_thresh_{version}.json"
+    file_only_thresh.write_text(json.dumps({
+        "bot": {"long": {"hsl": {"restart_after_red_policy": "threshold"}}}
+    }))
+    side_rel_file = sparse(version)
+    side_rel_file["bot"]["long"]["hsl"] = {"enabled": False, "restart_after_red_policy": "always"}
+    side_rel_file["coin_overrides"] = {"AAA": {"override_config_path": file_only_thresh.name}}
+    side_rel_file["backtest"]["scenarios"] = [
+        {"label": "side-rel-on", "overrides": {"long.hsl.enabled": True}}
+    ]
+    with pytest.raises(ValueError, match="threshold requires --acknowledge-permanent-stop-removal"):
+        migrate(side_rel_file, memory_span_minutes=123.5, base_config_path=str(tmp_path / "src.json"))
 
     # Whitespace-padded override keys are normalized identically to trimmed keys.
     padded_scenario = sparse(version)
