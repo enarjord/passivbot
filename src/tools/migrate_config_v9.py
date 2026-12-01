@@ -225,8 +225,8 @@ def _materialized_coin_patch(overrides, effective):
 
 
 def _materialize_files(source, *, source_schema_version, base_config_path, span, acknowledge, changes,
-                       _null_policy_enablement=None, _root_enablement=None, best_effort=False,
-                       _emit_guesses=True, _change_prefix=""):
+                       _null_policy_enablement=None, _root_enablement=None, _root_policies=None,
+                       _coin_policy_facts=None, best_effort=False, _emit_guesses=True, _change_prefix=""):
     """Use normal file resolution and file-then-inline precedence without simulation."""
     from config.overrides import (
         _extract_allowed_patch,
@@ -310,15 +310,33 @@ def _materialize_files(source, *, source_schema_version, base_config_path, span,
         })
         # Migrate the raw document before filtering allowed coin leaves, so a
         # dormant Never policy cannot disappear as an unrecognized current field.
+        from config.migrations.v9 import _hsl_policy_facts, _is_revised_hsl_engine
+
+        revised_hsl_engine = _is_revised_hsl_engine(result, source_schema_version)
+        root_policies = (
+            dict(_root_policies)
+            if _root_policies is not None
+            else _hsl_policy_facts({"bot": result.get("bot", {})})
+        )
+        file_policies = _hsl_policy_facts(loaded)
+        inline_override_policies = _hsl_policy_facts(inline)
         envelope = {"config_version": result["config_version"], "bot": {}, **loaded}
         file_result = migrate_v8_to_v9(
             envelope, memory_span_minutes=span,
             acknowledge_never_removal=acknowledge,
             _null_policy_enablement=enablement,
-            _coin_patch=True, best_effort=best_effort,
+            _coin_patch=True, _revised_hsl_engine=revised_hsl_engine,
+            _coin_policy_facts=root_policies,
+            _overriding_policy_facts=inline_override_policies,
+            _hsl_signal_mode=mode,
+            best_effort=best_effort,
             _guess_log_prefix=(f"{_change_prefix}coin_overrides.{coin}.override_config_path::"
                                if _emit_guesses else None),
         )
+        if _coin_policy_facts is not None:
+            for block, entries in {**file_policies, **inline_override_policies}.items():
+                if block[:1] == ("bot",):
+                    _coin_policy_facts[("coin_overrides", str(coin), *block)] = entries
         # Coin-only conversion deliberately avoids hydrating a full config.
         # Validate its authored structure before allowed-leaf extraction can
         # discard unknown fields from the referenced document.
@@ -336,11 +354,15 @@ def _materialize_files(source, *, source_schema_version, base_config_path, span,
         # scenario/optimizer calls discard the materialized result, so deferring
         # inline null validation to the final root pass would miss those modes.
         # Keep raw inline leaves for that final pass's authored change paths.
+        inline_policies = {**root_policies, **file_policies}
         inline_result = migrate_v8_to_v9(
             {"config_version": result["config_version"], "bot": {}, **inline}, memory_span_minutes=span,
             acknowledge_never_removal=acknowledge,
             _null_policy_enablement=enablement,
-            _coin_patch=True, best_effort=best_effort,
+            _coin_patch=True, _revised_hsl_engine=revised_hsl_engine,
+            _coin_policy_facts=inline_policies,
+            _hsl_signal_mode=mode,
+            best_effort=best_effort,
             _guess_log_prefix=f"{_change_prefix}coin_overrides.{coin}." if _emit_guesses else None,
         )
         for side in ("long", "short"):
@@ -473,11 +495,13 @@ def migrate(source, *, memory_span_minutes=None, memory_span_choices=None,
         span = normalize_lookback_ema_span_minutes(raw_span) if raw_span is not None else None
         file_changes = []
         null_policy_enablement = {}
+        coin_policy_facts = {}
         authored = _materialize_files(
             payload, source_schema_version=source_schema_version,
             base_config_path=base_config_path, span=span,
             acknowledge=acknowledge_never_removal, changes=file_changes,
-            _null_policy_enablement=null_policy_enablement, best_effort=best_effort,
+            _null_policy_enablement=null_policy_enablement,
+            _coin_policy_facts=coin_policy_facts, best_effort=best_effort,
         )
         roots = ("coin_overrides", "live.coin_flags")
         root_policy = {"bot": payload.get("bot", {})}
@@ -490,10 +514,20 @@ def migrate(source, *, memory_span_minutes=None, memory_span_choices=None,
         enable_overrides = payload.get("optimize", {}).get("enable_overrides") or []
         audit_optimized = bool(fixed) or "mirror_short_from_long" in enable_overrides
         optimized_root_enablement = _hsl_enablement_facts(root_policy, fixed)
+        from config.migrations.v9 import _hsl_policy_facts
+
+        optimized_root_policies = _hsl_policy_facts(root_policy, fixed)
         if audit_optimized:
             optimized_root_enablement = _optimizer_root_enablement(
                 optimized_payload, enable_overrides, optimized_root_enablement,
             )
+            if "mirror_short_from_long" in enable_overrides:
+                if ("bot", "long", "hsl") in optimized_root_policies:
+                    optimized_root_policies[("bot", "short", "hsl")] = optimized_root_policies[
+                        ("bot", "long", "hsl")
+                    ]
+                else:
+                    optimized_root_policies.pop(("bot", "short", "hsl"), None)
             materialize_fixed_coins = any(
                 key == root or key.startswith(root + ".") for key in fixed for root in roots
             )
@@ -504,7 +538,8 @@ def migrate(source, *, memory_span_minutes=None, memory_span_choices=None,
                 acknowledge=acknowledge_never_removal,
                 changes=file_changes if materialize_fixed_coins else [],
                 _null_policy_enablement=fixed_enablement,
-                _root_enablement=optimized_root_enablement, best_effort=best_effort,
+                _root_enablement=optimized_root_enablement,
+                _root_policies=optimized_root_policies, best_effort=best_effort,
                 _emit_guesses=materialize_fixed_coins,
                 _change_prefix="optimize.fixed_runtime_overrides." if best_effort else "",
             )
@@ -549,11 +584,14 @@ def migrate(source, *, memory_span_minutes=None, memory_span_choices=None,
                     _set_patch(optimized_scenario, overrides, authored=True, scenario=True)
                     scenario_optimized_enablement = dict(optimized_root_enablement)
                     scenario_optimized_enablement.update(_hsl_enablement_facts(overrides))
+                    scenario_optimized_policies = dict(optimized_root_policies)
+                    scenario_optimized_policies.update(_hsl_policy_facts(overrides))
                     _materialize_files(
                         optimized_scenario, source_schema_version=source_schema_version,
                         base_config_path=base_config_path, span=span,
                         acknowledge=acknowledge_never_removal, changes=[],
-                        _root_enablement=scenario_optimized_enablement, best_effort=best_effort,
+                        _root_enablement=scenario_optimized_enablement,
+                        _root_policies=scenario_optimized_policies, best_effort=best_effort,
                         _emit_guesses=False,
                     )
                 if materialize_coin_patch:
@@ -571,7 +609,8 @@ def migrate(source, *, memory_span_minutes=None, memory_span_choices=None,
             acknowledge_search_backend_change=acknowledge_search_backend_change,
             metric_replacements=metric_replacements,
             acknowledge_metric_formula_change=acknowledge_metric_formula_change,
-            _null_policy_enablement=null_policy_enablement, best_effort=best_effort,
+            _null_policy_enablement=null_policy_enablement,
+            _coin_policy_facts=coin_policy_facts, best_effort=best_effort,
         )
         inferred_paths = {item["path"] for item in inferred_changes if item.get("best_effort")}
         changes = [item for item in transformed.changes if item["path"] not in inferred_paths]

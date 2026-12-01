@@ -53,7 +53,9 @@ def _walk(node, path=""):
 
 
 def _semantic_hsl_path(path):
-    parts = tuple(re.sub(r"\[(\d+)\]", r".\1", path).split("."))
+    parts = tuple(part.strip() for part in re.sub(r"\[(\d+)\]", r".\1", path).split("."))
+    if parts[:1] in {("long",), ("short",), ("hsl",)}:
+        parts = ("bot", *parts)
     if parts[-1] in {"hsl_enabled", "hsl_restart_after_red_policy"}:
         parts = (*parts[:-1], "hsl", parts[-1].removeprefix("hsl_"))
     return parts
@@ -314,6 +316,243 @@ def _require_v8_0_inline_coin_override(patch, path):
                 )
 
 
+def _hsl_policy_facts(*layers):
+    """Overlay explicit restart_after_red_policy layers without resolving same-layer aliases."""
+    facts = {}
+    for layer in layers:
+        layer_facts = {}
+        for path, _, value in _walk(layer):
+            parts = _semantic_hsl_path(path)
+            if parts[-2:] == ("hsl", "restart_after_red_policy") and "bounds" not in parts:
+                layer_facts.setdefault(parts[:-1], []).append((path, value))
+        facts.update({block: tuple(entries) for block, entries in layer_facts.items()})
+    return facts
+
+
+def _extract_hsl_layer(node, *, prefix="", skip_downstream=False):
+    enabled = {}
+    policies = {}
+    coins = set()
+    replaced_prefixes = set()
+    signal_mode = None
+    if not isinstance(node, dict):
+        return enabled, policies, coins, replaced_prefixes, signal_mode
+    if not skip_downstream:
+        from config.scenario_overrides import normalize_scenario_overrides
+
+        for key, value in normalize_scenario_overrides(node).items():
+            parts = tuple(part.strip() for part in key.split("."))
+            if parts[:1] in {("long",), ("short",), ("hsl",)}:
+                parts = ("bot", *parts)
+            if key == "live.coin_flags":
+                replaced_prefixes.add(("coin_overrides",))
+            if isinstance(value, dict):
+                replaced_prefixes.add(parts)
+    for path, _, value in _walk(node, prefix):
+        parts = _semantic_hsl_path(path)
+        if skip_downstream and (
+            parts[:2] == ("backtest", "scenarios")
+            or parts[:3] == ("backtest", "suite", "scenarios")
+            or parts[:2] == ("optimize", "fixed_runtime_overrides")
+        ):
+            continue
+        if "bounds" in parts:
+            continue
+        rel = parts
+        if prefix:
+            prefix_parts = tuple(re.sub(r"\[(\d+)\]", r".\1", prefix).split("."))
+            if rel[:len(prefix_parts)] == prefix_parts:
+                rel = rel[len(prefix_parts):]
+        if rel[:1] in {("long",), ("short",), ("hsl",)}:
+            rel = ("bot", *rel)
+        if rel == ("live", "hsl_signal_mode") and isinstance(value, str):
+            signal_mode = value.strip().lower()
+        if rel[:1] == ("coin_overrides",) and len(rel) >= 2:
+            coins.add(rel[1])
+        if rel[-2:] == ("hsl", "enabled"):
+            enabled.setdefault(rel[:-1], []).append(value)
+        elif rel[-2:] == ("hsl", "restart_after_red_policy"):
+            policies.setdefault(rel[:-1], []).append((path, value))
+    return (
+        {k: tuple(v) for k, v in enabled.items()},
+        {k: tuple(v) for k, v in policies.items()},
+        coins,
+        replaced_prefixes,
+        signal_mode,
+    )
+
+
+def _analyze_effective_hsl_policies(
+    config,
+    *,
+    extra_enablement=None,
+    extra_policies=None,
+    override_policies=None,
+    default_signal_mode=None,
+    legacy_default_threshold=False,
+    revised_hsl_engine=False,
+):
+    """Resolve effective (enabled, restart_after_red_policy) in every runtime context."""
+    root_en, root_pol, root_coins, _, root_mode = _extract_hsl_layer(config, skip_downstream=True)
+    if isinstance(default_signal_mode, str):
+        root_mode = default_signal_mode.strip().lower()
+    for key, values in (extra_enablement or {}).items():
+        if key[-2:] == ("hsl", "enabled"):
+            block = key[:-1]
+            root_en[block] = tuple(values)
+            if block[:1] == ("coin_overrides",) and len(block) >= 2:
+                root_coins.add(block[1])
+    for block, entries in (extra_policies or {}).items():
+        root_pol.setdefault(block, tuple(entries))
+        if block[:1] == ("coin_overrides",) and len(block) >= 2:
+            root_coins.add(block[1])
+    for block, entries in (override_policies or {}).items():
+        root_pol[block] = tuple(entries)
+        if block[:1] == ("coin_overrides",) and len(block) >= 2:
+            root_coins.add(block[1])
+
+    root_layer = (root_en, root_pol, root_coins, set(), root_mode)
+    contexts = [[root_layer]]
+
+    optimize = config.get("optimize") if isinstance(config.get("optimize"), dict) else {}
+    fixed = optimize.get("fixed_runtime_overrides")
+    fixed_layer = None
+    if isinstance(fixed, dict) and fixed:
+        fixed_layer = _extract_hsl_layer(fixed, prefix="optimize.fixed_runtime_overrides")
+    enable_overrides = optimize.get("enable_overrides") or []
+    mirror_short = isinstance(enable_overrides, list) and "mirror_short_from_long" in enable_overrides
+
+    def _mirror_layer(base_layers):
+        long_key = ("bot", "long", "hsl")
+        short_key = ("bot", "short", "hsl")
+        mirrored_en = {}
+        mirrored_pol = {}
+        for layer_en, _, _, replaced_prefixes, _ in reversed(base_layers):
+            if long_key in layer_en:
+                mirrored_en[short_key] = layer_en[long_key]
+                break
+            if any(long_key[:len(p)] == p for p in replaced_prefixes):
+                break
+        for _, layer_pol, _, replaced_prefixes, _ in reversed(base_layers):
+            if long_key in layer_pol:
+                mirrored_pol[short_key] = layer_pol[long_key]
+                break
+            if any(long_key[:len(p)] == p for p in replaced_prefixes):
+                break
+        return (mirrored_en, mirrored_pol, set(), {short_key}, None)
+
+    opt_base = None
+    if fixed_layer is not None or mirror_short:
+        opt_base = [root_layer]
+        if fixed_layer is not None:
+            opt_base.append(fixed_layer)
+        if mirror_short:
+            opt_base.append(_mirror_layer(opt_base))
+        contexts.append(opt_base)
+
+    backtest = config.get("backtest") if isinstance(config.get("backtest"), dict) else {}
+    for prefix, container in (("backtest", backtest), ("backtest.suite", backtest.get("suite"))):
+        if not isinstance(container, dict):
+            continue
+        for index, scenario in enumerate(container.get("scenarios", [])):
+            if not isinstance(scenario, dict):
+                continue
+            overrides = scenario.get("overrides")
+            if not isinstance(overrides, dict) or not overrides:
+                continue
+            scen_layer = _extract_hsl_layer(overrides, prefix=f"{prefix}.scenarios[{index}].overrides")
+            contexts.append([root_layer, scen_layer])
+            if opt_base is not None:
+                contexts.append([*opt_base, scen_layer])
+
+    active_threshold_paths = set()
+    active_invalid_revised_paths = []
+    active_revised_scope_paths = set()
+    inactive_revised_null_paths = set()
+
+    for layers in contexts:
+        coins = set()
+        effective_mode = "coin"
+        for _, _, layer_coins, replaced_prefixes, layer_mode in layers:
+            if layer_mode is not None:
+                effective_mode = layer_mode
+            if ("coin_overrides",) in replaced_prefixes:
+                coins = set(layer_coins)
+            else:
+                coins |= layer_coins
+        portfolio_scope = effective_mode in {"unified", "portfolio"}
+        targets = [("bot", "hsl"), ("bot", "long", "hsl"), ("bot", "short", "hsl")]
+        for coin in sorted(coins):
+            targets.append(("coin_overrides", coin, "bot", "long", "hsl"))
+            targets.append(("coin_overrides", coin, "bot", "short", "hsl"))
+
+        for target in targets:
+            lookup_chain = [target]
+            if target[:1] == ("coin_overrides",) and len(target) > 2:
+                lookup_chain.append(target[2:])
+
+            target_active_in_revised = (
+                (target == ("bot", "hsl")) if portfolio_scope else (target != ("bot", "hsl"))
+            )
+            policy_entries = None
+            for candidate in lookup_chain:
+                for _, layer_pol, _, replaced_prefixes, _ in reversed(layers):
+                    if candidate in layer_pol:
+                        policy_entries = layer_pol[candidate]
+                        break
+                    if any(candidate[:len(p)] == p for p in replaced_prefixes):
+                        break
+                if policy_entries is not None:
+                    break
+            if revised_hsl_engine and policy_entries:
+                for authored_path, val in policy_entries:
+                    if target_active_in_revised:
+                        active_revised_scope_paths.add(authored_path)
+                    elif val is None:
+                        inactive_revised_null_paths.add(authored_path)
+
+            enabled_facts = None
+            for candidate in lookup_chain:
+                for layer_en, _, _, replaced_prefixes, _ in reversed(layers):
+                    if candidate in layer_en:
+                        enabled_facts = layer_en[candidate]
+                        break
+                    if any(candidate[:len(p)] == p for p in replaced_prefixes):
+                        break
+                if enabled_facts is not None:
+                    break
+            is_active = enabled_facts is not None and any(v is not False for v in enabled_facts)
+            if not is_active:
+                continue
+
+            if not policy_entries:
+                if revised_hsl_engine and target_active_in_revised:
+                    active_invalid_revised_paths.append(".".join((*target, "restart_after_red_policy")))
+                continue
+            for authored_path, val in policy_entries:
+                norm = val.strip().lower() if isinstance(val, str) else None
+                if legacy_default_threshold and (val is None or norm == "threshold"):
+                    active_threshold_paths.add(authored_path)
+                if revised_hsl_engine and target_active_in_revised and (
+                    val is None or norm not in {"always", "never"}
+                ):
+                    active_invalid_revised_paths.append(authored_path)
+
+    return (
+        active_threshold_paths,
+        active_invalid_revised_paths,
+        inactive_revised_null_paths - active_revised_scope_paths,
+    )
+
+
+def _is_revised_hsl_engine(config, schema_version):
+    if schema_version not in {"v8.4.0", "v8.5.0"}:
+        return False
+    live = config.get("live")
+    engine = live.get("hsl_engine") if isinstance(live, dict) else None
+    return isinstance(engine, str) and engine.strip().lower() == "revised"
+
+
 def migrate_v8_to_v9(
     source,
     *,
@@ -326,6 +565,10 @@ def migrate_v8_to_v9(
     acknowledge_metric_formula_change=False,
     _null_policy_enablement=None,
     _coin_patch=False,
+    _revised_hsl_engine=None,
+    _coin_policy_facts=None,
+    _overriding_policy_facts=None,
+    _hsl_signal_mode=None,
     best_effort=False,
     _guess_log_prefix="",
     base_config_path="",
@@ -381,7 +624,7 @@ def migrate_v8_to_v9(
         if re.search(r"(?:^|\.)bot\.(?:global|long|short)\.enabled$", path):
             raise ValueError(f"{path} is not a released-v8 field; activation is chosen and reported by migration")
     from .final_v9 import reject_v8_alias_conflicts
-    from .released_v8 import TAGGED_V8_SCHEMA_VERSIONS
+    from .released_v8 import PRE_V86_SCHEMA_VERSIONS
 
     if schema_version == "v8.0.0" and not _coin_patch:
         coin_overrides = result.get("coin_overrides")
@@ -394,7 +637,12 @@ def migrate_v8_to_v9(
             for coin, patch in coin_overrides.items():
                 _require_v8_0_inline_coin_override(patch, f"coin_overrides.{coin}")
     reject_v8_alias_conflicts(result)
-    tagged_v8 = schema_version in TAGGED_V8_SCHEMA_VERSIONS
+    pre_v86 = schema_version in PRE_V86_SCHEMA_VERSIONS
+    revised_hsl_engine = (
+        bool(_revised_hsl_engine)
+        if _revised_hsl_engine is not None
+        else _is_revised_hsl_engine(result, schema_version)
+    )
     # Default hydration cannot authorize removing an explicitly null restart
     # policy: that audit needs the original authored enablement facts.
     enablement = _hsl_enablement_facts(result)
@@ -406,7 +654,11 @@ def migrate_v8_to_v9(
         from .final_v9 import replace_retired_metrics
 
         materialize_released_v8_minimum_cost_defaults(result, changes=inferred_changes)
-        materialize_released_v8_bot_defaults(result, changes=inferred_changes)
+        materialize_released_v8_bot_defaults(
+            result,
+            changes=inferred_changes,
+            revised_hsl_engine=revised_hsl_engine,
+        )
         metric_changes = inferred_changes
         replace_retired_metrics(result, replacements=metric_replacements,
                                 acknowledge=acknowledge_metric_formula_change, changes=metric_changes,
@@ -456,18 +708,27 @@ def migrate_v8_to_v9(
     # filtering/canonicalization merges aliases. Only the tool supplies this
     # private exact-path context; no inherited leaf is added to the output.
     enablement.update(_null_policy_enablement or {})
-    # A tagged threshold controller can become active through a stored scenario,
-    # optimizer policy or referenced coin patch even when the root is dormant.
-    # Absence inherits the tagged disabled default. Invalid/conflicting facts
-    # cannot prove that removal is harmless.
-    threshold_may_halt = any(
-        value is not False for facts in enablement.values() for value in facts
+    legacy_default_threshold = pre_v86 and not revised_hsl_engine
+    active_threshold_paths, active_invalid_revised_paths, inactive_revised_null_paths = (
+        _analyze_effective_hsl_policies(
+            result,
+            extra_enablement=_null_policy_enablement,
+            extra_policies=_coin_policy_facts,
+            override_policies=_overriding_policy_facts,
+            default_signal_mode=_hsl_signal_mode,
+            legacy_default_threshold=legacy_default_threshold,
+            revised_hsl_engine=revised_hsl_engine,
+        )
     )
+    if active_invalid_revised_paths:
+        raise ValueError(
+            f"{active_invalid_revised_paths[0]} has no v9 policy equivalent; remove it explicitly"
+        )
 
-    def disabled_null_policy(path):
+    def _split_hsl_policy_path(path):
         parts = _semantic_hsl_path(path)
         if parts[-2:] != ("hsl", "restart_after_red_policy") or "bounds" in parts:
-            return False
+            return None, None
         relative = (*parts[:-1], "enabled")
         context = ()
         if relative[:2] == ("backtest", "scenarios") and relative[3:4] == ("overrides",):
@@ -476,6 +737,9 @@ def migrate_v8_to_v9(
             context, relative = relative[:5], relative[5:]
         elif relative[:2] == ("optimize", "fixed_runtime_overrides"):
             context, relative = relative[:2], relative[2:]
+        return context, relative
+
+    def _enablement_candidates(context, relative):
         candidates = [(*context, *relative)]
         if relative[:1] == ("coin_overrides",) and len(relative) > 2:
             # A coin policy inherits its side's global policy. A scenario coin
@@ -487,7 +751,13 @@ def migrate_v8_to_v9(
             candidates.extend([(*context, *side_policy), side_policy])
         elif context:
             candidates.append(relative)
-        for candidate in candidates:
+        return candidates
+
+    def disabled_null_policy(path):
+        context, relative = _split_hsl_policy_path(path)
+        if relative is None:
+            return False
+        for candidate in _enablement_candidates(context, relative):
             values = enablement.get(candidate)
             if values is not None:
                 return bool(values) and all(value is False for value in values)
@@ -512,14 +782,14 @@ def migrate_v8_to_v9(
                 continue
             value = node[key]
             current = f"{path}.{key}" if path else str(key)
-            if (best_effort or tagged_v8) and str(key).split(".")[-1] in {
+            if (best_effort or pre_v86) and str(key).split(".")[-1] in {
                 "we_excess_allowance_mode", "risk_we_excess_allowance_mode",
             }:
                 if not isinstance(value, str) or value.strip().lower() != "bounded":
                     raise ValueError(f"{current}: only retired bounded allowance mode can be removed automatically")
                 del node[key]
                 reason = "remove retired bounded-mode selector; v9 always uses bounded excess allowance"
-                if tagged_v8:
+                if pre_v86:
                     record(current, value, None, reason)
                 else:
                     from .best_effort_v9 import record_guess
@@ -538,21 +808,24 @@ def migrate_v8_to_v9(
                     raise ValueError(f"{current} targets removed v8 fields; edit selectors explicitly")
             if "restart_after_red_policy" in str(key):
                 parts = _semantic_hsl_path(current)
-                tagged_restart = (
-                    tagged_v8 and parts[-2:] == ("hsl", "restart_after_red_policy")
+                legacy_hsl_restart = (
+                    pre_v86 and not revised_hsl_engine
+                    and parts[-2:] == ("hsl", "restart_after_red_policy")
                     and "bounds" not in parts
                 )
-                if value is None and not tagged_restart and disabled_null_policy(current):
+                if value is None and not legacy_hsl_restart and (
+                    disabled_null_policy(current) or current in inactive_revised_null_paths
+                ):
                     del node[key]
                     record(current, value, None, "removed null restart field from a disabled v8 HSL policy")
                     continue
                 policy = value.strip().lower() if isinstance(value, str) else None
-                if tagged_restart and value is None:
+                if legacy_hsl_restart and value is None:
                     policy = "threshold"
-                threshold = tagged_restart and policy == "threshold"
+                threshold = legacy_hsl_restart and policy == "threshold"
                 if policy not in {"always", "never"} and not threshold:
                     raise ValueError(f"{current} has no v9 policy equivalent; remove it explicitly")
-                permanent_halt = policy == "never" or (threshold and threshold_may_halt)
+                permanent_halt = policy == "never" or (threshold and current in active_threshold_paths)
                 if permanent_halt and not acknowledge_never_removal:
                     raise ValueError(
                         f"{current}={policy} requires --acknowledge-permanent-stop-removal "
@@ -563,14 +836,14 @@ def migrate_v8_to_v9(
                     record(current, value, None,
                            "explicitly acknowledged permanent stop removal; v9 resumes after finite cooldown")
                 elif threshold:
-                    record(current, value, None, "removed dormant tagged threshold restart policy")
+                    record(current, value, None, "removed dormant legacy threshold restart policy")
                 else:
                     record(current, value, None, "removed restart policy; only finite cooldown remains")
                 del node[key]
                 continue
             if "hsl_engine" in str(key):
                 del node[key]
-                record(current, value, None, "removed legacy engine selector")
+                record(current, value, None, "removed retired HSL engine selector")
                 continue
             if "pnls_max_lookback_days" in str(key):
                 if ".bounds" in current or ".fixed_params" in current or isinstance(value, (list, dict)):
