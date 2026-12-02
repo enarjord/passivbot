@@ -257,3 +257,79 @@ def test_subset_backtest_payload_respects_sparse_active_columns():
     assert subset.bundle.meta["coins"][0]["index"] == 0
     assert "active_coin_indices" not in subset.bundle.meta
     assert "active_coin_indices" not in subset.backtest_params
+
+
+@pytest.fixture(scope="module")
+def mapping_inputs():
+    from backtest import build_backtest_payload
+    from rust_utils import verify_loaded_runtime_extension
+    from tools.gpu_parity import build_parser, fixture_inputs
+
+    verify_loaded_runtime_extension()
+    args = build_parser().parse_args(
+        ["--fixture", "trailing_martingale", "--sides", "long", "--bars", "512", "--coins", "3"]
+    )
+    config, active, markets, btc, stamps = fixture_inputs(args)
+    indices = [0, 2, 4]
+    candles = np.empty((len(stamps), 5, 4))
+    candles[:, indices] = active
+    candles[:, 1] = active[:, 1] * 2
+    candles[:, 3] = active[:, 2] * 3
+    dense = np.ascontiguousarray(candles[:, indices])
+    payload = build_backtest_payload(
+        dense, markets, config, "binance", btc, stamps,
+        metric_requests=["gross_turnover_ratio_per_day"],
+    )
+    meta = payload.bundle.meta
+    meta["active_coin_indices"] = indices
+    for coin, column in zip(meta["coins"], indices):
+        coin["index"] = column
+    sparse = pbr.HlcvsBundle(candles, btc, stamps, meta)
+    params = (payload.bot_params_list, payload.strategy_params_list, payload.exchange_params)
+    return payload.bundle, sparse, params, payload.backtest_params
+
+
+@pytest.mark.parametrize(
+    "overrides", [{}, {"active_coin_indices": None}, {"active_coin_indices": [0, 2, 4]}]
+)
+def test_sparse_bundle_replays_declared_columns(mapping_inputs, overrides):
+    dense, sparse, params, backtest = mapping_inputs
+    expected = pbr.run_backtest_bundle(dense, *params, backtest)
+    actual = pbr.run_backtest_bundle(sparse, *params, backtest | overrides)
+    assert len(expected[0]) > 0
+    np.testing.assert_equal(actual, expected)
+
+
+def test_raw_backtest_sparse_mapping_matches_dense_default(mapping_inputs):
+    dense, sparse, params, backtest = mapping_inputs
+    expected = pbr.run_backtest(dense.hlcvs, dense.btc_usd, *params, backtest)
+    mapped = pbr.run_backtest(
+        sparse.hlcvs, sparse.btc_usd, *params, backtest | {"active_coin_indices": [0, 2, 4]}
+    )
+    np.testing.assert_equal(mapped, expected)
+    # The dense default on the full cube models the old silent fallback.
+    fallback = pbr.run_backtest(sparse.hlcvs, sparse.btc_usd, *params, backtest)
+    assert not np.array_equal(fallback[0], expected[0])
+
+
+@pytest.mark.parametrize("indices", [[0, 2], [4, 2, 0]])
+def test_bundle_rejects_conflicting_column_mapping(mapping_inputs, indices):
+    _, sparse, params, backtest = mapping_inputs
+    with pytest.raises(ValueError, match="active_coin_indices.*bundle mapping"):
+        pbr.run_backtest_bundle(sparse, *params, backtest | {"active_coin_indices": indices})
+
+
+@pytest.mark.parametrize("indices, reason", [
+    ([0, 1], "length"), ([0, 1, 3], "outside"), ([0, 1, 1], "duplicate"),
+    ([0, 1, -1], "nonnegative"),
+])
+def test_raw_backtest_rejects_invalid_column_mapping(mapping_inputs, indices, reason):
+    dense, _, params, backtest = mapping_inputs
+    with pytest.raises(ValueError, match=f"active_coin_indices.*{reason}"):
+        pbr.run_backtest(dense.hlcvs, dense.btc_usd, *params, backtest | {"active_coin_indices": indices})
+
+
+def test_raw_backtest_requires_enough_dense_columns(mapping_inputs):
+    dense, _, params, backtest = mapping_inputs
+    with pytest.raises(ValueError, match="exceeds HLCV coin dimension"):
+        pbr.run_backtest(dense.hlcvs[:, :2], dense.btc_usd, *params, backtest)
