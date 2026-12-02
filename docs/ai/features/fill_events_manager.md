@@ -326,9 +326,18 @@ Exchange fetch methods propagate endpoint failures. The manager or caller may re
 quarantine, rebuild, or defer according to `../error_contract.md`; it must not attach neutral PnL
 merely because an auxiliary endpoint failed.
 
-Bitget classic and UTA, Bybit executions, Hyperliquid, and OKX propagate pagination cap exhaustion
-when another page would be required. A failed bounded traversal leaves the interval retryable
-and does not advance coverage or the refresh checkpoint.
+Bitget classic and UTA, Bybit executions, Hyperliquid, OKX, and Binance propagate pagination
+cap exhaustion when another page would be required. A failed bounded traversal leaves the
+interval retryable and does not advance coverage or the refresh checkpoint.
+
+Binance income and user-trade pages certify a window only when the page is short of its
+limit. A full page resumes at that page's maximum timestamp, including an unsorted page,
+and deduplicates rows already seen. A repeated parameter set, a cursor that does not
+advance, a full page saturated on one millisecond, or a full page from an unbounded query
+is unavailable. A positions or open-orders symbol-provider failure is unavailable. An
+exception while shutdown is requested propagates instead of returning an empty
+complete history. Unsupported market symbols still contribute no trades. None of
+these failures advance `covered_start_ms` or clear known gaps.
 
 Bitget requires a successful envelope with an explicit fill list. UTA also accepts an explicit
 null list paired with an explicit null cursor as a terminal empty page. Bounded Classic requests
