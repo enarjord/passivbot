@@ -1427,6 +1427,15 @@ def subset_backtest_payload(
     ]:
         if key in new_backtest_params and isinstance(new_backtest_params[key], list):
             new_backtest_params[key] = _select(new_backtest_params[key])
+    # Absent, None and [] mean that no inception facts are supplied.
+    inception_facts = new_backtest_params.get("inception_timestamps_ms")
+    if inception_facts:
+        if len(inception_facts) != len(coins_meta):
+            raise ValueError(
+                f"inception_timestamps_ms length ({len(inception_facts)}) does not match "
+                f"payload coin count ({len(coins_meta)})"
+            )
+        new_backtest_params["inception_timestamps_ms"] = _select(inception_facts)
     new_backtest_params.pop("active_coin_indices", None)
     hsl = new_backtest_params.get("equity_hard_stop_loss")
     if hsl is not None and hsl.get("engine") == "hsl" and hsl["mode"] == "coin":

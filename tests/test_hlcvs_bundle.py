@@ -333,3 +333,60 @@ def test_raw_backtest_requires_enough_dense_columns(mapping_inputs):
     dense, _, params, backtest = mapping_inputs
     with pytest.raises(ValueError, match="exceeds HLCV coin dimension"):
         pbr.run_backtest(dense.hlcvs[:, :2], dense.btc_usd, *params, backtest)
+
+
+@pytest.mark.parametrize("facts", ["absent", None, []])
+def test_subset_backtest_payload_preserves_unused_inception_facts(facts):
+    payload = _payload_two_coins()
+    if facts != "absent":
+        payload.backtest_params["inception_timestamps_ms"] = facts
+    subset = subset_backtest_payload(payload, coin_indices=[1])
+    if facts == "absent":
+        assert "inception_timestamps_ms" not in subset.backtest_params
+    else:
+        assert subset.backtest_params["inception_timestamps_ms"] == facts
+
+
+@pytest.mark.parametrize("facts", [[1], [1, None, 3]])
+def test_subset_backtest_payload_rejects_misaligned_inception_facts(facts):
+    payload = _payload_two_coins()
+    payload.backtest_params["inception_timestamps_ms"] = facts
+    with pytest.raises(ValueError, match="inception_timestamps_ms length"):
+        subset_backtest_payload(payload, coin_indices=[1])
+
+
+@pytest.mark.parametrize("indices", [[1, 2], [2, 0, 1]], ids=["subset", "permutation"])
+def test_subset_backtest_payload_keeps_inception_facts_with_their_coins(indices):
+    from backtest import build_backtest_payload, execute_backtest
+    from rust_utils import verify_loaded_runtime_extension
+    from tools.gpu_parity import build_parser, fixture_inputs
+
+    verify_loaded_runtime_extension()
+    args = build_parser().parse_args(
+        ["--fixture", "trailing_martingale", "--sides", "long", "--bars", "512", "--coins", "3"]
+    )
+    config, candles, markets, btc, stamps = fixture_inputs(args)
+    config["bot"]["long"]["universe"]["minimum_coin_age_days"] = 30.0
+    coins = config["backtest"]["coins"]["binance"]
+    young = int(stamps[0])
+    old = young - 365 * 86_400_000
+    facts = [young, None, old]
+    for coin, fact in zip(coins, facts):
+        markets[coin]["inception_timestamp_ms"] = fact
+    payload = build_backtest_payload(candles, markets, config, "binance", btc, stamps)
+
+    subset = subset_backtest_payload(payload, coin_indices=indices)
+
+    selected = [coins[i] for i in indices]
+    assert subset.backtest_params["coins"] == selected
+    assert subset.backtest_params["inception_timestamps_ms"] == [facts[i] for i in indices]
+    assert payload.backtest_params["inception_timestamps_ms"] == facts
+    actual = execute_backtest(subset, config)
+    # Only the coin with an old enough known inception may open positions.
+    assert {fill[2] for fill in actual[0]} == {coins[2]}
+    if indices == sorted(indices):
+        config["backtest"]["coins"]["binance"] = selected
+        direct = build_backtest_payload(
+            np.ascontiguousarray(candles[:, indices]), markets, config, "binance", btc, stamps
+        )
+        np.testing.assert_equal(actual, execute_backtest(direct, config))

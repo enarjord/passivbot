@@ -437,6 +437,7 @@ def test_dataset_subset_preserves_only_selected_coin_policies():
         "last_valid_indices",
         "warmup_minutes",
         "trade_start_indices",
+        "inception_timestamps_ms",
     ):
         params[key] *= 2
     hsl = params["equity_hard_stop_loss"]
