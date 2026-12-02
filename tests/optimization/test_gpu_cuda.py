@@ -71,6 +71,33 @@ def test_gpu_vendor_requires_an_available_device(mps, cuda, hip, vendor, device)
             gpu_device(torch)
 
 
+def test_gpu_runtime_handles_missing_torch(monkeypatch):
+    from optimization.gpu.runtime import gpu_close_sizing_vendor, gpu_vendor
+
+    monkeypatch.setitem(sys.modules, "torch", None)
+    assert gpu_vendor() == "none"
+    assert gpu_close_sizing_vendor() == "none"
+    with pytest.raises(RuntimeError, match="GPU optimization requires"):
+        gpu_device()
+
+
+@pytest.mark.parametrize("probe", ["gpu_vendor", "gpu_close_sizing_vendor", "gpu_device"])
+def test_gpu_runtime_propagates_non_import_errors(monkeypatch, probe):
+    import builtins
+    from optimization.gpu import runtime
+
+    original_import = builtins.__import__
+
+    def broken_import(name, *args, **kwargs):
+        if name == "torch":
+            raise RuntimeError("broken torch runtime")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", broken_import)
+    with pytest.raises(RuntimeError, match="broken torch runtime"):
+        getattr(runtime, probe)()
+
+
 @pytest.mark.parametrize("mps", [None, SimpleNamespace()])
 @pytest.mark.parametrize(
     "cuda,hip,expected",

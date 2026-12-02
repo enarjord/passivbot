@@ -10,7 +10,10 @@ def gpu_vendor(torch_module=None) -> str:
     """Return the runtime accelerator vendor: 'apple', 'amd', 'nvidia' or 'none'."""
 
     if torch_module is None:
-        import torch as torch_module
+        try:
+            import torch as torch_module
+        except ImportError:
+            return "none"
     mps = getattr(getattr(torch_module, "backends", None), "mps", None)
     mps_available = getattr(mps, "is_available", None)
     if mps_available is not None and mps_available():
@@ -36,8 +39,11 @@ def gpu_close_sizing_vendor() -> str:
 
 def gpu_device(torch_module=None) -> str:
     if torch_module is None:
-        import torch as torch_module
-    vendor = gpu_vendor(torch_module)
+        try:
+            import torch as torch_module
+        except ImportError:
+            torch_module = None
+    vendor = gpu_vendor(torch_module) if torch_module is not None else "none"
     if vendor == "apple":
         return "mps"
     if vendor in {"amd", "nvidia"}:
