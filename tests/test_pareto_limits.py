@@ -1,4 +1,6 @@
+import json
 import operator
+import sys
 
 import pytest
 
@@ -112,4 +114,171 @@ def test_pareto_store_cli_retains_saved_infinite_objective(
         assert (
             summary[section]["metric_status"][metric]["status"] == "positive_infinity"
         )
+    plt.close("all")
+
+
+_LIMIT_METRIC = "omega_ratio_strategy_equity"
+
+
+def _pareto_dir(tmp_path):
+    directory = tmp_path / "pareto"
+    directory.mkdir()
+    return directory
+
+
+def _write_pareto_entry(directory, filename, value):
+    payload = {
+        "optimize": {"scoring": [_LIMIT_METRIC]},
+        "metrics": {
+            "definition_version": 2,
+            "objectives": {_LIMIT_METRIC: value},
+            "constraint_violation": 0.0,
+        },
+    }
+    path = directory / filename
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def _invoke_pareto_store_cli(monkeypatch, args):
+    from pareto_store import main
+
+    monkeypatch.setattr(sys, "argv", ["pareto_store.py", *args])
+    main()
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "peak_recovery_max_days_strategy_equity 30",
+        "peak_recovery_max_days_strategy_equity<abc",
+        "peak_recovery_max_days_strategy_equity<",
+        "peak_recovery_max_days_strategy_equity<nan",
+        "peak_recovery_max_days_strategy_equity<NaN",
+        "peak_recovery_max_days_strategy_equity<inf",
+        "peak_recovery_max_days_strategy_equity<-inf",
+        "peak_recovery_max_days_strategy_equity<+inf",
+        "<30",
+        " <30",
+        ".max<1",
+        "<=30",
+    ],
+)
+def test_pareto_store_cli_rejects_invalid_limit_expression(
+    tmp_path, monkeypatch, capsys, expr
+):
+    pareto = _pareto_dir(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        _invoke_pareto_store_cli(monkeypatch, [str(pareto), "-l", expr])
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert f"Invalid limit expression '{expr}'" in captured.err
+    assert "Skipping invalid limit expression" not in captured.out
+    assert "Skipping invalid limit expression" not in captured.err
+
+
+def test_pareto_store_cli_rejects_invalid_limit_after_a_valid_one(
+    tmp_path, monkeypatch, capsys
+):
+    pareto = _pareto_dir(tmp_path)
+    invalid = f"{_LIMIT_METRIC}<nan"
+    with pytest.raises(SystemExit) as exc:
+        _invoke_pareto_store_cli(
+            monkeypatch,
+            [str(pareto), "-l", f"{_LIMIT_METRIC}<10", "-l", invalid],
+        )
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert f"Invalid limit expression '{invalid}'" in captured.err
+    assert "Found " not in captured.out
+
+
+def test_pareto_store_cli_names_first_corrupt_entry_and_exits(
+    tmp_path, monkeypatch, capsys
+):
+    pareto = _pareto_dir(tmp_path)
+    corrupt = pareto / "0000_firsthash.json"
+    corrupt.write_text("{not json", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        _invoke_pareto_store_cli(monkeypatch, [str(pareto)])
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "UnboundLocalError" not in captured.out
+    assert "UnboundLocalError" not in captured.err
+    loading = [line for line in captured.out.splitlines() if line.startswith("Error loading ")]
+    assert len(loading) == 1
+    assert loading[0].startswith(f"Error loading {corrupt}:")
+    assert "Error: failed to load 1 Pareto entry file(s)." in captured.out
+
+
+def test_pareto_store_cli_names_later_corrupt_entry_not_previous_hash(
+    tmp_path, monkeypatch, capsys
+):
+    pareto = _pareto_dir(tmp_path)
+    valid = _write_pareto_entry(pareto, "0000_firsthash.json", 1.25)
+    corrupt = pareto / "1111_secondhash.json"
+    corrupt.write_text("{not json", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        _invoke_pareto_store_cli(monkeypatch, [str(pareto)])
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "UnboundLocalError" not in captured.out
+    loading = [line for line in captured.out.splitlines() if line.startswith("Error loading ")]
+    assert len(loading) == 1
+    assert loading[0].startswith(f"Error loading {corrupt}:")
+    assert "firsthash" not in loading[0]
+    assert str(valid) not in loading[0]
+    assert "Error: failed to load 1 Pareto entry file(s)." in captured.out
+    assert "No valid Pareto points found." not in captured.out
+
+
+def test_pareto_store_cli_exits_when_limits_filter_out_every_point(
+    tmp_path, monkeypatch, capsys
+):
+    pareto = _pareto_dir(tmp_path)
+    _write_pareto_entry(pareto, "0000_kepthash.json", 1.25)
+    with pytest.raises(SystemExit) as exc:
+        _invoke_pareto_store_cli(
+            monkeypatch,
+            [str(pareto), "-l", f"{_LIMIT_METRIC}<0"],
+        )
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "No valid Pareto points found." in captured.out
+    assert "Error loading" not in captured.out
+    assert "Skipping invalid limit expression" not in captured.out
+
+
+def test_pareto_store_cli_exits_when_directory_has_no_entries(
+    tmp_path, monkeypatch, capsys
+):
+    pareto = _pareto_dir(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        _invoke_pareto_store_cli(monkeypatch, [str(pareto)])
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "No valid Pareto points found." in captured.out
+    assert "Error loading" not in captured.out
+
+
+def test_pareto_store_cli_accepts_finite_limit_and_ranks_remaining_point(
+    tmp_path, monkeypatch, capsys
+):
+    import matplotlib.pyplot as plt
+
+    pareto = _pareto_dir(tmp_path)
+    _write_pareto_entry(pareto, "0000_kepthash.json", 1.25)
+    monkeypatch.setattr(plt, "show", lambda *args, **kwargs: None)
+    _invoke_pareto_store_cli(
+        monkeypatch,
+        [str(pareto), "--json", "-l", f"{_LIMIT_METRIC}>0"],
+    )
+    captured = capsys.readouterr()
+    assert "Error loading" not in captured.out
+    assert "Skipping invalid limit expression" not in captured.out
+    assert "No valid Pareto points found." not in captured.out
+    assert "Found 1 Pareto members." in captured.out
+    summary = json.loads(captured.out[captured.out.index("{\n") :])
+    assert summary["n_members"] == 1
+    assert summary["closest"][_LIMIT_METRIC] == pytest.approx(1.25)
     plt.close("all")
