@@ -246,6 +246,26 @@ def shader_vendor(cupy_module=None) -> str:
     return "cuda"
 
 
+def _shader_compile_options(source: str, vendor: str) -> tuple[str, ...]:
+    if vendor != "hip":
+        return ("--std=c++17", "--fmad=false")
+    # hipRTC rejects NVRTC's --fmad=false. Pin contraction separately from
+    # optimization so the CUDA/Metal arithmetic contract remains unchanged.
+    options = ("--std=c++17", "-ffp-contract=off", "-fno-unroll-loops")
+    native = re.search(r"^#define\s+PASSIVBOT_HSL_FACTUAL_ONLY\s+1\s*$", source, re.M)
+    temporal = re.search(
+        r"^#define\s+PASSIVBOT_(?:EMA|TM)_MULTICOIN_CHUNKED\s+1\s*$", source, re.M,
+    )
+    if native and not temporal:
+        # gfx1030: hipRTC's higher optimization levels miscompile whole-range
+        # native replay with private side state (illegal access on its first
+        # launch). Disabling unrolling alone is insufficient; -O1 fixes the
+        # same upstream v9 shader, buffers and launch. Temporal replay uses a
+        # different state layout and retains its existing optimization policy.
+        options += ("-O1",)
+    return options
+
+
 class CudaShaderLibrary:
     def __init__(self, source: str, *, coin_capacity: int | None = None):
         import cupy
@@ -275,15 +295,7 @@ class CudaShaderLibrary:
                 f"#define PB_REPLAY_LANES {self._replay_lanes}\n" + _hipify(code)
                 if self._vendor == "hip" else code
             ),
-            options=(
-                # hipRTC rejects NVRTC's --fmad=false; clang's FP contraction
-                # default would still change rounding, so pin it explicitly.
-                # AMD's loop unroller miscompiles the fused replay kernel at
-                # -O2/-O3 (null-pointer GPU fault), so keep unrolling off.
-                ("--std=c++17", "-ffp-contract=off", "-fno-unroll-loops")
-                if self._vendor == "hip"
-                else ("--std=c++17", "--fmad=false")
-            ),
+            options=_shader_compile_options(source, self._vendor),
         )
         self._module.compile()
 

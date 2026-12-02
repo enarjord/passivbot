@@ -7,15 +7,6 @@ import pytest
 
 
 
-# HIP: unchunked native replay raises hipErrorIllegalAddress on ROCm. It reproduces on
-# upstream v9 (e16a62ae6) without any patch from this branch, so the two adaptive
-# boundary tests stay skipped on HIP until the upstream kernel is fixed. The zero-work
-# test does not touch the unchunked path and runs on HIP.
-HIP_UNCHUNKED_REPLAY_UPSTREAM = pytest.mark.skipif(
-    bool(getattr(getattr(__import__("torch", fromlist=["version"]), "version", None), "hip", None)),
-    reason="upstream ROCm hipErrorIllegalAddress in unchunked replay (reproduces on v9 e16a62ae6)",
-)
-
 @pytest.fixture
 def cuda_runtime(monkeypatch):
     torch = pytest.importorskip("torch")
@@ -35,7 +26,6 @@ def cuda_runtime(monkeypatch):
 
 @pytest.mark.parametrize("strategy", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("sides", [("long",), ("short",), ("long", "short")])
-@HIP_UNCHUNKED_REPLAY_UPSTREAM
 def test_adaptive_boundaries_preserve_every_output_and_cache_reset(
     cuda_runtime, monkeypatch, strategy, sides,
 ):
@@ -80,7 +70,6 @@ def test_zero_work_candidate_finalizes_once_in_adaptive_native_replay(cuda_runti
 
 
 @pytest.mark.parametrize("strategy", ["ema_anchor", "trailing_martingale"])
-@HIP_UNCHUNKED_REPLAY_UPSTREAM
 def test_adaptive_disabled_hsl_preserves_unequal_candidate_endpoints(
     cuda_runtime, monkeypatch, strategy,
 ):
@@ -108,7 +97,6 @@ def test_adaptive_disabled_hsl_preserves_unequal_candidate_endpoints(
 
 
 @pytest.mark.parametrize("strategy", ["ema_anchor", "trailing_martingale"])
-@HIP_UNCHUNKED_REPLAY_UPSTREAM
 def test_cuda_max_warmup_transition_matches_unchunked_replay(cuda_runtime, monkeypatch, strategy):
     from optimization.gpu import mps_kernel
     from optimization.gpu.autotune import ReplayDurationController

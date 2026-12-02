@@ -207,3 +207,17 @@ def test_gfx1030_max_production_admission_uses_packed_replay():
         outputs.append(results)
     assert outputs[0] == outputs[1]
     assert len({str(row) for row in outputs[1]}) > 1
+
+
+@pytest.mark.parametrize("strategy", ["EMA", "TM"])
+@pytest.mark.parametrize("native,temporal", [(False, False), (True, False), (True, True)])
+def test_hip_whole_native_replay_uses_safe_optimizer_level(strategy, native, temporal):
+    source = (f"#define PASSIVBOT_HSL_FACTUAL_ONLY {int(native)}\n"
+              f"#define PASSIVBOT_{strategy}_MULTICOIN_CHUNKED {int(temporal)}\n")
+    options = cuda_kernel._shader_compile_options(source, "hip")
+    assert ("-O1" in options) == (native and not temporal)
+    assert "-ffp-contract=off" in options
+    assert "-fno-unroll-loops" in options
+    assert cuda_kernel._shader_compile_options(source, "cuda") == (
+        "--std=c++17", "--fmad=false",
+    )
