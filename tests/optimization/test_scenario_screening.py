@@ -130,12 +130,14 @@ def test_normalized_farthest_indices_handles_constant_columns_without_division_w
     assert chosen == [0, 1, 2]
     assert not any(issubclass(item.category, RuntimeWarning) for item in caught)
 
-    # A span of exactly 1e-12 uses the constant-column divisor.
-    near_constant = np.array([[0.0, 3.0], [1.0e-12, 3.0], [5.0e-13, 3.0]])
+    # A span of exactly 1e-12 uses the constant-column divisor (not full [0, 1] rescaling).
+    # With a competing second objective, dividing by 1.0 selects [0, 2], whereas rescaling
+    # the 1e-12 column to [0, 1] would give it full weight and select [1, 0].
+    near_constant = np.array([[1.0e-12, 0.0], [0.0, 0.5], [1.0e-12, 1.0]])
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         near_chosen = normalized_farthest_indices(near_constant, 2)
-    assert near_chosen == [0, 1]
+    assert near_chosen == [0, 2]
     assert not any(issubclass(item.category, RuntimeWarning) for item in caught)
 
     constant = np.full((3, 2), 4.0)
