@@ -7716,6 +7716,9 @@ def _gateio_reducing_order_id(trade: Dict[str, object]) -> Optional[str]:
     """Return the finished-order id for a reducing trade, else None.
 
     An empty string means the trade reduces a position but names no order.
+    Gate.io ``close_size`` is negative when closing a long and positive when
+    closing a short. Either nonzero value is reducing. Raw trade rows have no
+    ``is_reduce_only``.
     """
     info = _gateio_trade_info(trade)
     close_size = _fill_float(info.get("close_size", 0))
@@ -7725,7 +7728,7 @@ def _gateio_reducing_order_id(trade: Dict[str, object]) -> Optional[str]:
         or info.get("reduce_only")
         or info.get("reduceOnly")
     )
-    if not (close_size > 0 or reduce_only):
+    if not (abs(close_size) > 0 or reduce_only):
         return None
     return str(trade.get("order") or info.get("order_id") or "")
 
@@ -8102,8 +8105,10 @@ class GateioFetcher(BaseFetcher):
             if trade_id and client_order_id:
                 detail_cache[trade_id] = (client_order_id, pb_type)
 
-        # Determine position side
+        # Determine position side. Nonzero close_size covers both signs:
+        # Gate.io reports a long close as negative and a short close as positive.
         close_size = _fill_float(info.get("close_size", 0))
+        is_reducing_close = abs(close_size) > 0
         is_reduce_only = bool(
             order.get("reduceOnly", False)
             or order_info.get("is_reduce_only", False)
@@ -8112,9 +8117,9 @@ class GateioFetcher(BaseFetcher):
             or info.get("reduceOnly", False)
             or trade.get("reduceOnly", False)
         )
-        is_close = close_size > 0 or is_reduce_only or abs(order_pnl) > 0
+        is_close = is_reducing_close or is_reduce_only or abs(order_pnl) > 0
         position_side = self._determine_position_side(side, is_close)
-        requires_finished_pnl = close_size > 0 or is_reduce_only
+        requires_finished_pnl = is_reducing_close or is_reduce_only
 
         event = {
             "id": trade_id,

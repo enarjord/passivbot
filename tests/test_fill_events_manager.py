@@ -8969,6 +8969,139 @@ async def test_gateio_reducing_order_rate_limit_still_sleeps(monkeypatch):
     sleep.assert_awaited_once_with(1.0)
 
 
+class _RawGateioTradesAPI:
+    """Return my_trades_timerange rows unchanged.
+
+    ``_FakeGateioAPI`` rewrites CCXT-like trades and can hide Gate.io's signed
+    ``size`` / ``close_size`` strings.
+    """
+
+    def __init__(
+        self,
+        raw_batches: List[List[Dict[str, Any]]],
+        orders_batches: List[List[Dict[str, Any]]],
+    ) -> None:
+        self._raw_batches = list(raw_batches)
+        self._orders_batches = list(orders_batches)
+
+    async def private_futures_get_settle_my_trades_timerange(
+        self, params: Dict[str, Any] = None
+    ):
+        if not self._raw_batches:
+            return []
+        return self._raw_batches.pop(0)
+
+    async def fetch_closed_orders(self, params: Dict[str, Any] = None):
+        if not self._orders_batches:
+            return []
+        return self._orders_batches.pop(0)
+
+
+def _gateio_raw_close_row(
+    *,
+    size: str,
+    close_size: str,
+    trade_id: str = "trade-close",
+    order_id: str = "close-order",
+    create_time: float = 1_700_000_000.0,
+) -> Dict[str, Any]:
+    """Raw Gate.io my_trades_timerange row. No ``is_reduce_only`` field."""
+    return {
+        "trade_id": trade_id,
+        "order_id": order_id,
+        "create_time": create_time,
+        "contract": "BTC_USDT",
+        "size": size,
+        "close_size": close_size,
+        "price": "50000",
+        "fee": "0.01",
+        "text": "",
+        "role": "taker",
+    }
+
+
+@pytest.mark.parametrize(
+    ("size", "close_size", "order_id"),
+    [
+        ("-1", "-1", "close-long"),
+        ("1", "1", "close-short"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_gateio_raw_signed_close_size_missing_order_is_unavailable(
+    size, close_size, order_id
+):
+    now_ms = 1_700_000_000_000
+    raw = _gateio_raw_close_row(
+        size=size,
+        close_size=close_size,
+        order_id=order_id,
+        create_time=now_ms / 1000,
+    )
+    assert "is_reduce_only" not in raw
+    api = _RawGateioTradesAPI([[raw]], [[]])
+    fetcher = GateioFetcher(api, trade_limit=100)
+
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="empty page") as captured:
+        await fetcher.fetch(since_ms=now_ms - 1_000, until_ms=now_ms, detail_cache={})
+
+    assert captured.value.surface == "fills"
+    assert order_id in str(captured.value)
+
+
+@pytest.mark.parametrize(
+    ("size", "close_size", "position_side"),
+    [
+        ("-1", "-1", "long"),
+        ("1", "1", "short"),
+    ],
+)
+def test_gateio_raw_signed_close_size_missing_order_is_pending(
+    size, close_size, position_side
+):
+    raw = _gateio_raw_close_row(size=size, close_size=close_size)
+    assert "is_reduce_only" not in raw
+    fetcher = GateioFetcher(None)
+    trade = fetcher._normalize_raw_trade(raw)
+    events = fetcher._merge_trades_with_orders([trade], {}, {})
+
+    assert len(events) == 1
+    _assert_gateio_pending(events[0])
+    assert events[0]["position_side"] == position_side
+    assert events[0]["qty"] == pytest.approx(1.0)
+    assert events[0]["side"] == ("sell" if position_side == "long" else "buy")
+
+
+@pytest.mark.parametrize(
+    ("size", "close_size", "position_side", "pnl", "expected_pnl"),
+    [
+        ("-1", "-1", "long", "0", 0.0),
+        ("1", "1", "short", "0", 0.0),
+        ("-1", "-1", "long", "12.5", 12.5),
+        ("1", "1", "short", "4.5", 4.5),
+    ],
+)
+def test_gateio_raw_signed_close_size_explicit_pnl_stays_authoritative(
+    size, close_size, position_side, pnl, expected_pnl
+):
+    raw = _gateio_raw_close_row(size=size, close_size=close_size)
+    assert "is_reduce_only" not in raw
+    # Leave the finished order unmarked. reduce-only would hide a close_size sign bug.
+    order = _gateio_order_with_raw_pnl("close-order", pnl, reduce_only=False)
+    fetcher = GateioFetcher(None)
+    trade = fetcher._normalize_raw_trade(raw)
+    events = fetcher._merge_trades_with_orders([trade], {"close-order": order}, {})
+
+    assert len(events) == 1
+    event = events[0]
+    assert event["position_side"] == position_side
+    assert event["pnl"] == pytest.approx(expected_pnl)
+    assert event["pnl_status"] == "complete"
+    assert event["pnl_source"] == "authoritative"
+    if expected_pnl == 0.0:
+        _assert_gateio_authoritative_zero(event)
+
+
 # ---------------------------------------------------------------------------
 # compute_psize_pprice tests
 # ---------------------------------------------------------------------------
