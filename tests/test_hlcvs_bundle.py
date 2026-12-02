@@ -355,6 +355,26 @@ def test_subset_backtest_payload_rejects_misaligned_inception_facts(facts):
         subset_backtest_payload(payload, coin_indices=[1])
 
 
+@pytest.mark.parametrize("facts", [{0: 100, 1: 200}, "ab", b"ab", 123])
+def test_subset_backtest_payload_rejects_invalid_inception_fact_types(facts):
+    payload = _payload_two_coins()
+    payload.backtest_params["inception_timestamps_ms"] = facts
+    with pytest.raises(TypeError, match="inception_timestamps_ms must be a sequence"):
+        subset_backtest_payload(payload, coin_indices=[1, 0])
+
+
+def test_subset_backtest_payload_handles_numpy_object_array_inception_facts():
+    payload = _payload_two_coins()
+    payload.backtest_params["inception_timestamps_ms"] = np.array([100, None], dtype=object)
+    subset = subset_backtest_payload(payload, coin_indices=[1, 0])
+    assert subset.backtest_params["inception_timestamps_ms"] == [None, 100]
+
+    payload_2d = _payload_two_coins()
+    payload_2d.backtest_params["inception_timestamps_ms"] = np.array([[100, 200]], dtype=object)
+    with pytest.raises(ValueError, match="must be 1D"):
+        subset_backtest_payload(payload_2d, coin_indices=[1])
+
+
 @pytest.mark.parametrize("indices", [[1, 2], [2, 0, 1]], ids=["subset", "permutation"])
 def test_subset_backtest_payload_keeps_inception_facts_with_their_coins(indices):
     from backtest import build_backtest_payload, execute_backtest
