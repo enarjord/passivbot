@@ -7682,13 +7682,63 @@ class WeexFetcher(BaseFetcher):
             )
 
 
+def _gateio_explicit_finite_pnl(value: object) -> Optional[float]:
+    """Return a Gate.io finished-order pnl when the payload states a finite amount.
+
+    Explicit zero is authoritative. Missing, blank, boolean, malformed, and
+    non-finite values are not.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = float(text)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    elif isinstance(value, (int, float)):
+        parsed = float(value)
+    else:
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
+
+
+def _gateio_trade_info(trade: Dict[str, object]) -> Dict[str, object]:
+    info = trade.get("info")
+    return info if isinstance(info, dict) else {}
+
+
+def _gateio_reducing_order_id(trade: Dict[str, object]) -> Optional[str]:
+    """Return the finished-order id for a reducing trade, else None.
+
+    An empty string means the trade reduces a position but names no order.
+    """
+    info = _gateio_trade_info(trade)
+    close_size = _fill_float(info.get("close_size", 0))
+    reduce_only = bool(
+        trade.get("reduceOnly")
+        or info.get("is_reduce_only")
+        or info.get("reduce_only")
+        or info.get("reduceOnly")
+    )
+    if not (close_size > 0 or reduce_only):
+        return None
+    return str(trade.get("order") or info.get("order_id") or "")
+
+
 class GateioFetcher(BaseFetcher):
     """Fetches fill events for Gate.io using trades + order PnL.
 
     Uses the my_trades_timerange endpoint for fill-level data (fees, exact prices)
     since the standard my_trades endpoint has a 7-day hard limit. Uses
     fetch_closed_orders for PnL. Distributes order-level PnL proportionally
-    across fills when an order has multiple trades.
+    across fills when an order has multiple trades. A reducing fill stays pending
+    unless its finished order states an explicit finite pnl, including zero. An
+    incomplete closed-order scan that still misses a reducing order is unavailable.
     """
 
     def __init__(
@@ -7721,15 +7771,21 @@ class GateioFetcher(BaseFetcher):
             logger.debug("GateioFetcher.fetch: no trades found")
             return []
 
-        # Step 2: Collect unique order IDs
+        # Step 2: Collect unique order IDs. Only reducing orders must be present
+        # before this scan can certify PnL; entry orders may be absent.
         order_ids: set[str] = set()
+        reducing_order_ids: set[str] = set()
         for t in trades:
-            oid = str(t.get("order") or t.get("info", {}).get("order_id") or "")
+            info = _gateio_trade_info(t)
+            oid = str(t.get("order") or info.get("order_id") or "")
             if oid:
                 order_ids.add(oid)
+            reducing_id = _gateio_reducing_order_id(t)
+            if reducing_id:
+                reducing_order_ids.add(reducing_id)
 
         # Step 3: Fetch closed orders for PnL
-        orders_by_id = await self._fetch_orders_for_pnl(order_ids)
+        orders_by_id = await self._fetch_orders_for_pnl(order_ids, reducing_order_ids)
 
         # Step 4: Merge trades with order PnL
         events = self._merge_trades_with_orders(trades, orders_by_id, detail_cache)
@@ -7893,12 +7949,22 @@ class GateioFetcher(BaseFetcher):
             "info": raw,  # Keep raw data for _normalize_trade to access
         }
 
-    async def _fetch_orders_for_pnl(self, order_ids: set[str]) -> Dict[str, Dict[str, object]]:
-        """Fetch closed orders to get PnL data."""
+    async def _fetch_orders_for_pnl(
+        self,
+        order_ids: set[str],
+        reducing_order_ids: Optional[set[str]] = None,
+    ) -> Dict[str, Dict[str, object]]:
+        """Fetch closed orders to get PnL data.
+
+        ``order_ids`` stops the scan once every requested order is present.
+        ``reducing_order_ids`` must be found before an empty page, a short page,
+        or the pagination cap can return. A partial map is not complete history.
+        """
         orders_by_id: Dict[str, Dict[str, object]] = {}
         max_fetches = 400
         fetch_count = 0
         params: Dict[str, object] = {"status": "finished", "limit": 100, "offset": 0}
+        stop_reason = f"hit the pagination cap ({max_fetches})"
 
         while fetch_count < max_fetches:
             fetch_count += 1
@@ -7913,6 +7979,7 @@ class GateioFetcher(BaseFetcher):
                 continue
 
             if not batch:
+                stop_reason = "ended on an empty page"
                 break
 
             for order in batch:
@@ -7922,12 +7989,26 @@ class GateioFetcher(BaseFetcher):
 
             # Check if we've collected all needed orders
             if order_ids and order_ids.issubset(orders_by_id.keys()):
+                stop_reason = ""
                 break
 
             if len(batch) < 100:
+                stop_reason = "ended on a short page"
                 break
 
             params["offset"] = int(params.get("offset", 0)) + 100
+
+        missing = sorted(
+            oid for oid in (reducing_order_ids or ()) if oid not in orders_by_id
+        )
+        if missing:
+            sample = ",".join(oid[:64] for oid in missing[:3])
+            raise AuthoritativeSurfaceUnavailable(
+                "fills",
+                "GateioFetcher._fetch_orders_for_pnl: finished-order scan "
+                f"{stop_reason or 'stopped before every reducing order was found'} "
+                f"left {len(missing)} reducing order(s) without PnL (sample={sample})",
+            )
 
         return orders_by_id
 
@@ -7948,15 +8029,29 @@ class GateioFetcher(BaseFetcher):
         for order_id, order_trades in trades_by_order.items():
             order = orders_by_id.get(order_id, {})
             order_info = order.get("info", {}) if order else {}
+            if not isinstance(order_info, dict):
+                order_info = {}
 
-            # Get order-level PnL
-            order_pnl = float(order_info.get("pnl") or 0.0)
+            # Explicit finite pnl, including zero, is the only authoritative value.
+            explicit_pnl = (
+                _gateio_explicit_finite_pnl(order_info.get("pnl"))
+                if "pnl" in order_info
+                else None
+            )
+            order_pnl = explicit_pnl if explicit_pnl is not None else 0.0
 
             # Calculate total qty for proportional distribution
             total_qty = sum(abs(float(t.get("amount", 0))) for t in order_trades)
 
             for t in order_trades:
-                event = self._normalize_trade(t, order, order_pnl, total_qty, detail_cache)
+                event = self._normalize_trade(
+                    t,
+                    order,
+                    order_pnl,
+                    total_qty,
+                    detail_cache,
+                    pnl_authoritative=explicit_pnl is not None,
+                )
                 events.append(event)
 
         return events
@@ -7968,10 +8063,14 @@ class GateioFetcher(BaseFetcher):
         order_pnl: float,
         total_qty: float,
         detail_cache: Dict[str, Tuple[str, str]],
+        *,
+        pnl_authoritative: bool,
     ) -> Dict[str, object]:
         """Normalize a trade to the canonical fill event format."""
         info = trade.get("info", {}) or {}
         order_info = order.get("info", {}) if order else {}
+        if not isinstance(order_info, dict):
+            order_info = {}
 
         trade_id = str(trade.get("id") or info.get("trade_id") or "")
         order_id = str(trade.get("order") or info.get("order_id") or "")
@@ -8005,11 +8104,19 @@ class GateioFetcher(BaseFetcher):
 
         # Determine position side
         close_size = _fill_float(info.get("close_size", 0))
-        is_reduce_only = order.get("reduceOnly", False) or order_info.get("is_reduce_only", False)
+        is_reduce_only = bool(
+            order.get("reduceOnly", False)
+            or order_info.get("is_reduce_only", False)
+            or info.get("is_reduce_only", False)
+            or info.get("reduce_only", False)
+            or info.get("reduceOnly", False)
+            or trade.get("reduceOnly", False)
+        )
         is_close = close_size > 0 or is_reduce_only or abs(order_pnl) > 0
         position_side = self._determine_position_side(side, is_close)
+        requires_finished_pnl = close_size > 0 or is_reduce_only
 
-        return {
+        event = {
             "id": trade_id,
             "order_id": order_id,
             "timestamp": timestamp,
@@ -8026,6 +8133,12 @@ class GateioFetcher(BaseFetcher):
             "c_mult": c_mult,
             "raw": [{"source": "my_trades_timerange", "data": dict(trade)}],
         }
+        if requires_finished_pnl:
+            event["pnl_status"] = "complete" if pnl_authoritative else "pending"
+            event["pnl_source"] = (
+                PNL_SOURCE_AUTHORITATIVE if pnl_authoritative else PNL_SOURCE_PENDING
+            )
+        return event
 
     @staticmethod
     def _determine_position_side(side: str, is_close: bool) -> str:

@@ -220,7 +220,7 @@ logs, runtime windows, and immutable manifests.
 | Hyperliquid | fill events | embedded |
 | OKX | `fills` / `fills-history` | gross `fillPnl` on each fill |
 | KuCoin | trades + positions history | positions history |
-| Gate.io | `fetch_my_trades` | embedded |
+| Gate.io | `fetch_my_trades` | finished-order pnl |
 | Lighter | account-wide perpetual trades with cursor pagination | account-side PnL and raw pre-fill position evidence |
 | WEEX | `fetch_my_trades` in seven-day windows | embedded `realizedPnl` |
 
@@ -237,6 +237,11 @@ logs, runtime windows, and immutable manifests.
    position history within fixed inclusive windows. OKX exhausts the bill cursor
    across the inclusive start and requires finite gross PnL on reductions. The OKX
    rate-limit retry budget resets after each successful page.
+   Gate.io certifies reducing-fill PnL only from an explicit finite finished-order
+   `pnl`, including zero. A reducing fill (`close_size > 0` or reduce-only) whose
+   finished order is still missing after an empty page, a short page, or the
+   closed-order pagination cap is unavailable. A matched order with missing, blank,
+   malformed, or non-finite `pnl` stays pending and is not authoritative zero.
    Existing coverage certificates from before these checks require a fresh lookback.
 3. Historical retention limits can make old PnL records unavailable.
 4. WEEX trade-detail queries are limited to 100 rows and seven days per request,

@@ -8139,20 +8139,22 @@ class _FakeGateioAPI:
             # Convert symbol to contract format (BTC/USDT:USDT -> BTC_USDT)
             symbol = t.get("symbol", "")
             contract = symbol.replace("/", "_").replace(":USDT", "") if symbol else ""
-            raw_trades.append(
-                {
-                    "trade_id": t.get("id") or info.get("trade_id"),
-                    "order_id": t.get("order") or info.get("order_id"),
-                    "create_time": str(ts_s),
-                    "contract": contract,
-                    "size": size,
-                    "price": float(t.get("price") or info.get("price") or 0),
-                    "fee": float(t.get("fee", {}).get("cost", 0)) if t.get("fee") else 0,
-                    "text": info.get("text", ""),
-                    "close_size": float(info.get("close_size", 0)),
-                    "role": "maker",
-                }
-            )
+            raw_trade = {
+                "trade_id": t.get("id") or info.get("trade_id"),
+                "order_id": t.get("order") or info.get("order_id"),
+                "create_time": str(ts_s),
+                "contract": contract,
+                "size": size,
+                "price": float(t.get("price") or info.get("price") or 0),
+                "fee": float(t.get("fee", {}).get("cost", 0)) if t.get("fee") else 0,
+                "text": info.get("text", ""),
+                "close_size": float(info.get("close_size", 0)),
+                "role": "maker",
+            }
+            reduce_only = info.get("is_reduce_only", t.get("reduceOnly", False))
+            if reduce_only:
+                raw_trade["is_reduce_only"] = reduce_only
+            raw_trades.append(raw_trade)
         return raw_trades
 
     async def fetch_closed_orders(self, params: Dict[str, Any] = None):
@@ -8349,13 +8351,15 @@ async def test_gateio_fetcher_merges_trades_with_orders(monkeypatch):
 
     assert len(events) == 2
 
-    # Check entry trade
+    # Check entry trade. Missing finished-order pnl must not mark an entry pending.
     entry = events[0]
     assert entry["id"] == "trade-1"
     assert entry["pnl"] == pytest.approx(0.0)
     assert entry["fees"]["cost"] == pytest.approx(0.01)
     assert entry["client_order_id"] == "entry_initial_normal_long"
     assert entry["position_side"] == "long"
+    assert "pnl_status" not in entry
+    assert "pnl_source" not in entry
 
     # Check close trade
     close = events[1]
@@ -8363,6 +8367,8 @@ async def test_gateio_fetcher_merges_trades_with_orders(monkeypatch):
     assert close["pnl"] == pytest.approx(10.5)
     assert close["fees"]["cost"] == pytest.approx(0.01)
     assert close["position_side"] == "long"  # Closing a long position
+    assert close["pnl_status"] == "complete"
+    assert close["pnl_source"] == "authoritative"
 
 
 @pytest.mark.asyncio
@@ -8414,10 +8420,12 @@ async def test_gateio_fetcher_distributes_pnl_proportionally(monkeypatch):
 
     assert len(events) == 2
 
-    # PnL should be distributed 30/70
+    # PnL should be distributed 30/70 and stay authoritative on every child fill.
     pnls = {ev["id"]: ev["pnl"] for ev in events}
     assert pnls["trade-1"] == pytest.approx(30.0)  # 30%
     assert pnls["trade-2"] == pytest.approx(70.0)  # 70%
+    assert {ev["pnl_status"] for ev in events} == {"complete"}
+    assert {ev["pnl_source"] for ev in events} == {"authoritative"}
 
 
 @pytest.mark.asyncio
@@ -8607,6 +8615,358 @@ async def test_gateio_fetcher_position_side_inference(monkeypatch):
     assert events_by_id["close-long"]["position_side"] == "long"
     assert events_by_id["entry-short"]["position_side"] == "short"
     assert events_by_id["close-short"]["position_side"] == "short"
+
+
+def _gateio_order_with_raw_pnl(
+    order_id: str,
+    pnl: Any,
+    *,
+    include_pnl: bool = True,
+    reduce_only: bool = False,
+) -> Dict[str, Any]:
+    info: Dict[str, Any] = {"id": order_id, "text": "", "is_reduce_only": reduce_only}
+    if include_pnl:
+        info["pnl"] = pnl
+    return {
+        "id": order_id,
+        "symbol": "BTC/USDT:USDT",
+        "side": "sell",
+        "amount": 1.0,
+        "timestamp": 1,
+        "clientOrderId": "",
+        "reduceOnly": reduce_only,
+        "info": info,
+    }
+
+
+def _assert_gateio_pending(event: Dict[str, Any]) -> None:
+    assert event["pnl"] == pytest.approx(0.0)
+    assert event["pnl_status"] == "pending"
+    assert event["pnl_source"] == "pending"
+    parsed = FillEvent.from_dict(event)
+    assert parsed.pnl == pytest.approx(0.0)
+    assert parsed.pnl_status == "pending"
+    assert parsed.pnl_source == "pending"
+    assert parsed.pnl_pending
+
+
+def _assert_gateio_authoritative_zero(event: Dict[str, Any]) -> None:
+    assert event["pnl"] == pytest.approx(0.0)
+    assert event["pnl_status"] == "complete"
+    assert event["pnl_source"] == "authoritative"
+    parsed = FillEvent.from_dict(event)
+    assert parsed.pnl == pytest.approx(0.0)
+    assert parsed.pnl_status == "complete"
+    assert parsed.pnl_source == "authoritative"
+    assert not parsed.pnl_pending
+
+
+def test_gateio_missing_closed_order_close_is_pending():
+    trade = _make_gateio_trade(
+        trade_id="close-1",
+        order_id="order-missing",
+        ts=1_700_000_000_000,
+        side="sell",
+        close_size=1.0,
+    )
+    events = GateioFetcher(None)._merge_trades_with_orders([trade], {}, {})
+
+    assert len(events) == 1
+    _assert_gateio_pending(events[0])
+    assert events[0]["position_side"] == "long"
+
+
+def test_gateio_reduce_only_trade_without_order_is_pending():
+    trade = _make_gateio_trade(
+        trade_id="close-1",
+        order_id="order-missing",
+        ts=1_700_000_000_000,
+        side="buy",
+        close_size=0.0,
+    )
+    trade["info"]["is_reduce_only"] = True
+    events = GateioFetcher(None)._merge_trades_with_orders([trade], {}, {})
+
+    assert len(events) == 1
+    _assert_gateio_pending(events[0])
+    assert events[0]["position_side"] == "short"
+
+
+def test_gateio_missing_order_pnl_is_distributed_as_pending():
+    trades = [
+        _make_gateio_trade(
+            trade_id="close-30",
+            order_id="order-1",
+            ts=1_700_000_000_000,
+            side="sell",
+            amount=30.0,
+            close_size=30.0,
+        ),
+        _make_gateio_trade(
+            trade_id="close-70",
+            order_id="order-1",
+            ts=1_700_000_000_100,
+            side="sell",
+            amount=70.0,
+            close_size=70.0,
+        ),
+    ]
+    events = GateioFetcher(None)._merge_trades_with_orders(trades, {}, {})
+
+    assert len(events) == 2
+    assert {event["pnl"] for event in events} == {0.0}
+    assert {event["pnl_status"] for event in events} == {"pending"}
+    assert {event["pnl_source"] for event in events} == {"pending"}
+
+
+@pytest.mark.parametrize(
+    "pnl",
+    [None, "", " ", "nan", "inf", "-inf", float("nan"), float("inf"), "not-a-number", True],
+)
+def test_gateio_close_without_explicit_finite_pnl_is_pending(pnl):
+    trade = _make_gateio_trade(
+        trade_id="close-1",
+        order_id="order-1",
+        ts=1_700_000_000_000,
+        side="sell",
+        close_size=2.0,
+    )
+    order = _gateio_order_with_raw_pnl("order-1", pnl, reduce_only=True)
+    events = GateioFetcher(None)._merge_trades_with_orders([trade], {"order-1": order}, {})
+
+    assert len(events) == 1
+    _assert_gateio_pending(events[0])
+
+
+def test_gateio_close_without_pnl_key_is_pending():
+    trade = _make_gateio_trade(
+        trade_id="close-1",
+        order_id="order-1",
+        ts=1_700_000_000_000,
+        side="sell",
+        close_size=1.0,
+    )
+    order = _gateio_order_with_raw_pnl("order-1", None, include_pnl=False, reduce_only=True)
+    events = GateioFetcher(None)._merge_trades_with_orders([trade], {"order-1": order}, {})
+
+    _assert_gateio_pending(events[0])
+
+
+@pytest.mark.parametrize("pnl", ["0", "0.0", 0, 0.0])
+def test_gateio_explicit_zero_close_pnl_stays_authoritative(pnl):
+    trade = _make_gateio_trade(
+        trade_id="close-1",
+        order_id="order-1",
+        ts=1_700_000_000_000,
+        side="sell",
+        close_size=1.0,
+    )
+    order = _gateio_order_with_raw_pnl("order-1", pnl, reduce_only=True)
+    events = GateioFetcher(None)._merge_trades_with_orders([trade], {"order-1": order}, {})
+
+    _assert_gateio_authoritative_zero(events[0])
+
+
+def test_gateio_entry_without_order_or_pnl_is_not_pending():
+    missing_order = _make_gateio_trade(
+        trade_id="entry-missing",
+        order_id="order-missing",
+        ts=1_700_000_000_000,
+        side="buy",
+        close_size=0.0,
+    )
+    no_pnl = _make_gateio_trade(
+        trade_id="entry-no-pnl",
+        order_id="order-1",
+        ts=1_700_000_000_100,
+        side="sell",
+        close_size=0.0,
+    )
+    order = _gateio_order_with_raw_pnl("order-1", None, include_pnl=False)
+    events = GateioFetcher(None)._merge_trades_with_orders(
+        [missing_order, no_pnl],
+        {"order-1": order},
+        {},
+    )
+
+    by_id = {event["id"]: event for event in events}
+    assert by_id["entry-missing"]["pnl"] == pytest.approx(0.0)
+    assert by_id["entry-no-pnl"]["pnl"] == pytest.approx(0.0)
+    assert by_id["entry-missing"]["position_side"] == "long"
+    assert by_id["entry-no-pnl"]["position_side"] == "short"
+    for event in events:
+        assert "pnl_status" not in event
+        assert "pnl_source" not in event
+
+
+@pytest.mark.asyncio
+async def test_gateio_fetch_short_scan_missing_reducing_order_is_unavailable():
+    now_ms = 1_700_000_000_000
+    trades = [
+        _make_gateio_trade(
+            trade_id="entry-1",
+            order_id="entry-order",
+            ts=now_ms - 100,
+            side="buy",
+            close_size=0.0,
+        ),
+        _make_gateio_trade(
+            trade_id="close-1",
+            order_id="close-order",
+            ts=now_ms - 50,
+            side="sell",
+            close_size=1.0,
+        ),
+    ]
+    api = _FakeGateioAPI([trades], [[_make_gateio_order(order_id="entry-order", ts=now_ms)]])
+    fetcher = GateioFetcher(api, trade_limit=100)
+
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="short page") as captured:
+        await fetcher.fetch(since_ms=now_ms - 1_000, until_ms=now_ms, detail_cache={})
+
+    assert captured.value.surface == "fills"
+    assert "close-order" in str(captured.value)
+
+
+@pytest.mark.asyncio
+async def test_gateio_fetch_empty_scan_missing_reduce_only_order_is_unavailable():
+    now_ms = 1_700_000_000_000
+    trade = _make_gateio_trade(
+        trade_id="close-1",
+        order_id="close-order",
+        ts=now_ms - 50,
+        side="buy",
+        close_size=0.0,
+    )
+    trade["info"]["is_reduce_only"] = True
+    api = _FakeGateioAPI([[trade]], [[]])
+    fetcher = GateioFetcher(api, trade_limit=100)
+
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="empty page"):
+        await fetcher.fetch(since_ms=now_ms - 1_000, until_ms=now_ms, detail_cache={})
+
+
+@pytest.mark.asyncio
+async def test_gateio_fetch_orders_pagination_cap_missing_reducing_order_is_unavailable():
+    pages = [
+        [
+            {"id": f"p{page}-{index}", "info": {"pnl": "0"}}
+            for index in range(100)
+        ]
+        for page in range(400)
+    ]
+    api = _FakeGateioAPI([], pages)
+    fetcher = GateioFetcher(api, trade_limit=100)
+
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="pagination cap") as captured:
+        await fetcher._fetch_orders_for_pnl({"close-order"}, {"close-order"})
+
+    assert len(api.order_calls) == 400
+    assert "1 reducing order(s) without PnL" in str(captured.value)
+
+
+@pytest.mark.asyncio
+async def test_gateio_short_scan_keeps_found_close_and_missing_entry(monkeypatch):
+    now_ms = 1_700_000_000_000
+    trades = [
+        _make_gateio_trade(
+            trade_id="entry-1",
+            order_id="entry-order",
+            ts=now_ms - 100,
+            side="buy",
+            close_size=0.0,
+        ),
+        _make_gateio_trade(
+            trade_id="close-1",
+            order_id="close-order",
+            ts=now_ms - 50,
+            side="sell",
+            amount=2.0,
+            close_size=2.0,
+        ),
+    ]
+    close_order = _gateio_order_with_raw_pnl("close-order", "0", reduce_only=True)
+    api = _FakeGateioAPI([trades], [[close_order]])
+    monkeypatch.setattr("src.fill_events_manager.custom_id_to_snake", lambda value: value or "unknown")
+    fetcher = GateioFetcher(api, trade_limit=100)
+
+    events = await fetcher.fetch(since_ms=now_ms - 1_000, until_ms=now_ms, detail_cache={})
+
+    by_id = {event["id"]: event for event in events}
+    assert "pnl_status" not in by_id["entry-1"]
+    assert "pnl_source" not in by_id["entry-1"]
+    assert by_id["entry-1"]["pnl"] == pytest.approx(0.0)
+    _assert_gateio_authoritative_zero(by_id["close-1"])
+    assert len(api.order_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_gateio_entry_only_missing_order_does_not_fail_scan():
+    now_ms = 1_700_000_000_000
+    trade = _make_gateio_trade(
+        trade_id="entry-1",
+        order_id="entry-order",
+        ts=now_ms - 100,
+        side="buy",
+        close_size=0.0,
+    )
+    api = _FakeGateioAPI([[trade]], [[]])
+    fetcher = GateioFetcher(api, trade_limit=100)
+
+    events = await fetcher.fetch(since_ms=now_ms - 1_000, until_ms=now_ms, detail_cache={})
+
+    assert len(events) == 1
+    assert events[0]["pnl"] == pytest.approx(0.0)
+    assert events[0]["position_side"] == "long"
+    assert "pnl_status" not in events[0]
+    assert "pnl_source" not in events[0]
+
+
+@pytest.mark.asyncio
+async def test_gateio_entry_only_order_without_pnl_does_not_fail_scan():
+    now_ms = 1_700_000_000_000
+    trade = _make_gateio_trade(
+        trade_id="entry-1",
+        order_id="entry-order",
+        ts=now_ms - 100,
+        side="sell",
+        close_size=0.0,
+    )
+    order = _gateio_order_with_raw_pnl("entry-order", None, include_pnl=False)
+    api = _FakeGateioAPI([[trade]], [[order]])
+    fetcher = GateioFetcher(api, trade_limit=100)
+
+    events = await fetcher.fetch(since_ms=now_ms - 1_000, until_ms=now_ms, detail_cache={})
+
+    assert len(events) == 1
+    assert events[0]["pnl"] == pytest.approx(0.0)
+    assert events[0]["position_side"] == "short"
+    assert "pnl_status" not in events[0]
+    assert "pnl_source" not in events[0]
+
+
+@pytest.mark.asyncio
+async def test_gateio_reducing_order_rate_limit_still_sleeps(monkeypatch):
+    class RateLimitedThenEmpty:
+        def __init__(self):
+            self.calls = 0
+
+        async def fetch_closed_orders(self, params=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise RateLimitExceeded("TOO_MANY_REQUESTS")
+            return []
+
+    api = RateLimitedThenEmpty()
+    sleep = AsyncMock()
+    monkeypatch.setattr(fem.asyncio, "sleep", sleep)
+    fetcher = GateioFetcher(api, trade_limit=100)
+
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="empty page"):
+        await fetcher._fetch_orders_for_pnl({"close-order"}, {"close-order"})
+
+    assert api.calls == 2
+    sleep.assert_awaited_once_with(1.0)
 
 
 # ---------------------------------------------------------------------------
