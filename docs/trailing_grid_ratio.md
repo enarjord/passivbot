@@ -1,6 +1,6 @@
 # Legacy Trailing Grid Ratio for Entries and Closes
 
-This document describes the pre-v8 `trailing_grid` strategy. V8 is a clean schema break and the
+This document describes the pre-v8 `trailing_grid` strategy. Passivbot v8/v9 is a clean schema break and the
 canonical strategy kind is now `trailing_martingale`; `*_trailing_grid_ratio` is not part of that
 strategy. Use `strategy.trailing_martingale.entry.retracement_base` and
 `strategy.trailing_martingale.close.retracement_base` to choose trailing behavior, and set the
