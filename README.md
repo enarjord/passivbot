@@ -39,7 +39,7 @@ In addition to grid-based entries and closes, Passivbot may be configured to uti
 
 For trailing entries, the bot waits for the price to move beyond a specified threshold and then retrace by a defined percentage before placing a re-entry order. Similarly, for trailing closes, the bot waits before placing its closing orders until after the price has moved favorably by a threshold percentage and then retraced by a specified percentage. This may result in the bot locking in profits more effectively by exiting positions when the market shows signs of reversing instead of at a fixed distance from average entry price.
 
-Grid and trailing orders may be combined, such that the robot enters or closes a whole or a part of the position as grid orders and/or as trailing orders.
+In `trailing_martingale`, entries and closes each independently act as passive recursive limit orders when their effective retracement is `<= 0`, or as trailing-confirmation orders when their effective retracement is `> 0`.
 
 ### Forager
 The Forager feature dynamically chooses which approved markets may open positions. It ranks eligible markets with configurable weights for quote volume, EMA readiness, 1m log-range volatility and RMS directionality.
