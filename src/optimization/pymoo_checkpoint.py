@@ -10,6 +10,7 @@ from pymoo.algorithms.moo.nsga3 import NSGA3
 
 from config.migrations.additive_volatility import reject_pre_additive_volatility_fields
 from optimization.evaluation_contract import CONTRACT_KEY, recorded_evaluation_contract
+from optimization.resume_compat import _resume_config_mismatches
 
 
 CHECKPOINT_VERSION = 1
@@ -58,8 +59,6 @@ def load_checkpoint(path, config):
         raise ValueError("pymoo checkpoint evaluation contract changed; start a fresh run")
     if not isinstance(snapshot, dict) or snapshot.get(CONTRACT_KEY) != state[CONTRACT_KEY]:
         raise ValueError("pymoo checkpoint is missing its critical run configuration")
-    from optimize import _resume_config_mismatches
-
     mismatches = _resume_config_mismatches(snapshot, config)
     if mismatches:
         raise ValueError(

@@ -10,6 +10,7 @@ from config.gpu import GPU_TUNING_DEFAULT, resolve_gpu_search_cohort_size, resol
 from config.migrations.additive_volatility import reject_pre_additive_volatility_fields
 from optimization.evaluation_contract import CONTRACT_KEY, build_evaluation_contract
 from optimization.gpu.search_budget import CudaMaxSearchBudget
+from optimization.resume_compat import _resume_config_mismatches
 
 
 CHECKPOINT_VERSION = 5
@@ -31,8 +32,6 @@ def validate_checkpoint(state, config):
         raise ValueError("GPU native resume requires a compatible native checkpoint")
     if state.get(CONTRACT_KEY) != build_evaluation_contract(config):
         raise ValueError("GPU native checkpoint evaluation contract changed; start a fresh run")
-    from optimize import _resume_config_mismatches
-
     if not isinstance(snapshot, dict):
         raise ValueError("GPU native checkpoint is missing its critical run configuration")
     mismatches = _resume_config_mismatches(snapshot, config)
