@@ -1427,6 +1427,41 @@ def subset_backtest_payload(
     ]:
         if key in new_backtest_params and isinstance(new_backtest_params[key], list):
             new_backtest_params[key] = _select(new_backtest_params[key])
+    # Absent, None and empty sequences mean that no inception facts are supplied.
+    if "inception_timestamps_ms" in new_backtest_params:
+        inception_facts = new_backtest_params["inception_timestamps_ms"]
+        if inception_facts is not None:
+            if isinstance(inception_facts, np.ndarray):
+                if inception_facts.ndim != 1:
+                    raise ValueError(
+                        "inception_timestamps_ms numpy array must be 1D, "
+                        f"got ndim={inception_facts.ndim}"
+                    )
+                if inception_facts.dtype.kind in ("i", "u"):
+                    inception_seq = inception_facts.tolist()
+                elif inception_facts.dtype.kind == "O":
+                    inception_seq = list(inception_facts)
+                else:
+                    raise TypeError(
+                        "inception_timestamps_ms numpy array has unsupported dtype "
+                        f"{inception_facts.dtype}"
+                    )
+            elif isinstance(inception_facts, Sequence) and not isinstance(
+                inception_facts, (str, bytes, bytearray)
+            ):
+                inception_seq = list(inception_facts)
+            else:
+                raise TypeError(
+                    "inception_timestamps_ms must be a sequence or 1D numpy array, "
+                    f"got {type(inception_facts).__name__}"
+                )
+            if len(inception_seq) > 0:
+                if len(inception_seq) != len(coins_meta):
+                    raise ValueError(
+                        f"inception_timestamps_ms length ({len(inception_seq)}) does not match "
+                        f"payload coin count ({len(coins_meta)})"
+                    )
+                new_backtest_params["inception_timestamps_ms"] = _select(inception_seq)
     new_backtest_params.pop("active_coin_indices", None)
     hsl = new_backtest_params.get("equity_hard_stop_loss")
     if hsl is not None and hsl.get("engine") == "hsl" and hsl["mode"] == "coin":
