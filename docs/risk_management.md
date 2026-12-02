@@ -124,7 +124,7 @@ In practice, the bot rarely fills all positions simultaneously. Therefore, the b
 
 The excess allowance is always bounded. The raw excess is capped before use so a single position cannot receive more headroom than the side's total configured exposure:
 
-`effective_we_excess_allowance_fraction = min(max(0, risk_we_excess_allowance_fraction), max(0, total_wallet_exposure_limit_ratio / wallet_exposure_limit_ratio - 1))`
+`effective_we_excess_allowance_fraction = min(max(0, risk.we_excess_allowance_fraction), max(0, total_wallet_exposure_limit_ratio / wallet_exposure_limit_ratio - 1))`
 
 `effective_limit = wallet_exposure_limit_ratio * (1 + effective_we_excess_allowance_fraction)`
 

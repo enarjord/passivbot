@@ -8,8 +8,26 @@ from pareto_core import (
     detect_latest_pareto_dir,
     dominates_with_violation,
     extract_objectives,
+    extract_violation,
     prune_front_with_extremes,
 )
+
+
+@pytest.mark.parametrize("value", [0, 0.0, 3, 0.25, "1.5"])
+def test_extract_violation_accepts_nonnegative_finite_values(value):
+    assert extract_violation({"metrics": {"constraint_violation": value}}) == float(value)
+
+
+def test_extract_violation_defaults_to_zero_for_omitted_field():
+    assert extract_violation({"metrics": {}}) == 0.0
+
+
+@pytest.mark.parametrize(
+    "value", [True, False, "", "bad", {}, [], None, np.nan, np.inf, -np.inf, -0.1, -1]
+)
+def test_extract_violation_rejects_invalid_values(value):
+    with pytest.raises(ValueError, match="constraint violation"):
+        extract_violation({"metrics": {"constraint_violation": value}})
 
 
 def test_dominance_prefers_lower_violation_and_better_objectives():
