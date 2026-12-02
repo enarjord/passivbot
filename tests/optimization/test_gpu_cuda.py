@@ -350,13 +350,6 @@ def test_disabled_hsl_specialization_requires_explicit_shader_guard(source_kerne
         _with_hsl_disabled("kernel void unguarded() {}", True)
 
 
-def test_disabled_hsl_specialization_excludes_fused_layout(source_kernel):
-    """The compact one-side HSL arrays must never back the fused kernel."""
-    MpsEmaAnchorMulticoinFusedRunner = source_kernel.MpsEmaAnchorMulticoinFusedRunner
-
-    assert MpsEmaAnchorMulticoinFusedRunner.hsl_disabled_specialization is False
-
-
 @pytest.mark.parametrize(
     "enabled,modes,label,coin_enabled,supported,expected",
     [
@@ -369,24 +362,22 @@ def test_disabled_hsl_specialization_excludes_fused_layout(source_kernel):
         ([0, 0], [0, np.nan], "EMA", False, True, False),
         ([0, 0], [0, 0], "EMA", True, True, False),
         ([0, 0], [0, 0], "EMA", False, False, False),
-        ([0, 0], [0, 0], "Trailing Martingale", False, True, False),
+        ([0, 0], [0, 0], "Trailing Martingale", False, True, True),
     ],
 )
 def test_disabled_hsl_selection_preserves_diagnostic_topology(
     source_kernel, enabled, modes, label, coin_enabled, supported, expected
 ):
-    keys = source_kernel.EMA_ANCHOR_MULTICOIN_PARAM_KEYS
+    cls = (source_kernel.MpsEmaAnchorMulticoinRunner if label == "EMA"
+           else source_kernel.MpsTrailingMartingaleMulticoinRunner)
+    keys = cls.parameter_keys
     matrix = np.zeros((2, len(keys)), dtype=np.float32)
     matrix[:, keys.index("hsl_enabled")] = enabled
     matrix[:, keys.index("hsl_signal_mode")] = modes
-    runner = SimpleNamespace(
-        coin_override_label=label,
-        coin_hsl_may_enable=coin_enabled,
-        hsl_disabled_specialization=supported,
-    )
-    cls = (source_kernel.MpsEmaAnchorMulticoinRunner if label == "EMA"
-           else source_kernel.MpsTrailingMartingaleMulticoinRunner)
-    assert cls._use_disabled_hsl_specialization(runner, matrix) is expected
+    runner = object.__new__(cls)
+    runner.coin_hsl_may_enable = coin_enabled
+    runner.hsl_disabled_specialization = supported
+    assert runner._use_disabled_hsl_specialization(matrix) is expected
 
 
 def test_disabled_hsl_source_removes_hsl_portfolio_scans():
@@ -410,8 +401,10 @@ def test_disabled_hsl_source_removes_hsl_portfolio_scans():
 
 
 @pytest.mark.parametrize("case", ["ema-multicoin-overhead", "tm-multicoin-overhead"])
-@pytest.mark.parametrize("coins", [1, 2, 3, 5, 9, 17, 33, 64])
-def test_cuda_coin_capacity_matches_full_capacity_outputs(cuda, case, coins):
+@pytest.mark.parametrize(
+    "coins,expected_capacity", [(1, 1), (2, 2), (3, 4), (5, 8), (9, 12), (17, 20), (33, 40), (64, 64)]
+)
+def test_cuda_coin_capacity_matches_full_capacity_outputs(cuda, case, coins, expected_capacity):
     torch, _library_cls = cuda
     from gpu_replay_fixtures import _build_case
 
@@ -426,7 +419,6 @@ def test_cuda_coin_capacity_matches_full_capacity_outputs(cuda, case, coins):
             seed=7,
         )
         runner = proxy.runners["long"]
-        expected_capacity = 1 << (coins - 1).bit_length()
         assert runner.cuda_coin_capacity == expected_capacity
         loader, arguments = runner._library_cache_call()
         bound = inspect.signature(loader).bind(*arguments)
@@ -561,7 +553,8 @@ def test_cuda_disabled_hsl_specialization_matches_full_hsl_state(cuda):
         )
         runner = proxy.runners["long"]
         if not compact_hsl:
-            runner.coin_hsl_may_enable = True
+            runner.hsl_disabled_specialization = False
+            runner.hsl_coin_scope_specialization = False
         output = runner.run(proxy._parameter_matrix(candidates, "long"))
         assert runner.dispatch_hsl_disabled is compact_hsl
         return {
@@ -807,7 +800,7 @@ def test_cuda_prepared_service_preserves_actual_liquidation_per_candidate(cuda, 
     bot["risk"]["total_wallet_exposure_limit_ratio"] = 10.0
     strategy = bot["strategy"]["trailing_martingale"]
     strategy["entry"].update(initial_qty_fraction=1.0, ema_gate_mode="disabled")
-    strategy["close"]["threshold_base_fraction"] = 1.0
+    strategy["close"]["threshold_base"] = 1.0
     parameters = [{}, {"long_total_wallet_exposure_limit_ratio": 0.1, "long_entry_initial_qty_fraction": 0.01}]
     manager = SharedArrayManager()
     try:
@@ -1097,7 +1090,7 @@ def test_cuda_completion_wait_yields_until_ready(monkeypatch, pending_queries):
         ),
     )
     monkeypatch.setitem(sys.modules, "torch", torch)
-    ticks = iter([0.0] + [0.5] * pending_queries)
+    ticks = iter([0.0] + [0.0015] * pending_queries)
     monkeypatch.setattr(
         runtime,
         "time",
@@ -1107,7 +1100,7 @@ def test_cuda_completion_wait_yields_until_ready(monkeypatch, pending_queries):
         ),
     )
     runtime.synchronize()
-    assert calls == ["record", *([0.001] * pending_queries), "device_sync"]
+    assert calls == ["record", *([0.0005] * pending_queries), "device_sync"]
 
 
 def test_cuda_completion_error_propagates(monkeypatch):
@@ -1175,7 +1168,7 @@ def test_cuda_completion_keeps_short_wait_active(monkeypatch):
 
     calls = []
     ready = iter([False, False, True])
-    ticks = iter([0.0, 0.1, 0.49])
+    ticks = iter([0.0, 0.0001, 0.0014])
     torch = SimpleNamespace(
         backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),
         cuda=SimpleNamespace(

@@ -48,9 +48,9 @@ def _strategy_side(config, pside, kind=None):
 def test_ema_anchor_file_loads_with_preserved_inputs(tmp_path):
     strategy = {
         "base_qty_fraction": 0.04, "ema_span_0_minutes": 48.0, "ema_span_1_minutes": 288.0,
-        "offset_fraction": 0.003, "offset_log_range_ema_span_minutes": 60.0,
-        "offset_log_range_1m_coefficient": 0.0, "offset_log_range_ema_span_1h_candles": 24.0,
-        "offset_log_range_1h_coefficient": 0.0, "inventory_offset_exposure_coefficient": 0.2,
+        "offset_base": 0.003, "offset_log_range_ema_span_minutes": 60.0,
+        "offset_log_range_1m_slope": 0.0, "offset_log_range_ema_span_1h_candles": 24.0,
+        "offset_log_range_1h_slope": 0.0, "inventory_offset_exposure_coefficient": 0.2,
     }
     backtest = {
         "start_date": "2023-01-01", "end_date": "2023-01-15",
@@ -141,7 +141,7 @@ def test_startup_phase_budgets_validate_and_roundtrip():
 def test_prepare_config_preserves_fixed_runtime_override_mapping():
     source = get_template_config()
     source["optimize"]["fixed_runtime_overrides"] = {
-        "bot.long.strategy.trailing_martingale.entry.threshold_base_fraction": 0.123,
+        "bot.long.strategy.trailing_martingale.entry.threshold_base": 0.123,
         "bot.short.risk.hsl.drawdown_threshold_fraction": 0.1,
     }
 
@@ -466,7 +466,7 @@ def test_prepare_config_canonical_omits_runtime_aliases():
     assert "long_forager_log_range_ema_span_minutes" not in prepared["optimize"]["bounds"]
     assert prepared['bot']["portfolio"]['strategy_kind'] == "trailing_martingale"
     assert "ema_span_0_minutes" not in get_template_config()["bot"]["long"]
-    assert "entry_grid_threshold_base_fraction" not in get_template_config()["bot"]["short"]
+    assert "entry_grid_threshold_base" not in get_template_config()["bot"]["short"]
     assert (
         _strategy_side(prepared, "long")["entry"]["ema_span_0_minutes"]
         == _strategy_side(get_template_config(), "global", "trailing_martingale")[
@@ -478,7 +478,7 @@ def test_prepare_config_canonical_omits_runtime_aliases():
 def test_prepare_config_rejects_v7_flat_trailing_grid_fields_with_trailing_martingale():
     source = get_template_config()
     source['bot']["portfolio"]['strategy_kind'] = "trailing_martingale"
-    source["bot"]["long"]["entry_grid_threshold_base_fraction"] = 0.01
+    source["bot"]["long"]["entry_grid_threshold_base"] = 0.01
     source["bot"]["long"]["entry_trailing_grid_ratio"] = -0.5
     source["bot"]["long"]["close_grid_markup_start"] = 0.01
 
@@ -488,7 +488,7 @@ def test_prepare_config_rejects_v7_flat_trailing_grid_fields_with_trailing_marti
 
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor"])
 @pytest.mark.parametrize(
-    "flat_key", ["entry_grid_threshold_base_fraction", "entry_log_range_ema_span_1h_candles"]
+    "flat_key", ["entry_grid_threshold_base", "entry_log_range_ema_span_1h_candles"]
 )
 def test_prepare_config_rejects_v7_flat_trailing_grid_fields_with_any_strategy_kind(
     strategy_kind,
@@ -617,7 +617,7 @@ def test_prepare_config_preserves_nested_strategy_namespace():
         "ema_span_0_minutes"
     ] = 321.0
     source["bot"]["short"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_base_fraction"
+        "threshold_base"
     ] = 0.0123
     source["live"].pop("strategy_kind", None)
 
@@ -628,7 +628,7 @@ def test_prepare_config_preserves_nested_strategy_namespace():
         321.0
     )
     assert _strategy_side(prepared, "short")["entry"][
-        "threshold_base_fraction"
+        "threshold_base"
     ] == pytest.approx(0.0123)
 
 
@@ -641,7 +641,7 @@ def test_prepare_config_supports_ema_anchor_canonical_strategy_section():
         "ema_span_0_minutes": 55.0,
         "ema_span_1_minutes": 144.0,
         "entry_qty_exposure_coefficient": 0.8,
-        "offset_fraction": 0.003,
+        "offset_base": 0.003,
         "inventory_offset_exposure_coefficient": 0.2,
     }
     source["bot"]["short"]["strategy"]["ema_anchor"] = {
@@ -649,7 +649,7 @@ def test_prepare_config_supports_ema_anchor_canonical_strategy_section():
         "ema_span_0_minutes": 34.0,
         "ema_span_1_minutes": 89.0,
         "entry_qty_exposure_coefficient": 0.4,
-        "offset_fraction": 0.004,
+        "offset_base": 0.004,
         "inventory_offset_exposure_coefficient": 0.1,
     }
 
@@ -662,12 +662,12 @@ def test_prepare_config_supports_ema_anchor_canonical_strategy_section():
     assert _strategy_side(prepared, "long")[
         "entry_qty_exposure_coefficient"
     ] == pytest.approx(0.8)
-    assert _strategy_side(prepared, "short")["offset_fraction"] == pytest.approx(0.004)
+    assert _strategy_side(prepared, "short")["offset_base"] == pytest.approx(0.004)
     assert _strategy_side(prepared, "short")[
         "entry_qty_exposure_coefficient"
     ] == pytest.approx(0.4)
     assert "base_qty_fraction" not in compiled["bot"]["long"]
-    assert "offset_fraction" not in compiled["bot"]["short"]
+    assert "offset_base" not in compiled["bot"]["short"]
     assert compiled["bot"]["long"]["risk_entry_cooldown_minutes"] == pytest.approx(2.5)
 
 
@@ -685,7 +685,7 @@ def test_prepare_config_hydrates_ema_anchor_defaults_when_strategy_section_missi
     assert _strategy_side(prepared, "long")[
         "entry_qty_exposure_coefficient"
     ] == pytest.approx(0.0)
-    assert _strategy_side(prepared, "short")["offset_fraction"] == pytest.approx(0.002)
+    assert _strategy_side(prepared, "short")["offset_base"] == pytest.approx(0.002)
     assert "base_qty_fraction" not in prepared["bot"]["long"]
 
 
@@ -1277,9 +1277,9 @@ def test_prepare_config_sparse_canonical_bot_omissions_hydrate_defaults(caplog):
     trailing_martingale.pop("log_range_ema_span_1h_candles")
     trailing_martingale.pop("log_range_ema_span_minutes")
     for key in (
-        "threshold_log_range_1h_coefficient",
-        "threshold_log_range_1m_coefficient",
-        "threshold_exposure_ratio_coefficient",
+        "threshold_log_range_1h_slope",
+        "threshold_log_range_1m_slope",
+        "threshold_exposure_ratio_slope",
     ):
         trailing_martingale["entry"].pop(key)
     risk["total_exposure_enforcer"].pop("policy")
@@ -1302,14 +1302,14 @@ def test_prepare_config_sparse_canonical_bot_omissions_hydrate_defaults(caplog):
     assert long_strategy["log_range_ema_span_minutes"] == pytest.approx(
         template_strategy["log_range_ema_span_minutes"]
     )
-    assert long_strategy["entry"]["threshold_log_range_1h_coefficient"] == pytest.approx(
-        template_strategy["entry"]["threshold_log_range_1h_coefficient"]
+    assert long_strategy["entry"]["threshold_log_range_1h_slope"] == pytest.approx(
+        template_strategy["entry"]["threshold_log_range_1h_slope"]
     )
-    assert long_strategy["entry"]["threshold_log_range_1m_coefficient"] == pytest.approx(
-        template_strategy["entry"]["threshold_log_range_1m_coefficient"]
+    assert long_strategy["entry"]["threshold_log_range_1m_slope"] == pytest.approx(
+        template_strategy["entry"]["threshold_log_range_1m_slope"]
     )
-    assert long_strategy["entry"]["threshold_exposure_ratio_coefficient"] == pytest.approx(
-        template_strategy["entry"]["threshold_exposure_ratio_coefficient"]
+    assert long_strategy["entry"]["threshold_exposure_ratio_slope"] == pytest.approx(
+        template_strategy["entry"]["threshold_exposure_ratio_slope"]
     )
     assert long_risk['total_exposure_enforcer']['threshold_ratio'] == pytest.approx(
         template_risk['total_exposure_enforcer']['threshold_ratio']

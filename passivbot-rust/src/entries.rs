@@ -1,4 +1,4 @@
-use crate::dynamic::{calc_dynamic_distance_multiplier, DynamicDistanceInputs};
+use crate::dynamic::{calc_dynamic_distance, DynamicDistanceInputs};
 use crate::strategies::TrailingMartingaleEntryParams;
 use crate::types::{
     BotParams, ExchangeParams, Order, OrderType, Position, RuntimeOrderContext, StateParams,
@@ -154,7 +154,7 @@ pub(crate) fn finalize_next_entry(
     entry
 }
 
-pub(crate) fn calc_entry_distance_multiplier(
+pub(crate) fn calc_entry_threshold_fraction(
     wallet_exposure: f64,
     effective_wallet_exposure_limit_ratio: f64,
     entry_params: &TrailingMartingaleEntryParams,
@@ -162,22 +162,22 @@ pub(crate) fn calc_entry_distance_multiplier(
     log_range_ema_1m: f64,
 ) -> f64 {
     let wallet_exposure_ratio = if effective_wallet_exposure_limit_ratio > 0.0 {
-        Some(wallet_exposure / effective_wallet_exposure_limit_ratio)
+        wallet_exposure / effective_wallet_exposure_limit_ratio
     } else {
-        None
+        0.0
     };
-    calc_dynamic_distance_multiplier(DynamicDistanceInputs {
+    calc_dynamic_distance(DynamicDistanceInputs {
         log_range_ema_1m,
         log_range_ema_1h,
-        log_range_1m_coefficient: entry_params.threshold_log_range_1m_coefficient,
-        log_range_1h_coefficient: entry_params.threshold_log_range_1h_coefficient,
+        log_range_1m_slope: entry_params.threshold_log_range_1m_slope,
+        log_range_1h_slope: entry_params.threshold_log_range_1h_slope,
         wallet_exposure_ratio,
-        weight_wallet_exposure: entry_params.threshold_exposure_ratio_coefficient,
-        min_multiplier: 1.0,
+        exposure_ratio_slope: entry_params.threshold_exposure_ratio_slope,
+        base: entry_params.threshold_base,
     })
 }
 
-pub(crate) fn calc_entry_retracement_multiplier(
+pub(crate) fn calc_entry_retracement_fraction(
     wallet_exposure: f64,
     effective_wallet_exposure_limit_ratio: f64,
     entry_params: &TrailingMartingaleEntryParams,
@@ -185,19 +185,74 @@ pub(crate) fn calc_entry_retracement_multiplier(
     log_range_ema_1m: f64,
 ) -> f64 {
     let wallet_exposure_ratio = if effective_wallet_exposure_limit_ratio > 0.0 {
-        Some(wallet_exposure / effective_wallet_exposure_limit_ratio)
+        wallet_exposure / effective_wallet_exposure_limit_ratio
+    } else {
+        0.0
+    };
+    calc_dynamic_distance(DynamicDistanceInputs {
+        log_range_ema_1m,
+        log_range_ema_1h,
+        log_range_1m_slope: entry_params.retracement_log_range_1m_slope,
+        log_range_1h_slope: entry_params.retracement_log_range_1h_slope,
+        wallet_exposure_ratio,
+        exposure_ratio_slope: entry_params.retracement_exposure_ratio_slope,
+        base: entry_params.retracement_base,
+    })
+}
+
+/// Entry parameters passed to the kernel have inactive volatility slopes zeroed.
+pub(crate) fn entry_branch_distances(
+    exchange: &ExchangeParams,
+    state: &StateParams,
+    params: &TrailingMartingaleEntryParams,
+    position: &Position,
+    limit: f64,
+) -> (f64, Option<&'static str>) {
+    if position.size == 0.0 {
+        return (0.0, None);
+    }
+    let exposure = calc_wallet_exposure(
+        exchange.c_mult,
+        state.balance,
+        position.size.abs(),
+        position.price,
+    );
+    let retracement = calc_entry_retracement_fraction(
+        exposure,
+        limit,
+        params,
+        state.log_range_ema_1h,
+        state.log_range_ema_1m,
+    );
+    let threshold = calc_entry_threshold_fraction(
+        exposure,
+        limit,
+        params,
+        state.log_range_ema_1h,
+        state.log_range_ema_1m,
+    );
+    let deferred = if crate::dynamic::is_flat_volatility_zero_distance(
+        params.threshold_base,
+        threshold,
+        params.threshold_log_range_1h_slope,
+        params.threshold_log_range_1m_slope,
+        state.log_range_ema_1h,
+        state.log_range_ema_1m,
+    ) {
+        Some("entry.threshold")
+    } else if crate::dynamic::is_flat_volatility_zero_distance(
+        params.retracement_base,
+        retracement,
+        params.retracement_log_range_1h_slope,
+        params.retracement_log_range_1m_slope,
+        state.log_range_ema_1h,
+        state.log_range_ema_1m,
+    ) {
+        Some("entry.retracement")
     } else {
         None
     };
-    calc_dynamic_distance_multiplier(DynamicDistanceInputs {
-        log_range_ema_1m,
-        log_range_ema_1h,
-        log_range_1m_coefficient: entry_params.retracement_log_range_1m_coefficient,
-        log_range_1h_coefficient: entry_params.retracement_log_range_1h_coefficient,
-        wallet_exposure_ratio,
-        weight_wallet_exposure: entry_params.retracement_exposure_ratio_coefficient,
-        min_multiplier: 1.0,
-    })
+    (retracement, deferred)
 }
 
 fn calc_initial_entry_price_bid(
@@ -386,7 +441,7 @@ fn calc_reentry_price_bid(
         wallet_exposure_limit_ratio_cap,
         wallet_exposure_limit_ratio_with_allowance(bot_params, runtime_context),
     );
-    let spacing_multiplier = calc_entry_distance_multiplier(
+    let spacing_fraction = calc_entry_threshold_fraction(
         wallet_exposure,
         effective_wallet_exposure_limit_ratio,
         entry_params,
@@ -396,7 +451,7 @@ fn calc_reentry_price_bid(
     let reentry_price = f64::min(
         round_price_distance(
             position_price,
-            -entry_params.threshold_base_fraction * spacing_multiplier,
+            -spacing_fraction,
             exchange_params.price_step,
             RoundingMode::Floor,
         ),
@@ -425,7 +480,7 @@ fn calc_reentry_price_ask(
         wallet_exposure_limit_ratio_cap,
         wallet_exposure_limit_ratio_with_allowance(bot_params, runtime_context),
     );
-    let spacing_multiplier = calc_entry_distance_multiplier(
+    let spacing_fraction = calc_entry_threshold_fraction(
         wallet_exposure,
         effective_wallet_exposure_limit_ratio,
         entry_params,
@@ -435,7 +490,7 @@ fn calc_reentry_price_ask(
     let reentry_price = f64::max(
         round_price_distance(
             position_price,
-            entry_params.threshold_base_fraction * spacing_multiplier,
+            spacing_fraction,
             exchange_params.price_step,
             RoundingMode::Ceil,
         ),
@@ -585,7 +640,17 @@ pub fn calc_next_entry_long(
     }
     let allowed_wallet_exposure_limit_ratio =
         wallet_exposure_limit_ratio_with_allowance(bot_params, runtime_context);
-    let entry = if entry_params.retracement_base_fraction > 0.0 {
+    let (retracement, deferred) = entry_branch_distances(
+        exchange_params,
+        state_params,
+        entry_params,
+        position,
+        allowed_wallet_exposure_limit_ratio,
+    );
+    if deferred.is_some() {
+        return Order::default();
+    }
+    let entry = if retracement > 0.0 {
         calc_trailing_entry_long(
             exchange_params,
             state_params,
@@ -679,22 +744,20 @@ pub fn calc_trailing_entry_long(
     if wallet_exposure > effective_wallet_exposure_limit_ratio * 0.999 {
         return Order::default();
     }
-    let threshold_multiplier = calc_entry_distance_multiplier(
+    let threshold_fraction = calc_entry_threshold_fraction(
         wallet_exposure,
         effective_wallet_exposure_limit_ratio,
         entry_params,
         state_params.log_range_ema_1h,
         state_params.log_range_ema_1m,
     );
-    let retracement_multiplier = calc_entry_retracement_multiplier(
+    let retracement_fraction = calc_entry_retracement_fraction(
         wallet_exposure,
         effective_wallet_exposure_limit_ratio,
         entry_params,
         state_params.log_range_ema_1h,
         state_params.log_range_ema_1m,
     );
-    let threshold_fraction = entry_params.threshold_base_fraction.max(0.0) * threshold_multiplier;
-    let retracement_fraction = entry_params.retracement_base_fraction.max(0.0) * retracement_multiplier;
     let mut entry_triggered = false;
     let mut reentry_price = 0.0;
     if threshold_fraction <= 0.0 {
@@ -975,22 +1038,20 @@ pub fn calc_trailing_entry_short(
     if wallet_exposure > effective_wallet_exposure_limit_ratio * 0.999 {
         return Order::default();
     }
-    let threshold_multiplier = calc_entry_distance_multiplier(
+    let threshold_fraction = calc_entry_threshold_fraction(
         wallet_exposure,
         effective_wallet_exposure_limit_ratio,
         entry_params,
         state_params.log_range_ema_1h,
         state_params.log_range_ema_1m,
     );
-    let retracement_multiplier = calc_entry_retracement_multiplier(
+    let retracement_fraction = calc_entry_retracement_fraction(
         wallet_exposure,
         effective_wallet_exposure_limit_ratio,
         entry_params,
         state_params.log_range_ema_1h,
         state_params.log_range_ema_1m,
     );
-    let threshold_fraction = entry_params.threshold_base_fraction.max(0.0) * threshold_multiplier;
-    let retracement_fraction = entry_params.retracement_base_fraction.max(0.0) * retracement_multiplier;
     let mut entry_triggered = false;
     let mut reentry_price = 0.0;
     if threshold_fraction <= 0.0 {
@@ -1104,7 +1165,17 @@ pub fn calc_next_entry_short(
     }
     let allowed_wallet_exposure_limit_ratio =
         wallet_exposure_limit_ratio_with_allowance(bot_params, runtime_context);
-    let entry = if entry_params.retracement_base_fraction > 0.0 {
+    let (retracement, deferred) = entry_branch_distances(
+        exchange_params,
+        state_params,
+        entry_params,
+        position,
+        allowed_wallet_exposure_limit_ratio,
+    );
+    if deferred.is_some() {
+        return Order::default();
+    }
+    let entry = if retracement > 0.0 {
         calc_trailing_entry_short(
             exchange_params,
             state_params,
@@ -1328,7 +1399,7 @@ mod tests {
             let entry = TrailingMartingaleEntryParams {
                 initial_qty_fraction: 0.012,
                 ema_gate_mode: EmaGateMode::Disabled,
-                retracement_base_fraction: retracement,
+                retracement_base: retracement,
                 ..Default::default()
             };
             assert_eq!(
@@ -1623,10 +1694,10 @@ mod tests {
             effective_wallet_exposure_limit_ratio: 1.0,
         };
         let mut entry = make_entry_params();
-        entry.threshold_exposure_ratio_coefficient = 0.0;
-        entry.threshold_log_range_1h_coefficient = 0.0;
-        entry.threshold_log_range_1m_coefficient = 0.0;
-        entry.threshold_base_fraction = 0.0016;
+        entry.threshold_exposure_ratio_slope = 0.0;
+        entry.threshold_log_range_1h_slope = 0.0;
+        entry.threshold_log_range_1m_slope = 0.0;
+        entry.threshold_base = 0.0016;
         // 131.25 * (1 - 0.0016) = 131.04 exactly in decimal arithmetic.
         // The ordinary binary multiplication lands just below that valid tick.
         assert_eq!(
@@ -1650,7 +1721,7 @@ mod tests {
             ),
             131.03
         );
-        entry.threshold_base_fraction = 0.0011;
+        entry.threshold_base = 0.0011;
         // 100 * (1 + 0.0011) = 100.11; binary noise must not add a tick.
         assert_eq!(
             calc_reentry_price_ask(
@@ -1703,8 +1774,8 @@ mod tests {
             let params = TrailingMartingaleEntryParams {
                 initial_qty_fraction: 1.0,
                 ema_gate_mode: EmaGateMode::Disabled,
-                threshold_base_fraction: 0.5,
-                retracement_base_fraction: retracement,
+                threshold_base: 0.5,
+                retracement_base: retracement,
                 ..Default::default()
             };
             for short in [false, true] {
@@ -1906,8 +1977,8 @@ mod tests {
                 for offset in [0.0, 1e-8] {
                     let entry = TrailingMartingaleEntryParams {
                         ema_gate_mode: EmaGateMode::Disabled,
-                        threshold_base_fraction: if short { 0.0011 } else { 0.0016 } + retracement,
-                        retracement_base_fraction: retracement,
+                        threshold_base: if short { 0.0011 } else { 0.0016 } + retracement,
+                        retracement_base: retracement,
                         initial_qty_fraction: 0.0001,
                         reentry_qty_multiplier: 0.2,
                         ..Default::default()
@@ -1998,16 +2069,16 @@ mod tests {
             ema_span_1_minutes: 0.0,
             reentry_qty_multiplier: 1.0,
             ema_gate_mode: EmaGateMode::Initial,
-            threshold_base_fraction: 0.01,
+            threshold_base: 0.01,
             initial_ema_distance_fraction: 0.0,
             initial_qty_fraction: 0.01,
-            retracement_base_fraction: 0.0,
-            threshold_log_range_1h_coefficient: 25.0,
-            threshold_log_range_1m_coefficient: 15.0,
-            threshold_exposure_ratio_coefficient: 2.0,
-            retracement_exposure_ratio_coefficient: 0.0,
-            retracement_log_range_1h_coefficient: 0.0,
-            retracement_log_range_1m_coefficient: 0.0,
+            retracement_base: 0.0,
+            threshold_log_range_1h_slope: 0.25,
+            threshold_log_range_1m_slope: 0.15,
+            threshold_exposure_ratio_slope: 0.02,
+            retracement_exposure_ratio_slope: 0.0,
+            retracement_log_range_1h_slope: 0.0,
+            retracement_log_range_1m_slope: 0.0,
         }
     }
 

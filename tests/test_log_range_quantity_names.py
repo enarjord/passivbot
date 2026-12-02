@@ -5,7 +5,7 @@ import json
 
 import passivbot_rust as pbr
 import pytest
-from released_v8_fixtures import without_metric_selection
+from released_v8_fixtures import converted_distance_value_and_bounds, without_metric_selection
 
 from config import get_template_config, prepare_config
 from config.authoring import compact_config, resolved_config
@@ -35,12 +35,12 @@ FIELDS = [
      ("offset_volatility_ema_span_1h_candles",), ("offset_log_range_ema_span_1h_candles",), 3.625),
     *[("trailing_martingale", (leg, f"{role}_volatility_{horizon}_weight"),
        (leg, f"{role}_volatility_{horizon}_weight"),
-       (leg, f"{role}_log_range_{horizon}_coefficient"), 0.375)
+       (leg, f"{role}_log_range_{horizon}_slope"), 0.375)
       for leg in ("entry", "close") for role in ("threshold", "retracement")
       for horizon in ("1m", "1h")],
     *[("ema_anchor", (f"offset_volatility_{horizon}_weight",),
        (f"offset_volatility_{horizon}_weight",),
-       (f"offset_log_range_{horizon}_coefficient",), 0.625)
+       (f"offset_log_range_{horizon}_slope",), 0.625)
       for horizon in ("1m", "1h")],
 ]
 
@@ -129,12 +129,15 @@ def test_released_strategy_log_ranges_convert_root_bounds_files_and_reports(tmp_
     assert config == before and file.read_bytes() == original_bytes
     flat = flatten_optimize_bounds(result.config["optimize"]["bounds"], strategy_kind=kind)
     for index, (_, native, old, new, value) in enumerate(fields):
+        expected, interval = converted_distance_value_and_bounds(config, kind, new, value)
         path = ("bot", "long", "strategy", kind, *new)
-        assert at(result.config, path) == value
-        assert at(result.config["coin_overrides"]["BTC"], path) == value * (0.75 if index == 0 else 0.5)
-        assert flat[f"long_{'_'.join(new)}"] == [value, value]
+        assert at(result.config, path) == expected
+        assert at(result.config["coin_overrides"]["BTC"], path) == expected * (0.75 if index == 0 else 0.5)
+        assert flat[f"long_{'_'.join(new)}"] == interval
         assert ".".join(path) in result.config["optimize"]["fixed_params"]
-        assert any(isinstance(row["new"], dict) and ".".join(path) in row["new"] for row in result.changes)
+        assert any((row["path"] == ".".join(path) and row["new"] == expected)
+                   or (isinstance(row["new"], dict) and ".".join(path) in row["new"])
+                   for row in result.changes)
     file.unlink()
     prepare_config(result.config, verbose=False)
 
@@ -249,32 +252,26 @@ def test_log_range_native_metadata_uses_canonical_identifiers(kind, native, old,
 @pytest.mark.parametrize("side", ["long", "short"])
 @pytest.mark.parametrize("globally_dead_only", [False, True])
 @pytest.mark.parametrize("policy", ["disabled_domain", "reachable", "runtime_disabled"])
-def test_disabled_retracement_dead_genes_keep_native_ids_public_paths_and_bound_floors(side, globally_dead_only, policy):
+def test_zero_base_never_makes_additive_retracement_genes_dead(side, globally_dead_only, policy):
     from optimization.warmup import optimizer_dead_param_values
 
     config = source("trailing_martingale")
     root = ("bot", side, "strategy", "trailing_martingale", "close")
-    put(config, (*root, "retracement_base_fraction"), 0.0)
-    put(config, (*root, "retracement_log_range_1h_coefficient"), 0.75)
-    put(config, (*root, "retracement_log_range_1m_coefficient"), 0.875)
+    put(config, (*root, "retracement_base"), 0.0)
+    put(config, (*root, "retracement_log_range_1h_slope"), 0.75)
+    put(config, (*root, "retracement_log_range_1m_slope"), 0.875)
     bounds = ("optimize", "bounds", side, "strategy", "trailing_martingale", "close")
-    put(config, (*bounds, "retracement_base_fraction"),
+    put(config, (*bounds, "retracement_base"),
         [0.0, 0.0] if policy == "disabled_domain" else
         [0.0, 0.1] if policy == "reachable" else [0.01, 0.02])
-    put(config, (*bounds, "retracement_log_range_1h_coefficient"), [0.25, 1.0])
-    put(config, (*bounds, "retracement_log_range_1m_coefficient"), [0.5, 1.0])
+    put(config, (*bounds, "retracement_log_range_1h_slope"), [0.25, 1.0])
+    put(config, (*bounds, "retracement_log_range_1m_slope"), [0.5, 1.0])
     if policy == "runtime_disabled":
-        config["optimize"]["fixed_runtime_overrides"] = {".".join((*root, "retracement_base_fraction")): 0.0}
+        config["optimize"]["fixed_runtime_overrides"] = {".".join((*root, "retracement_base")): 0.0}
     prepared = prepare_config(config, verbose=False)
     before = deepcopy(prepared)
     dead = optimizer_dead_param_values(prepared, globally_dead_only=globally_dead_only)
-    expected = {
-        f"{side}_close_retracement_base_fraction": 0.0,
-        f"{side}_close_retracement_log_range_1h_coefficient": 0.25,
-        f"{side}_close_retracement_log_range_1m_coefficient": 0.5,
-    }
-    if globally_dead_only and policy == "reachable":
-        assert not (expected.keys() & dead.keys())
-    else:
-        assert {key: dead[key] for key in expected} == expected
+    for field in ("retracement_base", "retracement_log_range_1h_slope",
+                  "retracement_log_range_1m_slope"):
+        assert f"{side}_close_{field}" not in dead
     assert prepared == before

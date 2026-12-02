@@ -45,10 +45,10 @@ def fee_only_close_fixture(sides, coins, memory_span, max_loss_pct, *, interval_
         # Zero exposure slope makes duplicate recursive rungs one full close.
         # Its price is flat, so only the projected fee consumes the allowance.
         config["bot"][side]["strategy"]["trailing_martingale"]["close"].update(
-            qty_fraction=1.0, threshold_base_fraction=0.0, threshold_exposure_ratio_coefficient=0.0,
-            threshold_log_range_1h_coefficient=0.0, threshold_log_range_1m_coefficient=0.0,
-            retracement_base_fraction=0.0, retracement_log_range_1h_coefficient=0.0,
-            retracement_log_range_1m_coefficient=0.0,
+            qty_fraction=1.0, threshold_base=0.0, threshold_exposure_ratio_slope=0.0,
+            threshold_log_range_1h_slope=0.0, threshold_log_range_1m_slope=0.0,
+            retracement_base=0.0, retracement_log_range_1h_slope=0.0,
+            retracement_log_range_1m_slope=0.0,
         )
     inputs = candles, markets, config, exchange, btc, timestamps
     proxy = SharedAccountReplay(
@@ -108,7 +108,7 @@ def test_tm_recursive_loss_plan_matches_finalized_rust_orders(
     for side in sides:
         config['bot'][side]['risk'].update({'position_exposure_enforcer': {'enabled': reducer == 'wel', 'threshold_ratio': 0.3}, 'total_exposure_enforcer': {'enabled': reducer == 'twel', 'threshold_ratio': 0.2, 'policy': 'reduce_portfolio'}})
         config["bot"][side]["strategy"]["trailing_martingale"]["close"].update(
-            qty_fraction=0.1, threshold_base_fraction=0.005, threshold_exposure_ratio_coefficient=slope,
+            qty_fraction=0.1, threshold_base=0.005, threshold_exposure_ratio_slope=slope,
         )
     proxy = SharedAccountReplay(
         config=config, hlcvs=candles, mss=markets, exchange=exchange,
@@ -332,8 +332,8 @@ kernel void tm_account_admission_probe(
         long_source.trailing = false;
         long_source.ordinary.qty = 0.0f;
         long_source.context.close_qty_fraction = 0.1f;
-        long_source.context.close_threshold_base_fraction = 0.03f;
-        long_source.context.close_threshold_exposure_ratio_coefficient = -0.04f;
+        long_source.context.close_threshold_base = 0.03f;
+        long_source.context.close_threshold_exposure_ratio_slope = -0.04f;
         short_side.close_admission[1].ordinary = {10300, 103.0f, 1.0f, false};
         budget = 0.6f;
     }

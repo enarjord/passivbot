@@ -19,16 +19,16 @@ FIELDS = [
     ("trailing_martingale", ("entry", "initial_qty_pct"), ("entry", "initial_qty_fraction"), "entry_initial_qty_fraction"),
     ("trailing_martingale", ("entry", "initial_ema_dist"), ("entry", "initial_ema_distance_fraction"), "entry_initial_ema_distance_fraction"),
     ("trailing_martingale", ("entry", "double_down_factor"), ("entry", "reentry_qty_multiplier"), "entry_reentry_qty_multiplier"),
-    ("trailing_martingale", ("entry", "threshold_base_pct"), ("entry", "threshold_base_fraction"), "entry_threshold_base_fraction"),
-    ("trailing_martingale", ("entry", "threshold_we_weight"), ("entry", "threshold_exposure_ratio_coefficient"), "entry_threshold_exposure_ratio_coefficient"),
-    ("trailing_martingale", ("entry", "retracement_base_pct"), ("entry", "retracement_base_fraction"), "entry_retracement_base_fraction"),
-    ("trailing_martingale", ("entry", "retracement_we_weight"), ("entry", "retracement_exposure_ratio_coefficient"), "entry_retracement_exposure_ratio_coefficient"),
+    ("trailing_martingale", ("entry", "threshold_base_pct"), ("entry", "threshold_base"), "entry_threshold_base"),
+    ("trailing_martingale", ("entry", "threshold_we_weight"), ("entry", "threshold_exposure_ratio_slope"), "entry_threshold_exposure_ratio_slope"),
+    ("trailing_martingale", ("entry", "retracement_base_pct"), ("entry", "retracement_base"), "entry_retracement_base"),
+    ("trailing_martingale", ("entry", "retracement_we_weight"), ("entry", "retracement_exposure_ratio_slope"), "entry_retracement_exposure_ratio_slope"),
     ("trailing_martingale", ("close", "qty_pct"), ("close", "qty_fraction"), "close_qty_fraction"),
-    ("trailing_martingale", ("close", "threshold_base_pct"), ("close", "threshold_base_fraction"), "close_threshold_base_fraction"),
-    ("trailing_martingale", ("close", "threshold_we_weight"), ("close", "threshold_exposure_ratio_coefficient"), "close_threshold_exposure_ratio_coefficient"),
-    ("trailing_martingale", ("close", "retracement_base_pct"), ("close", "retracement_base_fraction"), "close_retracement_base_fraction"),
+    ("trailing_martingale", ("close", "threshold_base_pct"), ("close", "threshold_base"), "close_threshold_base"),
+    ("trailing_martingale", ("close", "threshold_we_weight"), ("close", "threshold_exposure_ratio_slope"), "close_threshold_exposure_ratio_slope"),
+    ("trailing_martingale", ("close", "retracement_base_pct"), ("close", "retracement_base"), "close_retracement_base"),
     ("ema_anchor", ("base_qty_pct",), ("base_qty_fraction",), "base_qty_fraction"),
-    ("ema_anchor", ("offset",), ("offset_fraction",), "offset_fraction"),
+    ("ema_anchor", ("offset",), ("offset_base",), "offset_base"),
     ("ema_anchor", ("entry_double_down_factor",), ("entry_qty_exposure_coefficient",), "entry_qty_exposure_coefficient"),
     ("ema_anchor", ("offset_psize_weight",), ("inventory_offset_exposure_coefficient",), "inventory_offset_exposure_coefficient"),
 ]
@@ -90,23 +90,23 @@ def test_native_parser_rejects_retired_quantity_keys(kind, old, path, native_id)
 def test_quantity_parameter_columns_keep_the_existing_gpu_order():
     assert EMA_ANCHOR_PARAM_KEYS[:10] == (
         "base_qty_fraction", "ema_span_0_minutes", "ema_span_1_minutes",
-        "entry_qty_exposure_coefficient", "offset_fraction",
-        "inventory_offset_exposure_coefficient", "offset_log_range_1h_coefficient",
-        "offset_log_range_1m_coefficient", "offset_log_range_ema_span_1h_candles",
+        "entry_qty_exposure_coefficient", "offset_base",
+        "inventory_offset_exposure_coefficient", "offset_log_range_1h_slope",
+        "offset_log_range_1m_slope", "offset_log_range_ema_span_1h_candles",
         "offset_log_range_ema_span_minutes",
     )
     assert TRAILING_MARTINGALE_PARAM_KEYS[:23] == (
         "entry_ema_span_0_minutes", "entry_ema_span_1_minutes", "log_range_ema_span_1h_candles", "log_range_ema_span_minutes",
         "entry_reentry_qty_multiplier", "entry_initial_ema_distance_fraction",
-        "entry_initial_qty_fraction", "entry_threshold_base_fraction",
-        "entry_threshold_exposure_ratio_coefficient", "entry_threshold_log_range_1h_coefficient",
-        "entry_threshold_log_range_1m_coefficient", "entry_retracement_base_fraction",
-        "entry_retracement_exposure_ratio_coefficient", "entry_retracement_log_range_1h_coefficient",
-        "entry_retracement_log_range_1m_coefficient", "close_qty_fraction",
-        "close_threshold_base_fraction", "close_threshold_exposure_ratio_coefficient",
-        "close_threshold_log_range_1h_coefficient", "close_threshold_log_range_1m_coefficient",
-        "close_retracement_base_fraction", "close_retracement_log_range_1h_coefficient",
-        "close_retracement_log_range_1m_coefficient",
+        "entry_initial_qty_fraction", "entry_threshold_base",
+        "entry_threshold_exposure_ratio_slope", "entry_threshold_log_range_1h_slope",
+        "entry_threshold_log_range_1m_slope", "entry_retracement_base",
+        "entry_retracement_exposure_ratio_slope", "entry_retracement_log_range_1h_slope",
+        "entry_retracement_log_range_1m_slope", "close_qty_fraction",
+        "close_threshold_base", "close_threshold_exposure_ratio_slope",
+        "close_threshold_log_range_1h_slope", "close_threshold_log_range_1m_slope",
+        "close_retracement_base", "close_retracement_log_range_1h_slope",
+        "close_retracement_log_range_1m_slope",
     )
 
 
@@ -114,9 +114,9 @@ def test_quantity_parameter_columns_keep_the_existing_gpu_order():
 def test_direct_entry_keywords_keep_ignored_mirrors_in_their_original_positions(side):
     parameters = tuple(inspect.signature(getattr(pbr, f"calc_entries_{side}_py")).parameters)
     assert parameters[5:16] == (
-        "entry_grid_reentry_qty_multiplier", "entry_grid_threshold_base_fraction",
+        "entry_grid_reentry_qty_multiplier", "entry_grid_threshold_base",
         "entry_initial_ema_distance_fraction", "entry_initial_qty_fraction",
-        "entry_trailing_reentry_qty_multiplier", "entry_trailing_retracement_base_fraction",
-        "entry_trailing_threshold_base_fraction", "entry_log_range_1h_coefficient",
-        "entry_log_range_1m_coefficient", "entry_exposure_ratio_coefficient", "wallet_exposure_limit_ratio",
+        "entry_trailing_reentry_qty_multiplier", "entry_trailing_retracement_base",
+        "entry_trailing_threshold_base", "entry_log_range_1h_slope",
+        "entry_log_range_1m_slope", "entry_exposure_ratio_slope", "wallet_exposure_limit_ratio",
     )

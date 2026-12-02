@@ -1495,24 +1495,30 @@ def _monitor_strategy_value(
     legacy_map = {
         "entry_grid_reentry_qty_multiplier": "entry.reentry_qty_multiplier",
         "entry_trailing_reentry_qty_multiplier": "entry.reentry_qty_multiplier",
-        "entry_grid_threshold_base_fraction": "entry.threshold_base_fraction",
-        "entry_trailing_threshold_base_fraction": "entry.threshold_base_fraction",
-        "entry_trailing_retracement_base_fraction": "entry.retracement_base_fraction",
+        "entry_grid_threshold_base": "entry.threshold_base",
+        "entry_trailing_threshold_base": "entry.threshold_base",
+        "entry_trailing_retracement_base": "entry.retracement_base",
         "entry_initial_ema_distance_fraction": "entry.initial_ema_distance_fraction",
         "entry_ema_span_0_minutes": "entry.ema_span_0_minutes",
         "entry_ema_span_1_minutes": "entry.ema_span_1_minutes",
         "entry_initial_qty_fraction": "entry.initial_qty_fraction",
-        "entry_log_range_1h_coefficient": "entry.threshold_log_range_1h_coefficient",
-        "entry_log_range_1m_coefficient": "entry.threshold_log_range_1m_coefficient",
-        "entry_exposure_ratio_coefficient": "entry.threshold_exposure_ratio_coefficient",
+        "entry_retracement_log_range_1h_slope": "entry.retracement_log_range_1h_slope",
+        "entry_retracement_log_range_1m_slope": "entry.retracement_log_range_1m_slope",
+        "entry_retracement_exposure_ratio_slope": "entry.retracement_exposure_ratio_slope",
+        "entry_log_range_1h_slope": "entry.threshold_log_range_1h_slope",
+        "entry_log_range_1m_slope": "entry.threshold_log_range_1m_slope",
+        "entry_exposure_ratio_slope": "entry.threshold_exposure_ratio_slope",
         "entry_log_range_ema_span_1h_candles": "log_range_ema_span_1h_candles",
         "entry_log_range_ema_span_minutes": "log_range_ema_span_minutes",
         "close_grid_qty_fraction": "close.qty_fraction",
         "close_trailing_qty_fraction": "close.qty_fraction",
-        "close_trailing_threshold_base_fraction": "close.threshold_base_fraction",
-        "close_trailing_retracement_base_fraction": "close.retracement_base_fraction",
-        "close_log_range_1h_coefficient": "close.threshold_log_range_1h_coefficient",
-        "close_log_range_1m_coefficient": "close.threshold_log_range_1m_coefficient",
+        "close_trailing_threshold_base": "close.threshold_base",
+        "close_trailing_retracement_base": "close.retracement_base",
+        "close_log_range_1h_slope": "close.threshold_log_range_1h_slope",
+        "close_log_range_1m_slope": "close.threshold_log_range_1m_slope",
+        "close_threshold_exposure_ratio_slope": "close.threshold_exposure_ratio_slope",
+        "close_retracement_log_range_1h_slope": "close.retracement_log_range_1h_slope",
+        "close_retracement_log_range_1m_slope": "close.retracement_log_range_1m_slope",
     }
     strategy_getter = getattr(self, "_strategy_params_to_rust_dict", None)
     if callable(strategy_getter):
@@ -1562,7 +1568,7 @@ def _monitor_logrange_inputs(self, pside, symbol, *, strategy_cache=None, now_ms
             required = log_range_input_required(params, timeframe, branch=branch)
             row["required"] = required
             if required is False:
-                row.update(status="not_required", reason="zero_strategy_coefficients")
+                row.update(status="not_required", reason="zero_strategy_slopes")
             span = next(float(params[key]) for key in keys if key in params)
             if not math.isfinite(span) or span <= 0:
                 raise ValueError("invalid diagnostic span")
@@ -1650,15 +1656,18 @@ def _build_monitor_trailing_entry_payload(
     }
     for key in (
         "entry_grid_reentry_qty_multiplier",
-        "entry_grid_threshold_base_fraction",
+        "entry_grid_threshold_base",
         "entry_initial_ema_distance_fraction",
         "entry_initial_qty_fraction",
         "entry_trailing_reentry_qty_multiplier",
-        "entry_trailing_retracement_base_fraction",
-        "entry_trailing_threshold_base_fraction",
-        "entry_log_range_1h_coefficient",
-        "entry_log_range_1m_coefficient",
-        "entry_exposure_ratio_coefficient",
+        "entry_trailing_retracement_base",
+        "entry_trailing_threshold_base",
+        "entry_retracement_log_range_1h_slope",
+        "entry_retracement_log_range_1m_slope",
+        "entry_retracement_exposure_ratio_slope",
+        "entry_log_range_1h_slope",
+        "entry_log_range_1m_slope",
+        "entry_exposure_ratio_slope",
     ):
         inputs[key] = _monitor_strategy_value(
             self, pside, key, symbol, strategy_cache=strategy_cache
@@ -1762,14 +1771,25 @@ def _build_monitor_trailing_close_payload(
     for key in (
         "close_grid_qty_fraction",
         "close_trailing_qty_fraction",
-        "close_trailing_retracement_base_fraction",
-        "close_trailing_threshold_base_fraction",
-        "close_log_range_1h_coefficient",
-        "close_log_range_1m_coefficient",
+        "close_trailing_retracement_base",
+        "close_trailing_threshold_base",
+        "close_log_range_1h_slope",
+        "close_log_range_1m_slope",
     ):
         inputs[key] = _monitor_strategy_value(
             self, pside, key, symbol, strategy_cache=strategy_cache
         )
+    for key, fallback in (
+        ("close_threshold_exposure_ratio_slope", 0.0),
+        ("close_retracement_log_range_1h_slope", inputs["close_log_range_1h_slope"]),
+        ("close_retracement_log_range_1m_slope", inputs["close_log_range_1m_slope"]),
+    ):
+        try:
+            inputs[key] = _monitor_strategy_value(
+                self, pside, key, symbol, strategy_cache=strategy_cache
+            )
+        except KeyError:
+            inputs[key] = float(fallback)
     for key in (
         "wallet_exposure_limit_ratio",
         "risk_we_excess_allowance_fraction",

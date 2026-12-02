@@ -39,28 +39,28 @@ def test_feature_flags_and_frozen_zero_sensitivities_match_native_packets(kind, 
         }
         if kind == "trailing_martingale":
             assert native[side]["entry"]["reentry_qty_multiplier"] == 1.375
-            assert native[side]["entry"]["threshold_exposure_ratio_coefficient"] == (0.01 if exposure else 0.0)
-            assert native[side]["close"]["threshold_exposure_ratio_coefficient"] == (-0.01 if exposure else 0.0)
-            assert native[side]["entry"]["retracement_exposure_ratio_coefficient"] == 0.0
+            assert native[side]["entry"]["threshold_exposure_ratio_slope"] == (0.01 if exposure else 0.0)
+            assert native[side]["close"]["threshold_exposure_ratio_slope"] == (-0.01 if exposure else 0.0)
+            assert native[side]["entry"]["retracement_exposure_ratio_slope"] == 0.0
             for leg in ("entry", "close"):
                 for role in ("threshold", "retracement"):
                     for horizon in ("1m", "1h"):
-                        assert native[side][leg][f"{role}_log_range_{horizon}_coefficient"] == (0.1 if volatility else 0.0)
+                        assert native[side][leg][f"{role}_log_range_{horizon}_slope"] == (0.1 if volatility and role == "threshold" else 0.0)
         else:
             # This field used to be a double-down factor, so it must not be
             # newly classified as an optional distance weight by its suffix.
             assert native[side]["entry_qty_exposure_coefficient"] == 0.625
             assert native[side]["inventory_offset_exposure_coefficient"] == (0.1 if volatility else 0.0)
             for horizon in ("1m", "1h"):
-                assert native[side][f"offset_log_range_{horizon}_coefficient"] == (0.1 if volatility else 0.0)
+                assert native[side][f"offset_log_range_{horizon}_slope"] == (0.1 if volatility else 0.0)
     _population, _vectors, bounds = sampled_population(config, case, 3, 7)
     for row in bounds:
         leaf = row["path"][-1]
-        if "log_range" in leaf and leaf.endswith("_coefficient") and not volatility:
+        if "log_range" in leaf and leaf.endswith("_slope") and not volatility:
             assert row["low"] == row["high"] == 0.0
         if kind == "trailing_martingale" and (
-            leaf == "retracement_exposure_ratio_coefficient"
-            or leaf == "threshold_exposure_ratio_coefficient" and not exposure
+            leaf == "retracement_exposure_ratio_slope"
+            or leaf == "threshold_exposure_ratio_slope" and not exposure
         ):
             assert row["low"] == row["high"] == 0.0
         elif kind == "ema_anchor" and leaf == "inventory_offset_exposure_coefficient" and not volatility:

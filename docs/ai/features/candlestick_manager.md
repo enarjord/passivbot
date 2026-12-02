@@ -721,6 +721,13 @@ For example, span `3` and completed values `[2, 4]` initialize to `10/3`; the ne
 formula. This policy does not change deliberate HSL zero initialization, realized-loss memory,
 risk-history/refold contracts or the existing exposure RMS model.
 
+- Strategy `log_range` EMAs (`metric_key="log_range"`) are an explicit exception to ordinary
+  scalar continuation: they retain bias-corrected `(num, den)` state in `_ema_bias_state` (updated
+  with `alpha * value + (1 - alpha) * num` and `alpha + (1 - alpha) * den`, and invalidated
+  alongside `_ema_cache` on candle replacement). Forager `log_range` EMAs stay isolated under
+  `metric_key="forager_log_range"` and continue using the ordinary normalized-bootstrap-then-scalar
+  recurrence above.
+
 ## Failure Semantics And Risks
 
 1. Cache path mismatch by exchange naming.

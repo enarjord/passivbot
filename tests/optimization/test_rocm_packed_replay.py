@@ -94,6 +94,11 @@ def test_hip_wide_temporal_envelope_is_max_only(monkeypatch, max_mode, steps):
     runner.native_factual_hsl = True
     runner.bars = SimpleNamespace(device=SimpleNamespace(type='cuda'))
     runner.cuda_max_scratch_policy = max_mode
+    runner.replay_tuning_mode = 'max' if max_mode else 'conservative'
+    runner.interrupt_check = lambda: None
+    runner.requested_start_idx = 1
+    runner.run_config = SimpleNamespace(warmup_bars=1)
+    runner._replay_library_args = ()
     runner.replay_kernel_name = 'replay'
     runner.temporal_chunk_bar_limit = 65536
     runner.max_dispatch_candidate_bars = 500_000_000
@@ -105,7 +110,7 @@ def test_hip_wide_temporal_envelope_is_max_only(monkeypatch, max_mode, steps):
     monkeypatch.setattr(mps_kernel, 'gpu_vendor', lambda *_: 'amd')
     class Observed(Exception):
         pass
-    def controller(ceiling):
+    def controller(ceiling, **_kwargs):
         assert ceiling == steps // 256
         raise Observed
     monkeypatch.setattr(mps_kernel, 'ReplayDurationController', controller)
@@ -125,11 +130,12 @@ def test_rocm_max_keeps_accounting_without_global_state(monkeypatch, capacity, l
     proxy.strategy_kind = 'trailing_martingale'
     proxy.shared_account_fused = False
     proxy.sides = ['long']
-    proxy._torch = SimpleNamespace(cuda=SimpleNamespace(mem_get_info=lambda: (8 * 2**30, 16 * 2**30)))
+    proxy._torch = SimpleNamespace(cuda=SimpleNamespace(mem_get_info=lambda: (8 * 2**30, 16 * 2**30), get_device_properties=lambda *_: SimpleNamespace(gcnArchName='gfx1030')))
     runner = SimpleNamespace(bars=SimpleNamespace(device='unused'), n_coins=15,
                              replay_sides=1, parameter_keys=('threshold',),
                              hip_replay_lanes=1, cuda_global_replay_side_state=False)
     runner.bars.device = SimpleNamespace(type='cuda')
+    runner.max_dispatch_candidate_bars = 1000000
     monkeypatch.setattr(service, 'gpu_vendor', lambda *_: 'amd')
     monkeypatch.setattr(mps_kernel.torch.cuda, 'get_device_properties',
                         lambda *_: SimpleNamespace(gcnArchName='gfx1030'))
@@ -139,3 +145,29 @@ def test_rocm_max_keeps_accounting_without_global_state(monkeypatch, capacity, l
     assert not runner.cuda_global_replay_side_state
     assert runner.hip_replay_lanes == lanes
     assert runner._max_mode_scratch_ceiling_bytes == 12345
+
+
+def test_gfx1030_max_production_admission_uses_packed_replay():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or not torch.version.hip:
+        pytest.skip("gfx1030 HIP device required for production packed admission")
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1030":
+        pytest.skip("gfx1030 required for four-lane admission")
+    from test_gpu_hsl_multicoin import make_proxy
+
+    candidates = [
+        {"long_hsl_drawdown_threshold_fraction": threshold}
+        for threshold in (1e-6, .01, .03, .05, .1, .2, .5)
+    ]
+    outputs = []
+    for capacity, expected_lanes in ((512, 1), (1024, 4)):
+        proxy = make_proxy("coin", "trailing_martingale", ("long",),
+                           minutes=512, coin_count=15, batch_size=capacity,
+                           tuning_mode="max", dispatch_budget=15 * 7 * 37)
+        runner = proxy.runners["long"]
+        assert runner.replay_tuning_mode == "max"
+        assert runner.hip_replay_lanes == expected_lanes
+        results = proxy.evaluate(candidates)  # production service admission, not runner.run
+        outputs.append(results)
+    assert outputs[0] == outputs[1]
+    assert len({str(row) for row in outputs[1]}) > 1

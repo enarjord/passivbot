@@ -10,6 +10,8 @@ def cuda_runtime(monkeypatch):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
+    if torch.version.hip:
+        pytest.skip("NVIDIA CUDA duration/kernel specialization; HIP parity is covered by test_rocm_packed_replay")
     import passivbot_rust
     from rust_utils import verify_loaded_runtime_extension
     verify_loaded_runtime_extension()
@@ -42,7 +44,7 @@ def test_adaptive_boundaries_preserve_every_output_and_cache_reset(
     # A deliberately tiny execution target forces actual, successful GPU work
     # to shrink the next chunk. It is diagnostic policy, never simulator precision.
     monkeypatch.setattr(mps_kernel, "ReplayDurationController",
-                        lambda ceiling: ReplayDurationController(ceiling, target_seconds=1e-9))
+                        lambda ceiling, **_: ReplayDurationController(ceiling, target_seconds=1e-9))
     runner.max_dispatch_candidate_bars = len(candidates) * runner.n_coins * len(sides) * 31
     _, adaptive = raw(proxy, candidates, profile=True)
     equal_outputs(expected, adaptive)
@@ -85,7 +87,7 @@ def test_adaptive_disabled_hsl_preserves_unequal_candidate_endpoints(
     _, expected = raw(proxy, candidates, end_steps=ends)
     assert runner.hsl_fact_capacity == 0
     monkeypatch.setattr(mps_kernel, "ReplayDurationController",
-                        lambda ceiling: ReplayDurationController(ceiling, target_seconds=1e-9))
+                        lambda ceiling, **_: ReplayDurationController(ceiling, target_seconds=1e-9))
     runner.max_dispatch_candidate_bars = len(candidates) * runner.n_coins * 2 * 31
     _, adaptive = raw(proxy, candidates, profile=True, end_steps=ends)
     equal_outputs(expected, adaptive)
@@ -108,11 +110,12 @@ def test_cuda_max_warmup_transition_matches_unchunked_replay(cuda_runtime, monke
     runner.max_dispatch_candidate_bars = None
     _, expected = raw(proxy, candidates)
 
-    def controller(ceiling, *, initial_bars):
+    def controller(ceiling, *, initial_bars, **_):
         return ReplayDurationController(ceiling, initial_bars=initial_bars, target_seconds=60.0)
 
     monkeypatch.setattr(mps_kernel, "ReplayDurationController", controller)
-    runner.initial_cuda_chunk_bars = 4
+    runner.replay_tuning_mode = "max"
+    monkeypatch.setattr(mps_kernel, "MAX_INITIAL_REPLAY_BARS", 4)
     runner.max_dispatch_candidate_bars = len(candidates) * runner.n_coins * 64
     _, adaptive = raw(proxy, candidates, profile=True)
     equal_outputs(expected, adaptive)

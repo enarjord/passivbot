@@ -61,7 +61,7 @@ def test_max_input_preflight_uses_frozen_allowance_without_live_probes(monkeypat
 @pytest.mark.parametrize(
     "driver,available,pending,expected",
     [
-        (7, 10, 1, 1 * 2**30),  # MPS working set has only a GiB left above reserve.
+        (7, 10, 1, 2 * 2**30),  # Three GiB free before the 10% MPS reserve.
         (1, 3, 1, 2 * 2**30 - (16 * 2**30) // 10),  # macOS reserve and pending host work.
         (1, 1, 1, 0),
     ],
@@ -99,7 +99,10 @@ def test_max_invariant_live_admission_counts_upload_source_pages(monkeypatch):
     with pytest.raises(residency.MetalReplayMemoryPressure, match="live unified-memory headroom"):
         residency.check_mps_invariant_memory(torch, resident, input_memory_budget=budget)
 
-    values["available"] += residency.PREPARATION_CHUNK_BYTES
+    values["available"] += residency.MPS_UPLOAD_WINDOW_BYTES - 1
+    with pytest.raises(residency.MetalReplayMemoryPressure):
+        residency.check_mps_invariant_memory(torch, resident, input_memory_budget=budget)
+    values["available"] += 1
     residency.check_mps_invariant_memory(torch, resident, input_memory_budget=budget)
 
 

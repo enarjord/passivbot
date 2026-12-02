@@ -9,6 +9,7 @@ from typing import Callable
 from pure_funcs import sort_dict_keys
 from utils import looks_like_exact_market_identifier, symbol_to_coin
 
+from .migrations.additive_volatility import reject_pre_additive_volatility_fields
 from .load import load_input_config, prepare_config
 from .log_output import log_config_message
 from .schema import get_expanded_config_prototype
@@ -251,6 +252,7 @@ def _extract_allowed_patch(
     """Extract explicitly supplied allowed leaves without hydrating defaults."""
 
     source_doc = deepcopy(_unwrap_override_document(document, source=source))
+    reject_pre_additive_volatility_fields({"coin_overrides": {coin: source_doc}})
     _reject_flat_strategy_coin_overrides(source_doc, coin=coin)
     source_bot = source_doc.get("bot")
     source_portfolio = source_bot.get("portfolio", {}) if isinstance(source_bot, dict) else {}

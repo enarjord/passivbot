@@ -224,9 +224,158 @@ def _materialized_coin_patch(overrides, effective):
     return result
 
 
+def _restore_file_distance_pins(patch, raw, strategy_kind):
+    """Retain authored pins until the root and inline coin layers supply their bases."""
+    from config.migrations.additive_volatility import DISTANCES, _new
+    from config.overrides import set_nested_value
+    from config.shared_bot import get_grouped_path
+
+    for side in ("long", "short"):
+        for distance in DISTANCES:
+            if distance.section[0] != strategy_kind:
+                continue
+            path = ("strategy", *distance.section)
+            old_names = distance.defaults()
+            fields = set(old_names) | {_new(name) for name in old_names}
+            target = get_grouped_path(patch, ("bot", side, *path), default={})
+            for name in fields:
+                target.pop(name, None)
+            for layer in ("global", side):
+                authored = get_grouped_path(raw, ("bot", layer, *path), default={})
+                for name in fields & authored.keys():
+                    set_nested_value(patch, ["bot", side, *path, name], authored[name])
+    return patch
+
+
+def _iter_override_file_patches(payload):
+    """Yield (prefix, container) pairs that may hold coin_overrides.<coin>.override_config_path."""
+    yield "", payload
+    opt = payload.get("optimize")
+    if isinstance(opt, dict) and isinstance(opt.get("fixed_runtime_overrides"), dict):
+        yield "optimize.fixed_runtime_overrides.", opt["fixed_runtime_overrides"]
+    bt = payload.get("backtest")
+    if isinstance(bt, dict):
+        for prefix, section in (("backtest", bt), ("backtest.suite", bt.get("suite"))):
+            if not isinstance(section, dict) or not isinstance(section.get("scenarios"), list):
+                continue
+            for idx, scenario in enumerate(section["scenarios"]):
+                if isinstance(scenario, dict) and isinstance(scenario.get("overrides"), dict):
+                    yield f"{prefix}.scenarios[{idx}].overrides.", scenario["overrides"]
+
+
+def _extract_patch_coin_override_file_refs(container):
+    """Return list of (coin, raw_path_value, remove_fn, merge_fn) for a patch container."""
+    refs = []
+    if not isinstance(container, dict):
+        return refs
+    coin_overrides = container.get("coin_overrides")
+    if isinstance(coin_overrides, dict):
+        for coin, entry in list(coin_overrides.items()):
+            if isinstance(entry, dict) and entry.get("override_config_path"):
+                refs.append((str(coin), entry["override_config_path"], "nested", coin))
+    for key, val in list(container.items()):
+        if not isinstance(key, str) or not val:
+            continue
+        parts = key.split(".")
+        if len(parts) == 3 and parts[0] == "coin_overrides" and parts[2] == "override_config_path":
+            refs.append((parts[1], val, "dotted", key))
+        elif len(parts) == 2 and parts[0] == "coin_overrides" and isinstance(val, dict) and val.get("override_config_path"):
+            refs.append((parts[1], val["override_config_path"], "whole_coin", key))
+    return refs
+
+
+def _materialize_v9_volatility_files(payload, base_config_path):
+    """Inline referenced file pins before conversion evaluates the coin inheritance."""
+    from config.migrations.additive_volatility import (
+        convert_pre_additive_volatility_config, find_pre_additive_volatility_paths,
+        nest_converted_volatility_bounds,
+    )
+    from config.overrides import _resolve_override_config_path, _validated_file_patch, nested_update
+    from config.parse import load_raw_config
+
+    context = deepcopy(payload)
+    context.setdefault("live", {})["base_config_path"] = base_config_path
+    discovered = []
+    for prefix, container in _iter_override_file_patches(context):
+        for coin, raw_ref, kind_tag, key_ref in _extract_patch_coin_override_file_refs(container):
+            probe = {
+                "live": {"base_config_path": base_config_path},
+                "coin_overrides": {coin: {"override_config_path": raw_ref}},
+            }
+            resolved = _resolve_override_config_path(probe, coin)
+            if resolved is not None:
+                discovered.append((prefix, coin, kind_tag, key_ref, resolved, load_raw_config(resolved)))
+    if not discovered or not find_pre_additive_volatility_paths(
+        payload, additional_inputs=[raw for *_, raw in discovered],
+    ):
+        return payload, []
+    validation_base, _, _, _ = convert_pre_additive_volatility_config(context)
+    nest_converted_volatility_bounds(validation_base, [])
+    kind = context.get("bot", {}).get("portfolio", {}).get("strategy_kind", "trailing_martingale")
+    original_root_inline = {
+        str(coin): {k: deepcopy(v) for k, v in entry.items() if k != "override_config_path"}
+        for coin, entry in (payload.get("coin_overrides") or {}).items()
+        if isinstance(entry, dict)
+    }
+    result = deepcopy(payload)
+    changes = []
+    patch_map = dict(_iter_override_file_patches(result))
+    for prefix, coin, kind_tag, key_ref, path, raw in discovered:
+        source = f"{prefix}coin_overrides.{coin}.override_config_path"
+        converted, _, _, _ = convert_pre_additive_volatility_config(raw)
+        nest_converted_volatility_bounds(converted, [])
+        patch = _validated_file_patch(converted, config=validation_base, coin=coin,
+                                      source=source, resolved_path=path)
+        _restore_file_distance_pins(patch, raw, kind)
+        container = patch_map[prefix]
+        if kind_tag == "nested":
+            inline = container["coin_overrides"][key_ref]
+            old = inline.pop("override_config_path")
+            container["coin_overrides"][key_ref] = nested_update(patch, inline)
+        elif kind_tag == "whole_coin":
+            inline = container[key_ref]
+            old = inline.pop("override_config_path")
+            container[key_ref] = nested_update(patch, inline)
+        elif prefix == "optimize.fixed_runtime_overrides.":
+            # Fixed runtime overrides require leaf selector keys, not nested mappings.
+            old = container.pop(key_ref)
+            def _flatten_leaves(node, parts=()):
+                for k, v in node.items():
+                    if isinstance(v, dict):
+                        yield from _flatten_leaves(v, (*parts, k))
+                    else:
+                        yield ".".join((*parts, k)), v
+            for leaf_path, leaf_val in _flatten_leaves(patch):
+                full_key = f"coin_overrides.{coin}.{leaf_path}"
+                container.setdefault(full_key, leaf_val)
+        else:
+            old = container.pop(key_ref)
+            coin_key = f"coin_overrides.{coin}"
+            merged = nested_update(patch, original_root_inline.get(coin, {}))
+            if isinstance(container.get(coin_key), dict):
+                merged = nested_update(merged, container.pop(coin_key))
+            # Place coin_overrides.<coin> ahead of any sibling coin_overrides.<coin>.*
+            # overrides so file-then-inline precedence holds without replacing other coins.
+            rebuilt = {}
+            inserted = False
+            sibling_prefix = f"{coin_key}."
+            for k, v in list(container.items()):
+                if not inserted and isinstance(k, str) and k.startswith(sibling_prefix):
+                    rebuilt[coin_key] = merged
+                    inserted = True
+                rebuilt[k] = v
+            if not inserted:
+                rebuilt[coin_key] = merged
+            container.clear()
+            container.update(rebuilt)
+        changes.append(dict(path=source, old=old, new=None,
+                            reason="inlined coin parameters before converting effective distances"))
+    return result, changes
+
+
 def _materialize_files(source, *, source_schema_version, base_config_path, span, acknowledge, changes,
-                       _null_policy_enablement=None, _root_enablement=None, best_effort=False,
-                       _emit_guesses=True, _change_prefix=""):
+                       _null_policy_enablement=None, _root_enablement=None, _root_policies=None,
+                       _coin_policy_facts=None, best_effort=False, _emit_guesses=True, _change_prefix=""):
     """Use normal file resolution and file-then-inline precedence without simulation."""
     from config.overrides import (
         _extract_allowed_patch,
@@ -310,15 +459,33 @@ def _materialize_files(source, *, source_schema_version, base_config_path, span,
         })
         # Migrate the raw document before filtering allowed coin leaves, so a
         # dormant Never policy cannot disappear as an unrecognized current field.
+        from config.migrations.v9 import _hsl_policy_facts, _is_revised_hsl_engine
+
+        revised_hsl_engine = _is_revised_hsl_engine(result, source_schema_version)
+        root_policies = (
+            dict(_root_policies)
+            if _root_policies is not None
+            else _hsl_policy_facts({"bot": result.get("bot", {})})
+        )
+        file_policies = _hsl_policy_facts(loaded)
+        inline_override_policies = _hsl_policy_facts(inline)
         envelope = {"config_version": result["config_version"], "bot": {}, **loaded}
         file_result = migrate_v8_to_v9(
             envelope, memory_span_minutes=span,
             acknowledge_never_removal=acknowledge,
             _null_policy_enablement=enablement,
-            _coin_patch=True, best_effort=best_effort,
+            _coin_patch=True, _revised_hsl_engine=revised_hsl_engine,
+            _coin_policy_facts=root_policies,
+            _overriding_policy_facts=inline_override_policies,
+            _hsl_signal_mode=mode,
+            best_effort=best_effort,
             _guess_log_prefix=(f"{_change_prefix}coin_overrides.{coin}.override_config_path::"
                                if _emit_guesses else None),
         )
+        if _coin_policy_facts is not None:
+            for block, entries in {**file_policies, **inline_override_policies}.items():
+                if block[:1] == ("bot",):
+                    _coin_policy_facts[("coin_overrides", str(coin), *block)] = entries
         # Coin-only conversion deliberately avoids hydrating a full config.
         # Validate its authored structure before allowed-leaf extraction can
         # discard unknown fields from the referenced document.
@@ -331,16 +498,25 @@ def _materialize_files(source, *, source_schema_version, base_config_path, span,
             # Explicit coin allocations are declared local leaves, rather than
             # defaults in the global bot-side schema.
             file_schema["bot"][side].update({key: None for key in OVERRIDABLE_STANDALONE_BOT_KEYS})
-        validate_authored_config(file_result.config, file_schema)
+        from config.migrations.additive_volatility import convert_pre_additive_volatility_config
+
+        validation_file, _, _, _ = convert_pre_additive_volatility_config(
+            file_result.config, from_v8=True
+        )
+        validate_authored_config(validation_file, file_schema)
         # Audit inline authority in this same effective context too. Audit-only
         # scenario/optimizer calls discard the materialized result, so deferring
         # inline null validation to the final root pass would miss those modes.
         # Keep raw inline leaves for that final pass's authored change paths.
+        inline_policies = {**root_policies, **file_policies}
         inline_result = migrate_v8_to_v9(
             {"config_version": result["config_version"], "bot": {}, **inline}, memory_span_minutes=span,
             acknowledge_never_removal=acknowledge,
             _null_policy_enablement=enablement,
-            _coin_patch=True, best_effort=best_effort,
+            _coin_patch=True, _revised_hsl_engine=revised_hsl_engine,
+            _coin_policy_facts=inline_policies,
+            _hsl_signal_mode=mode,
+            best_effort=best_effort,
             _guess_log_prefix=f"{_change_prefix}coin_overrides.{coin}." if _emit_guesses else None,
         )
         for side in ("long", "short"):
@@ -359,9 +535,12 @@ def _materialize_files(source, *, source_schema_version, base_config_path, span,
         changes.extend({**item, "path": f"{_change_prefix}coin_overrides.{coin}.override_config_path::{item['path']}"}
                        for item in file_result.changes)
         patch = _extract_allowed_patch(
-            migrated, coin=coin, source=f"coin_overrides.{coin}.override_config_path",
+            validation_file, coin=coin, source=f"coin_overrides.{coin}.override_config_path",
             strict=False, strategy_kind=result.get("live", {}).get("strategy_kind", "trailing_martingale"),
             hsl_signal_mode=mode,
+        )
+        _restore_file_distance_pins(
+            patch, migrated, result.get("live", {}).get("strategy_kind", "trailing_martingale"),
         )
         for side in ("long", "short"):
             universe = migrated.get("bot", {}).get(side, {}).get("universe", {})
@@ -447,8 +626,9 @@ def migrate(source, *, memory_span_minutes=None, memory_span_choices=None,
                 missing="pnls_max_lookback_days" not in live,
             )
     if payload.get("config_version") == V9_SCHEMA_VERSION:
+        payload, file_changes = _materialize_v9_volatility_files(payload, base_config_path)
         transformed = migrate_v8_to_v9(
-            source if "bot" not in source else payload,
+            {**source, "config": payload} if "bot" not in source else payload,
             base_config_path=base_config_path, memory_span_minutes=memory_span_minutes,
             memory_span_choices=memory_span_choices,
             acknowledge_realized_loss_gate_memory_change=acknowledge_realized_loss_gate_memory_change,
@@ -457,6 +637,7 @@ def migrate(source, *, memory_span_minutes=None, memory_span_choices=None,
             acknowledge_metric_formula_change=acknowledge_metric_formula_change,
             best_effort=best_effort,
         )
+        transformed.changes[:0] = file_changes
     else:
         if memory_span_minutes is None:
             # The core owns the actionable version/span error.
@@ -473,11 +654,13 @@ def migrate(source, *, memory_span_minutes=None, memory_span_choices=None,
         span = normalize_lookback_ema_span_minutes(raw_span) if raw_span is not None else None
         file_changes = []
         null_policy_enablement = {}
+        coin_policy_facts = {}
         authored = _materialize_files(
             payload, source_schema_version=source_schema_version,
             base_config_path=base_config_path, span=span,
             acknowledge=acknowledge_never_removal, changes=file_changes,
-            _null_policy_enablement=null_policy_enablement, best_effort=best_effort,
+            _null_policy_enablement=null_policy_enablement,
+            _coin_policy_facts=coin_policy_facts, best_effort=best_effort,
         )
         roots = ("coin_overrides", "live.coin_flags")
         root_policy = {"bot": payload.get("bot", {})}
@@ -490,10 +673,20 @@ def migrate(source, *, memory_span_minutes=None, memory_span_choices=None,
         enable_overrides = payload.get("optimize", {}).get("enable_overrides") or []
         audit_optimized = bool(fixed) or "mirror_short_from_long" in enable_overrides
         optimized_root_enablement = _hsl_enablement_facts(root_policy, fixed)
+        from config.migrations.v9 import _hsl_policy_facts
+
+        optimized_root_policies = _hsl_policy_facts(root_policy, fixed)
         if audit_optimized:
             optimized_root_enablement = _optimizer_root_enablement(
                 optimized_payload, enable_overrides, optimized_root_enablement,
             )
+            if "mirror_short_from_long" in enable_overrides:
+                if ("bot", "long", "hsl") in optimized_root_policies:
+                    optimized_root_policies[("bot", "short", "hsl")] = optimized_root_policies[
+                        ("bot", "long", "hsl")
+                    ]
+                else:
+                    optimized_root_policies.pop(("bot", "short", "hsl"), None)
             materialize_fixed_coins = any(
                 key == root or key.startswith(root + ".") for key in fixed for root in roots
             )
@@ -504,7 +697,8 @@ def migrate(source, *, memory_span_minutes=None, memory_span_choices=None,
                 acknowledge=acknowledge_never_removal,
                 changes=file_changes if materialize_fixed_coins else [],
                 _null_policy_enablement=fixed_enablement,
-                _root_enablement=optimized_root_enablement, best_effort=best_effort,
+                _root_enablement=optimized_root_enablement,
+                _root_policies=optimized_root_policies, best_effort=best_effort,
                 _emit_guesses=materialize_fixed_coins,
                 _change_prefix="optimize.fixed_runtime_overrides." if best_effort else "",
             )
@@ -549,11 +743,14 @@ def migrate(source, *, memory_span_minutes=None, memory_span_choices=None,
                     _set_patch(optimized_scenario, overrides, authored=True, scenario=True)
                     scenario_optimized_enablement = dict(optimized_root_enablement)
                     scenario_optimized_enablement.update(_hsl_enablement_facts(overrides))
+                    scenario_optimized_policies = dict(optimized_root_policies)
+                    scenario_optimized_policies.update(_hsl_policy_facts(overrides))
                     _materialize_files(
                         optimized_scenario, source_schema_version=source_schema_version,
                         base_config_path=base_config_path, span=span,
                         acknowledge=acknowledge_never_removal, changes=[],
-                        _root_enablement=scenario_optimized_enablement, best_effort=best_effort,
+                        _root_enablement=scenario_optimized_enablement,
+                        _root_policies=scenario_optimized_policies, best_effort=best_effort,
                         _emit_guesses=False,
                     )
                 if materialize_coin_patch:
@@ -571,7 +768,8 @@ def migrate(source, *, memory_span_minutes=None, memory_span_choices=None,
             acknowledge_search_backend_change=acknowledge_search_backend_change,
             metric_replacements=metric_replacements,
             acknowledge_metric_formula_change=acknowledge_metric_formula_change,
-            _null_policy_enablement=null_policy_enablement, best_effort=best_effort,
+            _null_policy_enablement=null_policy_enablement,
+            _coin_policy_facts=coin_policy_facts, best_effort=best_effort,
         )
         inferred_paths = {item["path"] for item in inferred_changes if item.get("best_effort")}
         changes = [item for item in transformed.changes if item["path"] not in inferred_paths]

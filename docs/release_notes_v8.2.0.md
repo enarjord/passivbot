@@ -108,8 +108,8 @@ requires a runtime that supports it.
 
 ## Moving To V9
 
-Use v9's explicit `passivbot tool migrate-config-v9` converter. It accepts the tagged
-`v8.0.0` and `v8.1.0` schemas and the final `v8.6.0` schema. For another v8 schema,
+Use v9's explicit `passivbot tool migrate-config-v9` converter. It accepts the
+verified `v8.0.0` through `v8.6.0` schemas. For another v8 schema,
 materialize the config with its original runtime first, then load and export a copy
 from v8.2.0. Review the conversion report and backtest the result before using it.
 

@@ -31,6 +31,10 @@ constant int FUSED_SCALAR_COLS = 67;
 
 // PASSIVBOT_MULTICOIN_COMMON
 
+inline float calc_ea_effective_offset(float base, float s1h, float s1m, float vol1h, float vol1m) {
+    return base + fmax(0.0f, vol1h * s1h + vol1m * s1m);
+}
+
 inline float finalized_reducer_qty_with_ordinary(
     float psize, float ordinary_qty, float ordinary_price,
     float reducer_qty, float reducer_price,
@@ -74,12 +78,13 @@ struct EmaMulticoinSideState {
     UnstuckEmaBand unstuck_ema[MAX_COINS];
 #endif
     HslState hsl;
-#if PASSIVBOT_HSL_DISABLED
-    // Disabled HSL never indexes per-coin controllers. One placeholder avoids
-    // reserving the largest thread-local array in ordinary optimizer runs.
-    HslState coin_hsl[1];
-#else
+#if PASSIVBOT_HSL_COIN_SCOPES
     HslState coin_hsl[MAX_COINS];
+#else
+    HslState coin_hsl[1]; // Never indexed in aggregate-only or HSL-off replays.
+#if !PASSIVBOT_HSL_DISABLED
+    HslCoinRisk coin_risk[MAX_COINS];
+#endif
 #endif
 
     bool market_ema_bootstrapped[MAX_COINS];
@@ -88,7 +93,11 @@ struct EmaMulticoinSideState {
     float ema1[MAX_COINS];
     float ema2[MAX_COINS];
     float volatility_1m[MAX_COINS];
+    float volatility_1m_num[MAX_COINS];
+    float volatility_1m_den[MAX_COINS];
     float volatility_1h[MAX_COINS];
+    float volatility_1h_num[MAX_COINS];
+    float volatility_1h_den[MAX_COINS];
     AdaptiveTiming adaptive[MAX_COINS];
     float effective_cooldown[MAX_COINS];
     float forager_volume_ema[MAX_COINS];
@@ -135,10 +144,10 @@ struct EmaMulticoinSideState {
     float alpha2_coin[MAX_COINS];
     float alpha_1h_coin[MAX_COINS];
     float alpha_1m_coin[MAX_COINS];
-#if PASSIVBOT_HSL_DISABLED
-    float coin_realized_pnl[1];
-#else
+#if PASSIVBOT_HSL_COIN_SCOPES
     float coin_realized_pnl[MAX_COINS];
+#else
+    float coin_realized_pnl[1];
 #endif
 };
 
@@ -152,10 +161,10 @@ struct EmaMulticoinSideConfig {
     float alpha1;
     float alpha2;
     float entry_qty_exposure_coefficient;
-    float offset_fraction;
+    float offset_base;
     float inventory_offset_exposure_coefficient;
-    float offset_log_range_1h_coefficient;
-    float offset_log_range_1m_coefficient;
+    float offset_log_range_1h_slope;
+    float offset_log_range_1m_slope;
     float offset_log_range_ema_span_1h_candles;
     float offset_log_range_ema_span_candles;
     float alpha_1h;
@@ -255,12 +264,12 @@ inline void record_ema_multicoin_close_fill(
         core_complete_holding(account.core, side.position_open_k[coin], float(event_minute));
 #endif
 #if !PASSIVBOT_HSL_DISABLED
-    hsl_before_fill(side.coin_hsl[coin], account.balance, fill_price, event_minute);
+    hsl_before_fill(side.hsl, account.balance, fill_price, event_minute, coin);
 #endif
 
 #if !PASSIVBOT_HSL_DISABLED
-    const bool coin_hsl_mode =
-        side.hsl.signal_mode == HSL_SIGNAL_COIN;
+    const bool coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES
+        && side.hsl.signal_mode == HSL_SIGNAL_COIN;
     // Delist closes share a panic order label but are not controller executions.
     if (is_hsl_panic && !at_bar_close) {
         if (coin_hsl_mode) {
@@ -299,9 +308,11 @@ inline void record_ema_multicoin_close_fill(
         coin_fill_counts[candidate_index * coin_count + coin] += 1.0f;
     }
 #if !PASSIVBOT_HSL_DISABLED
+#if PASSIVBOT_HSL_COIN_SCOPES
     side.coin_realized_pnl[coin] += net_pnl;
-    hsl_after_fill(side.coin_hsl[coin], account.balance, net_pnl, actual_size_after,
-        position_price, fill_price, event_minute);
+#endif
+    hsl_after_fill(side.hsl, account.balance, net_pnl, actual_size_after,
+        position_price, fill_price, event_minute, coin);
     // The caller applies the position reduction immediately after accounting.
     // Test the pre-fill size so a complete close ends the episode before reentry.
     if (qty >= side.psize[coin]) {
@@ -343,10 +354,10 @@ inline EmaMulticoinSideConfig load_ema_multicoin_side_config(
     config.alpha1 = clamp(2.0f / (span_mid + 1.0f), 0.0f, 1.0f);
     config.alpha2 = clamp(2.0f / (span_hi + 1.0f), 0.0f, 1.0f);
     config.entry_qty_exposure_coefficient = params[po + 3];
-    config.offset_fraction = params[po + 4];
+    config.offset_base = params[po + 4];
     config.inventory_offset_exposure_coefficient = params[po + 5];
-    config.offset_log_range_1h_coefficient = params[po + 6];
-    config.offset_log_range_1m_coefficient = params[po + 7];
+    config.offset_log_range_1h_slope = params[po + 6];
+    config.offset_log_range_1m_slope = params[po + 7];
     config.offset_log_range_ema_span_1h_candles = params[po + 8];
     config.offset_log_range_ema_span_candles = params[po + 9];
     config.alpha_1h = config.offset_log_range_ema_span_1h_candles > 0.0f
@@ -394,11 +405,9 @@ inline EmaMulticoinSideConfig load_ema_multicoin_side_config(
     config.hsl_template.slot_count = float(config.n_positions);
 #if PASSIVBOT_HSL_DISABLED
     config.hsl_template.enabled = false;
-    config.hsl_template.signal_mode = HSL_SIGNAL_PSIDE;
-    config.coin_hsl_mode = false;
-#else
-    config.coin_hsl_mode = config.hsl_template.signal_mode == HSL_SIGNAL_COIN;
 #endif
+    config.coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES
+        && config.hsl_template.signal_mode == HSL_SIGNAL_COIN;
     return config;
 }
 
@@ -428,7 +437,11 @@ inline void init_ema_multicoin_side_state(
         side.ema1[c] = seed_close;
         side.ema2[c] = seed_close;
         side.volatility_1m[c] = 0.0f;
+        side.volatility_1m_num[c] = 0.0f;
+        side.volatility_1m_den[c] = 0.0f;
         side.volatility_1h[c] = 0.0f;
+        side.volatility_1h_num[c] = 0.0f;
+        side.volatility_1h_den[c] = 0.0f;
         side.forager_volume_ema[c] = seed_volume;
         side.forager_log_range_ema[c] = 0.0f;
         side.adaptive[c] = config.adaptive;
@@ -471,7 +484,7 @@ inline void init_ema_multicoin_side_state(
         side.close_is_unstuck_reducer[c] = false;
         side.close_is_hsl_panic[c] = false;
         side.close_hsl_origin[c] = 0u;
-#if !PASSIVBOT_HSL_DISABLED
+#if PASSIVBOT_HSL_COIN_SCOPES
         side.coin_realized_pnl[c] = 0.0f;
         side.coin_hsl[c] = config.hsl_template;
         if (config.coin_hsl_mode && c < coin_count) {
@@ -482,6 +495,8 @@ inline void init_ema_multicoin_side_state(
         } else {
             side.coin_hsl[c].enabled = false;
         }
+#elif !PASSIVBOT_HSL_DISABLED
+        side.coin_risk[c] = HslCoinRisk{0.0f, 0.0f, 0.0f, 1.0f};
 #endif
         side.selected[c] = false;
         side.incumbent[c] = false;
@@ -581,11 +596,8 @@ inline void update_ema_multicoin_side_indicators(
             && finite_positive(close);
         const float hour_range = hour_log_ranges[k * coin_count + c];
         if (hour_range >= 0.0f && side.alpha_1h_coin[c] > 0.0f) {
-            side.volatility_1h[c] = fma(
-                side.alpha_1h_coin[c],
-                hour_range - side.volatility_1h[c],
-                side.volatility_1h[c]
-            );
+            side.volatility_1h[c] = update_bias_corrected_ema(
+                hour_range, side.alpha_1h_coin[c], side.volatility_1h_num[c], side.volatility_1h_den[c]);
         }
         if (!valid) continue;
         update_adaptive_rms(side.adaptive[c], bars, k, first_valid, coin_count * 4, c * 4 + 2);
@@ -603,12 +615,9 @@ inline void update_ema_multicoin_side_indicators(
         side.ema2[c] = fma(
             side.alpha2_coin[c], close - side.ema2[c], side.ema2[c]
         );
-        if (side.alpha_1m_coin[c] > 0.0f) {
-            side.volatility_1m[c] = fma(
-                side.alpha_1m_coin[c],
-                log_range - side.volatility_1m[c],
-                side.volatility_1m[c]
-            );
+        if (side.alpha_1m_coin[c] > 0.0f && high >= low) {
+            side.volatility_1m[c] = update_bias_corrected_ema(
+                log_range, side.alpha_1m_coin[c], side.volatility_1m_num[c], side.volatility_1m_den[c]);
         }
         if (config.alpha_forager_log_range > 0.0f) {
             side.forager_log_range_ema[c] = fma(
@@ -629,9 +638,10 @@ inline void update_ema_multicoin_side_indicators(
         const bool can_bootstrap = planning_ready && k >= int(coin_settings[coin_offset + 8]);
         if (can_bootstrap && !side.hourly_ema_bootstrapped[c] && side.alpha_1h_coin[c] > 0.0f) {
             bool observed;
-            side.volatility_1h[c] = bootstrap_market_ema(
+            side.volatility_1h[c] = bootstrap_bias_corrected_ema(
                 bars, hour_log_ranges, k, first_valid, c, coin_count,
-                coin_override_or(coin_overrides, c, 8, config.offset_log_range_ema_span_1h_candles), bootstrap_counts[c * 10 + 7], 3, observed);
+                coin_override_or(coin_overrides, c, 8, config.offset_log_range_ema_span_1h_candles), bootstrap_counts[c * 10 + 7], 3,
+                side.volatility_1h_num[c], side.volatility_1h_den[c], observed);
             side.hourly_ema_bootstrapped[c] = observed;
         }
         if (can_bootstrap && !side.market_ema_bootstrapped[c]) {
@@ -646,8 +656,9 @@ inline void update_ema_multicoin_side_indicators(
             side.ema1[c] = bootstrap_market_ema(bars, hour_log_ranges, k, first_valid, c, coin_count, mid, bootstrap_counts[c * 10 + 1], 0, observed);
             side.ema2[c] = bootstrap_market_ema(bars, hour_log_ranges, k, first_valid, c, coin_count, hi, bootstrap_counts[c * 10 + 2], 0, observed);
             if (side.alpha_1m_coin[c] > 0.0f)
-                side.volatility_1m[c] = bootstrap_market_ema(bars, hour_log_ranges, k, first_valid, c, coin_count,
-                    coin_override_or(coin_overrides, c, 9, config.offset_log_range_ema_span_candles), bootstrap_counts[c * 10 + 6], 1, observed);
+                side.volatility_1m[c] = bootstrap_bias_corrected_ema(bars, hour_log_ranges, k, first_valid, c, coin_count,
+                    coin_override_or(coin_overrides, c, 9, config.offset_log_range_ema_span_candles), bootstrap_counts[c * 10 + 6], 1,
+                side.volatility_1m_num[c], side.volatility_1m_den[c], observed);
             if (config.alpha_forager_log_range > 0.0f)
                 side.forager_log_range_ema[c] = bootstrap_market_ema(bars, hour_log_ranges, k, first_valid, c, coin_count,
                     config.forager_log_range_ema_span_candles, bootstrap_counts[c * 10 + 9], 1, observed);
@@ -740,9 +751,9 @@ inline bool ema_multicoin_side_has_blocking_orders(
     int k,
     int coin_count
 ) {
-    bool side_has_position = config.coin_hsl_mode
+    bool side_has_position = (PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode)
         ? false : ema_multicoin_side_has_position(side, coin_count);
-    int side_mode = config.coin_hsl_mode
+    int side_mode = (PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode)
         ? 0 : hsl_mode(side.hsl, side_has_position);
     for (int c = 0; c < coin_count; ++c) {
         int coin_offset = c * COIN_COLS;
@@ -751,7 +762,7 @@ inline bool ema_multicoin_side_has_blocking_orders(
             && k <= int(coin_settings[coin_offset + 7])
             && finite_positive(bars[bar_offset + 2]);
         if (!valid) continue;
-        int mode = config.coin_hsl_mode
+        int mode = (PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode)
             ? hsl_mode(side.coin_hsl[c], side.psize[c] > 0.0f)
             : side_mode;
         if (mode != 3 && (
@@ -815,7 +826,7 @@ inline bool update_ema_multicoin_dual_side_hsl(
         short_side, short_config, bars, coin_settings ORGANILLO_PASS, k, coin_count
     );
 
-    if (long_config.coin_hsl_mode) {
+    if (PASSIVBOT_HSL_COIN_SCOPES && long_config.coin_hsl_mode) {
         const bool long_active = long_effective_n_positions > 0;
         const bool short_active = short_effective_n_positions > 0;
         if (long_active || short_active) hsl_completed_marks(*long_side.hsl.replay, k);
@@ -899,6 +910,28 @@ inline bool update_ema_multicoin_dual_side_hsl(
         && valid_hsl_multicoin_hsl(short_side.hsl, short_side.coin_hsl, coin_count);
 }
 
+struct EmaQuoteOffset {
+    float distance;
+    bool deferred;
+};
+
+inline EmaQuoteOffset ea_coin_quote_offset(
+    thread const EmaMulticoinSideState& side, thread const EmaMulticoinSideConfig& config,
+    constant float* coin_overrides, int c
+) {
+    float base = coin_override_or(coin_overrides, c, 4, config.offset_base);
+    float hour = coin_override_or(coin_overrides, c, 6, config.offset_log_range_1h_slope);
+    float minute = coin_override_or(coin_overrides, c, 7, config.offset_log_range_1m_slope);
+    float distance = calc_ea_effective_offset(base, hour, minute, side.volatility_1h[c], side.volatility_1m[c]);
+    const bool pos_1h = side.alpha_1h_coin[c] > 0.0f && hour > 0.0f;
+    const bool pos_1m = side.alpha_1m_coin[c] > 0.0f && minute > 0.0f;
+    bool deferred = base <= 0.0f && distance <= 0.0f
+        && (pos_1h || pos_1m)
+        && (!pos_1h || side.volatility_1h[c] <= 0.0f)
+        && (!pos_1m || side.volatility_1m[c] <= 0.0f);
+    return EmaQuoteOffset{distance, deferred};
+}
+
 inline bool update_ema_multicoin_side_selection(
     thread EmaMulticoinSideState& side,
     thread const EmaMulticoinSideConfig& config,
@@ -930,7 +963,7 @@ inline bool update_ema_multicoin_side_selection(
 
     // Current ranking inputs and outstanding entries determine flat selection
     // on every bar. Held positions remain selected regardless of their score.
-    if (config.coin_hsl_mode) {
+    if (PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode) {
         for (int c = 0; c < coin_count; ++c) {
             if (hsl_mode(coin_hsl[c], false) != 0) {
                 coin_hsl_entry_blocked_mask |= 1ul << ulong(c);
@@ -991,7 +1024,7 @@ inline bool update_ema_multicoin_side_selection(
             && coin_wel != 0.0f
             && (psize[c] > 0.0f || passes_multicoin_age(coin_settings, coin_offset, k, short_side))
             && (psize[c] > 0.0f || min_cost_eligible)
-            && (!config.coin_hsl_mode || (
+            && (!(PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode) || (
                 coin_hsl_entry_blocked_mask & (1ul << ulong(c))
             ) == 0ul);
         bool forced_normal = coin_override_or(
@@ -1053,9 +1086,12 @@ inline bool update_ema_multicoin_side_selection(
         float close = bars[bar_offset + 2];
         float lower = fmin(ema0[c], fmin(ema1[c], ema2[c]));
         float upper = fmax(ema0[c], fmax(ema1[c], ema2[c]));
-        float coin_offset_pct = coin_override_or(
-            coin_overrides, c, 4, config.offset_fraction
-        );
+        EmaQuoteOffset offset = ea_coin_quote_offset(side, config, coin_overrides, c);
+        if (offset.deferred && config.w_ready != 0.0f) {
+            survivor[c] = false;
+            continue;
+        }
+        float coin_offset_pct = offset.distance;
         float threshold = short_side
             ? upper * (1.0f + coin_offset_pct)
             : lower * (1.0f - coin_offset_pct);
@@ -1082,9 +1118,7 @@ inline bool update_ema_multicoin_side_selection(
         float close = bars[bar_offset + 2];
         float lower = fmin(ema0[c], fmin(ema1[c], ema2[c]));
         float upper = fmax(ema0[c], fmax(ema1[c], ema2[c]));
-        float coin_offset_pct = coin_override_or(
-            coin_overrides, c, 4, config.offset_fraction
-        );
+        float coin_offset_pct = ea_coin_quote_offset(side, config, coin_overrides, c).distance;
         float threshold = short_side
             ? upper * (1.0f + coin_offset_pct)
             : lower * (1.0f - coin_offset_pct);
@@ -1185,10 +1219,7 @@ inline void generate_ema_multicoin_side_orders(
     const int C = coin_count;
     const float base_qty_fraction = config.base_qty_fraction;
     const float entry_qty_exposure_coefficient = config.entry_qty_exposure_coefficient;
-    const float offset_fraction = config.offset_fraction;
     const float inventory_offset_exposure_coefficient = config.inventory_offset_exposure_coefficient;
-    const float offset_log_range_1h_coefficient = config.offset_log_range_1h_coefficient;
-    const float offset_log_range_1m_coefficient = config.offset_log_range_1m_coefficient;
     const float cooldown_min = config.cooldown_min;
     const float twel = config.twel;
     const int n_positions = config.n_positions;
@@ -1205,7 +1236,7 @@ inline void generate_ema_multicoin_side_orders(
     const float unstuck_loss_allowance_fraction =
         config.unstuck_loss_allowance_fraction;
     const float unstuck_exposure_trigger_ratio = config.unstuck_exposure_trigger_ratio;
-    const bool coin_hsl_mode = config.coin_hsl_mode;
+    const bool coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode;
     thread HslState* coin_hsl = side.coin_hsl;
     thread float* ema0 = side.ema0;
     thread float* ema1 = side.ema1;
@@ -1495,17 +1526,6 @@ inline void generate_ema_multicoin_side_orders(
         float c_mult = coin_settings[coin_offset + 4];
         float lower = fmin(ema0[c], fmin(ema1[c], ema2[c]));
         float upper = fmax(ema0[c], fmax(ema1[c], ema2[c]));
-        float coin_weight_1h = coin_override_or(
-            coin_overrides, c, 6, offset_log_range_1h_coefficient
-        );
-        float coin_weight_1m = coin_override_or(
-            coin_overrides, c, 7, offset_log_range_1m_coefficient
-        );
-        float multiplier = fmax(
-            1.0f + volatility_1h[c] * coin_weight_1h
-                + volatility_1m[c] * coin_weight_1m,
-            1.0f
-        );
         float wallet_ratio = psize[c] > 0.0f && balance > 0.0f
             ? (psize[c] * price_now * c_mult / balance)
                 / fmax(coin_wel, 1.0e-12f) : 0.0f;
@@ -1513,20 +1533,18 @@ inline void generate_ema_multicoin_side_orders(
         float coin_psize_weight = coin_override_or(
             coin_overrides, c, 5, inventory_offset_exposure_coefficient
         );
-        float coin_offset_pct = coin_override_or(
-            coin_overrides, c, 4, offset_fraction
-        );
+        EmaQuoteOffset offset = ea_coin_quote_offset(side, config, coin_overrides, c);
         float inventory_shift = signed_wallet_ratio * coin_psize_weight;
         int bid_tick = min(
             int(floor(
-                lower * (1.0f - coin_offset_pct * multiplier - inventory_shift)
+                lower * (1.0f - offset.distance - inventory_shift)
                     / price_step + 1.0e-6f
             )),
             touch_ticks[tick_offset + 0]
         );
         int ask_tick = max(
             int(ceil(
-                upper * (1.0f + coin_offset_pct * multiplier - inventory_shift)
+                upper * (1.0f + offset.distance - inventory_shift)
                     / price_step - 1.0e-6f
             )),
             touch_ticks[tick_offset + 1]
@@ -1568,7 +1586,7 @@ inline void generate_ema_multicoin_side_orders(
         bool initial_entry_allowed = psize[c] > 0.0f
             || (passes_multicoin_age(coin_settings, coin_offset, k, short_side)
                 && (one_way_initial_blocked_mask & (1ul << ulong(c))) == 0ul);
-        if (entries_enabled && selected[c] && initial_entry_allowed
+        if (!offset.deferred && entries_enabled && selected[c] && initial_entry_allowed
             && !cooldown && entry_price > 0.0f && balance > 0.0f
             && coin_base_qty_fraction > 0.0f) {
             float base_qty = fmax(minimum, round_step(
@@ -1594,7 +1612,7 @@ inline void generate_ema_multicoin_side_orders(
             contribution[c] = quantity * entry_exposure_price * c_mult
                 / balance;
         }
-        if (psize[c] > 0.0f && close_price > 0.0f) {
+        if (!offset.deferred && psize[c] > 0.0f && close_price > 0.0f) {
             float minimum_close_steps;
             float minimum_close = min_entry_qty(
                 close_price, qty_step, min_qty, min_cost, c_mult, &minimum_close_steps
@@ -1733,7 +1751,7 @@ inline void generate_ema_multicoin_side_orders(
             side.close_is_protective_reducer[c] = false;
             close_is_unstuck_reducer[c] = false;
             close_is_hsl_panic[c] = true;
-            side.close_hsl_origin[c] = hsl_panic_order_origin(side.hsl, side.coin_hsl[c]);
+            side.close_hsl_origin[c] = hsl_panic_order_origin(side.hsl, side.coin_hsl, c);
         }
 #endif
         if (!(entry_qty[c] > 0.0f)) entry_market[c] = false;
@@ -2144,7 +2162,8 @@ inline bool process_ema_multicoin_side_fills(
 #if !PASSIVBOT_HSL_DISABLED
     thread HslState& hsl = side.hsl;
     thread HslState* coin_hsl = side.coin_hsl;
-    const bool coin_hsl_mode = hsl.signal_mode == HSL_SIGNAL_COIN;
+    const bool coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES
+        && hsl.signal_mode == HSL_SIGNAL_COIN;
 #endif
     thread float* psize = side.psize;
     thread float* pprice = side.pprice;
@@ -2164,7 +2183,7 @@ inline bool process_ema_multicoin_side_fills(
         side.close_is_protective_reducer;
     thread bool* close_is_unstuck_reducer = side.close_is_unstuck_reducer;
     thread bool* close_is_hsl_panic = side.close_is_hsl_panic;
-#if !PASSIVBOT_HSL_DISABLED
+#if PASSIVBOT_HSL_COIN_SCOPES
     thread float* coin_realized_pnl = side.coin_realized_pnl;
 #endif
     thread float& balance = account.balance;
@@ -2295,7 +2314,7 @@ inline bool process_ema_multicoin_side_fills(
         if (!ORGANILLO_ALLOWED(k, c, coin_count) && psize[c] <= 0.0f) entry_qty[c] = 0.0f;
 #endif
 #if !PASSIVBOT_HSL_DISABLED
-        if (!hsl_entry_allowed(side.coin_hsl[c])) {
+        if (!hsl_entry_allowed(side.hsl, c)) {
             entry_qty[c] = 0.0f;
             entry_market[c] = false;
         }
@@ -2315,7 +2334,7 @@ inline bool process_ema_multicoin_side_fills(
             float fee = adjusted * fill_price * c_mult
                 * (entry_market[c] ? taker_fee_fraction : maker_fee_fraction);
 #if !PASSIVBOT_HSL_DISABLED
-            hsl_before_fill(side.coin_hsl[c], account.balance, fill_price, k);
+            hsl_before_fill(side.hsl, account.balance, fill_price, k, c);
 #endif
             record_realized_net(
                 -fee, account,
@@ -2324,7 +2343,7 @@ inline bool process_ema_multicoin_side_fills(
                 float(k),
                 true, !short_side
             );
-#if !PASSIVBOT_HSL_DISABLED
+#if PASSIVBOT_HSL_COIN_SCOPES
             coin_realized_pnl[c] -= fee;
 #endif
             if (collect_coin_fill_counts) {
@@ -2338,8 +2357,8 @@ inline bool process_ema_multicoin_side_fills(
             psize[c] = new_size;
             pprice[c] = new_price;
 #if !PASSIVBOT_HSL_DISABLED
-            hsl_after_fill(side.coin_hsl[c], account.balance, -fee,
-                new_size, new_price, fill_price, k);
+            hsl_after_fill(side.hsl, account.balance, -fee,
+                new_size, new_price, fill_price, k, c);
 #endif
 #if PASSIVBOT_HSL_FACTS_ENABLED > 0
             HslPairFact fact;
@@ -2649,7 +2668,7 @@ inline void passivbot_ema_anchor_multicoin_impl(
         );
     }
     thread HslState& hsl = side.hsl;
-    const bool coin_hsl_mode = config.coin_hsl_mode;
+    const bool coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode;
     thread HslState* coin_hsl = side.coin_hsl;
 
     const float starting_balance = run_settings[0];
@@ -2746,7 +2765,11 @@ inline void passivbot_ema_anchor_multicoin_impl(
     );
     HslReplayContext factual_context = hsl_replay_context(
         bars, coin_settings, C, COIN_COLS, run_settings[13] > 0.5f);
+#if PASSIVBOT_HSL_COIN_SCOPES
     attach_hsl_replay_side(factual_context, side.hsl, side.coin_hsl, 0, short_side);
+#else
+    attach_hsl_replay_side(factual_context, side.hsl, side.coin_risk, 0, short_side);
+#endif
 #endif
     configure_joint_realized_memory(account, params[po + 46],
         PASSIVBOT_UNSTUCK_ENABLED || loss_gate_enabled, multicoin_interval_minutes(interval_ms));
@@ -2762,7 +2785,7 @@ inline void passivbot_ema_anchor_multicoin_impl(
         );
 
         prepare_coin_hsl_budgets(
-            side.coin_hsl, config.coin_hsl_mode, config.scale_hsl_budget,
+            side.coin_hsl, (PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode), config.scale_hsl_budget,
             config.twel, wallet_exposure_denominator_n_positions(
                 config.n_positions, side.max_tradable_seen),
             coin_overrides, C, 11, 12, config.allowance_fraction
@@ -3274,9 +3297,9 @@ inline void compute_ema_multicoin_one_way_initial_blocks(
                 ),
                 bars[(k * coin_count + c) * 4 + 2], coin_settings ORGANILLO_PASS, coin_offset
             );
-        const int long_coin_mode = long_config.coin_hsl_mode
+        const int long_coin_mode = (PASSIVBOT_HSL_COIN_SCOPES && long_config.coin_hsl_mode)
             ? hsl_mode(long_side.coin_hsl[c], false) : long_hsl_mode;
-        const int short_coin_mode = short_config.coin_hsl_mode
+        const int short_coin_mode = (PASSIVBOT_HSL_COIN_SCOPES && short_config.coin_hsl_mode)
             ? hsl_mode(short_side.coin_hsl[c], false) : short_hsl_mode;
         const bool coin_tradable =
 #ifdef PASSIVBOT_ORGANILLO
@@ -3314,16 +3337,20 @@ inline void compute_ema_multicoin_one_way_initial_blocks(
         const float short_upper = fmax(
             short_side.ema0[c], fmax(short_side.ema1[c], short_side.ema2[c])
         );
-        const float long_offset = coin_override_or(
-            long_coin_overrides, c, 4, long_config.offset_fraction
-        );
-        const float short_offset = coin_override_or(
-            short_coin_overrides, c, 4, short_config.offset_fraction
-        );
-        const float dist_long = long_lower * (1.0f - long_offset)
+        const EmaQuoteOffset long_offset = ea_coin_quote_offset(long_side, long_config, long_coin_overrides, c);
+        const EmaQuoteOffset short_offset = ea_coin_quote_offset(short_side, short_config, short_coin_overrides, c);
+        if (long_offset.deferred) {
+            long_order_blocked_mask |= bit;
+            continue;
+        }
+        if (short_offset.deferred) {
+            short_order_blocked_mask |= bit;
+            continue;
+        }
+        const float dist_long = long_lower * (1.0f - long_offset.distance)
             / close - 1.0f;
         const float dist_short = 1.0f
-            - short_upper * (1.0f + short_offset) / close;
+            - short_upper * (1.0f + short_offset.distance) / close;
         // Exact Rust blocks the side farther from triggering; stable ties
         // favor long.
         if (dist_long >= dist_short) {
@@ -3509,6 +3536,7 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
     }
 #endif
 
+#if !PASSIVBOT_HSL_DISABLED
     const bool hsl_long_owner = long_config.twel > 0.0f && long_config.n_positions > 0;
     const bool hsl_unified = long_side.hsl.signal_mode == HSL_SIGNAL_UNIFIED;
     bind_hsl_multicoin_hsl(long_side.hsl, long_side.coin_hsl,
@@ -3527,8 +3555,14 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
     );
     HslReplayContext factual_context = hsl_replay_context(
         bars, coin_settings, C, COIN_COLS, run_settings[15] > 0.5f);
+#if PASSIVBOT_HSL_COIN_SCOPES
     attach_hsl_replay_side(factual_context, long_side.hsl, long_side.coin_hsl, 0, false);
     attach_hsl_replay_side(factual_context, short_side.hsl, short_side.coin_hsl, 1, true);
+#else
+    attach_hsl_replay_side(factual_context, long_side.hsl, long_side.coin_risk, 0, false);
+    attach_hsl_replay_side(factual_context, short_side.hsl, short_side.coin_risk, 1, true);
+#endif
+#endif
     configure_joint_realized_memory(account, params[po + 46],
         PASSIVBOT_UNSTUCK_ENABLED || loss_gate_enabled, multicoin_interval_minutes(interval_ms));
     for (int k = begin_k; k < chunk_stop_k; ++k) {
@@ -3544,14 +3578,14 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
         );
 
         prepare_coin_hsl_budgets(
-            long_side.coin_hsl, long_config.coin_hsl_mode,
+            long_side.coin_hsl, (PASSIVBOT_HSL_COIN_SCOPES && long_config.coin_hsl_mode),
             long_config.scale_hsl_budget, long_config.twel,
             wallet_exposure_denominator_n_positions(
                 long_config.n_positions, long_side.max_tradable_seen),
             long_coin_overrides, C, 11, 12, long_config.allowance_fraction
         );
         prepare_coin_hsl_budgets(
-            short_side.coin_hsl, short_config.coin_hsl_mode,
+            short_side.coin_hsl, (PASSIVBOT_HSL_COIN_SCOPES && short_config.coin_hsl_mode),
             short_config.scale_hsl_budget, short_config.twel,
             wallet_exposure_denominator_n_positions(
                 short_config.n_positions, short_side.max_tradable_seen),
@@ -3692,20 +3726,25 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
 
 #endif
 
+#if PASSIVBOT_HSL_DISABLED
+        const int long_hsl_mode = 0;
+        const int short_hsl_mode = 0;
+#else
         const bool long_has_position =
             ema_multicoin_side_has_position(long_side, C);
         const bool short_has_position =
             ema_multicoin_side_has_position(short_side, C);
-        int long_hsl_mode = long_config.coin_hsl_mode ? 0
+        int long_hsl_mode = (PASSIVBOT_HSL_COIN_SCOPES && long_config.coin_hsl_mode) ? 0
             : hsl_mode(
                 long_side.hsl,
                 long_has_position
             );
-        int short_hsl_mode = short_config.coin_hsl_mode ? 0
+        int short_hsl_mode = (PASSIVBOT_HSL_COIN_SCOPES && short_config.coin_hsl_mode) ? 0
             : hsl_mode(
                 short_side.hsl,
                 short_has_position
             );
+#endif
         ulong long_one_way_selection_blocked_mask = 0ul;
         ulong short_one_way_selection_blocked_mask = 0ul;
         ulong long_one_way_order_blocked_mask = 0ul;
@@ -4022,7 +4061,7 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
     scalars[scalar_offset + 25] = fills.fill_count_entry;
     scalars[scalar_offset + 26] = fills.fill_count_long;
 
-    if (long_config.coin_hsl_mode) {
+    if (PASSIVBOT_HSL_COIN_SCOPES && long_config.coin_hsl_mode) {
         write_dual_side_coin_hsl_outputs(
             long_side.coin_hsl, short_side.coin_hsl, C,
             hsl_time.observed_steps,

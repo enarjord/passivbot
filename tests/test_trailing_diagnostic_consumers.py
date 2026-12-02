@@ -98,8 +98,8 @@ def test_event_summary_retains_unavailable_native_fraction_classification():
 def test_native_fraction_overflow_reason_survives_structured_event(field):
     inputs = _hype_trailing_martingale_close_inputs()
     inputs["trailing"] = deepcopy(FINITE_EXTREMA)
-    inputs["close_params"][f"{field}_base_fraction"] = 1e308
-    inputs["close_params"][f"{field}_log_range_1m_coefficient"] = 1e308
+    inputs["close_params"][f"{field}_base"] = 1e308
+    inputs["close_params"][f"{field}_log_range_1m_slope"] = 1e308
     inputs["state"]["log_range_ema_1m"] = 1.0
     payload = build_trailing_martingale_close_diagnostic(inputs)
 

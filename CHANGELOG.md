@@ -11,6 +11,28 @@ its own version heading. See [release status](docs/releases.md).
   shared-state code generation; validate independent candidate thresholds and
   partial replay blocks.
 
+- Replace multiplicative volatility-distance scaling with one additive formula (`distance = base + max(0, s1h * L1h + s1m * L1m + sWE * w)`) across Trailing Martingale entries, Trailing Martingale close retracements, and EMA Anchor offsets (CPU, Metal, and generated CUDA). The four TM entry and close bases become `threshold_base` and `retracement_base`, EMA Anchor `offset_fraction` becomes `offset_base`, and the affected `*_coefficient` fields become `*_slope`. Normal loading and optimizer resume reject pre-change names with migration instructions, including configs that set only an old base. `passivbot tool migrate-config-v9` converts released v8 and pre-change v9 configs using inherited per-coin values and product-envelope optimizer bounds. EMA Anchor 1h log-range span seed bounds are `[1, 3600]`. The 1h and 1m strategy log-range EMAs accumulate bias-corrected `(num, den)` values, changing warmup behavior. Trailing activation, EMA Anchor readiness, and one-way arbitration use effective distances. A volatility-dependent zero distance on a flat series defers the affected intent with `StrategyInputUnavailable`.
+- Support verified intermediate v8 config schemas (`v8.2.0`, `v8.3.0`, `v8.4.0`, and `v8.5.0`)
+  directly in `passivbot tool migrate-config-v9`, including `--best-effort` conversions.
+- Target 50 ms GPU replay slices for desktop use on Metal and CUDA and one-second
+  slices in max mode. Reuse slice calibration within each compiled kernel variant and
+  cap the predicted rate for narrower batches at the measured rate. Pack wide CUDA
+  desktop batches, admit Metal max scratch from live memory headroom, and try at most
+  one Metal max midpoint after a failed growth trial.
+- Let Metal `max` retain larger GPU inputs while leaving room for upload staging,
+  preparation, and scratch when choosing resident transport. Size parallel preparation using
+  performance cores and shared metadata, narrowing the startup window only when no parallel
+  pool fits and guarding growth beyond that window when the pool cannot fit at the ceiling.
+  Batch Metal dataset upload waits into staging windows of up to 64 MiB.
+- Improve GPU backtest executor throughput with bounded active-dataset locality that gives ready
+  full batches precedence over partial resident batches within a cross-switch bypass cap,
+  active-stream coalescing that absorbs brief host jitter while preserving the ordinary
+  arrival-gap tail for fresh single requests, and fast flat-scalar
+  snapshots that preserve aliases and cycles when copying nested request or result data.
+- Reduce Metal and CUDA replay memory for EMA Anchor and Trailing Martingale with smaller
+  coin capacity buckets and compact state for aggregate or disabled equity hard stops.
+  Specialize single-side Metal replays and omit EMA Anchor coin override lookups when all
+  overrides are absent.
 - Reduce GPU optimizer replay overhead with compact chunk status transfers, core-only result
   decoding, and native array-based decimal and metric processing.
 - Reduce Metal and CUDA replay work for coin-level equity hard stops, decimal rounding,

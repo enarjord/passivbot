@@ -312,14 +312,18 @@ retired GPU-specific population field. See [v8 migration](v8_to_v9_migration.md)
 }
 ```
 
-`"conservative"` uses the default resource policy for CUDA and Metal. Existing configs
+`"conservative"` uses the default resource policy for CUDA and Metal. Temporal
+replay targets about 50 ms per GPU command to keep desktop applications responsive,
+starting with short cold chunks and adapting from completed work. Existing configs
 can keep the `"auto"` alias. `"refresh"` uses the same policy and starts with fresh
 observations, as measurements are run-local.
 
 `"max"` is an opt-in for unattended runs on NVIDIA CUDA, AMD ROCm and Apple Metal. It allows wider
-automatic batches. CUDA checks host RAM and VRAM. Metal checks both shared system
-headroom and the MPS working set. Desktop graphics can become sluggish. The service
-bounds work by compatible demand, available memory and dispatch limits.
+automatic batches and targets about one second per temporal GPU command. Later replays
+use the runner's timing measurements to start closer to the target in either mode.
+CUDA and ROCm check host RAM and VRAM. Metal sizes scratch against live shared system
+headroom and the MPS working set. Desktop graphics can become sluggish. The service bounds work
+by compatible demand, available memory and dispatch limits.
 See the [Metal qualification procedure](optimizer_benchmark.md#metal-complete-suite-qualification)
 and [synthetic benchmark](optimizer_benchmark.md#metal-max-synthetic-search).
 
@@ -328,7 +332,19 @@ offspring cohorts can offer more candidates per generation. At startup the optim
 evaluates all distinct supplied seeds and generates distinct bounded mutations to fill
 the cohort when the budget and search space allow. Without supplied seeds it samples
 the configured bounds. With automatic batch sizing, the selected device policy supplies
-the initial target. CUDA host memory can limit the target to keep candidate preparation parallel.
+the initial target. Cold physical batch seeds before prepared-memory admission are:
+
+| Tuning mode | NVIDIA CUDA | AMD ROCm | Metal |
+| --- | ---: | ---: | ---: |
+| `off` (fixed fallback) | 64 | 64 | 64 |
+| `conservative` (`auto` / `refresh`) | 64 | 64 | 1024 |
+| `max` | 256 | 512 | 3072 |
+
+Explicit `batch_size` bypasses these automatic seeds. In `max`, a supplied producer
+cohort target can narrow or raise the cold seed up to the device ceiling (8192,
+2048, or 4096 respectively). Prepared-memory admission may narrow it further.
+The optimizer's startup cohort uses the device's max width estimate, bounded by
+host preparation capacity, search cohort limit and proposal budget. CUDA host memory can limit the target to keep candidate preparation parallel.
 Warm per-scenario trials can adjust the dispatch width within the run's admission limit.
 
 Set `optimize.gpu.search_cohort_size` in `max` to limit how many candidates the
@@ -372,14 +388,13 @@ applies its memory policy. A positive
 require warm replay evidence that the change affected the actual number of dispatched
 candidates.
 
-`"off"` fixes the batch width and request accumulation, with a width ceiling of 64
-when `batch_size` is automatic. Native CUDA history chunks still adapt to completed
-command durations. CPU consumption cadence adapts independently. These changes
-to replay scheduling preserve simulation precision.
+`"off"` fixes the batch width, request accumulation and temporal history-chunk
+policy, with a width ceiling of 64 when `batch_size` is automatic. CPU consumption
+cadence adapts independently. Replay scheduling preserves simulation precision.
 
-CUDA sizes replay scratch after market tensors are resident when width tuning is
-enabled or the mode is `"max"`. The budget includes replay state, per-candidate
-history and shared metric workspace. With `"conservative"` or `"refresh"`, it
+In adaptive tuning modes, CUDA sizes replay scratch after market tensors are
+resident. The budget includes replay state, per-candidate history and shared
+metric workspace. With `"conservative"` or `"refresh"`, it
 reserves the larger of 1 GiB or 20% of total VRAM when feasible. Under pressure it
 uses 35% of free VRAM, with room for one candidate if that candidate fits. `"max"`
 can admit more useful work with a smaller reserve. See [GPU service memory and

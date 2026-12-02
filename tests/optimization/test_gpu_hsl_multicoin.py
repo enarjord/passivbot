@@ -32,9 +32,12 @@ def make_proxy(
     factual_hsl=True,
     override_side="long",
     dispatch_budget=1000000,
+    batch_size=3,
+    tuning_mode="conservative",
 ):
     config = generated_template(get_expanded_config_prototype(), mode)
     config["optimize"]["bounds"] = {}
+    config["optimize"]["gpu"]["tuning_mode"] = tuning_mode
     assert coin_count >= 1
     coins = (["AAA", "BBB"] + [f"COIN{i}" for i in range(2, coin_count)])[:coin_count]
     config['bot']["portfolio"]['strategy_kind'] = strategy
@@ -101,7 +104,8 @@ def make_proxy(
         btc=np.full(minutes, 50000.0),
         timestamps=timestamps,
         exchange="binance",
-        batch_size=3,
+        batch_size=batch_size,
+        tuning_mode=tuning_mode,
         needed_metrics={"cagr_fraction_strategy_equity"},
         prepared_data_cache=prepared_data_cache,
         interrupt_check=interrupt_check,
@@ -179,9 +183,7 @@ def test_disabled_multicoin_hsl_policy_does_not_change_strategy(strategy, mode, 
             }
         ],
     )
-    assert runner.dispatch_hsl_disabled == (
-        strategy == "ema_anchor" and len(sides) == 1 and mode != "coin"
-    )
+    assert runner.dispatch_hsl_disabled is (mode != "coin")
     compare(baseline, changed)
     assert float(baseline["fill_count"].sum()) > 0
     assert not (baseline["hsl_triggers_long"] + baseline["hsl_triggers_short"]).any()

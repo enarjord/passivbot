@@ -193,10 +193,10 @@ struct TmCloseGridContext {
     float touch_min_qty;
     int touch_min_qty_relation;
     float close_qty_fraction;
-    float close_threshold_base_fraction;
-    float close_threshold_exposure_ratio_coefficient;
-    float close_threshold_log_range_1h_coefficient;
-    float close_threshold_log_range_1m_coefficient;
+    float close_threshold_base;
+    float close_threshold_exposure_ratio_slope;
+    float close_threshold_log_range_1h_slope;
+    float close_threshold_log_range_1m_slope;
     float volatility_1h;
     float volatility_1m;
     float qty_step;
@@ -239,10 +239,10 @@ inline bool next_tm_close_grid_group_raw(
         float we = iterator.sim_psize * context.pprice * context.c_mult
             / fmax(context.generation_balance, 1.0e-9f);
         float wer = we / fmax(context.allowed_wel, 1.0e-12f);
-        float threshold = context.close_threshold_base_fraction
-            + wer * context.close_threshold_exposure_ratio_coefficient
-            + context.volatility_1h * context.close_threshold_log_range_1h_coefficient
-            + context.volatility_1m * context.close_threshold_log_range_1m_coefficient;
+        float threshold = context.close_threshold_base
+            + wer * context.close_threshold_exposure_ratio_slope
+            + context.volatility_1h * context.close_threshold_log_range_1h_slope
+            + context.volatility_1m * context.close_threshold_log_range_1m_slope;
         float target = fma(context.pprice,
             context.short_side ? -threshold : threshold, context.pprice);
         int target_tick = context.short_side
@@ -262,7 +262,7 @@ inline bool next_tm_close_grid_group_raw(
             );
         int minimum_relation = touch_controls
             ? context.touch_min_qty_relation : 0;
-        float close_pct = context.close_threshold_exposure_ratio_coefficient == 0.0f
+        float close_pct = context.close_threshold_exposure_ratio_slope == 0.0f
             ? 1.0f : context.close_qty_fraction;
         float order_qty = calc_close_qty(
             iterator.sim_psize, context.pprice, context.generation_balance, context.allowed_wel,
@@ -426,10 +426,10 @@ inline bool recursive_grid_close_would_expand(
     float touch_min_qty,
     int touch_min_qty_relation,
     float close_qty_fraction,
-    float close_threshold_base_fraction,
-    float close_threshold_exposure_ratio_coefficient,
-    float close_threshold_log_range_1h_coefficient,
-    float close_threshold_log_range_1m_coefficient,
+    float close_threshold_base,
+    float close_threshold_exposure_ratio_slope,
+    float close_threshold_log_range_1h_slope,
+    float close_threshold_log_range_1m_slope,
     float volatility_1h,
     float volatility_1m,
     float qty_step,
@@ -447,10 +447,10 @@ inline bool recursive_grid_close_would_expand(
         float we = sim_psize * pprice * c_mult
             / fmax(generation_balance, 1.0e-9f);
         float wer = we / fmax(allowed_wel, 1.0e-12f);
-        float threshold = close_threshold_base_fraction
-            + wer * close_threshold_exposure_ratio_coefficient
-            + volatility_1h * close_threshold_log_range_1h_coefficient
-            + volatility_1m * close_threshold_log_range_1m_coefficient;
+        float threshold = close_threshold_base
+            + wer * close_threshold_exposure_ratio_slope
+            + volatility_1h * close_threshold_log_range_1h_slope
+            + volatility_1m * close_threshold_log_range_1m_slope;
         float target = fma(pprice, short_side ? -threshold : threshold, pprice);
         int target_tick = short_side
             ? int(floor(target / price_step + 1.0e-6f))
@@ -467,7 +467,7 @@ inline bool recursive_grid_close_would_expand(
                 order_price, qty_step, min_qty, min_cost, c_mult
             );
         int minimum_relation = touch_controls ? touch_min_qty_relation : 0;
-        float close_pct = close_threshold_exposure_ratio_coefficient == 0.0f
+        float close_pct = close_threshold_exposure_ratio_slope == 0.0f
             ? 1.0f : close_qty_fraction;
         float order_qty = round_step(
             calc_close_qty(
@@ -508,6 +508,7 @@ struct TmCloseAdmission {
     int selected_reducer;
     bool valid;
     bool trailing;
+    bool defer_ordinary;
     bool unstuck_policy_enabled;
     bool expanded;
 };
@@ -528,7 +529,14 @@ struct TrailingMartingaleMulticoinSideState {
     UnstuckEmaBand unstuck_ema[MAX_COINS];
 #endif
     HslState hsl;
+#if PASSIVBOT_HSL_COIN_SCOPES
     HslState coin_hsl[MAX_COINS];
+#else
+    HslState coin_hsl[1]; // Never indexed in aggregate-only or HSL-off replays.
+#if !PASSIVBOT_HSL_DISABLED
+    HslCoinRisk coin_risk[MAX_COINS];
+#endif
+#endif
 
     bool market_ema_bootstrapped[MAX_COINS];
     bool hourly_ema_bootstrapped[MAX_COINS];
@@ -537,7 +545,11 @@ struct TrailingMartingaleMulticoinSideState {
     float ema2[MAX_COINS];
     float ema_residual[3][MAX_COINS];
     float volatility_1m[MAX_COINS];
+    float volatility_1m_num[MAX_COINS];
+    float volatility_1m_den[MAX_COINS];
     float volatility_1h[MAX_COINS];
+    float volatility_1h_num[MAX_COINS];
+    float volatility_1h_den[MAX_COINS];
     AdaptiveTiming adaptive[MAX_COINS];
     float effective_cooldown[MAX_COINS];
     float forager_volume_ema[MAX_COINS];
@@ -588,6 +600,8 @@ struct TrailingMartingaleMulticoinSideState {
     bool incumbent[MAX_COINS];
     bool survivor[MAX_COINS];
     bool entry_candidate[MAX_COINS];
+    bool sequential_entries[MAX_COINS];
+    bool track_trailing_extrema[MAX_COINS];
     bool entry_recursive_mode[MAX_COINS];
     bool close_reconstruct_after_reducer[MAX_COINS];
     bool close_recursive_mode[MAX_COINS];
@@ -606,7 +620,11 @@ struct TrailingMartingaleMulticoinSideState {
     float alpha2_coin[MAX_COINS];
     float alpha_1h_coin[MAX_COINS];
     float alpha_1m_coin[MAX_COINS];
+#if PASSIVBOT_HSL_COIN_SCOPES
     float coin_realized_pnl[MAX_COINS];
+#else
+    float coin_realized_pnl[1];
+#endif
 #if PASSIVBOT_TM_CLOSE_ADMISSION
     TmCloseAdmission close_admission[MAX_COINS];
 #endif
@@ -664,7 +682,7 @@ inline int finalize_tm_admission_closes(
             finalize_tm_close_grid_group(context, group);
             if (group.qty > 0.0f) orders[count++] = {group, group.qty, index};
         }
-        if (context.close_threshold_exposure_ratio_coefficient > 0.0f) {
+        if (context.close_threshold_exposure_ratio_slope > 0.0f) {
             reverse_tm_ordinary_closes(orders, count);
         }
     } else if (source.ordinary.qty > 0.0f) {
@@ -758,8 +776,8 @@ inline void prepare_tm_close_admission(
     thread TmCloseGridContext& context = source.context;
     // Risk policy needs the entire current intent, including orders that
     // cannot fill next bar. Only inactive positions may use the fill hint.
-    source.expanded = !source.trailing && (gate_enabled || source.unstuck_policy_enabled);
-    if (!source.expanded && !source.trailing) {
+    source.expanded = !source.defer_ordinary && !source.trailing && (gate_enabled || source.unstuck_policy_enabled);
+    if (!source.defer_ordinary && !source.expanded && !source.trailing) {
         bool has_next_fill_tick = k + 1 < T
             && k + 1 >= int(coin_settings[coin * COIN_COLS + 8])
             && k + 1 <= int(coin_settings[coin * COIN_COLS + 7]);
@@ -1168,22 +1186,22 @@ struct TrailingMartingaleMulticoinSideConfig {
     float reentry_qty_multiplier;
     float initial_ema_distance_fraction;
     float initial_qty_fraction;
-    float entry_threshold_base_fraction;
-    float entry_threshold_exposure_ratio_coefficient;
-    float entry_threshold_log_range_1h_coefficient;
-    float entry_threshold_log_range_1m_coefficient;
-    float entry_retracement_base_fraction;
-    float entry_retracement_exposure_ratio_coefficient;
-    float entry_retracement_log_range_1h_coefficient;
-    float entry_retracement_log_range_1m_coefficient;
+    float entry_threshold_base;
+    float entry_threshold_exposure_ratio_slope;
+    float entry_threshold_log_range_1h_slope;
+    float entry_threshold_log_range_1m_slope;
+    float entry_retracement_base;
+    float entry_retracement_exposure_ratio_slope;
+    float entry_retracement_log_range_1h_slope;
+    float entry_retracement_log_range_1m_slope;
     float close_qty_fraction;
-    float close_threshold_base_fraction;
-    float close_threshold_exposure_ratio_coefficient;
-    float close_threshold_log_range_1h_coefficient;
-    float close_threshold_log_range_1m_coefficient;
-    float close_retracement_base_fraction;
-    float close_retracement_log_range_1h_coefficient;
-    float close_retracement_log_range_1m_coefficient;
+    float close_threshold_base;
+    float close_threshold_exposure_ratio_slope;
+    float close_threshold_log_range_1h_slope;
+    float close_threshold_log_range_1m_slope;
+    float close_retracement_base;
+    float close_retracement_log_range_1h_slope;
+    float close_retracement_log_range_1m_slope;
     AdaptiveTiming adaptive;
     float cooldown_min;
     float twel;
@@ -1251,6 +1269,20 @@ struct RecursiveEntryCandidate {
 // can be shared across its admission and fill loops without changing arithmetic.
 // Generation-time indicators and policy stay fixed across one recursive ladder.
 // Resolve overrides and EMA gate ticks once rather than at every rung.
+inline bool tm_has_volatility_slope(float slope_1h, float slope_1m, float alpha_1h, float alpha_1m) {
+    return (slope_1h > 0.0f && alpha_1h > 0.0f) || (slope_1m > 0.0f && alpha_1m > 0.0f);
+}
+
+inline bool tm_distance_deferred(float base, float distance, float slope_1h, float slope_1m,
+                                 float alpha_1h, float alpha_1m, float vol_1h, float vol_1m) {
+    const bool pos_1h = slope_1h > 0.0f && alpha_1h > 0.0f;
+    const bool pos_1m = slope_1m > 0.0f && alpha_1m > 0.0f;
+    return base <= 0.0f && distance <= 0.0f
+        && (pos_1h || pos_1m)
+        && (!pos_1h || vol_1h <= 0.0f)
+        && (!pos_1m || vol_1m <= 0.0f);
+}
+
 struct RecursiveEntryContext {
     float initial_qty_fraction;
     float threshold_base;
@@ -1273,16 +1305,16 @@ inline RecursiveEntryContext recursive_entry_context(
         coin_overrides, coin, 6, config.initial_qty_fraction
     );
     float threshold_base = coin_override_or(
-        coin_overrides, coin, 7, config.entry_threshold_base_fraction
+        coin_overrides, coin, 7, config.entry_threshold_base
     );
     float threshold_we = coin_override_or(
-        coin_overrides, coin, 8, config.entry_threshold_exposure_ratio_coefficient
+        coin_overrides, coin, 8, config.entry_threshold_exposure_ratio_slope
     );
     float threshold_v1h = coin_override_or(
-        coin_overrides, coin, 9, config.entry_threshold_log_range_1h_coefficient
+        coin_overrides, coin, 9, config.entry_threshold_log_range_1h_slope
     );
     float threshold_v1m = coin_override_or(
-        coin_overrides, coin, 10, config.entry_threshold_log_range_1m_coefficient
+        coin_overrides, coin, 10, config.entry_threshold_log_range_1m_slope
     );
     float reentry_qty_multiplier = coin_override_or(coin_overrides, coin, 4, config.reentry_qty_multiplier);
     float band = short_side
@@ -1374,13 +1406,12 @@ inline RecursiveEntryCandidate next_recursive_grid_entry(
     float we = sim_psize * sim_pprice * c_mult / generation_balance;
     if (we >= allowed_wel * 0.999f) return out;
     float wer = we / fmax(allowed_wel, 1.0e-12f);
-    float multiplier = fmax(
-        1.0f + side.volatility_1h[coin] * threshold_v1h
-            + side.volatility_1m[coin] * threshold_v1m
-            + wer * threshold_we,
-        1.0f
-    );
-    float threshold = fmax(threshold_base, 0.0f) * multiplier;
+    float threshold = threshold_base + fmax(0.0f,
+        side.volatility_1h[coin] * threshold_v1h + side.volatility_1m[coin] * threshold_v1m
+            + wer * threshold_we);
+    if (tm_distance_deferred(threshold_base, threshold, threshold_v1h, threshold_v1m,
+            side.alpha_1h_coin[coin], side.alpha_1m_coin[coin],
+            side.volatility_1h[coin], side.volatility_1m[coin])) return out;
     float target = fma(sim_pprice, short_side ? threshold : -threshold, sim_pprice);
     int raw_tick = short_side
         ? int(ceil(target / price_step - 1.0e-6f))
@@ -1805,11 +1836,12 @@ inline void record_tm_multicoin_close_fill(
         core_complete_holding(account.core, side.position_open_k[coin], float(event_minute));
 #endif
 #if !PASSIVBOT_HSL_DISABLED
-    hsl_before_fill(side.coin_hsl[coin], account.balance, fill_price, event_minute);
+    hsl_before_fill(side.hsl, account.balance, fill_price, event_minute, coin);
 #endif
 
-    const bool coin_hsl_mode =
-        side.hsl.signal_mode == HSL_SIGNAL_COIN;
+#if !PASSIVBOT_HSL_DISABLED
+    const bool coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES
+        && side.hsl.signal_mode == HSL_SIGNAL_COIN;
     // Delist closes share a panic order label but are not controller executions.
     if (is_hsl_panic && !at_bar_close) {
         if (coin_hsl_mode) {
@@ -1827,6 +1859,7 @@ inline void record_tm_multicoin_close_fill(
             );
         }
     }
+#endif
 #if PASSIVBOT_HSL_FACTS_ENABLED > 0
     HslPairFact fact;
     fact.delta = short_side ? qty : -qty;
@@ -1843,13 +1876,18 @@ inline void record_tm_multicoin_close_fill(
         fills.fill_count_entry, fills.fill_count_long,
         float(event_minute), false, !short_side
     );
+#if PASSIVBOT_HSL_COIN_SCOPES
     side.coin_realized_pnl[coin] += net_pnl;
-    hsl_after_fill(side.coin_hsl[coin], account.balance, net_pnl, actual_size_after,
-        position_price, fill_price, event_minute);
+#endif
+#if !PASSIVBOT_HSL_DISABLED
+    hsl_after_fill(side.hsl, account.balance, net_pnl, actual_size_after,
+        position_price, fill_price, event_minute, coin);
+#endif
     if (collect_coin_fill_counts) {
         coin_fill_counts[candidate_index * coin_count + coin] += 1.0f;
     }
 
+#if !PASSIVBOT_HSL_DISABLED
     // The caller applies the position reduction immediately after accounting.
     // Test the pre-fill size so a complete close ends the episode before reentry.
     if (qty >= side.psize[coin]) {
@@ -1870,6 +1908,7 @@ inline void record_tm_multicoin_close_fill(
             account.realized_pnl_total, realized_scope, float(k), 0.0f
         );
     }
+#endif
 }
 
 inline void record_tm_multicoin_entry_fill(
@@ -1886,14 +1925,18 @@ inline void record_tm_multicoin_entry_fill(
     bool short_side,
     bool collect_coin_fill_counts
 ) {
-    hsl_before_fill(side.coin_hsl[coin], account.balance, fill_price, k);
+#if !PASSIVBOT_HSL_DISABLED
+    hsl_before_fill(side.hsl, account.balance, fill_price, k, coin);
+#endif
     record_realized_net(
         -fee, account,
         fills.fill_count,
         fills.fill_count_entry, fills.fill_count_long,
         float(k), true, !short_side
     );
+#if PASSIVBOT_HSL_COIN_SCOPES
     side.coin_realized_pnl[coin] -= fee;
+#endif
     if (collect_coin_fill_counts) {
         coin_fill_counts[candidate_index * coin_count + coin] += 1.0f;
     }
@@ -1950,7 +1993,9 @@ inline void apply_tm_multicoin_entry_position(
     side.psize[coin] = new_size;
     side.pprice[coin] = new_price;
     side.pprice_tick[coin] = was_flat ? passive_tick : -1;
-    hsl_after_fill(side.coin_hsl[coin], balance, -fee, new_size, new_price, fill_price, k);
+#if !PASSIVBOT_HSL_DISABLED
+    hsl_after_fill(side.hsl, balance, -fee, new_size, new_price, fill_price, k, coin);
+#endif
 #if PASSIVBOT_HSL_FACTS_ENABLED > 0
     HslPairFact fact;
     fact.delta = short_side ? -qty : qty;
@@ -2190,12 +2235,12 @@ inline bool process_tm_multicoin_side_fills(
     thread HslState* opposite_hsl = nullptr,
     bool opposite_has_position = false
 ) {
-    const bool coin_hsl_mode = config.coin_hsl_mode;
+    const bool coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode;
     const float close_qty_fraction = config.close_qty_fraction;
-    const float close_threshold_base_fraction = config.close_threshold_base_fraction;
-    const float close_threshold_exposure_ratio_coefficient = config.close_threshold_exposure_ratio_coefficient;
-    const float close_threshold_log_range_1h_coefficient = config.close_threshold_log_range_1h_coefficient;
-    const float close_threshold_log_range_1m_coefficient = config.close_threshold_log_range_1m_coefficient;
+    const float close_threshold_base = config.close_threshold_base;
+    const float close_threshold_exposure_ratio_slope = config.close_threshold_exposure_ratio_slope;
+    const float close_threshold_log_range_1h_slope = config.close_threshold_log_range_1h_slope;
+    const float close_threshold_log_range_1m_slope = config.close_threshold_log_range_1m_slope;
     thread float* volatility_1m = side.volatility_1m;
     thread float* volatility_1h = side.volatility_1h;
     thread float* psize = side.psize;
@@ -2265,6 +2310,9 @@ inline bool process_tm_multicoin_side_fills(
         const float taker_fee_fraction = coin_settings[coin_offset + 11];
 
         bool close_ready = close_qty[c] > 0.0f && psize[c] > 0.0f;
+#if PASSIVBOT_HSL_DISABLED
+        const bool primary_market_panic = false;
+#else
         bool coin_hsl_panic_market = coin_hsl_mode
             ? coin_override_or(
                 coin_overrides, c, HSL_OVERRIDE_START + 5,
@@ -2273,6 +2321,7 @@ inline bool process_tm_multicoin_side_fills(
             : hsl_panic_market;
         bool primary_market_panic = close_is_hsl_panic[c]
             && coin_hsl_panic_market;
+#endif
         bool primary_market = primary_market_panic || close_market[c];
         bool filled_close = close_ready
             && (primary_market || (short_side
@@ -2307,14 +2356,14 @@ inline bool process_tm_multicoin_side_fills(
                 touch_min_qty_relation[(k - 1) * C + c],
                 coin_override_or(coin_overrides, c, 15, close_qty_fraction),
                 coin_override_or(
-                    coin_overrides, c, 16, close_threshold_base_fraction
+                    coin_overrides, c, 16, close_threshold_base
                 ),
-                coin_override_or(coin_overrides, c, 17, close_threshold_exposure_ratio_coefficient),
+                coin_override_or(coin_overrides, c, 17, close_threshold_exposure_ratio_slope),
                 coin_override_or(
-                    coin_overrides, c, 18, close_threshold_log_range_1h_coefficient
+                    coin_overrides, c, 18, close_threshold_log_range_1h_slope
                 ),
                 coin_override_or(
-                    coin_overrides, c, 19, close_threshold_log_range_1m_coefficient
+                    coin_overrides, c, 19, close_threshold_log_range_1m_slope
                 ),
                 volatility_1h[c],
                 volatility_1m[c],
@@ -2366,16 +2415,16 @@ inline bool process_tm_multicoin_side_fills(
                     coin_overrides, c, 15, close_qty_fraction
                 );
                 coin_close_threshold_base = coin_override_or(
-                    coin_overrides, c, 16, close_threshold_base_fraction
+                    coin_overrides, c, 16, close_threshold_base
                 );
                 coin_close_threshold_we = coin_override_or(
-                    coin_overrides, c, 17, close_threshold_exposure_ratio_coefficient
+                    coin_overrides, c, 17, close_threshold_exposure_ratio_slope
                 );
                 coin_close_threshold_v1h = coin_override_or(
-                    coin_overrides, c, 18, close_threshold_log_range_1h_coefficient
+                    coin_overrides, c, 18, close_threshold_log_range_1h_slope
                 );
                 coin_close_threshold_v1m = coin_override_or(
-                    coin_overrides, c, 19, close_threshold_log_range_1m_coefficient
+                    coin_overrides, c, 19, close_threshold_log_range_1m_slope
                 );
                 grid_context =
 #if PASSIVBOT_TM_CLOSE_ADMISSION
@@ -2684,11 +2733,13 @@ inline bool process_tm_multicoin_side_fills(
             side.entry_gate_suffix_keep_count[c] = 0;
         }
 #endif
-        if (!hsl_entry_allowed(side.coin_hsl[c])) {
+#if !PASSIVBOT_HSL_DISABLED
+        if (!hsl_entry_allowed(side.hsl, c)) {
             entry_qty[c] = 0.0f;
             entry_market[c] = false;
             side.entry_gate_suffix_keep_count[c] = 0;
         }
+#endif
         bool first_entry_passive_reachable = entry_qty[c] > 0.0f
             && (short_side
                 ? entry_tick[c] <= fill_ticks[tick_offset + 0]
@@ -2714,7 +2765,9 @@ inline bool process_tm_multicoin_side_fills(
             float suffix_partial_qty =
                 side.entry_gate_suffix_partial_qty[c];
             for (int rung = 0; rung <= suffix_keep_count; ++rung) {
-                if (!hsl_entry_allowed(side.coin_hsl[c])) break;
+#if !PASSIVBOT_HSL_DISABLED
+                if (!hsl_entry_allowed(side.hsl, c)) break;
+#endif
                 RecursiveEntryCandidate candidate;
                 if (rung == 0) {
                     candidate.ticks = entry_tick[c];
@@ -2799,7 +2852,9 @@ inline bool process_tm_multicoin_side_fills(
             int sim_touch_tick = entry_gen_touch_tick[c];
             int previous_ticks = 0;
             for (int rung = 0; rung < 500; ++rung) {
-                if (!hsl_entry_allowed(side.coin_hsl[c])) break;
+#if !PASSIVBOT_HSL_DISABLED
+                if (!hsl_entry_allowed(side.hsl, c)) break;
+#endif
                 RecursiveEntryCandidate candidate;
                 if (rung == 0) {
                     candidate.ticks = entry_tick[c];
@@ -2916,22 +2971,22 @@ load_trailing_martingale_multicoin_side_config(
     config.reentry_qty_multiplier = params[po + 4];
     config.initial_ema_distance_fraction = params[po + 5];
     config.initial_qty_fraction = params[po + 6];
-    config.entry_threshold_base_fraction = params[po + 7];
-    config.entry_threshold_exposure_ratio_coefficient = params[po + 8];
-    config.entry_threshold_log_range_1h_coefficient = params[po + 9];
-    config.entry_threshold_log_range_1m_coefficient = params[po + 10];
-    config.entry_retracement_base_fraction = params[po + 11];
-    config.entry_retracement_exposure_ratio_coefficient = params[po + 12];
-    config.entry_retracement_log_range_1h_coefficient = params[po + 13];
-    config.entry_retracement_log_range_1m_coefficient = params[po + 14];
+    config.entry_threshold_base = params[po + 7];
+    config.entry_threshold_exposure_ratio_slope = params[po + 8];
+    config.entry_threshold_log_range_1h_slope = params[po + 9];
+    config.entry_threshold_log_range_1m_slope = params[po + 10];
+    config.entry_retracement_base = params[po + 11];
+    config.entry_retracement_exposure_ratio_slope = params[po + 12];
+    config.entry_retracement_log_range_1h_slope = params[po + 13];
+    config.entry_retracement_log_range_1m_slope = params[po + 14];
     config.close_qty_fraction = params[po + 15];
-    config.close_threshold_base_fraction = params[po + 16];
-    config.close_threshold_exposure_ratio_coefficient = params[po + 17];
-    config.close_threshold_log_range_1h_coefficient = params[po + 18];
-    config.close_threshold_log_range_1m_coefficient = params[po + 19];
-    config.close_retracement_base_fraction = params[po + 20];
-    config.close_retracement_log_range_1h_coefficient = params[po + 21];
-    config.close_retracement_log_range_1m_coefficient = params[po + 22];
+    config.close_threshold_base = params[po + 16];
+    config.close_threshold_exposure_ratio_slope = params[po + 17];
+    config.close_threshold_log_range_1h_slope = params[po + 18];
+    config.close_threshold_log_range_1m_slope = params[po + 19];
+    config.close_retracement_base = params[po + 20];
+    config.close_retracement_log_range_1h_slope = params[po + 21];
+    config.close_retracement_log_range_1m_slope = params[po + 22];
     config.cooldown_min = params[po + 23];
     config.adaptive = load_adaptive_timing(params, po + 56);
     config.twel = params[po + 24];
@@ -2975,7 +3030,11 @@ load_trailing_martingale_multicoin_side_config(
         : 0.0f;
     config.hsl_template = load_hsl(params, po, 47);
     config.hsl_template.slot_count = float(max(config.n_positions, 1));
-    config.coin_hsl_mode = config.hsl_template.signal_mode == HSL_SIGNAL_COIN;
+#if PASSIVBOT_HSL_DISABLED
+    config.hsl_template.enabled = false;
+#endif
+    config.coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES
+        && config.hsl_template.signal_mode == HSL_SIGNAL_COIN;
     return config;
 }
 
@@ -3011,7 +3070,11 @@ inline void init_trailing_martingale_multicoin_side_state(
         side.ema_residual[1][c] = 0.0f;
         side.ema_residual[2][c] = 0.0f;
         side.volatility_1m[c] = 0.0f;
+        side.volatility_1m_num[c] = 0.0f;
+        side.volatility_1m_den[c] = 0.0f;
         side.volatility_1h[c] = 0.0f;
+        side.volatility_1h_num[c] = 0.0f;
+        side.volatility_1h_den[c] = 0.0f;
         side.forager_volume_ema[c] = seed_volume;
         side.forager_log_range_ema[c] = 0.0f;
         side.adaptive[c] = config.adaptive;
@@ -3081,6 +3144,7 @@ inline void init_trailing_martingale_multicoin_side_state(
         side.close_is_unstuck_reducer[c] = false;
         side.close_is_hsl_panic[c] = false;
         side.close_hsl_origin[c] = 0u;
+#if PASSIVBOT_HSL_COIN_SCOPES
         side.coin_realized_pnl[c] = 0.0f;
         side.coin_hsl[c] = config.hsl_template;
         if (config.coin_hsl_mode && c < coin_count) {
@@ -3091,6 +3155,9 @@ inline void init_trailing_martingale_multicoin_side_state(
         } else {
             side.coin_hsl[c].enabled = false;
         }
+#elif !PASSIVBOT_HSL_DISABLED
+        side.coin_risk[c] = HslCoinRisk{0.0f, 0.0f, 0.0f, 1.0f};
+#endif
         float coin_span_a = c < coin_count
             ? coin_override_or(coin_overrides, c, 0, config.entry_ema_span_0_candles)
             : config.entry_ema_span_0_candles;
@@ -3125,6 +3192,21 @@ inline void init_trailing_martingale_multicoin_side_state(
             ? 2.0f / (fmax(coin_span_1h, 1.0f) + 1.0f) : 0.0f;
         side.alpha_1m_coin[c] = coin_span_1m > 0.0f
             ? clamp(2.0f / (coin_span_1m + 1.0f), 0.0f, 1.0f) : 0.0f;
+        if (c < coin_count) {
+            side.sequential_entries[c] =
+                coin_override_or(coin_overrides, c, 11, config.entry_retracement_base) > 0.0f
+                || coin_override_or(coin_overrides, c, 12, config.entry_retracement_exposure_ratio_slope) > 0.0f
+                || tm_has_volatility_slope(
+                    coin_override_or(coin_overrides, c, 13, config.entry_retracement_log_range_1h_slope),
+                    coin_override_or(coin_overrides, c, 14, config.entry_retracement_log_range_1m_slope),
+                    side.alpha_1h_coin[c], side.alpha_1m_coin[c]);
+            side.track_trailing_extrema[c] = side.sequential_entries[c]
+                || coin_override_or(coin_overrides, c, 20, config.close_retracement_base) > 0.0f
+                || tm_has_volatility_slope(
+                    coin_override_or(coin_overrides, c, 21, config.close_retracement_log_range_1h_slope),
+                    coin_override_or(coin_overrides, c, 22, config.close_retracement_log_range_1m_slope),
+                    side.alpha_1h_coin[c], side.alpha_1m_coin[c]);
+        }
     }
 }
 
@@ -3192,11 +3274,8 @@ inline void update_tm_multicoin_side_indicators(
             && finite_positive(close);
         const float hour_range = hour_log_ranges[k * coin_count + c];
         if (hour_range >= 0.0f && side.alpha_1h_coin[c] > 0.0f) {
-            side.volatility_1h[c] = fma(
-                side.alpha_1h_coin[c],
-                hour_range - side.volatility_1h[c],
-                side.volatility_1h[c]
-            );
+            side.volatility_1h[c] = update_bias_corrected_ema(
+                hour_range, side.alpha_1h_coin[c], side.volatility_1h_num[c], side.volatility_1h_den[c]);
         }
         if (!valid) continue;
         update_adaptive_rms(side.adaptive[c], bars, k, first_valid, coin_count * 4, c * 4 + 2);
@@ -3214,12 +3293,9 @@ inline void update_tm_multicoin_side_indicators(
         advance_tm_entry_ema(
             side.ema2[c], side.ema_residual[2][c], close, side.alpha2_coin[c]
         );
-        if (side.alpha_1m_coin[c] > 0.0f) {
-            side.volatility_1m[c] = fma(
-                side.alpha_1m_coin[c],
-                log_range - side.volatility_1m[c],
-                side.volatility_1m[c]
-            );
+        if (side.alpha_1m_coin[c] > 0.0f && high >= low) {
+            side.volatility_1m[c] = update_bias_corrected_ema(
+                log_range, side.alpha_1m_coin[c], side.volatility_1m_num[c], side.volatility_1m_den[c]);
         }
         if (config.alpha_forager_log_range > 0.0f) {
             side.forager_log_range_ema[c] = fma(
@@ -3241,9 +3317,10 @@ inline void update_tm_multicoin_side_indicators(
         const bool can_bootstrap = planning_ready && k >= int(coin_settings[coin_offset + 8]);
         if (can_bootstrap && !side.hourly_ema_bootstrapped[c] && side.alpha_1h_coin[c] > 0.0f) {
             bool observed;
-            side.volatility_1h[c] = bootstrap_market_ema(
+            side.volatility_1h[c] = bootstrap_bias_corrected_ema(
                 bars, hour_log_ranges, k, first_valid, c, coin_count,
-                coin_override_or(coin_overrides, c, 2, config.log_range_ema_span_1h_candles), bootstrap_counts[c * 10 + 7], 3, observed);
+                coin_override_or(coin_overrides, c, 2, config.log_range_ema_span_1h_candles), bootstrap_counts[c * 10 + 7], 3,
+                side.volatility_1h_num[c], side.volatility_1h_den[c], observed);
             side.hourly_ema_bootstrapped[c] = observed;
         }
         if (can_bootstrap && !side.market_ema_bootstrapped[c]) {
@@ -3261,8 +3338,9 @@ inline void update_tm_multicoin_side_indicators(
             side.ema_residual[1][c] = 0.0f;
             side.ema_residual[2][c] = 0.0f;
             if (side.alpha_1m_coin[c] > 0.0f)
-                side.volatility_1m[c] = bootstrap_market_ema(bars, hour_log_ranges, k, first_valid, c, coin_count,
-                    coin_override_or(coin_overrides, c, 3, config.log_range_ema_span_candles), bootstrap_counts[c * 10 + 6], 1, observed);
+                side.volatility_1m[c] = bootstrap_bias_corrected_ema(bars, hour_log_ranges, k, first_valid, c, coin_count,
+                    coin_override_or(coin_overrides, c, 3, config.log_range_ema_span_candles), bootstrap_counts[c * 10 + 6], 1,
+                side.volatility_1m_num[c], side.volatility_1m_den[c], observed);
             if (config.alpha_forager_log_range > 0.0f)
                 side.forager_log_range_ema[c] = bootstrap_market_ema(bars, hour_log_ranges, k, first_valid, c, coin_count,
                     config.forager_log_range_ema_span_candles, bootstrap_counts[c * 10 + 9], 1, observed);
@@ -3279,7 +3357,7 @@ inline void update_tm_multicoin_side_indicators(
 #endif
             side.market_ema_bootstrapped[c] = true;
         }
-        if (side.psize[c] > 0.0f) {
+        if (side.psize[c] > 0.0f && side.track_trailing_extrema[c]) {
             if (side.filled_coin[c]) {
                 side.min_since_open[c] = INFINITY;
                 side.max_since_min[c] = 0.0f;
@@ -3379,9 +3457,9 @@ inline bool tm_multicoin_side_has_blocking_orders(
     int k,
     int coin_count
 ) {
-    bool side_has_position = config.coin_hsl_mode
+    bool side_has_position = (PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode)
         ? false : tm_multicoin_side_has_position(side, coin_count);
-    int side_mode = config.coin_hsl_mode
+    int side_mode = (PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode)
         ? 0 : hsl_mode(side.hsl, side_has_position);
     for (int c = 0; c < coin_count; ++c) {
         int coin_offset = c * COIN_COLS;
@@ -3390,7 +3468,7 @@ inline bool tm_multicoin_side_has_blocking_orders(
             && k <= int(coin_settings[coin_offset + 7])
             && finite_positive(bars[bar_offset + 2]);
         if (!valid) continue;
-        int mode = config.coin_hsl_mode
+        int mode = (PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode)
             ? hsl_mode(side.coin_hsl[c], side.psize[c] > 0.0f)
             : side_mode;
         if (mode != 3 && (
@@ -3454,7 +3532,7 @@ inline bool update_tm_multicoin_dual_side_hsl(
         short_side, short_config, bars, coin_settings ORGANILLO_PASS, k, coin_count
     );
 
-    if (long_config.coin_hsl_mode) {
+    if (PASSIVBOT_HSL_COIN_SCOPES && long_config.coin_hsl_mode) {
         const bool long_active = long_effective_n_positions > 0;
         const bool short_active = short_effective_n_positions > 0;
         if (long_active || short_active) hsl_completed_marks(*long_side.hsl.replay, k);
@@ -3570,7 +3648,7 @@ inline bool update_tm_multicoin_side_selection(
     // Rankings and incumbent hysteresis evolve every minute, even without a
     // fill. Refresh flat candidates just as exact Rust does; held positions
     // remain selected below.
-    if (config.coin_hsl_mode) {
+    if (PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode) {
         for (int c = 0; c < coin_count; ++c) {
             if (hsl_mode(coin_hsl[c], false) != 0) {
                 coin_hsl_entry_blocked_mask |= 1ul << ulong(c);
@@ -3633,7 +3711,7 @@ inline bool update_tm_multicoin_side_selection(
             && coin_wel != 0.0f
             && (psize[c] > 0.0f || passes_multicoin_age(coin_settings, coin_offset, k, short_side))
             && (psize[c] > 0.0f || min_cost_eligible)
-            && (!config.coin_hsl_mode || (
+            && (!(PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode) || (
                 coin_hsl_entry_blocked_mask & (1ul << ulong(c))
             ) == 0ul);
         bool forced_normal = coin_override_or(
@@ -3961,9 +4039,9 @@ inline void compute_tm_multicoin_one_way_initial_blocks(
                 ),
                 bars[(k * coin_count + c) * 4 + 2], coin_settings ORGANILLO_PASS, coin_offset
             );
-        const int long_coin_mode = long_config.coin_hsl_mode
+        const int long_coin_mode = (PASSIVBOT_HSL_COIN_SCOPES && long_config.coin_hsl_mode)
             ? hsl_mode(long_side.coin_hsl[c], false) : long_hsl_mode;
-        const int short_coin_mode = short_config.coin_hsl_mode
+        const int short_coin_mode = (PASSIVBOT_HSL_COIN_SCOPES && short_config.coin_hsl_mode)
             ? hsl_mode(short_side.coin_hsl[c], false) : short_hsl_mode;
         const bool coin_tradable =
 #ifdef PASSIVBOT_ORGANILLO
@@ -4048,22 +4126,22 @@ inline void generate_tm_multicoin_side_orders(
     const float reentry_qty_multiplier = config.reentry_qty_multiplier;
     const float initial_ema_distance_fraction = config.initial_ema_distance_fraction;
     const float initial_qty_fraction = config.initial_qty_fraction;
-    const float entry_threshold_base_fraction = config.entry_threshold_base_fraction;
-    const float entry_threshold_exposure_ratio_coefficient = config.entry_threshold_exposure_ratio_coefficient;
-    const float entry_threshold_log_range_1h_coefficient = config.entry_threshold_log_range_1h_coefficient;
-    const float entry_threshold_log_range_1m_coefficient = config.entry_threshold_log_range_1m_coefficient;
-    const float entry_retracement_base_fraction = config.entry_retracement_base_fraction;
-    const float entry_retracement_exposure_ratio_coefficient = config.entry_retracement_exposure_ratio_coefficient;
-    const float entry_retracement_log_range_1h_coefficient = config.entry_retracement_log_range_1h_coefficient;
-    const float entry_retracement_log_range_1m_coefficient = config.entry_retracement_log_range_1m_coefficient;
+    const float entry_threshold_base = config.entry_threshold_base;
+    const float entry_threshold_exposure_ratio_slope = config.entry_threshold_exposure_ratio_slope;
+    const float entry_threshold_log_range_1h_slope = config.entry_threshold_log_range_1h_slope;
+    const float entry_threshold_log_range_1m_slope = config.entry_threshold_log_range_1m_slope;
+    const float entry_retracement_base = config.entry_retracement_base;
+    const float entry_retracement_exposure_ratio_slope = config.entry_retracement_exposure_ratio_slope;
+    const float entry_retracement_log_range_1h_slope = config.entry_retracement_log_range_1h_slope;
+    const float entry_retracement_log_range_1m_slope = config.entry_retracement_log_range_1m_slope;
     const float close_qty_fraction = config.close_qty_fraction;
-    const float close_threshold_base_fraction = config.close_threshold_base_fraction;
-    const float close_threshold_exposure_ratio_coefficient = config.close_threshold_exposure_ratio_coefficient;
-    const float close_threshold_log_range_1h_coefficient = config.close_threshold_log_range_1h_coefficient;
-    const float close_threshold_log_range_1m_coefficient = config.close_threshold_log_range_1m_coefficient;
-    const float close_retracement_base_fraction = config.close_retracement_base_fraction;
-    const float close_retracement_log_range_1h_coefficient = config.close_retracement_log_range_1h_coefficient;
-    const float close_retracement_log_range_1m_coefficient = config.close_retracement_log_range_1m_coefficient;
+    const float close_threshold_base = config.close_threshold_base;
+    const float close_threshold_exposure_ratio_slope = config.close_threshold_exposure_ratio_slope;
+    const float close_threshold_log_range_1h_slope = config.close_threshold_log_range_1h_slope;
+    const float close_threshold_log_range_1m_slope = config.close_threshold_log_range_1m_slope;
+    const float close_retracement_base = config.close_retracement_base;
+    const float close_retracement_log_range_1h_slope = config.close_retracement_log_range_1h_slope;
+    const float close_retracement_log_range_1m_slope = config.close_retracement_log_range_1m_slope;
     const float cooldown_min = config.cooldown_min;
     const float twel = config.twel;
     const bool gate_initial = config.gate_initial;
@@ -4077,7 +4155,7 @@ inline void generate_tm_multicoin_side_orders(
     const bool twel_enforcer_enabled = config.twel_enforcer_enabled;
     const bool twel_enforcer_reduce_portfolio =
         config.twel_enforcer_reduce_portfolio;
-    const bool coin_hsl_mode = config.coin_hsl_mode;
+    const bool coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode;
     thread HslState* coin_hsl = side.coin_hsl;
     thread float* ema0 = side.ema0;
     thread float* ema1 = side.ema1;
@@ -4347,52 +4425,52 @@ inline void generate_tm_multicoin_side_orders(
             coin_overrides, c, 6, initial_qty_fraction
         );
         float coin_entry_threshold_base = coin_override_or(
-            coin_overrides, c, 7, entry_threshold_base_fraction
+            coin_overrides, c, 7, entry_threshold_base
         );
         float coin_entry_threshold_we = coin_override_or(
-            coin_overrides, c, 8, entry_threshold_exposure_ratio_coefficient
+            coin_overrides, c, 8, entry_threshold_exposure_ratio_slope
         );
         float coin_entry_threshold_v1h = coin_override_or(
-            coin_overrides, c, 9, entry_threshold_log_range_1h_coefficient
+            coin_overrides, c, 9, entry_threshold_log_range_1h_slope
         );
         float coin_entry_threshold_v1m = coin_override_or(
-            coin_overrides, c, 10, entry_threshold_log_range_1m_coefficient
+            coin_overrides, c, 10, entry_threshold_log_range_1m_slope
         );
         float coin_entry_retracement_base = coin_override_or(
-            coin_overrides, c, 11, entry_retracement_base_fraction
+            coin_overrides, c, 11, entry_retracement_base
         );
         float coin_entry_retracement_we = coin_override_or(
-            coin_overrides, c, 12, entry_retracement_exposure_ratio_coefficient
+            coin_overrides, c, 12, entry_retracement_exposure_ratio_slope
         );
         float coin_entry_retracement_v1h = coin_override_or(
-            coin_overrides, c, 13, entry_retracement_log_range_1h_coefficient
+            coin_overrides, c, 13, entry_retracement_log_range_1h_slope
         );
         float coin_entry_retracement_v1m = coin_override_or(
-            coin_overrides, c, 14, entry_retracement_log_range_1m_coefficient
+            coin_overrides, c, 14, entry_retracement_log_range_1m_slope
         );
         float coin_close_qty_fraction = coin_override_or(
             coin_overrides, c, 15, close_qty_fraction
         );
         float coin_close_threshold_base = coin_override_or(
-            coin_overrides, c, 16, close_threshold_base_fraction
+            coin_overrides, c, 16, close_threshold_base
         );
         float coin_close_threshold_we = coin_override_or(
-            coin_overrides, c, 17, close_threshold_exposure_ratio_coefficient
+            coin_overrides, c, 17, close_threshold_exposure_ratio_slope
         );
         float coin_close_threshold_v1h = coin_override_or(
-            coin_overrides, c, 18, close_threshold_log_range_1h_coefficient
+            coin_overrides, c, 18, close_threshold_log_range_1h_slope
         );
         float coin_close_threshold_v1m = coin_override_or(
-            coin_overrides, c, 19, close_threshold_log_range_1m_coefficient
+            coin_overrides, c, 19, close_threshold_log_range_1m_slope
         );
         float coin_close_retracement_base = coin_override_or(
-            coin_overrides, c, 20, close_retracement_base_fraction
+            coin_overrides, c, 20, close_retracement_base
         );
         float coin_close_retracement_v1h = coin_override_or(
-            coin_overrides, c, 21, close_retracement_log_range_1h_coefficient
+            coin_overrides, c, 21, close_retracement_log_range_1h_slope
         );
         float coin_close_retracement_v1m = coin_override_or(
-            coin_overrides, c, 22, close_retracement_log_range_1m_coefficient
+            coin_overrides, c, 22, close_retracement_log_range_1m_slope
         );
         float coin_cooldown_min = adaptive_duration(
             side.adaptive[c], coin_override_or(coin_overrides, c, 23, cooldown_min),
@@ -4443,23 +4521,20 @@ inline void generate_tm_multicoin_side_orders(
         float we = !flat && balance > 0.0f
             ? psize[c] * pprice[c] * c_mult / balance : 0.0f;
         float wer = we / fmax(allowed_coin_wel, 1.0e-12f);
-        float threshold_multiplier = fmax(
-            1.0f + volatility_1h[c] * coin_entry_threshold_v1h
-                + volatility_1m[c] * coin_entry_threshold_v1m
-                + wer * coin_entry_threshold_we,
-            1.0f
-        );
-        float retracement_multiplier = fmax(
-            1.0f + volatility_1h[c] * coin_entry_retracement_v1h
-                + volatility_1m[c] * coin_entry_retracement_v1m
-                + wer * coin_entry_retracement_we,
-            1.0f
-        );
-        float entry_threshold = fmax(coin_entry_threshold_base, 0.0f)
-            * threshold_multiplier;
-        float entry_retracement = fmax(coin_entry_retracement_base, 0.0f)
-            * retracement_multiplier;
-        bool trailing_entry = coin_entry_retracement_base > 0.0f;
+        float entry_threshold = coin_entry_threshold_base + fmax(0.0f,
+            volatility_1h[c] * coin_entry_threshold_v1h + volatility_1m[c] * coin_entry_threshold_v1m
+                + wer * coin_entry_threshold_we);
+        float entry_retracement = coin_entry_retracement_base + fmax(0.0f,
+            volatility_1h[c] * coin_entry_retracement_v1h + volatility_1m[c] * coin_entry_retracement_v1m
+                + wer * coin_entry_retracement_we);
+        bool trailing_entry = entry_retracement > 0.0f;
+        bool defer_entry = !flat && (
+            tm_distance_deferred(coin_entry_threshold_base, entry_threshold, coin_entry_threshold_v1h,
+                coin_entry_threshold_v1m, side.alpha_1h_coin[c], side.alpha_1m_coin[c],
+                volatility_1h[c], volatility_1m[c])
+            || tm_distance_deferred(coin_entry_retracement_base, entry_retracement, coin_entry_retracement_v1h,
+                coin_entry_retracement_v1m, side.alpha_1h_coin[c], side.alpha_1m_coin[c],
+                volatility_1h[c], volatility_1m[c]));
         bool retraced_entry = short_side
             ? min_since_max[c] < max_since_open[c]
                 * (1.0f - entry_retracement)
@@ -4490,12 +4565,12 @@ inline void generate_tm_multicoin_side_orders(
                 : int(floor(reentry_target / price_step + 1.0e-6f)));
         if (!reentry_is_touch && tm_static_decimal_distance(config.decimal_entry_modifiers, coin_overrides, c, 0) && coin_entry_threshold_we == 0.0f
             && coin_entry_threshold_v1h == 0.0f && coin_entry_threshold_v1m == 0.0f
-            && (!(trailing_entry && coin_entry_retracement_base > 0.0f)
+            && (!trailing_entry
                 || tm_static_decimal_distance(config.decimal_entry_retracement_modifiers, coin_overrides, c, 1))) {
             int proven = canonical_gpu_relative_ticks(side.pprice_tick[c],
                 tm_decimal_override(coin_overrides, c, 7, 1, config.decimals[1]),
                 tm_decimal_override(coin_overrides, c, 11, 2, config.decimals[2]),
-                !short_side, trailing_entry && coin_entry_retracement_base > 0.0f, short_side);
+                !short_side, trailing_entry, short_side);
             if (proven >= 0) raw_reentry_tick = proven;
         }
         bool reentry_touch_controls = reentry_is_touch || (short_side
@@ -4552,7 +4627,7 @@ inline void generate_tm_multicoin_side_orders(
         bool initial_entry_allowed = !flat
             || (passes_multicoin_age(coin_settings, coin_offset, k, short_side)
                 && (one_way_initial_blocked_mask & (1ul << ulong(c))) == 0ul);
-        if (!entries_enabled || !selected[c] || !initial_entry_allowed
+        if (defer_entry || !entries_enabled || !selected[c] || !initial_entry_allowed
             || cooldown || balance <= 0.0f
             || coin_initial_qty_fraction <= 0.0f || candidate_entry_tick <= 1) {
             quantity = 0.0f;
@@ -4617,7 +4692,7 @@ inline void generate_tm_multicoin_side_orders(
             entry_gen_initial_price[c] = initial_sizing_price;
             entry_gen_touch_tick[c] = entry_touch;
         }
-        if (coin_entry_retracement_base <= 0.0f && quantity > 0.0f) {
+        if (!side.sequential_entries[c] && quantity > 0.0f) {
             entry_recursive_mode[c] = true;
         }
         minimum_entry[c] = executable_entry_min;
@@ -4673,15 +4748,12 @@ inline void generate_tm_multicoin_side_orders(
             + wer * coin_close_threshold_we
             + volatility_1h[c] * coin_close_threshold_v1h
             + volatility_1m[c] * coin_close_threshold_v1m;
-        float close_retracement = fmax(
-            coin_close_retracement_base, 0.0f
-        )
-            * fmax(
-                1.0f + volatility_1h[c] * coin_close_retracement_v1h
-                    + volatility_1m[c] * coin_close_retracement_v1m,
-                1.0f
-            );
-        bool trailing_close = coin_close_retracement_base > 0.0f;
+        float close_retracement = coin_close_retracement_base + fmax(0.0f,
+            volatility_1h[c] * coin_close_retracement_v1h + volatility_1m[c] * coin_close_retracement_v1m);
+        bool trailing_close = close_retracement > 0.0f;
+        bool defer_close = tm_distance_deferred(coin_close_retracement_base, close_retracement,
+            coin_close_retracement_v1h, coin_close_retracement_v1m, side.alpha_1h_coin[c], side.alpha_1m_coin[c],
+            volatility_1h[c], volatility_1m[c]);
         bool retraced_close = short_side
             ? max_since_min[c] > min_since_open[c]
                 * (1.0f + close_retracement)
@@ -4716,12 +4788,12 @@ inline void generate_tm_multicoin_side_orders(
             && tm_static_decimal_distance(config.decimal_close_modifiers, coin_overrides, c, 2)
             && coin_close_threshold_we == 0.0f && coin_close_threshold_v1h == 0.0f
             && coin_close_threshold_v1m == 0.0f
-            && (!(trailing_close && coin_close_retracement_base > 0.0f)
+            && (!trailing_close
                 || tm_static_decimal_distance(config.decimal_close_retracement_modifiers, coin_overrides, c, 3))) {
             int proven = canonical_gpu_relative_ticks(side.pprice_tick[c],
                 tm_decimal_override(coin_overrides, c, 16, 3, config.decimals[3]),
                 tm_decimal_override(coin_overrides, c, 20, 4, config.decimals[4]),
-                short_side, trailing_close && coin_close_retracement_base > 0.0f, !short_side);
+                short_side, trailing_close, !short_side);
             if (proven >= 0) {
                 target_close_tick = proven;
                 // A static grid keeps the same target as each rung reduces size.
@@ -4751,7 +4823,7 @@ inline void generate_tm_multicoin_side_orders(
             qty_step, c_mult
         );
         close_qty[c] = psize[c] > 0.0f && close_price > 0.0f
-                && (!trailing_close || close_triggered)
+                && !defer_close && (!trailing_close || close_triggered)
             ? clip : 0.0f;
         close_tick[c] = candidate_close_tick;
         if (!trailing_close && close_qty[c] > 0.0f) {
@@ -4786,6 +4858,7 @@ inline void generate_tm_multicoin_side_orders(
             thread TmCloseAdmission& source = side.close_admission[c];
             source.valid = psize[c] > 0.0f;
             source.trailing = trailing_close;
+            source.defer_ordinary = defer_close;
             source.expanded = false;
             source.context = TmCloseGridContext{
                 short_side,
@@ -4842,7 +4915,7 @@ inline void generate_tm_multicoin_side_orders(
             ? 499 : 500;
         CloseGroup merged_wel;
         bool strategy_wel_merged = false;
-        if (!trailing_close
+        if (!defer_close && !trailing_close
             && strategy_wel_reducer_qty > 0.0f
             && strategy_grid_psize > 0.0f) {
             TmCloseGridContext wel_grid_context = TmCloseGridContext{
@@ -4972,7 +5045,7 @@ inline void generate_tm_multicoin_side_orders(
                     secondary_close_tick[c] = close_tick[c];
                     secondary_close_market[c] = close_market[c];
                 }
-            } else if (!trailing_close) {
+            } else if (!defer_close && !trailing_close) {
                 // Preserve the immutable ordinary ladder around the selected
                 // external reducer, reserving only its strategy WEL prefix.
                 float reserved_grid_qty = strategy_wel_reducer_qty;
@@ -5096,6 +5169,7 @@ inline void generate_tm_multicoin_side_orders(
         }
     }
     for (int c = 0; c < C; ++c) {
+#if !PASSIVBOT_HSL_DISABLED
         int coin_mode = coin_hsl_mode
             ? hsl_mode(coin_hsl[c], psize[c] > 0.0f)
             : current_hsl_mode;
@@ -5125,8 +5199,9 @@ inline void generate_tm_multicoin_side_orders(
             close_grid_prefix_tick[c] = 0;
             close_is_unstuck_reducer[c] = false;
             close_is_hsl_panic[c] = true;
-            side.close_hsl_origin[c] = hsl_panic_order_origin(side.hsl, side.coin_hsl[c]);
+            side.close_hsl_origin[c] = hsl_panic_order_origin(side.hsl, side.coin_hsl, c);
         }
+#endif
         if (!(entry_qty[c] > 0.0f)) entry_market[c] = false;
         if (!(close_qty[c] > 0.0f)) close_market[c] = false;
         if (!(secondary_close_qty[c] > 0.0f)) {
@@ -5357,6 +5432,7 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
     }
 #endif
 
+#if !PASSIVBOT_HSL_DISABLED
     const bool hsl_long_owner = long_config.twel > 0.0f && long_config.n_positions > 0;
     const bool hsl_unified = long_side.hsl.signal_mode == HSL_SIGNAL_UNIFIED;
     bind_hsl_multicoin_hsl(long_side.hsl, long_side.coin_hsl,
@@ -5375,8 +5451,14 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
     );
     HslReplayContext factual_context = hsl_replay_context(
         bars, coin_settings, C, COIN_COLS, run_settings[15] > 0.5f);
+#if PASSIVBOT_HSL_COIN_SCOPES
     attach_hsl_replay_side(factual_context, long_side.hsl, long_side.coin_hsl, 0, false);
     attach_hsl_replay_side(factual_context, short_side.hsl, short_side.coin_hsl, 1, true);
+#else
+    attach_hsl_replay_side(factual_context, long_side.hsl, long_side.coin_risk, 0, false);
+    attach_hsl_replay_side(factual_context, short_side.hsl, short_side.coin_risk, 1, true);
+#endif
+#endif
     configure_joint_realized_memory(account, params[po + 63],
         PASSIVBOT_UNSTUCK_ENABLED || loss_gate_enabled, multicoin_interval_minutes(interval_ms));
     for (int k = begin_k; k < chunk_stop_k; ++k) {
@@ -5392,14 +5474,14 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
         );
 
         prepare_coin_hsl_budgets(
-            long_side.coin_hsl, long_config.coin_hsl_mode,
+            long_side.coin_hsl, (PASSIVBOT_HSL_COIN_SCOPES && long_config.coin_hsl_mode),
             long_config.scale_hsl_budget, long_config.twel,
             wallet_exposure_denominator_n_positions(
                 long_config.n_positions, long_side.max_tradable_seen),
             long_coin_overrides, C, 24, 25, long_config.allowance_fraction
         );
         prepare_coin_hsl_budgets(
-            short_side.coin_hsl, short_config.coin_hsl_mode,
+            short_side.coin_hsl, (PASSIVBOT_HSL_COIN_SCOPES && short_config.coin_hsl_mode),
             short_config.scale_hsl_budget, short_config.twel,
             wallet_exposure_denominator_n_positions(
                 short_config.n_positions, short_side.max_tradable_seen),
@@ -5552,20 +5634,25 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
 
 #endif
 
+#if PASSIVBOT_HSL_DISABLED
+        const int long_hsl_mode = 0;
+        const int short_hsl_mode = 0;
+#else
         const bool long_has_position =
             tm_multicoin_side_has_position(long_side, C);
         const bool short_has_position =
             tm_multicoin_side_has_position(short_side, C);
-        int long_hsl_mode = long_config.coin_hsl_mode ? 0
+        int long_hsl_mode = (PASSIVBOT_HSL_COIN_SCOPES && long_config.coin_hsl_mode) ? 0
             : hsl_mode(
                 long_side.hsl,
                 long_has_position
             );
-        int short_hsl_mode = short_config.coin_hsl_mode ? 0
+        int short_hsl_mode = (PASSIVBOT_HSL_COIN_SCOPES && short_config.coin_hsl_mode) ? 0
             : hsl_mode(
                 short_side.hsl,
                 short_has_position
             );
+#endif
         ulong long_one_way_selection_blocked_mask = 0ul;
         ulong short_one_way_selection_blocked_mask = 0ul;
         ulong long_one_way_order_blocked_mask = 0ul;
@@ -5925,7 +6012,7 @@ inline void passivbot_trailing_martingale_multicoin_fused_impl(
     scalars[scalar_offset + 25] = fills.fill_count_entry;
     scalars[scalar_offset + 26] = fills.fill_count_long;
 
-    if (long_config.coin_hsl_mode) {
+    if (PASSIVBOT_HSL_COIN_SCOPES && long_config.coin_hsl_mode) {
         write_dual_side_coin_hsl_outputs(
             long_side.coin_hsl, short_side.coin_hsl, C,
             hsl_time.observed_steps,
@@ -6106,7 +6193,7 @@ inline void passivbot_trailing_martingale_multicoin_impl(
         );
     }
     thread HslState& hsl = side.hsl;
-    const bool coin_hsl_mode = config.coin_hsl_mode;
+    const bool coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode;
     thread HslState* coin_hsl = side.coin_hsl;
     const float starting_balance = run_settings[0];
     const float liquidation_floor = run_settings[1];
@@ -6195,6 +6282,7 @@ inline void passivbot_trailing_martingale_multicoin_impl(
     }
 #endif
 
+#if !PASSIVBOT_HSL_DISABLED
     bind_hsl_multicoin_hsl(side.hsl, side.coin_hsl,
         hsl_trees, hsl_rows, int(b) * (C + 1), C, begin_k <= 1, true
 #if PASSIVBOT_HSL_FACTS_ENABLED > 0
@@ -6203,7 +6291,12 @@ inline void passivbot_trailing_martingale_multicoin_impl(
     );
     HslReplayContext factual_context = hsl_replay_context(
         bars, coin_settings, C, COIN_COLS, run_settings[13] > 0.5f);
+#if PASSIVBOT_HSL_COIN_SCOPES
     attach_hsl_replay_side(factual_context, side.hsl, side.coin_hsl, 0, short_side);
+#else
+    attach_hsl_replay_side(factual_context, side.hsl, side.coin_risk, 0, short_side);
+#endif
+#endif
     configure_joint_realized_memory(account, params[po + 63],
         PASSIVBOT_UNSTUCK_ENABLED || loss_gate_enabled, multicoin_interval_minutes(interval_ms));
     for (int k = begin_k; k < chunk_stop_k; ++k) {
@@ -6218,7 +6311,7 @@ inline void passivbot_trailing_martingale_multicoin_impl(
         );
 
         prepare_coin_hsl_budgets(
-            side.coin_hsl, config.coin_hsl_mode, config.scale_hsl_budget,
+            side.coin_hsl, (PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode), config.scale_hsl_budget,
             config.twel, wallet_exposure_denominator_n_positions(
                 config.n_positions, side.max_tradable_seen),
             coin_overrides, C, 24, 25, config.allowance_fraction

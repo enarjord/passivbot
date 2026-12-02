@@ -65,6 +65,30 @@ def max_candidate_widths(device):
     return initial, ceiling
 
 
+def cold_start_candidate_width(tuning_mode, device, *, cohort_width=None):
+    """Owner-side first physical batch width, before prepared-memory admission.
+
+    Mode          CUDA / ROCm       Metal
+    off           64                64 (fixed)
+    conservative  64                1024
+    max           256 / 512         3072
+
+    Max uses vendor limits and may be narrowed by a producer cohort target;
+    explicit batch_size bypasses this automatic seed. Later observations tune
+    width within the admitted ceiling. ``auto``/``refresh`` are conservative.
+    """
+    from config.gpu import resolve_gpu_tuning_mode
+    from optimization.gpu.model import MPS_TM_MULTICOIN_CHUNK_CANDIDATES
+
+    mode = resolve_gpu_tuning_mode(tuning_mode)
+    if mode == "off":
+        return 64
+    if mode != "max":
+        return MPS_TM_MULTICOIN_CHUNK_CANDIDATES if device == "mps" else 64
+    initial, ceiling = max_candidate_limits(device)
+    return min(cohort_width or initial, ceiling)
+
+
 def _metal_system_headroom():
     """Decline growth when unified-memory telemetry is unavailable or pressured."""
     try:
@@ -102,6 +126,7 @@ class NativeBacktestService:
         from optimization.gpu.model import CUDA_MAX_BATCH_CANDIDATES, CUDA_MAX_INITIAL_BATCH_CANDIDATES
 
         tuning_mode = resolve_gpu_tuning_mode(tuning_mode)
+        self._tuning_mode = tuning_mode
         self._max_throughput = tuning_mode == "max"
         self._max_cohort_width = max_cohort_width
         if batch_size is _DEFAULT:
@@ -258,18 +283,21 @@ class NativeBacktestService:
                 from optimization.gpu.model import MPS_TM_MULTICOIN_CHUNK_CANDIDATES
 
                 if self._max_throughput:
-                    initial, ceiling = max_candidate_widths(device)
-                    self._batch_tuner.initial = min(self._max_cohort_width or initial, ceiling)
+                    self._batch_tuner.initial = cold_start_candidate_width(
+                        self._tuning_mode, device, cohort_width=self._max_cohort_width,
+                    )
                     self._batch_tuner.headroom = self._mps_max_headroom
                     self._batch_tuner.probe_inner_growth = True
                 else:
-                    self._batch_tuner.initial = MPS_TM_MULTICOIN_CHUNK_CANDIDATES
+                    self._batch_tuner.initial = cold_start_candidate_width(self._tuning_mode, device)
         if device == "cuda" and self._max_throughput:
-            initial, ceiling = max_candidate_limits(device)
+            _, ceiling = max_candidate_limits(device)
             self._batch_size = min(self._batch_size, ceiling)
             self._executor.batch_size = self._batch_size
             if self._batch_tuner is not None:
-                self._batch_tuner.initial = min(self._max_cohort_width or initial, ceiling)
+                self._batch_tuner.initial = cold_start_candidate_width(
+                    self._tuning_mode, device, cohort_width=self._max_cohort_width,
+                )
         scope = metal_residency_scope if device == "mps" else cuda_residency_scope
         memory_options = ({"input_memory_budget": self._input_memory_budget}
                           if device == "cuda" or self._max_throughput else {})
@@ -310,6 +338,7 @@ class NativeBacktestService:
                     factual_capacity_hints=capacity_hints,
                     automatic_scratch_budget=self._batch_tuner is not None,
                     max_throughput=self._max_throughput,
+                    tuning_mode=self._tuning_mode,
                 )
                 try:
                     def constrain(*, split=False):

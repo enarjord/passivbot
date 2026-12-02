@@ -10,8 +10,8 @@ from copy import deepcopy
 
 RELEASED_V8_SCHEMA_VERSION = "v8.6.0"
 RELEASED_V8_SOURCE_COMMIT = "772abadc10a5bbf258a84aa8209a9084699fa1bd"
-TAGGED_V8_SCHEMA_VERSIONS = ("v8.0.0", "v8.1.0")
-RELEASED_V8_SCHEMA_VERSIONS = (*TAGGED_V8_SCHEMA_VERSIONS, RELEASED_V8_SCHEMA_VERSION)
+PRE_V86_SCHEMA_VERSIONS = ("v8.0.0", "v8.1.0", "v8.2.0", "v8.3.0", "v8.4.0", "v8.5.0")
+RELEASED_V8_SCHEMA_VERSIONS = (*PRE_V86_SCHEMA_VERSIONS, RELEASED_V8_SCHEMA_VERSION)
 
 _RELEASED_V8_DEFAULTS = {'config_version': 'v8.6.0',
  'backtest': {'reducer': {'default': 'mean'},
@@ -949,7 +949,7 @@ def get_released_v8_defaults(*, strategy_kind=None, schema_version=RELEASED_V8_S
     """
     schema_version = require_released_v8_schema_version(schema_version)
     result = deepcopy(_RELEASED_V8_DEFAULTS)
-    if schema_version in TAGGED_V8_SCHEMA_VERSIONS:
+    if schema_version in PRE_V86_SCHEMA_VERSIONS:
         from .released_v8_tag_defaults import apply_tag_defaults
 
         apply_tag_defaults(result, schema_version)
@@ -1051,7 +1051,7 @@ def resolve_released_v8_defaults(source):
     return result
 
 
-def materialize_released_v8_bot_defaults(config, *, changes):
+def materialize_released_v8_bot_defaults(config, *, changes, revised_hsl_engine=False):
     """Pin root omissions to historical policy before current v9 consumers run.
 
     Alias conflicts are audited by the caller first. Canonical leaf presence
@@ -1076,6 +1076,16 @@ def materialize_released_v8_bot_defaults(config, *, changes):
             "live": {"strategy_kind": kind},
         }
     )["bot"]
+    if revised_hsl_engine:
+        for side in ("long", "short"):
+            hsl_defaults = defaults[side].get("hsl", {})
+            for legacy_key in (
+                "no_restart_drawdown_threshold",
+                "orange_tier_mode",
+                "tier_ratios",
+                "restart_after_red_policy",
+            ):
+                hsl_defaults.pop(legacy_key, None)
     present = set()
 
     def remember(node, path):
@@ -1224,7 +1234,6 @@ def materialize_released_v8_optimizer_bounds(
     adaptive dimensions are deliberately absent here: canonical hydration fixes
     them at their configured values, as the released loader did.
     """
-    from config.optimize_bounds import flatten_optimize_bounds
 
     kind = config.get("bot", {}).get("portfolio", {}).get(
         "strategy_kind", _RELEASED_V8_DEFAULTS["live"]["strategy_kind"]
@@ -1281,8 +1290,15 @@ def materialize_released_v8_optimizer_bounds(
     overlay_missing(rebuilt, defaults)
     config["optimize"]["bounds"] = rebuilt
     if rebuilt != original:
-        authored = flatten_optimize_bounds(original, strategy_kind=kind)
-        added = sorted(set(flatten_optimize_bounds(defaults, strategy_kind=kind)) - set(authored))
+        def leaves(node, prefix=()):
+            for name, value in node.items():
+                path = (*prefix, name)
+                if isinstance(value, dict):
+                    yield from leaves(value, path)
+                else:
+                    yield ".".join(path)
+
+        added = sorted(set(leaves(defaults)) - set(leaves(original)))
         changes.append(dict(
             path="optimize.bounds", old=deepcopy(original), new=deepcopy(rebuilt),
             reason="materialized released-v8 inherited search ranges before explicit-only v9 bounds",

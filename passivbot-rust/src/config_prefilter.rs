@@ -1,7 +1,7 @@
 //! Hypothetical normalized strategy probes, never live inputs or candle replay.
-use crate::closes::{calc_close_retracement_multiplier, calc_close_threshold_fraction};
+use crate::closes::{calc_close_retracement_fraction, calc_close_threshold_fraction};
 use crate::entries::{
-    calc_entry_distance_multiplier, calc_entry_retracement_multiplier, calc_next_entry_long,
+    calc_entry_retracement_fraction, calc_entry_threshold_fraction, calc_next_entry_long,
     calc_next_entry_short, wallet_exposure_limit_ratio_with_allowance,
 };
 use crate::strategies::TrailingMartingaleParams;
@@ -69,24 +69,16 @@ fn bot(p: &Probe) -> BotParams {
 }
 
 fn distances(p: &Probe, exposure: f64, allowed: f64) -> (f64, f64) {
-    let e = &p.strategy.entry;
+    let e = &p.strategy.entry_params();
     (
-        e.threshold_base_fraction.max(0.0)
-            * calc_entry_distance_multiplier(
-                exposure,
-                allowed,
-                e,
-                p.log_range_ema_1h,
-                p.log_range_ema_1m,
-            ),
-        e.retracement_base_fraction.max(0.0)
-            * calc_entry_retracement_multiplier(
-                exposure,
-                allowed,
-                e,
-                p.log_range_ema_1h,
-                p.log_range_ema_1m,
-            ),
+        calc_entry_threshold_fraction(exposure, allowed, e, p.log_range_ema_1h, p.log_range_ema_1m),
+        calc_entry_retracement_fraction(
+            exposure,
+            allowed,
+            e,
+            p.log_range_ema_1h,
+            p.log_range_ema_1m,
+        ),
     )
 }
 
@@ -165,7 +157,7 @@ fn grid(
                 &state,
                 bp,
                 runtime,
-                &p.strategy.entry,
+                &p.strategy.entry_params(),
                 &position,
                 &trailing,
             )
@@ -175,7 +167,7 @@ fn grid(
                 &state,
                 bp,
                 runtime,
-                &p.strategy.entry,
+                &p.strategy.entry_params(),
                 &position,
                 &trailing,
             )
@@ -288,7 +280,7 @@ fn measure(p: &Probe) -> Result<Measurements, String> {
             &normalized_state,
             &bp,
             &runtime,
-            &p.strategy.entry,
+            &p.strategy.entry_params(),
             &flat,
             &TrailingPriceBundle::default(),
         )
@@ -298,7 +290,7 @@ fn measure(p: &Probe) -> Result<Measurements, String> {
             &normalized_state,
             &bp,
             &runtime,
-            &p.strategy.entry,
+            &p.strategy.entry_params(),
             &flat,
             &TrailingPriceBundle::default(),
         )
@@ -332,14 +324,13 @@ fn measure(p: &Probe) -> Result<Measurements, String> {
             &state,
             &bp,
             &runtime,
-            &p.strategy.close,
+            &p.strategy.close_params(),
             &position,
         );
-        let close_retracement = p.strategy.close.retracement_base_fraction.max(0.0)
-            * calc_close_retracement_multiplier(&state, &p.strategy.close);
+        let close_retracement = calc_close_retracement_fraction(&state, &p.strategy.close_params());
         // A nonpositive trailing close threshold has no profit-excursion gate.
         let span = (distance
-            + if p.strategy.close.retracement_base_fraction > 0.0 {
+            + if close_retracement > 0.0 {
                 close.max(0.0)
             } else {
                 close
@@ -417,12 +408,12 @@ mod tests {
     #[test]
     fn geometry_uses_separate_entry_and_close_weights() {
         let mut p = probe();
-        p.strategy.entry.threshold_base_fraction = 0.03;
-        p.strategy.entry.threshold_exposure_ratio_coefficient = 5.0;
-        p.strategy.entry.retracement_base_fraction = 0.001;
-        p.strategy.entry.retracement_exposure_ratio_coefficient = 0.1;
-        p.strategy.close.threshold_base_fraction = 0.01;
-        p.strategy.close.threshold_exposure_ratio_coefficient = -0.005;
+        p.strategy.entry.threshold_base = 0.03;
+        p.strategy.entry.threshold_exposure_ratio_slope = 0.15;
+        p.strategy.entry.retracement_base = 0.001;
+        p.strategy.entry.retracement_exposure_ratio_slope = 0.0001;
+        p.strategy.close.threshold_base = 0.01;
+        p.strategy.close.threshold_exposure_ratio_slope = -0.005;
         let result = measure(&p).unwrap();
         assert!((result.observations[0].entry_close_span - 0.156).abs() < 1e-12);
         assert!((result.observations[0].entry_retracement - 0.00108).abs() < 1e-12);
@@ -435,7 +426,7 @@ mod tests {
             p.side = side.into();
             p.strategy.entry.initial_qty_fraction = 0.1;
             p.strategy.entry.reentry_qty_multiplier = 1.0;
-            p.strategy.entry.threshold_base_fraction = 0.05;
+            p.strategy.entry.threshold_base = 0.05;
             let result = measure(&p).unwrap();
             assert!(result.grid_complete);
             assert!(result.grid_entries > 2);
@@ -450,8 +441,8 @@ mod tests {
         let mut p = probe();
         p.calculate_grid = false;
         p.strategy.entry.initial_qty_fraction = 0.9;
-        p.strategy.entry.threshold_base_fraction = 0.5;
-        p.strategy.entry.retracement_base_fraction = 0.1;
+        p.strategy.entry.threshold_base = 0.5;
+        p.strategy.entry.retracement_base = 0.1;
         p.exposure_ratios = vec![0.25];
         let row = &measure(&p).unwrap().observations[0];
         assert_eq!(row.entry_close_span, 0.0);

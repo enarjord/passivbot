@@ -104,14 +104,28 @@ def test_canonical_strategy_leaves_and_grouped_shared_leaves_are_not_realiased(o
     source = legacy()
     if owner == "fixed":
         source["optimize"]["fixed_params"] = ["bot.long.forager.score_weights"]
-    patch = {"bot.long.strategy.trailing_martingale.entry.initial_qty_fraction": 0.125,
-             "bot.long.strategy.trailing_martingale.entry.threshold_base_fraction": 0.025,
-             "bot.long.risk.max_positions": 4,
-             "bot.long.forager.score_weights.volume": 0.375}
-    put_patch(source, owner, patch)
+    prefix = "bot.long.strategy.trailing_martingale.entry.threshold_"
+    shared = {"bot.long.strategy.trailing_martingale.entry.initial_qty_fraction": 0.125,
+              "bot.long.risk.max_positions": 4,
+              "bot.long.forager.score_weights.volume": 0.375}
+    # This fixture enters the additive conversion with pre-change v9 fields.
+    put_patch(source, owner, {**shared, prefix + "base_fraction": 0.025})
     before = deepcopy(source)
     result = migrate(source, memory_span_minutes=123.5)
-    assert get_patch(result.config, owner) == patch
+    patch = {**shared, prefix + "base": 0.025}
+    if owner == "fixed":
+        # Fixed runtime overrides must not pin slopes whose coefficients are searched
+        # in optimize.bounds; the converted bounds scale those dimensions by 0.025 instead.
+        assert get_patch(result.config, owner) == patch
+        bounds_entry = result.config["optimize"]["bounds"]["long"]["strategy"]["trailing_martingale"]["entry"]
+        assert bounds_entry["threshold_log_range_1h_slope"] == pytest.approx([0.00025, 2.0, 0.00025])
+    else:
+        assert get_patch(result.config, owner) == {
+            **patch,
+            prefix + "exposure_ratio_slope": 1.007 * 0.025,
+            prefix + "log_range_1h_slope": 4.58 * 0.025,
+            prefix + "log_range_1m_slope": 17.68 * 0.025,
+        }
     assert not any(row["reason"] == "canonical v9 override path" for row in result.changes)
     assert source == before
 

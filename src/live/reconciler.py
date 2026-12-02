@@ -1051,6 +1051,38 @@ def _validated_rust_finite_number(value: object, context: str) -> float:
     return value_f
 
 
+def strategy_retracement_mode(strategy, leg, *, context) -> str:
+    """Return 'trailing', 'grid', or 'dynamic' for a TM leg's retracement branch.
+
+    Because effective_retracement = base + max(0, adj):
+    - base > 0 is strictly positive at runtime -> always 'trailing'
+    - base <= 0 with no positive active slope is <= 0 at runtime -> always 'grid'
+    - base <= 0 with at least one positive active slope can evaluate to either
+      0 (grid) or > 0 (trailing) depending on live exposure and log-range EMAs -> 'dynamic'
+    """
+    params = strategy.get(leg, {})
+    if not isinstance(params, dict):
+        raise FatalBotException(f"{context} has invalid {leg} parameters")
+
+    def number(node, key):
+        return _validated_rust_finite_number(node.get(key, 0.0), f"{context} has invalid {leg} {key}")
+
+    if number(params, "retracement_base") > 0.0:
+        return "trailing"
+    has_positive_slope = False
+    if leg == "entry":
+        has_positive_slope |= number(params, "retracement_exposure_ratio_slope") > 0.0
+    for horizon, span_key in (("1h", "log_range_ema_span_1h_candles"), ("1m", "log_range_ema_span_minutes")):
+        span = number(strategy, span_key)
+        slope = number(params, f"retracement_log_range_{horizon}_slope")
+        has_positive_slope |= span > 0.0 and slope > 0.0
+    return "dynamic" if has_positive_slope else "grid"
+
+
+def strategy_retracement_enabled(strategy, leg, *, context):
+    return strategy_retracement_mode(strategy, leg, context=context) != "grid"
+
+
 def _validated_rust_u64(value: object, context: str) -> int:
     error = f"Rust orchestrator {context}"
     if (
@@ -1182,8 +1214,8 @@ def _validate_rust_order_family_for_submitted_mode(
 def _validate_rust_order_family_for_submitted_strategy(
     order_type: str,
     strategy_kind: str,
-    entry_retracement_enabled: bool,
-    close_retracement_enabled: bool,
+    entry_retracement_mode: str | bool,
+    close_retracement_mode: str | bool,
     context: str,
 ) -> None:
     """Reject ordinary strategy families the submitted Rust strategy cannot emit."""
@@ -1199,22 +1231,26 @@ def _validate_rust_order_family_for_submitted_strategy(
         )
     if strategy_kind != "trailing_martingale":
         return
+    if isinstance(entry_retracement_mode, bool):
+        entry_retracement_mode = "trailing" if entry_retracement_mode else "grid"
+    if isinstance(close_retracement_mode, bool):
+        close_retracement_mode = "trailing" if close_retracement_mode else "grid"
     order_family = order_type.rsplit("_", 1)[0]
     grid_reentry = order_family in {"entry_grid_normal", "entry_grid_cropped"}
     trailing_reentry = order_family in {
         "entry_trailing_normal",
         "entry_trailing_cropped",
     }
-    if (grid_reentry and entry_retracement_enabled) or (
-        trailing_reentry and not entry_retracement_enabled
+    if (grid_reentry and entry_retracement_mode == "trailing") or (
+        trailing_reentry and entry_retracement_mode == "grid"
     ):
         raise FatalBotException(
             f"{context} has entry family inconsistent with submitted retracement mode"
         )
     grid_close = order_family == "close_grid"
     trailing_close = order_family == "close_trailing"
-    if (grid_close and close_retracement_enabled) or (
-        trailing_close and not close_retracement_enabled
+    if (grid_close and close_retracement_mode == "trailing") or (
+        trailing_close and close_retracement_mode == "grid"
     ):
         raise FatalBotException(
             f"{context} has close family inconsistent with submitted retracement mode"
@@ -1685,30 +1721,19 @@ def _submitted_rust_input_context(
                     f"Rust orchestrator symbol input {input_idx} has invalid {pside} risk_entry_cooldown_minutes"
                 )
             entry_cooldown_positive[(symbol_idx, pside)] = cooldown_minutes > 0.0
-            entry_sequential_staging[(symbol_idx, pside)] = False
-            close_retracement_enabled[(symbol_idx, pside)] = False
+            entry_sequential_staging[(symbol_idx, pside)] = "grid"
+            close_retracement_enabled[(symbol_idx, pside)] = "grid"
             strategy_params = side_input.get("strategy_params")
             if strategy_kind == "trailing_martingale" and isinstance(
                 strategy_params, dict
             ):
-                entry_params = strategy_params.get("entry")
-                if isinstance(entry_params, dict):
-                    retracement_base_fraction = _validated_rust_finite_number(
-                        entry_params.get("retracement_base_fraction", 0.0),
-                        f"symbol input {input_idx} has invalid {pside} entry retracement_base_fraction",
-                    )
-                    entry_sequential_staging[(symbol_idx, pside)] = (
-                        retracement_base_fraction > 0.0
-                    )
-                close_params = strategy_params.get("close")
-                if isinstance(close_params, dict):
-                    close_retracement_base_fraction = _validated_rust_finite_number(
-                        close_params.get("retracement_base_fraction", 0.0),
-                        f"symbol input {input_idx} has invalid {pside} close retracement_base_fraction",
-                    )
-                    close_retracement_enabled[(symbol_idx, pside)] = (
-                        close_retracement_base_fraction > 0.0
-                    )
+                context = f"symbol input {input_idx} {pside}"
+                entry_sequential_staging[(symbol_idx, pside)] = strategy_retracement_mode(
+                    strategy_params, "entry", context=context,
+                )
+                close_retracement_enabled[(symbol_idx, pside)] = strategy_retracement_mode(
+                    strategy_params, "close", context=context,
+                )
             last_fill_timestamp_ms = side_input.get("last_increase_fill_timestamp_ms")
             if last_fill_timestamp_ms is not None:
                 last_fill_timestamp_ms = _validated_rust_u64(
@@ -2149,7 +2174,7 @@ def validate_rust_orchestrator_output(
         seen_conversion_identities[conversion_identity] = order_idx
         if (
             order_type.startswith("entry_")
-            and submitted_entry_sequential_staging[pair]
+            and submitted_entry_sequential_staging[pair] != "grid"
             and entry_order_count[pair] > 1
         ):
             raise FatalBotException(

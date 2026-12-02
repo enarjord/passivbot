@@ -201,3 +201,20 @@ def test_rocm_owner_clamps_provisional_service_capacity(monkeypatch):
         with service._worker_scope():
             assert service._batch_size == service._executor.batch_size == 2048
             assert service._batch_tuner.initial == 512
+
+
+@pytest.mark.parametrize("mode,device,vendor,cohort,expected", [
+    ("off", "cuda", "nvidia", None, 64),
+    ("conservative", "cuda", "nvidia", None, 64),
+    ("max", "cuda", "nvidia", None, 256),
+    ("max", "cuda", "amd", None, 512),
+    ("max", "cuda", "amd", 1024, 1024),
+    ("off", "mps", "apple", None, 64),
+    ("conservative", "mps", "apple", None, 1024),
+    ("max", "mps", "apple", None, 3072),
+])
+def test_cold_start_candidate_width_by_mode(monkeypatch, mode, device, vendor, cohort, expected):
+    from optimization.gpu import runtime
+    from optimization.gpu.native import cold_start_candidate_width
+    monkeypatch.setattr(runtime, "gpu_vendor", lambda: vendor)
+    assert cold_start_candidate_width(mode, device, cohort_width=cohort) == expected

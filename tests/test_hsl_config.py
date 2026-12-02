@@ -483,10 +483,6 @@ def test_old_selectorless_hsl_requires_explicit_migration(version, policy, locat
         with pytest.raises(ValueError, match="versioned v8"):
             migrate(cfg, memory_span_minutes=43200.0, acknowledge_never_removal=True)
         return
-    if version in {"v8.2.0", "v8.3.0", "v8.4.0", "v8.5.0"}:
-        with pytest.raises(ValueError, match="not a verified versioned v8 schema"):
-            migrate(cfg, memory_span_minutes=43200.0, acknowledge_never_removal=True)
-        return
     if version == "v8.0.0" and location == "coin":
         for acknowledge in (False, True):
             with pytest.raises(

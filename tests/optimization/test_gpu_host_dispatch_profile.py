@@ -13,7 +13,7 @@ from optimization.gpu import mps_kernel, service
     "global_state,max_mode,width,sm_count,override,expected",
     [
         (False, True, 8192, 46, 8, 1),
-        (True, False, 8192, 46, None, 1),
+        (True, False, 1024, 46, None, 8),
         (True, True, 511, 46, None, 1),
         (True, True, 512, 46, None, 4),
         (True, True, 512, 80, None, 1),
@@ -81,7 +81,8 @@ def test_cuda_max_tunes_warmup_without_growing_first_trading_chunk(monkeypatch):
     runner.replay_kernel_name = "replay"
     runner.native_factual_hsl = True
     runner.bars = SimpleNamespace(device=SimpleNamespace(type="cuda"))
-    runner.initial_cuda_chunk_bars = 2
+    runner.replay_tuning_mode = "max"
+    monkeypatch.setattr(mps_kernel, "MAX_INITIAL_REPLAY_BARS", 2)
     runner.requested_start_idx = trading_start
     runner.run_config = SimpleNamespace(warmup_bars=60)
     runner.temporal_chunk_bar_limit = 16

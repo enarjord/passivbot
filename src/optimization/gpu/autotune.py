@@ -18,6 +18,9 @@ WINDOW = 24
 MIN_SECONDS = 30.0
 _REPLAY_SAMPLES = ContextVar("gpu_tuning_replay_samples", default=None)
 _COMPILATION_EVIDENCE = ContextVar("gpu_compilation_evidence", default=None)
+DESKTOP_REPLAY_TARGET_SECONDS = 0.05
+MAX_REPLAY_TARGET_SECONDS = 1.0
+DESKTOP_INITIAL_REPLAY_BARS = 8
 
 
 @dataclass
@@ -61,7 +64,8 @@ class ReplayDurationController:
     invalid timing samples do not train the controller. No extra replay is run.
     """
 
-    def __init__(self, ceiling, *, target_seconds=1.0, initial_bars=None):
+    def __init__(self, ceiling, *, target_seconds=MAX_REPLAY_TARGET_SECONDS,
+                 initial_bars=None, desktop_responsive=False):
         if type(ceiling) is not int or ceiling < 1:
             raise ValueError("replay chunk ceiling must be a positive integer")
         if not math.isfinite(target_seconds) or target_seconds <= 0:
@@ -71,15 +75,24 @@ class ReplayDurationController:
         self.ceiling = ceiling
         self.bars = ceiling if initial_bars is None else initial_bars
         self.target_seconds = target_seconds
+        self.shrink_above = target_seconds * (1.5 if desktop_responsive else 1.25)
+        self.grow_below = target_seconds * (0.6 if desktop_responsive else 0.5)
         self.fast_chunks = 0
+        self.rate_samples = 0
+        self.bars_per_second = 0.0
 
     def observe(self, bars, seconds, *, allow_growth=True):
         if bars != self.bars or not math.isfinite(seconds) or seconds <= 0:
             return
-        if seconds > self.target_seconds * 1.25:
+        rate = bars / seconds
+        if math.isfinite(rate):
+            self.bars_per_second = (0.5 * self.bars_per_second + 0.5 * rate
+                                    if self.rate_samples else rate)
+            self.rate_samples += 1
+        if seconds > self.shrink_above:
             self.bars = max(1, int(bars * self.target_seconds * 0.9 / seconds))
             self.fast_chunks = 0
-        elif allow_growth and seconds < self.target_seconds * 0.5:
+        elif allow_growth and seconds < self.grow_below:
             self.fast_chunks += 1
             if self.fast_chunks >= 3:
                 self.bars = min(self.ceiling, self.bars * 2)
@@ -88,18 +101,14 @@ class ReplayDurationController:
             self.fast_chunks = 0
 
 
-def cuda_max_initial_chunk_bars(ceiling, startup_bars, width):
+def initial_replay_chunk_bars(ceiling, startup_bars, width):
     """Keep the first launch's candidate-bar work within the startup reference."""
     from optimization.gpu.model import CUDA_MAX_INITIAL_BATCH_CANDIDATES
 
-    try:
-        import torch
+    from optimization.gpu.runtime import gpu_vendor
 
-        hip = bool(getattr(getattr(torch, "version", None), "hip", None))
-    except Exception:
-        hip = False
     reference_width = CUDA_MAX_INITIAL_BATCH_CANDIDATES
-    if hip:
+    if gpu_vendor() == "amd":
         from optimization.gpu.model import ROCM_MAX_INITIAL_BATCH_CANDIDATES
 
         reference_width = ROCM_MAX_INITIAL_BATCH_CANDIDATES
@@ -220,6 +229,7 @@ class BatchController:
         self.seen = set()
         self.baseline = None
         self._retry_growth_width = None
+        self._trial_is_growth_retry = False
         self.direction = -1 if self.width == self.ceiling else 1
         self.cooldown = 0
 
@@ -304,9 +314,12 @@ class BatchController:
             # generic tuning retains its legacy plateau/growth thresholds.
             ratio = self.shrink_min_rate_ratio if shrinking else self.growth_min_rate_ratio
             effective = True
+            # Metal's intermediate probe gets one evidence window before
+            # reversing on failure, even if it did not fill its width.
+            final_growth_probe = self.probe_inner_growth and self._trial_is_growth_retry
             if self.require_repeatable_width:
                 effective = count_frequencies.get(self.width, 0) >= 2
-                if not effective and not shrinking:
+                if not effective and not shrinking and not final_growth_probe:
                     # An underfilled trial can identify a feasible intermediate
                     # probe. Accept it only after it has its own warm window.
                     self._retry_growth_width = max(
@@ -337,12 +350,11 @@ class BatchController:
                     "reason=insufficient_gain" if effective else "reason=width_effect_unobserved",
                     *self._comparison_tokens("trial_"),
                 ])
-                if (self.probe_inner_growth and effective
-                        and self.width >= 2 * old_width and self.last_comparison_count == self.width):
-                    # A fully funded doubling can miss a faster intermediate
-                    # width. A failed intermediate turns back as usual.
-                    self._retry_growth_width = (old_width + self.width) // 2
-                elif effective:
+                midpoint = (old_width + self.width) // 2
+                if (self.probe_inner_growth and not final_growth_probe and effective and midpoint > old_width
+                        and self.last_comparison_count == self.width):
+                    self._retry_growth_width = midpoint
+                elif effective or final_growth_probe:
                     self.direction *= -1
                 self.width = old_width
                 self.cooldown = 3
@@ -385,6 +397,7 @@ class BatchController:
             return True
         self.direction = -1 if trial < self.width else 1
         self.baseline = (self.width, rate)
+        self._trial_is_growth_retry = trial > self.width and self._retry_growth_width is not None
         self.width = trial
         self._retry_growth_width = None
         log_tokens("GPU auto-tune trial |", [
@@ -417,6 +430,10 @@ def history_dispatch_ceiling(proxy, ceiling):
     runners = ([single] if single is not None else [fused] if fused is not None
                else list(getattr(proxy, "runners", {}).values()))
     for runner in runners:
+        if getattr(runner, "mps_max_scratch_policy", False):
+            # Metal admits the exact compiled shape against live headroom.
+            # A prior replay's allowance cannot cap a new admission request.
+            continue
         batch_limit = getattr(runner, "_history_batch_limit", None)
         if batch_limit is not None:
             ceiling = min(ceiling, max(1, batch_limit()))

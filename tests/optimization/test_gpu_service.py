@@ -193,7 +193,7 @@ def test_gpu_proxy_execution_checkpoint_contract_tracks_effective_inputs():
         timestamps=np.array([1_000, 2_000, 3_000], dtype=np.int64),
         backtest_params=backtest_params,
         exchange_params=[market],
-        base_params={"long": {"offset_fraction": 0.01}},
+        base_params={"long": {"offset_base": 0.01}},
     )
     changed_fee = dict(market, maker_fee_fraction=0.0005)
     changed = _gpu_proxy_execution_checkpoint_contract(
@@ -204,7 +204,7 @@ def test_gpu_proxy_execution_checkpoint_contract_tracks_effective_inputs():
         timestamps=np.array([1_000, 2_000, 3_000], dtype=np.int64),
         backtest_params=backtest_params,
         exchange_params=[changed_fee],
-        base_params={"long": {"offset_fraction": 0.01}},
+        base_params={"long": {"offset_base": 0.01}},
     )
     changed_timestamps = _gpu_proxy_execution_checkpoint_contract(
         strategy_kind="ema_anchor",
@@ -214,7 +214,7 @@ def test_gpu_proxy_execution_checkpoint_contract_tracks_effective_inputs():
         timestamps=np.array([1_000, 2_100, 3_000], dtype=np.int64),
         backtest_params=backtest_params,
         exchange_params=[market],
-        base_params={"long": {"offset_fraction": 0.01}},
+        base_params={"long": {"offset_base": 0.01}},
     )
     changed_hlcvs_values = np.arange(12, dtype=np.float64).reshape(3, 1, 4)
     changed_hlcvs_values[1, 0, 2] += 0.5
@@ -226,7 +226,7 @@ def test_gpu_proxy_execution_checkpoint_contract_tracks_effective_inputs():
         timestamps=np.array([1_000, 2_000, 3_000], dtype=np.int64),
         backtest_params=backtest_params,
         exchange_params=[market],
-        base_params={"long": {"offset_fraction": 0.01}},
+        base_params={"long": {"offset_base": 0.01}},
     )
     changed_base_params = _gpu_proxy_execution_checkpoint_contract(
         strategy_kind="ema_anchor",
@@ -236,7 +236,7 @@ def test_gpu_proxy_execution_checkpoint_contract_tracks_effective_inputs():
         timestamps=np.array([1_000, 2_000, 3_000], dtype=np.int64),
         backtest_params=backtest_params,
         exchange_params=[market],
-        base_params={"long": {"offset_fraction": 0.02}},
+        base_params={"long": {"offset_base": 0.02}},
     )
     btc_prices = np.array([50_000.0, 51_000.0, 49_000.0])
     with_btc = _gpu_proxy_execution_checkpoint_contract(
@@ -247,7 +247,7 @@ def test_gpu_proxy_execution_checkpoint_contract_tracks_effective_inputs():
         timestamps=np.array([1_000, 2_000, 3_000], dtype=np.int64),
         backtest_params=backtest_params,
         exchange_params=[market],
-        base_params={"long": {"offset_fraction": 0.01}},
+        base_params={"long": {"offset_base": 0.01}},
         btc_prices=btc_prices,
     )
     changed_btc = _gpu_proxy_execution_checkpoint_contract(
@@ -258,7 +258,7 @@ def test_gpu_proxy_execution_checkpoint_contract_tracks_effective_inputs():
         timestamps=np.array([1_000, 2_000, 3_000], dtype=np.int64),
         backtest_params=backtest_params,
         exchange_params=[market],
-        base_params={"long": {"offset_fraction": 0.01}},
+        base_params={"long": {"offset_base": 0.01}},
         btc_prices=btc_prices + np.array([0.0, 1.0, 0.0]),
     )
 
@@ -1266,10 +1266,10 @@ def test_directional_parameter_matrix_keeps_side_values_separate():
     }
     proxy.param_keys = EMA_ANCHOR_PARAM_KEYS
 
-    matrix = np.concatenate([proxy._parameter_matrix([{"long_offset_fraction": 0.125, "short_offset_fraction": 0.25}], side=side) for side in ("long", "short")], axis=1)
+    matrix = np.concatenate([proxy._parameter_matrix([{"long_offset_base": 0.125, "short_offset_base": 0.25}], side=side) for side in ("long", "short")], axis=1)
 
     assert matrix.shape == (1, 2 * len(EMA_ANCHOR_PARAM_KEYS))
-    offset_index = EMA_ANCHOR_PARAM_KEYS.index("offset_fraction")
+    offset_index = EMA_ANCHOR_PARAM_KEYS.index("offset_base")
     assert matrix[0, offset_index] == 0.125
     assert matrix[0, len(EMA_ANCHOR_PARAM_KEYS) + offset_index] == 0.25
 
@@ -1288,16 +1288,16 @@ def test_multicoin_parameter_matrix_uses_only_enabled_side(side, base):
     matrix = proxy._parameter_matrix(
         [
             {
-                f"{side}_offset_fraction": 0.125,
+                f"{side}_offset_base": 0.125,
                 f"{side}_we_excess_allowance_fraction": 0.25,
                 f"{side}_twel_enforcer_threshold_ratio": 0.8,
-                f"{other_side}_offset_fraction": 9.0,
+                f"{other_side}_offset_base": 9.0,
             }
         ]
     )
 
     assert matrix.shape == (1, len(EMA_ANCHOR_MULTICOIN_PARAM_KEYS))
-    offset_index = EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_fraction")
+    offset_index = EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_base")
     assert matrix[0, offset_index] == 0.125
     assert matrix[
         0, EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("we_excess_allowance_fraction")
@@ -1316,12 +1316,12 @@ def test_multicoin_parameter_matrix_keeps_dual_side_values_separate():
         "long": {key: 1.0 for key in EMA_ANCHOR_MULTICOIN_PARAM_KEYS},
         "short": {key: 2.0 for key in EMA_ANCHOR_MULTICOIN_PARAM_KEYS},
     }
-    candidate = {"long_offset_fraction": 0.125, "short_offset_fraction": 0.25}
+    candidate = {"long_offset_base": 0.125, "short_offset_base": 0.25}
 
     long_matrix = proxy._parameter_matrix([candidate], "long")
     short_matrix = proxy._parameter_matrix([candidate], "short")
 
-    offset_index = EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_fraction")
+    offset_index = EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_base")
     assert long_matrix[0, offset_index] == 0.125
     assert short_matrix[0, offset_index] == 0.25
 
@@ -1340,7 +1340,7 @@ def test_multicoin_tm_parameter_matrix_keeps_forager_and_strategy_values(side):
     matrix = proxy._parameter_matrix(
         [
             {
-                f"{side}_entry_threshold_base_fraction": 0.125,
+                f"{side}_entry_threshold_base": 0.125,
                 f"{side}_forager_score_weights_volume": 0.25,
                 f"{side}_we_excess_allowance_fraction": 0.4,
                 f"{side}_twel_enforcer_threshold_ratio": 0.75,
@@ -1352,7 +1352,7 @@ def test_multicoin_tm_parameter_matrix_keeps_forager_and_strategy_values(side):
     assert (
         matrix[
             0,
-            TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_threshold_base_fraction"),
+            TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_threshold_base"),
         ]
         == 0.125
     )
@@ -1384,14 +1384,14 @@ def test_multicoin_tm_parameter_matrix_keeps_dual_side_values_separate():
         "short": {key: 2.0 for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS},
     }
     candidate = {
-        "long_entry_threshold_base_fraction": 0.125,
-        "short_entry_threshold_base_fraction": 0.25,
+        "long_entry_threshold_base": 0.125,
+        "short_entry_threshold_base": 0.25,
     }
 
     long_matrix = proxy._parameter_matrix([candidate], "long")
     short_matrix = proxy._parameter_matrix([candidate], "short")
 
-    index = TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_threshold_base_fraction")
+    index = TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_threshold_base")
     assert long_matrix[0, index] == 0.125
     assert short_matrix[0, index] == 0.25
 
@@ -1404,7 +1404,7 @@ def test_multicoin_tm_parameter_matrix_keeps_dual_side_values_separate():
 
 def test_multicoin_coin_overrides_pack_only_explicit_exact_values():
     strategy_base = {key: 1.0 for key in EMA_ANCHOR_PARAM_KEYS[:-2]}
-    strategy_override = dict(strategy_base, offset_fraction=0.25, ema_span_0_minutes=90.0)
+    strategy_override = dict(strategy_base, offset_base=0.25, ema_span_0_minutes=90.0)
     payload = SimpleNamespace(
         strategy_params_list=[
             {"long": strategy_base},
@@ -1440,7 +1440,7 @@ def test_multicoin_coin_overrides_pack_only_explicit_exact_values():
                 "bot": {
                     "long": {
                         "strategy": {
-                            "ema_anchor": {"offset_fraction": 0.25, "ema_span_0_minutes": 90.0}
+                            "ema_anchor": {"offset_base": 0.25, "ema_span_0_minutes": 90.0}
                         },
                         "entry_cooldown": {"base_duration_minutes": 15.0},
                         "risk": {
@@ -1477,7 +1477,7 @@ def test_multicoin_coin_overrides_pack_only_explicit_exact_values():
 
     assert matrix.shape == (2, EMA_ANCHOR_COIN_OVERRIDE_COLS)
     assert np.isnan(matrix[0]).all()
-    assert matrix[1, EMA_ANCHOR_PARAM_KEYS.index("offset_fraction")] == pytest.approx(0.25)
+    assert matrix[1, EMA_ANCHOR_PARAM_KEYS.index("offset_base")] == pytest.approx(0.25)
     assert matrix[1, EMA_ANCHOR_PARAM_KEYS.index("ema_span_0_minutes")] == pytest.approx(90.0)
     assert matrix[1, 10] == pytest.approx(15.0)
     assert matrix[1, 11] == pytest.approx(0.4)
@@ -1505,12 +1505,12 @@ def test_coin_override_contract_keeps_exact_values_beyond_float32_precision():
         config = {
             "coin_overrides": {
                 "ETH": {
-                    "bot": {"long": {"strategy": {"ema_anchor": {"offset_fraction": value}}}}
+                    "bot": {"long": {"strategy": {"ema_anchor": {"offset_base": value}}}}
                 }
             }
         }
         payload = SimpleNamespace(
-            strategy_params_list=[{"long": {"offset_fraction": value}}],
+            strategy_params_list=[{"long": {"offset_base": value}}],
             bot_params_list=[
                 {
                     "long": {
@@ -1543,8 +1543,8 @@ def test_coin_override_contract_keeps_exact_values_beyond_float32_precision():
     assert first_contract["exact_overrides"] != second_contract["exact_overrides"]
     first_exact = first_contract["exact_overrides"][0]["bot"]["long"]
     second_exact = second_contract["exact_overrides"][0]["bot"]["long"]
-    assert first_exact["strategy"]["ema_anchor"]["offset_fraction"] == first
-    assert second_exact["strategy"]["ema_anchor"]["offset_fraction"] == second
+    assert first_exact["strategy"]["ema_anchor"]["offset_base"] == first
+    assert second_exact["strategy"]["ema_anchor"]["offset_base"] == second
 
 
 def test_coin_override_contract_keeps_backtest_inert_live_values():
@@ -1652,8 +1652,8 @@ def test_multicoin_coin_overrides_pack_dual_sides_independently():
         strategy_params_list=[
             {"long": strategy_base, "short": strategy_base},
             {
-                "long": dict(strategy_base, offset_fraction=0.25),
-                "short": dict(strategy_base, offset_fraction=0.5),
+                "long": dict(strategy_base, offset_base=0.25),
+                "short": dict(strategy_base, offset_base=0.5),
             },
         ],
         bot_params_list=[
@@ -1685,11 +1685,11 @@ def test_multicoin_coin_overrides_pack_dual_sides_independently():
             "ETH": {
                 "bot": {
                     "long": {
-                        "strategy": {"ema_anchor": {"offset_fraction": 0.25}},
+                        "strategy": {"ema_anchor": {"offset_base": 0.25}},
                         "wallet_exposure_limit_ratio": 0.4,
                     },
                     "short": {
-                        "strategy": {"ema_anchor": {"offset_fraction": 0.5}},
+                        "strategy": {"ema_anchor": {"offset_base": 0.5}},
                         "entry_cooldown": {"base_duration_minutes": 30.0},
                     },
                 }
@@ -1719,7 +1719,7 @@ def test_multicoin_coin_overrides_pack_dual_sides_independently():
         resolve_override=resolver,
     )
 
-    offset_index = EMA_ANCHOR_PARAM_KEYS.index("offset_fraction")
+    offset_index = EMA_ANCHOR_PARAM_KEYS.index("offset_base")
     assert long_matrix[1, offset_index] == pytest.approx(0.25)
     assert long_matrix[1, 11] == pytest.approx(0.4)
     assert np.isnan(long_matrix[1, 10])
@@ -1888,24 +1888,24 @@ def test_multicoin_tm_coin_overrides_pack_only_explicit_exact_values():
             "reentry_qty_multiplier": 1.1,
             "initial_ema_distance_fraction": 0.01,
             "initial_qty_fraction": 0.02,
-            "threshold_base_fraction": 0.03,
-            "threshold_exposure_ratio_coefficient": 0.04,
-            "threshold_log_range_1h_coefficient": 0.05,
-            "threshold_log_range_1m_coefficient": 0.06,
-            "retracement_base_fraction": 0.007,
-            "retracement_exposure_ratio_coefficient": 0.08,
-            "retracement_log_range_1h_coefficient": 0.09,
-            "retracement_log_range_1m_coefficient": 0.1,
+            "threshold_base": 0.03,
+            "threshold_exposure_ratio_slope": 0.04,
+            "threshold_log_range_1h_slope": 0.05,
+            "threshold_log_range_1m_slope": 0.06,
+            "retracement_base": 0.007,
+            "retracement_exposure_ratio_slope": 0.08,
+            "retracement_log_range_1h_slope": 0.09,
+            "retracement_log_range_1m_slope": 0.1,
         },
         "close": {
             "qty_fraction": 0.2,
-            "threshold_base_fraction": 0.03,
-            "threshold_exposure_ratio_coefficient": 0.04,
-            "threshold_log_range_1h_coefficient": 0.05,
-            "threshold_log_range_1m_coefficient": 0.06,
-            "retracement_base_fraction": 0.007,
-            "retracement_log_range_1h_coefficient": 0.09,
-            "retracement_log_range_1m_coefficient": 0.1,
+            "threshold_base": 0.03,
+            "threshold_exposure_ratio_slope": 0.04,
+            "threshold_log_range_1h_slope": 0.05,
+            "threshold_log_range_1m_slope": 0.06,
+            "retracement_base": 0.007,
+            "retracement_log_range_1h_slope": 0.09,
+            "retracement_log_range_1m_slope": 0.1,
         },
     }
     strategy_override = {
@@ -1913,13 +1913,13 @@ def test_multicoin_tm_coin_overrides_pack_only_explicit_exact_values():
         "entry": {
             **strategy_base["entry"],
             "ema_gate_mode": "reentry",
-            "threshold_base_fraction": 0.25,
-            "retracement_base_fraction": 1.0e-50,
+            "threshold_base": 0.25,
+            "retracement_base": 1.0e-50,
         },
         "close": {
             **strategy_base["close"],
             "qty_fraction": 0.5,
-            "retracement_base_fraction": 1.0e-50,
+            "retracement_base": 1.0e-50,
         },
     }
     payload = SimpleNamespace(
@@ -1962,12 +1962,12 @@ def test_multicoin_tm_coin_overrides_pack_only_explicit_exact_values():
                             "trailing_martingale": {
                                 "entry": {
                                     "ema_gate_mode": "reentry",
-                                    "threshold_base_fraction": 0.25,
-                                    "retracement_base_fraction": 1.0e-50,
+                                    "threshold_base": 0.25,
+                                    "retracement_base": 1.0e-50,
                                 },
                                 "close": {
                                     "qty_fraction": 0.5,
-                                    "retracement_base_fraction": 1.0e-50,
+                                    "retracement_base": 1.0e-50,
                                 },
                             }
                         },
@@ -2040,12 +2040,12 @@ def test_trailing_parameter_matrix_keeps_nested_flattened_sides_separate():
         "short": {key: 2.0 for key in TRAILING_MARTINGALE_PARAM_KEYS},
     }
 
-    candidate = {"long_entry_threshold_base_fraction": 0.125, "short_close_qty_fraction": 0.25}
+    candidate = {"long_entry_threshold_base": 0.125, "short_close_qty_fraction": 0.25}
     matrix = np.concatenate([proxy._parameter_matrix([candidate], side=side)
                              for side in ("long", "short")], axis=1)
 
     assert matrix.shape == (1, 2 * len(TRAILING_MARTINGALE_PARAM_KEYS))
-    entry_index = TRAILING_MARTINGALE_PARAM_KEYS.index("entry_threshold_base_fraction")
+    entry_index = TRAILING_MARTINGALE_PARAM_KEYS.index("entry_threshold_base")
     close_index = TRAILING_MARTINGALE_PARAM_KEYS.index("close_qty_fraction")
     assert matrix[0, entry_index] == 0.125
     assert matrix[0, len(TRAILING_MARTINGALE_PARAM_KEYS) + close_index] == 0.25
@@ -2094,24 +2094,24 @@ def test_trailing_martingale_flattening_preserves_nested_params_and_gates(
             "reentry_qty_multiplier": 1.1,
             "initial_ema_distance_fraction": 0.01,
             "initial_qty_fraction": 0.02,
-            "threshold_base_fraction": 0.03,
-            "threshold_exposure_ratio_coefficient": 0.04,
-            "threshold_log_range_1h_coefficient": 0.05,
-            "threshold_log_range_1m_coefficient": 0.06,
-            "retracement_base_fraction": 0.007,
-            "retracement_exposure_ratio_coefficient": 0.08,
-            "retracement_log_range_1h_coefficient": 0.09,
-            "retracement_log_range_1m_coefficient": 0.1,
+            "threshold_base": 0.03,
+            "threshold_exposure_ratio_slope": 0.04,
+            "threshold_log_range_1h_slope": 0.05,
+            "threshold_log_range_1m_slope": 0.06,
+            "retracement_base": 0.007,
+            "retracement_exposure_ratio_slope": 0.08,
+            "retracement_log_range_1h_slope": 0.09,
+            "retracement_log_range_1m_slope": 0.1,
         },
         "close": {
             "qty_fraction": 0.2,
-            "threshold_base_fraction": 0.03,
-            "threshold_exposure_ratio_coefficient": 0.04,
-            "threshold_log_range_1h_coefficient": 0.05,
-            "threshold_log_range_1m_coefficient": 0.06,
-            "retracement_base_fraction": 0.007,
-            "retracement_log_range_1h_coefficient": 0.09,
-            "retracement_log_range_1m_coefficient": 0.1,
+            "threshold_base": 0.03,
+            "threshold_exposure_ratio_slope": 0.04,
+            "threshold_log_range_1h_slope": 0.05,
+            "threshold_log_range_1m_slope": 0.06,
+            "retracement_base": 0.007,
+            "retracement_log_range_1h_slope": 0.09,
+            "retracement_log_range_1m_slope": 0.1,
         },
     }
     flattened = flatten_trailing_martingale_params(
@@ -2169,16 +2169,16 @@ def test_parameter_columns_keep_candidate_fallback_and_missing_key_failure():
     proxy = SharedAccountReplay.__new__(SharedAccountReplay)
     proxy.hsl_signal_mode = "coin"
 
-    proxy.param_keys = ("offset_fraction",)
+    proxy.param_keys = ("offset_base",)
     proxy.sides = ["short"]
     proxy.base_params = {"short": {}}
     np.testing.assert_array_equal(
-        proxy._parameter_matrix([{"short_offset_fraction": 0.125}]), [[0.125]]
+        proxy._parameter_matrix([{"short_offset_base": 0.125}]), [[0.125]]
     )
-    with pytest.raises(KeyError, match="offset_fraction"):
+    with pytest.raises(KeyError, match="offset_base"):
         proxy._parameter_matrix([{}])
     with pytest.raises((TypeError, ValueError)):
-        proxy._parameter_matrix([{"short_offset_fraction": None}])
+        proxy._parameter_matrix([{"short_offset_base": None}])
 
 
 def _suite_batch_proxy():

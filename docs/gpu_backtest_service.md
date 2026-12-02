@@ -15,6 +15,7 @@ The offline [service suite benchmark](gpu_service_benchmark.md) measures latency
 resource use and completed default tuning windows independently of optimization.
 
 The service chooses Metal/MPS on supported Apple Silicon Macs and CUDA elsewhere.
+Cold-start width by tuning mode and vendor is documented in [optimizing](optimizing.md#execution-settings).
 `CudaBacktestService` remains an explicit CUDA-only qualification entry point.
 Both devices keep one active dataset and one replay scratch owner, spill immutable
 packing to run-local disk and restore it on scenario changes. Metal bounds invariants
@@ -194,19 +195,21 @@ inputs when they fit the initial device and host memory budgets. On Linux, unrea
 memory limits give CUDA a zero host allowance for resident inputs. The run captures its preference
 before reading cache pages and passes it to the owner thread. After packing, clean read-only
 raw file pages receive an optional OS reclaim hint in both parent and worker mappings;
-future reads remain valid. Large Metal device uploads copy bounded contiguous slices and
-release completed source pages, avoiding an additional active copy of the packed history.
-Startup upload waits bound source lifetime. The default invariant admission allowance is 45% of
-the initial available working set. CUDA `max` uses a larger allowance for resident inputs, a
+future reads remain valid. Large Metal device uploads queue contiguous slices of up to
+8 MiB in staging windows of up to 64 MiB. Each window waits for the copies to finish
+before releasing the CPU aliases and advising the OS to reclaim completed source pages.
+The default invariant admission allowance is 45% of the initial available working set.
+CUDA `max` uses a larger allowance for resident inputs, a
 higher host-RAM threshold when choosing between resident and streamed inputs, and a smaller
 reserve when sizing candidate scratch. After compiling the selected replay kernel, CUDA
 `max` deducts estimated context stack growth from free VRAM before allocating candidate scratch.
 The estimate uses the compiled kernel's local memory, the context's current per-thread stack
-limit, and the device's maximum resident threads. Trailing Martingale and EMA Anchor in CUDA
-`max` reuse each candidate's persistent replay state for directional workspace across commands.
+limit, and the device's maximum resident threads. Trailing Martingale and EMA Anchor on NVIDIA
+CUDA in `conservative`, `refresh`, and `max` reuse each candidate's persistent replay state
+for directional workspace across commands.
 This reduces driver stack use and preserves position, risk and metric calculations.
-For wide physical batches, CUDA `max` groups independent candidates into four-
-or eight-thread blocks. It picks the widest of those sizes that can supply at
+For wide physical batches, these CUDA modes group independent candidates into four-
+or eight-thread blocks. They pick the widest of those sizes that can supply at
 least 128 blocks and two blocks per streaming multiprocessor. Smaller batches
 and kernels with block-owned replay state use one thread per block.
 Single-sided EMA Anchor also uses 16-thread blocks when that layout supplies
@@ -239,11 +242,20 @@ resident tick tensors and stream the same packed tick files for the rest of the
 run. The existing hourly table stays in its original layout. Streaming does not split the account
 into separate date scenarios: positions, balances, indicators and metric state
 continue across temporal replay chunks. Other strategy layouts are unchanged.
-Metal `max` applies the captured input preference across cache preparation and
-residency. Activation and scratch admission use the smaller remaining margin from
-shared system memory and the recommended MPS working set. Before changing
+Metal `conservative` and `refresh` use a 45% device allowance and a host transport
+threshold of up to 70% of available RAM, leaving at least 1 GiB. Metal `max` uses up
+to 70% of the available MPS working set as its initial admission ceiling, bounded
+by the remaining system and MPS headroom after their reserves. The transport preference
+also caps resident inputs at 85% of available host RAM and leaves an additional 64 MiB
+for upload staging and 512 MiB for preparation and scratch within the smaller headroom.
+Metal applies the captured input preference across cache preparation and residency.
+Activation and scratch admission use the smaller remaining margin from shared system
+memory and the recommended MPS working set.
+Activation also budgets one staging window for mapped source pages. In Metal `max`,
+replay scratch can use live headroom plus reusable buffers of the same shape. Before changing
 scratch shape, Metal releases the old buffers and checks available space for the
-replacement. A narrower width can run if its whole replay fits.
+replacement. A narrower width can run if its whole replay fits. The default 512 MiB
+Metal scratch budget applies in `conservative` and `refresh`.
 
 Validation uses bounded conversion and mask buffers without changing
 accepted candle values or the first reported invalid location.
@@ -388,12 +400,21 @@ of how many execution variants are registered. Dispatch and device-memory ceilin
 independently.
 
 Request accumulation adapts independently of width in `conservative`, `refresh` and `max`. The
-service retains the last 32 within-active-work arrival gaps for each dataset, including
-gaps between CPU preparation bursts. A doubled 90th-percentile gap supplies the idle
-tail; successful replay duration supplies the total allowance, capped at 0.5 seconds.
-Scheduling learns from the first validated replay, including first-use setup cost;
-a new batch count does not restart that learning. Until completed timing and three
-gaps exist, the fixed 5 ms accumulation policy remains.
+service retains the last 32 within-active-work arrival gaps for each dataset alongside recent
+inter-burst pauses (`>= 5 ms`), so dense intra-burst submissions do not evict preparation-burst
+cadence. A doubled 90th-percentile gap supplies the idle tail, with a bounded active-stream jitter
+cushion (up to 5% of observed replay duration, capped at 50 ms; 25 ms while cold with ongoing
+arrivals) when multiple requests are actively streaming in; successful replay duration supplies the
+total allowance, capped at 0.5 seconds. Scheduling learns from the first validated replay,
+including first-use setup cost; a new batch count does not restart that learning. A fresh single
+request uses the ordinary 32-gap history with a 5 ms floor. Retained inter-burst pauses and the
+jitter cushion apply once multiple requests arrive. When multiple datasets are queued, the service
+prefers draining compatible queued work for the currently active dataset up to a consecutive-batch
+cap (default 8) while another dataset waits. The oldest ready full batch takes precedence over a
+partial active-dataset batch, including when it becomes ready during accumulation. The same cap
+limits how many dispatches may bypass the oldest queued dataset across residency switches. Once
+that dataset reaches the cap, it has priority even if another dataset has a full batch ready.
+Requests within each dataset retain their queue order.
 This is a bounded heuristic, not a guarantee of optimal scheduling for every workload.
 
 While the CPU producer can prepare more work, automatic accumulation can continue beyond
@@ -432,9 +453,13 @@ automatic CUDA `max` starts admission and dispatch in a window that fits the lar
 preparation pool. It checks powers of two and three-quarter widths between them.
 The CUDA planner's budget counts registered market metadata once on
 the parent and reserves per-candidate space for queued plans. Authored seeds and pending checkpoint
-candidates are evaluated through that window. Metal `max` starts at 3,072 candidates with
-an upper bound of 4,096. Prepared memory and dispatch bounds apply to both devices. The GPU
-owner creates a controller for each prepared dataset. Explicit widths and
+candidates are evaluated through that window. Metal `max` starts at up to 3,072 candidates with
+an upper bound of 4,096. Automatic sizing keeps the startup window whenever at least two
+preparation workers fit. If none of the tested pools fit, it checks smaller windows in
+descending order. If a pool fits at startup but cannot fit at 4,096, trials beyond the
+startup window must meet the serial preparation rate requirement below. Prepared memory
+and dispatch bounds apply to both devices. The GPU owner creates a controller for each
+prepared dataset. Explicit widths and
 tuning-off defaults retain their fixed limits. Separate per-dataset
 controllers measure successful replay, reductions and host results using actual candidate
 counts, including partial request cohorts. Failed work and replays reporting a compiled
@@ -465,14 +490,15 @@ the same comparison rate. Generic tuning callers retain their own plateau and gr
 thresholds. Existing cooldown and rollback apply. Growth also requires
 compatible work and device memory headroom. Metal `conservative` and `refresh`
 require available system RAM of at least 256 MiB or 10% of physical RAM,
+whichever is greater, and at least 256 MiB or 20% of the recommended MPS working set,
 whichever is greater. Metal `max` reserves the greater of 1 GiB and 10% of
-physical RAM in system memory and the greater of 256 MiB and 20% in the
+physical RAM in system memory and the greater of 256 MiB and 10% in the
 recommended MPS working set. Both remaining margins must be positive. Missing or invalid OS telemetry
 denies a growth trial without failing completed replay work.
 A growth trial normally uses the largest compatible demand observed in that evidence
 window, so it can try an intermediate width when demand is less than twice the current
 width. Repeated full-width warm observations in the GPU `max` optimizer can propose a wider
-cohort to supply the next trial. CUDA trials beyond the parallel preparation window require
+cohort to supply the next trial. Trials beyond the parallel preparation window require
 repeatable full-width observations and enough estimated serial preparation capacity to feed
 twice the observed replay rate. The estimate times the candidate plan already used for
 startup validation. Growth in this mode requires a three-percent increase
@@ -482,7 +508,8 @@ proposed width. The existing conservative evidence rule requires a smaller trial
 its width or a larger trial to exceed the previous width. GPU `max` requires at least two
 warm completed replays at the trial width. An underfilled trial rolls back and can retry
 after cooldown. GPU `max` can use a repeatedly observed intermediate width for its next trial.
-Metal `max` can also try a midpoint after a fully supplied doubling fails to improve throughput.
+Metal `max` can also try one midpoint after a fully supplied growth trial fails to improve
+throughput. If that midpoint fails, the next trial probes in the other direction.
 Tuning uses completed production work and preserves simulation precision. GPU `max`
 can increase the initial and subsequent evaluation cohorts while preserving the selected
 parent population size. The optimizer checkpoints the pending population and the
@@ -506,21 +533,33 @@ On Linux, CUDA worker admission and the dense-versus-streamed input budget both 
 the minimum of host availability and remaining memory under visible ancestor cgroup
 limits. Device memory and its replay reserve are checked separately.
 Metal probes admission for six, four, then two workers against shared system headroom.
+On Apple Silicon, worker counts are capped by the number of performance cores, with
+the logical CPU count as a fallback if the topology probe is unavailable. The
+planner also leaves two usable CPUs for the optimizer and GPU owner. Registered
+market metadata is charged once on the parent, with per-candidate space reserved
+for queued plans and separate memory reserved for each worker.
 If headroom falls below the required allowance between cohorts, it retires the pool
 and continues serially. After a skipped cohort it can recheck admission using
 current headroom and remaining work, including after an initial refusal. Other GPU modes prepare candidates serially.
 `optimize.n_cpus` controls the CPU optimizer pool.
 
-Native CUDA temporal replay separately adapts history-chunk length from completed command
-durations, targeting one second within existing candle/work/history ceilings. It shrinks
-slow chunks and grows only after repeated fast full chunks; partial tails do not train it.
-CUDA `max` starts with up to 128 candles at widths of 256 or below and reduces the initial
-range for wider launches. Warmup adapts within its own candle range. The first trading
-chunk uses the cold-launch range or a narrower range if warmup had to shrink below it.
-The controller resets for each physical replay and submits no extra simulations. Replay
-state survives each boundary, and only complete accepted simulations produce results.
-This internal duration control remains active with `tuning_mode: "off"`; that setting fixes
-batch-width and accumulation policies. CPU result-consumption cadence is also independent.
+Native CUDA and Metal temporal replay adapt history-chunk length from completed command
+durations. `conservative` and `refresh` target about 50 ms for desktop responsiveness.
+They shrink above 75 ms and grow after repeated full chunks below 30 ms. Cold launches
+start with up to eight candles, scaled down above 256 candidates. `max` targets about
+one second for unattended throughput and starts with up to 128 candles, also scaled
+down for wider launches. Metal `max` uses the history, streamed-window and configured
+work caps for the duration controller's maximum range.
+
+Each runner remembers observed bars per second and the measured batch width separately
+for each compiled kernel variant, replay phase and input transport. A later replay uses
+that rate to choose its first chunk within the current work limits. It scales the rate
+down for wider batches and caps narrower batches at the measured rate. Partial tails and
+batches with unequal endpoints do not train the saved rate. The controller submits
+no extra simulations. These durations are scheduling targets. Replay state survives
+each boundary, and only complete accepted simulations produce results. With
+`tuning_mode: "off"`, chunks use a fixed size within the dispatch caps. CPU
+result-consumption cadence adapts independently.
 One candle or a first command can exceed the duration target, so it is not a preemption or
 worst-case cancellation guarantee.
 
@@ -622,7 +661,7 @@ Other packed inputs and reusable coin subsets live in run-local disk files. Scen
 switches evict device buffers while keeping reusable immutable packing. Initial invariant
 input admission follows the [input memory policy](#input-memory-and-admission).
 The default allowance is 45% of free VRAM on CUDA and 45% of the available
-recommended working set on Metal. CUDA `max` uses a larger allowance while reserving
+recommended working set on Metal. `max` uses a larger allowance while reserving
 scratch and driver headroom. Out-of-budget allocations can still fail and propagate.
 
 Core observations use the declared post-warmup trading boundary, before its first
@@ -641,10 +680,10 @@ policy is distinct from capacity preventing trades. Metric observation never cha
 controller permission, order arithmetic or account sizing.
 
 Admission bounds queued plus running work. The oldest waiting request chooses the next
-dataset; compatible queued requests form a bounded microbatch in their original relative
-order. Other datasets retain their relative queue order, preventing starvation by newly
-arriving work. A full queue dispatches available compatible work without waiting for more
-admission. Each request receives an identified future rather than a generation-wide barrier.
+dataset subject to the batch-readiness and locality policy above. Compatible queued requests
+form a bounded microbatch in their original relative order. A full queue dispatches available
+compatible work without waiting for more admission. Each request receives an identified future
+rather than a generation-wide barrier.
 `close()` drains accepted work and joins the owner. `close(cancel_pending=True)` cancels
 queued work and waits for the running dispatch. An optional interrupt callback is checked
 by replay execution to stop at its safe boundaries. Device, preparation and interrupt

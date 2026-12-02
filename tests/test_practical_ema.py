@@ -142,3 +142,56 @@ async def test_hourly_reader_uses_completed_buckets_and_one_span_readiness(cm, m
     assert await cm.get_latest_ema_close("COIN", 3.0, timeframe="1h") == pytest.approx(6.0)
     now[0] = 4 * hour + 10 * ONE_MIN_MS
     assert await cm.get_latest_ema_close("COIN", 3.0, timeframe="1h") == pytest.approx(53.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("period,timeframe", [(ONE_MIN_MS, "1m"), (60 * ONE_MIN_MS, "1h")])
+async def test_incremental_log_range_and_series_match_closed_form(cm, monkeypatch, period, timeframe):
+    from unittest.mock import AsyncMock
+
+    span = 2600.0
+    alpha = 2 / (span + 1)
+    data = rows([1, 1, 1, 1], period=period)
+    data["h"] = [1, 4, 2, 8]
+    ranges = np.log(data["h"].astype(float))
+    expected = []
+    for n in range(1, 5):
+        weights = (1 - alpha) ** np.arange(n - 1, -1, -1)
+        expected.append(alpha * (weights @ ranges[:n]) / (1 - (1 - alpha) ** n))
+        if n >= 2:
+            arr = data[:n]
+            assert value(cm, arr, span=span, metric="log_range", period=period) == pytest.approx(expected[-1])
+            monkeypatch.setattr(cm, "get_candles", AsyncMock(return_value=arr))
+            series = await cm.get_ema_log_range_series("COIN", span, timeframe=timeframe)
+            np.testing.assert_allclose(series["ema"], expected, rtol=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_forager_log_range_uses_ordinary_recurrence_separate_from_strategy(cm, monkeypatch):
+    span = 10.0
+    alpha = 2.0 / (span + 1.0)
+    data = rows([1, 1, 1, 1], period=ONE_MIN_MS)
+    data["h"] = [1.0, 4.0, 2.0, 8.0]
+    ranges = np.log(data["h"].astype(float))
+    now = [int(data[1]["ts"]) + ONE_MIN_MS]
+    monkeypatch.setattr(cm, "_now_ms", lambda: now[0])
+
+    async def read(symbol, *, start_ts, end_ts, **kwargs):
+        return data[(data["ts"] >= start_ts) & (data["ts"] <= end_ts)].copy()
+
+    monkeypatch.setattr(cm, "get_candles", read)
+    # First 2 bars bootstrap both; on bar 3 Forager advances with ordinary scalar
+    # recurrence (matching CPU/Metal) while strategy keeps bias-corrected (num, den).
+    forager_boot = await cm.get_latest_ema_forager_log_range("COIN", span, max_age_ms=1)
+    strategy_boot = await cm.get_latest_ema_log_range("COIN", span, max_age_ms=1)
+    assert forager_boot == pytest.approx(strategy_boot)
+
+    now[0] = int(data[2]["ts"]) + ONE_MIN_MS
+    forager_next = await cm.get_latest_ema_forager_log_range("COIN", span, max_age_ms=1)
+    strategy_next = await cm.get_latest_ema_log_range("COIN", span, max_age_ms=1)
+    expected_forager = (1.0 - alpha) * forager_boot + alpha * ranges[2]
+    weights = (1.0 - alpha) ** np.arange(2, -1, -1)
+    expected_strategy = alpha * (weights @ ranges[:3]) / (1.0 - (1.0 - alpha) ** 3)
+    assert forager_next == pytest.approx(expected_forager)
+    assert strategy_next == pytest.approx(expected_strategy)
+    assert forager_next != pytest.approx(strategy_next)

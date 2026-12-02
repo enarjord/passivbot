@@ -273,6 +273,7 @@ from config.control_sentinels import FORCED_MODE_PATHS
 from strategy_warmup import (
     STRATEGY_WARMUP_1M_PROBE_KEYS,
     STRATEGY_WARMUP_H1_PROBE_KEYS,
+    STRATEGY_WARMUP_M1_LOG_RANGE_PROBE_KEYS,
     strategy_abs_max_weight,
     strategy_warmup_requirements,
     strategy_warmup_value,
@@ -4318,13 +4319,40 @@ class Passivbot:
 
         if strategy_cache is not None:
             strategy_cache[cache_key] = strategy_cfg
-        return strategy_warmup_value(
+        span = strategy_warmup_value(
             strategy_cfg,
             key,
             pside=pside,
             symbol=symbol,
             error_label="live warmup",
         )
+
+        if span > 0.0:
+            if key in STRATEGY_WARMUP_H1_PROBE_KEYS:
+                if "volatility_ema_span_hours" in strategy_cfg.get("entry", {}):
+                    return span
+                return Passivbot._required_log_range_span(strategy_cfg, span, "1h", pside, symbol)
+            if key in STRATEGY_WARMUP_M1_LOG_RANGE_PROBE_KEYS:
+                return Passivbot._required_log_range_span(strategy_cfg, span, "1m", pside, symbol)
+        return span
+
+    @staticmethod
+    def _required_log_range_span(params, span, horizon, pside, symbol):
+        if span <= 0.0:
+            return 0.0
+        weights = []
+        for leg in ("entry", "close"):
+            paths = (
+                (leg, f"threshold_log_range_{horizon}_slope"),
+                (leg, f"retracement_log_range_{horizon}_slope"),
+                (f"{leg}_log_range_{horizon}_slope",),
+                (f"offset_log_range_{horizon}_slope",),
+            )
+            weights.append(strategy_abs_max_weight(
+                params, paths=paths, context=f"strategy {pside}.{leg} {horizon} log-range slopes",
+                symbol=symbol, pside=pside, error_label="live warmup", optional=False,
+            ))
+        return span if max(weights) > 0.0 else 0.0
 
     @staticmethod
     def _required_h1_log_range_span_for_strategy(
@@ -4341,43 +4369,9 @@ class Passivbot:
             symbol=symbol,
             error_label="live warmup",
         )
-        h1_span = float(requirements.max_h1_span_hours)
-        if h1_span <= 0.0:
-            return 0.0
-        h1_weight = max(
-            strategy_abs_max_weight(
-                strategy_params,
-                context=f"strategy {pside}.entry_volatility_1h_weight",
-                symbol=symbol,
-                pside=pside,
-                error_label="live warmup",
-                optional=False,
-                paths=(
-                    ("entry", "threshold_log_range_1h_coefficient"),
-                    ("entry", "retracement_log_range_1h_coefficient"),
-                    ("entry", "grid_spacing_volatility_weight"),
-                    ("entry", "trailing_threshold_volatility_weight"),
-                    ("entry", "trailing_retracement_volatility_weight"),
-                    ("entry_log_range_1h_coefficient",),
-                    ("offset_log_range_1h_coefficient",),
-                ),
-            ),
-            strategy_abs_max_weight(
-                strategy_params,
-                context=f"strategy {pside}.close_volatility_1h_weight",
-                symbol=symbol,
-                pside=pside,
-                error_label="live warmup",
-                optional=False,
-                paths=(
-                    ("close", "threshold_log_range_1h_coefficient"),
-                    ("close", "retracement_log_range_1h_coefficient"),
-                    ("close_log_range_1h_coefficient",),
-                    ("offset_log_range_1h_coefficient",),
-                ),
-            ),
+        return Passivbot._required_log_range_span(
+            strategy_params, requirements.max_h1_span_hours, "1h", pside, symbol,
         )
-        return h1_span if h1_weight > 0.0 else 0.0
 
     def _live_required_h1_log_range_span(self, pside: str, symbol: str) -> float:
         """Return the native-1h span required by this live side and symbol."""
@@ -4408,19 +4402,19 @@ class Passivbot:
                 "log_range_ema_span_minutes": legacy_value("entry_log_range_ema_span_minutes"),
                 "log_range_ema_span_1h_candles": h1_span,
                 "entry": {
-                    "threshold_log_range_1m_coefficient": legacy_value(
-                        "entry_log_range_1m_coefficient"
+                    "threshold_log_range_1m_slope": legacy_value(
+                        "entry_log_range_1m_slope"
                     ),
-                    "threshold_log_range_1h_coefficient": legacy_value(
-                        "entry_log_range_1h_coefficient"
+                    "threshold_log_range_1h_slope": legacy_value(
+                        "entry_log_range_1h_slope"
                     ),
                 },
                 "close": {
-                    "threshold_log_range_1m_coefficient": legacy_value(
-                        "close_log_range_1m_coefficient"
+                    "threshold_log_range_1m_slope": legacy_value(
+                        "close_log_range_1m_slope"
                     ),
-                    "threshold_log_range_1h_coefficient": legacy_value(
-                        "close_log_range_1h_coefficient"
+                    "threshold_log_range_1h_slope": legacy_value(
+                        "close_log_range_1h_slope"
                     ),
                 },
             }
@@ -7949,15 +7943,13 @@ class Passivbot:
             if isinstance(getattr(self, "config", None), dict)
             else None
         )
-        strategy_cfg = self._strategy_params_to_rust_dict(pside, symbol)
-        return (
-            float(strategy_cfg.get("entry", {}).get("retracement_base_fraction", 0.0) or 0.0)
-            > 0.0
-            or float(
-                strategy_cfg.get("close", {}).get("retracement_base_fraction", 0.0) or 0.0
-            )
-            > 0.0
-        )
+        if strategy_kind != "trailing_martingale":
+            return False
+        from live.reconciler import strategy_retracement_enabled
+
+        strategy = self._strategy_params_to_rust_dict(pside, symbol)
+        return any(strategy_retracement_enabled(strategy, leg, context=f"{symbol} {pside}")
+                   for leg in ("entry", "close"))
 
     @staticmethod
     def _parse_position_anchor_timestamp_ms(candidate) -> int | None:
@@ -15250,16 +15242,16 @@ class Passivbot:
                             pside, "entry_volatility_ema_span_hours", symbol
                         )
                     m1_weight = _legacy_bp_warmup_value(
-                        pside, "entry_log_range_1m_coefficient", symbol
+                        pside, "entry_log_range_1m_slope", symbol
                     )
                     h1_weight = _legacy_bp_warmup_value(
-                        pside, "entry_log_range_1h_coefficient", symbol
+                        pside, "entry_log_range_1h_slope", symbol
                     )
                     close_m1_weight = _legacy_bp_warmup_value(
-                        pside, "close_log_range_1m_coefficient", symbol
+                        pside, "close_log_range_1m_slope", symbol
                     )
                     close_h1_weight = _legacy_bp_warmup_value(
-                        pside, "close_log_range_1h_coefficient", symbol
+                        pside, "close_log_range_1h_slope", symbol
                     )
                     strategy_params = {
                         "ema_span_0_minutes": span0,
@@ -15267,12 +15259,12 @@ class Passivbot:
                         "log_range_ema_span_minutes": m1_span,
                         "log_range_ema_span_1h_candles": h1_span_legacy,
                         "entry": {
-                            "threshold_log_range_1m_coefficient": m1_weight,
-                            "threshold_log_range_1h_coefficient": h1_weight,
+                            "threshold_log_range_1m_slope": m1_weight,
+                            "threshold_log_range_1h_slope": h1_weight,
                         },
                         "close": {
-                            "threshold_log_range_1m_coefficient": close_m1_weight,
-                            "threshold_log_range_1h_coefficient": close_h1_weight,
+                            "threshold_log_range_1m_slope": close_m1_weight,
+                            "threshold_log_range_1h_slope": close_h1_weight,
                         },
                     }
                 span2 = (
@@ -15305,44 +15297,10 @@ class Passivbot:
                     symbol=symbol,
                     error_label="live warmup",
                 )
-                m1_lr_span = requirements.max_m1_log_range_span_minutes
-                m1_lr_weight = 0.0
+                m1_lr_span = Passivbot._required_log_range_span(
+                    strategy_params, requirements.max_m1_log_range_span_minutes, "1m", pside, symbol,
+                )
                 if m1_lr_span > 0.0:
-                    m1_lr_weight = max(
-                        strategy_abs_max_weight(
-                            strategy_params,
-                            context=f"strategy {pside}.entry_volatility_1m_weight",
-                            symbol=symbol,
-                            pside=pside,
-                            error_label="live warmup",
-                            optional=False,
-                            paths=(
-                                ("entry", "threshold_log_range_1m_coefficient"),
-                                ("entry", "retracement_log_range_1m_coefficient"),
-                                ("entry_log_range_1m_coefficient",),
-                                ("offset_log_range_1m_coefficient",),
-                            ),
-                        ),
-                        strategy_abs_max_weight(
-                            strategy_params,
-                            context=f"strategy {pside}.close_volatility_1m_weight",
-                            symbol=symbol,
-                            pside=pside,
-                            error_label="live warmup",
-                            optional=False,
-                            paths=(
-                                ("close", "threshold_log_range_1m_coefficient"),
-                                ("close", "retracement_log_range_1m_coefficient"),
-                                ("close_log_range_1m_coefficient",),
-                                ("offset_log_range_1m_coefficient",),
-                            ),
-                        ),
-                    )
-                if (
-                    m1_lr_weight > 0.0
-                    and m1_lr_span > 0.0
-                    and math.isfinite(m1_lr_span)
-                ):
                     need_m1_lr_spans[symbol].add(m1_lr_span)
                 h1_span = Passivbot._required_h1_log_range_span_for_strategy(
                     strategy_params,
@@ -16069,12 +16027,17 @@ class Passivbot:
                 return out, False
             metric_key = {
                 "m1_volume": "qv",
-                "m1_log_range": "log_range",
-                "forager_m1_log_range": "log_range",
+                "m1_log_range": "forager_log_range",
+                "forager_m1_log_range": "forager_log_range",
             }.get(ema_type)
             batched_values: Optional[dict[float, float]] = None
             try:
-                batched_values = await fetch_batched_ema_values(symbol, spans, ema_type)
+                batched_values = await fetch_batched_ema_values(
+                    symbol,
+                    spans,
+                    ema_type,
+                    forager_log_range=(ema_type in ("m1_log_range", "forager_m1_log_range")),
+                )
             except Exception:
                 # A widest-window batch failure does not prove that each
                 # narrower span is unavailable. Retry spans independently
@@ -16159,7 +16122,11 @@ class Passivbot:
                 metric_timeframe = "1h"
             batched_values: Optional[dict[float, float]] = None
             try:
-                batched_values = await fetch_batched_ema_values(symbol, spans, ema_type)
+                batched_values = await fetch_batched_ema_values(
+                    symbol,
+                    spans,
+                    ema_type,
+                )
             except Exception:
                 # Retry each span through the primary reader. A failed batch
                 # may only mean its widest window was incomplete.
@@ -16515,9 +16482,23 @@ class Passivbot:
                 )
             )
 
-        async def ema_forager_lr_1m(symbol: str, span: float) -> float:
+        async def ema_forager_lr_1m_strict(symbol: str, span: float) -> float:
+            forager_fn = getattr(self.cm, "get_latest_ema_forager_log_range", None)
+            reader = forager_fn if callable(forager_fn) else self.cm.get_latest_ema_log_range
             return float(
-                await self.cm.get_latest_ema_log_range(
+                await reader(
+                    symbol,
+                    span=span,
+                    max_age_ms=m1_max_age_by_symbol.get(symbol, 60_000),
+                    allow_remote_fetch=symbol not in cache_only_symbols,
+                )
+            )
+
+        async def ema_forager_lr_1m(symbol: str, span: float) -> float:
+            forager_fn = getattr(self.cm, "get_latest_ema_forager_log_range", None)
+            reader = forager_fn if callable(forager_fn) else self.cm.get_latest_ema_log_range
+            return float(
+                await reader(
                     symbol,
                     span=span,
                     max_age_ms=m1_max_age_by_symbol.get(symbol, 60_000),
@@ -16541,6 +16522,8 @@ class Passivbot:
             symbol: str,
             spans: list[float],
             ema_type: str,
+            *,
+            forager_log_range: bool = False,
         ) -> Optional[dict[float, float]]:
             """Use one candle load for compatible EMA spans when supported."""
             method_on_type = getattr(type(self.cm), "get_latest_ema_metric_spans", None)
@@ -16550,8 +16533,8 @@ class Passivbot:
             metric_key = {
                 "m1_close": "close",
                 "m1_volume": "qv",
-                "m1_log_range": "log_range",
-                "forager_m1_log_range": "log_range",
+                "m1_log_range": "forager_log_range" if forager_log_range else "log_range",
+                "forager_m1_log_range": "forager_log_range",
                 "h1_log_range": "log_range",
             }.get(ema_type)
             if metric_key is None:
@@ -16937,7 +16920,7 @@ class Passivbot:
                         optional_lr1m, complete_primary_batch = await fetch_map(
                             sym,
                             optional_spans,
-                            ema_lr_1m,
+                            ema_forager_lr_1m_strict,
                             "m1_log_range",
                         )
                         lr1m = {**optional_lr1m, **required_lr1m}

@@ -301,16 +301,16 @@ def optimizer_overrides(overrides_list, config, pside=None, *, trace=None):
             strategy_cfg = _require_trailing_martingale_side(config, pside)
             threshold = require_config_value(
                 config,
-                f"bot.{pside}.strategy.{DEFAULT_STRATEGY_KIND}.close.threshold_base_fraction",
+                f"bot.{pside}.strategy.{DEFAULT_STRATEGY_KIND}.close.threshold_base",
             )
             retracement = require_config_value(
                 config,
-                f"bot.{pside}.strategy.{DEFAULT_STRATEGY_KIND}.close.retracement_base_fraction",
+                f"bot.{pside}.strategy.{DEFAULT_STRATEGY_KIND}.close.retracement_base",
             )
-            strategy_cfg.setdefault("close", {})["threshold_base_fraction"] = max(threshold, retracement)
+            strategy_cfg.setdefault("close", {})["threshold_base"] = max(threshold, retracement)
             if trace is not None:
-                target = ("bot", pside, "strategy", DEFAULT_STRATEGY_KIND, "close", "threshold_base_fraction")
-                dependency = (*target[:-1], "retracement_base_fraction")
+                target = ("bot", pside, "strategy", DEFAULT_STRATEGY_KIND, "close", "threshold_base")
+                dependency = (*target[:-1], "retracement_base")
                 trace(override, target, (target, dependency), max(threshold, retracement), "max")
 
     return config

@@ -355,7 +355,7 @@ def test_prep_backtest_args_uses_canonical_strategy_params_for_runtime_payload()
         "ema_span_0_minutes"
     ] = 321.0
     config["bot"]["short"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_base_fraction"
+        "threshold_base"
     ] = 0.0123
     mss = _base_mss()
 
@@ -365,9 +365,9 @@ def test_prep_backtest_args_uses_canonical_strategy_params_for_runtime_payload()
 
     assert len(bot_params_list) == 1
     assert "ema_span_0_minutes" not in bot_params_list[0]["long"]
-    assert "entry_grid_threshold_base_fraction" not in bot_params_list[0]["short"]
+    assert "entry_grid_threshold_base" not in bot_params_list[0]["short"]
     assert strategy_params_list[0]["long"]["entry"]["ema_span_0_minutes"] == 321.0
-    assert strategy_params_list[0]["short"]["entry"]["threshold_base_fraction"] == 0.0123
+    assert strategy_params_list[0]["short"]["entry"]["threshold_base"] == 0.0123
 
 
 def test_prep_backtest_args_emits_separate_ema_anchor_strategy_payload():
@@ -379,11 +379,11 @@ def test_prep_backtest_args_emits_separate_ema_anchor_strategy_payload():
         "ema_span_0_minutes": 55.0,
         "ema_span_1_minutes": 144.0,
         "entry_qty_exposure_coefficient": 0.8,
-        "offset_fraction": 0.003,
+        "offset_base": 0.003,
         "offset_log_range_ema_span_minutes": 30.0,
-        "offset_log_range_1m_coefficient": 2.5,
+        "offset_log_range_1m_slope": 2.5,
         "offset_log_range_ema_span_1h_candles": 12.0,
-        "offset_log_range_1h_coefficient": 1.75,
+        "offset_log_range_1h_slope": 1.75,
         "inventory_offset_exposure_coefficient": 0.2,
     }
     config["bot"]["short"]["strategy"]["ema_anchor"] = {
@@ -391,11 +391,11 @@ def test_prep_backtest_args_emits_separate_ema_anchor_strategy_payload():
         "ema_span_0_minutes": 34.0,
         "ema_span_1_minutes": 89.0,
         "entry_qty_exposure_coefficient": 0.5,
-        "offset_fraction": 0.004,
+        "offset_base": 0.004,
         "offset_log_range_ema_span_minutes": 45.0,
-        "offset_log_range_1m_coefficient": 3.5,
+        "offset_log_range_1m_slope": 3.5,
         "offset_log_range_ema_span_1h_candles": 18.0,
-        "offset_log_range_1h_coefficient": 0.5,
+        "offset_log_range_1h_slope": 0.5,
         "inventory_offset_exposure_coefficient": 0.1,
     }
     mss = _base_mss()
@@ -413,10 +413,10 @@ def test_prep_backtest_args_emits_separate_ema_anchor_strategy_payload():
     assert strategy_params_list[0]["long"]["base_qty_fraction"] == 0.02
     assert strategy_params_list[0]["long"]["entry_qty_exposure_coefficient"] == 0.8
     assert strategy_params_list[0]["long"]["offset_log_range_ema_span_minutes"] == 30.0
-    assert strategy_params_list[0]["long"]["offset_log_range_1m_coefficient"] == 2.5
+    assert strategy_params_list[0]["long"]["offset_log_range_1m_slope"] == 2.5
     assert strategy_params_list[0]["short"]["offset_log_range_ema_span_1h_candles"] == 18.0
-    assert strategy_params_list[0]["short"]["offset_log_range_1h_coefficient"] == 0.5
-    assert strategy_params_list[0]["short"]["offset_fraction"] == 0.004
+    assert strategy_params_list[0]["short"]["offset_log_range_1h_slope"] == 0.5
+    assert strategy_params_list[0]["short"]["offset_base"] == 0.004
     assert strategy_params_list[0]["short"]["entry_qty_exposure_coefficient"] == 0.5
 
 
@@ -561,7 +561,7 @@ def test_run_backtest_bundle_rejects_unrecognized_strategy_pair_keys(strategy_ki
     ("trailing_martingale", ("log_range_ema_span_minutes",)),
     ("trailing_martingale", ("entry", "reentry_qty_multiplier")),
     ("trailing_martingale", ("close", "qty_fraction")),
-    ("ema_anchor", ("offset_fraction",)),
+    ("ema_anchor", ("offset_base",)),
 ])
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
 @pytest.mark.parametrize("pside", ["long", "short"])
@@ -581,9 +581,9 @@ def test_run_backtest_bundle_rejects_nonfinite_strategy_values(strategy_kind, pa
     ("ema_anchor", [
         ("entry_qty_exposure_coefficient",),
         ("offset_log_range_ema_span_minutes",),
-        ("offset_log_range_1m_coefficient",),
+        ("offset_log_range_1m_slope",),
         ("offset_log_range_ema_span_1h_candles",),
-        ("offset_log_range_1h_coefficient",),
+        ("offset_log_range_1h_slope",),
     ]),
 ])
 def test_run_backtest_bundle_keeps_supported_optional_strategy_defaults(strategy_kind, optional):

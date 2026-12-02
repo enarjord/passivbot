@@ -14,9 +14,9 @@ CORE_METRICS = ["cagr_fraction_strategy_equity", "ulcer_index_fraction_strategy_
 
 
 def _is_distance_sensitivity(key):
-    return "weight" in key or ("log_range" in key and key.endswith("_coefficient")) or key in {
-        "threshold_exposure_ratio_coefficient",
-        "retracement_exposure_ratio_coefficient",
+    return "weight" in key or ("log_range" in key and key.endswith("_slope")) or key in {
+        "threshold_exposure_ratio_slope",
+        "retracement_exposure_ratio_slope",
         "inventory_offset_exposure_coefficient",
     }
 
@@ -113,18 +113,20 @@ def apply_features(config, case, coins, markets, bars):
                 for key in list(strategy[leg]):
                     if _is_distance_sensitivity(key):
                         strategy[leg][key] = 0.0
-                strategy[leg]["retracement_base_fraction"] = 0.001 if f"{leg}_trailing" in flags else 0.0
+                strategy[leg]["retracement_base"] = 0.001 if f"{leg}_trailing" in flags else 0.0
             for flag, mode in (("gate_disabled", "disabled"), ("gate_all", "all"), ("gate_reentry", "reentry")):
                 if flag in flags:
                     strategy["entry"]["ema_gate_mode"] = mode
             if "volatility" in flags:
                 for leg in ("entry", "close"):
                     for key in strategy[leg]:
+                        if key.startswith("retracement_") and f"{leg}_trailing" not in flags:
+                            continue
                         if "log_range" in key and _is_distance_sensitivity(key):
                             strategy[leg][key] = 0.1
             if "exposure_weight" in flags:
-                strategy["entry"]["threshold_exposure_ratio_coefficient"] = 0.01
-                strategy["close"]["threshold_exposure_ratio_coefficient"] = -0.01
+                strategy["entry"]["threshold_exposure_ratio_slope"] = 0.01
+                strategy["close"]["threshold_exposure_ratio_slope"] = -0.01
         elif case.strategy == "ema_anchor":
             for key in strategy:
                 if _is_distance_sensitivity(key):
@@ -195,7 +197,7 @@ def sampled_population(config, case, count, seed, bounds_config=None, boundary_c
                      "cooldown_after_red_minutes": Bound(5, 30, 1)}[path[-1]]
         if not enabled:
             bound = Bound(float(value), float(value))
-        elif value != 0 and (_is_distance_sensitivity(path[-1]) or "retracement_base_fraction" == path[-1]) and bound.low == bound.high == 0:
+        elif value != 0 and (_is_distance_sensitivity(path[-1]) or "retracement_base" == path[-1]) and bound.low == bound.high == 0:
             bound = Bound(float(value), float(value))
         specs.append((key, path, bound))
     bounds = [item[2] for item in specs]

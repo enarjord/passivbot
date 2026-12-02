@@ -481,23 +481,23 @@ def test_bot_params_to_rust_dict_includes_hsl_fields():
             self.coin_overrides = {}
             self.values = {
                 "close_grid_qty_fraction": 1.0,
-                "close_trailing_retracement_base_fraction": 0.001,
+                "close_trailing_retracement_base": 0.001,
                 "close_trailing_qty_fraction": 0.0,
-                "close_trailing_threshold_base_fraction": 0.001,
-                "close_log_range_1h_coefficient": 0.0,
-                "close_log_range_1m_coefficient": 0.0,
+                "close_trailing_threshold_base": 0.001,
+                "close_log_range_1h_slope": 0.0,
+                "close_log_range_1m_slope": 0.0,
                 "entry_grid_reentry_qty_multiplier": 1.0,
-                "entry_log_range_1h_coefficient": 0.0,
-                "entry_log_range_1m_coefficient": 0.0,
-                "entry_exposure_ratio_coefficient": 0.0,
-                "entry_grid_threshold_base_fraction": 0.01,
+                "entry_log_range_1h_slope": 0.0,
+                "entry_log_range_1m_slope": 0.0,
+                "entry_exposure_ratio_slope": 0.0,
+                "entry_grid_threshold_base": 0.01,
                 "entry_log_range_ema_span_1h_candles": 0.0,
                 "entry_log_range_ema_span_minutes": 60.0,
                 "entry_initial_ema_distance_fraction": -0.001,
                 "entry_initial_qty_fraction": 0.1,
                 "entry_trailing_reentry_qty_multiplier": 1.0,
-                "entry_trailing_retracement_base_fraction": 0.001,
-                "entry_trailing_threshold_base_fraction": 0.001,
+                "entry_trailing_retracement_base": 0.001,
+                "entry_trailing_threshold_base": 0.001,
                 "forager_log_range_ema_span_minutes": 0.0,
                 "forager_volume_ema_span_minutes": 1.0,
                 "forager_score_weights": {
@@ -562,23 +562,23 @@ def test_bot_params_to_rust_dict_ignores_removed_entry_grid_inflation_flag():
                 "bot": {
                     "long": {
                         "close_grid_qty_fraction": 1.0,
-                        "close_trailing_retracement_base_fraction": 0.001,
+                        "close_trailing_retracement_base": 0.001,
                         "close_trailing_qty_fraction": 0.0,
-                        "close_trailing_threshold_base_fraction": 0.001,
-                        "close_log_range_1h_coefficient": 0.0,
-                        "close_log_range_1m_coefficient": 0.0,
+                        "close_trailing_threshold_base": 0.001,
+                        "close_log_range_1h_slope": 0.0,
+                        "close_log_range_1m_slope": 0.0,
                         "entry_grid_reentry_qty_multiplier": 1.0,
-                        "entry_log_range_1h_coefficient": 0.0,
-                        "entry_log_range_1m_coefficient": 0.0,
-                        "entry_exposure_ratio_coefficient": 0.0,
-                        "entry_grid_threshold_base_fraction": 0.01,
+                        "entry_log_range_1h_slope": 0.0,
+                        "entry_log_range_1m_slope": 0.0,
+                        "entry_exposure_ratio_slope": 0.0,
+                        "entry_grid_threshold_base": 0.01,
                         "entry_log_range_ema_span_1h_candles": 0.0,
                         "entry_log_range_ema_span_minutes": 60.0,
                         "entry_initial_ema_distance_fraction": -0.001,
                         "entry_initial_qty_fraction": 0.1,
                         "entry_trailing_reentry_qty_multiplier": 1.0,
-                        "entry_trailing_retracement_base_fraction": 0.001,
-                        "entry_trailing_threshold_base_fraction": 0.001,
+                        "entry_trailing_retracement_base": 0.001,
+                        "entry_trailing_threshold_base": 0.001,
                         "forager_log_range_ema_span_minutes": 0.0,
                         "forager_volume_ema_span_minutes": 1.0,
                         "forager_score_weights": {
@@ -864,7 +864,7 @@ async def test_coin_overrides_resolve_in_offline_restart_harness(tmp_path, monke
     base_config = mutable_runtime_fixture(prepare_config(base_config, verbose=False))
     global_threshold = base_config["bot"]["long"]["strategy"]["trailing_martingale"][
         "entry"
-    ]["threshold_base_fraction"]
+    ]["threshold_base"]
     override_path = tmp_path / "btc_override.hjson"
     override_path.write_text(
         hjson.dumps(
@@ -892,7 +892,7 @@ async def test_coin_overrides_resolve_in_offline_restart_harness(tmp_path, monke
                     "entry_cooldown": {"base_duration_minutes": 0.05},
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_fraction": global_threshold}
+                            "entry": {"threshold_base": global_threshold}
                         }
                     },
                 }
@@ -935,7 +935,7 @@ async def test_coin_overrides_resolve_in_offline_restart_harness(tmp_path, monke
         assert override["bot"]["long"]["risk"]["unstuck"]["loss_allowance_fraction"] == 0.1
         assert (
             override["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-                "threshold_base_fraction"
+                "threshold_base"
             ]
             == global_threshold
         )

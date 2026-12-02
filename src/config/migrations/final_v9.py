@@ -1268,7 +1268,6 @@ def finalize_v8_layout(source, *, span, changes, schema_version, acknowledge_sea
     from .entry_cooldown import migrate_entry_cooldown
     from .entry_ema import migrate_entry_ema_spans
     from .unstuck_ema import migrate_unstuck_ema_spans
-    from config.strategy import sync_canonical_strategy_config
 
     for side in ("long", "short"):
         values = result.get("bot", {}).get(side, {})
@@ -1342,7 +1341,6 @@ def finalize_v8_layout(source, *, span, changes, schema_version, acknowledge_sea
         put(bounds, ("portfolio", "hsl"), old, "optimize.bounds.hsl")
         record("optimize.bounds.hsl", old, {"portfolio.hsl": old}, "portfolio HSL bound authority")
     rewrite_released_public_names(result, record=record, strategy_kind=kind)
-    sync_canonical_strategy_config(result)
     from config.limits import normalize_limit_entries
     from config.scoring import normalize_scoring_config
 

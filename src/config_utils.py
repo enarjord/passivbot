@@ -202,7 +202,7 @@ def _format_config_change_message(
     return "changed %s %s -> %s", (full_path, old_value, new_value)
 
 
-Path = Tuple[str, ...]  # ("bot", "long", "strategy", "trailing_martingale", "entry", "threshold_base_fraction")
+Path = Tuple[str, ...]  # ("bot", "long", "strategy", "trailing_martingale", "entry", "threshold_base")
 FIELD_RUNTIME_RULES = {
     "backtest.acquisition_mode": {
         "owner": "backtest",

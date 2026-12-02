@@ -11,8 +11,9 @@ before backtesting a proposed replacement.
 
 ## Supported source schemas
 
-The converter uses the source defaults and optimizer domains for the tagged
-`v8.0.0` and `v8.1.0` schemas and the final public `v8.6.0` schema.
+The converter uses the source defaults and optimizer domains for the verified
+`v8.0.0` through `v8.6.0` schemas (using the final commit of each intermediate
+schema version on `master`).
 Schema versions are independent of the package version and Git tag. Sparse
 strategy and risk settings keep the defaults from their verified source.
 The converter materializes the legacy date and fill-buffer defaults, search budget,
@@ -89,9 +90,9 @@ procedure for inline overrides where those values should continue to inherit.
 | Pymoo shared `crossover_eta`, `mutation_eta` | `crossover_distribution_index`, `mutation_distribution_index` |
 | Pymoo shared `crossover_prob_var`, `mutation_prob`, `mutation_prob_per_variable` | `crossover_probability_per_variable`, `mutation_probability`, `mutation_probability_per_variable`; same probability gates and auto formulas |
 | TM `entry.double_down_factor` | `entry.reentry_qty_multiplier`, scaling the absolute current position quantity for an additional entry |
-| TM `entry.threshold_we_weight`, `entry.retracement_we_weight`, `close.threshold_we_weight` | Same role names ending in `_exposure_ratio_coefficient`; values and formulas are unchanged |
+| TM `entry.threshold_we_weight`, `entry.retracement_we_weight`, `close.threshold_we_weight` | Same role names ending in `_exposure_ratio_slope`; entry multiplicative weights are scaled by their effective base fraction (`slope = weight * base`), while close threshold stays additive and copies its value |
 | EMA-anchor `entry_double_down_factor`, `offset_psize_weight` | `entry_qty_exposure_coefficient`, `inventory_offset_exposure_coefficient`; same-side sizing and signed inventory shifts retain their original formulas |
-| Strategy `*_volatility_1m_weight` / `*_volatility_1h_weight` | Corresponding `*_log_range_1m_coefficient` / `*_log_range_1h_coefficient`; the indicator remains EMA of `ln(high / low)` |
+| Strategy `*_volatility_1m_weight` / `*_volatility_1h_weight` | Corresponding `*_log_range_1m_slope` / `*_log_range_1h_slope`; multiplicative weights are scaled by their effective base fraction (`slope = weight * base`), while TM close threshold copies its value. The indicator is the true bias-corrected EMA of `ln(high / low)` |
 | Forager `score_weights.volatility` | `score_weights.log_range`, preserving relative weights and their normalization |
 | Forager `score_weights.unilateralness`, `unilateralness_ema_span_1m` | `score_weights.rms_directionality`, `rms_directionality_ema_span_minutes`. Weights, spans and scoring are unchanged. |
 | Forager/strategy log-range span names containing `volatility` | Corresponding names containing `log_range`, retaining the same minute or hourly-candle unit |
@@ -120,7 +121,7 @@ procedure for inline overrides where those values should continue to inherit.
 | `live.forager_score_hysteresis_pct`, warmup controls | `bot.global.forager.score_hysteresis_margin`, `bot.portfolio.warmup` |
 | Scale-one sizing, allowance, fee, fill and execution `_pct` fields | Public `_fraction` names; values are unchanged |
 | `fee_pct_fallback`, `fee_pct_sanity_abs_max` | `live.fills.fallback_fee_fraction`, `live.fills.max_abs_fee_fraction` |
-| TM `entry.initial_ema_dist`, EMA-anchor `offset` | `entry.initial_ema_distance_fraction`, `offset_fraction` |
+| TM `entry.initial_ema_dist`, EMA-anchor `offset` | `entry.initial_ema_distance_fraction`, `offset_base` |
 | Coin-specific `normal` mode | Retained operational mode plus `bot.<side>.forager.always_include` |
 | Flat operational `live` fields | `live.account`, `api`, `candles`, `startup`, `fills`, `execution`, `recovery`, `modes`; long/short mode leaves become `live.modes.long`/`short` |
 | Empty forced modes, zero warmup cap, zero warmup concurrency | `null` modes, `bot.portfolio.warmup.max_minutes: null`, and `live.startup.warmup_concurrency: "auto"`; each conversion is reported in every authored layer |
@@ -226,12 +227,17 @@ choice also apply in best-effort mode. The old off sentinel becomes
 
 HSL resumes after a qualified finite cooldown and the ordinary admission gates.
 Use `--acknowledge-permanent-stop-removal` to adopt that policy in place of
-an authored `never` or a tagged `threshold` policy that could become active.
-Tagged v8 resolves omitted or null restart policy to `threshold`. Review stored
-scenarios, optimizer pins and coin overrides before accepting removal. The
-flag is required in strict and best-effort modes, including for dormant
-authored `never` policies. The previous flag `--acknowledge-never-removal`
-is an alias. An enabled null policy in v8.6 requires an explicit choice.
+an authored `never` or a pre-`v8.6.0` legacy-engine `threshold` policy that
+could become active. Pre-`v8.6.0` legacy-engine configs resolve omitted or null
+restart policy to `threshold`. In `v8.4.0` and `v8.5.0`, configs with
+`live.hsl_engine: "revised"` follow `v8.6.0` restart-policy rules instead:
+disabled `null` or omitted policies are removed without acknowledgment, while
+active `null` and `threshold` policies are rejected. Review stored scenarios,
+optimizer pins and coin overrides before accepting removal. The flag is
+required in strict and best-effort modes, including for dormant authored
+`never` policies. The previous flag `--acknowledge-never-removal` is an alias.
+An enabled null policy in `v8.6.0` (or revised-engine `v8.4.0`/`v8.5.0`)
+requires an explicit choice.
 
 Tagged `unified` HSL shared a signal across directional controllers. V9
 portfolio scope has one controller and requires an explicit policy. In a
@@ -242,7 +248,7 @@ and pins that no longer apply. Put any new portfolio domains under
 `optimize.bounds.hsl` before converting. The converter carries those to
 `bot.portfolio.risk.hsl` and `optimize.bounds.portfolio.risk.hsl`.
 
-For v8.1.0 and v8.6.0, the converter preserves sparse file inheritance and reports
+For `v8.1.0` through `v8.6.0`, the converter preserves sparse file inheritance and reports
 materialized referenced coin patches. Inline values take precedence over file values.
 Conflicting aliases fail rather than choosing one by insertion order.
 
@@ -411,6 +417,48 @@ collections and
 rolling-window search bounds still require explicit correction. Normal config
 loading and migration without `--best-effort` remain strict. Referenced coin
 files are materialized in the output and remain unchanged on disk.
+
+Released v8 short entries used a retracement base of `-0.01` to disable trailing.
+Migration records this sentinel as a zero base with zero retracement slopes, preserving
+the released engine’s effective distance.
+
+## Pre-additive v9 configurations
+
+`passivbot tool migrate-config-v9` also converts v9 configurations written before the additive
+volatility-scaling change (configs using `*_log_range_{1h,1m}_coefficient`,
+`*_exposure_ratio_coefficient`, TM `threshold_base_fraction` or `retracement_base_fraction`, or EMA Anchor `offset_fraction`):
+
+- Every multiplicative distance (`entry` threshold and retracement, `close` retracement, and EMA
+  Anchor offset) converts by algebra: `slope = coefficient * base`, resolving effective bases and
+  coefficients across `bot.global`, `bot.<side>`, `coin_overrides`, `fixed_runtime_overrides`, and
+  scenarios, and writing the full converted distance group into every layer that touched any member.
+- Trailing Martingale `close` threshold fields are already additive and signed; the coefficient keys become
+  `*_slope` and the base becomes `threshold_base` with values unchanged.
+- Negative bases on multiplicative entry threshold or EMA Anchor offset distances and mixed
+  pre-change/new names (within a section or across inherited layers) are rejected with exact field
+  paths. Negative Trailing Martingale entry or close retracement bases (such as released v8 short
+  `-0.01` disabled-retracement sentinels) normalize cleanly to `0.0` with zero retracement slopes
+  (matching the pre-change grid branch).
+- Overlay conversions (`optimize.fixed_runtime_overrides` and `backtest*.scenarios[*].overrides`)
+  never silently freeze searched `optimize.bounds` slope or base genes via `fixed_runtime_overrides`;
+  conflicting standalone vs `fixed_runtime_overrides` scenario values are rejected with both field
+  paths, and static scenario or coin slopes that override a searched `optimize.bounds` coefficient
+  emit a `best_effort_bounds` warning.
+- Optimizer slope bounds are converted best effort as the four-corner product envelope of base and
+  coefficient bounds (exact when the base bound is fixed; otherwise a warning asks you to review
+  the envelope before optimizing, including when a global coefficient bound splits across differing
+  side bases or a `fixed_params` / overlay pin freezes a slope while its base is searched).
+- Every field in the five affected distance groups has a new name. The TM entry and close
+  bases become `threshold_base` and `retracement_base`, and the EMA Anchor base becomes
+  `offset_base`. Normal loading rejects even a sparse root or referenced coin override
+  that sets only an old base. Migration uses that layer’s base and inherited coefficients,
+  falling back to the historical defaults for omitted coefficients.
+- All 1h and 1m strategy log-range EMAs now use true bias-corrected `(num, den)` accumulation from
+  `(0, 0)`. This changes warmup behavior compared to pre-change builds; the migration report flags
+  this and recommends fresh backtests before live use.
+- Normal config loading never converts pre-change configs, and optimizer resume across the change
+  is rejected with the same `migrate-config-v9` instructions. Converting an already-converted v9
+  config is a no-op.
 
 ## Output, rollback and validation
 

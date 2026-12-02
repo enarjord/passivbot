@@ -47,23 +47,23 @@ def config():
     strategy["entry"].update(
         initial_qty_fraction=0.1,
         reentry_qty_multiplier=1.0,
-        threshold_base_fraction=0.03,
-        threshold_exposure_ratio_coefficient=5.0,
-        retracement_base_fraction=0.001,
-        retracement_exposure_ratio_coefficient=0.1,
-        threshold_log_range_1m_coefficient=0,
-        threshold_log_range_1h_coefficient=0,
-        retracement_log_range_1m_coefficient=0,
-        retracement_log_range_1h_coefficient=0,
+        threshold_base=0.03,
+        threshold_exposure_ratio_slope=0.15,
+        retracement_base=0.001,
+        retracement_exposure_ratio_slope=0.0001,
+        threshold_log_range_1m_slope=0,
+        threshold_log_range_1h_slope=0,
+        retracement_log_range_1m_slope=0,
+        retracement_log_range_1h_slope=0,
     )
     strategy["close"].update(
-        threshold_base_fraction=0.01,
-        threshold_exposure_ratio_coefficient=-0.005,
-        threshold_log_range_1m_coefficient=0,
-        threshold_log_range_1h_coefficient=0,
-        retracement_base_fraction=0.002,
-        retracement_log_range_1m_coefficient=0,
-        retracement_log_range_1h_coefficient=0,
+        threshold_base=0.01,
+        threshold_exposure_ratio_slope=-0.005,
+        threshold_log_range_1m_slope=0,
+        threshold_log_range_1h_slope=0,
+        retracement_base=0.002,
+        retracement_log_range_1m_slope=0,
+        retracement_log_range_1h_slope=0,
     )
     return result
 
@@ -113,7 +113,7 @@ def test_scalar_is_pure_graded_and_uses_effective_capacity(
     assert findings[0]["value"] == pytest.approx(0.156)
     assert (candidate, params) == before
     candidate["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_base_fraction"
+        "threshold_base"
     ] = 0.04
     assert config_prefilter(candidate, params) > first
     assert config_prefilter(config(), policy(max=0.2)) == 0
@@ -144,12 +144,12 @@ def test_grid_span_checks_both_bounds_and_incomplete_ladders(
 ):
     candidate = config()
     entry = candidate["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]
-    entry.update(threshold_exposure_ratio_coefficient=0, retracement_base_fraction=0, initial_ema_distance_fraction=0)
-    entry["threshold_base_fraction"] = 0.0001
+    entry.update(threshold_exposure_ratio_slope=0, retracement_exposure_ratio_slope=0, retracement_base=0, initial_ema_distance_fraction=0)
+    entry["threshold_base"] = 0.0001
     assert config_prefilter(candidate, policy("grid_span_fraction", min=0.1, max=0.35)) > 0
-    entry["threshold_base_fraction"] = 0.05
+    entry["threshold_base"] = 0.05
     assert config_prefilter(candidate, policy("grid_span_fraction", min=0.05, max=0.35)) == 0
-    entry["threshold_base_fraction"] = 0.3
+    entry["threshold_base"] = 0.3
     assert config_prefilter(candidate, policy("grid_span_fraction", max=0.1)) > 0
     limited = policy("grid_span_fraction", max=100)
     limited["grid_max_entries"] = 2
@@ -167,7 +167,7 @@ def test_coin_and_unscreened_scenario_overrides_are_checked(
                 "long": {
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_fraction": 0.001},
+                            "entry": {"threshold_base": 0.001, "threshold_exposure_ratio_slope": 0.005},
                         }
                     }
                 }
@@ -192,7 +192,7 @@ def test_trailing_grid_completes_on_both_sides(
     set_side_universe_sources(candidate, 'approved_coins', {"long": [], "short": []})
     candidate['bot'][side]['universe']['approved_coins'] = ["TEST"]
     entry = candidate["bot"][side]["strategy"]["trailing_martingale"]["entry"]
-    entry.update(threshold_base_fraction=0.03, threshold_exposure_ratio_coefficient=0, initial_ema_distance_fraction=0)
+    entry.update(threshold_base=0.03, threshold_exposure_ratio_slope=0, initial_ema_distance_fraction=0)
     params = policy("grid_span_fraction", min=100)
     params["checks"][0]["sides"] = [side]
     constraint, findings = inspect_config_prefilter(candidate, params)
@@ -228,7 +228,7 @@ def test_prepared_venue_aliases_use_the_backtest_override_resolver(
             "bot": {
                 "long": {
                     "strategy": {
-                        "trailing_martingale": {"entry": {"threshold_base_fraction": 0.001}},
+                        "trailing_martingale": {"entry": {"threshold_base": 0.001, "threshold_exposure_ratio_slope": 0.005}},
                     }
                 }
             }
@@ -269,7 +269,7 @@ def test_denomination_alias_preserves_its_resolved_override(
             "bot": {
                 "long": {
                     "strategy": {
-                        "trailing_martingale": {"entry": {"threshold_base_fraction": 0.001}}
+                        "trailing_martingale": {"entry": {"threshold_base": 0.001, "threshold_exposure_ratio_slope": 0.005}}
                     }
                 }
             }
@@ -285,8 +285,9 @@ def test_multiple_venues_combine_check_maxima_before_scenario_selection(
     first, second = config(), config()
     first["bot"]["long"]["entry_cooldown"]["base_duration_minutes"] = 0
     second["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_base_fraction"
+        "threshold_base"
     ] = 0.001
+    second["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]["threshold_exposure_ratio_slope"] = 0.005
     params = policy(max=0.1)
     params["checks"].append(
         {
