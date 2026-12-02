@@ -134,6 +134,21 @@ pub struct HlcvsMeta {
     pub active_coin_indices: Option<Vec<usize>>,
 }
 
+pub(crate) fn validate_hlcvs_shape(shape: &[usize]) -> PyResult<()> {
+    let [timesteps, _, features] = shape else {
+        return Err(PyValueError::new_err(format!(
+            "hlcvs must be a 3D array, got shape {shape:?}"
+        )));
+    };
+    if *timesteps == 0 || *features <= crate::constants::VOLUME {
+        return Err(PyValueError::new_err(format!(
+            "hlcvs must have at least one timestep and at least {} features, got shape {shape:?}",
+            crate::constants::VOLUME + 1
+        )));
+    }
+    Ok(())
+}
+
 /// Represents a fully-qualified HLCV tensor and its associated metadata.  The NumPy arrays are
 /// stored as owned Python references so Rust callers can obtain zero-copy views as needed while
 /// Python retains control over the underlying memory.
@@ -166,12 +181,7 @@ impl HlcvsBundle {
     pub fn validate_shapes(&self, py: Python<'_>) -> PyResult<()> {
         let hlcvs_ref = self.hlcvs.bind(py);
         let shape = hlcvs_ref.shape();
-        if shape.len() != 3 {
-            return Err(PyValueError::new_err(format!(
-                "hlcvs must be a 3D array, got ndim={}",
-                shape.len()
-            )));
-        }
+        validate_hlcvs_shape(shape)?;
 
         let n_timesteps = shape[0];
         let n_coins = shape[1];

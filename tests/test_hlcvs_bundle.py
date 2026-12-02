@@ -64,6 +64,54 @@ def test_hlcvs_bundle_validates_shapes():
         pbr.HlcvsBundle(hlcvs, btc, timestamps, _base_meta())
 
 
+@pytest.fixture(scope="module")
+def single_coin_payload():
+    from backtest import build_backtest_payload
+    from rust_utils import verify_loaded_runtime_extension
+    from tools.gpu_parity import build_parser, fixture_inputs
+
+    verify_loaded_runtime_extension()
+    args = build_parser().parse_args(
+        ["--fixture", "trailing_martingale", "--sides", "long", "--bars", "512", "--coins", "1"]
+    )
+    config, candles, markets, btc, stamps = fixture_inputs(args)
+    return build_backtest_payload(candles, markets, config, "binance", btc, stamps)
+
+
+@pytest.mark.parametrize("shape", [(0, 1, 4), (512, 1, 3)])
+def test_hlcvs_shape_bounds_reject_invalid_inputs(single_coin_payload, shape):
+    payload = single_coin_payload
+    bundle = payload.bundle
+    timesteps, _, features = shape
+    candles = bundle.hlcvs[:timesteps, :, :features]
+    btc = bundle.btc_usd[:timesteps]
+    expected_shape = f"shape {list(shape)}"
+    with pytest.raises(ValueError) as bundle_error:
+        pbr.HlcvsBundle(candles, btc, bundle.timestamps[:timesteps], bundle.meta)
+    assert expected_shape in str(bundle_error.value)
+
+    with pytest.raises(ValueError) as raw_error:
+        pbr.run_backtest(
+            candles, btc, payload.bot_params_list, payload.strategy_params_list,
+            payload.exchange_params, payload.backtest_params,
+        )
+    assert expected_shape in str(raw_error.value)
+
+
+def test_backtest_ignores_extra_hlcvs_features(single_coin_payload):
+    payload = single_coin_payload
+    bundle = payload.bundle
+    params = (
+        payload.bot_params_list, payload.strategy_params_list,
+        payload.exchange_params, payload.backtest_params,
+    )
+    expected = pbr.run_backtest(bundle.hlcvs, bundle.btc_usd, *params)
+    candles = np.concatenate((bundle.hlcvs, np.full_like(bundle.hlcvs[:, :, :1], np.nan)), axis=2)
+    extended = pbr.HlcvsBundle(candles, bundle.btc_usd, bundle.timestamps, bundle.meta)
+    np.testing.assert_equal(pbr.run_backtest_bundle(extended, *params), expected)
+    np.testing.assert_equal(pbr.run_backtest(candles, bundle.btc_usd, *params), expected)
+
+
 def _payload_two_coins():
     hlcvs = np.zeros((2, 2, 4), dtype=np.float64)
     btc = np.zeros(2, dtype=np.float64)
