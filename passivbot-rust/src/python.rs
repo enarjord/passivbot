@@ -1444,6 +1444,7 @@ pub fn run_backtest(
         backtest_params_dict,
         None,
         None,
+        None,
     )
 }
 
@@ -1469,6 +1470,7 @@ pub fn run_backtest_bundle(
             strategy_params,
             exchange_params_list,
             backtest_params_dict,
+            Some(&bundle.inner.meta),
             Some(values),
             Some(rows),
         )
@@ -1480,6 +1482,7 @@ pub fn run_backtest_bundle(
             strategy_params,
             exchange_params_list,
             backtest_params_dict,
+            Some(&bundle.inner.meta),
             None,
             None,
         )
@@ -1493,6 +1496,7 @@ fn run_backtest_core<'py, const ORGANILLO: bool>(
     strategy_params: &Bound<'py, PyAny>,
     exchange_params_list: &Bound<'py, PyAny>,
     backtest_params_dict: &Bound<'py, PyDict>,
+    bundle_meta: Option<&HlcvsMeta>,
     eligibility: Option<PyReadonlyArray2<'py, u8>>,
     eligibility_rows: Option<PyReadonlyArray1<'py, i32>>,
 ) -> PyResult<BacktestPyResult> {
@@ -1531,7 +1535,7 @@ fn run_backtest_core<'py, const ORGANILLO: bool>(
             strategy_kind_name
         ))
     })?;
-    let backtest_params = backtest_params_from_dict(backtest_params_dict.as_gil_ref())?;
+    let mut backtest_params = backtest_params_from_dict(backtest_params_dict.as_gil_ref())?;
 
     let bot_params_py_list_bound = bot_params
         .downcast::<PyList>()
@@ -1539,6 +1543,49 @@ fn run_backtest_core<'py, const ORGANILLO: bool>(
     let bot_params_py_list = bot_params_py_list_bound.as_gil_ref();
 
     let bot_params_len = bot_params_py_list.len();
+    let total_cols = hlcvs_rust.shape()[1];
+    if let Some(meta) = bundle_meta {
+        if bot_params_len != meta.coins.len() {
+            return Err(PyValueError::new_err(format!(
+                "bot_params length ({bot_params_len}) does not match bundle coin count ({})",
+                meta.coins.len()
+            )));
+        }
+        let expected = meta.active_coin_indices.clone()
+            .unwrap_or_else(|| (0..bot_params_len).collect());
+        if let Some(indices) = &backtest_params.active_coin_indices {
+            if *indices != expected {
+                return Err(PyValueError::new_err(format!(
+                    "active_coin_indices {indices:?} conflicts with bundle mapping {expected:?}"
+                )));
+            }
+        }
+        backtest_params.active_coin_indices = Some(expected);
+    } else if let Some(indices) = &backtest_params.active_coin_indices {
+        if indices.len() != bot_params_len {
+            return Err(PyValueError::new_err(format!(
+                "active_coin_indices length ({}) does not match bot_params length ({bot_params_len})",
+                indices.len()
+            )));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(indices.len());
+        for &col in indices {
+            if col >= total_cols {
+                return Err(PyValueError::new_err(format!(
+                    "active_coin_indices contains column {col} outside HLCV coin dimension {total_cols}"
+                )));
+            }
+            if !seen.insert(col) {
+                return Err(PyValueError::new_err(format!(
+                    "active_coin_indices contains duplicate column {col}"
+                )));
+            }
+        }
+    } else if bot_params_len > total_cols {
+        return Err(PyValueError::new_err(format!(
+            "bot_params length ({bot_params_len}) exceeds HLCV coin dimension {total_cols}"
+        )));
+    }
     let mut bot_params_vec = Vec::with_capacity(bot_params_len);
     for item in bot_params_py_list.iter() {
         let dict = item
@@ -2113,7 +2160,9 @@ fn backtest_params_from_dict(dict: &PyDict) -> PyResult<BacktestParams> {
         taker_fee_fraction: extract_value(dict, "taker_fee_fraction")?,
         coins: extract_value(dict, "coins")?,
         active_coin_indices: match dict.get_item("active_coin_indices")? {
-            Some(item) if !item.is_none() => Some(item.extract::<Vec<usize>>()?),
+            Some(item) if !item.is_none() => Some(item.extract::<Vec<usize>>().map_err(|_| {
+                PyValueError::new_err("active_coin_indices must be a sequence of nonnegative column indices")
+            })?),
             _ => None,
         },
         first_timestamp_ms: extract_value(dict, "first_timestamp_ms")?,
