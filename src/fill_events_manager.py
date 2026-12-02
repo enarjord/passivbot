@@ -3662,6 +3662,53 @@ class BinanceFetcher(BaseFetcher):
         commission = await self._fetch_income_by_type("COMMISSION", since_ms, until_ms)
         return sorted(realized + commission, key=lambda x: x["timestamp"])
 
+    @staticmethod
+    def _income_pagination_identity(
+        raw: Dict[str, object], event: Dict[str, object]
+    ) -> Tuple[object, ...]:
+        tran_id = raw.get("tranId")
+        if tran_id not in (None, ""):
+            return ("tran", str(tran_id))
+        return (
+            "row",
+            str(event.get("id")),
+            int(event.get("timestamp") or 0),
+            str(raw.get("income")),
+            str(raw.get("asset")),
+            str(raw.get("symbol")),
+        )
+
+    def _raise_if_binance_page_cannot_advance(
+        self,
+        *,
+        surface: str,
+        full_page: bool,
+        cursor: int,
+        max_ts: int,
+        boundary_count: int,
+        limit: int,
+    ) -> int:
+        """Return the next inclusive-or-exclusive time cursor for one Binance page.
+
+        A short page has exhausted its window, so the next query starts after the
+        page maximum. A full page may still have unseen rows on that maximum
+        millisecond. Resume there and let the caller deduplicate. A full page that
+        does not move past the current cursor, or that is filled by one
+        millisecond, cannot prove those rows were not truncated.
+        """
+        if full_page and (max_ts <= cursor or boundary_count >= limit):
+            raise AuthoritativeSurfaceUnavailable(
+                "fills",
+                f"Binance {surface} full page cannot prove the boundary millisecond",
+            )
+        next_cursor = max_ts if full_page else max_ts + 1
+        if next_cursor <= cursor:
+            raise AuthoritativeSurfaceUnavailable(
+                "fills",
+                f"Binance {surface} pagination cursor did not advance",
+            )
+        return next_cursor
+
     async def _fetch_income_by_type(
         self,
         income_type: str,
@@ -3681,6 +3728,11 @@ class BinanceFetcher(BaseFetcher):
                     income_type,
                 )
                 payload = await income_method(params=params)
+                if len(payload) >= self.income_limit:
+                    raise AuthoritativeSurfaceUnavailable(
+                        "fills",
+                        "Binance income history returned a full page without a time bound",
+                    )
                 return sorted(
                     [self._normalize_income(x, income_type=income_type) for x in payload],
                     key=lambda x: x["timestamp"],
@@ -3690,6 +3742,7 @@ class BinanceFetcher(BaseFetcher):
         params["startTime"] = int(since_ms)
         params["endTime"] = int(min(until_ms, since_ms + week_buffer_ms))
         events = []
+        seen_ids: set[Tuple[object, ...]] = set()
         previous_key: Optional[Tuple[Tuple[str, object], ...]] = None
         fetch_count = 0
         while True:
@@ -3701,7 +3754,10 @@ class BinanceFetcher(BaseFetcher):
                 "BinanceFetcher._fetch_income",
             )
             if key is None:
-                break
+                raise AuthoritativeSurfaceUnavailable(
+                    "fills",
+                    "Binance income pagination repeated the same parameters",
+                )
             previous_key = key
             fetch_count += 1
             payload = await income_method(params=params)
@@ -3722,17 +3778,35 @@ class BinanceFetcher(BaseFetcher):
                 params["startTime"] = int(params["startTime"] + week_buffer_ms)
                 params["endTime"] = int(min(until_ms, params["startTime"] + week_buffer_ms))
                 continue
-            events.extend(
-                sorted(
-                    [self._normalize_income(x, income_type=income_type) for x in payload],
-                    key=lambda x: x["timestamp"],
-                )
+            page = sorted(
+                (
+                    (raw, self._normalize_income(raw, income_type=income_type))
+                    for raw in payload
+                ),
+                key=lambda item: int(item[1]["timestamp"]),
             )
-            params["startTime"] = int(events[-1]["timestamp"]) + 1
+            max_ts = int(page[-1][1]["timestamp"])
+            boundary_count = sum(1 for _raw, event in page if int(event["timestamp"]) == max_ts)
+            for raw, event in page:
+                identity = self._income_pagination_identity(raw, event)
+                if identity in seen_ids:
+                    continue
+                seen_ids.add(identity)
+                events.append(event)
+            cursor = int(params["startTime"])
+            next_start = self._raise_if_binance_page_cannot_advance(
+                surface="income",
+                full_page=len(payload) >= self.income_limit,
+                cursor=cursor,
+                max_ts=max_ts,
+                boundary_count=boundary_count,
+                limit=self.income_limit,
+            )
+            params["startTime"] = int(next_start)
             params["endTime"] = int(min(until_ms, params["startTime"] + week_buffer_ms))
             if params["startTime"] > until_ms:
                 break
-        return events
+        return sorted(events, key=lambda event: int(event["timestamp"]))
 
     async def _fetch_symbol_trades(
         self,
@@ -3743,7 +3817,13 @@ class BinanceFetcher(BaseFetcher):
         limit = min(1000, max(1, self.trade_limit))
         try:
             if since_ms is None and until_ms is None:
-                return await self.api.fetch_my_trades(ccxt_symbol, limit=limit)
+                batch = await self.api.fetch_my_trades(ccxt_symbol, limit=limit)
+                if len(batch) >= limit:
+                    raise AuthoritativeSurfaceUnavailable(
+                        "fills",
+                        "Binance trade history returned a full page without a time bound",
+                    )
+                return batch
 
             end_bound = until_ms or self._now_func()
             start_bound = since_ms or max(0, end_bound - 7 * 24 * 60 * 60 * 1000)
@@ -3768,7 +3848,10 @@ class BinanceFetcher(BaseFetcher):
                     f"BinanceFetcher._fetch_symbol_trades({ccxt_symbol})",
                 )
                 if param_key is None:
-                    break
+                    raise AuthoritativeSurfaceUnavailable(
+                        "fills",
+                        "Binance trade pagination repeated the same parameters",
+                    )
                 previous_key = param_key
                 fetch_count += 1
                 batch = await self.api.fetch_my_trades(
@@ -3791,6 +3874,7 @@ class BinanceFetcher(BaseFetcher):
                 if not batch:
                     cursor = window_end + 1
                     continue
+                timestamps: List[int] = []
                 for trade in batch:
                     trade_id = str(
                         trade.get("id")
@@ -3798,23 +3882,41 @@ class BinanceFetcher(BaseFetcher):
                         or f"{trade.get('order')}-{trade.get('timestamp')}"
                     )
                     fetched[trade_id] = trade
-                last_ts = int(
-                    batch[-1].get("timestamp")
-                    or (batch[-1].get("info") or {}).get("time")
-                    or params["endTime"]
+                    raw_ts = trade.get("timestamp")
+                    if raw_ts in (None, ""):
+                        raw_ts = (trade.get("info") or {}).get("time")
+                    if raw_ts not in (None, ""):
+                        timestamps.append(int(raw_ts))
+                full_page = len(batch) >= limit
+                if len(timestamps) != len(batch):
+                    if full_page:
+                        raise AuthoritativeSurfaceUnavailable(
+                            "fills",
+                            "Binance trade full page lacks a timestamp",
+                        )
+                    # A short page has exhausted [cursor, window_end]. Advance
+                    # to the next window instead of trusting an unsorted tail.
+                    cursor = window_end + 1
+                    continue
+                max_ts = max(timestamps)
+                cursor = self._raise_if_binance_page_cannot_advance(
+                    surface="trade",
+                    full_page=full_page,
+                    cursor=cursor,
+                    max_ts=max_ts,
+                    boundary_count=sum(1 for ts in timestamps if ts == max_ts),
+                    limit=limit,
                 )
-                if last_ts >= end_bound or len(batch) < limit:
-                    cursor = last_ts + 1
-                    if cursor > end_bound:
-                        break
-                else:
-                    cursor = last_ts + 1
+                if cursor > end_bound:
+                    break
 
             ordered = sorted(
                 fetched.values(),
                 key=lambda tr: int(tr.get("timestamp") or (tr.get("info") or {}).get("time") or 0),
             )
             return ordered
+        except AuthoritativeSurfaceUnavailable:
+            raise
         except Exception as exc:  # pragma: no cover - depends on live API
             if self._stop_requested():
                 logger.debug(
@@ -3822,7 +3924,7 @@ class BinanceFetcher(BaseFetcher):
                     ccxt_symbol,
                     bounded_exception_type(exc),
                 )
-                return []
+                raise
             if exception_text_contains(
                 exc, ("does not have market symbol", "market symbol")
             ):
@@ -3915,11 +4017,11 @@ class BinanceFetcher(BaseFetcher):
         try:
             items = provider() or []
         except Exception as exc:
-            logger.warning(
-                "BinanceFetcher._collect_symbols: provider failed error_type=%s",
-                bounded_exception_type(exc),
-            )
-            return []
+            raise AuthoritativeSurfaceUnavailable(
+                "fills",
+                "Binance symbol provider failed "
+                f"error_type={bounded_exception_type(exc)}",
+            ) from exc
         symbols: List[str] = []
         for raw in items:
             normalized = self._resolve_symbol(raw)
