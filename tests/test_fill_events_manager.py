@@ -807,6 +807,331 @@ async def test_binance_fetcher_classifies_late_unsupported_symbol_marker():
     assert fetcher._unsupported_symbols == {"BTC/USDT:USDT"}
 
 
+_BINANCE_COVERAGE_START_MS = 1_700_000_000_000
+
+
+def _binance_coverage_resolve(value):
+    if value in (None, ""):
+        return ""
+    if str(value) in {"BTCUSDT", "BTC/USDT:USDT"}:
+        return "BTC/USDT:USDT"
+    return str(value)
+
+
+def _binance_income_row(tran_id: str, timestamp: int) -> Dict[str, Any]:
+    return {
+        "tranId": tran_id,
+        "tradeId": f"income-{tran_id}",
+        "time": timestamp,
+        "income": "1.5",
+        "symbol": "BTCUSDT",
+        "asset": "USDT",
+        "positionSide": "LONG",
+    }
+
+
+def _binance_trade_row(trade_id: str, timestamp: int) -> Dict[str, Any]:
+    return {
+        "id": trade_id,
+        "timestamp": timestamp,
+        "symbol": "BTC/USDT:USDT",
+        "side": "buy",
+        "amount": 0.01,
+        "price": 100.0,
+        "order": f"order-{trade_id}",
+        "info": {"id": trade_id, "time": timestamp, "positionSide": "LONG"},
+    }
+
+
+class _ScriptedBinanceHistoryAPI:
+    """Return oldest-first pages in reverse wire order so the cursor must use max timestamp."""
+
+    def __init__(self, income_rows, trade_rows) -> None:
+        self.income_rows = list(income_rows)
+        self.trade_rows = list(trade_rows)
+        self.income_calls: List[Dict[str, Any]] = []
+        self.trade_calls: List[Dict[str, Any]] = []
+
+    async def fapiprivate_get_income(self, params):
+        params = dict(params)
+        self.income_calls.append(params)
+        if params.get("incomeType") != "REALIZED_PNL":
+            return []
+        if "startTime" not in params:
+            return list(reversed(self.income_rows[: int(params["limit"])]))
+        start = int(params["startTime"])
+        end = int(params["endTime"])
+        matched = [
+            row for row in self.income_rows if start <= int(row["time"]) <= end
+        ]
+        matched.sort(key=lambda row: (int(row["time"]), str(row["tranId"])))
+        return list(reversed(matched[: int(params["limit"])]))
+
+    async def fetch_my_trades(self, symbol, limit=None, params=None):
+        params = dict(params or {})
+        self.trade_calls.append({"symbol": symbol, "limit": limit, "params": params})
+        if "startTime" not in params:
+            return list(reversed(self.trade_rows[: int(limit or len(self.trade_rows))]))
+        start = int(params["startTime"])
+        end = int(params["endTime"])
+        matched = [
+            row for row in self.trade_rows if start <= int(row["timestamp"]) <= end
+        ]
+        matched.sort(key=lambda row: (int(row["timestamp"]), str(row["id"])))
+        return list(reversed(matched[: int(limit or len(matched))]))
+
+
+def _binance_coverage_fetcher(api, **kwargs) -> BinanceFetcher:
+    return BinanceFetcher(
+        api=api,
+        symbol_resolver=_binance_coverage_resolve,
+        now_func=lambda: _BINANCE_COVERAGE_START_MS + 60_000,
+        positions_provider=kwargs.get("positions_provider", lambda: ["BTC/USDT:USDT"]),
+        open_orders_provider=kwargs.get("open_orders_provider", lambda: []),
+        stop_requested=kwargs.get("stop_requested", lambda: False),
+        income_limit=kwargs.get("income_limit", 2),
+        trade_limit=kwargs.get("trade_limit", 2),
+    )
+
+
+def _binance_coverage_manager(tmp_path: Path, fetcher: BinanceFetcher) -> FillEventsManager:
+    return FillEventsManager(
+        exchange="binance",
+        user="coverage",
+        fetcher=fetcher,
+        cache_path=tmp_path / "binance-fills",
+    )
+
+
+def _assert_binance_coverage_unproven(manager: FillEventsManager) -> None:
+    assert manager.cache.get_covered_start_ms() == 0
+    assert manager.cache.get_known_gaps() == []
+    status = manager.get_coverage_status(
+        start_ms=_BINANCE_COVERAGE_START_MS,
+        end_ms=_BINANCE_COVERAGE_START_MS + 60_000,
+    )
+    assert status["ready"] is False
+    assert status["reason"] == "window_coverage_not_proven"
+
+
+@pytest.mark.asyncio
+async def test_binance_multipage_history_proves_lookback_coverage(tmp_path: Path):
+    start = _BINANCE_COVERAGE_START_MS
+    api = _ScriptedBinanceHistoryAPI(
+        [
+            _binance_income_row("a", start + 1_000),
+            _binance_income_row("b", start + 2_000),
+            _binance_income_row("c", start + 3_000),
+        ],
+        [
+            _binance_trade_row("t1", start + 1_000),
+            _binance_trade_row("t2", start + 2_000),
+            _binance_trade_row("t3", start + 3_000),
+        ],
+    )
+    fetcher = _binance_coverage_fetcher(api)
+    manager = _binance_coverage_manager(tmp_path, fetcher)
+
+    assert await manager.refresh_for_lookback(start_ms=start) is True
+
+    assert {event.id for event in manager.get_events()} == {
+        "income-a",
+        "income-b",
+        "income-c",
+        "t1",
+        "t2",
+        "t3",
+    }
+    assert manager.cache.get_covered_start_ms() == start
+    assert manager.cache.get_known_gaps() == []
+    assert manager.get_coverage_status(start_ms=start, end_ms=start + 60_000)["ready"] is True
+    realized_starts = [
+        call["startTime"]
+        for call in api.income_calls
+        if call.get("incomeType") == "REALIZED_PNL" and "startTime" in call
+    ]
+    trade_starts = [call["params"]["startTime"] for call in api.trade_calls]
+    # Full pages resume on the boundary millisecond instead of skipping it.
+    assert start + 2_000 in realized_starts
+    assert start + 2_001 not in realized_starts
+    assert start + 2_000 in trade_starts
+    assert start + 2_001 not in trade_starts
+
+
+@pytest.mark.asyncio
+async def test_binance_full_page_boundary_keeps_same_millisecond_rows(tmp_path: Path):
+    start = _BINANCE_COVERAGE_START_MS
+    api = _ScriptedBinanceHistoryAPI(
+        [
+            _binance_income_row("a", start + 1_000),
+            _binance_income_row("b", start + 1_500),
+            _binance_income_row("c", start + 2_000),
+            _binance_income_row("e", start + 2_000),
+            _binance_income_row("g", start + 2_000),
+            _binance_income_row("d", start + 4_000),
+        ],
+        [
+            _binance_trade_row("a", start + 1_000),
+            _binance_trade_row("b", start + 1_500),
+            _binance_trade_row("c", start + 2_000),
+            _binance_trade_row("e", start + 2_000),
+            _binance_trade_row("g", start + 2_000),
+            _binance_trade_row("d", start + 4_000),
+        ],
+    )
+    fetcher = _binance_coverage_fetcher(api, income_limit=4, trade_limit=4)
+    manager = _binance_coverage_manager(tmp_path, fetcher)
+
+    assert await manager.refresh_for_lookback(start_ms=start) is True
+
+    assert {event.id for event in manager.get_events()} == {
+        "income-a",
+        "income-b",
+        "income-c",
+        "income-e",
+        "income-g",
+        "income-d",
+        "a",
+        "b",
+        "c",
+        "e",
+        "g",
+        "d",
+    }
+    assert manager.cache.get_covered_start_ms() == start
+    assert manager.get_coverage_status(start_ms=start, end_ms=start + 60_000)["ready"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["income", "trades"])
+async def test_binance_saturated_page_does_not_certify_coverage(tmp_path: Path, surface: str):
+    start = _BINANCE_COVERAGE_START_MS
+    same_ms = start + 2_000
+    income_rows = [] if surface == "trades" else [
+        _binance_income_row("a", same_ms),
+        _binance_income_row("b", same_ms),
+        _binance_income_row("later", start + 4_000),
+    ]
+    trade_rows = [] if surface == "income" else [
+        _binance_trade_row("a", same_ms),
+        _binance_trade_row("b", same_ms),
+        _binance_trade_row("later", start + 4_000),
+    ]
+    fetcher = _binance_coverage_fetcher(
+        _ScriptedBinanceHistoryAPI(income_rows, trade_rows),
+        positions_provider=lambda: [] if surface == "income" else ["BTC/USDT:USDT"],
+    )
+    manager = _binance_coverage_manager(tmp_path, fetcher)
+
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="boundary millisecond"):
+        await manager.refresh_for_lookback(start_ms=start)
+
+    _assert_binance_coverage_unproven(manager)
+    assert manager.get_events() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["income", "trades"])
+async def test_binance_repeated_pagination_params_do_not_certify_coverage(
+    tmp_path: Path, surface: str, monkeypatch
+):
+    start = _BINANCE_COVERAGE_START_MS
+    calls = {"count": 0}
+    real_check = fem._check_pagination_progress
+    surface_name = "_fetch_income" if surface == "income" else "_fetch_symbol_trades"
+
+    def stall_on_second_page(previous, params, context):
+        if surface_name not in str(context):
+            return real_check(previous, params, context)
+        calls["count"] += 1
+        if calls["count"] > 1:
+            return None
+        return real_check(previous, params, context)
+
+    monkeypatch.setattr(fem, "_check_pagination_progress", stall_on_second_page)
+    income_rows = [] if surface == "trades" else [_binance_income_row("a", start + 1_000)]
+    trade_rows = [] if surface == "income" else [_binance_trade_row("t1", start + 1_000)]
+    fetcher = _binance_coverage_fetcher(
+        _ScriptedBinanceHistoryAPI(income_rows, trade_rows),
+        positions_provider=lambda: [] if surface == "income" else ["BTC/USDT:USDT"],
+    )
+    manager = _binance_coverage_manager(tmp_path, fetcher)
+
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="repeated the same parameters"):
+        await manager.refresh_for_lookback(start_ms=start)
+
+    _assert_binance_coverage_unproven(manager)
+    assert manager.get_events() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["income", "trades"])
+async def test_binance_unbounded_full_page_does_not_certify_coverage(tmp_path: Path, surface: str):
+    start = _BINANCE_COVERAGE_START_MS
+    income_rows = [_binance_income_row("only", start)] if surface == "income" else []
+    trade_rows = [_binance_trade_row("only", start)] if surface == "trades" else []
+    fetcher = _binance_coverage_fetcher(
+        _ScriptedBinanceHistoryAPI(income_rows, trade_rows),
+        income_limit=1,
+        trade_limit=1,
+        positions_provider=(lambda: ["BTC/USDT:USDT"]) if surface == "trades" else (lambda: []),
+    )
+    manager = _binance_coverage_manager(tmp_path, fetcher)
+
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="without a time bound"):
+        await manager.refresh(start_ms=None, end_ms=None)
+
+    _assert_binance_coverage_unproven(manager)
+
+
+@pytest.mark.asyncio
+async def test_binance_trade_shutdown_error_does_not_return_empty_coverage(tmp_path: Path):
+    start = _BINANCE_COVERAGE_START_MS
+    stop = {"requested": False}
+
+    class _ShutdownAPI(_ScriptedBinanceHistoryAPI):
+        async def fetch_my_trades(self, symbol, limit=None, params=None):
+            stop["requested"] = True
+            raise RuntimeError("socket closed during trade history")
+
+    fetcher = _binance_coverage_fetcher(
+        _ShutdownAPI([], []),
+        stop_requested=lambda: stop["requested"],
+        positions_provider=lambda: ["BTC/USDT:USDT"],
+    )
+    manager = _binance_coverage_manager(tmp_path, fetcher)
+
+    with pytest.raises(RuntimeError, match="socket closed during trade history"):
+        await manager.refresh_for_lookback(start_ms=start)
+
+    _assert_binance_coverage_unproven(manager)
+    assert manager.get_events() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_name", ["positions", "open_orders"])
+async def test_binance_symbol_provider_failure_does_not_certify_coverage(
+    tmp_path: Path, provider_name: str
+):
+    start = _BINANCE_COVERAGE_START_MS
+
+    def fail():
+        raise RuntimeError(f"{provider_name} unavailable")
+
+    fetcher = _binance_coverage_fetcher(
+        _ScriptedBinanceHistoryAPI([], []),
+        positions_provider=fail if provider_name == "positions" else lambda: [],
+        open_orders_provider=fail if provider_name == "open_orders" else lambda: [],
+    )
+    manager = _binance_coverage_manager(tmp_path, fetcher)
+
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="symbol provider failed"):
+        await manager.refresh_for_lookback(start_ms=start)
+
+    _assert_binance_coverage_unproven(manager)
+    assert manager.get_events() == []
+
+
 @pytest.mark.asyncio
 async def test_binance_fetcher_time_bounds_filtering(monkeypatch):
     """Test that events outside time bounds are filtered."""

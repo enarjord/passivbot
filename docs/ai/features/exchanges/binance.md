@@ -31,3 +31,10 @@ income queries use PAPI UM history. Private orders use existing REST polling.
 Preserve Binance broker fields, hedge position sides, and required configuration
 failure propagation at the actual CCXT request boundary. See the
 [PM guide](../../../exchanges/binance_portfolio_margin.md) for validation and limitations.
+
+## Fill history
+
+USD-M income and user-trade history certify coverage only for a proven page. A
+full page overlaps its maximum timestamp and deduplicates. Stalled pagination, a
+saturated millisecond, a truncated unbounded page, a symbol-provider failure, and
+a shutdown error stay unproven. See [fill events](../fill_events_manager.md).
