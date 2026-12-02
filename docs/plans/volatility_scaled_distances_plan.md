@@ -1,6 +1,8 @@
 # Volatility-Scaled Distances Plan
 
-Status: proposal. No runtime behavior changes until implementation PRs land. This plan does not
+Status: partially implemented on `v9` — rollout steps 2–3 (additive distance formula, field
+renames, bias-corrected strategy log-range EMAs, and v8/v9 config migration) have landed; follow-up
+steps 4–5 (template/bounds re-optimization gate and EA measurement) remain open. This plan does not
 override [the strategy runtime contract](../ai/features/strategy_runtime.md).
 
 ## Summary
