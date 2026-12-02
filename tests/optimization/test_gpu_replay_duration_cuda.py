@@ -10,8 +10,6 @@ def cuda_runtime(monkeypatch):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    if torch.version.hip:
-        pytest.skip("NVIDIA CUDA duration/kernel specialization; HIP parity is covered by test_rocm_packed_replay")
     import passivbot_rust
     from rust_utils import verify_loaded_runtime_extension
     verify_loaded_runtime_extension()

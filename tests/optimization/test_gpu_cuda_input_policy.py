@@ -12,17 +12,22 @@ from optimization.gpu import model, residency, runtime
 from optimize import _gpu_cached_input_preflight
 
 
-def test_rocm_max_uses_rocm_reserves_instead_of_refusing():
-    free = 8 * 2**30
+@pytest.mark.parametrize("free,available", [
+    (8 * 2**30, 8 * 2**30), (2**30, 2**28), (0, 0),
+])
+def test_rocm_max_uses_rocm_reserves_instead_of_refusing(monkeypatch, free, available):
+    from optimization import host_capacity
+    monkeypatch.setattr(host_capacity, "effective_host_headroom_bytes", lambda: available)
     torch = SimpleNamespace(
         version=SimpleNamespace(hip="7.0"),
         cuda=SimpleNamespace(mem_get_info=lambda: (free, 16 * 2**30)),
     )
     budget = residency.capture_cuda_input_memory_budget(torch, max_throughput=True)
     assert budget.max_throughput is True
-    # ROCm keeps 60% of free VRAM and leaves a 1.5 GiB host reserve.
-    assert budget.device_bytes <= int(free * 0.60)
-    assert budget.device_bytes > 0
+    reserve = residency.cuda_max_vram_reserve_bytes(16 * 2**30)
+    assert budget.device_bytes == max(0, min(int(free * .60), free - reserve - 512 * 2**20))
+    assert budget.host_bytes == max(0, min(int(available * .70), available - 1536 * 2**20))
+    assert budget.initial_free_bytes == free
 
 
 def _cuda(monkeypatch, *, free=8 * 2**30, available=8 * 2**30):

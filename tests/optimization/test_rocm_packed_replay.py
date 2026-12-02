@@ -147,6 +147,42 @@ def test_rocm_max_keeps_accounting_without_global_state(monkeypatch, capacity, l
     assert runner._max_mode_scratch_ceiling_bytes == 12345
 
 
+
+@pytest.mark.parametrize("vendor,mode,capacity,coins,sides,strategy,arch,expected", [
+    ("amd", "max", 1024, 17, 1, "trailing_martingale", "gfx1030", 1),
+    ("amd", "max", 1024, 16, 2, "trailing_martingale", "gfx1030", 1),
+    ("amd", "max", 1024, 16, 1, "ema_anchor", "gfx1030", 1),
+    ("amd", "max", 1024, 16, 1, "trailing_martingale", "gfx1100", 1),
+    ("amd", "max", 1024, 16, 1, "trailing_martingale", None, 1),
+    ("amd", "conservative", 1024, 16, 1, "trailing_martingale", "gfx1030", 1),
+    ("nvidia", "max", 1024, 16, 1, "trailing_martingale", "gfx1030", 1),
+    ("amd", "max", 1024, 16, 1, "trailing_martingale", "gfx1030:xnack-", 4),
+])
+def test_packed_lane_guard_boundaries(monkeypatch, vendor, mode, capacity, coins,
+                                      sides, strategy, arch, expected):
+    from optimization.gpu import autotune, service
+    proxy = service.SharedAccountReplay.__new__(service.SharedAccountReplay)
+    proxy.run = proxy.data = None
+    proxy._automatic_scratch_budget = True
+    proxy._max_throughput = mode == "max"
+    proxy._tuning_mode = mode
+    proxy.batch_size = capacity
+    proxy.strategy_kind = strategy
+    proxy.shared_account_fused = False
+    proxy.sides = ["long"]
+    proxy._torch = SimpleNamespace(cuda=SimpleNamespace(
+        mem_get_info=lambda: (8 * 2**30, 16 * 2**30),
+        get_device_properties=lambda *_: SimpleNamespace(gcnArchName=arch)))
+    runner = SimpleNamespace(
+        bars=SimpleNamespace(device=SimpleNamespace(type="cuda")),
+        n_coins=coins, replay_sides=sides, parameter_keys=("threshold",),
+        hip_replay_lanes=1, cuda_global_replay_side_state=False,
+        max_dispatch_candidate_bars=1000000, hsl_scratch_budget_bytes=12345)
+    monkeypatch.setattr(service, "gpu_vendor", lambda *_: vendor)
+    monkeypatch.setattr(autotune, "cuda_history_budget", lambda *_args, **_kwargs: 12345)
+    proxy._construct_runner("long", lambda *_args, **_kwargs: runner, {})
+    assert runner.hip_replay_lanes == expected
+
 def test_gfx1030_max_production_admission_uses_packed_replay():
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or not torch.version.hip:

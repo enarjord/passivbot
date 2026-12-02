@@ -60,7 +60,6 @@ from optimization.gpu.model import (
     MPS_TM_MULTICOIN_CHUNK_CANDIDATES,
     MPS_MAX_BATCH_CANDIDATES,
     CUDA_TM_MULTICOIN_CHUNK_CANDIDATES,
-    ROCM_MAX_INITIAL_CHUNK_BARS,
     CUDA_MAX_BATCH_CANDIDATES,
     CUDA_FACTUAL_HSL_REPLAY_CHUNK_BARS,
     ProxyMarket,
@@ -1687,19 +1686,14 @@ class SharedAccountReplay:
             if max_throughput:
                 # HIP and CUDA both retain max-mode scratch accounting/narrowing.
                 runner.cuda_max_scratch_policy = True
-                if rocm:
-                    runner.initial_cuda_chunk_bars = ROCM_MAX_INITIAL_CHUNK_BARS
                 # This is service allocation capacity, including automatic sizing.
                 if (rocm and self.batch_size >= 1024
                         and runner.n_coins <= 16 and runner.replay_sides == 1
                         and self.strategy_kind == "trailing_martingale"
-                        and getattr(self._torch.cuda.get_device_properties(runner.bars.device),
-                                    "gcnArchName", "").split(":")[0] == "gfx1030"):
+                        and runner.max_dispatch_candidate_bars is not None
+                        and (getattr(self._torch.cuda.get_device_properties(runner.bars.device),
+                                     "gcnArchName", None) or "").split(":")[0] == "gfx1030"):
                     runner.hip_replay_lanes = 4
-                if (not rocm
-                        and getattr(self, "strategy_kind", None) in {"trailing_martingale", "ema_anchor"}
-                        and runner.max_dispatch_candidate_bars is not None):
-                    runner.cuda_global_replay_side_state = True
                 # `_pack_params` can expand the input shape. The runner updates
                 # this floor with the exact packed columns before allocating.
                 runner._max_mode_parameter_cols = len(runner.parameter_keys) * runner.replay_sides

@@ -65,6 +65,10 @@ from optimization.gpu.model import (
     CUDA_FACTUAL_HSL_REPLAY_CHUNK_BARS,
     CUDA_MAX_PACKED_REPLAY_THREADS,
     MAX_INITIAL_REPLAY_BARS,
+    CUDA_MAX_INITIAL_BATCH_CANDIDATES,
+    ROCM_MAX_INITIAL_BATCH_CANDIDATES,
+    ROCM_MAX_INITIAL_CHUNK_BARS,
+    ROCM_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS,
     ProxyMarket,
     ProxyRun,
     TRAILING_MARTINGALE_COIN_OVERRIDE_COOLDOWN_COLUMN,
@@ -1953,7 +1957,7 @@ class _MulticoinReplayRunner:
         self._replay_library_args = library_args
 
     def _cuda_temporal_block_size(self, batch_size):
-        if getattr(torch.version, "hip", None) and self.hip_replay_lanes != 1:
+        if getattr(getattr(torch, "version", None), "hip", None) and self.hip_replay_lanes != 1:
             return self.hip_replay_lanes
         if not self.cuda_global_replay_side_state:
             return 1
@@ -2037,20 +2041,15 @@ class _MulticoinReplayRunner:
         if tick_paths:
             # Match the maximum resident window admitted before preparation.
             history_limit = min(history_limit, MPS_TM_MULTICOIN_CHUNK_BARS)
-        candidate_steps = MPS_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS
-        if self.cuda_max_scratch_policy and gpu_vendor(torch) == "amd":
-            # gfx10/11 need a wider bar window per dispatch to keep the
-            # history stream amortized; the CUDA envelope under-fills it.
-            from optimization.gpu.model import ROCM_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS
-
-            candidate_steps = ROCM_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS
+        rocm_max = (device == "cuda" and mode == "max"
+                    and self.cuda_max_scratch_policy and gpu_vendor(torch) == "amd")
         chunk_bars = min(
             history_limit,
-            candidate_steps // batch_size,
             self.max_dispatch_candidate_bars // (batch_size * self.n_coins * self.replay_sides),
         )
-        if not metal_max and not (device == "cuda" and self.cuda_max_scratch_policy
-                                  and gpu_vendor(torch) == "amd"):
+        if rocm_max:
+            chunk_bars = min(chunk_bars, ROCM_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS // batch_size)
+        elif not metal_max:
             chunk_bars = min(chunk_bars, MPS_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS // batch_size)
         if chunk_bars < 1:
             raise ValueError("MPS replay batch exceeds the per-dispatch work envelope")
@@ -2082,8 +2081,12 @@ class _MulticoinReplayRunner:
                 DESKTOP_REPLAY_TARGET_SECONDS if desktop_responsive else MAX_REPLAY_TARGET_SECONDS
             )
             cold_bars = initial_replay_chunk_bars(
-                chunk_bars, DESKTOP_INITIAL_REPLAY_BARS if desktop_responsive else MAX_INITIAL_REPLAY_BARS,
+                chunk_bars,
+                (DESKTOP_INITIAL_REPLAY_BARS if desktop_responsive else
+                 ROCM_MAX_INITIAL_CHUNK_BARS if rocm_max else MAX_INITIAL_REPLAY_BARS),
                 batch_size,
+                reference_width=(ROCM_MAX_INITIAL_BATCH_CANDIDATES if rocm_max
+                                 else CUDA_MAX_INITIAL_BATCH_CANDIDATES),
             )
             rates = getattr(self, "_replay_duration_rates", {})
             phase_controllers = {}
