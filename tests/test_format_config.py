@@ -131,19 +131,19 @@ def test_format_config_restores_missing_trailing_martingale_weight_defaults():
     tmpl = _template()
     current = copy.deepcopy(tmpl)
     strategy = current["bot"]["long"]["strategy"]["trailing_martingale"]
-    strategy["entry"].pop("threshold_log_range_1h_coefficient")
-    strategy["close"].pop("threshold_log_range_1h_coefficient")
+    strategy["entry"].pop("threshold_log_range_1h_slope")
+    strategy["close"].pop("threshold_log_range_1h_slope")
 
     out = format_config(current, verbose=False)
     trailing_martingale = out["bot"]["long"]["strategy"]["trailing_martingale"]
     default_strategy = tmpl["bot"]["long"]["strategy"]["trailing_martingale"]
 
     assert trailing_martingale["entry"][
-        "threshold_log_range_1h_coefficient"
-    ] == pytest.approx(default_strategy["entry"]["threshold_log_range_1h_coefficient"])
+        "threshold_log_range_1h_slope"
+    ] == pytest.approx(default_strategy["entry"]["threshold_log_range_1h_slope"])
     assert trailing_martingale["close"][
-        "threshold_log_range_1h_coefficient"
-    ] == pytest.approx(default_strategy["close"]["threshold_log_range_1h_coefficient"])
+        "threshold_log_range_1h_slope"
+    ] == pytest.approx(default_strategy["close"]["threshold_log_range_1h_slope"])
 
 
 def test_format_config_preserves_approved_coins_dict():
@@ -239,17 +239,17 @@ def test_format_config_empty_optimize_freezes_configured_bounds():
     tmpl = _template()
     current = copy.deepcopy(tmpl)
     current["optimize"] = {}
-    current["bot"]["long"]["strategy"]["trailing_martingale"]["close"]["threshold_base_fraction"] = 0.006
-    current["bot"]["short"]["strategy"]["trailing_martingale"]["close"]["threshold_base_fraction"] = -0.003
+    current["bot"]["long"]["strategy"]["trailing_martingale"]["close"]["threshold_base"] = 0.006
+    current["bot"]["short"]["strategy"]["trailing_martingale"]["close"]["threshold_base"] = -0.003
 
     out = format_config(current, verbose=False, live_only=True)
 
     assert "bounds" in out["optimize"]
     assert _bound(
-        out, "long", "strategy", "trailing_martingale", "close", "threshold_base_fraction"
+        out, "long", "strategy", "trailing_martingale", "close", "threshold_base"
     ) == [0.006, 0.006]
     assert _bound(
-        out, "short", "strategy", "trailing_martingale", "close", "threshold_base_fraction"
+        out, "short", "strategy", "trailing_martingale", "close", "threshold_base"
     ) == [-0.003, -0.003]
 
 
@@ -282,10 +282,10 @@ def test_format_config_current_with_missing_bot_side_adds_defaults():
 
     assert (
         out["bot"]["short"]["strategy"]["trailing_martingale"]["close"][
-            "threshold_base_fraction"
+            "threshold_base"
         ]
         == tmpl["bot"]["short"]["strategy"]["trailing_martingale"]["close"][
-            "threshold_base_fraction"
+            "threshold_base"
         ]
     )
     assert (
@@ -306,13 +306,13 @@ def test_format_config_raises_on_non_dict_optimize_bounds():
 def test_format_config_preserves_nested_strategy_bounds_before_hydration():
     current = copy.deepcopy(_template())
     current["optimize"]["bounds"]["long"]["strategy"]["trailing_martingale"]["close"][
-        "threshold_base_fraction"
+        "threshold_base"
     ] = [
         0.005,
         0.02,
     ]
     current["optimize"]["bounds"]["short"]["strategy"]["trailing_martingale"]["close"][
-        "threshold_base_fraction"
+        "threshold_base"
     ] = [
         0.004,
         0.016,
@@ -321,13 +321,13 @@ def test_format_config_preserves_nested_strategy_bounds_before_hydration():
     out = format_config(current, verbose=False, live_only=True)
 
     assert _bound(
-        out, "long", "strategy", "trailing_martingale", "close", "threshold_base_fraction"
+        out, "long", "strategy", "trailing_martingale", "close", "threshold_base"
     ) == [
         0.005,
         0.02,
     ]
     assert _bound(
-        out, "short", "strategy", "trailing_martingale", "close", "threshold_base_fraction"
+        out, "short", "strategy", "trailing_martingale", "close", "threshold_base"
     ) == [
         0.004,
         0.016,
@@ -341,13 +341,13 @@ def test_format_config_canonical_omissions_restore_documented_defaults():
     trailing_martingale.pop("log_range_ema_span_1h_candles")
     trailing_martingale.pop("log_range_ema_span_minutes")
     for key in (
-        "threshold_log_range_1h_coefficient",
-        "threshold_log_range_1m_coefficient",
-        "threshold_exposure_ratio_coefficient",
-        "retracement_base_fraction",
+        "threshold_log_range_1h_slope",
+        "threshold_log_range_1m_slope",
+        "threshold_exposure_ratio_slope",
+        "retracement_base",
     ):
         trailing_martingale["entry"].pop(key)
-    for key in ("threshold_log_range_1h_coefficient", "retracement_base_fraction"):
+    for key in ("threshold_log_range_1h_slope", "retracement_base"):
         trailing_martingale["close"].pop(key)
     current["bot"]["long"]["forager"].pop("log_range_ema_span_minutes")
     current["bot"]["long"]["forager"].pop("volume_ema_span_minutes")
@@ -371,23 +371,23 @@ def test_format_config_canonical_omissions_restore_documented_defaults():
     assert long_strategy["log_range_ema_span_minutes"] == pytest.approx(
         default_strategy["log_range_ema_span_minutes"]
     )
-    assert long_strategy["entry"]["threshold_log_range_1h_coefficient"] == pytest.approx(
-        default_strategy["entry"]["threshold_log_range_1h_coefficient"]
+    assert long_strategy["entry"]["threshold_log_range_1h_slope"] == pytest.approx(
+        default_strategy["entry"]["threshold_log_range_1h_slope"]
     )
-    assert long_strategy["entry"]["threshold_log_range_1m_coefficient"] == pytest.approx(
-        default_strategy["entry"]["threshold_log_range_1m_coefficient"]
+    assert long_strategy["entry"]["threshold_log_range_1m_slope"] == pytest.approx(
+        default_strategy["entry"]["threshold_log_range_1m_slope"]
     )
-    assert long_strategy["entry"]["threshold_exposure_ratio_coefficient"] == pytest.approx(
-        default_strategy["entry"]["threshold_exposure_ratio_coefficient"]
+    assert long_strategy["entry"]["threshold_exposure_ratio_slope"] == pytest.approx(
+        default_strategy["entry"]["threshold_exposure_ratio_slope"]
     )
-    assert long_strategy["entry"]["retracement_base_fraction"] == pytest.approx(
-        default_strategy["entry"]["retracement_base_fraction"]
+    assert long_strategy["entry"]["retracement_base"] == pytest.approx(
+        default_strategy["entry"]["retracement_base"]
     )
-    assert long_strategy["close"]["threshold_log_range_1h_coefficient"] == pytest.approx(
-        default_strategy["close"]["threshold_log_range_1h_coefficient"]
+    assert long_strategy["close"]["threshold_log_range_1h_slope"] == pytest.approx(
+        default_strategy["close"]["threshold_log_range_1h_slope"]
     )
-    assert long_strategy["close"]["retracement_base_fraction"] == pytest.approx(
-        default_strategy["close"]["retracement_base_fraction"]
+    assert long_strategy["close"]["retracement_base"] == pytest.approx(
+        default_strategy["close"]["retracement_base"]
     )
     assert long_cfg["forager"]["log_range_ema_span_minutes"] == pytest.approx(
         default_long["forager"]["log_range_ema_span_minutes"]
@@ -439,16 +439,16 @@ def test_format_config_restores_missing_current_enabled_side_core_params():
     tmpl = _template()
     current = copy.deepcopy(tmpl)
     current["bot"]["long"]["strategy"]["trailing_martingale"]["entry"].pop(
-        "threshold_base_fraction"
+        "threshold_base"
     )
 
     out = format_config(current, verbose=False, live_only=True)
 
     assert out["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_base_fraction"
+        "threshold_base"
     ] == pytest.approx(
         tmpl["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-            "threshold_base_fraction"
+            "threshold_base"
         ]
     )
 

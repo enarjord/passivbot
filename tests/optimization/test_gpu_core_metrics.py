@@ -184,7 +184,7 @@ def test_forced_delist_loss_is_not_an_hsl_execution_episode(strategy):
     config["bot"]["long"]["risk"]["hsl"].update(enabled=True, drawdown_threshold_fraction=.9)
     config["bot"]["long"]["strategy"]["ema_anchor"].update(
         base_qty_fraction=.5, ema_span_0_minutes=2., ema_span_1_minutes=3.,
-        offset_fraction=.01, inventory_offset_exposure_coefficient=0.,
+        offset_base=.01, inventory_offset_exposure_coefficient=0.,
         entry_qty_exposure_coefficient=0.)
     last_valid = 6
     count = last_valid + 1442
@@ -327,10 +327,10 @@ def test_fill_terminal_ignores_future_close_of_another_held_coin(strategy):
         keys = (EMA_ANCHOR_MULTICOIN_PARAM_KEYS if strategy == "ema_anchor"
                 else TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS)
         values = {"entry_cooldown_minutes": 999.0}
-        values.update({"base_qty_fraction": .25, "offset_fraction": .5}
+        values.update({"base_qty_fraction": .25, "offset_base": .5}
                       if strategy == "ema_anchor" else {
                           "entry_initial_qty_fraction": .25, "entry_initial_ema_distance_fraction": .5,
-                          "close_threshold_base_fraction": 1.5, "entry_reentry_qty_multiplier": 0.0})
+                          "close_threshold_base": 1.5, "entry_reentry_qty_multiplier": 0.0})
         for name, value in values.items():
             row[keys.index(name)] = value
         runner.core_metric_mask = metric_mask({"drawdown_max_fraction_strategy_equity",

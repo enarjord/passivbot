@@ -800,7 +800,7 @@ def test_cuda_prepared_service_preserves_actual_liquidation_per_candidate(cuda, 
     bot["risk"]["total_wallet_exposure_limit_ratio"] = 10.0
     strategy = bot["strategy"]["trailing_martingale"]
     strategy["entry"].update(initial_qty_fraction=1.0, ema_gate_mode="disabled")
-    strategy["close"]["threshold_base_fraction"] = 1.0
+    strategy["close"]["threshold_base"] = 1.0
     parameters = [{}, {"long_total_wallet_exposure_limit_ratio": 0.1, "long_entry_initial_qty_fraction": 0.01}]
     manager = SharedArrayManager()
     try:

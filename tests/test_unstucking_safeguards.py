@@ -179,22 +179,22 @@ def _make_mock_pbr():
             "ema_span_1_minutes": 2.0,
             "entry_log_range_ema_span_1h_candles": 0.0,
             "entry_log_range_ema_span_minutes": 60.0,
-            "entry_grid_threshold_base_fraction": 0.0,
+            "entry_grid_threshold_base": 0.0,
             "entry_initial_qty_fraction": 0.0,
             "entry_grid_reentry_qty_multiplier": 1.0,
-            "entry_log_range_1h_coefficient": 0.0,
-            "entry_log_range_1m_coefficient": 0.0,
-            "entry_exposure_ratio_coefficient": 0.0,
+            "entry_log_range_1h_slope": 0.0,
+            "entry_log_range_1m_slope": 0.0,
+            "entry_exposure_ratio_slope": 0.0,
             "entry_initial_ema_distance_fraction": 0.0,
             "entry_trailing_reentry_qty_multiplier": 0.0,
-            "entry_trailing_retracement_base_fraction": 0.0,
-            "entry_trailing_threshold_base_fraction": 0.0,
-            "entry.retracement_base_fraction": 0.0,
+            "entry_trailing_retracement_base": 0.0,
+            "entry_trailing_threshold_base": 0.0,
+            "entry.retracement_base": 0.0,
             "close_grid_qty_fraction": 0.0,
             "close_trailing_qty_fraction": 0.0,
-            "close_trailing_retracement_base_fraction": 0.0,
-            "close_trailing_threshold_base_fraction": 0.0,
-            "close.retracement_base_fraction": 0.0,
+            "close_trailing_retracement_base": 0.0,
+            "close_trailing_threshold_base": 0.0,
+            "close.retracement_base": 0.0,
         }
         parameters = []
         for pside in ("long", "short"):
@@ -372,8 +372,8 @@ def _dummy_config():
         strategy = cfg["bot"][side]["strategy"]["trailing_martingale"]
         strategy["entry"]["ema_span_0_minutes"] = 1.0
         strategy["entry"]["ema_span_1_minutes"] = 1.0
-        strategy["entry"]["threshold_base_fraction"] = 0.01
-        strategy["close"]["threshold_base_fraction"] = 0.01
+        strategy["entry"]["threshold_base"] = 0.01
+        strategy["close"]["threshold_base"] = 0.01
     cfg = format_config(cfg, live_only=True, verbose=False)
     return cfg
 
@@ -451,22 +451,22 @@ def _make_dummy_bot(config, *, last_price=100.0):
                 "ema_span_1_minutes": 2.0,
                 "entry_log_range_ema_span_1h_candles": 0.0,
                 "entry_log_range_ema_span_minutes": 60.0,
-                "entry_grid_threshold_base_fraction": 0.0,
+                "entry_grid_threshold_base": 0.0,
                 "entry_initial_qty_fraction": 0.0,
                 "entry_grid_reentry_qty_multiplier": 1.0,
-                "entry_log_range_1h_coefficient": 0.0,
-                "entry_log_range_1m_coefficient": 0.0,
-                "entry_exposure_ratio_coefficient": 0.0,
+                "entry_log_range_1h_slope": 0.0,
+                "entry_log_range_1m_slope": 0.0,
+                "entry_exposure_ratio_slope": 0.0,
                 "entry_initial_ema_distance_fraction": 0.0,
                 "entry_trailing_reentry_qty_multiplier": 0.0,
-                "entry_trailing_retracement_base_fraction": 0.0,
-                "entry_trailing_threshold_base_fraction": 0.0,
+                "entry_trailing_retracement_base": 0.0,
+                "entry_trailing_threshold_base": 0.0,
                 "wallet_exposure_limit_ratio": 1.0,
                 "risk_we_excess_allowance_fraction": 0.0,
                 "close_grid_qty_fraction": 0.0,
                 "close_trailing_qty_fraction": 0.0,
-                "close_trailing_retracement_base_fraction": 0.0,
-                "close_trailing_threshold_base_fraction": 0.0,
+                "close_trailing_retracement_base": 0.0,
+                "close_trailing_threshold_base": 0.0,
                 "forager_score_weights": {
                     "rms_directionality": 0.0,
                     "volume": 0.0,

@@ -1234,7 +1234,6 @@ def materialize_released_v8_optimizer_bounds(
     adaptive dimensions are deliberately absent here: canonical hydration fixes
     them at their configured values, as the released loader did.
     """
-    from config.optimize_bounds import flatten_optimize_bounds
 
     kind = config.get("bot", {}).get("portfolio", {}).get(
         "strategy_kind", _RELEASED_V8_DEFAULTS["live"]["strategy_kind"]
@@ -1291,8 +1290,15 @@ def materialize_released_v8_optimizer_bounds(
     overlay_missing(rebuilt, defaults)
     config["optimize"]["bounds"] = rebuilt
     if rebuilt != original:
-        authored = flatten_optimize_bounds(original, strategy_kind=kind)
-        added = sorted(set(flatten_optimize_bounds(defaults, strategy_kind=kind)) - set(authored))
+        def leaves(node, prefix=()):
+            for name, value in node.items():
+                path = (*prefix, name)
+                if isinstance(value, dict):
+                    yield from leaves(value, path)
+                else:
+                    yield ".".join(path)
+
+        added = sorted(set(leaves(defaults)) - set(leaves(original)))
         changes.append(dict(
             path="optimize.bounds", old=deepcopy(original), new=deepcopy(rebuilt),
             reason="materialized released-v8 inherited search ranges before explicit-only v9 bounds",

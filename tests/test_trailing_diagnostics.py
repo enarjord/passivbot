@@ -36,27 +36,27 @@ def require_real_passivbot_rust_module():
 def _sample_config():
     params = {
         "entry_grid_reentry_qty_multiplier": 1.0,
-        "entry_log_range_1h_coefficient": 0.0,
-        "entry_log_range_1m_coefficient": 0.0,
-        "entry_exposure_ratio_coefficient": 0.0,
-        "entry_grid_threshold_base_fraction": 0.01,
+        "entry_log_range_1h_slope": 0.0,
+        "entry_log_range_1m_slope": 0.0,
+        "entry_exposure_ratio_slope": 0.0,
+        "entry_grid_threshold_base": 0.01,
         "entry_initial_ema_distance_fraction": 0.01,
         "entry_initial_qty_fraction": 0.1,
         "entry_trailing_reentry_qty_multiplier": 1.0,
-        "entry_trailing_retracement_base_fraction": 0.01,
-        "entry_trailing_threshold_base_fraction": 0.01,
+        "entry_trailing_retracement_base": 0.01,
+        "entry_trailing_threshold_base": 0.01,
         "risk_we_excess_allowance_fraction": 0.0,
         "close_grid_qty_fraction": 1.0,
         "close_trailing_qty_fraction": 1.0,
-        "close_trailing_retracement_base_fraction": 0.01,
-        "close_trailing_threshold_base_fraction": 0.01,
+        "close_trailing_retracement_base": 0.01,
+        "close_trailing_threshold_base": 0.01,
         "risk_wel_enforcer_threshold_ratio": 0.0,
         "total_wallet_exposure_limit_ratio": 2.0,
         "n_positions": 10,
     }
     # Snapshot fixtures omit M1 metadata: declare that dimension canonically unused.
     params["strategy"] = {"trailing_martingale": {branch: {
-        "threshold_log_range_1m_coefficient": 0., "retracement_log_range_1m_coefficient": 0.
+        "threshold_log_range_1m_slope": 0., "retracement_log_range_1m_slope": 0.
     } for branch in ("entry", "close")}}
     return {"bot": {"portfolio": {"strategy_kind": "trailing_martingale"},
                     "long": deepcopy(params), "short": deepcopy(params)}}
@@ -224,13 +224,13 @@ def _hype_trailing_martingale_close_inputs():
         "runtime": {"effective_wallet_exposure_limit_ratio": 0.5},
         "close_params": {
             "qty_fraction": 0.23,
-            "threshold_base_fraction": -0.0143,
-            "threshold_exposure_ratio_coefficient": -0.0278,
-            "threshold_log_range_1h_coefficient": 0.19,
-            "threshold_log_range_1m_coefficient": 7.93,
-            "retracement_base_fraction": 0.0001,
-            "retracement_log_range_1h_coefficient": 12.11,
-            "retracement_log_range_1m_coefficient": 4.49,
+            "threshold_base": -0.0143,
+            "threshold_exposure_ratio_slope": -0.0278,
+            "threshold_log_range_1h_slope": 0.19,
+            "threshold_log_range_1m_slope": 7.93,
+            "retracement_base": 0.0001,
+            "retracement_log_range_1h_slope": 0.001211,
+            "retracement_log_range_1m_slope": 0.000449,
         },
         "position": {"size": 0.1, "price": 60.675},
         "trailing": {
@@ -258,10 +258,10 @@ def test_trailing_martingale_close_diagnostic_uses_rust_dynamic_terms(
         + inputs["state"]["log_range_ema_1m"] * 7.93
         + inputs["state"]["log_range_ema_1h"] * 0.19
     )
-    expected_retracement = 0.0001 * (
-        1.0
-        + inputs["state"]["log_range_ema_1m"] * 4.49
-        + inputs["state"]["log_range_ema_1h"] * 12.11
+    expected_retracement = (
+        0.0001
+        + inputs["state"]["log_range_ema_1m"] * 0.000449
+        + inputs["state"]["log_range_ema_1h"] * 0.001211
     )
 
     assert diagnostic is not None
@@ -409,10 +409,10 @@ def test_not_required_snapshot_transport_needs_resolved_current_config(override_
         live_only=True, target="canonical", verbose=False, log_info=False)
     for branch in ("entry", "close"):
         for consumer in ("threshold", "retracement"):
-            config["bot"]["long"]["strategy"]["trailing_martingale"][branch][f"{consumer}_log_range_1h_coefficient"] = 0.
+            config["bot"]["long"]["strategy"]["trailing_martingale"][branch][f"{consumer}_log_range_1h_slope"] = 0.
     if override_key:
         config["coin_overrides"] = {override_key: {"bot": {"long": {"strategy": {
-            "trailing_martingale": {"close": {"retracement_log_range_1h_coefficient": .25}}}}}}}
+            "trailing_martingale": {"close": {"retracement_log_range_1h_slope": .25}}}}}}}
     snapshot = _sample_snapshot()
     market = snapshot["payload"]["market"]["BTC/USDT:USDT"]
     market["entry_log_range_ema_1h"]["long"] = None
@@ -437,7 +437,7 @@ def test_legacy_snapshot_cli_never_defaults_missing_required_m1(tmp_path, monkey
     if policy == "unused":
         for branch in ("entry", "close"):
             for consumer in ("threshold", "retracement"):
-                config["bot"]["global"]["strategy"]["trailing_martingale"][branch][f"{consumer}_log_range_1m_coefficient"] = 0.
+                config["bot"]["global"]["strategy"]["trailing_martingale"][branch][f"{consumer}_log_range_1m_slope"] = 0.
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps(config))
     path = tmp_path / "legacy-snapshot.json"
@@ -533,7 +533,7 @@ def test_build_trailing_diagnostic_matches_monitor_slice():
 
 def test_trailing_diagnostic_keeps_threshold_state_when_next_close_is_grid():
     config = _sample_config()
-    config["bot"]["long"]["close_trailing_retracement_base_fraction"] = 0.0
+    config["bot"]["long"]["close_trailing_retracement_base"] = 0.0
     inputs = build_trailing_inputs_from_snapshot(
         config,
         _sample_snapshot(),
@@ -630,3 +630,110 @@ def test_trailing_diagnostics_tool_help_runs_without_import_errors():
     assert "Interactive trailing diagnostics explorer" in result.stdout
     assert "--wizard" in result.stdout
     assert "--snapshot-path" in result.stdout
+
+
+def test_trailing_diagnostics_separate_retracement_slopes_and_deferred_mode(
+    require_real_passivbot_rust_module,
+):
+    from trailing_diagnostics import (
+        build_trailing_close_diagnostic,
+        entry_trailing_limit_cap,
+    )
+
+    # Flat-series zero-base retracement with positive vol slope reports 'deferred', not 'grid_only'.
+    cap_def, mode_def = entry_trailing_limit_cap(
+        wallet_exposure_limit_ratio=0.5,
+        risk_we_excess_allowance_fraction=0.0,
+        total_wallet_exposure_limit_ratio=1.0,
+        entry_trailing_retracement_base=0.0,
+        wallet_exposure=0.1,
+        entry_retracement_log_range_1h_slope=1.0,
+        h1_log_range_ema=0.0,
+    )
+    assert (cap_def, mode_def) == (None, "deferred")
+
+    # Intentional zero-base zero-slope grid remains 'grid_only'.
+    cap_grid, mode_grid = entry_trailing_limit_cap(
+        wallet_exposure_limit_ratio=0.5,
+        risk_we_excess_allowance_fraction=0.0,
+        total_wallet_exposure_limit_ratio=1.0,
+        entry_trailing_retracement_base=0.0,
+        wallet_exposure=0.1,
+    )
+    assert (cap_grid, mode_grid) == (None, "grid_only")
+
+    # Close diagnostic uses distinct close_retracement slopes and close_threshold_exposure_ratio_slope.
+    close_diag = build_trailing_close_diagnostic({
+        "symbol": "BTC/USDT:USDT",
+        "pside": "long",
+        "balance_raw": 1000.0,
+        "current_price": 102.0,
+        "position_size": 5.0,
+        "position_price": 100.0,
+        "qty_step": 0.1,
+        "price_step": 0.01,
+        "min_qty": 0.1,
+        "min_cost": 5.0,
+        "c_mult": 1.0,
+        "close_grid_qty_fraction": 0.5,
+        "close_trailing_qty_fraction": 0.5,
+        "close_trailing_retracement_base": 0.005,
+        "close_trailing_threshold_base": 0.01,
+        "close_log_range_1h_slope": 0.5,
+        "close_log_range_1m_slope": 2.0,
+        "close_threshold_exposure_ratio_slope": -0.01,
+        "close_retracement_log_range_1h_slope": 0.1,
+        "close_retracement_log_range_1m_slope": 0.2,
+        "h1_log_range_ema": 0.02,
+        "m1_log_range_ema": 0.005,
+        "wallet_exposure_limit_ratio": 1.0,
+        "risk_we_excess_allowance_fraction": 0.0,
+        "total_wallet_exposure_limit_ratio": 1.0,
+        "risk_wel_enforcer_threshold_ratio": 1.0,
+        "max_since_open": 103.0,
+        "min_since_max": 102.0,
+        "min_since_open": 99.0,
+        "max_since_min": 102.0,
+    })
+    assert close_diag is not None
+    # threshold = 0.01 + 0.5*(-0.01) + 0.02*0.5 + 0.005*2.0 = 0.025
+    # retracement = 0.005 + max(0, 0.02*0.1 + 0.005*0.2) = 0.008 (NOT 0.025!)
+    assert close_diag["threshold_fraction"] == pytest.approx(0.025)
+    assert close_diag["retracement_fraction"] == pytest.approx(0.008)
+
+    # Flat-series deferred close reports status='deferred' instead of 'armed'.
+    deferred_close = build_trailing_close_diagnostic({
+        "symbol": "BTC/USDT:USDT",
+        "pside": "long",
+        "balance_raw": 1000.0,
+        "current_price": 101.0,
+        "position_size": 5.0,
+        "position_price": 100.0,
+        "qty_step": 0.1,
+        "price_step": 0.01,
+        "min_qty": 0.1,
+        "min_cost": 5.0,
+        "c_mult": 1.0,
+        "close_grid_qty_fraction": 0.5,
+        "close_trailing_qty_fraction": 0.5,
+        "close_trailing_retracement_base": 0.0,
+        "close_trailing_threshold_base": 0.0,
+        "close_log_range_1h_slope": 0.0,
+        "close_log_range_1m_slope": 0.0,
+        "close_retracement_log_range_1h_slope": 1.0,
+        "close_retracement_log_range_1m_slope": 0.0,
+        "h1_log_range_ema": 0.0,
+        "m1_log_range_ema": 0.0,
+        "wallet_exposure_limit_ratio": 1.0,
+        "risk_we_excess_allowance_fraction": 0.0,
+        "total_wallet_exposure_limit_ratio": 1.0,
+        "risk_wel_enforcer_threshold_ratio": 1.0,
+        "max_since_open": 101.0,
+        "min_since_max": 101.0,
+        "min_since_open": 100.0,
+        "max_since_min": 101.0,
+    })
+    assert deferred_close is not None
+    assert deferred_close["selected_mode"] == "none"
+    assert deferred_close["status"] == "deferred"
+    assert deferred_close["qty"] == 0.0

@@ -113,3 +113,74 @@ kernel void tm_entry_ema_probe(constant float* inputs, device float* output,
     compile_shader(probe).tm_entry_ema_probe(inputs, output, threads=1)
     synchronize()
     assert output.item() == pytest.approx(expected, abs=float(np.spacing(np.float32(initial))))
+
+
+@pytest.mark.parametrize("kind", ["ema_anchor", "trailing_martingale"])
+def test_additive_offsets_in_lowered_directional_and_fused_sources(kind):
+    import passivbot_rust
+    from optimization.gpu.cuda_kernel import cuda_source, _hipify
+
+    source = getattr(passivbot_rust, f"mps_{kind}_multicoin_source_py")()
+    cuda = cuda_source(source)
+    for lowered in (cuda, _hipify(cuda)):
+        for suffix in ("", "_fused"):
+            assert f'extern "C" __global__ void passivbot_{kind}_multicoin{suffix}(' in lowered
+        assert "[[" not in lowered
+        for unit in ("1h", "1m"):
+            for helper in ("update_bias_corrected_ema", "bootstrap_bias_corrected_ema"):
+                assert f"side.volatility_{unit}[c] = {helper}(" in lowered
+        if kind == "ema_anchor":
+            assert "base + fmax(0.0f, vol1h * s1h + vol1m * s1m)" in lowered
+            assert "if (long_offset.deferred)" in lowered and "if (short_offset.deferred)" in lowered
+        else:
+            assert "coin_entry_retracement_base + fmax(" in lowered
+            assert "coin_close_retracement_base + fmax(" in lowered
+            assert "coin_entry_threshold_base + fmax(" in lowered
+
+
+@pytest.mark.parametrize("kind,span,slope", [
+    ("EMA_ANCHOR", "offset_log_range_ema_span_1h_candles", "offset_log_range_1h_slope"),
+    ("TRAILING_MARTINGALE", "log_range_ema_span_1h_candles", "close_retracement_log_range_1h_slope"),
+])
+def test_zero_base_positive_hourly_slope_requires_observed_history(kind, span, slope):
+    from optimization.gpu import model
+    from optimization.gpu.ema_bootstrap import validate_hourly_bootstrap_inputs
+
+    keys = getattr(model, kind + "_MULTICOIN_PARAM_KEYS")
+    params = np.zeros((1, len(keys)))
+    pins = np.full((1, getattr(model, kind + "_COIN_OVERRIDE_COLS")), np.nan)
+    for key in (span, slope, "n_positions", "total_wallet_exposure_limit_ratio"):
+        params[:, keys.index(key)] = 1
+    kwargs = dict(coin_ranges=[[0, 19, 2]], requested_start=0, warmup_bars=1, available=20)
+    with pytest.raises(ValueError, match="unavailable hourly EMA"):
+        validate_hourly_bootstrap_inputs(params, keys, [pins], first_observed=[3], **kwargs)
+    validate_hourly_bootstrap_inputs(params, keys, [pins], first_observed=[2], **kwargs)
+
+
+def test_bias_corrected_shader_continues_hourly_bootstrap_with_retained_mass():
+    torch = pytest.importorskip("torch")
+    if not (torch.backends.mps.is_available() or torch.cuda.is_available()):
+        pytest.skip("GPU unavailable")
+    from optimization.gpu.runtime import compile_shader, gpu_device, synchronize
+
+    source = COMMON.read_text()
+    helpers = source[source.index("inline float update_bias_corrected_ema("):
+                     source.index("inline float bootstrap_market_ema(")]
+    probe = "#include <metal_stdlib>\nusing namespace metal;\n" + helpers + r"""
+kernel void probe_hourly(constant float* hours, device float* output,
+                         uint b [[thread_position_in_grid]]) {
+    float num, den;
+    bool observed;
+    output[0] = bootstrap_bias_corrected_ema(hours, hours, 3, 0, 0, 1, 3.0f, 2, 3,
+                                              num, den, observed);
+    output[1] = den;
+    output[2] = update_bias_corrected_ema(0.1f, 0.5f, num, den);
+    output[3] = den;
+}
+"""
+    device = gpu_device()
+    hours = torch.tensor([1000.0, 0.0, -1.0, 0.6], device=device)
+    output = torch.empty(4, dtype=torch.float32, device=device)
+    compile_shader(probe).probe_hourly(hours, output, threads=1)
+    synchronize()
+    assert output.tolist() == pytest.approx([0.4, 0.75, 0.2 / 0.875, 0.875], rel=2e-6)

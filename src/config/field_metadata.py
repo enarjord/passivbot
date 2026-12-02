@@ -188,36 +188,36 @@ def _bot_metadata(path):
             data["unit"] = "one-hour candles"
         if "log_range" in name and "ema_span" in name:
             data["description"] = "Floating-point EMA span for ln(candle high / candle low), using completed candles of the named horizon."
-        elif "log_range" in name and name.endswith("_coefficient"):
-            additive = path[3] == "trailing_martingale" and path[4] == "close" and name.startswith("threshold_")
-            data.update(unit="price fraction per log range" if additive else "distance multiplier per log range",
+        elif "log_range" in name and name.endswith("_slope"):
+            signed = path[4] == "close" and name.startswith("threshold_")
+            data.update(unit="price fraction per log range",
                         denominator="EMA of ln(candle high / candle low) at the named horizon",
-                        description=("Adds the log-range-scaled price fraction to the close threshold; signed coefficients retain their existing domain."
-                                     if additive else "Adds log-range sensitivity to the existing distance multiplier; its floor remains one."))
+                        description=("Adds a signed log-range term to the unclamped close threshold."
+                                     if signed else "Adds a log-range term to the distance adjustment, max(0, sum of terms)."))
         if path[3] == "trailing_martingale":
             if tuple(path[4:]) == ("entry", "reentry_qty_multiplier"):
                 data.update(unit="multiplier", denominator="absolute current position quantity",
                             description="Scales the additional re-entry quantity before initial/minimum sizing floors and exposure caps; one adds the current position quantity, before those safeguards.")
-            elif name in {"threshold_exposure_ratio_coefficient", "retracement_exposure_ratio_coefficient"}:
-                data.update(unit=("distance multiplier per exposure ratio" if path[4] == "entry" else "price fraction per exposure ratio"),
+            elif name in {"threshold_exposure_ratio_slope", "retracement_exposure_ratio_slope"}:
+                data.update(unit="price fraction per exposure ratio",
                             denominator="position wallet exposure divided by effective per-position wallet exposure limit",
-                            description=("Adds exposure-ratio sensitivity to the distance multiplier, whose floor remains one."
+                            description=("Adds an exposure term to the distance adjustment, max(0, sum of terms)."
                                          if path[4] == "entry" else
-                                         "Adds an exposure-ratio-scaled price fraction to the close threshold; this coefficient can be signed."))
+                                         "Adds a signed exposure term to the unclamped close threshold."))
             denominators = {
                 ("entry", "initial_qty_fraction"): "raw balance times effective per-position wallet exposure limit, converted at entry price",
                 ("entry", "initial_ema_distance_fraction"): "entry EMA band reference price",
-                ("entry", "threshold_base_fraction"): "position entry price",
-                ("entry", "retracement_base_fraction"): "trailing price extremum",
+                ("entry", "threshold_base"): "position entry price",
+                ("entry", "retracement_base"): "trailing price extremum",
                 ("close", "qty_fraction"): "budget-derived full-position quantity at position entry price",
-                ("close", "threshold_base_fraction"): "position entry price",
-                ("close", "retracement_base_fraction"): "trailing price extremum",
+                ("close", "threshold_base"): "position entry price",
+                ("close", "retracement_base"): "trailing price extremum",
             }
             if tuple(path[4:]) in denominators:
                 data.update(unit="fraction", denominator=denominators[tuple(path[4:])])
                 if tuple(path[4:]) == ("close", "qty_fraction"):
                     data["description"] = "Close slice uses the budget-derived full position plus any over-budget remainder, rounded and capped by the actual position; static nontrailing full-close mode retains its existing behavior."
-        elif path[3] == "ema_anchor" and name in {"base_qty_fraction", "offset_fraction"}:
+        elif path[3] == "ema_anchor" and name in {"base_qty_fraction", "offset_base"}:
             data.update(unit="fraction", denominator=(
                 "raw balance times effective per-position wallet exposure limit, converted at order price"
                 if name == "base_qty_fraction" else "EMA anchor reference price"))

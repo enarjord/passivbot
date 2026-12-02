@@ -23,23 +23,23 @@ import pytest
 
 ADAPTIVE_STRATEGY_KEYS = {
     "close_grid_qty_fraction",
-    "close_trailing_retracement_base_fraction",
+    "close_trailing_retracement_base",
     "close_trailing_qty_fraction",
-    "close_trailing_threshold_base_fraction",
-    "close_log_range_1h_coefficient",
-    "close_log_range_1m_coefficient",
+    "close_trailing_threshold_base",
+    "close_log_range_1h_slope",
+    "close_log_range_1m_slope",
     "entry_grid_reentry_qty_multiplier",
-    "entry_grid_threshold_base_fraction",
+    "entry_grid_threshold_base",
     "entry_log_range_ema_span_1h_candles",
     "entry_log_range_ema_span_minutes",
-    "entry_log_range_1h_coefficient",
-    "entry_log_range_1m_coefficient",
-    "entry_exposure_ratio_coefficient",
+    "entry_log_range_1h_slope",
+    "entry_log_range_1m_slope",
+    "entry_exposure_ratio_slope",
     "entry_initial_ema_distance_fraction",
     "entry_initial_qty_fraction",
     "entry_trailing_reentry_qty_multiplier",
-    "entry_trailing_retracement_base_fraction",
-    "entry_trailing_threshold_base_fraction",
+    "entry_trailing_retracement_base",
+    "entry_trailing_threshold_base",
     "ema_span_0_minutes",
     "ema_span_1_minutes",
 }
@@ -54,23 +54,23 @@ def _set_nested(mapping, path, value):
 
 LEGACY_STRATEGY_KEY_MAP = {
     "close_grid_qty_fraction": ("close", "qty_fraction"),
-    "close_trailing_retracement_base_fraction": ("close", "retracement_base_fraction"),
+    "close_trailing_retracement_base": ("close", "retracement_base"),
     "close_trailing_qty_fraction": ("close", "qty_fraction"),
-    "close_trailing_threshold_base_fraction": ("close", "threshold_base_fraction"),
-    "close_log_range_1h_coefficient": ("close", "threshold_log_range_1h_coefficient"),
-    "close_log_range_1m_coefficient": ("close", "threshold_log_range_1m_coefficient"),
+    "close_trailing_threshold_base": ("close", "threshold_base"),
+    "close_log_range_1h_slope": ("close", "threshold_log_range_1h_slope"),
+    "close_log_range_1m_slope": ("close", "threshold_log_range_1m_slope"),
     "entry_grid_reentry_qty_multiplier": ("entry", "reentry_qty_multiplier"),
-    "entry_grid_threshold_base_fraction": ("entry", "threshold_base_fraction"),
+    "entry_grid_threshold_base": ("entry", "threshold_base"),
     "entry_log_range_ema_span_1h_candles": ("log_range_ema_span_1h_candles",),
     "entry_log_range_ema_span_minutes": ("log_range_ema_span_minutes",),
-    "entry_log_range_1h_coefficient": ("entry", "threshold_log_range_1h_coefficient"),
-    "entry_log_range_1m_coefficient": ("entry", "threshold_log_range_1m_coefficient"),
-    "entry_exposure_ratio_coefficient": ("entry", "threshold_exposure_ratio_coefficient"),
+    "entry_log_range_1h_slope": ("entry", "threshold_log_range_1h_slope"),
+    "entry_log_range_1m_slope": ("entry", "threshold_log_range_1m_slope"),
+    "entry_exposure_ratio_slope": ("entry", "threshold_exposure_ratio_slope"),
     "entry_initial_ema_distance_fraction": ("entry", "initial_ema_distance_fraction"),
     "entry_initial_qty_fraction": ("entry", "initial_qty_fraction"),
     "entry_trailing_reentry_qty_multiplier": ("entry", "reentry_qty_multiplier"),
-    "entry_trailing_retracement_base_fraction": ("entry", "retracement_base_fraction"),
-    "entry_trailing_threshold_base_fraction": ("entry", "threshold_base_fraction"),
+    "entry_trailing_retracement_base": ("entry", "retracement_base"),
+    "entry_trailing_threshold_base": ("entry", "threshold_base"),
 }
 
 
@@ -85,24 +85,24 @@ def adaptive_strategy_params(**overrides):
             "reentry_qty_multiplier": 1.0,
             "initial_ema_distance_fraction": 0.0,
             "initial_qty_fraction": 0.1,
-            "threshold_base_fraction": 0.02,
-            "threshold_exposure_ratio_coefficient": 0.0,
-            "threshold_log_range_1h_coefficient": 0.0,
-            "threshold_log_range_1m_coefficient": 0.0,
-            "retracement_base_fraction": 0.0,
-            "retracement_exposure_ratio_coefficient": 0.0,
-            "retracement_log_range_1h_coefficient": 0.0,
-            "retracement_log_range_1m_coefficient": 0.0,
+            "threshold_base": 0.02,
+            "threshold_exposure_ratio_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
+            "threshold_log_range_1m_slope": 0.0,
+            "retracement_base": 0.0,
+            "retracement_exposure_ratio_slope": 0.0,
+            "retracement_log_range_1h_slope": 0.0,
+            "retracement_log_range_1m_slope": 0.0,
         },
         "close": {
             "qty_fraction": 1.0,
-            "threshold_base_fraction": 0.01,
-            "threshold_exposure_ratio_coefficient": 0.0,
-            "threshold_log_range_1h_coefficient": 0.0,
-            "threshold_log_range_1m_coefficient": 0.0,
-            "retracement_base_fraction": 0.0,
-            "retracement_log_range_1h_coefficient": 0.0,
-            "retracement_log_range_1m_coefficient": 0.0,
+            "threshold_base": 0.01,
+            "threshold_exposure_ratio_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
+            "threshold_log_range_1m_slope": 0.0,
+            "retracement_base": 0.0,
+            "retracement_log_range_1h_slope": 0.0,
+            "retracement_log_range_1m_slope": 0.0,
         },
     }
     for key, value in overrides.items():
@@ -132,21 +132,21 @@ def bot_params(**overrides):
     """
     base = {
         "close_grid_qty_fraction": 1.0,
-        "close_trailing_retracement_base_fraction": 0.0,
+        "close_trailing_retracement_base": 0.0,
         "close_trailing_qty_fraction": 0.0,
-        "close_trailing_threshold_base_fraction": 0.0,
+        "close_trailing_threshold_base": 0.0,
         "entry_grid_reentry_qty_multiplier": 1.0,
-        "entry_log_range_1h_coefficient": 0.0,
-        "entry_log_range_1m_coefficient": 0.0,
-        "entry_exposure_ratio_coefficient": 0.0,
-        "entry_grid_threshold_base_fraction": 0.02,
+        "entry_log_range_1h_slope": 0.0,
+        "entry_log_range_1m_slope": 0.0,
+        "entry_exposure_ratio_slope": 0.0,
+        "entry_grid_threshold_base": 0.02,
         "entry_log_range_ema_span_1h_candles": 0.0,
         "entry_log_range_ema_span_minutes": 60.0,
         "entry_initial_ema_distance_fraction": 0.0,
         "entry_initial_qty_fraction": 0.1,
         "entry_trailing_reentry_qty_multiplier": 0.0,
-        "entry_trailing_retracement_base_fraction": 0.0,
-        "entry_trailing_threshold_base_fraction": 0.0,
+        "entry_trailing_retracement_base": 0.0,
+        "entry_trailing_threshold_base": 0.0,
         "forager_log_range_ema_span_minutes": 10.0,
         "forager_volume_ema_span_minutes": 10.0,
         "ema_span_0_minutes": 10.0,
@@ -355,7 +355,7 @@ class TestOrchestratorOrderAccuracy:
                     ask=100.0,
                     long_bp={
                         "entry_initial_ema_distance_fraction": -0.01,  # Enter 1% below EMA
-                        "entry_grid_threshold_base_fraction": 0.02,  # 2% spacing
+                        "entry_grid_threshold_base": 0.02,  # 2% spacing
                         "entry_initial_qty_fraction": 0.1,  # 10% of wallet
                         "wallet_exposure_limit_ratio": 1.0,
                     },
@@ -395,7 +395,7 @@ class TestOrchestratorOrderAccuracy:
                     ask=100.0,
                     short_bp={
                         "entry_initial_ema_distance_fraction": 0.01,  # Enter 1% above EMA
-                        "entry_grid_threshold_base_fraction": 0.02,  # 2% spacing
+                        "entry_grid_threshold_base": 0.02,  # 2% spacing
                         "entry_initial_qty_fraction": 0.1,  # 10% of wallet
                         "wallet_exposure_limit_ratio": 1.0,
                     },
@@ -429,7 +429,7 @@ class TestOrchestratorOrderAccuracy:
                     long_pos_size=1.0,  # Have 1.0 long position
                     long_pos_price=100.0,  # Bought at 100
                     long_strategy=adaptive_strategy_params(
-                        close={"threshold_base_fraction": 0.01, "qty_fraction": 0.5},
+                        close={"threshold_base": 0.01, "qty_fraction": 0.5},
                     ),
                 )
             ],
@@ -552,8 +552,8 @@ class TestOrchestratorOrderAccuracy:
                     ask=100.0,
                     long_strategy=adaptive_strategy_params(
                         entry={
-                            "threshold_base_fraction": 0.02,
-                            "retracement_base_fraction": 0.01,
+                            "threshold_base": 0.02,
+                            "retracement_base": 0.01,
                             "initial_qty_fraction": 0.1,
                         },
                     ),
@@ -894,7 +894,7 @@ class TestSignedQuantitiesConvention:
                     long_pos_size=1.0,
                     long_pos_price=100.0,
                     long_strategy=adaptive_strategy_params(
-                        close={"threshold_base_fraction": 0.01, "qty_fraction": 0.5},
+                        close={"threshold_base": 0.01, "qty_fraction": 0.5},
                     ),
                 )
             ],

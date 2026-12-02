@@ -1344,6 +1344,7 @@ class CandlestickManager:
             str, Optional[Tuple[int, int, int]]
         ] = {}
         # Cache for EMA computations: per symbol -> {(metric, span, tf): (value, end_ts, computed_at_ms)}
+        self._ema_bias_state: dict[tuple[str, tuple], tuple[float, float]] = {}
         self._ema_cache: Dict[str, Dict[Tuple[str, float, str], Tuple[float, int, int]]] = {}
         self._ema_inputs: Dict[str, Dict[Tuple[str, float, str], np.ndarray]] = {}
         # Compatibility attribute retained for older monitor/tool code.  The
@@ -3658,6 +3659,10 @@ class CandlestickManager:
                 < int(changed_from_ts)
             )
         }
+        bias_state = getattr(self, "_ema_bias_state", None)
+        if bias_state is not None:
+            for key in cache.keys() - retained.keys():
+                bias_state.pop((symbol, key), None)
         inputs = self._ema_inputs.get(symbol, {})
         if retained:
             self._ema_cache[symbol] = retained
@@ -9876,8 +9881,8 @@ class CandlestickManager:
                 denominator = 1.0 + decay * denominator
         return numerator / denominator if denominator > 0.0 else float("nan")
 
-    def _ema_series(self, values: np.ndarray, span: float) -> np.ndarray:
-        """Causal series: normalize the initial two-span prefix, then advance once."""
+    def _ema_series(self, values: np.ndarray, span: float, *, bias_corrected: bool = False) -> np.ndarray:
+        """Normalize every prefix for log range, or only the bootstrap for ordinary EMAs."""
         span = float(span)
         if not math.isfinite(span) or span <= 0.0:
             raise ValueError("EMA span must be finite and greater than zero")
@@ -9890,7 +9895,11 @@ class CandlestickManager:
         for i, value in enumerate(values):
             value = float(value)
             if math.isfinite(value):
-                if i < count or not math.isfinite(previous):
+                if bias_corrected:
+                    numerator = alpha * value + decay * numerator
+                    denominator = alpha + decay * denominator
+                    previous = numerator / denominator
+                elif i < count or not math.isfinite(previous):
                     numerator = value + decay * numerator
                     denominator = 1.0 + decay * denominator
                     previous = numerator / denominator
@@ -9913,7 +9922,14 @@ class CandlestickManager:
                 arr = arr[offset:]
                 if values is not None:
                     values = np.asarray(values)[offset:]
-        series = self._ema_metric_series(str(key[0]).split(":")[0], arr) if values is None else values
+        metric = str(key[0]).split(":")[0]
+        series = self._ema_metric_series(metric, arr) if values is None else values
+        bias_corrected = metric == "log_range"
+        bias_state = self.__dict__.setdefault("_ema_bias_state", {}) if bias_corrected else None
+        state = bias_state.get((symbol, key)) if bias_state is not None else None
+        samples = np.asarray(series)[-max(1, math.ceil(2 * span)):]
+        alpha = min(1.0, 2.0 / (float(span) + 1.0))
+        numerator = denominator = 0.0
         value = None
         if previous is not None and source is not None and arr.size and source.size:
             old_value, old_end, _computed = previous
@@ -9930,12 +9946,24 @@ class CandlestickManager:
                               (int(suffix_ts[0]) == old_end + period_ms
                                and np.all(np.diff(suffix_ts) == period_ms)))
                 if unchanged and contiguous:
-                    value = float(old_value)
-                    alpha = min(1.0, 2.0 / (float(span) + 1.0))
-                    for sample in np.asarray(series)[suffix_mask]:
-                        if math.isfinite(float(sample)):
-                            value = (1.0 - alpha) * value + alpha * float(sample)
-        if value is None:
+                    if bias_corrected:
+                        if state is not None:
+                            numerator, denominator = state
+                            samples = np.asarray(series)[suffix_mask]
+                    else:
+                        value = float(old_value)
+                        for sample in np.asarray(series)[suffix_mask]:
+                            if math.isfinite(float(sample)):
+                                value = (1.0 - alpha) * value + alpha * float(sample)
+        if bias_corrected:
+            for sample in samples:
+                if math.isfinite(float(sample)):
+                    numerator = alpha * float(sample) + (1.0 - alpha) * numerator
+                    denominator = alpha + (1.0 - alpha) * denominator
+            value = numerator / denominator if denominator else float("nan")
+            if commit and math.isfinite(value):
+                self._ema_bias_state[symbol, key] = numerator, denominator
+        elif value is None:
             value = float(self._ema(np.asarray(series, dtype=np.float64), span))
         if commit and math.isfinite(value):
             cache[key] = (value, int(end_ts), int(now))
@@ -9982,7 +10010,7 @@ class CandlestickManager:
                 )
                 / 3.0
             )
-        if metric_key == "log_range":
+        if metric_key in ("log_range", "forager_log_range"):
             return np.log(
                 np.maximum(np.asarray(arr["h"], dtype=np.float64), 1e-12)
                 / np.maximum(np.asarray(arr["l"], dtype=np.float64), 1e-12)
@@ -11425,6 +11453,33 @@ class CandlestickManager:
             ),
         )
 
+    async def get_latest_ema_forager_log_range(
+        self,
+        symbol: str,
+        span: float,
+        max_age_ms: Optional[int] = None,
+        *,
+        timeframe: Optional[str] = None,
+        tf: Optional[str] = None,
+        allow_remote_fetch: bool = True,
+        allow_provisional_internal_gaps: Optional[bool] = None,
+    ) -> float:
+        """Forager log-range EMA uses ordinary normalized-bootstrap-then-scalar recurrence."""
+        return await self._get_latest_ema_generic(
+            symbol,
+            span,
+            max_age_ms,
+            timeframe,
+            tf=tf,
+            allow_remote_fetch=allow_remote_fetch,
+            allow_provisional_internal_gaps=allow_provisional_internal_gaps,
+            metric_key="forager_log_range",
+            series_fn=lambda a: np.log(
+                np.maximum(np.asarray(a["h"], dtype=np.float64), 1e-12)
+                / np.maximum(np.asarray(a["l"], dtype=np.float64), 1e-12)
+            ),
+        )
+
     # ----- EMA series helpers -----
 
     async def get_ema_close_series(
@@ -11494,10 +11549,8 @@ class CandlestickManager:
         )
         if arr.size == 0:
             return np.empty((0,), dtype=EMA_SERIES_DTYPE)
-        highs = np.asarray(arr["h"], dtype=np.float64)
-        lows = np.asarray(arr["l"], dtype=np.float64)
-        log_ranges = np.log(np.maximum(highs, 1e-12) / np.maximum(lows, 1e-12))
-        ema_vals = self._ema_series(log_ranges, span)
+        log_ranges = self._ema_metric_series("log_range", arr)
+        ema_vals = self._ema_series(log_ranges, span, bias_corrected=True)
         n = ema_vals.shape[0]
         out = np.empty((n,), dtype=EMA_SERIES_DTYPE)
         out["ts"] = np.asarray(arr["ts"], dtype=np.int64)

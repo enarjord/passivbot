@@ -42,14 +42,15 @@ def wide_tm_inputs():
         strategy = params["strategy"]["trailing_martingale"]
         strategy["entry"].update(
             ema_gate_mode="disabled", initial_qty_fraction=0.8,
-            threshold_base_fraction=10.0, threshold_log_range_1h_coefficient=0.0,
-            retracement_log_range_1h_coefficient=0.0,
+            threshold_base=10.0, threshold_log_range_1h_slope=0.0,
+            retracement_log_range_1h_slope=0.0,
         )
         strategy["close"].update(
-            qty_fraction=0.15, threshold_base_fraction=0.06,
-            threshold_exposure_ratio_coefficient=0.015,
-            threshold_log_range_1h_coefficient=0.0,
-            retracement_base_fraction=0.0, retracement_log_range_1h_coefficient=0.0,
+            qty_fraction=0.15, threshold_base=0.06,
+            threshold_exposure_ratio_slope=0.015,
+            threshold_log_range_1h_slope=0.0,
+            retracement_base=0.0, retracement_log_range_1h_slope=0.0,
+            retracement_log_range_1m_slope=0.0,
         )
     config = prepare_config(config, verbose=False, target="canonical", runtime=None)
     config["backtest"]["coins"] = coins

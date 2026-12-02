@@ -315,3 +315,17 @@ def released_v8_example_metrics(name):
 
 
 RELEASED_V8_EXAMPLE_NAMES = tuple(_RELEASED_V8_EXAMPLE_METRICS)
+
+
+def converted_distance_value_and_bounds(source, kind, path, value):
+    """Reference products for a fixed coefficient under a searched released base."""
+    if not path[-1].endswith("_slope") or (path[0] == "close" and path[-1].startswith("threshold")):
+        return value, [value, value]
+    values = source["bot"]["long"]["strategy"][kind]
+    bounds = source["optimize"]["bounds"]["long"]["strategy"][kind]
+    if kind == "ema_anchor":
+        base = "offset"
+    else:
+        values, bounds = values[path[0]], bounds[path[0]]
+        base = path[-1].split("_")[0] + "_base_pct"
+    return values[base] * value, sorted(limit * value for limit in bounds[base][:2])

@@ -8,14 +8,14 @@ from typing import Sequence
 from backtest_universe import backtest_side_enabled
 from config.bot import normalize_forager_score_weights
 from config.optimize_bounds import flatten_optimize_bounds
-from config.param_paths import require_existing_config_path, resolve_dotted_config_path, resolve_optimizer_key_path
+from config.param_paths import require_existing_config_path, resolve_dotted_config_path
 from config.shared_bot import FLAT_BOT_KEY_TO_GROUP_PATH, canonicalize_shared_bot_side, get_grouped_path
 from optimizer_overrides import (
     optimizer_overrides,
     materialize_coupled_scenario_spans,
     optimizer_numeric_group_source_side,
 )
-from optimization.bounds import Bound, enforce_bounds
+from optimization.bounds import Bound
 from optimization.config_adapter import (
     extract_bounds_tuple_list_from_config,
     get_optimization_key_paths,
@@ -292,99 +292,18 @@ def _try_get_path(config: dict, path: Sequence[str]):
     return target
 
 
-def _canonical_dead_value(flat_bounds: dict, bound_key: str, canonical_value: float):
-    raw_bound = flat_bounds.get(bound_key)
-    if raw_bound is None:
-        return canonical_value
-    bound = Bound.from_config(bound_key, raw_bound)
-    return enforce_bounds([canonical_value], [bound], sig_digits=None)[0]
-
-
 def optimizer_dead_param_values(
     config: dict,
     *,
     globally_dead_only: bool = False,
 ) -> dict[str, float]:
-    """Return exact canonical values for optimizer genes made semantically dead."""
-
-    portfolio_cfg = config.get("bot", {}).get("portfolio", {})
-    strategy_kind = (
-        str(portfolio_cfg.get("strategy_kind") or "trailing_martingale").strip().lower()
-    )
-    if strategy_kind != "trailing_martingale":
-        return {}
-    flat_bounds = flatten_optimize_bounds(
-        config.get("optimize", {}).get("bounds", {}),
-        strategy_kind=strategy_kind,
-    )
-    result: dict[str, float] = {}
-    fixed_paths = set()
-    if globally_dead_only:
-        for dotted_path in (
-            config.get("optimize", {}).get("fixed_runtime_overrides", {}) or {}
-        ):
-            fixed_paths.add(tuple(require_existing_config_path(config, dotted_path)))
-    for pside in ("long", "short"):
-        close_root = ("bot", pside, "strategy", strategy_kind, "close")
-        retracement_base_path = (*close_root, "retracement_base_fraction")
-        try:
-            retracement_base = float(_try_get_path(config, retracement_base_path))
-        except (TypeError, ValueError):
-            continue
-        if retracement_base > 0.0:
-            continue
-        raw_base_bound = flat_bounds.get(f"{pside}_close_retracement_base_fraction")
-        base_bound = (
-            None
-            if raw_base_bound is None
-            else Bound.from_config(
-                f"{pside}_close_retracement_base_fraction", raw_base_bound
-            )
-        )
-        if (
-            globally_dead_only
-            and tuple(retracement_base_path) not in fixed_paths
-            and (base_bound is None or base_bound.high > 0.0)
-        ):
-            continue
-        canonical_base = _canonical_dead_value(
-            flat_bounds,
-            f"{pside}_close_retracement_base_fraction",
-            0.0,
-        )
-        if float(canonical_base) > 0.0:
-            # A fixed runtime override may intentionally disable retracement
-            # outside a positive-only search bound. The exact effective value,
-            # not the inactive gene bound, owns that case.
-            canonical_base = retracement_base
-        result[f"{pside}_close_retracement_base_fraction"] = float(canonical_base)
-        for field in (
-            "retracement_log_range_1h_coefficient",
-            "retracement_log_range_1m_coefficient",
-        ):
-            bound_key = f"{pside}_close_{field}"
-            path = resolve_optimizer_key_path(config, bound_key)
-            if path is None or _try_get_path(config, path) is None:
-                continue
-            result[bound_key] = float(
-                _canonical_dead_value(flat_bounds, bound_key, 0.0)
-            )
-    return result
+    """Additive retracement slopes are independent of the base, including at zero."""
+    return {}
 
 
 def canonicalize_dead_optimizer_params(config: dict) -> None:
-    from config.bot_inheritance import apply_bot_config_patch, get_bot_policy
-    changes = {}
-    for bound_key, value in optimizer_dead_param_values(config).items():
-        # These are derived effective-side values, not authoring gene writes.
-        path = resolve_optimizer_key_path(config, bound_key)
-        if path is not None:
-            changes[".".join(path)] = value
-    if get_bot_policy(config) is not None:
-        apply_bot_config_patch(config, changes, channel="derived")
-    else:
-        for selector, value in changes.items():
-            _set_path(config, selector.split("."), value)
+    """Kept for callers that previously canonicalized base-dependent genes."""
+    return None
 
 
 def _finalize_optimizer_vector_config(config: dict, overrides_list=None, *, fixed_paths=()) -> dict:
@@ -464,7 +383,6 @@ def _finalize_optimizer_vector_config(config: dict, overrides_list=None, *, fixe
     if normalization_policy is not None:
         normalized = with_normalized_bot_values(normalization_policy, config["bot"])
         install_bot_policy(config, normalized, effective_bot=config["bot"])
-    canonicalize_dead_optimizer_params(config)
     materialize_coupled_scenario_spans(config)
     from config.hsl import normalize_hsl
     from config.schema import get_expanded_config_prototype

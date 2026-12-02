@@ -5,7 +5,7 @@ import json
 
 import passivbot_rust as pbr
 import pytest
-from released_v8_fixtures import without_metric_selection
+from released_v8_fixtures import converted_distance_value_and_bounds, without_metric_selection
 
 from config import get_template_config, prepare_config
 from config.authoring import compact_config, resolved_config
@@ -23,11 +23,11 @@ FIELDS = [
     ("trailing_martingale", ("entry", "double_down_factor"),
      ("entry", "reentry_qty_multiplier"), "entry_reentry_qty_multiplier", 1.375),
     ("trailing_martingale", ("entry", "threshold_we_weight"),
-     ("entry", "threshold_exposure_ratio_coefficient"), "entry_threshold_exposure_ratio_coefficient", 2.125),
+     ("entry", "threshold_exposure_ratio_slope"), "entry_threshold_exposure_ratio_slope", 2.125),
     ("trailing_martingale", ("entry", "retracement_we_weight"),
-     ("entry", "retracement_exposure_ratio_coefficient"), "entry_retracement_exposure_ratio_coefficient", 0.375),
+     ("entry", "retracement_exposure_ratio_slope"), "entry_retracement_exposure_ratio_slope", 0.375),
     ("trailing_martingale", ("close", "threshold_we_weight"),
-     ("close", "threshold_exposure_ratio_coefficient"), "close_threshold_exposure_ratio_coefficient", -0.0125),
+     ("close", "threshold_exposure_ratio_slope"), "close_threshold_exposure_ratio_slope", -0.0125),
     ("ema_anchor", ("entry_double_down_factor",),
      ("entry_qty_exposure_coefficient",), "entry_qty_exposure_coefficient", 0.625),
     ("ema_anchor", ("offset_psize_weight",),
@@ -125,12 +125,14 @@ def test_v8_strategy_quantities_keep_sources_bounds_files_and_final_targets(tmp_
     assert config == original and file.read_bytes() == original_file
     flat = flatten_optimize_bounds(converted.config["optimize"]["bounds"], strategy_kind=kind)
     for index, (_, old, new, native_id, value) in enumerate(fields):
-        assert at(converted.config, ("bot", "long", "strategy", kind, *new)) == value
-        assert at(converted.config, ("coin_overrides", "BTC", "bot", "long", "strategy", kind, *new)) == value * (0.75 if index == 0 else 0.5)
-        assert flat[f"long_{native_id}"] == [value, value]
+        expected, interval = converted_distance_value_and_bounds(config, kind, new, value)
+        assert at(converted.config, ("bot", "long", "strategy", kind, *new)) == expected
+        assert at(converted.config, ("coin_overrides", "BTC", "bot", "long", "strategy", kind, *new)) == expected * (0.75 if index == 0 else 0.5)
+        assert flat[f"long_{native_id}"] == interval
         target = ".".join(("bot", "long", "strategy", kind, *new))
         assert target in converted.config["optimize"]["fixed_params"]
-        assert any(isinstance(row["new"], dict) and target in row["new"]
+        assert any((row["path"] == target and row["new"] == expected)
+                   or (isinstance(row["new"], dict) and target in row["new"])
                    for row in converted.changes)
     file.unlink()
     prepare_config(converted.config, verbose=False)

@@ -209,8 +209,24 @@ def test_all_released_flat_strategy_bounds_precede_missing_unstuck_inference(kin
     converted = migrate(config, memory_span_minutes=123.5)
     assert config == original
     bounds = converted.config["optimize"]["bounds"]
+    original_bounds = dict(expected.values())
     for old_id, (path, value) in expected.items():
-        assert _at(bounds, path) == value
+        name = path[-1]
+        final_path, interval = path, value
+        if name == "offset_fraction":
+            final_path = (*path[:-1], "offset_base")
+        elif name.endswith("_base_fraction"):
+            final_path = (*path[:-1], name.removesuffix("_fraction"))
+        elif name.endswith(("log_range_1m_coefficient", "log_range_1h_coefficient", "exposure_ratio_coefficient")):
+            final_path = (*path[:-1], name.removesuffix("_coefficient") + "_slope")
+            if not (path[-2] == "close" and name.startswith("threshold")):
+                base = "offset_fraction" if kind == "ema_anchor" else name.split("_")[0] + "_base_fraction"
+                low, high = original_bounds[(*path[:-1], base)][:2]
+                products = [b * c for b in (low, high) for c in value[:2]]
+                interval = [min(products), max(products)]
+                if low == high and low > 0 and len(value) == 3 and interval[0] != interval[1]:
+                    interval.append(low * value[2])
+        assert _at(bounds, final_path) == interval
         target = ".".join(("optimize", "bounds", *path))
         assert any(
             change["path"] == f"optimize.bounds.{old_id}"

@@ -35,6 +35,19 @@ PUBLIC_PAIRS = [(old, tuple(released_risk_path(".".join(new)).split("."))) for o
                 and new[-1] != "close_fraction" and new[:3] != ("bot", "portfolio", "loss_gate")]
 
 
+# All five additive distance bases use *_base so even a base-only pre-change
+# v9 config can be recognized during normal loading.
+def additive_path(path):
+    if path[-1] == "offset_fraction":
+        return (*path[:-1], "offset_base")
+    if path[-1].endswith("_base_fraction"):
+        return (*path[:-1], path[-1].removesuffix("_fraction"))
+    return path
+
+
+PUBLIC_PAIRS = [(old, additive_path(new)) for old, new in PUBLIC_PAIRS]
+
+
 @pytest.mark.parametrize("old,new", PUBLIC_PAIRS, ids=lambda path: ".".join(path))
 def test_old_development_spellings_are_not_normal_loader_aliases(old, new):
     source = get_expanded_config_prototype()
@@ -51,14 +64,17 @@ def test_nondefault_fraction_bounds_keep_stable_native_optimizer_ids(kind):
     config = get_template_config()
     config["bot"]["portfolio"]["strategy_kind"] = kind
     keys = ["long_unstuck_loss_allowance_fraction", "long_unstuck_ema_distance_fraction", "long_risk_we_excess_allowance_fraction"]
-    keys += (["long_entry_initial_qty_fraction", "long_entry_initial_ema_distance_fraction", "long_close_qty_fraction"]
-             if kind == "trailing_martingale" else ["long_base_qty_fraction", "long_offset_fraction"])
+    keys += (["long_entry_initial_qty_fraction", "long_entry_initial_ema_distance_fraction", "long_close_qty_fraction",
+              "long_entry_threshold_base", "long_entry_retracement_base",
+              "long_close_threshold_base", "long_close_retracement_base"]
+             if kind == "trailing_martingale" else ["long_base_qty_fraction", "long_offset_base"])
     bounds = {}
     for index, key in enumerate(keys):
         value = 0.012345678901234567 + index / 1000
         set_flat_optimize_bound(bounds, kind, key, [value, value])
         path = resolve_optimizer_key_path(config, key)
-        assert path is not None and path[-1].endswith("fraction")
+        assert path is not None
+        assert path[-1].endswith("_base" if key.endswith("_base") else "_fraction")
         assign(config, path, value)
     flat = flatten_optimize_bounds(bounds, strategy_kind=kind)
     assert set(flat) == set(keys)
@@ -174,14 +190,15 @@ def test_preflight_hysteresis_reports_the_authored_fraction_and_canonical_path()
 
 
 @pytest.mark.parametrize("stem", ["entry-threshold", "entry-retracement", "close-threshold", "close-retracement"])
-def test_trailing_cli_uses_fraction_flags_at_the_native_calculation_boundary(stem):
+def test_trailing_cli_uses_base_flags_at_the_native_calculation_boundary(stem):
     from tools.trailing_inspect import build_parser
 
     parser = build_parser()
-    args = parser.parse_args([f"--{stem}-base-fraction", "0.0123456789"])
-    assert getattr(args, stem.replace("-", "_") + "_base_fraction") == 0.0123456789
-    with pytest.raises(SystemExit):
-        parser.parse_args([f"--{stem}-base-pct", "0.0123456789"])
+    args = parser.parse_args([f"--{stem}-base", "0.0123456789"])
+    assert getattr(args, stem.replace("-", "_") + "_base") == 0.0123456789
+    for retired in ("pct", "fraction"):
+        with pytest.raises(SystemExit):
+            parser.parse_args([f"--{stem}-base-{retired}", "0.0123456789"])
 
 
 @pytest.mark.parametrize("kind", ["trailing_martingale", "ema_anchor"])

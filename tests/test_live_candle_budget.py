@@ -1117,12 +1117,12 @@ async def test_orchestrator_ema_bundle_tracks_missing_required_forager_ema_by_si
                 "entry": {
                     "ema_span_0_minutes": 10.0,
                     "ema_span_1_minutes": 20.0,
-                    "threshold_log_range_1m_coefficient": 0.0,
-                    "retracement_log_range_1m_coefficient": 0.0,
+                    "threshold_log_range_1m_slope": 0.0,
+                    "retracement_log_range_1m_slope": 0.0,
                 },
                 "close": {
-                    "threshold_log_range_1m_coefficient": 0.0,
-                    "retracement_log_range_1m_coefficient": 0.0,
+                    "threshold_log_range_1m_slope": 0.0,
+                    "retracement_log_range_1m_slope": 0.0,
                 },
             }
 
@@ -1265,16 +1265,16 @@ async def test_orchestrator_ema_bundle_marks_flat_forager_candidate_required_m1_
                 "entry": {
                     "ema_span_0_minutes": 10.0,
                     "ema_span_1_minutes": 20.0,
-                    "threshold_log_range_1m_coefficient": 1.0,
-                    "retracement_log_range_1m_coefficient": 0.0,
-                    "threshold_log_range_1h_coefficient": 0.0,
-                    "retracement_log_range_1h_coefficient": 0.0,
+                    "threshold_log_range_1m_slope": 1.0,
+                    "retracement_log_range_1m_slope": 0.0,
+                    "threshold_log_range_1h_slope": 0.0,
+                    "retracement_log_range_1h_slope": 0.0,
                 },
                 "close": {
-                    "threshold_log_range_1m_coefficient": 0.0,
-                    "retracement_log_range_1m_coefficient": 0.0,
-                    "threshold_log_range_1h_coefficient": 0.0,
-                    "retracement_log_range_1h_coefficient": 0.0,
+                    "threshold_log_range_1m_slope": 0.0,
+                    "retracement_log_range_1m_slope": 0.0,
+                    "threshold_log_range_1h_slope": 0.0,
+                    "retracement_log_range_1h_slope": 0.0,
                 },
             }
 
@@ -1475,16 +1475,16 @@ async def test_orchestrator_ema_bundle_projection_context_summary_is_debug(
                 "entry": {
                     "ema_span_0_minutes": 10.0,
                     "ema_span_1_minutes": 20.0,
-                    "threshold_log_range_1m_coefficient": 1.0,
-                    "retracement_log_range_1m_coefficient": 0.0,
-                    "threshold_log_range_1h_coefficient": 0.0,
-                    "retracement_log_range_1h_coefficient": 0.0,
+                    "threshold_log_range_1m_slope": 1.0,
+                    "retracement_log_range_1m_slope": 0.0,
+                    "threshold_log_range_1h_slope": 0.0,
+                    "retracement_log_range_1h_slope": 0.0,
                 },
                 "close": {
-                    "threshold_log_range_1m_coefficient": 0.0,
-                    "retracement_log_range_1m_coefficient": 0.0,
-                    "threshold_log_range_1h_coefficient": 0.0,
-                    "retracement_log_range_1h_coefficient": 0.0,
+                    "threshold_log_range_1m_slope": 0.0,
+                    "retracement_log_range_1m_slope": 0.0,
+                    "threshold_log_range_1h_slope": 0.0,
+                    "retracement_log_range_1h_slope": 0.0,
                 },
             }
 
@@ -1801,6 +1801,8 @@ async def test_orchestrator_ema_bundle_carries_cached_forager_qv_log_range(
                     out["qv"] = 321.0
                 if "log_range" in spans_by_metric:
                     out["log_range"] = 0.006
+                if "forager_log_range" in spans_by_metric:
+                    out["forager_log_range"] = 0.006
             return out
 
         async def get_projected_open_tail_ema_metrics(
@@ -3126,7 +3128,7 @@ async def test_forager_candidate_refresh_warms_required_native_h1_surface(monkey
         def bp(self, _pside, key, _symbol):
             if key == "log_range_ema_span_1h_candles":
                 return 784.0
-            if key == "entry_log_range_1h_coefficient":
+            if key == "entry_log_range_1h_slope":
                 return 1.0
             if key in {
                 "ema_span_0_minutes",
@@ -3774,7 +3776,7 @@ async def test_forager_candidate_staleness_counts_only_refreshable_surfaces(monk
             return 1 if pside == "long" else 0
 
         def bp(self, _pside, key, _symbol):
-            if key in {"log_range_ema_span_1h_candles", "entry_log_range_1h_coefficient"}:
+            if key in {"log_range_ema_span_1h_candles", "entry_log_range_1h_slope"}:
                 return 10.0 if key == "log_range_ema_span_1h_candles" else 1.0
             return 0.0
 
@@ -3855,7 +3857,7 @@ async def test_forager_candidate_refresh_prioritizes_cold_1m_before_1h(monkeypat
         def bp(self, _pside, key, _symbol):
             if key == "log_range_ema_span_1h_candles":
                 return 784.0
-            if key == "entry_log_range_1h_coefficient":
+            if key == "entry_log_range_1h_slope":
                 return 1.0
             if key in {"forager_volume_ema_span_minutes", "forager_log_range_ema_span_minutes"}:
                 return 10.0
@@ -3951,7 +3953,7 @@ async def test_forager_candidate_refresh_interleaves_h1_health_scans(monkeypatch
         def bp(self, _pside, key, _symbol):
             if key == "log_range_ema_span_1h_candles":
                 return 10.0
-            if key == "entry_log_range_1h_coefficient":
+            if key == "entry_log_range_1h_slope":
                 return 1.0
             if key in {"forager_volume_ema_span_minutes", "forager_log_range_ema_span_minutes"}:
                 return 10.0
@@ -4078,7 +4080,7 @@ async def test_forager_candidate_refresh_backs_off_native_h1_leading_gap(monkeyp
         def bp(self, _pside, key, _symbol):
             if key == "log_range_ema_span_1h_candles":
                 return self.h1_required
-            if key == "entry_log_range_1h_coefficient":
+            if key == "entry_log_range_1h_slope":
                 return 1.0
             if key in {"forager_volume_ema_span_minutes", "forager_log_range_ema_span_minutes"}:
                 return 10.0
@@ -4207,7 +4209,7 @@ async def test_forager_candidate_refresh_does_not_back_off_empty_h1_result(monke
         def bp(self, _pside, key, _symbol):
             if key == "log_range_ema_span_1h_candles":
                 return 10.0
-            if key == "entry_log_range_1h_coefficient":
+            if key == "entry_log_range_1h_slope":
                 return 1.0
             if key in {
                 "forager_volume_ema_span_minutes",

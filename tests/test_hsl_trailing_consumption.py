@@ -191,8 +191,8 @@ async def test_final_cache_only_missing_reset_candle_rejects_old_bundle(tmp_path
     # consuming branch regardless of retained numbers in Python's container.
     assert not getattr(pbr, "__is_stub__", False)
     strategy = adaptive_strategy_params(
-        entry={"retracement_base_fraction": .01},
-        close={"retracement_base_fraction": .01},
+        entry={"retracement_base": .01},
+        close={"retracement_base": .01},
     )
     native_symbol = make_symbol(
         0, bid=110.0, ask=110.0, long_pos_size=1.0, long_pos_price=100.0,

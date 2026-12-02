@@ -53,7 +53,7 @@ def test_prepared_inline_validation_matches_full_coin_validation(monkeypatch):
             "entry_cooldown": {"base_duration_minutes": 12.5},
         }}},
         "ETH": {"bot": {"short": {
-            "strategy": {"trailing_martingale": {"close": {"threshold_base_fraction": 0.045}}},
+            "strategy": {"trailing_martingale": {"close": {"threshold_base": 0.045}}},
         }}},
         "SOL": {"bot": {"long": {"entry_cooldown": {"min_duration_minutes": 5}}}},
     }
@@ -102,7 +102,7 @@ def test_override_path_resolves_relative_to_base_config(tmp_path):
                     "strategy": {
                         "trailing_martingale": {
                             "entry": {
-                                "threshold_base_fraction": 0.77,
+                                "threshold_base": 0.77,
                             },
                         },
                     },
@@ -114,7 +114,7 @@ def test_override_path_resolves_relative_to_base_config(tmp_path):
     override_cfg = get_expanded_config_prototype()
     override_cfg["live"]["account"]["user"] = "tester"
     override_cfg["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_base_fraction"
+        "threshold_base"
     ] = 0.99
     overrides_dir = tmp_path / "overrides"
     overrides_dir.mkdir()
@@ -130,11 +130,11 @@ def test_override_path_resolves_relative_to_base_config(tmp_path):
     xrp_ov = parsed["coin_overrides"]["XRP"]
     # allowed field from file
     assert xrp_ov["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_base_fraction"
+        "threshold_base"
     ] == pytest.approx(0.99)
     # inline override merged on top
     assert xrp_ov["bot"]["short"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_base_fraction"
+        "threshold_base"
     ] == pytest.approx(0.77)
     # Ordinary full-config fields are validated then excluded from the patch.
     assert set(xrp_ov) == {"bot", "live"}

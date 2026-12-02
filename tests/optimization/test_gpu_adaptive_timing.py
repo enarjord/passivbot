@@ -147,11 +147,11 @@ def test_gpu_adaptive_cooldown_changes_fills_with_exact_parity(
             base_qty_fraction=0.1,
             ema_span_0_minutes=2,
             ema_span_1_minutes=3,
-            offset_fraction=0.01,
+            offset_base=0.01,
             inventory_offset_exposure_coefficient=0,
             entry_qty_exposure_coefficient=0.1,
-            offset_log_range_1h_coefficient=0,
-            offset_log_range_1m_coefficient=0,
+            offset_log_range_1h_slope=0,
+            offset_log_range_1m_slope=0,
         )
     count = 301
     t = np.arange(count)
@@ -216,7 +216,7 @@ def test_rms_directionality_ranking_selects_bouncy_coin(strategy, side):
         if strategy == "ema_anchor":
             bot["strategy"]["ema_anchor"].update(
                 base_qty_fraction=0.1,
-                offset_fraction=0,
+                offset_base=0,
                 ema_span_0_minutes=2,
                 ema_span_1_minutes=3,
                 entry_qty_exposure_coefficient=0,
@@ -501,7 +501,7 @@ def test_ranking_excludes_only_warming_coins(strategy, side, chunked, touch_bar,
         )
         if strategy == "ema_anchor":
             bot["strategy"][strategy].update(
-                base_qty_fraction=0.1, offset_fraction=0.05, ema_span_0_minutes=2, ema_span_1_minutes=3,
+                base_qty_fraction=0.1, offset_base=0.05, ema_span_0_minutes=2, ema_span_1_minutes=3,
                 entry_qty_exposure_coefficient=0,
             )
         else:
@@ -617,8 +617,8 @@ def test_constant_coin_cooldown_accepts_aggregated_candles_with_exact_parity(str
     candles[:, :, 0] = candles[:, :, 2] * 1.001
     candles[:, :, 1] = candles[:, :, 2] * 0.999
     cfg["bot"][side]["strategy"]["ema_anchor"].update(
-        ema_span_0_minutes=2, ema_span_1_minutes=3, offset_fraction=0.01, inventory_offset_exposure_coefficient=0,
-        offset_log_range_1h_coefficient=0, offset_log_range_1m_coefficient=0,
+        ema_span_0_minutes=2, ema_span_1_minutes=3, offset_base=0.01, inventory_offset_exposure_coefficient=0,
+        offset_log_range_1h_slope=0, offset_log_range_1m_slope=0,
     )
     cfg["coin_overrides"] = {coin: {"bot": {side: {"entry_cooldown": {
         "min_duration_minutes": 10.0, "max_duration_minutes": 10.0,

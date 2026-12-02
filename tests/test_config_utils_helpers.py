@@ -523,7 +523,7 @@ def test_apply_non_live_adjustments_sorts_and_filters():
         "limits"
     ] = "--lower_bound_drawdown_max_fraction_strategy_equity 0.3 --penalize_if_lower_than_gross_turnover_ratio_per_day 0.1"
     config["optimize"]["bounds"]["long"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_base_fraction"
+        "threshold_base"
     ] = [0.1, 0.05]
 
     _apply_non_live_adjustments(config, verbose=False)
@@ -548,7 +548,7 @@ def test_apply_non_live_adjustments_sorts_and_filters():
     assert gain_limit["penalize_if"] == "less_than"
     assert gain_limit["value"] == pytest.approx(0.1)
     assert _bound(
-        config, "long", "strategy", "trailing_martingale", "entry", "threshold_base_fraction"
+        config, "long", "strategy", "trailing_martingale", "entry", "threshold_base"
     ) == [0.05, 0.1]
     assert config['bot']["short"]['universe']['approved_coins'] == ["btc", "eth"]
 
@@ -558,7 +558,7 @@ def test_apply_non_live_adjustments_supports_explicit_coins_file():
     set_side_universe_sources(config, 'approved_coins', "configs/approved_coins.json")
     set_side_universe_sources(config, 'ignored_coins', {"long": [], "short": []})
     config["optimize"]["bounds"]["long"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_base_fraction"
+        "threshold_base"
     ] = [0.1, 0.2]
     config["backtest"]["end_date"] = "2023-01-01"
     _apply_non_live_adjustments(config, verbose=False)
@@ -1460,21 +1460,21 @@ def test_update_config_with_args_adds_missing_sparse_leaf_override():
     source_config, base_config_path, raw_snapshot = load_input_config(
         "configs/examples/default_trailing_martingale_long.json", log_info=False
     )
-    assert "threshold_exposure_ratio_coefficient" not in (
+    assert "threshold_exposure_ratio_slope" not in (
         source_config["bot"]["long"].get("strategy", {})
         .get("trailing_martingale", {}).get("close", {})
     )
 
     args = SimpleNamespace()
     vars(args)[
-        "bot.long.strategy.trailing_martingale.close.threshold_exposure_ratio_coefficient"
+        "bot.long.strategy.trailing_martingale.close.threshold_exposure_ratio_slope"
     ] = -0.012
 
     update_config_with_args(source_config, args, verbose=False)
 
     assert (
         source_config["bot"]["long"]["strategy"]["trailing_martingale"]["close"][
-            "threshold_exposure_ratio_coefficient"
+            "threshold_exposure_ratio_slope"
         ]
         == -0.012
     )
@@ -1483,7 +1483,7 @@ def test_update_config_with_args_adds_missing_sparse_leaf_override():
     diff = entry["details"]["diffs"][0]
     assert (
         diff["path"]
-        == "bot.long.strategy.trailing_martingale.close.threshold_exposure_ratio_coefficient"
+        == "bot.long.strategy.trailing_martingale.close.threshold_exposure_ratio_slope"
     )
     assert diff["old"] is None
     assert diff["new"] == -0.012
@@ -1496,7 +1496,7 @@ def test_update_config_with_args_adds_missing_sparse_leaf_override():
     )
     assert (
         prepared["bot"]["long"]["strategy"]["trailing_martingale"]["close"][
-            "threshold_exposure_ratio_coefficient"
+            "threshold_exposure_ratio_slope"
         ]
         == -0.012
     )
@@ -1508,7 +1508,7 @@ def test_prepare_config_preserves_sparse_leaf_cli_override():
     )
     args = SimpleNamespace()
     vars(args)[
-        "bot.long.strategy.trailing_martingale.entry.threshold_log_range_1h_coefficient"
+        "bot.long.strategy.trailing_martingale.entry.threshold_log_range_1h_slope"
     ] = 3.5
 
     update_config_with_args(source_config, args, verbose=False)
@@ -1520,7 +1520,7 @@ def test_prepare_config_preserves_sparse_leaf_cli_override():
         raw_snapshot=raw_snapshot,
     )
     assert prepared["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_log_range_1h_coefficient"
+        "threshold_log_range_1h_slope"
     ] == pytest.approx(3.5)
 
 
@@ -1778,7 +1778,7 @@ def test_optimize_default_help_groups_common_flags_and_hides_bounds():
     assert "--bot.long.risk.hsl.enabled" not in help_text
     assert "--optimize_population_size" not in help_text
     assert (
-        "--optimize.bounds.long.strategy.trailing_martingale.close.threshold_base_fraction"
+        "--optimize.bounds.long.strategy.trailing_martingale.close.threshold_base"
         not in help_text
     )
     assert "Optimize DEAP:" not in help_text
@@ -1791,7 +1791,7 @@ def test_optimize_help_all_shows_hidden_bounds_flags():
 
     assert "Optimize Bounds:" in help_text
     assert (
-        "--optimize.bounds.long.strategy.trailing_martingale.close.threshold_base_fraction MIN,MAX[,STEP]"
+        "--optimize.bounds.long.strategy.trailing_martingale.close.threshold_base MIN,MAX[,STEP]"
         in help_text
     )
     assert "--limits JSON_OR_HJSON" in help_text

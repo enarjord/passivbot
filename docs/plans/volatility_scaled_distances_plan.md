@@ -35,7 +35,8 @@ distance = base + max(0, s1h * L1h + s1m * L1m + sWE * w)
 - **Proportional scaling becomes reachable:** set `base = 0` and `s1m = 0`, and the distance is
   `s1h * L1h`. Decoupled intercepts, which E5 favored on held-out coins, need no new parameters.
 - **Both 1h and 1m terms stay,** so migration is exact. Bounds of `[0, 0]` disable the 1m term.
-- **Affected fields are renamed** from `*_coefficient` to `*_slope`. A config written for either
+- **Affected fields are renamed.** Coefficients become `*_slope` and all five distance bases use
+  `*_base`. A config written for either
   formula can then be identified from its field names alone. One shipped converter,
   `migrate-config-v9`, handles released v8 configs and v9 configs written before this change.
 - **Log-range EMAs become truly bias-corrected.** This is a deliberate, documented behavior
@@ -571,10 +572,10 @@ distance = base + max(0, s1h * L1h + s1m * L1m + sWE * w)
 
 | Distance | New formula |
 |---|---|
-| Entry threshold | `threshold_base_fraction + max(0, threshold_log_range_1h_slope * L1h + threshold_log_range_1m_slope * L1m + threshold_exposure_ratio_slope * w)` |
-| Entry retracement | `retracement_base_fraction + max(0, retracement_log_range_1h_slope * L1h + retracement_log_range_1m_slope * L1m + retracement_exposure_ratio_slope * w)` |
-| Close threshold | `threshold_base_fraction + threshold_log_range_1h_slope * L1h + threshold_log_range_1m_slope * L1m + threshold_exposure_ratio_slope * w` (signed, unclamped, unchanged apart from names) |
-| Close retracement | `retracement_base_fraction + max(0, retracement_log_range_1h_slope * L1h + retracement_log_range_1m_slope * L1m)` |
+| Entry threshold | `threshold_base + max(0, threshold_log_range_1h_slope * L1h + threshold_log_range_1m_slope * L1m + threshold_exposure_ratio_slope * w)` |
+| Entry retracement | `retracement_base + max(0, retracement_log_range_1h_slope * L1h + retracement_log_range_1m_slope * L1m + retracement_exposure_ratio_slope * w)` |
+| Close threshold | `threshold_base + threshold_log_range_1h_slope * L1h + threshold_log_range_1m_slope * L1m + threshold_exposure_ratio_slope * w` (signed, unclamped, unchanged apart from names) |
+| Close retracement | `retracement_base + max(0, retracement_log_range_1h_slope * L1h + retracement_log_range_1m_slope * L1m)` |
 
 Branch semantics are preserved unchanged:
 
@@ -590,7 +591,7 @@ Branch semantics are preserved unchanged:
 
 | Term | New formula |
 |---|---|
-| Offset | `offset_base_fraction + max(0, offset_log_range_1h_slope * L1h_EA + offset_log_range_1m_slope * L1m_EA)` |
+| Offset | `offset_base + max(0, offset_log_range_1h_slope * L1h_EA + offset_log_range_1m_slope * L1m_EA)` |
 | Inventory shift | `inventory_offset_exposure_coefficient * signed_we_ratio` (unchanged) |
 
 - `L1h_EA` and `L1m_EA` use the existing EA spans and become bias-corrected.
@@ -664,28 +665,31 @@ then, compare results only between runs with the same candle interval.
 
 Fields are renamed so that the field names alone identify which formula a config was written
 for. Each generation has distinct names: v8 used `*_weight`, v9 before this change uses
-`*_coefficient`, and v9 after this change uses `*_slope`. Base fractions keep their names because
-their meaning does not change.
+`*_coefficient`, and v9 after this change uses `*_slope`. Each of the five bases also has a new name
+and retains its fractional units.
 
 | Section | Current field | New field | Conversion |
 |---|---|---|---|
+| TM entry | `threshold_base_fraction` | `threshold_base` | copy |
 | TM entry | `threshold_log_range_1h_coefficient` | `threshold_log_range_1h_slope` | `× threshold_base_fraction` |
 | TM entry | `threshold_log_range_1m_coefficient` | `threshold_log_range_1m_slope` | `× threshold_base_fraction` |
 | TM entry | `threshold_exposure_ratio_coefficient` | `threshold_exposure_ratio_slope` | `× threshold_base_fraction` |
+| TM entry | `retracement_base_fraction` | `retracement_base` | copy |
 | TM entry | `retracement_log_range_1h_coefficient` | `retracement_log_range_1h_slope` | `× retracement_base_fraction` |
 | TM entry | `retracement_log_range_1m_coefficient` | `retracement_log_range_1m_slope` | `× retracement_base_fraction` |
 | TM entry | `retracement_exposure_ratio_coefficient` | `retracement_exposure_ratio_slope` | `× retracement_base_fraction` |
+| TM close | `threshold_base_fraction` | `threshold_base` | copy |
 | TM close | `threshold_log_range_1h_coefficient` | `threshold_log_range_1h_slope` | copy (already additive) |
 | TM close | `threshold_log_range_1m_coefficient` | `threshold_log_range_1m_slope` | copy (already additive) |
 | TM close | `threshold_exposure_ratio_coefficient` | `threshold_exposure_ratio_slope` | copy (already additive) |
+| TM close | `retracement_base_fraction` | `retracement_base` | copy |
 | TM close | `retracement_log_range_1h_coefficient` | `retracement_log_range_1h_slope` | `× retracement_base_fraction` |
 | TM close | `retracement_log_range_1m_coefficient` | `retracement_log_range_1m_slope` | `× retracement_base_fraction` |
-| EA | `offset_fraction` | `offset_base_fraction` | copy |
+| EA | `offset_fraction` | `offset_base` | copy |
 | EA | `offset_log_range_1h_coefficient` | `offset_log_range_1h_slope` | `× offset_fraction` |
 | EA | `offset_log_range_1m_coefficient` | `offset_log_range_1m_slope` | `× offset_fraction` |
 
 Unchanged:
-- `threshold_base_fraction` and `retracement_base_fraction`
 - `inventory_offset_exposure_coefficient`, which is already an absolute shift
 - all log-range EMA span fields
 - other `*_coefficient` fields that are not distance terms, such as `entry_qty_exposure_coefficient`
@@ -698,11 +702,11 @@ Example: the public TM template's long entry, converted.
 
 | Field | Before | After |
 |---|---|---|
-| `threshold_base_fraction` | 0.037889696 | 0.037889696 |
+| `threshold_base` | 0.037889696 | 0.037889696 |
 | threshold 1h | `coefficient` 5.2149163 | `slope` 0.19759159 |
 | threshold 1m | `coefficient` 18.159537 | `slope` 0.68805934 |
 | threshold exposure ratio | `coefficient` 2.1248844 | `slope` 0.080511224 |
-| `retracement_base_fraction` | 0.00087551751 | 0.00087551751 |
+| `retracement_base` | 0.00087551751 | 0.00087551751 |
 | retracement 1h | `coefficient` 23.252683 | `slope` 0.020358131 |
 | retracement 1m | `coefficient` 33.653735 | `slope` 0.029464434 |
 | retracement exposure ratio | `coefficient` 0.32397689 | `slope` 0.00028364744 |
@@ -722,7 +726,8 @@ One shipped converter, `migrate-config-v9`, handles every supported input:
 
 Conversion rules:
 
-- **Detection is by field names.** A strategy section with pre-change names is converted. A
+- **Detection is by field names.** Normal loading rejects even a sparse root or referenced coin file
+  containing only a pre-change base. The converter recognizes every old base and coefficient. A
   section that mixes pre-change and new names for the same distance is rejected with both field
   paths. `config_version` stays `v9.0.0`. The field names are the discriminator, so no second
   version axis is needed.
@@ -734,8 +739,10 @@ Conversion rules:
   into every layer that touched any member of that group. This keeps per-coin behavior exact when,
   for example, a coin overrides only its base.
 - **Negative coefficients.** These convert exactly through the `max(0, ...)` floor. A negative
-  base on a multiplicative distance cannot be converted exactly and is rejected with its field
-  path. Current bounds do not allow one.
+  entry threshold or EA offset base cannot be converted and is rejected with its field path. A
+  negative TM entry or close retracement base (used by released v8 short defaults to disable
+  retracement via `.max(0)`) is normalized to `0.0` with zero slopes to preserve historical grid
+  mode.
 - **Optimizer bounds (best effort).** Slope bounds become the envelope of the four corner products
   of the base bounds and the coefficient bounds. That covers every config the old bounds could
   produce. A fixed base (equal bounds) gives exact slope bounds. Otherwise the report warns that
@@ -770,19 +777,19 @@ evidence supports:
 
 | Field (long side) | Product envelope of current bounds | Gate candidate |
 |---|---|---|
-| entry `threshold_base_fraction` | [0.001, 0.05] | [0, 0.05] |
+| entry `threshold_base` | [0.001, 0.05] | [0, 0.05] |
 | entry `threshold_log_range_1h_slope` | [1e-5, 5] | [0, 20] |
 | entry `threshold_log_range_1m_slope` | [1e-5, 5] | [0, 5] |
 | entry `threshold_exposure_ratio_slope` | [0, 0.25] | [0, 0.25] |
-| entry `retracement_base_fraction` | [0.0001, 0.02] | [0, 0.02] |
+| entry `retracement_base` | [0.0001, 0.02] | [0, 0.02] |
 | entry `retracement_log_range_1h_slope` | [1e-6, 2] | [0, 5] |
 | entry `retracement_log_range_1m_slope` | [1e-6, 2] | [0, 2] |
 | entry `retracement_exposure_ratio_slope` | [0, 0.1] | [0, 0.1] |
 | close threshold fields | unchanged (renamed) | unchanged |
-| close `retracement_base_fraction` | [0.0001, 0.01] | [0, 0.01] |
+| close `retracement_base` | [0.0001, 0.01] | [0, 0.01] |
 | close `retracement_log_range_1h_slope` | [1e-6, 1] | [0, 3] |
 | close `retracement_log_range_1m_slope` | [1e-6, 1] | [0, 1] |
-| EA `offset_base_fraction` | [0.001, 0.04] | [0, 0.04] |
+| EA `offset_base` | [0.001, 0.04] | [0, 0.04] |
 | EA `offset_log_range_1h_slope` | [0, 4.8] | [0, 4.8] |
 | EA `offset_log_range_1m_slope` | [0, 4.8] | [0, 4.8] |
 
@@ -886,6 +893,13 @@ Follow [the error contract](../ai/error_contract.md).
     and of `calc_dynamic_distance_multiplier`, including tools, diagnostics, fixtures and docs.
   - That every released v8 source schema reaches the pre-change v9 names before the new
     conversion runs.
+- **Verification findings recorded during rollout steps 2–3 implementation:**
+  - **Trailing-enabled predicates:** confirmed `entries.rs`, `closes.rs`, `strategies/mod.rs`, `src/live/reconciler.py`, `src/tools/trailing_inspect.py`, `src/trailing_diagnostics.py`, `src/optimization/gpu/decimal.py`, `src/optimization/gpu/mps_kernel.py`, and the TM Metal kernel all tested the retracement base alone; all were updated so `base = 0` with a positive slope enables trailing while preserving zero-base conversion (`base = 0` converts to zero slopes).
+  - **Bias-corrected EMA baseline deviation:** in current `v9`, live (`src/candlestick_manager.py`), CPU backtest (`backtest.rs::bootstrap_ordinary_emas`), and GPU (`mps_multicoin_common.metal::bootstrap_market_ema`) had already introduced a bounded `ceil(2 * span)` normalized bootstrap at the first planning boundary, rather than pure zero-seeded EMAs throughout. However, all three still discarded the accumulated denominator afterward (resetting `den = 1.0` / scalar forward recurrence), `Backtest::new` and `python.rs` quote-series helpers still initialized `den = 1.0`, `backtest.rs` fell back to `update_adjusted_ema`'s first-value-seeding shortcut whenever `den == 0.0`, and GPU shaders had no `(num, den)` state. All three runtimes now preserve true bias-corrected `(num, den)` state from `(0, 0)` (including through bounded bootstrap) without first-value seeding.
+  - **Additional implementation surface discovered:** `passivbot-rust/src/strategies/trailing_martingale.rs`, `passivbot-rust/src/gpu/mps_multicoin_common.metal`, `passivbot-rust/src/gpu.rs`, `src/candlestick_manager.py`, `src/live/reconciler.py`, `src/trailing_diagnostics.py`, `src/passivbot_monitor.py`, `src/optimization/warmup.py`, `src/optimization/evaluation_contract.py`, `src/optimization/pymoo_checkpoint.py`, `src/optimization/native_checkpoint.py`, `src/optimize.py`, `src/optimization/gpu/{decimal.py,ema_bootstrap.py,mps_kernel.py,service.py}`, `src/tools/optimizer_benchmark/workloads.py`, `.github/ci/smoke_installed_research.py`, `tests/fixtures/fake_live_hsl.json`, and `schemas/config-v9.schema.json`.
+  - **Released v8 schemas & negative retracement bases:** verified all 7 supported schemas (`v8.0.0` through `v8.6.0`) reach the pre-change v9 names before the additive conversion stage runs; standalone referenced coin files (including under `fixed_runtime_overrides` and scenarios) stay in pre-change v9 names until inlined so full inheritance (`bot.global` -> `bot.<side>` -> `coin_overrides`) resolves before multiplying slopes by bases. Because released v8 short defaults used `-0.01` to disable retracement and the pre-change runtime clamped retracement bases with `.max(0)` into the grid branch, negative TM entry/close retracement bases convert cleanly to `0.0` with zero slopes while negative entry threshold and EA offset bases remain rejected.
+  - All five distance bases use distinct additive names. A base-only coin override converts using the coin’s base and the effective inherited coefficients, including historical defaults.
+  - **Live Forager log-range EMA isolation:** `CandlestickManager` isolates Forager's `log_range` EMA under its own metric/cache identity (`forager_log_range`) so Forager retains the normalized-bootstrap-then-scalar recurrence matching CPU and Metal while strategy 1h/1m log-range EMAs use true bias-corrected `(num, den)` continuation.
 - **Ordering:** implement the converter and the formula-equivalence property tests first. They
   pin down exactness before the runtime and GPU changes.
 

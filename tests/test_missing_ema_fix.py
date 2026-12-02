@@ -84,21 +84,21 @@ async def test_get_latest_ema_close_no_candles_returns_nan(tmp_path, monkeypatch
 def _rust_bot_params(**overrides):
     params = {
         "close_grid_qty_fraction": 1.0,
-        "close_trailing_retracement_base_fraction": 0.0,
+        "close_trailing_retracement_base": 0.0,
         "close_trailing_qty_fraction": 0.0,
-        "close_trailing_threshold_base_fraction": 0.0,
+        "close_trailing_threshold_base": 0.0,
         "entry_grid_reentry_qty_multiplier": 1.0,
-        "entry_log_range_1h_coefficient": 0.0,
-        "entry_log_range_1m_coefficient": 0.0,
-        "entry_exposure_ratio_coefficient": 0.0,
-        "entry_grid_threshold_base_fraction": 0.02,
+        "entry_log_range_1h_slope": 0.0,
+        "entry_log_range_1m_slope": 0.0,
+        "entry_exposure_ratio_slope": 0.0,
+        "entry_grid_threshold_base": 0.02,
         "entry_log_range_ema_span_1h_candles": 0.0,
         "entry_log_range_ema_span_minutes": 60.0,
         "entry_initial_ema_distance_fraction": 0.0,
         "entry_initial_qty_fraction": 0.1,
         "entry_trailing_reentry_qty_multiplier": 0.0,
-        "entry_trailing_retracement_base_fraction": 0.0,
-        "entry_trailing_threshold_base_fraction": 0.0,
+        "entry_trailing_retracement_base": 0.0,
+        "entry_trailing_threshold_base": 0.0,
         "forager_log_range_ema_span_minutes": 10.0,
         "forager_volume_ema_span_minutes": 10.0,
         "ema_span_0_minutes": 10.0,
@@ -129,29 +129,29 @@ def _rust_strategy_params(**overrides):
             "reentry_qty_multiplier": 1.0,
             "initial_ema_distance_fraction": 0.0,
             "initial_qty_fraction": 0.1,
-            "threshold_base_fraction": 0.02,
-            "threshold_exposure_ratio_coefficient": 0.0,
-            "threshold_log_range_1h_coefficient": 0.0,
-            "threshold_log_range_1m_coefficient": 0.0,
-            "retracement_base_fraction": 0.0,
-            "retracement_exposure_ratio_coefficient": 0.0,
-            "retracement_log_range_1h_coefficient": 0.0,
-            "retracement_log_range_1m_coefficient": 0.0,
+            "threshold_base": 0.02,
+            "threshold_exposure_ratio_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
+            "threshold_log_range_1m_slope": 0.0,
+            "retracement_base": 0.0,
+            "retracement_exposure_ratio_slope": 0.0,
+            "retracement_log_range_1h_slope": 0.0,
+            "retracement_log_range_1m_slope": 0.0,
         },
         "close": {
             "qty_fraction": 1.0,
-            "threshold_base_fraction": 0.01,
-            "threshold_exposure_ratio_coefficient": 0.0,
-            "threshold_log_range_1h_coefficient": 0.0,
-            "threshold_log_range_1m_coefficient": 0.0,
-            "retracement_base_fraction": 0.0,
-            "retracement_log_range_1h_coefficient": 0.0,
-            "retracement_log_range_1m_coefficient": 0.0,
+            "threshold_base": 0.01,
+            "threshold_exposure_ratio_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
+            "threshold_log_range_1m_slope": 0.0,
+            "retracement_base": 0.0,
+            "retracement_log_range_1h_slope": 0.0,
+            "retracement_log_range_1m_slope": 0.0,
         },
     }
     legacy_map = {
         "entry_log_range_ema_span_1h_candles": ("log_range_ema_span_1h_candles",),
-        "entry_log_range_1h_coefficient": ("entry", "threshold_log_range_1h_coefficient"),
+        "entry_log_range_1h_slope": ("entry", "threshold_log_range_1h_slope"),
     }
     for key, value in overrides.items():
         path = legacy_map.get(key)
@@ -486,13 +486,14 @@ class _BundleReproBot:
                     span = float(spans_by_metric["qv"])
                     if span in self.outer.cached_qv_ema:
                         out["qv"] = float(self.outer.cached_qv_ema[span])
-                if (
-                    self.outer.cached_log_range_ema is not None
-                    and "log_range" in spans_by_metric
-                ):
-                    span = float(spans_by_metric["log_range"])
-                    if span in self.outer.cached_log_range_ema:
-                        out["log_range"] = float(self.outer.cached_log_range_ema[span])
+                for lr_key in ("log_range", "forager_log_range"):
+                    if (
+                        self.outer.cached_log_range_ema is not None
+                        and lr_key in spans_by_metric
+                    ):
+                        span = float(spans_by_metric[lr_key])
+                        if span in self.outer.cached_log_range_ema:
+                            out[lr_key] = float(self.outer.cached_log_range_ema[span])
                 return out
 
         self.cm = _CM(self)
@@ -519,9 +520,9 @@ class _BundleReproBot:
     def _strategy_params_to_rust_dict(self, pside, symbol=None):
         params = _rust_strategy_params(
             entry_log_range_ema_span_1h_candles=self.entry_h1_span_hours,
-            entry_log_range_1h_coefficient=1.0 if self.entry_h1_span_hours > 0.0 else 0.0,
+            entry_log_range_1h_slope=1.0 if self.entry_h1_span_hours > 0.0 else 0.0,
         )
-        params["entry"]["threshold_log_range_1m_coefficient"] = self.entry_m1_weight
+        params["entry"]["threshold_log_range_1m_slope"] = self.entry_m1_weight
         return params
 
     def _strategy_value(self, pside, key, symbol=None):
@@ -1869,7 +1870,7 @@ async def test_active_forager_open_tail_projects_strategy_required_log_range():
 
     def colliding_strategy_params(_pside, _symbol=None):
         params = _rust_strategy_params(log_range_ema_span_minutes=10.0)
-        params["entry"]["threshold_log_range_1m_coefficient"] = 1.0
+        params["entry"]["threshold_log_range_1m_slope"] = 1.0
         return params
 
     bot._strategy_params_to_rust_dict = colliding_strategy_params
@@ -2617,7 +2618,7 @@ async def test_batched_ema_failure_retries_each_span_before_carry_forward(monkey
     assert {next(iter(request)) for request, _allow_provisional in batch_requests} >= {
         "close",
         "qv",
-        "log_range",
+        "forager_log_range",
     }
     request_flags = [
         (next(iter(request)), allow_provisional)
@@ -2625,7 +2626,7 @@ async def test_batched_ema_failure_retries_each_span_before_carry_forward(monkey
     ]
     assert ("close", True) in request_flags
     assert ("qv", True) in request_flags
-    assert ("log_range", True) in request_flags
+    assert ("forager_log_range", True) in request_flags
 
 
 @pytest.mark.asyncio
@@ -2682,7 +2683,7 @@ async def test_forager_reuses_only_complete_cache_only_log_range_batch(
 
     async def read_batch(_cm, _symbol, spans_by_metric, **policy):
         metric, spans = next(iter(spans_by_metric.items()))
-        if metric == "log_range":
+        if metric in ("log_range", "forager_log_range"):
             lr_requests.append(
                 (
                     tuple(spans),
@@ -2715,8 +2716,8 @@ async def test_forager_reuses_only_complete_cache_only_log_range_batch(
     if case == "partial":
         expected_ranking[20.0] = 0.003
         assert [call["spans_by_metric"] for call in bot.cached_metric_calls] == [
-            {"log_range": 20.0},
-            {"log_range": 20.0},
+            {"forager_log_range": 20.0},
+            {"forager_log_range": 20.0},
         ]
     else:
         assert not bot.cached_metric_calls
@@ -2926,7 +2927,7 @@ async def test_trailing_martingale_threshold_volatility_requires_h1_log_range():
     def trailing_martingale_params(_pside, _symbol=None):
         params = _rust_strategy_params()
         params["log_range_ema_span_1h_candles"] = 4.0
-        params["entry"]["threshold_log_range_1h_coefficient"] = 1.0
+        params["entry"]["threshold_log_range_1h_slope"] = 1.0
         return params
 
     bot._strategy_params_to_rust_dict = trailing_martingale_params
@@ -2967,7 +2968,7 @@ async def test_trailing_martingale_threshold_h1_missing_is_scoped_in_rust():
     def trailing_martingale_params(_pside, _symbol=None):
         params = _rust_strategy_params()
         params["log_range_ema_span_1h_candles"] = 4.0
-        params["entry"]["threshold_log_range_1h_coefficient"] = 1.0
+        params["entry"]["threshold_log_range_1h_slope"] = 1.0
         return params
 
     bot._strategy_params_to_rust_dict = trailing_martingale_params
@@ -3005,14 +3006,14 @@ async def test_trailing_martingale_present_none_threshold_weight_fails_loudly():
     def trailing_martingale_params(_pside, _symbol=None):
         params = _rust_strategy_params()
         params["log_range_ema_span_1h_candles"] = 4.0
-        params["entry"]["threshold_log_range_1h_coefficient"] = None
+        params["entry"]["threshold_log_range_1h_slope"] = None
         return params
 
     bot._strategy_params_to_rust_dict = trailing_martingale_params
 
     with pytest.raises(
         ValueError,
-        match=r"entry\.threshold_log_range_1h_coefficient.*None",
+        match=r"entry\.threshold_log_range_1h_slope.*None",
     ):
         await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, [symbol], bot.PB_modes)
 
@@ -3038,16 +3039,16 @@ async def test_trailing_martingale_weight_group_uses_later_nonzero_path():
             "entry": {
                 "ema_span_0_minutes": 10.0,
                 "ema_span_1_minutes": 20.0,
-                "threshold_log_range_1m_coefficient": 0.0,
-                "retracement_log_range_1m_coefficient": 1.0,
-                "threshold_log_range_1h_coefficient": 0.0,
-                "retracement_log_range_1h_coefficient": 0.0,
+                "threshold_log_range_1m_slope": 0.0,
+                "retracement_log_range_1m_slope": 1.0,
+                "threshold_log_range_1h_slope": 0.0,
+                "retracement_log_range_1h_slope": 0.0,
             },
             "close": {
-                "threshold_log_range_1m_coefficient": 0.0,
-                "retracement_log_range_1m_coefficient": 0.0,
-                "threshold_log_range_1h_coefficient": 0.0,
-                "retracement_log_range_1h_coefficient": 0.0,
+                "threshold_log_range_1m_slope": 0.0,
+                "retracement_log_range_1m_slope": 0.0,
+                "threshold_log_range_1h_slope": 0.0,
+                "retracement_log_range_1h_slope": 0.0,
             },
         }
 
@@ -3101,8 +3102,8 @@ async def test_ema_anchor_h1_offset_weight_path_is_tuple_not_character_path():
             "offset_wallet_exposure_weight": 0.0,
             "offset_log_range_ema_span_minutes": 0.0,
             "offset_log_range_ema_span_1h_candles": 4.0,
-            "offset_log_range_1m_coefficient": 0.0,
-            "offset_log_range_1h_coefficient": 1.0,
+            "offset_log_range_1m_slope": 0.0,
+            "offset_log_range_1h_slope": 1.0,
         }
 
     bot._strategy_params_to_rust_dict = ema_anchor_params

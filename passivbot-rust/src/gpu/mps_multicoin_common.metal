@@ -9,6 +9,60 @@
 // Ordinary market EMAs finalize one normalized, causal warmup scalar.
 // source_kind: 0 close, 1 minute log range, 2 quote volume, 3 completed hour.
 // Risk decay and directionality RMS use their separate initialization contracts.
+inline float update_bias_corrected_ema(
+    float value, float alpha, thread float& numerator, thread float& denominator
+) {
+    if (!isfinite(value) || alpha <= 0.0f || !isfinite(alpha))
+        return denominator > 0.0f ? numerator / denominator : NAN;
+    const float one_minus_alpha = 1.0f - alpha;
+    const float new_num = fma(one_minus_alpha, numerator, alpha * value);
+    const float new_den = fma(one_minus_alpha, denominator, alpha);
+    if (!isfinite(new_den) || new_den <= 1.17549435e-38f) {
+        numerator = alpha * value;
+        denominator = alpha;
+        return value;
+    }
+    numerator = new_num;
+    denominator = new_den;
+    return new_num / new_den;
+}
+
+inline float bootstrap_bias_corrected_ema(
+    constant float* bars, constant float* hour_log_ranges,
+    int k, int first_valid, int coin, int coin_count, float span, int requested_count, int source_kind,
+    thread float& out_num, thread float& out_den, thread bool& observed
+) {
+    out_num = 0.0f;
+    out_den = 0.0f;
+    observed = false;
+    if (!(isfinite(span) && span > 0.0f) || k < first_valid) return 0.0f;
+    const float alpha = clamp(2.0f / (span + 1.0f), 0.0f, 1.0f);
+    const int capacity = min(requested_count, k - first_valid + 1);
+    int start = k;
+    int count = 0;
+    for (int j = k; j >= first_valid && count < capacity; --j) {
+        if (source_kind == 3 && hour_log_ranges[j * coin_count + coin] < 0.0f) continue;
+        start = j;
+        ++count;
+    }
+    for (int j = start; j <= k && count > 0; ++j) {
+        float sample;
+        if (source_kind == 3) {
+            sample = hour_log_ranges[j * coin_count + coin];
+            if (sample < 0.0f) continue;
+        } else {
+            const int offset = (j * coin_count + coin) * 4;
+            const float high = bars[offset];
+            const float low = bars[offset + 1];
+            if (!(isfinite(high) && isfinite(low) && high > 0.0f && low > 0.0f && high >= low)) continue;
+            sample = log(high / low);
+        }
+        update_bias_corrected_ema(sample, alpha, out_num, out_den);
+    }
+    observed = out_den > 0.0f;
+    return observed ? out_num / out_den : 0.0f;
+}
+
 inline float bootstrap_market_ema(
     constant float* bars, constant float* hour_log_ranges,
     int k, int first_valid, int coin, int coin_count, float span, int requested_count, int source_kind,

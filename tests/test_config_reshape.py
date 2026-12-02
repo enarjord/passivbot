@@ -226,7 +226,7 @@ def test_optimizer_scenario_context_matches_real_suite_transform_order():
     source["backtest"] = {"scenarios": [{"label": "after-candidate", "overrides": {
         "bot.short.risk.total_wallet_exposure_limit_ratio": 0.2,
         "bot.short.strategy.trailing_martingale.entry.ema_span_0_minutes": 123.0,
-        "bot.short.strategy.trailing_martingale.close.threshold_base_fraction": 0.001,
+        "bot.short.strategy.trailing_martingale.close.threshold_base": 0.001,
     }}]}
 
     # Use the ordinary candidate export and suite patch owners as the reference.
@@ -241,7 +241,7 @@ def test_optimizer_scenario_context_matches_real_suite_transform_order():
         expected = reference["bot"]["short"]
         actual = audited["bot"]["short"]
         assert actual["risk"]["total_wallet_exposure_limit_ratio"] == expected["risk"]["total_wallet_exposure_limit_ratio"] == 0.2
-        assert actual["strategy"]["trailing_martingale"]["close"]["threshold_base_fraction"] == expected["strategy"]["trailing_martingale"]["close"]["threshold_base_fraction"] == 0.001
+        assert actual["strategy"]["trailing_martingale"]["close"]["threshold_base"] == expected["strategy"]["trailing_martingale"]["close"]["threshold_base"] == 0.001
         assert actual["risk"]["unstuck"]["ema_span_0_minutes"] == expected["risk"]["unstuck"]["ema_span_0_minutes"] == 123.0
 
 

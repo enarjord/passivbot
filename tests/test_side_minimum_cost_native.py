@@ -13,7 +13,7 @@ def snapshot(kind, flags, *, hedge=True, held=None, forager=False):
     strategy = (adaptive_strategy_params(entry={"initial_qty_fraction": 0.001, "initial_ema_distance_fraction": 0.0})
                 if kind == "trailing_martingale" else
                 {"base_qty_fraction": 0.001, "ema_span_0_minutes": 10.0, "ema_span_1_minutes": 20.0,
-                 "offset_fraction": 0.0, "inventory_offset_exposure_coefficient": 0.0})
+                 "offset_base": 0.0, "inventory_offset_exposure_coefficient": 0.0})
     symbols = []
     for i in range(2 if forager else 1):
         kwargs = {f"{held}_pos_size": 0.1 if held == "long" else -0.1,
@@ -92,7 +92,7 @@ def test_actual_cpu_replay_respects_each_side_and_nullable_override(kind, long, 
         ema = strategy["entry"] if kind == "trailing_martingale" else strategy
         ema["ema_span_0_minutes"], ema["ema_span_1_minutes"] = 2.0, 3.0
         if kind == "ema_anchor":
-            strategy.update(base_qty_fraction=0.001, offset_fraction=0.0)
+            strategy.update(base_qty_fraction=0.001, offset_base=0.0)
         else:
             strategy["entry"].update(initial_qty_fraction=0.001, initial_ema_distance_fraction=0.0)
     for coin, market in markets.items():

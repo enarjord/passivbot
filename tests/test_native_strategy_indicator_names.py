@@ -18,7 +18,8 @@ from optimization.gpu.model import (
 from test_orchestrator_json_api import make_input, make_symbol
 
 
-FIELDS = [(kind, old, new)
+FIELDS = [(kind, old, (*new[:-1], new[-1].removesuffix("_coefficient") + "_slope")
+           if new[-1].endswith("_coefficient") else new)
           for kind, mappings in RELEASED_V8_STRATEGY_PATH_RENAMES.items()
           for old, new in mappings.items()
           if "ema_span" in old[-1] or "volatility" in old[-1]]
@@ -130,11 +131,11 @@ def test_bootstrap_metadata_reads_each_strategy_price_columns_without_reordering
     assert counts.dtype == np.int32 and (counts > 0).all()
 
 
-@pytest.mark.parametrize("kind,coefficient", [
-    ("trailing_martingale", f"{leg}_{role}_log_range_1h_coefficient")
+@pytest.mark.parametrize("kind,slope", [
+    ("trailing_martingale", f"{leg}_{role}_log_range_1h_slope")
     for leg in ("entry", "close") for role in ("threshold", "retracement")
-] + [("ema_anchor", "offset_log_range_1h_coefficient")])
-def test_every_hourly_sensitivity_retains_its_required_input_admission(kind, coefficient):
+] + [("ema_anchor", "offset_log_range_1h_slope")])
+def test_every_hourly_sensitivity_retains_its_required_input_admission(kind, slope):
     from optimization.gpu import model
     from optimization.gpu.ema_bootstrap import validate_hourly_bootstrap_inputs
 
@@ -148,14 +149,14 @@ def test_every_hourly_sensitivity_retains_its_required_input_admission(kind, coe
             else "log_range_ema_span_1h_candles")
     params = np.zeros((1, len(keys)), dtype=np.float64)
     for key, value in (("total_wallet_exposure_limit_ratio", 1.0), ("n_positions", 1.0),
-                       (hour, 2.875), (coefficient, .375)):
+                       (hour, 2.875), (slope, .375)):
         params[0, keys.index(key)] = value
     pins = np.full((1, columns), np.nan, dtype=np.float64)
     kwargs = dict(coin_ranges=[(0, 99, 0)], requested_start=0, warmup_bars=0, available=100)
     with pytest.raises(ValueError, match="unavailable hourly EMA"):
         validate_hourly_bootstrap_inputs(params, keys, (pins,), first_observed=np.array([3]), **kwargs)
     validate_hourly_bootstrap_inputs(params, keys, (pins,), first_observed=np.array([2]), **kwargs)
-    pins[0, strategy_keys.index(coefficient)] = 0.0
+    pins[0, strategy_keys.index(slope)] = 0.0
     validate_hourly_bootstrap_inputs(params, keys, (pins,), first_observed=np.array([3]), **kwargs)
 
 
@@ -195,14 +196,14 @@ def test_price_span_bounds_keep_their_fractional_warmup_horizon(kind, side):
     (leg, role, horizon) for leg in ("entry", "close")
     for role in ("threshold", "retracement") for horizon in ("1m", "1h")
 ])
-def test_log_range_coefficient_flags_reach_actual_parameters(leg, role, horizon):
+def test_log_range_slope_flags_reach_actual_parameters(leg, role, horizon):
     from tools.trailing_inspect import build_parser, load_parameter_source, apply_parameter_overrides
 
     parser = build_parser()
-    args = parser.parse_args([f"--{leg}-{role}-log-range-{horizon}-coefficient", "0.625"])
+    args = parser.parse_args([f"--{leg}-{role}-log-range-{horizon}-slope", "0.625"])
     params, _ = load_parameter_source(None, "long")
     changed = apply_parameter_overrides(params, args)
-    field = f"{role}_log_range_{horizon}_coefficient"
+    field = f"{role}_log_range_{horizon}_slope"
     assert params[leg][field] == 0.625
     assert len(changed) == 1 and field in changed[0]
     with pytest.raises(SystemExit):

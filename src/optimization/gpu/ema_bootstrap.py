@@ -36,12 +36,12 @@ def validate_hourly_bootstrap_inputs(
     if keys == model.EMA_ANCHOR_MULTICOIN_PARAM_KEYS:
         strategy = model.EMA_ANCHOR_COIN_OVERRIDE_STRATEGY_KEYS
         hour = "offset_log_range_ema_span_1h_candles"
-        weights = ("offset_log_range_1h_coefficient",)
+        weights = ("offset_log_range_1h_slope",)
         wel_column = model.EMA_ANCHOR_COIN_OVERRIDE_WALLET_EXPOSURE_LIMIT_RATIO_COLUMN
     elif keys == model.TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS:
         strategy = tuple(key for key, _ in model.TRAILING_MARTINGALE_COIN_OVERRIDE_PATHS)
         hour = "log_range_ema_span_1h_candles"
-        weights = tuple(key for key in strategy if key.endswith("log_range_1h_coefficient"))
+        weights = tuple(key for key in strategy if key.endswith("log_range_1h_slope"))
         wel_column = model.TRAILING_MARTINGALE_COIN_OVERRIDE_WALLET_EXPOSURE_LIMIT_RATIO_COLUMN
     else:
         raise ValueError("Unsupported GPU hourly EMA parameter layout")

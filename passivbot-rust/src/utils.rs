@@ -965,6 +965,42 @@ pub fn hysteresis(val: f64, prev_val: f64, pct: f64) -> f64 {
     }
 }
 
+pub fn update_bias_corrected_ema(
+    value: f64,
+    alpha: f64,
+    numerator: &mut f64,
+    denominator: &mut f64,
+) -> f64 {
+    if !value.is_finite() || !(alpha.is_finite() && alpha > 0.0) {
+        return if *denominator > 0.0 {
+            *numerator / *denominator
+        } else {
+            f64::NAN
+        };
+    }
+    let decay = 1.0 - alpha;
+    let new_den = alpha + decay * *denominator;
+    if !new_den.is_finite() || new_den <= f64::MIN_POSITIVE {
+        *numerator = alpha * value;
+        *denominator = alpha;
+        return value;
+    }
+    *numerator = alpha * value + decay * *numerator;
+    *denominator = new_den;
+    *numerator / new_den
+}
+
+pub fn ema_bootstrap_bias_corrected_f64(
+    values: impl IntoIterator<Item = f64>,
+    alpha: f64,
+) -> (f64, f64, f64) {
+    let (mut value, mut numerator, mut denominator) = (f64::NAN, 0.0, 0.0);
+    for sample in values.into_iter().filter(|v| v.is_finite()) {
+        value = update_bias_corrected_ema(sample, alpha, &mut numerator, &mut denominator);
+    }
+    (value, numerator, denominator)
+}
+
 /// Normalize the available completed-sample bootstrap, then discard its weights.
 /// The caller bounds the historical prefix and owns subsequent scalar advances.
 pub fn ema_bootstrap_f64(values: impl IntoIterator<Item = f64>, alpha: f64) -> f64 {
@@ -1221,6 +1257,42 @@ pub fn calc_ema_price_ask(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn strategy_ema_matches_normalized_zero_seed_and_skips_invalid_observations() {
+        use super::{ema_bootstrap_bias_corrected_f64, update_bias_corrected_ema};
+        let alpha = 0.125_f64;
+        let (mut num, mut den, mut reference) = (0.0, 0.0, 0.0);
+        for (i, sample) in [0.0, 0.4, 0.1].into_iter().enumerate() {
+            reference = alpha * sample + (1.0 - alpha) * reference;
+            let value = update_bias_corrected_ema(sample, alpha, &mut num, &mut den);
+            assert!((value - reference / (1.0 - (1.0 - alpha).powi(i as i32 + 1))).abs() < 1e-14);
+            if i == 1 {
+                assert_ne!(value, alpha * sample);
+            }
+            let state = (num, den);
+            for (bad_value, bad_alpha) in [
+                (f64::NAN, alpha),
+                (f64::INFINITY, alpha),
+                (sample, 0.0),
+                (sample, f64::NAN),
+            ] {
+                assert_eq!(
+                    update_bias_corrected_ema(bad_value, bad_alpha, &mut num, &mut den),
+                    value
+                );
+                assert_eq!((num, den), state);
+            }
+        }
+        let boot = ema_bootstrap_bias_corrected_f64([0.0, f64::NAN, 0.4, 0.1], alpha);
+        assert_eq!(boot, (num / den, num, den));
+        let empty = ema_bootstrap_bias_corrected_f64([f64::NAN], alpha);
+        assert!(empty.0.is_nan());
+        assert_eq!((empty.1, empty.2), (0.0, 0.0));
+        let (mut z_num, mut z_den) = (0.0, 0.0);
+        assert!(update_bias_corrected_ema(f64::NAN, alpha, &mut z_num, &mut z_den).is_nan());
+        assert_eq!((z_num, z_den), (0.0, 0.0));
+    }
+
     #[test]
     fn zero_close_minimum_needs_no_operand_grid_proof() {
         use super::{classify_close_wave_remainder, CloseWaveRemainder};

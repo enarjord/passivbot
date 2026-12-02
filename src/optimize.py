@@ -773,6 +773,9 @@ def _record_individual_result(individual, evaluator_config, overrides_list, reco
 def _resume_config_mismatches(entry: dict, config: dict) -> list[str]:
     from config.inherited_bounds import optimize_bounds_source_view
     from config.bot_inheritance import get_side_field_catalog, resolve_bot_policy, reconciled_bot_policy
+    from config.migrations.additive_volatility import reject_pre_additive_volatility_fields
+
+    reject_pre_additive_volatility_fields(entry, additional_inputs=(entry.get("config"),), resume=True)
     provenance = result_provenance_view(entry)
     is_suite_result = entry.get("suite_metrics") is not None
     entry = result_config_view(entry)
@@ -1004,6 +1007,9 @@ def _restore_gpu_resume_anchor_plan(config: dict, checkpoint_path: str) -> bool:
         raise ValueError(
             f"Cannot resume: failed to read checkpoint: {checkpoint_path}"
         ) from exc
+    from config.migrations.additive_volatility import reject_pre_additive_volatility_fields
+
+    reject_pre_additive_volatility_fields(checkpoint.get("resume_config"), resume=True)
     anchor_plan = checkpoint.get("anchor_plan")
     if anchor_plan is None:
         return False
