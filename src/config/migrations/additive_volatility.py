@@ -486,6 +486,21 @@ def _convert_context(
     coins = set() if optimizer else {
         layer[0] for layer, _ in (*root_idx, *fixed_override_idx, *index) if layer[0] is not None
     }
+    replaced_coins = (
+        {coin for coin in coins if isinstance(node.get(f"coin_overrides.{coin}"), dict)}
+        if is_scenario and isinstance(node, dict)
+        else set()
+    )
+    eff_root_idx = (
+        {k: v for k, v in root_idx.items() if k[0][0] not in replaced_coins}
+        if replaced_coins
+        else root_idx
+    )
+    eff_root_output = (
+        {k: v for k, v in root_output.items() if k[0][0] not in replaced_coins}
+        if replaced_coins
+        else root_output
+    )
     layers = [(coin, side) for coin in (None, *sorted(coins)) for side in ("global", "long", "short")]
     for group in DISTANCES:
         if not any(g == group for _, g in index):
@@ -502,9 +517,9 @@ def _convert_context(
                 desired, approx = _bounds(group, layer, index, root_idx, fixed_override_idx)
                 inherited = {}
             elif is_scenario:
-                eff_standalone, paths_standalone = _effective(group, layer, root_idx, index)
+                eff_standalone, paths_standalone = _effective(group, layer, eff_root_idx, index)
                 desired_standalone, neg_standalone = _values(group, eff_standalone, paths_standalone, base_path)
-                eff_opt, paths_opt = _effective(group, layer, root_idx, fixed_override_idx, index)
+                eff_opt, paths_opt = _effective(group, layer, eff_root_idx, fixed_override_idx, index)
                 desired_opt, neg_opt = _values(group, eff_opt, paths_opt, base_path)
                 effective = eff_standalone
                 desired = desired_standalone
@@ -586,7 +601,7 @@ def _convert_context(
 
             for ancestor in ancestors:
                 if not optimizer:
-                    inherited.update(root_output.get((ancestor, group), {}))
+                    inherited.update(eff_root_output.get((ancestor, group), {}))
                 inherited.update(output.get((ancestor, group), {}))
             if optimizer:
                 # A child fixed value may collapse a synthesized parent envelope.
@@ -601,7 +616,12 @@ def _convert_context(
 
             explicit = {_new(k) for k in fields}
             if is_root:
-                if fields and not group.signed and all(k in group.defaults() for k in fields):
+                if (
+                    layer == (None, "global")
+                    and fields
+                    and not group.signed
+                    and all(k in group.defaults() for k in fields)
+                ):
                     explicit.update(desired)
                 writes = {k: v for k, v in desired.items() if k in explicit or v != inherited.get(k)}
                 # Warn when a coin override statically pins a slope whose coefficient is searched.
@@ -634,7 +654,11 @@ def _convert_context(
                     elif not group.signed and desired[slope] != inherited.get(slope):
                         # In fixed_runtime_overrides, never pin an unauthored slope that is
                         # bounded/searched in optimize.bounds (fixed overrides overwrite candidate genes).
-                        if is_fixed_overlay and _bound_for_side(bounds_idx, layer[1], group, coeff) is not None:
+                        if (
+                            is_fixed_overlay
+                            and layer[0] is None
+                            and _bound_for_side(bounds_idx, layer[1], group, coeff) is not None
+                        ):
                             continue
                         writes[slope] = desired[slope]
             else:
@@ -733,6 +757,7 @@ def convert_pre_additive_volatility_config(config: dict, *, changes: list[dict] 
 
     root_output = {}
     fixed_override_output = {}
+    overlay_outputs = []
     for path, node, optimizer in contexts:
         if from_v8 and not optimizer:
             # Released short entries use -0.01 as their disabled retracement
@@ -749,7 +774,7 @@ def convert_pre_additive_volatility_config(config: dict, *, changes: list[dict] 
                 root_idx = _collect(node, path, optimizer)
             elif path == "optimize.fixed_runtime_overrides":
                 fixed_override_idx = _collect(node, path, optimizer)
-        _, output, approx = _convert_context(
+        overlay_idx, output, approx = _convert_context(
             path, node, optimizer,
             root_idx=root_idx,
             fixed_override_idx=fixed_override_idx,
@@ -763,6 +788,49 @@ def convert_pre_additive_volatility_config(config: dict, *, changes: list[dict] 
             root_output = output
         elif path == "optimize.fixed_runtime_overrides":
             fixed_override_output = output
+            overlay_outputs.append((node, overlay_idx, output))
+        elif not optimizer:
+            overlay_outputs.append((node, overlay_idx, output))
+    # Runtime fixed/scenario override application requires target leaf paths to exist in the
+    # prepared config. bot.* layers are expanded by prepare_config, while coin_overrides stays
+    # sparse; backfill only synthesized coin-layer slopes for existing root coin_overrides.
+    root_coins = converted.get("coin_overrides")
+    if isinstance(root_coins, dict):
+        for overlay_node, overlay_idx, output in overlay_outputs:
+            for (layer, group), writes in output.items():
+                if layer[0] is None or layer[0] not in root_coins or group.signed:
+                    continue
+                if isinstance(overlay_node, dict) and (
+                    isinstance(overlay_node.get("coin_overrides"), dict)
+                    or isinstance(overlay_node.get(f"coin_overrides.{layer[0]}"), dict)
+                ):
+                    continue
+                base_new = _new(group.base)
+                root_written = root_output.setdefault((layer, group), {})
+                overlay_fields = overlay_idx.get((layer, group), {})
+                missing = []
+                for name in writes:
+                    if name == base_new or name in root_written:
+                        continue
+                    coeff = next(k for k in group.defaults() if _new(k) == name)
+                    if coeff in overlay_fields or name in overlay_fields:
+                        continue
+                    missing.append((name, coeff))
+                if not missing:
+                    continue
+                root_effective, root_paths = _effective(group, layer, root_idx)
+                root_desired, _ = _values(group, root_effective, root_paths, group.base)
+                for name, coeff in missing:
+                    value = root_desired[name]
+                    root_written[name] = value
+                    row = _store(
+                        name, value, fields={}, group=group, layer=layer,
+                        node=converted, path="", optimizer=False, effective=root_effective,
+                    )
+                    if _bound_is_varying(bounds_idx, fixed_override_idx, (None, layer[1]), group, coeff):
+                        approximation = True
+                        row["reason"] += " (best_effort_bounds static coin slope overrides searched coefficient)"
+                    rows.append(row)
     if approximation:
         warnings.append("best_effort_bounds: slope bounds are a product-envelope approximation. "
                         "Review before optimizing.")
