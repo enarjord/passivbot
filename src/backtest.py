@@ -1437,7 +1437,15 @@ def subset_backtest_payload(
                         "inception_timestamps_ms numpy array must be 1D, "
                         f"got ndim={inception_facts.ndim}"
                     )
-                inception_seq = inception_facts.tolist()
+                if inception_facts.dtype.kind in ("i", "u"):
+                    inception_seq = inception_facts.tolist()
+                elif inception_facts.dtype.kind == "O":
+                    inception_seq = list(inception_facts)
+                else:
+                    raise TypeError(
+                        "inception_timestamps_ms numpy array has unsupported dtype "
+                        f"{inception_facts.dtype}"
+                    )
             elif isinstance(inception_facts, Sequence) and not isinstance(
                 inception_facts, (str, bytes, bytearray)
             ):

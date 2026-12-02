@@ -369,10 +369,31 @@ def test_subset_backtest_payload_handles_numpy_object_array_inception_facts():
     subset = subset_backtest_payload(payload, coin_indices=[1, 0])
     assert subset.backtest_params["inception_timestamps_ms"] == [None, 100]
 
+    payload_int = _payload_two_coins()
+    payload_int.backtest_params["inception_timestamps_ms"] = np.array([100, 200], dtype=np.int64)
+    subset_int = subset_backtest_payload(payload_int, coin_indices=[1, 0])
+    assert subset_int.backtest_params["inception_timestamps_ms"] == [200, 100]
+
     payload_2d = _payload_two_coins()
     payload_2d.backtest_params["inception_timestamps_ms"] = np.array([[100, 200]], dtype=object)
     with pytest.raises(ValueError, match="must be 1D"):
         subset_backtest_payload(payload_2d, coin_indices=[1])
+
+
+@pytest.mark.parametrize(
+    "facts",
+    [
+        np.array([1, 2], dtype="timedelta64[ns]"),
+        np.array([1, 2], dtype="datetime64[ns]"),
+        np.array([1.0, 2.0], dtype=np.float64),
+        np.array([True, False], dtype=bool),
+    ],
+)
+def test_subset_backtest_payload_rejects_unsupported_numpy_inception_dtypes(facts):
+    payload = _payload_two_coins()
+    payload.backtest_params["inception_timestamps_ms"] = facts
+    with pytest.raises(TypeError, match="unsupported dtype"):
+        subset_backtest_payload(payload, coin_indices=[1, 0])
 
 
 @pytest.mark.parametrize("indices", [[1, 2], [2, 0, 1]], ids=["subset", "permutation"])
