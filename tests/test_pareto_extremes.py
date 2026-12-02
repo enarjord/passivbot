@@ -148,6 +148,54 @@ def test_pareto_store_bootstrap_failure_raises_and_preserves_files(tmp_path):
     assert corrupt.exists()
 
 
+@pytest.mark.parametrize("value", ["bad", True, False, -1, math.nan, math.inf, -math.inf])
+def test_add_invalid_violation_preserves_front_and_files(tmp_path, value):
+    store = ParetoStore(str(tmp_path))
+    original = _make_adg_candidate(1.0)
+    assert store.add_entry(original)
+    directory = tmp_path / "pareto"
+
+    def snapshot():
+        return {p.name: p.read_bytes() for p in directory.iterdir()}
+
+    invalid = _make_adg_candidate(2.0)
+    invalid["metrics"]["constraint_violation"] = value
+    before = snapshot()
+    with pytest.raises(ValueError, match="constraint violation"):
+        store.add_entry(invalid)
+    store.flush_now()
+    assert store.get_front() == [original]
+    assert snapshot() == before
+
+
+@pytest.mark.parametrize("value", ["bad", True, False, -1, math.nan, math.inf, -math.inf])
+def test_bootstrap_validates_violations_before_replaying_files(tmp_path, monkeypatch, value):
+    directory = tmp_path / "pareto"
+    directory.mkdir()
+    invalid = _make_adg_candidate(3.0)
+    invalid["metrics"]["constraint_violation"] = value
+    files = {
+        directory / "first.json": json.dumps(_make_adg_candidate(1.0)).encode(),
+        directory / "better.json": json.dumps(_make_adg_candidate(2.0)).encode(),
+        directory / "invalid.json": json.dumps(invalid).encode(),
+    }
+    for path, data in files.items():
+        path.write_bytes(data)
+    monkeypatch.setattr("pareto_store.glob.glob", lambda pattern: list(map(str, files)))
+    with pytest.raises(ValueError, match=r"invalid\.json.*constraint violation"):
+        ParetoStore(str(tmp_path))
+    assert {p: p.read_bytes() for p in directory.iterdir()} == files
+
+
+def test_invalid_first_violation_does_not_set_scoring(tmp_path):
+    store = ParetoStore(str(tmp_path))
+    invalid = _make_adg_candidate(1.0)
+    invalid["metrics"]["constraint_violation"] = None
+    with pytest.raises(ValueError, match="constraint violation"):
+        store.add_entry(invalid)
+    assert store.add_entry(_make_candidate({"ulcer_index_fraction_strategy_equity": 0.5}))
+
+
 def test_pareto_store_flush_does_not_delete_files_that_were_never_loaded(tmp_path):
     store = ParetoStore(directory=str(tmp_path), sig_digits=6, flush_interval=10_000, max_size=50)
     unknown = tmp_path / "pareto" / "unknown.json"
