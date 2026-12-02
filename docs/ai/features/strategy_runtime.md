@@ -395,7 +395,8 @@ before replay.
 
 ## Backtest Limit Fill Buffer
 
-`backtest.limit_order_fill_buffer_fraction` is a simulation-only ratio, defaulting to `0.0`.
+`backtest.limit_order_fill_buffer_fraction` is a simulation-only fraction with a canonical config
+default of `0.0005` (raw native payloads omitting the field still fall back to `0.0` below).
 Limit buys require `low < price * (1 - buffer)` and limit sells require
 `high > price * (1 + buffer)`. Equality never fills. The buffer changes eligibility only:
 filled limit orders retain the original order price and maker fees. Market execution bypasses it.
