@@ -10,7 +10,8 @@ its own version heading. See [release status](docs/releases.md).
   scratch-pressure narrowing and streaming, and guarded four-lane gfx1030
   single-side Trailing Martingale replay. Preserve conservative ROCm and NVIDIA
   shared-state code generation; validate independent candidate thresholds and
-  partial replay blocks.
+  partial replay blocks. Treat missing accelerator availability probes as unavailable
+  so lightweight runtimes do not fail during replay runner construction.
 - Replace multiplicative volatility-distance scaling with one additive formula (`distance = base + max(0, s1h * L1h + s1m * L1m + sWE * w)`) across Trailing Martingale entries, Trailing Martingale close retracements, and EMA Anchor offsets (CPU, Metal, and generated CUDA). The four TM entry and close bases become `threshold_base` and `retracement_base`, EMA Anchor `offset_fraction` becomes `offset_base`, and the affected `*_coefficient` fields become `*_slope`. Normal loading and optimizer resume reject pre-change names with migration instructions, including configs that set only an old base. `passivbot tool migrate-config-v9` converts released v8 and pre-change v9 configs using inherited per-coin values and product-envelope optimizer bounds. EMA Anchor 1h log-range span seed bounds are `[1, 3600]`. The 1h and 1m strategy log-range EMAs accumulate bias-corrected `(num, den)` values, changing warmup behavior. Trailing activation, EMA Anchor readiness, and one-way arbitration use effective distances. A volatility-dependent zero distance on a flat series defers the affected intent with `StrategyInputUnavailable`.
 - Support verified intermediate v8 config schemas (`v8.2.0`, `v8.3.0`, `v8.4.0`, and `v8.5.0`)
   directly in `passivbot tool migrate-config-v9`, including `--best-effort` conversions.

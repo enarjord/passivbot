@@ -12,10 +12,12 @@ def gpu_vendor(torch_module=None) -> str:
     if torch_module is None:
         import torch as torch_module
     mps = getattr(getattr(torch_module, "backends", None), "mps", None)
-    if mps is not None and mps.is_available():
+    mps_available = getattr(mps, "is_available", None)
+    if mps_available is not None and mps_available():
         return "apple"
     cuda = getattr(torch_module, "cuda", None)
-    if cuda is None or not cuda.is_available():
+    cuda_available = getattr(cuda, "is_available", None)
+    if cuda_available is None or not cuda_available():
         return "none"
     return "amd" if getattr(getattr(torch_module, "version", None), "hip", None) else "nvidia"
 
