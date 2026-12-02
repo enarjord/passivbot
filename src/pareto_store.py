@@ -262,6 +262,7 @@ class ParetoStore:
         self.n_iters += 1
         if entry.get("metrics", {}).get("fitness_status") == "invalid":
             return False
+        violation = extract_violation(entry)
         self._apply_entry_scoring_specs(entry)
         h = calc_hash(entry)
         with self._lock:
@@ -269,18 +270,11 @@ class ParetoStore:
             if h in self._entries:  # fast‑dedupe
                 return False
 
-            metrics_block = entry.get("metrics", {}) or {}
             obj, _ = extract_objectives(
                 entry,
                 scoring_keys=self.scoring_specs,
             )
             obj = self._validate_objective_vector(obj)
-            violation = extract_violation(entry)
-            if not math.isfinite(violation):
-                raise ValueError(
-                    f"Pareto entry has non-finite constraint violation: {violation!r}"
-                )
-
             dominated = []
             # The same objective vector keeps the entry with the lower violation.
             existing_hash = self._objective_lookup.get(obj)
@@ -401,6 +395,7 @@ class ParetoStore:
             self._apply_bootstrap_scoring_specs(entries)
         except Exception as e:
             errors.append(str(e))
+        load_error_type = RuntimeError
         for fp, entry in entries:
             try:
                 obj, _ = extract_objectives(
@@ -408,18 +403,20 @@ class ParetoStore:
                     scoring_keys=self.scoring_specs,
                 )
                 self._validate_objective_vector(obj)
-                violation = extract_violation(entry)
-                if not math.isfinite(violation):
-                    raise ValueError(
-                        f"Pareto entry has non-finite constraint violation: {violation!r}"
-                    )
             except Exception as e:
                 self._unloaded_files.add(fp)
                 errors.append(f"{fp}: {e}")
                 self._log.error("Could not load existing Pareto file %s: %s", fp, e)
+                continue
+            try:
+                extract_violation(entry)
+            except ValueError as exc:
+                self._unloaded_files.add(fp)
+                errors.append(f"{fp}: {exc}")
+                load_error_type = ValueError
         if errors:
             joined = "; ".join(errors)
-            raise RuntimeError(
+            raise load_error_type(
                 f"failed to load {len(errors)} existing Pareto file(s); "
                 f"fix or move them before optimizing: {joined}"
             )

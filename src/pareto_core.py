@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -67,11 +68,22 @@ def extract_objectives(
 
 
 def extract_violation(entry: Dict[str, Any]) -> float:
-    metrics_block = entry.get("metrics") or {}
+    metrics = entry.get("metrics")
+    if not isinstance(metrics, Mapping):
+        raise ValueError("Pareto entry requires metrics to read constraint violation")
+    # Older result records can omit the field entirely.
+    raw = metrics.get("constraint_violation", 0.0)
+    if isinstance(raw, (bool, np.bool_)):
+        raise ValueError("Pareto entry has boolean constraint violation")
     try:
-        return float(metrics_block.get("constraint_violation") or 0.0)
-    except Exception:
-        return 0.0
+        violation = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Pareto entry has invalid constraint violation") from exc
+    if not math.isfinite(violation):
+        raise ValueError(f"Pareto entry has non-finite constraint violation: {violation!r}")
+    if violation < 0:
+        raise ValueError(f"Pareto entry has negative constraint violation: {violation!r}")
+    return violation
 
 
 def dominates_with_violation(
