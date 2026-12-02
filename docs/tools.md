@@ -1372,9 +1372,9 @@ passivbot tool generate-mcap-list -n 80 -m 200 -e binance,bybit -o configs/appro
   risk, HSL, universe, optimizer, and metric settings. Strict mode requires explicit
   choices such as `--lookback-ema-span-minutes` (an EMA span is not equivalent to a
   finite rolling window) and acknowledgments for changed semantics. Opt-in
-  `--best-effort` infers metric replacements and inactive-gate memory spans while still
-  requiring an explicit span and acknowledgment for active realized-loss gates and
-  removed permanent-stop policies.
+  `--best-effort` infers metric replacements and inactive-gate memory spans. Active
+  realized-loss gates still require an explicit span and acknowledgment; removing a
+  permanent-stop policy still requires `--acknowledge-permanent-stop-removal`.
 - **Pre-additive `v9.0.0` configs** – Converts legacy multiplicative volatility/exposure
   coefficients and bases to additive slopes without requiring
   `--lookback-ema-span-minutes`.
