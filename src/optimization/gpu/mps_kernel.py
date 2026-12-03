@@ -38,6 +38,7 @@ from optimization.gpu.autotune import (
 )
 from optimization.gpu.runtime import (
     gpu_close_sizing_vendor,
+    gpu_vendor,
     gpu_device,
     compile_shader,
     synchronize,
@@ -64,6 +65,10 @@ from optimization.gpu.model import (
     CUDA_FACTUAL_HSL_REPLAY_CHUNK_BARS,
     CUDA_MAX_PACKED_REPLAY_THREADS,
     MAX_INITIAL_REPLAY_BARS,
+    CUDA_MAX_INITIAL_BATCH_CANDIDATES,
+    ROCM_MAX_INITIAL_BATCH_CANDIDATES,
+    ROCM_MAX_INITIAL_CHUNK_BARS,
+    ROCM_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS,
     ProxyMarket,
     ProxyRun,
     TRAILING_MARTINGALE_COIN_OVERRIDE_COOLDOWN_COLUMN,
@@ -782,6 +787,7 @@ def _ema_anchor_multicoin_shader_library(
     cuda_tick_windows: bool = False,
     compact_hourly_ranges: bool = False,
     cuda_global_replay_side_state: bool = False,
+    hip_replay_lanes: int = 1,
     coin_overrides_absent: bool = False,
     hsl_coin_scopes: bool = True,
 ):
@@ -812,6 +818,10 @@ def _ema_anchor_multicoin_shader_library(
         if "#if PASSIVBOT_EMA_MULTICOIN_CHUNKED" not in source:
             raise RuntimeError("GPU source is missing the EMA replay-state contract")
         source = "#define PASSIVBOT_EMA_MULTICOIN_CHUNKED 1\n" + source
+    if hip_replay_lanes != 1:
+        if hip_replay_lanes != 4:
+            raise ValueError("HIP replay supports one or four candidates per block")
+        source = f"#define PASSIVBOT_HIP_REPLAY_LANES {hip_replay_lanes}\n" + source
     if cuda_global_replay_side_state:
         source = _with_cuda_global_replay_side_state(source)
     source = _with_hsl_layout(source, disabled=hsl_disabled, coin_scopes=hsl_coin_scopes)
@@ -869,6 +879,7 @@ def _trailing_martingale_multicoin_shader_library(
     core_metric_mask: int = 0,
     core_ew_half_life_days: float = 180.0,
     cuda_global_replay_side_state: bool = False,
+    hip_replay_lanes: int = 1,
     hsl_disabled: bool = False,
     hsl_coin_scopes: bool = True,
 ):
@@ -908,6 +919,10 @@ def _trailing_martingale_multicoin_shader_library(
                 "MPS source is missing the multicoin replay-state contract"
             )
         source = "#define PASSIVBOT_TM_MULTICOIN_CHUNKED 1\n" + source
+    if hip_replay_lanes != 1:
+        if hip_replay_lanes != 4:
+            raise ValueError("HIP replay supports one or four candidates per block")
+        source = f"#define PASSIVBOT_HIP_REPLAY_LANES {hip_replay_lanes}\n" + source
     if cuda_global_replay_side_state:
         source = _with_cuda_global_replay_side_state(source)
     if hsl_capacity:
@@ -1215,6 +1230,7 @@ class _MulticoinReplayRunner:
     side_specialization = True
     cuda_whole_group_size = None
     cuda_global_replay_side_state = False
+    hip_replay_lanes = 1
     cuda_global_replay_block_size = None
     cuda_dense_replay_block_size = None
     temporal_chunk_bar_limit = MPS_TM_MULTICOIN_CHUNK_BARS
@@ -1941,6 +1957,8 @@ class _MulticoinReplayRunner:
         self._replay_library_args = library_args
 
     def _cuda_temporal_block_size(self, batch_size):
+        if getattr(getattr(torch, "version", None), "hip", None) and self.hip_replay_lanes != 1:
+            return self.hip_replay_lanes
         if not self.cuda_global_replay_side_state:
             return 1
         if self.cuda_global_replay_block_size is not None:
@@ -2023,11 +2041,15 @@ class _MulticoinReplayRunner:
         if tick_paths:
             # Match the maximum resident window admitted before preparation.
             history_limit = min(history_limit, MPS_TM_MULTICOIN_CHUNK_BARS)
+        rocm_max = (device == "cuda" and mode == "max"
+                    and self.cuda_max_scratch_policy and gpu_vendor(torch) == "amd")
         chunk_bars = min(
             history_limit,
             self.max_dispatch_candidate_bars // (batch_size * self.n_coins * self.replay_sides),
         )
-        if not metal_max:
+        if rocm_max:
+            chunk_bars = min(chunk_bars, ROCM_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS // batch_size)
+        elif not metal_max:
             chunk_bars = min(chunk_bars, MPS_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS // batch_size)
         if chunk_bars < 1:
             raise ValueError("MPS replay batch exceeds the per-dispatch work envelope")
@@ -2059,8 +2081,12 @@ class _MulticoinReplayRunner:
                 DESKTOP_REPLAY_TARGET_SECONDS if desktop_responsive else MAX_REPLAY_TARGET_SECONDS
             )
             cold_bars = initial_replay_chunk_bars(
-                chunk_bars, DESKTOP_INITIAL_REPLAY_BARS if desktop_responsive else MAX_INITIAL_REPLAY_BARS,
+                chunk_bars,
+                (DESKTOP_INITIAL_REPLAY_BARS if desktop_responsive else
+                 ROCM_MAX_INITIAL_CHUNK_BARS if rocm_max else MAX_INITIAL_REPLAY_BARS),
                 batch_size,
+                reference_width=(ROCM_MAX_INITIAL_BATCH_CANDIDATES if rocm_max
+                                 else CUDA_MAX_INITIAL_BATCH_CANDIDATES),
             )
             rates = getattr(self, "_replay_duration_rates", {})
             phase_controllers = {}
@@ -2546,6 +2572,7 @@ class MpsEmaAnchorMulticoinRunner(_MulticoinReplayRunner):
             bool(getattr(self, "_streamed_tick_paths", {})),
             bool(getattr(self, "compact_hourly_ranges", False)),
             self.cuda_global_replay_side_state and self._temporal_replay_enabled(),
+            self.hip_replay_lanes if self._temporal_replay_enabled() else 1,
             getattr(self, "coin_overrides_absent", False),
             getattr(self, "dispatch_hsl_coin_scopes", True),
         )
@@ -2898,6 +2925,7 @@ class MpsTrailingMartingaleMulticoinRunner(_MulticoinReplayRunner):
             bool(getattr(self, "compact_hourly_ranges", False)),
             self.core_metric_mask, self.core_ew_half_life_days,
             self.cuda_global_replay_side_state and self._temporal_replay_enabled(),
+            self.hip_replay_lanes if self._temporal_replay_enabled() else 1,
             getattr(self, "dispatch_hsl_disabled", False),
             getattr(self, "dispatch_hsl_coin_scopes", True),
         )

@@ -37,17 +37,56 @@ def cuda_initial_candidate_width():
     return min(CUDA_MAX_BATCH_CANDIDATES, 1 << (candidates.bit_length() - 1))
 
 
-def max_candidate_widths(device):
-    """Return the optimizer startup width and physical ceiling for max tuning."""
+def max_candidate_limits(device):
+    """Return vendor limits on the execution owner, never on a CPU producer."""
     from optimization.gpu.model import (
-        CUDA_MAX_BATCH_CANDIDATES, MPS_MAX_BATCH_CANDIDATES, MPS_MAX_INITIAL_BATCH_CANDIDATES,
+        CUDA_MAX_BATCH_CANDIDATES, CUDA_MAX_INITIAL_BATCH_CANDIDATES,
+        MPS_MAX_BATCH_CANDIDATES, MPS_MAX_INITIAL_BATCH_CANDIDATES,
+        ROCM_MAX_BATCH_CANDIDATES, ROCM_MAX_INITIAL_BATCH_CANDIDATES,
     )
+    from optimization.gpu.runtime import gpu_vendor
 
     if device == "mps":
         return MPS_MAX_INITIAL_BATCH_CANDIDATES, MPS_MAX_BATCH_CANDIDATES
     if device == "cuda":
-        return cuda_initial_candidate_width(), CUDA_MAX_BATCH_CANDIDATES
+        if gpu_vendor() == "amd":
+            return ROCM_MAX_INITIAL_BATCH_CANDIDATES, ROCM_MAX_BATCH_CANDIDATES
+        return CUDA_MAX_INITIAL_BATCH_CANDIDATES, CUDA_MAX_BATCH_CANDIDATES
     raise ValueError(f"Unsupported max GPU device {device!r}")
+
+
+def max_candidate_widths(device):
+    """Return startup demand and ceiling, retaining NVIDIA wave calibration."""
+    initial, ceiling = max_candidate_limits(device)
+    from optimization.gpu.model import CUDA_MAX_BATCH_CANDIDATES
+
+    if device == "cuda" and ceiling == CUDA_MAX_BATCH_CANDIDATES:
+        initial = cuda_initial_candidate_width()
+    return initial, ceiling
+
+
+def cold_start_candidate_width(tuning_mode, device, *, cohort_width=None):
+    """Owner-side first physical batch width, before prepared-memory admission.
+
+    Mode          CUDA / ROCm       Metal
+    off           64                64 (fixed)
+    conservative  64                1024
+    max           256 / 512         3072
+
+    Max uses vendor limits and may be narrowed by a producer cohort target;
+    explicit batch_size bypasses this automatic seed. Later observations tune
+    width within the admitted ceiling. ``auto``/``refresh`` are conservative.
+    """
+    from config.gpu import resolve_gpu_tuning_mode
+    from optimization.gpu.model import MPS_TM_MULTICOIN_CHUNK_CANDIDATES
+
+    mode = resolve_gpu_tuning_mode(tuning_mode)
+    if mode == "off":
+        return 64
+    if mode != "max":
+        return MPS_TM_MULTICOIN_CHUNK_CANDIDATES if device == "mps" else 64
+    initial, ceiling = max_candidate_limits(device)
+    return min(cohort_width or initial, ceiling)
 
 
 def _metal_system_headroom():
@@ -92,6 +131,8 @@ class NativeBacktestService:
         self._max_cohort_width = max_cohort_width
         if batch_size is _DEFAULT:
             batch_size = None if self._max_throughput else 64
+        # Provisional until the worker discovers the vendor. Construction must
+        # remain torch-free; the owner clamps physical capacity before replay.
         if max_pending is _DEFAULT:
             max_pending = CUDA_MAX_BATCH_CANDIDATES if self._max_throughput else 1024
         if max_cohort_width is not None and (
@@ -242,12 +283,21 @@ class NativeBacktestService:
                 from optimization.gpu.model import MPS_TM_MULTICOIN_CHUNK_CANDIDATES
 
                 if self._max_throughput:
-                    initial, ceiling = max_candidate_widths(device)
-                    self._batch_tuner.initial = min(self._max_cohort_width or initial, ceiling)
+                    self._batch_tuner.initial = cold_start_candidate_width(
+                        self._tuning_mode, device, cohort_width=self._max_cohort_width,
+                    )
                     self._batch_tuner.headroom = self._mps_max_headroom
                     self._batch_tuner.probe_inner_growth = True
                 else:
-                    self._batch_tuner.initial = MPS_TM_MULTICOIN_CHUNK_CANDIDATES
+                    self._batch_tuner.initial = cold_start_candidate_width(self._tuning_mode, device)
+        if device == "cuda" and self._max_throughput:
+            _, ceiling = max_candidate_limits(device)
+            self._batch_size = min(self._batch_size, ceiling)
+            self._executor.batch_size = self._batch_size
+            if self._batch_tuner is not None:
+                self._batch_tuner.initial = cold_start_candidate_width(
+                    self._tuning_mode, device, cohort_width=self._max_cohort_width,
+                )
         scope = metal_residency_scope if device == "mps" else cuda_residency_scope
         memory_options = ({"input_memory_budget": self._input_memory_budget}
                           if device == "cuda" or self._max_throughput else {})

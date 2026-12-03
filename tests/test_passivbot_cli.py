@@ -902,7 +902,7 @@ def test_requires_full_command_fails_immediately_without_full_install(monkeypatc
 
 
 def test_requires_full_command_runs_without_removed_dependencies(monkeypatch):
-    removed_dependencies = {"colorama", "dictdiffer", "websockets"}
+    removed_dependencies = {"colorama", "dictdiffer", "pyecharts", "websockets"}
 
     def find_spec(name):
         return None if name in removed_dependencies else object()

@@ -2354,10 +2354,16 @@ def test_native_short_replays_have_interrupt_boundaries(strategy, bars):
 
 
 @pytest.mark.parametrize("strategy", ["ema_anchor", "trailing_martingale"])
-def test_cuda_max_keeps_more_parallel_candidates_inside_temporal_work_budget(strategy):
+@pytest.mark.parametrize("vendor,max_width", [("nvidia", 3125), ("amd", 2048)])
+def test_cuda_max_keeps_more_parallel_candidates_inside_temporal_work_budget(
+    monkeypatch, strategy, vendor, max_width,
+):
+    from optimization.gpu import runtime
+
+    monkeypatch.setattr(runtime, "gpu_vendor", lambda: vendor)
     kwargs = dict(n_bars=8192, n_coins=32, n_sides=2, max_candidate_bars=200_000, device="cuda")
     assert _mps_multicoin_dispatch_plan(strategy, 4096, **kwargs) == (True, 24, 128)
-    assert _mps_multicoin_dispatch_plan(strategy, 4096, max_throughput=True, **kwargs) == (True, 3125, 1)
+    assert _mps_multicoin_dispatch_plan(strategy, 4096, max_throughput=True, **kwargs) == (True, max_width, 1)
 
 
 @pytest.mark.parametrize("failure", [None, "device", "still_too_large", "metal_moving"])

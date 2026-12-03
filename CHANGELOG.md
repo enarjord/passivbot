@@ -6,6 +6,15 @@ its own version heading. See [release status](docs/releases.md).
 ## Unreleased
 
 - Paginate a full Binance income or trade page from an omitted time range by re-reading the last seven days through now plus one hour with explicit bounds. A short omitted-range page still returns in one request. A saturated millisecond, a missing timestamp, or a row outside that window stays unproven and does not mark full history.
+- Remove the unused legacy interactive HTML plotting module and its `pyecharts` requirement from
+  the full and development install profiles and the CLI dependency checks.
+- Enable bounded AMD ROCm `max` replay with vendor-specific candidate limits,
+  scratch-pressure narrowing and streaming, and guarded four-lane gfx1030
+  single-side Trailing Martingale replay, while preserving conservative ROCm and
+  NVIDIA shared-state code generation. Use `-O1` for HIP whole-range native
+  replay shaders to prevent hipRTC illegal-address faults, and treat missing
+  PyTorch or accelerator availability probes as unavailable so CPU-only
+  installations and lightweight runtimes do not fail during runner construction.
 - Make the legacy `src/pareto_store.py` inspector reject invalid `-l` expressions with exit 2 (including empty metric names and non-finite thresholds) instead of skipping them, and exit 1 when any entry file fails to load (naming the file) or no Pareto points remain, including for an empty directory or a fully filtered front.
 - Keep Binance fill-history coverage unproven when income or trade pagination stalls, a full page cannot prove its boundary millisecond, an unbounded fetch is truncated, shutdown interrupts trade history, or a symbol provider fails. Ordinary advancing multi-page fetches still certify coverage.
 - Preserve coin-aligned `inception_timestamps_ms` when subsetting or reordering backtest payloads via `subset_backtest_payload()`, rejecting misaligned or non-sequence inception vectors so subset and permuted backtests apply each coin's actual minimum-age eligibility.
