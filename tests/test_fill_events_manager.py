@@ -10288,6 +10288,34 @@ def test_hyperliquid_partial_close_keeps_exact_native_remainder():
     assert [event["pprice"] for event in events[1:]] == pytest.approx([0.10, 0.11])
 
 
+@pytest.mark.parametrize("form", ["same_timestamp", "aggregated"])
+def test_hyperliquid_native_remainder_orders_large_reduction_chain(form):
+    fill = _hyperliquid_position_fill
+    large = fill("large-close", 2_000, "1000000.1", -1_000_000, 0.12, "20000")[0]
+    small = fill("small-close", 2_000, "0.1", -0.05, 0.12, "0.001")[0]
+    if form == "same_timestamp":
+        closes = [small, large]  # cached out of chain order
+    else:
+        closes = [dict(large)]
+        closes[0].update(
+            id="close", source_ids=["large-close", "small-close"], qty=1_000_000.05,
+            raw=[*small["raw"], *large["raw"]],
+        )
+    add = fill("add", 3_000, "0.05", 0.05, 0.12)[0]
+    events = [*fill("old", 1_000, 0, 5, 1), *closes, add]
+
+    _replay_hyperliquid_fills(events, 2_000)
+
+    last_close = small if form == "same_timestamp" else closes[0]
+    assert [event["id"] for event in events][1:-1] == [close["id"] for close in (
+        [large, small] if form == "same_timestamp" else closes
+    )]
+    assert last_close["psize"] == 0.05
+    assert last_close["pprice"] == pytest.approx(0.10)
+    assert add["psize"] == 0.1
+    assert add["pprice"] == pytest.approx(0.11)
+
+
 def test_hyperliquid_multi_component_close_uses_common_closed_pnl_interval():
     fill = _hyperliquid_position_fill
     # One large component implies 0.01000049 within 1e-8; four small ones imply

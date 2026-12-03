@@ -1420,9 +1420,22 @@ def _hyperliquid_raw_position_components(
             reducing = side == "sell"
         else:
             continue
-        after_size = (
-            max(0.0, start_position - qty) if reducing else start_position + qty
-        )
+        try:
+            # Exact native arithmetic: float cancellation in a large reduction
+            # must not break the chain link to the next component's start.
+            native_start = abs(_hyperliquid_native_size(info.get("startPosition") or 0))
+            native_qty = abs(
+                _hyperliquid_native_size(data.get("amount") or info.get("sz") or 0)
+            )
+            after_size = float(
+                max(Decimal(0), native_start - native_qty)
+                if reducing
+                else native_start + native_qty
+            )
+        except FillEventDataError:
+            after_size = (
+                max(0.0, start_position - qty) if reducing else start_position + qty
+            )
         entry_price = 0.0
         if reducing and price > 0.0 and explicit_pnl:
             entry_price = (

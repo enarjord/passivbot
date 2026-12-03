@@ -296,9 +296,10 @@ logs, runtime windows, and immutable manifests.
    disagreement, the basis comes from the exchange's `closedPnl`. That source requires every
    component to report a nonzero value and the intervals to intersect. The quantity-weighted
    implied entry is clamped into that intersection and must be positive. This also works when
-   the cache starts mid-position. The proof records the exact remaining native size, which
-   replaces float arithmetic for the annotated size. A later addition continues only from
-   that exact size. Missing or zero `closedPnl` without a carried
+   the cache starts mid-position. Component after-sizes use exact native arithmetic for
+   component and same-millisecond chain ordering. The proof records the exact remaining
+   native size, which replaces float arithmetic for the annotated size. A later addition
+   continues only from that exact size. Missing or zero `closedPnl` without a carried
    proof, a value contradicting the CCXT PnL, an uncovered or ambiguous cohort, an
    incomplete or mixed component, a size mismatch, or a quantity mismatch breaks the proof.
    A full close ends it; the next basis starts at a raw flat opening.
