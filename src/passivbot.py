@@ -252,8 +252,22 @@ class _TrailingAnchor:
     degraded: dict | None = None
 
 
+class PendingRealizedPnl(RuntimeError):
+    """The exchange has not finalized realized PnL."""
+
+    reason_code = "pending_realized_pnl"
+
+
+class DegradedRealizedPnl(RuntimeError):
+    """History contains a degraded synthetic realization."""
+
+    reason_code = "degraded_realized_pnl"
+
+
 class FillHistoryCoverageUnavailable(RuntimeError):
     """Raised when live risk gates need fill history whose lookback is unproven."""
+
+    reason_code = "fill_history_coverage_unavailable"
 
 
 try:
@@ -2163,7 +2177,10 @@ class Passivbot:
         ]
 
     def _assert_no_pending_pnl_events(self, events: list, *, context: str) -> None:
-        FillEventsManager.assert_no_pending_pnl(events, context=context)
+        try:
+            FillEventsManager.assert_no_pending_pnl(events, context=context)
+        except RuntimeError as exc:
+            raise PendingRealizedPnl(str(exc)) from exc
 
     @staticmethod
     def _pnl_event_preview(events: Iterable[Any]) -> str:
@@ -2203,7 +2220,7 @@ class Passivbot:
         if degraded:
             preview = self._pnl_event_preview(degraded)
             suffix = f", +{len(degraded) - 5} more" if len(degraded) > 5 else ""
-            raise RuntimeError(
+            raise DegradedRealizedPnl(
                 f"{context}: degraded realized PnL for {len(degraded)} close fill(s): "
                 f"{preview}{suffix}"
             )
@@ -2246,12 +2263,12 @@ class Passivbot:
                 f"(reason={reason})"
             )
         if reason in {"missing_cache", "missing_coverage_api"}:
-            raise RuntimeError(
+            raise FillHistoryCoverageUnavailable(
                 f"{context}: fill history coverage unavailable; "
                 f"missing FillEventsManager cache coverage API (reason={reason})"
             )
         if reason == "known_gap_overlaps_lookback":
-            raise RuntimeError(
+            raise FillHistoryCoverageUnavailable(
                 f"{context}: fill history gap overlaps risk lookback "
                 f"start={start_ms if start_ms is not None else 'all'} "
                 f"end={end_ms if end_ms is not None else 'latest'} "
@@ -2687,7 +2704,7 @@ class Passivbot:
 
         memory = self._get_realized_loss_memory()
         if memory is None:
-            return {"status": "unstuck_disabled"}
+            return {"status": "realized_memory_unavailable"}
         drawdown = memory["drawdown"]
         balance_raw = self.get_raw_balance()
         balance_peak = balance_raw + drawdown
@@ -11998,22 +12015,90 @@ class Passivbot:
                 self._log_fill_event(event),
             )
 
+    def _fills_confirmed_for_risk(self):
+        ledger = self._ensure_freshness_ledger()
+        minimum = self._staged_planner_surface_min_epochs({"fills"})["fills"]
+        return ledger.surface_epoch("fills") >= minimum
+
+    def _report_fill_risk_degradation(self, consumer, reason, **data):
+        reports = getattr(self, "_fill_risk_reports", {})
+        now = time.monotonic()
+        last = reports.get(consumer)
+        if last and last[0] == reason and last[1] == data and now - last[2] < 60:
+            return
+        reports[consumer] = (reason, data, now)
+        self._fill_risk_reports = reports
+        self._emit_live_event(
+            EventTypes.RISK_INPUT_STATUS, level="warning", component="risk.fill_history",
+            status="degraded", reason_code=reason,
+            message=f"{consumer} restricted by unavailable fill history ({reason})",
+            data={"consumer": consumer, **data},
+        )
+
+    def _cooldown_history_ready(self, start_ms, now_ms):
+        if not self._fills_confirmed_for_risk():
+            return False
+        try:
+            self._assert_pnl_history_coverage_for_risk(
+                context="entry cooldown", start_ms=start_ms, end_ms=now_ms
+            )
+        except FillHistoryCoverageUnavailable:
+            return False
+        return True
+
+    def _restrict_uncovered_entry_cooldowns(self, symbols, modes, now_ms):
+        readiness = {}
+        blocked = []
+        for symbol in symbols:
+            for side in ("long", "short"):
+                if modes[side].get(symbol) in {
+                    "panic", "manual", "tp_only", "tp_only_with_active_entry_cancellation"
+                }:
+                    continue
+                minutes = self._entry_cooldown_fill_lookback_minutes(
+                    Passivbot._entry_cooldown_horizon(self, side, symbol)
+                )
+                if not minutes:
+                    continue
+                if minutes not in readiness:
+                    start = max(0, now_ms - minutes * 60_000)
+                    readiness[minutes] = self._cooldown_history_ready(start, now_ms)
+                if not readiness[minutes]:
+                    modes[side][symbol] = "tp_only_with_active_entry_cancellation"
+                    blocked.append((symbol, side))
+        if blocked:
+            self._report_fill_risk_degradation(
+                "entry_cooldown", "fill_history_unconfirmed_or_uncovered",
+                affected_count=len(blocked), affected=blocked[:8],
+            )
+
+    def _unavailable_realized_loss_memory(self, now_ms, reason):
+        self._report_fill_risk_degradation("realized_loss_memory", reason)
+        # Admission uses the decision cutoff even when the loss budget is zero.
+        self._realized_loss_memory_diagnostics = {"now": now_ms, "drawdown": None}
+        return None
+
     def _get_realized_loss_memory(self) -> dict | None:
         """Replay the account's canonical net-realized fills from the fixed origin."""
         if not self._orchestrator_uses_realized_pnl():
             self._realized_loss_memory_diagnostics = None
             return None
+        now_ms = int(self.get_exchange_time())
         if getattr(self, "_pnls_manager", None) is None:
-            raise RuntimeError("realized risk requires the canonical fill manager")
+            return self._unavailable_realized_loss_memory(now_ms, "missing_fill_manager")
         from live.realized_facts import canonical_realized_facts
 
         span, _, _ = require_loss_realization_policy(self.config)
-        now_ms = int(self.get_exchange_time())
         origin = self._realized_memory_start_ms(now_ms)
         events = self._pnls_manager.get_events(start_ms=origin, end_ms=now_ms)
-        self._assert_pnl_history_safe_for_risk(
-            events, context="account realized-loss memory", start_ms=origin, end_ms=now_ms,
-        )
+        try:
+            self._assert_pnl_history_safe_for_risk(
+                events, context="account realized-loss memory", start_ms=origin, end_ms=now_ms,
+            )
+        except (PendingRealizedPnl, DegradedRealizedPnl, FillHistoryCoverageUnavailable) as exc:
+            return self._unavailable_realized_loss_memory(now_ms, exc.reason_code)
+        if not self._fills_confirmed_for_risk():
+            return self._unavailable_realized_loss_memory(now_ms, "fills_unconfirmed")
         ordered = canonical_realized_facts(events)
         known_origin = origin == 0
         initialization = "known_zero_origin" if known_origin else "unknown_prefix_zero"
@@ -12052,7 +12137,7 @@ class Passivbot:
         memory["proven_pair_chain_count"] = ordered.proven_pair_chain_count
         previous = getattr(self, "_realized_loss_memory_diagnostics", None)
         if not known_origin and (
-            previous is None or previous["start"] != origin or previous["span_minutes"] != span
+            previous is None or previous.get("start") != origin or previous["span_minutes"] != span
         ):
             logging.warning(
                 "[risk] realized-loss memory uses an approximate zero initializer "
@@ -14052,7 +14137,12 @@ class Passivbot:
             return "tp_only"
         ineligible_reason = getattr(self, "ineligible_symbols", {}).get(symbol)
         if ineligible_reason is not None:
-            return "tp_only" if ineligible_reason == "not active" else "manual"
+            # Sizing a different instrument or settlement currency is unsafe.
+            if ineligible_reason in {"not swap", "not linear", "wrong quote"}:
+                return "manual"
+            if ineligible_reason == "not active" or self.has_position(pside, symbol):
+                return "tp_only"
+            return "manual"
         from config.universe import always_include_matches
 
         if always_include_matches(
@@ -16632,7 +16722,7 @@ class Passivbot:
         if hsl_enabled:
             await hsl.wait_for_ordinary_fill_refresh()
         market_epoch = self._ensure_freshness_ledger().epoch
-        market_snapshots = await self._get_orchestrator_market_snapshots(symbols)
+        market_snapshots = await Passivbot._get_ordinary_market_snapshots(self, symbols)
         confirmed = await hsl.refresh_ordinary_account(
             prepared_account, allow_new_refresh=hsl_enabled
         )
@@ -16645,12 +16735,12 @@ class Passivbot:
         for attempt in range(2):
             try:
                 if joined_epoch is not None:
-                    market_snapshots = await self._get_orchestrator_market_snapshots(
-                        symbols, record_surface=False
+                    market_snapshots = await Passivbot._get_ordinary_market_snapshots(
+                        self, symbols, record_surface=False
                     )
                 elif renew_quotes:
                     # Use the canonical provider and retain real quote acquisition times.
-                    market_snapshots = await self._get_orchestrator_market_snapshots(symbols)
+                    market_snapshots = await Passivbot._get_ordinary_market_snapshots(self, symbols)
                 if prepared_account is not None:
                     hsl.require_ordinary_account(prepared_account, joined_epoch=joined_epoch)
                 # Rebuild trailing inputs from the current fill cohort after quote I/O.
@@ -16834,7 +16924,10 @@ class Passivbot:
     ) -> dict[str, list]:
         """Consume prepared features with the current account and market facts."""
         hsl = hsl_live.owner(self)
-        symbols = preparation.symbols
+        symbols = [symbol for symbol in preparation.symbols if symbol in market_snapshots]
+        for symbol in set(preparation.symbols) - set(symbols):
+            if self.has_position(symbol=symbol) or self.open_orders.get(symbol):
+                raise MarketSnapshotUnavailable("managed symbol absent from ordinary quote cohort")
         mode_overrides = {
             side: dict(modes) for side, modes in preparation.mode_overrides.items()
         }
@@ -16857,8 +16950,8 @@ class Passivbot:
                 action, _ = wave.permission(symbol, side)
                 if action in {"panic", "halted"}:
                     mode_overrides[side][symbol] = "panic"
-                elif action == "unavailable":
-                    mode_overrides[side][symbol] = "manual"
+                elif action == "unavailable" and mode_overrides[side].get(symbol) != "manual":
+                    mode_overrides[side][symbol] = "tp_only_with_active_entry_cancellation"
                     from live.hsl_live import matches
                     reason = next(
                         (item.reason for item in wave.unavailable
@@ -16885,8 +16978,9 @@ class Passivbot:
         # Python only proves the realized-PnL inputs are safe to expose; Rust
         # uses one account memory for both realized-loss policies.
         realized_memory = self._get_realized_loss_memory()
-        auto_unstuck_allowed = self._auto_unstuck_configured_live()
+        auto_unstuck_allowed = realized_memory is not None and self._auto_unstuck_configured_live()
         now_ms = int(self.get_exchange_time())
+        self._restrict_uncovered_entry_cooldowns(symbols, mode_overrides, now_ms)
         fill_increase_timestamps = self._get_last_increase_fill_timestamps(
             symbols, now_ms=now_ms
         )
@@ -16897,6 +16991,8 @@ class Passivbot:
             fill_increase_timestamps, delta_increase_timestamps
         )
         _, loss_gate_enabled, loss_gate_cap = require_loss_realization_policy(self.config)
+        if loss_gate_enabled and realized_memory is None:
+            loss_gate_cap = 0.0
 
         global_bp = {
             "long": self._bot_params_to_rust_dict("long", None),
@@ -17251,6 +17347,53 @@ class Passivbot:
             allow_completed_candle_fallback=allow_completed_candle_fallback,
         )
         return {symbol: float(snap.last) for symbol, snap in snapshots.items()}
+
+    async def _get_ordinary_market_snapshots(self, symbols, *, refresh=False, record_surface=True):
+        split_read = False
+
+        async def read(group):
+            nonlocal split_read
+            split_read |= group != symbols
+            options = {}
+            if refresh:
+                options["refresh"] = True
+            if not record_surface or group != symbols:
+                options["record_surface"] = False
+            return await self._get_orchestrator_market_snapshots(group, **options)
+
+        max_age = self._live_market_snapshot_max_age_ms()
+        managed = {
+            symbol for symbol, sides in self.positions.items()
+            if any(position["size"] != 0 for position in sides.values())
+        }
+        managed.update(symbol for symbol, orders in self.open_orders.items() if orders)
+        quotes = await market_data.partition_market_quotes(
+            symbols, read, max_age_ms=max_age, priority_symbols=managed
+        )
+        now = utc_ms()
+        quotes = {
+            symbol: row for symbol, row in quotes.items()
+            if row.is_valid() and row.is_fresh(now, max_age)
+        }
+        missing = set(symbols) - quotes.keys()
+        if missing:
+            if not quotes or missing.intersection(managed):
+                if record_surface and not split_read:
+                    # Preserve the recorded rejection and its quote age if the
+                    # cohort expired after acquisition, before Rust capture.
+                    self._assert_staged_planner_preconditions(
+                        include_market_snapshot=True, symbols=symbols,
+                        context="rust order calculation",
+                    )
+                raise MarketSnapshotUnavailable("missing ordinary market quotes")
+            self._emit_live_event(
+                EventTypes.RISK_INPUT_STATUS, component="market.quotes", level="warning",
+                status="degraded", reason_code="flat_symbol_quote_unavailable",
+                data={"symbol_count": len(missing), "symbols": sorted(missing)[:8]},
+            )
+        if record_surface and (split_read or missing):
+            self._record_market_snapshot_surface(sorted(quotes), quotes)
+        return quotes
 
     async def _get_orchestrator_market_snapshots(
         self, symbols: list[str], *, record_surface: bool = True, refresh: bool = False

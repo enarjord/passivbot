@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Keep profitable ordinary closes eligible when fill history is unconfirmed or realized PnL is unavailable. Restrict cooldown entries, disable auto-unstuck and apply a zero loss budget to an enabled realized-loss gate. Unavailable HSL scopes plan in take-profit-only mode with active entry cancellation. A missing pre-create quote skips orders for its symbol.
+
 - When trailing extrema are unavailable, place a passive take-profit close if the current threshold is positive. If required close inputs or a positive fallback threshold are unavailable, suppress new entries on the affected position side and preserve valid resting reduce-only closes up to the held size. Panic flattening retains priority.
 - Bound live trailing anchor confirmation to 15 seconds and keep trailing available across historical entry-price discrepancies and gaps in finalized candles.
 

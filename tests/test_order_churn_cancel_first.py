@@ -1579,3 +1579,62 @@ async def test_priority_close_connector_confirmation(
     if gateio_ack:
         assert bot._health_orders_placed == 1
     assert bot._authoritative_pending_confirmations["open_orders"] > ledger.epoch
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["missing", "stale", "invalid", "failed_refresh", "missing_at_plan"])
+async def test_missing_flat_quote_allows_held_close_to_reach_submission(
+    execution_shell, monkeypatch, damage
+):
+    from live import market_data
+    from live.market_snapshot import MarketSnapshot, MarketSnapshotUnavailable
+    from live.planning_snapshot import PlanningMarketSnapshot
+    from utils import utc_ms
+
+    bot, ledger = _hyperliquid_capacity_bot(cap=2)
+    bot.exchange = "bybit"
+    close = _limit_close("take-profit")
+    entry = dict(_order("entry"), symbol="ETH/USDT:USDT")
+    held, flat = close["symbol"], entry["symbol"]
+    now = utc_ms()
+    quotes = {
+        symbol: MarketSnapshot(symbol, 100, 100, 100, now, "test")
+        for symbol in (held, flat)
+    }
+    snapshot = _capture_close_capacity_snapshot(bot, ledger)
+    bot._current_planning_snapshot = replace(
+        snapshot, symbols=(held, flat), market_snapshots=tuple(
+            PlanningMarketSnapshot.from_snapshot(row) for row in quotes.values()
+            if damage != "missing_at_plan" or row.symbol == held
+        )
+    )
+    bot.config = {}
+    bot._market_snapshot_signature = lambda symbols, rows: market_data.market_snapshot_signature(bot, symbols, rows)
+    bot._record_market_snapshot_surface = lambda symbols, rows: market_data.record_market_snapshot_surface(bot, symbols, rows)
+    bot._market_snapshot_signature_invalid = lambda symbols: market_data.market_snapshot_signature_invalid(bot, symbols)
+    bot._live_market_snapshot_max_age_ms = lambda: 10_000
+    bot._log_symbols = Passivbot._log_symbols
+    bot._log_compact_symbol_payload = str
+    bot._emit_execution_create_filter_event = lambda **kwargs: execution_shell[1].append(kwargs)
+    from live.planning_gates import current_planning_snapshot_invalid_for_creations
+    bot._current_planning_snapshot_invalid_for_creations = (
+        lambda symbols: current_planning_snapshot_invalid_for_creations(bot, symbols)
+    )
+    if damage == "missing":
+        del quotes[flat]
+    elif damage == "invalid":
+        quotes[flat] = replace(quotes[flat], bid=0)
+    elif damage == "stale":
+        quotes[flat] = replace(quotes[flat], fetched_ms=now - 20_000)
+
+    async def read(symbols, **_):
+        if damage == "failed_refresh" and flat in symbols:
+            raise MarketSnapshotUnavailable("flat quote unavailable")
+        return {s: quotes[s] for s in symbols if s in quotes}
+
+    bot._get_live_market_snapshots = read
+    monkeypatch.setattr(Passivbot, "_filter_fresh_market_snapshot_creations",
+                        market_data.filter_fresh_market_snapshot_creations)
+    await executor.execute_order_plan(bot, [], [entry, close])
+    assert bot.created == [close]
+    assert any(event.get("symbols") == [flat] for event in execution_shell[1])
