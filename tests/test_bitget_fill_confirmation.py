@@ -165,7 +165,6 @@ async def test_complete_fetch_retains_external_close_and_confirms_position(
         1.0 if pside == "long" else -1.0
     )
     assert not detail
-    assert bot._trailing_pending_fill_confirmations == {}
 
 
 @pytest.mark.asyncio
@@ -177,7 +176,7 @@ async def test_all_attributed_fills_confirm_normally(tmp_path, mode):
     await manager.refresh(start_ms=T0 - 1, end_ms=T0 + 300_000)
     bot = make_bot(manager, "short")
     await bot.update_trailing_data()
-    assert bot._trailing_pending_fill_confirmations == {}
+    assert bot._trailing_fill_confirmation_diagnostics == {}
 
 
 @pytest.mark.asyncio
@@ -212,7 +211,7 @@ async def test_full_backfill_repairs_missing_close_and_survives_restart(tmp_path
     await bot.update_trailing_data()
     assert bot._trailing_fill_confirmation_diagnostics[(SYMBOL, "short")][
         "failed_predicates"
-    ] == ["fill_after_state_mismatch"]
+    ] == ["fill_size_mismatch"]
     api.rows = complete_rows
     # Re-fetching only the new entry cannot repair an older missing close.
     for generation in (2, 3, 4):
@@ -221,12 +220,12 @@ async def test_full_backfill_repairs_missing_close_and_survives_restart(tmp_path
         await bot.update_trailing_data()
         assert bot._trailing_fill_confirmation_diagnostics[(SYMBOL, "short")][
             "failed_predicates"
-        ] == ["fill_after_state_mismatch"]
+        ] == ["fill_size_mismatch"]
     # Re-fetch the complete affected history, retaining source identities.
     await manager.refresh(start_ms=T0 - 1, end_ms=T0 + 300_000)
     bot._trailing_fill_fetch_generation = 5
     await bot.update_trailing_data()
-    assert bot._trailing_pending_fill_confirmations == {}
+    assert bot._trailing_fill_confirmation_diagnostics == {}
     assert len(manager.get_events()) == 4
     await manager.refresh(start_ms=T0 - 1, end_ms=T0 + 300_000)
     assert len(manager.get_events()) == 4
@@ -246,7 +245,7 @@ async def test_full_backfill_repairs_missing_close_and_survives_restart(tmp_path
     restarted_bot = make_bot(restarted, "short")
     await restarted.refresh(start_ms=T0 - 1, end_ms=T0 + 300_000)
     await restarted_bot.update_trailing_data()
-    assert restarted_bot._trailing_pending_fill_confirmations == {}
+    assert restarted_bot._trailing_fill_confirmation_diagnostics == {}
 
 
 @pytest.mark.asyncio
@@ -276,7 +275,7 @@ async def test_flat_start_then_staggered_partial_fill_delivery(tmp_path, mode):
     await manager.refresh(start_ms=T0 - 1, end_ms=T0 + 300_000)
     bot._trailing_fill_fetch_generation = 2
     await bot.update_trailing_data()
-    assert bot._trailing_pending_fill_confirmations == {}
+    assert bot._trailing_fill_confirmation_diagnostics == {}
 
 
 @pytest.mark.asyncio
@@ -329,7 +328,6 @@ async def test_uta_rounded_notional_preserves_quantity_and_restart_confirmation(
         bot.price_steps[SYMBOL] = 0.0001
         await bot.update_trailing_data()
         assert bot._trailing_fill_confirmation_diagnostics == {}
-        assert bot._trailing_pending_fill_confirmations == {}
         manager = FillEventsManager(
             exchange="bitget",
             user="offline_fixture",
@@ -401,7 +399,7 @@ async def test_classic_partial_close_repairs_cached_after_state_and_trailing(tmp
         assert manager.cache.load_metadata() == metadata
         bot = make_bot(manager, pside)
         await bot.update_trailing_data()
-        assert bot._trailing_pending_fill_confirmations == {}
+        assert bot._trailing_fill_confirmation_diagnostics == {}
 
 
 @pytest.mark.asyncio

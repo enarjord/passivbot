@@ -40,7 +40,7 @@ async def test_final_local_derivation_keeps_one_current_cohort(
         assert allow_remote_fetch is False
         return {}
 
-    async def derive(*, allow_remote_fetch, prepared_candles):
+    async def derive(*, allow_remote_fetch, prepared_candles, quotes):
         remote_permissions.append(allow_remote_fetch)
         assert prepared_candles == {}
         entered.set()
@@ -91,9 +91,7 @@ async def test_fill_renewal_during_local_read_cannot_clear_pending_confirmation(
 
     bot, symbol, exchange = await pending_position_bot(tmp_path, monkeypatch)
     key = (symbol, "long")
-    pending = deepcopy(bot._trailing_pending_fill_confirmations)
-    minimums = deepcopy(bot._trailing_pending_fill_min_generations)
-    positions = deepcopy(bot._trailing_pending_position_states)
+    pending = deepcopy(bot._trailing_anchors)
     assert key in pending
     old_receipt = hsl_runtime.observe_fills(bot, (TRAILING_NOW - 200, TRAILING_NOW - 100))
     bot._hsl_fill_observation = old_receipt
@@ -135,9 +133,7 @@ async def test_fill_renewal_during_local_read_cannot_clear_pending_confirmation(
         else:
             accepted.append(receipt)
             assert receipt.fills is renewed[0]
-        assert bot._trailing_pending_fill_confirmations == pending
-        assert bot._trailing_pending_fill_min_generations == minimums
-        assert bot._trailing_pending_position_states == positions
+        assert bot._trailing_anchors == pending
         assert bot._fill_events_signature(bot._pnls_manager.get_events()) == old_signature
         anchor = bot._get_last_position_change_anchors()[symbol]["long"]
         assert anchor["epoch"] == old_anchor["epoch"]
@@ -145,7 +141,7 @@ async def test_fill_renewal_during_local_read_cannot_clear_pending_confirmation(
         assert anchor["psize"] != old_anchor["psize"]
         assert bot._orchestrator_trailing_unavailable_psides == {symbol: ["long"]}
         assert bot._trailing_fill_confirmation_diagnostics[key]["failed_predicates"] == [
-            "fill_after_state_mismatch"
+            "fill_size_mismatch"
         ]
     assert accepted, "the current cohort remains usable with the affected branch unavailable"
     assert reads and exchange.calls == []
@@ -153,7 +149,7 @@ async def test_fill_renewal_during_local_read_cannot_clear_pending_confirmation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hsl_enabled", [True, False])
-async def test_confirmed_anchor_correction_revalidates_and_same_id_repair_recovers(
+async def test_confirmed_anchor_survives_same_id_accounting_corrections(
     tmp_path, monkeypatch, hsl_enabled
 ):
     from passivbot import _orchestrator_trailing_input
@@ -167,8 +163,8 @@ async def test_confirmed_anchor_correction_revalidates_and_same_id_repair_recove
     original_anchor = bot._get_last_position_change_anchors()[symbol]["long"]
     signature = bot._fill_events_signature(bot._pnls_manager.get_events())
     tape = None
-    for index, (size, price, available) in enumerate(
-        [(1.5, 101.0, True), (2.5, 130.0, False), (1.5, 101.0, True)],
+    for index, (size, price) in enumerate(
+        [(1.5, 101.0), (2.5, 130.0), (1.5, 101.0)],
         start=1,
     ):
         bot._pnls_manager._events[-1] = fill_event(
@@ -189,16 +185,8 @@ async def test_confirmed_anchor_correction_revalidates_and_same_id_repair_recove
         anchor = bot._get_last_position_change_anchors()[symbol]["long"]
         assert anchor["epoch"] == original_anchor["epoch"]
         assert anchor["timestamp"] == original_anchor["timestamp"]
-        assert _orchestrator_trailing_input(bot, symbol, "long")[1] is available
-        if available:
-            assert bot._trailing_pending_fill_confirmations == {}
-            assert bot._orchestrator_trailing_unavailable_symbols == set()
-        else:
-            assert (symbol, "long") in bot._trailing_pending_fill_confirmations
-            assert bot._orchestrator_trailing_unavailable_psides == {symbol: ["long"]}
-            assert bot._trailing_fill_confirmation_diagnostics[(symbol, "long")][
-                "failed_predicates"
-            ] == ["fill_after_state_mismatch"]
+        assert _orchestrator_trailing_input(bot, symbol, "long")[1]
+        assert bot._orchestrator_trailing_unavailable_symbols == set()
     assert exchange.calls == []
 
 
@@ -250,7 +238,7 @@ async def test_disabled_owner_rebuilds_trailing_after_correction_during_ema(
         # Genuine startup fill confirmation establishes the ordinary trailing
         # proof before the awaited EMA phase. No owner/helper is substituted.
         await bot.update_trailing_data(allow_remote_fetch=False)
-        assert not bot._trailing_pending_fill_confirmations
+        assert not bot._trailing_fill_confirmation_diagnostics
         assert passivbot._orchestrator_trailing_input(bot, symbol, "long")[1]
         old_trailing = deepcopy(bot.trailing_prices[symbol]["long"])
         assert not hsl_runtime.enabled(bot)
@@ -292,15 +280,15 @@ async def test_disabled_owner_rebuilds_trailing_after_correction_during_ema(
             assert native_calls and not getattr(pbr, "__is_stub__", False)
             native_input, result = native_calls[-1]
             row = next(row for row in native_input["symbols"] if row["long"]["position"]["size"])
-            assert row["long"]["trailing_available"] is False
-            assert not any(order["order_type"] == "close_trailing_long" for order in result["orders"])
+            assert row["long"]["trailing_available"] is True
+            assert any(order["order_type"] == "close_trailing_long" for order in result["orders"])
             control = deepcopy(native_input)
             control_row = next(candidate for candidate in control["symbols"]
                                if candidate["symbol_idx"] == row["symbol_idx"])
             control_row["long"].update(trailing=old_trailing, trailing_available=True)
             control_result = json.loads(native_compute(json.dumps(control)))
             assert any(order["order_type"] == "close_trailing_long" for order in control_result["orders"])
-            assert (symbol, "long") in bot._trailing_pending_fill_confirmations
+            assert not bot._trailing_fill_confirmation_diagnostics
             completed.append(True)
         finally:
             if not task.done():

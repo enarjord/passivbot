@@ -938,10 +938,154 @@ def _hyperliquid_additive_bounds(
 
 
 @dataclass(frozen=True, slots=True)
+class _HyperliquidClosedPnlEntry:
+    """Entry price implied by one reducing execution's native ``closedPnl``."""
+
+    price: Decimal
+    qty: Decimal
+    tolerance: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class _HyperliquidReductionProof:
+    """Exact native size bounds of a complete reducing execution chain."""
+
+    before: Decimal
+    after: Decimal
+    # One item per component in chain order; None when the component has no
+    # usable nonzero closedPnl evidence.
+    entries: Tuple[Optional[_HyperliquidClosedPnlEntry], ...]
+
+
+# Hyperliquid accounts realized PnL in fixed-point quote units. Bound closedPnl
+# rounding by that precision, never by how a string spells trailing zeros, and
+# allow the same relative slack as position-state matching.
+_HYPERLIQUID_CLOSED_PNL_QUANTUM = Decimal("1e-6")
+_HYPERLIQUID_ENTRY_RELATIVE_TOLERANCE = Decimal("1e-9")
+
+
+def _hyperliquid_closed_pnl_entry(
+    trade: Dict[str, object], price: Decimal, qty: Decimal, is_long: bool,
+) -> Optional[_HyperliquidClosedPnlEntry]:
+    """Return the entry price implied by native closedPnl, or None if absent.
+
+    Hyperliquid's ``closedPnl`` is gross of fees and is computed from the
+    exchange's exact entry price, so ``entry = px -/+ closedPnl / sz``. The
+    reported value is rounded to the exchange's fixed quote precision.
+    Missing or zero values do not prove a basis (a normalized default is
+    indistinguishable from a real zero). Malformed values raise.
+    """
+    info = trade.get("info") or {}
+    raw_pnl = info.get("closedPnl")
+    if raw_pnl in (None, ""):
+        return None
+    pnl = _hyperliquid_native_size(raw_pnl)
+    if trade.get("pnl") is not None and not math.isclose(
+        float(pnl), _fill_float(trade["pnl"]), rel_tol=1e-12, abs_tol=0.0
+    ):
+        raise FillEventDataError("Hyperliquid realized PnL disagrees with closedPnl")
+    if pnl == 0:
+        return None
+    entry = price - pnl / qty if is_long else price + pnl / qty
+    tolerance = (
+        _HYPERLIQUID_CLOSED_PNL_QUANTUM / qty
+        + abs(entry) * _HYPERLIQUID_ENTRY_RELATIVE_TOLERANCE
+    )
+    return _HyperliquidClosedPnlEntry(entry, qty, tolerance)
+
+
+def _hyperliquid_reduction_proof(
+    event: Dict[str, object], component_order: Sequence[int],
+) -> Optional[_HyperliquidReductionProof]:
+    """Return exact native bounds of a complete reducing execution chain.
+
+    Every raw row must be a verified reduction of the event's position side
+    (or the close leg of a flip), consecutive in native ``startPosition``, and
+    the chain must reconcile to the event's signed quantity.
+    """
+    raw = _normalize_raw_field(event.get("raw"))
+    if len(component_order) != len(raw):
+        return None
+    is_long = _fill_position_side(event) == "long"
+    first = last = None
+    entries: List[Optional[_HyperliquidClosedPnlEntry]] = []
+    for index in component_order:
+        item = raw[index]
+        trade = item["data"]  # Every raw row produced a parsed component.
+        try:
+            sizes = _hyperliquid_signed_fill_sizes(trade)
+            if sizes is None:
+                return None
+            before, delta = sizes
+            after = before + delta
+            piece = item.get("piece")
+            if piece == "close":
+                if before * after >= 0:
+                    return None
+                after = Decimal(0)
+            elif piece is not None or before * after < 0:
+                return None
+            if before == 0 or (before > 0) != is_long or (delta > 0) == is_long:
+                return None
+            if last is not None and before != last:
+                return None
+            price = _hyperliquid_native_size(trade["info"].get("px", trade.get("price")))
+            if price <= 0 or (
+                trade.get("price") is not None and _hyperliquid_native_size(trade["price"]) != price
+            ):
+                return None
+            entries.append(
+                _hyperliquid_closed_pnl_entry(trade, price, abs(before - after), is_long)
+            )
+        except FillEventDataError:
+            return None
+        if first is None:
+            first = before
+        last = after
+    expected_qty = _hyperliquid_signed_effective_qty(event)
+    if expected_qty is None or not math.isclose(
+        float(last - first), expected_qty, rel_tol=1e-12, abs_tol=0.0
+    ):
+        return None
+    return _HyperliquidReductionProof(first, last, tuple(entries))
+
+
+def _hyperliquid_reduction_basis(
+    proof: _HyperliquidReductionProof, carried: Optional[float],
+) -> Optional[float]:
+    """Return the proven entry basis remaining after a partial close.
+
+    A reduction does not change the average entry price, so every component's
+    closedPnl-implied entry interval must contain it. A basis carried from a
+    proven chain is the exact weighted entry and is kept when it lies in the
+    intersection of those intervals. Otherwise the exchange's own closedPnl is
+    authoritative, but only when every component reports it and the intervals
+    intersect; the quantity-weighted implied entry is clamped into it.
+    """
+    evidence = [entry for entry in proof.entries if entry is not None]
+    low = max((entry.price - entry.tolerance for entry in evidence), default=None)
+    high = min((entry.price + entry.tolerance for entry in evidence), default=None)
+    if carried is not None and math.isfinite(carried) and carried > 0.0:
+        carried_decimal = Decimal(repr(carried))
+        if not evidence or low <= carried_decimal <= high:
+            return carried
+    if not evidence or len(evidence) != len(proof.entries) or low > high:
+        return None
+    total_qty = sum(entry.qty for entry in evidence)
+    weighted = sum(entry.price * entry.qty for entry in evidence) / total_qty
+    basis = min(max(weighted, low), high)
+    if basis <= 0:
+        return None
+    return float(basis)
+
+
+@dataclass(frozen=True, slots=True)
 class _HyperliquidReplayState:
     size: float
     basis: Optional[float]
     timestamp: int
+    # Signed native size after this event when its basis is proven within the
+    # covered suffix; None when the basis is not proven.
     proven_native_size: Optional[Decimal]
 
 
@@ -957,6 +1101,9 @@ def apply_hyperliquid_raw_psize_overrides(
     when present, use that exchange-provided state for the after-fill size.
     A caller-proven covered suffix also allows strictly additive chains to
     carry their basis forward from a raw flat opening across timestamps.
+    A verified partial close in that suffix keeps a proven basis (or proves
+    one from its native closedPnl) and its exact remaining native size, so
+    later additive chains can continue from it.
     """
     ambiguous = set()
     if flat_replay_start_ms:
@@ -1034,27 +1181,38 @@ def apply_hyperliquid_raw_psize_overrides(
         previous = recovered_state.get(key)
         event_timestamp = int(ev.get("timestamp") or 0)
         bounds = None
-        if (
-            0 < flat_replay_start_ms <= event_timestamp
-            and id(ev) not in ambiguous
-            and not reducing_candidates
-        ):
-            bounds = _hyperliquid_additive_bounds(ev, component_order)
+        reduction = None
+        if 0 < flat_replay_start_ms <= event_timestamp and id(ev) not in ambiguous:
+            if reducing_candidates:
+                reduction = _hyperliquid_reduction_proof(ev, component_order)
+            else:
+                bounds = _hyperliquid_additive_bounds(ev, component_order)
+        proof_start = (
+            bounds[0] if bounds is not None
+            else reduction.before if reduction is not None
+            else None
+        )
         from_flat = bounds is not None and bounds[0] == 0
         basis: Optional[float] = None
+        carries_proven = False
         if (
             previous is not None
             and event_timestamp > 0
             and _is_same_position_size(previous.size, first_before)
         ):
-            carries_flat = (
-                bounds is not None
-                and previous.proven_native_size == bounds[0]
+            carries_proven = (
+                proof_start is not None
+                and previous.proven_native_size == proof_start
                 and previous.timestamp <= event_timestamp
             )
-            if previous.timestamp == event_timestamp or carries_flat:
+            if previous.timestamp == event_timestamp or carries_proven:
                 basis = previous.basis
-            from_flat = from_flat or carries_flat
+            from_flat = from_flat or (carries_proven and bounds is not None)
+        proven_reduction_basis = None
+        if reduction is not None and reduction.after != 0:
+            proven_reduction_basis = _hyperliquid_reduction_basis(
+                reduction, previous.basis if carries_proven else None
+            )
         position_size = first_before
         for (
             before_size,
@@ -1083,13 +1241,28 @@ def apply_hyperliquid_raw_psize_overrides(
                     basis = None
                 position_size = after_size
 
+        # A verified chain's exact native after-size supersedes float replay,
+        # whose cancellation can lose a small remainder of a large reduction.
+        if bounds is not None:
+            position_size = float(abs(bounds[1]))
+        elif reduction is not None:
+            position_size = float(abs(reduction.after))
+        proven_native_size = None
+        if from_flat:
+            proven_native_size = bounds[1]
+        elif proven_reduction_basis is not None:
+            basis = proven_reduction_basis
+            proven_native_size = reduction.after
+        if basis is None or basis <= 0.0:
+            proven_native_size = None
+
         ev["psize"] = round(position_size, 12)
         if position_size <= 1e-12 and not from_flat:
             ev["pprice"] = 0.0
         elif basis is not None and basis > 0.0:
             ev["pprice"] = basis
         recovered_state[key] = _HyperliquidReplayState(
-            position_size, basis, event_timestamp, bounds[1] if from_flat else None
+            position_size, basis, event_timestamp, proven_native_size
         )
 
 
@@ -1199,7 +1372,12 @@ def _hyperliquid_raw_position_components(
             continue
         try:
             start_position = abs(float(info.get("startPosition") or 0.0))
-            qty = abs(float(data.get("amount") or info.get("sz") or 0.0))
+            # Native sz takes precedence over CCXT's rounded amount, as in
+            # _hyperliquid_signed_fill_sizes.
+            raw_qty = info.get("sz")
+            if raw_qty in (None, ""):
+                raw_qty = data.get("amount")
+            qty = abs(float(raw_qty or 0.0))
             price = float(data.get("price") or info.get("px") or 0.0)
             explicit_pnl = False
             if "pnl" in data and data["pnl"] not in (None, ""):
@@ -1249,8 +1427,17 @@ def _hyperliquid_raw_position_components(
             reducing = side == "sell"
         else:
             continue
-        after_size = (
-            max(0.0, start_position - qty) if reducing else start_position + qty
+        try:
+            # Exact native arithmetic: float cancellation in a large reduction
+            # must not break the chain link to the next component's start.
+            native_start = abs(_hyperliquid_native_size(info.get("startPosition") or 0))
+            native_qty = abs(_hyperliquid_native_size(raw_qty or 0))
+        except FillEventDataError:
+            continue
+        after_size = float(
+            max(Decimal(0), native_start - native_qty)
+            if reducing
+            else native_start + native_qty
         )
         entry_price = 0.0
         if reducing and price > 0.0 and explicit_pnl:
@@ -2841,27 +3028,10 @@ class FillEventCache:
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class TrailingResetFill:
-    """A single execution from a complete trade query at one update millisecond."""
-
-    id: str
-    timestamp: int
-    side: str
-    qty: float
-    price: float
-
-
 class BaseFetcher:
     """Abstract interface for exchange-specific fill fetchers."""
 
     pnl_observations: List[PnlObservation] = []
-
-    async def fetch_trailing_reset_fill(
-        self, symbol: str, pside: str, timestamp: int
-    ) -> TrailingResetFill | None:
-        """Return no evidence unless the connector can prove the complete cohort."""
-        return None
 
     async def fetch(
         self,
@@ -3357,58 +3527,6 @@ class BinanceFetcher(BaseFetcher):
             return
         self._unsupported_symbols.add(symbol)
         logger.debug("[fills] BinanceFetcher skipping unsupported symbol %s", symbol)
-
-    async def fetch_trailing_reset_fill(
-        self, symbol: str, pside: str, timestamp: int
-    ) -> TrailingResetFill | None:
-        if self.portfolio_margin:
-            return None
-        if self._stop_requested():
-            raise asyncio.CancelledError("shutdown requested before trailing reset query")
-        market = self.api.market(symbol)
-        if market["linear"] is not True or market["swap"] is not True:
-            return None
-        limit = min(1000, self.trade_limit)
-        # Count and validate the unfiltered response. A unified parser can filter
-        # rows or truncate the returned list before we establish completeness.
-        trades = await self.api.fapiPrivateGetUserTrades(
-            {
-                "symbol": market["id"],
-                "startTime": timestamp,
-                "endTime": timestamp,
-                "limit": limit,
-            }
-        )
-        if not isinstance(trades, list) or len(trades) >= limit:
-            return None
-        cohort = []
-        for trade in trades:
-            if (
-                not isinstance(trade, dict)
-                or trade.get("symbol") != market["id"]
-                or type(trade.get("time")) is not int
-                or trade["time"] != timestamp
-                or trade.get("positionSide") not in ("LONG", "SHORT")
-                or trade.get("side") not in ("BUY", "SELL")
-                or type(trade.get("id")) is not int
-                or trade["id"] < 0
-            ):
-                return None
-            if trade["positionSide"].lower() == pside:
-                cohort.append(trade)
-        if len(cohort) != 1:
-            return None
-        trade = cohort[0]
-        raw_qty, raw_price = trade.get("qty"), trade.get("price")
-        if isinstance(raw_qty, bool) or isinstance(raw_price, bool):
-            return None
-        qty, price = _fill_float(raw_qty), _fill_float(raw_price)
-        if not (math.isfinite(qty) and qty > 0.0 and math.isfinite(price) and price > 0.0):
-            return None
-        side = trade["side"].lower()
-        return TrailingResetFill(
-            str(trade["id"]), timestamp, side, qty if side == "buy" else -qty, price
-        )
 
     async def fetch(
         self,
@@ -6678,12 +6796,6 @@ class FillEventsManager:
         if symbol:
             events = [ev for ev in events if ev.symbol == symbol]
         return list(events)
-
-    async def fetch_trailing_reset_fill(
-        self, symbol: str, pside: str, timestamp: int
-    ) -> TrailingResetFill | None:
-        """Acquire a trailing input without changing fill history or PnL coverage."""
-        return await self.fetcher.fetch_trailing_reset_fill(symbol, pside, timestamp)
 
     @staticmethod
     def pending_pnl_events(events: Iterable[FillEvent]) -> List[FillEvent]:

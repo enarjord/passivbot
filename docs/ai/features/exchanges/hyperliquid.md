@@ -10,6 +10,8 @@ in [the error contract](../../error_contract.md).
 The [fill events manager](../fill_events_manager.md#fill-refresh-replay-reuse) uses native
 execution boundaries and verified history coverage to reconstruct weighted entry prices.
 A raw flat opening can establish the basis of later additions on the same position side.
+A verified partial close keeps that basis. Without one, its native `closedPnl` can
+prove the basis, which then continues through later additions.
 
 ## Authoritative positions and minimum order value
 

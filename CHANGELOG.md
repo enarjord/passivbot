@@ -6,6 +6,7 @@ its own version heading. See [release status](docs/releases.md).
 ## Unreleased
 
 - Refuse `history_scope=all` for Binance, Bitget, Bybit, Gate.io, Hyperliquid, KuCoin, OKX, and WEEX fill caches. An omitted time range on those venues covers only a default window or a non-exhaustive recent page, so that scope cannot certify full account history. Case and surrounding whitespace are refused the same way and do not change the cached scope. A persisted `history_scope=all` on those bounded-window venues is treated as unproven on read and does not certify coverage. Binance still paginates a full omitted income or trade page by re-reading the last seven days through now plus one hour. A short omitted-range page still returns in one request. Stalled pagination, a full page that cannot prove its boundary millisecond, a saturated millisecond, a missing timestamp, a row outside that window, a truncated unbounded fetch, a shutdown during trade history, or a symbol-provider failure stay unproven and do not mark full history. Ordinary advancing multi-page fetches still certify their window.
+- Bound live trailing anchor confirmation to 15 seconds and keep trailing available across historical entry-price discrepancies and gaps in finalized candles.
 - Remove the unused legacy interactive HTML plotting module and its `pyecharts` requirement from
   the full and development install profiles and the CLI dependency checks.
 - Enable bounded AMD ROCm `max` replay with vendor-specific candidate limits,
@@ -96,7 +97,7 @@ its own version heading. See [release status](docs/releases.md).
   stall. Record each discarded ordinary attempt in diagnostics while keeping staged readiness
   reminders throttled.
 
-- Preserve Hyperliquid’s weighted entry price across fills when verified history connects them to a flat opening. Lookback and gap repairs also update affected later cache days.
+- Preserve Hyperliquid’s weighted entry price across fills when verified history connects them to a flat opening. Lookback and gap repairs also update affected later cache days. A verified partial close keeps that entry price for later additions. When the cache starts mid-position, the partial close's reported realized PnL can establish the entry price instead, so the bot no longer falls back to a drifted price.
 
 - When Hyperliquid candidates exceed the create batch cap, prioritize admitted limit
   closes for confirmed uncovered positions after risk-critical orders. The realized-loss
