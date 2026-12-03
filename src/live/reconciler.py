@@ -6,8 +6,11 @@ import math
 import sys
 import time
 from collections import Counter
+from contextvars import ContextVar
+from decimal import Decimal
 from typing import Iterable, Optional
 
+from live import event_emitters
 from live.diagnostic_safety import bounded_exception_type
 from live.fresh_entry_eligibility import FreshEntryEligibilityTrace
 from live.freshness import ACCOUNT_SURFACES
@@ -976,6 +979,11 @@ def record_ordinary_planning_failure(bot):
         _record_ordinary_planning_failure(bot, state, generation)
 
 
+# Planning may await exchange-specific finalization before reconciliation.
+# Keep the diagnostic attached to the task performing this ordinary plan.
+_plan_close_unavailable = ContextVar("plan_close_unavailable", default=None)
+
+
 async def calc_orders_to_cancel_and_create(
     bot, *, calculate_ideal_orders=None, sort_prices=None
 ):
@@ -983,6 +991,9 @@ async def calc_orders_to_cancel_and_create(
     bot._fresh_entry_eligibility_trace = None
     connector_enabled = connector_supports_order_churn_gate(bot)
     state, generation = _begin_order_churn_generation(bot)
+    # The ordinary Rust plan records its close-unavailable pairs while it is
+    # calculated; never let a prior plan's set leak into this reconciliation.
+    token = _plan_close_unavailable.set(frozenset())
     try:
         calculate = (
             bot.calc_ideal_orders
@@ -990,10 +1001,13 @@ async def calc_orders_to_cancel_and_create(
             else calculate_ideal_orders
         )
         ideal_orders = await calculate()
+        close_unavailable = _plan_close_unavailable.get()
     except Exception:
         if connector_enabled:
             _record_ordinary_planning_failure(bot, state, generation)
         raise
+    finally:
+        _plan_close_unavailable.reset(token)
     validate_rust_ideal_orders(ideal_orders)
     if connector_enabled:
         prepare_order_churn_evidence(bot, ideal_orders, generation=generation)
@@ -1003,13 +1017,14 @@ async def calc_orders_to_cancel_and_create(
 
     wave = bot._hsl_planning_wave
     snapshot = bot._current_planning_snapshot
+    extra = {"close_unavailable": close_unavailable} if close_unavailable else {}
     if sort_prices is None:
         cancels, creates = await calc_orders_to_cancel_and_create_from_ideal(
-            bot, ideal_orders
+            bot, ideal_orders, **extra
         )
     else:
         cancels, creates = await calc_orders_to_cancel_and_create_from_ideal(
-            bot, ideal_orders, sort_prices=sort_prices
+            bot, ideal_orders, sort_prices=sort_prices, **extra
         )
     hsl_live.owner(bot).bind(wave, cancels, creates, ordinary=True)
     bot._current_planning_snapshot = snapshot
@@ -1250,7 +1265,7 @@ def _validate_rust_order_family_for_submitted_strategy(
     grid_close = order_family == "close_grid"
     trailing_close = order_family == "close_trailing"
     if (grid_close and close_retracement_mode == "trailing") or (
-        trailing_close and close_retracement_mode == "grid"
+        trailing_close and close_retracement_mode in {"grid", "degraded"}
     ):
         raise FatalBotException(
             f"{context} has close family inconsistent with submitted retracement mode"
@@ -1734,6 +1749,15 @@ def _submitted_rust_input_context(
                 close_retracement_enabled[(symbol_idx, pside)] = strategy_retracement_mode(
                     strategy_params, "close", context=context,
                 )
+                trailing_available = side_input.get("trailing_available", True)
+                if not isinstance(trailing_available, bool):
+                    raise FatalBotException(
+                        f"Rust orchestrator {context} has invalid trailing_available"
+                    )
+                if not trailing_available and close_retracement_enabled[(symbol_idx, pside)] != "grid":
+                    # Without trailing extrema Rust can emit only the passive
+                    # threshold-only (grid) close or no strategy close at all.
+                    close_retracement_enabled[(symbol_idx, pside)] = "degraded"
             last_fill_timestamp_ms = side_input.get("last_increase_fill_timestamp_ms")
             if last_fill_timestamp_ms is not None:
                 last_fill_timestamp_ms = _validated_rust_u64(
@@ -1862,6 +1886,145 @@ def rust_order_conversion_identity(
         price_f,
         str(order_type),
     )
+
+
+_CLOSE_AVAILABILITY_STATUSES = frozenset(
+    {"evaluated_with_orders", "evaluated_none", "close_unavailable"}
+)
+_CLOSE_AVAILABILITY_FIELDS = frozenset(
+    {"symbol_idx", "pside", "status", "degraded_threshold_only", "entries_suppressed"}
+)
+
+
+def _validate_rust_close_availability(
+    rows: object,
+    orders: list,
+    orchestrator_input: dict,
+    expected_symbol_idxs: set[int],
+    submitted_position_sizes: dict[tuple[int, str], float],
+) -> None:
+    """Validate per held side close-branch availability against the batch.
+
+    ``close_unavailable`` is a fail-closed planning fact: the batch must carry no
+    entry and no ordinary strategy close for that side; only independent risk
+    reducers may remain. ``degraded_threshold_only`` requires that the submitted
+    side declared its trailing extrema unavailable.
+    """
+    if not isinstance(rows, list):
+        raise FatalBotException("Rust orchestrator close_availability must be a list")
+    trailing_available: dict[tuple[int, str], bool] = {}
+    for row in orchestrator_input["symbols"]:
+        for pside in ("long", "short"):
+            value = row[pside].get("trailing_available", True)
+            trailing_available[(row["symbol_idx"], pside)] = value is not False
+    seen: set[tuple[int, str]] = set()
+    unavailable: set[tuple[int, str]] = set()
+    for row_idx, row in enumerate(rows):
+        context = f"Rust orchestrator close_availability {row_idx}"
+        if not isinstance(row, dict) or set(row) != _CLOSE_AVAILABILITY_FIELDS:
+            raise FatalBotException(f"{context} has invalid fields")
+        symbol_idx = row["symbol_idx"]
+        if (
+            isinstance(symbol_idx, bool)
+            or not isinstance(symbol_idx, int)
+            or symbol_idx not in expected_symbol_idxs
+        ):
+            raise FatalBotException(f"{context} has invalid symbol_idx")
+        pside = row["pside"]
+        if not isinstance(pside, str) or pside not in {"long", "short"}:
+            raise FatalBotException(f"{context} has invalid pside")
+        status = row["status"]
+        if not isinstance(status, str) or status not in _CLOSE_AVAILABILITY_STATUSES:
+            raise FatalBotException(f"{context} has invalid status")
+        degraded = row["degraded_threshold_only"]
+        suppressed = row["entries_suppressed"]
+        if not isinstance(degraded, bool) or not isinstance(suppressed, bool):
+            raise FatalBotException(f"{context} has invalid flags")
+        pair = (symbol_idx, pside)
+        if pair in seen:
+            raise FatalBotException(f"{context} duplicates a position side")
+        seen.add(pair)
+        if submitted_position_sizes[pair] == 0.0:
+            raise FatalBotException(f"{context} reports a flat submitted side")
+        if degraded and (
+            trailing_available[pair]
+            or status not in {"evaluated_with_orders", "evaluated_none"}
+        ):
+            raise FatalBotException(
+                f"{context} reports a degraded close inconsistent with submitted trailing"
+            )
+        if suppressed and status != "close_unavailable":
+            raise FatalBotException(
+                f"{context} suppresses entries without an unavailable close branch"
+            )
+        if status == "close_unavailable":
+            unavailable.add(pair)
+    for symbol in orchestrator_input["symbols"]:
+        for pside in ("long", "short"):
+            pair = (symbol["symbol_idx"], pside)
+            side = symbol[pside]
+            if (
+                submitted_position_sizes[pair] != 0.0
+                and side.get("mode") not in {"manual", "panic"}
+                and (symbol.get("allow_missing_strategy_inputs") or not trailing_available[pair])
+                and pair not in seen
+            ):
+                raise FatalBotException("Rust orchestrator missing held-side close_availability")
+    for order_idx, order in enumerate(orders):
+        pair = (order["symbol_idx"], order["pside"])
+        if pair not in unavailable:
+            continue
+        order_type = str(order["order_type"])
+        family = order_type.rsplit("_", 1)[0]
+        if order_type.startswith("entry_") or family in {
+            "close_grid",
+            "close_trailing",
+            "close_ema_anchor",
+        }:
+            raise FatalBotException(
+                f"Rust orchestrator order {order_idx} is inconsistent with an "
+                "unavailable close branch"
+            )
+
+
+def close_unavailable_pairs_from_rust_output(
+    out: dict, idx_to_symbol: dict[int, str]
+) -> frozenset[tuple[str, str]]:
+    """Return validated symbol/pside pairs whose Rust close branch is unavailable."""
+    rows = out["diagnostics"].get("close_availability", [])
+    return frozenset(
+        (idx_to_symbol[row["symbol_idx"]], row["pside"])
+        for row in rows
+        if row["status"] == "close_unavailable"
+    )
+
+
+def observe_close_availability(
+    bot, out: dict, idx_to_symbol: dict[int, str]
+) -> frozenset[tuple[str, str]]:
+    """Record this plan's close-unavailable pairs and log availability transitions."""
+    rows = out["diagnostics"].get("close_availability", [])
+    unavailable = close_unavailable_pairs_from_rust_output(out, idx_to_symbol)
+    previous = getattr(bot, "_close_availability_log_state", {})
+    current = {
+        (idx_to_symbol[row["symbol_idx"]], row["pside"]): (
+            row["status"], row["degraded_threshold_only"], row["entries_suppressed"]
+        )
+        for row in rows
+    }
+    affected = {pair: state for pair, state in current.items() if state[1] or pair in unavailable}
+    for pair in sorted(affected.keys() | previous.keys()):
+        state = current.get(pair, ("not_requested", False, False))
+        if previous.get(pair) != state:
+            event_emitters.emit_close_availability(bot, *pair, *state)
+    bot._close_availability_log_state = affected
+    remembered = getattr(bot, "_close_unavailable_preserved_log", {})
+    bot._close_unavailable_preserved_log = {
+        pair: value for pair, value in remembered.items() if pair in unavailable
+    }
+    if _plan_close_unavailable.get() is not None:
+        _plan_close_unavailable.set(unavailable)
+    return unavailable
 
 
 def validate_rust_orchestrator_output(
@@ -2109,6 +2272,8 @@ def validate_rust_orchestrator_output(
             qty,
             price,
         )
+        if order_type.startswith("close_grid_") and submitted_close_retracement_enabled[pair] == "degraded":
+            expected_execution_type = "limit"
         if execution_type != expected_execution_type:
             raise FatalBotException(
                 f"Rust orchestrator order {order_idx} has execution_type "
@@ -2638,6 +2803,8 @@ def validate_rust_orchestrator_output(
             qty,
             finite_values["price"],
         )
+        if order_type.startswith("close_grid_") and submitted_close_retracement_enabled[pair] == "degraded":
+            block_execution_type = "limit"
         _validate_rust_close_exchange_constraints(
             qty,
             submitted_position_sizes[pair],
@@ -2918,6 +3085,13 @@ def validate_rust_orchestrator_output(
                 f"Rust orchestrator panic {pside} batch for symbol_idx {symbol_idx} "
                 "is missing required full-position panic close"
             )
+    _validate_rust_close_availability(
+        diagnostics.get("close_availability", []),
+        orders,
+        orchestrator_input,
+        expected_symbol_idxs,
+        submitted_position_sizes,
+    )
     return orders
 
 
@@ -3210,8 +3384,17 @@ async def calc_orders_to_cancel_and_create_from_ideal(
     apply_mode_filters: bool = True,
     collect_fresh_entry_eligibility: bool = True,
     sort_prices=None,
+    close_unavailable: Optional[Iterable[tuple[str, str]]] = None,
 ):
-    """Reconcile exchange orders against a supplied ideal order map."""
+    """Reconcile exchange orders against a supplied ideal order map.
+
+    ``close_unavailable`` holds Rust-reported (symbol, pside) pairs whose close
+    branch could not be evaluated; their valid resting reduce-only closes are
+    preserved instead of cancelled (see ``reconcile_symbol_orders``).
+    """
+    close_unavailable_psides: dict[str, set[str]] = {}
+    for symbol, pside in close_unavailable or ():
+        close_unavailable_psides.setdefault(symbol, set()).add(pside)
     bot._fresh_entry_eligibility_trace = None
     if not hasattr(bot, "_last_plan_detail"):
         bot._last_plan_detail = {}
@@ -3224,7 +3407,8 @@ async def calc_orders_to_cancel_and_create_from_ideal(
             | set((getattr(bot, "positions", {}) or {}).keys())
         )
     actual_orders = bot._snapshot_actual_orders(
-        actual_symbols, psides_by_symbol=actual_psides_by_symbol
+        actual_symbols, psides_by_symbol=actual_psides_by_symbol,
+        **({"close_unavailable": close_unavailable_psides} if close_unavailable_psides else {}),
     )
     trace = (
         _initialize_fresh_entry_trace(bot, ideal_orders, actual_orders)
@@ -3282,6 +3466,11 @@ async def calc_orders_to_cancel_and_create_from_ideal(
                 )
             )
             continue
+        preserve = (
+            {"close_unavailable_psides": close_unavailable_psides[symbol]}
+            if symbol in close_unavailable_psides
+            else {}
+        )
         if trace is not None:
             cancel_, create_, raw_create = bot._reconcile_symbol_orders(
                 symbol,
@@ -3289,6 +3478,7 @@ async def calc_orders_to_cancel_and_create_from_ideal(
                 ideal_list,
                 keys,
                 apply_mode_filters=apply_mode_filters,
+                **preserve,
                 return_unfiltered_create=True,
             )
             trace = _trace_record(
@@ -3310,12 +3500,22 @@ async def calc_orders_to_cancel_and_create_from_ideal(
                 ideal_list,
                 keys,
                 apply_mode_filters=apply_mode_filters,
+                **preserve,
             )
         pre_cancel = len(cancel_)
         pre_create = len(create_)
         cancel_, create_ = bot._annotate_order_deltas(cancel_, create_)
         before_tolerance_create = list(create_)
+        # Unavailable-side leftovers are definite cancels (including excess size).
+        # An approximate match to a new reducer could retain too much exposure.
+        forced = []
+        if symbol in close_unavailable_psides:
+            psides = close_unavailable_psides[symbol]
+            forced = [order for order in cancel_ if order["position_side"] in psides]
+            cancel_ = [order for order in cancel_ if order["position_side"] not in psides]
         cancel_, create_, skipped = bot._apply_order_match_tolerance(cancel_, create_)
+        if forced:
+            cancel_ = [*cancel_, *forced]
         trace = _trace_record(
             trace,
             "record_satisfied_orders",
@@ -3413,6 +3613,7 @@ def snapshot_actual_orders(
     symbols: Optional[Iterable[str]] = None,
     *,
     psides_by_symbol: Optional[dict[str, Iterable[str]]] = None,
+    close_unavailable: Optional[dict[str, set[str]]] = None,
 ) -> dict[str, list[dict]]:
     """Return a normalized snapshot of currently open orders keyed by symbol."""
     connector_enabled = connector_supports_order_churn_gate(bot) or bot._loss_gate_enabled()
@@ -3499,23 +3700,6 @@ def snapshot_actual_orders(
                 ]
                 if missing:
                     raise ValueError(f"missing required fields {','.join(missing)}")
-                if connector_enabled:
-                    remaining_qty = extract_order_remaining_qty(order)
-                else:
-                    remaining_qty = abs(float(order["qty"])) if "qty" in order else None
-                if remaining_qty is None or remaining_qty <= 0.0:
-                    raise ValueError(
-                        "missing or contradictory authoritative remaining quantity"
-                    )
-                qty = float(remaining_qty)
-                price = float(order["price"])
-                if (
-                    not math.isfinite(qty)
-                    or not math.isfinite(price)
-                    or qty <= 0.0
-                    or price <= 0.0
-                ):
-                    raise ValueError("non-positive or non-finite qty or price")
                 raw_symbol = order["symbol"]
                 raw_side = order["side"]
                 raw_position_side = order["position_side"]
@@ -3547,10 +3731,33 @@ def snapshot_actual_orders(
                     reduce_only = (position_side == "long" and side == "sell") or (
                         position_side == "short" and side == "buy"
                     )
+                preserve_candidate = close_unavailable and position_side in close_unavailable.get(symbol, ())
+                if preserve_candidate and not connector_enabled:
+                    resolver = getattr(bot, "_canonical_open_order_reduce_only", extract_order_reduce_only)
+                    reduce_only = resolver(order) is True and order_symbol == symbol
+                if connector_enabled or (preserve_candidate and reduce_only):
+                    remaining_qty = extract_order_remaining_qty(order)
+                else:
+                    remaining_qty = abs(float(order["qty"])) if "qty" in order else None
+                if remaining_qty is None or remaining_qty <= 0.0:
+                    raise ValueError(
+                        "missing or contradictory authoritative remaining quantity"
+                    )
+                qty = float(remaining_qty)
+                price = float(order["price"])
+                if (
+                    not math.isfinite(qty)
+                    or not math.isfinite(price)
+                    or qty <= 0.0
+                    or price <= 0.0
+                ):
+                    raise ValueError("non-positive or non-finite qty or price")
                 raw_execution_type = str(
                     order.get("type") or order.get("execution_type") or ""
                 ).lower()
                 execution_type = "limit" if raw_execution_type == "limit" else "unknown"
+                if preserve_candidate and raw_execution_type == "market":
+                    execution_type = "market"
                 custom_id = extract_order_custom_id(order)
                 pb_order_type = (
                     str(_pb_attr("custom_id_to_snake")(custom_id)).lower()
@@ -3627,15 +3834,128 @@ def reconcile_symbol_orders(
     *,
     apply_mode_filters: bool = True,
     return_unfiltered_create: bool = False,
+    close_unavailable_psides: Iterable[str] = (),
 ) -> tuple[list[dict], list[dict]] | tuple[list[dict], list[dict], list[dict]]:
     """Return cancel/create lists for a single symbol after mode filtering."""
-    to_cancel, to_create = filter_orders(actual_orders, ideal_orders, keys)
+    if close_unavailable_psides:
+        # A legacy connector normally matches on price, size and direction.
+        # Its inferred direction alone cannot satisfy an independent risk close.
+        ineligible = [
+            order for order in actual_orders
+            if order["position_side"] in close_unavailable_psides
+            and order.get("reduce_only") is not True
+        ]
+        ineligible_ids = {id(order) for order in ineligible}
+        matchable = [order for order in actual_orders if id(order) not in ineligible_ids]
+        to_cancel, to_create = filter_orders(matchable, ideal_orders, keys)
+        to_cancel = preserve_close_unavailable_resting_closes(
+            bot, symbol, ideal_orders, to_cancel, close_unavailable_psides
+        )
+        cancel_ids = ineligible_ids | {id(order) for order in to_cancel}
+        to_cancel = [order for order in actual_orders if id(order) in cancel_ids]
+    else:
+        to_cancel, to_create = filter_orders(actual_orders, ideal_orders, keys)
     raw_create = list(to_create)
     if apply_mode_filters:
         to_cancel, to_create = bot._apply_mode_filters(symbol, to_cancel, to_create)
     if return_unfiltered_create:
         return to_cancel, to_create, raw_create
     return to_cancel, to_create
+
+
+def _held_position_size(bot, symbol: str, pside: str) -> Optional[float]:
+    positions = getattr(bot, "positions", None)
+    if not isinstance(positions, dict):
+        return None
+    sides = positions.get(symbol)
+    side = sides.get(pside) if isinstance(sides, dict) else None
+    if not isinstance(side, dict):
+        return None
+    raw_size = side.get("size")
+    if isinstance(raw_size, bool) or raw_size is None:
+        return None
+    try:
+        size = float(raw_size)
+    except (TypeError, ValueError):
+        return None
+    return size if math.isfinite(size) else None
+
+
+def preserve_close_unavailable_resting_closes(
+    bot,
+    symbol: str,
+    ideal_orders: list[dict],
+    to_cancel: list[dict],
+    close_unavailable_psides: Iterable[str],
+) -> list[dict]:
+    """Keep valid resting reduce-only closes for sides whose Rust close branch is unavailable.
+
+    An empty Rust close set for such a side means "not evaluated", not "no close
+    desired". A resting close is preserved only when the side is not in panic or
+    manual mode, Rust planned no panic close for it, the matching position is
+    held with the expected sign, the order is reduce-only on the closing order
+    side, and the cumulative preserved quantity (plus resting closes Rust kept
+    and reduce-only creates it planned) stays within the held size. Everything
+    else, including entries and excess or conflicting closes, is still cancelled.
+    """
+    preserved: set[int] = set()
+    modes = getattr(bot, "PB_modes", None) or {}
+    for pside in sorted(set(close_unavailable_psides)):
+        mode = (modes.get(pside) or {}).get(symbol)
+        if mode in {"panic", "manual"}:
+            continue
+        if any(
+            order.get("position_side") == pside and _order_is_panic(order)
+            for order in ideal_orders
+        ):
+            continue
+        size = _held_position_size(bot, symbol, pside)
+        if size is None or size == 0.0 or (size > 0.0) != (pside == "long"):
+            continue
+        close_side = "sell" if pside == "long" else "buy"
+        budget = Decimal(str(abs(size)))
+        # Exact matches and planned replacements already consume their ideal quantity.
+        budget -= sum(
+            Decimal(str(order["qty"]))
+            for order in ideal_orders
+            if order.get("position_side") == pside and order.get("reduce_only") is True
+        )
+        candidates = [
+            order
+            for order in to_cancel
+            if order.get("position_side") == pside
+            and order.get("reduce_only") is True
+            and order.get("side") == close_side
+            and str(order.get("type") or "").lower() != "market"
+            and not _order_is_panic(order)
+            and not str(order.get("pb_order_type", "")).startswith("entry_")
+        ]
+        # Nearest-to-touch first: lowest sell above a long, highest buy below a short.
+        candidates.sort(key=lambda order: float(order["price"]), reverse=pside == "short")
+        kept = []
+        for order in candidates:
+            qty = Decimal(str(order["qty"]))
+            if 0 < qty <= budget:
+                preserved.add(id(order))
+                kept.append(order)
+                budget -= qty
+        if kept:
+            log_key = (symbol, pside)
+            log_value = (abs(size), tuple(
+                (order.get("id"), float(order["qty"]), float(order["price"])) for order in kept
+            ))
+            log_state = getattr(bot, "_close_unavailable_preserved_log", None)
+            if not isinstance(log_state, dict):
+                log_state = {}
+                bot._close_unavailable_preserved_log = log_state
+            if log_state.get(log_key) != log_value:
+                log_state[log_key] = log_value
+                event_emitters.emit_resting_close_preserved(bot, symbol, pside, kept, abs(size))
+        else:
+            getattr(bot, "_close_unavailable_preserved_log", {}).pop((symbol, pside), None)
+    if not preserved:
+        return to_cancel
+    return [order for order in to_cancel if id(order) not in preserved]
 
 
 def _order_is_reduce_only(order: dict) -> bool:

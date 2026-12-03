@@ -20,12 +20,19 @@ def _empty_orchestrator_output(input_json: str) -> str:
     payload = json.loads(input_json)
     global_bot_params = payload.get("global", {}).get("global_bot_params", {})
     symbol_states = []
+    close_availability = []
     for symbol in payload.get("symbols", []):
         row = {"symbol_idx": symbol["symbol_idx"]}
         for pside in ("long", "short"):
             input_mode = symbol[pside].get("mode")
             position_size = float(symbol[pside]["position"]["size"])
             has_position = position_size != 0.0
+            if has_position and input_mode not in {"panic", "manual"}:
+                close_availability.append({
+                    "symbol_idx": symbol["symbol_idx"], "pside": pside,
+                    "status": "evaluated_none", "degraded_threshold_only": False,
+                    "entries_suppressed": False,
+                })
             selection_effective_mode = (
                 "normal"
                 if input_mode is None
@@ -64,6 +71,7 @@ def _empty_orchestrator_output(input_json: str) -> str:
             "diagnostics": {
                 "warnings": [],
                 "symbol_states": symbol_states,
+                "close_availability": close_availability,
                 "loss_gate_blocks": [],
                 "close_allocations": [],
                 "min_effective_cost_blocks": [],

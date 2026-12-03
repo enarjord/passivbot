@@ -17103,6 +17103,7 @@ class Passivbot:
                     out, idx_to_symbol
                 )
             )
+            reconciler.observe_close_availability(self, out, idx_to_symbol)
         except Exception as e:
             elapsed_ms = max(0, int(utc_ms()) - orchestrator_started_ms)
             if isinstance(e, getattr(pbr, "MissingEmaError", ())):
@@ -17472,10 +17473,11 @@ class Passivbot:
         symbols: Optional[Iterable[str]] = None,
         *,
         psides_by_symbol: Optional[dict[str, Iterable[str]]] = None,
+        close_unavailable: Optional[dict[str, set[str]]] = None,
     ) -> dict[str, list[dict]]:
         """Return a normalized snapshot of currently open orders keyed by symbol."""
         return reconciler.snapshot_actual_orders(
-            self, symbols, psides_by_symbol=psides_by_symbol
+            self, symbols, psides_by_symbol=psides_by_symbol, close_unavailable=close_unavailable
         )
 
     def _canonical_open_order_reduce_only(self, order: dict) -> Optional[bool]:
@@ -17491,6 +17493,7 @@ class Passivbot:
         *,
         apply_mode_filters: bool = True,
         return_unfiltered_create: bool = False,
+        close_unavailable_psides: Iterable[str] = (),
     ) -> tuple[list[dict], list[dict]] | tuple[list[dict], list[dict], list[dict]]:
         """Return cancel/create lists for a single symbol after mode filtering."""
         return reconciler.reconcile_symbol_orders(
@@ -17501,6 +17504,7 @@ class Passivbot:
             keys,
             apply_mode_filters=apply_mode_filters,
             return_unfiltered_create=return_unfiltered_create,
+            close_unavailable_psides=close_unavailable_psides,
         )
 
     def _annotate_order_deltas(
