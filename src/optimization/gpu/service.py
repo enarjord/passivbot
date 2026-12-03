@@ -571,6 +571,11 @@ def _gpu_proxy_execution_checkpoint_contract(
             for side, params in sorted((base_params or {}).items())
         },
     }
+    from config.entry_cooldown import ADVERSE_RMS_WARMUP_FLOOR_KEY
+
+    contract["backtest"][ADVERSE_RMS_WARMUP_FLOOR_KEY] = _adverse_rms_floor_active(
+        backtest_params
+    )
     if backtest_params.get("equity_hard_stop_loss", {}).get("engine") == "hsl":
         contract["backtest"]["equity_hard_stop_loss"] = copy.deepcopy(
             backtest_params["equity_hard_stop_loss"]

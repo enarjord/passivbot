@@ -633,3 +633,112 @@ def test_gpu_fixed_one_bar_warmup_allows_disabling_adverse_rms(real_rust):
         replay, {"long_entry_cooldown_adverse_weight": 0},
         disabled, candles, markets, btc, timestamps,
     )
+
+
+def test_checkpoint_contract_distinguishes_adverse_rms_warmup_floor_marker():
+    from config.entry_cooldown import ADVERSE_RMS_WARMUP_FLOOR_KEY
+    from optimization.gpu.service import _gpu_proxy_execution_checkpoint_contract
+
+    hlcvs = np.ones((4, 1, 4), dtype=np.float64)
+    timestamps = np.arange(4, dtype=np.int64) * 60_000
+    base_bt = {"coins": ["BTC"], "global_warmup_bars": 1}
+    fixed = _gpu_proxy_execution_checkpoint_contract(
+        strategy_kind="trailing_martingale",
+        exchange="binance",
+        enabled_sides=("long",),
+        hlcvs=hlcvs,
+        timestamps=timestamps,
+        backtest_params=dict(base_bt),
+        exchange_params=[{}],
+        base_params={"long": {"n_positions": 1.0}},
+    )
+    explicit_false = _gpu_proxy_execution_checkpoint_contract(
+        strategy_kind="trailing_martingale",
+        exchange="binance",
+        enabled_sides=("long",),
+        hlcvs=hlcvs,
+        timestamps=timestamps,
+        backtest_params={**base_bt, ADVERSE_RMS_WARMUP_FLOOR_KEY: False},
+        exchange_params=[{}],
+        base_params={"long": {"n_positions": 1.0}},
+    )
+    floor = _gpu_proxy_execution_checkpoint_contract(
+        strategy_kind="trailing_martingale",
+        exchange="binance",
+        enabled_sides=("long",),
+        hlcvs=hlcvs,
+        timestamps=timestamps,
+        backtest_params={**base_bt, ADVERSE_RMS_WARMUP_FLOOR_KEY: True},
+        exchange_params=[{}],
+        base_params={"long": {"n_positions": 1.0}},
+    )
+    non_one = _gpu_proxy_execution_checkpoint_contract(
+        strategy_kind="trailing_martingale",
+        exchange="binance",
+        enabled_sides=("long",),
+        hlcvs=hlcvs,
+        timestamps=timestamps,
+        backtest_params={"coins": ["BTC"], "global_warmup_bars": 2, ADVERSE_RMS_WARMUP_FLOOR_KEY: True},
+        exchange_params=[{}],
+        base_params={"long": {"n_positions": 1.0}},
+    )
+    assert fixed["backtest"][ADVERSE_RMS_WARMUP_FLOOR_KEY] is False
+    assert explicit_false == fixed
+    assert floor["backtest"][ADVERSE_RMS_WARMUP_FLOOR_KEY] is True
+    assert floor != fixed
+    assert non_one["backtest"][ADVERSE_RMS_WARMUP_FLOOR_KEY] is False
+
+
+def test_gpu_suite_batch_key_distinguishes_adverse_rms_floor_while_sharing_tensors(real_rust):
+    _gpu_device_or_skip()
+    from config.entry_cooldown import ADVERSE_RMS_WARMUP_FLOOR_KEY
+    from optimization.gpu.service import SharedAccountReplay
+
+    config, candles, markets, btc, timestamps = _fixture_inputs("trailing_martingale")
+    config["bot"]["short"]["n_positions"] = 0
+    config["bot"]["short"]["total_wallet_exposure_limit_ratio"] = 0.0
+    cooldown = config["bot"]["long"]["entry_cooldown"]
+    cooldown["max_duration_minutes"] = 30
+    cooldown["weights_minutes"]["adverse_directionality"] = 1.0
+
+    fixed_config = deepcopy(config)
+    fixed_config["bot"]["portfolio"]["warmup"].update(
+        activation_span_fraction=1.0, max_minutes=1
+    )
+
+    shared_cache = {}
+    floor_replay = SharedAccountReplay(
+        config=config,
+        hlcvs=candles,
+        mss=markets,
+        btc=btc,
+        timestamps=timestamps,
+        exchange="binance",
+        batch_size=1,
+        needed_metrics={_TURNOVER},
+        prepared_data_cache=shared_cache,
+    )
+    fixed_replay = SharedAccountReplay(
+        config=fixed_config,
+        hlcvs=candles,
+        mss=markets,
+        btc=btc,
+        timestamps=timestamps,
+        exchange="binance",
+        batch_size=1,
+        needed_metrics={_TURNOVER},
+        prepared_data_cache=shared_cache,
+    )
+    assert floor_replay.run == fixed_replay.run
+    assert floor_replay.data is fixed_replay.data
+    assert floor_replay.checkpoint_contract["backtest"][ADVERSE_RMS_WARMUP_FLOOR_KEY] is True
+    assert fixed_replay.checkpoint_contract["backtest"][ADVERSE_RMS_WARMUP_FLOOR_KEY] is False
+    assert floor_replay.checkpoint_contract != fixed_replay.checkpoint_contract
+    floor_key = floor_replay.suite_batch_key()
+    fixed_key = fixed_replay.suite_batch_key()
+    assert floor_key is not None and fixed_key is not None
+    assert floor_key != fixed_key
+    with pytest.raises(ValueError, match="deactivates the last"):
+        floor_replay.evaluate([{"long_entry_cooldown_adverse_weight": 0}])
+    results = fixed_replay.evaluate([{"long_entry_cooldown_adverse_weight": 0}])
+    assert len(results) == 1
