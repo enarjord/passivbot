@@ -6,6 +6,9 @@ since the latest release tag; these features may already be available when insta
 
 ## Unreleased
 
+- Fix Hyperliquid position replay after flips and partial closes. Incorrect entry prices
+  could keep close orders waiting for position confirmation.
+
 ## v8.2.0 - 2026-11-29
 
 The final v8 feature release ships package `8.2.0` and config schema `v8.6.0`. Supported
