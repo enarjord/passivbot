@@ -6,6 +6,7 @@ its own version heading. See [release status](docs/releases.md).
 ## Unreleased
 
 - Make GPU replay honor `global_warmup_bars == 0` as Rust's automatic warmup instead of trading after one bar. It resolves that warmup from the submitted payload, including unstuck spans unless every coin and side already stores the matching price spans. A candidate that changes a warmup input, or that would turn the sentinel into one bar by activating adverse-RMS cooldown, fails closed. Span aggregates saturate the way Rust casts to `usize`, and a warmup that leaves no evaluated interval is reported that way instead of overflowing int32 shader arguments. Missing, negative, or non-integer `global_warmup_bars` still fails closed.
+- Bound live trailing anchor confirmation to 15 seconds and keep trailing available across historical entry-price discrepancies and gaps in finalized candles.
 - Paginate a full Binance income or trade page from an omitted time range by re-reading the last seven days through now plus one hour with explicit bounds. A short omitted-range page still returns in one request. A saturated millisecond, a missing timestamp, or a row outside that window stays unproven and does not mark full history.
 - Remove the unused legacy interactive HTML plotting module and its `pyecharts` requirement from
   the full and development install profiles and the CLI dependency checks.
@@ -98,7 +99,7 @@ its own version heading. See [release status](docs/releases.md).
   stall. Record each discarded ordinary attempt in diagnostics while keeping staged readiness
   reminders throttled.
 
-- Preserve Hyperliquid’s weighted entry price across fills when verified history connects them to a flat opening. Lookback and gap repairs also update affected later cache days.
+- Preserve Hyperliquid’s weighted entry price across fills when verified history connects them to a flat opening. Lookback and gap repairs also update affected later cache days. A verified partial close keeps that entry price for later additions. When the cache starts mid-position, the partial close's reported realized PnL can establish the entry price instead, so the bot no longer falls back to a drifted price.
 
 - When Hyperliquid candidates exceed the create batch cap, prioritize admitted limit
   closes for confirmed uncovered positions after risk-critical orders. The realized-loss

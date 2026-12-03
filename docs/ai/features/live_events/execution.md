@@ -286,13 +286,11 @@ API-wallet rejection may stop on a create or a cancel with zero preceding create
 
 ## Fill Confirmation Fallbacks
 
-`fill.position_price_tolerance_used` records the accepted bounded numeric difference
-between a reconstructed fill after-state price and the authoritative exchange position
-price. It includes the effective connector-aware price tick, absolute delta, delta in
-ticks, and applied tolerance; it contains no raw fill or exchange payload. The event is
-published only after identity, size, refresh-generation, and price predicates clear.
-The existing warning remains the console/text projection, so the structured event itself
-does not produce a second console line.
+`trailing.status` records `fill_pprice_discrepancy` when the confirmed fill basis differs from
+the exchange entry price by more than one effective price tick. `degraded_anchor_fallback`
+records the elapsed wait, reason, anchor source and timestamp, expected size, and available fill
+size. `degraded_candle_extrema` records the affected anchor and missing-minute count. Each
+observation identifies the symbol and position side.
 
 ## Eligibility And Market Compatibility
 

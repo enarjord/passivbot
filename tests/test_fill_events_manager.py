@@ -10416,27 +10416,365 @@ def test_hyperliquid_covered_flip_open_leg_starts_new_basis(side, sign):
     assert events[-1]["pprice"] == 112
 
 
-@pytest.mark.parametrize("break_chain", ["reduction", "ambiguous_cohort"])
-def test_hyperliquid_covered_basis_stops_at_unproven_chain(break_chain):
+def test_hyperliquid_covered_basis_stops_at_unproven_chain():
     old = _hyperliquid_raw_opening_fill("old", 1_000, 0, 10, 100)
     opening = _hyperliquid_raw_opening_fill("opening", 2_000, 0, 2, 100)
-    if break_chain == "reduction":
-        boundary = HyperliquidFetcher._normalize_trade({
-            "id": "reduce", "timestamp": 3_000, "symbol": opening["symbol"],
-            "side": "sell", "amount": 1, "price": 100,
-            "info": {"startPosition": "2", "closedPnl": "0"},
-        })
-        before = 1
-    else:
-        boundary = _hyperliquid_raw_opening_fill("second-open", 2_000, 0, 3, 105)
-        before = 3
-    add = _hyperliquid_raw_opening_fill("add", 4_000, before, 3, 120)
+    boundary = _hyperliquid_raw_opening_fill("second-open", 2_000, 0, 3, 105)
+    add = _hyperliquid_raw_opening_fill("add", 4_000, 3, 3, 120)
     events = [old, opening, boundary, add]
     ensure_qty_signage(events)
     compute_psize_pprice(events)
     expected = add["pprice"]
     apply_hyperliquid_raw_psize_overrides(events, flat_replay_start_ms=2_000)
     assert add["pprice"] == expected
+
+
+def _hyperliquid_position_fill(fill_id, timestamp, before, delta, price, closed_pnl="0"):
+    """Normalized Hyperliquid perpetual execution from signed native sizes."""
+    return HyperliquidFetcher._normalize_trade_components({
+        "id": fill_id, "symbol": "TEST/USDC:USDC", "timestamp": timestamp,
+        "side": "buy" if float(delta) > 0 else "sell", "amount": abs(float(delta)),
+        "price": price,
+        "info": {"startPosition": str(before), "closedPnl": closed_pnl},
+    })
+
+
+def _replay_hyperliquid_fills(events, flat_replay_start_ms):
+    """Annotate like the manager; return the generic best-effort pprices."""
+    ensure_qty_signage(events)
+    order_same_timestamp_fills(events)
+    compute_psize_pprice(events)
+    fallback = [event["pprice"] for event in events]
+    apply_hyperliquid_raw_psize_overrides(events, flat_replay_start_ms=flat_replay_start_ms)
+    return fallback
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_hyperliquid_covered_partial_close_carries_flat_basis_to_later_add(sign):
+    fill = _hyperliquid_position_fill
+    events = [
+        # Older unrecovered history leaves the generic replay drifted.
+        *fill("old", 1_000, 0, sign * 10, 100),
+        *fill("open", 2_000, 0, sign * 2, 100),
+        *fill("add", 3_000, sign * 2, sign * 3, 120),
+        *fill("close", 4_000, sign * 5, -sign * 2, 130, str(sign * 2 * (130 - 112))),
+        *fill("add-after-close", 5_000, sign * 3, sign * 4, 105),
+    ]
+
+    fallback = _replay_hyperliquid_fills(events, 2_000)
+
+    assert [event["psize"] for event in events[1:]] == [2, 5, 3, 7]
+    assert [event["pprice"] for event in events[1:]] == pytest.approx([100, 112, 112, 108])
+    assert fallback[-1] != pytest.approx(108)
+
+
+@pytest.mark.parametrize(
+    "closed_pnl,expected_basis",
+    [
+        # Rounded report of the exact weighted entry: keep the exact carried basis.
+        ("18.857143", 704 / 7),
+        # Contradicts the carried basis: the exchange's closedPnl is authoritative.
+        ("16.0", 102.0),
+    ],
+)
+def test_hyperliquid_partial_close_reconciles_carried_basis_with_closed_pnl(
+    closed_pnl, expected_basis
+):
+    fill = _hyperliquid_position_fill
+    events = [
+        *fill("open", 2_000, 0, 3, 100),
+        *fill("add", 3_000, 3, 4, 101),
+        *fill("close", 4_000, 7, -2, 110, closed_pnl),
+        *fill("add-after-close", 5_000, 5, 5, 104),
+    ]
+
+    _replay_hyperliquid_fills(events, 2_000)
+
+    assert events[2]["psize"] == 5
+    assert events[2]["pprice"] == expected_basis
+    assert events[3]["pprice"] == pytest.approx((5 * expected_basis + 5 * 104) / 10)
+
+
+@pytest.mark.parametrize("closed_pnl", ["0.1", "0.10", "0.100000"])
+def test_hyperliquid_closed_pnl_tolerance_ignores_decimal_spelling(closed_pnl):
+    fill = _hyperliquid_position_fill
+    events = [
+        *fill("open", 2_000, 0, 0.02, 100),
+        # closedPnl implies entry 95, contradicting the carried basis of 100.
+        *fill("close", 3_000, 0.02, -0.01, 105, closed_pnl),
+        *fill("add", 4_000, 0.01, 0.01, 115),
+    ]
+
+    _replay_hyperliquid_fills(events, 2_000)
+
+    assert [event["psize"] for event in events] == [0.02, 0.01, 0.02]
+    assert [event["pprice"] for event in events] == pytest.approx([100, 95, 105])
+
+
+def test_hyperliquid_partial_close_keeps_exact_native_remainder():
+    fill = _hyperliquid_position_fill
+    events = [
+        *fill("old", 1_000, 0, 5, 1),
+        *fill("close", 2_000, "1000000.1", -1_000_000, 0.12, "20000.000000"),
+        *fill("add", 3_000, "0.1", 0.1, 0.12),
+    ]
+
+    _replay_hyperliquid_fills(events, 2_000)
+
+    assert [event["psize"] for event in events[1:]] == [0.1, 0.2]
+    assert [event["pprice"] for event in events[1:]] == pytest.approx([0.10, 0.11])
+
+
+@pytest.mark.parametrize("form", ["same_timestamp", "aggregated"])
+def test_hyperliquid_native_remainder_orders_large_reduction_chain(form):
+    fill = _hyperliquid_position_fill
+    large = fill("large-close", 2_000, "1000000.1", -1_000_000, 0.12, "20000")[0]
+    small = fill("small-close", 2_000, "0.1", -0.05, 0.12, "0.001")[0]
+    if form == "same_timestamp":
+        closes = [small, large]  # cached out of chain order
+    else:
+        closes = [dict(large)]
+        closes[0].update(
+            id="close", source_ids=["large-close", "small-close"], qty=1_000_000.05,
+            raw=[*small["raw"], *large["raw"]],
+        )
+    add = fill("add", 3_000, "0.05", 0.05, 0.12)[0]
+    events = [*fill("old", 1_000, 0, 5, 1), *closes, add]
+
+    _replay_hyperliquid_fills(events, 2_000)
+
+    last_close = small if form == "same_timestamp" else closes[0]
+    assert [event["id"] for event in events][1:-1] == [close["id"] for close in (
+        [large, small] if form == "same_timestamp" else closes
+    )]
+    assert last_close["psize"] == 0.05
+    assert last_close["pprice"] == pytest.approx(0.10)
+    assert add["psize"] == 0.1
+    assert add["pprice"] == pytest.approx(0.11)
+
+
+def test_hyperliquid_native_sz_takes_precedence_over_rounded_ccxt_amount():
+    fill = _hyperliquid_position_fill
+    large = fill(
+        "large-close", 2_000, "10000000000.100001", -10_000_000_000.000002, 0.12, "200000000"
+    )[0]
+    # CCXT's float amount rounds the native execution size.
+    large["raw"][0]["data"]["info"]["sz"] = "10000000000.000001"
+    small = fill("small-close", 2_000, "0.1", -0.05, 0.12, "0.001")[0]
+    add = fill("add", 3_000, "0.05", 0.05, 0.12)[0]
+    events = [*fill("old", 1_000, 0, 5, 1), small, large, add]
+
+    _replay_hyperliquid_fills(events, 2_000)
+
+    assert [event["id"] for event in events] == ["old", "large-close", "small-close", "add"]
+    assert [large["psize"], small["psize"], add["psize"]] == [0.1, 0.05, 0.1]
+    assert add["pprice"] == pytest.approx(0.11)
+
+
+def test_hyperliquid_multi_component_close_uses_common_closed_pnl_interval():
+    fill = _hyperliquid_position_fill
+    # One large component implies 0.01000049 within 1e-8; four small ones imply
+    # 0.010000 within 1e-6. Only the common interval contains the true entry.
+    components = [fill("large", 2_000, 1_000, -100, 0.012, "0.199951")[0]]
+    for index in range(4):
+        start = 900 - index
+        components.append(fill(f"small-{index}", 2_000, start, -1, 0.012, "0.002")[0])
+    close = dict(components[0])
+    close.update(
+        id="close", source_ids=[event["id"] for event in components], qty=104,
+        raw=[item for event in components for item in event["raw"]],
+    )
+    add = fill("add", 3_000, 896, 4, 0.012)[0]
+    events = [*fill("old", 1_000, 0, 50, 0.02), close, add]
+
+    fallback = _replay_hyperliquid_fills(events, 2_000)
+
+    low = 0.01000049 - 1e-8 - 0.01000049e-9
+    assert close["psize"] == 896
+    assert close["pprice"] == pytest.approx(low, rel=1e-12, abs=0.0)
+    assert add["pprice"] == pytest.approx((896 * low + 4 * 0.012) / 900, rel=1e-12, abs=0.0)
+    assert add["pprice"] != pytest.approx(fallback[-1])
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_hyperliquid_covered_partial_close_proves_basis_from_closed_pnl_mid_position(sign):
+    fill = _hyperliquid_position_fill
+    events = [
+        # The cache begins mid-position: no flat opening is available.
+        *fill("old", 1_000, 0, sign * 4, 90),
+        *fill("close", 2_000, sign * 10, -sign * 4, 120, str(sign * 4 * (120 - 105))),
+        *fill("add", 3_000, sign * 6, sign * 3, 99),
+    ]
+
+    fallback = _replay_hyperliquid_fills(events, 2_000)
+
+    assert [event["psize"] for event in events[1:]] == [6, 9]
+    assert [event["pprice"] for event in events[1:]] == pytest.approx([105, 103])
+    assert fallback[-1] == pytest.approx(99)
+
+
+@pytest.mark.parametrize("second_close_pnl", ["-10", "0", None])
+def test_hyperliquid_consecutive_partial_closes_keep_proven_basis(second_close_pnl):
+    fill = _hyperliquid_position_fill
+    second_close = fill("close-2", 4_000, 4, -1, 90, second_close_pnl or "-10")
+    if second_close_pnl is None:
+        # A proven carried basis does not need closedPnl evidence.
+        del second_close[0]["raw"][0]["data"]["info"]["closedPnl"]
+    events = [
+        *fill("old", 1_000, 0, 10, 80),
+        *fill("open", 2_000, 0, 6, 100),
+        *fill("close-1", 3_000, 6, -2, 110, "20"),
+        *second_close,
+        *fill("add", 5_000, 3, 2, 106),
+    ]
+
+    _replay_hyperliquid_fills(events, 2_000)
+
+    assert [event["psize"] for event in events[1:]] == [6, 4, 3, 5]
+    assert [event["pprice"] for event in events[1:]] == pytest.approx([100, 100, 100, 102.4])
+
+
+def test_hyperliquid_full_close_resets_before_new_flat_opening():
+    fill = _hyperliquid_position_fill
+    events = [
+        *fill("old", 1_000, 0, 10, 100),
+        *fill("open", 2_000, 0, 2, 100),
+        *fill("add", 3_000, 2, 3, 120),
+        *fill("close", 4_000, 5, -5, 130, "90"),
+        *fill("reopen", 5_000, 0, 3, 90),
+        *fill("add-after-reopen", 6_000, 3, 2, 100),
+    ]
+
+    _replay_hyperliquid_fills(events, 2_000)
+
+    assert [event["psize"] for event in events[1:]] == [2, 5, 0, 3, 5]
+    assert [event["pprice"] for event in events[1:]] == pytest.approx([100, 112, 0, 90, 94])
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "gap_before_close", "native_size_mismatch", "add_size_discontinuity",
+        "ambiguous_cohort", "partial_raw", "mixed_component", "qty_mismatch",
+        "stale_after_full_close",
+    ],
+)
+def test_hyperliquid_partial_close_does_not_carry_unproven_basis(defect):
+    fill = _hyperliquid_position_fill
+    opening = fill("open", 2_000, 0, 2, 100)
+    add = fill("add", 3_000, 2, 3, 120)
+    close = fill("close", 4_000, 5, -2, 130, "36")
+    after_before, after_ts = 3, 5_000
+    flat_replay_start_ms = 2_000
+    extra = []
+    raw = close[0]["raw"]
+    if defect == "gap_before_close":
+        # An unresolved gap ends after the close: only the add is covered.
+        flat_replay_start_ms = 4_500
+    elif defect == "native_size_mismatch":
+        raw[0]["data"]["info"]["startPosition"] = "5.000000000000001"
+    elif defect == "add_size_discontinuity":
+        after_before = "3.000000000000001"
+    elif defect == "ambiguous_cohort":
+        extra = fill("other-close", 4_000, 5, -1, 130, "18")
+    elif defect == "partial_raw":
+        raw.append({"data": {}})
+    elif defect == "mixed_component":
+        mixed = fill("mixed-add", 4_000, 3, 1, 125)[0]["raw"][0]
+        raw.append(mixed)
+        after_before = 4
+    elif defect == "qty_mismatch":
+        close[0]["qty"] = 2.5
+    elif defect == "stale_after_full_close":
+        close = fill("close", 4_000, 5, -5, 130, "90")
+        after_before = 5
+    after_close = fill("add-after-close", after_ts, after_before, 4, 105)
+    events = [*fill("old", 1_000, 0, 10, 100), *opening, *add, *close, *extra, *after_close]
+
+    fallback = _replay_hyperliquid_fills(events, flat_replay_start_ms)
+
+    assert after_close[0]["pprice"] == pytest.approx(fallback[-1])
+    assert after_close[0]["pprice"] != pytest.approx(108)
+
+
+@pytest.mark.parametrize(
+    "closed_pnl", [None, "0", "0.0", "1300", "nan", "contradicts_ccxt_pnl"]
+)
+def test_hyperliquid_partial_close_without_reliable_closed_pnl_proves_no_basis(closed_pnl):
+    fill = _hyperliquid_position_fill
+    close = fill("close", 2_000, 10, -4, 120, "60")
+    info = close[0]["raw"][0]["data"]["info"]
+    if closed_pnl is None:
+        del info["closedPnl"]
+    elif closed_pnl == "contradicts_ccxt_pnl":
+        close[0]["raw"][0]["data"]["pnl"] = 61.0
+    else:
+        # "1300" implies a non-positive entry price.
+        info["closedPnl"] = closed_pnl
+    add = fill("add", 3_000, 6, 3, 99)
+    events = [*fill("old", 1_000, 0, 4, 90), *close, *add]
+
+    fallback = _replay_hyperliquid_fills(events, 2_000)
+
+    assert add[0]["psize"] == 9
+    assert add[0]["pprice"] == pytest.approx(fallback[-1]) == pytest.approx(99)
+
+
+@pytest.mark.asyncio
+async def test_hyperliquid_legacy_cached_flip_repair_then_partial_close_and_add(tmp_path):
+    day_ms = 86_400_000
+    flip_ms = 2 * day_ms
+
+    def trade(fill_id, timestamp, start, side, size, price, closed_pnl, direction):
+        return {
+            "id": fill_id, "symbol": "SOL/USDC:USDC", "timestamp": timestamp,
+            "side": side, "amount": float(size), "price": price,
+            "fee": {"currency": "USDC", "cost": 0.0},
+            "info": {
+                "coin": "SOL", "tid": fill_id, "time": timestamp,
+                "side": "A" if side == "sell" else "B", "startPosition": start,
+                "sz": size, "px": str(price), "closedPnl": closed_pnl, "dir": direction,
+                "feeToken": "USDC", "fee": "0.0",
+            },
+        }
+
+    flip = trade("201", flip_ms, "88.0", "sell", "438.58", 145.0, "91.5112", "Long > Short")
+    # Legacy cache represented the whole flip as one short opening.
+    legacy = dict(HyperliquidFetcher._normalize_trade_components(flip)[1])
+    legacy.update(
+        id="201", source_ids=["201"], qty=-438.58, pnl=91.5112, fees=flip["fee"],
+        raw=[{"source": "fetch_my_trades", "data": flip}], pb_order_type="unknown",
+    )
+    rows = [
+        # Uncovered older history leaves the generic short replay drifted.
+        HyperliquidFetcher._normalize_trade(
+            trade("200", day_ms, "0.0", "sell", "20.0", 160.0, "0.0", "Open Short")
+        ),
+        legacy,
+        HyperliquidFetcher._normalize_trade(
+            trade("202", flip_ms + 1_000, "-350.58", "buy", "100.58", 140.0, "502.9", "Close Short")
+        ),
+        HyperliquidFetcher._normalize_trade(
+            trade("203", flip_ms + 2_000, "-250.0", "sell", "50.0", 150.0, "0.0", "Open Short")
+        ),
+    ]
+    cache = FillEventCache(tmp_path)
+    cache.save([FillEvent.from_dict(row) for row in rows])
+    cache.mark_covered_start(flip_ms)
+    manager = FillEventsManager(
+        exchange="hyperliquid", user="test", fetcher=_StaticFetcher([]), cache_path=tmp_path
+    )
+
+    await manager.ensure_loaded()
+
+    events = manager.get_events()
+    assert [event.id for event in events] == ["200", "201:close", "201:open", "202", "203"]
+    assert [event.position_side for event in events[1:]] == ["long", "short", "short", "short"]
+    assert [abs(event.psize) for event in events[1:]] == pytest.approx([0, 350.58, 250, 300])
+    assert [event.pprice for event in events[1:]] == pytest.approx(
+        [0, 145, 145, (250 * 145 + 50 * 150) / 300]
+    )
+    assert FillEventCache(tmp_path).load()[-1].pprice == pytest.approx(events[-1].pprice)
 
 
 @pytest.mark.asyncio

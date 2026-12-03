@@ -910,6 +910,12 @@ async def test_held_trailing_derives_from_corrected_cache_after_protection(owner
     cm = bot.cm = CandlestickManager(exchange=exchange, cache_dir=str(tmp_path), archive_enabled=False)
     cm._now_ms = lambda: fixture.clock[0]
     anchor = NOW - 240_000
+    from passivbot import _TrailingAnchor
+
+    position = bot.positions[SYMBOL]["long"]
+    bot._trailing_anchors = {(SYMBOL, "long"): _TrailingAnchor(
+        (position["size"], position["price"]), NOW, 0., 1, timestamp=anchor
+    )}
     fixture.anchors = {SYMBOL: {"long": {"timestamp": anchor, "epoch": "fill:held"}}}
     rows = [
         (NOW - 180_000, 100.0, 105.0, 99.0, 102.0, 1.0),
@@ -923,6 +929,8 @@ async def test_held_trailing_derives_from_corrected_cache_after_protection(owner
         "refresh_market_state_if_needed",
         "_preload_trailing_candles",
         "_completed_trailing_candle_subset",
+        "_resolve_trailing_anchor",
+        "_observe_trailing_position",
         "update_trailing_data",
     ):
         setattr(bot, name, getattr(Passivbot, name).__get__(bot))

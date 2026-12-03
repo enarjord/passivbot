@@ -844,166 +844,6 @@ async def test_live_orchestrator_passes_merged_entry_cooldown_delta_anchor(monke
     assert bot._live_event_pipeline.close(timeout=2.0) is True
 
 
-@pytest.mark.asyncio
-async def test_trailing_fetch_failure_preserves_bundle_and_marks_symbol_unavailable(
-    caplog,
-):
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    previous_bundle = {
-        "min_since_open": 95.0,
-        "max_since_min": 105.0,
-        "max_since_open": 110.0,
-        "min_since_max": 102.0,
-    }
-    bot.trailing_prices = {
-        symbol: {
-            "long": dict(previous_bundle),
-            "short": {
-                "min_since_open": 0.0,
-                "max_since_min": 0.0,
-                "max_since_open": 0.0,
-                "min_since_max": 0.0,
-            },
-        }
-    }
-    bot._pnls_manager = _DummyPnlsManager(
-        [_DummyFillEvent(symbol, "long", 120_000, "fill-1")]
-    )
-    bot._trailing_position_change_epochs = {(symbol, "long"): "fill:120000:fill-1"}
-    bot.is_trailing = lambda sym, pside=None: pside == "long"
-
-    secret = "credential=trailing-secret\nTraceback (most recent call last)"
-
-    async def fail_get_candles(*args, **kwargs):
-        from ccxt.base.errors import NetworkError
-        raise NetworkError(secret)
-
-    bot.cm.get_candles = fail_get_candles
-
-    caplog.set_level(logging.DEBUG)
-    await bot.update_trailing_data()
-
-    assert bot.trailing_prices[symbol]["long"] == previous_bundle
-    assert bot._orchestrator_trailing_unavailable_symbols == {symbol}
-    records = [
-        record
-        for record in caplog.records
-        if "[trailing] candle fetch failed" in record.message
-    ]
-    assert len(records) == 1
-    assert "[trailing]" in records[0].message
-    assert "symbol=TEST" in records[0].message
-    assert "action=mark_unavailable" in records[0].message
-    assert records[0].getMessage().endswith("error_type=NetworkError")
-    assert secret not in records[0].getMessage()
-    assert "Traceback" not in records[0].getMessage()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "latest_order_type",
-    ["entry_grid_long", "close_grid_long", "close_trailing_long"],
-)
-async def test_new_position_changing_fill_epoch_resets_stale_bundle_before_post_fill_candle(
-    latest_order_type,
-):
-    import passivbot_rust as pbr
-
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    stale_bundle = {
-        "min_since_open": 95.0,
-        "max_since_min": 105.0,
-        "max_since_open": 110.0,
-        "min_since_max": 102.0,
-    }
-    bot.trailing_prices = {
-        symbol: {
-            "long": dict(stale_bundle),
-            "short": dict(stale_bundle),
-        }
-    }
-    first_fill = _DummyFillEvent(
-        symbol,
-        "long",
-        120_000,
-        "partial-entry",
-        "entry_initial_normal_long",
-    )
-    latest_fill = _DummyFillEvent(
-        symbol,
-        "long",
-        180_000,
-        "latest-fill",
-        latest_order_type,
-    )
-    bot._pnls_manager = _DummyPnlsManager([first_fill, latest_fill])
-    bot._trailing_position_change_epochs = {
-        (symbol, "long"): "fill:120000:partial-entry"
-    }
-    bot.is_trailing = lambda sym, pside=None: pside == "long"
-    bot.get_exchange_time = lambda: 241_000
-
-    async def no_post_fill_candles(*args, **kwargs):
-        return _make_candles([(180_000, 100.0, 101.0, 99.0, 100.5, 1.0)])
-
-    bot.cm.get_candles = no_post_fill_candles
-
-    await bot.update_trailing_data()
-
-    assert bot.trailing_prices[symbol]["long"] == dict(
-        zip(
-            ("min_since_open", "max_since_min", "max_since_open", "min_since_max"),
-            pbr.trailing_bundle_default_py(),
-        )
-    )
-    assert bot._orchestrator_trailing_unavailable_psides == {symbol: ["long"]}
-    assert bot._trailing_position_change_epochs[(symbol, "long")] == (
-        "fill:180000:latest-fill"
-    )
-
-
-@pytest.mark.asyncio
-async def test_same_timestamp_fill_identity_advances_trailing_epoch():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    bot.trailing_prices = {
-        symbol: {
-            "long": {
-                "min_since_open": 95.0,
-                "max_since_min": 105.0,
-                "max_since_open": 110.0,
-                "min_since_max": 102.0,
-            }
-        }
-    }
-    bot._pnls_manager = _DummyPnlsManager(
-        [
-            _DummyFillEvent(symbol, "long", 120_000, "fill-a"),
-            _DummyFillEvent(symbol, "long", 120_000, "fill-b"),
-        ]
-    )
-    bot._trailing_position_change_epochs = {(symbol, "long"): "fill:120000:fill-a"}
-    bot.is_trailing = lambda sym, pside=None: pside == "long"
-    bot.get_exchange_time = lambda: 181_000
-
-    async def no_newer_candles(*args, **kwargs):
-        return _make_candles([(120_000, 100.0, 101.0, 99.0, 100.5, 1.0)])
-
-    bot.cm.get_candles = no_newer_candles
-
-    await bot.update_trailing_data()
-
-    assert bot.trailing_prices[symbol]["long"]["max_since_open"] == 0.0
-    assert bot._trailing_position_change_epochs[(symbol, "long")] == (
-        "fill:120000:fill-b"
-    )
-
-
 def test_idless_fill_identity_is_prefix_stable_and_distinguishes_duplicate_fills():
     cfg = _dummy_config()
     bot = _make_dummy_bot(cfg)
@@ -1018,7 +858,7 @@ def test_idless_fill_identity_is_prefix_stable_and_distinguishes_duplicate_fills
     )
     bot._pnls_manager = _DummyPnlsManager([first])
 
-    first_epoch = bot._latest_fill_position_change_epochs()[(symbol, "long")]
+    first_epoch = bot._latest_fill_position_change_anchors()[(symbol, "long")]["epoch"]
     assert ":fingerprint:" in first_epoch
 
     older = _DummyFillEvent(
@@ -1030,7 +870,7 @@ def test_idless_fill_identity_is_prefix_stable_and_distinguishes_duplicate_fills
         price=99.0,
     )
     bot._pnls_manager._events.insert(0, older)
-    assert bot._latest_fill_position_change_epochs()[(symbol, "long")] == first_epoch
+    assert bot._latest_fill_position_change_anchors()[(symbol, "long")]["epoch"] == first_epoch
 
     duplicate = _DummyFillEvent(
         symbol,
@@ -1041,97 +881,10 @@ def test_idless_fill_identity_is_prefix_stable_and_distinguishes_duplicate_fills
         price=100.0,
     )
     bot._pnls_manager._events.append(duplicate)
-    duplicate_epoch = bot._latest_fill_position_change_epochs()[(symbol, "long")]
+    duplicate_epoch = bot._latest_fill_position_change_anchors()[(symbol, "long")]["epoch"]
 
     assert duplicate_epoch != first_epoch
     assert duplicate_epoch.endswith(":1")
-
-
-@pytest.mark.asyncio
-async def test_fill_epoch_reset_is_isolated_by_symbol_and_position_side():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol_a = _set_basic_state(bot, "AAA/USDT")
-    symbol_b = "BBB/USDT"
-    bot.active_symbols.append(symbol_b)
-    bot.positions[symbol_a]["short"] = {"size": -1.0, "price": 100.0}
-    bot.positions[symbol_b] = {
-        "long": {"size": 1.0, "price": 200.0},
-        "short": {"size": 0.0, "price": 0.0},
-    }
-    old_bundle = {
-        "min_since_open": 90.0,
-        "max_since_min": 110.0,
-        "max_since_open": 115.0,
-        "min_since_max": 95.0,
-    }
-    bot.trailing_prices = {
-        symbol_a: {"long": dict(old_bundle), "short": dict(old_bundle)},
-        symbol_b: {"long": dict(old_bundle), "short": dict(old_bundle)},
-    }
-    bot._pnls_manager = _DummyPnlsManager(
-        [
-            _DummyFillEvent(symbol_a, "long", 100_000, "a-long-1"),
-            _DummyFillEvent(symbol_a, "short", 100_000, "a-short-1"),
-            _DummyFillEvent(symbol_b, "long", 100_000, "b-long-1"),
-            _DummyFillEvent(symbol_a, "long", 200_000, "a-long-2"),
-        ]
-    )
-    bot._trailing_position_change_epochs = {
-        (symbol_a, "long"): "fill:100000:a-long-1",
-        (symbol_a, "short"): "fill:100000:a-short-1",
-        (symbol_b, "long"): "fill:100000:b-long-1",
-    }
-    bot.is_trailing = lambda sym, pside=None: bool(
-        bot.positions.get(sym, {}).get(pside, {}).get("size", 0.0)
-    )
-    bot.get_exchange_time = lambda: 181_000
-
-    async def candles_after_old_epochs(sym, **kwargs):
-        base = 100.0 if sym == symbol_a else 200.0
-        return _make_candles([(120_000, base, base + 2.0, base - 2.0, base + 1.0, 1.0)])
-
-    bot.cm.get_candles = candles_after_old_epochs
-
-    await bot.update_trailing_data()
-
-    assert bot.trailing_prices[symbol_a]["long"]["max_since_open"] == 0.0
-    assert bot.trailing_prices[symbol_a]["short"]["max_since_open"] == pytest.approx(
-        102.0
-    )
-    assert bot.trailing_prices[symbol_b]["long"]["max_since_open"] == pytest.approx(
-        202.0
-    )
-    assert bot._orchestrator_trailing_unavailable_psides == {symbol_a: ["long"]}
-
-
-@pytest.mark.asyncio
-async def test_missing_trailing_fill_anchor_marks_symbol_unavailable(
-    monkeypatch, caplog
-):
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    bot._pnls_manager = _DummyPnlsManager([])
-    bot.is_trailing = lambda sym, pside=None: pside == "long"
-    candle_calls = []
-
-    async def fake_get_candles(*args, **kwargs):
-        candle_calls.append((args, kwargs))
-        return _make_candles([(180_000, 100.0, 101.0, 99.0, 100.5, 1.0)])
-
-    bot.cm.get_candles = fake_get_candles
-
-    caplog.set_level(logging.WARNING)
-    assert bot.get_last_position_changes() == {}
-
-    await bot.update_trailing_data()
-
-    assert candle_calls == []
-    assert bot._orchestrator_trailing_unavailable_symbols == {symbol}
-    assert any(
-        "missing_position_change_anchor" in record.message for record in caplog.records
-    )
 
 
 def test_position_anchor_timestamp_skips_malformed_candidates():
@@ -1162,29 +915,7 @@ def test_position_anchor_timestamp_prefers_update_fields_over_open_fields():
     )
 
     assert bot._position_anchor_timestamp_ms(symbol, "long") == 360_000
-    assert bot._position_history_anchor_timestamp_ms(symbol, "long") == 120_000
-    assert bot._position_update_timestamp_ms(symbol, "long") == 360_000
-
-
-def test_fill_history_anchor_ignores_update_only_timestamp():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    bot._apply_positions_snapshot(
-        [
-            {
-                "symbol": symbol,
-                "position_side": "long",
-                "size": 1.0,
-                "price": 100.0,
-                "updatedTime": "360000",
-            }
-        ]
-    )
-
-    assert bot.positions[symbol]["long"]["timestamp"] == 360_000
-    assert bot._position_history_anchor_timestamp_ms(symbol, "long") is None
-    assert bot._position_update_timestamp_ms(symbol, "long") == 360_000
+    assert bot._position_update_timestamp_from_row(bot.positions[symbol]["long"]) == 360_000
 
 
 def test_position_snapshot_preserves_distinct_open_and_update_timestamps():
@@ -1209,1247 +940,6 @@ def test_position_snapshot_preserves_distinct_open_and_update_timestamps():
     assert position["openTime"] == 120_000
     assert position["timestamp"] == 360_000
     assert position["lastUpdateTimestamp"] == 360_000
-    assert bot._position_history_anchor_timestamp_ms(symbol, "long") == 120_000
-
-
-@pytest.mark.asyncio
-async def test_trailing_anchor_uses_position_timestamp_when_fill_history_is_out_of_window(
-    monkeypatch,
-):
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    bot.positions[symbol]["long"]["timestamp"] = 120_000
-    bot._pnls_manager = _DummyPnlsManager([])
-    bot.is_trailing = lambda sym, pside=None: pside == "long"
-    bot.get_exchange_time = lambda: 241_000
-    candle_calls = []
-
-    async def fake_get_candles(sym, *, start_ts, end_ts=None, strict=False):
-        candle_calls.append((sym, start_ts, end_ts, strict))
-        return _make_candles([(180_000, 100.0, 101.0, 99.0, 100.5, 1.0)])
-
-    bot.cm.get_candles = fake_get_candles
-
-    assert bot.get_last_position_changes()[symbol]["long"] == 120_000
-
-    await bot.update_trailing_data()
-
-    assert candle_calls == [(symbol, 180_000, None, False)]
-    assert bot._orchestrator_trailing_unavailable_symbols == set()
-    assert bot.trailing_prices[symbol]["long"]["max_since_open"] == pytest.approx(101.0)
-
-
-@pytest.mark.asyncio
-async def test_position_delta_waits_for_new_fill_identity_across_refresh_cohorts():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    old_fill = _DummyFillEvent(
-        symbol, "long", 120_000, "old-fill", psize=1.0, pprice=100.0
-    )
-    bot._pnls_manager = _DummyPnlsManager([old_fill])
-    bot._trailing_position_change_epochs = {(symbol, "long"): "fill:120000:old-fill"}
-    bot.trailing_prices[symbol] = {
-        "long": {
-            "min_since_open": 95.0,
-            "max_since_min": 105.0,
-            "max_since_open": 110.0,
-            "min_since_max": 102.0,
-        },
-        "short": _trailing_default(),
-    }
-    bot.is_trailing = lambda sym, pside=None: pside == "long"
-    bot.get_exchange_time = lambda: 361_000
-
-    baseline = [
-        {
-            "symbol": symbol,
-            "position_side": "long",
-            "size": 1.0,
-            "price": 100.0,
-            "lastUpdateTimestamp": 120_000,
-        }
-    ]
-    changed = [
-        {
-            "symbol": symbol,
-            "position_side": "long",
-            "size": 1.5,
-            "price": 101.0,
-            "lastUpdateTimestamp": 240_000,
-        }
-    ]
-    bot._apply_positions_snapshot(baseline)
-    bot._begin_authoritative_refresh_epoch()
-    bot._apply_positions_snapshot(changed)
-
-    assert bot.trailing_prices[symbol]["long"] == _trailing_default()
-    assert bot._trailing_pending_fill_confirmations == {
-        (symbol, "long"): "fill:120000:old-fill"
-    }
-
-    async def complete_old_epoch_candles(*args, **kwargs):
-        return _make_candles(
-            [
-                (180_000, 100.0, 101.0, 99.0, 100.0, 1.0),
-                (240_000, 100.0, 102.0, 98.0, 101.0, 1.0),
-                (300_000, 101.0, 103.0, 100.0, 102.0, 1.0),
-            ]
-        )
-
-    bot.cm.get_candles = complete_old_epoch_candles
-    await bot.update_trailing_data()
-    bot._begin_authoritative_refresh_epoch()
-    bot._apply_positions_snapshot(changed)
-    await bot.update_trailing_data()
-
-    assert bot.trailing_prices[symbol]["long"] == _trailing_default()
-    assert bot._orchestrator_trailing_unavailable_reasons == {
-        symbol: ["position_fill_confirmation_pending"]
-    }
-
-    bot._pnls_manager._events.append(
-        _DummyFillEvent(symbol, "long", 240_000, "new-fill", psize=1.5, pprice=101.0)
-    )
-    bot._trailing_fill_fetch_generation = 1
-    await bot.update_trailing_data()
-
-    assert bot._trailing_pending_fill_confirmations == {}
-    assert bot._orchestrator_trailing_unavailable_symbols == set()
-    assert bot.trailing_prices[symbol]["long"]["max_since_open"] == pytest.approx(103.0)
-
-
-@pytest.mark.asyncio
-async def test_bounded_fill_position_price_discrepancy_clears_once(caplog):
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    diagnostic_events = []
-    bot._monitor_record_event = lambda kind, tags, payload, **kwargs: (
-        diagnostic_events.append((kind, tags, payload, kwargs))
-    )
-    symbol = _set_basic_state(bot)
-    old_fill = _DummyFillEvent(
-        symbol, "long", 120_000, "old-fill", psize=1.0, pprice=100.0
-    )
-    bot._pnls_manager = _DummyPnlsManager([old_fill])
-    bot._trailing_position_change_epochs = {(symbol, "long"): "fill:120000:old-fill"}
-    bot.is_trailing = lambda sym, pside=None: pside == "long"
-    bot.get_exchange_time = lambda: 361_000
-
-    bot._apply_positions_snapshot(
-        [
-            {
-                "symbol": symbol,
-                "position_side": "long",
-                "size": 1.0,
-                "price": 100.0,
-                "lastUpdateTimestamp": 120_000,
-            }
-        ]
-    )
-    bot._begin_authoritative_refresh_epoch()
-    bot._apply_positions_snapshot(
-        [
-            {
-                "symbol": symbol,
-                "position_side": "long",
-                "size": 1.5,
-                "price": 101.0095,
-                "lastUpdateTimestamp": 240_000,
-            }
-        ]
-    )
-    bot._pnls_manager._events.append(
-        _DummyFillEvent(
-            symbol,
-            "long",
-            240_000,
-            "new-fill",
-            psize=1.5,
-            pprice=101.0,
-        )
-    )
-    bot._trailing_fill_fetch_generation = 1
-
-    async def complete_candles(*args, **kwargs):
-        return _make_candles(
-            [
-                (240_000, 100.0, 102.0, 99.0, 101.0, 1.0),
-                (300_000, 101.0, 103.0, 100.0, 102.0, 1.0),
-            ]
-        )
-
-    bot.cm.get_candles = complete_candles
-    with caplog.at_level(logging.WARNING):
-        await bot.update_trailing_data()
-        await bot.update_trailing_data()
-
-    assert bot._trailing_pending_fill_confirmations == {}
-    message = "accepted bounded reconstructed position-price discrepancy"
-    assert caplog.text.count(message) == 1
-    assert len(diagnostic_events) == 1
-    kind, tags, payload, kwargs = diagnostic_events[0]
-    assert kind == "fill.position_price_tolerance_used"
-    assert tags == ("diagnostic", "fills", "recovery", "fallback")
-    assert payload["recovery"] == "recorded_after_state_price_tolerance"
-    assert payload["effective_price_tick"] == pytest.approx(0.01)
-    assert payload["price_delta"] == pytest.approx(0.0095)
-    assert payload["delta_ticks"] == pytest.approx(0.95)
-    assert kwargs["symbol"] == symbol
-    assert kwargs["pside"] == "long"
-
-
-@pytest.mark.asyncio
-async def test_fill_prefetch_before_position_delta_waits_for_post_snapshot_refresh():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    old_fill = _DummyFillEvent(
-        symbol, "long", 120_000, "old-fill", psize=1.0, pprice=100.0
-    )
-    bot._pnls_manager = _DummyPnlsManager([old_fill])
-    bot.is_trailing = lambda sym, pside=None: pside == "long"
-    bot.get_exchange_time = lambda: 361_000
-
-    baseline = [
-        {
-            "symbol": symbol,
-            "position_side": "long",
-            "size": 1.0,
-            "price": 100.0,
-            "lastUpdateTimestamp": 120_000,
-        }
-    ]
-    changed = [
-        {
-            "symbol": symbol,
-            "position_side": "long",
-            "size": 1.5,
-            "price": 101.0,
-            "lastUpdateTimestamp": 240_000,
-        }
-    ]
-    bot._apply_positions_snapshot(baseline)
-    bot._pnls_manager._events.append(
-        _DummyFillEvent(symbol, "long", 240_000, "new-fill", psize=1.5, pprice=101.0)
-    )
-    bot._begin_authoritative_refresh_epoch()
-    bot._apply_positions_snapshot(changed)
-
-    assert bot._trailing_pending_fill_confirmations == {
-        (symbol, "long"): "fill:120000:old-fill"
-    }
-
-    async def complete_new_epoch_candles(*args, **kwargs):
-        return _make_candles([(300_000, 101.0, 103.0, 100.0, 102.0, 1.0)])
-
-    bot.cm.get_candles = complete_new_epoch_candles
-    await bot.update_trailing_data()
-
-    assert bot._trailing_pending_fill_confirmations == {
-        (symbol, "long"): "fill:120000:old-fill"
-    }
-    assert bot._trailing_fill_confirmation_diagnostics[(symbol, "long")][
-        "failed_predicates"
-    ] == ["post_snapshot_fill_refresh_pending"]
-
-    bot._trailing_fill_history_recovery_state = {
-        "key": (((symbol, "long"),), 120_000),
-        "retry_count": 3,
-        "next_retry_ms": 1_800_000_000_000,
-    }
-    bot._trailing_fill_fetch_generation = 1
-    await bot.update_trailing_data()
-
-    assert bot._trailing_pending_fill_confirmations == {}
-    assert bot._trailing_fill_history_recovery_state == {}
-    assert bot._orchestrator_trailing_unavailable_symbols == set()
-    assert bot.trailing_prices[symbol]["long"]["max_since_open"] == pytest.approx(103.0)
-
-
-@pytest.mark.asyncio
-async def test_unchanged_position_snapshot_does_not_associate_prefetched_fill():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    old_fill = _DummyFillEvent(
-        symbol, "long", 120_000, "old-fill", psize=1.0, pprice=100.0
-    )
-    bot._pnls_manager = _DummyPnlsManager([old_fill])
-    bot.is_trailing = lambda sym, pside=None: pside == "long"
-    bot.get_exchange_time = lambda: 361_000
-
-    baseline = [
-        {
-            "symbol": symbol,
-            "position_side": "long",
-            "size": 1.0,
-            "price": 100.0,
-            "lastUpdateTimestamp": 120_000,
-        }
-    ]
-    changed = [
-        {
-            "symbol": symbol,
-            "position_side": "long",
-            "size": 1.5,
-            "price": 101.0,
-            "lastUpdateTimestamp": 240_000,
-        }
-    ]
-    bot._apply_positions_snapshot(baseline)
-    bot._pnls_manager._events.append(
-        _DummyFillEvent(symbol, "long", 240_000, "new-fill", psize=1.5, pprice=101.0)
-    )
-
-    bot._apply_positions_snapshot(baseline)
-    assert bot._trailing_position_snapshot_fill_epochs == {
-        (symbol, "long"): "fill:120000:old-fill"
-    }
-
-    bot._apply_positions_snapshot(changed)
-    assert bot._trailing_pending_fill_confirmations == {
-        (symbol, "long"): "fill:120000:old-fill"
-    }
-
-    async def complete_new_epoch_candles(*args, **kwargs):
-        return _make_candles([(300_000, 101.0, 103.0, 100.0, 102.0, 1.0)])
-
-    bot.cm.get_candles = complete_new_epoch_candles
-    bot._trailing_fill_fetch_generation = 1
-    await bot.update_trailing_data()
-
-    assert bot._trailing_pending_fill_confirmations == {}
-    assert bot._trailing_position_snapshot_fill_epochs == {
-        (symbol, "long"): "fill:240000:new-fill"
-    }
-    assert bot._orchestrator_trailing_unavailable_symbols == set()
-
-
-def test_restart_without_update_timestamp_requires_matching_fill_after_state():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    bot._pnls_manager = _DummyPnlsManager(
-        [
-            _DummyFillEvent(
-                symbol, "long", 120_000, "stale-fill", psize=1.0, pprice=100.0
-            )
-        ]
-    )
-    bot.is_trailing = lambda sym, pside=None: pside == "long"
-
-    bot._apply_positions_snapshot(
-        [
-            {
-                "symbol": symbol,
-                "position_side": "long",
-                "size": 1.0,
-                "price": 101.0,
-                # CCXT may expose position creation time here; it is not recency proof.
-                "timestamp": 240_000,
-            }
-        ]
-    )
-
-    assert bot.positions[symbol]["long"]["timestamp"] == 240_000
-    assert bot._trailing_pending_fill_confirmations == {(symbol, "long"): None}
-    assert bot._trailing_pending_fill_min_generations == {(symbol, "long"): 1}
-    assert bot._trailing_pending_position_states == {(symbol, "long"): (1.0, 101.0)}
-    assert "fills" in bot._authoritative_pending_confirmations
-
-
-def test_matching_fill_shape_does_not_override_truncated_cache_psize():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    anchor = {
-        "psize": 5.01,
-        "pprice": 63.8149,
-        "side": "buy",
-        "qty": 1.1,
-        "price": 58.717,
-        "c_mult": 1.0,
-    }
-
-    assert not bot._fill_anchor_matches_position_state(
-        symbol, "long", (1.1, 58.717), anchor
-    )
-    assert not bot._fill_anchor_matches_position_state(
-        symbol, "long", (1.2, 58.717), anchor
-    )
-    assert not bot._fill_anchor_matches_position_state(
-        symbol, "short", (1.1, 58.717), anchor
-    )
-
-
-def test_fill_after_state_position_price_tolerance_is_one_tick():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    anchor = {"psize": 1.0, "pprice": 100.0}
-
-    assert (
-        bot._fill_anchor_position_state_match_kind(
-            symbol, "long", (1.0, 100.0049), anchor
-        )
-        == "recorded_after_state"
-    )
-    assert (
-        bot._fill_anchor_position_state_match_kind(
-            symbol, "long", (1.0, 100.0095), anchor
-        )
-        == "recorded_after_state_price_tolerance"
-    )
-    assert (
-        bot._fill_anchor_position_state_match_kind(
-            symbol, "long", (1.0, 100.01), anchor
-        )
-        == "recorded_after_state_price_tolerance"
-    )
-    assert (
-        bot._fill_anchor_position_state_match_kind(
-            symbol, "long", (1.0, 100.0100001), anchor
-        )
-        is None
-    )
-    assert (
-        bot._fill_anchor_position_state_match_kind(
-            symbol, "long", (1.02, 100.0095), anchor
-        )
-        is None
-    )
-
-
-def test_hyperliquid_fill_price_tolerance_uses_discrepancy_side_tick():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    bot._effective_position_price_tick = lambda _symbol, price, comparison_price=None: (
-        1.0
-        if comparison_price is not None
-        and min(abs(price), abs(comparison_price)) < 100_000.0
-        else 10.0
-    )
-
-    assert (
-        bot._fill_anchor_position_state_match_kind(
-            symbol,
-            "long",
-            (1.0, 100_000.0),
-            {"psize": 1.0, "pprice": 99_999.0},
-        )
-        == "recorded_after_state_price_tolerance"
-    )
-    assert (
-        bot._fill_anchor_position_state_match_kind(
-            symbol,
-            "long",
-            (1.0, 100_000.0),
-            {"psize": 1.0, "pprice": 99_990.0},
-        )
-        is None
-    )
-
-
-def test_position_open_replay_retains_strict_half_tick_price_tolerance():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    bot.positions[symbol]["long"] = {
-        "size": 1.0,
-        "price": 100.0,
-        "openTime": 180_000,
-        "lastUpdateTimestamp": 180_000,
-    }
-    opening_fill = _DummyFillEvent(
-        symbol,
-        "long",
-        180_000,
-        "opening-fill",
-        psize=9.0,
-        pprice=90.0,
-        qty=1.0,
-        price=100.0095,
-        source_ids=["opening-fill"],
-    )
-    bot._pnls_manager = _DummyPnlsManager([opening_fill])
-    anchor = bot._latest_fill_position_change_anchors()[(symbol, "long")]
-
-    assert not bot._fill_anchor_matches_position_state(
-        symbol, "long", (1.0, 100.0), anchor
-    )
-
-
-def test_explicit_position_open_time_rebases_polluted_fill_after_state():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    diagnostic_events = []
-    bot._monitor_record_event = lambda kind, tags, payload, **kwargs: (
-        diagnostic_events.append((kind, tags, payload, kwargs))
-    )
-    symbol = _set_basic_state(bot)
-    bot.c_mults[symbol] = 0.1
-    bot.positions[symbol]["long"] = {
-        "size": 3.0,
-        "price": 60.442,
-        "openTime": 180_000,
-        "lastUpdateTimestamp": 180_000,
-    }
-    opening_fill = _DummyFillEvent(
-        symbol,
-        "long",
-        180_000,
-        "opening-fill",
-        psize=6.6,
-        pprice=59.44296,
-        qty=3.0,
-        price=60.442,
-        source_ids=["opening-fill"],
-        c_mult=0.1,
-    )
-    bot._pnls_manager = _DummyPnlsManager(
-        [
-            _DummyFillEvent(
-                symbol,
-                "long",
-                120_000,
-                "stale-residue",
-                psize=6.3,
-                pprice=58.9,
-                qty=63.0,
-                price=58.9,
-                c_mult=0.1,
-            ),
-            opening_fill,
-        ]
-    )
-    anchor = bot._latest_fill_position_change_anchors()[(symbol, "long")]
-
-    assert bot._fill_anchor_matches_position_state(
-        symbol, "long", (3.0, 60.442), anchor
-    )
-    assert diagnostic_events == []
-
-
-def test_position_open_recovery_rejects_coalesced_multi_source_fill():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    bot.positions[symbol]["long"] = {
-        "size": 1.0,
-        "price": 100.0,
-        "openTime": 180_000,
-        "lastUpdateTimestamp": 180_000,
-    }
-    coalesced_fill = _DummyFillEvent(
-        symbol,
-        "long",
-        180_000,
-        "fill-a+fill-b",
-        psize=9.0,
-        pprice=90.0,
-        qty=1.0,
-        price=100.0,
-        source_ids=["fill-a", "fill-b"],
-    )
-    bot._pnls_manager = _DummyPnlsManager([coalesced_fill])
-    anchor = bot._latest_fill_position_change_anchors()[(symbol, "long")]
-
-    assert not bot._fill_anchor_matches_position_state(
-        symbol, "long", (1.0, 100.0), anchor
-    )
-
-
-def test_generic_or_distant_position_time_cannot_rebase_fill_after_state():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    mismatched_fill = _DummyFillEvent(
-        symbol,
-        "long",
-        180_000,
-        "mismatched-fill",
-        psize=5.0,
-        pprice=90.0,
-        qty=1.0,
-        price=100.0,
-    )
-    bot._pnls_manager = _DummyPnlsManager([mismatched_fill])
-    anchor = bot._latest_fill_position_change_anchors()[(symbol, "long")]
-
-    bot.positions[symbol]["long"] = {
-        "size": 1.0,
-        "price": 100.0,
-        "timestamp": 180_000,
-    }
-    assert not bot._fill_anchor_matches_position_state(
-        symbol, "long", (1.0, 100.0), anchor
-    )
-
-    bot.positions[symbol]["long"] = {
-        "size": 1.0,
-        "price": 100.0,
-        "openTime": 120_000,
-        "lastUpdateTimestamp": 180_000,
-    }
-    assert not bot._fill_anchor_matches_position_state(
-        symbol, "long", (1.0, 100.0), anchor
-    )
-
-
-def test_position_open_recovery_rejects_incomplete_or_multi_fill_cohort():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    opening_fill = _DummyFillEvent(
-        symbol,
-        "long",
-        180_000,
-        "opening-fill",
-        psize=9.0,
-        pprice=90.0,
-        qty=1.0,
-        price=100.0,
-    )
-    bot._pnls_manager = _DummyPnlsManager([opening_fill])
-    anchor = bot._latest_fill_position_change_anchors()[(symbol, "long")]
-    bot.positions[symbol]["long"] = {
-        "size": 1.0,
-        "price": 100.0,
-        # Even a one-millisecond mismatch can be a prior position episode.
-        "openTime": 180_001,
-        "lastUpdateTimestamp": 180_001,
-    }
-    assert not bot._fill_anchor_matches_position_state(
-        symbol, "long", (1.0, 100.0), anchor
-    )
-
-    bot._pnls_manager = _DummyPnlsManager(
-        [
-            opening_fill,
-            _DummyFillEvent(
-                symbol,
-                "long",
-                190_000,
-                "reduction-fill",
-                psize=0.0,
-                pprice=0.0,
-                qty=-1.0,
-                price=100.0,
-            ),
-            _DummyFillEvent(
-                symbol,
-                "long",
-                200_000,
-                "reentry-fill",
-                psize=9.0,
-                pprice=90.0,
-                qty=1.0,
-                price=100.0,
-            ),
-        ]
-    )
-    bot.positions[symbol]["long"]["openTime"] = 180_000
-    bot.positions[symbol]["long"]["lastUpdateTimestamp"] = 200_000
-    anchor = bot._latest_fill_position_change_anchors()[(symbol, "long")]
-    assert not bot._fill_anchor_matches_position_state(
-        symbol, "long", (1.0, 100.0), anchor
-    )
-
-
-@pytest.mark.asyncio
-async def test_restart_confirms_trailing_from_explicit_position_open_replay(caplog):
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    diagnostic_events = []
-    bot._monitor_record_event = lambda kind, tags, payload, **kwargs: (
-        diagnostic_events.append((kind, tags, payload, kwargs))
-    )
-    symbol = _set_basic_state(bot)
-    bot.c_mults[symbol] = 0.1
-    bot._pnls_manager = _DummyPnlsManager(
-        [
-            _DummyFillEvent(
-                symbol,
-                "long",
-                120_000,
-                "stale-residue",
-                psize=6.3,
-                pprice=58.9,
-                qty=63.0,
-                price=58.9,
-                c_mult=0.1,
-            ),
-            _DummyFillEvent(
-                symbol,
-                "long",
-                180_000,
-                "opening-fill",
-                psize=6.6,
-                pprice=59.44296,
-                qty=3.0,
-                price=60.442,
-                source_ids=["opening-fill"],
-                c_mult=0.1,
-            ),
-        ]
-    )
-    bot.is_trailing = lambda sym, pside=None: pside == "long"
-    bot.get_exchange_time = lambda: 361_000
-
-    bot._apply_positions_snapshot(
-        [
-            {
-                "symbol": symbol,
-                "position_side": "long",
-                "size": 3.0,
-                "price": 60.442,
-                "cTime": 180_000,
-                "lastUpdateTimestamp": 180_000,
-            }
-        ]
-    )
-
-    async def complete_post_open_candles(*args, **kwargs):
-        return _make_candles(
-            [
-                (240_000, 60.0, 61.0, 59.0, 60.5, 1.0),
-                (300_000, 60.5, 61.5, 60.0, 61.0, 1.0),
-            ]
-        )
-
-    bot.cm.get_candles = complete_post_open_candles
-    await bot.update_trailing_data()
-
-    assert bot._trailing_pending_fill_confirmations
-    assert diagnostic_events == []
-    assert "recovered polluted cached after-state" not in caplog.text
-
-    bot._trailing_fill_fetch_generation = 1
-
-    await bot.update_trailing_data()
-
-    assert bot._trailing_pending_fill_confirmations == {}
-    assert bot._trailing_position_snapshot_fill_epochs == {
-        (symbol, "long"): "fill:180000:opening-fill"
-    }
-    assert bot._orchestrator_trailing_unavailable_symbols == set()
-    assert "recovered polluted cached after-state" in caplog.text
-    assert diagnostic_events[0][0] == "fill.position_open_boundary_recovery_used"
-    assert diagnostic_events[0][2]["recovery"] == "position_open_single_fill"
-
-
-def test_fill_history_recovery_starts_before_open_even_outside_pnl_window():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    now_ms = 1_800_000_000_000
-    minute_ms = 60_000
-    open_ms = now_ms - 60 * 24 * 60 * minute_ms
-    update_ms = now_ms - 2 * 60 * minute_ms
-    age_limit = now_ms - 30 * 24 * 60 * minute_ms
-    bot.positions[symbol]["long"].update(
-        {
-            "openTime": open_ms,
-            "lastUpdateTimestamp": update_ms,
-        }
-    )
-    bot._trailing_fill_confirmation_diagnostics = {
-        (symbol, "long"): {
-            "failed_predicates": ["fill_after_state_mismatch"],
-            "fill_timestamp_ms": update_ms,
-        }
-    }
-
-    assert bot._trailing_fill_history_recovery_start_ms(age_limit) == (
-        open_ms - 5 * minute_ms
-    )
-
-
-def test_timestamp_free_fill_history_recovery_progressively_widens(
-    monkeypatch,
-):
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    now_ms = 1_800_000_000_000
-    day_ms = 24 * 60 * 60_000
-    age_limit = now_ms - 30 * day_ms
-    monkeypatch.setattr(sys.modules["passivbot"], "utc_ms", lambda: now_ms)
-    bot.get_exchange_time = lambda: now_ms
-    bot.positions[symbol]["long"] = {"size": 1.0, "price": 100.0}
-    bot._trailing_fill_confirmation_diagnostics = {
-        (symbol, "long"): {
-            "failed_predicates": ["missing_fill_anchor"],
-        }
-    }
-
-    assert bot._trailing_fill_history_recovery_start_ms(age_limit) == (
-        now_ms - 60 * day_ms
-    )
-    cohort_state = bot._trailing_fill_history_recovery_state["cohorts"][
-        (symbol, "long")
-    ]
-    cohort_state["next_retry_ms"] = 0
-    assert bot._trailing_fill_history_recovery_start_ms(age_limit) == (
-        now_ms - 120 * day_ms
-    )
-    assert (
-        bot._trailing_fill_history_recovery_state["cohorts"][(symbol, "long")][
-            "retry_count"
-        ]
-        == 2
-    )
-
-
-def test_all_history_fill_recovery_uses_bounded_progressive_start(monkeypatch):
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    bot.exchange = "bybit"
-    symbol = _set_basic_state(bot)
-    now_ms = 1_800_000_000_000
-    monkeypatch.setattr(sys.modules["passivbot"], "utc_ms", lambda: now_ms)
-    bot.get_exchange_time = lambda: now_ms
-    bot.positions[symbol]["long"] = {
-        "size": 1.0,
-        "price": 100.0,
-        "lastUpdateTimestamp": now_ms - 60_000,
-    }
-    bot._trailing_fill_confirmation_diagnostics = {
-        (symbol, "long"): {
-            "failed_predicates": ["fill_after_state_mismatch"],
-            "fill_timestamp_ms": now_ms - 30_000,
-        }
-    }
-
-    expected_start_ms = now_ms - 60 * 24 * 60 * 60_000
-    assert bot._trailing_fill_history_recovery_start_ms(None) == expected_start_ms
-    assert bot._trailing_fill_history_recovery_state["start_ms"] == expected_start_ms
-    for _ in range(4):
-        bot._trailing_fill_history_recovery_state["cohorts"][(symbol, "long")][
-            "next_retry_ms"
-        ] = 0
-        recovery_start_ms = bot._trailing_fill_history_recovery_start_ms(None)
-    assert recovery_start_ms == now_ms - 730 * 24 * 60 * 60_000
-    bounded_state = bot._trailing_fill_history_recovery_state["cohorts"][
-        (symbol, "long")
-    ]
-    assert bounded_state["at_history_bound"] is True
-    assert bounded_state["next_retry_ms"] == now_ms + 24 * 60 * 60_000
-
-
-def test_weex_fill_recovery_uses_venue_retention_bound(monkeypatch):
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    bot.exchange = "weex"
-    symbol = _set_basic_state(bot)
-    now_ms = 1_800_000_000_000
-    day_ms = 24 * 60 * 60_000
-    monkeypatch.setattr(sys.modules["passivbot"], "utc_ms", lambda: now_ms)
-    bot.get_exchange_time = lambda: now_ms
-    bot.positions[symbol]["long"] = {
-        "size": 1.0,
-        "price": 100.0,
-        "lastUpdateTimestamp": now_ms - 60_000,
-    }
-    bot._trailing_fill_confirmation_diagnostics = {
-        (symbol, "long"): {
-            "failed_predicates": ["fill_after_state_mismatch"],
-        }
-    }
-
-    recovery_start_ms = None
-    for _ in range(5):
-        recovery_start_ms = bot._trailing_fill_history_recovery_start_ms(None)
-        bot._trailing_fill_history_recovery_state["cohorts"][(symbol, "long")][
-            "next_retry_ms"
-        ] = 0
-
-    assert recovery_start_ms == now_ms - 365 * day_ms
-    bounded_state = bot._trailing_fill_history_recovery_state["cohorts"][
-        (symbol, "long")
-    ]
-    assert bounded_state["at_history_bound"] is True
-
-
-@pytest.mark.parametrize("exchange", ["bitget", "kucoin", "gateio", "hyperliquid"])
-def test_fill_recovery_uses_conservative_connector_bound(monkeypatch, exchange):
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    bot.exchange = exchange
-    symbol = _set_basic_state(bot)
-    now_ms = 1_800_000_000_000
-    day_ms = 24 * 60 * 60_000
-    monkeypatch.setattr(sys.modules["passivbot"], "utc_ms", lambda: now_ms)
-    bot.get_exchange_time = lambda: now_ms
-    bot.positions[symbol]["long"] = {
-        "size": 1.0,
-        "price": 100.0,
-        "lastUpdateTimestamp": now_ms - 60_000,
-    }
-    bot._trailing_fill_confirmation_diagnostics = {
-        (symbol, "long"): {
-            "failed_predicates": ["fill_after_state_mismatch"],
-        }
-    }
-
-    recovery_start_ms = None
-    for _ in range(5):
-        recovery_start_ms = bot._trailing_fill_history_recovery_start_ms(None)
-        bot._trailing_fill_history_recovery_state["cohorts"][(symbol, "long")][
-            "next_retry_ms"
-        ] = 0
-
-    assert recovery_start_ms == now_ms - 365 * day_ms
-    bounded_state = bot._trailing_fill_history_recovery_state["cohorts"][
-        (symbol, "long")
-    ]
-    assert bounded_state["at_history_bound"] is True
-
-
-def test_fill_recovery_waits_for_post_snapshot_confirmation(monkeypatch):
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    now_ms = 1_800_000_000_000
-    monkeypatch.setattr(sys.modules["passivbot"], "utc_ms", lambda: now_ms)
-    bot.get_exchange_time = lambda: now_ms
-    bot._trailing_fill_confirmation_diagnostics = {
-        (symbol, "long"): {
-            "failed_predicates": [
-                "post_snapshot_fill_refresh_pending",
-                "fill_after_state_mismatch",
-            ],
-            "fill_timestamp_ms": now_ms - 30_000,
-        }
-    }
-
-    assert bot._trailing_fill_history_recovery_start_ms(None) is None
-    assert bot._trailing_fill_history_recovery_state == {
-        "cohorts": {(symbol, "long"): {}}
-    }
-
-
-def test_fill_recovery_progress_survives_other_cohort_changes(monkeypatch):
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    first_symbol = _set_basic_state(bot)
-    second_symbol = "SECOND/USDT"
-    bot.positions[second_symbol] = {
-        "long": {"size": 1.0, "price": 100.0},
-        "short": {"size": 0.0, "price": 0.0},
-    }
-    now_ms = 1_800_000_000_000
-    day_ms = 24 * 60 * 60_000
-    age_limit = now_ms - 30 * day_ms
-    monkeypatch.setattr(sys.modules["passivbot"], "utc_ms", lambda: now_ms)
-    bot.get_exchange_time = lambda: now_ms
-    bot._trailing_fill_confirmation_diagnostics = {
-        (first_symbol, "long"): {"failed_predicates": ["missing_fill_anchor"]}
-    }
-
-    assert bot._trailing_fill_history_recovery_start_ms(age_limit) == (
-        now_ms - 60 * day_ms
-    )
-    bot._trailing_fill_history_recovery_state["cohorts"][(first_symbol, "long")][
-        "next_retry_ms"
-    ] = 0
-    bot._trailing_fill_confirmation_diagnostics[(second_symbol, "long")] = {
-        "failed_predicates": ["missing_fill_anchor"]
-    }
-
-    assert bot._trailing_fill_history_recovery_start_ms(age_limit) == (
-        now_ms - 120 * day_ms
-    )
-    cohort_states = bot._trailing_fill_history_recovery_state["cohorts"]
-    assert cohort_states[(first_symbol, "long")]["retry_count"] == 2
-    assert cohort_states[(second_symbol, "long")]["retry_count"] == 1
-
-
-@pytest.mark.asyncio
-async def test_restart_same_state_waits_for_post_position_fill_refresh():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    bot._pnls_manager = _DummyPnlsManager(
-        [
-            _DummyFillEvent(
-                symbol, "long", 120_000, "current-fill", psize=1.0, pprice=101.0
-            )
-        ]
-    )
-    bot.is_trailing = lambda sym, pside=None: pside == "long"
-    bot.get_exchange_time = lambda: 361_000
-    # A fill refresh already in flight before the position snapshot cannot
-    # satisfy the post-position watermark even if it completes later.
-    bot._trailing_fill_refresh_started_generation = 1
-    bot._trailing_fill_fetch_generation = 0
-
-    bot._apply_positions_snapshot(
-        [
-            {
-                "symbol": symbol,
-                "position_side": "long",
-                "size": 1.0,
-                "price": 101.0,
-                "timestamp": 60_000,
-            }
-        ]
-    )
-
-    assert bot._trailing_pending_fill_confirmations == {(symbol, "long"): None}
-    assert bot._trailing_pending_fill_min_generations == {(symbol, "long"): 2}
-    assert "fills" in bot._authoritative_pending_confirmations
-
-    async def complete_post_round_trip_candles(*args, **kwargs):
-        return _make_candles([(300_000, 101.0, 103.0, 100.0, 102.0, 1.0)])
-
-    bot.cm.get_candles = complete_post_round_trip_candles
-    await bot.update_trailing_data()
-
-    assert bot._trailing_pending_fill_confirmations == {(symbol, "long"): None}
-    assert bot._orchestrator_trailing_unavailable_reasons == {
-        symbol: ["position_fill_confirmation_pending"]
-    }
-
-    bot._trailing_fill_fetch_generation = 1
-    await bot.update_trailing_data()
-    assert bot._trailing_pending_fill_confirmations == {(symbol, "long"): None}
-
-    # Two fills unseen by the pre-snapshot cache return to the identical live
-    # size and average price.  Only the later fill refresh may confirm them.
-    bot._pnls_manager._events.extend(
-        [
-            _DummyFillEvent(
-                symbol, "long", 180_000, "round-trip-close", psize=0.0, pprice=0.0
-            ),
-            _DummyFillEvent(
-                symbol, "long", 240_000, "round-trip-reopen", psize=1.0, pprice=101.0
-            ),
-        ]
-    )
-    bot._trailing_fill_refresh_started_generation = 2
-    bot._trailing_fill_fetch_generation = 2
-    await bot.update_trailing_data()
-
-    assert bot._trailing_pending_fill_confirmations == {}
-    assert bot._trailing_position_snapshot_fill_epochs == {
-        (symbol, "long"): "fill:240000:round-trip-reopen"
-    }
-    assert bot._orchestrator_trailing_unavailable_symbols == set()
-
-
-@pytest.mark.asyncio
-async def test_runtime_delta_keeps_mismatched_after_state_pending():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    bot._pnls_manager = _DummyPnlsManager(
-        [_DummyFillEvent(symbol, "long", 120_000, "old-fill", psize=1.0, pprice=100.0)]
-    )
-    bot.is_trailing = lambda sym, pside=None: pside == "long"
-    bot.get_exchange_time = lambda: 361_000
-    bot._trailing_fill_refresh_started_generation = 1
-    bot._trailing_fill_fetch_generation = 1
-
-    bot._apply_positions_snapshot(
-        [
-            {
-                "symbol": symbol,
-                "position_side": "long",
-                "size": 1.0,
-                "price": 100.0,
-                "lastUpdateTimestamp": 120_000,
-            }
-        ]
-    )
-    bot._pnls_manager._events.append(
-        _DummyFillEvent(
-            symbol, "long", 180_000, "mismatched-fill", psize=1.2, pprice=100.5
-        )
-    )
-    bot._trailing_fill_refresh_started_generation = 2
-    bot._trailing_fill_fetch_generation = 2
-    bot._apply_positions_snapshot(
-        [
-            {
-                "symbol": symbol,
-                "position_side": "long",
-                "size": 1.5,
-                "price": 101.0,
-            }
-        ]
-    )
-
-    assert bot._trailing_pending_fill_confirmations == {
-        (symbol, "long"): "fill:120000:old-fill"
-    }
-    assert bot._trailing_pending_fill_min_generations == {(symbol, "long"): 3}
-    assert bot._trailing_pending_position_states == {(symbol, "long"): (1.5, 101.0)}
-    assert "fills" in bot._authoritative_pending_confirmations
-
-    async def complete_matching_epoch_candles(*args, **kwargs):
-        return _make_candles(
-            [
-                (240_000, 100.0, 102.0, 99.0, 101.0, 1.0),
-                (300_000, 101.0, 103.0, 100.0, 102.0, 1.0),
-            ]
-        )
-
-    bot.cm.get_candles = complete_matching_epoch_candles
-    bot._trailing_fill_refresh_started_generation = 3
-    bot._trailing_fill_fetch_generation = 3
-    # Simulate the account-wide barrier clearing the successful fetch before
-    # trailing validation observes that the fill evidence is still mismatched.
-    bot._authoritative_pending_confirmations = {}
-    await bot.update_trailing_data()
-
-    assert bot._trailing_pending_fill_confirmations == {
-        (symbol, "long"): "fill:120000:old-fill"
-    }
-    assert bot._trailing_fill_confirmation_diagnostics[(symbol, "long")][
-        "failed_predicates"
-    ] == ["fill_after_state_mismatch"]
-    assert bot._orchestrator_trailing_unavailable_reasons == {
-        symbol: ["position_fill_confirmation_pending"]
-    }
-    assert "fills" not in bot._authoritative_pending_confirmations
-    assert bot._trailing_fill_recovery_prefetch_due() is True
-
-
-@pytest.mark.asyncio
-async def test_runtime_delta_rejects_idless_fill_reindexed_by_older_history():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    latest_known_fill = _DummyFillEvent(
-        symbol,
-        "long",
-        120_000,
-        None,
-        psize=1.0,
-        pprice=100.0,
-        qty=1.0,
-        price=100.0,
-    )
-    bot._pnls_manager = _DummyPnlsManager([latest_known_fill])
-    bot.is_trailing = lambda sym, pside=None: pside == "long"
-    bot.get_exchange_time = lambda: 361_000
-
-    baseline = [
-        {
-            "symbol": symbol,
-            "position_side": "long",
-            "size": 1.0,
-            "price": 100.0,
-            "lastUpdateTimestamp": 120_000,
-        }
-    ]
-    changed = [
-        {
-            "symbol": symbol,
-            "position_side": "long",
-            "size": 1.5,
-            "price": 101.0,
-            "lastUpdateTimestamp": 240_000,
-        }
-    ]
-    bot._apply_positions_snapshot(baseline)
-    bot._begin_authoritative_refresh_epoch()
-    bot._apply_positions_snapshot(changed)
-    baseline_epoch = bot._trailing_pending_fill_confirmations[(symbol, "long")]
-
-    older_fill = _DummyFillEvent(
-        symbol,
-        "long",
-        60_000,
-        None,
-        psize=0.5,
-        pprice=99.0,
-        qty=0.5,
-        price=99.0,
-    )
-    bot._pnls_manager._events.insert(0, older_fill)
-    bot._trailing_fill_fetch_generation = 1
-
-    async def complete_epoch_candles(*args, **kwargs):
-        return _make_candles(
-            [
-                (180_000, 100.0, 102.0, 99.0, 101.0, 1.0),
-                (240_000, 101.0, 103.0, 100.0, 102.0, 1.0),
-                (300_000, 102.0, 104.0, 101.0, 103.0, 1.0),
-            ]
-        )
-
-    bot.cm.get_candles = complete_epoch_candles
-    await bot.update_trailing_data()
-
-    assert bot._trailing_pending_fill_confirmations == {
-        (symbol, "long"): baseline_epoch
-    }
-    assert bot._latest_fill_position_change_epochs()[(symbol, "long")] == baseline_epoch
-    assert bot._orchestrator_trailing_unavailable_reasons == {
-        symbol: ["position_fill_confirmation_pending"]
-    }
-
-
-@pytest.mark.asyncio
-async def test_restart_keeps_partial_history_fill_pending_until_recovery():
-    cfg = _dummy_config()
-    bot = _make_dummy_bot(cfg)
-    symbol = _set_basic_state(bot)
-    bot._pnls_manager = _DummyPnlsManager(
-        [
-            _DummyFillEvent(
-                symbol,
-                "long",
-                120_000,
-                "partial-history-fill",
-                psize=0.4,
-                pprice=99.0,
-            )
-        ]
-    )
-    bot.is_trailing = lambda sym, pside=None: pside == "long"
-    bot.get_exchange_time = lambda: 361_000
-
-    bot._apply_positions_snapshot(
-        [
-            {
-                "symbol": symbol,
-                "position_side": "long",
-                "size": 1.5,
-                "price": 101.0,
-                "lastUpdateTimestamp": 240_000,
-            }
-        ]
-    )
-
-    async def complete_epoch_candles(*args, **kwargs):
-        return _make_candles(
-            [
-                (180_000, 100.0, 110.0, 90.0, 100.0, 1.0),
-                (240_000, 100.0, 111.0, 89.0, 101.0, 1.0),
-                (300_000, 101.0, 112.0, 88.0, 102.0, 1.0),
-            ]
-        )
-
-    bot.cm.get_candles = complete_epoch_candles
-    await bot.update_trailing_data()
-    assert bot._trailing_pending_fill_confirmations == {(symbol, "long"): None}
-
-    bot._trailing_fill_fetch_generation = 1
-    await bot.update_trailing_data()
-
-    assert bot._trailing_pending_fill_confirmations == {(symbol, "long"): None}
-    assert bot._trailing_fill_confirmation_diagnostics[(symbol, "long")][
-        "failed_predicates"
-    ] == ["fill_after_state_mismatch"]
-    assert bot._orchestrator_trailing_unavailable_reasons == {
-        symbol: ["position_fill_confirmation_pending"]
-    }
 
 
 @pytest.mark.asyncio
@@ -2533,7 +1023,7 @@ async def test_matching_trailing_fill_confirms_while_unrelated_pnl_is_pending():
     bot.cm.get_candles = complete_matching_epoch_candles
     await bot.update_trailing_data()
 
-    assert bot._trailing_pending_fill_confirmations == {}
+    assert not bot._trailing_fill_confirmation_diagnostics
     assert bot._orchestrator_trailing_unavailable_symbols == set()
     assert bot.trailing_prices[symbol]["long"]["max_since_open"] == pytest.approx(103.0)
 
@@ -2573,8 +1063,8 @@ async def test_restart_accepts_matching_fill_before_bybit_position_update_time_a
     )
 
     assert bot.positions[symbol]["long"]["timestamp"] == 240_000
-    assert bot._trailing_pending_fill_confirmations == {(symbol, "long"): None}
-    assert bot._trailing_pending_fill_min_generations == {(symbol, "long"): 1}
+    assert bot._trailing_anchors[symbol, "long"].timestamp is None
+    assert bot._trailing_anchors[symbol, "long"].minimum_generation == 1
 
     async def complete_epoch_candles(*args, **kwargs):
         return _make_candles(
@@ -2596,9 +1086,6 @@ async def test_restart_accepts_matching_fill_before_bybit_position_update_time_a
 
     detail = bot._trailing_fill_confirmation_diagnostics[(symbol, "long")]
     assert detail["failed_predicates"] == ["post_snapshot_fill_refresh_pending"]
-    assert detail["fill_timestamp_ms"] == 120_000
-    assert detail["position_update_timestamp_ms"] == 240_000
-    assert detail["fill_precedes_position_update"] is True
     warnings = [
         record
         for record in caplog.records
@@ -2614,7 +1101,6 @@ async def test_restart_accepts_matching_fill_before_bybit_position_update_time_a
     bot._trailing_fill_fetch_generation = 1
     await bot.update_trailing_data()
 
-    assert bot._trailing_pending_fill_confirmations == {}
     assert bot._trailing_fill_confirmation_diagnostics == {}
     assert bot._orchestrator_trailing_unavailable_symbols == set()
     assert bot.trailing_prices[symbol]["long"]["max_since_open"] == pytest.approx(112.0)
@@ -2627,12 +1113,12 @@ async def test_restart_accepts_matching_fill_before_bybit_position_update_time_a
         [(240_000, 100.0, 102.0, 98.0, 101.0, 1.0)],
     ],
 )
-async def test_trailing_extrema_reject_incomplete_post_fill_coverage(rows):
+async def test_trailing_extrema_uses_incomplete_post_fill_coverage(rows):
     cfg = _dummy_config()
     bot = _make_dummy_bot(cfg)
     symbol = _set_basic_state(bot)
     bot._pnls_manager = _DummyPnlsManager(
-        [_DummyFillEvent(symbol, "long", 120_000, "fill-1")]
+        [_DummyFillEvent(symbol, "long", 120_000, "fill-1", psize=1.0)]
     )
     bot.is_trailing = lambda sym, pside=None: pside == "long"
     bot.get_exchange_time = lambda: 301_000
@@ -2641,12 +1127,12 @@ async def test_trailing_extrema_reject_incomplete_post_fill_coverage(rows):
         return _make_candles(rows)
 
     bot.cm.get_candles = partial_candles
+    bot._observe_trailing_position((symbol, "long"), (1.0, 100.0))
+    bot._trailing_fill_fetch_generation = 1
     await bot.update_trailing_data()
 
-    assert bot.trailing_prices[symbol]["long"] == _trailing_default()
-    assert bot._orchestrator_trailing_unavailable_reasons == {
-        symbol: ["incomplete_trailing_candle_coverage"]
-    }
+    assert bot.trailing_prices[symbol]["long"]["max_since_open"] == 102
+    assert bot._orchestrator_trailing_unavailable_reasons == {}
 
 
 @pytest.mark.asyncio
@@ -2657,7 +1143,7 @@ async def test_trailing_extrema_accepts_coarse_old_prefix_with_exact_1m_suffix(c
     bot = _make_dummy_bot(cfg)
     symbol = _set_basic_state(bot)
     bot._pnls_manager = _DummyPnlsManager(
-        [_DummyFillEvent(symbol, "long", 120_000, "fill-1")]
+        [_DummyFillEvent(symbol, "long", 120_000, "fill-1", psize=1.0)]
     )
     bot.is_trailing = lambda sym, pside=None: pside == "long"
     bot.get_exchange_time = lambda: 361_000
@@ -2680,6 +1166,8 @@ async def test_trailing_extrema_accepts_coarse_old_prefix_with_exact_1m_suffix(c
     bot.cm.get_candles_with_resolution_ladder = mixed_resolution_candles
     caplog.set_level(logging.INFO)
 
+    bot._observe_trailing_position((symbol, "long"), (1.0, 100.0))
+    bot._trailing_fill_fetch_generation = 1
     await bot.update_trailing_data()
 
     assert requested == [(symbol, 180_000, None, False)]
@@ -2696,14 +1184,14 @@ async def test_trailing_extrema_accepts_coarse_old_prefix_with_exact_1m_suffix(c
 
 
 @pytest.mark.asyncio
-async def test_trailing_extrema_rejects_coarse_history_without_exact_1m_suffix():
+async def test_trailing_extrema_uses_coarse_history_without_exact_1m_suffix():
     from candlestick_manager import CandleResolutionResult
 
     cfg = _dummy_config()
     bot = _make_dummy_bot(cfg)
     symbol = _set_basic_state(bot)
     bot._pnls_manager = _DummyPnlsManager(
-        [_DummyFillEvent(symbol, "long", 120_000, "fill-1")]
+        [_DummyFillEvent(symbol, "long", 120_000, "fill-1", psize=1.0)]
     )
     bot.is_trailing = lambda sym, pside=None: pside == "long"
     bot.get_exchange_time = lambda: 361_000
@@ -2723,12 +1211,12 @@ async def test_trailing_extrema_rejects_coarse_history_without_exact_1m_suffix()
 
     bot.cm.get_candles_with_resolution_ladder = coarse_only
 
+    bot._observe_trailing_position((symbol, "long"), (1.0, 100.0))
+    bot._trailing_fill_fetch_generation = 1
     await bot.update_trailing_data()
 
-    assert bot.trailing_prices[symbol]["long"] == _trailing_default()
-    assert bot._orchestrator_trailing_unavailable_reasons == {
-        symbol: ["missing_exact_trailing_candles"]
-    }
+    assert bot.trailing_prices[symbol]["long"]["max_since_open"] == 103
+    assert bot._orchestrator_trailing_unavailable_reasons == {}
 
 
 @pytest.mark.asyncio
@@ -2738,7 +1226,7 @@ async def test_trailing_extrema_projects_bounded_open_tail_without_persisting():
     bot = _make_dummy_bot(cfg)
     symbol = _set_basic_state(bot)
     bot._pnls_manager = _DummyPnlsManager(
-        [_DummyFillEvent(symbol, "long", 120_000, "fill-1")]
+        [_DummyFillEvent(symbol, "long", 120_000, "fill-1", psize=1.0)]
     )
     bot.is_trailing = lambda sym, pside=None: pside == "long"
     bot.get_exchange_time = lambda: 301_000
@@ -2752,6 +1240,8 @@ async def test_trailing_extrema_projects_bounded_open_tail_without_persisting():
         return returned
 
     bot.cm.get_candles = candles_with_open_tail
+    bot._observe_trailing_position((symbol, "long"), (1.0, 100.0))
+    bot._trailing_fill_fetch_generation = 1
     await bot.update_trailing_data()
 
     assert bot._orchestrator_trailing_unavailable_symbols == set()
@@ -2772,6 +1262,8 @@ async def test_trailing_extrema_projects_bounded_open_tail_without_persisting():
     assert emitted[0][1]["data"]["tail_gap_candles"] == 1
     assert emitted[0][1]["data"]["consecutive_uses"] == 1
 
+    bot._observe_trailing_position((symbol, "long"), (1.0, 100.0))
+    bot._trailing_fill_fetch_generation = 1
     await bot.update_trailing_data()
     assert (
         bot._orchestrator_trailing_projection_contexts[symbol]["long"][
@@ -2788,6 +1280,8 @@ async def test_trailing_extrema_projects_bounded_open_tail_without_persisting():
             (240_000, 100.0, 120.0, 98.0, 110.0, 2.0),
         ]
     )
+    bot._observe_trailing_position((symbol, "long"), (1.0, 100.0))
+    bot._trailing_fill_fetch_generation = 1
     await bot.update_trailing_data()
     assert bot.trailing_prices[symbol]["long"]["max_since_open"] == pytest.approx(120.0)
     assert bot._orchestrator_trailing_projection_contexts == {}
@@ -2796,13 +1290,13 @@ async def test_trailing_extrema_projects_bounded_open_tail_without_persisting():
 
 
 @pytest.mark.asyncio
-async def test_trailing_extrema_rejects_open_tail_beyond_active_bound():
+async def test_trailing_extrema_uses_open_tail_beyond_active_bound():
     cfg = _dummy_config()
     cfg["live"]["candles"]["max_active_candle_tail_gap_minutes"] = 1
     bot = _make_dummy_bot(cfg)
     symbol = _set_basic_state(bot)
     bot._pnls_manager = _DummyPnlsManager(
-        [_DummyFillEvent(symbol, "long", 120_000, "fill-1")]
+        [_DummyFillEvent(symbol, "long", 120_000, "fill-1", psize=1.0)]
     )
     bot.is_trailing = lambda sym, pside=None: pside == "long"
     bot.get_exchange_time = lambda: 421_000
@@ -2811,12 +1305,12 @@ async def test_trailing_extrema_rejects_open_tail_beyond_active_bound():
         return _make_candles([(180_000, 100.0, 101.0, 99.0, 100.0, 1.0)])
 
     bot.cm.get_candles = stale_candles
+    bot._observe_trailing_position((symbol, "long"), (1.0, 100.0))
+    bot._trailing_fill_fetch_generation = 1
     await bot.update_trailing_data()
 
-    assert bot.trailing_prices[symbol]["long"] == _trailing_default()
-    assert bot._orchestrator_trailing_unavailable_reasons == {
-        symbol: ["incomplete_trailing_candle_coverage"]
-    }
+    assert bot.trailing_prices[symbol]["long"]["max_since_open"] == 101
+    assert bot._orchestrator_trailing_unavailable_reasons == {}
 
 
 @pytest.mark.asyncio
@@ -2825,7 +1319,7 @@ async def test_trailing_extrema_accept_dense_zero_volume_gap_continuity():
     bot = _make_dummy_bot(cfg)
     symbol = _set_basic_state(bot)
     bot._pnls_manager = _DummyPnlsManager(
-        [_DummyFillEvent(symbol, "long", 120_000, "fill-1")]
+        [_DummyFillEvent(symbol, "long", 120_000, "fill-1", psize=1.0)]
     )
     bot.is_trailing = lambda sym, pside=None: pside == "long"
     bot.get_exchange_time = lambda: 301_000
@@ -2839,6 +1333,8 @@ async def test_trailing_extrema_accept_dense_zero_volume_gap_continuity():
         )
 
     bot.cm.get_candles = dense_candles
+    bot._observe_trailing_position((symbol, "long"), (1.0, 100.0))
+    bot._trailing_fill_fetch_generation = 1
     await bot.update_trailing_data()
 
     assert bot._orchestrator_trailing_unavailable_symbols == set()
@@ -3877,9 +2373,7 @@ def test_latest_fill_anchor_prefers_intra_millisecond_chain_terminal():
     anchor = anchors[(symbol, "long")]
     assert anchor["psize"] == 655.06
     assert anchor["epoch"].endswith("1109260071634171")
-    assert bot._fill_anchor_matches_position_state(
-        symbol, "long", (655.06, 56.2405), anchor
-    )
+    assert bot._fill_anchor_matches_size(symbol, 655.06, anchor)
 
 
 def test_latest_fill_anchor_keeps_list_order_for_ambiguous_cohort():
