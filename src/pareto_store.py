@@ -262,6 +262,7 @@ class ParetoStore:
         self.n_iters += 1
         if entry.get("metrics", {}).get("fitness_status") == "invalid":
             return False
+        violation = extract_violation(entry)
         self._apply_entry_scoring_specs(entry)
         h = calc_hash(entry)
         with self._lock:
@@ -269,18 +270,11 @@ class ParetoStore:
             if h in self._entries:  # fast‑dedupe
                 return False
 
-            metrics_block = entry.get("metrics", {}) or {}
             obj, _ = extract_objectives(
                 entry,
                 scoring_keys=self.scoring_specs,
             )
             obj = self._validate_objective_vector(obj)
-            violation = extract_violation(entry)
-            if not math.isfinite(violation):
-                raise ValueError(
-                    f"Pareto entry has non-finite constraint violation: {violation!r}"
-                )
-
             dominated = []
             # The same objective vector keeps the entry with the lower violation.
             existing_hash = self._objective_lookup.get(obj)
@@ -401,6 +395,7 @@ class ParetoStore:
             self._apply_bootstrap_scoring_specs(entries)
         except Exception as e:
             errors.append(str(e))
+        load_error_type = RuntimeError
         for fp, entry in entries:
             try:
                 obj, _ = extract_objectives(
@@ -408,18 +403,20 @@ class ParetoStore:
                     scoring_keys=self.scoring_specs,
                 )
                 self._validate_objective_vector(obj)
-                violation = extract_violation(entry)
-                if not math.isfinite(violation):
-                    raise ValueError(
-                        f"Pareto entry has non-finite constraint violation: {violation!r}"
-                    )
             except Exception as e:
                 self._unloaded_files.add(fp)
                 errors.append(f"{fp}: {e}")
                 self._log.error("Could not load existing Pareto file %s: %s", fp, e)
+                continue
+            try:
+                extract_violation(entry)
+            except ValueError as exc:
+                self._unloaded_files.add(fp)
+                errors.append(f"{fp}: {exc}")
+                load_error_type = ValueError
         if errors:
             joined = "; ".join(errors)
-            raise RuntimeError(
+            raise load_error_type(
                 f"failed to load {len(errors)} existing Pareto file(s); "
                 f"fix or move them before optimizing: {joined}"
             )
@@ -618,6 +615,7 @@ def comma_separated_values_float(x):
 
 def main():
     import argparse
+    import sys
     import matplotlib.pyplot as plt
     import json
 
@@ -744,7 +742,18 @@ def main():
             if op_str in expr:
                 key, val = expr.split(op_str, 1)
                 metric, field = _split_metric_field(key.strip())
-                return LimitSpec(metric, field, OPERATORS[op_str], float(val.strip()))
+                if not str(metric).strip():
+                    raise ValueError(f"limit metric name is empty in {expr!r}")
+                raw_threshold = val.strip()
+                if not raw_threshold:
+                    raise ValueError(f"limit threshold is missing in {expr!r}")
+                try:
+                    threshold = float(raw_threshold)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"limit threshold is not numeric in {expr!r}") from exc
+                if not math.isfinite(threshold):
+                    raise ValueError(f"limit threshold must be finite in {expr!r}")
+                return LimitSpec(metric, field, OPERATORS[op_str], threshold)
         raise ValueError(f"Invalid limit expression: {expr}")
 
     limit_specs: list[LimitSpec] = []
@@ -753,8 +762,9 @@ def main():
             try:
                 limit_specs.append(parse_limit_expr(expr))
             except Exception as e:
-                print(f"Skipping invalid limit expression '{expr}': {e}")
+                parser.error(f"Invalid limit expression '{expr}': {e}")
 
+    load_errors: list[tuple[str, str]] = []
     for entry_path in entries:
         try:
             with open(entry_path) as f:
@@ -802,7 +812,7 @@ def main():
 
                     if not objective_keys:
                         print("Error: No valid objectives found. Exiting.")
-                        exit(1)
+                        sys.exit(1)
                 else:
                     objective_keys = all_objective_keys
             if limit_specs and not _evaluate_limits(
@@ -822,7 +832,11 @@ def main():
         except LimitMetricError:
             raise
         except Exception as e:
-            print(f"Error loading {h}: {e}")
+            load_errors.append((entry_path, str(e)))
+            print(f"Error loading {entry_path}: {e}")
+    if load_errors:
+        print(f"Error: failed to load {len(load_errors)} Pareto entry file(s).")
+        sys.exit(1)
     print(f"Found {len(entries)} Pareto members.")
     if args.objectives:
         print(
@@ -830,13 +844,13 @@ def main():
         )
     if not points:
         print("No valid Pareto points found.")
-        exit(0)
+        sys.exit(1)
 
     values_matrix = np.array([p[:-1] for p in points])
     hashes = [p[-1] for p in points]
     if values_matrix.shape[1] != len(objective_keys):
         print("Mismatch between values and keys!")
-        exit(1)
+        sys.exit(1)
 
     weights = (
         tuple([0.0] * values_matrix.shape[1]) if args.weights is None else args.weights

@@ -23,7 +23,7 @@ use crate::trailing::{
 };
 use crate::types::OrderType;
 use crate::types::{
-    BacktestParams, BotParams, BotParamsPair, CoinMeta, EMABands,
+    validate_hlcvs_shape, BacktestParams, BotParams, BotParamsPair, CoinMeta, EMABands,
     EquityHardStopLossConfig, ExchangeParams, ForagerScoreWeights, HlcvsBundle, HlcvsMeta,
     OrderBook, Position, RuntimeOrderContext, StateParams, StrategyParamsPairValue,
     TrailingPriceBundle, TwelEnforcerPolicy,
@@ -1508,13 +1508,7 @@ fn run_backtest_core<'py, const ORGANILLO: bool>(
     let hlcvs_rust = hlcvs.as_array();
     let btc_usd_rust = btc_usd.as_array();
 
-    if hlcvs_rust.ndim() != 3 {
-        return Err(PyValueError::new_err(format!(
-            "Expected 3D HLCV array, got ndim={}",
-            hlcvs_rust.ndim()
-        )));
-    }
-
+    validate_hlcvs_shape(hlcvs_rust.shape())?;
     let n_timesteps = hlcvs_rust.shape()[0];
     if btc_usd_rust.len() != n_timesteps {
         return Err(PyValueError::new_err(format!(

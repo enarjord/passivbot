@@ -14,13 +14,13 @@ python3 -m pip install -e ".[full]"
 
 ## Pareto dashboard for optimizer runs
 
-`passivbot tool pareto-dash` scans one or more `optimize_results/` directories and launches a Plotly Dash UI with scatter plots, histograms, suite-aware metrics, and CSV export. Use the full install profile (`python3 -m pip install -e ".[full]"`) if those dashboard dependencies are not already installed.
+`passivbot tool pareto-dash` scans a results directory for `<run>/pareto/` subdirectories and launches a Plotly Dash UI with scatter plots, histograms, suite-aware metrics, and CSV export. Use the full install profile (`python3 -m pip install -e ".[full]"`) if those dashboard dependencies are not already installed.
 
 ```shell
-passivbot tool pareto-dash --data-root optimize_results
+passivbot tool pareto-dash --data-root optimize_results --host 127.0.0.1 --port 8050
 ```
 
-Pass `--run optimize_results/<timestamp>/` to load a specific run or point it at the entire results directory to browse multiple runs at once.
+`--data-root` (default `optimize_results`) must point to the parent directory containing one or more `<run>/pareto/` run directories; switch between discovered runs using the dashboard's **Optimization Run** dropdown. Use `--host` (default `127.0.0.1`) and `--port` (default `8050`) to configure the bind address.
 
 ## Pareto single-candidate explorer
 
@@ -473,6 +473,11 @@ Changing dataset inputs starts a new session with an updated setup fingerprint; 
 there, while all earlier session artifacts remain intact. Iteration directories are created
 exclusively to prevent accidental replacement.
 
+For completed backtest runs, see also:
+
+- `passivbot tool backtest-report` – Render plots or equity CSVs from a saved backtest without replay; see [saved facts and reports](backtesting.md#saved-facts-and-reports).
+- `passivbot tool backtest-dash` – Inspect a saved backtest in a localhost browser analyzer; see [saved facts and reports](backtesting.md#saved-facts-and-reports).
+
 ## Trailing parameter inspector
 
 `passivbot tool trailing-inspect` explains the effective `trailing_martingale` entry and close
@@ -707,6 +712,11 @@ that request as established historical membership.
 The migration tools retain their own reports and explicit semantic choices; all cleanup modes use
 the shared config pipeline rather than adding a second migration implementation.
 
+### Related config authoring tools
+
+- `passivbot tool compose-coin-overrides` – Compose a directory of single-coin configs into one config with minimal inline `coin_overrides`; see [composing single-coin configs](coin_overrides.md#composing-single-coin-configs).
+- `passivbot tool optimizer-bounds` – Explicitly apply recommended `optimize.bounds` presets to a v9 config; see [optimizer bounds](configuration.md#bounds) and [optimizing](optimizing.md#running-optimization).
+
 ## Historical data helpers
 
 - `passivbot download` – Pre-warm the v2 OHLCV store using the same config/date/exchange selection as backtesting.
@@ -735,6 +745,8 @@ the shared config pipeline rather than adding a second migration implementation.
   removes catalog rows for missing chunk files. Opening an existing catalog can initialize its
   SQLite metadata. Use `cache-integrity-doctor` for a read-only inventory.
 - `passivbot tool import-historical-data` – Explicitly imports validated legacy daily-cache or historical shards into the current OHLCV store. Dry run is the default; `--execute` writes missing rows while preserving valid current rows and every source file. Startup never performs this conversion.
+- `passivbot tool data-cache` – Export or import verified portable offline OHLCV and prepared-dataset bundles; see [portable cache snapshots](backtesting.md#portable-cache-snapshots).
+- `passivbot tool organillo-validate` – Validate an external historical coin-eligibility CSV offline; see [Organillo](organillo.md).
 
 
 ### Explicit historical import
@@ -847,6 +859,8 @@ passivbot tool fill-events-dash --users bybit_01
 passivbot tool fill-events-doctor --exchange bybit --user bybit_01
 passivbot tool fill-events-doctor --exchange bybit --user bybit_01 --repair
 ```
+
+- `passivbot tool runtime-attribution` – Attribute local fills to recorded ingestion and candidate runtime windows offline without exchange access; see [runtime attribution](ai/features/runtime_attribution.md).
 
 ## Monitor Tooling
 
@@ -1321,6 +1335,12 @@ It samples process-tree RSS, `/dev/shm`, and host memory state while an optimize
 PYTHONPATH=src python3 src/tools/capture_optimize_memory.py --wait --output tmp/optimize_memory.json
 ```
 
+### Benchmarks and GPU parity
+
+- `passivbot tool gpu-parity` – Compare offline Rust CPU and GPU backtest metrics on reproducible fixtures or prepared datasets; see [GPU/CPU parity checks](gpu_parity.md).
+- `passivbot tool gpu-cohort-benchmark` – Measure offline CPU/GPU cohorts and native CUDA service latency; see [GPU cohort benchmark](gpu_cohort_benchmark.md).
+- `passivbot tool gpu-service-benchmark` – Measure offline native CUDA suite resource usage and tuning evidence; see [native CUDA service benchmark](gpu_service_benchmark.md).
+- `passivbot tool optimizer-benchmark` – Freeze offline candidate populations and compare optimizer implementations; see [optimizer benchmark suite](optimizer_benchmark.md).
 
 ## VPS sync helpers
 
@@ -1343,27 +1363,47 @@ required fetch exits nonzero and preserves the existing files.
 passivbot tool generate-mcap-list -n 80 -m 200 -e binance,bybit -o configs/approved_coins_top80.json
 ```
 
-## HSL configuration migration
+## V9 configuration migration
 
-`passivbot tool migrate-config-v9` explicitly converts versioned v8 configurations
-without exchange access or deployment. It requires a slow memory span because an EMA
-span is not equivalent to a finite rolling window:
+`passivbot tool migrate-config-v9` performs explicit offline migration to canonical
+`v9.0.0` without exchange access or deployment. It supports two inputs:
+
+- **Supported versioned v8 configs (`v8.0.0` through `v8.6.0`)** – Converts strategy,
+  risk, HSL, universe, optimizer, and metric settings. Strict mode requires explicit
+  choices such as `--lookback-ema-span-minutes` (an EMA span is not equivalent to a
+  finite rolling window) and acknowledgments for changed semantics. Opt-in
+  `--best-effort` infers metric replacements and inactive-gate memory spans. Active
+  realized-loss gates still require an explicit span and acknowledgment; removing a
+  permanent-stop policy still requires `--acknowledge-permanent-stop-removal`.
+- **Pre-additive `v9.0.0` configs** – Converts legacy multiplicative volatility/exposure
+  coefficients and bases to additive slopes without requiring
+  `--lookback-ema-span-minutes`.
 
 ```sh
-passivbot tool migrate-config-v9 input.json \
+# Strict v8 migration preview and write
+passivbot tool migrate-config-v9 input.v8.json \
   --lookback-ema-span-minutes 43200.0 --dry-run --diff
-passivbot tool migrate-config-v9 input.json output.v9.json \
+passivbot tool migrate-config-v9 input.v8.json output.v9.json \
   --lookback-ema-span-minutes 43200.0
+
+# Opt-in best-effort v8 migration preview
+passivbot tool migrate-config-v9 input.v8.json output.v9.json \
+  --best-effort --dry-run --diff --report migration-report.json
+
+# Pre-additive v9 conversion (no --lookback-ema-span-minutes required)
+passivbot tool migrate-config-v9 pre_additive.v9.json output.v9.json
 ```
 
 The example span is a policy choice requiring retuning. Distinct scenario/window overrides
-need explicit choices, and removed permanent-stop policies require acknowledgement.
+need explicit choices, and removed permanent-stop policies require acknowledgment.
 The retired `migrate-hsl` command cannot choose v9 policy.
 
 The tool works on live-only installations and validates effective base, referenced-file,
 scenario and optimizer policies without loading GPU runtimes. Referenced coin policies
-are materialized inline with file-then-inline precedence. Separate outputs are protected
+are materialized inline with file-then-inline precedence. Optional `--disabled-sides` and
+`--bot-layout` flags refactor directional layout. Separate outputs are protected
 from overwrite. `--in-place` creates a backup before atomic replacement and preserves
 ownership and permissions; failed validation leaves the input unchanged. Retain private
-configs and reports privately. See the [v9 migration guide](v8_to_v9_migration.md) for
-backup/rollback behavior, scope changes and fresh optimizer evaluation requirements.
+configs and reports privately. See the [v8 to v9 migration guide](v8_to_v9_migration.md)
+for supported schemas, `--best-effort` rules, [pre-additive v9 conversions](v8_to_v9_migration.md#pre-additive-v9-configurations),
+backup/rollback behavior, and fresh optimizer evaluation requirements.

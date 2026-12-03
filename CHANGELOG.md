@@ -5,6 +5,9 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Make the legacy `src/pareto_store.py` inspector reject invalid `-l` expressions with exit 2 (including empty metric names and non-finite thresholds) instead of skipping them, and exit 1 when any entry file fails to load (naming the file) or no Pareto points remain, including for an empty directory or a fully filtered front.
+- Keep Binance fill-history coverage unproven when income or trade pagination stalls, a full page cannot prove its boundary millisecond, an unbounded fetch is truncated, shutdown interrupts trade history, or a symbol provider fails. Ordinary advancing multi-page fetches still certify coverage.
+- Preserve coin-aligned `inception_timestamps_ms` when subsetting or reordering backtest payloads via `subset_backtest_payload()`, rejecting misaligned or non-sequence inception vectors so subset and permuted backtests apply each coin's actual minimum-age eligibility.
 - Keep Gate.io reducing close fills from storing missing finished-order PnL as authoritative zero. A reducing close is a nonzero `close_size` (long closes are negative; short closes are positive) or reduce-only. An incomplete closed-order scan is unavailable, and a matched order without an explicit finite PnL stays pending. Explicit zero remains authoritative.
 - Enable bounded AMD ROCm `max` replay with vendor-specific candidate limits,
   scratch-pressure narrowing and streaming, and guarded four-lane gfx1030

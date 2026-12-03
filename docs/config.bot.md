@@ -35,12 +35,13 @@ Throughout:
   Strategy logic uses the active strategy's spans; auto-unstuck uses `unstuck.ema_span_0_minutes` and `unstuck.ema_span_1_minutes`.
 * `pos.price`, `pos.size` are the current average entry price and signed quantity
   (`>0` long, `<0` short).
-* `wallet_exposure(balance, size, price, c_mult)` returns `abs(size) * price * c_mult / balance`.
+* `wallet_exposure(balance, size, price, c_mult)` returns `abs(size) * price * c_mult / balance`
+  (written `wallet_exposure` below for the current position).
 * `wel_base` abbreviates `wallet_exposure_limit_ratio` for the symbol and pside.
   In live mode this is derived from a fixed denominator (`max_positions`); in backtests it may be
   fixed or tradability-driven depending on `backtest.dynamic_wel_by_tradability`.
 * Excess allowance is always bounded:
-  `we_excess_effective = min(max(0, risk_we_excess_allowance_fraction),
+  `we_excess_effective = min(max(0, risk.we_excess_allowance_fraction),
   max(0, total_wallet_exposure_limit_ratio / wel_base - 1))`.
   If `wel_base` is non-positive/non-finite, Passivbot treats the effective
   allowance and allowed exposure as zero. If `total_wallet_exposure_limit_ratio` is
@@ -90,12 +91,12 @@ alpha(span)         = 2 / (span + 1)
 entry_threshold_vol_term =
     log_range_ema_1h * entry.threshold_log_range_1h_slope
   + log_range_ema_1m * entry.threshold_log_range_1m_slope
-entry_threshold_we_term = (wel / wel_allowed) * entry.threshold_exposure_ratio_slope
+entry_threshold_we_term = (wallet_exposure / wel_allowed) * entry.threshold_exposure_ratio_slope
 
 entry_retracement_vol_term =
     log_range_ema_1h * entry.retracement_log_range_1h_slope
   + log_range_ema_1m * entry.retracement_log_range_1m_slope
-entry_retracement_we_term = (wel / wel_allowed) * entry.retracement_exposure_ratio_slope
+entry_retracement_we_term = (wallet_exposure / wel_allowed) * entry.retracement_exposure_ratio_slope
 
 initial_price(pside) =
     if entry.ema_gate_mode gates initial entries:
@@ -107,7 +108,7 @@ initial_price(pside) =
 
 initial_qty(balance) =
     max(min_qty,
-        balance * wel_allowed * entry.initial_qty_fraction / initial_price)
+        balance * wel_allowed * entry.initial_qty_fraction / (initial_price * c_mult))
 
 effective_entry_threshold =
     entry.threshold_base + max(0, entry_threshold_vol_term + entry_threshold_we_term)
@@ -157,7 +158,7 @@ state from 1m OHLCVs and does not use exchange-native trailing order types.
 ```text
 close_threshold =
     close.threshold_base
-  + (wel / wel_allowed) * close.threshold_exposure_ratio_slope
+  + (wallet_exposure / wel_allowed) * close.threshold_exposure_ratio_slope
   + log_range_ema_1h * close.threshold_log_range_1h_slope
   + log_range_ema_1m * close.threshold_log_range_1m_slope
 
@@ -180,7 +181,7 @@ else:
 ```
 
 Close orders are recursive when `close.threshold_exposure_ratio_slope != 0`: compute a slice up to
-`close.qty_fraction`, simulate it filled, recompute `wel / wel_base`, then repeat until the position is
+`close.qty_fraction`, simulate it filled, recompute `wallet_exposure / wel_allowed`, then repeat until the position is
 exhausted or the close ladder is complete. If `close_retracement <= 0` and
 `close.threshold_exposure_ratio_slope == 0`, all recursive closes would have the same price, so Rust emits one
 full-position close instead of redundant same-price slices. The removed v7
