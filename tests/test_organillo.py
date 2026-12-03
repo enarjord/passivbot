@@ -588,6 +588,18 @@ def test_cuda_eligibility_macro_preserves_current_launch_argument_classification
         assert "ORGANILLO_ARGS" in library._module.code
 
 
+class _CompletedMetricParityMismatch(AssertionError):
+    """Both replays completed and their compared results differ."""
+
+
+def assert_completed_metric_parity(report):
+    # Expected-divergence markers accept only this mismatch, never a fixture,
+    # compilation, replay or incomplete-comparison error.
+    assert report["status"] in {"passed", "mismatch"}, report
+    if not report["passed"]:
+        raise _CompletedMetricParityMismatch(report["metrics"], report["liquidation"])
+
+
 @pytest.mark.parametrize("strategy", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("sides", ["long", "short", "both"])
 @pytest.mark.parametrize("dynamic", [False, True])
@@ -598,7 +610,8 @@ def test_native_gpu_rotating_schedule_parity(tmp_path, request, strategy, sides,
         # Also reproduces without Organillo when a late listing grows the
         # dynamic-WEL denominator; tracked separately from schedule rotation.
         request.applymarker(pytest.mark.xfail(
-            strict=True, reason="EMA hedge two-side dynamic-WEL GPU divergence"))
+            strict=True, raises=_CompletedMetricParityMismatch,
+            reason="EMA hedge two-side dynamic-WEL GPU divergence"))
     torch = pytest.importorskip("torch")
     if not (torch.backends.mps.is_available() or torch.cuda.is_available()):
         pytest.skip("native GPU runtime unavailable")
@@ -609,11 +622,12 @@ def test_native_gpu_rotating_schedule_parity(tmp_path, request, strategy, sides,
     write_schedule(tmp_path / "selection.csv", inputs, [[1, 0], [0, 1], [1, 1]])
     report = run_comparison(inputs, "binance", ["cagr_fraction_strategy_equity", "drawdown_max_fraction_strategy_equity",
                             "backtest_completion_fraction", "gross_turnover_ratio_per_day"], DEFAULT_TOLERANCES)
-    assert report["passed"], report["metrics"]
+    assert_completed_metric_parity(report)
 
 
 _TWEL_ROTATION_DIVERGENCE = pytest.mark.xfail(
-    strict=True, reason="EMA dynamic-WEL TWEL GPU divergence under schedule rotation")
+    strict=True, raises=_CompletedMetricParityMismatch,
+    reason="EMA dynamic-WEL TWEL GPU divergence under schedule rotation")
 
 
 @pytest.mark.parametrize("strategy, sides, hedge, threshold", [
@@ -646,7 +660,62 @@ def test_native_gpu_rotating_schedule_twel_reduce_overweight_parity(
     write_schedule(tmp_path / "selection.csv", inputs, [[1, 0], [0, 1], [1, 1]])
     report = run_comparison(inputs, "binance", ["cagr_fraction_strategy_equity", "drawdown_max_fraction_strategy_equity",
                             "backtest_completion_fraction", "gross_turnover_ratio_per_day"], DEFAULT_TOLERANCES)
-    assert report["passed"], report["metrics"]
+    assert_completed_metric_parity(report)
+
+
+@pytest.mark.parametrize("strategy, long_twel, threshold, short_twel", [
+    ("ema_anchor", 1.0, 0.03, 12.0),
+    ("trailing_martingale", 5.0, 0.006, 20.0),
+])
+def test_native_gpu_twel_repair_divisor_counts_graceful_stop_symbol(
+    tmp_path, strategy, long_twel, threshold, short_twel, require_real_passivbot_rust_module
+):
+    # Longs trade COIN00/COIN01 and the only short trades COIN02. Day 1 moves
+    # COIN01 to GracefulStop after a price drop keeps its long open. The
+    # COIN02 short is then shocked into an HSL panic, and its realized loss
+    # lifts long exposure above the TWEL repair limit. Rust's dynamic repair
+    # target counts COIN01, so limit / 2 admits a position below the limit.
+    # A schedule-filtered divisor of one would admit no repair.
+    torch = pytest.importorskip("torch")
+    if not (torch.backends.mps.is_available() or torch.cuda.is_available()):
+        pytest.skip("native GPU runtime unavailable")
+    from copy import deepcopy
+    from backtest import build_backtest_payload, execute_backtest
+    from tools.gpu_parity import build_parser, fixture_inputs as prepare, run_comparison, DEFAULT_TOLERANCES
+    inputs = prepare(build_parser().parse_args([
+        "--fixture", strategy, "--sides", "both", "--coins", "3", "--bars", "4320",
+        "--hsl", "coin", "--hsl-drawdown-threshold-fraction", "0.01",
+        "--price-shock", "1", "1441", "0.85", "--price-shock", "2", "1460", "1.5",
+    ]))
+    config, candles, markets, btc, stamps = inputs
+    config["backtest"]["dynamic_wel_by_tradability"] = True
+    config["bot"]["portfolio"]["hedge_mode"] = False
+    long_bot, short_bot = config["bot"]["long"], config["bot"]["short"]
+    long_bot["universe"]["approved_coins"] = ["COIN00", "COIN01"]
+    short_bot["universe"]["approved_coins"] = ["COIN02"]
+    long_bot["risk"].update(max_positions=2, total_wallet_exposure_limit_ratio=long_twel)
+    long_bot["risk"]["hsl"]["enabled"] = False
+    long_bot["risk"]["total_exposure_enforcer"].update(
+        enabled=True, policy="reduce_overweight", threshold_ratio=threshold,
+    )
+    short_bot["risk"].update(max_positions=1, total_wallet_exposure_limit_ratio=short_twel)
+    write_schedule(tmp_path / "selection.csv", inputs, [[1, 1, 1], [1, 0, 1]])
+
+    payload = build_backtest_payload(candles, markets, deepcopy(config), "binance", btc, stamps)
+    fills, _equities, _analysis = execute_backtest(payload, config)
+    limit = long_twel * threshold
+    rotation = (int(stamps[0]) // DAY_MS + 1) * DAY_MS
+    # Fill columns: 1 timestamp, 2 coin, 5 balance, 9 qty, 11 psize, 12 pprice, 13 type.
+    repaired = [
+        (fill[2], (float(fill[11]) - float(fill[9])) * float(fill[12]) / float(fill[5]))
+        for fill in fills
+        if str(fill[13]) == "close_auto_reduce_twel_long" and int(fill[1]) >= rotation
+    ]
+    assert any(limit / 2 < exposure < limit for _coin, exposure in repaired), repaired
+
+    report = run_comparison(inputs, "binance", ["cagr_fraction_strategy_equity", "drawdown_max_fraction_strategy_equity",
+                            "backtest_completion_fraction", "gross_turnover_ratio_per_day"], DEFAULT_TOLERANCES)
+    assert_completed_metric_parity(report)
 
 
 @pytest.mark.parametrize("strategy", ["ema_anchor", "trailing_martingale"])
