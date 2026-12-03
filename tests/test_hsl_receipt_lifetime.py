@@ -3,7 +3,6 @@
 import asyncio
 import gc
 import weakref
-from dataclasses import replace
 
 import pytest
 
@@ -14,7 +13,9 @@ from test_hsl_runtime import NOW, SYMBOL, quotes
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["source", "fill"])
-async def test_bound_connector_wave_rejects_equal_receipt_replacement(monkeypatch, change):
+async def test_bound_connector_wave_accepts_equal_receipt_replacement(
+    monkeypatch, change
+):
     import utils
 
     monkeypatch.setattr(utils, "utc_ms", lambda: NOW)
@@ -41,10 +42,8 @@ async def test_bound_connector_wave_rejects_equal_receipt_replacement(monkeypatc
     instance.quotes.update(quotes())
     assert instance.admit(order)
     change_receipt(bot, instance, change)
-    assert not instance.admit(order)
-    assert instance._account_mismatch_reason(bound, NOW) == (
-        f"hsl_{'candle' if change == 'source' else 'fill'}_receipt_replaced"
-    )
+    assert instance.admit(order)
+    assert instance._account_mismatch_reason(bound, NOW) is None
 
 
 @pytest.mark.asyncio
@@ -83,7 +82,7 @@ async def test_failed_attempt_releases_consumed_receipt(outcome):
         orders.append(order)
         instance.bind(wave, (), (order,), ordinary=True)
         if outcome == "rejected":
-            change_receipt(bot, instance, "fill")
+            bot.get_raw_balance = lambda: 999.0
         elif outcome == "error":
             raise ValueError("producer failure")
         else:
@@ -114,7 +113,7 @@ async def test_failed_attempt_releases_consumed_receipt(outcome):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["source", "fill"])
-async def test_disabled_hsl_preserves_early_preparation_receipt(change):
+async def test_disabled_hsl_accepts_a_replaced_preparation_receipt(change):
     bot, instance = planning_bot(empty=True)
     for side in ("long", "short"):
         bot.config["bot"][side]["risk"]["hsl"]["enabled"] = False
@@ -126,7 +125,7 @@ async def test_disabled_hsl_preserves_early_preparation_receipt(change):
         return result
 
     bot.prepare_planning_universe = prepare
-    assert await instance._ordinary_plan() is None
+    assert await instance._ordinary_plan() is not None
 
 
 @pytest.mark.asyncio
@@ -226,7 +225,7 @@ async def test_discard_reason_is_bounded_and_diagnostic_failure_cannot_admit(sin
 
     async def reconcile():
         result = await original()
-        change_receipt(bot, instance, "fill")
+        bot.get_raw_balance = lambda: 999.0
         return result
 
     def observe(details, *, ordinary_discard=False):
@@ -238,10 +237,12 @@ async def test_discard_reason_is_bounded_and_diagnostic_failure_cannot_admit(sin
     bot.calc_orders_to_cancel_and_create = reconcile
     bot._log_staged_execution_defer = observe
     assert await instance._ordinary_plan() is None
-    assert observed[-1]["defer_reason"] == "hsl_fill_receipt_replaced"
-    assert observed[-1]["context"] == "ordinary after_reconciliation: hsl_fill_receipt_replaced"
+    assert observed[-1]["defer_reason"] == "raw_balance_changed"
+    assert (
+        observed[-1]["context"] == "ordinary after_reconciliation: raw_balance_changed"
+    )
     assert observed[-1]["invalid"] == {
-        "ordinary_plan": [{"reason": "hsl_fill_receipt_replaced"}]
+        "ordinary_plan": [{"reason": "raw_balance_changed"}]
     }
 
 

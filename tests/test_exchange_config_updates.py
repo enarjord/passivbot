@@ -168,12 +168,6 @@ def test_format_exchange_config_error_is_bounded_and_value_safe():
     )
 
 
-
-
-
-
-
-
 @pytest.mark.asyncio
 async def test_update_exchange_configs_does_not_mark_invalid_kucoin_leverage_cap(
     monkeypatch,
@@ -663,7 +657,7 @@ async def test_okx_already_gone_cancel_does_not_log_raw_exception(
 ):
     from live.hsl_live import Owner
 
-    monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+    monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
     from exchanges.okx import OKXBot
 
     markers = []

@@ -17,8 +17,8 @@ from test_hsl_runtime import NOW, SYMBOL
     "change,expected_reason",
     [
         ("unchanged", None),
-        ("equal_source", "hsl_candle_receipt_replaced"),
-        ("equal_fill", "hsl_fill_receipt_replaced"),
+        ("equal_source", None),
+        ("equal_fill", None),
         ("position", "account_facts_changed_during_preparation"),
         ("required_fill", "account_facts_changed_during_preparation"),
         ("expired_account", "current_account_inputs_unavailable"),

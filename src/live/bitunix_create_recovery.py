@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
 from ccxt.base.errors import ExchangeError, NetworkError
@@ -15,16 +15,20 @@ from live.bitunix_create_evidence import (
 )
 from live.bitunix_create_journal import (
     MAX_CREATE_WAVE_SIZE,
+    BitunixCreateAlreadyPending,
     BitunixCreateAttempt,
     BitunixCreateJournalError,
     BitunixCreateObservation,
 )
+from live import event_emitters
+from live.event_bus import EventTypes
 from live.position_fill_sync import WriteDeferred
-
+from live.realized_close_admission import AbsenceEvidence, LOOKUP_HISTORY_OVERLAP_MS
 
 ACCOUNT = {"balance", "positions", "open_orders"}
 LOOKUP_INTERVAL_SECONDS = 10.0
 REPORT_INTERVAL_SECONDS = 60.0
+CREATE_HOLD_EXPIRY_SECONDS = 900
 
 
 def _utc_ms():
@@ -41,6 +45,7 @@ class _PendingCreate:
     terminal: BitunixCreateEvidence | None = None
     next_lookup: float = 0.0
     lookup_error: str | None = None
+    absence: AbsenceEvidence = field(default_factory=AbsenceEvidence)
 
     @property
     def has_conflicting_identity(self):
@@ -87,6 +92,32 @@ class BitunixCreateRecovery:
     def pending(self):
         return self.error or bool(self.attempts)
 
+    def _blocks(self, symbol, pside, *, reduce_only):
+        if self.error:
+            return True
+        if not reduce_only or not symbol or pside not in {"long", "short"}:
+            return bool(self.attempts)
+        return any(
+            state.attempt.symbol == symbol
+            and (
+                state.attempt.position_side == pside
+                or not getattr(self.bot, "hedge_mode", False)
+            )
+            for state in self.attempts.values()
+        )
+
+    def blocks_order(self, order):
+        if not self.pending:
+            return False
+        symbol = order.get("symbol")
+        market = getattr(getattr(self.bot, "cca", None), "market", None)
+        wire_symbol = market(symbol)["id"] if symbol and callable(market) else symbol
+        return self._blocks(
+            wire_symbol,
+            order.get("position_side"),
+            reduce_only=order.get("reduce_only") is True,
+        )
+
     def record(self, body, context):
         from live.hsl_live import active_ordinary_create_wave, active_protective_batch
 
@@ -108,7 +139,16 @@ class BitunixCreateRecovery:
             or not wave.permits(self.bot, context.order, "create")
         ):
             raise WriteDeferred()
-        if self.error or (self.attempts and self._active_wave is None):
+        attempt = BitunixCreateAttempt.from_wire(body, submitted_at_ms=_utc_ms())
+        if self.error or attempt.client_id in self.attempts:
+            raise WriteDeferred()
+        if self._active_wave is None and self._blocks(
+            attempt.symbol, attempt.position_side, reduce_only=attempt.reduce_only
+        ):
+            raise WriteDeferred()
+        # A first wave member requires an empty journal. A resumed wave owns
+        # only the attempts it recorded in this process.
+        if wave is not None and self.attempts.keys() != self._wave_records:
             raise WriteDeferred()
         if wave is not None and (
             len(self._wave_records) >= MAX_CREATE_WAVE_SIZE
@@ -116,10 +156,13 @@ class BitunixCreateRecovery:
             or self._wave_records - self.attempts.keys()
         ):
             raise WriteDeferred()
-        attempt = BitunixCreateAttempt.from_wire(body, submitted_at_ms=_utc_ms())
         try:
             if wave is None:
-                self.journal.record(attempt)
+                self.journal.record(
+                    attempt,
+                    independent_close=attempt.reduce_only,
+                    expected_client_ids=frozenset(self.attempts),
+                )
             else:
                 # A restart cannot rejoin a durable wave. A live continuation
                 # still needs the durable attempts it recorded before sending.
@@ -134,6 +177,8 @@ class BitunixCreateRecovery:
                     wave_id=wave.wave_id,
                     expected_client_ids=frozenset(self._wave_records),
                 )
+        except BitunixCreateAlreadyPending as exc:
+            raise WriteDeferred() from exc
         except BitunixCreateJournalError as exc:
             self.error = True
             self._report(type(exc).__name__)
@@ -181,7 +226,8 @@ class BitunixCreateRecovery:
         self.attempts.pop(attempt.client_id, None)
         if not self.attempts:
             self.last_report = None
-        level("[bitunix] ordinary create recovered | outcome=%s", reason)
+        if reason != "expired":
+            level("[bitunix] ordinary create recovered | outcome=%s", reason)
         return True
 
     def poll(self, request):
@@ -207,6 +253,10 @@ class BitunixCreateRecovery:
             self._report("conflicting_journal_record")
             return
         self.error = False
+        if pending.keys() - self.attempts.keys():
+            # Startup adoption needs recent fill confirmation even with
+            # HSL and the account-wide realized-loss gate disabled.
+            self.bot._request_authoritative_confirmation({"fills"})
         for client_id, (attempt, observation) in pending.items():
             state = self.attempts.get(client_id) or self._bind(attempt)
             state.observation = observation
@@ -237,7 +287,7 @@ class BitunixCreateRecovery:
             if state.has_conflicting_identity:
                 reasons.add("conflicting_order_identity")
                 continue
-            if self._resolve_from_account(state):
+            if self._resolve_from_account(state) or self._expire_from_account(state):
                 continue
             if (
                 not state.has_conflicting_identity
@@ -377,6 +427,46 @@ class BitunixCreateRecovery:
                 return self.resolve(attempt, "working", evidence=evidence)
         return False
 
+    def _expire_from_account(self, state):
+        if (
+            self.error
+            or state.terminal is not None
+            or not self._account_current(state)
+            or self.fill_receipt is None
+            or self.fill_receipt[0] is not getattr(self.bot, "_pnls_manager", None)
+            or (state.observation is not None and state.observation.filled_qty > 0)
+        ):
+            return False
+        attempt = state.attempt
+        markets = getattr(getattr(self.bot, "cca", None), "markets_by_id", {})
+        symbol = markets.get(attempt.symbol, {}).get("symbol", attempt.symbol)
+        eligible = state.absence.observe(
+            self.bot,
+            fill_interval=self.fill_receipt[1],
+            refresh_after_ms=state.fill_after_ms,
+            since_ms=max(0, attempt.submitted_at_ms - LOOKUP_HISTORY_OVERLAP_MS),
+            symbol=symbol,
+            wire_symbol=attempt.symbol,
+            pside=attempt.position_side,
+            client_id=attempt.client_id,
+            exchange_id=(
+                state.observation.order_id if state.observation is not None else None
+            ),
+        )
+        age = (_utc_ms() - attempt.submitted_at_ms) / 1000
+        if age < CREATE_HOLD_EXPIRY_SECONDS or not eligible:
+            return False
+        if not self.resolve(attempt, "expired", evidence=state.observation):
+            return False
+        event_emitters.emit_close_liveness_alarm(
+            self.bot,
+            EventTypes.BITUNIX_CREATE_RECOVERY_EXPIRED,
+            symbol=symbol,
+            pside=attempt.position_side,
+            data={"age_seconds": age, "clean_refreshes": state.absence.clean_refreshes},
+        )
+        return True
+
     def _fills_confirmed(self, state, evidence, *, require_refresh):
         bot = self.bot
         manager = getattr(bot, "_pnls_manager", None)
@@ -419,7 +509,9 @@ def _observed_filled_qty(manager, attempt, order_id):
     # FillEventsManager can aggregate several trade rows into one fill. Use
     # unique venue trade IDs and the original decimal quantities.
     quantities = {}
-    for event in manager.get_events(start_ms=max(0, attempt.submitted_at_ms - 60_000)):
+    for event in manager.get_events(
+        start_ms=max(0, attempt.submitted_at_ms - LOOKUP_HISTORY_OVERLAP_MS)
+    ):
         for source in event.raw or ():
             trade = source.get("data", {})
             if (

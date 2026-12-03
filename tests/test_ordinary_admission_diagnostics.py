@@ -7,7 +7,7 @@ from live.event_bus import EventTypes, LiveEvent
 from live.event_emitters import emit_live_cycle_completed
 from live.freshness import FreshnessLedger
 from live.ordinary_diagnostics import describe_ordinary_admission
-from test_hsl_plan_receipts import change_receipt, planning_bot
+from test_hsl_plan_receipts import planning_bot
 from test_hsl_runtime import NOW
 
 
@@ -53,7 +53,7 @@ def test_ordinary_admission_preserves_account_clock_categories_in_monitor_event(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "handoff, age_account, replace_fill",
+    "handoff, age_account, change_balance",
     [
         ("ready_at_entry", False, False),
         ("ready_at_entry", False, True),
@@ -64,7 +64,10 @@ def test_ordinary_admission_preserves_account_clock_categories_in_monitor_event(
     ],
 )
 async def test_completed_cycle_records_rejected_ready_orders(
-    monkeypatch, handoff, age_account, replace_fill,
+    monkeypatch,
+    handoff,
+    age_account,
+    change_balance,
 ):
     monkeypatch.setattr("utils.utc_ms", lambda: NOW)
     bot, owner = planning_bot(empty=False)
@@ -85,16 +88,16 @@ async def test_completed_cycle_records_rejected_ready_orders(
     async def protect(**kwargs):
         if not pending.done():
             pending.set_result(plan)
-        if replace_fill and not age_account:
-            change_receipt(bot, owner, "fill")
+        if change_balance and not age_account:
+            bot.get_raw_balance = lambda: 999.0
         return False
 
     async def refresh(**kwargs):
         if age_account:
             for surface in surfaces:
                 ledger.stamp(surface, now_ms=NOW)
-            if replace_fill:
-                change_receipt(bot, owner, "fill")
+            if change_balance:
+                bot.get_raw_balance = lambda: 999.0
         return True
 
     writes = []
@@ -115,20 +118,22 @@ async def test_completed_cycle_records_rejected_ready_orders(
 
     try:
         result = await owner.cycle()
-        assert result["ordinary_executed"] is (not replace_fill)
-        assert writes == ([] if replace_fill else [(cancels, creates)])
+        assert result["ordinary_executed"] is (not change_balance)
+        assert writes == ([] if change_balance else [(cancels, creates)])
         [completed] = [event for event in events if event.event_type == EventTypes.CYCLE_COMPLETED]
         _, _, payload = completed.to_monitor_event()
-        if replace_fill or age_account:
+        if change_balance or age_account:
             detail = payload["ordinary_admission"]
             assert detail["handoff"] == handoff
             assert detail["reason"] == (
-                "hsl_fill_receipt_replaced" if replace_fill else "current_account_inputs_unavailable"
+                "raw_balance_changed"
+                if change_balance
+                else "current_account_inputs_unavailable"
             )
             assert detail["create_count"] == 2
             assert detail["cancel_count"] == 1
             assert {row["clock_status"] for row in detail["receipts"]} == {
-                "stale" if age_account and not replace_fill else "fresh"
+                "stale" if age_account and not change_balance else "fresh"
             }
             assert "private" not in completed.to_json()
         else:

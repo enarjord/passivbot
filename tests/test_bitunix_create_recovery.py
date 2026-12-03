@@ -32,15 +32,28 @@ class Account:
         self.fetched_open_orders = []
         self._authoritative_pending_confirmations = {}
         self.events = []
-        self._pnls_manager = SimpleNamespace(get_events=lambda **_: self.events)
+        self._pnls_manager = SimpleNamespace(
+            get_events=lambda **_: self.events,
+            get_coverage_status=lambda **_: {"ready": True},
+        )
 
     def _ensure_freshness_ledger(self):
         return self.ledger
 
+    def _request_authoritative_confirmation(self, surfaces):
+        self._authoritative_pending_confirmations.update(
+            (surface, self.ledger.epoch + 1) for surface in surfaces
+        )
+
     def capture(self, rows=()):
         self.ledger.begin_epoch()
         self.fetched_open_orders = [
-            {"id": row["orderId"], "clientOrderId": row["clientId"], "info": row}
+            {
+                "id": row["orderId"],
+                "clientOrderId": row["clientId"],
+                "info": row,
+                "symbol": row["symbol"],
+            }
             for row in rows
         ]
         for kind in ("balance", "positions", "open_orders"):
@@ -59,7 +72,18 @@ class Account:
             }
             for index, qty in enumerate(quantities)
         ]
-        self.events = [SimpleNamespace(position_side="long", raw=fills)]
+        self.events = (
+            [
+                SimpleNamespace(
+                    symbol=BODY["symbol"],
+                    position_side="long",
+                    client_order_id=BODY["clientId"],
+                    raw=fills,
+                )
+            ]
+            if fills
+            else []
+        )
         end_ms = start_ms + 1
         self.ledger.stamp("fills", now_ms=end_ms)
         recovery.record_fill_refresh(self._pnls_manager, (start_ms, end_ms))
@@ -522,3 +546,76 @@ async def test_lookup_rotates_between_unresolved_attempts_and_honors_backoff(jou
     recovery.poll(lookup)
     assert queried == [first.client_id, second.client_id]
     assert journal.load() == (first, second)
+
+
+@pytest.mark.asyncio
+async def test_independent_close_is_durable_and_old_scope_expires_after_three_clean_pairs(
+    journal,
+    monkeypatch,
+):
+    from live.event_bus import EventTypes
+    from live.executor import _ordinary_create_recovery_blocks
+
+    now = 100_000
+    monkeypatch.setattr(recovery_module, "_utc_ms", lambda: now)
+    btc = dict(BODY, tradeSide="CLOSE", reduceOnly=True, positionId="btc-pos")
+    eth = dict(btc, clientId="second", symbol="ETHUSDT", positionId="eth-pos")
+    first = BitunixCreateRecovery(Account(), journal)
+    attempt = first.record(btc, None)
+    assert first.record_acknowledgment(attempt, ORDER_ID)
+
+    async def unavailable(*_args, **_kwargs):
+        raise NetworkError("history unavailable")
+
+    account = Account()
+    account.hedge_mode = True
+    alarms = []
+    account._emit_live_event = lambda name, **fields: alarms.append((name, fields))
+    recovery = BitunixCreateRecovery(account, journal)
+    account.cca = SimpleNamespace(ordinary_create_recovery=recovery)
+    recovery.poll(unavailable)
+    assert _ordinary_create_recovery_blocks(
+        account, dict(symbol="BTCUSDT", position_side="long", reduce_only=True)
+    )
+    assert not _ordinary_create_recovery_blocks(
+        account, dict(symbol="ETHUSDT", position_side="long", reduce_only=True)
+    )
+    with pytest.raises(WriteDeferred):
+        recovery.record(dict(btc, clientId="oversized", qty="2"), None)
+    second = recovery.record(eth, None)
+    assert journal.load() == (attempt, second)
+    assert journal.load_pending_all()[0][1].order_id == ORDER_ID
+    assert recovery.resolve(second, "rejected")
+
+    now += 1
+    account.capture()
+    recovery.poll(unavailable)
+    await recovery.task
+    recovery.poll(unavailable)
+    # Repeated polling and the wall window alone are insufficient.
+    now += 900_000
+    account.capture()
+    recovery.poll(unavailable)
+    assert journal.load() == (attempt,)
+    for index in range(3):
+        now += 10
+        account.capture()
+        account.fill_capture(recovery, now)
+        recovery.poll(unavailable)
+        recovery.poll(unavailable)
+        if index < 2:
+            assert journal.load() == (attempt,)
+    assert journal.load() == ()
+    assert not recovery.pending
+    assert not _ordinary_create_recovery_blocks(
+        account, dict(symbol="BTCUSDT", position_side="long", reduce_only=True)
+    )
+    [alarm] = [
+        row
+        for name, row in alarms
+        if name == EventTypes.BITUNIX_CREATE_RECOVERY_EXPIRED
+    ]
+    assert alarm["level"] == "warning"
+    assert alarm["data"]["clean_refreshes"] == 3
+    assert alarm["data"]["age_seconds"] >= 900
+    await recovery.close()
