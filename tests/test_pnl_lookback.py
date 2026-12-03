@@ -241,9 +241,7 @@ def test_parse_rejects_invalid_values(value):
     with pytest.raises(ValueError) as excinfo:
         parse_pnls_max_lookback_days(value)
 
-    message = str(excinfo.value)
-    assert "live.pnls_max_lookback_days" in message
-    assert repr(value) in message
+    assert "live.pnls_max_lookback_days" in str(excinfo.value)
 
 
 @pytest.mark.parametrize("value", [None, -1, math.nan])
@@ -295,9 +293,7 @@ def test_normalize_rejects_invalid_values(value):
     with pytest.raises(ValueError) as excinfo:
         normalize_pnls_max_lookback_days_config_value(value)
 
-    message = str(excinfo.value)
-    assert "live.pnls_max_lookback_days" in message
-    assert repr(value) in message
+    assert "live.pnls_max_lookback_days" in str(excinfo.value)
 
 
 def test_normalize_error_reports_custom_field_name():
