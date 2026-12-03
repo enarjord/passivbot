@@ -955,8 +955,10 @@ class _HyperliquidReductionProof:
     entries: Tuple[Optional[_HyperliquidClosedPnlEntry], ...]
 
 
-# Hyperliquid accounts entry notional in fixed point; allow the same relative
-# slack as position-state matching on top of the closedPnl display quantum.
+# Hyperliquid accounts realized PnL in fixed-point quote units. Bound closedPnl
+# rounding by that precision, never by how a string spells trailing zeros, and
+# allow the same relative slack as position-state matching.
+_HYPERLIQUID_CLOSED_PNL_QUANTUM = Decimal("1e-6")
 _HYPERLIQUID_ENTRY_RELATIVE_TOLERANCE = Decimal("1e-9")
 
 
@@ -967,7 +969,7 @@ def _hyperliquid_closed_pnl_entry(
 
     Hyperliquid's ``closedPnl`` is gross of fees and is computed from the
     exchange's exact entry price, so ``entry = px -/+ closedPnl / sz``. The
-    reported string is rounded; its last decimal place bounds that error.
+    reported value is rounded to the exchange's fixed quote precision.
     Missing or zero values do not prove a basis (a normalized default is
     indistinguishable from a real zero). Malformed values raise.
     """
@@ -982,10 +984,11 @@ def _hyperliquid_closed_pnl_entry(
         raise FillEventDataError("Hyperliquid realized PnL disagrees with closedPnl")
     if pnl == 0:
         return None
-    exponent = pnl.as_tuple().exponent
-    quantum = Decimal(1).scaleb(min(int(exponent), 0))
     entry = price - pnl / qty if is_long else price + pnl / qty
-    tolerance = quantum / qty + abs(entry) * _HYPERLIQUID_ENTRY_RELATIVE_TOLERANCE
+    tolerance = (
+        _HYPERLIQUID_CLOSED_PNL_QUANTUM / qty
+        + abs(entry) * _HYPERLIQUID_ENTRY_RELATIVE_TOLERANCE
+    )
     return _HyperliquidClosedPnlEntry(entry, qty, tolerance)
 
 
@@ -1050,22 +1053,26 @@ def _hyperliquid_reduction_basis(
 ) -> Optional[float]:
     """Return the proven entry basis remaining after a partial close.
 
-    A reduction does not change the average entry price. A basis carried from
-    a proven chain is the exact weighted entry and is kept when every
-    closedPnl-implied entry agrees within its rounding tolerance. Otherwise
-    the exchange's own closedPnl is authoritative, but only when every
-    component reports it and the implied entries agree.
+    A reduction does not change the average entry price, so every component's
+    closedPnl-implied entry interval must contain it. A basis carried from a
+    proven chain is the exact weighted entry and is kept when it lies in the
+    intersection of those intervals. Otherwise the exchange's own closedPnl is
+    authoritative, but only when every component reports it and the intervals
+    intersect; the quantity-weighted implied entry is clamped into it.
     """
     evidence = [entry for entry in proof.entries if entry is not None]
+    low = max((entry.price - entry.tolerance for entry in evidence), default=None)
+    high = min((entry.price + entry.tolerance for entry in evidence), default=None)
     if carried is not None and math.isfinite(carried) and carried > 0.0:
         carried_decimal = Decimal(repr(carried))
-        if all(abs(carried_decimal - entry.price) <= entry.tolerance for entry in evidence):
+        if not evidence or low <= carried_decimal <= high:
             return carried
-    if not evidence or len(evidence) != len(proof.entries):
+    if not evidence or len(evidence) != len(proof.entries) or low > high:
         return None
     total_qty = sum(entry.qty for entry in evidence)
-    basis = sum(entry.price * entry.qty for entry in evidence) / total_qty
-    if basis <= 0 or any(abs(entry.price - basis) > entry.tolerance for entry in evidence):
+    weighted = sum(entry.price * entry.qty for entry in evidence) / total_qty
+    basis = min(max(weighted, low), high)
+    if basis <= 0:
         return None
     return float(basis)
 
@@ -1232,12 +1239,16 @@ def apply_hyperliquid_raw_psize_overrides(
                     basis = None
                 position_size = after_size
 
+        # A verified chain's exact native after-size supersedes float replay,
+        # whose cancellation can lose a small remainder of a large reduction.
+        if bounds is not None:
+            position_size = float(abs(bounds[1]))
+        elif reduction is not None:
+            position_size = float(abs(reduction.after))
         proven_native_size = None
         if from_flat:
             proven_native_size = bounds[1]
-        elif proven_reduction_basis is not None and _is_same_position_size(
-            position_size, float(abs(reduction.after))
-        ):
+        elif proven_reduction_basis is not None:
             basis = proven_reduction_basis
             proven_native_size = reduction.after
         if basis is None or basis <= 0.0:

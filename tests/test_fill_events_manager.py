@@ -10258,6 +10258,61 @@ def test_hyperliquid_partial_close_reconciles_carried_basis_with_closed_pnl(
     assert events[3]["pprice"] == pytest.approx((5 * expected_basis + 5 * 104) / 10)
 
 
+@pytest.mark.parametrize("closed_pnl", ["0.1", "0.10", "0.100000"])
+def test_hyperliquid_closed_pnl_tolerance_ignores_decimal_spelling(closed_pnl):
+    fill = _hyperliquid_position_fill
+    events = [
+        *fill("open", 2_000, 0, 0.02, 100),
+        # closedPnl implies entry 95, contradicting the carried basis of 100.
+        *fill("close", 3_000, 0.02, -0.01, 105, closed_pnl),
+        *fill("add", 4_000, 0.01, 0.01, 115),
+    ]
+
+    _replay_hyperliquid_fills(events, 2_000)
+
+    assert [event["psize"] for event in events] == [0.02, 0.01, 0.02]
+    assert [event["pprice"] for event in events] == pytest.approx([100, 95, 105])
+
+
+def test_hyperliquid_partial_close_keeps_exact_native_remainder():
+    fill = _hyperliquid_position_fill
+    events = [
+        *fill("old", 1_000, 0, 5, 1),
+        *fill("close", 2_000, "1000000.1", -1_000_000, 0.12, "20000.000000"),
+        *fill("add", 3_000, "0.1", 0.1, 0.12),
+    ]
+
+    _replay_hyperliquid_fills(events, 2_000)
+
+    assert [event["psize"] for event in events[1:]] == [0.1, 0.2]
+    assert [event["pprice"] for event in events[1:]] == pytest.approx([0.10, 0.11])
+
+
+def test_hyperliquid_multi_component_close_uses_common_closed_pnl_interval():
+    fill = _hyperliquid_position_fill
+    # One large component implies 0.01000049 within 1e-8; four small ones imply
+    # 0.010000 within 1e-6. Only the common interval contains the true entry.
+    components = [fill("large", 2_000, 1_000, -100, 0.012, "0.199951")[0]]
+    for index in range(4):
+        start = 900 - index
+        components.append(fill(f"small-{index}", 2_000, start, -1, 0.012, "0.002")[0])
+    close = dict(components[0])
+    close.update(
+        id="close", source_ids=[event["id"] for event in components], qty=104,
+        raw=[item for event in components for item in event["raw"]],
+    )
+    add = fill("add", 3_000, 896, 4, 0.012)[0]
+    events = [*fill("old", 1_000, 0, 50, 0.02), close, add]
+
+    fallback = _replay_hyperliquid_fills(events, 2_000)
+
+    low = 0.01000049 - 1e-8 - 0.01000049e-9
+    assert close["psize"] == 896
+    assert close["pprice"] == pytest.approx(low, rel=1e-12, abs=0.0)
+    assert add["pprice"] == pytest.approx((896 * low + 4 * 0.012) / 900, rel=1e-12, abs=0.0)
+    assert add["pprice"] != pytest.approx(fallback[-1])
+
+
 @pytest.mark.parametrize("sign", [1, -1])
 def test_hyperliquid_covered_partial_close_proves_basis_from_closed_pnl_mid_position(sign):
     fill = _hyperliquid_position_fill
