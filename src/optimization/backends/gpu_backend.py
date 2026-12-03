@@ -38,6 +38,7 @@ from optimization.native_checkpoint import CHECKPOINT_VERSION, checkpoint_config
 from optimization.native_datasets import NativeDatasetRegistry
 from optimization.native_pipeline import ResultCadence
 from optimization.native_session import NativeEvaluationSession
+from optimization.problem import validated_constraint_violation, validated_objectives
 from optimization.progress import CohortDiagnostics, OptimizerProgress, search_boundary
 from optimization.scenario_screening import screening_survivor_indices, screening_survivor_count
 from optimization.fine_tune_anchors import ANCHOR_GENE_KEY, get_anchor_plan
@@ -125,16 +126,10 @@ class _Search:
             if completion.stage != ("screening" if screening else "full"):
                 raise RuntimeError("GPU completion stage does not match its search cohort")
             payload = completion.payload if screening else completion.require_full()
-            objectives = np.asarray(payload["fitness"], dtype=np.float64)
-            problem = self.state["algorithm"].problem
-            if objectives.shape != (problem.n_obj,) or np.isnan(objectives).any():
-                raise RuntimeError("GPU candidate objective shape or values are invalid")
-            penalty = float(payload["constraint_violation"])
-            if not math.isfinite(penalty) or penalty < 0:
-                raise RuntimeError("GPU candidate constraint violation is invalid")
-            individual = population[index]
-            individual.X = np.asarray(payload["evaluation_vector"], dtype=np.float64)
             if screening:
+                objectives, penalty = self._validated_scores(payload)
+                individual = population[index]
+                individual.X = np.asarray(payload["evaluation_vector"], dtype=np.float64)
                 # Durable CPU selection evidence, never evaluated F/G/H or a
                 # complete result record. No device/cache handles are retained.
                 individual.screening_payload = dict(fitness=objectives.tolist(), constraint_violation=penalty)
@@ -143,14 +138,18 @@ class _Search:
                 continue
             self.apply_terminal(index, payload, prepared=prepared)
 
+    def _validated_scores(self, payload):
+        try:
+            objectives = validated_objectives(payload["fitness"], self.state["algorithm"].problem.n_obj)
+            penalty = validated_constraint_violation(payload["constraint_violation"])
+        except ValueError as exc:
+            raise RuntimeError(f"invalid GPU candidate evaluation: {exc}") from exc
+        return objectives, penalty
+
     def apply_terminal(self, index, payload, *, prepared=None):
         population = self.state["population"]
         problem = self.state["algorithm"].problem
-        objectives = np.asarray(payload["fitness"], dtype=np.float64)
-        penalty = float(payload["constraint_violation"])
-        if (objectives.shape != (problem.n_obj,) or np.isnan(objectives).any()
-                or not math.isfinite(penalty) or penalty < 0):
-            raise RuntimeError("invalid terminal optimizer evaluation")
+        objectives, penalty = self._validated_scores(payload)
         individual = population[index]
         individual.X = np.asarray(payload["evaluation_vector"], dtype=np.float64)
         rejected = payload["metrics"].get("evaluation_origin") == "config_prefilter"

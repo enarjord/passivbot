@@ -70,8 +70,10 @@ def validate_checkpoint(state, config):
             penalty = payload.get("constraint_violation") if isinstance(payload, dict) else None
             problem = state["algorithm"].problem
             if (not isinstance(fitness, list) or len(fitness) != problem.n_obj
-                    or any(not isinstance(value, (int, float)) or math.isnan(value) for value in fitness)
-                    or not isinstance(penalty, (int, float)) or not math.isfinite(penalty) or penalty < 0
+                    or any(isinstance(value, bool) or not isinstance(value, (int, float))
+                           or math.isnan(value) for value in fitness)
+                    or isinstance(penalty, bool) or not isinstance(penalty, (int, float))
+                    or not math.isfinite(penalty) or penalty < 0
                     or {"F", "G", "H"} <= individual.evaluated):
                 raise ValueError("GPU native checkpoint has invalid partial screening evidence")
     return state
