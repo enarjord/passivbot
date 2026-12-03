@@ -1537,6 +1537,15 @@ fn run_backtest_core<'py, const ORGANILLO: bool>(
     let bot_params_py_list = bot_params_py_list_bound.as_gil_ref();
 
     let bot_params_len = bot_params_py_list.len();
+    if bot_params_len == 0 {
+        return Err(PyValueError::new_err("bot_params must contain at least one coin"));
+    }
+    if backtest_params.coins.len() != bot_params_len {
+        return Err(PyValueError::new_err(format!(
+            "backtest_params.coins length ({}) does not match bot_params length ({bot_params_len})",
+            backtest_params.coins.len()
+        )));
+    }
     let total_cols = hlcvs_rust.shape()[1];
     if let Some(meta) = bundle_meta {
         if bot_params_len != meta.coins.len() {
@@ -1629,6 +1638,11 @@ fn run_backtest_core<'py, const ORGANILLO: bool>(
         .map_err(|_| PyValueError::new_err("Unsupported data type for exchange_params_list"))?;
     let exchange_params_list = exchange_params_list_bound.as_gil_ref();
     let list_len = exchange_params_list.len();
+    if list_len != bot_params_len {
+        return Err(PyValueError::new_err(format!(
+            "exchange_params_list length ({list_len}) does not match bot_params length ({bot_params_len})"
+        )));
+    }
     let mut exchange_params = Vec::with_capacity(list_len);
     for item in exchange_params_list.iter() {
         let dict = item
@@ -2282,6 +2296,14 @@ fn backtest_params_from_dict(dict: &PyDict) -> PyResult<BacktestParams> {
             .transpose()?
             .unwrap_or(1), // default to 1m candles
     };
+    for (field, fee) in [
+        ("maker_fee_fraction", params.maker_fee_fraction),
+        ("taker_fee_fraction", params.taker_fee_fraction),
+    ] {
+        if !fee.is_finite() {
+            return Err(PyValueError::new_err(format!("backtest {field} must be finite")));
+        }
+    }
     crate::close_risk::active_gate_cap(
         params.loss_gate_enabled, params.loss_gate_max_drawdown_fraction,
     ).map_err(PyValueError::new_err)?;
@@ -2545,7 +2567,17 @@ fn bot_params_from_dict(dict: &PyDict, hsl: bool) -> PyResult<BotParams> {
     let total_wallet_exposure_limit_ratio: f64 = extract_value(dict, "total_wallet_exposure_limit_ratio")?;
     let wallet_exposure_limit_ratio_raw: f64 = extract_value(dict, "wallet_exposure_limit_ratio")?;
     let n_positions_float: f64 = extract_value(dict, "n_positions")?;
-    let n_positions = n_positions_float.round() as usize;
+    let rounded = n_positions_float.round();
+    // The exclusive upper bound is exact even when usize::MAX rounds up as f64.
+    if !n_positions_float.is_finite()
+        || n_positions_float < 0.0
+        || rounded >= 2.0_f64.powi(usize::BITS as i32)
+    {
+        return Err(PyValueError::new_err(
+            "n_positions must be finite, nonnegative, and round to a value that fits in usize",
+        ));
+    }
+    let n_positions = rounded as usize;
     let hsl = if hsl {
         for key in dict.keys().iter() {
             if key.extract::<String>()?.starts_with("hsl_") {
