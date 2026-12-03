@@ -53,6 +53,7 @@ try:
         MarketIdentifierResolutionError,
         MarketIdentifierExchangeMismatch,
         UnknownMarketIdentifier,
+        to_standard_exchange_name,
         ts_to_date,
     )
 except ImportError:  # pragma: no cover - fallback for package-relative execution
@@ -61,6 +62,7 @@ except ImportError:  # pragma: no cover - fallback for package-relative executio
         MarketIdentifierResolutionError,
         MarketIdentifierExchangeMismatch,
         UnknownMarketIdentifier,
+        to_standard_exchange_name,
         ts_to_date,
     )
 
@@ -2271,8 +2273,15 @@ BITGET_UTA_COVERAGE_CONTRACT = "bitget_uta_fill_cursor_v1"
 class FillEventCache:
     """JSON cache storing fills split by UTC day."""
 
-    def __init__(self, root: Path, *, coverage_contract: str | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        coverage_contract: str | None = None,
+        history_exchange: str | None = None,
+    ) -> None:
         self._coverage_contract = coverage_contract
+        self._history_exchange = history_exchange
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
         self._metadata: Optional[CacheMetadata] = None
@@ -2652,9 +2661,17 @@ class FillEventCache:
         self.save_metadata(metadata)
 
     def get_history_scope(self) -> str:
-        """Return the cached history coverage contract."""
+        """Return the cached history coverage contract.
+
+        Bounded venues cannot prove ``all``. A stored ``all`` stays in
+        ``metadata.json`` and is reported as ``unknown`` here.
+        """
         scope = str(self.load_metadata().get("history_scope", "unknown") or "unknown").lower()
-        return scope if scope in {"unknown", "window", "all"} else "unknown"
+        if scope not in {"unknown", "window", "all"}:
+            return "unknown"
+        if scope == "all" and _bounded_fill_history_exchange(self._history_exchange):
+            return "unknown"
+        return scope
 
     def set_history_scope(self, scope: str) -> None:
         """Persist the cache history coverage contract."""
@@ -4151,6 +4168,23 @@ class BinanceFetcher(BaseFetcher):
 # ---------------------------------------------------------------------------
 
 
+def _canonical_fill_exchange_name(exchange: object) -> str:
+    """Return the canonical fill-cache venue id, or a stripped lowercase fallback."""
+    raw = str(exchange or "").strip()
+    normalizer = globals().get("to_standard_exchange_name")
+    if not callable(normalizer):
+        return raw.lower()
+    try:
+        normalized = normalizer(raw)
+    except Exception:
+        return raw.lower()
+    return str(normalized or "").strip().lower() or raw.lower()
+
+
+def _bounded_fill_history_exchange(exchange: object) -> bool:
+    return _canonical_fill_exchange_name(exchange) in _BOUNDED_FILL_HISTORY_SCOPE_EXCHANGES
+
+
 # An omitted `since_ms` cannot certify full account history for these venues.
 # Binance uses the last seven days. Bitget uses the endpoint default window.
 # Bybit uses `overlap_days` (three days unless overridden). Gate.io uses thirty
@@ -4198,7 +4232,11 @@ class FillEventsManager:
             coverage_contract = BITGET_UTA_COVERAGE_CONTRACT if self.bitget_uta_history else BITGET_FILL_COVERAGE_CONTRACT
         elif exchange.lower() in {"bybit", "okx", "kucoin"}:
             coverage_contract = f"{exchange.lower()}_execution_pages_v1"
-        self.cache = FillEventCache(cache_path, coverage_contract=coverage_contract)
+        self.cache = FillEventCache(
+            cache_path,
+            coverage_contract=coverage_contract,
+            history_exchange=exchange,
+        )
         self.fallback_fee_fraction = float(fallback_fee_fraction)
         self.max_abs_fee_fraction = float(max_abs_fee_fraction)
         self.fee_conversion_max_age_ms = int(fee_conversion_max_age_ms)
@@ -6742,6 +6780,9 @@ class FillEventsManager:
         summary["events_count"] = len(self._events)
         summary["exchange"] = self.exchange
         summary["user"] = self.user
+        # Cache summary reads the effective scope. Set it again so a raw
+        # metadata ``all`` cannot leak through this manager view.
+        summary["history_scope"] = self.get_history_scope()
         if self._events:
             summary["first_event"] = _format_ms(self._events[0].timestamp)
             summary["last_event"] = _format_ms(self._events[-1].timestamp)
@@ -6752,15 +6793,16 @@ class FillEventsManager:
         return summary
 
     def get_history_scope(self) -> str:
-        return self.cache.get_history_scope()
+        """Return the effective scope. Persisted ``all`` is ``unknown`` on a bounded venue."""
+        scope = self.cache.get_history_scope()
+        if scope == "all" and _bounded_fill_history_exchange(self.exchange):
+            return "unknown"
+        return scope
 
     def set_history_scope(self, scope: str) -> None:
         # Match cache persistence, and also strip, so " ALL " cannot skip the guard.
         normalized = str(scope or "unknown").strip().lower()
-        if (
-            normalized == "all"
-            and self.exchange.lower() in _BOUNDED_FILL_HISTORY_SCOPE_EXCHANGES
-        ):
+        if normalized == "all" and _bounded_fill_history_exchange(self.exchange):
             # A request without a lower bound uses the endpoint's own time
             # window. Its exhaustion cannot prove older requested intervals.
             raise AuthoritativeSurfaceUnavailable(

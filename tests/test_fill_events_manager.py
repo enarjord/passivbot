@@ -1150,13 +1150,18 @@ def _history_scope_manager(tmp_path: Path, exchange: str) -> FillEventsManager:
     [
         "binance",
         "Binance",
+        " binance ",
+        "binanceusdm",
         "bitget",
         "bybit",
         "gateio",
+        "gate",
         "hyperliquid",
         "kucoin",
+        "kucoinfutures",
         "okx",
         "weex",
+        "WEEX",
     ],
 )
 @pytest.mark.parametrize("scope", ["all", "ALL", " ALL ", "All"])
@@ -1194,6 +1199,82 @@ def test_full_fill_history_exchanges_accept_all_scope(
     manager.set_history_scope("window")
     manager.set_history_scope(scope)
     assert manager.get_history_scope() == "all"
+
+
+def _seed_persisted_full_history(manager: FillEventsManager) -> None:
+    """Write a current-contract cache that still claims full history."""
+    metadata = {
+        "last_refresh_ms": 0,
+        "oldest_event_ts": 0,
+        "newest_event_ts": 0,
+        "covered_start_ms": 0,
+        "known_gaps": [],
+        "history_scope": "all",
+        "pnl_contract": fem.PNL_CONTRACT_CURRENT,
+    }
+    contract = getattr(manager.cache, "_coverage_contract", None)
+    if contract is not None:
+        metadata["coverage_contract"] = contract
+    manager.cache.metadata_path.write_text(json.dumps(metadata))
+    manager.cache._metadata = None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exchange",
+    [
+        "binance",
+        "Binance",
+        "binanceusdm",
+        "bitget",
+        "bybit",
+        "gateio",
+        "gate",
+        "hyperliquid",
+        "kucoin",
+        "kucoinfutures",
+        "okx",
+        "weex",
+        "WEEX",
+    ],
+)
+async def test_persisted_full_history_scope_is_unknown_on_bounded_venues(
+    tmp_path: Path, exchange: str
+):
+    manager = _history_scope_manager(tmp_path, exchange)
+    _seed_persisted_full_history(manager)
+    await manager.ensure_loaded()
+    start_ms = 1_700_000_000_000
+    end_ms = start_ms + 60_000
+
+    assert manager.get_history_scope() == "unknown"
+    assert manager.cache.get_history_scope() == "unknown"
+    status = manager.get_coverage_status(start_ms=start_ms, end_ms=end_ms)
+    assert status["ready"] is False
+    assert status["history_scope"] == "unknown"
+    assert status["reason"] != "full_history"
+    assert manager.get_coverage_summary()["history_scope"] == "unknown"
+    # The stored field is not a certificate and is not rewritten on load.
+    assert json.loads(manager.cache.metadata_path.read_text())["history_scope"] == "all"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["fake", "bitunix", "lighter"])
+async def test_persisted_full_history_scope_remains_on_exhaustive_venues(
+    tmp_path: Path, exchange: str
+):
+    manager = _history_scope_manager(tmp_path, exchange)
+    _seed_persisted_full_history(manager)
+    await manager.ensure_loaded()
+    start_ms = 1_700_000_000_000
+    end_ms = start_ms + 60_000
+
+    assert manager.get_history_scope() == "all"
+    status = manager.get_coverage_status(start_ms=start_ms, end_ms=end_ms)
+    assert status["ready"] is True
+    assert status["history_scope"] == "all"
+    assert status["reason"] == "full_history"
+    assert manager.get_coverage_summary()["history_scope"] == "all"
 
 
 @pytest.mark.asyncio
@@ -11101,7 +11182,9 @@ async def test_kucoin_repaired_history_survives_overlap_and_delayed_cycle_reconc
 @pytest.mark.parametrize('field', ['covered_start_ms', 'oldest_event_ts', 'newest_event_ts'])
 @pytest.mark.parametrize('value', ['invalid', float('nan'), float('inf'), {'invalid': 1}])
 def test_coverage_reports_corrupt_metadata_as_unavailable(tmp_path, field, value):
-    manager = FillEventsManager(exchange='bybit', user='default', fetcher=MagicMock(),
+    # bitunix still honors history_scope=all. A bounded venue would refuse that
+    # certificate even after the corrupt bound is repaired.
+    manager = FillEventsManager(exchange='bitunix', user='default', fetcher=MagicMock(),
                                 cache_path=tmp_path / 'coverage')
     manager._loaded = True
     metadata = manager.cache.load_metadata()

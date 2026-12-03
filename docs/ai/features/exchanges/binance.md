@@ -43,5 +43,6 @@ saturated millisecond, a missing timestamp, a row outside that window, stalled
 pagination, a symbol-provider failure, and a shutdown error stay unproven. An
 omitted range does not prove `history_scope=all`. `set_history_scope("all")`
 is refused for Binance, including case and surrounding whitespace, and does not
-change the cached scope. See
+change the cached scope. A persisted `history_scope=all` is also ignored on
+read and reported as `unknown`, so it does not certify full history. See
 [fill events](../fill_events_manager.md).
