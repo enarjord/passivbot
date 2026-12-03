@@ -5,8 +5,6 @@ import numpy as np
 import pytest
 
 
-
-
 @pytest.fixture
 def cuda_runtime(monkeypatch):
     torch = pytest.importorskip("torch")

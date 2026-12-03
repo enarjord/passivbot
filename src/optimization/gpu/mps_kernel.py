@@ -2572,7 +2572,7 @@ class MpsEmaAnchorMulticoinRunner(_MulticoinReplayRunner):
             bool(getattr(self, "_streamed_tick_paths", {})),
             bool(getattr(self, "compact_hourly_ranges", False)),
             self.cuda_global_replay_side_state and self._temporal_replay_enabled(),
-            self.hip_replay_lanes,
+            self.hip_replay_lanes if self._temporal_replay_enabled() else 1,
             getattr(self, "coin_overrides_absent", False),
             getattr(self, "dispatch_hsl_coin_scopes", True),
         )
@@ -2925,7 +2925,7 @@ class MpsTrailingMartingaleMulticoinRunner(_MulticoinReplayRunner):
             bool(getattr(self, "compact_hourly_ranges", False)),
             self.core_metric_mask, self.core_ew_half_life_days,
             self.cuda_global_replay_side_state and self._temporal_replay_enabled(),
-            self.hip_replay_lanes,
+            self.hip_replay_lanes if self._temporal_replay_enabled() else 1,
             getattr(self, "dispatch_hsl_disabled", False),
             getattr(self, "dispatch_hsl_coin_scopes", True),
         )

@@ -5,17 +5,17 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Enable bounded AMD ROCm `max` replay with vendor-specific candidate limits,
+  scratch-pressure narrowing and streaming, and guarded four-lane gfx1030
+  single-side Trailing Martingale replay, while preserving conservative ROCm and
+  NVIDIA shared-state code generation. Use `-O1` for HIP whole-range native
+  replay shaders to prevent hipRTC illegal-address faults, and treat missing
+  PyTorch or accelerator availability probes as unavailable so CPU-only
+  installations and lightweight runtimes do not fail during runner construction.
 - Make the legacy `src/pareto_store.py` inspector reject invalid `-l` expressions with exit 2 (including empty metric names and non-finite thresholds) instead of skipping them, and exit 1 when any entry file fails to load (naming the file) or no Pareto points remain, including for an empty directory or a fully filtered front.
 - Keep Binance fill-history coverage unproven when income or trade pagination stalls, a full page cannot prove its boundary millisecond, an unbounded fetch is truncated, shutdown interrupts trade history, or a symbol provider fails. Ordinary advancing multi-page fetches still certify coverage.
 - Preserve coin-aligned `inception_timestamps_ms` when subsetting or reordering backtest payloads via `subset_backtest_payload()`, rejecting misaligned or non-sequence inception vectors so subset and permuted backtests apply each coin's actual minimum-age eligibility.
 - Keep Gate.io reducing close fills from storing missing finished-order PnL as authoritative zero. A reducing close is a nonzero `close_size` (long closes are negative; short closes are positive) or reduce-only. An incomplete closed-order scan is unavailable, and a matched order without an explicit finite PnL stays pending. Explicit zero remains authoritative.
-- Enable bounded AMD ROCm `max` replay with vendor-specific candidate limits,
-  scratch-pressure narrowing and streaming, and guarded four-lane gfx1030
-  single-side Trailing Martingale replay. Preserve conservative ROCm and NVIDIA
-  shared-state code generation; validate independent candidate thresholds and
-  partial replay blocks. Treat missing PyTorch or accelerator availability probes
-  as unavailable so CPU-only installations and lightweight runtimes do not fail
-  during replay runner construction.
 - Replace multiplicative volatility-distance scaling with one additive formula (`distance = base + max(0, s1h * L1h + s1m * L1m + sWE * w)`) across Trailing Martingale entries, Trailing Martingale close retracements, and EMA Anchor offsets (CPU, Metal, and generated CUDA). The four TM entry and close bases become `threshold_base` and `retracement_base`, EMA Anchor `offset_fraction` becomes `offset_base`, and the affected `*_coefficient` fields become `*_slope`. Normal loading and optimizer resume reject pre-change names with migration instructions, including configs that set only an old base. `passivbot tool migrate-config-v9` converts released v8 and pre-change v9 configs using inherited per-coin values and product-envelope optimizer bounds. EMA Anchor 1h log-range span seed bounds are `[1, 3600]`. The 1h and 1m strategy log-range EMAs accumulate bias-corrected `(num, den)` values, changing warmup behavior. Trailing activation, EMA Anchor readiness, and one-way arbitration use effective distances. A volatility-dependent zero distance on a flat series defers the affected intent with `StrategyInputUnavailable`.
 - Support verified intermediate v8 config schemas (`v8.2.0`, `v8.3.0`, `v8.4.0`, and `v8.5.0`)
   directly in `passivbot tool migrate-config-v9`, including `--best-effort` conversions.

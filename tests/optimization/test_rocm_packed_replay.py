@@ -88,8 +88,14 @@ def test_rocm_dispatch_candidate_ceiling(monkeypatch, max_throughput, expected):
     assert width == expected
 
 
-@pytest.mark.parametrize('max_mode,steps', [(False, 2_097_152), (True, 8_388_608)])
-def test_hip_wide_temporal_envelope_is_max_only(monkeypatch, max_mode, steps):
+@pytest.mark.parametrize('vendor,max_mode,expected_ceiling,expected_initial', [
+    ('amd', True, 8192, 4096),
+    ('amd', False, 2048, 2),
+    ('nvidia', True, 2048, 32),
+])
+def test_hip_wide_temporal_envelope_is_max_only(
+    monkeypatch, vendor, max_mode, expected_ceiling, expected_initial,
+):
     runner = mps_kernel._MulticoinReplayRunner.__new__(mps_kernel._MulticoinReplayRunner)
     runner.native_factual_hsl = True
     runner.bars = SimpleNamespace(device=SimpleNamespace(type='cuda'))
@@ -106,17 +112,17 @@ def test_hip_wide_temporal_envelope_is_max_only(monkeypatch, max_mode, steps):
     runner._history_batch_bytes = lambda _: 0
     runner.hsl_scratch_budget_bytes = 1024
     runner._replay_state_bytes = 32
-    runner._replay_states = {(256, 32): 'state'}
-    monkeypatch.setattr(mps_kernel, 'gpu_vendor', lambda *_: 'amd')
+    runner._replay_states = {(1024, 32): 'state'}
+    monkeypatch.setattr(mps_kernel, 'gpu_vendor', lambda *_: vendor)
     class Observed(Exception):
         pass
-    def controller(ceiling, **_kwargs):
-        assert ceiling == steps // 256
+    def controller(ceiling, *, initial_bars, **_kwargs):
+        assert (ceiling, initial_bars) == (expected_ceiling, expected_initial)
         raise Observed
     monkeypatch.setattr(mps_kernel, 'ReplayDurationController', controller)
     with pytest.raises(Observed):
         runner._dispatch_replay(SimpleNamespace(replay=lambda: None), (),
-                               (1, 0), batch_size=256, scalars=None)
+                               (1, 0), batch_size=1024, scalars=None)
 
 
 @pytest.mark.parametrize('capacity,lanes', [(512, 1), (1024, 4), (2048, 4)])

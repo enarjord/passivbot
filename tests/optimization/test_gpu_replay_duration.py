@@ -40,22 +40,17 @@ def test_short_initial_command_can_grow_to_the_same_bound():
     (8192, 64, 128), (8192, 256, 128), (8192, 512, 64), (8192, 1024, 32),
     (8192, 8192, 4), (19, 1024, 19), (1, 8192, 1),
 ])
-def test_cuda_max_cold_work_stays_at_reference_candidate_bars(monkeypatch, ceiling, width, expected):
-    from optimization.gpu import runtime
-    monkeypatch.setattr(runtime, "gpu_vendor", lambda: "nvidia")
+def test_cuda_max_cold_work_stays_at_reference_candidate_bars(ceiling, width, expected):
     assert initial_replay_chunk_bars(ceiling, 128, width, reference_width=256) == expected
 
 
-
-@pytest.mark.parametrize("vendor,mode,startup,reference,expected", [
-    ("nvidia", "max", 128, 256, 32),
-    ("amd", "max", 8192, 512, 4096),
-    ("amd", "conservative", 8, 256, 2),
+@pytest.mark.parametrize("startup,reference,expected", [
+    (128, 256, 32),
+    (8192, 512, 4096),
+    (8, 256, 2),
 ])
-def test_cuda_cold_start_policy_by_vendor_and_mode(vendor, mode, startup, reference, expected):
-    # The caller selects both inputs; the sizing helper must not infer vendor.
-    assert initial_replay_chunk_bars(8192, startup, 1024,
-                                     reference_width=reference) == expected
+def test_initial_replay_chunk_bars_uses_explicit_reference_width(startup, reference, expected):
+    assert initial_replay_chunk_bars(8192, startup, 1024, reference_width=reference) == expected
 
 def test_disabled_growth_still_backs_off_a_slow_warmup():
     controller = ReplayDurationController(256, initial_bars=64)
