@@ -15181,9 +15181,10 @@ class Passivbot:
     ) -> _OrchestratorEmaSpanRequirements:
         """Compute the EMA spans one orchestrator bundle must request.
 
-        Synchronous and side-effect free: reads strategy, unstuck and forager
-        configuration and current positions, performs no candle I/O and does
-        not mutate ``self``. Invalid required spans raise.
+        Synchronous helper: reads strategy, unstuck and forager configuration
+        and current positions, performs no candle I/O and does not mutate
+        ``self``. Invalid required spans raise (formatting the diagnostic label
+        may consult the symbol-map cache via ``_log_symbol``).
         """
         need_close_spans: dict[str, set[float]] = {s: set() for s in symbols}
         need_unstuck_close_spans: dict[str, set[float]] = {s: set() for s in symbols}
