@@ -695,8 +695,8 @@ def test_gpu_suite_batch_key_distinguishes_adverse_rms_floor_while_sharing_tenso
     from optimization.gpu.service import SharedAccountReplay
 
     config, candles, markets, btc, timestamps = _fixture_inputs("trailing_martingale")
-    config["bot"]["short"]["n_positions"] = 0
-    config["bot"]["short"]["total_wallet_exposure_limit_ratio"] = 0.0
+    config["bot"]["short"]["risk"]["max_positions"] = 0
+    config["bot"]["short"]["risk"]["total_wallet_exposure_limit_ratio"] = 0.0
     cooldown = config["bot"]["long"]["entry_cooldown"]
     cooldown["max_duration_minutes"] = 30
     cooldown["weights_minutes"]["adverse_directionality"] = 1.0
