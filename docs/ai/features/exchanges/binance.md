@@ -41,5 +41,8 @@ full omitted-range page is not trusted as a prefix: the fetcher re-reads an
 explicit window from seven days before now through now plus one hour. A
 saturated millisecond, a missing timestamp, a row outside that window, stalled
 pagination, a symbol-provider failure, and a shutdown error stay unproven. An
-omitted range does not prove `history_scope=all`. See
+omitted range does not prove `history_scope=all`. `set_history_scope("all")`
+is refused for Binance, including case and surrounding whitespace, and does not
+change the cached scope. A persisted `history_scope=all` is also ignored on
+read and reported as `unknown`, so it does not certify full history. See
 [fill events](../fill_events_manager.md).
