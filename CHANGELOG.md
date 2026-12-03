@@ -5,6 +5,7 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Keep profitable ordinary closes eligible when fill history is unconfirmed or realized PnL is unavailable. Restrict cooldown entries, disable auto-unstuck and apply a zero loss budget to an enabled realized-loss gate. Unavailable HSL scopes plan in take-profit-only mode with active entry cancellation. A missing flat-symbol quote no longer blocks minimum-cost and ordinary quote preparation for held symbols. Both paths report new quote outages immediately and repeat unchanged warnings at most once per minute. A missing pre-create quote skips orders for its symbol.
 - Keep eligible reduce-only closes moving through routine balance and HSL receipt churn. After sustained planning deferrals, allow unchanged position scopes to submit independently and emit a starvation warning.
 - Admit provably profitable post-only strategy closes without a realized-loss allocation. Expire unresolved close reservations and Bitunix create holds after their waiting windows and three clean authoritative refresh pairs. Bitunix holds preserve duplicate protection for the affected position while independent reduce-only closes can proceed.
 - Report per-side close availability independently of symbol tradability and raise an alarm when a held position has unavailable closes, or lacks a confirmed resting close while continuously deferred, for more than ten minutes.

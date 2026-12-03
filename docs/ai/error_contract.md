@@ -147,12 +147,15 @@ readiness deferrals keep their existing cadence. An outage does not authorize ac
 expired cohort.
 During startup preparation the same deadline gates current-account refreshes for protection.
 The independent preparation task can complete while that deadline is pending.
-A completed ordinary preparation with missing quotes or a plain transport failure defers
-only that ordinary plan. Protection still refreshes its own inputs on schedule.
+Ordinary preparation may omit a flat symbol without resting orders when its quote is unavailable.
+The minimum-cost eligibility refresh clears the missing symbol's previous value and uses the
+available prices for the rest. Missing quotes for held symbols or resting orders defer the
+ordinary plan. Portfolio HSL still requires current quotes for its scope. Protection refreshes its own inputs on schedule.
 Exchange backpressure, explicit request-local retry delays and nonce errors retain their
 owner-level recovery policies.
 
-Market snapshots must be fresh for the symbols acted upon. Candles and EMAs are required only for
+A missing, invalid or stale pre-create quote defers creations for its symbol. Account
+preconditions still apply across the batch. Candles and EMAs are required only for
 order classes whose strategy or risk decision consumes them. Stale flat-symbol candles must not
 block protective management of held symbols.
 
@@ -273,13 +276,15 @@ planning may use the configured lookback only when the cache proves `history_sco
 `covered_start_ms` at or before the configured lookback start. Unknown coverage triggers observable
 refresh or deferral, never a neutral history.
 
-Pending or degraded realized PnL blocks only enabled consumers that require authoritative PnL, such
-as operational auto-unstuck with positive total exposure, or the realized-loss gate. When
-every such consumer is disabled, proven fill history may remain ready for structural consumers
-such as fill timestamps; PnL defects remain observable and repairable but do not globally defer
-planning. Enabling a strict PnL consumer restores that requirement. HSL instead uses its
-explicit best-effort historical reconstruction contract; damaged history does not
-justify a neutral signal or indefinite protection deferral.
+Ordinary planning requires current balance, positions, and open orders. An unconfirmed fill
+surface or unproven cooldown horizon restricts entries on the affected symbol and position
+side. Pending, degraded, or uncovered realized PnL disables auto-unstuck and sets an enabled
+realized-loss gate's loss budget to zero. Rust continues to evaluate non-loss-making closes.
+A contradictory cache or invalid native result remains a contract failure.
+
+Unavailable HSL permission selects take-profit-only planning with active entry cancellation.
+Explicit manual mode remains operator-owned. HSL uses its best-effort historical reconstruction
+contract when fill history is damaged.
 
 Corrupt or unavailable fills use bounded repair/retry and explicit degraded decisions. Valid
 manual or external exchange fills without Passivbot client IDs are exchange truth unless they
@@ -292,7 +297,7 @@ violate an explicit ownership or safety policy.
 | Rust ideal-order batch | Fatal before reconciliation | None | Producer-boundary regression test |
 | Exchange fetch methods | Propagate | None in fetch method | Caller policy tests |
 | Required EMA | Unavailable/raise | Previous EMA for the same symbol/span only when explicitly implemented | `[ema]` warning, source/age/count, regression tests |
-| Risk-gating input | Fail closed | None unless explicitly approved | `[risk]` visibility and regression tests |
+| Risk-gating input | Fail closed for orders that require the input | Unproven cooldown history restricts affected entries. Unavailable realized PnL disables auto-unstuck and sets an enabled realized-loss gate's loss budget to zero. Non-loss-making closes remain eligible. | `risk.input.status` events and regression tests |
 | Live fill fee normalization | Best-effort contract | Quote fee → fresh conversion → exchange rate → `live.fills.fallback_fee_fraction` | Per-fill metadata, warning summary, policy tests |
 | Legacy fill-event cache | Repair or rebuild | Safe metadata repair or known exchange repair; otherwise quarantine and exchange rebuild | Backup path, startup migration tests |
 | Other required trading input | Unavailable/raise | Only a documented, approved fallback | Visibility, bounds, regression tests |
