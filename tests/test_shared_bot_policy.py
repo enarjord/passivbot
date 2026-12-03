@@ -175,6 +175,7 @@ def test_persistent_selection_preserves_live_operational_precedence(
     stub._apply_entry_eligibility_mode = lambda side, symbol, mode=None: mode
     assert Passivbot._orchestrator_mode_override(stub, "long", "BTC") == expected
     stub.ineligible_symbols = {"BTC": "too young"}
+    stub.has_position = lambda side, symbol: False
     if operational is None:
         assert Passivbot._orchestrator_mode_override(stub, "long", "BTC") == "manual"
 
