@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Remove the unused legacy interactive HTML plotting module and its `pyecharts` requirement from
+  the full and development install profiles and the CLI dependency checks.
 - Enable bounded AMD ROCm `max` replay with vendor-specific candidate limits,
   scratch-pressure narrowing and streaming, and guarded four-lane gfx1030
   single-side Trailing Martingale replay, while preserving conservative ROCm and
