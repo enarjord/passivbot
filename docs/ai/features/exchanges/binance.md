@@ -35,6 +35,11 @@ failure propagation at the actual CCXT request boundary. See the
 ## Fill history
 
 USD-M income and user-trade history certify coverage only for a proven page. A
-full page overlaps its maximum timestamp and deduplicates. Stalled pagination, a
-saturated millisecond, a truncated unbounded page, a symbol-provider failure, and
-a shutdown error stay unproven. See [fill events](../fill_events_manager.md).
+full page overlaps its maximum timestamp and deduplicates. An omitted time range
+that returns a short page is the endpoint's complete default recent window. A
+full omitted-range page is not trusted as a prefix: the fetcher re-reads an
+explicit window from seven days before now through now plus one hour. A
+saturated millisecond, a missing timestamp, a row outside that window, stalled
+pagination, a symbol-provider failure, and a shutdown error stay unproven. An
+omitted range does not prove `history_scope=all`. See
+[fill events](../fill_events_manager.md).
