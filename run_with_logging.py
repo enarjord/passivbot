@@ -6,13 +6,15 @@ Example: python3 run_with_logging.py python3 src/main.py --config config.json
 """
 
 import sys
-import os
 import subprocess
 import signal
 from datetime import datetime, timezone
 from pathlib import Path
 
-from logging_setup import build_command_log_path
+# Make src/ importable when this script is run directly, from any working directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+
+from logging_setup import build_command_log_path  # noqa: E402
 
 
 class LoggingWrapper:
@@ -24,7 +26,7 @@ class LoggingWrapper:
 
     def __enter__(self):
         # Create logs directory if it doesn't exist
-        os.makedirs(os.path.dirname(self.log_file_path), exist_ok=True)
+        Path(self.log_file_path).parent.mkdir(parents=True, exist_ok=True)
 
         # Open log file
         self.log_file = open(self.log_file_path, "w", encoding="utf-8", buffering=1)
@@ -50,6 +52,8 @@ class LoggingWrapper:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 universal_newlines=True,
+                # Undecodable bytes must not abort the wrapper and abandon the child.
+                errors="backslashreplace",
                 bufsize=1,
             )
 
@@ -114,6 +118,10 @@ class LoggingWrapper:
             # Re-raise the KeyboardInterrupt
             raise
 
+        finally:
+            if self.process and self.process.stdout:
+                self.process.stdout.close()
+
 
 def main():
     if len(sys.argv) < 2:
@@ -137,7 +145,8 @@ def main():
         with LoggingWrapper(command_args, log_file_path) as wrapper:
             return_code = wrapper.run()
             print(f"\nProcess completed with return code: {return_code}")
-            sys.exit(return_code)
+            # Popen reports death by signal N as -N; exit with the shell convention 128+N.
+            sys.exit(128 - return_code if return_code < 0 else return_code)
     except KeyboardInterrupt:
         print("\nWrapper interrupted by user")
         sys.exit(130)  # Standard exit code for SIGINT
