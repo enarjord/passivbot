@@ -344,6 +344,19 @@ instead of returning an empty complete history. Unsupported market symbols still
 contribute no trades. None of these failures advance `covered_start_ms` or clear
 known gaps.
 
+`FillEventsManager.set_history_scope("all")` is refused when an omitted `since_ms`
+cannot prove full account history. The check uses the stripped, lowercased scope,
+so `ALL` and surrounding whitespace are the same request. The refusal is
+`AuthoritativeSurfaceUnavailable` and does not change the cached scope. `window`
+and `unknown` remain valid. Omitted-range limits: Binance, the last seven days;
+Bitget, the endpoint default window; Bybit, `overlap_days` (three days unless
+overridden); Gate.io, thirty days; Hyperliquid, the recent `userFills` cap and
+then forward pages only; KuCoin, the last twenty-four hours; OKX, `/fills` for
+the last three days, skipping `fills-history`; WEEX, the last seven days. `fake`
+returns the requested ledger range. Bitunix pages by `skip` to the reported trade
+total with no default start. Lighter pages by cursor and fails closed when a full
+page has no continuation. Those three may record `all`.
+
 Bitget requires a successful envelope with an explicit fill list. UTA also accepts an explicit
 null list paired with an explicit null cursor as a terminal empty page. Bounded Classic requests
 traverse contiguous seven-day windows using `endId`/`idLessThan`. UTA uses windows up to thirty

@@ -1136,6 +1136,66 @@ def _assert_binance_omitted_range_not_full_history(manager: FillEventsManager) -
     assert status["reason"] == "full_history_scope_not_proven"
 
 
+def _history_scope_manager(tmp_path: Path, exchange: str) -> FillEventsManager:
+    return FillEventsManager(
+        exchange=exchange,
+        user="fixture",
+        fetcher=_StaticFetcher([]),
+        cache_path=tmp_path / exchange,
+    )
+
+
+@pytest.mark.parametrize(
+    "exchange",
+    [
+        "binance",
+        "Binance",
+        "bitget",
+        "bybit",
+        "gateio",
+        "hyperliquid",
+        "kucoin",
+        "okx",
+        "weex",
+    ],
+)
+@pytest.mark.parametrize("scope", ["all", "ALL", " ALL ", "All"])
+def test_bounded_fill_history_rejects_full_scope(tmp_path: Path, exchange: str, scope: str):
+    manager = _history_scope_manager(tmp_path, exchange)
+    assert manager.get_history_scope() == "unknown"
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="bounded lookback"):
+        manager.set_history_scope(scope)
+    assert manager.get_history_scope() == "unknown"
+    manager.set_history_scope("window")
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="bounded lookback"):
+        manager.set_history_scope(scope)
+    assert manager.get_history_scope() == "window"
+
+
+@pytest.mark.parametrize(
+    "exchange",
+    ["binance", "bitget", "bybit", "gateio", "hyperliquid", "kucoin", "okx", "weex"],
+)
+@pytest.mark.parametrize("scope", ["window", "unknown", " WINDOW ", "Unknown"])
+def test_bounded_fill_history_accepts_window_and_unknown(
+    tmp_path: Path, exchange: str, scope: str
+):
+    manager = _history_scope_manager(tmp_path, exchange)
+    manager.set_history_scope(scope)
+    assert manager.get_history_scope() == scope.strip().lower()
+
+
+@pytest.mark.parametrize("exchange", ["fake", "bitunix", "lighter"])
+@pytest.mark.parametrize("scope", ["all", "ALL", " all "])
+def test_full_fill_history_exchanges_accept_all_scope(
+    tmp_path: Path, exchange: str, scope: str
+):
+    manager = _history_scope_manager(tmp_path, exchange)
+    manager.set_history_scope("window")
+    manager.set_history_scope(scope)
+    assert manager.get_history_scope() == "all"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("surface", ["income", "trades"])
 @pytest.mark.parametrize("newest_omitted_page", [False, True])

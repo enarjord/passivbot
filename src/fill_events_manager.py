@@ -4151,6 +4151,29 @@ class BinanceFetcher(BaseFetcher):
 # ---------------------------------------------------------------------------
 
 
+# An omitted `since_ms` cannot certify full account history for these venues.
+# Binance uses the last seven days. Bitget uses the endpoint default window.
+# Bybit uses `overlap_days` (three days unless overridden). Gate.io uses thirty
+# days. Hyperliquid starts at the recent `userFills` cap and pages forward only.
+# KuCoin uses the last twenty-four hours. OKX queries `/fills` (three days) and
+# skips `fills-history`. WEEX uses the last seven days. `fake` returns the
+# requested ledger range. Bitunix pages by `skip` to the reported trade total
+# with no default start. Lighter pages by cursor and fails closed when a full
+# page has no continuation.
+_BOUNDED_FILL_HISTORY_SCOPE_EXCHANGES = frozenset(
+    {
+        "binance",
+        "bitget",
+        "bybit",
+        "gateio",
+        "hyperliquid",
+        "kucoin",
+        "okx",
+        "weex",
+    }
+)
+
+
 class FillEventsManager:
     """High-level interface around cached/fetched fill events."""
 
@@ -6732,13 +6755,19 @@ class FillEventsManager:
         return self.cache.get_history_scope()
 
     def set_history_scope(self, scope: str) -> None:
-        if self.exchange.lower() == "bitget" and scope == "all":
+        # Match cache persistence, and also strip, so " ALL " cannot skip the guard.
+        normalized = str(scope or "unknown").strip().lower()
+        if (
+            normalized == "all"
+            and self.exchange.lower() in _BOUNDED_FILL_HISTORY_SCOPE_EXCHANGES
+        ):
             # A request without a lower bound uses the endpoint's own time
             # window. Its exhaustion cannot prove older requested intervals.
             raise AuthoritativeSurfaceUnavailable(
-                "fills", "Bitget fill history requires a bounded lookback to certify coverage"
+                "fills",
+                f"{self.exchange} fill history requires a bounded lookback to certify coverage",
             )
-        self.cache.set_history_scope(scope)
+        self.cache.set_history_scope(normalized or scope)
 
     @staticmethod
     def _events_for_days(

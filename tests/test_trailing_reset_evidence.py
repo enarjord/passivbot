@@ -115,6 +115,29 @@ async def pending_bot(tmp_path, pside="long", **position_patch):
     return bot, manager, query
 
 
+def cover_bounded_binance_window(bot, manager) -> None:
+    """Record a finite Binance window that covers this test's lookback.
+
+    The fixture clock is only a few minutes past the epoch. The default
+    bootstrap cap is longer than that clock, so the lookback would clamp to
+    zero, and a window cannot certify timestamp zero. Keep the fill inside a
+    positive finite horizon instead of recording full history.
+    """
+    bot.config["live"]["startup"]["risk_bootstrap_max_lookback_minutes"] = 3.2
+    bot.config["bot"]["long"]["risk"]["hsl"]["cooldown_after_red_minutes"] = 3.0
+    now_ms = int(bot.get_exchange_time())
+    start_ms = bot._pnl_history_acquisition_lookback(now_ms).event_history_start_ms(now_ms)
+    assert start_ms is not None and start_ms > 0
+    assert start_ms <= TIMESTAMP
+    manager.set_history_scope("window")
+    manager.cache.mark_covered_start(int(start_ms))
+    manager._loaded = True
+    status = manager.get_coverage_status(start_ms=int(start_ms), end_ms=now_ms)
+    assert status["ready"] is True
+    assert status["reason"] == "window_covered"
+    assert status["history_scope"] == "window"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pside", ["long", "short"])
 async def test_exact_fresh_probe_recovers_after_restart_and_survives_revalidation(
@@ -293,7 +316,7 @@ async def test_hsl_history_owner_probes_under_fill_lock_without_widening(tmp_pat
     bot.config["bot"]["portfolio"]["risk"]["hsl"]["scope"] = "coin"
     bot.config["bot"]["long"]["risk"]["hsl"]["enabled"] = True
     bot.init_pnls = AsyncMock()
-    manager.set_history_scope("all")
+    cover_bounded_binance_window(bot, manager)
     manager.refresh_latest = AsyncMock()
     manager.refresh = AsyncMock()
 
@@ -323,7 +346,7 @@ async def test_hsl_probe_timeout_keeps_published_fill_observation_valid(
     bot.config["bot"]["long"]["risk"]["hsl"]["enabled"] = True
     monkeypatch.setattr(passivbot, "TRAILING_RESET_PROBE_TIMEOUT_SECONDS", 0.05)
     bot.init_pnls = AsyncMock()
-    manager.set_history_scope("all")
+    cover_bounded_binance_window(bot, manager)
     manager.refresh_latest = AsyncMock()
     observed = []
 
@@ -352,7 +375,7 @@ async def test_hsl_probe_transport_failure_keeps_authoritative_fills_ready(
     bot.config["bot"]["long"]["risk"]["hsl"]["enabled"] = True
     bot._health_rate_limits = 0
     bot.init_pnls = AsyncMock()
-    manager.set_history_scope("all")
+    cover_bounded_binance_window(bot, manager)
     manager.refresh_latest = AsyncMock()
     diagnostic_events = []
     bot._monitor_record_event = (
