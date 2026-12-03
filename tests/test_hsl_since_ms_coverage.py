@@ -148,9 +148,10 @@ async def test_update_pnls_since_ms_promotes_unknown_scope_and_preserves_all_sco
     tmp_path, initial_scope
 ):
     wide_start = NOW_MS - 7 * DAY
+    exchange = "fake" if initial_scope == "all" else "binance"
     fetcher = _StubFetcher(events=[_raw_fill("f-1", NOW_MS - 60_000)])
     manager = FillEventsManager(
-        exchange="binance", user="fixture", fetcher=fetcher, cache_path=tmp_path
+        exchange=exchange, user="fixture", fetcher=fetcher, cache_path=tmp_path
     )
     await manager.ensure_loaded()
     if initial_scope == "window":
@@ -161,7 +162,7 @@ async def test_update_pnls_since_ms_promotes_unknown_scope_and_preserves_all_sco
         manager.set_history_scope("all")
     fetcher.calls.clear()
 
-    bot = _make_hsl_bot(manager, now_ms=NOW_MS)
+    bot = _make_hsl_bot(manager, now_ms=NOW_MS, exchange=exchange)
     assert await bot.update_pnls(source="hsl", since_ms=wide_start) is True
 
     if initial_scope == "all":
@@ -378,12 +379,12 @@ async def test_hsl_periodic_history_skips_since_ms_once_coverage_is_proven(tmp_p
 async def test_hsl_periodic_history_skips_since_ms_when_scope_is_all(tmp_path):
     fetcher = _StubFetcher(events=[_raw_fill("f-1", NOW_MS - 60_000)])
     manager = FillEventsManager(
-        exchange="binance", user="fixture", fetcher=fetcher, cache_path=tmp_path
+        exchange="fake", user="fixture", fetcher=fetcher, cache_path=tmp_path
     )
     await manager.refresh(start_ms=None, end_ms=None)
     manager.set_history_scope("all")
 
-    bot = _make_hsl_bot(manager, now_ms=NOW_MS)
+    bot = _make_hsl_bot(manager, now_ms=NOW_MS, exchange="fake")
     calls: list[dict] = []
 
     async def fake_update_pnls(**kwargs):
@@ -427,12 +428,13 @@ async def test_hsl_periodic_history_retriggers_since_ms_and_eagerness_from_cover
         manager.set_history_scope("window")
         bot = _make_hsl_bot(manager, now_ms=now, exchange="bitget")
     else:
+        exchange = "fake" if state == "proven_all" else "binance"
         fetcher = _StubFetcher(events=[_raw_fill("f-1", now - 60_000)])
         manager = FillEventsManager(
-            exchange="binance", user="fixture", fetcher=fetcher, cache_path=tmp_path
+            exchange=exchange, user="fixture", fetcher=fetcher, cache_path=tmp_path
         )
         await manager.ensure_loaded()
-        bot = _make_hsl_bot(manager, now_ms=now)
+        bot = _make_hsl_bot(manager, now_ms=now, exchange=exchange)
         horizon_start = hsl_live.runtime.history_start_ms(bot, now)
         if state == "proven_window":
             await manager.refresh_for_lookback(horizon_start)
@@ -722,14 +724,14 @@ async def test_stale_prove_hsl_window_and_malformed_gap_preserve_confirmation_ov
 async def test_empty_all_scope_cache_is_not_downgraded_by_periodic_hsl_refresh(tmp_path):
     fetcher = _StubFetcher(events=[])
     manager = FillEventsManager(
-        exchange="binance", user="fixture", fetcher=fetcher, cache_path=tmp_path
+        exchange="fake", user="fixture", fetcher=fetcher, cache_path=tmp_path
     )
     await manager.refresh(start_ms=None, end_ms=None)
     manager.set_history_scope("all")
     assert manager.get_events() == []
     assert manager.get_history_scope() == "all"
 
-    bot = _make_hsl_bot(manager, now_ms=NOW_MS, hsl_span_minutes=288.0)
+    bot = _make_hsl_bot(manager, now_ms=NOW_MS, exchange="fake", hsl_span_minutes=288.0)
     owner = hsl_live.Owner(bot)
     owner._schedule_clock = lambda: 500.0
     owner._next_history_window = 0.0
@@ -796,11 +798,12 @@ async def test_empty_certified_cache_bridges_downtime_from_last_refresh_checkpoi
 ):
     checkpoint_ms = NOW_MS - 2 * 3_600_000
     downtime_fill_ms = NOW_MS - 90 * 60_000  # Outside 10-minute recent overlap.
+    exchange = "fake" if scope == "all" else "binance"
     fetcher = _StubFetcher(events=[])
     manager = FillEventsManager(
-        exchange="binance", user="fixture", fetcher=fetcher, cache_path=tmp_path
+        exchange=exchange, user="fixture", fetcher=fetcher, cache_path=tmp_path
     )
-    bot = _make_hsl_bot(manager, now_ms=NOW_MS, hsl_span_minutes=288.0)
+    bot = _make_hsl_bot(manager, now_ms=NOW_MS, exchange=exchange, hsl_span_minutes=288.0)
     horizon_start = hsl_live.runtime.history_start_ms(bot, NOW_MS)
     if scope == "all":
         await manager.refresh(start_ms=None, end_ms=None)
@@ -817,7 +820,7 @@ async def test_empty_certified_cache_bridges_downtime_from_last_refresh_checkpoi
     # now has a fill from 90 minutes earlier during downtime.
     restarted_fetcher = _StubFetcher(events=[_raw_fill("downtime-1", downtime_fill_ms)])
     restarted_manager = FillEventsManager(
-        exchange="binance", user="fixture", fetcher=restarted_fetcher, cache_path=tmp_path
+        exchange=exchange, user="fixture", fetcher=restarted_fetcher, cache_path=tmp_path
     )
     await restarted_manager.ensure_loaded()
     assert restarted_manager.get_events() == []
@@ -825,7 +828,9 @@ async def test_empty_certified_cache_bridges_downtime_from_last_refresh_checkpoi
         "ready"
     ] is True
 
-    restarted_bot = _make_hsl_bot(restarted_manager, now_ms=NOW_MS, hsl_span_minutes=288.0)
+    restarted_bot = _make_hsl_bot(
+        restarted_manager, now_ms=NOW_MS, exchange=exchange, hsl_span_minutes=288.0
+    )
     owner = hsl_live.Owner(restarted_bot)
     owner._schedule_clock = lambda: 500.0
     owner._next_history_window = 0.0
