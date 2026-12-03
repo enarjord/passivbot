@@ -318,11 +318,11 @@ starting with short cold chunks and adapting from completed work. Existing confi
 can keep the `"auto"` alias. `"refresh"` uses the same policy and starts with fresh
 observations, as measurements are run-local.
 
-`"max"` is an opt-in for unattended runs on CUDA and Apple Metal. It allows wider
+`"max"` is an opt-in for unattended runs on NVIDIA CUDA, AMD ROCm and Apple Metal. It allows wider
 automatic batches and targets about one second per temporal GPU command. Later replays
 use the runner's timing measurements to start closer to the target in either mode.
-CUDA checks host RAM and VRAM. Metal sizes scratch against live shared system headroom
-and the MPS working set. Desktop graphics can become sluggish. The service bounds work
+CUDA and ROCm check host RAM and VRAM. Metal sizes scratch against live shared system
+headroom and the MPS working set. Desktop graphics can become sluggish. The service bounds work
 by compatible demand, available memory and dispatch limits.
 See the [Metal qualification procedure](optimizer_benchmark.md#metal-complete-suite-qualification)
 and [synthetic benchmark](optimizer_benchmark.md#metal-max-synthetic-search).
@@ -332,7 +332,19 @@ offspring cohorts can offer more candidates per generation. At startup the optim
 evaluates all distinct supplied seeds and generates distinct bounded mutations to fill
 the cohort when the budget and search space allow. Without supplied seeds it samples
 the configured bounds. With automatic batch sizing, the selected device policy supplies
-the initial target. CUDA host memory can limit the target to keep candidate preparation parallel.
+the initial target. Cold physical batch seeds before prepared-memory admission are:
+
+| Tuning mode | NVIDIA CUDA | AMD ROCm | Metal |
+| --- | ---: | ---: | ---: |
+| `off` (fixed fallback) | 64 | 64 | 64 |
+| `conservative` (`auto` / `refresh`) | 64 | 64 | 1024 |
+| `max` | 256 | 512 | 3072 |
+
+Explicit `batch_size` bypasses these automatic seeds. In `max`, a supplied producer
+cohort target can narrow or raise the cold seed up to the device ceiling (8192,
+2048, or 4096 respectively). Prepared-memory admission may narrow it further.
+The optimizer's startup cohort uses the device's max width estimate, bounded by
+host preparation capacity, search cohort limit and proposal budget. CUDA host memory can limit the target to keep candidate preparation parallel.
 Warm per-scenario trials can adjust the dispatch width within the run's admission limit.
 
 Set `optimize.gpu.search_cohort_size` in `max` to limit how many candidates the
@@ -342,6 +354,17 @@ Supplied seeds are still all evaluated. A smaller cohort can yield more selectio
 steps for the same proposal budget, with fewer candidates available to fill each
 GPU dispatch. The dispatch limit and memory policy still use the existing GPU
 settings. Null or `"auto"` follows the existing width policy.
+
+On AMD gfx1030, single-side trailing-martingale replay with at most 16 coins
+uses four independent shared-state slots per block in `max` when the service's
+allocation capacity (`self.batch_size`) is at least 1024. Automatic sizing can
+activate this guard via `max_pending`; it does not require an explicit
+`optimize.gpu.batch_size`. Offer at least that many candidates with
+`search_cohort_size` to fill the dispatch. Larger shader specializations fall
+back to thread-private storage when `4 * sizeof(T) > 48 KiB`.
+Smaller-capacity/conservative batches keep
+the original one-candidate block shape. This does not change replay precision;
+qualify throughput and full-history metric parity before changing a campaign.
 
 GPU `max` can prepare candidates in several CPU processes while the GPU
 replays queued work. The optimizer applies plans in candidate order and retains

@@ -181,7 +181,8 @@ def test_cuda_desktop_policy_packs_candidates_and_keeps_vram_reserve(
     monkeypatch, mode, vram_gib, expected_reserve_gib,
 ):
     torch = pytest.importorskip("torch")
-    from optimization.gpu import mps_kernel
+    from optimization.gpu import mps_kernel, service
+    monkeypatch.setattr(service, "gpu_vendor", lambda *_: "nvidia")
 
     gib = 2**30
     runner = mps_kernel.MpsEmaAnchorMulticoinRunner.__new__(mps_kernel.MpsEmaAnchorMulticoinRunner)

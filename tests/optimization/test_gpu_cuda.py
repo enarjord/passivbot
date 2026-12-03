@@ -71,6 +71,59 @@ def test_gpu_vendor_requires_an_available_device(mps, cuda, hip, vendor, device)
             gpu_device(torch)
 
 
+def test_gpu_runtime_handles_missing_torch(monkeypatch):
+    from optimization.gpu.runtime import gpu_close_sizing_vendor, gpu_vendor
+
+    monkeypatch.setitem(sys.modules, "torch", None)
+    assert gpu_vendor() == "none"
+    assert gpu_close_sizing_vendor() == "none"
+    with pytest.raises(RuntimeError, match="GPU optimization requires"):
+        gpu_device()
+
+
+@pytest.mark.parametrize("probe", ["gpu_vendor", "gpu_close_sizing_vendor", "gpu_device"])
+def test_gpu_runtime_propagates_non_import_errors(monkeypatch, probe):
+    import builtins
+    from optimization.gpu import runtime
+
+    original_import = builtins.__import__
+
+    def broken_import(name, *args, **kwargs):
+        if name == "torch":
+            raise RuntimeError("broken torch runtime")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", broken_import)
+    with pytest.raises(RuntimeError, match="broken torch runtime"):
+        getattr(runtime, probe)()
+
+
+@pytest.mark.parametrize("mps", [None, SimpleNamespace()])
+@pytest.mark.parametrize(
+    "cuda,hip,expected",
+    [
+        (None, None, "none"),
+        (SimpleNamespace(), "7.0", "none"),
+        (SimpleNamespace(is_available=lambda: True), None, "nvidia"),
+        (SimpleNamespace(is_available=lambda: True), "7.0", "amd"),
+    ],
+)
+def test_gpu_vendor_handles_missing_availability_probes(monkeypatch, mps, cuda, hip, expected):
+    from optimization.gpu.runtime import gpu_close_sizing_vendor, gpu_vendor
+
+    torch = SimpleNamespace(
+        backends=SimpleNamespace(mps=mps),
+        cuda=cuda,
+        version=SimpleNamespace(hip=hip),
+    )
+    assert gpu_vendor(torch) == expected
+    if expected == "none":
+        monkeypatch.setitem(sys.modules, "torch", torch)
+        assert gpu_close_sizing_vendor() == "none"
+        with pytest.raises(RuntimeError, match="GPU optimization requires"):
+            gpu_device(torch)
+
+
 @pytest.mark.parametrize("is_hip", [False, True])
 def test_shader_library_uses_vendor_source_and_compiler_flags(monkeypatch, is_hip):
     from optimization.gpu.cuda_kernel import CudaShaderLibrary

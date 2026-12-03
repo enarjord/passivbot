@@ -41,8 +41,16 @@ def test_short_initial_command_can_grow_to_the_same_bound():
     (8192, 8192, 4), (19, 1024, 19), (1, 8192, 1),
 ])
 def test_cuda_max_cold_work_stays_at_reference_candidate_bars(ceiling, width, expected):
-    assert initial_replay_chunk_bars(ceiling, 128, width) == expected
+    assert initial_replay_chunk_bars(ceiling, 128, width, reference_width=256) == expected
 
+
+@pytest.mark.parametrize("startup,reference,expected", [
+    (128, 256, 32),
+    (8192, 512, 4096),
+    (8, 256, 2),
+])
+def test_initial_replay_chunk_bars_uses_explicit_reference_width(startup, reference, expected):
+    assert initial_replay_chunk_bars(8192, startup, 1024, reference_width=reference) == expected
 
 def test_disabled_growth_still_backs_off_a_slow_warmup():
     controller = ReplayDurationController(256, initial_bars=64)

@@ -661,7 +661,12 @@ def _mps_multicoin_dispatch_plan(
     temporal_chunking = True
     chunk_candidates = MPS_MAX_BATCH_CANDIDATES if max_throughput else MPS_TM_MULTICOIN_CHUNK_CANDIDATES
     if device == "cuda":
-        chunk_candidates = CUDA_MAX_BATCH_CANDIDATES if max_throughput else CUDA_TM_MULTICOIN_CHUNK_CANDIDATES
+        if max_throughput:
+            from optimization.gpu.native import max_candidate_limits
+
+            chunk_candidates = max_candidate_limits(device)[1]
+        else:
+            chunk_candidates = CUDA_TM_MULTICOIN_CHUNK_CANDIDATES
     dispatch_candidates = (
         min(requested_batch_size, chunk_candidates)
         if temporal_chunking
@@ -1663,11 +1668,14 @@ class SharedAccountReplay:
         device = getattr(self, "_device", None) or runner.bars.device.type
         max_throughput = getattr(self, "_max_throughput", False)
         runner.replay_tuning_mode = getattr(self, "_tuning_mode", "max" if max_throughput else "off")
+        # Vendor detection is based on the loaded runtime; synthetic service
+        # fixtures may provide only memory telemetry rather than a full torch.
+        rocm = gpu_vendor() == "amd" if device == "cuda" else False
         packed_cuda = (
             device == "cuda" and runner.replay_tuning_mode != "off"
-            and not getattr(getattr(self._torch, "version", None), "hip", None)
+            and not rocm
             and getattr(self, "strategy_kind", None) in {"trailing_martingale", "ema_anchor"}
-            and runner.max_dispatch_candidate_bars is not None
+            and getattr(runner, "max_dispatch_candidate_bars", None) is not None
         )
         if packed_cuda:
             runner.cuda_global_replay_side_state = True
@@ -1676,7 +1684,16 @@ class SharedAccountReplay:
 
             runner.automatic_scratch_budget = True
             if max_throughput:
+                # HIP and CUDA both retain max-mode scratch accounting/narrowing.
                 runner.cuda_max_scratch_policy = True
+                # This is service allocation capacity, including automatic sizing.
+                if (rocm and self.batch_size >= 1024
+                        and runner.n_coins <= 16 and runner.replay_sides == 1
+                        and self.strategy_kind == "trailing_martingale"
+                        and runner.max_dispatch_candidate_bars is not None
+                        and (getattr(self._torch.cuda.get_device_properties(runner.bars.device),
+                                     "gcnArchName", None) or "").split(":")[0] == "gfx1030"):
+                    runner.hip_replay_lanes = 4
                 # `_pack_params` can expand the input shape. The runner updates
                 # this floor with the exact packed columns before allocating.
                 runner._max_mode_parameter_cols = len(runner.parameter_keys) * runner.replay_sides

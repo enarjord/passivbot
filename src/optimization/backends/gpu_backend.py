@@ -41,7 +41,6 @@ from optimization.native_session import NativeEvaluationSession
 from optimization.progress import CohortDiagnostics, OptimizerProgress, search_boundary
 from optimization.scenario_screening import screening_survivor_indices, screening_survivor_count
 from optimization.fine_tune_anchors import ANCHOR_GENE_KEY, get_anchor_plan
-from optimization.gpu.model import CUDA_MAX_BATCH_CANDIDATES
 from optimization.gpu.search_budget import CudaMaxSearchBudget
 from optimization.gpu.search_sampling import max_starting_vectors
 
@@ -412,7 +411,7 @@ def run_backend(*, config, evaluator_for_pool, recorder, overrides_list,
                 configs_to_individuals_streaming=None, optimization_shape=None,
                 checkpoint_path=None, resume=False, interrupt_check=no_interrupt_requested,
                 standalone_candle_coins=None, **_cpu_only_arguments):
-    from optimization.gpu.native import NativeBacktestService, max_candidate_widths
+    from optimization.gpu.native import NativeBacktestService, max_candidate_widths, max_candidate_limits
 
     base = getattr(evaluator_for_pool, "base", evaluator_for_pool)
     problem = NativeSearchProblem(base)
@@ -449,10 +448,9 @@ def run_backend(*, config, evaluator_for_pool, recorder, overrides_list,
             device = "mps"
         else:
             device = gpu_device()
-        if device == "cuda":
-            candidate_limit = CUDA_MAX_BATCH_CANDIDATES
-        else:
-            initial_width, candidate_limit = max_candidate_widths(device)
+        initial_width, candidate_limit = (
+            max_candidate_limits(device) if device == "cuda" else max_candidate_widths(device)
+        )
         device_label = "CUDA" if device == "cuda" else "Metal"
     dispatch_budget = resolve_gpu_sizing(
         gpu.get("max_dispatch_candidate_bars"), field="max_dispatch_candidate_bars",
@@ -575,7 +573,7 @@ def run_backend(*, config, evaluator_for_pool, recorder, overrides_list,
             state["phase"] == "seeds" or (max_throughput and state["phase"] != "idle")
         ) else 0
         candidate_window = max(population_window, min(pending_count, startup_limit))
-        if device == "mps":
+        if device == "mps" or max_throughput:
             service_options["max_pending"] = candidate_limit
         if max_throughput and batch_size is None:
             service_options["max_cohort_width"] = min(max_search_budget.target_width, startup_limit)
