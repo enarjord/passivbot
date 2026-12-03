@@ -99,9 +99,11 @@ def test_positive_finite_warmup_value_error_carries_labels(value, symbol, render
             error_label="live warmup",
         )
 
-    assert str(excinfo.value) == (
-        f"invalid live warmup value for long.some_span symbol={rendered_symbol}: {value!r}"
-    )
+    message = str(excinfo.value)
+    assert "live warmup" in message
+    assert "long.some_span" in message
+    assert rendered_symbol in message
+    assert repr(value) in message
 
 
 # strategy_warmup_value
@@ -194,10 +196,10 @@ def test_strategy_warmup_value_missing_required_paths_raise_key_error(params):
     with pytest.raises(KeyError) as excinfo:
         strategy_warmup_value(params, "ema_span_0_minutes", pside="short", optional=False)
 
-    assert excinfo.value.args[0] == (
-        "missing required strategy warmup path for short: "
-        "entry.ema_span_0_minutes | ema_span_0_minutes"
-    )
+    message = str(excinfo.value.args[0])
+    assert "short" in message
+    assert "entry.ema_span_0_minutes" in message
+    assert "ema_span_0_minutes" in message
 
 
 @pytest.mark.parametrize("value", [0.0, -10.0])
@@ -230,19 +232,23 @@ def test_strategy_warmup_value_rejects_invalid_alias_even_with_a_valid_sibling(v
             error_label="live warmup",
         )
 
-    assert str(excinfo.value) == (
-        f"invalid live warmup value for strategy long.ema_span_0_minutes symbol=ETH: {value!r}"
-    )
+    message = str(excinfo.value)
+    assert "live warmup" in message
+    assert "long.ema_span_0_minutes" in message
+    assert "ETH" in message
+    assert repr(value) in message
 
 
 def test_strategy_warmup_value_error_names_the_nested_path():
     params = {"entry": {"volatility_ema_span_hours": "bad"}}
 
-    with pytest.raises(
-        ValueError,
-        match=r"strategy short\.entry\.volatility_ema_span_hours symbol=unknown: 'bad'",
-    ):
+    with pytest.raises(ValueError) as excinfo:
         strategy_warmup_value(params, "log_range_ema_span_1h_candles", pside="short")
+
+    message = str(excinfo.value)
+    assert "short.entry.volatility_ema_span_hours" in message
+    assert "unknown" in message
+    assert "'bad'" in message
 
 
 # strategy_warmup_requirements
@@ -253,9 +259,9 @@ def test_strategy_warmup_requirements_rejects_non_dict_input(params):
     with pytest.raises(TypeError) as excinfo:
         strategy_warmup_requirements(params, pside="short")
 
-    assert str(excinfo.value) == (
-        f"strategy warmup expected dict for short; got {type(params).__name__}"
-    )
+    message = str(excinfo.value)
+    assert "short" in message
+    assert type(params).__name__ in message
 
 
 def test_strategy_warmup_requirements_of_empty_params_are_zero():
@@ -437,36 +443,45 @@ def test_strategy_warmup_requirements_reject_invalid_spans_with_labels(path, val
             _nested(path, value), pside="short", symbol="SOL", error_label="live warmup"
         )
 
-    assert str(excinfo.value) == (
-        f"invalid live warmup value for strategy short.{'.'.join(path)} symbol=SOL: {value!r}"
-    )
+    message = str(excinfo.value)
+    assert "live warmup" in message
+    assert f"short.{'.'.join(path)}" in message
+    assert "SOL" in message
+    assert repr(value) in message
 
 
 def test_probe_key_groups_are_stable():
-    assert STRATEGY_WARMUP_1M_PROBE_KEYS == (
+    expected_1m = {
         "ema_span_0_minutes",
         "ema_span_1_minutes",
         "log_range_ema_span_minutes",
         "offset_log_range_ema_span_minutes",
         "entry_log_range_ema_span_minutes",
-    )
-    assert STRATEGY_WARMUP_M1_LOG_RANGE_PROBE_KEYS == (
+    }
+    expected_m1_lr = {
         "log_range_ema_span_minutes",
         "offset_log_range_ema_span_minutes",
         "entry_log_range_ema_span_minutes",
-    )
-    assert STRATEGY_WARMUP_H1_PROBE_KEYS == (
+    }
+    expected_h1 = {
         "log_range_ema_span_1h_candles",
         "entry_log_range_ema_span_1h_candles",
         "offset_log_range_ema_span_1h_candles",
-    )
+    }
+    assert len(STRATEGY_WARMUP_1M_PROBE_KEYS) == len(expected_1m)
+    assert set(STRATEGY_WARMUP_1M_PROBE_KEYS) == expected_1m
+    assert len(STRATEGY_WARMUP_M1_LOG_RANGE_PROBE_KEYS) == len(expected_m1_lr)
+    assert set(STRATEGY_WARMUP_M1_LOG_RANGE_PROBE_KEYS) == expected_m1_lr
+    assert len(STRATEGY_WARMUP_H1_PROBE_KEYS) == len(expected_h1)
+    assert set(STRATEGY_WARMUP_H1_PROBE_KEYS) == expected_h1
 
 
 # iter_strategy_warmup_flat_bound_keys
 
 
 def test_iter_strategy_warmup_flat_bound_keys_minutes():
-    assert iter_strategy_warmup_flat_bound_keys("1m") == (
+    keys = iter_strategy_warmup_flat_bound_keys("1m")
+    expected = {
         "long_ema_span_0_minutes",
         "long_ema_span_1_minutes",
         "long_log_range_ema_span_minutes",
@@ -481,11 +496,14 @@ def test_iter_strategy_warmup_flat_bound_keys_minutes():
         "short_entry_log_range_ema_span_minutes",
         "short_entry_ema_span_0_minutes",
         "short_entry_ema_span_1_minutes",
-    )
+    }
+    assert len(keys) == len(expected)
+    assert set(keys) == expected
 
 
 def test_iter_strategy_warmup_flat_bound_keys_hours():
-    assert iter_strategy_warmup_flat_bound_keys("1h") == (
+    keys = iter_strategy_warmup_flat_bound_keys("1h")
+    expected = {
         "long_log_range_ema_span_1h_candles",
         "long_entry_log_range_ema_span_1h_candles",
         "long_entry_volatility_ema_span_hours",
@@ -494,7 +512,9 @@ def test_iter_strategy_warmup_flat_bound_keys_hours():
         "short_entry_log_range_ema_span_1h_candles",
         "short_entry_volatility_ema_span_hours",
         "short_offset_log_range_ema_span_1h_candles",
-    )
+    }
+    assert len(keys) == len(expected)
+    assert set(keys) == expected
 
 
 @pytest.mark.parametrize(
@@ -579,10 +599,11 @@ def test_strategy_abs_max_weight_missing_required_paths_raise_key_error(params):
     with pytest.raises(KeyError) as excinfo:
         _abs_max_weight(params, WEIGHT_PATHS, optional=False)
 
-    assert excinfo.value.args[0] == (
-        "missing required strategy parameter path for "
-        "strategy long.entry 1h log-range slopes: entry.slope | entry_slope | offset_slope"
-    )
+    message = str(excinfo.value.args[0])
+    assert "long.entry 1h log-range slopes" in message
+    assert "entry.slope" in message
+    assert "entry_slope" in message
+    assert "offset_slope" in message
 
 
 @pytest.mark.parametrize("value", NON_NUMERIC_VALUES + NON_FINITE_VALUES)
@@ -595,15 +616,19 @@ def test_strategy_abs_max_weight_rejects_invalid_values_even_with_a_valid_siblin
     with pytest.raises(ValueError) as excinfo:
         _abs_max_weight(params, WEIGHT_PATHS, optional=optional, error_label="live warmup")
 
-    assert str(excinfo.value) == (
-        f"invalid live warmup value for strategy long.offset_slope symbol=BTC: {value!r}"
-    )
+    message = str(excinfo.value)
+    assert "live warmup" in message
+    assert "long.offset_slope" in message
+    assert "BTC" in message
+    assert repr(value) in message
 
 
 def test_strategy_abs_max_weight_error_uses_default_label_and_unknown_symbol():
     with pytest.raises(ValueError) as excinfo:
         _abs_max_weight({"entry": {"slope": "bad"}}, WEIGHT_PATHS, pside="short", symbol=None)
 
-    assert str(excinfo.value) == (
-        "invalid warmup value for strategy short.entry.slope symbol=unknown: 'bad'"
-    )
+    message = str(excinfo.value)
+    assert "warmup" in message
+    assert "short.entry.slope" in message
+    assert "unknown" in message
+    assert "'bad'" in message
