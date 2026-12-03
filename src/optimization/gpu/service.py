@@ -878,8 +878,25 @@ def _cooldown_override_pins(patch, side: str) -> dict[str, bool]:
     }
 
 
+def _adverse_rms_floor_active(backtest_params) -> bool:
+    """True when this dataset's 1-bar warmup is the zero-budget adverse-RMS floor.
+
+    A positive activation budget that resolves to one bar, and an explicit
+    `global_warmup_bars=1` without the builder's provenance key, stay fixed
+    warmups. Rust ignores the key; only its boolean True value counts.
+    """
+    from config.entry_cooldown import ADVERSE_RMS_WARMUP_FLOOR_KEY
+
+    if backtest_params.get(ADVERSE_RMS_WARMUP_FLOOR_KEY) is not True:
+        return False
+    raw = backtest_params.get("global_warmup_bars")
+    if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, np.integer)):
+        return False
+    return int(raw) == 1
+
+
 def _adverse_rms_warmup_facts(bot_params_list, override_contracts) -> tuple[dict, ...]:
-    """Per-coin side inputs for the Python `global_warmup_bars == 0` adverse-RMS flip."""
+    """Per-coin side inputs for the Python adverse-RMS warmup sentinel flip."""
     facts = []
     for coin, pair in enumerate(bot_params_list):
         for side in ("long", "short"):
@@ -913,57 +930,86 @@ _ADVERSE_WARMUP_CANDIDATE_FIELDS = (
 )
 
 
-def _reject_adverse_rms_sentinel_flip(candidates, facts) -> None:
-    """Reject a candidate that would make Python send 1 bar instead of the 0 sentinel.
+def _effective_adverse_rms_params(fact, candidate) -> dict:
+    """Apply one candidate to a coin/side, leaving coin-pinned cooldown fields."""
+    side = fact["side"]
+    values = {
+        "adverse_weight": fact["adverse_weight"],
+        "min_duration": fact["min_duration"],
+        "max_duration": fact["max_duration"],
+        "base_duration": fact["base_duration"],
+        "n_positions": fact["n_positions"],
+        "total_wallet_exposure_limit_ratio": fact["total_wallet_exposure_limit_ratio"],
+    }
+    for key, field, pin in _ADVERSE_WARMUP_CANDIDATE_FIELDS:
+        name = f"{side}_{key}"
+        if name not in candidate or fact["pins"].get(pin, False):
+            continue
+        number = _candidate_warmup_float(candidate, name)
+        values[field] = None if field == "max_duration" and number < 0.0 else number
+    return {
+        "entry_eligible": fact["entry_eligible"],
+        "n_positions": values["n_positions"],
+        "total_wallet_exposure_limit_ratio": values["total_wallet_exposure_limit_ratio"],
+        "risk_entry_cooldown_minutes": values["base_duration"],
+        "entry_cooldown_min_duration_minutes": values["min_duration"],
+        "entry_cooldown_max_duration_minutes": values["max_duration"],
+        "entry_cooldown_weights_minutes": {
+            "adverse_directionality": values["adverse_weight"],
+        },
+    }
 
-    The predicate matches `src/backtest.py` when `global_warmup_bars` is still 0:
-    any coin and either side with entry eligibility, positive positions, positive
-    total wallet exposure, and `uses_adverse_rms`.
+
+def _adverse_rms_consumer_active(params) -> bool:
+    """Match `src/backtest.py`'s zero-budget floor predicate, including `n_positions > 0`."""
+    from config.entry_cooldown import uses_adverse_rms
+
+    return (
+        params["entry_eligible"]
+        and params["n_positions"] > 0
+        and params["total_wallet_exposure_limit_ratio"] > 0
+        and uses_adverse_rms(params)
+    )
+
+
+def _reject_adverse_rms_sentinel_flip(candidates, facts, *, floor_to_sentinel=False) -> None:
+    """Reject a candidate that flips Python's adverse-RMS warmup sentinel.
+
+    With the dataset still on `global_warmup_bars == 0`, activating any consumer
+    would make Python send 1 while GPU keeps the automatic warmup. With the
+    dataset's 1-bar warmup coming from that zero-budget floor, deactivating the
+    last consumer would make Python send the 0 sentinel. Rust then resolves
+    `calc_warmup_bars`, which GPU does not share. The mode flip is rejected even
+    when that automatic count is also one bar, matching the forward guard.
     """
     if not facts:
         return
-    from config.entry_cooldown import uses_adverse_rms
-
     for candidate in candidates:
-        for fact in facts:
-            side = fact["side"]
-            values = {
-                "adverse_weight": fact["adverse_weight"],
-                "min_duration": fact["min_duration"],
-                "max_duration": fact["max_duration"],
-                "base_duration": fact["base_duration"],
-                "n_positions": fact["n_positions"],
-                "total_wallet_exposure_limit_ratio": fact["total_wallet_exposure_limit_ratio"],
-            }
-            for key, field, pin in _ADVERSE_WARMUP_CANDIDATE_FIELDS:
-                name = f"{side}_{key}"
-                if name not in candidate or fact["pins"].get(pin, False):
-                    continue
-                number = _candidate_warmup_float(candidate, name)
-                values[field] = None if field == "max_duration" and number < 0.0 else number
-            params = {
-                "entry_eligible": fact["entry_eligible"],
-                "n_positions": values["n_positions"],
-                "total_wallet_exposure_limit_ratio": values["total_wallet_exposure_limit_ratio"],
-                "risk_entry_cooldown_minutes": values["base_duration"],
-                "entry_cooldown_min_duration_minutes": values["min_duration"],
-                "entry_cooldown_max_duration_minutes": values["max_duration"],
-                "entry_cooldown_weights_minutes": {
-                    "adverse_directionality": values["adverse_weight"],
-                },
-            }
-            if (
-                params["entry_eligible"]
-                and params["n_positions"] > 0
-                and params["total_wallet_exposure_limit_ratio"] > 0
-                and uses_adverse_rms(params)
-            ):
-                raise ValueError(
-                    "GPU replay uses one automatic warmup (global_warmup_bars=0) per dataset, "
-                    f"but candidate activates adverse-RMS entry cooldown on {side}; "
-                    "Python would send global_warmup_bars=1 while GPU keeps the dataset warmup. "
-                    "Fix the cooldown inputs, set a positive global_warmup_bars or use a CPU backend"
-                )
+        active = any(
+            _adverse_rms_consumer_active(_effective_adverse_rms_params(fact, candidate))
+            for fact in facts
+        )
+        if floor_to_sentinel:
+            if active:
+                continue
+            raise ValueError(
+                "GPU replay uses one warmup per dataset, but candidate deactivates the last "
+                "adverse-RMS entry cooldown consumer; Python would send global_warmup_bars=0 "
+                "while GPU keeps the 1-bar adverse-RMS floor. "
+                "Fix the cooldown inputs, set a positive global_warmup_bars or use a CPU backend"
+            )
+        if active:
+            side = next(
+                fact["side"]
+                for fact in facts
+                if _adverse_rms_consumer_active(_effective_adverse_rms_params(fact, candidate))
+            )
+            raise ValueError(
+                "GPU replay uses one automatic warmup (global_warmup_bars=0) per dataset, "
+                f"but candidate activates adverse-RMS entry cooldown on {side}; "
+                "Python would send global_warmup_bars=1 while GPU keeps the dataset warmup. "
+                "Fix the cooldown inputs, set a positive global_warmup_bars or use a CPU backend"
+            )
 
 
 def _mps_multicoin_dispatch_plan(
@@ -1751,9 +1797,11 @@ class SharedAccountReplay:
                 self.coin_override_contract["hsl_signal_mode"] = (
                     str(signal_mode).strip().lower()
                 )
+        self.adverse_rms_warmup_floor = _adverse_rms_floor_active(backtest_params)
         self.adverse_rms_warmup_facts = (
             _adverse_rms_warmup_facts(payload.bot_params_list, per_side_override_contracts)
-            if int(backtest_params["global_warmup_bars"]) == 0 else ()
+            if int(backtest_params["global_warmup_bars"]) == 0 or self.adverse_rms_warmup_floor
+            else ()
         )
         self.coin_override_contract["forager_score_hysteresis"] = (
             self.forager_score_hysteresis
@@ -2195,6 +2243,7 @@ class SharedAccountReplay:
         _require_candidate_warmup_inputs(candidates, getattr(self, "automatic_warmup_inputs", {}))
         _reject_adverse_rms_sentinel_flip(
             candidates, getattr(self, "adverse_rms_warmup_facts", ()),
+            floor_to_sentinel=getattr(self, "adverse_rms_warmup_floor", False),
         )
         results = []
         self.last_evaluation_split = False

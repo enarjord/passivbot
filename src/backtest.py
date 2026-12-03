@@ -1232,6 +1232,11 @@ def build_backtest_payload(
         global_warmup_bars = int(math.ceil(global_warmup_minutes / candle_interval))
     else:
         global_warmup_bars = int(global_warmup_minutes)
+    # Set only for the zero-budget adverse-RMS adjustment. A positive budget
+    # that itself equals one bar does not set the marker.
+    from config.entry_cooldown import ADVERSE_RMS_WARMUP_FLOOR_KEY
+
+    adverse_rms_warmup_floor = False
     if global_warmup_bars == 0:
         from config.entry_cooldown import uses_adverse_rms
         if any(
@@ -1242,7 +1247,11 @@ def build_backtest_payload(
             # Python has explicitly calculated a zero non-RMS activation budget.
             # Send Rust's minimum active budget rather than its automatic sentinel.
             global_warmup_bars = 1
+            adverse_rms_warmup_floor = True
     backtest_params["global_warmup_bars"] = global_warmup_bars
+    backtest_params.pop(ADVERSE_RMS_WARMUP_FLOOR_KEY, None)
+    if adverse_rms_warmup_floor:
+        backtest_params[ADVERSE_RMS_WARMUP_FLOOR_KEY] = True
 
     warmup_requested = int(
         bundle_meta.get(
@@ -1302,7 +1311,10 @@ def execute_backtest(payload: BacktestPayload, config: dict):
     Execute a prepared backtest payload and expand the resulting analysis.
     """
 
+    from config.entry_cooldown import ADVERSE_RMS_WARMUP_FLOOR_KEY
+
     execution_params = dict(payload.backtest_params)
+    execution_params.pop(ADVERSE_RMS_WARMUP_FLOOR_KEY, None)
     execution_params["profile"] = not execution_params.get("metrics_only", False)
     backtest_result = pbr.run_backtest_bundle(
         payload.bundle,

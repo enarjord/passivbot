@@ -231,6 +231,74 @@ def test_adverse_rms_candidate_flips_sentinel_only_for_the_backtest_predicate():
         )
 
 
+def test_adverse_rms_floor_rejects_only_the_loss_of_the_last_consumer():
+    from optimization.gpu.service import _reject_adverse_rms_sentinel_flip
+
+    def fact(**overrides):
+        row = {
+            "side": "long",
+            "entry_eligible": True,
+            "n_positions": 2,
+            "total_wallet_exposure_limit_ratio": 1.0,
+            "base_duration": 0.0,
+            "min_duration": 0.0,
+            "max_duration": 30.0,
+            "adverse_weight": 1.0,
+            "pins": {},
+        }
+        row.update(overrides)
+        return row
+
+    base = fact()
+    pinned = fact(pins={"adverse": True})
+    _reject_adverse_rms_sentinel_flip([{}], [base], floor_to_sentinel=True)
+    _reject_adverse_rms_sentinel_flip(
+        [{"long_entry_cooldown_adverse_weight": 0.5}], [base], floor_to_sentinel=True)
+    # Python's floor uses n_positions > 0, so a fractional position still consumes.
+    _reject_adverse_rms_sentinel_flip(
+        [{"long_n_positions": 0.4}], [base], floor_to_sentinel=True)
+    _reject_adverse_rms_sentinel_flip(
+        [{"long_entry_cooldown_adverse_weight": 0}],
+        [fact(adverse_weight=0.0), pinned],
+        floor_to_sentinel=True,
+    )
+    for candidate in (
+        {"long_entry_cooldown_adverse_weight": 0},
+        {"long_n_positions": 0},
+        {"long_total_wallet_exposure_limit_ratio": 0},
+        {"long_entry_cooldown_minutes": 30},
+    ):
+        with pytest.raises(ValueError, match="deactivates the last"):
+            _reject_adverse_rms_sentinel_flip([candidate], [base], floor_to_sentinel=True)
+    with pytest.raises(ValueError, match="deactivates the last"):
+        _reject_adverse_rms_sentinel_flip(
+            [{"long_entry_cooldown_adverse_weight": 0}],
+            [fact(adverse_weight=0.0, pins={"adverse": True}), base],
+            floor_to_sentinel=True,
+        )
+
+
+def test_explicit_one_bar_warmup_is_not_an_adverse_rms_floor():
+    from optimization.gpu.service import _adverse_rms_floor_active
+
+    assert not _adverse_rms_floor_active({"global_warmup_bars": 1})
+    assert not _adverse_rms_floor_active({
+        "global_warmup_bars": 1, "global_warmup_bars_adverse_rms_floor": False,
+    })
+    assert not _adverse_rms_floor_active({
+        "global_warmup_bars": 0, "global_warmup_bars_adverse_rms_floor": True,
+    })
+    assert not _adverse_rms_floor_active({
+        "global_warmup_bars": True, "global_warmup_bars_adverse_rms_floor": True,
+    })
+    assert _adverse_rms_floor_active({
+        "global_warmup_bars": 1, "global_warmup_bars_adverse_rms_floor": True,
+    })
+    assert _adverse_rms_floor_active({
+        "global_warmup_bars": np.int64(1), "global_warmup_bars_adverse_rms_floor": True,
+    })
+
+
 @pytest.mark.parametrize("candidate", [
     {"long_ema_span_1_minutes": 91.0},
     {"short_offset_log_range_ema_span_1h_candles": 3.0},
@@ -434,3 +502,134 @@ def test_gpu_replay_rejects_candidate_that_changes_automatic_warmup(real_rust):
     assert replay.automatic_warmup_inputs["short_ema_span_1_minutes"] == 90.0
     with pytest.raises(ValueError, match="long_ema_span_1_minutes"):
         replay.evaluate([{}, {"long_ema_span_1_minutes": 400.0}])
+
+
+_TURNOVER = "gross_turnover_ratio_per_day"
+
+
+def _long_adverse_floor_config():
+    config, candles, markets, btc, timestamps = _fixture_inputs("ema_anchor")
+    cooldown = config["bot"]["long"]["entry_cooldown"]
+    cooldown["max_duration_minutes"] = 30
+    cooldown["weights_minutes"]["adverse_directionality"] = 1.0
+    return config, candles, markets, btc, timestamps
+
+
+def _cpu_turnover(config, candles, markets, btc, timestamps):
+    from backtest import build_backtest_payload, execute_backtest
+    from config.entry_cooldown import ADVERSE_RMS_WARMUP_FLOOR_KEY
+
+    payload = build_backtest_payload(
+        candles, markets, deepcopy(config), "binance", btc, timestamps,
+        metrics_only=True, metric_requests=[_TURNOVER],
+    )
+    _, _, analysis = execute_backtest(payload, config)
+    return payload, analysis, ADVERSE_RMS_WARMUP_FLOOR_KEY
+
+
+def _replay(config, candles, markets, btc, timestamps):
+    from optimization.gpu.service import SharedAccountReplay
+
+    return SharedAccountReplay(
+        config=config, hlcvs=candles, mss=markets, btc=btc, timestamps=timestamps,
+        exchange="binance", batch_size=1, needed_metrics={_TURNOVER},
+    )
+
+
+def _assert_matches_rust(replay, candidate, cpu_config, candles, markets, btc, timestamps):
+    result = replay.evaluate_results([candidate])[0]
+    _payload, analysis, _key = _cpu_turnover(cpu_config, candles, markets, btc, timestamps)
+    assert result.metrics[_TURNOVER] == pytest.approx(analysis[_TURNOVER], rel=1e-5, abs=1e-4)
+    assert result.metadata["metric_metadata"]["fill_count"] == analysis["metric_metadata"]["fill_count"]
+    return analysis
+
+
+def test_zero_budget_adverse_rms_floor_is_marked_only_for_that_adjustment(real_rust):
+    from backtest import build_backtest_payload
+    from config.entry_cooldown import ADVERSE_RMS_WARMUP_FLOOR_KEY
+
+    config, candles, markets, btc, timestamps = _long_adverse_floor_config()
+    payload = build_backtest_payload(candles, markets, deepcopy(config), "binance", btc, timestamps)
+    assert payload.backtest_params["global_warmup_bars"] == 1
+    assert payload.backtest_params[ADVERSE_RMS_WARMUP_FLOOR_KEY] is True
+
+    disabled = deepcopy(config)
+    disabled["bot"]["long"]["entry_cooldown"]["weights_minutes"]["adverse_directionality"] = 0
+    sent_to_rust = build_backtest_payload(
+        candles, markets, disabled, "binance", btc, timestamps)
+    assert sent_to_rust.backtest_params["global_warmup_bars"] == 0
+    assert ADVERSE_RMS_WARMUP_FLOOR_KEY not in sent_to_rust.backtest_params
+
+    fixed = deepcopy(config)
+    fixed["bot"]["portfolio"]["warmup"].update(activation_span_fraction=1.0, max_minutes=1)
+    positive = build_backtest_payload(candles, markets, fixed, "binance", btc, timestamps)
+    assert positive.backtest_params["global_warmup_bars"] == 1
+    assert ADVERSE_RMS_WARMUP_FLOOR_KEY not in positive.backtest_params
+
+
+def test_gpu_replay_rejects_disabling_the_last_adverse_rms_floor_consumer(real_rust):
+    _gpu_device_or_skip()
+    config, candles, markets, btc, timestamps = _long_adverse_floor_config()
+    replay = _replay(config, candles, markets, btc, timestamps)
+    assert replay.run.warmup_bars == 1
+    assert replay.adverse_rms_warmup_floor is True
+    for candidate in (
+        {"long_entry_cooldown_adverse_weight": 0},
+        {"long_n_positions": 0},
+        {"long_total_wallet_exposure_limit_ratio": 0},
+    ):
+        with pytest.raises(ValueError, match="deactivates the last"):
+            replay.evaluate([candidate])
+
+
+def test_gpu_replay_accepts_a_remaining_adverse_rms_floor_consumer(real_rust):
+    _gpu_device_or_skip()
+    config, candles, markets, btc, timestamps = _long_adverse_floor_config()
+    replay = _replay(config, candles, markets, btc, timestamps)
+    changed = deepcopy(config)
+    changed["bot"]["long"]["strategy"]["ema_anchor"]["ema_span_0_minutes"] = 45.0
+    _assert_matches_rust(
+        replay, {"long_ema_span_0_minutes": 45.0, "long_entry_cooldown_adverse_weight": 1},
+        changed, candles, markets, btc, timestamps,
+    )
+
+    pinned = deepcopy(config)
+    pinned["coin_overrides"] = {"COIN01": {"bot": {"long": {"entry_cooldown": {
+        "weights_minutes": {"adverse_directionality": 1.0},
+    }}}}}
+    pinned_replay = _replay(pinned, candles, markets, btc, timestamps)
+    assert pinned_replay.adverse_rms_warmup_floor is True
+    cpu_pinned = deepcopy(pinned)
+    cpu_pinned["bot"]["long"]["entry_cooldown"]["weights_minutes"]["adverse_directionality"] = 0
+    payload, _analysis, key = _cpu_turnover(cpu_pinned, candles, markets, btc, timestamps)
+    assert payload.backtest_params["global_warmup_bars"] == 1
+    assert payload.backtest_params[key] is True
+    _assert_matches_rust(
+        pinned_replay, {"long_entry_cooldown_adverse_weight": 0},
+        cpu_pinned, candles, markets, btc, timestamps,
+    )
+
+
+def test_gpu_fixed_one_bar_warmup_allows_disabling_adverse_rms(real_rust):
+    _gpu_device_or_skip()
+    from backtest import build_backtest_payload
+    from config.entry_cooldown import ADVERSE_RMS_WARMUP_FLOOR_KEY
+
+    config, candles, markets, btc, timestamps = _long_adverse_floor_config()
+    config["bot"]["portfolio"]["warmup"].update(activation_span_fraction=1.0, max_minutes=1)
+    payload = build_backtest_payload(candles, markets, deepcopy(config), "binance", btc, timestamps)
+    assert payload.backtest_params["global_warmup_bars"] == 1
+    assert ADVERSE_RMS_WARMUP_FLOOR_KEY not in payload.backtest_params
+    replay = _replay(config, candles, markets, btc, timestamps)
+    assert replay.run.warmup_bars == 1
+    assert replay.adverse_rms_warmup_floor is False
+    disabled = deepcopy(config)
+    disabled["bot"]["long"]["entry_cooldown"]["weights_minutes"]["adverse_directionality"] = 0
+    disabled_payload = build_backtest_payload(
+        candles, markets, deepcopy(disabled), "binance", btc, timestamps)
+    assert disabled_payload.backtest_params["global_warmup_bars"] == 1
+    assert ADVERSE_RMS_WARMUP_FLOOR_KEY not in disabled_payload.backtest_params
+    _assert_matches_rust(
+        replay, {"long_entry_cooldown_adverse_weight": 0},
+        disabled, candles, markets, btc, timestamps,
+    )
