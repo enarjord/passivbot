@@ -177,10 +177,14 @@ the previous close is known, overlap repair is scheduled, and the gap is within 
 stale tails must not be persisted or treated as verified zero-volume or zero-range history. Within
 the configured active-tail bound, an explicitly supported provisional in-memory projection may use
 flat zero-volume rows for active strategy inputs while authoritative overlap repair continues.
-Trailing-extrema reconstruction may use the same projection only for a still-open tail after dense
-post-fill coverage; it must not bridge a missing reset boundary or internal minute, and the
-projected rows must be discarded after that read so delayed authoritative highs and lows replace
-them immediately. Forager ranking quote-volume and log-range inputs for current, remote-enabled
+Every deferral that blocks T0/T1 protection or closes must have a finite deadline and an
+explicit degraded tier, or declare a fatal failure. Trailing anchor confirmation waits at most
+15 seconds for a post-snapshot fill refresh and matching position size. At expiry use the
+latest available fill, exchange position or first-observation timestamp and report degradation.
+The fill's reconstructed entry price is diagnostic only. Compute trailing extrema over available
+finalized post-anchor rows and the live last price. The price alone seeds a fresh window.
+Report incomplete coverage and continue candle repair. Without either input the side is unavailable.
+Forager ranking quote-volume and log-range inputs for current, remote-enabled
 candidates may bridge a later-bounded internal gap when the complete gap length is within
 `live.candles.max_active_candle_tail_gap_minutes`. This is an explicitly approximate ranking-continuity
 policy, not proof that the missing rows were fetched. The rows remain unresolved and retryable,

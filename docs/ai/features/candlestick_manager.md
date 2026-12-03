@@ -161,7 +161,7 @@ this acquisition optimization does not relax full-coverage EMA readiness or fabr
    an unbounded synthetic tail exception.
    Trailing-extrema reconstruction may append the same temporary flat rows only after proving dense
    coverage from the first whole minute following the latest fill through the last cached candle.
-   A missing reset boundary, internal minute, or tail beyond the bound remains unavailable. The
+   Missing leading, internal, or out-of-bound tail minutes are skipped with a degraded-extrema warning. Available finalized rows and the current quote supply the extrema. The
    temporary rows never enter candle shards or manager caches, so a delayed real high or low
    replaces the projection on the next cycle. Each trailing consumer records structured projection
    context by symbol and position side, including the authoritative and projected bounds, projected

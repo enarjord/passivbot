@@ -45,56 +45,13 @@ strategy inputs; HSL still uses the Rust best-effort reconciler independently.
    Preserving that distinction ensures the next incremental refresh covers fills
    after a repaired historical range and fills which occurred while the bot was
    offline.
-9. Trailing-dependent ordinary planning requires its latest fill identity and reconstructed
-   after-state to match the authoritative exchange position. Live orchestration
-   retries from the position/fill anchor with bounded in-memory backoff. Direction,
-   quantity, and price alone do not prove a flat-to-position transition when truncated
-   history has polluted reconstructed `psize`/`pprice`. An explicit exchange position
-   opening timestamp may prove a zero-state boundary only for a singleton opening-fill
-   cohort: after a successful post-snapshot fill refresh, require the exact identified
-   fill timestamp to equal both the opening timestamp and the authoritative latest
-   position-update timestamp, then require its zero-state replay to match the
-   authoritative position. Multi-fill cohorts and later position updates remain pending
-   because final size/VWAP equality cannot prove omitted round trips are absent. Generic
-   and update-only position timestamps alone do not establish this boundary.
-   Binance USDⓈ-M futures can prove an update-only reset with a fresh, unsaturated
-   account-trade response for the exact update millisecond. The entire response must
-   belong to the queried symbol and millisecond. The coin-side must have one identified
-   additive execution that matches the singleton cached cohort, the selected fill
-   identity, and the current position's size and entry price when replayed from flat.
-   An explicit opening time, when present, must equal the same millisecond.
-   The fill-refresh owner may probe after the mandatory post-snapshot fetch completes.
-   It handles at most four unresolved coin-sides within a one-second request budget per pass,
-   rotating the order and spacing retries for an unchanged position by at least one minute.
-   The HSL owner publishes its canonical fill observation and readiness before probing. This proof leaves
-   cached history, PnL, coverage metadata and HSL history acquisition times untouched.
-   Transient probe failures leave the affected trailing side pending. Exchange backpressure
-   stops the optional batch, and its `Retry-After` delays further probes without reopening
-   canonical fill confirmation. A change to position facts while a probe is in flight
-   invalidates that proof even if a later observation repeats the initial position. Successful
-   use emits a warning and `fill.position_open_boundary_recovery_used` with
-   `recovery=position_update_fresh_single_fill` after every confirmation predicate clears.
-   Ordinary recorded after-state price comparison accepts at most one effective
-   executable price tick because exchanges may round or truncate a sub-tick reconstructed
-   VWAP. The effective tick is connector-aware, including Hyperliquid's decimal and
-   significant-digit price ladder. It is derived from both compared prices so the
-   narrower, lower-side interval governs discrepancies that cross a power-of-ten
-   boundary; the inclusive boundary admits only floating-point representation slack.
-   Each trailing derivation revalidates a previously confirmed side with the complete canonical
-   after-state or boundary replay predicate. A Binance update-time proof is held only while
-   its manager, position facts, and exact cached execution remain current. It can be reacquired
-   after restart and is never persisted. An ordinary plan binds the version of those proofs
-   it consumed and defers if the proofs change before admission. A changed replay cohort
-   cannot inherit confirmation from an unchanged fill ID, timestamp, or partial ledger signature.
-   Correction pending may recover from a genuinely repaired same-ID fill without inventing a new
-   position change or advancing an observation time. Candle acquisition completes before any
-   pending-confirmation mutation; derivation then consumes its current fill/position cohort without
-   yielding. An abandoned asynchronous read must not clear confirmation state.
-   Quantity and fill identity remain strict. The explicit position-opening replay retains
-   the ordinary half-tick comparison because it has no reconstructed VWAP rounding
-   evidence. Acceptance outside that comparison but within one full tick emits one
-   warning and `fill.position_price_tolerance_used` with bounded numeric discrepancy
-   context after confirmation clears; larger discrepancies remain pending.
+9. On first observing a held trailing side or a change to its size or entry price, request a
+   post-snapshot fill refresh. Its latest positive fill timestamp confirms the trailing anchor
+   when the reconstructed size matches within quantity tolerance. A price discrepancy over one
+   executable tick emits an accounting diagnostic. Rust prices orders from the exchange position.
+   After 15 seconds, use the latest of the first observation, exchange position timestamp and
+   available fill timestamp. Log the degraded anchor and retain it until a newer matching fill
+   advances it or the position changes. A restart with unconfirmed history starts a new window.
 10. A degraded synthetic PnL row inside the configured live risk lookback is not
     authoritative merely because cache metadata proves time coverage. Refetch bounded
     windows around each such row, preserving the pre-repair incremental checkpoint and

@@ -41,9 +41,7 @@ def preload_bot(reader):
         has_position=lambda side, symbol: True,
         is_trailing=lambda symbol, side: True,
         trailing_prices={"keep": {"max_since_open": 7.0}},
-        _trailing_pending_fill_confirmations={"keep": "pending"},
-        _trailing_pending_fill_min_generations={"keep": 3},
-        _trailing_pending_position_states={"keep": (2.0, 10.0)},
+        _trailing_anchors={"keep": "pending"},
     )
 
 
@@ -99,7 +97,7 @@ async def test_preload_cancellation_owns_and_observes_children(resists_once):
 
     reader = CandleReader(read)
     bot = preload_bot(reader)
-    before = deepcopy(bot._trailing_pending_fill_confirmations)
+    before = deepcopy(bot._trailing_anchors)
     task = asyncio.create_task(Passivbot._preload_trailing_candles(bot))
     await ready.wait()
     task.cancel()
@@ -107,5 +105,5 @@ async def test_preload_cancellation_owns_and_observes_children(resists_once):
         await asyncio.wait_for(task, 1.0)
     assert len(entered) == len(cancelled) == len(finished) == 2
     assert all(child.done() for child in children)
-    assert bot._trailing_pending_fill_confirmations == before
+    assert bot._trailing_anchors == before
     assert reader.active_budget is None
