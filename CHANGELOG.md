@@ -5,9 +5,9 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Certify fill-history `covered_start_ms` (promoting `history_scope` from `unknown` to `window` while preserving `all`) after clean open-ended `since_ms` refreshes in `Passivbot.update_pnls()`, respecting Bitget UTA retention/observation semantics, known-gap repair, and fail-closed error handling. Skip redundant full-window backfills during periodic HSL history refreshes once canonical fill-history coverage already proves the HSL horizon with no overlapping gaps, while still triggering window repair whenever coverage is unproven or gaps exist.
 - When trailing extrema are unavailable, place a passive take-profit close if the current threshold is positive. If required close inputs or a positive fallback threshold are unavailable, suppress new entries on the affected position side and preserve valid resting reduce-only closes up to the held size. Panic flattening retains priority.
 - Bound live trailing anchor confirmation to 15 seconds and keep trailing available across historical entry-price discrepancies and gaps in finalized candles.
-
 - Paginate a full Binance income or trade page from an omitted time range by re-reading the last seven days through now plus one hour with explicit bounds. A short omitted-range page still returns in one request. A saturated millisecond, a missing timestamp, or a row outside that window stays unproven and does not mark full history.
 - Remove the unused legacy interactive HTML plotting module and its `pyecharts` requirement from
   the full and development install profiles and the CLI dependency checks.

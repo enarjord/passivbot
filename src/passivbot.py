@@ -11127,9 +11127,13 @@ class Passivbot:
         *,
         source: str = "direct",
         since_ms: Optional[int] = None,
+        prove_hsl_window: bool = False,
+        fallback_since_ms: Optional[int] = None,
     ):
         """Fetch latest fills using FillEventsManager and update the cache."""
+        self._last_fill_refresh_retry_after_seconds = 0.0
         if self.stop_signal_received:
+            self._last_fill_refresh_block_reason = None
             return False
 
         if not hasattr(self, "_pnls_refresh_lock"):
@@ -11138,6 +11142,8 @@ class Passivbot:
             return await self._update_pnls_locked(
                 source=source,
                 since_ms=since_ms,
+                prove_hsl_window=prove_hsl_window,
+                fallback_since_ms=fallback_since_ms,
             )
 
     async def _update_pnls_locked(
@@ -11145,9 +11151,13 @@ class Passivbot:
         *,
         source: str = "direct",
         since_ms: Optional[int] = None,
+        prove_hsl_window: bool = False,
+        fallback_since_ms: Optional[int] = None,
     ):
         """Fetch latest fills while holding the fill-cache single-flight lock."""
+        self._last_fill_refresh_retry_after_seconds = 0.0
         if self.stop_signal_received:
+            self._last_fill_refresh_block_reason = None
             return False
         from live import position_fill_sync
 
@@ -11155,6 +11165,7 @@ class Passivbot:
             self._last_fill_refresh_block_reason = "position_fill_settling"
             return False
         self._last_fill_refresh_block_reason = None
+        self._last_fill_refresh_hsl_window_attempted = True
         fill_refresh_attempt_generation = (
             max(
                 int(getattr(self, "_trailing_fill_refresh_started_generation", 0) or 0),
@@ -11185,6 +11196,8 @@ class Passivbot:
         post_refresh_coverage_status: dict[str, Any] = {}
         lookback_config_value = None
         enriched_events: list[tuple[object, object]] = []
+        new_events: list[object] = []
+        seen_new_source_ids: set[str] = set()
         account_confirmation_requested = False
         refresh_work = None
 
@@ -11196,6 +11209,9 @@ class Passivbot:
             account_confirmation_requested = True
 
         def flush_enriched_events() -> list[tuple[object, object]]:
+            return []
+
+        def flush_new_fill_events() -> list[object]:
             return []
 
         async def refresh_evidence(operation, *, confirms_tail=True, **kwargs):
@@ -11365,6 +11381,43 @@ class Passivbot:
 
             flush_enriched_events = collect_enriched_events
 
+            def collect_new_fill_events() -> list[object]:
+                batch_new_events: list[object] = []
+                batch_mixed_source_confirmation = False
+                for ev in self._pnls_manager.get_events():
+                    src_ids = getattr(ev, "source_ids", None)
+                    if src_ids:
+                        src_ids = [str(x) for x in src_ids if x]
+                    else:
+                        src_ids = [ev.id] if getattr(ev, "id", None) else []
+                    if not src_ids:
+                        continue
+                    unseen_source_ids = [
+                        src_id
+                        for src_id in src_ids
+                        if src_id not in existing_source_ids
+                        and src_id not in seen_new_source_ids
+                    ]
+                    if not unseen_source_ids:
+                        continue
+                    has_known_source = any(
+                        src_id in existing_source_ids or src_id in seen_new_source_ids
+                        for src_id in src_ids
+                    )
+                    seen_new_source_ids.update(unseen_source_ids)
+                    if has_known_source:
+                        batch_mixed_source_confirmation = True
+                        continue
+                    batch_new_events.append(ev)
+                if batch_new_events:
+                    self._log_new_fill_events(batch_new_events)
+                    new_events.extend(batch_new_events)
+                if batch_new_events or batch_mixed_source_confirmation:
+                    request_account_confirmation()
+                return batch_new_events
+
+            flush_new_fill_events = collect_new_fill_events
+
             # Check whether the cache proves the configured fill-history
             # lookback before fill-dependent planning.
             events = self._pnls_manager.get_events()
@@ -11484,6 +11537,14 @@ class Passivbot:
                     if age_limit is not None and callable(mark_covered_start):
                         mark_covered_start(int(age_limit))
                 self._pnls_manager.set_history_scope("window")
+                if (
+                    prove_hsl_window
+                    and age_limit is not None
+                    and hsl_live.runtime.enabled(self)
+                    and hsl_live.runtime.history_start_ms(self, exchange_time_ms)
+                    < int(age_limit)
+                ):
+                    self._last_fill_refresh_hsl_window_attempted = False
             else:
                 # Incremental refresh
                 pending = dict(
@@ -11495,28 +11556,105 @@ class Passivbot:
                     if confirmation_refresh
                     else "incremental_recent"
                 )
-                if since_ms is not None:
+                overlap_minutes_key = (
+                    "fills_confirmation_overlap_minutes"
+                    if confirmation_refresh
+                    else "fills_recent_overlap_minutes"
+                )
+                overlap_minutes = float(
+                    get_optional_live_value(
+                        self.config,
+                        overlap_minutes_key,
+                        60.0 if confirmation_refresh else 10.0,
+                    )
+                )
+                overlap_minutes = max(0.0, overlap_minutes)
+                effective_since_ms = since_ms
+                if (
+                    effective_since_ms is None
+                    and prove_hsl_window
+                    and hsl_live.runtime.enabled(self)
+                ):
+                    hsl_start_ms = hsl_live.runtime.history_start_ms(
+                        self, exchange_time_ms
+                    )
+                    if not self._fill_history_coverage_status(
+                        start_ms=hsl_start_ms,
+                        end_ms=exchange_time_ms,
+                    ).get("ready", False):
+                        effective_since_ms = hsl_start_ms
+                if effective_since_ms is None and fallback_since_ms is not None:
+                    effective_since_ms = fallback_since_ms
+                if effective_since_ms is not None:
                     refresh_mode = "incremental_bounded"
-                    await refresh_evidence(
-                        self._pnls_manager.refresh,
-                        start_ms=max(0, int(since_ms)),
-                        end_ms=None,
+                    bounded_start_ms = max(0, int(effective_since_ms))
+                    refresh_for_lookback = getattr(
+                        self._pnls_manager, "refresh_for_lookback", None
                     )
-                else:
-                    overlap_minutes_key = (
-                        "fills_confirmation_overlap_minutes"
-                        if confirmation_refresh
-                        else "fills_recent_overlap_minutes"
+                    observation = (
+                        {"observed_at_ms": exchange_time_ms}
+                        if getattr(self._pnls_manager, "bitget_uta_history", False) is True
+                        else {}
                     )
-                    overlap_minutes = float(
-                        get_optional_live_value(
-                            self.config,
-                            overlap_minutes_key,
-                            60.0 if confirmation_refresh else 10.0,
+                    if bounded_start_ms > 0 and callable(refresh_for_lookback):
+                        lookback_kwargs = dict(observation)
+                        if isinstance(self._pnls_manager, FillEventsManager):
+                            lookback_kwargs["last_refresh_overlap_ms"] = int(
+                                overlap_minutes * 60 * 1000
+                            )
+                        fill_fetch_completed = bool(
+                            await refresh_evidence(
+                                refresh_for_lookback,
+                                start_ms=bounded_start_ms,
+                                **lookback_kwargs,
+                            )
                         )
-                    )
-                    overlap_minutes = max(0.0, overlap_minutes)
+                    else:
+                        await refresh_evidence(
+                            self._pnls_manager.refresh,
+                            start_ms=bounded_start_ms,
+                            end_ms=None,
+                            **observation,
+                        )
+                        fill_fetch_completed = True
+                        if bounded_start_ms > 0:
+                            cache = getattr(self._pnls_manager, "cache", None)
+                            mark_covered_start = getattr(cache, "mark_covered_start", None)
+                            if callable(mark_covered_start):
+                                mark_covered_start(bounded_start_ms)
+                    if bounded_start_ms > 0 and fill_fetch_completed:
+                        current_scope = str(
+                            self._pnls_manager.get_history_scope() or "unknown"
+                        ).lower()
+                        if current_scope == "unknown" and self._fill_history_coverage_status(
+                            start_ms=bounded_start_ms,
+                            end_ms=exchange_time_ms,
+                        ).get("ready", False):
+                            self._pnls_manager.set_history_scope("window")
+                else:
+                    has_refresh_checkpoint = False
                     if not coverage_required and before_events_count == 0:
+                        cache = getattr(self._pnls_manager, "cache", None)
+                        load_metadata = getattr(cache, "load_metadata", None)
+                        if callable(load_metadata):
+                            try:
+                                metadata = load_metadata()
+                                raw_last_refresh = (
+                                    metadata.get("last_refresh_ms", 0)
+                                    if isinstance(metadata, dict)
+                                    else 0
+                                )
+                                has_refresh_checkpoint = (
+                                    not isinstance(raw_last_refresh, bool)
+                                    and int(raw_last_refresh or 0) > 0
+                                )
+                            except (TypeError, ValueError, OverflowError):
+                                has_refresh_checkpoint = False
+                    if (
+                        not coverage_required
+                        and before_events_count == 0
+                        and not has_refresh_checkpoint
+                    ):
                         refresh_mode = "incremental_bounded"
                         bounded_start_ms = max(
                             0,
@@ -11527,18 +11665,23 @@ class Passivbot:
                             start_ms=bounded_start_ms,
                             end_ms=None,
                         )
-                        cache = getattr(self._pnls_manager, "cache", None)
-                        mark_covered_start = getattr(cache, "mark_covered_start", None)
-                        if callable(mark_covered_start):
-                            mark_covered_start(bounded_start_ms)
-                        self._pnls_manager.set_history_scope("window")
+                        current_scope = str(
+                            self._pnls_manager.get_history_scope() or "unknown"
+                        ).lower()
+                        if current_scope != "all":
+                            cache = getattr(self._pnls_manager, "cache", None)
+                            mark_covered_start = getattr(cache, "mark_covered_start", None)
+                            if callable(mark_covered_start):
+                                mark_covered_start(bounded_start_ms)
+                            if current_scope == "unknown":
+                                self._pnls_manager.set_history_scope("window")
                     else:
                         await refresh_evidence(
                             self._pnls_manager.refresh_latest,
                             overlap=20,
                             last_refresh_overlap_ms=int(overlap_minutes * 60 * 1000),
                         )
-                fill_fetch_completed = True
+                    fill_fetch_completed = True
             if degraded_repair_attempted:
                 refresh_mode = f"{refresh_mode}_with_degraded_pnl_repair"
 
@@ -11570,38 +11713,7 @@ class Passivbot:
             # when an enabled live risk feature consumes realized PnL.
             if fill_fetch_completed:
                 self._trailing_fill_fetch_generation = fill_refresh_attempt_generation
-            new_events = []
-            seen_new_source_ids: set[str] = set()
-            mixed_source_confirmation_required = False
-            for ev in all_events:
-                src_ids = getattr(ev, "source_ids", None)
-                if src_ids:
-                    src_ids = [str(x) for x in src_ids if x]
-                else:
-                    src_ids = [ev.id] if getattr(ev, "id", None) else []
-                if not src_ids:
-                    continue
-                unseen_source_ids = [
-                    src_id
-                    for src_id in src_ids
-                    if src_id not in existing_source_ids
-                    and src_id not in seen_new_source_ids
-                ]
-                if not unseen_source_ids:
-                    continue
-                has_known_source = any(
-                    src_id in existing_source_ids or src_id in seen_new_source_ids
-                    for src_id in src_ids
-                )
-                seen_new_source_ids.update(unseen_source_ids)
-                if has_known_source:
-                    mixed_source_confirmation_required = True
-                    continue
-                new_events.append(ev)
-            if new_events:
-                self._log_new_fill_events(new_events)
-            if new_events or mixed_source_confirmation_required:
-                request_account_confirmation()
+            flush_new_fill_events()
             # Certify only an ordered post-position tail with no new or
             # structurally corrected fills awaiting account confirmation.
             if fill_fetch_completed and not account_confirmation_requested:
@@ -11761,15 +11873,23 @@ class Passivbot:
             return fills_ready
 
         except position_fill_sync.FetchSkipped:
+            flush_enriched_events()
+            flush_new_fill_events()
             self._last_fill_refresh_block_reason = "fill_refresh_skipped"
             return False
 
         except position_fill_sync.Settling:
+            flush_enriched_events()
+            flush_new_fill_events()
             self._last_fill_refresh_block_reason = "position_fill_settling"
             return False
 
         except RateLimitExceeded as e:
+            self._last_fill_refresh_retry_after_seconds = max(
+                0.0, float(getattr(e, "retry_after_seconds", 0.0) or 0.0)
+            )
             flush_enriched_events()
+            flush_new_fill_events()
             if self._shutdown_requested():
                 logging.debug(
                     "[shutdown] fill refresh stopped during rate-limit handling"
@@ -11799,6 +11919,7 @@ class Passivbot:
             return False
         except Exception as e:
             flush_enriched_events()
+            flush_new_fill_events()
             if self._shutdown_requested():
                 logging.debug(
                     "[shutdown] fill refresh stopped during in-flight request | error_type=%s",

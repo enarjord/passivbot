@@ -729,7 +729,9 @@ def _install_runtime_overrides(bot, scenario: dict) -> None:
         if callable(update_pnls):
             original_update_pnls = update_pnls
 
-            async def update_fake_pnls(self, *, source="direct", since_ms=None):
+            async def update_fake_pnls(
+                self, *, source="direct", since_ms=None, prove_hsl_window=False
+            ):
                 started_bar = int(fake_client.now_ms)
                 previous = getattr(self, "_hsl_fill_observation", None)
                 sync = position_fill_sync.state(self)
@@ -749,7 +751,10 @@ def _install_runtime_overrides(bot, scenario: dict) -> None:
                 # replay any date. Fetch the finite fake tape explicitly so a
                 # wall-clock overlap cannot skip scenario closing fills.
                 ready = await original_update_pnls(
-                    source=source, since_ms=0 if since_ms is None else since_ms
+                    source=source,
+                    since_ms=since_ms,
+                    prove_hsl_window=prove_hsl_window,
+                    fallback_since_ms=0 if since_ms is None else None,
                 )
                 receipt = getattr(self, "_hsl_fill_observation", None)
                 if receipt is not None and receipt is not previous:
