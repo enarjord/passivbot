@@ -726,11 +726,9 @@ def test_live_missing_close_trailing_still_emits_wel_reducer():
     assert any(
         order["order_type"] == "close_auto_reduce_wel_long" for order in out["orders"]
     )
-    assert not any(
-        order["pside"] == "long"
-        and order["order_type"] in {"close_grid_long", "close_trailing_long"}
-        for order in out["orders"]
-    )
+    grid, = [o for o in out["orders"] if o["order_type"] == "close_grid_long"]
+    assert grid["price"] == 101.0 and grid["execution_type"] == "limit"
+    assert not any(o["order_type"] == "close_trailing_long" for o in out["orders"])
 
 
 def test_trailing_unavailable_is_inert_when_strategy_does_not_consume_it():
@@ -5537,3 +5535,41 @@ def test_reconciler_positive_retracement_slope_enables_zero_base_leg(leg):
     *_, entry_staging, close_trailing, _policy = reconciler._submitted_rust_input_context(inp, {0})
     assert entry_staging[(0, "long")] == ("dynamic" if leg == "entry" else "grid")
     assert close_trailing[(0, "long")] == ("dynamic" if leg == "close" else "grid")
+
+
+@pytest.mark.parametrize("threshold", [0.0, 0.02])
+def test_close_availability_reaches_live_reconciler(threshold):
+    import passivbot_rust as pbr
+
+    symbol = make_symbol(
+        0, bid=105.0, ask=105.0, long_pos_size=1.0, long_pos_price=100.0,
+        long_strategy=adaptive_strategy_params(close={
+            "threshold_base": threshold, "retracement_base": 0.01,
+        }),
+    )
+    symbol["long"]["trailing_available"] = False
+    inp = make_input(balance=1000.0, symbols=[symbol])
+    inp["global"]["market_orders_allowed"] = True
+    symbols = {0: "BTC/USDT:USDT"}
+    out = compute(pbr, inp)
+    orders = reconciler.validate_rust_orchestrator_output(out, symbols, inp)
+    affected = reconciler.close_unavailable_pairs_from_rust_output(out, symbols)
+    if threshold:
+        assert not affected
+        close, = [order for order in orders if order["order_type"] == "close_grid_long"]
+        assert (close["price"], close["execution_type"]) == (105.0, "limit")
+    else:
+        assert affected == {(symbols[0], "long")}
+        assert not any(order["pside"] == "long" for order in orders)
+
+
+def test_missing_availability_cannot_cancel_held_side_closes():
+    import passivbot_rust as pbr
+
+    symbol = make_symbol(0, bid=100.0, ask=100.0, long_pos_size=1.0, long_pos_price=100.0)
+    symbol["long"]["trailing_available"] = False
+    inp = make_input(balance=1000.0, symbols=[symbol])
+    out = compute(pbr, inp)
+    out["diagnostics"].pop("close_availability")
+    with pytest.raises(FatalBotException, match="missing held-side close_availability"):
+        reconciler.validate_rust_orchestrator_output(out, {0: "BTC/USDT:USDT"}, inp)

@@ -75,6 +75,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `order.churn_admission`
 - `order.churn_evidence`
 - `order.close_replacement_timing`
+- `order.resting_close_preserved`
 - `order_wave.completed`
 - `order_wave.started`
 - `planning.defer_summary`
@@ -97,6 +98,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `snapshot.built`
 - `state.refresh_progress`
 - `state.refresh_timing`
+- `strategy.close_availability`
 - `trailing.status`
 - `unstuck.selection`
 - `unstuck.status`

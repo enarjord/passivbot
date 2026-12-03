@@ -165,7 +165,10 @@ CPU backtests may explicitly mark only known, incomplete RMS Forager replay wind
 as described in `features/strategy_runtime.md`; this does not relax other backtest inputs.
 Missing ordinary strategy input produces no ideal orders for the entry or close branch that
 consumes it, so normal Rust-authoritative reconciliation removes any now-stale resting orders from
-that branch. The other strategy branch, independent Rust risk reducers, and panic actions continue
+that branch. A held side's unavailable close branch is the exception: Rust first tries a degraded
+threshold-only close, otherwise reports `close_unavailable`, suppresses that side's entries, and
+reconciliation preserves its valid resting reduce-only closes (see `features/strategy_runtime.md`).
+The other strategy branch, independent Rust risk reducers, and panic actions continue
 when their own inputs are complete. Malformed or non-finite producer output is never covered by
 this degradation and remains fatal. Here, producer output means the Rust ideal-order/result
 envelope. A documented live input-reader availability sentinel must be classified before its

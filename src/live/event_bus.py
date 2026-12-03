@@ -251,6 +251,8 @@ class EventTypes:
     HSL_RED_FINALIZED_WITHOUT_ORDER = "hsl.red_finalized_without_order"
     HSL_COOLDOWN_STARTED = "hsl.cooldown_started"
     HSL_COOLDOWN_ENDED = "hsl.cooldown_ended"
+    CLOSE_AVAILABILITY = "strategy.close_availability"
+    RESTING_CLOSE_PRESERVED = "order.resting_close_preserved"
     TRAILING_STATUS = "trailing.status"
     UNSTUCK_STATUS = "unstuck.status"
     UNSTUCK_SELECTION = "unstuck.selection"
@@ -603,6 +605,8 @@ PHASE1_EVENT_TYPES = {
     EventTypes.HSL_RED_FINALIZED_WITHOUT_ORDER,
     EventTypes.HSL_COOLDOWN_STARTED,
     EventTypes.HSL_COOLDOWN_ENDED,
+    EventTypes.CLOSE_AVAILABILITY,
+    EventTypes.RESTING_CLOSE_PRESERVED,
     EventTypes.TRAILING_STATUS,
     EventTypes.UNSTUCK_STATUS,
     EventTypes.UNSTUCK_SELECTION,
@@ -1439,6 +1443,8 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.HSL_RED_FINALIZED_WITHOUT_ORDER: EventRoute(console=False, text=False),
     EventTypes.HSL_COOLDOWN_STARTED: EventRoute(console=False, text=False),
     EventTypes.HSL_COOLDOWN_ENDED: EventRoute(console=False, text=False),
+    EventTypes.CLOSE_AVAILABILITY: EventRoute(console=True, text=True),
+    EventTypes.RESTING_CLOSE_PRESERVED: EventRoute(console=True, text=True),
     EventTypes.TRAILING_STATUS: EventRoute(console=True, text=True),
     EventTypes.UNSTUCK_STATUS: EventRoute(console=True, text=True),
     EventTypes.UNSTUCK_SELECTION: EventRoute(console=True, text=True),
@@ -3503,6 +3509,20 @@ def format_hsl_status_console(data: Mapping) -> str:
 
 
 def format_console_event(event: LiveEvent) -> str:
+    if event.event_type == EventTypes.CLOSE_AVAILABILITY:
+        prefix = f"[risk] {event.symbol} {event.pside}"
+        if event.data.get("degraded_threshold_only"):
+            return f"{prefix} trailing unavailable; using passive threshold-only close"
+        if event.data.get("status") == "close_unavailable":
+            suffix = "; suppressing entries" if event.data.get("entries_suppressed") else ""
+            return f"{prefix} close inputs unavailable{suffix}"
+        return f"{prefix} degraded close handling ended"
+    if event.event_type == EventTypes.RESTING_CLOSE_PRESERVED:
+        return (
+            f"[order] {event.symbol} {event.pside} close unavailable; preserving "
+            f"{event.data.get('order_count')} resting closes totaling "
+            f"{event.data.get('remaining_qty')} of position {event.data.get('position_qty')}"
+        )
     if event.event_type == EventTypes.UNSTUCK_STATUS:
         sides = event.data.get("sides", {})
         if isinstance(sides, Mapping) and any(

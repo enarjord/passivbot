@@ -139,6 +139,28 @@ async def test_preload_does_not_clear_confirmation_before_corrected_after_state(
     assert bot.trailing_prices[symbol]["long"] == _trailing_default()
     assert exchange.calls == control_exchange.calls == []
 
+    # A rejected reset leaves the ordinary close on its passive floor even if
+    # the previous extrema would have triggered a trailing order.
+    import passivbot
+    import passivbot_rust as pbr
+    from test_orchestrator_json_api import adaptive_strategy_params, compute, make_input, make_symbol
+
+    native_symbol = make_symbol(
+        0, bid=100.0, ask=100.0, long_pos_size=1.5, long_pos_price=101.0,
+        long_strategy=adaptive_strategy_params(close={"retracement_base": 0.01}),
+    )
+    native_symbol["long"].update(trailing=control.trailing_prices[symbol]["long"], trailing_available=True)
+    payload = make_input(balance=1000.0, symbols=[native_symbol])
+    assert any(o["order_type"] == "close_trailing_long" for o in compute(pbr, payload)["orders"])
+    trailing, available = passivbot._orchestrator_trailing_input(bot, symbol, "long")
+    assert not available
+    native_symbol["long"].update(trailing=trailing, trailing_available=available)
+    orders = compute(pbr, payload)["orders"]
+    assert not any(o["order_type"] == "close_trailing_long" for o in orders)
+    close, = [o for o in orders if o["order_type"] == "close_grid_long"]
+    assert close["price"] >= 101.0 * 1.01 and close["execution_type"] == "limit"
+
+
 
 @pytest.mark.asyncio
 async def test_final_cache_only_gap_rebuilds_extrema_from_remaining_rows(tmp_path, monkeypatch):
