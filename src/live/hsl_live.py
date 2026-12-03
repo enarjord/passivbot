@@ -1384,6 +1384,36 @@ class Owner:
         if task.done():
             task.result()
 
+    def _history_window_coverage_ready(self, start_ms: int, end_ms: int) -> bool:
+        bot = self.bot
+        status_fn = getattr(bot, "_fill_history_coverage_status", None)
+        if callable(status_fn):
+            status = status_fn(start_ms=start_ms, end_ms=end_ms)
+            return bool(isinstance(status, dict) and status.get("ready", False))
+        manager = getattr(bot, "_pnls_manager", None)
+        get_coverage_status = getattr(manager, "get_coverage_status", None)
+        if not callable(get_coverage_status):
+            return False
+        status = get_coverage_status(start_ms=start_ms, end_ms=end_ms)
+        return bool(isinstance(status, dict) and status.get("ready", False))
+
+    def _history_window_repair_start_ms(self, now):
+        if not runtime.enabled(self.bot) or now < getattr(
+            self, "_next_history_window", 0.0
+        ):
+            return None
+        end = int(self.bot.get_exchange_time())
+        start_ms = runtime.history_start_ms(self.bot, end)
+        if self._history_window_coverage_ready(start_ms, end):
+            return None
+        return start_ms
+
+    def _strict_fill_coverage_ready(self) -> bool:
+        ready_fn = getattr(self.bot, "_fill_history_coverage_ready", None)
+        if not callable(ready_fn):
+            return True
+        return bool(ready_fn())
+
     def schedule_history(self):
         import asyncio
 
@@ -1397,19 +1427,28 @@ class Owner:
         # Ordinary fill consumers keep their own readiness gates. This task only
         # refreshes their canonical manager; it does not stamp synthetic readiness.
         now = self._schedule_clock()
+        if now < getattr(self, "_history_retry_after", 0.0):
+            return
+        if now < getattr(self, "_strict_lookback_retry_at", 0.0):
+            if not self._strict_fill_coverage_ready():
+                return
+            self._strict_lookback_retry_at = 0.0
         kwargs = {}
         if runtime.enabled(self.bot) and now >= getattr(
             self, "_next_history_window", 0.0
         ):
-            end = int(self.bot.get_exchange_time())
-            kwargs["since_ms"] = runtime.history_start_ms(self.bot, end)
+            if self._history_window_repair_start_ms(now) is not None:
+                kwargs["prove_hsl_window"] = True
+            else:
+                self._history_window_retry_failures = 0
+                self._strict_lookback_retry_at = 0.0
             self._next_history_window = now + 900.0
         self._fill_task = asyncio.create_task(self._refresh_history(kwargs))
 
     def _schedule_periodic_history(self, now):
         if now >= self._next_history:
             self.schedule_history()
-            self._next_history = now + 5.0
+            self._next_history = max(getattr(self, "_next_history", 0.0), now + 5.0)
 
     def _can_delay_periodic_history(self, now):
         bot = self.bot
@@ -1417,7 +1456,7 @@ class Owner:
         if (
             # Keep bootstrap and history-window repair eager.
             getattr(bot, "_hsl_fill_observation", None) is None
-            or now >= getattr(self, "_next_history_window", 0.0)
+            or self._history_window_repair_start_ms(now) is not None
             or (task is not None and not task.done())
         ):
             return False
@@ -1437,24 +1476,100 @@ class Owner:
         # Give the actual millisecond clock a chance to separate the account
         # read from the tail read. A tied observation stays explicitly uncertain.
         await asyncio.sleep(0.001)
+        retry_after = 0.0
+        attempted_exc = False
+        self.bot._last_fill_refresh_retry_after_seconds = 0.0
+        self.bot._last_fill_refresh_block_reason = None
+        self.bot._last_fill_refresh_hsl_window_attempted = True
         try:
             ready = await self.bot.update_pnls(source="hsl", **kwargs)
+            retry_after = max(
+                0.0,
+                float(getattr(self.bot, "_last_fill_refresh_retry_after_seconds", 0.0) or 0.0),
+            )
         except (
             NetworkError,
             OSError,
             AuthoritativeSurfaceUnavailable,
             FillEventDataError,
         ) as exc:
+            attempted_exc = True
+            retry_after = max(0.0, float(getattr(exc, "retry_after_seconds", 0.0) or 0.0))
             logging.warning(
                 "[risk] hsl history repair unavailable | error_type=%s",
                 type(exc).__name__,
             )
             ready = False
+        clock_now = self._schedule_clock()
+        if retry_after > 0.0:
+            retry_until = clock_now + retry_after
+            self._history_retry_after = max(
+                getattr(self, "_history_retry_after", 0.0), retry_until
+            )
+            self._next_history = max(getattr(self, "_next_history", 0.0), retry_until)
         if not ready:
             # A failed/incomplete refresh cannot leave an older tape certified
             # for ordinary fill consumers. The canonical successful refresh owns
             # renewal; account-only and protective actions do not require fills.
             self.bot._request_authoritative_confirmation({"fills"})
+        if kwargs.get("prove_hsl_window"):
+            if runtime.enabled(self.bot):
+                end = int(self.bot.get_exchange_time())
+                window_ready = self._history_window_coverage_ready(
+                    runtime.history_start_ms(self.bot, end), end
+                )
+            else:
+                window_ready = True
+            if window_ready:
+                self._history_window_retry_failures = 0
+                self._strict_lookback_retry_at = 0.0
+            else:
+                io_retry_at = float(
+                    getattr(getattr(self, "_current_io_retry", None), "retry_at", 0.0) or 0.0
+                )
+                block_reason = getattr(self.bot, "_last_fill_refresh_block_reason", None)
+                local_skip = (
+                    not ready
+                    and not attempted_exc
+                    and retry_after <= 0.0
+                    and block_reason in {"position_fill_settling", "fill_refresh_skipped"}
+                )
+                strict_bootstrap_only = (
+                    ready
+                    and not attempted_exc
+                    and retry_after <= 0.0
+                    and not getattr(
+                        self.bot, "_last_fill_refresh_hsl_window_attempted", True
+                    )
+                )
+                if local_skip or strict_bootstrap_only:
+                    if strict_bootstrap_only:
+                        self._strict_lookback_retry_at = 0.0
+                    self._next_history_window = max(
+                        clock_now,
+                        float(getattr(self, "_history_retry_after", 0.0) or 0.0),
+                        io_retry_at,
+                    )
+                else:
+                    failures = int(getattr(self, "_history_window_retry_failures", 0)) + 1
+                    self._history_window_retry_failures = failures
+                    backoff = min(900.0, 60.0 * (2 ** min(failures - 1, 4)))
+                    if retry_after > 0.0 or clock_now < io_retry_at:
+                        self._next_history_window = max(
+                            getattr(self, "_next_history_window", 0.0),
+                            clock_now + backoff,
+                            clock_now + retry_after,
+                            io_retry_at,
+                        )
+                    else:
+                        self._next_history_window = clock_now + backoff
+                    if not self._strict_fill_coverage_ready():
+                        self._strict_lookback_retry_at = max(
+                            getattr(self, "_strict_lookback_retry_at", 0.0),
+                            self._next_history_window,
+                        )
+                    else:
+                        self._strict_lookback_retry_at = 0.0
         return ready
 
     def schedule_sources(self):
