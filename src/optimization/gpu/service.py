@@ -8,6 +8,7 @@ from dataclasses import replace
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 from optimization.progress import duration, log_tokens, publish_progress
@@ -570,6 +571,11 @@ def _gpu_proxy_execution_checkpoint_contract(
             for side, params in sorted((base_params or {}).items())
         },
     }
+    from config.entry_cooldown import ADVERSE_RMS_WARMUP_FLOOR_KEY
+
+    contract["backtest"][ADVERSE_RMS_WARMUP_FLOOR_KEY] = _adverse_rms_floor_active(
+        backtest_params
+    )
     if backtest_params.get("equity_hard_stop_loss", {}).get("engine") == "hsl":
         contract["backtest"]["equity_hard_stop_loss"] = copy.deepcopy(
             backtest_params["equity_hard_stop_loss"]
@@ -640,6 +646,375 @@ def _candle_interval_minutes(backtest_params: dict) -> int:
             "integer >= 1"
         )
     return int(interval)
+
+
+# Rust strategy fields read by its automatic warmup, keyed by GPU candidate name.
+_AUTOMATIC_WARMUP_STRATEGY_KEYS = {
+    "trailing_martingale": (
+        "entry_ema_span_0_minutes",
+        "entry_ema_span_1_minutes",
+        "log_range_ema_span_1h_candles",
+    ),
+    "ema_anchor": (
+        "ema_span_0_minutes",
+        "ema_span_1_minutes",
+        "offset_log_range_ema_span_1h_candles",
+    ),
+}
+_AUTOMATIC_WARMUP_BOT_SPAN_KEYS = (
+    "forager_volume_ema_span_minutes",
+    "forager_log_range_ema_span_minutes",
+)
+_AUTOMATIC_WARMUP_UNSTUCK_GATE_KEYS = (
+    "unstuck_enabled",
+    "unstuck_ema_gating_enabled",
+    "unstuck_loss_allowance_fraction",
+    "unstuck_exposure_trigger_ratio",
+    "total_wallet_exposure_limit_ratio",
+    "n_positions",
+)
+
+
+def _rust_n_positions_positive(value) -> bool:
+    """Match `f64::round() as usize > 0`: half rounds away from zero; NaN and negatives saturate to 0."""
+    return float(value) >= 0.5
+
+
+_USIZE_MAX = (1 << 64) - 1
+
+
+def _saturating_usize_ceil(max_span_minutes: float) -> int:
+    """Match Rust `f64::ceil() as usize` for a finite span aggregate.
+
+    Non-positive values saturate to 0. Values above `usize::MAX` saturate to it.
+    """
+    if not math.isfinite(max_span_minutes) or max_span_minutes <= 0.0:
+        return 0
+    return min(math.ceil(max_span_minutes), _USIZE_MAX)
+
+
+def _price_ema_spans_minutes(strategy: dict, strategy_kind: str) -> tuple[float, float]:
+    if strategy_kind == "trailing_martingale":
+        entry = strategy.get("entry", {})
+        return (
+            float(entry.get("ema_span_0_minutes", 0.0)),
+            float(entry.get("ema_span_1_minutes", 0.0)),
+        )
+    return (
+        float(strategy.get("ema_span_0_minutes", 0.0)),
+        float(strategy.get("ema_span_1_minutes", 0.0)),
+    )
+
+
+def _unstuck_spans_match_price_spans(bot_params_list, strategy_params_list, strategy_kind: str) -> bool:
+    """True when every coin and side already stores unstuck spans equal to its price spans."""
+    try:
+        for bot_pair, strategy_pair in zip(bot_params_list, strategy_params_list, strict=True):
+            for side in ("long", "short"):
+                price = _price_ema_spans_minutes(strategy_pair[side], strategy_kind)
+                bot = bot_pair[side]
+                unstuck = (
+                    float(bot["unstuck_ema_span_0_minutes"]),
+                    float(bot["unstuck_ema_span_1_minutes"]),
+                )
+                if unstuck != price:
+                    return False
+    except KeyError:
+        return False
+    return True
+
+
+def _rust_automatic_warmup_bars(
+    bot_params_list, strategy_params_list, *, strategy_kind: str, unstuck: str = "gated",
+) -> int:
+    """Mirror Rust's `calc_warmup_bars` for the `global_warmup_bars == 0` sentinel.
+
+    Spans are minutes and Rust uses them as bars without candle-interval scaling.
+    `unstuck` selects Rust's gating ("gated") or bounds it ("always"/"never").
+    """
+    if unstuck not in {"gated", "always", "never"}:
+        raise ValueError(f"unknown automatic warmup unstuck mode: {unstuck!r}")
+    if strategy_kind not in _AUTOMATIC_WARMUP_STRATEGY_KEYS:
+        raise ValueError(f"unsupported automatic warmup strategy: {strategy_kind!r}")
+    max_span_minutes = 0.0
+    for bot_pair, strategy_pair in zip(bot_params_list, strategy_params_list, strict=True):
+        for side in ("long", "short"):
+            bot = bot_pair[side]
+            strategy = strategy_pair[side]
+            if strategy_kind == "trailing_martingale":
+                entry = strategy.get("entry", {})
+                spans = [
+                    float(entry.get("ema_span_0_minutes", 0.0)),
+                    float(entry.get("ema_span_1_minutes", 0.0)),
+                    float(strategy.get("log_range_ema_span_1h_candles", 0.0)) * 60.0,
+                ]
+            else:
+                spans = [
+                    float(strategy.get("ema_span_0_minutes", 0.0)),
+                    float(strategy.get("ema_span_1_minutes", 0.0)),
+                    float(strategy.get("offset_log_range_ema_span_1h_candles", 0.0)) * 60.0,
+                ]
+            spans.extend(float(bot[key]) for key in _AUTOMATIC_WARMUP_BOT_SPAN_KEYS)
+            unstuck_gated = (
+                bool(bot.get("unstuck_enabled", True))
+                and bool(bot.get("unstuck_ema_gating_enabled", True))
+                and float(bot["unstuck_loss_allowance_fraction"]) > 0.0
+                and float(bot["unstuck_exposure_trigger_ratio"]) > 0.0
+                and float(bot["total_wallet_exposure_limit_ratio"]) > 0.0
+                and _rust_n_positions_positive(bot["n_positions"])
+            )
+            if unstuck == "always" or (unstuck == "gated" and unstuck_gated):
+                spans.extend(float(bot[key]) for key in UNSTUCK_EMA_PARAM_KEYS)
+            for span in spans:
+                if np.isfinite(span):
+                    max_span_minutes = max(max_span_minutes, span)
+    return _saturating_usize_ceil(max_span_minutes)
+
+
+def _resolve_proxy_warmup_bars(
+    backtest_params: dict,
+    *,
+    bot_params_list,
+    strategy_params_list,
+    strategy_kind: str,
+    base_parameters: dict,
+    couple_unstuck_emas: bool,
+) -> tuple[int, dict[str, float]]:
+    """Return the dataset warmup bars and the candidate values it depends on.
+
+    A positive `global_warmup_bars` is used as given. Zero is Rust's automatic
+    sentinel, whose value depends on candidate spans; GPU replay shares one value
+    per dataset, so every candidate must keep the base value of each input.
+    """
+    if "global_warmup_bars" not in backtest_params:
+        raise ValueError("GPU shared-account replay requires backtest global_warmup_bars")
+    raw = backtest_params["global_warmup_bars"]
+    if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, np.integer)) or raw < 0:
+        raise ValueError(
+            "GPU shared-account replay requires global_warmup_bars to be an integer >= 0; "
+            f"got {raw!r}"
+        )
+    if raw > 0:
+        return int(raw), {}
+    try:
+        return _resolve_automatic_proxy_warmup_bars(
+            bot_params_list=bot_params_list, strategy_params_list=strategy_params_list,
+            strategy_kind=strategy_kind, base_parameters=base_parameters,
+            couple_unstuck_emas=couple_unstuck_emas,
+        )
+    except KeyError as exc:
+        raise ValueError(
+            f"GPU automatic warmup (global_warmup_bars=0) is missing input {exc}"
+        ) from exc
+
+
+def _resolve_automatic_proxy_warmup_bars(
+    *, bot_params_list, strategy_params_list, strategy_kind, base_parameters, couple_unstuck_emas,
+):
+    inputs = dict(bot_params_list=bot_params_list, strategy_params_list=strategy_params_list,
+                  strategy_kind=strategy_kind)
+    keys = list(_AUTOMATIC_WARMUP_STRATEGY_KEYS[strategy_kind] + _AUTOMATIC_WARMUP_BOT_SPAN_KEYS)
+    # The optimizer flag is not proof that this payload's unstuck spans were rewritten.
+    # Skip them only when every coin and side already stores the price spans.
+    if couple_unstuck_emas and _unstuck_spans_match_price_spans(
+        bot_params_list, strategy_params_list, strategy_kind,
+    ):
+        warmup_bars = _rust_automatic_warmup_bars(**inputs, unstuck="never")
+    else:
+        warmup_bars = _rust_automatic_warmup_bars(**inputs, unstuck="gated")
+        keys.extend(UNSTUCK_EMA_PARAM_KEYS)
+        if (_rust_automatic_warmup_bars(**inputs, unstuck="always")
+                != _rust_automatic_warmup_bars(**inputs, unstuck="never")):
+            keys.extend(_AUTOMATIC_WARMUP_UNSTUCK_GATE_KEYS)
+    pinned = {}
+    for side in ("long", "short"):
+        for key in keys:
+            name = f"{side}_{key}"
+            if name not in base_parameters:
+                raise ValueError(
+                    f"GPU automatic warmup cannot verify candidate input {name}; "
+                    "set a positive backtest global_warmup_bars or use a CPU backend"
+                )
+            pinned[name] = float(base_parameters[name])
+    return max(1, warmup_bars), pinned
+
+
+def _require_candidate_warmup_inputs(candidates, pinned: dict[str, float]) -> None:
+    """Fail closed if a candidate would change Rust's automatic warmup."""
+    for candidate in candidates:
+        for name, expected in pinned.items():
+            if name not in candidate:
+                continue
+            try:
+                actual = float(candidate[name])
+            except (TypeError, ValueError):
+                actual = float("nan")
+            if actual != expected:
+                raise ValueError(
+                    "GPU replay uses one automatic warmup (global_warmup_bars=0) per dataset, "
+                    f"but candidate {name}={candidate[name]!r} differs from {expected!r}; "
+                    "fix the warmup inputs, set a positive global_warmup_bars or use a CPU backend"
+                )
+
+
+def _candidate_warmup_float(candidate: dict, name: str) -> float:
+    try:
+        return float(candidate[name])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"GPU automatic warmup cannot read candidate {name}={candidate[name]!r}"
+        ) from exc
+
+
+def _cooldown_override_pins(patch, side: str) -> dict[str, bool]:
+    cooldown = {}
+    if isinstance(patch, dict):
+        cooldown = ((patch.get("bot") or {}).get(side) or {}).get("entry_cooldown") or {}
+    if not isinstance(cooldown, dict):
+        cooldown = {}
+    weights = cooldown.get("weights_minutes") or {}
+    if not isinstance(weights, dict):
+        weights = {}
+    return {
+        "adverse": "adverse_directionality" in weights,
+        "min": "min_duration_minutes" in cooldown,
+        "max": "max_duration_minutes" in cooldown,
+        "base": "base_duration_minutes" in cooldown,
+    }
+
+
+def _adverse_rms_floor_active(backtest_params) -> bool:
+    """True when this dataset's 1-bar warmup is the zero-budget adverse-RMS floor.
+
+    A positive activation budget that resolves to one bar, and an explicit
+    `global_warmup_bars=1` without the builder's provenance key, stay fixed
+    warmups. Rust ignores the key; only its boolean True value counts.
+    """
+    from config.entry_cooldown import ADVERSE_RMS_WARMUP_FLOOR_KEY
+
+    if backtest_params.get(ADVERSE_RMS_WARMUP_FLOOR_KEY) is not True:
+        return False
+    raw = backtest_params.get("global_warmup_bars")
+    if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, np.integer)):
+        return False
+    return int(raw) == 1
+
+
+def _adverse_rms_warmup_facts(bot_params_list, override_contracts) -> tuple[dict, ...]:
+    """Per-coin side inputs for the Python adverse-RMS warmup sentinel flip."""
+    facts = []
+    for coin, pair in enumerate(bot_params_list):
+        for side in ("long", "short"):
+            bot = pair[side]
+            overrides = (override_contracts.get(side) or {}).get("exact_overrides") or []
+            patch = overrides[coin] if coin < len(overrides) else {}
+            weights = bot.get("entry_cooldown_weights_minutes") or {}
+            if not isinstance(weights, dict):
+                weights = {}
+            facts.append({
+                "side": side,
+                "entry_eligible": bot["entry_eligible"],
+                "n_positions": bot["n_positions"],
+                "total_wallet_exposure_limit_ratio": bot["total_wallet_exposure_limit_ratio"],
+                "base_duration": bot.get("risk_entry_cooldown_minutes", 0.0),
+                "min_duration": bot.get("entry_cooldown_min_duration_minutes", 0.0),
+                "max_duration": bot.get("entry_cooldown_max_duration_minutes"),
+                "adverse_weight": weights.get("adverse_directionality", 0.0),
+                "pins": _cooldown_override_pins(patch, side),
+            })
+    return tuple(facts)
+
+
+_ADVERSE_WARMUP_CANDIDATE_FIELDS = (
+    ("entry_cooldown_adverse_weight", "adverse_weight", "adverse"),
+    ("entry_cooldown_min_duration_minutes", "min_duration", "min"),
+    ("entry_cooldown_max_duration_minutes", "max_duration", "max"),
+    ("entry_cooldown_minutes", "base_duration", "base"),
+    ("n_positions", "n_positions", ""),
+    ("total_wallet_exposure_limit_ratio", "total_wallet_exposure_limit_ratio", ""),
+)
+
+
+def _effective_adverse_rms_params(fact, candidate) -> dict:
+    """Apply one candidate to a coin/side, leaving coin-pinned cooldown fields."""
+    side = fact["side"]
+    values = {
+        "adverse_weight": fact["adverse_weight"],
+        "min_duration": fact["min_duration"],
+        "max_duration": fact["max_duration"],
+        "base_duration": fact["base_duration"],
+        "n_positions": fact["n_positions"],
+        "total_wallet_exposure_limit_ratio": fact["total_wallet_exposure_limit_ratio"],
+    }
+    for key, field, pin in _ADVERSE_WARMUP_CANDIDATE_FIELDS:
+        name = f"{side}_{key}"
+        if name not in candidate or fact["pins"].get(pin, False):
+            continue
+        number = _candidate_warmup_float(candidate, name)
+        values[field] = None if field == "max_duration" and number < 0.0 else number
+    return {
+        "entry_eligible": fact["entry_eligible"],
+        "n_positions": values["n_positions"],
+        "total_wallet_exposure_limit_ratio": values["total_wallet_exposure_limit_ratio"],
+        "risk_entry_cooldown_minutes": values["base_duration"],
+        "entry_cooldown_min_duration_minutes": values["min_duration"],
+        "entry_cooldown_max_duration_minutes": values["max_duration"],
+        "entry_cooldown_weights_minutes": {
+            "adverse_directionality": values["adverse_weight"],
+        },
+    }
+
+
+def _adverse_rms_consumer_active(params) -> bool:
+    """Match `src/backtest.py`'s zero-budget floor predicate, including `n_positions > 0`."""
+    from config.entry_cooldown import uses_adverse_rms
+
+    return (
+        params["entry_eligible"]
+        and params["n_positions"] > 0
+        and params["total_wallet_exposure_limit_ratio"] > 0
+        and uses_adverse_rms(params)
+    )
+
+
+def _reject_adverse_rms_sentinel_flip(candidates, facts, *, floor_to_sentinel=False) -> None:
+    """Reject a candidate that flips Python's adverse-RMS warmup sentinel.
+
+    With the dataset still on `global_warmup_bars == 0`, activating any consumer
+    would make Python send 1 while GPU keeps the automatic warmup. With the
+    dataset's 1-bar warmup coming from that zero-budget floor, deactivating the
+    last consumer would make Python send the 0 sentinel. Rust then resolves
+    `calc_warmup_bars`, which GPU does not share. The mode flip is rejected even
+    when that automatic count is also one bar, matching the forward guard.
+    """
+    if not facts:
+        return
+    for candidate in candidates:
+        active = any(
+            _adverse_rms_consumer_active(_effective_adverse_rms_params(fact, candidate))
+            for fact in facts
+        )
+        if floor_to_sentinel:
+            if active:
+                continue
+            raise ValueError(
+                "GPU replay uses one warmup per dataset, but candidate deactivates the last "
+                "adverse-RMS entry cooldown consumer; Python would send global_warmup_bars=0 "
+                "while GPU keeps the 1-bar adverse-RMS floor. "
+                "Fix the cooldown inputs, set a positive global_warmup_bars or use a CPU backend"
+            )
+        if active:
+            side = next(
+                fact["side"]
+                for fact in facts
+                if _adverse_rms_consumer_active(_effective_adverse_rms_params(fact, candidate))
+            )
+            raise ValueError(
+                "GPU replay uses one automatic warmup (global_warmup_bars=0) per dataset, "
+                f"but candidate activates adverse-RMS entry cooldown on {side}; "
+                "Python would send global_warmup_bars=1 while GPU keeps the dataset warmup. "
+                "Fix the cooldown inputs, set a positive global_warmup_bars or use a CPU backend"
+            )
 
 
 def _mps_multicoin_dispatch_plan(
@@ -1326,7 +1701,12 @@ class SharedAccountReplay:
             side: float(payload.bot_params_list[0][side]["n_positions"])
             for side in ("long", "short")
         }
-        self.couple_unstuck_emas = unstuck_ema_spans_coupled(config)
+        self.couple_unstuck_emas = (
+            unstuck_ema_spans_coupled(config)
+            and _unstuck_spans_match_price_spans(
+                payload.bot_params_list, payload.strategy_params_list, self.strategy_kind,
+            )
+        )
         self.loss_gate_enabled = backtest_params["loss_gate_enabled"]
         base_parameters = prepare_candidate_parameters(config, mss, exchange)
         self.core_hsl_policy_enabled = {
@@ -1362,6 +1742,15 @@ class SharedAccountReplay:
         )
 
         self.checkpoint_contract.update(checkpoint_runtime(torch))
+        warmup_bars, self.automatic_warmup_inputs = _resolve_proxy_warmup_bars(
+            backtest_params,
+            bot_params_list=payload.bot_params_list,
+            strategy_params_list=payload.strategy_params_list,
+            strategy_kind=self.strategy_kind,
+            base_parameters=base_parameters,
+            couple_unstuck_emas=self.couple_unstuck_emas,
+        )
+        self.checkpoint_contract["resolved_warmup_bars"] = warmup_bars
 
         coins = list(backtest_params.get("coins") or [])
         if len(coins) != coin_count:
@@ -1413,6 +1802,12 @@ class SharedAccountReplay:
                 self.coin_override_contract["hsl_signal_mode"] = (
                     str(signal_mode).strip().lower()
                 )
+        self.adverse_rms_warmup_floor = _adverse_rms_floor_active(backtest_params)
+        self.adverse_rms_warmup_facts = (
+            _adverse_rms_warmup_facts(payload.bot_params_list, per_side_override_contracts)
+            if int(backtest_params["global_warmup_bars"]) == 0 or self.adverse_rms_warmup_floor
+            else ()
+        )
         self.coin_override_contract["forager_score_hysteresis"] = (
             self.forager_score_hysteresis
         )
@@ -1435,9 +1830,7 @@ class SharedAccountReplay:
         runs = [
             ProxyRun(
                 starting_balance=float(backtest_params["starting_balance"]),
-                warmup_bars=max(
-                    1, int(backtest_params.get("global_warmup_bars", 0) or 1)
-                ),
+                warmup_bars=warmup_bars,
                 trade_start_idx=int(backtest_params["trade_start_indices"][coin]),
                 requested_start_ts_ms=int(
                     backtest_params["requested_start_timestamp_ms"]
@@ -1852,6 +2245,11 @@ class SharedAccountReplay:
         self.last_evaluation_split = True
 
     def _evaluate(self, candidates: list[dict], *, include_status: bool):
+        _require_candidate_warmup_inputs(candidates, getattr(self, "automatic_warmup_inputs", {}))
+        _reject_adverse_rms_sentinel_flip(
+            candidates, getattr(self, "adverse_rms_warmup_facts", ()),
+            floor_to_sentinel=getattr(self, "adverse_rms_warmup_floor", False),
+        )
         results = []
         self.last_evaluation_split = False
         residency = getattr(self, "_cuda_residency", None)
