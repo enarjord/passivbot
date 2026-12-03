@@ -333,11 +333,16 @@ interval retryable and does not advance coverage or the refresh checkpoint.
 Binance income and user-trade pages certify a window only when the page is short of its
 limit. A full page resumes at that page's maximum timestamp, including an unsorted page,
 and deduplicates rows already seen. A repeated parameter set, a cursor that does not
-advance, a full page saturated on one millisecond, or a full page from an unbounded query
-is unavailable. A positions or open-orders symbol-provider failure is unavailable. An
-exception while shutdown is requested propagates instead of returning an empty
-complete history. Unsupported market symbols still contribute no trades. None of
-these failures advance `covered_start_ms` or clear known gaps.
+advance, or a full page saturated on one millisecond is unavailable. An omitted time
+range that returns a short page is the endpoint's complete default recent window. A full
+omitted-range page is re-read from seven days before now through now plus one hour,
+because that page may be the newest slice rather than the oldest. A full omitted page
+that is saturated, lacks a timestamp, or falls outside that window stays unavailable.
+Neither result sets `history_scope=all`. A positions or open-orders symbol-provider
+failure is unavailable. An exception while shutdown is requested propagates
+instead of returning an empty complete history. Unsupported market symbols still
+contribute no trades. None of these failures advance `covered_start_ms` or clear
+known gaps.
 
 Bitget requires a successful envelope with an explicit fill list. UTA also accepts an explicit
 null list paired with an explicit null cursor as a terminal empty page. Bounded Classic requests

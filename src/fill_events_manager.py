@@ -3250,6 +3250,35 @@ class BitgetFetcher(BaseFetcher):
         return str(market_symbol)
 
 
+# Binance income and user trades omit start/end as "the last 7 days", capped at `limit`.
+# A full omitted page does not say whether that cap kept the oldest or newest rows.
+_BINANCE_DEFAULT_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000
+_BINANCE_OPEN_ENDED_MARGIN_MS = 60 * 60 * 1000
+
+
+def _binance_income_timestamp(row: Dict[str, object]) -> object:
+    raw_ts = row.get("time")
+    if raw_ts in (None, ""):
+        raw_ts = row.get("timestamp")
+    return raw_ts
+
+
+def _binance_trade_timestamp(trade: Dict[str, object]) -> object:
+    raw_ts = trade.get("timestamp")
+    if raw_ts in (None, ""):
+        info = trade.get("info")
+        raw_ts = info.get("time") if isinstance(info, dict) else None
+    return raw_ts
+
+
+def _binance_trade_id(trade: Dict[str, object]) -> str:
+    return str(
+        trade.get("id")
+        or (trade.get("info") or {}).get("id")
+        or f"{trade.get('order')}-{trade.get('timestamp')}"
+    )
+
+
 class BinanceFetcher(BaseFetcher):
     """Fetch realised PnL events for Binance by combining income and trade history."""
 
@@ -3709,6 +3738,46 @@ class BinanceFetcher(BaseFetcher):
             )
         return next_cursor
 
+    def _explicit_window_for_full_omitted_page(
+        self,
+        payload: object,
+        *,
+        surface: str,
+        limit: int,
+        timestamp_of: Callable[[Dict[str, object]], object],
+    ) -> Tuple[int, int]:
+        """Return the explicit window that proves a full omitted-range page.
+
+        Continuing from that page's maximum would drop older rows when Binance
+        returned the newest `limit` rows. Re-read `[now - 7d, now + 1h]`
+        instead. A saturated millisecond, a missing timestamp, or a row outside
+        that window still cannot prove the omitted range. The window is not
+        `history_scope=all`.
+        """
+        message = f"Binance {surface} history returned a full page without a time bound"
+        if not isinstance(payload, list):
+            raise AuthoritativeSurfaceUnavailable("fills", message)
+        timestamps: List[int] = []
+        for row in payload:
+            if not isinstance(row, dict):
+                raise AuthoritativeSurfaceUnavailable("fills", message)
+            raw_ts = timestamp_of(row)
+            if isinstance(raw_ts, bool) or raw_ts in (None, ""):
+                raise AuthoritativeSurfaceUnavailable("fills", message)
+            try:
+                timestamps.append(int(raw_ts))
+            except (TypeError, ValueError) as exc:
+                raise AuthoritativeSurfaceUnavailable("fills", message) from exc
+        max_ts = max(timestamps)
+        if sum(ts == max_ts for ts in timestamps) >= limit:
+            raise AuthoritativeSurfaceUnavailable("fills", message)
+        now_ms = int(self._now_func())
+        since_ms = max(0, now_ms - _BINANCE_DEFAULT_LOOKBACK_MS)
+        until_ms = now_ms + _BINANCE_OPEN_ENDED_MARGIN_MS
+        if min(timestamps) < since_ms or max_ts > until_ms:
+            raise AuthoritativeSurfaceUnavailable("fills", message)
+        return since_ms, until_ms
+
     async def _fetch_income_by_type(
         self,
         income_type: str,
@@ -3719,30 +3788,48 @@ class BinanceFetcher(BaseFetcher):
             self.api.papiGetUmIncome if self.portfolio_margin
             else self.api.fapiprivate_get_income
         )
-        params: Dict[str, object] = {"incomeType": income_type, "limit": self.income_limit}
-        if until_ms is None:
-            if since_ms is None:
-                logger.debug(
-                    "BinanceFetcher._fetch_income account_type=%s income_type=%s",
-                    "portfolio_margin" if self.portfolio_margin else "futures",
-                    income_type,
-                )
-                payload = await income_method(params=params)
-                if len(payload) >= self.income_limit:
-                    raise AuthoritativeSurfaceUnavailable(
-                        "fills",
-                        "Binance income history returned a full page without a time bound",
-                    )
+        omitted_payload: Optional[List[Dict[str, object]]] = None
+        if since_ms is None and until_ms is None:
+            params = {"incomeType": income_type, "limit": self.income_limit}
+            logger.debug(
+                "BinanceFetcher._fetch_income account_type=%s income_type=%s",
+                "portfolio_margin" if self.portfolio_margin else "futures",
+                income_type,
+            )
+            payload = await income_method(params=params)
+            if len(payload) < self.income_limit:
                 return sorted(
                     [self._normalize_income(x, income_type=income_type) for x in payload],
                     key=lambda x: x["timestamp"],
                 )
-            until_ms = self._now_func() + 1000 * 60 * 60
+            since_ms, until_ms = self._explicit_window_for_full_omitted_page(
+                payload,
+                surface="income",
+                limit=self.income_limit,
+                timestamp_of=_binance_income_timestamp,
+            )
+            omitted_payload = [row for row in payload if isinstance(row, dict)]
+        elif since_ms is None:
+            until_ms = int(until_ms)
+            since_ms = max(0, until_ms - _BINANCE_DEFAULT_LOOKBACK_MS)
+        elif until_ms is None:
+            until_ms = int(self._now_func()) + _BINANCE_OPEN_ENDED_MARGIN_MS
         week_buffer_ms = 1000 * 60 * 60 * 24 * 6.95
-        params["startTime"] = int(since_ms)
-        params["endTime"] = int(min(until_ms, since_ms + week_buffer_ms))
-        events = []
+        params = {
+            "incomeType": income_type,
+            "limit": self.income_limit,
+            "startTime": int(since_ms),
+            "endTime": int(min(int(until_ms), int(since_ms) + week_buffer_ms)),
+        }
+        events: List[Dict[str, object]] = []
         seen_ids: set[Tuple[object, ...]] = set()
+        for raw in omitted_payload or []:
+            event = self._normalize_income(raw, income_type=income_type)
+            identity = self._income_pagination_identity(raw, event)
+            if identity in seen_ids:
+                continue
+            seen_ids.add(identity)
+            events.append(event)
         previous_key: Optional[Tuple[Tuple[str, object], ...]] = None
         fetch_count = 0
         while True:
@@ -3816,20 +3903,30 @@ class BinanceFetcher(BaseFetcher):
     ) -> List[Dict[str, object]]:
         limit = min(1000, max(1, self.trade_limit))
         try:
+            omitted_batch: Optional[List[Dict[str, object]]] = None
             if since_ms is None and until_ms is None:
                 batch = await self.api.fetch_my_trades(ccxt_symbol, limit=limit)
-                if len(batch) >= limit:
-                    raise AuthoritativeSurfaceUnavailable(
-                        "fills",
-                        "Binance trade history returned a full page without a time bound",
-                    )
-                return batch
+                if len(batch) < limit:
+                    return batch
+                since_ms, until_ms = self._explicit_window_for_full_omitted_page(
+                    batch,
+                    surface="trade",
+                    limit=limit,
+                    timestamp_of=_binance_trade_timestamp,
+                )
+                omitted_batch = [row for row in batch if isinstance(row, dict)]
 
-            end_bound = until_ms or self._now_func()
-            start_bound = since_ms or max(0, end_bound - 7 * 24 * 60 * 60 * 1000)
+            end_bound = int(until_ms) if until_ms is not None else int(self._now_func())
+            start_bound = (
+                int(since_ms)
+                if since_ms is not None
+                else max(0, end_bound - _BINANCE_DEFAULT_LOOKBACK_MS)
+            )
             week_span = int(7 * 24 * 60 * 60 * 1000 * 0.99)
             params: Dict[str, object] = {}
-            fetched: Dict[str, Dict[str, object]] = {}
+            fetched: Dict[str, Dict[str, object]] = {
+                _binance_trade_id(trade): trade for trade in (omitted_batch or [])
+            }
             previous_key: Optional[Tuple[Tuple[str, object], ...]] = None
             fetch_count = 0
 
@@ -3876,12 +3973,7 @@ class BinanceFetcher(BaseFetcher):
                     continue
                 timestamps: List[int] = []
                 for trade in batch:
-                    trade_id = str(
-                        trade.get("id")
-                        or (trade.get("info") or {}).get("id")
-                        or f"{trade.get('order')}-{trade.get('timestamp')}"
-                    )
-                    fetched[trade_id] = trade
+                    fetched[_binance_trade_id(trade)] = trade
                     raw_ts = trade.get("timestamp")
                     if raw_ts in (None, ""):
                         raw_ts = (trade.get("info") or {}).get("time")
