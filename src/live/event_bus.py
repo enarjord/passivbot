@@ -244,6 +244,12 @@ class EventTypes:
     BALANCE_CHANGED = "balance.changed"
     RISK_MODE_CHANGED = "risk.mode_changed"
     REALIZED_CLOSE_RECOVERY = "risk.realized_close_recovery"
+    HELD_POSITION_UNCOVERED_CLOSE_STALLED = (
+        "health.held_position_uncovered_close_stalled"
+    )
+    BITUNIX_CREATE_RECOVERY_EXPIRED = "execution.bitunix_create_recovery_expired"
+    REALIZED_CLOSE_RESERVATION_EXPIRED = "risk.realized_close_reservation_expired"
+    ORDINARY_PLANNING_STARVED = "planning.ordinary_planning_starved"
     HSL_TRANSITION = "hsl.transition"
     HSL_STATUS = "hsl.status"
     HSL_RAW_RED_PENDING = "hsl.raw_red_pending"
@@ -599,6 +605,10 @@ PHASE1_EVENT_TYPES = {
     EventTypes.BALANCE_CHANGED,
     EventTypes.RISK_MODE_CHANGED,
     EventTypes.REALIZED_CLOSE_RECOVERY,
+    EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED,
+    EventTypes.BITUNIX_CREATE_RECOVERY_EXPIRED,
+    EventTypes.REALIZED_CLOSE_RESERVATION_EXPIRED,
+    EventTypes.ORDINARY_PLANNING_STARVED,
     EventTypes.HSL_TRANSITION,
     EventTypes.HSL_STATUS,
     EventTypes.HSL_RED_TRIGGERED,
@@ -1423,7 +1433,9 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.EXECUTION_CONFIRMATION_REQUESTED: EventRoute(console=False),
     EventTypes.EXECUTION_CONFIRMATION_SATISFIED: EventRoute(console=True, text=True),
     EventTypes.EXECUTION_CONFIRMATION_TIMEOUT: EventRoute(console=True, text=True),
-    EventTypes.FILLS_REFRESH_SUMMARY: EventRoute(console=True, text=False, throttle_interval_ms=900_000),
+    EventTypes.FILLS_REFRESH_SUMMARY: EventRoute(
+        console=True, text=False, throttle_interval_ms=900_000
+    ),
     EventTypes.FILL_INGESTED: EventRoute(console=True, text=True),
     EventTypes.FILLS_INGESTED_SUMMARY: EventRoute(console=True, text=True),
     EventTypes.FILL_POSITION_OPEN_BOUNDARY_RECOVERY_USED: EventRoute(
@@ -1436,6 +1448,12 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.BALANCE_CHANGED: EventRoute(console=True, text=True),
     EventTypes.RISK_MODE_CHANGED: EventRoute(console=True, text=True),
     EventTypes.REALIZED_CLOSE_RECOVERY: EventRoute(console=True, text=True),
+    EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED: EventRoute(
+        console=True, text=True
+    ),
+    EventTypes.BITUNIX_CREATE_RECOVERY_EXPIRED: EventRoute(console=True, text=True),
+    EventTypes.REALIZED_CLOSE_RESERVATION_EXPIRED: EventRoute(console=True, text=True),
+    EventTypes.ORDINARY_PLANNING_STARVED: EventRoute(console=True, text=True),
     EventTypes.HSL_TRANSITION: EventRoute(console=True, text=True),
     EventTypes.HSL_STATUS: EventRoute(console=True, text=True),
     EventTypes.HSL_RAW_RED_PENDING: EventRoute(console=False, text=False),
@@ -3509,6 +3527,31 @@ def format_hsl_status_console(data: Mapping) -> str:
 
 
 def format_console_event(event: LiveEvent) -> str:
+    if event.event_type == EventTypes.ORDINARY_PLANNING_STARVED:
+        return (
+            f"[risk] ordinary planning starved | deferrals={event.data['deferral_count']} "
+            f"elapsed={event.data['stalled_seconds']:.1f}s reason={event.reason_code}"
+        )
+    if event.event_type in {
+        EventTypes.REALIZED_CLOSE_RESERVATION_EXPIRED,
+        EventTypes.BITUNIX_CREATE_RECOVERY_EXPIRED,
+    }:
+        hold = (
+            "Bitunix create hold"
+            if event.event_type == EventTypes.BITUNIX_CREATE_RECOVERY_EXPIRED
+            else "realized-close reservation"
+        )
+        return (
+            f"[risk] {event.symbol} {event.pside} {hold} expired | "
+            f"clean_refreshes={event.data['clean_refreshes']} age={event.data['age_seconds']:.1f}s"
+        )
+    if event.event_type == EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED:
+        return (
+            f"[risk] {event.symbol} {event.pside} held position close stalled | "
+            f"elapsed={event.data['stalled_seconds']:.1f}s reason={event.data['blocking_reason']} "
+            f"resting_close_qty={event.data['resting_close_qty']} "
+            f"close_available={event.data['close_available']}"
+        )
     if event.event_type == EventTypes.CLOSE_AVAILABILITY:
         prefix = f"[risk] {event.symbol} {event.pside}"
         if event.data.get("degraded_threshold_only"):

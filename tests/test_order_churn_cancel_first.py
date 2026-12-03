@@ -252,8 +252,8 @@ async def test_bitunix_ordinary_cancel_wave(
     if scenario == "admission_crosses_deadline":
         admit = ordinary.admit
 
-        def admit_at_deadline(order):
-            admitted = admit(order)
+        def admit_at_deadline(order, action=None):
+            admitted = admit(order, action)
             if second_in_limiter:
                 # The event loop has not run the queue timeout yet. The write
                 # guard must detect crossing the deadline during sync admission.
@@ -1256,7 +1256,9 @@ async def test_account_invalidation_rechecked_inside_each_connector_task(
     admitted_generation = getattr(bot, "_account_invalidation_generation", 0)
     admission = SimpleNamespace(
         _write_lock=asyncio.Lock(),
-        admit=lambda order: getattr(bot, "_account_invalidation_generation", 0)
+        admit=lambda order, action=None: getattr(
+            bot, "_account_invalidation_generation", 0
+        )
         == admitted_generation,
     )
     monkeypatch.setattr(hsl_live, "owner", lambda bot: admission)

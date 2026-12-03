@@ -28,7 +28,9 @@ def connector(monkeypatch):
     bot.config = get_expanded_config_prototype()
     bot.is_uta = True
     bot._entry_margin_retry_after = {}
-    bot._hsl_live = SimpleNamespace(_write_lock=asyncio.Lock(), admit=lambda order: True)
+    bot._hsl_live = SimpleNamespace(
+        _write_lock=asyncio.Lock(), admit=lambda order, action=None: True
+    )
     calls, confirmations, budget = [], [], []
     clock = [1.0]
     code = ["25203"]

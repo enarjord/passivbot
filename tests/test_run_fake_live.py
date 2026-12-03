@@ -319,7 +319,7 @@ def test_apply_assertions_supports_remote_call_paths():
 async def test_fake_client_request_log_counts_order_writes(monkeypatch):
     from live.hsl_live import Owner
 
-    monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+    monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
     from exchanges.ccxt_bot import CCXTBot
 
     client = FakeCCXTClient(_scenario(), quote="USDT")

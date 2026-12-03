@@ -664,12 +664,9 @@ async def test_equal_receipt_replacement_tracks_actual_consumption(monkeypatch, 
     fixture.clock[0] += 15_000
     fixture.release.set()
     plan = await task
-    assert (plan is not None) == (stage == "before_consumption")
-    if stage == "before_consumption":
-        assert fixture.captures[-1].permission(SYMBOL, "long")[0] == "normal"
-    else:
-        assert not fixture.captures
-        assert fixture.defers[-1]["defer_reason"] == f"hsl_{'candle' if kind == 'source' else 'fill'}_receipt_replaced"
+    assert plan is not None
+    assert fixture.captures[-1].permission(SYMBOL, "long")[0] == "normal"
+    assert not fixture.defers
 
 
 @pytest.mark.asyncio

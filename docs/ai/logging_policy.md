@@ -36,6 +36,10 @@ INFO includes order actions, fills, material position/balance/mode changes, star
 degraded health, and unexpected failures. Keep unchanged polling, cache maintenance chatter, and
 full API payloads out of INFO.
 
+Ordinary planning starvation and expiration of unresolved write reservations project at
+WARNING. Held-position close liveness projects at ERROR once the stall exceeds ten minutes,
+with repeat alarms spaced by ten minutes and scope state cleared on recovery.
+
 Use stable text tags such as `[order]`, `[fill]`, `[pos]`, `[balance]`, `[health]`, `[candle]`,
 `[ws]`, `[risk]`, and `[ema]`. Structured producers use code-owned `EventTypes`, `EventTags`, and
 `ReasonCodes` rather than repeated string literals.

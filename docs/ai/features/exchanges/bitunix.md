@@ -105,8 +105,9 @@ Primary references: [place order](https://www.bitunix.com/api-docs/futures/trade
 Keep the Bitunix create journal under `var/bitunix/<user>/create_attempts.sqlite3`
 in the live data directory. Keep that data directory across restarts and release switches.
 See [persistent live state](../../../container_deployment.md#persistent-live-state) for containers.
-The [recovery contract](../../error_contract.md#live-action-readiness) applies to one outstanding
-ordinary create or two members of one eligible close wave. A committed pending-order cohort can
+The [recovery contract](../../error_contract.md#live-action-readiness) allows independent
+reduce-only closes to record their own outstanding attempts. A pending attempt defers ordinary
+entries account-wide and creates for its position scope. A committed pending-order cohort can
 adopt a working order by exact `clientId`. Otherwise, use exact order detail and bounded
 order-history queries. Query both
 canceled and non-canceled history where applicable. A terminal fill quantity must agree with
@@ -116,9 +117,10 @@ reserved for investigation.
 
 Bitunix describes `20007` as a lookup miss to retry later and `30042` as a duplicate
 client ID. The API documents neither a definitive absence interval nor idempotent replay.
-Keep an unresolved slot reserved, with bounded lookup retries and operator reminders. If it
-persists, inspect the original attempt and its venue outcome before releasing it or rolling
-back to a build that cannot read the journal.
+Keep an unresolved slot reserved through bounded lookup retries. After 15 minutes and three
+distinct authoritative open-order and fill refresh pairs with covered history and no matching
+activity, an unresolved hold can expire with a warning. A restart begins counting fresh
+refresh pairs while retaining the original submission time.
 [Order detail](https://www.bitunix.com/api-docs/futures/trade/get_order_detail.html),
 [order history](https://www.bitunix.com/api-docs/futures/trade/get_history_orders.html),
 [error codes](https://www.bitunix.com/api-docs/futures/ErrorCode/error_code.html).
@@ -128,11 +130,9 @@ a unique venue order ID from the placement response before continuing. Persist t
 as identity evidence and retain the reservation until authoritative recovery. An account
 update on the private order stream during the wave invalidates its permission.
 
-An existing serial journal remains readable and keeps its pending evidence. The first wave
-upgrades an empty journal to schema v2 in a transaction with its first reservation. Once that
-occurs, keep a v2-aware build for restart and rollback. A downgrade to a v1-only build requires
-the bot to be stopped and all reservations resolved before the empty journal can be archived
-and reinitialized.
+The first independent close recorded alongside an unresolved attempt upgrades the journal to
+schema v3 in the same transaction. The upgrade retains pending requests and their venue
+observations. Use a schema v3-aware build with an upgraded journal.
 
 ## Product-admission retry policy
 
@@ -146,9 +146,9 @@ describes a separate product boundary; its
 does not define `710003`.
 
 An ordinary create that receives `710003` leaves its outcome unresolved and consumes the normal
-execution error budget. The journal reservation defers ordinary creates across the account,
-including replacement closes on other symbols. Cancellation and dedicated HSL protection
-remain eligible under their own readiness, risk, and execution checks. The symbol cooldown
+execution error budget. The journal reservation defers ordinary entries and creates on the
+affected position scope. Independent reduce-only closes, cancellation, and dedicated HSL
+protection remain eligible under their own readiness, risk, and execution checks. The symbol cooldown
 defers leverage and margin configuration for that symbol. An explicit reduce-only close can
 bypass that configuration prerequisite while the cooldown is active. Native `CLOSE` still
 requires the authoritative `positionId` and the normal account, fill, and risk guards.

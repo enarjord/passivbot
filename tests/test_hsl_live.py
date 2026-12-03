@@ -2894,3 +2894,305 @@ async def test_flat_unselected_order_only_panic_is_retired_by_protective_executo
         assert completed
     finally:
         _cleanup_fake_user_state(user)
+
+
+def _ordinary_churn_fixture(monkeypatch, *, hsl_enabled=False):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from live.freshness import FreshnessLedger
+    from live.market_snapshot import MarketSnapshot
+
+    now = 100_000
+    monkeypatch.setattr("utils.utc_ms", lambda: now)
+    monkeypatch.setattr(hsl_live.runtime, "enabled", lambda bot: hsl_enabled)
+    ledger = FreshnessLedger()
+    ledger.begin_epoch()
+    for surface in ("balance", "positions", "open_orders", "fills"):
+        ledger.stamp(surface, now_ms=now)
+    events = []
+    bot = SimpleNamespace(
+        positions={
+            symbol: {"long": {"size": 2, "price": 100}} for symbol in ("A", "B")
+        },
+        open_orders={},
+        _ensure_freshness_ledger=lambda: ledger,
+        _live_market_snapshot_max_age_ms=lambda: 10_000,
+        _staged_planner_required_surfaces=lambda **_: set(),
+        _loss_gate_enabled=lambda: False,
+        get_forced_PB_mode=lambda *_: "normal",
+        _emit_live_event=lambda name, **event: events.append((name, event)),
+        _log_staged_execution_defer=lambda *_args, **_kwargs: None,
+        get_raw_balance=lambda: 1000,
+        get_hysteresis_snapped_balance=lambda: 1000,
+        debug_mode=False,
+    )
+    instance = hsl_live.Owner(bot)
+    instance.quotes = {
+        symbol: MarketSnapshot(symbol, 100, 101, 100.5, now, "test")
+        for symbol in ("A", "B")
+    }
+    receipt = instance.ordinary_receipts()
+    wave = hsl_live.Wave(
+        now,
+        now,
+        (),
+        (),
+        (),
+        hsl_live.runtime.observe_positions(bot).payload,
+        (),
+        1000,
+        0,
+        ordinary_receipts=receipt,
+        ordinary=True,
+        snapped_balance=1000,
+        plan_symbols=frozenset({"A", "B"}),
+    )
+    instance.capture = lambda *args, **kwargs: replace(wave, ordinary_receipts=None)
+    closes = [
+        dict(
+            symbol=symbol,
+            position_side="long",
+            side="sell",
+            type="limit",
+            reduce_only=True,
+            qty=1,
+            price=102,
+            pb_order_type="close_grid_long",
+        )
+        for symbol in ("A", "B")
+    ]
+    return instance, wave, closes, now, events
+
+
+@pytest.mark.asyncio
+async def test_raw_balance_ticks_keep_unchanged_reduce_only_closes(monkeypatch):
+    from types import SimpleNamespace
+
+    instance, wave, closes, now, events = _ordinary_churn_fixture(monkeypatch)
+    bot = instance.bot
+    writes = []
+
+    async def execute(cancels, creates):
+        assert not cancels
+        for order in creates:
+            assert instance.admit(order, "create")
+            writes.append(order["symbol"])
+
+    bot.execute_order_plan_to_exchange = execute
+    entry = dict(closes[0], side="buy", reduce_only=False)
+    for balance in (999.999, 1000.001, 999.998):
+        bot.get_raw_balance = lambda: balance
+        plan = ([], [*closes, entry], SimpleNamespace(exchange="test", user=""), wave)
+        assert (
+            await instance._service_ordinary(plan, {"ordinary_execute": 0}, now=now)
+            is None
+        )
+    assert writes == ["A", "B"] * 3
+    assert instance._ordinary_deferral_count == 3
+
+
+@pytest.mark.asyncio
+async def test_ordinary_starvation_handoff_keeps_only_unchanged_scope(monkeypatch):
+    from types import SimpleNamespace
+    from live.event_bus import EventTypes, LiveEvent, format_console_event
+
+    instance, wave, closes, now, events = _ordinary_churn_fixture(monkeypatch)
+    bot = instance.bot
+    writes = []
+
+    async def execute(cancels, creates):
+        assert not cancels
+        assert creates == [closes[1]]
+        assert instance.admit(creates[0], "create")
+        bot.open_orders["B"] = [dict(id="new", symbol="B", qty=0.1)]
+        assert not instance.admit(creates[0], "create")
+        writes.extend(creates)
+
+    bot.execute_order_plan_to_exchange = execute
+    bot.positions["A"]["long"]["size"] = 1.5
+    plan = ([], closes, SimpleNamespace(exchange="test", user=""), wave)
+    for _ in range(2):
+        reason = await instance._service_ordinary(
+            plan, {"ordinary_execute": 0}, now=now
+        )
+        assert reason == "account_facts_changed"
+        instance._defer_ordinary(reason, phase="after_protection")
+    assert (
+        await instance._service_ordinary(plan, {"ordinary_execute": 0}, now=now) is None
+    )
+    assert len(writes) == 1
+    [(name, alarm)] = events
+    assert name == EventTypes.ORDINARY_PLANNING_STARVED
+    assert alarm["level"] == "warning"
+    assert alarm["data"]["deferral_count"] == 3
+    assert "ordinary planning starved" in format_console_event(LiveEvent(name, **alarm))
+
+
+@pytest.mark.parametrize("receipt_source", ["fills", "candles"])
+def test_replaced_hsl_receipts_use_the_new_decision(monkeypatch, receipt_source):
+    from dataclasses import replace
+
+    instance, wave, closes, now, _ = _ordinary_churn_fixture(
+        monkeypatch, hsl_enabled=True
+    )
+    if receipt_source == "fills":
+        instance.bot._hsl_fill_observation = object()
+    else:
+        instance.sources["A"] = object()
+    assert instance._account_mismatch_reason(wave, now) is None
+
+    scope = hsl_live.runtime.Scope("coin", "long", "A")
+    decision = hsl_live.runtime.Decision(0.1, scope, "panic", "market", "", ())
+    instance.capture = lambda *args, **kwargs: replace(wave, decisions=(decision,))
+    assert instance._account_mismatch_reason(wave, now) == (
+        "hsl_fill_receipt_replaced"
+        if receipt_source == "fills"
+        else "hsl_candle_receipt_replaced"
+    )
+
+
+def test_unavailable_hsl_allows_close_and_entry_cancellation_only(monkeypatch):
+    from dataclasses import replace
+    from live.reconciler import extract_order_reduce_only
+
+    instance, wave, closes, now, _ = _ordinary_churn_fixture(
+        monkeypatch, hsl_enabled=True
+    )
+    scope = hsl_live.runtime.Scope("coin", "long", "A")
+    wave = replace(wave, unavailable=(hsl_live.runtime.Unavailable(scope, "missing"),))
+    instance.capture = lambda *args, **kwargs: wave
+    bot = instance.bot
+    bot._canonical_open_order_reduce_only = extract_order_reduce_only
+    bot.get_forced_PB_mode = lambda *_: "normal"
+    close = closes[0]
+    entry = dict(close, side="buy", reduce_only=False)
+    instance.bind(wave, (entry,), (close,), ordinary=True)
+    assert instance.admit(close, "create")
+    assert instance.admit(entry, "cancel")
+    assert not instance.admit(entry, "create")
+    assert not instance.admit(close, "cancel")
+    bot.get_forced_PB_mode = lambda *_: "manual"
+    assert not instance.admit(close, "create")
+    assert not instance.admit(entry, "cancel")
+
+
+def test_fill_dependent_write_rechecks_even_without_global_requirement(monkeypatch):
+    from dataclasses import replace
+
+    instance, wave, closes, now, _ = _ordinary_churn_fixture(monkeypatch)
+    bot = instance.bot
+    bot._entry_cooldown_horizon = lambda *_: 5
+    bot._loss_gate_enabled = lambda: True
+    bot.live_value = lambda _: "post_only"
+    bot._get_exchange_fee_fractions = lambda _: (0.001, 0.002)
+    bot.price_steps = {"A": 0.1, "B": 0.1}
+    tp = closes[0]
+    losing = dict(closes[1], price=99.0)
+    entry = dict(tp, side="buy", reduce_only=False)
+    wave = replace(wave, fill_write_facts=instance._fill_write_facts())
+    instance.bind(wave, (), (tp, losing, entry), ordinary=True)
+    assert all(instance.admit(order, "create") for order in (tp, losing, entry))
+    ledger = bot._ensure_freshness_ledger()
+    bot._authoritative_pending_confirmations = {"fills": ledger.epoch + 1}
+    assert instance.admit(tp, "create")
+    assert not instance.admit(losing, "create")
+    assert not instance.admit(entry, "create")
+    ledger.begin_epoch()
+    ledger.stamp("fills", ("new fill",), now_ms=now)
+    assert instance.admit(tp, "create")
+    assert not instance.admit(losing, "create")
+    assert not instance.admit(entry, "create")
+
+
+@pytest.mark.asyncio
+async def test_partial_quotes_can_omit_flat_symbol_but_require_resting_order_scope(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    instance, _, _, _, _ = _ordinary_churn_fixture(monkeypatch)
+    bot = instance.bot
+    bot.exchange = "test"
+    bot._live_market_snapshot_fetch_max_age_ms = lambda: 10_000
+    bot.market_snapshot_provider = SimpleNamespace(
+        get_cached_snapshots=lambda *a, **k: None
+    )
+    calls = []
+
+    async def get_quotes(symbols, *, refresh, record_surface):
+        calls.append((symbols, refresh, record_surface))
+        return instance.quotes
+
+    bot._get_ordinary_market_snapshots = get_quotes
+    symbols = ["A", "B", "FLAT"]
+    quotes = await instance._acquire_ordinary_quotes(symbols, refresh=True)
+    preparation = SimpleNamespace(
+        strategy=SimpleNamespace(symbols=symbols), quotes=quotes
+    )
+    assert instance._ready_ordinary_quotes(preparation) == quotes
+    assert calls == [(symbols, True, False)]
+    bot.open_orders["FLAT"] = [dict(id="resting", symbol="FLAT")]
+    assert instance._ready_ordinary_quotes(preparation) is None
+
+
+@pytest.mark.asyncio
+async def test_starved_late_calculation_reuses_strategy_for_unchanged_close(
+    monkeypatch,
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    instance, wave, closes, now, events = _ordinary_churn_fixture(monkeypatch)
+    bot = instance.bot
+    before = instance.account_facts()
+    bot.active_symbols = ["A", "B"]
+    bot._completed_candle_health_now_ms = lambda: now
+    bot._staged_execution_ready_state = lambda **_: (True, {})
+
+    async def prepare_universe():
+        bot.positions["A"]["long"]["size"] = 1.5
+
+    async def prepare_strategy(symbols):
+        return SimpleNamespace(symbols=symbols)
+
+    async def refresh_market(**kwargs):
+        return True
+
+    async def acquire_quotes(symbols, **kwargs):
+        return instance.quotes
+
+    bot.prepare_planning_universe = prepare_universe
+    bot.refresh_market_state_if_needed = refresh_market
+    bot._prepare_orchestrator_inputs = prepare_strategy
+    bot._get_ordinary_market_snapshots = acquire_quotes
+    bot._orchestrator_preparation_is_current = lambda _: True
+    bot._get_last_position_change_anchors = dict
+    bot._record_market_snapshot_surface = lambda *_: None
+    instance._require_ordinary_quotes = lambda _: instance.quotes
+    bot._current_planning_snapshot = SimpleNamespace(exchange="test", user="")
+
+    async def consume(**kwargs):
+        return None
+
+    async def reconcile(strategy, quotes, receipts):
+        assert strategy is preparation.strategy
+        assert bot.positions["A"]["long"]["size"] == 1.5
+        bot._hsl_planning_wave = replace(
+            wave,
+            positions=hsl_live.runtime.observe_positions(bot).payload,
+            ordinary_receipts=receipts,
+        )
+        return [], closes
+
+    bot.update_trailing_data = consume
+    bot._reconcile_prepared_ordinary = reconcile
+    for _ in range(2):
+        instance._record_ordinary_deferral("account_facts_changed_during_preparation")
+    preparation = await instance._acquire_ordinary_inputs()
+    assert preparation.account == before
+    result = await instance._plan_with_current_account(
+        preparation, instance._ordinary_account_cohort()
+    )
+    assert result[:2] == ([], [closes[1]])
+    assert result[3].close_only
+    assert events[0][1]["reason_code"] == "account_facts_changed_during_preparation"
