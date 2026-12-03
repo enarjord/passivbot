@@ -1409,7 +1409,7 @@ class Evaluator:
 
         validate_optimizer_metrics(
             config,
-            self._required_metrics(),
+            Evaluator._required_metrics(self),
             markets_by_exchange=self.msss,
         )
         individual_hash = calc_hash(individual)
@@ -1464,7 +1464,7 @@ class Evaluator:
         rejected = self.prefilter_payload(individual, {"base": config})
         if rejected is not None:
             return rejected
-        required_metrics = self._required_metrics()
+        required_metrics = Evaluator._required_metrics(self)
         analyses = {}
         liquidated = False
         for exchange in self.exchanges:
@@ -1899,9 +1899,15 @@ class SuiteEvaluator:
             prepare_bound_plan(scenario_config)
         from config.hsl import validate_optimizer_metrics
 
+        needs_label = any(
+            basis.scenario is not None
+            for _, basis in zip(self.base.scoring_specs, self.objective_bases)
+        ) or any(check.get("scenario") is not None for check in self.base.limit_checks)
         validate_optimizer_metrics(
             scenario_config,
-            self.required_metrics_for_scenario(ctx.label),
+            SuiteEvaluator.required_metrics_for_scenario(
+                self, ctx.label if needs_label else None
+            ),
             markets_by_exchange=ctx.msss,
         )
         return scenario_config
