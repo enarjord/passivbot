@@ -213,6 +213,13 @@ from optimization.config_adapter import (
     get_optimization_key_paths,
     resolve_optimization_bound_path,
 )
+from optimization.candidate_scoring import (
+    INVALID_BACKTEST_CANDIDATE_PENALTY,
+    _build_invalid_candidate_metrics,
+    _format_available_metric_keys,
+    _requested_metric_reducers,
+)
+from optimization.problem import OPTIMIZE_PROFILE_ENV, _optimize_profile_enabled
 from optimization.evaluation_payload import (
     build_evaluation_payload,
 )
@@ -593,19 +600,7 @@ logging.basicConfig(
 )
 
 
-INVALID_BACKTEST_CANDIDATE_PENALTY = 1e18
 DEFAULT_PARETO_MAX_SIZE = 1000
-OPTIMIZE_PROFILE_ENV = "PASSIVBOT_OPTIMIZE_PROFILE"
-
-
-def _optimize_profile_enabled() -> bool:
-    return os.environ.get(OPTIMIZE_PROFILE_ENV, "").strip().lower() in {
-        "1",
-        "true",
-        "t",
-        "yes",
-        "y",
-    }
 
 
 def _profile_start(enabled: bool) -> float:
@@ -646,18 +641,6 @@ def _format_objectives(
     return "[" + ", ".join(f"{float(v):.3g}" for v in values) + "]"
 
 
-
-
-def _format_available_metric_keys(metrics: dict[str, Any], *, limit: int = 20) -> str:
-    keys = sorted(str(key) for key in metrics)
-    if not keys:
-        return "<none>"
-    rendered = ", ".join(keys[:limit])
-    if len(keys) > limit:
-        rendered += f", ... ({len(keys) - limit} more)"
-    return rendered
-
-
 def _optimizer_exit_code(*, interrupted: bool, failed: bool) -> int:
     if interrupted:
         return 130
@@ -692,45 +675,6 @@ def _suite_config_implies_suite_mode(args) -> bool:
         bool(getattr(args, "suite_config", None))
         and getattr(args, "suite", None) is None
     )
-
-
-def _requested_metric_reducers(specs, checks, *, suite=False):
-    requests = {}
-    for spec in specs:
-        base = metric_base_name(spec.metric)
-        requests.setdefault(base, set()).add("mean" if suite else metric_stat_key(spec.metric, spec.reducer or "mean")[len(base)+1:])
-        if suite and spec.metric != base:
-            requests[base].add(metric_stat_key(spec.metric)[len(base)+1:])
-    for check in checks:
-        base = metric_base_name(check["metric"])
-        requests.setdefault(base, set()).add("mean" if suite else check["metric_key"][len(base)+1:])
-        if suite and check.get("scenario") is not None:
-            requests[base].add(check["metric_key"][len(base)+1:])
-    return requests
-
-
-def _build_invalid_candidate_metrics(
-    scoring_keys: Sequence[str],
-    error: str,
-    *,
-    include_stats: bool = True,
-    include_suite_metrics: bool = False,
-) -> tuple[tuple[float, ...], float, dict]:
-    specs = extract_objective_specs(scoring_keys)
-    raw_objectives = {}
-    objectives = tuple(to_engine_value(spec, 0.0) for spec in specs)
-    metrics_payload = {
-        "definition_version": CORE_METRIC_DEFINITION_VERSION,
-        "fitness_status": "invalid",
-        "objectives": raw_objectives,
-        "constraint_violation": INVALID_BACKTEST_CANDIDATE_PENALTY,
-        "error": error,
-    }
-    if include_stats:
-        metrics_payload["stats"] = {}
-    if include_suite_metrics:
-        metrics_payload["suite_metrics"] = {}
-    return objectives, INVALID_BACKTEST_CANDIDATE_PENALTY, metrics_payload
 
 
 def _analysis_indicates_liquidation(analysis: dict | None, config: dict) -> bool:
@@ -1302,7 +1246,7 @@ class Evaluator:
         self.scoring_weights = default_scoring_weights()
 
         self.build_limit_checks()
-        validate_core_metric_requests(self.config, [spec.metric for spec in self.scoring_specs] + [check["metric"] for check in self.limit_checks])
+        validate_core_metric_requests(self.config, self._required_metrics())
 
     def prepared_selection(self, exchange):
         specs = self.selection_specs.get(exchange)
@@ -1445,6 +1389,12 @@ class Evaluator:
                 perturbed.append(bound.random_on_grid())
         return perturbed
 
+    def _required_metrics(self):
+        return [
+            *(spec.metric for spec in self.scoring_specs),
+            *(check["metric"] for check in self.limit_checks),
+        ]
+
     def evaluate(self, individual, overrides_list):
         individual[:] = enforce_bounds(individual, self.bounds, self.sig_digits)
         config = _canonicalize_optimizer_individual(
@@ -1459,10 +1409,7 @@ class Evaluator:
 
         validate_optimizer_metrics(
             config,
-            [
-                *(spec.metric for spec in self.scoring_specs),
-                *(check["metric"] for check in self.limit_checks),
-            ],
+            self._required_metrics(),
             markets_by_exchange=self.msss,
         )
         individual_hash = calc_hash(individual)
@@ -1517,10 +1464,7 @@ class Evaluator:
         rejected = self.prefilter_payload(individual, {"base": config})
         if rejected is not None:
             return rejected
-        required_metrics = [
-            *(spec.metric for spec in self.scoring_specs),
-            *(check["metric"] for check in self.limit_checks),
-        ]
+        required_metrics = self._required_metrics()
         analyses = {}
         liquidated = False
         for exchange in self.exchanges:
@@ -1957,20 +1901,7 @@ class SuiteEvaluator:
 
         validate_optimizer_metrics(
             scenario_config,
-            [
-                *(
-                    spec.metric
-                    for spec, basis in zip(
-                        self.base.scoring_specs, self.objective_bases
-                    )
-                    if basis.scenario is None or basis.scenario == ctx.label
-                ),
-                *(
-                    check["metric"]
-                    for check in self.base.limit_checks
-                    if check.get("scenario") is None or check["scenario"] == ctx.label
-                ),
-            ],
+            self.required_metrics_for_scenario(ctx.label),
             markets_by_exchange=ctx.msss,
         )
         return scenario_config
