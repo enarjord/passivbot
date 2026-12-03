@@ -13752,19 +13752,29 @@ class Passivbot:
         symbols = sorted(self.get_symbols_approved_or_has_pos()) if symbol is None else [symbol]
         for requested in symbols:
             self.effective_min_cost.pop(requested, None)
-        last_prices = await self._get_live_last_prices(
-            symbols, max_age_ms=600_000, context="effective_min_cost"
+
+        async def read(group):
+            return await self._get_live_last_prices(
+                group, max_age_ms=600_000, context="effective_min_cost"
+            )
+
+        last_prices = await market_data.partition_market_quotes(
+            symbols, read, max_age_ms=self._live_market_snapshot_max_age_ms()
         )
+        missing = []
         for requested in symbols:
             price = last_prices.get(requested)
             if price is None or not math.isfinite(price) or price <= 0.0:
-                logging.warning(
-                    "[entry] effective minimum cost unavailable | symbol=%s reason=market_price",
-                    Passivbot._log_symbol(requested),
-                )
+                missing.append(requested)
                 continue
             self.effective_min_cost[requested] = self._calc_effective_min_cost_at_price(
                 requested, price
+            )
+        if missing:
+            self._emit_live_event(
+                EventTypes.RISK_INPUT_STATUS, component="market.quotes", level="warning",
+                status="degraded", reason_code="effective_min_cost_quote_unavailable",
+                data={"symbol_count": len(missing), "symbols": missing[:8]},
             )
 
     async def calc_ideal_orders(self):

@@ -148,8 +148,9 @@ expired cohort.
 During startup preparation the same deadline gates current-account refreshes for protection.
 The independent preparation task can complete while that deadline is pending.
 Ordinary preparation may omit a flat symbol without resting orders when its quote is unavailable.
-Missing quotes for held symbols or resting orders defer the ordinary plan. Portfolio HSL still
-requires current quotes for its scope. Protection refreshes its own inputs on schedule.
+The minimum-cost eligibility refresh clears the missing symbol's previous value and uses the
+available prices for the rest. Missing quotes for held symbols or resting orders defer the
+ordinary plan. Portfolio HSL still requires current quotes for its scope. Protection refreshes its own inputs on schedule.
 Exchange backpressure, explicit request-local retry delays and nonce errors retain their
 owner-level recovery policies.
 

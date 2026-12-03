@@ -1,6 +1,7 @@
 """Offline release checks for order-class-specific planning degradation."""
 
 import argparse
+from copy import deepcopy
 import json
 
 import hjson
@@ -13,8 +14,44 @@ from test_run_fake_live import REPO_ROOT, _cleanup_fake_user_state
 import tools.run_fake_live as runner
 
 
+async def _submit_close_with_flat_quote_missing(bot, monkeypatch, symbol, flat):
+    provider = bot.market_snapshot_provider
+    provider._cache.clear()
+    fetch = provider._fetch_validated
+
+    async def missing_flat(*args, **kwargs):
+        tickers = await fetch(*args, **kwargs)
+        return {name: ticker for name, ticker in tickers.items() if name != flat}
+
+    monkeypatch.setattr(provider, "_fetch_validated", missing_flat)
+    assert hsl_live.runtime.enabled(bot)
+    owner = hsl_live.owner(bot)
+    prepared = await owner._acquire_ordinary_inputs()
+    assert symbol in bot.effective_min_cost and flat not in bot.effective_min_cost
+    assert flat in prepared.strategy.symbols
+    assert set(prepared.quotes) == {symbol}
+    assert owner._prepared_ordinary_quotes_current(prepared)
+    plan = await owner._plan_with_current_account(prepared, owner._ordinary_account_cohort())
+    cancels, creates, snapshot, wave = plan
+    assert snapshot.symbols == (symbol,)
+    closes = [order for order in creates if order["reduce_only"]]
+    assert closes and all(order["symbol"] == symbol and order["price"] > 100 for order in closes)
+    owner.bind(wave, cancels, creates, ordinary=True)
+    bot._authoritative_pending_confirmations["fills"] = bot._ensure_freshness_ledger().epoch + 1
+    assert all(owner.admit(order, "create") for order in closes)
+    bot._current_planning_snapshot = snapshot
+    offset = len(bot.cca.export_request_log())
+    await bot.execute_order_plan_to_exchange(cancels, creates)
+    submitted = [
+        row for row in bot.cca.export_request_log()[offset:] if row["method"] == "create_order"
+    ]
+    assert submitted and all(
+        row["symbol"] == symbol and row["reduce_only"] and row["price"] > 100 for row in submitted
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("damage", ["fill_gap", "hsl", "manual_hsl"])
+@pytest.mark.parametrize("damage", ["fill_gap", "hsl", "manual_hsl", "flat_quote"])
 async def test_degraded_ordinary_planner_preserves_profitable_close(tmp_path, monkeypatch, damage):
     import passivbot_rust as native
 
@@ -26,11 +63,19 @@ async def test_degraded_ordinary_planner_preserves_profitable_close(tmp_path, mo
     cfg["bot"]["long"]["entry_cooldown"]["base_duration_minutes"] = 5.0
     gate = cfg["bot"]["portfolio"]["risk"]["loss_realization"]["loss_gate"]
     gate.update(enabled=True, max_realized_drawdown_fraction=0.1)
+    flat = "ETH/USDT:USDT"
+    cfg["live"]["execution"]["time_in_force"] = "post_only"
+    if damage == "flat_quote":
+        cfg["bot"]["long"]["universe"]["approved_coins"] = ["BTC", "ETH"]
+        cfg["bot"]["long"]["risk"]["hsl"].update(enabled=True, drawdown_threshold_fraction=0.5)
     if damage == "manual_hsl":
         cfg["live"]["modes"]["long"] = "manual"
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps({k: v for k, v in cfg.items() if not k.startswith("_")}))
     scenario = hjson.loads((REPO_ROOT / "scenarios/fake_live/hsl_long_red_restart.hjson").read_text())
+    if damage == "flat_quote":
+        for markets in (scenario["symbols"], scenario["replay"]["symbols"]):
+            markets[flat] = deepcopy(markets[symbol])
     scenario.pop("assertions")
     scenario["run_initial_cycle"] = True
     scenario_path = tmp_path / "scenario.hjson"
@@ -42,6 +87,10 @@ async def test_degraded_ordinary_planner_preserves_profitable_close(tmp_path, mo
         if damage == "fill_gap":
             monkeypatch.setattr(bot, "_fill_history_coverage_status",
                                 lambda **_: {"ready": False, "reason": "uncovered"})
+        elif damage == "flat_quote":
+            await _submit_close_with_flat_quote_missing(bot, monkeypatch, symbol, flat)
+            completed.append(True)
+            return {}
         else:
             monkeypatch.setattr(hsl_live.Wave, "permission", lambda *_: ("unavailable", None))
         native_inputs = []
@@ -64,6 +113,13 @@ async def test_degraded_ordinary_planner_preserves_profitable_close(tmp_path, mo
             entry = {"position_side": "long", "reduce_only": False}
             cancels, _ = bot._apply_mode_filters(symbol, [entry], [])
             assert cancels == [entry]
+            if damage == "hsl":
+                owner = hsl_live.owner(bot)
+                entry.update(symbol=symbol, side="buy")
+                owner.bind(bot._hsl_planning_wave, [entry], closes, ordinary=True)
+                assert all(owner.admit(order, "create") for order in closes)
+                assert owner.admit(entry, "cancel")
+                assert not owner.admit(entry, "create")
             if damage == "fill_gap":
                 assert inputs["global"]["auto_unstuck_allowed"] is False
                 assert inputs["global"]["loss_gate_max_drawdown_fraction"] == 0.0
