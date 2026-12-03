@@ -49,7 +49,6 @@ from fill_events_manager import (
     FillEventsManager,
     FillRefreshWork,
     PNL_SOURCE_SYNTHETIC_DEGRADED,
-    TrailingResetFill,
     _build_fetcher_for_bot,
     _extract_symbol_pool,
     _hyperliquid_fill_position_chain,
@@ -135,7 +134,7 @@ from live.market_snapshot import (
     SHARED_QUOTE_CANCEL_GRACE_SECONDS,
 )
 from live.planning_snapshot import PlanningSnapshot, PlanningSnapshotUnavailable
-from passivbot_exceptions import FillEventDataError, RestartBotException, FatalBotException
+from passivbot_exceptions import RestartBotException, FatalBotException
 from live import exchange_params, planner_inputs
 import passivbot_monitor as pb_monitor
 from typing import Dict, Iterable, Tuple, List, Optional, Any, Callable
@@ -196,7 +195,6 @@ BOT_CLOSE_TIMEOUT_SECONDS = (
     SHARED_QUOTE_CLEANUP_SECONDS + SHARED_QUOTE_CANCEL_GRACE_SECONDS + 3.0
 )
 EXECUTION_SCHEDULED_WAIT_SECONDS = 30
-TRAILING_RESET_PROBE_TIMEOUT_SECONDS = 1.0
 
 
 from config.universe import get_authored_side_universe_sources, require_side_universe_sources
@@ -244,19 +242,14 @@ class _OrchestratorEmaSpanRequirements:
     required_forager_m1_lr_spans: set[float]
 
 
-@dataclass(frozen=True)
-class _TrailingResetPosition:
-    state: tuple[float, float]
-    update_ms: int | None
-    open_ms: int | None
-
-
-@dataclass(frozen=True)
-class _TrailingResetEvidence:
-    manager: FillEventsManager
-    position: _TrailingResetPosition
-    generation: int
-    fill: TrailingResetFill
+@dataclass
+class _TrailingAnchor:
+    position: tuple[float, float]
+    first_observed_ms: int
+    wait_started_monotonic: float
+    minimum_generation: int
+    timestamp: int | None = None
+    degraded: dict | None = None
 
 
 class FillHistoryCoverageUnavailable(RuntimeError):
@@ -7042,6 +7035,10 @@ class Passivbot:
 
     def _staged_fills_refresh_due(self) -> bool:
         """Return whether routine staged refresh must fetch fill events this cycle."""
+        completed = getattr(self, "_trailing_fill_fetch_generation", 0)
+        if any(state.timestamp is None and state.minimum_generation > completed
+               for state in getattr(self, "_trailing_anchors", {}).values()):
+            return True
         return state_refresh.staged_fills_refresh_due(self)
 
     def _staged_fills_can_prefetch_routine(self) -> bool:
@@ -8094,49 +8091,6 @@ class Passivbot:
         position = self.positions.get(symbol, {}).get(pside, {})
         return self._position_anchor_timestamp_from_row(position)
 
-    def _position_history_anchor_timestamp_ms(
-        self, symbol: str, pside: str
-    ) -> int | None:
-        """Return an exchange position-opening timestamp usable for fill recovery.
-
-        Candle anchoring prefers the latest position update. Fill-history recovery
-        has the opposite requirement: start before the position opened so the
-        reconstructed state includes every entry and reduction still available
-        from the exchange. An update-only timestamp is not an opening boundary;
-        callers must progressively widen history when no open/generic timestamp
-        is available.
-        """
-        position = self.positions.get(symbol, {}).get(pside, {})
-        open_ts = self._position_open_timestamp_from_row(position)
-        if open_ts is not None:
-            return open_ts
-
-        generic_keys = ("timestamp", "timestamp_ms")
-        candidates = [position.get(key) for key in generic_keys]
-        info = position.get("info")
-        if isinstance(info, dict):
-            candidates.extend(info.get(key) for key in generic_keys)
-        parsed = [
-            timestamp
-            for timestamp in (
-                self._parse_position_anchor_timestamp_ms(candidate)
-                for candidate in candidates
-            )
-            if timestamp is not None
-        ]
-        update_ts = self._position_update_timestamp_from_row(position)
-        if update_ts is not None:
-            # Snapshot normalization stores its latest anchor in ``timestamp``.
-            # When that value is only a copy of the update time, it does not
-            # establish where the position opened. A genuinely earlier generic
-            # timestamp remains useful when an exchange exposes both.
-            parsed = [timestamp for timestamp in parsed if timestamp < update_ts]
-        return min(parsed) if parsed else None
-
-    def _position_update_timestamp_ms(self, symbol: str, pside: str) -> int | None:
-        position = self.positions.get(symbol, {}).get(pside, {})
-        return self._position_update_timestamp_from_row(position)
-
     @staticmethod
     def _fill_position_change_fallback_key(event) -> str:
         """Return an immutable content key for a fill without exchange identity."""
@@ -8233,9 +8187,7 @@ class Passivbot:
             if getattr(event, "id", None):
                 continue
             fallback_key = self._fill_position_change_fallback_key(event)
-            fallback_occurrence_by_index[event_index] = fallback_occurrences[
-                fallback_key
-            ]
+            fallback_occurrence_by_index[event_index] = fallback_occurrences[fallback_key]
             fallback_occurrences[fallback_key] += 1
         latest_cohorts: dict[tuple[str, str], list[int]] = {}
         for event_index, event in enumerate(events):
@@ -8250,59 +8202,39 @@ class Passivbot:
                 latest_cohorts[key] = [event_index]
             elif timestamp == latest_timestamp:
                 cohort.append(event_index)
-        preferred_indexes = set()
-        for cohort in latest_cohorts.values():
+        for key, cohort in latest_cohorts.items():
             terminal = self._terminal_same_timestamp_fill_index(events, cohort)
-            if terminal is not None:
-                preferred_indexes.add(terminal)
-        for event_index in range(len(events) - 1, -1, -1):
-            event = events[event_index]
-            key = (str(event.symbol), str(event.position_side))
-            cohort = latest_cohorts.get(key) or []
-            if (
-                len(cohort) > 1
-                and event_index in cohort
-                and preferred_indexes
-                and event_index not in preferred_indexes
-                and any(index in preferred_indexes for index in cohort)
-            ):
-                continue
-            if key not in anchors:
-                anchor = {
-                    "timestamp": int(event.timestamp),
-                    "epoch": self._fill_position_change_epoch(
-                        event, fallback_occurrence_by_index.get(event_index, 0)
-                    ),
-                }
-                for field in ("psize", "pprice", "qty", "price", "c_mult"):
-                    try:
-                        value = float(getattr(event, field))
-                    except (AttributeError, TypeError, ValueError, OverflowError):
-                        continue
-                    if math.isfinite(value):
-                        anchor[field] = value
-                side = str(getattr(event, "side", "") or "").lower()
-                if side:
-                    anchor["side"] = side
-                anchors[key] = anchor
+            index = terminal if terminal is not None else cohort[-1]
+            event = events[index]
+            anchor = {
+                "timestamp": int(event.timestamp),
+                "epoch": self._fill_position_change_epoch(
+                    event, fallback_occurrence_by_index.get(index, 0)
+                ),
+            }
+            for field in ("psize", "pprice"):
+                try:
+                    value = float(getattr(event, field))
+                except (AttributeError, TypeError, ValueError, OverflowError):
+                    continue
+                if math.isfinite(value):
+                    anchor[field] = value
+            anchors[key] = anchor
         return anchors
 
-    def _fill_anchor_matches_position_state(
+    def _fill_anchor_matches_size(
         self,
         symbol: str,
-        pside: str,
-        state: tuple[float, float],
+        size: float,
         anchor: dict | None,
     ) -> bool:
-        """Whether a fill's recorded after-state matches an exchange position."""
-        return (
-            self._fill_anchor_position_state_match_kind(
-                symbol,
-                pside,
-                state,
-                anchor,
-            )
-            is not None
+        """Compare exchange contracts to the fill ledger's base-asset quantity."""
+        if not anchor or "psize" not in anchor:
+            return False
+        multiplier = abs(self.c_mults[symbol])
+        tolerance = max(self.qty_steps[symbol] * multiplier * 0.5, 1e-12)
+        return self._within_absolute_tolerance(
+            abs(anchor["psize"]), abs(size) * multiplier, tolerance
         )
 
     def _effective_position_price_tick(
@@ -8331,416 +8263,120 @@ class Passivbot:
         )
         return abs(lhs - rhs) <= tolerance + 4.0 * slack
 
-    def _fill_anchor_position_state_match_kind(
-        self,
-        symbol: str,
-        pside: str,
-        state: tuple[float, float],
-        anchor: dict | None,
-        *,
-        reset_evidence: _TrailingResetEvidence | None = None,
-    ) -> str | None:
-        """Return the evidence kind matching a fill anchor to exchange state."""
-        if anchor is None:
-            return None
-        position_size, position_price = state
-        if not all(math.isfinite(value) for value in (position_size, position_price)):
-            return None
-        qty_step = abs(float(getattr(self, "qty_steps", {}).get(symbol, 0.0) or 0.0))
-        c_mult = abs(float(getattr(self, "c_mults", {}).get(symbol, 1.0) or 1.0))
-        position_size_in_fill_units = abs(position_size) * c_mult
-        qty_tolerance = max(qty_step * c_mult * 0.5, 1e-12)
-        if "psize" in anchor and "pprice" in anchor:
-            fill_size = abs(float(anchor["psize"]))
-            fill_price = float(anchor["pprice"])
-            if (
-                math.isfinite(fill_size)
-                and math.isfinite(fill_price)
-                and abs(fill_size - position_size_in_fill_units) <= qty_tolerance
-            ):
-                effective_price_tick = self._effective_position_price_tick(
-                    symbol, position_price, fill_price
-                )
-                strict_price_tolerance = max(
-                    effective_price_tick * 0.5,
-                    abs(position_price) * 1e-9,
-                    1e-12,
-                )
-                price_tolerance = max(
-                    effective_price_tick,
-                    abs(position_price) * 1e-9,
-                    1e-12,
-                )
-                if self._within_absolute_tolerance(
-                    fill_price, position_price, strict_price_tolerance
-                ):
-                    return "recorded_after_state"
-                if self._within_absolute_tolerance(
-                    fill_price, position_price, price_tolerance
-                ):
-                    return "recorded_after_state_price_tolerance"
-
-        if self._position_open_fill_replay_matches_state(
-            symbol,
-            pside,
-            state,
-            anchor,
-            qty_tolerance=qty_tolerance,
-        ):
-            return "position_open_boundary"
-        if self._position_update_fill_matches_state(
-            symbol,
-            pside,
-            state,
-            anchor,
-            qty_tolerance=qty_tolerance,
-            evidence=reset_evidence,
-        ):
-            return "position_update_boundary"
-        return None
-
-    def _position_open_fill_replay_matches_state(
-        self,
-        symbol: str,
-        pside: str,
-        state: tuple[float, float],
-        anchor: dict,
-        *,
-        qty_tolerance: float,
-    ) -> bool:
-        """Replay fills from an exchange-proven position opening boundary.
-
-        A cache may retain an old synthetic position residue when an exchange
-        no longer exposes the intervening close. Explicit position opening
-        timestamps (for example OKX ``cTime``) provide a safe zero-state
-        boundary after a successful post-snapshot fill refresh only when the
-        identified opening fill is also adjacent to the authoritative latest
-        position-update time. Generic timestamps and multi-fill cohorts remain
-        insufficient.
-        """
-        position = self.positions.get(symbol, {}).get(pside, {})
-        open_ts = self._position_open_timestamp_from_row(position)
-        update_ts = self._position_update_timestamp_from_row(position)
-        anchor_ts = int(anchor.get("timestamp") or 0)
-        if (
-            open_ts is None
-            or update_ts is None
-            or anchor_ts <= 0
-            or open_ts != anchor_ts
-            or update_ts != anchor_ts
-        ):
-            return False
-        manager = getattr(self, "_pnls_manager", None)
-        if manager is None:
-            return False
-        try:
-            events = [
-                event
-                for event in manager.get_events()
-                if str(getattr(event, "symbol", "")) == symbol
-                and str(getattr(event, "position_side", "")).lower() == pside
-                and int(getattr(event, "timestamp", 0) or 0) >= open_ts - 5_000
-                and int(getattr(event, "timestamp", 0) or 0)
-                <= int(anchor.get("timestamp") or 0)
-            ]
-        except (AttributeError, TypeError, ValueError, OverflowError):
-            return False
-        if not events:
-            return False
-        events.sort(key=lambda event: int(event.timestamp))
-        if sum(int(event.timestamp) == anchor_ts for event in events) != 1:
-            return False
-
-        # Start at the first additive fill tied closely to the exchange's
-        # opening timestamp. A distant first event means the available history
-        # does not prove the zero-state boundary.
-        opening_index = None
-        for index, event in enumerate(events):
-            try:
-                qty = float(event.qty)
-            except (AttributeError, TypeError, ValueError, OverflowError):
-                return False
-            is_add = (pside == "long" and qty > 0.0) or (pside == "short" and qty < 0.0)
-            if is_add:
-                if abs(int(event.timestamp) - open_ts) > 5_000:
-                    return False
-                opening_index = index
-                break
-        if opening_index is None:
-            return False
-        events = events[opening_index:]
-
-        # This fallback intentionally accepts only a singleton open cohort. A
-        # multi-fill replay can reconcile to the same final size/VWAP despite
-        # an omitted reduction/re-entry pair, while a position update time
-        # later than the opening fill proves that the opening fill is not the
-        # latest position mutation. Richer cohorts therefore remain pending.
-        if len(events) != 1:
-            return False
-
-        # The replay must end at the exact exchange fill identity selected as
-        # the current anchor. Timestamp-only equality is insufficient when an
-        # order is filled in multiple components.
-        latest_event = events[-1]
-        latest_id = str(getattr(latest_event, "id", "") or "")
-        if not latest_id:
-            return False
-        source_ids = [
-            str(source_id)
-            for source_id in (getattr(latest_event, "source_ids", None) or [])
-            if source_id
-        ]
-        if len(source_ids) != 1:
-            return False
-        if self._fill_position_change_epoch(latest_event) != str(
-            anchor.get("epoch") or ""
-        ):
-            return False
-
-        psize = 0.0
-        pprice = 0.0
-        for event in events:
-            try:
-                qty = float(event.qty)
-                price = float(event.price)
-                c_mult = float(getattr(event, "c_mult", 1.0) or 1.0)
-            except (AttributeError, TypeError, ValueError, OverflowError):
-                return False
-            if (
-                not all(math.isfinite(value) for value in (qty, price, c_mult))
-                or price <= 0.0
-                or c_mult <= 0.0
-            ):
-                return False
-            effective_qty = qty * c_mult
-            if pside == "short":
-                add_amount = max(-effective_qty, 0.0)
-                reduce_amount = max(effective_qty, 0.0)
-            else:
-                add_amount = max(effective_qty, 0.0)
-                reduce_amount = max(-effective_qty, 0.0)
-            if add_amount > 0.0:
-                pprice = (
-                    price
-                    if psize <= 0.0
-                    else (psize * pprice + add_amount * price) / (psize + add_amount)
-                )
-                psize += add_amount
-            if reduce_amount > 0.0:
-                psize = max(0.0, psize - reduce_amount)
-                if psize <= 1e-12:
-                    psize = 0.0
-                    pprice = 0.0
-
-        position_size, position_price = state
-        c_mult = abs(float(getattr(self, "c_mults", {}).get(symbol, 1.0) or 1.0))
-        expected_size = abs(position_size) * c_mult
-        effective_price_tick = self._effective_position_price_tick(
-            symbol, position_price, pprice
-        )
-        strict_price_tolerance = max(
-            effective_price_tick * 0.5,
-            abs(position_price) * 1e-9,
-            1e-12,
-        )
-        return abs(
-            psize - expected_size
-        ) <= qty_tolerance and self._within_absolute_tolerance(
-            pprice, position_price, strict_price_tolerance
-        )
-
-    def _trailing_reset_position_fact(
-        self, symbol: str, pside: str
-    ) -> _TrailingResetPosition | None:
-        position = self.positions.get(symbol, {}).get(pside)
-        if position is None or not position["size"]:
-            return None
-        return _TrailingResetPosition(
-            (position["size"], position["price"]),
-            self._position_update_timestamp_from_row(position),
-            self._position_open_timestamp_from_row(position),
-        )
-
-    def _position_update_fill_matches_state(
-        self,
-        symbol: str,
-        pside: str,
-        state: tuple[float, float],
-        anchor: dict,
-        *,
-        qty_tolerance: float,
-        evidence: _TrailingResetEvidence | None,
-    ) -> bool:
-        key = (symbol, pside)
-        if evidence is None:
-            evidence = getattr(self, "_trailing_reset_evidence", {}).get(key)
-        manager = getattr(self, "_pnls_manager", None)
-        minimum = getattr(self, "_trailing_pending_fill_min_generations", {}).get(key, 0)
-        if (
-            evidence is None
-            or evidence.manager is not manager
-            or evidence.position != self._trailing_reset_position_fact(symbol, pside)
-            or evidence.generation < minimum
-        ):
-            return False
-        fill = evidence.fill
-        if (
-            fill.timestamp != anchor["timestamp"]
-            or fill.timestamp != evidence.position.update_ms
-            or evidence.position.open_ms not in (None, fill.timestamp)
-            or fill.side != ("buy" if pside == "long" else "sell")
-        ):
-            return False
-        cohort = [
-            event
-            for event in manager.get_events(fill.timestamp, fill.timestamp, symbol)
-            if event.position_side == pside
-        ]
-        if len(cohort) != 1:
-            return False
-        cached = cohort[0]
-        if (
-            cached.id != fill.id
-            or list(cached.source_ids) != [fill.id]
-            or self._fill_position_change_epoch(cached) != anchor["epoch"]
-            or (cached.side, cached.qty, cached.price, cached.c_mult)
-            != (fill.side, fill.qty, fill.price, 1.0)
-        ):
-            return False
-        size, price = state
-        price_tick = self._effective_position_price_tick(symbol, price, fill.price)
-        price_tolerance = max(price_tick * 0.5, abs(price) * 1e-9, 1e-12)
-        return abs(abs(fill.qty) - abs(size) * self.c_mults[symbol]) <= qty_tolerance and (
-            self._within_absolute_tolerance(fill.price, price, price_tolerance)
-        )
-
-    def _prune_trailing_reset_evidence(self, *, check_fills: bool = False) -> None:
-        if not check_fills:
-            retry = getattr(self, "_trailing_reset_probe_retry", {})
-            for key, (position, _) in tuple(retry.items()):
-                if position != self._trailing_reset_position_fact(*key):
-                    # Drop the in-flight request token as well as its cooldown.
-                    # A subsequent equal-looking snapshot cannot revive the proof.
-                    del retry[key]
-        receipts = getattr(self, "_trailing_reset_evidence", {})
-        if not receipts:
-            return
-        anchors = self._latest_fill_position_change_anchors() if check_fills else {}
-        retained = {}
-        for key, receipt in receipts.items():
-            if (
-                receipt.manager is not self._pnls_manager
-                or receipt.position != self._trailing_reset_position_fact(*key)
-            ):
-                continue
-            if check_fills and self._fill_anchor_position_state_match_kind(
-                *key, receipt.position.state, anchors.get(key)
-            ) != "position_update_boundary":
-                continue
-            retained[key] = receipt
-        if len(retained) != len(receipts):
-            self._trailing_reset_evidence = retained
-
-    def _emit_position_open_fill_recovery_used(
-        self, symbol: str, pside: str, anchor: dict, *, update_boundary: bool = False
-    ) -> None:
-        """Report boundary recovery only after every confirmation predicate clears."""
-        position = self.positions.get(symbol, {}).get(pside, {})
-        open_ts = self._position_open_timestamp_from_row(position)
-        update_ts = self._position_update_timestamp_from_row(position)
-        anchor_ts = int(anchor.get("timestamp") or 0)
-        recovery = "position_open_single_fill"
-        payload = {"open_timestamp": open_ts} if open_ts is not None else {}
-        boundary = "open/update boundary"
-        if update_boundary:
-            recovery = "position_update_fresh_single_fill"
-            boundary = "update boundary confirmed by a complete fresh trade cohort"
-        logging.warning(
-            "[fills] recovered polluted cached after-state from explicit position "
-            "%s | symbol=%s pside=%s fill_ts=%s",
-            boundary,
-            self._log_symbol(symbol),
-            pside,
-            anchor_ts,
-        )
+    def _report_trailing_observation(self, symbol, pside, reason, level, data):
         emit_diagnostic_event(
             self,
             DiagnosticEvent.build(
-                EventTypes.FILL_POSITION_OPEN_BOUNDARY_RECOVERY_USED,
-                ("diagnostic", "fills", "recovery", "fallback"),
-                {
-                    **payload,
-                    "recovery": recovery,
-                    "position_update_timestamp": int(update_ts),
-                    "fill_timestamp": int(anchor_ts),
-                    "cohort_fill_count": 1,
-                },
+                EventTypes.TRAILING_STATUS,
+                ("diagnostic", "trailing"),
+                {"kind": reason, **data},
                 ts_ms=utc_ms(),
                 symbol=symbol,
                 pside=pside,
             ),
         )
-
-    def _emit_bounded_fill_position_price_discrepancy(
-        self,
-        symbol: str,
-        pside: str,
-        state: tuple[float, float],
-        anchor: dict,
-    ) -> None:
-        """Report exchange rounding accepted only after confirmation clears."""
-        exchange_price = float(state[1])
-        reconstructed_price = float(anchor["pprice"])
-        effective_price_tick = self._effective_position_price_tick(
-            symbol, exchange_price, reconstructed_price
-        )
-        price_delta = abs(reconstructed_price - exchange_price)
-        delta_ticks = (
-            price_delta / effective_price_tick if effective_price_tick > 0.0 else 0.0
-        )
-        price_tolerance = max(
-            effective_price_tick,
-            abs(exchange_price) * 1e-9,
-            1e-12,
-        )
-        logging.warning(
-            "[fills] accepted bounded reconstructed position-price discrepancy | "
-            "symbol=%s pside=%s exchange_price=%.12g reconstructed_price=%.12g "
-            "delta=%.12g ticks=%.6g tolerance=%.12g",
-            self._log_symbol(symbol),
+        logging.log(
+            level,
+            "[trailing] %s symbol=%s pside=%s %s",
+            reason,
+            symbol,
             pside,
-            exchange_price,
-            reconstructed_price,
-            price_delta,
-            delta_ticks,
-            price_tolerance,
-        )
-        emit_diagnostic_event(
-            self,
-            DiagnosticEvent.build(
-                EventTypes.FILL_POSITION_PRICE_TOLERANCE_USED,
-                ("diagnostic", "fills", "recovery", "fallback"),
-                {
-                    "recovery": "recorded_after_state_price_tolerance",
-                    "exchange_position_price": exchange_price,
-                    "reconstructed_position_price": reconstructed_price,
-                    "price_delta": price_delta,
-                    "effective_price_tick": effective_price_tick,
-                    "delta_ticks": delta_ticks,
-                    "price_tolerance": price_tolerance,
-                },
-                ts_ms=utc_ms(),
-                symbol=symbol,
-                pside=pside,
-            ),
+            " ".join(f"{key}={value}" for key, value in data.items()),
         )
 
-    def _latest_fill_position_change_epochs(self) -> dict[tuple[str, str], str]:
-        """Return the newest known fill identity for each symbol and position side."""
-        return {
-            key: str(anchor["epoch"])
-            for key, anchor in self._latest_fill_position_change_anchors().items()
-        }
+    def _observe_trailing_position(self, key, position):
+        from live import position_fill_sync
+
+        if not hasattr(self, "_trailing_anchors"):
+            self._trailing_anchors = {}
+        state = self._trailing_anchors.get(key)
+        if state is None or state.position != position:
+            sync = position_fill_sync.state(self)
+            # New account changes narrow the fallback window without renewing an open wait.
+            first_wait = (
+                state.wait_started_monotonic if state and state.timestamp is None else sync.clock()
+            )
+            state = _TrailingAnchor(
+                position,
+                self._completed_candle_health_now_ms(),
+                first_wait,
+                max(
+                    getattr(self, "_trailing_fill_refresh_started_generation", 0),
+                    getattr(self, "_trailing_fill_fetch_generation", 0),
+                )
+                + 1,
+            )
+            if not hasattr(self, "trailing_prices"):
+                self.trailing_prices = {}
+            self.trailing_prices.setdefault(key[0], {})[key[1]] = _trailing_bundle_default_dict()
+            self._trailing_anchors[key] = state
+        return state
+
+    def _resolve_trailing_anchor(self, symbol, pside, fill):
+        from live import position_fill_sync
+
+        position = self.positions[symbol][pside]
+        state = self._observe_trailing_position(
+            (symbol, pside), (position["size"], position["price"])
+        )
+        refreshed = getattr(self, "_trailing_fill_fetch_generation", 0) >= state.minimum_generation
+        fill_ts = fill["timestamp"] if fill and fill["epoch"].startswith("fill:") else 0
+        if (
+            refreshed
+            and fill_ts > (state.timestamp or 0)
+            and self._fill_anchor_matches_size(symbol, position["size"], fill)
+        ):
+            fill_price = fill.get("pprice")
+            if fill_price is not None and not self._within_absolute_tolerance(
+                fill_price,
+                position["price"],
+                self._effective_position_price_tick(symbol, position["price"], fill_price),
+            ):
+                self._report_trailing_observation(
+                    symbol,
+                    pside,
+                    "fill_pprice_discrepancy",
+                    logging.INFO,
+                    dict(exchange_price=position["price"], fill_price=fill_price),
+                )
+            state.timestamp = fill_ts
+            state.degraded = None
+        if state.timestamp is not None:
+            return state.timestamp, state.degraded
+        if not refreshed:
+            reason = "post_snapshot_fill_refresh_pending"
+        elif fill_ts <= 0:
+            reason = "missing_fill_anchor"
+        else:
+            reason = "fill_size_mismatch"
+        wait_s = position_fill_sync.state(self).clock() - state.wait_started_monotonic
+        if wait_s < position_fill_sync.MAX_WAIT_SECONDS:
+            return None, {
+                "failed_predicates": [reason],
+                "first_observed_ms": state.first_observed_ms,
+            }
+        source, timestamp = max(
+            (
+                ("first_observed", state.first_observed_ms),
+                ("fill", fill_ts),
+                ("position", self._position_anchor_timestamp_ms(symbol, pside) or 0),
+                ("position_open", self._position_open_timestamp_from_row(position) or 0),
+            ),
+            key=lambda item: item[1],
+        )
+        state.timestamp = timestamp
+        state.degraded = dict(
+            reason=reason,
+            anchor_source=source,
+            anchor_ts=timestamp,
+            wait_s=wait_s,
+            expected_size=position["size"],
+            fill_size=fill.get("psize") if fill else None,
+        )
+        self._report_trailing_observation(
+            symbol, pside, "degraded_anchor_fallback", logging.WARNING, state.degraded
+        )
+        return timestamp, state.degraded
 
     def _get_last_position_change_anchors(self, symbol=None):
         """Return the latest fill timestamp and identity per trailing position side."""
@@ -8757,6 +8393,9 @@ class Passivbot:
                         anchors[symbol][pside] = dict(fill_anchor)
                     if pside not in anchors.get(symbol, {}):
                         anchor_ts = self._position_anchor_timestamp_ms(symbol, pside)
+                        state = getattr(self, "_trailing_anchors", {}).get((symbol, pside))
+                        if state is not None:
+                            anchor_ts = state.timestamp or anchor_ts or state.first_observed_ms
                         if anchor_ts is not None:
                             anchors[symbol][pside] = {
                                 "timestamp": anchor_ts,
@@ -8766,23 +8405,23 @@ class Passivbot:
 
     def _completed_trailing_candle_subset(
         self, arr: np.ndarray, changed_ts: int
-    ) -> tuple[np.ndarray | None, dict | None]:
-        """Return dense finalized post-fill candles and optional tail projection context.
+    ) -> tuple[np.ndarray, dict | None]:
+        """Return available finalized post-anchor candles and coverage context.
 
         CandlestickManager may synthesize only confirmed internal no-trade gaps as
         zero-volume candles. Those dense rows match backtest continuity and are
         accepted here. A still-open tail may be projected as non-persistent flat
         zero-volume rows within the same bounded grace period used by active EMA
-        inputs; missing leading or internal minutes remain unavailable.
+        inputs. Gaps outside this policy are skipped during extrema reconstruction.
         """
         now_ms = self._completed_candle_health_now_ms()
         latest_finalized = (now_ms // ONE_MIN_MS) * ONE_MIN_MS - ONE_MIN_MS
         first_eligible = (int(changed_ts) // ONE_MIN_MS + 1) * ONE_MIN_MS
-        if latest_finalized < first_eligible:
-            return None, None
         subset = arr[(arr["ts"] >= first_eligible) & (arr["ts"] <= latest_finalized)]
+        expected = max(0, (latest_finalized - first_eligible) // ONE_MIN_MS + 1)
+        gap = {"missing_candles": expected - subset.size, "reason": "missing_minutes"}
         if subset.size == 0:
-            return None, None
+            return subset, gap if expected else None
         subset = np.sort(subset, order="ts")
         timestamps = subset["ts"].astype(np.int64)
         newest_ts = int(timestamps[-1])
@@ -8792,28 +8431,21 @@ class Passivbot:
             or int(timestamps[0]) != first_eligible
             or (timestamps.size > 1 and np.any(np.diff(timestamps) != ONE_MIN_MS))
         ):
-            return None, None
+            return subset, gap
         projection_context = None
         if newest_ts < latest_finalized:
-            try:
-                max_tail_minutes = float(
-                    get_optional_live_value(
-                        self.config,
-                        "max_active_candle_tail_gap_minutes",
-                        10.0,
-                    )
-                )
-            except Exception:
-                max_tail_minutes = 10.0
+            max_tail_minutes = float(get_optional_live_value(
+                self.config, "max_active_candle_tail_gap_minutes", 10.0
+            ))
             if (
                 not math.isfinite(max_tail_minutes)
                 or max_tail_minutes <= 0.0
                 or latest_finalized - newest_ts > int(max_tail_minutes * ONE_MIN_MS)
             ):
-                return None, None
+                return subset, gap
             previous_close = float(subset[-1]["c"])
             if not math.isfinite(previous_close) or previous_close <= 0.0:
-                return None, None
+                return subset, gap
             projected = np.array(
                 [
                     (
@@ -8880,11 +8512,17 @@ class Passivbot:
         anchors = self._get_last_position_change_anchors()
         requests = []
         for symbol, sides in anchors.items():
-            starts = [
-                (int(anchor["timestamp"]) // ONE_MIN_MS + 1) * ONE_MIN_MS
-                for pside, anchor in sides.items()
-                if self.has_position(pside, symbol) and self.is_trailing(symbol, pside)
-            ]
+            starts = []
+            for pside, anchor in sides.items():
+                timestamp = anchor["timestamp"]
+                state = getattr(self, "_trailing_anchors", {}).get((symbol, pside))
+                if state and state.timestamp:
+                    # Include the working window in case the latest fill cannot confirm.
+                    timestamp = state.timestamp
+                elif state and not self._fill_anchor_matches_size(symbol, state.position[0], anchor):
+                    # Truncated history cannot confirm this fill. Load the fallback window.
+                    timestamp = state.first_observed_ms
+                starts.append((timestamp // ONE_MIN_MS + 1) * ONE_MIN_MS)
             if starts:
                 requests.append((symbol, min(starts)))
         budget = getattr(self.cm, "remote_fetch_budget", None)
@@ -8901,7 +8539,7 @@ class Passivbot:
         results = {}
         for (symbol, _), outcome in zip(requests, outcomes):
             if isinstance(outcome, expected_io):
-                results[symbol] = outcome
+                results[symbol] = None
                 # Acquisition is not readiness. The final derivation will
                 # classify unavailable candle data by symbol and side.
                 logging.debug(
@@ -8916,7 +8554,11 @@ class Passivbot:
         return results
 
     async def update_trailing_data(
-        self, *, allow_remote_fetch: bool = True, prepared_candles: dict | None = None
+        self,
+        *,
+        allow_remote_fetch: bool = True,
+        prepared_candles: dict | None = None,
+        quotes: dict | None = None,
     ) -> None:
         """Update trailing price metrics using CandlestickManager candles.
 
@@ -8951,28 +8593,12 @@ class Passivbot:
         current_projection_counts: dict[tuple[str, str], int] = {}
         projection_contexts: dict[str, dict[str, dict]] = defaultdict(dict)
         position_change_anchors = self._get_last_position_change_anchors()
-        last_position_changes = {
-            symbol: {
-                pside: int(anchor["timestamp"])
-                for pside, anchor in pside_anchors.items()
-            }
-            for symbol, pside_anchors in position_change_anchors.items()
-        }
-        symbols = (
-            set(self.trailing_prices)
-            | set(last_position_changes)
-            | set(self.active_symbols)
-        )
-
-        # Initialize missing containers. Bundles are reset below when their fill epoch changes.
+        last_position_changes = defaultdict(dict)
+        symbols = set(self.trailing_prices) | set(self.positions) | set(self.active_symbols)
         for symbol in symbols:
             self.trailing_prices.setdefault(symbol, {})
-            self.trailing_prices[symbol].setdefault(
-                "long", _trailing_bundle_default_dict()
-            )
-            self.trailing_prices[symbol].setdefault(
-                "short", _trailing_bundle_default_dict()
-            )
+            self.trailing_prices[symbol].setdefault("long", _trailing_bundle_default_dict())
+            self.trailing_prices[symbol].setdefault("short", _trailing_bundle_default_dict())
 
         required_trailing: dict[str, set[str]] = defaultdict(set)
         for symbol in symbols:
@@ -8980,229 +8606,30 @@ class Passivbot:
                 if self.has_position(pside, symbol) and self.is_trailing(symbol, pside):
                     required_trailing[symbol].add(pside)
 
-        previous_epochs = getattr(self, "_trailing_position_change_epochs", {}) or {}
-        pending_fill_confirmations = dict(
-            getattr(self, "_trailing_pending_fill_confirmations", {}) or {}
-        )
-        pending_fill_min_generations = dict(
-            getattr(self, "_trailing_pending_fill_min_generations", {}) or {}
-        )
-        pending_position_states = dict(
-            getattr(self, "_trailing_pending_position_states", {}) or {}
-        )
-        associated_fill_epochs = dict(
-            getattr(self, "_trailing_position_snapshot_fill_epochs", {}) or {}
-        )
-        fill_fetch_generation = int(
-            getattr(self, "_trailing_fill_fetch_generation", 0) or 0
-        )
-        current_epochs: dict[tuple[str, str], str] = {}
-        confirmation_diagnostics: dict[tuple[str, str], dict] = {}
-
+        confirmation_diagnostics = {}
         for symbol, psides in required_trailing.items():
             for pside in psides:
                 anchor = position_change_anchors.get(symbol, {}).get(pside)
-                epoch_key = (symbol, pside)
-                if (
-                    epoch_key not in pending_fill_confirmations
-                    and epoch_key in associated_fill_epochs
-                ):
-                    # A previously confirmed fill identity is not a permanent
-                    # proof of its mutable after-state or reconstruction tape.
-                    # Reuse the complete canonical matcher, including explicit
-                    # opening-boundary replay, rather than a partial digest.
-                    position = self.positions[symbol][pside]
-                    expected = (float(position["size"]), float(position["price"]))
-                    if self._fill_anchor_position_state_match_kind(
-                        symbol, pside, expected, anchor
-                    ) is None:
-                        # This is correction repair, not a new position-change
-                        # identity requirement. The same ID may recover after a
-                        # genuine fetch repairs the current canonical facts.
-                        pending_fill_confirmations[epoch_key] = None
-                        pending_fill_min_generations[epoch_key] = fill_fetch_generation
-                        pending_position_states[epoch_key] = expected
-                if epoch_key in pending_fill_confirmations:
-                    baseline_epoch = pending_fill_confirmations[epoch_key]
-                    current_epoch = None if anchor is None else str(anchor["epoch"])
-                    current_timestamp = (
-                        None if anchor is None else int(anchor["timestamp"])
-                    )
-                    minimum_fill_generation = pending_fill_min_generations.get(
-                        epoch_key
-                    )
-                    expected_position_state = pending_position_states.get(epoch_key)
-                    failed_predicates = []
-                    position_match_kind = None
-                    if current_epoch is None:
-                        failed_predicates.append("missing_fill_anchor")
-                    elif not current_epoch.startswith("fill:"):
-                        failed_predicates.append("non_fill_anchor")
-                    elif current_epoch == baseline_epoch:
-                        failed_predicates.append("fill_identity_unchanged")
-                    if (
-                        minimum_fill_generation is not None
-                        and fill_fetch_generation < int(minimum_fill_generation)
-                    ):
-                        failed_predicates.append("post_snapshot_fill_refresh_pending")
-                    if (
-                        current_epoch is not None
-                        and current_epoch.startswith("fill:")
-                        and expected_position_state is not None
-                    ):
-                        position_match_kind = (
-                            self._fill_anchor_position_state_match_kind(
-                                symbol, pside, expected_position_state, anchor
-                            )
-                        )
-                        if position_match_kind is None:
-                            failed_predicates.append("fill_after_state_mismatch")
-                    if failed_predicates:
-                        position_update_timestamp = self._position_update_timestamp_ms(
-                            symbol, pside
-                        )
-                        detail = {
-                            "failed_predicates": failed_predicates,
-                            "baseline_fill_epoch": baseline_epoch,
-                            "current_fill_epoch": current_epoch,
-                            "fill_timestamp_ms": current_timestamp,
-                            "position_update_timestamp_ms": position_update_timestamp,
-                            "fill_refresh_generation": fill_fetch_generation,
-                            "minimum_fill_refresh_generation": minimum_fill_generation,
-                            "fill_precedes_position_update": bool(
-                                current_timestamp is not None
-                                and position_update_timestamp is not None
-                                and current_timestamp < position_update_timestamp
-                            ),
-                        }
-                        if expected_position_state is not None:
-                            detail["expected_position_size"] = expected_position_state[
-                                0
-                            ]
-                            detail["expected_position_price"] = expected_position_state[
-                                1
-                            ]
-                        if anchor is not None:
-                            detail["fill_after_position_size"] = anchor.get("psize")
-                            detail["fill_after_position_price"] = anchor.get("pprice")
-                        confirmation_diagnostics[epoch_key] = detail
-                        self.trailing_prices[symbol][
-                            pside
-                        ] = _trailing_bundle_default_dict()
-                        unavailable_reasons["position_fill_confirmation_pending"].add(
-                            symbol
-                        )
-                        unavailable_psides[symbol].add(pside)
-                        last_position_changes.get(symbol, {}).pop(pside, None)
-                        continue
-                    if position_match_kind in ("position_open_boundary", "position_update_boundary"):
-                        self._emit_position_open_fill_recovery_used(
-                            symbol, pside, anchor,
-                            update_boundary=position_match_kind == "position_update_boundary",
-                        )
-                    elif position_match_kind == "recorded_after_state_price_tolerance":
-                        self._emit_bounded_fill_position_price_discrepancy(
-                            symbol,
-                            pside,
-                            expected_position_state,
-                            anchor,
-                        )
-                    pending_fill_confirmations.pop(epoch_key, None)
-                    pending_fill_min_generations.pop(epoch_key, None)
-                    pending_position_states.pop(epoch_key, None)
-                    associated_fill_epochs[epoch_key] = current_epoch
-                if anchor is None:
-                    self.trailing_prices[symbol][
-                        pside
-                    ] = _trailing_bundle_default_dict()
-                    unavailable_reasons["missing_position_change_anchor"].add(symbol)
+                timestamp, detail = self._resolve_trailing_anchor(symbol, pside, anchor)
+                if detail:
+                    confirmation_diagnostics[symbol, pside] = detail
+                if timestamp is None:
+                    unavailable_reasons["position_fill_confirmation_pending"].add(symbol)
                     unavailable_psides[symbol].add(pside)
                     continue
-                epoch = str(anchor["epoch"])
-                current_epochs[epoch_key] = epoch
-                if previous_epochs.get(epoch_key) != epoch:
-                    self.trailing_prices[symbol][
-                        pside
-                    ] = _trailing_bundle_default_dict()
-        self._trailing_position_change_epochs = current_epochs
-        self._trailing_pending_fill_confirmations = pending_fill_confirmations
-        self._trailing_pending_fill_min_generations = pending_fill_min_generations
-        self._trailing_pending_position_states = pending_position_states
-        self._trailing_position_snapshot_fill_epochs = associated_fill_epochs
+                last_position_changes[symbol][pside] = timestamp
         self._trailing_fill_confirmation_diagnostics = confirmation_diagnostics
-        if not confirmation_diagnostics:
-            self._trailing_fill_history_recovery_state = {}
 
-        # Build concurrent fetches per symbol that has position changes
-        fetch_plan = {}
-        for symbol, pside_changes in last_position_changes.items():
-            if symbol not in required_trailing:
-                continue
-            # Determine earliest start among sides to avoid duplicate fetches
-            starts = [
-                (int(pside_changes[pside]) // ONE_MIN_MS + 1) * ONE_MIN_MS
-                for pside in pside_changes
-                if pside in required_trailing[symbol]
-            ]
-            if not starts:
-                continue
-            start_ts = int(min(starts))
-            fetch_plan[symbol] = start_ts
-
-        results = {}
-        for sym in fetch_plan:
-            try:
-                # No awaits after the first fill/confirmation consumer: every
-                # cleared confirmation belongs to this actual factual cohort.
-                result = prepared_candles.get(sym)
-                if isinstance(result, BaseException):
-                    raise result
-                if result is None:
-                    unavailable_reasons["missing_exact_trailing_candles"].add(sym)
-                    unavailable_psides[sym].update(required_trailing.get(sym, set()))
-                    results[sym] = None
-                    continue
-                if int(result.source_counts.get("1m", 0)) <= 0:
-                    if "1m" in result.failures:
-                        unavailable_reasons["candle_fetch_failed"].add(sym)
-                        logging.debug(
-                            "[trailing] exact candle fetch failed | symbol=%s "
-                            "reason=candle_fetch_failed action=mark_unavailable error_type=%s",
-                            Passivbot._log_symbol(sym),
-                            bounded_exception_type(result.failures["1m"]),
-                        )
-                    else:
-                        unavailable_reasons["missing_exact_trailing_candles"].add(sym)
-                    unavailable_psides[sym].update(required_trailing.get(sym, set()))
-                    results[sym] = None
-                    continue
-                results[sym] = result
-            except Exception as e:
-                unavailable_reasons["candle_fetch_failed"].add(sym)
-                unavailable_psides[sym].update(required_trailing.get(sym, set()))
-                logging.debug(
-                    "[trailing] candle fetch failed | symbol=%s reason=candle_fetch_failed action=mark_unavailable error_type=%s",
-                    Passivbot._log_symbol(sym),
-                    bounded_exception_type(e),
-                )
-                results[sym] = None
-
-        # Compute trailing metrics per symbol/side
-        previous_resolution_contexts = dict(
-            getattr(self, "_trailing_historical_resolution_contexts", {}) or {}
-        )
+        previous_resolution_contexts = getattr(self, "_trailing_historical_resolution_contexts", {})
         current_resolution_contexts = {}
-        for symbol, result in results.items():
-            if result is None:
-                continue
-            arr = result.candles
-            if arr.size == 0:
-                unavailable_reasons["missing_trailing_candles"].add(symbol)
-                unavailable_psides[symbol].update(required_trailing.get(symbol, set()))
-                continue
+        degraded_candles = {}
+        for symbol, changes in last_position_changes.items():
+            result = prepared_candles.get(symbol)
+            arr = result.candles if result is not None else np.empty(0, dtype=CANDLE_DTYPE)
+            source_counts = result.source_counts if result is not None else {}
             approximate_sources = {
                 timeframe: int(count)
-                for timeframe, count in result.source_counts.items()
+                for timeframe, count in source_counts.items()
                 if timeframe != "1m" and int(count) > 0
             }
             if approximate_sources:
@@ -9210,67 +8637,73 @@ class Passivbot:
                 context = {
                     "source_counts": approximate_sources,
                     "approximate_until_ts": int(arr[approximate_count - 1]["ts"]),
-                    "exact_from_ts": int(arr[approximate_count]["ts"]),
+                    "exact_from_ts": (
+                        int(arr[approximate_count]["ts"]) if approximate_count < arr.size else None
+                    ),
                 }
                 current_resolution_contexts[symbol] = context
                 if previous_resolution_contexts.get(symbol) != context:
                     logging.info(
                         "[trailing] using approximate old candle prefix | symbol=%s "
-                        "sources=%s approximate_until_ts=%d exact_from_ts=%d",
+                        "sources=%s approximate_until_ts=%d exact_from_ts=%s",
                         Passivbot._log_symbol(symbol),
                         approximate_sources,
                         context["approximate_until_ts"],
                         context["exact_from_ts"],
                     )
-            if symbol not in last_position_changes:
-                continue
-            arr = np.sort(arr, order="ts")
-            for pside, changed_ts in last_position_changes[symbol].items():
-                if pside not in required_trailing.get(symbol, set()):
-                    continue
+            quote = (quotes or {}).get(symbol)
+            provider = getattr(self, "market_snapshot_provider", None)
+            if quote is None and provider is not None:
+                quote = provider.get_cached(
+                    symbol, now_ms=utc_ms(), max_age_ms=self._live_market_snapshot_max_age_ms()
+                )
+            last_price = quote.last if quote else None
+            for pside, changed_ts in changes.items():
                 subset, projection_context = self._completed_trailing_candle_subset(
                     arr, int(changed_ts)
                 )
-                if subset is None:
-                    unavailable_reasons["incomplete_trailing_candle_coverage"].add(
-                        symbol
-                    )
+                if projection_context and projection_context["reason"] == "missing_minutes":
+                    key = (symbol, pside)
+                    degraded_candles[key] = int(changed_ts)
+                    if getattr(self, "_trailing_candle_gaps", {}).get(key) != changed_ts:
+                        self._report_trailing_observation(
+                            symbol,
+                            pside,
+                            "degraded_candle_extrema",
+                            logging.WARNING,
+                            dict(
+                                anchor_ts=changed_ts,
+                                missing_minutes=projection_context["missing_candles"],
+                            ),
+                        )
+                    projection_context = None
+                if last_price is not None and math.isfinite(last_price) and last_price > 0:
+                    arrays = [np.append(subset[field], last_price) for field in ("h", "l", "c")]
+                elif subset.size:
+                    arrays = [subset[field] for field in ("h", "l", "c")]
+                else:
+                    unavailable_reasons["missing_trailing_candles"].add(symbol)
                     unavailable_psides[symbol].add(pside)
                     continue
-                try:
-                    bundle = _trailing_bundle_from_arrays(
-                        subset["h"], subset["l"], subset["c"]
+                self.trailing_prices[symbol][pside] = _trailing_bundle_from_arrays(*arrays)
+                if projection_context is not None:
+                    projection_key = (symbol, pside)
+                    consecutive_uses = int(previous_projection_counts.get(projection_key, 0)) + 1
+                    current_projection_counts[projection_key] = consecutive_uses
+                    projection_context = {
+                        **projection_context,
+                        "consecutive_uses": consecutive_uses,
+                    }
+                    projection_contexts[symbol][pside] = dict(projection_context)
+                    Passivbot._emit_candle_tail_projected_event(
+                        self,
+                        symbol=symbol,
+                        pside=pside,
+                        context=projection_context,
+                        reason_code="trailing_open_tail_projection",
+                        status="degraded",
                     )
-                    self.trailing_prices[symbol][pside] = bundle
-                    if projection_context is not None:
-                        projection_key = (symbol, pside)
-                        consecutive_uses = (
-                            int(previous_projection_counts.get(projection_key, 0)) + 1
-                        )
-                        current_projection_counts[projection_key] = consecutive_uses
-                        projection_context = {
-                            **projection_context,
-                            "consecutive_uses": consecutive_uses,
-                        }
-                        projection_contexts[symbol][pside] = dict(projection_context)
-                        Passivbot._emit_candle_tail_projected_event(
-                            self,
-                            symbol=symbol,
-                            pside=pside,
-                            context=projection_context,
-                            reason_code="trailing_open_tail_projection",
-                            status="degraded",
-                        )
-                except Exception as e:
-                    unavailable_reasons["bundle_compute_failed"].add(symbol)
-                    unavailable_psides[symbol].add(pside)
-                    logging.debug(
-                        "failed to compute trailing bundle for %s %s: %s",
-                        symbol,
-                        pside,
-                        e,
-                    )
-
+        self._trailing_candle_gaps = degraded_candles
         self._trailing_historical_resolution_contexts = current_resolution_contexts
         unavailable_symbols = set()
         unavailable_by_symbol: dict[str, list[str]] = defaultdict(list)
@@ -9318,33 +8751,6 @@ class Passivbot:
             for symbol in sorted(reason_symbols):
                 unavailable_by_symbol[symbol].append(reason)
             if operator_warning_due:
-                confirmation_detail = ""
-                if reason == "position_fill_confirmation_pending":
-                    samples = []
-                    for (symbol, pside), detail in sorted(
-                        confirmation_diagnostics.items()
-                    )[:2]:
-                        samples.append(
-                            "%s:%s(failed=%s,fill_ts=%s,position_update_ts=%s,"
-                            "fill_generation=%s,min_fill_generation=%s)"
-                            % (
-                                symbol,
-                                pside,
-                                "|".join(detail["failed_predicates"]),
-                                detail.get("fill_timestamp_ms"),
-                                detail.get("position_update_timestamp_ms"),
-                                detail.get("fill_refresh_generation"),
-                                detail.get("minimum_fill_refresh_generation"),
-                            )
-                        )
-                    if samples:
-                        confirmation_detail = " confirmation_details=" + ";".join(
-                            samples
-                        )
-                if confirmation_detail:
-                    logging.debug(
-                        "[trailing] confirmation evidence%s", confirmation_detail
-                    )
                 logging.warning(
                     "[trailing] inputs unavailable reason=%s symbols=%s action=defer_trailing",
                     str(reason)[:56],
@@ -11734,340 +11140,6 @@ class Passivbot:
                 since_ms=since_ms,
             )
 
-    async def _refresh_trailing_reset_evidence(self, generation: int) -> None:
-        """Probe at most four pending coin-sides under the fill single-flight lock."""
-        if getattr(self, "exchange", None) != "binance" or getattr(
-            self, "is_portfolio_margin", False
-        ):
-            return
-        manager = self._pnls_manager
-        acquire = getattr(manager, "fetch_trailing_reset_fill", None)
-        if not callable(acquire):
-            return
-        pending = getattr(self, "_trailing_fill_confirmation_diagnostics", {})
-        cursor = getattr(self, "_trailing_reset_probe_cursor", None)
-        candidates = sorted(
-            key
-            for key, detail in pending.items()
-            if detail["failed_predicates"] == ["fill_after_state_mismatch"]
-        )
-        if not candidates:
-            return
-        if cursor is not None:
-            candidates = [key for key in candidates if key > cursor] + [
-                key for key in candidates if key <= cursor
-            ]
-        anchors = self._latest_fill_position_change_anchors()
-        retry = getattr(self, "_trailing_reset_probe_retry", {})
-        loop = asyncio.get_running_loop()
-        now = loop.time()
-        if now < getattr(self, "_trailing_reset_probe_resume_at", 0.0):
-            return
-        # One minute per unchanged pending position. Keep only active pending
-        # candidates so closed positions cannot grow the retry map.
-        retry = {
-            key: retry[key] for key in candidates if key in retry and retry[key][1] > now
-        }
-        self._trailing_reset_probe_retry = retry
-        attempts = 0
-        received = {}
-        deadline = now + TRAILING_RESET_PROBE_TIMEOUT_SECONDS
-        for key in candidates:
-            minimum = getattr(self, "_trailing_pending_fill_min_generations", {}).get(key)
-            completed = getattr(self, "_trailing_fill_fetch_generation", 0)
-            position = self._trailing_reset_position_fact(*key)
-            anchor = anchors.get(key)
-            if (
-                minimum is None
-                or not minimum <= completed <= generation
-                or position is None
-                or anchor is None
-                or position.update_ms != anchor["timestamp"]
-                or position.open_ms not in (None, position.update_ms)
-                or (key in retry and retry[key][0] == position)
-                or self._fill_anchor_position_state_match_kind(*key, position.state, anchor) is not None
-            ):
-                continue
-            self._trailing_reset_probe_cursor = key
-            request = position, loop.time() + 60.0
-            retry[key] = request
-            symbol, pside = key
-            try:
-                async with asyncio.timeout_at(deadline):
-                    fill = await acquire(symbol, pside, anchor["timestamp"])
-            except TimeoutError:
-                logging.warning(
-                    "[fills] trailing reset query budget exhausted | symbol=%s pside=%s "
-                    "action=keep_trailing_pending",
-                    self._log_symbol(symbol), pside,
-                )
-                break
-            except ccxt_errors.InvalidNonce:
-                raise
-            except (
-                ccxt_errors.BadRequest, ccxt_errors.NetworkError, FillEventDataError, OSError
-            ) as exc:
-                logging.warning(
-                    "[fills] trailing reset query unavailable | symbol=%s pside=%s "
-                    "error_type=%s action=keep_trailing_pending",
-                    self._log_symbol(symbol), pside, bounded_exception_type(exc),
-                )
-                retry_after = getattr(exc, "retry_after_seconds", 0.0)
-                if isinstance(
-                    exc,
-                    (
-                        ccxt_errors.RateLimitExceeded,
-                        ccxt_errors.DDoSProtection,
-                        ccxt_errors.OnMaintenance,
-                    ),
-                ) or retry_after > 0.0:
-                    self._trailing_reset_probe_resume_at = loop.time() + max(60.0, retry_after)
-                    if isinstance(exc, ccxt_errors.RateLimitExceeded):
-                        self._health_rate_limits += 1
-                        run_diagnostic_step(
-                            "record trailing reset probe rate limit",
-                            lambda: self._monitor_record_event(
-                                "error.exchange",
-                                ("error", "exchange", "rate_limit"),
-                                {
-                                    "source": "trailing_reset_probe",
-                                    "message": "rate limit exceeded",
-                                },
-                            ),
-                        )
-                    break
-                fill = None
-            if (
-                fill is not None
-                and manager is self._pnls_manager
-                and retry.get(key) is request
-                and position == self._trailing_reset_position_fact(*key)
-                and minimum == self._trailing_pending_fill_min_generations.get(key)
-            ):
-                received[key] = _TrailingResetEvidence(manager, position, generation, fill)
-            attempts += 1
-            if attempts == 4:
-                break
-        if not received:
-            return
-        anchors = self._latest_fill_position_change_anchors()
-        accepted = {
-            key: receipt
-            for key, receipt in received.items()
-            if key in retry
-            and retry[key][0] is receipt.position
-            and self._fill_anchor_position_state_match_kind(
-                *key, receipt.position.state, anchors.get(key), reset_evidence=receipt
-            ) == "position_update_boundary"
-        }
-        if accepted:
-            # Ordinary admission binds the proof map it consumed. The fill
-            # tape and its coverage remain unchanged by this request.
-            self._trailing_reset_evidence = {
-                **getattr(self, "_trailing_reset_evidence", {}),
-                **accepted,
-            }
-
-    def _trailing_fill_history_recovery_start_ms(
-        self, age_limit: int | None
-    ) -> int | None:
-        """Return a bounded refetch start for unresolved position/fill state.
-
-        Routine confirmation refreshes intentionally cover only recent fills.
-        If that leaves a position tied to a stale or mismatched fill, retry from
-        the exchange-reported position anchor (or the stale fill itself) with
-        an in-memory exponential backoff.  The affected position remains
-        nontradable until normal confirmation succeeds.
-        """
-        diagnostics = dict(
-            getattr(self, "_trailing_fill_confirmation_diagnostics", {}) or {}
-        )
-        recoverable_predicates = {
-            "missing_fill_anchor",
-            "non_fill_anchor",
-            "fill_identity_unchanged",
-            "fill_after_state_mismatch",
-        }
-        now_ms = utc_ms()
-        try:
-            history_now_ms = int(self.get_exchange_time())
-        except Exception:
-            history_now_ms = now_ms
-        day_ms = 24 * 60 * ONE_MIN_MS
-        # Bound recovery to a horizon the connector can actually traverse.
-        # Bybit's sub-seven-day windows fit two years within its 200-request
-        # cap. Classic Bitget and KuCoin need roughly one request per day and
-        # cap pagination at 400 requests, so they (and the conservative
-        # default) stop at one year. Older unresolved states remain
-        # fail-closed.
-        exchange = str(getattr(self, "exchange", "")).lower()
-        max_window_days = 730 if exchange == "bybit" else 365
-        max_window_ms = max_window_days * day_ms
-        earliest_recovery_ms = max(1, history_now_ms - max_window_ms)
-
-        previous_state = dict(
-            getattr(self, "_trailing_fill_history_recovery_state", {}) or {}
-        )
-        previous_cohort_states = dict(previous_state.get("cohorts", {}) or {})
-        cohort_states: dict[tuple[str, str], dict] = {}
-        attempted_cohorts: list[tuple[str, str]] = []
-        candidates: list[int] = []
-        proofs = getattr(self, "_trailing_reset_evidence", {})
-        anchors = self._latest_fill_position_change_anchors() if proofs else {}
-        for raw_key, detail in diagnostics.items():
-            if not isinstance(raw_key, tuple) or len(raw_key) != 2:
-                continue
-            if not isinstance(detail, dict):
-                continue
-            failed = set(detail.get("failed_predicates") or [])
-            if not failed.intersection(recoverable_predicates):
-                continue
-            symbol, pside = str(raw_key[0]), str(raw_key[1])
-            cohort = (symbol, pside)
-            proof = proofs.get(cohort)
-            if proof is not None and self._fill_anchor_position_state_match_kind(
-                symbol, pside, proof.position.state, anchors.get(cohort)
-            ) == "position_update_boundary":
-                continue
-            cohort_state = dict(previous_cohort_states.get(cohort, {}) or {})
-            cohort_states[cohort] = cohort_state
-            # First satisfy the mandatory fetch generation after the position
-            # snapshot. Widen only if that recent confirmation completes and
-            # the reconstructed after-state still mismatches.
-            if "post_snapshot_fill_refresh_pending" in failed:
-                continue
-            if now_ms < int(cohort_state.get("next_retry_ms", 0) or 0):
-                continue
-
-            retry_count = int(cohort_state.get("retry_count", 0) or 0) + 1
-            anchor_ts = self._position_history_anchor_timestamp_ms(symbol, pside)
-            missing_anchor = anchor_ts is None
-            if anchor_ts is None:
-                try:
-                    diagnostic_fill_ts = (
-                        int(detail.get("fill_timestamp_ms") or 0) or None
-                    )
-                except (TypeError, ValueError, OverflowError):
-                    diagnostic_fill_ts = None
-                base_window_ms = (
-                    max(day_ms, history_now_ms - int(age_limit))
-                    if age_limit is not None
-                    else 30 * day_ms
-                )
-                widened_window_ms = min(
-                    max_window_ms,
-                    base_window_ms * (2 ** min(retry_count, 10)),
-                )
-                candidate = max(
-                    earliest_recovery_ms,
-                    history_now_ms - widened_window_ms,
-                )
-                if diagnostic_fill_ts is not None:
-                    candidate = min(
-                        candidate,
-                        max(
-                            earliest_recovery_ms,
-                            int(diagnostic_fill_ts) - 5 * ONE_MIN_MS,
-                        ),
-                    )
-            else:
-                candidate = max(
-                    earliest_recovery_ms,
-                    int(anchor_ts) - 5 * ONE_MIN_MS,
-                )
-            at_history_bound = candidate <= earliest_recovery_ms
-            if at_history_bound:
-                delay_ms = 24 * 60 * ONE_MIN_MS
-            else:
-                delay_ms = min(
-                    60 * ONE_MIN_MS,
-                    5 * ONE_MIN_MS * (2 ** min(retry_count - 1, 4)),
-                )
-            cohort_states[cohort] = {
-                "retry_count": retry_count,
-                "last_attempt_ms": now_ms,
-                "next_retry_ms": now_ms + delay_ms,
-                "start_ms": candidate,
-                "missing_anchor": missing_anchor,
-                "at_history_bound": at_history_bound,
-            }
-            candidates.append(candidate)
-            attempted_cohorts.append(cohort)
-
-        if not candidates:
-            self._trailing_fill_history_recovery_state = (
-                {"cohorts": cohort_states} if cohort_states else {}
-            )
-            return None
-        start_ms = min(candidates)
-        # `age_limit` bounds PnL accounting, not current-position
-        # reconciliation. Timestamp-free positions progressively widen beyond
-        # that window up to the venue-history bound; timestamped positions start
-        # before their opening anchor when it remains within that bound.
-        next_retry_ms = min(
-            int(cohort_states[cohort]["next_retry_ms"]) for cohort in attempted_cohorts
-        )
-        retry_count = max(
-            int(cohort_states[cohort]["retry_count"]) for cohort in attempted_cohorts
-        )
-        self._trailing_fill_history_recovery_state = {
-            "cohorts": cohort_states,
-            "retry_count": retry_count,
-            "last_attempt_ms": now_ms,
-            "next_retry_ms": next_retry_ms,
-            "start_ms": start_ms,
-        }
-        logging.warning(
-            "[fills] widening refresh for unresolved position/fill confirmation | "
-            "cohorts=%s start=%s retry=%d next_retry_minutes=%.1f "
-            "action=refetch_then_keep_nontradable_until_confirmed",
-            ",".join(
-                f"{symbol}:{pside}" for symbol, pside in sorted(attempted_cohorts)
-            ),
-            ts_to_date(start_ms)[:19],
-            retry_count,
-            max(0, next_retry_ms - now_ms) / ONE_MIN_MS,
-        )
-        return start_ms
-
-    def _trailing_fill_recovery_prefetch_due(self) -> bool:
-        """Whether unresolved trailing evidence needs a nonblocking fill prefetch."""
-        if "fills" in (getattr(self, "_authoritative_pending_confirmations", {}) or {}):
-            return False
-        diagnostics = dict(
-            getattr(self, "_trailing_fill_confirmation_diagnostics", {}) or {}
-        )
-        recoverable_predicates = {
-            "missing_fill_anchor",
-            "non_fill_anchor",
-            "fill_identity_unchanged",
-            "fill_after_state_mismatch",
-        }
-        cohort_states = dict(
-            (getattr(self, "_trailing_fill_history_recovery_state", {}) or {}).get(
-                "cohorts", {}
-            )
-            or {}
-        )
-        now_ms = utc_ms()
-        for raw_key, detail in diagnostics.items():
-            if not isinstance(raw_key, tuple) or len(raw_key) != 2:
-                continue
-            if not isinstance(detail, dict):
-                continue
-            failed = set(detail.get("failed_predicates") or [])
-            if not failed.intersection(recoverable_predicates):
-                continue
-            if "post_snapshot_fill_refresh_pending" in failed:
-                # The position snapshot itself arms the authoritative fills
-                # confirmation; do not race it with a background recovery.
-                continue
-            cohort = (str(raw_key[0]), str(raw_key[1]))
-            state = dict(cohort_states.get(cohort, {}) or {})
-            if now_ms >= int(state.get("next_retry_ms", 0) or 0):
-                return True
-        return False
-
     async def _update_pnls_locked(
         self,
         *,
@@ -12418,13 +11490,6 @@ class Passivbot:
                     getattr(self, "_authoritative_pending_confirmations", {}) or {}
                 )
                 confirmation_refresh = "fills" in pending
-                trailing_recovery_refresh = (
-                    bool(
-                        getattr(self, "_trailing_fill_confirmation_diagnostics", {})
-                        or {}
-                    )
-                    and source == "routine_prefetch:trailing_recovery"
-                )
                 refresh_mode = (
                     "incremental_confirm"
                     if confirmation_refresh
@@ -12438,17 +11503,6 @@ class Passivbot:
                         end_ms=None,
                     )
                 else:
-                    # Mandatory account-wide confirmations must stay on the
-                    # bounded recent path. Potentially expensive history
-                    # widening is reserved for the nonblocking trailing
-                    # recovery prefetch.
-                    if trailing_recovery_refresh:
-                        await self._refresh_trailing_reset_evidence(fill_refresh_attempt_generation)
-                    recovery_start_ms = (
-                        self._trailing_fill_history_recovery_start_ms(pnl_age_limit)
-                        if trailing_recovery_refresh
-                        else None
-                    )
                     overlap_minutes_key = (
                         "fills_confirmation_overlap_minutes"
                         if confirmation_refresh
@@ -12462,14 +11516,7 @@ class Passivbot:
                         )
                     )
                     overlap_minutes = max(0.0, overlap_minutes)
-                    if recovery_start_ms is not None:
-                        refresh_mode = "trailing_confirmation_recovery"
-                        await refresh_evidence(
-                            self._pnls_manager.refresh,
-                            start_ms=int(recovery_start_ms),
-                            end_ms=None,
-                        )
-                    elif not coverage_required and before_events_count == 0:
+                    if not coverage_required and before_events_count == 0:
                         refresh_mode = "incremental_bounded"
                         bounded_start_ms = max(
                             0,
@@ -12496,7 +11543,6 @@ class Passivbot:
                 refresh_mode = f"{refresh_mode}_with_degraded_pnl_repair"
 
             if fill_fetch_completed:
-                self._prune_trailing_reset_evidence(check_fills=True)
                 self._hsl_fill_capture_interval = fill_capture_interval
                 if True and fill_capture_interval is not None:
                     # Capture before yielding again. A later cache mutation or
@@ -12712,15 +11758,6 @@ class Passivbot:
                 level=logging.getLevelName(structured_event_level).lower(),
             )
 
-            if (
-                source == "hsl"
-                and fills_ready
-                and fill_fetch_completed
-                and self._trailing_fill_recovery_prefetch_due()
-            ):
-                # Publish the required fill observation and readiness before the
-                # optional bounded proof adds any transport latency.
-                await self._refresh_trailing_reset_evidence(fill_refresh_attempt_generation)
             return fills_ready
 
         except position_fill_sync.FetchSkipped:
@@ -14140,7 +13177,6 @@ class Passivbot:
                 normalized_position["lastUpdateTimestamp"] = update_ts
             positions_new[symbol][pside] = normalized_position
         self.positions = positions_new
-        self._prune_trailing_reset_evidence()
         position_state = {
             (symbol, pside): (
                 round(float(position.get("size") or 0.0), 12),
@@ -14151,73 +13187,14 @@ class Passivbot:
         }
         from live import position_fill_sync
 
-        previous_position_state = position_fill_sync.state(self).positions
-        previous_snapshot_fill_epochs = dict(
-            getattr(self, "_trailing_position_snapshot_fill_epochs", {}) or {}
-        )
-        current_fill_anchors = self._latest_fill_position_change_anchors()
-        current_fill_epochs = {
-            key: str(anchor["epoch"]) for key, anchor in current_fill_anchors.items()
-        }
         position_fill_sync.observe(self, position_state)
-        if not hasattr(self, "trailing_prices"):
-            self.trailing_prices = {}
-        pending = dict(getattr(self, "_trailing_pending_fill_confirmations", {}) or {})
-        pending_min_fill_generations = dict(
-            getattr(self, "_trailing_pending_fill_min_generations", {}) or {}
-        )
-        pending_position_states = dict(
-            getattr(self, "_trailing_pending_position_states", {}) or {}
-        )
-        fill_refresh_started_generation = max(
-            int(getattr(self, "_trailing_fill_refresh_started_generation", 0) or 0),
-            int(getattr(self, "_trailing_fill_fetch_generation", 0) or 0),
-        )
-        request_post_position_fill_confirmation = False
-        if previous_position_state is not None:
-            for key in set(previous_position_state) | set(position_state):
-                if previous_position_state.get(key, (0.0, 0.0)) == position_state.get(
-                    key, (0.0, 0.0)
-                ):
-                    continue
-                symbol, pside = key
-                self.trailing_prices.setdefault(symbol, {})
-                self.trailing_prices[symbol][pside] = _trailing_bundle_default_dict()
-                new_size = position_state.get(key, (0.0, 0.0))[0]
-                if new_size != 0.0 and self.is_trailing(symbol, pside):
-                    pending[key] = previous_snapshot_fill_epochs.get(key)
-                    pending_min_fill_generations[key] = (
-                        fill_refresh_started_generation + 1
-                    )
-                    pending_position_states[key] = position_state[key]
-                    request_post_position_fill_confirmation = True
-                else:
-                    pending.pop(key, None)
-                    pending_min_fill_generations.pop(key, None)
-                    pending_position_states.pop(key, None)
-        else:
-            previous_snapshot_fill_epochs = dict(current_fill_epochs)
-            for key, state in position_state.items():
-                symbol, pside = key
-                if state[0] == 0.0 or not self.is_trailing(symbol, pside):
-                    continue
-                self.trailing_prices.setdefault(symbol, {})
-                self.trailing_prices[symbol][pside] = _trailing_bundle_default_dict()
-                # Exchange position update timestamps describe the position
-                # record, not the corresponding trade.  In particular, Bybit's
-                # updatedTime may follow the confirming fill's execTime.  Treat
-                # that timestamp as diagnostic only and prove readiness through
-                # a post-snapshot fill refresh plus matching fill after-state.
-                pending[key] = None
-                pending_min_fill_generations[key] = fill_refresh_started_generation + 1
-                pending_position_states[key] = state
-                request_post_position_fill_confirmation = True
-        if request_post_position_fill_confirmation:
-            self._request_authoritative_confirmation({"fills"})
-        self._trailing_position_snapshot_fill_epochs = previous_snapshot_fill_epochs
-        self._trailing_pending_fill_confirmations = pending
-        self._trailing_pending_fill_min_generations = pending_min_fill_generations
-        self._trailing_pending_position_states = pending_position_states
+        held = {key for key, state in position_state.items() if state[0] and self.is_trailing(*key)}
+        for key in set(getattr(self, "_trailing_anchors", {})) - held:
+            del self._trailing_anchors[key]
+            self.trailing_prices[key[0]][key[1]] = _trailing_bundle_default_dict()
+        for key in held:
+            position = positions_new[key[0]][key[1]]
+            self._observe_trailing_position(key, (position["size"], position["price"]))
         return fetched_positions_old, self.fetched_positions
 
     def _normalize_balance_diagnostics(self, _raw_balance) -> dict:
@@ -17680,6 +16657,7 @@ class Passivbot:
                 receipts = await hsl.prepare_ordinary_consumption(
                     prepared_account, joined_epoch=joined_epoch,
                     preparation=preparation if joined_epoch is not None else None,
+                    quotes=market_snapshots,
                 )
                 if joined_epoch is not None:
                     self._record_market_snapshot_surface(symbols, market_snapshots)
