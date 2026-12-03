@@ -1220,6 +1220,43 @@ def _pack_replay_control(sizes, end_steps):
     return torch.cat((sizes, end_steps)).contiguous()
 
 
+def reject_warmup_without_evaluated_interval(warmup_bars, *, n_bars, requested_start_idx) -> None:
+    """Match Rust's evaluated-interval gate before int32 shader arguments are packed.
+
+    `usize::MAX` overflows Rust's warmup clock and stays a `ValueError`. A warmup
+    that leaves no positive interval is `NoEvaluatedIntervalError`. A warmup that
+    still has an interval but does not fit int32 fails closed instead of wrapping.
+    """
+    import passivbot_rust as pbr
+
+    warmup = int(warmup_bars)
+    if isinstance(warmup_bars, bool) or warmup < 0:
+        raise ValueError(
+            f"GPU replay warmup_bars must be an integer >= 0 before shader packing; got {warmup_bars!r}"
+        )
+    usize_max = (1 << 64) - 1
+    if warmup > usize_max:
+        warmup = usize_max
+    effective = max(warmup, 1)
+    if effective >= usize_max:
+        raise ValueError("core metric warmup clock overflow")
+    requested = int(requested_start_idx)
+    first_index = max(effective + 1, requested)
+    bars = int(n_bars)
+    if bars <= 0:
+        raise ValueError("empty replay has no evaluated interval")
+    if first_index >= bars - 1:
+        raise pbr.NoEvaluatedIntervalError(
+            "replay has no positive evaluated interval after declared warmup"
+        )
+    int32_max = int(np.iinfo(np.int32).max)
+    if effective > int32_max or requested > int32_max:
+        raise ValueError(
+            "GPU replay warmup exceeds int32 shader arguments; "
+            f"warmup_bars={effective} requested_start_idx={requested}"
+        )
+
+
 class _MulticoinReplayRunner:
     """Worker-owned multicoin allocation, retry and dispatch lifecycle."""
 
@@ -2260,6 +2297,9 @@ class _MulticoinReplayRunner:
 
     def run(self, params, *, profile=False, end_steps=None, decode_outputs=True):
         """Run once with constant retained risk state; rejected work is fatal."""
+        reject_warmup_without_evaluated_interval(
+            self.run_config.warmup_bars, n_bars=self.n, requested_start_idx=self.requested_start_idx,
+        )
         self._last_temporal_dispatch = None
         self._prepare_native_factual_hsl(params)
         self.last_hsl_fact_retries = 0

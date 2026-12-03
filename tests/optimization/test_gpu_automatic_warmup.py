@@ -151,11 +151,84 @@ def test_unstuck_gate_inputs_are_free_when_they_cannot_change_warmup():
 
 
 def test_coupled_unstuck_spans_do_not_extend_warmup_or_pin_unstuck_inputs():
-    bots, strategies = _payload("ema_anchor")
+    # Redundant only when the payload already stores the price spans on every side.
+    matched = _bot(unstuck_ema_span_0_minutes=30.0, unstuck_ema_span_1_minutes=90.0)
+    bots, strategies = _payload("ema_anchor", matched, matched)
     warmup, pinned = _resolve("ema_anchor", bots, strategies, coupled=True)
     assert warmup == 150
     assert not any("unstuck" in name for name in pinned)
     assert "long_total_wallet_exposure_limit_ratio" not in pinned
+
+
+def test_coupling_flag_does_not_skip_uncoupled_unstuck_spans():
+    bots, strategies = _payload("ema_anchor")
+    warmup, pinned = _resolve("ema_anchor", bots, strategies, coupled=True)
+    assert warmup == 250
+    assert pinned["long_unstuck_ema_span_1_minutes"] == 250.0
+    assert pinned["long_total_wallet_exposure_limit_ratio"] == 1.0
+
+
+def test_automatic_warmup_saturates_like_rust_usize_cast():
+    from optimization.gpu.service import _USIZE_MAX, _saturating_usize_ceil
+
+    assert _saturating_usize_ceil(0.0) == 0
+    assert _saturating_usize_ceil(-4.0) == 0
+    assert _saturating_usize_ceil(float("nan")) == 0
+    assert _saturating_usize_ceil(float("inf")) == 0
+    assert _saturating_usize_ceil(2147483648.0) == 2147483648
+    assert _saturating_usize_ceil(float(2**80)) == _USIZE_MAX
+    bots, strategies = _payload("ema_anchor", long_bot=_bot(
+        forager_log_range_ema_span_minutes=float(2**80), unstuck_enabled=False,
+    ), short_bot=_bot(unstuck_enabled=False))
+    assert _rust_automatic_warmup_bars(bots, strategies, strategy_kind="ema_anchor") == _USIZE_MAX
+
+
+def test_adverse_rms_candidate_flips_sentinel_only_for_the_backtest_predicate():
+    from optimization.gpu.service import _reject_adverse_rms_sentinel_flip
+
+    def fact(**overrides):
+        row = {
+            "side": "long",
+            "entry_eligible": True,
+            "n_positions": 2,
+            "total_wallet_exposure_limit_ratio": 1.0,
+            "base_duration": 0.0,
+            "min_duration": 0.0,
+            "max_duration": 30.0,
+            "adverse_weight": 0.0,
+            "pins": {},
+        }
+        row.update(overrides)
+        return row
+
+    base = fact()
+    _reject_adverse_rms_sentinel_flip([{}], [base])
+    with pytest.raises(ValueError, match="adverse-RMS"):
+        _reject_adverse_rms_sentinel_flip([{"long_entry_cooldown_adverse_weight": 1}], [base])
+    _reject_adverse_rms_sentinel_flip(
+        [{"long_entry_cooldown_adverse_weight": 1, "long_n_positions": 0}], [base])
+    with pytest.raises(ValueError, match="adverse-RMS"):
+        _reject_adverse_rms_sentinel_flip(
+            [{"long_entry_cooldown_adverse_weight": 1, "long_n_positions": 0.4}], [base])
+    _reject_adverse_rms_sentinel_flip(
+        [{"long_entry_cooldown_adverse_weight": 1, "long_total_wallet_exposure_limit_ratio": 0}],
+        [base])
+    _reject_adverse_rms_sentinel_flip(
+        [{"long_entry_cooldown_adverse_weight": 1, "long_entry_cooldown_minutes": 30}], [base])
+    _reject_adverse_rms_sentinel_flip(
+        [{"long_entry_cooldown_adverse_weight": 1}], [fact(entry_eligible=False)])
+    _reject_adverse_rms_sentinel_flip(
+        [{"long_entry_cooldown_adverse_weight": 1}], [fact(pins={"adverse": True})])
+    with pytest.raises(ValueError, match="short"):
+        _reject_adverse_rms_sentinel_flip(
+            [{"short_entry_cooldown_adverse_weight": 1}],
+            [fact(side="short")],
+        )
+    with pytest.raises(ValueError, match="adverse-RMS"):
+        _reject_adverse_rms_sentinel_flip(
+            [{"long_entry_cooldown_adverse_weight": 1}],
+            [fact(pins={"adverse": True}), fact()],
+        )
 
 
 @pytest.mark.parametrize("candidate", [
@@ -274,6 +347,77 @@ def test_gpu_replay_matches_rust_for_automatic_warmup_sentinel(real_rust, strate
     inputs = _fixture_inputs(strategy, unstuck_enabled=unstuck_enabled)
     report = run_comparison(inputs, "binance", DEFAULT_METRICS, DEFAULT_TOLERANCES)
     assert report["status"] == "passed", report
+
+
+def test_coupling_override_uses_payload_unstuck_spans_on_the_parity_path(real_rust):
+    _gpu_device_or_skip()
+    from optimization.gpu.service import SharedAccountReplay
+    from tools.gpu_parity import DEFAULT_METRICS, DEFAULT_TOLERANCES, run_comparison
+
+    inputs = _fixture_inputs("ema_anchor", unstuck_enabled=True)
+    config = inputs[0]
+    config["optimize"]["enable_overrides"] = ["couple_unstuck_ema_spans"]
+    replay = SharedAccountReplay(
+        config=config, hlcvs=inputs[1], mss=inputs[2], btc=inputs[3], timestamps=inputs[4],
+        exchange="binance", batch_size=1, needed_metrics={"gross_turnover_ratio_per_day"},
+    )
+    assert replay.run.warmup_bars == 250
+    assert replay.automatic_warmup_inputs["long_unstuck_ema_span_1_minutes"] == 250.0
+    report = run_comparison(inputs, "binance", DEFAULT_METRICS, DEFAULT_TOLERANCES)
+    assert report["status"] == "passed", report
+
+
+def test_gpu_replay_rejects_adverse_rms_candidate_before_dispatch(real_rust):
+    _gpu_device_or_skip()
+    from backtest import build_backtest_payload
+    from optimization.gpu.service import SharedAccountReplay
+
+    config, candles, markets, btc, timestamps = _fixture_inputs("ema_anchor")
+    config["bot"]["long"]["entry_cooldown"]["max_duration_minutes"] = 30
+    payload = build_backtest_payload(candles, markets, deepcopy(config), "binance", btc, timestamps)
+    assert payload.backtest_params["global_warmup_bars"] == 0
+    replay = SharedAccountReplay(
+        config=config, hlcvs=candles, mss=markets, btc=btc, timestamps=timestamps,
+        exchange="binance", batch_size=1, needed_metrics={"gross_turnover_ratio_per_day"},
+    )
+    assert replay.run.warmup_bars == 150
+    with pytest.raises(ValueError, match="long_entry_cooldown_adverse_weight|adverse-RMS"):
+        replay.evaluate([{"long_entry_cooldown_adverse_weight": 1}])
+
+
+@pytest.mark.parametrize("span,resolved", [
+    (2147483648, 2147483648),
+    (float(2**80), (1 << 64) - 1),
+])
+def test_gpu_huge_finite_span_matches_rust_empty_interval(real_rust, span, resolved):
+    _gpu_device_or_skip()
+    import passivbot_rust as pbr
+    from backtest import build_backtest_payload, execute_backtest
+    from optimization.gpu.service import SharedAccountReplay
+
+    config, candles, markets, btc, timestamps = _fixture_inputs("ema_anchor")
+    for side in ("long", "short"):
+        config["bot"][side]["forager"]["log_range_ema_span_minutes"] = span
+    payload = build_backtest_payload(candles, markets, deepcopy(config), "binance", btc, timestamps)
+    assert payload.backtest_params["global_warmup_bars"] == 0
+
+    def cpu():
+        execute_backtest(payload, config)
+
+    def gpu():
+        replay = SharedAccountReplay(
+            config=config, hlcvs=candles, mss=markets, btc=btc, timestamps=timestamps,
+            exchange="binance", batch_size=1, needed_metrics={"gross_turnover_ratio_per_day"},
+        )
+        assert replay.run.warmup_bars == resolved
+        replay.evaluate([{}])
+
+    with pytest.raises((pbr.NoEvaluatedIntervalError, ValueError)) as cpu_error:
+        cpu()
+    with pytest.raises(type(cpu_error.value), match=str(cpu_error.value)) as gpu_error:
+        gpu()
+    assert type(gpu_error.value) is type(cpu_error.value)
+    assert "int32" not in type(gpu_error.value).__name__.lower()
 
 
 def test_gpu_replay_rejects_candidate_that_changes_automatic_warmup(real_rust):
