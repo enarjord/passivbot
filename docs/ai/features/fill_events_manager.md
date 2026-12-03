@@ -212,9 +212,15 @@ logs, runtime windows, and immutable manifests.
    position size at a later timestamp does not prove continuity across a potentially incomplete
    history window. Within an explicitly covered suffix, matching exchange sizes, complete raw components,
    and unambiguous order let subsequent additions use the basis from a flat opening or an
-   explicitly priced reduction. A partial close preserves a proven basis, and a full close
-   clears it. Split executions crossing zero into a close and an opening on opposite sides,
-   allocating realized PnL to the close and fees by leg size. Restore legacy flip rows from
+   explicitly priced reduction. Use the exact native remaining size after a partial close.
+   Preserve a proven entry price when it agrees with every reported component. Each nonzero
+   native `closedPnl` implies an entry interval with tolerance `1e-6 / component_size` plus
+   `1e-9 * abs(implied_entry)`. A reported zero confirms a carried basis only at breakeven.
+   To replace a conflicting basis, every component must provide nonzero native PnL, a positive
+   implied entry and a common interval. Clamp their size-weighted estimate into that interval.
+   Contradictory native and CCXT PnL break the proof. A full close clears the basis. Split executions
+   crossing zero into a close and an opening on opposite sides, allocating realized PnL to the close. Allocate the ordinary normalized execution fee by
+   leg size, assigning its remainder to the opening leg. Restore legacy flip rows from
    retained execution evidence when loading the cache.
    If the chain is ambiguous, keep the existing order and do not choose a different
    anchor from mutable exchange position state. Hyperliquid's incremental overlap counts timestamp
