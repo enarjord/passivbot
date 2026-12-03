@@ -651,6 +651,140 @@ def _monitor_recent_orders_payload(
     return payloads
 
 
+CLOSE_STALL_SECONDS = 600
+
+
+def _close_availability(bot, symbol, pside):
+    pair = symbol, pside
+    status = getattr(bot, "_monitor_close_availability", {}).get(pair)
+    # The transition cache is populated by the validated Rust output
+    # even when the event pipeline is disabled.
+    transition = getattr(bot, "_close_availability_log_state", {}).get(pair)
+    if status is None:
+        status = transition[0] if transition is not None else "not_reported"
+    unavailable = status == "close_unavailable"
+    trailing_sides = getattr(bot, "_orchestrator_trailing_unavailable_psides", {})
+    reasons = (
+        getattr(bot, "_orchestrator_trailing_unavailable_reasons", {}).get(symbol, ())
+        if unavailable and pside in trailing_sides.get(symbol, ())
+        else ()
+    )
+    if isinstance(reasons, str):
+        reasons = (reasons,)
+    return {
+        "close_available": (
+            False if unavailable else True if status.startswith("evaluated_") else None
+        ),
+        "close_availability_status": status,
+        "close_availability_reason": (
+            (reasons[0] if reasons else "close_unavailable") if unavailable else None
+        ),
+        "close_availability_input_reasons": list(reasons)[:6],
+        "degraded_threshold_only": transition is not None and transition[1],
+    }
+
+
+def observe_close_deferral(bot, reason, orders=None):
+    """Retain the latest explicit defer for each affected held side."""
+    from time import monotonic
+
+    deferred = getattr(bot, "_held_close_deferrals", None)
+    if deferred is None:
+        deferred = bot._held_close_deferrals = {}
+    if orders is None:
+        scopes = {
+            (symbol, pside)
+            for symbol, sides in bot.positions.items()
+            for pside, pos in sides.items()
+            if pos["size"]
+        }
+    else:
+        scopes = {(order["symbol"], order["position_side"]) for order in orders}
+    now = monotonic()
+    for scope in scopes:
+        deferred[scope] = now, reason
+
+
+def clear_close_deferrals(bot, scopes, *, before):
+    deferred = getattr(bot, "_held_close_deferrals", {})
+    for scope in scopes:
+        if scope in deferred and deferred[scope][0] <= before:
+            del deferred[scope]
+
+
+def observe_held_close_liveness(bot, *, now=None):
+    from time import monotonic
+    from live import event_emitters, reconciler
+    from live.event_bus import EventTypes
+
+    now = monotonic() if now is None else now
+    held = {
+        (symbol, pside)
+        for symbol, sides in bot.positions.items()
+        for pside, pos in sides.items()
+        if abs(pos["size"]) > 0
+    }
+    resting_qty = dict.fromkeys(held, 0.0)
+    pending = getattr(bot, "_authoritative_pending_confirmations", {})
+    ledger = getattr(bot, "freshness_ledger", None)
+    resting_orders = bot.fetched_open_orders
+    if ledger is not None and ledger.surface_epoch("open_orders") < pending.get(
+        "open_orders", 0
+    ):
+        resting_orders = ()
+    for row in resting_orders:
+        pair = row.get("symbol"), row.get("position_side")
+        if pair not in held or row.get("side") != (
+            "sell" if pair[1] == "long" else "buy"
+        ):
+            continue
+        if bot._canonical_open_order_reduce_only(row) is True:
+            remaining = reconciler.extract_order_remaining_qty(row)
+            if remaining is not None:
+                resting_qty[pair] += float(remaining)
+
+    deferrals = {
+        pair: deferred
+        for pair, deferred in getattr(bot, "_held_close_deferrals", {}).items()
+        if pair in held and resting_qty[pair] == 0
+    }
+    prior = getattr(bot, "_held_close_stalls", {})
+    current = {}
+    for symbol, pside in sorted(held):
+        pair = symbol, pside
+        availability = _close_availability(bot, symbol, pside)
+        available = availability["close_available"]
+        if available is False:
+            reason = availability["close_availability_reason"]
+        elif resting_qty[pair] == 0 and pair in deferrals:
+            reason = deferrals[pair][1]
+        else:
+            continue
+        started, last_alarm = prior.get(pair, (now, None))
+        stalled = now - started
+        if stalled > CLOSE_STALL_SECONDS and (
+            last_alarm is None or now - last_alarm >= CLOSE_STALL_SECONDS
+        ):
+            event_emitters.emit_close_liveness_alarm(
+                bot,
+                EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED,
+                symbol=symbol,
+                pside=pside,
+                level="error",
+                reason_code=reason,
+                data={
+                    "stalled_seconds": stalled,
+                    "blocking_reason": reason,
+                    "resting_close_qty": resting_qty[pair],
+                    "close_available": available,
+                },
+            )
+            last_alarm = now
+        current[pair] = started, last_alarm
+    bot._held_close_stalls = current
+    bot._held_close_deferrals = deferrals
+
+
 def _build_monitor_market_section(self) -> dict[str, dict]:
     strategy_cache = {}
     symbols = (
@@ -700,9 +834,6 @@ def _build_monitor_market_section(self) -> dict[str, dict]:
     trailing_unavailable_symbols = set(
         getattr(self, "_orchestrator_trailing_unavailable_symbols", set()) or set()
     )
-    trailing_unavailable_reasons = (
-        getattr(self, "_orchestrator_trailing_unavailable_reasons", {}) or {}
-    )
     trailing_unavailable_psides = (
         getattr(self, "_orchestrator_trailing_unavailable_psides", {}) or {}
     )
@@ -734,12 +865,6 @@ def _build_monitor_market_section(self) -> dict[str, dict]:
                 if symbol in candidate_ema_unavailable_symbols
                 else "required_ema_unavailable"
             )
-        symbol_trailing_reasons = trailing_unavailable_reasons.get(symbol, [])
-        if isinstance(symbol_trailing_reasons, str):
-            symbol_trailing_reasons = [symbol_trailing_reasons]
-        tradability_reasons.extend(
-            str(reason) for reason in symbol_trailing_reasons if reason
-        )
         has_position = bool(self.has_position(symbol=symbol))
         exchange_cooldown_blocks_symbol = bool(
             symbol in exchange_symbol_cooldowns and not has_position
@@ -751,11 +876,14 @@ def _build_monitor_market_section(self) -> dict[str, dict]:
             "tradable": bool(
                 market_active
                 and symbol not in ema_unavailable_symbols
-                and symbol not in trailing_unavailable_symbols
                 and not exchange_cooldown_blocks_symbol
             ),
             "tradable_basis": "market_and_prepared_inputs_only",
             "tradability_reasons": sorted(set(tradability_reasons)),
+            "close_availability": {
+                pside: _close_availability(self, symbol, pside)
+                for pside in ("long", "short")
+            },
             "approved": {
                 "long": symbol
                 in set(approved_minus_ignored.get("long", set()) or set()),
@@ -1804,8 +1932,6 @@ def _build_monitor_trailing_close_payload(
         return None
     payload["strategy_inputs"] = logrange
     return payload
-
-
 
 
 def _build_monitor_trailing_section(

@@ -525,14 +525,20 @@ def _uncovered_close_candidates(bot, orders: list[dict], snapshot) -> set[int]:
     }
 
 
+def _ordinary_create_recovery_blocks(bot, order) -> bool:
+    recovery = getattr(getattr(bot, "cca", None), "ordinary_create_recovery", None)
+    blocks_order = getattr(recovery, "blocks_order", None)
+    if callable(blocks_order):
+        return blocks_order(order)
+    pending = getattr(bot, "_ordinary_create_recovery_pending", None)
+    return callable(pending) and pending()
+
+
 def _close_first_creations(bot, cancels, creates, snapshot):
     """Identify uncovered closes independent of every planned cancellation."""
     if not cancels or not creates or bot.debug_mode:
         return []
     if any(_order_is_risk_critical(o) or _order_is_panic(o) for o in (*cancels, *creates)):
-        return []
-    recovery_pending = getattr(bot, "_ordinary_create_recovery_pending", None)
-    if recovery_pending is not None and recovery_pending():
         return []
     scopes = {_cancel_first_scope(bot, order) for order in cancels}
     loss_gate = getattr(bot, "_loss_gate_enabled", None)
@@ -540,8 +546,11 @@ def _close_first_creations(bot, cancels, creates, snapshot):
         return []
     candidates = _uncovered_close_candidates(bot, creates, snapshot)
     return [
-        order for order in creates if id(order) in candidates
+        order
+        for order in creates
+        if id(order) in candidates
         and _cancel_first_scope(bot, order) not in scopes
+        and not _ordinary_create_recovery_blocks(bot, order)
         and position_fill_sync.permits(bot, order, "create")
     ]
 
@@ -856,15 +865,23 @@ def _definitive_create_response(result: dict) -> bool:
     return True
 
 
-def definitive_create_rejection(bot, result) -> bool:
+def definitive_create_rejection(bot, result, *, order=None) -> bool:
     from ccxt.base.errors import (
         DuplicateOrderId, ExchangeError, InsufficientFunds, NetworkError,
         OrderNotCached, OrderNotFound,
     )
 
-    recovery_pending = getattr(bot, "_ordinary_create_recovery_pending", None)
-    if callable(recovery_pending) and recovery_pending():
-        return False
+    recovery = getattr(getattr(bot, "cca", None), "ordinary_create_recovery", None)
+    if order is not None and hasattr(recovery, "attempts"):
+        if (
+            recovery.error
+            or reconciler.extract_order_custom_id(order) in recovery.attempts
+        ):
+            return False
+    else:
+        recovery_pending = getattr(bot, "_ordinary_create_recovery_pending", None)
+        if callable(recovery_pending) and recovery_pending():
+            return False
     if isinstance(result, dict):
         return _definitive_create_response(result) and not bot.did_create_order(result)
     if not isinstance(result, ExchangeError) or isinstance(
@@ -960,6 +977,14 @@ async def execute_to_exchange(bot, *, prepare_cycle: bool = True):
 
 
 def _observe_close_create_defer(bot, orders, reason):
+    from passivbot_monitor import observe_close_deferral
+
+    closes = [order for order in orders if _is_reduce_only_close(order)]
+    if closes:
+        run_diagnostic_step(
+            "observe held close create deferral",
+            lambda: observe_close_deferral(bot, reason, closes),
+        )
     if getattr(bot, "_console_close_replacements", None):
         run_diagnostic_step(
             "observe close create defer",
@@ -1293,29 +1318,32 @@ async def execute_order_plan(
                 "[order] debug mode would create orders | count=%d", len(to_create)
             )
     else:
-        recovery_pending = getattr(bot, "_ordinary_create_recovery_pending", None)
-        if to_create and callable(recovery_pending) and recovery_pending():
-            blocked = [
-                order for order in to_create
-                if protective_batch is None
+        blocked = [
+            order
+            for order in to_create
+            if (
+                protective_batch is None
                 or not protective_batch.contains(order, "create")
-            ]
-            if blocked:
-                to_create = _orders_removed_by_identity(to_create, blocked)
-                reason = ReasonCodes.UNRESOLVED_CREATE_ATTEMPT
-                _observe_close_create_defer(bot, blocked, reason)
-                _record_fresh_entry_orders(bot, "record_blocked_orders", blocked, reason)
-                if order_wave is not None:
-                    order_wave["deferred_create"] += len(blocked)
-                passivbot_cls._emit_execution_create_filter_event(
-                    bot,
-                    event_type=EventTypes.EXECUTION_CREATE_DEFERRED,
-                    status="deferred",
-                    reason_code=reason,
-                    order_count=len(blocked),
-                    symbols=_symbols_from_orders(blocked),
-                    wave=order_wave,
-                )
+            )
+            and _ordinary_create_recovery_blocks(bot, order)
+        ]
+        if blocked:
+            to_create = _orders_removed_by_identity(to_create, blocked)
+            reason = ReasonCodes.UNRESOLVED_CREATE_ATTEMPT
+            _observe_close_create_defer(bot, blocked, reason)
+            _record_fresh_entry_orders(bot, "record_blocked_orders", blocked, reason)
+            if order_wave is not None:
+                order_wave["deferred_create"] += len(blocked)
+            passivbot_cls._emit_execution_create_filter_event(
+                bot,
+                event_type=EventTypes.EXECUTION_CREATE_DEFERRED,
+                status="deferred",
+                reason_code=reason,
+                order_count=len(blocked),
+                symbols=_symbols_from_orders(blocked),
+                wave=order_wave,
+            )
+
         to_create_mod = []
         recent_execution_deferred: list[tuple[dict, float]] = []
         for order in to_create:
@@ -1461,6 +1489,9 @@ async def execute_order_plan(
                     len(protective_config_bypasses),
                 )
                 if pending_config_orders:
+                    _observe_close_create_defer(
+                        bot, pending_config_orders, ReasonCodes.PENDING_EXCHANGE_CONFIG
+                    )
                     _record_fresh_entry_orders(
                         bot,
                         "record_blocked_orders",
@@ -1509,16 +1540,21 @@ async def execute_order_plan(
                 ),
                 len(to_create_mod),
             )
-        before_market_filter = len(to_create_mod)
+        before_market_filter = to_create_mod
         to_create_mod = await passivbot_cls._filter_fresh_market_snapshot_creations(
             bot,
             to_create_mod,
             planning_snapshot=snapshot,
         )
-        if order_wave is not None:
-            order_wave["skipped_create"] += max(
-                0, before_market_filter - len(to_create_mod)
+        market_filtered = _orders_removed_by_identity(
+            before_market_filter, to_create_mod
+        )
+        if market_filtered:
+            _observe_close_create_defer(
+                bot, market_filtered, ReasonCodes.PRE_CREATE_MARKET_SNAPSHOT_UNAVAILABLE
             )
+        if order_wave is not None:
+            order_wave["skipped_create"] += len(market_filtered)
         to_create_mod = _filter_connector_deferred_creations(
             bot, passivbot_cls, to_create_mod, order_wave
         )
@@ -1534,7 +1570,7 @@ async def execute_order_plan(
                 0,
                 len(before_churn_admission) - len(to_create_mod),
             )
-        before_capacity = len(to_create_mod)
+        before_capacity = to_create_mod
         if market_panics:
             to_create_mod.sort(key=lambda order: not bot._is_market_execution_order(order))
         to_create_mod = _apply_creation_batch_capacity(
@@ -1544,10 +1580,13 @@ async def execute_order_plan(
             planning_snapshot=snapshot,
             planned_creations=planned_creations,
         )
-        if order_wave is not None:
-            order_wave["deferred_create"] += max(
-                0, before_capacity - len(to_create_mod)
+        capacity_deferred = _orders_removed_by_identity(before_capacity, to_create_mod)
+        if capacity_deferred:
+            _observe_close_create_defer(
+                bot, capacity_deferred, ReasonCodes.BATCH_CAPACITY
             )
+        if order_wave is not None:
+            order_wave["deferred_create"] += len(capacity_deferred)
         current_generation = int(
             getattr(bot, "_account_invalidation_generation", 0) or 0
         )
@@ -1958,7 +1997,7 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
             continue
         grouped_orders[order["symbol"]].append(order)
         if not bot.did_create_order(ex):
-            definitive = definitive_create_rejection(bot, ex)
+            definitive = definitive_create_rejection(bot, ex, order=order)
             extra = None
             if isinstance(ex, Exception) and not definitive:
                 reason_code = "result_exception"

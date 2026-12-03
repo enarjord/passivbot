@@ -123,6 +123,18 @@ impl TrailingMartingaleParams {
         params
     }
 
+    /// Degraded live close fallback: the same parameters with every close
+    /// retracement term removed, so the close branch takes the passive
+    /// threshold-only (non-trailing) limit-close path and never reads
+    /// trailing extrema.
+    pub fn without_close_retracement(&self) -> Self {
+        let mut params = *self;
+        params.close.retracement_base = 0.0;
+        params.close.retracement_log_range_1h_slope = 0.0;
+        params.close.retracement_log_range_1m_slope = 0.0;
+        params
+    }
+
     pub fn close_params(&self) -> TrailingMartingaleCloseParams {
         let mut params = self.close;
         if self.log_range_ema_span_minutes <= 0.0 {

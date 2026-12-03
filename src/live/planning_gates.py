@@ -47,15 +47,7 @@ def staged_planner_required_surfaces(
     bot, *, include_market_snapshot: bool = True
 ) -> frozenset[str]:
     """Return live input surfaces required before staged order planning may proceed."""
-    surfaces = set(ACCOUNT_SURFACES)
-    now = int(bot.get_exchange_time())
-    start = bot._pnls_lookback_start_ms()
-    required, _ = bot._required_fill_history_start_ms(now, pnl_start_ms=start)
-    if not required:
-        # HSL can estimate history. Other enabled fill/PnL
-        # consumers retain the canonical strict surface; trailing input
-        # availability is scoped separately by the strategy reader.
-        surfaces.discard("fills")
+    surfaces = set(ACCOUNT_SURFACES) - {"fills"}
     if include_market_snapshot:
         surfaces.add("market_snapshot")
     return frozenset(surfaces)
@@ -458,7 +450,17 @@ def current_planning_snapshot_invalid_for_creations(
                 "symbols": list(ordered_symbols),
             }
         ]
-    invalid = list(snapshot.invalid_details(now_ms=_utc_ms()))
+    invalid = []
+    for row in snapshot.invalid_details(now_ms=_utc_ms()):
+        if row.get("surface") == "market_snapshot":
+            if "symbol" in row and row["symbol"] not in ordered_symbols:
+                continue
+            if row.get("reason") == "missing_symbols":
+                missing = sorted(set(row["symbols"]).intersection(ordered_symbols))
+                if not missing:
+                    continue
+                row = {**row, "symbols": missing}
+        invalid.append(row)
     snapshot_symbols = set(snapshot.symbols)
     missing_order_symbols = [
         symbol for symbol in ordered_symbols if symbol not in snapshot_symbols

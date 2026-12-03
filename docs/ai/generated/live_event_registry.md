@@ -35,6 +35,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `exchange.config_refresh`
 - `exchange.time_sync`
 - `execution.ambiguous`
+- `execution.bitunix_create_recovery_expired`
 - `execution.cancel_ambiguous_terminal`
 - `execution.cancel_connector_call_started`
 - `execution.cancel_deferred`
@@ -61,6 +62,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `forager.eligibility_changed`
 - `forager.feature_unavailable`
 - `forager.selection`
+- `health.held_position_uncovered_close_stalled`
 - `health.summary`
 - `hsl.cooldown_ended`
 - `hsl.cooldown_started`
@@ -75,9 +77,11 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `order.churn_admission`
 - `order.churn_evidence`
 - `order.close_replacement_timing`
+- `order.resting_close_preserved`
 - `order_wave.completed`
 - `order_wave.started`
 - `planning.defer_summary`
+- `planning.ordinary_planning_starved`
 - `planning.unavailable`
 - `position.changed`
 - `remote_call.failed`
@@ -89,6 +93,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `risk.input.status`
 - `risk.mode_changed`
 - `risk.realized_close_recovery`
+- `risk.realized_close_reservation_expired`
 - `risk.realized_loss_gate_blocked`
 - `runtime.started`
 - `rust_orchestrator.called`
@@ -97,6 +102,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `snapshot.built`
 - `state.refresh_progress`
 - `state.refresh_timing`
+- `strategy.close_availability`
 - `trailing.status`
 - `unstuck.selection`
 - `unstuck.status`

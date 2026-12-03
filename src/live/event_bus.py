@@ -244,6 +244,12 @@ class EventTypes:
     BALANCE_CHANGED = "balance.changed"
     RISK_MODE_CHANGED = "risk.mode_changed"
     REALIZED_CLOSE_RECOVERY = "risk.realized_close_recovery"
+    HELD_POSITION_UNCOVERED_CLOSE_STALLED = (
+        "health.held_position_uncovered_close_stalled"
+    )
+    BITUNIX_CREATE_RECOVERY_EXPIRED = "execution.bitunix_create_recovery_expired"
+    REALIZED_CLOSE_RESERVATION_EXPIRED = "risk.realized_close_reservation_expired"
+    ORDINARY_PLANNING_STARVED = "planning.ordinary_planning_starved"
     HSL_TRANSITION = "hsl.transition"
     HSL_STATUS = "hsl.status"
     HSL_RAW_RED_PENDING = "hsl.raw_red_pending"
@@ -251,6 +257,8 @@ class EventTypes:
     HSL_RED_FINALIZED_WITHOUT_ORDER = "hsl.red_finalized_without_order"
     HSL_COOLDOWN_STARTED = "hsl.cooldown_started"
     HSL_COOLDOWN_ENDED = "hsl.cooldown_ended"
+    CLOSE_AVAILABILITY = "strategy.close_availability"
+    RESTING_CLOSE_PRESERVED = "order.resting_close_preserved"
     TRAILING_STATUS = "trailing.status"
     UNSTUCK_STATUS = "unstuck.status"
     UNSTUCK_SELECTION = "unstuck.selection"
@@ -597,12 +605,18 @@ PHASE1_EVENT_TYPES = {
     EventTypes.BALANCE_CHANGED,
     EventTypes.RISK_MODE_CHANGED,
     EventTypes.REALIZED_CLOSE_RECOVERY,
+    EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED,
+    EventTypes.BITUNIX_CREATE_RECOVERY_EXPIRED,
+    EventTypes.REALIZED_CLOSE_RESERVATION_EXPIRED,
+    EventTypes.ORDINARY_PLANNING_STARVED,
     EventTypes.HSL_TRANSITION,
     EventTypes.HSL_STATUS,
     EventTypes.HSL_RED_TRIGGERED,
     EventTypes.HSL_RED_FINALIZED_WITHOUT_ORDER,
     EventTypes.HSL_COOLDOWN_STARTED,
     EventTypes.HSL_COOLDOWN_ENDED,
+    EventTypes.CLOSE_AVAILABILITY,
+    EventTypes.RESTING_CLOSE_PRESERVED,
     EventTypes.TRAILING_STATUS,
     EventTypes.UNSTUCK_STATUS,
     EventTypes.UNSTUCK_SELECTION,
@@ -1419,7 +1433,9 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.EXECUTION_CONFIRMATION_REQUESTED: EventRoute(console=False),
     EventTypes.EXECUTION_CONFIRMATION_SATISFIED: EventRoute(console=True, text=True),
     EventTypes.EXECUTION_CONFIRMATION_TIMEOUT: EventRoute(console=True, text=True),
-    EventTypes.FILLS_REFRESH_SUMMARY: EventRoute(console=True, text=False, throttle_interval_ms=900_000),
+    EventTypes.FILLS_REFRESH_SUMMARY: EventRoute(
+        console=True, text=False, throttle_interval_ms=900_000
+    ),
     EventTypes.FILL_INGESTED: EventRoute(console=True, text=True),
     EventTypes.FILLS_INGESTED_SUMMARY: EventRoute(console=True, text=True),
     EventTypes.FILL_POSITION_OPEN_BOUNDARY_RECOVERY_USED: EventRoute(
@@ -1432,6 +1448,12 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.BALANCE_CHANGED: EventRoute(console=True, text=True),
     EventTypes.RISK_MODE_CHANGED: EventRoute(console=True, text=True),
     EventTypes.REALIZED_CLOSE_RECOVERY: EventRoute(console=True, text=True),
+    EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED: EventRoute(
+        console=True, text=True
+    ),
+    EventTypes.BITUNIX_CREATE_RECOVERY_EXPIRED: EventRoute(console=True, text=True),
+    EventTypes.REALIZED_CLOSE_RESERVATION_EXPIRED: EventRoute(console=True, text=True),
+    EventTypes.ORDINARY_PLANNING_STARVED: EventRoute(console=True, text=True),
     EventTypes.HSL_TRANSITION: EventRoute(console=True, text=True),
     EventTypes.HSL_STATUS: EventRoute(console=True, text=True),
     EventTypes.HSL_RAW_RED_PENDING: EventRoute(console=False, text=False),
@@ -1439,6 +1461,8 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.HSL_RED_FINALIZED_WITHOUT_ORDER: EventRoute(console=False, text=False),
     EventTypes.HSL_COOLDOWN_STARTED: EventRoute(console=False, text=False),
     EventTypes.HSL_COOLDOWN_ENDED: EventRoute(console=False, text=False),
+    EventTypes.CLOSE_AVAILABILITY: EventRoute(console=True, text=True),
+    EventTypes.RESTING_CLOSE_PRESERVED: EventRoute(console=True, text=True),
     EventTypes.TRAILING_STATUS: EventRoute(console=True, text=True),
     EventTypes.UNSTUCK_STATUS: EventRoute(console=True, text=True),
     EventTypes.UNSTUCK_SELECTION: EventRoute(console=True, text=True),
@@ -3503,6 +3527,45 @@ def format_hsl_status_console(data: Mapping) -> str:
 
 
 def format_console_event(event: LiveEvent) -> str:
+    if event.event_type == EventTypes.ORDINARY_PLANNING_STARVED:
+        return (
+            f"[risk] ordinary planning starved | deferrals={event.data['deferral_count']} "
+            f"elapsed={event.data['stalled_seconds']:.1f}s reason={event.reason_code}"
+        )
+    if event.event_type in {
+        EventTypes.REALIZED_CLOSE_RESERVATION_EXPIRED,
+        EventTypes.BITUNIX_CREATE_RECOVERY_EXPIRED,
+    }:
+        hold = (
+            "Bitunix create hold"
+            if event.event_type == EventTypes.BITUNIX_CREATE_RECOVERY_EXPIRED
+            else "realized-close reservation"
+        )
+        return (
+            f"[risk] {event.symbol} {event.pside} {hold} expired | "
+            f"clean_refreshes={event.data['clean_refreshes']} age={event.data['age_seconds']:.1f}s"
+        )
+    if event.event_type == EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED:
+        return (
+            f"[risk] {event.symbol} {event.pside} held position close stalled | "
+            f"elapsed={event.data['stalled_seconds']:.1f}s reason={event.data['blocking_reason']} "
+            f"resting_close_qty={event.data['resting_close_qty']} "
+            f"close_available={event.data['close_available']}"
+        )
+    if event.event_type == EventTypes.CLOSE_AVAILABILITY:
+        prefix = f"[risk] {event.symbol} {event.pside}"
+        if event.data.get("degraded_threshold_only"):
+            return f"{prefix} trailing unavailable; using passive threshold-only close"
+        if event.data.get("status") == "close_unavailable":
+            suffix = "; suppressing entries" if event.data.get("entries_suppressed") else ""
+            return f"{prefix} close inputs unavailable{suffix}"
+        return f"{prefix} degraded close handling ended"
+    if event.event_type == EventTypes.RESTING_CLOSE_PRESERVED:
+        return (
+            f"[order] {event.symbol} {event.pside} close unavailable; preserving "
+            f"{event.data.get('order_count')} resting closes totaling "
+            f"{event.data.get('remaining_qty')} of position {event.data.get('position_qty')}"
+        )
     if event.event_type == EventTypes.UNSTUCK_STATUS:
         sides = event.data.get("sides", {})
         if isinstance(sides, Mapping) and any(

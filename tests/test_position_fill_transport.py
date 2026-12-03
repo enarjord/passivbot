@@ -88,7 +88,7 @@ async def test_change_during_connector_queue_defers_at_transport(
 
     plan_is_current = True
     owner = SimpleNamespace(
-        _write_lock=asyncio.Lock(), admit=lambda order: plan_is_current
+        _write_lock=asyncio.Lock(), admit=lambda order, action=None: plan_is_current
     )
     monkeypatch.setattr(hsl_live, "owner", lambda bot: owner)
     confirmations = []

@@ -80,7 +80,7 @@ async def pending_position_bot(path, monkeypatch):
     bot._apply_positions_snapshot(baseline)
     bot._trailing_fill_fetch_generation = 1
     await bot.update_trailing_data(allow_remote_fetch=False)
-    assert bot._trailing_pending_fill_confirmations == {}
+    assert not bot._trailing_fill_confirmation_diagnostics
     bot._pnls_manager._events.append(
         fill_event(symbol=symbol, position_side="long", timestamp=240_000,
                    id="new-fill", psize=1.5, pprice=101.0, c_mult=1.0)
@@ -95,15 +95,13 @@ async def test_preload_does_not_clear_confirmation_before_corrected_after_state(
     # Control: performing the former early derivation really would confirm the
     # old matching after-state, not merely invoke a mocked confirmation hook.
     control, symbol, control_exchange = await pending_position_bot(tmp_path / "control", monkeypatch)
-    assert control._trailing_pending_fill_confirmations == {(symbol, "long"): "fill:120000:old-fill"}
+    assert control._trailing_anchors[symbol, "long"].timestamp is None
     await control.update_trailing_data(allow_remote_fetch=False)
-    assert control._trailing_pending_fill_confirmations == {}
+    assert not control._trailing_fill_confirmation_diagnostics
     assert control.trailing_prices[symbol]["long"]["max_since_open"] == pytest.approx(112.0)
 
     bot, symbol, exchange = await pending_position_bot(tmp_path / "subject", monkeypatch)
-    pending = deepcopy(bot._trailing_pending_fill_confirmations)
-    minimums = deepcopy(bot._trailing_pending_fill_min_generations)
-    expected_states = deepcopy(bot._trailing_pending_position_states)
+    pending = deepcopy(bot._trailing_anchors)
     old_receipt = hsl_live.runtime.observe_fills(bot, (NOW - 200, NOW - 100))
     assert old_receipt is not None
     bot._hsl_fill_observation = old_receipt
@@ -112,9 +110,7 @@ async def test_preload_does_not_clear_confirmation_before_corrected_after_state(
     bot._ensure_freshness_ledger().stamp("fills", signature, now_ms=NOW)
 
     await bot._preload_trailing_candles()
-    assert bot._trailing_pending_fill_confirmations == pending
-    assert bot._trailing_pending_fill_min_generations == minimums
-    assert bot._trailing_pending_position_states == expected_states
+    assert bot._trailing_anchors == pending
 
     # A successful history renewal during slow preparation corrects derived
     # after-state while preserving the latest fill identity and ledger payload.
@@ -136,30 +132,52 @@ async def test_preload_does_not_clear_confirmation_before_corrected_after_state(
     owner = hsl_live.owner(bot)
     receipts = await owner.prepare_ordinary_consumption(owner.account_facts())
     assert receipts.fills is latest
-    assert bot._trailing_pending_fill_confirmations == pending
-    assert bot._trailing_pending_fill_min_generations == minimums
-    assert bot._trailing_pending_position_states == expected_states
-    assert bot._trailing_fill_confirmation_diagnostics[(symbol, "long")]["failed_predicates"] == ["fill_after_state_mismatch"]
+    assert bot._trailing_anchors == pending
+    assert bot._trailing_fill_confirmation_diagnostics[(symbol, "long")]["failed_predicates"] == ["fill_size_mismatch"]
     assert bot._orchestrator_trailing_unavailable_reasons == {symbol: ["position_fill_confirmation_pending"]}
     assert bot._orchestrator_trailing_unavailable_psides == {symbol: ["long"]}
     assert bot.trailing_prices[symbol]["long"] == _trailing_default()
     assert exchange.calls == control_exchange.calls == []
 
+    # A rejected reset leaves the ordinary close on its passive floor even if
+    # the previous extrema would have triggered a trailing order.
+    import passivbot
+    import passivbot_rust as pbr
+    from test_orchestrator_json_api import adaptive_strategy_params, compute, make_input, make_symbol
+
+    native_symbol = make_symbol(
+        0, bid=100.0, ask=100.0, long_pos_size=1.5, long_pos_price=101.0,
+        long_strategy=adaptive_strategy_params(close={"retracement_base": 0.01}),
+    )
+    native_symbol["long"].update(trailing=control.trailing_prices[symbol]["long"], trailing_available=True)
+    payload = make_input(balance=1000.0, symbols=[native_symbol])
+    assert any(o["order_type"] == "close_trailing_long" for o in compute(pbr, payload)["orders"])
+    trailing, available = passivbot._orchestrator_trailing_input(bot, symbol, "long")
+    assert not available
+    native_symbol["long"].update(trailing=trailing, trailing_available=available)
+    orders = compute(pbr, payload)["orders"]
+    assert not any(o["order_type"] == "close_trailing_long" for o in orders)
+    close, = [o for o in orders if o["order_type"] == "close_grid_long"]
+    assert close["price"] >= 101.0 * 1.01 and close["execution_type"] == "limit"
+
+
 
 @pytest.mark.asyncio
-async def test_final_cache_only_missing_reset_candle_rejects_old_bundle(tmp_path, monkeypatch):
+async def test_final_cache_only_gap_rebuilds_extrema_from_remaining_rows(tmp_path, monkeypatch):
     import passivbot
     import passivbot_rust as pbr
     from test_orchestrator_json_api import adaptive_strategy_params, compute, make_input, make_symbol
 
     bot, symbol, exchange = trailing_bot(tmp_path / "complete", monkeypatch)
+    bot._observe_trailing_position((symbol, "long"), (1.0, 100.0))
+    bot._trailing_fill_fetch_generation = 1
     await bot.update_trailing_data(allow_remote_fetch=False)
     assert bot._orchestrator_trailing_unavailable_symbols == set()
     assert bot.trailing_prices[symbol]["long"]["max_since_open"] == pytest.approx(112.0)
     old_bundle = deepcopy(bot.trailing_prices[symbol]["long"])
-    epochs = deepcopy(bot._trailing_position_change_epochs)
+    epochs = deepcopy(bot._trailing_anchors)
     # Cache loss removes the first completed minute after the unchanged fill.
-    # Later rows cannot establish that reset boundary or inherit the old bundle.
+    # Derive fresh extrema from the remaining rows.
     bot.cm, missing_exchange = candle_manager(tmp_path / "missing-reset", symbol, ROWS[1:])
     reads, archive_calls = [], []
     local_read = bot.cm.get_candles
@@ -177,18 +195,16 @@ async def test_final_cache_only_missing_reset_candle_rejects_old_bundle(tmp_path
     bot.cm._prefetch_archives_for_range = forbidden_archive
     owner = hsl_live.owner(bot)
     await owner.prepare_ordinary_consumption(owner.account_facts())
-    assert bot._trailing_position_change_epochs == epochs
-    assert bot._orchestrator_trailing_unavailable_reasons == {symbol: ["incomplete_trailing_candle_coverage"]}
-    assert bot._orchestrator_trailing_unavailable_psides == {symbol: ["long"]}
+    assert bot._trailing_anchors == epochs
+    assert bot._orchestrator_trailing_unavailable_reasons == {}
+    assert bot._orchestrator_trailing_unavailable_psides == {}
     trailing, available = passivbot._orchestrator_trailing_input(bot, symbol, "long")
-    assert available is False
+    assert available and trailing["min_since_open"] == 101.0
     assert reads and all(call["allow_remote_fetch"] is False for call in reads)
     assert exchange.calls == missing_exchange.calls == archive_calls == []
     assert bot.cm._cache[symbol]["ts"].tolist() == [240_000, 300_000]
 
-    # Exercise the actual native strategy consumer. The old known extrema
-    # would trigger a close; unavailable current coverage must prevent that
-    # consuming branch regardless of retained numbers in Python's container.
+    # Both available bundles admit a trailing close in this example.
     assert not getattr(pbr, "__is_stub__", False)
     strategy = adaptive_strategy_params(
         entry={"retracement_base": .01},
@@ -203,7 +219,4 @@ async def test_final_cache_only_missing_reset_candle_rejects_old_bundle(tmp_path
     assert any(order["order_type"] == "close_trailing_long" for order in control["orders"])
     native_symbol["long"].update(trailing=trailing, trailing_available=available)
     actual = compute(pbr, make_input(balance=1000.0, symbols=[native_symbol]))
-    assert actual["orders"] == []
-    assert {"strategy_input_unavailable": {
-        "symbol_idx": 0, "pside": "long", "scope": "strategy_orders"
-    }} in actual["diagnostics"]["warnings"]
+    assert any(order["order_type"] == "close_trailing_long" for order in actual["orders"])

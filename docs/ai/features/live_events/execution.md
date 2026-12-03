@@ -105,6 +105,16 @@ The event goes to structured and monitor sinks. It carries no prices, quantities
 order IDs. Tracking and publication are best effort and leave order admission, account
 confirmation, reconciliation, and retry scheduling unchanged.
 
+## Close Availability
+
+- `strategy.close_availability` records a held side entering, changing or leaving degraded close
+  handling, including the native branch status, threshold fallback and entry-suppression flags.
+  `rust_orchestrator.returned` includes the close-availability row count and up to 12 rows per plan.
+- `order.resting_close_preserved` reports a changed preservation decision per symbol and side.
+  It includes held quantity, total remaining quantity, order count and up to 12 resting orders
+  with exchange ID, remaining quantity and limit price. Both transitions and preservation decisions
+  project to operator console and text logs.
+
 ## Order-Replacement Churn
 
 The account-wide replacement-churn policy emits structured, monitor-only summaries:
@@ -286,13 +296,11 @@ API-wallet rejection may stop on a create or a cancel with zero preceding create
 
 ## Fill Confirmation Fallbacks
 
-`fill.position_price_tolerance_used` records the accepted bounded numeric difference
-between a reconstructed fill after-state price and the authoritative exchange position
-price. It includes the effective connector-aware price tick, absolute delta, delta in
-ticks, and applied tolerance; it contains no raw fill or exchange payload. The event is
-published only after identity, size, refresh-generation, and price predicates clear.
-The existing warning remains the console/text projection, so the structured event itself
-does not produce a second console line.
+`trailing.status` records `fill_pprice_discrepancy` when the confirmed fill basis differs from
+the exchange entry price by more than one effective price tick. `degraded_anchor_fallback`
+records the elapsed wait, reason, anchor source and timestamp, expected size, and available fill
+size. `degraded_candle_extrema` records the affected anchor and missing-minute count. Each
+observation identifies the symbol and position side.
 
 ## Eligibility And Market Compatibility
 
