@@ -173,3 +173,48 @@ def test_cuda_max_rejects_a_mismatched_supplied_budget(monkeypatch):
         with pytest.raises(ValueError, match="input memory budget.*tuning mode"):
             with service._worker_scope():
                 pytest.fail("wrong budget must not open resources")
+
+
+def test_rocm_limits_are_selected_without_prior_torch_import(monkeypatch):
+    from optimization.gpu import native, runtime
+
+    monkeypatch.delitem(sys.modules, 'torch', raising=False)
+    observed = []
+    monkeypatch.setattr(runtime, 'gpu_vendor', lambda: observed.append('vendor') or 'amd')
+    monkeypatch.setattr(native, 'cuda_initial_candidate_width',
+                        lambda: pytest.fail('ROCm must not calibrate NVIDIA waves'))
+    assert native.max_candidate_widths('cuda') == (512, 2048)
+    assert observed == ['vendor']
+
+
+def test_rocm_owner_clamps_provisional_service_capacity(monkeypatch):
+    from optimization.gpu import residency, runtime
+
+    monkeypatch.setattr(runtime, 'gpu_device', lambda: 'cuda')
+    monkeypatch.setattr(runtime, 'gpu_vendor', lambda: 'amd')
+    @contextmanager
+    def scope(**kwargs):
+        yield None
+    monkeypatch.setattr(residency, 'cuda_residency_scope', scope)
+    budget = residency.CudaInputMemoryBudget(1, 1, 3, True)
+    with NativeBacktestService(tuning_mode='max', input_memory_budget=budget) as service:
+        with service._worker_scope():
+            assert service._batch_size == service._executor.batch_size == 2048
+            assert service._batch_tuner.initial == 512
+
+
+@pytest.mark.parametrize("mode,device,vendor,cohort,expected", [
+    ("off", "cuda", "nvidia", None, 64),
+    ("conservative", "cuda", "nvidia", None, 64),
+    ("max", "cuda", "nvidia", None, 256),
+    ("max", "cuda", "amd", None, 512),
+    ("max", "cuda", "amd", 1024, 1024),
+    ("off", "mps", "apple", None, 64),
+    ("conservative", "mps", "apple", None, 1024),
+    ("max", "mps", "apple", None, 3072),
+])
+def test_cold_start_candidate_width_by_mode(monkeypatch, mode, device, vendor, cohort, expected):
+    from optimization.gpu import runtime
+    from optimization.gpu.native import cold_start_candidate_width
+    monkeypatch.setattr(runtime, "gpu_vendor", lambda: vendor)
+    assert cold_start_candidate_width(mode, device, cohort_width=cohort) == expected

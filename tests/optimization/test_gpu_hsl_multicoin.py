@@ -32,9 +32,12 @@ def make_proxy(
     factual_hsl=True,
     override_side="long",
     dispatch_budget=1000000,
+    batch_size=3,
+    tuning_mode="conservative",
 ):
     config = generated_template(get_expanded_config_prototype(), mode)
     config["optimize"]["bounds"] = {}
+    config["optimize"]["gpu"]["tuning_mode"] = tuning_mode
     assert coin_count >= 1
     coins = (["AAA", "BBB"] + [f"COIN{i}" for i in range(2, coin_count)])[:coin_count]
     config['bot']["portfolio"]['strategy_kind'] = strategy
@@ -101,7 +104,8 @@ def make_proxy(
         btc=np.full(minutes, 50000.0),
         timestamps=timestamps,
         exchange="binance",
-        batch_size=3,
+        batch_size=batch_size,
+        tuning_mode=tuning_mode,
         needed_metrics={"cagr_fraction_strategy_equity"},
         prepared_data_cache=prepared_data_cache,
         interrupt_check=interrupt_check,

@@ -377,20 +377,20 @@ class CudaInputMemoryBudget:
 
 def capture_cuda_input_memory_budget(torch, *, max_throughput=False):
     """Capture CUDA and host headroom before history preparation touches pages."""
-    if max_throughput and getattr(getattr(torch, "version", None), "hip", None):
-        raise ValueError(
-            "optimize.gpu.tuning_mode='max' is unavailable on AMD ROCm. "
-            "Use optimize.gpu.tuning_mode='conservative'."
-        )
-
     from optimization.host_capacity import effective_host_headroom_bytes
 
     free, total = map(int, torch.cuda.mem_get_info())
     available = effective_host_headroom_bytes()
     if max_throughput:
         # The rest is available for replay state, workspaces and upload staging.
-        device_bytes = max(0, min(int(free * 0.70), free - cuda_max_vram_reserve_bytes(total) - 512 * 2**20))
-        host_bytes = max(0, min(int(available * 0.85), available - 512 * 2**20))
+        if getattr(getattr(torch, "version", None), "hip", None):
+            # ROCm leaves less predictable allocator headroom and stages packed
+            # replay through host pinned pages, so keep larger reserves.
+            device_bytes = max(0, min(int(free * 0.60), free - cuda_max_vram_reserve_bytes(total) - 512 * 2**20))
+            host_bytes = max(0, min(int(available * 0.70), available - 1536 * 2**20))
+        else:
+            device_bytes = max(0, min(int(free * 0.70), free - cuda_max_vram_reserve_bytes(total) - 512 * 2**20))
+            host_bytes = max(0, min(int(available * 0.85), available - 512 * 2**20))
         return CudaInputMemoryBudget(device_bytes, host_bytes, free, max_throughput=True)
     return CudaInputMemoryBudget(
         device_bytes=int(free * 0.45),

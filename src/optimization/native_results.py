@@ -22,6 +22,10 @@ from metrics_schema import (
     flatten_metric_stats,
     encode_metric_values,
 )
+from optimization.candidate_scoring import (
+    _build_invalid_candidate_metrics,
+    _requested_metric_reducers,
+)
 from optimization.evaluation_payload import build_evaluation_payload
 from optimization.gpu.executor import BacktestResult
 
@@ -126,8 +130,6 @@ class CanonicalResultScorer:
             )
 
     def score(self, vector, analyses, *, stage="full"):
-        from optimize import _requested_metric_reducers
-
         liquidated = any(
             row["liquidated"] for venues in analyses.values() for row in venues.values()
         )
@@ -190,8 +192,6 @@ class CanonicalResultScorer:
                     ),
                 )
         except MetricAggregationError as error:
-            from optimize import _build_invalid_candidate_metrics
-
             objectives, penalty, metrics = _build_invalid_candidate_metrics(
                 self.base.config["optimize"]["scoring"],
                 f"{type(error).__name__}: {error}",
