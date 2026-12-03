@@ -6471,6 +6471,7 @@ class FillEventsManager:
         end_ms: Optional[int] = None,
         overlap: int = 20,
         observed_at_ms: Optional[int] = None,
+        last_refresh_overlap_ms: Optional[int] = None,
     ) -> bool:
         """Prove a requested fill lookback through exchange traversal.
 
@@ -6489,6 +6490,11 @@ class FillEventsManager:
                 start_ms=start_ms,
                 end_ms=int(end_ms),
                 mark_refreshed=False,
+                **(
+                    {"observed_at_ms": observed_at_ms}
+                    if self.bitget_uta_history and observed_at_ms is not None
+                    else {}
+                ),
             )
             return True
 
@@ -6525,9 +6531,17 @@ class FillEventsManager:
                     # tail. Let the subsequent tail refresh advance the
                     # incremental checkpoint only after it succeeds.
                     mark_refreshed=False,
+                    **(
+                        {"observed_at_ms": observed_at_ms}
+                        if self.bitget_uta_history
+                        else {}
+                    ),
                 )
             if retried_ranges:
-                await self.refresh_latest(overlap=overlap)
+                await self.refresh_latest(
+                    overlap=overlap,
+                    last_refresh_overlap_ms=last_refresh_overlap_ms,
+                )
                 latest_refreshed = True
                 blocking_gaps = self._blocking_known_gaps(
                     start_ms=start_ms,
@@ -6538,7 +6552,10 @@ class FillEventsManager:
                     # Malformed legacy evidence cannot identify a bounded retry
                     # range. Keep recent structural confirmation current while
                     # the coverage verdict remains fail-closed.
-                    await self.refresh_latest(overlap=overlap)
+                    await self.refresh_latest(
+                        overlap=overlap,
+                        last_refresh_overlap_ms=last_refresh_overlap_ms,
+                    )
                     latest_refreshed = True
                 gap = blocking_gaps[0]
                 bounds = self._known_gap_bounds(gap)
@@ -6571,7 +6588,10 @@ class FillEventsManager:
                 _format_ms(oldest_event_ts) if oldest_event_ts else "None",
             )
             if not latest_refreshed:
-                await self.refresh_latest(overlap=overlap)
+                await self.refresh_latest(
+                    overlap=overlap,
+                    last_refresh_overlap_ms=last_refresh_overlap_ms,
+                )
             return True
 
         if coverage_status.get("reason") == "cache_metadata_event_mismatch":
@@ -7497,6 +7517,10 @@ class HyperliquidFetcher(BaseFetcher):
                     params={},
                 )
             except RateLimitExceeded as exc:
+                if float(getattr(exc, "retry_after_seconds", 0.0) or 0.0) > 0.0:
+                    # Honor explicit exchange Retry-After at the owner/backoff boundary
+                    # instead of burning internal retries and dropping the header.
+                    raise
                 rate_limit_retries += 1
                 if rate_limit_retries >= max_rate_limit_retries:
                     msg = (

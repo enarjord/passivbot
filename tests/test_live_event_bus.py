@@ -4596,3 +4596,25 @@ def test_realized_close_warning_throttle_preserves_other_skip_reasons():
                                 ts_ms=stamp, level="warning"))
     assert pipeline.close(timeout=2)
     assert [event.ts_ms for event in console.events] == [1, 3]
+
+
+def test_rust_returned_event_samples_close_availability_without_debug_profile():
+    from types import SimpleNamespace
+
+    emitted = []
+    bot = SimpleNamespace(_emit_live_event=lambda kind, **kw: emitted.append(LiveEvent(kind, **kw)))
+    rows = [
+        {"symbol_idx": i, "pside": "long", "status": "evaluated_with_orders",
+         "degraded_threshold_only": True, "entries_suppressed": False}
+        for i in range(15)
+    ]
+    symbols = {i: f"S{i}" for i in range(len(rows))}
+    live_event_emitters.emit_rust_orchestrator_returned_event(
+        bot, rust_call_id="test", status="succeeded", input_hash="abc", elapsed_ms=1,
+        diagnostics={"close_availability": rows}, idx_to_symbol=symbols,
+    )
+    event, = emitted
+    assert event.data["close_availability_count"] == 15
+    assert event.data["close_availability"] == [
+        dict(row, symbol=symbols[row["symbol_idx"]]) for row in rows[:12]
+    ]

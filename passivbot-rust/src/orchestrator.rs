@@ -28,7 +28,9 @@ pub struct ForagerHysteresisState {
 
 mod core {
     use crate::close_risk::{active_gate_cap, close_fill_priority, compare_close_fill_priority, project_close, size_to_loss_budget, CloseProjection};
-    use crate::closes::{calc_wel_auto_reduce_long, calc_wel_auto_reduce_short};
+    use crate::closes::{
+        calc_close_threshold_fraction, calc_wel_auto_reduce_long, calc_wel_auto_reduce_short,
+    };
     use crate::coin_selection::{
         select_eligible_forager_candidates, ForagerCandidate,
         ForagerPositionSide, ForagerSelectionConfig, ForagerSelectionError, ForagerSelectionResult,
@@ -121,6 +123,8 @@ mod core {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct IdealOrder {
+        #[serde(skip)]
+        passive_only: bool,
         pub symbol_idx: usize,
         pub pside: PositionSide,
         /// Signed: buy qty > 0, sell qty < 0
@@ -166,6 +170,29 @@ mod core {
             blocked_order_count: usize,
             projected_twe_after_allowed_reductions: f64,
         },
+    }
+
+    /// Outcome of one held position side's ordinary strategy close branch.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum CloseAvailabilityStatus {
+        EvaluatedWithOrders,
+        EvaluatedNone,
+        CloseUnavailable,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct CloseAvailabilityDiagnostic {
+        pub symbol_idx: usize,
+        pub pside: PositionSide,
+        pub status: CloseAvailabilityStatus,
+        /// Trailing extrema were unavailable, so the close branch used the
+        /// passive threshold-only fallback anchored to the authoritative entry price.
+        pub degraded_threshold_only: bool,
+        /// Entry intent was requested but suppressed because the close branch
+        /// is unavailable.
+        pub entries_suppressed: bool,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,6 +395,9 @@ mod core {
         pub forager_selections: Vec<ForagerSelectionDiagnostic>,
         #[serde(default)]
         pub unstuck: Vec<UnstuckDiagnostic>,
+        /// Live-only per held position side close-branch availability.
+        #[serde(default)]
+        pub close_availability: Vec<CloseAvailabilityDiagnostic>,
     }
 
     #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -853,7 +883,7 @@ mod core {
             let pside_market = params.hsl_enabled && params.hsl_panic_close_order_type == "market";
             return pside_market || global.panic_close_market;
         }
-        if !global.market_orders_allowed {
+        if order.passive_only || !global.market_orders_allowed {
             return false;
         }
         let market_price = current_market_price(order_book);
@@ -2069,6 +2099,7 @@ mod core {
             }
             if let Some(unstuck) = unstuck.get(&(s.symbol_idx, pside)).copied() {
                 let order = IdealOrder {
+                    passive_only: false,
                     symbol_idx: s.symbol_idx, pside, qty: unstuck.order.qty,
                     price: unstuck.order.price, order_type: unstuck.order.order_type,
                 };
@@ -2880,6 +2911,7 @@ mod core {
             return None;
         }
         Some(IdealOrder {
+            passive_only: false,
             symbol_idx,
             pside,
             qty,
@@ -3030,6 +3062,7 @@ mod core {
     ) {
         for order in orders {
             target.push(IdealOrder {
+                passive_only: false,
                 symbol_idx,
                 pside,
                 qty: order.qty,
@@ -3088,6 +3121,7 @@ mod core {
             ),
         }?;
         Some(IdealOrder {
+            passive_only: false,
             symbol_idx: symbol.symbol_idx,
             pside,
             qty: order.qty,
@@ -3402,6 +3436,125 @@ mod core {
         Ok((entries, closes))
     }
 
+    /// Live degraded close fallback for a held side whose trailing extrema are
+    /// explicitly unavailable. Returns `Ok(None)` when no safe close can be
+    /// evaluated: the strategy has no threshold-only form, or the effective
+    /// close threshold is not strictly positive at the current exposure.
+    fn generate_degraded_threshold_closes(
+        input: &OrchestratorInput,
+        symbol: &SymbolInput,
+        pside: PositionSide,
+        cache: &mut [CachedSideDerived],
+        runtime_budget: RuntimeBudgetState,
+    ) -> Result<Option<Vec<IdealOrder>>, OrchestratorError> {
+        let (strategy_side, side) = match pside {
+            PositionSide::Long => (StrategySide::Long, &symbol.long),
+            PositionSide::Short => (StrategySide::Short, &symbol.short),
+        };
+        if side.position.size == 0.0 {
+            return Ok(None);
+        }
+        let degraded = match cached_strategy_params_for_symbol_side(
+            cache,
+            symbol.symbol_idx,
+            input.global.strategy_kind,
+            strategy_side,
+            side,
+        )? {
+            StrategyParams::TrailingMartingale(tm) => tm.without_close_retracement(),
+            StrategyParams::EmaAnchor(_) => return Ok(None),
+        };
+        let degraded_params = StrategyParams::TrailingMartingale(degraded);
+        let log_range_ema_1h =
+            if strategy_needs_log_range_1h_for_request(&degraded_params, false, true) {
+                cached_log_range_ema_1h(cache, symbol.symbol_idx, &symbol.emas, &degraded_params)?
+            } else {
+                0.0
+            };
+        let log_range_ema_1m =
+            if strategy_needs_log_range_1m_for_request(&degraded_params, false, true) {
+                cached_log_range_ema_1m(cache, symbol.symbol_idx, &symbol.emas, &degraded_params)?
+            } else {
+                0.0
+            };
+        let state = StateParams {
+            balance: input.balance,
+            order_book: symbol.order_book,
+            ema_bands: EMABands::default(),
+            log_range_ema_1m,
+            log_range_ema_1h,
+        };
+        let runtime_context = RuntimeOrderContext {
+            effective_wallet_exposure_limit_ratio: runtime_budget
+                .effective_wallet_exposure_limit_ratio,
+        };
+        let close = degraded.close_params();
+        let threshold = calc_close_threshold_fraction(
+            &symbol.exchange,
+            &state,
+            &side.bot_params,
+            &runtime_context,
+            &close,
+            &side.position,
+        );
+        if !threshold.is_finite() || threshold <= 0.0 {
+            return Ok(None);
+        }
+        // Stage only the next close. Later exposure-dependent thresholds must
+        // be evaluated against the actual remaining exchange position.
+        let grid_close = match pside {
+            PositionSide::Long => crate::closes::calc_grid_close_long,
+            PositionSide::Short => crate::closes::calc_grid_close_short,
+        };
+        let mut order = grid_close(
+            &symbol.exchange,
+            &state,
+            &side.bot_params,
+            &runtime_context,
+            &close,
+            &side.position,
+        );
+        let mut closes = Vec::new();
+        if order.qty != 0.0 {
+            order.price = match pside {
+                PositionSide::Long => order.price.max(tolerant_round_up_preserve_step(
+                    symbol.order_book.ask, symbol.exchange.price_step,
+                )),
+                PositionSide::Short => order.price.min(tolerant_round_dn_preserve_step(
+                    symbol.order_book.bid, symbol.exchange.price_step,
+                )),
+            };
+            if !order.price.is_finite() || order.price <= 0.0 {
+                return Ok(None);
+            }
+            closes.push(IdealOrder {
+                passive_only: true,
+                symbol_idx: symbol.symbol_idx,
+                pside,
+                qty: order.qty,
+                price: order.price,
+                order_type: order.order_type,
+            });
+        }
+        Ok(Some(closes))
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CloseBranchOutcome {
+        NotRequested,
+        Evaluated,
+        DegradedThresholdOnly,
+        Deferred,
+        Unavailable,
+    }
+
+    impl CloseBranchOutcome {
+        /// Only normal strategy generation checks WEL while calculating its close.
+        fn needs_independent_wel(self) -> bool {
+            matches!(self, Self::DegradedThresholdOnly | Self::Deferred | Self::Unavailable)
+        }
+    }
+
     fn generate_available_strategy_ideal_orders(
         input: &OrchestratorInput,
         symbol: &SymbolInput,
@@ -3411,7 +3564,7 @@ mod core {
         wants_entries: bool,
         wants_closes: bool,
         diagnostics: &mut OrchestratorDiagnostics,
-    ) -> Result<(Vec<IdealOrder>, Vec<IdealOrder>, bool), OrchestratorError> {
+    ) -> Result<(Vec<IdealOrder>, Vec<IdealOrder>, CloseBranchOutcome), OrchestratorError> {
         let side = symbol_side_input(symbol, pside);
         let rms_warming = crate::entry_cooldown::uses_adverse_rms(&side.bot_params)
             && (symbol
@@ -3452,7 +3605,11 @@ mod core {
         };
         let mut entries = Vec::new();
         let mut closes = Vec::new();
-        let mut close_inputs_unavailable = false;
+        let mut close_outcome = if wants_closes {
+            CloseBranchOutcome::Evaluated
+        } else {
+            CloseBranchOutcome::NotRequested
+        };
         for (request_entries, request_closes) in requests {
             if !request_entries && !request_closes {
                 continue;
@@ -3471,6 +3628,9 @@ mod core {
                     closes.extend(generated_closes);
                 }
                 Err(err) => {
+                    let missing_trailing = matches!(err, OrchestratorError::MissingTrailing { .. });
+                    let missing_input = missing_trailing
+                        || matches!(err, OrchestratorError::MissingEma { .. });
                     handle_strategy_input_error(
                         err,
                         symbol,
@@ -3478,11 +3638,87 @@ mod core {
                         StrategyInputScope::StrategyOrders,
                         diagnostics,
                     )?;
-                    close_inputs_unavailable |= request_closes;
+                    if !request_closes {
+                        continue;
+                    }
+                    close_outcome = if !missing_input {
+                        CloseBranchOutcome::Deferred
+                    } else if !missing_trailing {
+                        CloseBranchOutcome::Unavailable
+                    } else {
+                        let degraded = match generate_degraded_threshold_closes(
+                            input,
+                            symbol,
+                            pside,
+                            cache,
+                            runtime_budget,
+                        ) {
+                            Ok(value) => value,
+                            // The fallback is optional: a missing threshold
+                            // EMA fails closed to `Unavailable` rather than
+                            // escalating the already-scoped trailing absence.
+                            Err(OrchestratorError::MissingEma { .. }) => None,
+                            Err(err) => return Err(err),
+                        };
+                        match degraded {
+                            Some(degraded_closes) => {
+                                closes.extend(degraded_closes);
+                                CloseBranchOutcome::DegradedThresholdOnly
+                            }
+                            None => CloseBranchOutcome::Unavailable,
+                        }
+                    };
                 }
             }
         }
-        Ok((entries, closes, close_inputs_unavailable))
+        Ok((entries, closes, close_outcome))
+    }
+
+    /// Apply the close-branch availability contract to one held side's
+    /// ordinary strategy intent: an unavailable close branch suppresses new
+    /// entries/DCA on that side only, and the independent WEL reducer covers
+    /// an absent close branch.
+    fn finish_close_branch(
+        input: &OrchestratorInput,
+        symbol: &SymbolInput,
+        pside: PositionSide,
+        runtime_budget: RuntimeBudgetState,
+        outcome: CloseBranchOutcome,
+        wants_entries: bool,
+        entries: &mut Vec<IdealOrder>,
+        closes: &mut Vec<IdealOrder>,
+        collect_live_diagnostics: bool,
+        diagnostics: &mut OrchestratorDiagnostics,
+    ) {
+        let unavailable = outcome == CloseBranchOutcome::Unavailable;
+        if unavailable {
+            entries.clear();
+        }
+        if outcome.needs_independent_wel() {
+            if let Some(order) =
+                calc_independent_wel_ideal_order(input, symbol, pside, runtime_budget)
+            {
+                closes.push(order);
+            }
+        }
+        if !collect_live_diagnostics || outcome == CloseBranchOutcome::NotRequested {
+            return;
+        }
+        let status = match outcome {
+            CloseBranchOutcome::Unavailable => CloseAvailabilityStatus::CloseUnavailable,
+            CloseBranchOutcome::Deferred => CloseAvailabilityStatus::EvaluatedNone,
+            _ if closes.is_empty() => CloseAvailabilityStatus::EvaluatedNone,
+            _ => CloseAvailabilityStatus::EvaluatedWithOrders,
+        };
+        diagnostics
+            .close_availability
+            .push(CloseAvailabilityDiagnostic {
+                symbol_idx: symbol.symbol_idx,
+                pside,
+                status,
+                degraded_threshold_only: outcome == CloseBranchOutcome::DegradedThresholdOnly,
+                entries_suppressed: unavailable && wants_entries,
+            });
     }
 
     #[derive(Clone)]
@@ -4358,7 +4594,7 @@ mod core {
                         enabled_long && should_generate_entries(mode, has_pos, allow_initial);
                     let wants_closes = should_generate_closes(mode, has_pos);
                     if wants_entries || wants_closes {
-                        let (generated_entries, generated_closes, close_inputs_unavailable) =
+                        let (generated_entries, generated_closes, close_outcome) =
                             generate_available_strategy_ideal_orders(
                                 input,
                                 s,
@@ -4370,16 +4606,18 @@ mod core {
                                 &mut diagnostics,
                             )?;
                         (entries, closes) = (generated_entries, generated_closes);
-                        if close_inputs_unavailable {
-                            if let Some(order) = calc_independent_wel_ideal_order(
-                                input,
-                                s,
-                                PositionSide::Long,
-                                workspace.runtime_budget_long[s.symbol_idx],
-                            ) {
-                                closes.push(order);
-                            }
-                        }
+                        finish_close_branch(
+                            input,
+                            s,
+                            PositionSide::Long,
+                            workspace.runtime_budget_long[s.symbol_idx],
+                            close_outcome,
+                            wants_entries,
+                            &mut entries,
+                            &mut closes,
+                            collect_live_diagnostics,
+                            &mut diagnostics,
+                        );
                     }
                 }
 
@@ -4451,7 +4689,7 @@ mod core {
                         enabled_short && should_generate_entries(mode, has_pos, allow_initial);
                     let wants_closes = should_generate_closes(mode, has_pos);
                     if wants_entries || wants_closes {
-                        let (generated_entries, generated_closes, close_inputs_unavailable) =
+                        let (generated_entries, generated_closes, close_outcome) =
                             generate_available_strategy_ideal_orders(
                                 input,
                                 s,
@@ -4463,16 +4701,18 @@ mod core {
                                 &mut diagnostics,
                             )?;
                         (entries, closes) = (generated_entries, generated_closes);
-                        if close_inputs_unavailable {
-                            if let Some(order) = calc_independent_wel_ideal_order(
-                                input,
-                                s,
-                                PositionSide::Short,
-                                workspace.runtime_budget_short[s.symbol_idx],
-                            ) {
-                                closes.push(order);
-                            }
-                        }
+                        finish_close_branch(
+                            input,
+                            s,
+                            PositionSide::Short,
+                            workspace.runtime_budget_short[s.symbol_idx],
+                            close_outcome,
+                            wants_entries,
+                            &mut entries,
+                            &mut closes,
+                            collect_live_diagnostics,
+                            &mut diagnostics,
+                        );
                     }
                 }
 
@@ -4756,6 +4996,7 @@ mod core {
             for (idx, order) in actions {
                 if let Some(s) = per_long.get_mut(idx).and_then(|v| v.as_mut()) {
                     s.closes.push(IdealOrder {
+                        passive_only: false,
                         symbol_idx: idx,
                         pside: PositionSide::Long,
                         qty: order.qty,
@@ -4821,6 +5062,7 @@ mod core {
             for (idx, order) in actions {
                 if let Some(s) = per_short.get_mut(idx).and_then(|v| v.as_mut()) {
                     s.closes.push(IdealOrder {
+                        passive_only: false,
                         symbol_idx: idx,
                         pside: PositionSide::Short,
                         qty: order.qty,
@@ -5467,6 +5709,7 @@ mod core {
             )
             .into_iter()
             .map(|decision| IdealOrder {
+                passive_only: false,
                 symbol_idx: decision.idx,
                 pside,
                 qty: match pside {
@@ -5896,9 +6139,11 @@ mod core {
                     super::compute_ideal_orders_with_workspace(&input, &mut workspace).unwrap();
                 assert!(replay.diagnostics.unstuck.is_empty());
                 assert!(replay.diagnostics.forager_selections.is_empty());
+                assert!(replay.diagnostics.close_availability.is_empty());
                 assert_eq!(observed.diagnostics.unstuck.len(), 1);
                 observed.diagnostics.unstuck.clear();
                 observed.diagnostics.forager_selections.clear();
+                observed.diagnostics.close_availability.clear();
                 assert_eq!(
                     serde_json::to_value(observed).unwrap(),
                     serde_json::to_value(replay).unwrap()
@@ -5940,6 +6185,7 @@ mod core {
                 ask: 100.0,
             };
             let order = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: -1.0,
@@ -5992,6 +6238,7 @@ mod core {
                 OrderType::CloseEmaAnchorLong,
             ] {
                 let mut order = IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1.0,
@@ -6030,6 +6277,7 @@ mod core {
                 ..Default::default()
             };
             let mut order = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
                 qty: -1.0,
@@ -6321,6 +6569,7 @@ mod core {
                 ask: 101.0,
             };
             let make = |order_type, qty| IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty,
@@ -6626,6 +6875,7 @@ mod core {
                 ask: 100.0,
             };
             let buy = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: 1.0,
@@ -6633,6 +6883,7 @@ mod core {
                 order_type: OrderType::EntryGridNormalLong,
             };
             let sell = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: -1.0,
@@ -6683,6 +6934,7 @@ mod core {
                 ask: 100.0,
             };
             let order = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: -1.0,
@@ -6716,6 +6968,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -0.01,
@@ -6723,6 +6976,7 @@ mod core {
                     order_type: OrderType::CloseAutoReduceWelLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -0.81,
@@ -6730,6 +6984,7 @@ mod core {
                     order_type: OrderType::CloseUnstuckLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -0.2,
@@ -6757,6 +7012,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -0.3,
@@ -6764,6 +7020,7 @@ mod core {
                     order_type: OrderType::CloseAutoReduceTwelLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -0.3,
@@ -6787,6 +7044,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Short,
                     qty: 0.3,
@@ -6794,6 +7052,7 @@ mod core {
                     order_type: OrderType::CloseAutoReduceTwelShort,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Short,
                     qty: 0.3,
@@ -6817,6 +7076,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -0.3,
@@ -6824,6 +7084,7 @@ mod core {
                     order_type: OrderType::CloseGridLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -0.3,
@@ -6831,6 +7092,7 @@ mod core {
                     order_type: OrderType::CloseGridLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -0.3,
@@ -6852,6 +7114,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1.95,
@@ -6859,6 +7122,7 @@ mod core {
                     order_type: OrderType::CloseUnstuckLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -26.24,
@@ -6886,6 +7150,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -10.0,
@@ -6893,6 +7158,7 @@ mod core {
                     order_type: OrderType::ClosePanicLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1.0,
@@ -6900,6 +7166,7 @@ mod core {
                     order_type: OrderType::CloseUnstuckLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -2.0,
@@ -6931,6 +7198,7 @@ mod core {
                 ask: 100.0,
             };
             let long_order = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: -1.0,
@@ -6938,6 +7206,7 @@ mod core {
                 order_type: OrderType::ClosePanicLong,
             };
             let short_order = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
                 qty: 1.0,
@@ -7307,6 +7576,7 @@ mod core {
                 ask: 100.0,
             };
             let close = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: -1.0,
@@ -7314,6 +7584,7 @@ mod core {
                 order_type: OrderType::CloseGridLong,
             };
             let entry = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: 1.0,
@@ -7876,6 +8147,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1.0,
@@ -7883,6 +8155,7 @@ mod core {
                     order_type: OrderType::CloseGridLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1.0,
@@ -7930,6 +8203,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1e-12,
@@ -7937,6 +8211,7 @@ mod core {
                     order_type: OrderType::CloseGridLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1e-12,
@@ -7976,6 +8251,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1.0,
@@ -7983,6 +8259,7 @@ mod core {
                     order_type: OrderType::CloseTrailingLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1.0,
@@ -8246,6 +8523,7 @@ mod core {
             let positions: Vec<GateEntriesPosition> = Vec::new();
             let mut entries = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: 1.0,
@@ -8253,6 +8531,7 @@ mod core {
                     order_type: OrderType::EntryGridNormalLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: 1.0,
@@ -8317,6 +8596,7 @@ mod core {
             let positions: Vec<GateEntriesPosition> = Vec::new();
             let mut entries = (0..2)
                 .map(|symbol_idx| IdealOrder {
+                    passive_only: false,
                     symbol_idx,
                     pside: PositionSide::Long,
                     qty: 1.0,
@@ -8370,6 +8650,7 @@ mod core {
             let symbols = vec![sym];
             let positions: Vec<GateEntriesPosition> = Vec::new();
             let mut entries = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: 0.99,
@@ -8425,6 +8706,7 @@ mod core {
             let symbols = vec![sym];
             let positions: Vec<GateEntriesPosition> = Vec::new();
             let mut entries = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: 2.0,
@@ -8486,6 +8768,7 @@ mod core {
                 c_mult: 1.0,
             }];
             let entries = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: 150.0,
@@ -8517,6 +8800,7 @@ mod core {
             let far_first_symbols = vec![far_first_sym];
             let far_first_entries = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: 1.0,
@@ -8524,6 +8808,7 @@ mod core {
                     order_type: OrderType::EntryGridNormalLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: 1.0,
@@ -8547,6 +8832,7 @@ mod core {
                 c_mult: 1.0,
             }];
             let short_entries = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
                 qty: -150.0,
@@ -8590,6 +8876,7 @@ mod core {
 
             let positions: Vec<GateEntriesPosition> = Vec::new();
             let mut entries = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx,
                 pside: PositionSide::Long,
                 qty: 100.0,
@@ -8657,6 +8944,7 @@ mod core {
             };
             let symbols = vec![symbol];
             let make_entry = |qty| IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
                 qty,
@@ -8694,6 +8982,7 @@ mod core {
 
             // pos larger than effective min => drop dust close
             let mut closes = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: -1.0,
@@ -8713,6 +9002,7 @@ mod core {
 
             // pos smaller than effective min => allow full close of tiny pos
             let mut closes = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: -1.0,
@@ -8747,6 +9037,7 @@ mod core {
                 ..Default::default()
             };
             let mut closes = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
                 qty: 0.99,
@@ -8792,6 +9083,7 @@ mod core {
                     let mut closes: Vec<IdealOrder> = [16000.0, 16767.991]
                         .iter()
                         .map(|qty| IdealOrder {
+                            passive_only: false,
                             symbol_idx: 0,
                             pside,
                             qty: sign * qty,
@@ -8840,6 +9132,7 @@ mod core {
                         ..Default::default()
                     };
                     let mut closes = vec![IdealOrder {
+                        passive_only: false,
                         symbol_idx: 0,
                         pside,
                         qty: sign * clip,
@@ -8914,6 +9207,7 @@ mod core {
                             let mut closes: Vec<IdealOrder> = quantities
                                 .iter()
                                 .map(|qty| IdealOrder {
+                                    passive_only: false,
                                     symbol_idx: 0,
                                     pside,
                                     qty: sign * qty,
@@ -8998,6 +9292,7 @@ mod core {
                     let mut closes: Vec<IdealOrder> = quantities
                         .iter()
                         .map(|qty| IdealOrder {
+                            passive_only: false,
                             symbol_idx: 0,
                             pside,
                             qty: sign * qty,
@@ -9064,6 +9359,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Short,
                     qty: 4.0,
@@ -9071,6 +9367,7 @@ mod core {
                     order_type: OrderType::CloseGridShort,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Short,
                     qty: 1.0,
@@ -9112,6 +9409,7 @@ mod core {
             global.market_orders_allowed = true;
             global.market_order_near_touch_fraction = 0.001;
             let mut closes = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
                 qty: 1.0,
@@ -9437,6 +9735,7 @@ mod core {
                     symbol_idx: 0,
                     entries: vec![],
                     closes: vec![IdealOrder {
+                        passive_only: false,
                         symbol_idx: 0,
                         pside: PositionSide::Long,
                         qty: -10.0,
@@ -9450,6 +9749,7 @@ mod core {
                     symbol_idx: 1,
                     entries: vec![],
                     closes: vec![IdealOrder {
+                        passive_only: false,
                         symbol_idx: 1,
                         pside: PositionSide::Long,
                         qty: -10.0,
@@ -9533,6 +9833,7 @@ mod core {
                     symbol_idx: 0,
                     entries: vec![],
                     closes: vec![IdealOrder {
+                        passive_only: false,
                         symbol_idx: 0,
                         pside: PositionSide::Long,
                         qty: -10.0,
@@ -9546,6 +9847,7 @@ mod core {
                     symbol_idx: 1,
                     entries: vec![],
                     closes: vec![IdealOrder {
+                        passive_only: false,
                         symbol_idx: 1,
                         pside: PositionSide::Long,
                         qty: -10.0,
@@ -9606,6 +9908,7 @@ mod core {
                 entries: vec![],
                 closes: vec![
                     IdealOrder {
+                        passive_only: false,
                         symbol_idx: 0,
                         pside: PositionSide::Long,
                         qty: -6.0,
@@ -9613,6 +9916,7 @@ mod core {
                         order_type: OrderType::CloseAutoReduceWelLong,
                     },
                     IdealOrder {
+                        passive_only: false,
                         symbol_idx: 0,
                         pside: PositionSide::Long,
                         qty: -4.0,
@@ -9677,6 +9981,7 @@ mod core {
                 symbol_idx: 0,
                 entries: vec![],
                 closes: vec![IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -10.0,
@@ -9742,6 +10047,7 @@ mod core {
                     entries: vec![],
                     closes: vec![
                         IdealOrder {
+                            passive_only: false,
                             symbol_idx: 0,
                             pside: PositionSide::Long,
                             qty: -10.0,
@@ -9749,6 +10055,7 @@ mod core {
                             order_type: OrderType::CloseAutoReduceWelLong,
                         },
                         IdealOrder {
+                            passive_only: false,
                             symbol_idx: 0,
                             pside: PositionSide::Long,
                             qty: -9.5,
@@ -9821,6 +10128,7 @@ mod core {
                             slots[idx] = Some(PerSymbolOrders {
                                 symbol_idx: idx, entries: vec![],
                                 closes: vec![IdealOrder {
+                                    passive_only: false,
                                     symbol_idx: idx, pside, qty: -pos.size, price, order_type,
                                 }],
                                 pos, mode: TradingMode::Normal,
@@ -9874,6 +10182,7 @@ mod core {
             global.market_order_near_touch_fraction = 0.0;
             global.market_order_slippage_fraction = 0.01;
             let order = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: -1.0,
@@ -10431,6 +10740,335 @@ mod core {
             let out = compute_ideal_orders_for_test(&input).unwrap();
             assert_eq!(out.orders.len(), 1);
             assert_eq!(out.orders[0].order_type, OrderType::ClosePanicLong);
+        }
+
+        // ---- Degraded threshold-only close fallback and close availability ----
+
+        fn degraded_close_symbol(
+            idx: usize,
+            configure: impl Fn(&mut crate::strategies::TrailingMartingaleParams),
+        ) -> SymbolInput {
+            let mut symbol = make_basic_symbol(idx);
+            for side in [&mut symbol.long, &mut symbol.short] {
+                side.bot_params.risk_wel_enforcer_threshold_ratio = 0.0;
+                side.bot_params.risk_twel_enforcer_threshold_ratio = 0.0;
+                side.bot_params.unstuck_enabled = false;
+                let mut params = tm_params_for_test(&side.bot_params);
+                params.entry.retracement_base = 0.0;
+                params.entry.retracement_exposure_ratio_slope = 0.0;
+                params.entry.retracement_log_range_1h_slope = 0.0;
+                params.entry.retracement_log_range_1m_slope = 0.0;
+                params.entry.threshold_base = 0.01;
+                params.entry.reentry_qty_multiplier = 1.0;
+                params.close.qty_fraction = 1.0;
+                params.close.threshold_base = 0.02;
+                params.close.retracement_base = 0.01;
+                configure(&mut params);
+                side.strategy_params = Some(params.to_value());
+                side.parsed_strategy_params =
+                    Some(crate::strategies::StrategyParams::TrailingMartingale(params));
+            }
+            symbol.long.position = Position {
+                size: 1.0,
+                price: 100.0,
+            };
+            symbol.short.position = Position {
+                size: -1.0,
+                price: 100.0,
+            };
+            symbol
+        }
+
+        fn degraded_close_input(symbols: Vec<SymbolInput>) -> OrchestratorInput {
+            let mut global = make_basic_global();
+            for side in [&mut global.global_bot_params.long, &mut global.global_bot_params.short] {
+                side.total_wallet_exposure_limit_ratio = 2.0;
+                side.n_positions = symbols.len();
+                side.risk_twel_enforcer_threshold_ratio = 0.0;
+            }
+            OrchestratorInput {
+                balance: 1000.0,
+                balance_raw: 1000.0,
+                timestamp_ms: 0,
+                global,
+                symbols,
+                peek_hints: None,
+                forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
+            }
+        }
+
+        fn side_orders(
+            out: &OrchestratorOutput,
+            symbol_idx: usize,
+            pside: PositionSide,
+        ) -> (Vec<ExecutableOrder>, Vec<ExecutableOrder>) {
+            let (closes, entries) = out
+                .orders
+                .iter()
+                .filter(|o| o.symbol_idx == symbol_idx && o.pside == pside)
+                .cloned()
+                .partition(|o| is_close_order_type(o.order_type));
+            (closes, entries)
+        }
+
+        fn close_row(
+            out: &OrchestratorOutput,
+            symbol_idx: usize,
+            pside: PositionSide,
+        ) -> CloseAvailabilityDiagnostic {
+            let rows: Vec<_> = out
+                .diagnostics
+                .close_availability
+                .iter()
+                .filter(|row| row.symbol_idx == symbol_idx && row.pside == pside)
+                .cloned()
+                .collect();
+            assert_eq!(rows.len(), 1, "expected one close_availability row: {rows:?}");
+            rows[0].clone()
+        }
+
+        #[test]
+        fn degraded_close_floors_long_and_short_at_threshold_when_trailing_unavailable() {
+            let mut symbol = degraded_close_symbol(0, |_| {});
+            symbol.long.trailing_available = false;
+            symbol.short.trailing_available = false;
+            let out = super::compute_ideal_orders(&degraded_close_input(vec![symbol])).unwrap();
+
+            for (pside, order_type, price, qty) in [
+                (PositionSide::Long, OrderType::CloseGridLong, 102.0, -1.0),
+                (PositionSide::Short, OrderType::CloseGridShort, 98.0, 1.0),
+            ] {
+                let (closes, entries) = side_orders(&out, 0, pside);
+                assert_eq!(closes.len(), 1, "{pside:?} closes: {closes:?}");
+                assert_eq!(closes[0].order_type, order_type);
+                assert!((closes[0].price - price).abs() < 1e-9, "{closes:?}");
+                assert!((closes[0].qty - qty).abs() < 1e-9, "{closes:?}");
+                assert!(!entries.is_empty(), "degraded closes keep {pside:?} entries");
+                let row = close_row(&out, 0, pside);
+                assert_eq!(row.status, CloseAvailabilityStatus::EvaluatedWithOrders);
+                assert!(row.degraded_threshold_only);
+                assert!(!row.entries_suppressed);
+            }
+            assert!(out.diagnostics.warnings.contains(
+                &OrchestratorWarning::StrategyInputUnavailable {
+                    symbol_idx: 0,
+                    pside: PositionSide::Long,
+                    scope: StrategyInputScope::StrategyOrders,
+                }
+            ));
+        }
+
+        #[test]
+        fn underwater_wel_reduction_is_separate_from_degraded_take_profit() {
+            let mut symbol = degraded_close_symbol(0, |_| {});
+            symbol.long.trailing_available = false;
+            symbol.long.position.size = 6.0;
+            symbol.long.bot_params.wallet_exposure_limit_ratio = 0.4;
+            symbol.long.bot_params.risk_wel_enforcer_threshold_ratio = 1.0;
+            symbol.order_book = OrderBook { bid: 94.0, ask: 95.0 };
+            let output = super::compute_ideal_orders(&degraded_close_input(vec![symbol])).unwrap();
+            let (closes, _) = side_orders(&output, 0, PositionSide::Long);
+            assert!(close_row(&output, 0, PositionSide::Long).degraded_threshold_only);
+            assert!(closes.iter().any(|o| o.order_type == OrderType::CloseGridLong
+                && o.price == 102.0 && o.execution_type == ExecutionType::Limit), "{closes:?}");
+            assert!(closes.iter().any(|o| o.order_type == OrderType::CloseAutoReduceWelLong
+                && o.price < 100.0), "{closes:?}");
+            assert!(closes.iter().map(|o| o.qty.abs()).sum::<f64>() <= 6.0);
+        }
+
+        #[test]
+        fn degraded_close_never_crosses_the_touch() {
+            let mut symbol = degraded_close_symbol(0, |_| {});
+            symbol.long.trailing_available = false;
+            symbol.order_book = OrderBook {
+                bid: 104.9,
+                ask: 105.0,
+            };
+            let mut input = degraded_close_input(vec![symbol]);
+            input.global.market_orders_allowed = true;
+            input.global.market_order_near_touch_fraction = 0.5;
+            let out = super::compute_ideal_orders(&input).unwrap();
+            let (closes, _) = side_orders(&out, 0, PositionSide::Long);
+            assert_eq!(closes.len(), 1, "{closes:?}");
+            assert_eq!(closes[0].execution_type, ExecutionType::Limit);
+            assert_eq!(closes[0].order_type, OrderType::CloseGridLong);
+            assert!((closes[0].price - 105.0).abs() < 1e-9, "{closes:?}");
+
+            let mut symbol = degraded_close_symbol(0, |_| {});
+            symbol.short.trailing_available = false;
+            symbol.order_book = OrderBook {
+                bid: 95.0,
+                ask: 95.1,
+            };
+            let mut input = degraded_close_input(vec![symbol]);
+            input.global.market_orders_allowed = true;
+            input.global.market_order_near_touch_fraction = 0.5;
+            let out = super::compute_ideal_orders(&input).unwrap();
+            let (closes, _) = side_orders(&out, 0, PositionSide::Short);
+            assert_eq!(closes.len(), 1, "{closes:?}");
+            assert_eq!(closes[0].execution_type, ExecutionType::Limit);
+            assert_eq!(closes[0].order_type, OrderType::CloseGridShort);
+            assert!((closes[0].price - 95.0).abs() < 1e-9, "{closes:?}");
+        }
+
+        #[test]
+        fn nonpositive_threshold_marks_close_unavailable_and_suppresses_only_that_side() {
+            for threshold_base in [0.0, -0.01] {
+                let mut target = degraded_close_symbol(0, |params| {
+                    params.close.threshold_base = threshold_base;
+                });
+                target.long.trailing_available = false;
+                let control = degraded_close_symbol(1, |params| {
+                    params.close.threshold_base = threshold_base;
+                });
+                let out = super::compute_ideal_orders(&degraded_close_input(vec![target, control]))
+                    .unwrap();
+
+                let (closes, entries) = side_orders(&out, 0, PositionSide::Long);
+                assert!(closes.is_empty(), "{closes:?}");
+                assert!(entries.is_empty(), "entries must be suppressed: {entries:?}");
+                let row = close_row(&out, 0, PositionSide::Long);
+                assert_eq!(row.status, CloseAvailabilityStatus::CloseUnavailable);
+                assert!(!row.degraded_threshold_only);
+                assert!(row.entries_suppressed);
+
+                // Opposite side and the other symbol keep their ordinary intent.
+                for (symbol_idx, pside) in [
+                    (0, PositionSide::Short),
+                    (1, PositionSide::Long),
+                    (1, PositionSide::Short),
+                ] {
+                    let (_, entries) = side_orders(&out, symbol_idx, pside);
+                    assert!(!entries.is_empty(), "{symbol_idx} {pside:?} lost entries");
+                    let row = close_row(&out, symbol_idx, pside);
+                    assert_ne!(row.status, CloseAvailabilityStatus::CloseUnavailable);
+                    assert!(!row.entries_suppressed);
+                }
+            }
+        }
+
+        #[test]
+        fn degraded_close_uses_the_current_held_exposure() {
+            // A nonpositive base can still yield a positive current threshold.
+            let mut symbol = degraded_close_symbol(0, |params| {
+                params.close.threshold_base = -0.01;
+                params.close.threshold_exposure_ratio_slope = 1.0;
+            });
+            symbol.long.trailing_available = false;
+            symbol.long.position.size = 5.0;
+            let out = super::compute_ideal_orders(&degraded_close_input(vec![symbol])).unwrap();
+            let (closes, _) = side_orders(&out, 0, PositionSide::Long);
+            assert_eq!(closes.len(), 1);
+            assert!(closes[0].price > 100.0);
+            assert!(close_row(&out, 0, PositionSide::Long).degraded_threshold_only);
+        }
+
+        #[test]
+        fn missing_close_ema_marks_close_unavailable_and_suppresses_entries() {
+            // Close threshold consumes a 1m log-range EMA span the bundle lacks.
+            let mut symbol = degraded_close_symbol(0, |params| {
+                params.log_range_ema_span_minutes = 30.0;
+                params.close.retracement_base = 0.0;
+                params.close.threshold_log_range_1m_slope = 0.5;
+            });
+            symbol.allow_missing_strategy_inputs = true;
+            let out = super::compute_ideal_orders(&degraded_close_input(vec![symbol])).unwrap();
+            for pside in [PositionSide::Long, PositionSide::Short] {
+                let (closes, entries) = side_orders(&out, 0, pside);
+                assert!(closes.is_empty(), "{pside:?}: {closes:?}");
+                assert!(entries.is_empty(), "{pside:?}: {entries:?}");
+                let row = close_row(&out, 0, pside);
+                assert_eq!(row.status, CloseAvailabilityStatus::CloseUnavailable);
+                assert!(row.entries_suppressed);
+            }
+
+            // The degraded fallback also fails closed when its threshold EMA is missing.
+            let mut symbol = degraded_close_symbol(0, |params| {
+                params.log_range_ema_span_minutes = 30.0;
+                params.close.threshold_log_range_1m_slope = 0.5;
+            });
+            symbol.allow_missing_strategy_inputs = true;
+            symbol.long.trailing_available = false;
+            let out = super::compute_ideal_orders(&degraded_close_input(vec![symbol])).unwrap();
+            let (closes, entries) = side_orders(&out, 0, PositionSide::Long);
+            assert!(closes.is_empty() && entries.is_empty(), "{:?}", out.orders);
+            assert_eq!(
+                close_row(&out, 0, PositionSide::Long).status,
+                CloseAvailabilityStatus::CloseUnavailable
+            );
+        }
+
+        #[test]
+        fn missing_ema_anchor_close_ema_marks_close_unavailable() {
+            let mut symbol = make_basic_symbol(0);
+            let ea = crate::strategies::EmaAnchorParams {
+                ema_span_0_minutes: 10.0,
+                ema_span_1_minutes: 20.0,
+                offset_base: 0.001,
+                base_qty_fraction: 0.1,
+                ..Default::default()
+            };
+            symbol.long.parsed_strategy_params = Some(StrategyParams::EmaAnchor(ea));
+            symbol.short.parsed_strategy_params = Some(StrategyParams::EmaAnchor(ea));
+            symbol.emas.m1.close.clear();
+            symbol.allow_missing_strategy_inputs = true;
+            symbol.long.position = Position {
+                size: 1.0,
+                price: 100.0,
+            };
+            let mut input = degraded_close_input(vec![symbol]);
+            input.global.strategy_kind = StrategyKind::EmaAnchor;
+            let out = super::compute_ideal_orders(&input).unwrap();
+            let (closes, entries) = side_orders(&out, 0, PositionSide::Long);
+            assert!(entries.is_empty(), "{entries:?}");
+            assert!(
+                closes.iter().all(|o| o.order_type != OrderType::CloseEmaAnchorLong),
+                "{closes:?}"
+            );
+            let row = close_row(&out, 0, PositionSide::Long);
+            assert_eq!(row.status, CloseAvailabilityStatus::CloseUnavailable);
+        }
+
+        #[test]
+        fn available_trailing_output_is_unchanged_by_the_degraded_contract() {
+            let mut symbol = degraded_close_symbol(0, |_| {});
+            symbol.long.trailing = TrailingPriceBundle {
+                min_since_open: 100.0,
+                max_since_min: 104.0,
+                max_since_open: 104.0,
+                min_since_max: 101.0,
+            };
+            let input = degraded_close_input(vec![symbol.clone()]);
+            let out = super::compute_ideal_orders(&input).unwrap();
+            let (closes, entries) = side_orders(&out, 0, PositionSide::Long);
+            assert_eq!(closes.len(), 1, "{closes:?}");
+            assert_eq!(closes[0].order_type, OrderType::CloseTrailingLong);
+            assert!(!entries.is_empty());
+            let row = close_row(&out, 0, PositionSide::Long);
+            assert_eq!(row.status, CloseAvailabilityStatus::EvaluatedWithOrders);
+            assert!(!row.degraded_threshold_only && !row.entries_suppressed);
+
+            // The replay path emits identical orders and no live-only rows.
+            let mut workspace = OrchestratorWorkspace::default();
+            let replay =
+                super::compute_ideal_orders_with_workspace(&input, &mut workspace).unwrap();
+            assert!(replay.diagnostics.close_availability.is_empty());
+            assert_eq!(
+                serde_json::to_value(&replay.orders).unwrap(),
+                serde_json::to_value(&out.orders).unwrap()
+            );
+
+            // Unmet trailing retracement: no close, but the branch was evaluated.
+            symbol.long.trailing.min_since_max = 104.0;
+            let out = super::compute_ideal_orders(&degraded_close_input(vec![symbol])).unwrap();
+            let (closes, entries) = side_orders(&out, 0, PositionSide::Long);
+            assert!(closes.is_empty(), "{closes:?}");
+            assert!(!entries.is_empty());
+            assert_eq!(
+                close_row(&out, 0, PositionSide::Long).status,
+                CloseAvailabilityStatus::EvaluatedNone
+            );
         }
     }
 }

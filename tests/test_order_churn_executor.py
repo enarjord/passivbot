@@ -312,7 +312,6 @@ def test_binance_capacity_for_uncovered_two_child_close(state):
     assert admitted == expected[state]
 
 
-
 def test_binance_uncovered_closes_preserve_risk_critical_order():
     bot = _Bot()
     bot.exchange = "binance"
@@ -376,7 +375,8 @@ async def test_uncovered_close_takes_first_serial_write(exchange, cap):
     confirmations = []
     sent = []
     bot._hsl_live = SimpleNamespace(
-        _write_lock=asyncio.Lock(), admit=lambda _order: not confirmations,
+        _write_lock=asyncio.Lock(),
+        admit=lambda _order, action=None: not confirmations,
     )
     bot._orchestrator_uses_realized_pnl = lambda: False
     bot._request_authoritative_confirmation = confirmations.append

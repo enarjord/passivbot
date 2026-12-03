@@ -21,6 +21,7 @@ _APPLICATION_ID = 0x50424352  # PBCR
 MAX_CREATE_WAVE_SIZE = 2
 _SERIAL_VERSION = 1
 _WAVE_VERSION = 2
+_SCOPED_VERSION = 3
 _SERIAL_SCHEMA = (
     "CREATE TABLE pending_create ("
     "slot INTEGER PRIMARY KEY CHECK (slot = 1), attempt TEXT NOT NULL, "
@@ -32,7 +33,16 @@ _WAVE_SCHEMA = (
     "attempt TEXT NOT NULL, order_id TEXT, filled_qty TEXT, conflicting_order_id TEXT, "
     "wave_id TEXT, CHECK (wave_id IS NOT NULL OR slot = 1))"
 )
-_SCHEMA_BY_VERSION = {_SERIAL_VERSION: _SERIAL_SCHEMA, _WAVE_VERSION: _WAVE_SCHEMA}
+_SCOPED_SCHEMA = (
+    "CREATE TABLE pending_create ("
+    "slot INTEGER PRIMARY KEY CHECK (slot >= 1), attempt TEXT NOT NULL, "
+    "order_id TEXT, filled_qty TEXT, conflicting_order_id TEXT, wave_id TEXT)"
+)
+_SCHEMA_BY_VERSION = {
+    _SERIAL_VERSION: _SERIAL_SCHEMA,
+    _WAVE_VERSION: _WAVE_SCHEMA,
+    _SCOPED_VERSION: _SCOPED_SCHEMA,
+}
 
 
 class BitunixCreateJournalError(RuntimeError):
@@ -198,32 +208,35 @@ def _read_journal(conn: sqlite3.Connection) -> tuple[int, tuple[_JournalEntry, .
         != [("table", "pending_create", _SCHEMA_BY_VERSION[version])]
     ):
         raise BitunixCreateJournalError("Invalid Bitunix create journal schema")
-    wave_column = "wave_id" if version == _WAVE_VERSION else "NULL"
+    wave_column = "NULL" if version == _SERIAL_VERSION else "wave_id"
     rows = conn.execute(
         "SELECT slot, attempt, order_id, filled_qty, conflicting_order_id, "
         f"{wave_column} FROM pending_create ORDER BY slot"
     ).fetchall()
-    limit = MAX_CREATE_WAVE_SIZE if version == _WAVE_VERSION else 1
-    if len(rows) > limit:
+    limits = {_SERIAL_VERSION: 1, _WAVE_VERSION: MAX_CREATE_WAVE_SIZE}
+    limit = limits.get(version)
+    if limit is not None and len(rows) > limit:
         raise BitunixCreateJournalError("Invalid Bitunix create journal rows")
     entries = tuple(_parse_entry(row, limit) for row in rows)
     client_ids = {entry.attempt.client_id for entry in entries}
     wave_ids = {entry.wave_id for entry in entries}
     if len(client_ids) != len(entries) or (
-        len(entries) > 1 and (len(wave_ids) != 1 or None in wave_ids)
+        version != _SCOPED_VERSION
+        and len(entries) > 1
+        and (len(wave_ids) != 1 or None in wave_ids)
     ):
         raise BitunixCreateJournalError("Conflicting Bitunix create journal rows")
     return version, entries
 
 
-def _parse_entry(row: tuple, limit: int) -> _JournalEntry:
+def _parse_entry(row: tuple, limit: int | None) -> _JournalEntry:
     slot, payload, order_id, filled_qty, conflicting_order_id, wave_id = row
     try:
         if (
             type(slot) is not int
-            or not 1 <= slot <= limit
+            or slot < 1
+            or (limit is not None and (slot > limit or (wave_id is None and slot != 1)))
             or not isinstance(payload, str)
-            or (wave_id is None and slot != 1)
             or (wave_id is not None and not _matches(WIRE_TOKEN_PATTERN, wave_id))
         ):
             raise ValueError("Invalid Bitunix create journal row")
@@ -284,7 +297,7 @@ def _sync_directories(path: Path) -> None:
 
 
 class BitunixCreateJournal:
-    """Persist the account's possibly transmitted creates from a single dispatch."""
+    """Persist the account's possibly transmitted ordinary creates."""
 
     def __init__(self, path: Path):
         self.path = Path(path).absolute()
@@ -357,10 +370,13 @@ class BitunixCreateJournal:
         *,
         wave_id: str | None = None,
         expected_client_ids: frozenset[str] | None = None,
+        independent_close: bool = False,
     ) -> None:
         """Commit the exact attempt while its required predecessors remain durable."""
         if not isinstance(attempt, BitunixCreateAttempt):
             raise TypeError("Expected a BitunixCreateAttempt")
+        if independent_close and (not attempt.reduce_only or wave_id is not None):
+            raise ValueError("Expected a standalone reduce-only Bitunix close")
         if wave_id is not None and not _matches(WIRE_TOKEN_PATTERN, wave_id):
             raise ValueError("Invalid Bitunix create wave identity")
         try:
@@ -385,15 +401,38 @@ class BitunixCreateJournal:
                         "Bitunix create journal predecessors changed"
                     )
                 slot = max((entry.slot for entry in pending), default=0) + 1
-                if pending and (
-                    wave_id is None
-                    or pending[0].wave_id != wave_id
-                    or slot > MAX_CREATE_WAVE_SIZE
-                    or attempt.client_id in client_ids
+                conflicting_scope = any(
+                    (entry.attempt.symbol, entry.attempt.position_side)
+                    == (attempt.symbol, attempt.position_side)
+                    for entry in pending
+                )
+                same_wave = (
+                    wave_id is not None
+                    and len(pending) < MAX_CREATE_WAVE_SIZE
+                    and all(entry.wave_id == wave_id for entry in pending)
+                    and (not pending or pending[0].slot == 1)
+                )
+                if attempt.client_id in client_ids or (
+                    pending
+                    and not (same_wave or independent_close and not conflicting_scope)
                 ):
                     raise BitunixCreateAlreadyPending(
                         "A Bitunix create reservation conflicts with outstanding creates"
                     )
+                if pending and independent_close and version != _SCOPED_VERSION:
+                    # Carry the wire attempts and exact venue observations
+                    # through the storage upgrade in the same transaction.
+                    wave_column = "wave_id" if version == _WAVE_VERSION else "NULL"
+                    conn.execute(
+                        "ALTER TABLE pending_create RENAME TO previous_pending"
+                    )
+                    _initialize_schema(conn, _SCOPED_VERSION)
+                    conn.execute(
+                        "INSERT INTO pending_create SELECT slot, attempt, order_id, "
+                        f"filled_qty, conflicting_order_id, {wave_column} FROM previous_pending"
+                    )
+                    conn.execute("DROP TABLE previous_pending")
+                    version = _SCOPED_VERSION
                 if version == _SERIAL_VERSION and wave_id is not None:
                     # A pending serial attempt has no active wave. The checks
                     # above keep it in v1 until recovery empties the journal.

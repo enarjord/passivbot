@@ -209,7 +209,9 @@ async def test_fake_connector_cancels_cross_symbol_reservation_before_replanning
             "open_orders": [{**old, "id": "1", "amount": old["qty"]}],
         },
     })
-    bot._hsl_live = SimpleNamespace(_write_lock=asyncio.Lock(), admit=lambda order: True)
+    bot._hsl_live = SimpleNamespace(
+        _write_lock=asyncio.Lock(), admit=lambda order, action=None: True
+    )
     bot.add_to_recent_order_cancellations = lambda *_: None
     bot.log_order_action = lambda *_, **__: None
     bot._log_order_action_summary = lambda *_: None
@@ -655,3 +657,107 @@ def test_resting_close_evidence_defers_with_bounded_warning(native, monkeypatch,
     now[0] += 300.0
     assert not admission.permits(bot, proposed)
     assert len(diagnostics) == 2
+
+
+@pytest.mark.parametrize("pside", ["long", "short"])
+def test_proven_profit_bypasses_missing_and_stale_allocation(pside):
+    bot, _ = _bot()
+    bot.positions = {"A": {pside: {"size": 1 if pside == "long" else -1, "price": 100}}}
+    bot.price_steps = {"A": 0.1}
+    bot._get_exchange_fee_fractions = lambda _: (0.001, 0.002)
+    close = _close("A", pside=pside, identifier="profitable")
+    close["price"] = 101 if pside == "long" else 99
+    assert admission.permits(bot, close)
+    admission.submitted(bot, close)
+    assert not admission._attempts(bot)
+
+    # At the displayed price the margin is positive, but rounding to the
+    # exchange tick and charging fees can remove it.
+    close["price"] = 100.401 if pside == "long" else 99.601
+    assert not admission.permits(bot, close)
+    close["price"] = 101 if pside == "long" else 99
+    assert not admission.permits(
+        bot, dict(close, pb_order_type=f"close_unstuck_{pside}")
+    )
+    assert not admission.permits(bot, dict(close, type="market"))
+
+
+@pytest.mark.asyncio
+async def test_unresolved_reservation_expires_with_distinct_clean_pairs(
+    native, monkeypatch
+):
+    from fractions import Fraction
+    from live.event_bus import EventTypes
+
+    bot, _ = _bot()
+    ledger = bot._ensure_freshness_ledger()
+    bot._authoritative_pending_confirmations = {}
+    bot.fetched_open_orders = []
+    fills = []
+    bot._pnls_manager = SimpleNamespace(
+        get_coverage_status=lambda **_: {"ready": True},
+        get_events=lambda **_: list(fills),
+    )
+    events = []
+    bot._emit_live_event = lambda name, **fields: events.append((name, fields))
+    elapsed = 0
+    monkeypatch.setattr(admission.time, "monotonic", lambda: elapsed)
+    attempt = admission.SubmittedClose(
+        "A",
+        "long",
+        "old",
+        Fraction(1),
+        Fraction(2),
+        98,
+        "limit",
+        True,
+        False,
+        1000,
+        "old",
+        submission_complete=True,
+        completed_ms=1100,
+        submitted_monotonic=0,
+    )
+    attempts = admission._attempts(bot)
+    attempts[("A", "old")] = attempt
+
+    def refresh(ms, *, fill=True):
+        ledger.begin_epoch()
+        ledger.stamp("open_orders", now_ms=ms + 2)
+        if fill:
+            ledger.stamp("fills", now_ms=ms + 1)
+            bot._hsl_fill_capture_interval = ms, ms + 1
+
+    for ms in (1200, 1300, 1400):
+        refresh(ms)
+        await admission.recover(bot)
+    assert attempt.absence.clean_refreshes == 3
+    assert attempts
+    elapsed = 601
+    # Matching authoritative execution evidence defeats age and clean count.
+    fills[:] = [
+        SimpleNamespace(symbol="A", position_side="long", client_order_id="old")
+    ]
+    refresh(1500)
+    await admission.recover(bot)
+    assert attempts and attempt.absence.clean_refreshes == 0
+    fills.clear()
+    refresh(1600)
+    await admission.recover(bot)
+    refresh(1700, fill=False)
+    await admission.recover(bot)
+    assert attempt.absence.clean_refreshes == 1
+    refresh(1800)
+    await admission.recover(bot)
+    assert attempts
+    refresh(1900)
+    await admission.recover(bot)
+    assert not attempts
+    [alarm] = [
+        row
+        for name, row in events
+        if name == EventTypes.REALIZED_CLOSE_RESERVATION_EXPIRED
+    ]
+    assert alarm["level"] == "warning"
+    assert (alarm["symbol"], alarm["pside"]) == ("A", "long")
+    assert alarm["data"] == {"age_seconds": 601, "clean_refreshes": 3}

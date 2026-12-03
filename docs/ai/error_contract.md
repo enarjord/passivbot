@@ -94,28 +94,38 @@ transport, request fresh account confirmation after the wave. Creates in the sam
 plan wait for a fresh ordinary plan. This does not change the reconciliation or
 create-only replacement churn contracts.
 
-An enabled realized-loss gate reserves projected loss account-wide across symbols and sides.
-Native close projection supplies the loss of each remaining resting order and unresolved
-create. A create rechecks the allocation under the connector's write lock after queueing.
-A conflicting close replacement waits for cancellation, account and fill confirmation,
-and a new plan. An already satisfied ideal and its working exchange order use one
-reservation. Unresolved creates retain their reservation until exact working, terminal or
-fill evidence accounts for them. For ordinary connectors, bounded order status or
-history reads can recover a close that became terminal before it appeared in open orders.
-Terminal evidence includes cumulative executed quantity and requires a later authoritative
-account and fill refresh. A lookup miss or unavailable endpoint leaves the reservation in
-place and produces a rate-limited diagnostic. Panic follows its independent admission path.
+An ordinary plan uses the current HSL decision for each planned symbol. Replacement of a fill or
+candle receipt alone does not invalidate an unchanged decision. An ordinary reduce-only limit close
+can survive a raw balance tick when snapped balance, its position and orders, and applicable loss
+budget remain valid. After three churn deferrals or 30 seconds, retain only eligible independent
+closes from the deferred Rust plan. Drop entries and cancels. Recheck account freshness, scoped
+position and order facts, HSL permission, and the quote at the connector boundary. An unavailable
+HSL scope can admit native take-profit intent and cancellation of entries with current inputs when
+manual mode is absent. Fill-dependent entries and loss-spending closes require current fill facts
+at submission.
 
-Bitunix ordinary creates reserve one durable submission per configured account, or one per
-submitted member of its bounded create wave. Record the exact wire request before placement
-and recheck transport admission after persisting it. A proven
-pre-send denial or a definitive placement rejection can release the slot. An acknowledgment,
-timeout, duplicate client ID response, or lookup miss alone cannot release it. A fresh
-authoritative account cohort may adopt an exact working order. Exact terminal order evidence
-requires subsequent account and fill confirmation, with explicit cumulative executed quantity
-accounted for. Recovery can defer ordinary creates across restart. It has no time-based release
-and does not block stale-order cancellation or dedicated protection dispatch. Rust still owns
-the next ordinary plan. See [Bitunix Futures](features/exchanges/bitunix.md).
+An enabled realized-loss gate reserves projected loss across symbols and sides. Native close
+projection supplies the loss of each remaining resting order and unresolved create. A standalone
+post-only strategy close can bypass the allocation when the current exchange position basis and a
+conservative fee and tick calculation prove the limit profitable. A loss-spending create rechecks
+its allocation under the connector write lock. A conflicting replacement waits for cancellation,
+account and fill confirmation, and a new plan. An already satisfied ideal and its working exchange
+order use one reservation. Exact working, terminal or fill evidence can reconcile a reservation.
+Terminal evidence requires subsequent authoritative account and fill confirmation. An unresolved
+reservation with no matching order or fill may expire after 600 seconds and three distinct clean
+open-order and fill refresh pairs. Panic follows its independent admission path.
+
+Bitunix records the exact wire request before placement and rechecks transport admission after
+persisting it. A pending attempt blocks ordinary entries account-wide and ordinary creates in its
+position scope. Independent reduce-only closes can reserve their own durable slots. A proven
+pre-send denial or definitive placement rejection releases a slot. Authoritative account evidence
+can adopt an exact working order. Terminal evidence requires subsequent account and fill
+confirmation with cumulative executed quantity accounted for. An unresolved hold may expire after
+900 seconds and three distinct clean open-order and fill refresh pairs with no matching order or
+fill. Count each pair after submission or startup adoption and require covered fill history.
+Conflicting venue identities and positive execution evidence require factual reconciliation.
+Cancellation and dedicated protection use their own readiness checks. See
+[Bitunix Futures](features/exchanges/bitunix.md).
 
 Bitunix may submit two leading ordinary post-only, reduce-only limit closes serially from one
 current Rust plan. Require distinct positions on different symbols, sufficient account order
@@ -137,12 +147,15 @@ readiness deferrals keep their existing cadence. An outage does not authorize ac
 expired cohort.
 During startup preparation the same deadline gates current-account refreshes for protection.
 The independent preparation task can complete while that deadline is pending.
-A completed ordinary preparation with missing quotes or a plain transport failure defers
-only that ordinary plan. Protection still refreshes its own inputs on schedule.
+Ordinary preparation may omit a flat symbol without resting orders when its quote is unavailable.
+The minimum-cost eligibility refresh clears the missing symbol's previous value and uses the
+available prices for the rest. Missing quotes for held symbols or resting orders defer the
+ordinary plan. Portfolio HSL still requires current quotes for its scope. Protection refreshes its own inputs on schedule.
 Exchange backpressure, explicit request-local retry delays and nonce errors retain their
 owner-level recovery policies.
 
-Market snapshots must be fresh for the symbols acted upon. Candles and EMAs are required only for
+A missing, invalid or stale pre-create quote defers creations for its symbol. Account
+preconditions still apply across the batch. Candles and EMAs are required only for
 order classes whose strategy or risk decision consumes them. Stale flat-symbol candles must not
 block protective management of held symbols.
 
@@ -165,7 +178,10 @@ CPU backtests may explicitly mark only known, incomplete RMS Forager replay wind
 as described in `features/strategy_runtime.md`; this does not relax other backtest inputs.
 Missing ordinary strategy input produces no ideal orders for the entry or close branch that
 consumes it, so normal Rust-authoritative reconciliation removes any now-stale resting orders from
-that branch. The other strategy branch, independent Rust risk reducers, and panic actions continue
+that branch. A held side's unavailable close branch is the exception: Rust first tries a degraded
+threshold-only close, otherwise reports `close_unavailable`, suppresses that side's entries, and
+reconciliation preserves its valid resting reduce-only closes (see `features/strategy_runtime.md`).
+The other strategy branch, independent Rust risk reducers, and panic actions continue
 when their own inputs are complete. Malformed or non-finite producer output is never covered by
 this degradation and remains fatal. Here, producer output means the Rust ideal-order/result
 envelope. A documented live input-reader availability sentinel must be classified before its
@@ -260,13 +276,15 @@ planning may use the configured lookback only when the cache proves `history_sco
 `covered_start_ms` at or before the configured lookback start. Unknown coverage triggers observable
 refresh or deferral, never a neutral history.
 
-Pending or degraded realized PnL blocks only enabled consumers that require authoritative PnL, such
-as operational auto-unstuck with positive total exposure, or the realized-loss gate. When
-every such consumer is disabled, proven fill history may remain ready for structural consumers
-such as fill timestamps; PnL defects remain observable and repairable but do not globally defer
-planning. Enabling a strict PnL consumer restores that requirement. HSL instead uses its
-explicit best-effort historical reconstruction contract; damaged history does not
-justify a neutral signal or indefinite protection deferral.
+Ordinary planning requires current balance, positions, and open orders. An unconfirmed fill
+surface or unproven cooldown horizon restricts entries on the affected symbol and position
+side. Pending, degraded, or uncovered realized PnL disables auto-unstuck and sets an enabled
+realized-loss gate's loss budget to zero. Rust continues to evaluate non-loss-making closes.
+A contradictory cache or invalid native result remains a contract failure.
+
+Unavailable HSL permission selects take-profit-only planning with active entry cancellation.
+Explicit manual mode remains operator-owned. HSL uses its best-effort historical reconstruction
+contract when fill history is damaged.
 
 Corrupt or unavailable fills use bounded repair/retry and explicit degraded decisions. Valid
 manual or external exchange fills without Passivbot client IDs are exchange truth unless they
@@ -279,7 +297,7 @@ violate an explicit ownership or safety policy.
 | Rust ideal-order batch | Fatal before reconciliation | None | Producer-boundary regression test |
 | Exchange fetch methods | Propagate | None in fetch method | Caller policy tests |
 | Required EMA | Unavailable/raise | Previous EMA for the same symbol/span only when explicitly implemented | `[ema]` warning, source/age/count, regression tests |
-| Risk-gating input | Fail closed | None unless explicitly approved | `[risk]` visibility and regression tests |
+| Risk-gating input | Fail closed for orders that require the input | Unproven cooldown history restricts affected entries. Unavailable realized PnL disables auto-unstuck and sets an enabled realized-loss gate's loss budget to zero. Non-loss-making closes remain eligible. | `risk.input.status` events and regression tests |
 | Live fill fee normalization | Best-effort contract | Quote fee → fresh conversion → exchange rate → `live.fills.fallback_fee_fraction` | Per-fill metadata, warning summary, policy tests |
 | Legacy fill-event cache | Repair or rebuild | Safe metadata repair or known exchange repair; otherwise quarantine and exchange rebuild | Backup path, startup migration tests |
 | Other required trading input | Unavailable/raise | Only a documented, approved fallback | Visibility, bounds, regression tests |

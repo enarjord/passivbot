@@ -638,7 +638,7 @@ class TestCCXTBotConnectorCallEvents:
         # have separate current-account and stale-permission integration tests.
         from live.hsl_live import Owner
 
-        monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+        monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
 
         from exchanges.ccxt_bot import CCXTBot
         from live.event_bus import EventTypes, ReasonCodes
@@ -705,7 +705,7 @@ class TestCCXTBotConnectorCallEvents:
         # have separate current-account and stale-permission integration tests.
         from live.hsl_live import Owner
 
-        monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+        monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
 
         from exchanges.ccxt_bot import CCXTBot
 
@@ -745,7 +745,7 @@ class TestCCXTBotExecuteCancellation:
         # have separate current-account and stale-permission integration tests.
         from live.hsl_live import Owner
 
-        monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+        monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
 
         from exchanges.ccxt_bot import CCXTBot
 
@@ -782,7 +782,7 @@ class TestCCXTBotExecuteCancellation:
         # have separate current-account and stale-permission integration tests.
         from live.hsl_live import Owner
 
-        monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+        monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
 
         from exchanges.ccxt_bot import CCXTBot
 

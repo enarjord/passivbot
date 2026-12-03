@@ -497,7 +497,7 @@ async def test_receipt_identity_is_bound_at_consumption(owner_handoff, kind, sta
         receipt = consumed(wave.ordinary_receipts)
 
         assert result["ordinary_completed"]
-        assert result["ordinary_executed"] == (stage == "protection")
+        assert result["ordinary_executed"]
         assert receipt == original
         if stage == "protection":
             assert receipt is consumed(owner.ordinary_receipts())
@@ -507,10 +507,8 @@ async def test_receipt_identity_is_bound_at_consumption(owner_handoff, kind, sta
         else:
             assert receipt is original
             assert receipt is not consumed(owner.ordinary_receipts())
-            assert fixture.events[-1] == "calculate"
-            assert [details["defer_reason"] for details in fixture.defers] == [
-                f"hsl_{kind}_receipt_replaced"
-            ]
+            assert fixture.events[-1] == "execute"
+            assert not fixture.defers
     finally:
         await stop_preparation(owner, task)
 
@@ -1124,7 +1122,7 @@ async def test_late_handoff_sends_refreshed_raw_balance_to_native_and_executes(t
 async def test_hyperliquid_ordinary_create_and_fill_refresh(owner_handoff, scenario):
     from ccxt.async_support import hyperliquid
     from ccxt.base.errors import NetworkError, RateLimitExceeded
-    from live import executor, hsl_live
+    from live import hsl_live
 
     fixture = owner_handoff
     owner, bot = fixture.owner, fixture.bot
@@ -1166,7 +1164,7 @@ async def test_hyperliquid_ordinary_create_and_fill_refresh(owner_handoff, scena
         fixture.clock[0] = NOW + 2_000
         wave = owner._waves[order["_hsl_wave"]]
         if fills_completed.is_set():
-            assert owner._account_mismatch_reason(wave, fixture.clock[0]) == "hsl_fill_receipt_replaced"
+            assert owner._account_mismatch_reason(wave, fixture.clock[0]) is None
 
     async def fetch(url, *args):
         if url.endswith("/info"):
@@ -1224,9 +1222,14 @@ async def test_hyperliquid_ordinary_create_and_fill_refresh(owner_handoff, scena
         assert fixture.events[:4] == ["protection", "account", "protection", "calculate"]
         if scenario in {"in_flight", "window_repair"}:
             assert result["ordinary_completed"]
-            assert isinstance(results[0], executor.DeferredOrderCreation)
-            assert confirmations == []
-            assert fixture.events[4:] == ["queue", "fill_transport", "fills"]
+            assert results == [{"id": "offline order"}]
+            assert confirmations == [{"balance", "positions", "open_orders"}]
+            assert fixture.events[4:] == [
+                "queue",
+                "fill_transport",
+                "fills",
+                "transport",
+            ]
         else:
             assert confirmations == [{"balance", "positions", "open_orders"}]
             if scenario in {"network_error", "backpressure"}:

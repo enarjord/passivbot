@@ -2,6 +2,12 @@
 
 import math
 
+# Python-only payload marker. Rust's backtest_params_from_dict reads named fields
+# and ignores this key. Present only when global_warmup_bars was raised from the
+# automatic sentinel to 1 because the non-RMS activation budget was zero and an
+# adverse-RMS cooldown consumer was active.
+ADVERSE_RMS_WARMUP_FLOOR_KEY = "global_warmup_bars_adverse_rms_floor"
+
 
 def validate_entry_cooldown(cfg, *, path):
     for key in ("base_duration_minutes", "min_duration_minutes"):

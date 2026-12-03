@@ -2607,6 +2607,18 @@ def _emit_rust_orchestrator_returned_event_unchecked(
         data["diagnostic_keys"] = (
             sorted(diagnostics) if isinstance(diagnostics, dict) else []
         )
+        availability = diagnostics.get("close_availability", []) if isinstance(diagnostics, dict) else []
+        if idx_to_symbol is not None:
+            bot._monitor_close_availability = {
+                (idx_to_symbol[row["symbol_idx"]], row["pside"]): row["status"]
+                for row in availability
+            }
+        if availability:
+            data["close_availability_count"] = len(availability)
+            data["close_availability"] = [
+                {**row, "symbol": (idx_to_symbol or {}).get(row["symbol_idx"])}
+                for row in availability[:12]
+            ]
         close_rows = diagnostics.get("close_allocations", []) if isinstance(diagnostics, dict) else []
         if close_rows and live_event_debug_profile_enabled(bot, "rust"):
             data["close_allocation_count"] = len(close_rows)
@@ -3926,6 +3938,57 @@ def emit_action_planned_event(
             EventTypes.ACTION_PLANNED,
             _bounded_exception_type(exc),
         )
+
+
+def emit_close_liveness_alarm(
+    bot,
+    event_type,
+    *,
+    data,
+    symbol=None,
+    pside=None,
+    reason_code=None,
+    level="warning",
+):
+    return _safe_emit(
+        bot,
+        event_type,
+        level=level,
+        component="order.liveness",
+        tags=(EventTags.ORDER, EventTags.RISK),
+        cycle_id=current_live_event_cycle_id(bot),
+        symbol=symbol,
+        pside=pside,
+        reason_code=reason_code,
+        data=data,
+    )
+
+
+def emit_close_availability(bot, symbol, pside, status, degraded, suppressed):
+    _safe_emit(
+        bot, EventTypes.CLOSE_AVAILABILITY,
+        level="warning" if degraded or status == "close_unavailable" else "info",
+        component="order.planning", tags=(EventTags.ORDER, EventTags.RISK),
+        cycle_id=current_live_event_cycle_id(bot), symbol=symbol, pside=pside,
+        data={"status": status, "degraded_threshold_only": degraded, "entries_suppressed": suppressed},
+    )
+
+
+def emit_resting_close_preserved(bot, symbol, pside, orders, position_qty):
+    _safe_emit(
+        bot, EventTypes.RESTING_CLOSE_PRESERVED, level="warning",
+        component="order.reconciliation", tags=(EventTags.ORDER, EventTags.RISK),
+        cycle_id=current_live_event_cycle_id(bot), symbol=symbol, pside=pside,
+        data={
+            "order_count": len(orders), "position_qty": position_qty,
+            "remaining_qty": sum(order["qty"] for order in orders),
+            "orders": [
+                {"id": str(order["id"])[:96] if order.get("id") is not None else None,
+                 "qty": order["qty"], "price": order["price"]}
+                for order in orders[:12]
+            ],
+        },
+    )
 
 
 def emit_order_churn_evidence_event(

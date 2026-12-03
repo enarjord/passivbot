@@ -1,7 +1,7 @@
 """Account reservation for close creates at the guarded transport boundary."""
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 import json
 import logging
@@ -21,7 +21,7 @@ from ccxt.base.errors import (
 )
 import passivbot_rust as native
 
-from live import reconciler
+from live import event_emitters, reconciler
 from live.event_bus import EventTags, EventTypes, ReasonCodes
 from live.events import run_diagnostic_step
 from live.freshness import ACCOUNT_SURFACES, FreshnessLedger
@@ -32,6 +32,8 @@ LOOKUP_TIMEOUT_SECONDS = 3.0
 RECOVERY_DIAGNOSTIC_INTERVAL_SECONDS = 300.0
 LOOKUP_HISTORY_LIMIT = 50
 LOOKUP_HISTORY_OVERLAP_MS = 60_000
+RESERVATION_EXPIRY_SECONDS = 600
+CLEAN_REFRESHES_REQUIRED = 3
 
 
 class _ReservationEvidenceError(ValueError):
@@ -71,12 +73,20 @@ def bind(bot, inputs, allocations, snapshot):
     if not gate_enabled and not policy["auto_unstuck_allowed"]:
         return
     cap = policy["loss_gate_max_drawdown_fraction"]
-    headroom = (
-        Fraction(native.calc_loss_gate_headroom_v9(
-            inputs["balance_raw"], True, cap, policy["realized_pnl_drawdown"]
-        ))
-        if gate_enabled else None
-    )
+    memory = bot._realized_loss_memory_diagnostics
+    headroom = None
+    if gate_enabled:
+        # A degraded planner may intentionally submit a zero cap while the
+        # drawdown is unobservable. Zero cap buys no loss-spending permission.
+        headroom = (
+            Fraction()
+            if cap == 0 or ("drawdown" in memory and memory["drawdown"] is None)
+            else Fraction(
+                native.calc_loss_gate_headroom_v9(
+                    inputs["balance_raw"], True, cap, policy["realized_pnl_drawdown"]
+                )
+            )
+        )
     symbols_by_idx = {row["symbol_idx"]: row for row in inputs["symbols"]}
     losses = {}
     priorities = {}
@@ -100,11 +110,16 @@ def bind(bot, inputs, allocations, snapshot):
             overruns[key] = after - headroom
         reserved = after
     bot._realized_close_allocation = Allocation(
-        snapshot, cap, headroom, overruns,
+        snapshot,
+        cap,
+        headroom,
+        overruns,
         policy["limit_orders_post_only"],
         policy.get("market_order_slippage_fraction", 0.0),
         {row["symbol"]: row for row in inputs["symbols"]},
-        losses, priorities, bot._realized_loss_memory_diagnostics["now"],
+        losses,
+        priorities,
+        memory["now"],
     )
 
 
@@ -113,6 +128,99 @@ class TerminalConfirmation:
     ledger: FreshnessLedger
     epoch: int
     previous_fill_generation: int
+
+
+@dataclass
+class AbsenceEvidence:
+    """Count independently refreshed, authoritative open-order and fill pairs."""
+
+    ledger: FreshnessLedger | None = None
+    revisions: tuple[int, int] = (0, 0)
+    fill_completed_ms: int = 0
+    clean_refreshes: int = 0
+
+    def observe(
+        self,
+        bot,
+        *,
+        fill_interval,
+        refresh_after_ms,
+        since_ms,
+        symbol,
+        pside,
+        client_id,
+        exchange_id,
+        wire_symbol=None,
+    ):
+        if fill_interval is None or fill_interval[0] <= refresh_after_ms:
+            return
+        ledger = bot._ensure_freshness_ledger()
+        if self.ledger is not ledger:
+            self.ledger = ledger
+            self.revisions = (0, 0)
+            self.fill_completed_ms = 0
+            self.clean_refreshes = 0
+        surfaces = tuple(ledger.surfaces[name] for name in ("open_orders", "fills"))
+        revisions = tuple(state.revision for state in surfaces)
+        pending = bot._authoritative_pending_confirmations
+        if (
+            not self.fill_completed_ms < fill_interval[1] <= surfaces[1].updated_ms
+            or surfaces[0].updated_ms <= refresh_after_ms
+            or any(
+                state.epoch < max(1, pending.get(state.name, 0)) for state in surfaces
+            )
+            or any(new <= old for new, old in zip(revisions, self.revisions))
+        ):
+            return
+        self.revisions = revisions
+        self.fill_completed_ms = fill_interval[1]
+        manager = getattr(bot, "_pnls_manager", None)
+        orders = getattr(bot, "fetched_open_orders", None)
+        if (
+            manager is None
+            or not isinstance(orders, list)
+            or not manager.get_coverage_status(start_ms=since_ms)["ready"]
+        ):
+            self.clean_refreshes = 0
+            return
+        canonical_id = reconciler.canonical_passivbot_custom_id(client_id)
+
+        def matches_or_ambiguous(observed_client, order_ids):
+            observed_canonical = reconciler.canonical_passivbot_custom_id(
+                observed_client
+            )
+            return (
+                observed_client == client_id
+                or bool(canonical_id and observed_canonical == canonical_id)
+                or bool(exchange_id and exchange_id in order_ids)
+                # Without an exact comparable identity, same-scope activity
+                # cannot establish that the submitted close was absent.
+                or not observed_client
+                and (not exchange_id or not order_ids)
+            )
+
+        if any(
+            row.get("position_side") in (None, pside)
+            and row.get("symbol") == symbol
+            and matches_or_ambiguous(
+                reconciler.extract_order_custom_id(row),
+                {reconciler.extract_order_exchange_id(row)} - {None, ""},
+            )
+            for row in orders
+        ) or any(
+            fill.symbol in {symbol, wire_symbol}
+            and fill.position_side == pside
+            and matches_or_ambiguous(
+                fill.client_order_id, set(fill_exchange_order_ids(fill))
+            )
+            for fill in manager.get_events(start_ms=since_ms)
+        ):
+            self.clean_refreshes = 0
+        else:
+            self.clean_refreshes = min(
+                CLEAN_REFRESHES_REQUIRED, self.clean_refreshes + 1
+            )
+        return self.clean_refreshes >= CLEAN_REFRESHES_REQUIRED
 
 
 @dataclass
@@ -134,6 +242,9 @@ class SubmittedClose:
     confirmation: TerminalConfirmation | None = None
     next_lookup: float = 0.0
     lookup_index: int = 0
+    submitted_monotonic: float = field(default_factory=time.monotonic)
+    completed_ms: int = 0
+    absence: AbsenceEvidence = field(default_factory=AbsenceEvidence)
 
 
 def _attempts(bot):
@@ -304,6 +415,35 @@ def _terminal_quantity(bot, attempt, row):
     return filled if 0 <= filled <= attempt.qty else None
 
 
+def _expire_unresolved(bot, attempts, now):
+    for key, attempt in tuple(attempts.items()):
+        if not attempt.completed_ms or attempt.terminal_fill_qty is not None:
+            continue
+        eligible = attempt.absence.observe(
+            bot,
+            fill_interval=getattr(bot, "_hsl_fill_capture_interval", None),
+            refresh_after_ms=attempt.completed_ms,
+            since_ms=max(0, attempt.timestamp - LOOKUP_HISTORY_OVERLAP_MS),
+            symbol=attempt.symbol,
+            pside=attempt.pside,
+            client_id=attempt.wire_client_id,
+            exchange_id=attempt.exchange_id,
+        )
+        age = now - attempt.submitted_monotonic
+        if age >= RESERVATION_EXPIRY_SECONDS and eligible:
+            del attempts[key]
+            event_emitters.emit_close_liveness_alarm(
+                bot,
+                EventTypes.REALIZED_CLOSE_RESERVATION_EXPIRED,
+                symbol=attempt.symbol,
+                pside=attempt.pside,
+                data={
+                    "age_seconds": age,
+                    "clean_refreshes": attempt.absence.clean_refreshes,
+                },
+            )
+
+
 async def recover(bot):
     """Look for positive terminal evidence outside the ordinary write lock."""
     guard = getattr(bot, "_create_failure_guard", None)
@@ -315,6 +455,7 @@ async def recover(bot):
         if attempt.confirmation is not None and attempt.confirmation.ledger is not ledger:
             _require_terminal_confirmation(bot, attempt)
     now = time.monotonic()
+    _expire_unresolved(bot, attempts, now)
     if now < getattr(guard, "next_realized_close_lookup", 0.0):
         return
     ready = [
@@ -519,6 +660,64 @@ def _reservations(bot, allocation):
     return reserved, resting_unstuck
 
 
+def is_strategy_take_profit(order):
+    return _native_order_type(order).startswith(
+        ("close_grid_", "close_trailing_", "close_ema_anchor_")
+    )
+
+
+def proven_profitable_passive_close(bot, order):
+    """Prove profit against the current exchange basis and worst tick rounding."""
+    if (
+        order.get("reduce_only") is not True
+        or order.get("type") != "limit"
+        or not is_strategy_take_profit(order)
+        or bot.live_value("time_in_force") != "post_only"
+    ):
+        return False
+    try:
+        symbol, pside = order["symbol"], order["position_side"]
+        if pside not in {"long", "short"} or order["side"] != (
+            "sell" if pside == "long" else "buy"
+        ):
+            return False
+        position = bot.positions[symbol][pside]
+        qty, basis, limit, tick = (
+            Fraction(str(value))
+            for value in (
+                position["size"],
+                position["price"],
+                order["price"],
+                bot.price_steps[symbol],
+            )
+        )
+        maker, taker = bot._get_exchange_fee_fractions(symbol)
+        fee = max(Fraction(), Fraction(str(maker)), Fraction(str(taker)))
+        if qty == 0 or min(basis, limit, tick) <= 0 or fee >= 1:
+            return False
+        ticks = limit / tick
+        formatter = getattr(getattr(bot, "cca", None), "price_to_precision", None)
+        wire_limit = (
+            Fraction(str(formatter(symbol, order["price"])))
+            if callable(formatter)
+            else limit
+        )
+        if pside == "long":
+            conservative = min(wire_limit, math.floor(ticks) * tick)
+            return conservative * (1 - fee) > basis * (1 + fee)
+        conservative = max(wire_limit, math.ceil(ticks) * tick)
+        return conservative * (1 + fee) < basis * (1 - fee)
+    except (
+        AttributeError,
+        ExchangeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        OverflowError,
+    ):
+        return False
+
+
 def permits(bot, order):
     """Check the next write under the ordinary connector's account lock."""
     if not order.get("reduce_only") or _native_order_type(order).startswith("close_panic_"):
@@ -533,10 +732,15 @@ def permits(bot, order):
     if hsl_live.active_ordinary_create_wave(bot) is not None:
         # Standalone unstuck uses standard admission after fresh fill facts.
         return False
+    if not unstuck and proven_profitable_passive_close(bot, order):
+        return True
     recovery = getattr(bot.cca, "ordinary_create_recovery", None)
-    if recovery is not None and (
-        recovery.error or recovery.attempts.keys() - {reconciler.extract_order_custom_id(order)}
+    if recovery is not None and any(
+        client_id != reconciler.extract_order_custom_id(order)
+        for client_id in recovery.attempts
     ):
+        # An unresolved Bitunix submission can still spend shared headroom or
+        # occupy the account's unstuck slot.
         return False
     allocation = getattr(bot, "_realized_close_allocation", None)
     if (
@@ -601,7 +805,9 @@ def submitted(bot, order):
         return
     unstuck = order_type.startswith("close_unstuck_")
     gate_enabled = bot._loss_gate_enabled()
-    if not gate_enabled and not unstuck:
+    if (not gate_enabled and not unstuck) or proven_profitable_passive_close(
+        bot, order
+    ):
         return
     # Bitunix owns durably tracked ambiguity and its authoritative release.
     recovery = getattr(bot.cca, "ordinary_create_recovery", None)
@@ -630,7 +836,10 @@ def result(bot, order, *, response=None, error=None):
     attempt = attempts.get(_identity(order))
     if attempt is None:
         return
+    from utils import utc_ms
+
     attempt.submission_complete = True
+    attempt.completed_ms = int(utc_ms())
     # Some connectors report duplicate submission identities as InvalidOrder.
     # A generic invalid-order error requires exact order evidence.
     if isinstance(error, InsufficientFunds):

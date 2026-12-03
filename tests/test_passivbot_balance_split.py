@@ -8120,9 +8120,9 @@ def test_staged_planner_preconditions_require_current_epoch_surfaces():
     bot._begin_authoritative_refresh_epoch()
     ok, details = bot._staged_planner_precondition_state(include_market_snapshot=False)
     assert ok is False
-    assert details["missing"] == sorted(ACCOUNT_SURFACES)
+    assert details["missing"] == sorted(ACCOUNT_SURFACES - {"fills"})
 
-    for surface in ACCOUNT_SURFACES:
+    for surface in ACCOUNT_SURFACES - {"fills"}:
         bot._record_authoritative_surface(surface, (surface, "fresh"))
     bot._record_authoritative_surface("completed_candles", tuple())
 
@@ -8137,7 +8137,7 @@ def test_staged_planner_preconditions_require_current_epoch_surfaces():
     bot._record_authoritative_surface("market_snapshot", ("market", "fresh"))
     ok, details = bot._staged_planner_precondition_state(include_market_snapshot=True)
     assert ok is True
-    assert set(details["required"]) == set(ACCOUNT_SURFACES) | {"market_snapshot"}
+    assert set(details["required"]) == (ACCOUNT_SURFACES - {"fills"}) | {"market_snapshot"}
 
 
 def test_staged_planner_preconditions_allow_open_orders_only_confirmation_epoch():
@@ -8272,7 +8272,7 @@ def test_build_staged_planning_snapshot_captures_exact_surface_contract():
     assert planning_snapshot.symbols == (symbol,)
     assert planning_snapshot.last_prices() == {symbol: 100.5}
     assert planning_snapshot.completed_candle_signature == candle_signature
-    assert set(planning_snapshot.required_surfaces) == set(ACCOUNT_SURFACES) | {
+    assert set(planning_snapshot.required_surfaces) == (ACCOUNT_SURFACES - {"fills"}) | {
         "market_snapshot"
     }
     assert planning_snapshot.invalid_details(now_ms=passivbot_module.utc_ms()) == []
