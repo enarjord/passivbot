@@ -146,6 +146,9 @@ def _make_bot_with_events(events, balance=10000.0, cache=_DEFAULT_RISK_CACHE):
             "covered_start_ms": 0,
             "oldest_event_ts": 0,
         }
+    ledger = bot._ensure_freshness_ledger()
+    ledger.begin_epoch()
+    ledger.stamp("fills", now_ms=0)
     bot.balance = balance
     return bot
 
@@ -268,6 +271,17 @@ class TestRealizedPnlConsumers:
         assert bot._live_risk_uses_authoritative_pnl() is False
 
 
+def _assert_unavailable_memory(bot, reason_code):
+    events = []
+    bot._emit_live_event = lambda kind, **data: events.append((kind, data))
+    assert bot._get_realized_loss_memory() is None
+    assert len(events) == 1
+    kind, event = events[0]
+    assert kind == "risk.input.status"
+    assert event["reason_code"] == reason_code
+    assert event["status"] == "degraded"
+
+
 class TestGetRealizedMemories:
     def test_no_manager_with_disabled_consumers_returns_no_filter_state(self):
         bot = _make_bot_with_events([])
@@ -276,11 +290,19 @@ class TestGetRealizedMemories:
         bot._orchestrator_uses_realized_pnl = lambda: False
         assert bot._get_realized_loss_memory() is None
 
-    def test_enabled_realized_risk_requires_manager(self):
+    def test_pending_fill_confirmation_recovers_at_required_epoch(self):
+        bot = _make_bot_with_events([_make_fill_event(-10.0)])
+        bot._authoritative_pending_confirmations = {"fills": 2}
+        _assert_unavailable_memory(bot, "fills_unconfirmed")
+        ledger = bot._ensure_freshness_ledger()
+        ledger.begin_epoch()
+        ledger.stamp("fills", now_ms=0)
+        assert bot._get_realized_loss_memory()["drawdown"] == 10.0
+
+    def test_missing_manager_disables_realized_risk(self):
         bot = _make_bot_with_events([])
         bot._pnls_manager = None
-        with pytest.raises(RuntimeError, match="canonical fill manager"):
-            bot._get_realized_loss_memory()
+        assert bot._get_realized_loss_memory() is None
 
     @pytest.mark.parametrize(
         "pnl_status,pnl_source",
@@ -515,13 +537,12 @@ class TestGetRealizedMemories:
         with pytest.raises(FatalBotException, match="invalid v9 realized-loss memory producer"):
             bot._get_realized_loss_memory()
 
-    def test_pending_close_pnl_fails_loudly(self):
+    def test_pending_close_pnl_restricts_realized_risk(self):
         bot = _make_bot_with_events([_make_fill_event(0.0, pnl_status="pending")])
 
-        with pytest.raises(RuntimeError, match="realized PnL pending"):
-            bot._get_realized_loss_memory()
+        _assert_unavailable_memory(bot, "pending_realized_pnl")
 
-    def test_degraded_synthetic_pnl_fails_loudly(self):
+    def test_degraded_synthetic_pnl_restricts_realized_risk(self):
         bot = _make_bot_with_events(
             [
                 _make_fill_event(
@@ -531,8 +552,7 @@ class TestGetRealizedMemories:
             ]
         )
 
-        with pytest.raises(RuntimeError, match="degraded realized PnL"):
-            bot._get_realized_loss_memory()
+        _assert_unavailable_memory(bot, "degraded_realized_pnl")
 
     def test_missing_cache_blocks_risk_history_coverage(self):
         now_ms = 10 * 86_400_000
@@ -542,10 +562,9 @@ class TestGetRealizedMemories:
         )
         _set_memory_horizon(bot, minutes=1440.0, now_ms=now_ms)
 
-        with pytest.raises(RuntimeError, match="missing FillEventsManager cache"):
-            bot._get_realized_loss_memory()
+        _assert_unavailable_memory(bot, "fill_history_coverage_unavailable")
 
-    def test_known_gap_overlapping_lookback_fails_loudly(self):
+    def test_known_gap_overlapping_lookback_restricts_realized_risk(self):
         now_ms = 10 * 86_400_000
         start_ms = now_ms - 86_400_000
         cache = _RiskCache(
@@ -567,18 +586,14 @@ class TestGetRealizedMemories:
         )
         _set_memory_horizon(bot, minutes=1440.0, now_ms=now_ms)
 
-        with pytest.raises(
-            RuntimeError, match="fill history gap overlaps risk lookback"
-        ):
-            bot._get_realized_loss_memory()
+        _assert_unavailable_memory(bot, "fill_history_coverage_unavailable")
 
-    def test_uncovered_empty_history_fails_loudly(self):
+    def test_uncovered_empty_history_restricts_realized_risk(self):
         now_ms = 10 * 86_400_000
         bot = _make_bot_with_events([], cache=_RiskCache(history_scope="window"))
         _set_memory_horizon(bot, minutes=1440.0, now_ms=now_ms)
 
-        with pytest.raises(RuntimeError, match="fill history coverage unknown"):
-            bot._get_realized_loss_memory()
+        _assert_unavailable_memory(bot, "fill_history_coverage_unavailable")
 
     def test_oldest_event_without_coverage_does_not_prove_risk_lookback(self):
         now_ms = 10 * 86_400_000
@@ -593,8 +608,7 @@ class TestGetRealizedMemories:
         )
         _set_memory_horizon(bot, minutes=1440.0, now_ms=now_ms)
 
-        with pytest.raises(RuntimeError, match="fill history coverage unknown"):
-            bot._get_realized_loss_memory()
+        _assert_unavailable_memory(bot, "fill_history_coverage_unavailable")
 
     def test_covered_empty_history_returns_declared_zero_memory(self):
         now_ms = 10 * 86_400_000

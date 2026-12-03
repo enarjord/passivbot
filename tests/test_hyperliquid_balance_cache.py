@@ -1036,7 +1036,7 @@ async def test_hyperliquid_already_gone_cancel_requests_full_confirmation(
 ):
     from live.hsl_live import Owner
 
-    monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+    monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
     HyperliquidBot = importlib.import_module("exchanges.hyperliquid").HyperliquidBot
     markers = []
 

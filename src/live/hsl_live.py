@@ -8,9 +8,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import wraps
+import json
 import logging
 from math import isfinite
 from random import uniform
+from time import monotonic
 from typing import TYPE_CHECKING
 import weakref
 from uuid import uuid4
@@ -37,6 +39,20 @@ if TYPE_CHECKING:
     from live.planning_snapshot import PlanningSnapshot
 
 
+ORDINARY_DEFERRAL_LIMIT = 3
+ORDINARY_DEFERRAL_SECONDS = 30
+_CHURN_REASONS = frozenset(
+    {
+        "account_facts_changed",
+        "account_facts_changed_during_preparation",
+        "account_cohort_changed_during_protection",
+        "account_cohort_changed_during_consumption",
+        "raw_balance_changed",
+        "required_fill_facts_changed",
+        "hsl_fill_receipt_replaced",
+        "hsl_candle_receipt_replaced",
+    }
+)
 _EXCHANGE_BACKPRESSURE_ERRORS = (DDoSProtection, OnMaintenance, RateLimitExceeded)
 
 
@@ -137,7 +153,7 @@ def connector_write(action):
                         batch.needs_refresh or not batch.contains(order, action)
                     ):
                         return deferred()
-                    if not instance.admit(order):
+                    if not instance.admit(order, action):
                         if (
                             action == "create" and order.get("_hsl_wave")
                             and instance.waiting_for_local_write(order)
@@ -154,10 +170,14 @@ def connector_write(action):
                             active_protective_batch(bot) is batch
                             and active_ordinary_cancel_wave(bot) is cancel_wave
                             and active_ordinary_create_wave(bot) is create_wave
-                            and instance.admit(order)
-                            and (action != "create" or realized_close_admission.permits(bot, order))
+                            and instance.admit(order, action)
                             and (
-                                ordinary_wave is None or ordinary_wave.permits(bot, order, action)
+                                action != "create"
+                                or realized_close_admission.permits(bot, order)
+                            )
+                            and (
+                                ordinary_wave is None
+                                or ordinary_wave.permits(bot, order, action)
                             )
                         )
 
@@ -185,8 +205,11 @@ def connector_write(action):
                                 )
                             else:
                                 result = await operation(bot, order)
-                            rejected = action == "create" and executor.definitive_create_rejection(
-                                bot, result
+                            rejected = (
+                                action == "create"
+                                and executor.definitive_create_rejection(
+                                    bot, result, order=order
+                                )
                             )
                             if action == "create" and transport.submitted:
                                 realized_close_admission.result(bot, order, response=result)
@@ -207,8 +230,11 @@ def connector_write(action):
                             needs_confirmation = False
                             raise
                         except BaseException as exc:
-                            rejected = action == "create" and executor.definitive_create_rejection(
-                                bot, exc
+                            rejected = (
+                                action == "create"
+                                and executor.definitive_create_rejection(
+                                    bot, exc, order=order
+                                )
                             )
                             if action == "create" and transport.submitted:
                                 realized_close_admission.result(bot, order, error=exc)
@@ -267,20 +293,17 @@ class OrdinaryReceipts:
     sources: tuple
     fills: object
 
-    def mismatch_reason(self, other):
-        if self.fills is not other.fills:
+    def mismatch_reason(self, other, *, decisions_unchanged=False):
+        if decisions_unchanged:
+            return None
+        if self.fills is not other.fills and self.fills != other.fills:
             return "hsl_fill_receipt_replaced"
-        if len(self.sources) != len(other.sources) or any(
-            symbol != current_symbol or receipt is not current_receipt
-            for (symbol, receipt), (current_symbol, current_receipt)
-            in zip(self.sources, other.sources)
-        ):
+        if self.sources != other.sources:
             return "hsl_candle_receipt_replaced"
         return None
 
     def matches(self, other):
         return self.mismatch_reason(other) is None
-
 
 
 @dataclass(frozen=True)
@@ -308,6 +331,11 @@ class Wave:
     ordinary_receipts: OrdinaryReceipts | None = None
     balance_observed_ms: int | None = None
     ordinary_receipt_ref: object | None = None
+    ordinary: bool = False
+    close_only: bool = False
+    snapped_balance: float | None = None
+    fill_write_facts: tuple | None = None
+    plan_symbols: frozenset[str] | None = None
 
     def permission(self, symbol, side):
         if any(matches(item.scope, symbol, side) for item in self.unavailable):
@@ -451,6 +479,9 @@ def bind_ordinary_create_wave(bot, orders, snapshot):
     instance = getattr(bot, "_hsl_live", None)
     if instance is None or snapshot is None or runtime.enabled(bot):
         return None
+    recovery = getattr(getattr(bot, "cca", None), "ordinary_create_recovery", None)
+    if recovery is not None and recovery.pending:
+        return None
     now_ms = int(utc_ms())
     members = select_ordinary_close_wave(
         bot,
@@ -550,6 +581,9 @@ class Owner:
         self._ordinary_cancel_wave = None
         self._ordinary_create_wave = None
         self._retired_ordinary_receipts = weakref.WeakSet()
+        self._ordinary_deferral_count = 0
+        self._ordinary_deferred_since = None
+        self._ordinary_starvation_reported = False
         self._quote_tasks = {}
         self._quote_started = {}
         self._discard_quote_tasks = set()
@@ -606,6 +640,15 @@ class Owner:
             int(getattr(bot, "_account_invalidation_generation", 0)),
             balance_observed_ms=balance_observed_ms,
             ordinary_receipts=ordinary_receipts,
+            ordinary=ordinary_receipts is not None,
+            snapped_balance=(
+                bot.get_hysteresis_snapped_balance()
+                if ordinary_receipts is not None
+                else None
+            ),
+            fill_write_facts=(
+                self._fill_write_facts() if ordinary_receipts is not None else None
+            ),
         )
         return wave
 
@@ -668,7 +711,7 @@ class Owner:
     def _account_matches(self, wave, now):
         return self._account_mismatch_reason(wave, now) is None
 
-    def _account_mismatch_reason(self, wave, now):
+    def _account_mismatch_reason(self, wave, now, *, check_plan_decisions=True):
         if self._shutdown_requested():
             return "shutdown"
         if self._refresh_lock.locked():
@@ -678,25 +721,160 @@ class Owner:
             receipts = wave.ordinary_receipt_ref()
             if receipts is None:
                 return "ordinary_plan_retired"
-        if receipts is not None:
-            if receipts in self._retired_ordinary_receipts:
-                return "ordinary_plan_retired"
-            reason = receipts.mismatch_reason(self.ordinary_receipts())
+        if receipts is not None and receipts in self._retired_ordinary_receipts:
+            return "ordinary_plan_retired"
+        if self._current_account_unavailable(now):
+            return "current_account_inputs_unavailable"
+        if receipts is not None and check_plan_decisions:
+            reason = self._ordinary_receipt_mismatch(wave, receipts)
             if reason is not None:
                 return reason
+        reason = self._account_facts_mismatch_reason(wave)
+        if reason == "account_facts_changed":
+            return reason
         if (
             wave.required_fills is not None
             and wave.required_fills != self.required_fill_facts()
         ):
             return "required_fill_facts_changed"
-        if self._current_account_unavailable(now):
-            return "current_account_inputs_unavailable"
-        return self._account_facts_mismatch_reason(wave)
+        return reason
+
+    def _ordinary_receipt_mismatch(self, wave, receipts):
+        current = self.ordinary_receipts()
+        if receipts.matches(current):
+            return None
+        if runtime.enabled(self.bot):
+            current_wave = self.capture()
+            symbols = wave.plan_symbols
+            if symbols is None:
+                symbols = set(self.bot.positions) | set(self.bot.open_orders)
+            unchanged = all(
+                wave.permission(symbol, pside) == current_wave.permission(symbol, pside)
+                for symbol in symbols
+                for pside in ("long", "short")
+            )
+        else:
+            unchanged = True
+        return receipts.mismatch_reason(current, decisions_unchanged=unchanged)
+
+    def _fill_write_facts(self):
+        bot = self.bot
+        state = bot._ensure_freshness_ledger().surfaces["fills"]
+        minimum = max(
+            1, getattr(bot, "_authoritative_pending_confirmations", {}).get("fills", 0)
+        )
+        return state.signature, state.epoch >= minimum
+
+    def _needs_fill_write_facts(self, order):
+        if order.get("reduce_only"):
+            order_type = order.get("pb_order_type", "")
+            return order_type.startswith("close_unstuck_") or (
+                self.bot._loss_gate_enabled()
+                and not realized_close_admission.proven_profitable_passive_close(
+                    self.bot, order
+                )
+            )
+        cooldown = getattr(self.bot, "_entry_cooldown_horizon", None)
+        return (
+            callable(cooldown) and cooldown(order["position_side"], order["symbol"]) > 0
+        )
+
+    def _record_ordinary_deferral(self, reason):
+        from live import event_emitters
+        from live.event_bus import EventTypes
+
+        now = monotonic()
+        if self._ordinary_deferred_since is None:
+            self._ordinary_deferred_since = now
+        self._ordinary_deferral_count += 1
+        elapsed = now - self._ordinary_deferred_since
+        if self._ordinary_starved() and not self._ordinary_starvation_reported:
+            self._ordinary_starvation_reported = True
+            event_emitters.emit_close_liveness_alarm(
+                self.bot,
+                EventTypes.ORDINARY_PLANNING_STARVED,
+                reason_code=reason,
+                data={
+                    "deferral_count": self._ordinary_deferral_count,
+                    "stalled_seconds": elapsed,
+                },
+            )
+
+    def _ordinary_starved(self):
+        return self._ordinary_deferred_since is not None and (
+            self._ordinary_deferral_count >= ORDINARY_DEFERRAL_LIMIT
+            or monotonic() - self._ordinary_deferred_since >= ORDINARY_DEFERRAL_SECONDS
+        )
+
+    def _next_deferral_is_starved(self):
+        return (
+            self._ordinary_deferral_count + 1 >= ORDINARY_DEFERRAL_LIMIT
+            or self._ordinary_starved()
+        )
+
+    def _reset_ordinary_deferrals(self):
+        self._ordinary_deferral_count = 0
+        self._ordinary_deferred_since = None
+        self._ordinary_starvation_reported = False
+
+    def _fresh_close_quote(self, symbol, now):
+        quote = self.quotes.get(symbol)
+        return (
+            quote is not None
+            and quote.is_valid()
+            and 0 < quote.fetched_ms <= now
+            and now - quote.fetched_ms <= self.bot._live_market_snapshot_max_age_ms()
+        )
+
+    def _scoped_closes(self, wave, orders, now):
+        """Keep Rust's close intent for positions and orders that still match."""
+        from live.executor import _is_ordinary_limit_close, _order_is_panic
+
+        bot = self.bot
+        if (
+            self._shutdown_requested()
+            or self._refresh_lock.locked()
+            or self._current_account_unavailable(now)
+            or wave.snapped_balance != bot.get_hysteresis_snapped_balance()
+        ):
+            return []
+        positions = {}
+        for symbol, pside, size, basis in json.loads(wave.positions):
+            positions.setdefault(symbol, {})[pside] = (size, basis)
+        before_orders = {}
+        after_orders = {}
+        for source, grouped in (
+            (wave.open_orders, before_orders),
+            (runtime.observe_open_orders(bot), after_orders),
+        ):
+            for symbol, row in source:
+                grouped.setdefault(symbol, []).append(row)
+        allowed = []
+        for order in orders:
+            if not _is_ordinary_limit_close(order) or _order_is_panic(order):
+                continue
+            symbol, pside = order["symbol"], order["position_side"]
+            current = {
+                side: (pos["size"], pos["price"])
+                for side, pos in bot.positions.get(symbol, {}).items()
+                if pos["size"] != 0
+            }
+            if (
+                pside not in current
+                or not 0 < abs(order["qty"]) <= abs(current[pside][0])
+                or current != positions.get(symbol)
+                or before_orders.get(symbol) != after_orders.get(symbol)
+                or not self._fresh_close_quote(symbol, now)
+                or bot.get_forced_PB_mode(pside, symbol) == "manual"
+                or self._needs_fill_write_facts(order)
+            ):
+                continue
+            allowed.append(order)
+        return allowed
 
     def _account_facts_mismatch_reason(self, wave):
         bot = self.bot
-        # Every write requires the current account generation. Changed size/basis
-        # requires replanning, including for a panic close.
+        # A complete plan requires its original account generation and facts.
         if (
             wave.generation != int(getattr(bot, "_account_invalidation_generation", 0))
             or wave.positions != runtime.observe_positions(bot).payload
@@ -722,7 +900,16 @@ class Owner:
         # This describes an existing discard, never an admission decision.
         from live.events import run_diagnostic_step
 
+        from passivbot_monitor import observe_close_deferral
+
         bot = self.bot
+        if reason in _CHURN_REASONS:
+            self._record_ordinary_deferral(reason)
+        if hasattr(bot, "positions"):
+            run_diagnostic_step(
+                "observe held close deferral",
+                lambda: observe_close_deferral(bot, reason),
+            )
         details = dict(
             context=f"ordinary {phase}: {reason}",
             defer_reason=reason,
@@ -860,14 +1047,46 @@ class Owner:
             if missing:
                 raise OrdinaryPlanDeferred("current_account_inputs_unavailable", missing)
 
-    def admit(self, order):
+    def admit(self, order, action=None):
         from utils import utc_ms
 
         if not position_fill_sync.permits(self.bot, order):
             return False
         wave = self._waves.get(order.get("_hsl_wave"))
-        if not isinstance(wave, Wave) or not self._account_matches(wave, int(utc_ms())):
+        now = int(utc_ms())
+        if not isinstance(wave, Wave):
             return False
+        scoped = wave.close_only
+        if not scoped:
+            # Reevaluate only the target's applicable HSL scope below. The
+            # handoff already checked the complete plan against new receipts.
+            reason = self._account_mismatch_reason(
+                wave, now, check_plan_decisions=False
+            )
+            if reason is not None:
+                scoped = wave.ordinary and reason in {
+                    "raw_balance_changed",
+                    "required_fill_facts_changed",
+                }
+                if not scoped:
+                    return False
+        if scoped:
+            receipt = (
+                wave.ordinary_receipt_ref()
+                if wave.ordinary_receipt_ref is not None
+                else None
+            )
+            if (
+                action != "create"
+                or receipt is None
+                or receipt in self._retired_ordinary_receipts
+                or not self._scoped_closes(wave, (order,), now)
+            ):
+                return False
+        if wave.ordinary and action == "create" and self._needs_fill_write_facts(order):
+            facts = self._fill_write_facts()
+            if not facts[1] or facts != wave.fill_write_facts:
+                return False
         # Capture is side-effect free with respect to diagnostic sinks. Reporting
         # happens after the protective wave, outside the write freshness budget.
         if order.get("_hsl_retired_panic") and self.bot.get_forced_PB_mode(
@@ -878,7 +1097,13 @@ class Owner:
         now = int(utc_ms())
         # A long synchronous reconstruction can consume the remaining freshness
         # budget even without an await. Recheck at the actual write boundary.
-        if not self._account_matches(wave, now):
+        if scoped:
+            if not self._scoped_closes(wave, (order,), now):
+                return False
+        elif (
+            self._account_mismatch_reason(wave, now, check_plan_decisions=False)
+            is not None
+        ):
             return False
         scopes = [
             d.scope
@@ -890,18 +1115,33 @@ class Owner:
                 p["size"] != 0 and any(matches(scope, symbol, side) for scope in scopes)
                 for side, p in sides.items()
             ):
-                quote = self.quotes.get(symbol)
-                if (
-                    quote is None
-                    or not quote.is_valid()
-                    or not 0 < quote.fetched_ms <= now
-                    or now - quote.fetched_ms
-                    > self.bot._live_market_snapshot_max_age_ms()
-                ):
+                if not self._fresh_close_quote(symbol, now):
                     return False
         before = wave.permission(order["symbol"], order["position_side"])
         after = current.permission(order["symbol"], order["position_side"])
-        return after[0] != "unavailable" and before == after
+        if before != after:
+            return False
+        if after[0] == "unavailable":
+            from live import executor
+
+            return (
+                wave.ordinary
+                and self._fresh_close_quote(order["symbol"], now)
+                and self.bot.get_forced_PB_mode(order["position_side"], order["symbol"])
+                != "manual"
+                and (
+                    (
+                        action == "create"
+                        and executor._is_ordinary_limit_close(order)
+                        and realized_close_admission.is_strategy_take_profit(order)
+                    )
+                    or (
+                        action == "cancel"
+                        and self.bot._canonical_open_order_reduce_only(order) is False
+                    )
+                )
+            )
+        return True
 
     def _shutdown_requested(self):
         from passivbot import Passivbot
@@ -912,10 +1152,19 @@ class Owner:
         if ordinary:
             wave = replace(
                 wave,
-                required_fills=self.required_fill_facts(),
+                ordinary=True,
+                required_fills=(
+                    self.required_fill_facts()
+                    if not wave.close_only
+                    else wave.required_fills
+                ),
+                plan_symbols=frozenset(
+                    order["symbol"] for order in (*cancels, *creates)
+                ),
                 ordinary_receipt_ref=(
                     weakref.ref(wave.ordinary_receipts)
-                    if wave.ordinary_receipts is not None else None
+                    if wave.ordinary_receipts is not None
+                    else None
                 ),
                 ordinary_receipts=None,
             )
@@ -1412,9 +1661,8 @@ class Owner:
         return tuple(fact for fact, previous, current in comparisons if previous != current)
 
     def ordinary_receipts(self):
-        # Quotes acquired by preparation are deliberately excluded. HSL candle
-        # and fill acquisitions are immutable; even equal replacement payloads
-        # require a plan prepared against the new actual receipt.
+        # Retain exact receipts to detect a new observation. Admission compares
+        # the resulting HSL permission when those observations are replaced.
         return OrdinaryReceipts(
             tuple(sorted(self.sources.items())),
             getattr(self.bot, "_hsl_fill_observation", None),
@@ -1442,21 +1690,19 @@ class Owner:
         return account
 
     async def _ordinary_plan(self):
-        bot = self.bot
         account = await self._ordinary_preparation_account()
-        hsl_enabled = runtime.enabled(bot)
-        initial_receipts = None if hsl_enabled else self.ordinary_receipts()
         plan = None
         try:
-            plan = await self._prepare_ordinary_plan(account, initial_receipts)
+            plan = await self._prepare_ordinary_plan(account)
             return plan
         finally:
             self._release_planning_wave(plan)
 
-    async def _prepare_ordinary_universe(self, account):
+    async def _prepare_ordinary_universe(self, account, *, tolerate_scope_churn=False):
         bot = self.bot
         await bot.prepare_planning_universe()
-        if changed := self._ordinary_account_fact_changes(account):
+        changed = self._ordinary_account_fact_changes(account)
+        if changed and (not tolerate_scope_churn or "strategy_balance" in changed):
             self._defer_ordinary(
                 "account_facts_changed", phase="preparation", changed_account_facts=changed
             )
@@ -1464,7 +1710,8 @@ class Owner:
         if not await bot.refresh_market_state_if_needed(trailing_acquisition_only=True):
             self._defer_ordinary("market_inputs_unavailable", phase="preparation")
             return None
-        if changed := self._ordinary_account_fact_changes(account):
+        changed = self._ordinary_account_fact_changes(account)
+        if changed and (not tolerate_scope_churn or "strategy_balance" in changed):
             self._defer_ordinary(
                 "account_facts_changed", phase="preparation", changed_account_facts=changed
             )
@@ -1480,7 +1727,7 @@ class Owner:
             return None
         return True
 
-    async def _prepare_ordinary_plan(self, account, initial_receipts):
+    async def _prepare_ordinary_plan(self, account):
         bot = self.bot
         if not await self._prepare_ordinary_universe(account):
             return None
@@ -1492,7 +1739,7 @@ class Owner:
                 changed_account_facts=exc.changed_account_facts,
             )
             return None
-        return self._freeze_ordinary_plan(account, initial_receipts, cancels, creates)
+        return self._freeze_ordinary_plan(account, cancels, creates)
 
     async def _acquire_ordinary_inputs(self):
         from live import reconciler
@@ -1508,7 +1755,10 @@ class Owner:
             return None
         bot = self.bot
         account = await self._ordinary_preparation_account()
-        if not await self._prepare_ordinary_universe(account):
+        tolerate_scope_churn = self._next_deferral_is_starved()
+        if not await self._prepare_ordinary_universe(
+            account, tolerate_scope_churn=tolerate_scope_churn
+        ):
             return None
         try:
             symbols = sorted(set(bot.active_symbols))
@@ -1529,15 +1779,31 @@ class Owner:
             anchors = bot._get_last_position_change_anchors()
             quotes = await self._acquire_ordinary_quotes(symbols)
             if changed := self._ordinary_account_fact_changes(account):
+                universe_current = (
+                    not (open_order_symbols() - initial_open_order_symbols)
+                    and symbols == sorted(set(bot.active_symbols))
+                    and strategy_minute
+                    == bot._completed_candle_health_now_ms() // 60_000
+                    and bot._orchestrator_preparation_is_current(strategy)
+                )
+                anchors_current = (
+                    initial_entry_anchors == entry_anchors()
+                    and initial_anchors == anchors
+                    and anchors == bot._get_last_position_change_anchors()
+                )
                 if (
-                    "positions" in changed
-                    or open_order_symbols() - initial_open_order_symbols
-                    or symbols != sorted(set(bot.active_symbols))
-                    or initial_entry_anchors != entry_anchors()
-                    or initial_anchors != anchors
-                    or anchors != bot._get_last_position_change_anchors()
-                    or strategy_minute != bot._completed_candle_health_now_ms() // 60_000
-                    or not bot._orchestrator_preparation_is_current(strategy)
+                    universe_current
+                    and tolerate_scope_churn
+                    and "strategy_balance" not in changed
+                    and ("positions" in changed or not anchors_current)
+                ):
+                    return _OrdinaryPreparation(
+                        account, strategy, strategy_minute, initial_anchors, quotes
+                    )
+                if (
+                    not universe_current
+                    or "positions" in changed
+                    or not anchors_current
                 ):
                     raise OrdinaryPlanDeferred(
                         "account_facts_changed_during_preparation", changed_account_facts=changed
@@ -1553,9 +1819,10 @@ class Owner:
 
     async def _acquire_ordinary_quotes(self, symbols, *, refresh=False):
         try:
-            return await self.bot._get_orchestrator_market_snapshots(
-                symbols, record_surface=False, refresh=refresh
-            )
+            getter = getattr(self.bot, "_get_ordinary_market_snapshots", None)
+            if getter is None:
+                getter = self.bot._get_orchestrator_market_snapshots
+            return await getter(symbols, record_surface=False, refresh=refresh)
         except MarketSnapshotUnavailable as exc:
             raise OrdinaryPlanDeferred("prepared_market_inputs_unavailable") from exc
 
@@ -1590,10 +1857,14 @@ class Owner:
         quotes = bot.market_snapshot_provider.get_cached_snapshots(
             symbols, max_age_ms=max_age_ms
         )
-        if quotes is not None or bot.exchange != "hyperliquid":
+        if quotes is not None:
             return quotes
-        # Hyperliquid's explicit canonical fallback need not populate the provider.
-        if self._prepared_ordinary_quotes_current(preparation):
+        # A partial ordinary set or Hyperliquid's canonical fallback need
+        # not populate every prepared symbol in the provider.
+        if (
+            bot.exchange == "hyperliquid"
+            or hasattr(bot, "_get_ordinary_market_snapshots")
+        ) and self._prepared_ordinary_quotes_current(preparation):
             return preparation.quotes
         return None
 
@@ -1603,7 +1874,18 @@ class Owner:
         now = int(utc_ms())
         max_age_ms = self.bot._live_market_snapshot_fetch_max_age_ms()
         quotes = preparation.quotes
-        return set(quotes) == set(preparation.strategy.symbols) and all(
+        symbols = set(preparation.strategy.symbols)
+        required = symbols
+        if hasattr(self.bot, "_get_ordinary_market_snapshots"):
+            required = {
+                symbol
+                for symbol in symbols
+                if any(
+                    pos["size"] for pos in self.bot.positions.get(symbol, {}).values()
+                )
+                or self.bot.open_orders.get(symbol)
+            }
+        return required <= quotes.keys() <= symbols and all(
             0 < snap.fetched_ms <= now
             and now - snap.fetched_ms <= max_age_ms
             and snap.is_valid()
@@ -1636,14 +1918,33 @@ class Owner:
         plan = None
         reconciling = False
         try:
-            if self._ordinary_account_cohort() != account_cohort:
-                raise OrdinaryPlanDeferred("account_cohort_changed_during_protection")
-            self.require_ordinary_account(preparation.account)
+            account = preparation.account
+            current_cohort = self._ordinary_account_cohort()
+            changed = self._ordinary_account_fact_changes(account)
+            rebase_reason = None
+            if current_cohort != account_cohort:
+                rebase_reason = "account_cohort_changed_during_protection"
+            elif changed:
+                rebase_reason = "account_facts_changed_during_preparation"
+            if rebase_reason is not None:
+                if (
+                    not self._next_deferral_is_starved()
+                    or "strategy_balance" in changed
+                ):
+                    raise OrdinaryPlanDeferred(
+                        rebase_reason, changed_account_facts=changed
+                    )
+                # Reuse prepared strategy inputs against confirmed current
+                # account facts. The old cohort will restrict the result to
+                # closes with unchanged size, orders and trailing anchors.
+                account = self.account_facts()
+                account_cohort = current_cohort
+            self.require_ordinary_account(account)
             strategy = preparation.strategy
             if not bot._orchestrator_preparation_is_current(strategy):
                 raise OrdinaryPlanDeferred("prepared_universe_changed")
-            anchors = preparation.trailing_anchors
-            if anchors != bot._get_last_position_change_anchors():
+            anchors = bot._get_last_position_change_anchors()
+            if rebase_reason is None and anchors != preparation.trailing_anchors:
                 raise OrdinaryPlanDeferred("prepared_trailing_inputs_changed")
             quotes = self._require_ordinary_quotes(preparation)
             candles = {}
@@ -1659,14 +1960,43 @@ class Owner:
                 if not bot._orchestrator_preparation_is_current(strategy):
                     raise OrdinaryPlanDeferred("prepared_universe_changed")
                 quotes = self._require_ordinary_quotes(preparation)
-            receipts = await self._consume_ordinary_candles(preparation.account, candles, quotes=quotes)
+            receipts = await self._consume_ordinary_candles(
+                account, candles, quotes=quotes
+            )
             if self._ordinary_account_cohort() != account_cohort:
                 raise OrdinaryPlanDeferred("account_cohort_changed_during_consumption")
             if strategy.symbols:
                 bot._record_market_snapshot_surface(strategy.symbols, quotes)
             reconciling = True
             cancels, creates = await bot._reconcile_prepared_ordinary(strategy, quotes, receipts)
-            plan = self._freeze_ordinary_plan(preparation.account, None, cancels, creates)
+            ready = self._freeze_ordinary_plan(account, cancels, creates)
+            if ready is None or rebase_reason is None:
+                plan = ready
+            else:
+                from utils import utc_ms
+
+                cancels, creates, snapshot, wave = ready
+                before_positions, before_orders, before_balance, _ = preparation.account
+                before = replace(
+                    wave,
+                    positions=before_positions.payload,
+                    open_orders=before_orders,
+                    snapped_balance=before_balance,
+                )
+                unchanged_anchors = [
+                    order
+                    for order in creates
+                    if anchors.get(order["symbol"])
+                    == preparation.trailing_anchors.get(order["symbol"])
+                ]
+                reduced = self._reduce_ordinary_plan(
+                    cancels, unchanged_anchors, before, rebase_reason, int(utc_ms())
+                )
+                if reduced is None:
+                    self._defer_ordinary(rebase_reason, phase="after_reconciliation")
+                else:
+                    cancels, creates, wave = reduced
+                    plan = cancels, creates, snapshot, wave
             return plan
         except Exception:
             if not reconciling:
@@ -1683,40 +2013,39 @@ class Owner:
                 self._retired_ordinary_receipts.add(wave.ordinary_receipts)
             self.bot._hsl_planning_wave = replace(wave, ordinary_receipts=None)
 
-    def _freeze_ordinary_plan(self, account, initial_receipts, cancels, creates):
+    def _freeze_ordinary_plan(self, account, cancels, creates):
         from live import close_replacement_diagnostics
         from utils import utc_ms
 
         bot = self.bot
-        if changed := self._ordinary_account_fact_changes(account):
-            self._defer_ordinary(
-                "account_facts_changed", phase="after_reconciliation", changed_account_facts=changed
-            )
-            return None
-        receipts = bot._hsl_planning_wave.ordinary_receipts
-        if not isinstance(receipts, OrdinaryReceipts):
-            raise RuntimeError("ordinary plan is missing its consumed input receipt")
-        current_receipts = self.ordinary_receipts()
-        reason = (
-            initial_receipts.mismatch_reason(current_receipts)
-            if initial_receipts is not None else None
-        ) or receipts.mismatch_reason(current_receipts)
-        if reason is not None:
-            self._defer_ordinary(reason, phase="after_reconciliation")
-            return None
-        # Preparation may span confirming raw-balance changes. Ordinary Rust
-        # risk consumes the latest raw balance at its actual calculation, so
-        # reconciliation and submission must retain that exact observation.
-        if bot._hsl_planning_wave.balance != bot.get_raw_balance():
-            self._defer_ordinary("raw_balance_changed", phase="after_reconciliation")
-            return None
-        # Empty plans need the same immutable receipt as nonempty plans. An
-        # order dictionary is not the authority for the completed calculation.
         wave = replace(
             bot._hsl_planning_wave,
-            required_fills=self.required_fill_facts(),
-            ordinary_receipts=receipts,
+            plan_symbols=frozenset(order["symbol"] for order in (*cancels, *creates)),
         )
+        receipts = wave.ordinary_receipts
+        if not isinstance(receipts, OrdinaryReceipts):
+            raise RuntimeError("ordinary plan is missing its consumed input receipt")
+        changed = self._ordinary_account_fact_changes(account)
+        reason = (
+            "required_fill_facts_changed"
+            if changed == ("required_fills",)
+            else "account_facts_changed" if changed else None
+        )
+        if reason is None:
+            reason = self._ordinary_receipt_mismatch(wave, receipts)
+        if reason is None and wave.balance != bot.get_raw_balance():
+            reason = "raw_balance_changed"
+        wave = replace(wave, required_fills=account[3])
+        if reason is not None:
+            reduced = self._reduce_ordinary_plan(
+                cancels, creates, wave, reason, int(utc_ms())
+            )
+            if reduced is None:
+                self._defer_ordinary(
+                    reason, phase="after_reconciliation", changed_account_facts=changed
+                )
+                return None
+            cancels, creates, wave = reduced
         if getattr(bot, "_console_close_replacements", None) and not bot.debug_mode:
             run_diagnostic_step(
                 "observe reconciled close replacement",
@@ -1725,6 +2054,37 @@ class Owner:
                 ),
             )
         return cancels, creates, bot._current_planning_snapshot, wave
+
+    def _reduce_ordinary_plan(self, cancels, creates, wave, reason, now):
+        """Drop all cancels and entries from a churn-invalidated ordinary plan."""
+        if reason not in _CHURN_REASONS or not creates:
+            return None
+        routine_tick = reason in {"raw_balance_changed", "required_fill_facts_changed"}
+        if not routine_tick and not self._next_deferral_is_starved():
+            return None
+        candidates = self._scoped_closes(wave, creates, now)
+        if not candidates:
+            return None
+        # A discarded cancellation may have freed size that Rust allocated to
+        # this create. Leave such replacements for normal reconciliation.
+        canceled_symbols = {order["symbol"] for order in cancels}
+        candidates = [
+            order for order in candidates if order["symbol"] not in canceled_symbols
+        ]
+        if not candidates:
+            return None
+        current = self.capture()
+        candidates = [
+            order
+            for order in candidates
+            if wave.permission(order["symbol"], order["position_side"])
+            == current.permission(order["symbol"], order["position_side"])
+        ]
+        if not candidates:
+            return None
+        if not routine_tick or len(candidates) != len(creates) or cancels:
+            self._defer_ordinary(reason, phase="scoped_close_handoff")
+        return [], candidates, replace(wave, close_only=True)
 
     def schedule_account_reporting(self):
         import asyncio
@@ -1864,13 +2224,48 @@ class Owner:
     async def _service_ordinary(self, plan, timings, *, now):
         import asyncio
         from time import perf_counter
+        from passivbot_monitor import clear_close_deferrals
         from utils import utc_ms
 
         bot = self.bot
         cancels, creates, snapshot, wave = plan
-        reason = self._account_mismatch_reason(wave, now)
-        if reason is not None:
-            return reason
+        if not wave.close_only:
+            reason = self._account_mismatch_reason(wave, now)
+            if reason is not None:
+                reduced = self._reduce_ordinary_plan(
+                    cancels, creates, wave, reason, now
+                )
+                if reduced is None:
+                    return reason
+                cancels, creates, wave = reduced
+        if wave.close_only:
+            from live.planning_snapshot import PlanningSnapshot
+
+            creates = self._scoped_closes(wave, creates, now)
+            if not creates:
+                return "account_facts_changed"
+            symbols = {order["symbol"] for order in creates}
+            ledger = bot._ensure_freshness_ledger()
+            required = ("balance", "positions", "open_orders")
+            snapshot = PlanningSnapshot.capture(
+                ts_ms=now,
+                exchange=snapshot.exchange,
+                user=snapshot.user,
+                ledger=ledger,
+                required_surfaces=required,
+                min_epochs={
+                    surface: ledger.surface_epoch(surface) for surface in required
+                },
+                symbols=symbols,
+                market_snapshots=self.quotes,
+                market_snapshot_max_age_ms=bot._live_market_snapshot_max_age_ms(),
+                account_invalidation_generation=int(
+                    getattr(bot, "_account_invalidation_generation", 0)
+                ),
+            )
+            self.bind(wave, (), creates, ordinary=True)
+        else:
+            self._reset_ordinary_deferrals()
         bot._current_planning_snapshot = snapshot
         started = perf_counter()
         cancel_wave = None
@@ -1910,8 +2305,20 @@ class Owner:
                     asyncio.get_running_loop().time() + min(delay, account_time_left),
                 )
         self._ordinary_cancel_wave = cancel_wave
+        before_execution = monotonic()
         try:
             await bot.execute_order_plan_to_exchange(cancels, creates)
+            covered_scopes = (
+                {(order["symbol"], order["position_side"]) for order in creates}
+                if wave.close_only
+                else getattr(bot, "_held_close_deferrals", {}).keys()
+            )
+            run_diagnostic_step(
+                "clear recovered close deferrals",
+                lambda: clear_close_deferrals(
+                    bot, tuple(covered_scopes), before=before_execution
+                ),
+            )
         finally:
             self._ordinary_cancel_wave = None
             if cancel_wave is not None:
@@ -2178,6 +2585,13 @@ class Owner:
             )
             return dict(updated=False, current_io_unavailable=True)
         finally:
+            from passivbot_monitor import observe_held_close_liveness
+
+            if hasattr(bot, "fetched_open_orders"):
+                run_diagnostic_step(
+                    "observe held close liveness",
+                    lambda: observe_held_close_liveness(bot),
+                )
             if completed_receipts is not None:
                 self._retired_ordinary_receipts.add(completed_receipts)
             self._running = was_running
