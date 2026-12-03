@@ -266,13 +266,10 @@ class OrdinaryReceipts:
 
     sources: tuple
     fills: object
-    trailing_resets: object
 
     def mismatch_reason(self, other):
         if self.fills is not other.fills:
             return "hsl_fill_receipt_replaced"
-        if self.trailing_resets is not other.trailing_resets:
-            return "hsl_trailing_reset_evidence_replaced"
         if len(self.sources) != len(other.sources) or any(
             symbol != current_symbol or receipt is not current_receipt
             for (symbol, receipt), (current_symbol, current_receipt)
@@ -742,24 +739,24 @@ class Owner:
         )
 
     async def prepare_ordinary_consumption(
-        self, prepared_account, *, joined_epoch=None, preparation=None,
+        self, prepared_account, *, joined_epoch=None, preparation=None, quotes=None,
     ):
         """Rebuild fill-dependent inputs after remote work, then freeze their cohort."""
         candles = await self.bot._preload_trailing_candles(allow_remote_fetch=False)
         if preparation is not None and not self.bot._orchestrator_preparation_is_current(preparation):
             raise OrdinaryPlanDeferred("prepared_universe_changed")
         return await self._consume_ordinary_candles(
-            prepared_account, candles, joined_epoch=joined_epoch
+            prepared_account, candles, joined_epoch=joined_epoch, quotes=quotes
         )
 
-    async def _consume_ordinary_candles(self, prepared_account, candles, *, joined_epoch=None):
+    async def _consume_ordinary_candles(self, prepared_account, candles, *, joined_epoch=None, quotes=None):
         if prepared_account is not None:
             self.require_ordinary_account(prepared_account, joined_epoch=joined_epoch)
         receipts = self.ordinary_receipts()
         # The prepared-candle route is a complete nonyielding derivation: no
         # confirmation state can leak from an abandoned cache-read cohort.
         await self.bot.update_trailing_data(
-            allow_remote_fetch=False, prepared_candles=candles
+            allow_remote_fetch=False, prepared_candles=candles, quotes=quotes
         )
         if prepared_account is not None:
             self.require_ordinary_account(prepared_account, joined_epoch=joined_epoch)
@@ -1306,7 +1303,6 @@ class Owner:
         return OrdinaryReceipts(
             tuple(sorted(self.sources.items())),
             getattr(self.bot, "_hsl_fill_observation", None),
-            getattr(self.bot, "_trailing_reset_evidence", None),
         )
 
     async def _ordinary_preparation_account(self):
@@ -1548,7 +1544,7 @@ class Owner:
                 if not bot._orchestrator_preparation_is_current(strategy):
                     raise OrdinaryPlanDeferred("prepared_universe_changed")
                 quotes = self._require_ordinary_quotes(preparation)
-            receipts = await self._consume_ordinary_candles(preparation.account, candles)
+            receipts = await self._consume_ordinary_candles(preparation.account, candles, quotes=quotes)
             if self._ordinary_account_cohort() != account_cohort:
                 raise OrdinaryPlanDeferred("account_cohort_changed_during_consumption")
             if strategy.symbols:
