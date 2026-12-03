@@ -84,13 +84,14 @@ async def test_hsl_disabled_ordinary_waits_for_existing_account_refresh(monkeypa
         assert not fixture.defers
         bot.get_raw_balance = lambda: 1000.002
         assert owner._account_mismatch_reason(plan[3], fixture.clock[0]) == "raw_balance_changed"
+    elif change in {"fill_receipt", "candle_receipt"}:
+        assert plan is not None and owner._account_matches(plan[3], fixture.clock[0])
+        assert not fixture.defers
     else:
         assert plan is None
         expected = {
             "position": "account_facts_changed_during_preparation",
             "fills": "account_facts_changed_during_preparation",
-            "fill_receipt": "hsl_fill_receipt_replaced",
-            "candle_receipt": "hsl_candle_receipt_replaced",
             "no_publication": "current_account_inputs_unavailable",
             "slow_quote": "current_account_inputs_unavailable",
         }

@@ -5127,7 +5127,7 @@ def test_fills_refresh_debug_profile_adds_bounded_coverage_shape():
 async def test_execute_orders_parent_records_order_opened_event(monkeypatch):
     from live.hsl_live import Owner
 
-    monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+    monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
     import passivbot as pb_mod
 
     sink = ListEventSink()
@@ -7034,10 +7034,8 @@ async def test_build_monitor_snapshot_includes_market_forager_unstuck_and_recent
     ] == pytest.approx(0.005)
     assert snapshot["positions"]["BTC/USDT:USDT"]["long"]["upnl"] == pytest.approx(0.5)
     assert snapshot["market"]["BTC/USDT:USDT"]["last_price"] == pytest.approx(100500.0)
-    assert snapshot["market"]["BTC/USDT:USDT"]["tradable"] is False
-    assert snapshot["market"]["BTC/USDT:USDT"]["tradability_reasons"] == [
-        "position_fill_confirmation_pending"
-    ]
+    assert snapshot["market"]["BTC/USDT:USDT"]["tradable"] is True
+    assert snapshot["market"]["BTC/USDT:USDT"]["tradability_reasons"] == []
     assert snapshot["market"]["BTC/USDT:USDT"]["trailing_unavailable_psides"] == [
         "long"
     ]
@@ -7955,3 +7953,59 @@ async def test_monitor_rms_directionality_total_uses_rust_ranking(side, volume_w
     monitor._update_monitor_runtime_hints(bot, **kwargs, diagnostics={})
     assert "ranking" not in (await monitor._build_monitor_forager_section(bot))[side]
     assert calls == []
+
+
+@pytest.mark.parametrize("unavailable", [True, False])
+def test_held_close_watchdog_reports_one_alarm_and_clears_on_recovery(unavailable):
+    from types import SimpleNamespace
+    from live.event_bus import EventTypes, LiveEvent, format_console_event
+    from live.reconciler import extract_order_reduce_only
+    from passivbot_monitor import _close_availability, observe_held_close_liveness
+
+    scope = ("BTC/USDT:USDT", "long")
+    symbol, pside = scope
+    events = []
+    bot = SimpleNamespace(
+        positions={symbol: {pside: {"size": 2}}},
+        fetched_open_orders=[],
+        _held_close_deferrals=(
+            {} if unavailable else {scope: (10, "write_confirmation_pending")}
+        ),
+        _monitor_close_availability={
+            scope: "close_unavailable" if unavailable else "evaluated_with_orders"
+        },
+        _canonical_open_order_reduce_only=extract_order_reduce_only,
+        _emit_live_event=lambda name, **fields: events.append((name, fields)),
+    )
+    assert _close_availability(bot, *scope)["close_available"] is not unavailable
+    for now in (10, 610, 610.1, 620):
+        observe_held_close_liveness(bot, now=now)
+    [alarm] = events
+    name, fields = alarm
+    assert name == EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED
+    assert fields["level"] == "error"
+    assert (fields["symbol"], fields["pside"]) == scope
+    assert "held position close stalled" in format_console_event(
+        LiveEvent(name, **fields)
+    )
+    assert fields["data"] == {
+        "stalled_seconds": pytest.approx(600.1),
+        "blocking_reason": (
+            "close_unavailable" if unavailable else "write_confirmation_pending"
+        ),
+        "resting_close_qty": 0.0,
+        "close_available": not unavailable,
+    }
+    bot._monitor_close_availability[scope] = "evaluated_with_orders"
+    bot.fetched_open_orders = [
+        dict(
+            symbol=symbol,
+            position_side=pside,
+            side="sell",
+            reduceOnly=True,
+            remaining=2,
+        ),
+    ]
+    observe_held_close_liveness(bot, now=621)
+    assert not bot._held_close_stalls
+    assert len(events) == 1

@@ -94,28 +94,38 @@ transport, request fresh account confirmation after the wave. Creates in the sam
 plan wait for a fresh ordinary plan. This does not change the reconciliation or
 create-only replacement churn contracts.
 
-An enabled realized-loss gate reserves projected loss account-wide across symbols and sides.
-Native close projection supplies the loss of each remaining resting order and unresolved
-create. A create rechecks the allocation under the connector's write lock after queueing.
-A conflicting close replacement waits for cancellation, account and fill confirmation,
-and a new plan. An already satisfied ideal and its working exchange order use one
-reservation. Unresolved creates retain their reservation until exact working, terminal or
-fill evidence accounts for them. For ordinary connectors, bounded order status or
-history reads can recover a close that became terminal before it appeared in open orders.
-Terminal evidence includes cumulative executed quantity and requires a later authoritative
-account and fill refresh. A lookup miss or unavailable endpoint leaves the reservation in
-place and produces a rate-limited diagnostic. Panic follows its independent admission path.
+An ordinary plan uses the current HSL decision for each planned symbol. Replacement of a fill or
+candle receipt alone does not invalidate an unchanged decision. An ordinary reduce-only limit close
+can survive a raw balance tick when snapped balance, its position and orders, and applicable loss
+budget remain valid. After three churn deferrals or 30 seconds, retain only eligible independent
+closes from the deferred Rust plan. Drop entries and cancels. Recheck account freshness, scoped
+position and order facts, HSL permission, and the quote at the connector boundary. An unavailable
+HSL scope can admit native take-profit intent and cancellation of entries with current inputs when
+manual mode is absent. Fill-dependent entries and loss-spending closes require current fill facts
+at submission.
 
-Bitunix ordinary creates reserve one durable submission per configured account, or one per
-submitted member of its bounded create wave. Record the exact wire request before placement
-and recheck transport admission after persisting it. A proven
-pre-send denial or a definitive placement rejection can release the slot. An acknowledgment,
-timeout, duplicate client ID response, or lookup miss alone cannot release it. A fresh
-authoritative account cohort may adopt an exact working order. Exact terminal order evidence
-requires subsequent account and fill confirmation, with explicit cumulative executed quantity
-accounted for. Recovery can defer ordinary creates across restart. It has no time-based release
-and does not block stale-order cancellation or dedicated protection dispatch. Rust still owns
-the next ordinary plan. See [Bitunix Futures](features/exchanges/bitunix.md).
+An enabled realized-loss gate reserves projected loss across symbols and sides. Native close
+projection supplies the loss of each remaining resting order and unresolved create. A standalone
+post-only strategy close can bypass the allocation when the current exchange position basis and a
+conservative fee and tick calculation prove the limit profitable. A loss-spending create rechecks
+its allocation under the connector write lock. A conflicting replacement waits for cancellation,
+account and fill confirmation, and a new plan. An already satisfied ideal and its working exchange
+order use one reservation. Exact working, terminal or fill evidence can reconcile a reservation.
+Terminal evidence requires subsequent authoritative account and fill confirmation. An unresolved
+reservation with no matching order or fill may expire after 600 seconds and three distinct clean
+open-order and fill refresh pairs. Panic follows its independent admission path.
+
+Bitunix records the exact wire request before placement and rechecks transport admission after
+persisting it. A pending attempt blocks ordinary entries account-wide and ordinary creates in its
+position scope. Independent reduce-only closes can reserve their own durable slots. A proven
+pre-send denial or definitive placement rejection releases a slot. Authoritative account evidence
+can adopt an exact working order. Terminal evidence requires subsequent account and fill
+confirmation with cumulative executed quantity accounted for. An unresolved hold may expire after
+900 seconds and three distinct clean open-order and fill refresh pairs with no matching order or
+fill. Count each pair after submission or startup adoption and require covered fill history.
+Conflicting venue identities and positive execution evidence require factual reconciliation.
+Cancellation and dedicated protection use their own readiness checks. See
+[Bitunix Futures](features/exchanges/bitunix.md).
 
 Bitunix may submit two leading ordinary post-only, reduce-only limit closes serially from one
 current Rust plan. Require distinct positions on different symbols, sufficient account order

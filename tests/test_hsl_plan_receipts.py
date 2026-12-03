@@ -64,7 +64,7 @@ def change_receipt(bot, instance, change):
 @pytest.mark.parametrize("empty", [False, True])
 @pytest.mark.parametrize("stage", ["universe", "market", "reconcile", "after_capture"])
 @pytest.mark.parametrize("change", ["source", "fill", "quote", "unchanged"])
-async def test_ordinary_consumption_retains_acquisition_identity(empty, stage, change):
+async def test_ordinary_consumption_accepts_equal_acquisitions(empty, stage, change):
     bot, instance = planning_bot(empty=empty)
     entered, release = asyncio.Event(), asyncio.Event()
     attribute = {
@@ -86,12 +86,10 @@ async def test_ordinary_consumption_retains_acquisition_identity(empty, stage, c
     change_receipt(bot, instance, change)
     release.set()
     result = await task
-    allowed = stage != "after_capture" or change in {"quote", "unchanged"}
-    assert (result is not None) == allowed
-    # Only the returned plan owns this receipt, never the per-order risk wave.
-    if result is not None:
-        assert len(result) == 4
-        assert getattr(bot._hsl_planning_wave, "ordinary_receipts", None) is None
+    assert result is not None
+    # The returned plan owns the consumed receipt for its lifetime.
+    assert len(result) == 4
+    assert bot._hsl_planning_wave.ordinary_receipts is None
 
 
 @pytest.mark.asyncio
@@ -132,10 +130,9 @@ async def test_completed_ordinary_plan_rechecks_receipts_after_protection(
     bot.refresh_protective_authoritative_state = unavailable
     bot.execute_order_plan_to_exchange = execute
     result = await instance.cycle()
-    allowed = change in {"quote", "unchanged"}
     assert result["ordinary_completed"]
-    assert result["ordinary_executed"] is allowed
-    assert len(writes) == int(allowed)
+    assert result["ordinary_executed"]
+    assert writes == [plan[:2]]
 
 
 @pytest.mark.asyncio
@@ -185,13 +182,10 @@ async def test_ordinary_plan_finishing_during_protection_is_serviced_in_same_cyc
     bot.execute_order_plan_to_exchange = execute
     try:
         result = await instance.cycle()
-        accepted = change == "unchanged"
         assert result["ordinary_completed"]
-        assert result["ordinary_executed"] is accepted
-        assert calls == ["refresh", "protection"] + (["ordinary"] if accepted else [])
-        if not accepted:
-            receipt = "candle" if change == "source" else "fill"
-            assert defers[0]["defer_reason"] == f"hsl_{receipt}_receipt_replaced"
+        assert result["ordinary_executed"]
+        assert calls == ["refresh", "protection", "ordinary"]
+        assert not defers
         assert plan[3].ordinary_receipts in instance._retired_ordinary_receipts
     finally:
         release.set()
@@ -360,11 +354,13 @@ async def test_expired_ready_plan_can_use_one_normal_account_refresh(monkeypatch
         else:
             result = await instance.cycle()
             assert result["ordinary_completed"]
-            assert result["ordinary_executed"] == (change == "unchanged")
+            assert result["ordinary_executed"] == (
+                change in {"unchanged", "fill", "source"}
+            )
         expected = ["protection", "refresh"]
         if change != "refresh_unavailable":
             expected.append("protection")
-        if change == "unchanged":
+        if change in {"unchanged", "fill", "source"}:
             expected.append("ordinary")
             assert not defers
         assert calls == expected

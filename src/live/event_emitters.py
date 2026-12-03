@@ -2608,6 +2608,11 @@ def _emit_rust_orchestrator_returned_event_unchecked(
             sorted(diagnostics) if isinstance(diagnostics, dict) else []
         )
         availability = diagnostics.get("close_availability", []) if isinstance(diagnostics, dict) else []
+        if idx_to_symbol is not None:
+            bot._monitor_close_availability = {
+                (idx_to_symbol[row["symbol_idx"]], row["pside"]): row["status"]
+                for row in availability
+            }
         if availability:
             data["close_availability_count"] = len(availability)
             data["close_availability"] = [
@@ -3933,6 +3938,30 @@ def emit_action_planned_event(
             EventTypes.ACTION_PLANNED,
             _bounded_exception_type(exc),
         )
+
+
+def emit_close_liveness_alarm(
+    bot,
+    event_type,
+    *,
+    data,
+    symbol=None,
+    pside=None,
+    reason_code=None,
+    level="warning",
+):
+    return _safe_emit(
+        bot,
+        event_type,
+        level=level,
+        component="order.liveness",
+        tags=(EventTags.ORDER, EventTags.RISK),
+        cycle_id=current_live_event_cycle_id(bot),
+        symbol=symbol,
+        pside=pside,
+        reason_code=reason_code,
+        data=data,
+    )
 
 
 def emit_close_availability(bot, symbol, pside, status, degraded, suppressed):

@@ -225,7 +225,6 @@ async def test_bitunix_order_read_requires_explicit_cumulative_fill(pending, fil
         await client.close()
 
 
-
 def _trade_row(**overrides):
     row = {
         "tradeId": "trade-1",
@@ -2563,11 +2562,11 @@ async def test_bitunix_no_post_or_submit_bookkeeping_after_admission_failure(
         if denial == "queue":
             authorized = False
 
-    def record_attempt(attempt):
+    def record_attempt(attempt, **kwargs):
         nonlocal authorized
         if denial == "journal":
             raise BitunixCreateJournalError("simulated failed durability")
-        record(attempt)
+        record(attempt, **kwargs)
         assert BitunixCreateJournal(journal.path).load() == (attempt,)
         if denial == "expired_after_fsync":
             authorized = False
@@ -3118,7 +3117,7 @@ async def test_bitunix_ordinary_close_wave_transport_and_recovery(
     bot._hsl_live = SimpleNamespace(
         _ordinary_create_wave=wave,
         _write_lock=asyncio.Lock(),
-        admit=lambda order: not changed_account,
+        admit=lambda order, action=None: not changed_account,
         quotes=quotes,
         _ordinary_account_cohort=lambda: (account_revision,),
     )

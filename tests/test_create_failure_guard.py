@@ -157,8 +157,11 @@ async def test_live_create_counts_admitted_connector_outcome(monkeypatch, guard_
     bot._request_authoritative_confirmation = lambda surfaces: None
     bot._emit_execution_connector_call_started_event = lambda **_: None
     monkeypatch.setattr(
-        hsl_live, "owner",
-        lambda _: SimpleNamespace(_write_lock=asyncio.Lock(), admit=lambda order: True),
+        hsl_live,
+        "owner",
+        lambda _: SimpleNamespace(
+            _write_lock=asyncio.Lock(), admit=lambda order, action=None: True
+        ),
     )
     monkeypatch.setattr(
         executor, "_pb_attr",

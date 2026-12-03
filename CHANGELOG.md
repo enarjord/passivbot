@@ -5,6 +5,10 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Keep eligible reduce-only closes moving through routine balance and HSL receipt churn. After sustained planning deferrals, allow unchanged position scopes to submit independently and emit a starvation warning.
+- Admit provably profitable post-only strategy closes without a realized-loss allocation. Expire unresolved close reservations and Bitunix create holds after their waiting windows and three clean authoritative refresh pairs. Bitunix holds preserve duplicate protection for the affected position while independent reduce-only closes can proceed.
+- Report per-side close availability independently of symbol tradability and raise an alarm when a held position has unavailable closes, or lacks a confirmed resting close while continuously deferred, for more than ten minutes.
+
 - When trailing extrema are unavailable, place a passive take-profit close if the current threshold is positive. If required close inputs or a positive fallback threshold are unavailable, suppress new entries on the affected position side and preserve valid resting reduce-only closes up to the held size. Panic flattening retains priority.
 - Bound live trailing anchor confirmation to 15 seconds and keep trailing available across historical entry-price discrepancies and gaps in finalized candles.
 
