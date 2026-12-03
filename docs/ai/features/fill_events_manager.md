@@ -284,8 +284,25 @@ logs, runtime windows, and immutable manifests.
    explicitly reports PnL. A normalized default of zero does not prove zero realized PnL. A matching
    position size at a later timestamp does not prove continuity across a potentially incomplete
    history window. An explicitly covered suffix can carry a raw flat opening's basis through
-   consecutive additive fills with matching exchange sizes and complete raw components. An
-   incomplete component, a size mismatch, or a reduction breaks that proof.
+   consecutive additive fills with matching exchange sizes and complete raw components.
+   A covered partial close can also keep that proof. Every raw component must be a reduction
+   with consecutive exact native sizes, and the components must sum to the event quantity. A
+   partial close does not change the average entry. Each nonzero native `closedPnl` implies
+   an entry of `px - closedPnl / sz` for long positions and `px + closedPnl / sz` for short
+   positions. Its interval half-width is Hyperliquid's fixed 1e-6 quote precision divided by
+   the size, plus a relative slack of 1e-9. How the string spells trailing zeros does not
+   change it. When the closing execution starts exactly at the proven size, the carried basis
+   is kept if it lies in the intersection of those intervals. Without a carried proof, or on
+   disagreement, the basis comes from the exchange's `closedPnl`. That source requires every
+   component to report a nonzero value and the intervals to intersect. The quantity-weighted
+   implied entry is clamped into that intersection and must be positive. This also works when
+   the cache starts mid-position. Component after-sizes use exact native arithmetic for
+   component and same-millisecond chain ordering. The proof records the exact remaining
+   native size, which replaces float arithmetic for the annotated size. A later addition
+   continues only from that exact size. Missing or zero `closedPnl` without a carried
+   proof, a value contradicting the CCXT PnL, an uncovered or ambiguous cohort, an
+   incomplete or mixed component, a size mismatch, or a quantity mismatch breaks the proof.
+   A full close ends it; the next basis starts at a raw flat opening.
    If the chain is ambiguous, keep the existing order and do not choose a different
    anchor from mutable exchange position state. Hyperliquid's incremental overlap counts timestamp
    cohorts rather than individual executions and uses the earlier of that cohort anchor and the

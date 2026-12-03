@@ -97,7 +97,7 @@ its own version heading. See [release status](docs/releases.md).
   stall. Record each discarded ordinary attempt in diagnostics while keeping staged readiness
   reminders throttled.
 
-- Preserve Hyperliquid’s weighted entry price across fills when verified history connects them to a flat opening. Lookback and gap repairs also update affected later cache days.
+- Preserve Hyperliquid’s weighted entry price across fills when verified history connects them to a flat opening. Lookback and gap repairs also update affected later cache days. A verified partial close keeps that entry price for later additions. When the cache starts mid-position, the partial close's reported realized PnL can establish the entry price instead, so the bot no longer falls back to a drifted price.
 
 - When Hyperliquid candidates exceed the create batch cap, prioritize admitted limit
   closes for confirmed uncovered positions after risk-critical orders. The realized-loss
