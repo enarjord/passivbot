@@ -13745,6 +13745,29 @@ class Passivbot:
         min_entry_qty = pbr.calc_min_entry_qty_py(price, c_mult, qty_step, min_qty, min_cost)
         return float(pbr.qty_to_cost(min_entry_qty, price, c_mult))
 
+    def _report_missing_quotes(self, reason, missing, *, refreshed_symbol=None):
+        reports = getattr(self, "_missing_quote_reports", {})
+        previous, last_report = reports.get(reason, (set(), 0.0))
+        missing = set(missing)
+        if refreshed_symbol is not None:
+            # A single-symbol cost refresh has no new evidence about other quotes.
+            if not missing and refreshed_symbol not in previous:
+                return
+            missing.update(previous - {refreshed_symbol})
+        if not missing:
+            reports.pop(reason, None)
+            return
+        now = time.monotonic()
+        if missing == previous and now - last_report < 60:
+            return
+        reports[reason] = (missing, now)
+        self._missing_quote_reports = reports
+        self._emit_live_event(
+            EventTypes.RISK_INPUT_STATUS, component="market.quotes", level="warning",
+            status="degraded", reason_code=reason,
+            data={"symbol_count": len(missing), "symbols": sorted(missing)[:8]},
+        )
+
     async def update_effective_min_cost(self, symbol=None):
         """Refresh the legacy minimum-cost filter from an explicit market snapshot."""
         if not hasattr(self, "effective_min_cost"):
@@ -13770,12 +13793,9 @@ class Passivbot:
             self.effective_min_cost[requested] = self._calc_effective_min_cost_at_price(
                 requested, price
             )
-        if missing:
-            self._emit_live_event(
-                EventTypes.RISK_INPUT_STATUS, component="market.quotes", level="warning",
-                status="degraded", reason_code="effective_min_cost_quote_unavailable",
-                data={"symbol_count": len(missing), "symbols": missing[:8]},
-            )
+        self._report_missing_quotes(
+            "effective_min_cost_quote_unavailable", missing, refreshed_symbol=symbol
+        )
 
     async def calc_ideal_orders(self):
         """Compute desired entry and exit orders for every active symbol."""
@@ -17507,21 +17527,16 @@ class Passivbot:
             if row.is_valid() and row.is_fresh(now, max_age)
         }
         missing = set(symbols) - quotes.keys()
-        if missing:
-            if not quotes or missing.intersection(managed):
-                if record_surface and not split_read:
-                    # Preserve the recorded rejection and its quote age if the
-                    # cohort expired after acquisition, before Rust capture.
-                    self._assert_staged_planner_preconditions(
-                        include_market_snapshot=True, symbols=symbols,
-                        context="rust order calculation",
-                    )
-                raise MarketSnapshotUnavailable("missing ordinary market quotes")
-            self._emit_live_event(
-                EventTypes.RISK_INPUT_STATUS, component="market.quotes", level="warning",
-                status="degraded", reason_code="flat_symbol_quote_unavailable",
-                data={"symbol_count": len(missing), "symbols": sorted(missing)[:8]},
-            )
+        if missing and (not quotes or missing.intersection(managed)):
+            if record_surface and not split_read:
+                # Preserve the recorded rejection and its quote age if the
+                # cohort expired after acquisition, before Rust capture.
+                self._assert_staged_planner_preconditions(
+                    include_market_snapshot=True, symbols=symbols,
+                    context="rust order calculation",
+                )
+            raise MarketSnapshotUnavailable("missing ordinary market quotes")
+        Passivbot._report_missing_quotes(self, "flat_symbol_quote_unavailable", missing)
         if record_surface and (split_read or missing):
             self._record_market_snapshot_surface(sorted(quotes), quotes)
         return quotes

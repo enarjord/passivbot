@@ -3,6 +3,7 @@
 import argparse
 from copy import deepcopy
 import json
+from types import SimpleNamespace
 
 import hjson
 import pytest
@@ -165,6 +166,69 @@ async def test_partial_ordinary_quotes_keep_all_managed_symbols(managed):
     else:
         assert await bot._get_ordinary_market_snapshots([held, flat]) == {held: row}
         assert not bot._market_snapshot_signature_invalid([held])
+
+
+@pytest.mark.asyncio
+async def test_missing_quote_console_warnings_on_change_and_after_one_minute(monkeypatch):
+    from live.event_bus import ListEventSink, LiveEventPipeline
+    from live.market_snapshot import MarketSnapshot
+    from passivbot import Passivbot
+    from utils import utc_ms
+
+    bot = Passivbot.__new__(Passivbot)
+    held, flat, other = "BTC", "ETH", "SOL"
+    symbols = [held, flat, other]
+    missing = {flat}
+    bot.positions = {held: {"long": {"size": 1.0}}}
+    bot.open_orders = {}
+    bot.get_symbols_approved_or_has_pos = lambda: symbols
+    bot._calc_effective_min_cost_at_price = lambda symbol, price: price
+    now = 100.0
+    monkeypatch.setattr("passivbot.time", SimpleNamespace(monotonic=lambda: now))
+    console = ListEventSink()
+    bot._live_event_pipeline = LiveEventPipeline(console_sink=console, start=False)
+
+    async def read_prices(group, **kwargs):
+        return {symbol: 100.0 for symbol in group if symbol not in missing}
+
+    async def read_quotes(group, **kwargs):
+        return {
+            symbol: MarketSnapshot(symbol, price, price, price, utc_ms(), "fixture")
+            for symbol, price in (await read_prices(group)).items()
+        }
+
+    bot._get_live_last_prices = read_prices
+    bot._get_orchestrator_market_snapshots = read_quotes
+
+    async def check(expected_symbols=None):
+        await bot.update_effective_min_cost()
+        await bot._get_ordinary_market_snapshots(symbols, record_surface=False)
+        if expected_symbols is None:
+            assert console.events == []
+        else:
+            assert [event.reason_code for event in console.events] == [
+                "effective_min_cost_quote_unavailable", "flat_symbol_quote_unavailable",
+            ]
+            for event in console.events:
+                assert (event.event_type, event.level) == ("risk.input.status", "warning")
+                assert event.data["symbols"] == expected_symbols
+                assert event.data["symbol_count"] == len(expected_symbols)
+        console.events.clear()
+
+    await check([flat])
+    now += 59
+    await bot.update_effective_min_cost(held)
+    await check()
+    now += 1
+    await check([flat])
+    missing.add(other)
+    await check([flat, other])
+    missing.remove(flat)
+    await check([other])
+    missing.clear()
+    await check()
+    missing.add(other)
+    await check([other])
 
 
 def test_cooldown_coverage_uses_each_symbol_side_horizon(monkeypatch):
