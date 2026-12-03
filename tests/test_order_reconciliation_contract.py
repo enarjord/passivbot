@@ -1479,3 +1479,66 @@ def test_order_observation_distinguishes_empty_info_from_venue_metadata():
     empty = observe_open_orders(bot)
     order["info"]["updatedAt"] = 123
     assert observe_open_orders(bot) != empty
+
+
+@pytest.mark.parametrize("pside,side,size", [("long", "sell", 1.0), ("short", "buy", -1.0)])
+@pytest.mark.parametrize("mode,held,preserve", [
+    ("normal", 1, True), ("panic", 1, False), ("manual", 1, False),
+    ("normal", 0, False), ("normal", -1, False),
+])
+def test_unavailable_close_reconciliation(pside, side, size, mode, held, preserve):
+    symbol = "BTC/USDT:USDT"
+    bot = SimpleNamespace(positions={symbol: {pside: {"size": size * held}}},
+                          PB_modes={pside: {symbol: mode}})
+    near = dict(symbol=symbol, position_side=pside, side=side, reduce_only=True,
+                qty=0.6, price=100.0)
+    far = dict(near, price=110.0 if pside == "long" else 90.0)
+    entry = dict(near, reduce_only=False, side="buy" if pside == "long" else "sell")
+    cancel, create = reconciler.reconcile_symbol_orders(
+        bot, symbol, [far, near, entry], [], ("price",), apply_mode_filters=False,
+        close_unavailable_psides=[pside],
+    )
+    assert create == []
+    assert cancel == ([far, entry] if preserve else [far, near, entry])
+
+
+@pytest.mark.parametrize("native_reduce_only", [True, False, None])
+def test_unavailable_close_requires_confirmed_close_only_semantics(native_reduce_only):
+    symbol = "BTC/USDT:USDT"
+    order = dict(id="1", symbol=symbol, side="sell", position_side="long", qty=0.25, price=102)
+    if native_reduce_only is not None:
+        order["reduceOnly"] = native_reduce_only
+    bot = _SnapshotBot([order])
+    bot._order_churn_gate_enabled_for_connector = False
+    [normalized] = reconciler.snapshot_actual_orders(bot, close_unavailable={symbol: {"long"}})[symbol]
+    assert normalized["reduce_only"] is (native_reduce_only is True)
+
+
+def test_preserved_closes_share_quantity_with_matched_and_new_reducers():
+    symbol = "BTC/USDT:USDT"
+    bot = SimpleNamespace(positions={symbol: {"long": {"size": 1.0}}})
+    matched = dict(symbol=symbol, position_side="long", side="sell", reduce_only=True,
+                   qty=0.3, price=102)
+    new = dict(matched, qty=0.4, price=100)
+    fits = dict(matched, price=101)
+    excess = dict(matched, qty=0.1, price=103)
+    cancel, create = reconciler.reconcile_symbol_orders(
+        bot, symbol, [matched, fits, excess], [matched.copy(), new], ("price", "qty"),
+        apply_mode_filters=False, close_unavailable_psides={"long"},
+    )
+    assert cancel == [excess]
+    assert create == [new]
+
+
+def test_unconfirmed_close_cannot_satisfy_an_independent_reducer():
+    symbol = "BTC/USDT:USDT"
+    bot = SimpleNamespace(positions={symbol: {"long": {"size": 1.0}}})
+    actual = dict(symbol=symbol, position_side="long", side="sell", reduce_only=False,
+                  qty=1.0, price=102)
+    reducer = dict(actual, reduce_only=True)
+    cancel, create = reconciler.reconcile_symbol_orders(
+        bot, symbol, [actual], [reducer], ("price", "qty"), apply_mode_filters=False,
+        close_unavailable_psides={"long"},
+    )
+    assert cancel == [actual]
+    assert create == [reducer]

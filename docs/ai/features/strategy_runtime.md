@@ -285,13 +285,36 @@ TM close threshold remains additive, signed, and unclamped (`base + sWE * w + s1
 - Trailing extrema reset after any fill for the same coin+pside.
 - Passivbot tracks trailing state itself from candle inputs; exchange-native trailing order types are not part of the core contract.
 
-Live trailing availability is a Rust planning input, not a Python reconciliation policy. Python
-sets `trailing_available=false` only for the affected coin+position-side while retaining a
-structurally valid but inert bundle. Rust omits only an entry or close branch whose active strategy
-configuration actually consumes trailing extrema. The other branch, the other position side,
-panic, and independent risk reducers continue when their own inputs are complete. The resulting
-Rust ideal set remains authoritative: reconciliation cancels resting orders absent from that set
-and never preserves them merely because trailing reconstruction is pending.
+Live trailing availability is a Rust planning input. Python sets `trailing_available=false` only
+for the affected coin+position-side while retaining a structurally valid but inert bundle. Rust
+omits a trailing-dependent entry and evaluates the close branch separately. Panic and independent
+risk reducers continue when their own inputs are complete.
+
+A held side's close branch has a three-way live outcome, reported per side in the live-only
+`diagnostics.close_availability` rows (`evaluated_with_orders`, `evaluated_none`,
+`close_unavailable`):
+
+- Trailing close unavailable: Rust evaluates a degraded passive threshold-only close with every
+  close retracement term removed: long `max(ask, round_up(pprice * (1 + thr)))`, short
+  `min(bid, round_dn(pprice * (1 - thr)))`, with `pprice` the exchange position price. It is
+  emitted as `close_grid` and flagged `degraded_threshold_only` only when the effective threshold
+  is strictly positive at the current held exposure. Only the next close is staged.
+- `close_unavailable`: the threshold is not strictly positive, or a required close input (a
+  trailing bundle with no safe fallback, or a required close or threshold EMA) is explicitly
+  unavailable. Rust emits no strategy close and suppresses entries on that side only
+  (`entries_suppressed`); the opposite side, other symbols, panic, and independent risk reducers
+  continue.
+- `evaluated_none`: the branch requested no ordinary close, including a known flat-volatility
+  deferral. Normal reconciliation applies.
+
+Reconciliation treats `close_unavailable` as "not evaluated", not "no close desired": it preserves
+valid resting reduce-only closes for that side instead of cancelling them. Preservation requires
+that the side is not in panic or manual mode and that Rust planned no panic close for it. The
+matching position must be held with the expected sign, and each order must be reduce-only on the
+closing side. The cumulative preserved quantity must also fit within the held size after resting
+closes Rust kept and reduce-only creates it planned. Entries and excess or conflicting closes are
+still cancelled. Every other outcome keeps the Rust ideal set authoritative. Backtests never mark
+trailing unavailable or tolerate missing EMAs, so their orders are unchanged.
 
 Entry thresholds and retracements are additive distances (`base + max(0, ...)`). Positive log-range
 or wallet exposure slopes widen them independently of the base fraction. EMA Anchor Forager
