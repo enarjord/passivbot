@@ -284,8 +284,22 @@ logs, runtime windows, and immutable manifests.
    explicitly reports PnL. A normalized default of zero does not prove zero realized PnL. A matching
    position size at a later timestamp does not prove continuity across a potentially incomplete
    history window. An explicitly covered suffix can carry a raw flat opening's basis through
-   consecutive additive fills with matching exchange sizes and complete raw components. An
-   incomplete component, a size mismatch, or a reduction breaks that proof.
+   consecutive additive fills with matching exchange sizes and complete raw components.
+   A covered partial close can also keep that proof. Every raw component must be a reduction
+   with consecutive exact native sizes, and the components must sum to the event quantity. A
+   partial close does not change the average entry. When the closing execution starts exactly
+   at the proven size, the carried basis is kept if every nonzero native `closedPnl` agrees
+   with it. The implied entry is `px - closedPnl / sz` for long positions and
+   `px + closedPnl / sz` for short positions. The tolerance is the last reported
+   `closedPnl` decimal place divided by the size, plus a relative slack of 1e-9.
+   Without a carried proof, or on disagreement, the basis comes from the exchange's
+   `closedPnl`. That source requires every component to report a nonzero, positive-entry
+   value, with the implied entries agreeing. This also works when the cache starts
+   mid-position. The proof records the exact remaining native size. A later addition
+   continues only from that exact size. Missing or zero `closedPnl` without a carried
+   proof, a value contradicting the CCXT PnL, an uncovered or ambiguous cohort, an
+   incomplete or mixed component, a size mismatch, or a quantity mismatch breaks the proof.
+   A full close ends it; the next basis starts at a raw flat opening.
    If the chain is ambiguous, keep the existing order and do not choose a different
    anchor from mutable exchange position state. Hyperliquid's incremental overlap counts timestamp
    cohorts rather than individual executions and uses the earlier of that cohort anchor and the
