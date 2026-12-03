@@ -10316,6 +10316,24 @@ def test_hyperliquid_native_remainder_orders_large_reduction_chain(form):
     assert add["pprice"] == pytest.approx(0.11)
 
 
+def test_hyperliquid_native_sz_takes_precedence_over_rounded_ccxt_amount():
+    fill = _hyperliquid_position_fill
+    large = fill(
+        "large-close", 2_000, "10000000000.100001", -10_000_000_000.000002, 0.12, "200000000"
+    )[0]
+    # CCXT's float amount rounds the native execution size.
+    large["raw"][0]["data"]["info"]["sz"] = "10000000000.000001"
+    small = fill("small-close", 2_000, "0.1", -0.05, 0.12, "0.001")[0]
+    add = fill("add", 3_000, "0.05", 0.05, 0.12)[0]
+    events = [*fill("old", 1_000, 0, 5, 1), small, large, add]
+
+    _replay_hyperliquid_fills(events, 2_000)
+
+    assert [event["id"] for event in events] == ["old", "large-close", "small-close", "add"]
+    assert [large["psize"], small["psize"], add["psize"]] == [0.1, 0.05, 0.1]
+    assert add["pprice"] == pytest.approx(0.11)
+
+
 def test_hyperliquid_multi_component_close_uses_common_closed_pnl_interval():
     fill = _hyperliquid_position_fill
     # One large component implies 0.01000049 within 1e-8; four small ones imply

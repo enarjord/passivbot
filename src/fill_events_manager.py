@@ -1370,7 +1370,12 @@ def _hyperliquid_raw_position_components(
             continue
         try:
             start_position = abs(float(info.get("startPosition") or 0.0))
-            qty = abs(float(data.get("amount") or info.get("sz") or 0.0))
+            # Native sz takes precedence over CCXT's rounded amount, as in
+            # _hyperliquid_signed_fill_sizes.
+            raw_qty = info.get("sz")
+            if raw_qty in (None, ""):
+                raw_qty = data.get("amount")
+            qty = abs(float(raw_qty or 0.0))
             price = float(data.get("price") or info.get("px") or 0.0)
             explicit_pnl = False
             if "pnl" in data and data["pnl"] not in (None, ""):
@@ -1424,18 +1429,14 @@ def _hyperliquid_raw_position_components(
             # Exact native arithmetic: float cancellation in a large reduction
             # must not break the chain link to the next component's start.
             native_start = abs(_hyperliquid_native_size(info.get("startPosition") or 0))
-            native_qty = abs(
-                _hyperliquid_native_size(data.get("amount") or info.get("sz") or 0)
-            )
-            after_size = float(
-                max(Decimal(0), native_start - native_qty)
-                if reducing
-                else native_start + native_qty
-            )
+            native_qty = abs(_hyperliquid_native_size(raw_qty or 0))
         except FillEventDataError:
-            after_size = (
-                max(0.0, start_position - qty) if reducing else start_position + qty
-            )
+            continue
+        after_size = float(
+            max(Decimal(0), native_start - native_qty)
+            if reducing
+            else native_start + native_qty
+        )
         entry_price = 0.0
         if reducing and price > 0.0 and explicit_pnl:
             entry_price = (
