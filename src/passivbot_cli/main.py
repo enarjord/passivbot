@@ -331,7 +331,6 @@ FULL_INSTALL_MODULE_HINTS = {
     "plotly",
     "pymoo",
     "psutil",
-    "pyecharts",
     "requests",
 }
 
