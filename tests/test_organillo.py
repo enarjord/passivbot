@@ -593,11 +593,16 @@ class _CompletedMetricParityMismatch(AssertionError):
 
 
 def assert_completed_metric_parity(report):
-    # Expected-divergence markers accept only this mismatch, never a fixture,
-    # compilation, replay or incomplete-comparison error.
+    # Expected-divergence markers accept only a completed numerical metric
+    # mismatch, never a fixture, compilation, replay, feasibility, liquidation
+    # or incomplete-comparison error.
     assert report["status"] in {"passed", "mismatch"}, report
+    assert report["feasibility"]["passed"], report["feasibility"]
+    assert (
+        report["liquidation"]["cpu"] == report["liquidation"]["gpu"]
+    ), report["liquidation"]
     if not report["passed"]:
-        raise _CompletedMetricParityMismatch(report["metrics"], report["liquidation"])
+        raise _CompletedMetricParityMismatch(report["metrics"])
 
 
 @pytest.mark.parametrize("strategy", ["ema_anchor", "trailing_martingale"])
