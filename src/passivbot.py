@@ -222,6 +222,29 @@ class _OrchestratorPreparation:
 
 
 @dataclass(frozen=True)
+class _OrchestratorEmaSpanRequirements:
+    """EMA spans the orchestrator bundle must request for one planning cycle.
+
+    Per-symbol maps are keyed by every planned symbol. Forager spans are the
+    per-side global spans; ``required_forager_*`` hold only spans whose
+    forager score weight makes them required for ranking.
+    """
+
+    need_close_spans: dict[str, set[float]]
+    need_unstuck_close_spans: dict[str, set[float]]
+    need_m1_lr_spans: dict[str, set[float]]
+    need_h1_lr_spans: dict[str, set[float]]
+    vol_span_long: float
+    lr_span_long: float
+    vol_span_short: float
+    lr_span_short: float
+    m1_volume_spans: list[float]
+    m1_lr_spans: list[float]
+    required_forager_volume_spans: set[float]
+    required_forager_m1_lr_spans: set[float]
+
+
+@dataclass(frozen=True)
 class _TrailingResetPosition:
     state: tuple[float, float]
     update_ms: int | None
@@ -4360,7 +4383,6 @@ class Passivbot:
         *,
         pside: str,
         symbol: str,
-        strategy_kind: str,
     ) -> float:
         """Return the native-1h span only when live strategy logic consumes it."""
         requirements = strategy_warmup_requirements(
@@ -4381,52 +4403,73 @@ class Passivbot:
         else:
 
             def legacy_value(key: str) -> float:
-                try:
-                    raw = self.bp(pside, key, symbol)
-                except KeyError:
-                    return 0.0
-                return Passivbot._positive_finite_warmup_value(
-                    raw,
-                    context=f"legacy strategy {pside}.{key}",
-                    symbol=symbol,
-                )
+                return Passivbot._legacy_bp_warmup_value(self, pside, key, symbol)
 
+            # Read order and the three-key 1h fallback chain are intentional.
             h1_span = legacy_value("entry_log_range_ema_span_1h_candles")
             if h1_span <= 0.0:
                 h1_span = legacy_value("entry_volatility_ema_span_hours")
             if h1_span <= 0.0:
                 h1_span = legacy_value("log_range_ema_span_1h_candles")
-            strategy_params = {
-                "ema_span_0_minutes": legacy_value("ema_span_0_minutes"),
-                "ema_span_1_minutes": legacy_value("ema_span_1_minutes"),
-                "log_range_ema_span_minutes": legacy_value("entry_log_range_ema_span_minutes"),
-                "log_range_ema_span_1h_candles": h1_span,
-                "entry": {
-                    "threshold_log_range_1m_slope": legacy_value(
-                        "entry_log_range_1m_slope"
-                    ),
-                    "threshold_log_range_1h_slope": legacy_value(
-                        "entry_log_range_1h_slope"
-                    ),
-                },
-                "close": {
-                    "threshold_log_range_1m_slope": legacy_value(
-                        "close_log_range_1m_slope"
-                    ),
-                    "threshold_log_range_1h_slope": legacy_value(
-                        "close_log_range_1h_slope"
-                    ),
-                },
-            }
-        strategy_kind = normalize_strategy_kind(
-            get_optional_config_value(self.config, 'bot.portfolio.strategy_kind')
-        )
+            strategy_params = Passivbot._legacy_strategy_params(
+                span0=legacy_value("ema_span_0_minutes"),
+                span1=legacy_value("ema_span_1_minutes"),
+                m1_span=legacy_value("entry_log_range_ema_span_minutes"),
+                h1_span=h1_span,
+                entry_m1_weight=legacy_value("entry_log_range_1m_slope"),
+                entry_h1_weight=legacy_value("entry_log_range_1h_slope"),
+                close_m1_weight=legacy_value("close_log_range_1m_slope"),
+                close_h1_weight=legacy_value("close_log_range_1h_slope"),
+            )
         return Passivbot._required_h1_log_range_span_for_strategy(
             strategy_params,
             pside=pside,
             symbol=symbol,
-            strategy_kind=strategy_kind,
         )
+
+    def _legacy_bp_warmup_value(self, pside: str, key: str, symbol: str) -> float:
+        """Read one legacy ``bp`` strategy value; a missing key counts as disabled."""
+        try:
+            raw = self.bp(pside, key, symbol)
+        except KeyError:
+            return 0.0
+        return Passivbot._positive_finite_warmup_value(
+            raw,
+            context=f"legacy strategy {pside}.{key}",
+            symbol=symbol,
+        )
+
+    @staticmethod
+    def _legacy_strategy_params(
+        *,
+        span0: float,
+        span1: float,
+        m1_span: float,
+        h1_span: float,
+        entry_m1_weight: float,
+        entry_h1_weight: float,
+        close_m1_weight: float,
+        close_h1_weight: float,
+    ) -> dict:
+        """Shape already-read legacy ``bp`` values as a nested strategy dict.
+
+        Callers read values themselves so each keeps its own read order and
+        1h-span fallback chain.
+        """
+        return {
+            "ema_span_0_minutes": span0,
+            "ema_span_1_minutes": span1,
+            "log_range_ema_span_minutes": m1_span,
+            "log_range_ema_span_1h_candles": h1_span,
+            "entry": {
+                "threshold_log_range_1m_slope": entry_m1_weight,
+                "threshold_log_range_1h_slope": entry_h1_weight,
+            },
+            "close": {
+                "threshold_log_range_1m_slope": close_m1_weight,
+                "threshold_log_range_1h_slope": close_h1_weight,
+            },
+        }
 
     def _live_forager_warmup_value(self, pside: str, key: str, symbol: str) -> float:
         """Return grouped forager indicator spans for live candle warmup."""
@@ -15114,6 +15157,216 @@ class Passivbot:
         with budget(10.0) if callable(budget) else nullcontext():
             return await Passivbot._collect_orchestrator_ema_bundle(self, symbols, modes)
 
+    def _orchestrator_forager_score_weight(self, pside: str, key: str) -> float:
+        """Return one validated forager score weight for orchestrator EMA gating."""
+        weights = self.bot_value(pside, "forager_score_weights")
+        if not isinstance(weights, dict):
+            raise TypeError(
+                f"bot.{pside}.forager_score_weights must be a dict; "
+                f"got {type(weights).__name__}"
+            )
+        if key not in weights:
+            raise KeyError(f"missing bot.{pside}.forager_score_weights.{key}")
+        return Passivbot._positive_finite_warmup_value(
+            weights[key],
+            context=f"forager {pside}.score_weights.{key}",
+            symbol="",
+        )
+
+    def _orchestrator_ema_span_requirements(
+        self,
+        symbols: list[str],
+        modes: dict[str, dict[str, str]],
+        strategy_kind: str,
+    ) -> _OrchestratorEmaSpanRequirements:
+        """Compute the EMA spans one orchestrator bundle must request.
+
+        Synchronous helper: reads strategy, unstuck and forager configuration
+        and current positions, performs no candle I/O and does not mutate
+        ``self``. Invalid required spans raise (formatting the diagnostic label
+        may consult the symbol-map cache via ``_log_symbol``).
+        """
+        need_close_spans: dict[str, set[float]] = {s: set() for s in symbols}
+        need_unstuck_close_spans: dict[str, set[float]] = {s: set() for s in symbols}
+        need_m1_lr_spans: dict[str, set[float]] = {s: set() for s in symbols}
+        need_h1_lr_spans: dict[str, set[float]] = {s: set() for s in symbols}
+
+        def _legacy_bp_warmup_value(pside: str, key: str, symbol: str) -> float:
+            return Passivbot._legacy_bp_warmup_value(self, pside, key, symbol)
+
+        for pside in ["long", "short"]:
+            for symbol in symbols:
+                strategy_getter = getattr(self, "_strategy_params_to_rust_dict", None)
+                if callable(strategy_getter):
+                    strategy_params = strategy_getter(pside, symbol)
+                    price_ema_params = (
+                        strategy_params["entry"]
+                        if strategy_kind == "trailing_martingale"
+                        else strategy_params
+                    )
+                    span0 = Passivbot._positive_finite_warmup_value(
+                        price_ema_params["ema_span_0_minutes"],
+                        context=f"strategy {pside}.ema_span_0_minutes",
+                        symbol=symbol,
+                    )
+                    span1 = Passivbot._positive_finite_warmup_value(
+                        price_ema_params["ema_span_1_minutes"],
+                        context=f"strategy {pside}.ema_span_1_minutes",
+                        symbol=symbol,
+                    )
+                else:
+                    span0 = _legacy_bp_warmup_value(pside, "ema_span_0_minutes", symbol)
+                    span1 = _legacy_bp_warmup_value(pside, "ema_span_1_minutes", symbol)
+                    m1_span = _legacy_bp_warmup_value(
+                        pside, "entry_log_range_ema_span_minutes", symbol
+                    )
+                    h1_span_legacy = _legacy_bp_warmup_value(
+                        pside, "entry_log_range_ema_span_1h_candles", symbol
+                    )
+                    if h1_span_legacy <= 0.0:
+                        h1_span_legacy = _legacy_bp_warmup_value(
+                            pside, "entry_volatility_ema_span_hours", symbol
+                        )
+                    m1_weight = _legacy_bp_warmup_value(
+                        pside, "entry_log_range_1m_slope", symbol
+                    )
+                    h1_weight = _legacy_bp_warmup_value(
+                        pside, "entry_log_range_1h_slope", symbol
+                    )
+                    close_m1_weight = _legacy_bp_warmup_value(
+                        pside, "close_log_range_1m_slope", symbol
+                    )
+                    close_h1_weight = _legacy_bp_warmup_value(
+                        pside, "close_log_range_1h_slope", symbol
+                    )
+                    strategy_params = Passivbot._legacy_strategy_params(
+                        span0=span0,
+                        span1=span1,
+                        m1_span=m1_span,
+                        h1_span=h1_span_legacy,
+                        entry_m1_weight=m1_weight,
+                        entry_h1_weight=h1_weight,
+                        close_m1_weight=close_m1_weight,
+                        close_h1_weight=close_h1_weight,
+                    )
+                span2 = (
+                    float((span0 * span1) ** 0.5)
+                    if span0 > 0.0 and span1 > 0.0
+                    else 0.0
+                )
+                for sp in (span0, span1, span2):
+                    if sp > 0.0 and math.isfinite(sp):
+                        need_close_spans[symbol].add(sp)
+                if Passivbot._unstuck_ema_required(
+                    self, pside, symbol, modes.get(pside, {}).get(symbol)
+                ):
+                    unstuck_spans = [
+                        float(self.bp(pside, f"unstuck_ema_span_{i}_minutes", symbol))
+                        for i in (0, 1)
+                    ]
+                    if any(
+                        not math.isfinite(span) or span <= 0.0 for span in unstuck_spans
+                    ):
+                        raise ValueError(
+                            f"invalid unstuck EMA spans for {symbol} {pside}: {unstuck_spans}"
+                        )
+                    need_unstuck_close_spans[symbol].update(
+                        (*unstuck_spans, (unstuck_spans[0] * unstuck_spans[1]) ** 0.5)
+                    )
+                requirements = strategy_warmup_requirements(
+                    strategy_params,
+                    pside=pside,
+                    symbol=symbol,
+                    error_label="live warmup",
+                )
+                m1_lr_span = Passivbot._required_log_range_span(
+                    strategy_params, requirements.max_m1_log_range_span_minutes, "1m", pside, symbol,
+                )
+                if m1_lr_span > 0.0:
+                    need_m1_lr_spans[symbol].add(m1_lr_span)
+                h1_span = Passivbot._required_h1_log_range_span_for_strategy(
+                    strategy_params,
+                    pside=pside,
+                    symbol=symbol,
+                )
+                if h1_span > 0.0 and math.isfinite(h1_span):
+                    need_h1_lr_spans[symbol].add(h1_span)
+
+        # Forager metrics use global spans (per side); include them for all symbols.
+        vol_span_long = float(
+            Passivbot._live_forager_warmup_value(
+                self, "long", "forager_volume_ema_span_minutes", ""
+            )
+            or 0.0
+        )
+        lr_span_long = float(
+            Passivbot._live_forager_warmup_value(
+                self, "long", "forager_log_range_ema_span_minutes", ""
+            )
+            or 0.0
+        )
+        vol_span_short = float(
+            Passivbot._live_forager_warmup_value(
+                self, "short", "forager_volume_ema_span_minutes", ""
+            )
+            or 0.0
+        )
+        lr_span_short = float(
+            Passivbot._live_forager_warmup_value(
+                self, "short", "forager_log_range_ema_span_minutes", ""
+            )
+            or 0.0
+        )
+        m1_volume_spans = sorted(
+            {s for s in (vol_span_long, vol_span_short) if s > 0.0 and math.isfinite(s)}
+        )
+        m1_lr_spans = sorted(
+            {s for s in (lr_span_long, lr_span_short) if s > 0.0 and math.isfinite(s)}
+        )
+        is_forager_mode = getattr(
+            self, "is_forager_mode", lambda *args, **kwargs: False
+        )
+
+        def _forager_score_weight(pside: str, key: str) -> float:
+            return Passivbot._orchestrator_forager_score_weight(self, pside, key)
+
+        required_forager_volume_spans: set[float] = set()
+        required_forager_m1_lr_spans: set[float] = set()
+        if bool(is_forager_mode("long")):
+            if vol_span_long > 0.0 and (
+                _forager_score_weight("long", "volume") != 0.0
+            ):
+                required_forager_volume_spans.add(vol_span_long)
+            if (
+                lr_span_long > 0.0
+                and _forager_score_weight("long", "log_range") != 0.0
+            ):
+                required_forager_m1_lr_spans.add(lr_span_long)
+        if bool(is_forager_mode("short")):
+            if vol_span_short > 0.0 and (
+                _forager_score_weight("short", "volume") != 0.0
+            ):
+                required_forager_volume_spans.add(vol_span_short)
+            if (
+                lr_span_short > 0.0
+                and _forager_score_weight("short", "log_range") != 0.0
+            ):
+                required_forager_m1_lr_spans.add(lr_span_short)
+        return _OrchestratorEmaSpanRequirements(
+            need_close_spans=need_close_spans,
+            need_unstuck_close_spans=need_unstuck_close_spans,
+            need_m1_lr_spans=need_m1_lr_spans,
+            need_h1_lr_spans=need_h1_lr_spans,
+            vol_span_long=vol_span_long,
+            lr_span_long=lr_span_long,
+            vol_span_short=vol_span_short,
+            lr_span_short=lr_span_short,
+            m1_volume_spans=m1_volume_spans,
+            m1_lr_spans=m1_lr_spans,
+            required_forager_volume_spans=required_forager_volume_spans,
+            required_forager_m1_lr_spans=required_forager_m1_lr_spans,
+        )
+
     async def _collect_orchestrator_ema_bundle(
         self, symbols: list[str], modes: dict[str, dict[str, str]]
     ):
@@ -15188,201 +15441,27 @@ class Passivbot:
         )
         ema_timings = EmaBundleTimings()
         Passivbot._emit_ema_bundle_started_event(self, symbols=symbols, modes=modes)
-        need_close_spans: dict[str, set[float]] = {s: set() for s in symbols}
-        need_unstuck_close_spans: dict[str, set[float]] = {s: set() for s in symbols}
-        need_m1_lr_spans: dict[str, set[float]] = {s: set() for s in symbols}
-        need_h1_lr_spans: dict[str, set[float]] = {s: set() for s in symbols}
-
         strategy_kind = normalize_strategy_kind(
             get_optional_config_value(self.config, 'bot.portfolio.strategy_kind')
         )
-
-        def _legacy_bp_warmup_value(pside: str, key: str, symbol: str) -> float:
-            try:
-                raw = self.bp(pside, key, symbol)
-            except KeyError:
-                return 0.0
-            return Passivbot._positive_finite_warmup_value(
-                raw,
-                context=f"legacy strategy {pside}.{key}",
-                symbol=symbol,
-            )
-
-        for pside in ["long", "short"]:
-            for symbol in symbols:
-                strategy_getter = getattr(self, "_strategy_params_to_rust_dict", None)
-                if callable(strategy_getter):
-                    strategy_params = strategy_getter(pside, symbol)
-                    price_ema_params = (
-                        strategy_params["entry"]
-                        if strategy_kind == "trailing_martingale"
-                        else strategy_params
-                    )
-                    span0 = Passivbot._positive_finite_warmup_value(
-                        price_ema_params["ema_span_0_minutes"],
-                        context=f"strategy {pside}.ema_span_0_minutes",
-                        symbol=symbol,
-                    )
-                    span1 = Passivbot._positive_finite_warmup_value(
-                        price_ema_params["ema_span_1_minutes"],
-                        context=f"strategy {pside}.ema_span_1_minutes",
-                        symbol=symbol,
-                    )
-                else:
-                    span0 = _legacy_bp_warmup_value(pside, "ema_span_0_minutes", symbol)
-                    span1 = _legacy_bp_warmup_value(pside, "ema_span_1_minutes", symbol)
-                    m1_span = _legacy_bp_warmup_value(
-                        pside, "entry_log_range_ema_span_minutes", symbol
-                    )
-                    h1_span_legacy = _legacy_bp_warmup_value(
-                        pside, "entry_log_range_ema_span_1h_candles", symbol
-                    )
-                    if h1_span_legacy <= 0.0:
-                        h1_span_legacy = _legacy_bp_warmup_value(
-                            pside, "entry_volatility_ema_span_hours", symbol
-                        )
-                    m1_weight = _legacy_bp_warmup_value(
-                        pside, "entry_log_range_1m_slope", symbol
-                    )
-                    h1_weight = _legacy_bp_warmup_value(
-                        pside, "entry_log_range_1h_slope", symbol
-                    )
-                    close_m1_weight = _legacy_bp_warmup_value(
-                        pside, "close_log_range_1m_slope", symbol
-                    )
-                    close_h1_weight = _legacy_bp_warmup_value(
-                        pside, "close_log_range_1h_slope", symbol
-                    )
-                    strategy_params = {
-                        "ema_span_0_minutes": span0,
-                        "ema_span_1_minutes": span1,
-                        "log_range_ema_span_minutes": m1_span,
-                        "log_range_ema_span_1h_candles": h1_span_legacy,
-                        "entry": {
-                            "threshold_log_range_1m_slope": m1_weight,
-                            "threshold_log_range_1h_slope": h1_weight,
-                        },
-                        "close": {
-                            "threshold_log_range_1m_slope": close_m1_weight,
-                            "threshold_log_range_1h_slope": close_h1_weight,
-                        },
-                    }
-                span2 = (
-                    float((span0 * span1) ** 0.5)
-                    if span0 > 0.0 and span1 > 0.0
-                    else 0.0
-                )
-                for sp in (span0, span1, span2):
-                    if sp > 0.0 and math.isfinite(sp):
-                        need_close_spans[symbol].add(sp)
-                if Passivbot._unstuck_ema_required(
-                    self, pside, symbol, modes.get(pside, {}).get(symbol)
-                ):
-                    unstuck_spans = [
-                        float(self.bp(pside, f"unstuck_ema_span_{i}_minutes", symbol))
-                        for i in (0, 1)
-                    ]
-                    if any(
-                        not math.isfinite(span) or span <= 0.0 for span in unstuck_spans
-                    ):
-                        raise ValueError(
-                            f"invalid unstuck EMA spans for {symbol} {pside}: {unstuck_spans}"
-                        )
-                    need_unstuck_close_spans[symbol].update(
-                        (*unstuck_spans, (unstuck_spans[0] * unstuck_spans[1]) ** 0.5)
-                    )
-                requirements = strategy_warmup_requirements(
-                    strategy_params,
-                    pside=pside,
-                    symbol=symbol,
-                    error_label="live warmup",
-                )
-                m1_lr_span = Passivbot._required_log_range_span(
-                    strategy_params, requirements.max_m1_log_range_span_minutes, "1m", pside, symbol,
-                )
-                if m1_lr_span > 0.0:
-                    need_m1_lr_spans[symbol].add(m1_lr_span)
-                h1_span = Passivbot._required_h1_log_range_span_for_strategy(
-                    strategy_params,
-                    pside=pside,
-                    symbol=symbol,
-                    strategy_kind=strategy_kind,
-                )
-                if h1_span > 0.0 and math.isfinite(h1_span):
-                    need_h1_lr_spans[symbol].add(h1_span)
-
-        # Forager metrics use global spans (per side); include them for all symbols.
-        vol_span_long = float(
-            Passivbot._live_forager_warmup_value(
-                self, "long", "forager_volume_ema_span_minutes", ""
-            )
-            or 0.0
+        span_requirements = Passivbot._orchestrator_ema_span_requirements(
+            self, symbols, modes, strategy_kind
         )
-        lr_span_long = float(
-            Passivbot._live_forager_warmup_value(
-                self, "long", "forager_log_range_ema_span_minutes", ""
-            )
-            or 0.0
-        )
-        vol_span_short = float(
-            Passivbot._live_forager_warmup_value(
-                self, "short", "forager_volume_ema_span_minutes", ""
-            )
-            or 0.0
-        )
-        lr_span_short = float(
-            Passivbot._live_forager_warmup_value(
-                self, "short", "forager_log_range_ema_span_minutes", ""
-            )
-            or 0.0
-        )
-        m1_volume_spans = sorted(
-            {s for s in (vol_span_long, vol_span_short) if s > 0.0 and math.isfinite(s)}
-        )
-        m1_lr_spans = sorted(
-            {s for s in (lr_span_long, lr_span_short) if s > 0.0 and math.isfinite(s)}
-        )
+        need_close_spans = span_requirements.need_close_spans
+        need_unstuck_close_spans = span_requirements.need_unstuck_close_spans
+        need_m1_lr_spans = span_requirements.need_m1_lr_spans
+        need_h1_lr_spans = span_requirements.need_h1_lr_spans
+        vol_span_long = span_requirements.vol_span_long
+        lr_span_long = span_requirements.lr_span_long
+        vol_span_short = span_requirements.vol_span_short
+        lr_span_short = span_requirements.lr_span_short
+        m1_volume_spans = span_requirements.m1_volume_spans
+        m1_lr_spans = span_requirements.m1_lr_spans
+        required_forager_volume_spans = span_requirements.required_forager_volume_spans
+        required_forager_m1_lr_spans = span_requirements.required_forager_m1_lr_spans
         is_forager_mode = getattr(
             self, "is_forager_mode", lambda *args, **kwargs: False
         )
-
-        def _forager_score_weight(pside: str, key: str) -> float:
-            weights = self.bot_value(pside, "forager_score_weights")
-            if not isinstance(weights, dict):
-                raise TypeError(
-                    f"bot.{pside}.forager_score_weights must be a dict; "
-                    f"got {type(weights).__name__}"
-                )
-            if key not in weights:
-                raise KeyError(f"missing bot.{pside}.forager_score_weights.{key}")
-            return Passivbot._positive_finite_warmup_value(
-                weights[key],
-                context=f"forager {pside}.score_weights.{key}",
-                symbol="",
-            )
-
-        required_forager_volume_spans: set[float] = set()
-        required_forager_m1_lr_spans: set[float] = set()
-        if bool(is_forager_mode("long")):
-            if vol_span_long > 0.0 and (
-                _forager_score_weight("long", "volume") != 0.0
-            ):
-                required_forager_volume_spans.add(vol_span_long)
-            if (
-                lr_span_long > 0.0
-                and _forager_score_weight("long", "log_range") != 0.0
-            ):
-                required_forager_m1_lr_spans.add(lr_span_long)
-        if bool(is_forager_mode("short")):
-            if vol_span_short > 0.0 and (
-                _forager_score_weight("short", "volume") != 0.0
-            ):
-                required_forager_volume_spans.add(vol_span_short)
-            if (
-                lr_span_short > 0.0
-                and _forager_score_weight("short", "log_range") != 0.0
-            ):
-                required_forager_m1_lr_spans.add(lr_span_short)
         if not hasattr(self, "_orchestrator_prev_close_ema"):
             self._orchestrator_prev_close_ema = {}
         if not hasattr(self, "_orchestrator_close_ema_fallback_counts"):
@@ -17440,11 +17519,13 @@ class Passivbot:
             if not bool(is_forager_mode(pside)):
                 continue
             volume_required = volume_span > 0.0 and (
-                _forager_score_weight(pside, "volume") != 0.0
+                Passivbot._orchestrator_forager_score_weight(self, pside, "volume")
+                != 0.0
             )
             log_range_required = (
                 log_range_span > 0.0
-                and _forager_score_weight(pside, "log_range") != 0.0
+                and Passivbot._orchestrator_forager_score_weight(self, pside, "log_range")
+                != 0.0
             )
             for symbol in symbols:
                 if (
