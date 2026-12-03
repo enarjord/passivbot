@@ -298,7 +298,8 @@ A held side's close branch has a three-way live outcome, reported per side in th
   close retracement term removed: long `max(ask, round_up(pprice * (1 + thr)))`, short
   `min(bid, round_dn(pprice * (1 - thr)))`, with `pprice` the exchange position price. It is
   emitted as `close_grid` and flagged `degraded_threshold_only` only when the effective threshold
-  is strictly positive at the current held exposure. Only the next close is staged.
+  is strictly positive at the current held exposure. Only the next close is staged. An independent WEL
+  reduction may coexist with that passive close. Both consume the same position quantity budget.
 - `close_unavailable`: the threshold is not strictly positive, or a required close input (a
   trailing bundle with no safe fallback, or a required close or threshold EMA) is explicitly
   unavailable. Rust emits no strategy close and suppresses entries on that side only

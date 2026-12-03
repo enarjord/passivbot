@@ -726,11 +726,9 @@ def test_live_missing_close_trailing_still_emits_wel_reducer():
     assert any(
         order["order_type"] == "close_auto_reduce_wel_long" for order in out["orders"]
     )
-    assert not any(
-        order["pside"] == "long"
-        and order["order_type"] in {"close_grid_long", "close_trailing_long"}
-        for order in out["orders"]
-    )
+    grid, = [o for o in out["orders"] if o["order_type"] == "close_grid_long"]
+    assert grid["price"] == 101.0 and grid["execution_type"] == "limit"
+    assert not any(o["order_type"] == "close_trailing_long" for o in out["orders"])
 
 
 def test_trailing_unavailable_is_inert_when_strategy_does_not_consume_it():

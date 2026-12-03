@@ -3502,39 +3502,33 @@ mod core {
         }
         // Stage only the next close. Later exposure-dependent thresholds must
         // be evaluated against the actual remaining exchange position.
-        let next = match pside {
-            PositionSide::Long => crate::closes::calc_next_close_long,
-            PositionSide::Short => crate::closes::calc_next_close_short,
+        let grid_close = match pside {
+            PositionSide::Long => crate::closes::calc_grid_close_long,
+            PositionSide::Short => crate::closes::calc_grid_close_short,
         };
-        let mut order = next(
+        let mut order = grid_close(
             &symbol.exchange,
             &state,
             &side.bot_params,
             &runtime_context,
             &close,
             &side.position,
-            &side.trailing,
         );
         let mut closes = Vec::new();
         if order.qty != 0.0 {
-            let passive_only = matches!(
-                order.order_type, OrderType::CloseGridLong | OrderType::CloseGridShort
-            );
-            if passive_only {
-                order.price = match pside {
-                    PositionSide::Long => order.price.max(tolerant_round_up_preserve_step(
-                        symbol.order_book.ask, symbol.exchange.price_step,
-                    )),
-                    PositionSide::Short => order.price.min(tolerant_round_dn_preserve_step(
-                        symbol.order_book.bid, symbol.exchange.price_step,
-                    )),
-                };
-                if !order.price.is_finite() || order.price <= 0.0 {
-                    return Ok(None);
-                }
+            order.price = match pside {
+                PositionSide::Long => order.price.max(tolerant_round_up_preserve_step(
+                    symbol.order_book.ask, symbol.exchange.price_step,
+                )),
+                PositionSide::Short => order.price.min(tolerant_round_dn_preserve_step(
+                    symbol.order_book.bid, symbol.exchange.price_step,
+                )),
+            };
+            if !order.price.is_finite() || order.price <= 0.0 {
+                return Ok(None);
             }
             closes.push(IdealOrder {
-                passive_only,
+                passive_only: true,
                 symbol_idx: symbol.symbol_idx,
                 pside,
                 qty: order.qty,
@@ -3555,10 +3549,9 @@ mod core {
     }
 
     impl CloseBranchOutcome {
-        /// The ordinary close intent is absent, so the independent WEL reducer
-        /// must be appended separately.
-        fn close_inputs_unavailable(self) -> bool {
-            matches!(self, Self::Deferred | Self::Unavailable)
+        /// Only normal strategy generation checks WEL while calculating its close.
+        fn needs_independent_wel(self) -> bool {
+            matches!(self, Self::DegradedThresholdOnly | Self::Deferred | Self::Unavailable)
         }
     }
 
@@ -3701,7 +3694,7 @@ mod core {
         if unavailable {
             entries.clear();
         }
-        if outcome.close_inputs_unavailable() {
+        if outcome.needs_independent_wel() {
             if let Some(order) =
                 calc_independent_wel_ideal_order(input, symbol, pside, runtime_budget)
             {
@@ -10864,6 +10857,24 @@ mod core {
                     scope: StrategyInputScope::StrategyOrders,
                 }
             ));
+        }
+
+        #[test]
+        fn underwater_wel_reduction_is_separate_from_degraded_take_profit() {
+            let mut symbol = degraded_close_symbol(0, |_| {});
+            symbol.long.trailing_available = false;
+            symbol.long.position.size = 6.0;
+            symbol.long.bot_params.wallet_exposure_limit_ratio = 0.4;
+            symbol.long.bot_params.risk_wel_enforcer_threshold_ratio = 1.0;
+            symbol.order_book = OrderBook { bid: 94.0, ask: 95.0 };
+            let output = super::compute_ideal_orders(&degraded_close_input(vec![symbol])).unwrap();
+            let (closes, _) = side_orders(&output, 0, PositionSide::Long);
+            assert!(close_row(&output, 0, PositionSide::Long).degraded_threshold_only);
+            assert!(closes.iter().any(|o| o.order_type == OrderType::CloseGridLong
+                && o.price == 102.0 && o.execution_type == ExecutionType::Limit), "{closes:?}");
+            assert!(closes.iter().any(|o| o.order_type == OrderType::CloseAutoReduceWelLong
+                && o.price < 100.0), "{closes:?}");
+            assert!(closes.iter().map(|o| o.qty.abs()).sum::<f64>() <= 6.0);
         }
 
         #[test]

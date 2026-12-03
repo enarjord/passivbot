@@ -105,6 +105,16 @@ The event goes to structured and monitor sinks. It carries no prices, quantities
 order IDs. Tracking and publication are best effort and leave order admission, account
 confirmation, reconciliation, and retry scheduling unchanged.
 
+## Close Availability
+
+- `strategy.close_availability` records a held side entering, changing or leaving degraded close
+  handling, including the native branch status, threshold fallback and entry-suppression flags.
+  `rust_orchestrator.returned` includes the close-availability row count and up to 12 rows per plan.
+- `order.resting_close_preserved` reports a changed preservation decision per symbol and side.
+  It includes held quantity, total remaining quantity, order count and up to 12 resting orders
+  with exchange ID, remaining quantity and limit price. Both transitions and preservation decisions
+  project to operator console and text logs.
+
 ## Order-Replacement Churn
 
 The account-wide replacement-churn policy emits structured, monitor-only summaries:

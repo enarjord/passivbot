@@ -1542,3 +1542,36 @@ def test_unconfirmed_close_cannot_satisfy_an_independent_reducer():
     )
     assert cancel == [actual]
     assert create == [reducer]
+
+
+def test_partial_generic_close_preserves_remainder_and_emits_structured_observations():
+    from live.event_bus import EventTypes, LiveEvent, format_console_event
+
+    symbol = "BTC/USDT:USDT"
+    order = dict(id="partial-1", symbol=symbol, position_side="long", side="sell",
+                 price=103.0, reduceOnly=True, qty=1.0, amount=1.0, filled=0.4, remaining=0.6)
+    bot = _SnapshotBot([order])
+    bot._order_churn_gate_enabled_for_connector = False
+    bot.positions = {symbol: {"long": {"size": 0.6}}}
+    events = []
+    bot._emit_live_event = lambda kind, **kwargs: events.append(LiveEvent(kind, **kwargs))
+    row = dict(symbol_idx=0, pside="long", status="close_unavailable",
+               degraded_threshold_only=False, entries_suppressed=True)
+    for _ in range(2):
+        reconciler.observe_close_availability(bot, {"diagnostics": {"close_availability": [row]}}, {0: symbol})
+        actual = reconciler.snapshot_actual_orders(bot, close_unavailable={symbol: {"long"}})[symbol]
+        assert actual[0]["qty"] == 0.6
+        assert reconciler.reconcile_symbol_orders(
+            bot, symbol, actual, [], ("price", "qty"), apply_mode_filters=False,
+            close_unavailable_psides={"long"},
+        ) == ([], [])
+    transition, preservation = events
+    assert (transition.event_type, transition.symbol, transition.pside) == (EventTypes.CLOSE_AVAILABILITY, symbol, "long")
+    assert transition.data == {"status": "close_unavailable", "entries_suppressed": True, "degraded_threshold_only": False}
+    assert preservation.event_type == EventTypes.RESTING_CLOSE_PRESERVED
+    assert preservation.data == {
+        "order_count": 1, "position_qty": 0.6, "remaining_qty": 0.6,
+        "orders": [{"id": "partial-1", "qty": 0.6, "price": 103.0}],
+    }
+    assert "suppressing entries" in format_console_event(transition)
+    assert "preserving 1 resting" in format_console_event(preservation)

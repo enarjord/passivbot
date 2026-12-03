@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from decimal import Decimal
 from typing import Iterable, Optional
 
+from live import event_emitters
 from live.diagnostic_safety import bounded_exception_type
 from live.fresh_entry_eligibility import FreshEntryEligibilityTrace
 from live.freshness import ACCOUNT_SURFACES
@@ -2003,38 +2004,24 @@ def observe_close_availability(
 ) -> frozenset[tuple[str, str]]:
     """Record this plan's close-unavailable pairs and log availability transitions."""
     rows = out["diagnostics"].get("close_availability", [])
-    degraded = frozenset(
-        (idx_to_symbol[row["symbol_idx"]], row["pside"])
-        for row in rows
-        if row["degraded_threshold_only"]
-    )
     unavailable = close_unavailable_pairs_from_rust_output(out, idx_to_symbol)
-    previous = getattr(bot, "_close_availability_log_state", None) or (
-        frozenset(),
-        frozenset(),
-    )
-    log_symbol = _pb_attr("Passivbot")._log_symbol
-    for symbol, pside in sorted(degraded - previous[0]):
-        logging.warning(
-            "[risk] %s %s trailing extrema unavailable; using degraded threshold-only "
-            "passive close at the configured profit threshold",
-            log_symbol(symbol),
-            pside,
+    previous = getattr(bot, "_close_availability_log_state", {})
+    current = {
+        (idx_to_symbol[row["symbol_idx"]], row["pside"]): (
+            row["status"], row["degraded_threshold_only"], row["entries_suppressed"]
         )
-    for symbol, pside in sorted(unavailable - previous[1]):
-        logging.warning(
-            "[risk] %s %s close branch unavailable; suppressing entries and preserving "
-            "valid resting reduce-only closes",
-            log_symbol(symbol),
-            pside,
-        )
-    for symbol, pside in sorted((previous[0] | previous[1]) - (degraded | unavailable)):
-        logging.info(
-            "[risk] %s %s close branch restored to normal evaluation",
-            log_symbol(symbol),
-            pside,
-        )
-    bot._close_availability_log_state = (degraded, unavailable)
+        for row in rows
+    }
+    affected = {pair: state for pair, state in current.items() if state[1] or pair in unavailable}
+    for pair in sorted(affected.keys() | previous.keys()):
+        state = current.get(pair, ("not_requested", False, False))
+        if previous.get(pair) != state:
+            event_emitters.emit_close_availability(bot, *pair, *state)
+    bot._close_availability_log_state = affected
+    remembered = getattr(bot, "_close_unavailable_preserved_log", {})
+    bot._close_unavailable_preserved_log = {
+        pair: value for pair, value in remembered.items() if pair in unavailable
+    }
     if _plan_close_unavailable.get() is not None:
         _plan_close_unavailable.set(unavailable)
     return unavailable
@@ -3713,23 +3700,6 @@ def snapshot_actual_orders(
                 ]
                 if missing:
                     raise ValueError(f"missing required fields {','.join(missing)}")
-                if connector_enabled:
-                    remaining_qty = extract_order_remaining_qty(order)
-                else:
-                    remaining_qty = abs(float(order["qty"])) if "qty" in order else None
-                if remaining_qty is None or remaining_qty <= 0.0:
-                    raise ValueError(
-                        "missing or contradictory authoritative remaining quantity"
-                    )
-                qty = float(remaining_qty)
-                price = float(order["price"])
-                if (
-                    not math.isfinite(qty)
-                    or not math.isfinite(price)
-                    or qty <= 0.0
-                    or price <= 0.0
-                ):
-                    raise ValueError("non-positive or non-finite qty or price")
                 raw_symbol = order["symbol"]
                 raw_side = order["side"]
                 raw_position_side = order["position_side"]
@@ -3765,6 +3735,23 @@ def snapshot_actual_orders(
                 if preserve_candidate and not connector_enabled:
                     resolver = getattr(bot, "_canonical_open_order_reduce_only", extract_order_reduce_only)
                     reduce_only = resolver(order) is True and order_symbol == symbol
+                if connector_enabled or (preserve_candidate and reduce_only):
+                    remaining_qty = extract_order_remaining_qty(order)
+                else:
+                    remaining_qty = abs(float(order["qty"])) if "qty" in order else None
+                if remaining_qty is None or remaining_qty <= 0.0:
+                    raise ValueError(
+                        "missing or contradictory authoritative remaining quantity"
+                    )
+                qty = float(remaining_qty)
+                price = float(order["price"])
+                if (
+                    not math.isfinite(qty)
+                    or not math.isfinite(price)
+                    or qty <= 0.0
+                    or price <= 0.0
+                ):
+                    raise ValueError("non-positive or non-finite qty or price")
                 raw_execution_type = str(
                     order.get("type") or order.get("execution_type") or ""
                 ).lower()
@@ -3954,24 +3941,18 @@ def preserve_close_unavailable_resting_closes(
                 budget -= qty
         if kept:
             log_key = (symbol, pside)
-            log_value = tuple(
+            log_value = (abs(size), tuple(
                 (order.get("id"), float(order["qty"]), float(order["price"])) for order in kept
-            )
+            ))
             log_state = getattr(bot, "_close_unavailable_preserved_log", None)
             if not isinstance(log_state, dict):
                 log_state = {}
                 bot._close_unavailable_preserved_log = log_state
             if log_state.get(log_key) != log_value:
                 log_state[log_key] = log_value
-                logging.warning(
-                    "[order] %s %s close branch unavailable; preserving %d resting "
-                    "reduce-only close(s) totaling %s of position %s",
-                    _pb_attr("Passivbot")._log_symbol(symbol),
-                    pside,
-                    len(kept),
-                    sum(float(order["qty"]) for order in kept),
-                    abs(size),
-                )
+                event_emitters.emit_resting_close_preserved(bot, symbol, pside, kept, abs(size))
+        else:
+            getattr(bot, "_close_unavailable_preserved_log", {}).pop((symbol, pside), None)
     if not preserved:
         return to_cancel
     return [order for order in to_cancel if id(order) not in preserved]
