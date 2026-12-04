@@ -15754,7 +15754,7 @@ class Passivbot:
                     span=span,
                     max_age_ms=m1_max_age_by_symbol.get(symbol, 60_000),
                     allow_remote_fetch=symbol not in cache_only_symbols,
-                    allow_provisional_internal_gaps=(symbol not in cache_only_symbols),
+                    allow_provisional_internal_gaps=True,
                 )
             )
 
@@ -15765,7 +15765,7 @@ class Passivbot:
                     span=span,
                     max_age_ms=m1_max_age_by_symbol.get(symbol, 60_000),
                     allow_remote_fetch=symbol not in cache_only_symbols,
-                    allow_provisional_internal_gaps=(symbol not in cache_only_symbols),
+                    allow_provisional_internal_gaps=True,
                 )
             )
 
@@ -15800,7 +15800,7 @@ class Passivbot:
                     span=span,
                     max_age_ms=m1_max_age_by_symbol.get(symbol, 60_000),
                     allow_remote_fetch=symbol not in cache_only_symbols,
-                    allow_provisional_internal_gaps=(symbol not in cache_only_symbols),
+                    allow_provisional_internal_gaps=True,
                 )
             )
 
@@ -15850,7 +15850,7 @@ class Passivbot:
                 symbol,
                 {metric_key: [float(span) for span in spans]},
                 **call_kwargs,
-                allow_provisional_internal_gaps=(symbol not in cache_only_symbols),
+                allow_provisional_internal_gaps=True,
             )
             return {
                 float(span): float(value)

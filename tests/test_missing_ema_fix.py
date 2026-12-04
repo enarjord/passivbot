@@ -2709,7 +2709,7 @@ async def test_forager_reuses_only_complete_cache_only_log_range_batch(
     result = await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, [symbol], bot.PB_modes)
 
     assert lr_requests == [
-        (window, "1m", remote_enabled, remote_enabled)
+        (window, "1m", remote_enabled, True)
         for window in expected_lr_windows
     ]
     expected_ranking = {10.0: source_lr[10.0], short_ranking_span: source_lr[short_ranking_span]}
@@ -2723,7 +2723,7 @@ async def test_forager_reuses_only_complete_cache_only_log_range_batch(
         assert not bot.cached_metric_calls
     if case == "batch_failure":
         expected_ranking = {10.0: 0.0015, 20.0: 0.0015}
-        assert bot.lr_provisional_flags == [("1m", None)] * 2 + [("1m", False)] * 2
+        assert bot.lr_provisional_flags == [("1m", None)] * 2 + [("1m", True)] * 2
     else:
         assert not bot.lr_provisional_flags
     assert bot._orchestrator_forager_m1_log_range_emas[symbol] == expected_ranking
@@ -2737,7 +2737,7 @@ async def test_forager_reuses_only_complete_cache_only_log_range_batch(
         source_lr[20.0] = 0.004
         lr_requests.clear()
         result = await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, [symbol], bot.PB_modes)
-        assert lr_requests == [((10.0, 20.0), "1m", False, False)]
+        assert lr_requests == [((10.0, 20.0), "1m", False, True)]
         assert result[2][symbol] == {10.0: 0.001, 20.0: 0.004}
         assert bot._orchestrator_forager_m1_log_range_emas[symbol] == result[2][symbol]
 

@@ -390,11 +390,15 @@ this acquisition optimization does not relax full-coverage EMA readiness or fabr
     A failed retry of a persistent recent gap retains the persistent retry
     cadence, and all retry metadata uses the manager's active live/replay clock.
     Missing rows remain unavailable to ordinary candle consumers until an authoritative row
-    arrives. Live strategy EMA reads may provisionally bridge a later-bracketed internal gap with
-    non-persistent flat zero-volume rows only when the gap is no wider than
-    `live.candles.max_active_candle_tail_gap_minutes`; current remote-enabled forager ranking reads use the
-    same bounded internal-gap rule, while cache-only forager ranking carry-forward remains
-    unavailable across an unresolved internal gap.
+    arrives. Live 1m EMA reads (both remote-enabled and cache-only, including cached forager
+    carry-forward) tolerate later-bracketed unverified internal gaps when every individual gap is
+    no wider than `live.candles.max_active_candle_tail_gap_minutes` and total unverified internal
+    missing minutes stay within 5% of the required span window (minimum 1 minute when span >= 3).
+    Close EMAs retain flat carry-forward continuity across those bounded gaps, while `volume`,
+    `qv`, `log_range`, and `forager_log_range` EMAs skip unverified internal gap rows instead of
+    injecting synthetic zeros (verified `no_trades` gaps retain authoritative zero volume and zero
+    log-range). Windows exceeding the per-gap cap, the 5% total missing cap, or tail staleness
+    fail closed (`NaN`).
     Complete rows in the supplied EMA window remain
     authoritative even if stale known-gap metadata still names their timestamps. Recording or
     extending a 1m gap invalidates cached 1m EMA and open-tail projection values. An overlap refresh
@@ -731,9 +735,15 @@ risk-history/refold contracts or the existing exposure RMS model.
 ## Failure Semantics And Risks
 
 1. Cache path mismatch by exchange naming.
-2. REST candles require a timestamp aligned to the requested timeframe, explicit volume,
-   valid OHLC bounds and finite storage values. Rejected buckets cannot prove a KuCoin no-trade
-   interval and can invalidate earlier sparse proof.
+2. REST and WebSocket candles require a timestamp aligned to the requested timeframe, explicit
+   non-negative volume, finite positive OHLC values, `low <= high`, and finite storage values.
+   When `open` or `close` sits slightly outside `[low, high]` within a 5% relative sanity bound
+   (e.g., venues setting `open[t] = close[t-1]` while computing `high`/`low` from intra-minute
+   trades), `sanitize_ohlc_envelope` expands `high = max(o, h, c)` and `low = min(o, l, c)` while
+   leaving `open`, `close`, and `base_volume` untouched and emitting a throttled repair counter.
+   Inverted bounds (`low > high`), gross envelope distortion (`> 5%`), non-positive prices, or
+   negative volume are hard-dropped. Rejected buckets cannot prove a KuCoin no-trade interval and
+   can invalidate earlier sparse proof.
 3. Exhausted REST transport retries defer overlapping requests for the same symbol and timeframe
    for 15 seconds. The fetch lock protects the cooldown check and update across refresh, repair
    and EMA reads. Durable successful pages remain available. Typed rate limits and request-local

@@ -195,11 +195,15 @@ When WebSockets are enabled, multiplex the active forager candidates on the offi
 `market_kline_1min` channel. Deterministically shard the sorted symbol set across public sockets,
 with no more than the venue's 300 subscriptions on each connection.
 The push timestamp is receipt/update time, so floor it to the one-minute bucket; normalize `b` as
-base volume and validate the complete OHLC row. Pass the changing open bucket through the generic
-successor-candle finalization boundary. Drop a transient internally inconsistent update instead of
-clamping exchange values or failing unrelated multiplexed symbols; a bounded consecutive run wakes
-the affected watcher into REST fallback and pauses its subscription. The next watch request after
-fallback delivery re-enables the subscription after the watcher's reconnect delay. Startup basis,
+base volume and validate the complete OHLC row via `sanitize_ohlc_envelope`. Pass the changing open
+bucket through the generic successor-candle finalization boundary. Benign OHLC envelope drift within
+the 5% sanity bound (Bitunix sets `open[t] = close[t-1]` while deriving `high`/`low` from
+intra-minute trades) is repaired by expanding `high`/`low` to cover `open`/`close` with a throttled
+diagnostic counter instead of dropping or pausing the subscription. Genuinely malformed updates
+(non-positive prices, negative volume, `low > high`, or `> 5%` envelope distortion) are dropped
+without failing unrelated multiplexed symbols; a bounded consecutive run wakes the affected watcher
+into REST fallback and pauses its subscription. The next watch request after fallback delivery
+re-enables the subscription after the watcher's reconnect delay. Startup basis,
 reconnect gaps, persistent malformed data, prolonged silence, and periodic integrity checks remain
 REST-owned. A transport failure wakes every affected
 watcher so provenance is cleared before bounded reconnect and REST fallback. Track application-data
