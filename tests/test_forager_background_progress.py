@@ -428,6 +428,64 @@ async def test_rms_uses_shared_internal_gap_limits(tmp_path, holes, accepted):
 
 
 @pytest.mark.asyncio
+async def test_rms_replays_fully_verified_window_from_outside_seed(tmp_path):
+    symbol = "APT/USDT:USDT"
+    base = 1_800_000_000_000
+    end = base + 20 * ONE_MIN_MS
+    proof_start = base - ONE_MIN_MS
+    seed = np.array(
+        [(proof_start - ONE_MIN_MS, 100, 100, 100, 100, 1)],
+        dtype=CANDLE_DTYPE,
+    )
+    requests = {"current": {1.0}, "forager": {1.0}}
+    options = dict(end_ts=end, forager_max_age_ms=0, allow_remote_fetch=False)
+    with CandlestickManager(exchange_name="fixture", cache_dir=str(tmp_path)) as manager:
+        manager._now_ms_callback = lambda: end + ONE_MIN_MS
+        manager._persist_batch(symbol, seed, timeframe="1m")
+        manager._record_verified_gap(symbol, proof_start, end - ONE_MIN_MS)
+        assert await manager.get_rms_emas(symbol, requests, **options) == {
+            "current": {}, "forager": {},
+        }
+        manager._record_verified_gap(symbol, end, end)
+        expected = {1.0: (0.0, end)}
+        assert await manager.get_rms_emas(symbol, requests, **options) == {
+            "current": expected, "forager": expected,
+        }
+        assert manager.rms_unverified_gap_minutes(symbol, "forager", 1.0) == 0
+
+
+@pytest.mark.asyncio
+async def test_rms_forager_uses_newest_older_window_within_gap_budget(tmp_path):
+    import passivbot_rust as pbr
+
+    symbol = "APT/USDT:USDT"
+    base = 1_800_000_000_000
+    end = base + 50 * ONE_MIN_MS
+    rows = np.array(
+        [(base + i * ONE_MIN_MS, 100 + i, 100 + i, 100 + i, 100 + i, 1)
+         for i in range(51) if i not in (45, 47)],
+        dtype=CANDLE_DTYPE,
+    )
+    requests = {"current": {1.0}, "forager": {1.0}}
+    options = dict(end_ts=end, allow_remote_fetch=False)
+    with CandlestickManager(exchange_name="fixture", cache_dir=str(tmp_path)) as manager:
+        manager._now_ms_callback = lambda: end + ONE_MIN_MS
+        manager._persist_batch(symbol, rows, timeframe="1m")
+        closes = [float(100 + i) for i in range(26, 47)]
+        closes[-2] = closes[-3]
+        score = pbr.calc_signed_rms_directionality(closes, 1.0)
+        expected = {"current": {}, "forager": {1.0: (score, base + 46 * ONE_MIN_MS)}}
+        for age in (10, 4):
+            assert await manager.get_rms_emas(
+                symbol, requests, forager_max_age_ms=age * ONE_MIN_MS, **options,
+            ) == expected
+        assert manager.rms_unverified_gap_minutes(symbol, "forager", 1.0) == 1
+        assert await manager.get_rms_emas(
+            symbol, requests, forager_max_age_ms=3 * ONE_MIN_MS, **options,
+        ) == {"current": {}, "forager": {}}
+
+
+@pytest.mark.asyncio
 async def test_rms_bridged_window_preserves_tail_age_limits(tmp_path):
     symbol = "APT/USDT:USDT"
     base = 1_800_000_000_000

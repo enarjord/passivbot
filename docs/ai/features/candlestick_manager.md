@@ -237,8 +237,8 @@ this acquisition optimization does not relax full-coverage EMA readiness or fabr
    contiguous seed close and for internal gaps that meet the shared
    [live EMA gap limits](../error_contract.md). Backtest preparation has a separate, configured internal
    gap tolerance (`backtest.gap_tolerance_ohlcvs_minutes`).
-   Forager ranking can reuse the latest complete window within the candidate
-   staleness allowance. A cache-only ranking read can carry it to a later
+   Forager ranking uses the newest complete window that meets the gap limits and the
+   candidate staleness allowance. A cache-only ranking read can carry it to a later
    cutoff without loading the window again when the shared index, runtime
    tail and gap proofs show that no new minute is available.
    Current-scope cooldown requires a window through the

@@ -10152,25 +10152,17 @@ class CandlestickManager:
             if window_candles is not None
             else max(1, int((int(end_ts) - int(start_ts)) // ONE_MIN_MS) + 1)
         )
-        return self._unverified_internal_gap_count_exceeds_budget(
-            int(np.count_nonzero(unverified_mask)), total_candles
+        return int(np.count_nonzero(unverified_mask)) > self._max_unverified_gap_minutes(
+            total_candles
         )
 
     @staticmethod
-    def _unverified_internal_gap_count_exceeds_budget(count: int, window_candles: int) -> bool:
-        max_missing = (
-            max(
-                1,
-                int(
-                    math.floor(
-                        window_candles * PROVISIONAL_INTERNAL_GAP_MAX_MISSING_FRACTION
-                    )
-                ),
-            )
-            if window_candles >= 3
-            else 0
+    def _max_unverified_gap_minutes(window_candles: int) -> int:
+        if window_candles < 3:
+            return 0
+        return max(
+            1, math.floor(window_candles * PROVISIONAL_INTERNAL_GAP_MAX_MISSING_FRACTION)
         )
-        return count > max_missing
 
     def _ema_from_completed_window(
         self,
@@ -11582,22 +11574,19 @@ class CandlestickManager:
         """Fill proved no-trade edges and bounded internal gaps using flat closes."""
         rows = self._slice_ts_range(rows, start_ts, end_ts)
         synthesized_ts: set[int] = set()
-        if not rows.size:
-            return rows, synthesized_ts
         # No gap evidence lookup is needed for the usual complete history.
         gaps = self._missing_spans(rows, start_ts, end_ts)
         if not gaps:
             return rows, synthesized_ts
         allowed = []
         excluded = []
-        first_real, last_real = int(rows[0]["ts"]), int(rows[-1]["ts"])
-        if self.provisional_internal_gap_tolerance_minutes > 0 and any(
-            first_real < lo <= hi < last_real for lo, hi in gaps
-        ):
-            allowed.append((first_real, last_real))
-            excluded = self._oversized_unverified_gap_ranges(
-                symbol, first_real, last_real, rows
-            )
+        if rows.size and self.provisional_internal_gap_tolerance_minutes > 0:
+            first_real, last_real = int(rows[0]["ts"]), int(rows[-1]["ts"])
+            if any(first_real < lo <= hi < last_real for lo, hi in gaps):
+                allowed.append((first_real, last_real))
+                excluded = self._oversized_unverified_gap_ranges(
+                    symbol, first_real, last_real, rows
+                )
         proofs = self._rms_no_trade_spans(symbol)
         proof_idx = 0
         for lo, hi in gaps:
@@ -11714,21 +11703,35 @@ class CandlestickManager:
             else None
         )
         stops = np.flatnonzero(np.diff(ts, append=-1) != ONE_MIN_MS) + 1
-        lengths = stops - np.r_[0, stops][:len(stops)]
+        run_starts = np.r_[0, stops][:-1]
+        lengths = stops - run_starts
         stop_ages = end_ts - ts[stops - 1]
+        missing_prefix = np.r_[0, np.cumsum(unverified)] if unverified is not None else None
         scores = {}
         for scope, span in requests:
             result[scope].pop(span, None)
-            complete = stops[(stop_ages <= ages[scope]) & (lengths >= counts[span])]
+            count = counts[span]
+            complete = stops[(stop_ages <= ages[scope]) & (lengths >= count)]
             if not complete.size:
                 continue
             stop = int(complete[-1])
-            window = slice(stop - counts[span], stop)
-            missing_count = (
-                int(np.count_nonzero(unverified[window])) if unverified is not None else 0
-            )
-            if self._unverified_internal_gap_count_exceeds_budget(missing_count, counts[span]):
-                continue
+            missing_count = 0
+            if unverified is not None:
+                # An earlier endpoint inside a run may meet the budget even
+                # when the run's newest window exceeds it.
+                first_stop = int(np.searchsorted(ts, end_ts - ages[scope])) + 1
+                candidates = np.arange(first_stop, stop + 1)
+                starts = run_starts[np.searchsorted(stops, candidates)]
+                candidates = candidates[
+                    (candidates - starts >= count) & ~unverified[candidates - 1]
+                ]
+                missing = missing_prefix[candidates] - missing_prefix[candidates - count]
+                admissible = np.flatnonzero(missing <= self._max_unverified_gap_minutes(count))
+                if not admissible.size:
+                    continue
+                stop = int(candidates[admissible[-1]])
+                missing_count = int(missing[admissible[-1]])
+            window = slice(stop - count, stop)
             source_end = int(ts[stop - 1])
             # I/O can invalidate a memo when candles or gap proofs change.
             cached = self._ema_cache.setdefault(symbol, {})
