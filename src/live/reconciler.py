@@ -268,12 +268,32 @@ def local_order_open_orders_confirmed(bot, max_age_ms=15_000) -> bool:
     return True
 
 
-def _write_identity(order: dict, result) -> tuple[str, str]:
-    """Return the exact venue and canonical client identity of one write."""
-    reply = result if isinstance(result, dict) else {}
+def _write_identity(order: dict, result, action: str) -> tuple[str, str]:
+    """Return the exact venue and canonical client identity of one write.
+
+    A cancel is bound to the order it targeted. A create takes its venue id
+    from the acknowledgment.
+    """
+    if isinstance(result, list) and len(result) == 1:
+        result = result[0]
+    reply = result if isinstance(result, dict) and action == "create" else {}
     exchange_id = extract_order_exchange_id(reply) or extract_order_exchange_id(order)
     client_id = extract_order_custom_id(order) or extract_order_custom_id(reply)
     return exchange_id, canonical_passivbot_custom_id(client_id) if client_id else ""
+
+
+def write_reply_conflicts_with_target(order: dict, result) -> bool:
+    """Return whether a reply names a different venue or client order than the target."""
+    if not isinstance(result, dict):
+        return False
+    for extract, canonical in (
+        (extract_order_exchange_id, str),
+        (extract_order_custom_id, canonical_passivbot_custom_id),
+    ):
+        target, replied = extract(order), extract(result)
+        if target and replied and canonical(target) != canonical(replied):
+            return True
+    return False
 
 
 def _row_has_identity(identity: tuple[str, str], row: dict) -> bool:
@@ -299,7 +319,8 @@ def record_write_fill_proof(bot, order: dict, action: str, result) -> None:
     obligations.append(
         dict(
             action=action,
-            identity=_write_identity(order, result),
+            symbol=order.get("symbol"),
+            identity=_write_identity(order, result, action),
             order=order,
             min_epoch=int(bot._ensure_freshness_ledger().epoch) + 1,
         )
@@ -330,16 +351,22 @@ def local_writes_lack_fill_proof(bot) -> bool:
     if not obligations:
         return False
     snapshot_epoch = bot._ensure_freshness_ledger().surface_epoch("open_orders")
-    rows = [row for orders in bot.open_orders.values() for row in orders]
     kept, unproven = [], False
     for obligation in obligations:
         if snapshot_epoch < obligation["min_epoch"]:
             # This snapshot may predate the write and cannot prove it.
             kept.append(obligation)
             continue
+        # Venue order ids are unique only within a symbol on some exchanges.
+        rows = bot.open_orders.get(obligation["symbol"], []) if obligation["symbol"] else []
         matches = [row for row in rows if _row_has_identity(obligation["identity"], row)]
         if obligation["action"] == "cancel":
-            unproven = unproven or bool(matches) or not any(obligation["identity"])
+            unproven = (
+                unproven
+                or bool(matches)
+                or not any(obligation["identity"])
+                or not obligation["symbol"]
+            )
             continue
         proofs = [_open_row_zero_fill(bot, row) for row in matches]
         proven = bool(proofs) and all(

@@ -1575,7 +1575,8 @@ async def test_hsl_batch_waits_for_write_then_requires_new_account(
         await release.wait()
         if outcome == "ambiguous":
             raise OSError("offline transport failure")
-        return {"id": "ack"}
+        # A cancel acknowledgment names the order it cancelled.
+        return {"id": args[0] if args else "ack"}
 
     bot.cca = SimpleNamespace(create_order=connector, cancel_order=connector)
     bot._build_order_params = lambda order: {}

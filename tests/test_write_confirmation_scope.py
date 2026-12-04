@@ -117,32 +117,32 @@ def test_create_confirmation_scope(order, result, expected):
         pytest.param(_limit(), {"status": "ok"}, FULL, id="unacknowledged"),
         pytest.param(_limit(), {"id": "entry", "filled": 0.25}, FULL, id="partially-filled"),
         pytest.param(
-            _limit(), {"id": "1", "status": "canceled", "amount": 10, "remaining": 6}, FULL,
+            _limit(), {"id": "entry", "status": "canceled", "amount": 10, "remaining": 6}, FULL,
             id="remaining-only-fill",
         ),
-        pytest.param(_limit(), {"id": "1", "status": "rejected"}, FULL, id="rejected-with-id"),
+        pytest.param(_limit(), {"id": "entry", "status": "rejected"}, FULL, id="rejected-with-id"),
         pytest.param(
-            _limit(), [{"id": "1", "status": "canceled", "filled": 0}], OPEN_ORDERS,
+            _limit(), [{"id": "entry", "status": "canceled", "filled": 0}], OPEN_ORDERS,
             id="singleton-list",
         ),
         pytest.param(
-            _limit(), [{"id": "1", "status": "canceled", "filled": 0.5}], FULL,
+            _limit(), [{"id": "entry", "status": "canceled", "filled": 0.5}], FULL,
             id="singleton-list-fill",
         ),
         pytest.param(
-            _limit(), {"id": "1", "info": {"orderStatus": "New"}}, FULL, id="raw-still-new"
+            _limit(), {"id": "entry", "info": {"orderStatus": "New"}}, FULL, id="raw-still-new"
         ),
         pytest.param(
-            _limit(), {"id": "1", "amount": 1.0, "remaining": 1.5}, FULL,
+            _limit(), {"id": "entry", "amount": 1.0, "remaining": 1.5}, FULL,
             id="remaining-above-amount",
         ),
-        pytest.param(_limit(), {"id": "1", "status": "open"}, FULL, id="still-open"),
+        pytest.param(_limit(), {"id": "entry", "status": "open"}, FULL, id="still-open"),
         pytest.param(
-            _limit(), {"id": "1", "info": {"status": "failed"}}, FULL, id="raw-failure"
+            _limit(), {"id": "entry", "info": {"status": "failed"}}, FULL, id="raw-failure"
         ),
         # Bybit reports leavesQty=0 on a cancelled order; filled is authoritative.
         pytest.param(
-            _limit(), {"id": "1", "status": "canceled", "filled": 0, "remaining": 0, "amount": 10},
+            _limit(), {"id": "entry", "status": "canceled", "filled": 0, "remaining": 0, "amount": 10},
             OPEN_ORDERS, id="cancelled-zero-remaining",
         ),
         pytest.param(
@@ -354,6 +354,44 @@ async def test_cancel_proof_uses_identity_not_shape(connector):
     bot = _WriteBot()
     await _write(bot, "cancel", old, {"id": "old"})
     assert _refreshed(bot, rows=[]) == set()
+
+
+@pytest.mark.asyncio
+async def test_proofs_match_rows_only_on_the_written_symbol(connector):
+    other_symbol = "ETH/USDT:USDT"
+    # A zero-fill row with the same venue id on another symbol proves nothing.
+    bot = _WriteBot()
+    await _write(bot, "create", _SPARSE_ACK, {"id": "9"})
+    unrelated = {**_ROW, "symbol": other_symbol, "custom_id": "pb-eth", "filled": 0.0}
+    assert _refreshed(bot, rows=[unrelated]) == FULL
+    # Another symbol's live order with the cancelled venue id does not block it.
+    bot = _WriteBot()
+    old = {**_SPARSE_ACK, "id": "old", "custom_id": "pb-old"}
+    await _write(bot, "cancel", old, {"id": "old"})
+    live = {**old, "symbol": other_symbol, "custom_id": "pb-eth"}
+    assert _refreshed(bot, rows=[live]) == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param({"id": "B", "status": "canceled"}, id="dict"),
+        pytest.param([{"id": "B", "status": "canceled"}], id="singleton-list"),
+        pytest.param({"id": "A", "clientOrderId": "pb-other"}, id="client-id"),
+    ],
+)
+async def test_cancel_reply_for_another_order_requests_fills(connector, reply):
+    bot = _WriteBot()
+    target = {**_SPARSE_ACK, "id": "A", "custom_id": "pb-a"}
+    assert executor.write_confirmation_surfaces(bot, target, "cancel", result=reply) == FULL
+    await _write(bot, "cancel", target, reply)
+    assert set(bot._authoritative_pending_confirmations) == FULL
+    # A matching reply still proves through absence of the submitted target.
+    bot = _WriteBot()
+    await _write(bot, "cancel", target, {"id": "A", "status": "canceled"})
+    assert set(bot._authoritative_pending_confirmations) == OPEN_ORDERS
+    assert _refreshed(bot, rows=[{**target, "qty": 0.5}]) == FULL
 
 
 def test_kucoin_creates_are_never_proven_post_only():

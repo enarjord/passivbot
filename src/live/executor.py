@@ -233,6 +233,7 @@ def write_confirmation_surfaces(
     elif action == "cancel":
         clean = (
             bot.did_cancel_order(result, order)
+            and not reconciler.write_reply_conflicts_with_target(order, result)
             and not _write_result_contradicts_action(result, action)
             and not bot._cancel_result_requires_full_authoritative_confirmation(result)
             and not write_fill_may_spend_loss_headroom(bot, order, resting=True)
