@@ -6732,3 +6732,522 @@ async def test_ema_bundle_held_and_open_order_symbols_survive_budget_expiry_from
         assert bot.refresh_scheduled == 1
     finally:
         manager.close()
+
+
+@pytest.mark.asyncio
+async def test_ema_bundle_mixed_forager_and_fixed_side_empty_pb_modes_keeps_forager_only_cache_only(
+    monkeypatch,
+):
+    """With one forager side, one fixed side, and empty PB_modes, flat forager-only symbols stay cache-only while fixed coins remote-fetch."""
+    import passivbot as pb_mod
+
+    now_ms = 2_000_000
+    monkeypatch.setattr(pb_mod, "utc_ms", lambda: now_ms)
+    forager_only = "FORAGER_ONLY/USDT:USDT"
+    fixed_only = "FIXED_ONLY/USDT:USDT"
+    symbols = [forager_only, fixed_only]
+
+    calls = []
+
+    class FakeCM:
+        def __init__(self):
+            self.last_refresh = {
+                forager_only: now_ms - 10_000,
+                fixed_only: 0,
+            }
+
+        def get_last_refresh_ms(self, symbol):
+            return int(self.last_refresh.get(symbol, 0))
+
+        async def get_latest_ema_close(
+            self, symbol, *, span, max_age_ms=None, allow_remote_fetch=True, **kwargs
+        ):
+            calls.append(("close", symbol, bool(allow_remote_fetch)))
+            return 100.0
+
+        async def get_latest_ema_quote_volume(
+            self, symbol, *, span, max_age_ms=None, allow_remote_fetch=True, **kwargs
+        ):
+            calls.append(("qv", symbol, bool(allow_remote_fetch)))
+            return 5000.0
+
+        async def get_latest_ema_log_range(
+            self, symbol, *, span, tf=None, max_age_ms=None, allow_remote_fetch=True, **kwargs
+        ):
+            calls.append(("lr", symbol, bool(allow_remote_fetch)))
+            return 0.01
+
+    class FakeBot:
+        config = {
+            "live": {
+                "candles": {
+                    "max_ohlcv_fetches_per_minute": 20,
+                    "max_forager_candle_staleness_minutes": 10,
+                }
+            },
+            "bot": {"long": {"enabled": True}, "short": {"enabled": True}},
+        }
+        positions = {
+            forager_only: {"long": {"size": 0.0}, "short": {"size": 0.0}},
+            fixed_only: {"long": {"size": 0.0}, "short": {"size": 0.0}},
+        }
+        open_orders = {}
+        PB_modes = {"long": {}, "short": {}}
+        active_symbols = [forager_only, fixed_only]
+        approved_coins_minus_ignored_coins = {
+            "long": {forager_only, "EXTRA_1/USDT:USDT", "EXTRA_2/USDT:USDT"},
+            "short": {fixed_only},
+        }
+        inactive_coin_candle_ttl_ms = 600_000
+        stop_signal_received = False
+
+        def __init__(self):
+            self.cm = FakeCM()
+
+        def is_forager_mode(self, pside=None):
+            if pside is None:
+                return True
+            return pside == "long"
+
+        def is_pside_enabled(self, pside):
+            return pside in {"long", "short"}
+
+        def get_max_n_positions(self, pside):
+            return 1
+
+        def _get_fetch_delay_seconds(self):
+            return 0.0
+
+        def bp(self, pside, key, symbol):
+            if key == "entry_cooldown_weights_minutes":
+                return {"exposure_ratio": 0.0, "adverse_directionality": 0.0}
+            if key == "ema_span_0_minutes":
+                return 10.0
+            if key == "ema_span_1_minutes":
+                return 20.0
+            return 0.0
+
+        def bot_value(self, pside, key):
+            if key == "forager_volume_ema_span_minutes":
+                return 5.0
+            if key == "forager_log_range_ema_span_minutes":
+                return 7.0
+            if key == "forager_score_weights":
+                return {
+                    **_forager_score_weights(volume=1.0, volatility=1.0),
+                    "rms_directionality": 0.0,
+                }
+            return 0.0
+
+        has_position = pb_mod.Passivbot.has_position
+        _candle_staleness_ms = pb_mod.Passivbot._candle_staleness_ms
+        _forager_target_staleness_ms = pb_mod.Passivbot._forager_target_staleness_ms
+
+    bot = FakeBot()
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, modes={})
+
+    forager_calls = [remote for _k, sym, remote in calls if sym == forager_only]
+    fixed_calls = [remote for _k, sym, remote in calls if sym == fixed_only]
+    assert forager_calls and all(remote is False for remote in forager_calls)
+    assert fixed_calls and all(remote is True for remote in fixed_calls)
+
+
+@pytest.mark.asyncio
+async def test_ema_bundle_warm_ram_cache_zero_fetch_cap_yields_finite_emas_and_rms(
+    tmp_path, monkeypatch
+):
+    """Warm primed RAM cache with max_ohlcv_fetches_per_minute=0 and historical clock yields finite EMAs and RMS while excluding an incomplete RMS candidate."""
+    import numpy as np
+    import passivbot as pb_mod
+    from candlestick_manager import CANDLE_DTYPE, CandlestickManager, ONE_MIN_MS
+    from config.schema import get_expanded_config_prototype
+
+    healthy = ("BTC/USDT:USDT", "ETH/USDT:USDT")
+    missing = "SOL/USDT:USDT"
+    symbols = [*healthy, missing]
+    # Historical scenario clock far behind wall-clock utc_ms() (mirrors fake_live replay).
+    scenario_base_ms = 1_774_970_280_000
+    scenario_now_ms = scenario_base_ms + 25 * ONE_MIN_MS
+
+    cm = CandlestickManager(
+        exchange=None,
+        exchange_name="fake",
+        cache_dir=str(tmp_path),
+        default_window_candles=20,
+    )
+    cm._now_ms_callback = lambda: scenario_now_ms
+    for sym in symbols:
+        arr = np.zeros(26, dtype=CANDLE_DTYPE)
+        for idx in range(26):
+            arr[idx]["ts"] = scenario_base_ms + idx * ONE_MIN_MS
+            arr[idx]["o"] = 100.0
+            arr[idx]["h"] = 100.5
+            arr[idx]["l"] = 99.5
+            arr[idx]["c"] = 100.0 + idx * 0.01
+            arr[idx]["bv"] = 5.0
+        cm._cache[sym] = arr
+
+    orig_get_candles = CandlestickManager.get_candles
+
+    async def get_candles_with_gap(self, symbol, *args, **kwargs):
+        rows = await orig_get_candles(self, symbol, *args, **kwargs)
+        if symbol == missing and kwargs.get("standardize") is False and len(rows) >= 21:
+            return rows[rows["ts"] != rows[-18]["ts"]]
+        return rows
+
+    monkeypatch.setattr(CandlestickManager, "get_candles", get_candles_with_gap)
+
+    bot = pb_mod.Passivbot.__new__(pb_mod.Passivbot)
+    bot.config = get_expanded_config_prototype()
+    bot.config["live"]["candles"]["max_ohlcv_fetches_per_minute"] = 0
+    bot.config["bot"]["long"]["enabled"] = True
+    bot.config["bot"]["short"]["enabled"] = False
+    bot.config["bot"]["long"]["forager"]["score_weights"] = {
+        "volume": 1.0,
+        "ema_readiness": 0.0,
+        "log_range": 1.0,
+        "rms_directionality": 0.0,
+    }
+    bot.coin_overrides = {}
+    bot.positions = {s: {"long": {"size": 0.0}, "short": {"size": 0.0}} for s in symbols}
+    bot.open_orders = {s: [] for s in symbols}
+    bot.PB_modes = {"long": {}, "short": {}}
+    bot.active_symbols = list(symbols)
+    bot.approved_coins_minus_ignored_coins = {"long": set(symbols), "short": set()}
+    bot.inactive_coin_candle_ttl_ms = 600_000
+    bot.stop_signal_received = False
+    bot._shutdown_in_progress = False
+    bot.cm = cm
+    bot.is_forager_mode = lambda pside=None: pside in (None, "long")
+    bot.is_pside_enabled = lambda pside: pside == "long"
+    bot.is_approved = lambda pside, sym: pside == "long"
+    bot.get_max_n_positions = lambda pside: 1 if pside == "long" else 0
+    bot.get_exchange_time = lambda: scenario_now_ms
+    bot._get_fetch_delay_seconds = lambda: 0.0
+    bot.bp = lambda pside, key, sym=None: (
+        {"exposure_ratio": 0.0, "adverse_directionality": 0.0}
+        if key == "entry_cooldown_weights_minutes"
+        else 2.0
+        if key == "ema_span_0_minutes"
+        else 4.0
+        if key == "ema_span_1_minutes"
+        else 0.0
+    )
+    bot.bot_value = lambda pside, key: (
+        1.0
+        if key in {"forager_volume_ema_span_minutes", "rms_directionality_ema_span_minutes"}
+        else {
+            "volume": 0.0,
+            "ema_readiness": 0.0,
+            "log_range": 0.0,
+            "rms_directionality": 1.0,
+        }
+        if key == "forager_score_weights"
+        else 0.0
+    )
+    bot._strategy_params_to_rust_dict = lambda pside, sym: {
+        "log_range_ema_span_minutes": 60.0,
+        "log_range_ema_span_1h_candles": 0.0,
+        "entry": {
+            "ema_span_0_minutes": 2.0,
+            "ema_span_1_minutes": 4.0,
+            "threshold_log_range_1m_slope": 0.0,
+            "retracement_log_range_1m_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
+            "retracement_log_range_1h_slope": 0.0,
+        },
+        "close": {
+            "threshold_log_range_1m_slope": 0.0,
+            "retracement_log_range_1m_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
+            "retracement_log_range_1h_slope": 0.0,
+        },
+    }
+
+    try:
+        m1_close, _, _, _, _, _ = await bot._load_orchestrator_ema_bundle(
+            symbols, modes={}
+        )
+        assert bot._orchestrator_ema_unavailable_symbols == set()
+        for sym in healthy:
+            assert m1_close[sym] and all(math.isfinite(v) for v in m1_close[sym].values())
+            assert 1.0 in bot._orchestrator_forager_signed_rms_directionality[sym]
+            assert math.isfinite(bot._orchestrator_forager_signed_rms_directionality[sym][1.0])
+        assert bot._orchestrator_forager_signed_rms_directionality[missing] == {}
+        assert bot._orchestrator_rms_directionality_unavailable[missing]["forager"] == [1.0]
+        assert bot._forager_rank_feature_unavailable_by_side["long"] == {missing}
+    finally:
+        cm.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tail_gap_minutes,expected_schedules", [(0, 0), (2, 1)])
+async def test_ema_bundle_schedules_refresh_only_on_positive_tail_gap_not_fresh_cache(
+    tmp_path, monkeypatch, tail_gap_minutes, expected_schedules
+):
+    """A fresh cache-only candidate (tail_gap_age_ms == 0) must not schedule a background refresh; a positive tail gap must."""
+    import numpy as np
+    import passivbot as pb_mod
+    from candlestick_manager import CANDLE_DTYPE, CandlestickManager, ONE_MIN_MS
+    from config.schema import get_expanded_config_prototype
+
+    symbol = "FRESH/USDT:USDT"
+    base_ms = 1_800_000_000_000
+    latest_final_ms = base_ms + 20 * ONE_MIN_MS
+    now_ms = latest_final_ms + ONE_MIN_MS
+    last_cached_ms = latest_final_ms - tail_gap_minutes * ONE_MIN_MS
+    monkeypatch.setattr(pb_mod, "utc_ms", lambda: now_ms)
+
+    cm = CandlestickManager(
+        exchange=None,
+        exchange_name="fixture",
+        cache_dir=str(tmp_path),
+        default_window_candles=20,
+    )
+    cm._now_ms_callback = lambda: now_ms
+    rows = np.array(
+        [
+            (ts, 10.0, 10.2, 9.8, 10.0, 5.0)
+            for ts in range(base_ms, last_cached_ms + 1, ONE_MIN_MS)
+        ],
+        dtype=CANDLE_DTYPE,
+    )
+    cm._persist_batch(symbol, rows, timeframe="1m", last_refresh_ms=last_cached_ms + ONE_MIN_MS)
+
+    bot = pb_mod.Passivbot.__new__(pb_mod.Passivbot)
+    bot.config = get_expanded_config_prototype()
+    bot.config["live"]["candles"]["max_ohlcv_fetches_per_minute"] = 30
+    bot.config["live"]["candles"]["max_forager_candle_staleness_minutes"] = 10
+    bot.config["bot"]["long"]["enabled"] = True
+    bot.config["bot"]["short"]["enabled"] = False
+    bot.config["bot"]["long"]["forager"]["score_weights"] = {
+        "volume": 1.0,
+        "ema_readiness": 0.0,
+        "log_range": 1.0,
+        "rms_directionality": 0.0,
+    }
+    bot.coin_overrides = {}
+    bot.positions = {symbol: {"long": {"size": 0.0}, "short": {"size": 0.0}}}
+    bot.open_orders = {symbol: []}
+    bot.PB_modes = {"long": {}, "short": {}}
+    bot.active_symbols = [symbol]
+    bot.approved_coins_minus_ignored_coins = {"long": {symbol, "OTHER/USDT:USDT"}, "short": set()}
+    bot.inactive_coin_candle_ttl_ms = 600_000
+    bot.stop_signal_received = False
+    bot._shutdown_in_progress = False
+    bot.cm = cm
+    bot.is_forager_mode = lambda pside=None: pside in (None, "long")
+    bot.is_pside_enabled = lambda pside: pside == "long"
+    bot.get_max_n_positions = lambda pside: 1 if pside == "long" else 0
+    bot.get_exchange_time = lambda: now_ms
+    bot._get_fetch_delay_seconds = lambda: 0.0
+    bot.bp = lambda pside, key, sym=None: (
+        {"exposure_ratio": 0.0, "adverse_directionality": 0.0}
+        if key == "entry_cooldown_weights_minutes"
+        else 5.0
+        if key in {"ema_span_0_minutes", "ema_span_1_minutes"}
+        else 0.0
+    )
+    bot.bot_value = lambda pside, key: (
+        5.0
+        if key in {"forager_volume_ema_span_minutes", "forager_log_range_ema_span_minutes"}
+        else {
+            "volume": 1.0,
+            "ema_readiness": 0.0,
+            "log_range": 1.0,
+            "rms_directionality": 0.0,
+        }
+        if key == "forager_score_weights"
+        else 0.0
+    )
+    bot._strategy_params_to_rust_dict = lambda pside, sym: {
+        "log_range_ema_span_minutes": 5.0,
+        "log_range_ema_span_1h_candles": 0.0,
+        "entry": {
+            "ema_span_0_minutes": 5.0,
+            "ema_span_1_minutes": 5.0,
+            "threshold_log_range_1m_slope": 0.0,
+            "retracement_log_range_1m_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
+            "retracement_log_range_1h_slope": 0.0,
+        },
+        "close": {
+            "threshold_log_range_1m_slope": 0.0,
+            "retracement_log_range_1m_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
+            "retracement_log_range_1h_slope": 0.0,
+        },
+    }
+
+    refresh_scheduled = 0
+
+    def record_schedule():
+        nonlocal refresh_scheduled
+        refresh_scheduled += 1
+
+    bot._schedule_forager_candidate_candle_refresh = record_schedule
+
+    try:
+        m1_close, m1_vol, _, _, _, _ = await bot._load_orchestrator_ema_bundle(
+            [symbol], modes={}
+        )
+        assert math.isfinite(m1_close[symbol][5.0])
+        assert math.isfinite(m1_vol[symbol][5.0])
+        assert bot._orchestrator_ema_unavailable_symbols == set()
+        assert bot._forager_rank_feature_unavailable_by_side["long"] == set()
+        assert refresh_scheduled == expected_schedules
+    finally:
+        cm.close()
+
+
+@pytest.mark.asyncio
+async def test_background_forager_refresh_scheduled_after_expired_bundle_budget_completes_remote_read(
+    tmp_path, monkeypatch
+):
+    """A background refresher started after an expired hot-path remote_fetch_budget must not inherit that deadline."""
+    import passivbot as pb_mod
+    from candlestick_manager import CandlestickManager, ONE_MIN_MS
+    from config.schema import get_expanded_config_prototype
+
+    now_ms = 1_800_000_000_000
+    monkeypatch.setattr(pb_mod, "utc_ms", lambda: now_ms)
+    pos_sym = "POS/USDT:USDT"
+    cold_cand = "COLD/USDT:USDT"
+    symbols = [pos_sym, cold_cand]
+
+    class PublicExchange:
+        id = "fixture"
+
+        def __init__(self):
+            self.calls = []
+
+        async def fetch_ohlcv(self, symbol, timeframe="1m", since=None, limit=None, params=None):
+            self.calls.append((symbol, timeframe))
+            end = (now_ms // ONE_MIN_MS) * ONE_MIN_MS - ONE_MIN_MS
+            start = max(int(since), end - 10 * ONE_MIN_MS)
+            return [
+                [ts, 10.0, 10.5, 9.5, 10.0, 4.0]
+                for ts in range(start, end + 1, ONE_MIN_MS)
+            ][:limit]
+
+    exchange = PublicExchange()
+    cm = CandlestickManager(
+        exchange=exchange,
+        exchange_name="fixture",
+        cache_dir=str(tmp_path),
+        default_window_candles=10,
+    )
+    cm._now_ms_callback = lambda: now_ms
+    orig_budget = cm.remote_fetch_budget
+    cm.remote_fetch_budget = lambda _seconds: orig_budget(0.02)
+
+    async def slow_close(symbol, *, span, max_age_ms=None, allow_remote_fetch=True, **kwargs):
+        if symbol == pos_sym and allow_remote_fetch:
+            await asyncio.sleep(0.04)
+            cm._remote_fetch_time_remaining()
+        return 100.0
+
+    monkeypatch.setattr(cm, "get_latest_ema_close", slow_close)
+    monkeypatch.setattr(
+        pb_mod,
+        "compute_live_warmup_windows",
+        lambda *a, **k: ({cold_cand: 10}, {cold_cand: 0}, {}),
+    )
+
+    bot = pb_mod.Passivbot.__new__(pb_mod.Passivbot)
+    bot.config = get_expanded_config_prototype()
+    bot.config["live"]["candles"]["max_ohlcv_fetches_per_minute"] = 30
+    bot.config["live"]["candles"]["max_forager_candle_staleness_minutes"] = 10
+    bot.config["bot"]["portfolio"]["warmup"]["max_minutes"] = None
+    bot.config["bot"]["long"]["enabled"] = True
+    bot.config["bot"]["short"]["enabled"] = False
+    bot.config["bot"]["long"]["forager"]["score_weights"] = {
+        "volume": 1.0,
+        "ema_readiness": 0.0,
+        "log_range": 1.0,
+        "rms_directionality": 0.0,
+    }
+    bot.coin_overrides = {}
+    bot.positions = {
+        pos_sym: {"long": {"size": 1.0}, "short": {"size": 0.0}},
+        cold_cand: {"long": {"size": 0.0}, "short": {"size": 0.0}},
+    }
+    bot.open_orders = {s: [] for s in symbols}
+    bot.PB_modes = {"long": {pos_sym: "normal"}, "short": {}}
+    bot.active_symbols = list(symbols)
+    bot.approved_coins_minus_ignored_coins = {"long": set(symbols), "short": set()}
+    bot.start_time_ms = now_ms
+    bot.inactive_coin_candle_ttl_ms = 600_000
+    bot.stop_signal_received = False
+    bot._shutdown_in_progress = False
+    bot.maintainers = {}
+    bot.cm = cm
+    bot.is_forager_mode = lambda pside=None: pside in (None, "long")
+    bot.is_pside_enabled = lambda pside: pside == "long"
+    bot.get_max_n_positions = lambda pside: 1 if pside == "long" else 0
+    bot.get_current_n_positions = lambda pside: 1 if pside == "long" else 0
+    bot.get_exchange_time = lambda: now_ms
+    bot._get_fetch_delay_seconds = lambda: 0.0
+    bot.bp = lambda pside, key, sym=None: (
+        {"exposure_ratio": 0.0, "adverse_directionality": 0.0}
+        if key == "entry_cooldown_weights_minutes"
+        else 5.0
+        if key in {"ema_span_0_minutes", "ema_span_1_minutes"}
+        else 0.0
+    )
+    bot.bot_value = lambda pside, key: (
+        5.0
+        if key in {"forager_volume_ema_span_minutes", "forager_log_range_ema_span_minutes"}
+        else {
+            "volume": 1.0,
+            "ema_readiness": 0.0,
+            "log_range": 1.0,
+            "rms_directionality": 0.0,
+        }
+        if key == "forager_score_weights"
+        else 0.0
+    )
+    bot._strategy_params_to_rust_dict = lambda pside, sym: {
+        "log_range_ema_span_minutes": 5.0,
+        "log_range_ema_span_1h_candles": 0.0,
+        "entry": {
+            "ema_span_0_minutes": 5.0,
+            "ema_span_1_minutes": 5.0,
+            "threshold_log_range_1m_slope": 0.0,
+            "retracement_log_range_1m_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
+            "retracement_log_range_1h_slope": 0.0,
+        },
+        "close": {
+            "threshold_log_range_1m_slope": 0.0,
+            "retracement_log_range_1m_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
+            "retracement_log_range_1h_slope": 0.0,
+        },
+    }
+
+    observed_worker_deadlines = []
+    orig_refresh = bot._refresh_forager_candidate_candles
+
+    async def tracked_refresh():
+        observed_worker_deadlines.append(cm._remote_fetch_time_remaining())
+        await orig_refresh()
+
+    bot._refresh_forager_candidate_candles = tracked_refresh
+
+    try:
+        # Bundle expires its 0.02s budget on pos_sym and schedules the background refresher.
+        await bot._load_orchestrator_ema_bundle(symbols, modes={})
+        worker = bot.maintainers.get("forager_candidate_candle_refresh")
+        assert worker is not None
+        await asyncio.wait_for(worker, timeout=5.0)
+        # Worker must have NO inherited expired deadline and must complete remote candle fetch.
+        assert observed_worker_deadlines == [None]
+        assert (cold_cand, "1m") in exchange.calls
+        assert cm.get_last_final_ts(cold_cand) > 0
+    finally:
+        worker = bot.maintainers.get("forager_candidate_candle_refresh")
+        if worker is not None and not worker.done():
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+        cm.close()

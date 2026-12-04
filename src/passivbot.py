@@ -23,6 +23,7 @@ import numpy as np
 import inspect
 from numbers import Integral
 from contextlib import nullcontext
+import contextvars
 import passivbot_rust as pbr
 import logging
 import math
@@ -7692,7 +7693,11 @@ class Passivbot:
 
     def _candle_staleness_ms(self, symbol: str, *, now_ms: Optional[int] = None) -> int:
         """Return completed-1m candle lag versus the latest finalized minute."""
-        now = utc_ms() if now_ms is None else int(now_ms)
+        now = (
+            Passivbot._completed_candle_health_now_ms(self)
+            if now_ms is None
+            else int(now_ms)
+        )
         latest_final = (now // ONE_MIN_MS) * ONE_MIN_MS - ONE_MIN_MS
         try:
             last_final = int(self.cm.get_last_final_ts(symbol) or 0)
@@ -14397,9 +14402,26 @@ class Passivbot:
         """
         # All candle reads in the bundle, including RMS directionality after
         # the symbol EMA pass, share one remote acquisition deadline.
+        self._orchestrator_schedule_forager_refresh = False
         budget = getattr(self.cm, "remote_fetch_budget", None)
         with budget(10.0) if callable(budget) else nullcontext():
-            return await Passivbot._collect_orchestrator_ema_bundle(self, symbols, modes)
+            bundle = await Passivbot._collect_orchestrator_ema_bundle(
+                self, symbols, modes
+            )
+        # Schedule background candidate refresh AFTER leaving the hot-path
+        # remote_fetch_budget context so the worker does not inherit the
+        # bundle's 10s deadline ContextVar.
+        if (
+            getattr(self, "_orchestrator_schedule_forager_refresh", False)
+            and not Passivbot._shutdown_requested(self)
+        ):
+            self._orchestrator_schedule_forager_refresh = False
+            schedule_forager_refresh = getattr(
+                self, "_schedule_forager_candidate_candle_refresh", None
+            )
+            if callable(schedule_forager_refresh):
+                schedule_forager_refresh()
+        return bundle
 
     def _orchestrator_forager_score_weight(self, pside: str, key: str) -> float:
         """Return one validated forager score weight for orchestrator EMA gating."""
@@ -15114,37 +15136,68 @@ class Passivbot:
             # in ``active_symbols``.
             return bool(dynamic_forager_managed_entry_psides(symbol))
 
+        def is_approved_for_side(pside: str, symbol: str) -> bool:
+            approved_map = getattr(self, "approved_coins_minus_ignored_coins", None)
+            if isinstance(approved_map, dict) and pside in approved_map:
+                return symbol in (approved_map.get(pside) or set())
+            is_approved_fn = getattr(self, "is_approved", None)
+            if callable(is_approved_fn):
+                try:
+                    return bool(is_approved_fn(pside, symbol))
+                except Exception:
+                    return False
+            return True
+
         def has_priority_normal_planning_mode(symbol: str) -> bool:
             """Return True for explicit, fixed-side, or already-selected normal modes.
 
             Unselected flat forager candidates that are only present in
             ``active_symbols`` (before ``PB_modes`` selects them) stay
             cache-only on the hot planning path and are populated by the
-            background forager refresher.
+            background forager refresher. A non-forager side only promotes a
+            symbol when it has an explicit/PB_modes normal mode or belongs to
+            that side's approved set.
             """
-            if has_explicit_normal_planning_mode(symbol):
-                return True
             pb_modes = getattr(self, "PB_modes", {})
+            active_set = set(getattr(self, "active_symbols", []) or [])
             for pside in ("long", "short"):
                 from config.activation import side_enabled
                 if not side_enabled(self.config, pside):
                     continue
-                if not bool(is_forager_mode(pside)):
-                    continue
                 explicit_mode = (modes.get(pside, {}) or {}).get(symbol)
                 if explicit_mode is not None:
+                    if (
+                        Passivbot._mode_override_to_orchestrator_mode(
+                            self, explicit_mode
+                        )
+                        == "normal"
+                    ):
+                        return True
                     continue
                 pside_modes = (
                     pb_modes.get(pside, {}) if isinstance(pb_modes, dict) else {}
                 )
+                if isinstance(pside_modes, dict) and symbol in pside_modes:
+                    if (
+                        has_default_entry_capacity(pside)
+                        and Passivbot._pb_mode_to_orchestrator_mode(
+                            self, pside_modes.get(symbol)
+                        )
+                        == "normal"
+                    ):
+                        return True
+                    continue
+                if bool(is_forager_mode(pside)):
+                    continue
+                try:
+                    entries_blocked = Passivbot._pside_blocks_new_entries(self, pside)
+                except Exception:
+                    entries_blocked = False
                 if (
-                    isinstance(pside_modes, dict)
-                    and symbol in pside_modes
-                    and has_default_entry_capacity(pside)
-                    and Passivbot._pb_mode_to_orchestrator_mode(
-                        self, pside_modes.get(symbol)
-                    )
-                    == "normal"
+                    has_default_entry_capacity(pside)
+                    and not entries_blocked
+                    and symbol in active_set
+                    and is_approved_for_side(pside, symbol)
                 ):
                     return True
             return False
@@ -15194,7 +15247,7 @@ class Passivbot:
                         self, secondary_surface_count, max_calls_i
                     )
                 )
-                now_ms = utc_ms()
+                now_ms = Passivbot._completed_candle_health_now_ms(self)
                 cache_only_never_fetched = set()
                 stale_unavailable = set()
                 for sym in secondary_symbols:
@@ -15249,7 +15302,7 @@ class Passivbot:
                 ctx = None
             if ctx is None and sym in forager_projection_max_age_by_symbol:
                 try:
-                    now_ms = utc_ms()
+                    now_ms = Passivbot._completed_candle_health_now_ms(self)
                     latest_expected = (now_ms // ONE_MIN_MS) * ONE_MIN_MS - ONE_MIN_MS
                     last_cached = int(self.cm.get_last_final_ts(sym) or 0)
                     max_tail_gap_ms = int(forager_projection_max_age_by_symbol[sym])
@@ -16927,20 +16980,19 @@ class Passivbot:
                     & set(self._orchestrator_rms_directionality_unavailable)
                 )
                 or (cache_only_symbols & set(forager_cached_ema_fallbacks))
-                or (cache_only_symbols & set(projection_contexts))
+                or any(
+                    int((projection_contexts[sym] or {}).get("tail_gap_age_ms") or 0) > 0
+                    for sym in cache_only_symbols
+                    if sym in projection_contexts
+                )
             )
         )
-        if (
+        self._orchestrator_schedule_forager_refresh = bool(
             cache_only_needs_refresh
             and max_calls_i > 0
             and bool(is_forager_mode())
             and not Passivbot._shutdown_requested(self)
-        ):
-            schedule_forager_refresh = getattr(
-                self, "_schedule_forager_candidate_candle_refresh", None
-            )
-            if callable(schedule_forager_refresh):
-                schedule_forager_refresh()
+        )
         candidate_reason_names = {
             reason
             for reason in (
@@ -19084,8 +19136,16 @@ class Passivbot:
         existing = self.maintainers.get(key)
         if existing is not None and not existing.done():
             return
+        # Copy context with any caller remote_fetch_budget cleared so the
+        # background refresher always runs under its own refresh allowance.
+        ctx = contextvars.copy_context()
+        cm = getattr(self, "cm", None)
+        deadline_var = getattr(cm, "_remote_fetch_deadline", None)
+        if deadline_var is not None:
+            ctx.run(deadline_var.set, None)
         self.maintainers[key] = asyncio.create_task(
-            self._forager_candidate_candle_refresh_task()
+            self._forager_candidate_candle_refresh_task(),
+            context=ctx,
         )
 
     async def maintain_forager_candidate_candles(self) -> None:
