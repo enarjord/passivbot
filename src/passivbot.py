@@ -15418,7 +15418,7 @@ class Passivbot:
             if cached_fallback_spans:
                 last_final_fn = getattr(self.cm, "get_last_final_ts", None)
                 cached_end_ts = (
-                    int(last_final_fn(symbol, timeframe="1m") or 0)
+                    int(last_final_fn(symbol) or 0)
                     if callable(last_final_fn)
                     else 0
                 )
