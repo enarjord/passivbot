@@ -1682,7 +1682,7 @@ async def test_forager_gap_consumption_logs_only_activation_and_recovery(caplog)
     ]
     assert len(activation_logs) == 2
     assert all(
-        "source=synthetic_zero_volume_continuity" in msg
+        "source=skipped_internal_gap_continuity" in msg
         for msg in activation_logs
     )
     assert bot._orchestrator_forager_provisional_gap_inputs_active == {

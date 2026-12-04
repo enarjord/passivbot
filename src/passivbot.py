@@ -14740,6 +14740,8 @@ class Passivbot:
             symbol: str,
             ema_type: str,
             primary_spans: set[float],
+            *,
+            end_ts: Optional[int] = None,
         ) -> None:
             if (
                 not primary_spans
@@ -14757,11 +14759,15 @@ class Passivbot:
             if not callable(getter):
                 return
             forager_gap_inputs_evaluated.add(key)
-            if getter(
-                symbol,
-                primary_spans,
-                timeframe="1m",
-            ):
+            try:
+                used = (
+                    getter(symbol, primary_spans, timeframe="1m", end_ts=end_ts)
+                    if end_ts is not None
+                    else getter(symbol, primary_spans, timeframe="1m")
+                )
+            except TypeError:
+                used = getter(symbol, primary_spans, timeframe="1m")
+            if used:
                 forager_gap_inputs_consumed.add(key)
 
         def ema_error_type(exc: Exception) -> str:
@@ -15326,6 +15332,7 @@ class Passivbot:
             """Return the values and whether one primary batch covered every span."""
             out: dict[float, float] = {}
             primary_spans: set[float] = set()
+            cached_fallback_spans: set[float] = set()
             if not spans:
                 return out, False
             metric_key = {
@@ -15399,11 +15406,25 @@ class Passivbot:
                             )
                         if fallback is not None:
                             out[span] = fallback
+                            cached_fallback_spans.add(span)
                             continue
                     record_optional_ema_drop(
                         ema_type, symbol, span, "non_finite_value", "NonFiniteValue"
                     )
             record_forager_gap_consumption(symbol, ema_type, primary_spans)
+            if cached_fallback_spans:
+                last_final_fn = getattr(self.cm, "get_last_final_ts", None)
+                cached_end_ts = (
+                    int(last_final_fn(symbol, timeframe="1m") or 0)
+                    if callable(last_final_fn)
+                    else 0
+                )
+                record_forager_gap_consumption(
+                    symbol,
+                    ema_type,
+                    cached_fallback_spans,
+                    end_ts=cached_end_ts if cached_end_ts > 0 else None,
+                )
             return out, batched_values is not None and len(primary_spans) == len(spans)
 
         async def fetch_required_map(
@@ -16652,7 +16673,7 @@ class Passivbot:
         for symbol, metric in sorted(activated_gap_inputs):
             logging.warning(
                 "[ema] forager ranking input using bounded internal-gap continuity "
-                "%s metric=%s source=synthetic_zero_volume_continuity",
+                "%s metric=%s source=skipped_internal_gap_continuity",
                 Passivbot._log_symbol(symbol),
                 metric,
             )

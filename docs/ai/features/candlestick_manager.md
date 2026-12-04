@@ -596,7 +596,7 @@ actual CCXT OHLCV requests, so cache-only preparation incurs no artificial per-s
 See [EMA preparation timings](live_events/market_data.md#ema-preparation-timings) for structured attribution.
 
 An optional one-minute log-range EMA read for a cache-only symbol can serve forager
-ranking when its strict primary batch produced every ranking span. Both consumers
+ranking when its primary batch produced every ranking span. Both consumers
 then request the same finalized window and policy. The strategy's required read is
 independent. Overlapping required spans, incomplete batches, and projected or
 fallback results continue through their existing consumer paths.

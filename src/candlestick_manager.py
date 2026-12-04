@@ -611,10 +611,17 @@ def sanitize_ohlc_envelope(
     hi_oc = max(o, c)
     if l <= lo_oc and hi_oc <= h:
         return (o, h, l, c, bv, False, 0.0)
-    # Compare against expanded multiplicative bounds so exact decimal boundary
-    # values (e.g. 1.05 vs 1.0 or 0.95 vs 1.0 at max_rel_diff=0.05) are not
-    # rejected by floating-point subtraction overshoot.
-    if lo_oc < l * (1.0 - max_rel_diff) or hi_oc > h * (1.0 + max_rel_diff):
+    # Use exact Decimal arithmetic on this slow path so inclusive decimal
+    # boundaries (e.g. 0.5985 vs 0.57 or 2.3465 vs 2.47 at max_rel_diff=0.05)
+    # are never rejected by binary float rounding.
+    from decimal import Decimal
+
+    d_max = Decimal(str(max_rel_diff))
+    d_l = Decimal(str(l))
+    d_h = Decimal(str(h))
+    d_lo = Decimal(str(lo_oc))
+    d_hi = Decimal(str(hi_oc))
+    if d_lo < d_l * (Decimal(1) - d_max) or d_hi > d_h * (Decimal(1) + d_max):
         return None
     rel_diff = max(
         0.0,
@@ -6290,7 +6297,12 @@ class CandlestickManager:
         self._ohlc_repair_observer = observer
 
     def _log_ohlc_envelope_repaired(
-        self, count: int, max_rel_diff: float, *, symbol: Optional[str] = None
+        self,
+        count: int,
+        max_rel_diff: float,
+        *,
+        symbol: Optional[str] = None,
+        source: str = "rest",
     ) -> None:
         if count <= 0:
             return
@@ -6308,7 +6320,7 @@ class CandlestickManager:
             return
         samples = sorted(self._ohlc_repair_samples)
         payload = {
-            "source": "rest",
+            "source": str(source or "rest"),
             "count": int(self._ohlc_repair_count),
             "max_rel_diff": float(self._ohlc_repair_max_rel_diff),
             "sample_symbols": samples,
@@ -6321,7 +6333,8 @@ class CandlestickManager:
                 pass
         else:
             logging.debug(
-                "[candle] ohlc envelope repaired | count=%d max_rel_diff=%.4f%% sample=%s",
+                "[candle] ohlc envelope repaired | source=%s count=%d max_rel_diff=%.4f%% sample=%s",
+                payload["source"],
                 payload["count"],
                 payload["max_rel_diff"] * 100.0,
                 ",".join(samples) or "-",
@@ -6337,6 +6350,7 @@ class CandlestickManager:
         period_ms: int = ONE_MIN_MS,
         *,
         symbol: Optional[str] = None,
+        source: str = "rest",
     ) -> np.ndarray:
         """Validate unified OHLCV rows on the requested grid and in storage dtype."""
         if rows is None or len(rows) == 0:
@@ -6377,7 +6391,7 @@ class CandlestickManager:
                     max_rel_diff = rel_diff
         if repaired_count > 0:
             self._log_ohlc_envelope_repaired(
-                repaired_count, max_rel_diff, symbol=symbol
+                repaired_count, max_rel_diff, symbol=symbol, source=source
             )
         arr = arr[valid]
         arr = arr[np.argsort(arr["ts"], kind="stable")]
@@ -6419,7 +6433,7 @@ class CandlestickManager:
         latest_finalized = _floor_minute(now) - ONE_MIN_MS
         if latest_finalized < 0:
             return 0
-        arr = self._normalize_ccxt_ohlcv(rows, symbol=symbol)
+        arr = self._normalize_ccxt_ohlcv(rows, symbol=symbol, source="ws")
         if arr.size == 0:
             return 0
 
@@ -10849,6 +10863,7 @@ class CandlestickManager:
         *,
         timeframe: Optional[str] = None,
         tf: Optional[str] = None,
+        end_ts: Optional[int] = None,
     ) -> bool:
         """Whether current EMA windows use bounded unresolved-gap continuity.
 
@@ -10868,12 +10883,15 @@ class CandlestickManager:
         }
         if not normalized_spans:
             return False
-        end_ts = (
-            (int(self._now_ms()) // int(period_ms)) * int(period_ms)
-            - int(period_ms)
-        )
+        if end_ts is None:
+            resolved_end_ts = (
+                (int(self._now_ms()) // int(period_ms)) * int(period_ms)
+                - int(period_ms)
+            )
+        else:
+            resolved_end_ts = (int(end_ts) // int(period_ms)) * int(period_ms)
         start_ts = int(
-            end_ts
+            resolved_end_ts
             - period_ms
             * (max(1, int(math.ceil(max(normalized_spans)))) - 1)
         )
@@ -10887,7 +10905,7 @@ class CandlestickManager:
         for gap_start, gap_end in self._unverified_uncovered_gap_ranges(
             symbol,
             start_ts,
-            end_ts,
+            resolved_end_ts,
         ):
             gap_width_ms = int(gap_end) - int(gap_start) + ONE_MIN_MS
             if gap_width_ms <= tolerance_ms and int(gap_end) < last_final_ts:

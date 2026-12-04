@@ -6935,6 +6935,13 @@ def test_sanitize_ohlc_envelope_repairs_benign_drift_and_drops_corrupt():
     exact_lo = sanitize_ohlc_envelope(0.95, 1.0, 1.0, 1.0, 2.0)
     assert exact_lo is not None and exact_lo[:5] == (0.95, 1.0, 0.95, 1.0, 2.0)
     assert sanitize_ohlc_envelope(0.9499, 1.0, 1.0, 1.0, 2.0) is None
+    # Decimal prices whose binary-float product rounds inward at exactly 5%
+    exact_hi_dec = sanitize_ohlc_envelope(0.5985, 0.57, 0.57, 0.57, 2.0)
+    assert exact_hi_dec is not None and exact_hi_dec[:5] == (0.5985, 0.5985, 0.57, 0.57, 2.0)
+    assert sanitize_ohlc_envelope(0.5986, 0.57, 0.57, 0.57, 2.0) is None
+    exact_lo_dec = sanitize_ohlc_envelope(2.3465, 2.47, 2.47, 2.47, 2.0)
+    assert exact_lo_dec is not None and exact_lo_dec[:5] == (2.3465, 2.47, 2.3465, 2.47, 2.0)
+    assert sanitize_ohlc_envelope(2.3464, 2.47, 2.47, 2.47, 2.0) is None
     # Close outside [l, h] within 5% is also repaired
     close_hi = sanitize_ohlc_envelope(100.0, 100.0, 99.0, 102.0, 1.0)
     assert close_hi is not None and close_hi[:5] == (100.0, 102.0, 99.0, 102.0, 1.0)
