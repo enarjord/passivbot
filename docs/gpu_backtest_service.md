@@ -448,12 +448,14 @@ Conservative automatic Metal widths start at 1,024 candidates, clamped by the
 prepared memory/history ceiling and service admission limit. The default CUDA policy starts
 at 64. CUDA `max` in the optimizer sizes startup demand to `max(128, 2 * SM) * 8`
 candidates (two eight-candidate packed blocks per streaming multiprocessor, minimum 128
-blocks), capped at the service's maximum width (8,192). This matches the packed-replay
-block threshold used during temporal execution without inflating cohorts to theoretical
-zero-register hardware ceilings. In multi-scenario suites, automatic producer cohort
-widths and growth trials are also bounded by the lowest physical dispatch ceiling
-discovered across active datasets so smaller coin subsets cannot inflate cohorts past a
-bottleneck scenario's single-wave limit. If the host can support parallel candidate preparation,
+blocks), capped at the service's maximum width (8,192). This matches the eight-thread
+packed-replay block threshold used during temporal execution without inflating cohorts to
+theoretical zero-register hardware ceilings. Across all automatic `max`-mode suites
+(NVIDIA CUDA, AMD ROCm, and Metal), producer cohort widths and per-dataset tuner ceilings
+are also bounded by the lowest physical dispatch ceiling (`history_dispatch_ceiling`)
+discovered across prepared datasets (including screening suites), restarting any wider
+sibling controllers at the lowered ceiling so smaller coin subsets cannot inflate cohorts
+past a bottleneck dataset's admission limit. If the host can support parallel candidate preparation,
 automatic CUDA `max` starts admission and dispatch in a window that fits the largest supported
 preparation pool. It checks powers of two and three-quarter widths between them.
 The CUDA planner's budget counts registered market metadata once on

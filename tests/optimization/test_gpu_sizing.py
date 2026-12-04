@@ -38,6 +38,7 @@ def test_cuda_max_starts_with_packed_replay_demand(monkeypatch, sm_count, blocks
 
 @pytest.mark.parametrize("sm_count", [46, 82, 128, 170])
 def test_cuda_initial_candidate_width_matches_packed_replay_block_threshold(monkeypatch, sm_count):
+    import optimization.gpu as gpu_pkg
     from optimization.gpu import native, runtime
     from optimization.gpu.model import CUDA_MAX_PACKED_REPLAY_THREADS
 
@@ -53,15 +54,6 @@ def test_cuda_initial_candidate_width_matches_packed_replay_block_threshold(monk
     monkeypatch.setattr(runtime, "gpu_device", lambda _torch: "cuda")
 
     width = native.cuda_initial_candidate_width()
-    if "optimization.gpu.mps_kernel" in sys.modules:
-        import optimization.gpu.mps_kernel as mps_kernel
-        monkeypatch.setattr(mps_kernel, "torch", fake_torch)
-    else:
-        monkeypatch.delitem(sys.modules, "optimization.gpu.mps_kernel", raising=False)
-        import optimization.gpu.mps_kernel as mps_kernel
-        monkeypatch.setitem(sys.modules, "optimization.gpu.mps_kernel", mps_kernel)
-        monkeypatch.delitem(sys.modules, "optimization.gpu.mps_kernel")
-
     runner = SimpleNamespace(
         hip_replay_lanes=1,
         cuda_global_replay_side_state=True,
@@ -70,8 +62,22 @@ def test_cuda_initial_candidate_width_matches_packed_replay_block_threshold(monk
         replay_sides=1,
         bars=SimpleNamespace(device=0),
     )
-    assert mps_kernel._MulticoinReplayRunner._cuda_temporal_block_size(runner, width) == CUDA_MAX_PACKED_REPLAY_THREADS
-    assert mps_kernel._MulticoinReplayRunner._cuda_temporal_block_size(runner, width - 1) < CUDA_MAX_PACKED_REPLAY_THREADS
+    was_loaded = "optimization.gpu.mps_kernel" in sys.modules
+    if was_loaded:
+        mps_kernel = sys.modules["optimization.gpu.mps_kernel"]
+        monkeypatch.setattr(mps_kernel, "torch", fake_torch)
+        assert mps_kernel._MulticoinReplayRunner._cuda_temporal_block_size(runner, width) == CUDA_MAX_PACKED_REPLAY_THREADS
+        assert mps_kernel._MulticoinReplayRunner._cuda_temporal_block_size(runner, width - 1) < CUDA_MAX_PACKED_REPLAY_THREADS
+    else:
+        try:
+            import optimization.gpu.mps_kernel as mps_kernel
+
+            assert mps_kernel._MulticoinReplayRunner._cuda_temporal_block_size(runner, width) == CUDA_MAX_PACKED_REPLAY_THREADS
+            assert mps_kernel._MulticoinReplayRunner._cuda_temporal_block_size(runner, width - 1) < CUDA_MAX_PACKED_REPLAY_THREADS
+        finally:
+            sys.modules.pop("optimization.gpu.mps_kernel", None)
+            if hasattr(gpu_pkg, "mps_kernel"):
+                delattr(gpu_pkg, "mps_kernel")
 
 
 @pytest.mark.parametrize("bad_sm_count", [0, -1, True, False, 1.5, "128"])

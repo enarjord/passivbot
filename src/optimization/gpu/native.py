@@ -19,10 +19,10 @@ _DEFAULT = object()
 
 
 def cuda_initial_candidate_width():
-    """Seed the CUDA max search with one full packed-block wave per device.
+    """Seed the CUDA max search with two packed eight-candidate blocks per SM.
 
     Matches the two-blocks-per-SM threshold used by ``_cuda_temporal_block_size``
-    to unlock full ``CUDA_MAX_PACKED_REPLAY_THREADS`` packed replay blocks without
+    to select ``CUDA_MAX_PACKED_REPLAY_THREADS`` packed replay blocks without
     inflating initial cohorts to theoretical zero-register hardware ceilings.
     The worker still enforces prepared memory limits and tunes each dataset from
     warm replays.
