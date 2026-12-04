@@ -3113,7 +3113,8 @@ async def test_partial_quotes_can_omit_flat_symbol_but_require_resting_order_sco
     instance, _, _, _, _ = _ordinary_churn_fixture(monkeypatch)
     bot = instance.bot
     bot.exchange = "test"
-    bot._live_market_snapshot_fetch_max_age_ms = lambda: 10_000
+    # Consumption follows the fixture's 10s safety TTL, not this fetch TTL.
+    bot._live_market_snapshot_fetch_max_age_ms = lambda: 5_000
     bot.market_snapshot_provider = SimpleNamespace(
         get_cached_snapshots=lambda *a, **k: None
     )

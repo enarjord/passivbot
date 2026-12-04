@@ -549,7 +549,7 @@ async def test_expired_entry_quotes_get_one_nonblocking_retry(owner_handoff, ret
         assert all(snapshot.fetched_ms == NOW for snapshot in preparation.quotes.values())
         assert market.revision == 0
 
-        fixture.clock[0] += 5_001
+        fixture.clock[0] += 10_001
         fixture.ticker_price = 101.0
         provider._fetch_tickers = delayed_fetch
         refresh = bot.refresh_protective_authoritative_state
@@ -583,9 +583,9 @@ async def test_expired_entry_quotes_get_one_nonblocking_retry(owner_handoff, ret
         renewed = await asyncio.wait_for(retry, 1.0)
         assert renewed.strategy is preparation.strategy
         assert market.revision == 0
-        assert fixture.quote_reads == [NOW, NOW + 5_001]
+        assert fixture.quote_reads == [NOW, NOW + 10_001]
         if retry_ages_out:
-            fixture.clock[0] += 5_001
+            fixture.clock[0] += 10_001
 
         result = await owner.cycle()
 
@@ -602,7 +602,7 @@ async def test_expired_entry_quotes_get_one_nonblocking_retry(owner_handoff, ret
             [(strategy, quotes, _)] = fixture.captures
             assert strategy is preparation.strategy
             assert all(quote is renewed.quotes[symbol] for symbol, quote in quotes.items())
-            assert all(quote.fetched_ms == NOW + 5_001 for quote in quotes.values())
+            assert all(quote.fetched_ms == NOW + 10_001 for quote in quotes.values())
             assert market.revision == 1 and market.epoch == ledger.epoch
             assert fixture.events[-4:] == ["account", "protection", "calculate", "execute"]
     finally:
@@ -638,7 +638,13 @@ async def test_age_bounded_ema_inputs_require_full_preparation_after_quote_expir
         fixture.release.set()
         preparation = await asyncio.wait_for(original, 1.0)
         assert not preparation.strategy.allow_quote_retry
-        fixture.clock[0] += 5_001 if expiry == "at_entry" else 4_999
+        if expiry == "fresh":
+            # Past the 5s fetch TTL and still inside the 10s consumption safety TTL.
+            fixture.clock[0] += 7_500
+        elif expiry == "at_entry":
+            fixture.clock[0] += 10_001
+        else:
+            fixture.clock[0] += 9_999
         protect = owner.protect
         refreshed_quotes = {}
         replace_quotes = expiry == "replaced_during_protection"
@@ -660,10 +666,10 @@ async def test_age_bounded_ema_inputs_require_full_preparation_after_quote_expir
         result = await owner.cycle()
         assert result["updated"] and result["ordinary_completed"]
         assert ema_calls == [NOW]
-        assert fixture.quote_reads == ([NOW, NOW + 5_001] if replace_quotes else [NOW])
+        assert fixture.quote_reads == ([NOW, NOW + 10_001] if replace_quotes else [NOW])
         if replace_quotes:
             assert set(refreshed_quotes) == set(preparation.quotes) == set(SYMBOLS)
-            assert all(quote.fetched_ms == NOW + 5_001 for quote in refreshed_quotes.values())
+            assert all(quote.fetched_ms == NOW + 10_001 for quote in refreshed_quotes.values())
             assert all(quote.fetched_ms == NOW for quote in preparation.quotes.values())
 
         if expiry == "fresh":
@@ -685,7 +691,7 @@ async def test_age_bounded_ema_inputs_require_full_preparation_after_quote_expir
             expected_strategy = prepared_again.strategy
             assert expected_strategy is not preparation.strategy
             assert not expected_strategy.allow_quote_retry
-            assert ema_calls == fixture.quote_reads == [NOW, NOW + 5_001]
+            assert ema_calls == fixture.quote_reads == [NOW, NOW + 10_001]
             assert market.revision == 0
             result = await owner.cycle()
 
@@ -707,7 +713,8 @@ async def test_quote_retry_discards_preparation_across_completed_minute(owner_ha
     owner, bot, ledger = fixture.owner, fixture.bot, fixture.ledger
     provider = bot.market_snapshot_provider
     next_minute = NOW + 60_000
-    prepared_at = next_minute - 5_002
+    # Past the 10s consumption safety TTL, so the retry starts before the minute rolls.
+    prepared_at = next_minute - 10_002
     fixture.clock[0] = prepared_at
     original = await start_preparation(fixture)
     retry = None
@@ -785,16 +792,19 @@ async def test_symbol_scoped_retry_renews_mixed_age_quote_cohort(owner_handoff, 
         assert preparation.quotes[OTHER].fetched_ms == NOW + 4_000
         assert requests == [(SYMBOL,), (OTHER,)]
 
-        fixture.clock[0] += 1_001
+        fixture.clock[0] += 6_001
         other_fetched_ms = NOW + 4_000
         if same_ms:
             recent = await provider.get_snapshots([OTHER], max_age_ms=5_000, refresh=True)
             other_fetched_ms = recent[OTHER].fetched_ms
             assert other_fetched_ms == fixture.clock[0]
         expected_requests = [*requests, tuple(SYMBOLS)]
-        # Only SYMBOL is expired at retry start. If the retry fetches just
-        # SYMBOL, OTHER will expire while the connector is acquiring it.
-        fetch_delay_ms = 5_001 - (fixture.clock[0] - other_fetched_ms)
+        # SYMBOL is past the 10s consumption safety TTL. A partial read that
+        # leaves OTHER behind would age it out of that same safety TTL.
+        fetch_delay_ms = (
+            bot._live_market_snapshot_max_age_ms() + 1
+            - (fixture.clock[0] - other_fetched_ms)
+        )
         renewed_at = fixture.clock[0] + fetch_delay_ms
         result = await owner.cycle()
         assert result["updated"] and not result["ordinary_executed"]
@@ -803,13 +813,13 @@ async def test_symbol_scoped_retry_renews_mixed_age_quote_cohort(owner_handoff, 
         retry = owner._ordinary
         renewed = await asyncio.wait_for(retry, 1.0)
         assert requests == expected_requests
-        assert fixture.clock[0] - other_fetched_ms == 5_001
+        assert fixture.clock[0] - other_fetched_ms == bot._live_market_snapshot_max_age_ms() + 1
         assert renewed.strategy is preparation.strategy
         assert {quote.fetched_ms for quote in renewed.quotes.values()} == {renewed_at}
         assert ledger.surfaces["market_snapshot"].revision == 0
 
-        # Forced acquisition does not replace the ordinary admission cutoff.
-        fixture.clock[0] += 5_000
+        # Age equal to the consumption safety TTL is still admissible.
+        fixture.clock[0] += bot._live_market_snapshot_max_age_ms()
         result = await owner.cycle()
 
         assert result["ordinary_completed"] and result["ordinary_executed"]
@@ -843,7 +853,7 @@ async def test_quotes_expired_during_protection_retry_on_next_turn(owner_handoff
         fixture.release.set()
         preparation = await asyncio.wait_for(original, 1.0)
         assert all(quote.fetched_ms == NOW for quote in preparation.quotes.values())
-        fixture.clock[0] += 4_999
+        fixture.clock[0] += 9_999
         protect = owner.protect
         prior_epoch = ledger.epoch
 
@@ -878,7 +888,7 @@ async def test_quotes_expired_during_protection_retry_on_next_turn(owner_handoff
         retry = owner._ordinary
         renewed = await asyncio.wait_for(retry, 1.0)
         assert renewed.strategy is preparation.strategy
-        assert fixture.quote_reads == [NOW, NOW + 5_001]
+        assert fixture.quote_reads == [NOW, NOW + 10_001]
         assert ema_calls == [True]
         assert market.revision == 0
 
@@ -890,7 +900,7 @@ async def test_quotes_expired_during_protection_retry_on_next_turn(owner_handoff
         assert strategy is preparation.strategy
         assert set(quotes) == set(SYMBOLS)
         assert all(quote is renewed.quotes[symbol] for symbol, quote in quotes.items())
-        assert all(quote.fetched_ms == NOW + 5_001 for quote in quotes.values())
+        assert all(quote.fetched_ms == NOW + 10_001 for quote in quotes.values())
         assert ema_calls == [True] and market.revision == 1
     finally:
         await stop_preparation(owner, original, retry)
