@@ -18,6 +18,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `cache.load.completed`
 - `cache.warmup_decision`
 - `candle.coverage_checked`
+- `candle.ohlc_envelope_repaired`
 - `candle.tail_projected`
 - `candle.websocket_status`
 - `config.market_compatibility`
@@ -218,6 +219,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `new_fill`
 - `new_fill_batch`
 - `no_entries_with_free_slots`
+- `ohlc_envelope_repaired`
 - `open_orders_snapshot_delta`
 - `open_tail_projection`
 - `optional_ema_dropped`

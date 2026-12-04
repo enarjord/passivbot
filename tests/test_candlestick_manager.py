@@ -4674,13 +4674,22 @@ async def test_forager_metrics_bridge_bounded_internal_gap_without_persistence(
         allow_remote_fetch=False,
         allow_provisional_internal_gaps=True,
     )
-    expected_qv = cm._ema(np.asarray([100.0, 0.0, 120.0]), 3.0)
+    expected_qv = cm._ema(np.asarray([100.0, np.nan, 120.0]), 3.0)
     expected_log_range = cm._ema(
-        np.log(np.asarray([101.0 / 99.0, 1.0, 121.0 / 119.0])),
+        np.asarray([math.log(101.0 / 99.0), np.nan, math.log(121.0 / 119.0)]),
         3.0,
     )
     assert refreshed["qv"][3.0] == pytest.approx(expected_qv)
     assert refreshed["log_range"][3.0] == pytest.approx(expected_log_range)
+    # Default allow_provisional_internal_gaps is decoupled from allow_remote_fetch:
+    # cache-only reads tolerate bounded internal gaps identically.
+    cache_only_default = await cm.get_latest_ema_metric_spans(
+        symbol,
+        spans,
+        allow_remote_fetch=False,
+    )
+    assert cache_only_default["qv"][3.0] == pytest.approx(expected_qv)
+    assert cache_only_default["log_range"][3.0] == pytest.approx(expected_log_range)
     assert cm.ema_spans_use_provisional_internal_gap(
         symbol, [3.0], timeframe="1m"
     )
@@ -6882,3 +6891,402 @@ async def test_disk_merge_caps_memory_and_returns_detached_full_history(tmp_path
             assert cm._cache[symbol].base is None
             result["c"] = 0
             np.testing.assert_array_equal(cm._cache[symbol], rows[-3:])
+
+
+def test_sanitize_ohlc_envelope_repairs_benign_drift_and_drops_corrupt():
+    from candlestick_manager import sanitize_ohlc_envelope
+
+    # Valid row unchanged
+    assert sanitize_ohlc_envelope(100.0, 102.0, 99.0, 101.0, 5.0) == (
+        100.0,
+        102.0,
+        99.0,
+        101.0,
+        5.0,
+        False,
+        0.0,
+    )
+    # Bitunix-style open[t] = close[t-1] slightly below intra-minute low
+    repaired = sanitize_ohlc_envelope(94.17, 94.22, 94.18, 94.22, 3.5)
+    assert repaired is not None
+    o, h, l, c, bv, was_repaired, rel_diff = repaired
+    assert (o, h, l, c, bv) == (94.17, 94.22, 94.17, 94.22, 3.5)
+    assert was_repaired is True
+    assert rel_diff == pytest.approx((94.18 - 94.17) / 94.18)
+
+    # Open slightly above intra-minute high
+    repaired_hi = sanitize_ohlc_envelope(94.49, 94.46, 94.36, 94.40, 2.0)
+    assert repaired_hi is not None
+    assert repaired_hi[:5] == (94.49, 94.49, 94.36, 94.40, 2.0)
+    assert repaired_hi[5] is True
+
+    # Hard-drop genuinely corrupt rows
+    assert sanitize_ohlc_envelope(100.0, 99.0, 101.0, 100.0, 1.0) is None  # l > h
+    assert sanitize_ohlc_envelope(100.0, 90.0, 89.0, 90.0, 1.0) is None  # > 5% drift
+    assert sanitize_ohlc_envelope(0.0, 100.0, 99.0, 100.0, 1.0) is None  # non-positive
+    assert sanitize_ohlc_envelope(100.0, 101.0, 99.0, 100.0, -0.1) is None  # neg vol
+    assert sanitize_ohlc_envelope(float("nan"), 101.0, 99.0, 100.0, 1.0) is None
+    assert sanitize_ohlc_envelope(float("inf"), 101.0, 99.0, 100.0, 1.0) is None
+
+    # Exact inclusive 5% decimal boundaries (upper and lower) accepted; just past rejected
+    exact_hi = sanitize_ohlc_envelope(1.05, 1.0, 1.0, 1.0, 2.0)
+    assert exact_hi is not None and exact_hi[:5] == (1.05, 1.05, 1.0, 1.0, 2.0)
+    assert sanitize_ohlc_envelope(1.0501, 1.0, 1.0, 1.0, 2.0) is None
+    exact_lo = sanitize_ohlc_envelope(0.95, 1.0, 1.0, 1.0, 2.0)
+    assert exact_lo is not None and exact_lo[:5] == (0.95, 1.0, 0.95, 1.0, 2.0)
+    assert sanitize_ohlc_envelope(0.9499, 1.0, 1.0, 1.0, 2.0) is None
+    # Decimal prices whose binary-float product rounds inward at exactly 5%
+    exact_hi_dec = sanitize_ohlc_envelope(0.5985, 0.57, 0.57, 0.57, 2.0)
+    assert exact_hi_dec is not None and exact_hi_dec[:5] == (0.5985, 0.5985, 0.57, 0.57, 2.0)
+    assert sanitize_ohlc_envelope(0.5986, 0.57, 0.57, 0.57, 2.0) is None
+    exact_lo_dec = sanitize_ohlc_envelope(2.3465, 2.47, 2.47, 2.47, 2.0)
+    assert exact_lo_dec is not None and exact_lo_dec[:5] == (2.3465, 2.47, 2.3465, 2.47, 2.0)
+    assert sanitize_ohlc_envelope(2.3464, 2.47, 2.47, 2.47, 2.0) is None
+    # Close outside [l, h] within 5% is also repaired
+    close_hi = sanitize_ohlc_envelope(100.0, 100.0, 99.0, 102.0, 1.0)
+    assert close_hi is not None and close_hi[:5] == (100.0, 102.0, 99.0, 102.0, 1.0)
+
+
+def test_normalize_ccxt_ohlcv_repairs_benign_envelope_and_emits_event(tmp_path):
+    from live.event_bus import EventTypes
+    from live.event_emitters import emit_candle_ohlc_envelope_repaired_event
+
+    cm = CandlestickManager(
+        exchange=None,
+        exchange_name="bitunix",
+        cache_dir=str(tmp_path / "caches"),
+    )
+    emitted = []
+
+    class _Bot:
+        def _emit_live_event(self, event_type, **kwargs):
+            emitted.append((event_type, kwargs))
+
+    cm.set_ohlc_repair_observer(
+        lambda payload: emit_candle_ohlc_envelope_repaired_event(_Bot(), payload)
+    )
+    ts0 = 100 * ONE_MIN_MS
+    ts1 = 101 * ONE_MIN_MS
+    ts2 = 102 * ONE_MIN_MS
+    rows = [
+        [ts0, 94.17, 94.22, 94.18, 94.22, 3.5],  # benign drift -> repaired
+        [ts1, 100.0, 99.0, 101.0, 100.0, 1.0],  # l > h -> dropped
+        [ts2, 100.0, 90.0, 89.0, 90.0, 1.0],  # > 5% drift -> dropped
+    ]
+    arr = cm._normalize_ccxt_ohlcv(rows, symbol="AAVE/USDT:USDT")
+    assert arr["ts"].tolist() == [ts0]
+    assert float(arr[0]["o"]) == pytest.approx(94.17, rel=1e-5)
+    assert float(arr[0]["l"]) == pytest.approx(94.17, rel=1e-5)
+    assert float(arr[0]["h"]) == pytest.approx(94.22, rel=1e-5)
+    assert float(arr[0]["c"]) == pytest.approx(94.22, rel=1e-5)
+    assert float(arr[0]["bv"]) == pytest.approx(3.5, rel=1e-5)
+    assert len(emitted) == 1
+    ev_type, ev_kwargs = emitted[0]
+    assert ev_type == EventTypes.CANDLE_OHLC_ENVELOPE_REPAIRED
+    assert ev_kwargs["data"]["source"] == "rest"
+    assert ev_kwargs["data"]["count"] == 1
+    assert ev_kwargs["data"]["sample_symbols"] == ["AAVE/USDT:USDT"]
+    assert ev_kwargs["data"]["max_rel_diff"] == pytest.approx((94.18 - 94.17) / 94.18)
+
+
+def test_ohlc_repair_telemetry_isolates_rest_and_ws_sources(tmp_path, monkeypatch):
+    cm = CandlestickManager(
+        exchange=None,
+        exchange_name="bitunix",
+        cache_dir=str(tmp_path / "caches"),
+    )
+    now = 100.0
+    monkeypatch.setattr("candlestick_manager.time.monotonic", lambda: now)
+    observed = []
+    cm.set_ohlc_repair_observer(observed.append)
+
+    # First WS repair flushes immediately (count=1), then 4 more WS repairs accumulate.
+    cm._log_ohlc_envelope_repaired(1, 0.001, symbol="BTC/USDT:USDT", source="ws")
+    cm._log_ohlc_envelope_repaired(4, 0.002, symbol="ETH/USDT:USDT", source="ws")
+    # Interleaved REST repair must emit only its own count=1 with source="rest".
+    cm._log_ohlc_envelope_repaired(1, 0.003, symbol="SOL/USDT:USDT", source="rest")
+    assert len(observed) == 2
+    assert observed[0]["source"] == "ws" and observed[0]["count"] == 1
+    assert observed[1]["source"] == "rest" and observed[1]["count"] == 1
+    assert observed[1]["sample_symbols"] == ["SOL/USDT:USDT"]
+
+    # After interval elapses, next WS repair flushes the accumulated 4 + 1 = 5 WS repairs.
+    now = 450.0
+    cm._log_ohlc_envelope_repaired(1, 0.004, symbol="ADA/USDT:USDT", source="ws")
+    assert len(observed) == 3
+    assert observed[2]["source"] == "ws" and observed[2]["count"] == 5
+
+
+@pytest.mark.asyncio
+async def test_ema_1m_enforces_five_percent_unverified_missing_cap(
+    monkeypatch, tmp_path
+):
+    now = 201 * ONE_MIN_MS
+    monkeypatch.setattr("time.time", lambda: now / 1000.0)
+    symbol = "CAP/USDT:USDT"
+    # Build 200 minutes of candles (ts=1..200m), span=100.0 -> required window=100m (101..200m).
+    # 5% of 100m = 5 missing minutes allowed; 6 missing minutes must fail closed (NaN).
+    for missing_minutes, should_succeed in ((5, True), (6, False)):
+        cm = CandlestickManager(
+            exchange=None,
+            exchange_name="bitunix",
+            cache_dir=str(tmp_path / f"caches_{missing_minutes}"),
+            provisional_internal_gap_tolerance_minutes=10,
+        )
+        cm._now_ms_callback = lambda: now
+        gap_set = {110 + i * 10 for i in range(missing_minutes)}
+        rows = [
+            (m * ONE_MIN_MS, 100.0, 101.0, 99.0, 100.0, 2.0)
+            for m in range(1, 201)
+            if m not in gap_set
+        ]
+        cm._persist_batch(
+            symbol,
+            np.array(rows, dtype=CANDLE_DTYPE),
+            timeframe="1m",
+            merge_cache=True,
+            last_refresh_ms=now,
+        )
+        for m in sorted(gap_set):
+            cm._add_known_gap(
+                symbol,
+                m * ONE_MIN_MS,
+                m * ONE_MIN_MS,
+                reason=GAP_REASON_FETCH_FAILED,
+            )
+        qv = await cm.get_latest_ema_quote_volume(
+            symbol, 100.0, allow_remote_fetch=False
+        )
+        if should_succeed:
+            assert math.isfinite(qv)
+            assert qv == pytest.approx(200.0, rel=1e-4)
+        else:
+            assert math.isnan(qv)
+
+
+@pytest.mark.asyncio
+async def test_verified_no_trades_gap_keeps_zero_while_unverified_gap_is_skipped(
+    monkeypatch, tmp_path
+):
+    now = 11 * ONE_MIN_MS
+    monkeypatch.setattr("time.time", lambda: now / 1000.0)
+    symbol = "NOTRADE/USDT:USDT"
+    start, missing, end = 8 * ONE_MIN_MS, 9 * ONE_MIN_MS, 10 * ONE_MIN_MS
+    cm = CandlestickManager(
+        exchange=None,
+        exchange_name="kucoinfutures",
+        cache_dir=str(tmp_path / "caches"),
+        provisional_internal_gap_tolerance_minutes=10,
+    )
+    cm._now_ms_callback = lambda: now
+    cm._cache[symbol] = np.array(
+        [
+            (start, 100.0, 101.0, 99.0, 100.0, 1.0),
+            (end, 120.0, 121.0, 119.0, 120.0, 1.0),
+        ],
+        dtype=CANDLE_DTYPE,
+    )
+    cm._add_known_gap(symbol, missing, missing, reason=GAP_REASON_NO_TRADES)
+    qv = await cm.get_latest_ema_quote_volume(symbol, 3.0, allow_remote_fetch=False)
+    expected_with_zero = cm._ema(np.asarray([100.0, 0.0, 120.0]), 3.0)
+    assert qv == pytest.approx(expected_with_zero)
+
+
+@pytest.mark.asyncio
+async def test_cached_ema_metric_spans_tolerates_bounded_internal_gap(
+    monkeypatch, tmp_path
+):
+    now = 11 * ONE_MIN_MS
+    monkeypatch.setattr("time.time", lambda: now / 1000.0)
+    symbol = "CACHEDGAP/USDT:USDT"
+    start, missing, end = 8 * ONE_MIN_MS, 9 * ONE_MIN_MS, 10 * ONE_MIN_MS
+    cm = CandlestickManager(
+        exchange=None,
+        exchange_name="bitunix",
+        cache_dir=str(tmp_path / "caches"),
+        provisional_internal_gap_tolerance_minutes=10,
+    )
+    cm._now_ms_callback = lambda: now
+    cm._persist_batch(
+        symbol,
+        np.array(
+            [
+                (start, 100.0, 101.0, 99.0, 100.0, 1.0),
+                (end, 120.0, 121.0, 119.0, 120.0, 1.0),
+            ],
+            dtype=CANDLE_DTYPE,
+        ),
+        timeframe="1m",
+        merge_cache=True,
+        last_refresh_ms=now,
+    )
+    cm._add_known_gap(symbol, missing, missing, reason=GAP_REASON_FETCH_FAILED)
+    out = await cm.get_latest_cached_ema_metric_spans(
+        symbol,
+        {"qv": [3.0], "forager_log_range": [3.0]},
+        max_staleness_ms=0,
+    )
+    assert out["qv"][3.0] == pytest.approx(
+        cm._ema(np.asarray([100.0, np.nan, 120.0]), 3.0)
+    )
+    assert out["forager_log_range"][3.0] == pytest.approx(
+        cm._ema(
+            np.asarray([math.log(101.0 / 99.0), np.nan, math.log(121.0 / 119.0)]),
+            3.0,
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_shared_cache_disk_repair_clears_synthetic_provenance_and_restores_real_volume(
+    monkeypatch, tmp_path
+):
+    now = 11 * ONE_MIN_MS
+    monkeypatch.setattr("time.time", lambda: now / 1000.0)
+    symbol = "SHARED/USDT:USDT"
+    start, missing, end = 8 * ONE_MIN_MS, 9 * ONE_MIN_MS, 10 * ONE_MIN_MS
+    cache_dir = str(tmp_path / "caches")
+
+    reader = CandlestickManager(
+        exchange=None,
+        exchange_name="bitunix",
+        cache_dir=cache_dir,
+        provisional_internal_gap_tolerance_minutes=10,
+    )
+    reader._now_ms_callback = lambda: now
+    reader._persist_batch(
+        symbol,
+        np.array(
+            [
+                (start, 100.0, 101.0, 99.0, 100.0, 1.0),
+                (end, 100.0, 101.0, 99.0, 100.0, 1.0),
+            ],
+            dtype=CANDLE_DTYPE,
+        ),
+        timeframe="1m",
+        merge_cache=True,
+        last_refresh_ms=now,
+    )
+    reader._add_known_gap(symbol, missing, missing, reason=GAP_REASON_FETCH_FAILED)
+    before = await reader.get_latest_ema_quote_volume(symbol, 3.0, allow_remote_fetch=False)
+    assert before == pytest.approx(100.0)
+    assert missing in reader._synthetic_timestamps.get(symbol, set())
+
+    # Second manager repairs the missing minute on disk with a high-volume candle.
+    writer = CandlestickManager(
+        exchange=None,
+        exchange_name="bitunix",
+        cache_dir=cache_dir,
+        provisional_internal_gap_tolerance_minutes=10,
+    )
+    writer._now_ms_callback = lambda: now
+    writer._persist_batch(
+        symbol,
+        np.array(
+            [(missing, 100.0, 101.0, 99.0, 100.0, 50.0)],
+            dtype=CANDLE_DTYPE,
+        ),
+        timeframe="1m",
+        merge_cache=True,
+        last_refresh_ms=now,
+    )
+    # Reader reloads from shared disk and must consume the repaired real volume.
+    after = await reader.get_latest_ema_quote_volume(symbol, 3.0, allow_remote_fetch=False)
+    expected = reader._ema(np.asarray([100.0, 5000.0, 100.0], dtype=np.float64), 3.0)
+    assert after == pytest.approx(expected)
+    assert missing not in reader._synthetic_timestamps.get(symbol, set())
+
+
+@pytest.mark.asyncio
+async def test_unverified_gap_older_than_seven_days_still_skipped_and_counted_against_cap(
+    monkeypatch, tmp_path
+):
+    # Window is 10 days before `now` so _track_synthetic_timestamps (>7d retention)
+    # drops the synthesized timestamp immediately; read-local provenance must still hold.
+    base_min = 100
+    now = (base_min + 10 * 24 * 60) * ONE_MIN_MS
+    monkeypatch.setattr("time.time", lambda: now / 1000.0)
+    symbol = "OLDGAP/USDT:USDT"
+    cm = CandlestickManager(
+        exchange=None,
+        exchange_name="bitunix",
+        cache_dir=str(tmp_path / "caches"),
+        provisional_internal_gap_tolerance_minutes=10,
+    )
+    cm._now_ms_callback = lambda: now
+    start = base_min * ONE_MIN_MS
+    missing = (base_min + 1) * ONE_MIN_MS
+    end = (base_min + 2) * ONE_MIN_MS
+    cm._persist_batch(
+        symbol,
+        np.array(
+            [
+                (start, 100.0, 101.0, 99.0, 100.0, 2.0),
+                (end, 100.0, 101.0, 99.0, 100.0, 2.0),
+            ],
+            dtype=CANDLE_DTYPE,
+        ),
+        timeframe="1m",
+        merge_cache=True,
+        last_refresh_ms=end,
+    )
+    cm._add_known_gap(symbol, missing, missing, reason=GAP_REASON_FETCH_FAILED)
+    out = await cm.get_latest_cached_ema_metric_spans(
+        symbol, {"qv": [3.0]}, max_staleness_ms=None
+    )
+    # Skipping the unverified gap yields 200.0 (not 142.86 from a zero-filled row).
+    assert out["qv"][3.0] == pytest.approx(200.0)
+
+
+@pytest.mark.asyncio
+async def test_projected_open_tail_ema_enforces_five_percent_internal_gap_cap(
+    monkeypatch, tmp_path
+):
+    # Candles cover minutes 1..199, latest_expected=200 (1m open tail), span=100.
+    # 5 internal gaps in [101..199] -> finite; 6 internal gaps -> NaN for close and qv.
+    latest_expected = 200 * ONE_MIN_MS
+    last_cached = 199 * ONE_MIN_MS
+    now = 201 * ONE_MIN_MS
+    monkeypatch.setattr("time.time", lambda: now / 1000.0)
+    symbol = "PROJCAP/USDT:USDT"
+    for missing_minutes, should_succeed in ((5, True), (6, False)):
+        cm = CandlestickManager(
+            exchange=None,
+            exchange_name="bitunix",
+            cache_dir=str(tmp_path / f"proj_{missing_minutes}"),
+            provisional_internal_gap_tolerance_minutes=10,
+        )
+        cm._now_ms_callback = lambda: now
+        gap_set = {110 + i * 10 for i in range(missing_minutes)}
+        rows = [
+            (m * ONE_MIN_MS, 100.0, 101.0, 99.0, 100.0, 2.0)
+            for m in range(1, 200)
+            if m not in gap_set
+        ]
+        cm._persist_batch(
+            symbol,
+            np.array(rows, dtype=CANDLE_DTYPE),
+            timeframe="1m",
+            merge_cache=True,
+            last_refresh_ms=last_cached,
+        )
+        for m in sorted(gap_set):
+            cm._add_known_gap(
+                symbol,
+                m * ONE_MIN_MS,
+                m * ONE_MIN_MS,
+                reason=GAP_REASON_FETCH_FAILED,
+            )
+        projected = await cm.get_projected_open_tail_ema_metrics(
+            symbol,
+            {"close": [100.0], "qv": [100.0]},
+            latest_expected_ts=latest_expected,
+            last_cached_ts=last_cached,
+            max_tail_gap_ms=5 * ONE_MIN_MS,
+        )
+        if should_succeed:
+            assert math.isfinite(projected["close"][100.0])
+            assert math.isfinite(projected["qv"][100.0])
+        else:
+            assert math.isnan(projected["close"][100.0])
+            assert math.isnan(projected["qv"][100.0])

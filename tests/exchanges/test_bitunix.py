@@ -1401,8 +1401,9 @@ def test_order_stream_advertises_native_ohlcv_and_normalizes_push_timestamp():
     [
         ({"b": None}, "base volume"),
         ({"b": "-1"}, "invalid price or volume"),
-        ({"h": "101"}, "inconsistent OHLC"),
-        ({"l": "103"}, "inconsistent OHLC"),
+        ({"h": "90"}, "inconsistent OHLC"),
+        ({"l": "104"}, "inconsistent OHLC"),
+        ({"o": "100", "h": "94", "l": "93", "c": "94"}, "inconsistent OHLC"),
     ],
 )
 def test_order_stream_rejects_malformed_kline_payload(overrides, match):
@@ -1411,6 +1412,26 @@ def test_order_stream_rejects_malformed_kline_payload(overrides, match):
 
     with pytest.raises(ValueError, match=match):
         stream._normalize_ohlcv_payload(_kline_payload(**overrides))
+
+
+def test_order_stream_repairs_benign_ohlc_envelope_drift_without_malformed_drop():
+    client = _prepared_client()
+    stream = BitunixOrderStream(client)
+    observed = []
+    stream.set_ohlc_repair_observer(observed.append)
+
+    symbol, rows = stream._normalize_ohlcv_payload(
+        _kline_payload("BTCUSDT", o="94.17", h="94.22", l="94.18", c="94.22", b="3.5")
+    )
+
+    assert symbol == "BTC/USDT:USDT"
+    assert rows == [[1_700_000_040_000, 94.17, 94.22, 94.17, 94.22, 3.5]]
+    assert stream._malformed_kline_drops == 0
+    assert len(observed) == 1
+    assert observed[0]["source"] == "bitunix_ws"
+    assert observed[0]["count"] == 1
+    assert observed[0]["sample_symbols"] == ["BTC/USDT:USDT"]
+    assert observed[0]["max_rel_diff"] == pytest.approx((94.18 - 94.17) / 94.18)
 
 
 @pytest.mark.asyncio
@@ -1458,7 +1479,7 @@ async def test_order_stream_multiplexes_public_klines_and_uses_json_ping(
     await socket.messages.put(
         SimpleNamespace(
             type=aiohttp.WSMsgType.TEXT,
-            data=json.dumps(_kline_payload("BTCUSDT", l="101")),
+            data=json.dumps(_kline_payload("BTCUSDT", l="104")),
         )
     )
     await socket.messages.put(
@@ -1523,7 +1544,7 @@ async def test_order_stream_routes_persistent_malformed_klines_to_one_watcher():
         await socket.messages.put(
             SimpleNamespace(
                 type=aiohttp.WSMsgType.TEXT,
-                data=json.dumps(_kline_payload("BTCUSDT", l="101")),
+                data=json.dumps(_kline_payload("BTCUSDT", l="104")),
             )
         )
     for _ in range(stream.KLINE_QUEUE_SIZE + 2):
@@ -1545,6 +1566,36 @@ async def test_order_stream_routes_persistent_malformed_klines_to_one_watcher():
     assert symbol not in stream._ohlcv_fallback_pending
     assert stream._ohlcv_task is not None
     assert not stream._ohlcv_task.done()
+    await stream.close()
+
+
+@pytest.mark.asyncio
+async def test_order_stream_benign_ohlc_drift_does_not_pause_or_trigger_fallback():
+    client = _prepared_client()
+    socket = _PublicKlineSocket()
+    client._get_session = AsyncMock(return_value=_PublicKlineSession(socket))
+    stream = BitunixOrderStream(client)
+    symbol = "BTC/USDT:USDT"
+    waiter = asyncio.create_task(stream.watch_ohlcv(symbol, "1m"))
+    for _ in range(100):
+        if stream._ohlcv_ws is socket:
+            break
+        await asyncio.sleep(0.01)
+    # Send MAX_CONSECUTIVE_MALFORMED_KLINES + 2 benign envelope-drift updates
+    for _ in range(stream.MAX_CONSECUTIVE_MALFORMED_KLINES + 2):
+        await socket.messages.put(
+            SimpleNamespace(
+                type=aiohttp.WSMsgType.TEXT,
+                data=json.dumps(
+                    _kline_payload("BTCUSDT", o="94.17", h="94.22", l="94.18", c="94.22")
+                ),
+            )
+        )
+    rows = await waiter
+    assert rows == [[1_700_000_040_000, 94.17, 94.22, 94.17, 94.22, 4.5]]
+    assert symbol not in stream._ohlcv_fallback_pending
+    assert symbol not in stream._ohlcv_paused_symbols
+    assert stream._malformed_kline_drops == 0
     await stream.close()
 
 

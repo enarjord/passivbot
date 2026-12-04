@@ -224,9 +224,125 @@ def test_cuda_max_host_growth_uses_full_width_rate_when_partial_batches_are_slow
 def test_expandable_cuda_producer_persists_a_physical_clamp_without_a_trial():
     policy = prepared_policy(initial=8, expandable_producer=True)
     policy.constrain("a", 5)
+    assert policy.cohort_width == policy.accepted_cohort_width == 5
     assert policy.width("a", 16) == 5
     policy.observe("a", 3, 1, backlog=0, closing=False, cold=True)
     assert policy.cohort_width == policy.accepted_cohort_width == 5
+
+
+def test_expandable_cuda_producer_caps_suite_cohort_and_growth_at_bottleneck_ceiling():
+    # Starting above the bottleneck ceiling clamps both initial width and controller
+    # ceiling to the bottleneck limit so subset_1 matches a single dataset capped
+    # at 1500 (starts with direction=-1, and after a rejected shrink takes the
+    # standard at-ceiling cooldown path rather than an immediate re-shrink).
+    clamped = ExecutionBatchTuner(initial=2720, expandable_producer=True, headroom=lambda: True)
+    clamped.constrain("base", 1500)
+    clamped.constrain("subset_1", 8192)
+    assert clamped.width("base", 8192) == 1500
+    assert clamped.width("subset_1", 8192) == 1500
+    assert clamped.controllers["subset_1"].ceiling == 1500
+    assert clamped.controllers["subset_1"].direction == -1
+    for _ in range(EVIDENCE_SAMPLES):
+        clamped.observe("subset_1", 1500, 1.0, backlog=0, closing=False, cold=False)
+    assert clamped.width("subset_1", 8192) == 750
+    for _ in range(EVIDENCE_SAMPLES):
+        clamped.observe("subset_1", 750, 1.0, backlog=0, closing=False, cold=False)
+    assert clamped.width("subset_1", 8192) == 1500
+    assert clamped.controllers["subset_1"].direction == 1
+    assert clamped.controllers["subset_1"].cooldown == 3
+    # Three rollback cooldown windows + one decision window at the suite ceiling
+    # flips direction with cooldown=1 instead of launching an immediate shrink.
+    for _ in range(4 * EVIDENCE_SAMPLES):
+        clamped.observe("subset_1", 1500, 1.0, backlog=0, closing=False, cold=False)
+    assert clamped.width("subset_1", 8192) == 1500
+    assert clamped.controllers["subset_1"].baseline is None
+    assert clamped.controllers["subset_1"].direction == -1
+    assert clamped.controllers["subset_1"].cooldown == 1
+    assert clamped.cohort_width == clamped.accepted_cohort_width == 1500
+
+    # Growing from below stops at the bottleneck ceiling and takes the same
+    # at-ceiling cooldown path rather than an immediate half-width shrink.
+    policy = ExecutionBatchTuner(initial=512, expandable_producer=True, headroom=lambda: True)
+    policy.constrain("base", 1500)
+    policy.constrain("subset_1", 8192)
+    assert policy.width("base", 8192) == 512
+    assert policy.width("subset_1", 8192) == 512
+    assert policy.controllers["subset_1"].ceiling == 1500
+
+    # Window 1: 512 -> trial 1024; window 2: accept 1024 (cooldown=1);
+    # window 3: cooldown 1->0; window 4: trial 1500 (capped at suite ceiling).
+    for _ in range(EVIDENCE_SAMPLES):
+        policy.observe("subset_1", 512, 1.0, backlog=0, closing=False, cold=False)
+    assert policy.width("subset_1", 8192) == 1024
+    for _ in range(EVIDENCE_SAMPLES):
+        policy.observe("subset_1", 1024, 1.5, backlog=0, closing=False, cold=False)
+    assert policy.width("subset_1", 8192) == 1024
+    for _ in range(2 * EVIDENCE_SAMPLES):
+        policy.observe("subset_1", 1024, 1.5, backlog=0, closing=False, cold=False)
+    assert policy.width("subset_1", 8192) == 1500
+    for _ in range(EVIDENCE_SAMPLES):
+        policy.observe("subset_1", 1500, 1.8, backlog=0, closing=False, cold=False)
+    assert policy.width("subset_1", 8192) == 1500
+    assert policy.cohort_width == policy.accepted_cohort_width == 1500
+
+    # Cooldown window (1->0) plus next window at ceiling flips direction with cooldown.
+    for _ in range(2 * EVIDENCE_SAMPLES):
+        policy.observe("subset_1", 1500, 1.8, backlog=0, closing=False, cold=False)
+    assert policy.width("subset_1", 8192) == 1500
+    assert policy.controllers["subset_1"].baseline is None
+    assert policy.controllers["subset_1"].direction == -1
+    assert policy.controllers["subset_1"].cooldown == 1
+    assert policy.cohort_width == policy.accepted_cohort_width == 1500
+
+
+def test_expandable_producer_wide_first_discovery_restarts_siblings_and_allows_shrink():
+    # Wide dataset discovered first (ROCm/CUDA/Metal shared expandable-producer path).
+    policy = ExecutionBatchTuner(initial=2720, expandable_producer=True, headroom=lambda: True)
+    policy.constrain("subset_1", 8192)
+    assert policy.width("subset_1", 8192) == 2720
+
+    # Bottleneck dataset discovered later lowers the suite ceiling to 512.
+    policy.constrain("base", 512)
+    assert policy.cohort_width == policy.accepted_cohort_width == 512
+    assert "subset_1" not in policy.controllers
+    assert policy.width("subset_1", 8192) == 512
+    assert policy.controllers["subset_1"].ceiling == 512
+    assert policy.width("base", 8192) == 512
+
+    # When both datasets run faster at 256 than 512, both shrink cleanly and reduce cohort_width.
+    for dataset in ("base", "subset_1"):
+        for _ in range(EVIDENCE_SAMPLES):
+            policy.observe(dataset, 512, 2.0, backlog=0, closing=False, cold=False)
+        assert policy.width(dataset, 8192) == 256
+        for _ in range(EVIDENCE_SAMPLES):
+            policy.observe(dataset, 256, 0.8, backlog=0, closing=False, cold=False)
+        assert policy.width(dataset, 8192) == 256
+    assert policy.cohort_width == policy.accepted_cohort_width == 256
+
+
+def test_expandable_producer_mid_run_bottleneck_drop_clamps_sibling_controllers():
+    # ROCm-style initial=512, ceiling=2048 -> bottleneck drops to 768 mid-run.
+    policy = ExecutionBatchTuner(initial=512, expandable_producer=True, headroom=lambda: True)
+    policy.constrain("base", 2048)
+    policy.constrain("subset_1", 2048)
+    assert policy.width("base", 2048) == 512
+    assert policy.width("subset_1", 2048) == 512
+
+    # Advance subset_1 to an accepted width of 1024 and active trial of 2048.
+    for _ in range(EVIDENCE_SAMPLES):
+        policy.observe("subset_1", 512, 2.0, backlog=0, closing=False, cold=False)
+    for _ in range(EVIDENCE_SAMPLES):
+        policy.observe("subset_1", 1024, 3.0, backlog=0, closing=False, cold=False)
+    for _ in range(2 * EVIDENCE_SAMPLES):
+        policy.observe("subset_1", 1024, 3.0, backlog=0, closing=False, cold=False)
+    assert policy.width("subset_1", 2048) == 2048
+    assert policy.accepted_cohort_width == 1024
+
+    # Bottleneck drops below both active trial and accepted width.
+    policy.constrain("base", 768, split=True)
+    assert policy.cohort_width == policy.accepted_cohort_width == 768
+    assert policy.width("subset_1", 2048) == 768
+    assert policy.controllers["subset_1"].ceiling == 768
 
 
 @pytest.mark.parametrize("ceiling,expected", [(12, 8), (5, 5)])
