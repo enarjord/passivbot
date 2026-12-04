@@ -268,6 +268,84 @@ def local_order_open_orders_confirmed(bot, max_age_ms=15_000) -> bool:
     return True
 
 
+def _same_order_identity(local: dict, row: dict) -> bool | None:
+    """Compare exact venue or client identity; None when neither is known."""
+    local_id = extract_order_exchange_id(local)
+    row_id = extract_order_exchange_id(row)
+    if local_id and row_id:
+        return local_id == row_id
+    local_client = canonical_passivbot_custom_id(extract_order_custom_id(local))
+    row_client = canonical_passivbot_custom_id(extract_order_custom_id(row))
+    if local_client and row_client:
+        return local_client == row_client
+    return None
+
+
+def _open_row_zero_fill(bot, row: dict) -> bool | None:
+    """Return True for proven zero fill, False for fill evidence, None when unreported."""
+    if bot._cancel_result_requires_full_authoritative_confirmation(row):
+        return False
+    if row.get("filled") not in (None, ""):
+        return True
+    if row.get("remaining") not in (None, "") and row.get("amount") not in (None, ""):
+        return True
+    return None
+
+
+def local_writes_lack_fill_proof(bot, max_age_ms=15_000) -> bool:
+    """Return True once per recent local write that refreshed open orders do not prove.
+
+    A create needs its exact row with zero reported fill. A row without fill
+    fields proves nothing unless the connector submitted the create post-only.
+    A cancelled order must be absent. Each unproven write requests full
+    confirmation once; that refresh, not a repeat, supplies the fill proof.
+    """
+    age_limit = _utc_ms() - max_age_ms
+    if not hasattr(bot, "recent_order_cancellations"):
+        bot.recent_order_cancellations = []
+    if not hasattr(bot, "recent_order_executions"):
+        bot.recent_order_executions = []
+    bot.recent_order_cancellations = [
+        x for x in bot.recent_order_cancellations if x["execution_timestamp"] > age_limit
+    ]
+    bot.recent_order_executions = [
+        x for x in bot.recent_order_executions if x["execution_timestamp"] > age_limit
+    ]
+    order_has_match = _pb_attr("order_has_match")
+    rows = [elm for sublist in bot.open_orders.values() for elm in sublist]
+    unproven = []
+    for cancelled in bot.recent_order_cancellations:
+        if cancelled.get("_fill_proof_escalated"):
+            continue
+        if order_has_match(cancelled, rows, tolerance_price=0.0, tolerance_qty=0.0):
+            unproven.append(cancelled)
+    for created in bot.recent_order_executions:
+        if created.get("_fill_proof_escalated") or order_has_match(
+            created, bot.recent_order_cancellations, tolerance_price=0.0, tolerance_qty=0.0
+        ):
+            continue
+        identities = [(row, _same_order_identity(created, row)) for row in rows]
+        identified = [row for row, same in identities if same]
+        if identified:
+            proof = _open_row_zero_fill(bot, identified[0])
+        elif order_has_match(
+            created,
+            [row for row, same in identities if same is None],
+            tolerance_price=0.0,
+            tolerance_qty=0.0,
+        ):
+            # A shape match without identity cannot attribute fill fields.
+            proof = None
+        else:
+            unproven.append(created)
+            continue
+        if proof is False or (proof is None and not bot._create_order_is_post_only(created)):
+            unproven.append(created)
+    for write in unproven:
+        write["_fill_proof_escalated"] = True
+    return bool(unproven)
+
+
 def order_was_recently_updated(bot, order, max_age_ms=15_000) -> float:
     """Return throttle delay if the order was placed within `max_age_ms`."""
     age_limit = _utc_ms() - max_age_ms

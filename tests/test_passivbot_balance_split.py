@@ -8093,6 +8093,7 @@ def test_positions_change_without_fills_requests_full_confirmation():
     bot = _unit_bot()
     bot.freshness_ledger = FreshnessLedger(now_ms=0)
     bot._authoritative_pending_confirmations = {}
+    bot.open_orders = {}
 
     bot._begin_authoritative_refresh_epoch()
     bot._record_authoritative_surface("balance", ("b", 1))
@@ -11221,6 +11222,7 @@ async def test_refresh_authoritative_state_staged_uses_open_orders_only_confirma
     bot.recent_order_cancellations = []
     bot.recent_order_executions = [
         {
+            "id": "1",
             "symbol": "BTC/USDT:USDT",
             "side": "buy",
             "position_side": "long",
@@ -11247,6 +11249,8 @@ async def test_refresh_authoritative_state_staged_uses_open_orders_only_confirma
                 "position_side": "long",
                 "qty": 0.01,
                 "amount": 0.01,
+                "filled": 0.0,
+                "remaining": 0.01,
                 "price": 99000.0,
                 "timestamp": 1,
                 "reduce_only": False,

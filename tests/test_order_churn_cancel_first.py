@@ -1589,8 +1589,8 @@ async def test_priority_close_connector_confirmation(
     assert calls == ["create"] + ["cancel"] * cancels
     full = {"balance", "positions", "open_orders", "fills"}
     if gateio_ack:
-        # An acknowledged passive close proves only an open-order change.
-        assert confirmations == [(["create"], {"open_orders"})] * 2
+        # An acknowledged but expired create is not resting and needs fills.
+        assert confirmations[0] == (["create"], full)
     elif cancels:
         # The clean postponed cancel requests open orders at transport and at
         # cancel-first finalization; the rejected priority close needs fills.

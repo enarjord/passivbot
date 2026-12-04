@@ -7197,6 +7197,20 @@ class Passivbot:
             self, order, max_age_ms=max_age_ms
         )
 
+    def _local_writes_lack_fill_proof(self, max_age_ms=15_000) -> bool:
+        """Return True once for recent local writes the open-order view does not prove."""
+        return reconciler.local_writes_lack_fill_proof(self, max_age_ms=max_age_ms)
+
+    def _create_order_is_post_only(self, order) -> bool:
+        """Return whether the connector submits this create as a post-only limit.
+
+        Connectors that ignore ``live.execution.time_in_force`` must override this.
+        """
+        return (
+            Passivbot._order_execution_type(order) == "limit"
+            and self.live_value("time_in_force") == "post_only"
+        )
+
     def _local_order_open_orders_confirmed(self, max_age_ms=15_000) -> bool:
         """Return True when recent local creates/cancels are reflected in the current open-orders view."""
         return reconciler.local_order_open_orders_confirmed(self, max_age_ms=max_age_ms)
@@ -10014,13 +10028,27 @@ class Passivbot:
             return False
         if executed.get("_passivbot_cancel_requires_full_authoritative_confirmation"):
             return True
+        if str(executed.get("status")).lower() in {"filled", "closed", "partially_filled"}:
+            return True
+        # A reported filled quantity is authoritative. Some venues report zero
+        # remaining on a cancelled order, so remaining is used only without it.
+        filled = executed.get("filled")
+        if filled not in (None, ""):
+            try:
+                filled = float(filled)
+            except (ValueError, TypeError):
+                return True
+            return not math.isfinite(filled) or filled != 0
+        remaining, amount = executed.get("remaining"), executed.get("amount")
+        if remaining in (None, "") or amount in (None, ""):
+            return False
         try:
-            filled = float(executed.get("filled") or 0)
+            remaining, amount = float(remaining), float(amount)
         except (ValueError, TypeError):
             return True
-        return not math.isfinite(filled) or filled != 0 or str(executed.get("status")).lower() in {
-            "filled", "closed", "partially_filled",
-        }
+        if not (math.isfinite(remaining) and math.isfinite(amount)):
+            return True
+        return remaining < amount
 
     def _ambiguous_cancel_success_result(self, order: dict) -> dict:
         result = {
@@ -10154,10 +10182,9 @@ class Passivbot:
         """Escalate follow-up confirmations only when the current refresh cohort was insufficient."""
         refreshed_surfaces = set(refreshed_surfaces or set())
         changed_all = set(self._ensure_freshness_ledger().changed_surfaces_at_epoch())
-        if (
-            refreshed_surfaces == {"open_orders"}
-            and not self._local_order_open_orders_confirmed()
-        ):
+        # Every open-order refresh, including the owner's three-surface read,
+        # must prove that recent local writes did not fill.
+        if "open_orders" in refreshed_surfaces and self._local_writes_lack_fill_proof():
             self._request_authoritative_confirmation(
                 {"balance", "positions", "open_orders", "fills"}
             )
@@ -10691,6 +10718,10 @@ class Passivbot:
             if not isinstance(order, dict):
                 return False
             if order.get("_pb_order_update_requires_authoritative_refresh") is True:
+                return False
+            # A self-echo cannot report a fill; one with fill evidence needs
+            # full account and fill confirmation.
+            if self._cancel_result_requires_full_authoritative_confirmation(order):
                 return False
             status = str(order.get("status") or "").lower()
             if getattr(self, "exchange", None) == "weex" and status in {"pending", "canceling"}:

@@ -81,13 +81,27 @@ reservations retain precedence. Postponed cancellations may proceed from the sam
 when every priority close was withheld before submission or explicitly rejected. An acknowledged
 or uncertain submission retains the confirmation barrier.
 
-An acknowledged passive limit create or a clean cancel requires fresh open orders, not fresh
-fills. Unacknowledged, rejected, raised or fill-bearing outcomes require balance, positions, open
-orders and fills. So do market, panic and risk-critical creates, and creates or cancels of closes
-that can spend realized-loss headroom or are unstuck closes. If the open-order refresh does not
-reflect the local write, or positions changed without a fill refresh, the next confirmation
-includes balance, positions, open orders and fills. An unexpected open-order or WebSocket account
-change also requires them.
+An acknowledged limit create or a clean cancel with no fill evidence requires fresh open orders,
+not fresh fills. A reported filled quantity is authoritative; without one, remaining below amount
+is fill evidence. These outcomes require balance, positions, open orders and fills:
+- unacknowledged, raised or fill-bearing outcomes
+- replies that carry an ID but report a failed, filled or contradictory state
+- market, panic and risk-critical creates
+- creates or cancels of closes that can spend realized-loss headroom, and unstuck closes
+- every write in a dedicated HSL protection batch
+
+The protective account read and panic admission do not wait for that fill confirmation.
+
+Every later open-order refresh, including the owner's three-surface read, must prove each recent
+local write by exact order identity:
+- A cancelled order must be absent.
+- A created order's row must report zero fill.
+- A row without fill fields counts only for a create the connector submitted post-only.
+
+Each unproven write requests full confirmation once, as do positions that changed without a fill
+refresh. A WebSocket order update counts as a self-echo only without fill evidence; any other
+order or account update requires full confirmation. While only an open-order confirmation is
+unmet, the live owner waits at most one second before its next protective read.
 
 A connector may explicitly support a bounded ordinary cancellation wave while HSL
 is disabled and no panic or risk-critical create is planned. Submit the selected

@@ -27,9 +27,18 @@ class _WriteBot:
     )
     _is_market_execution_order = staticmethod(Passivbot._is_market_execution_order)
     _request_authoritative_confirmation = Passivbot._request_authoritative_confirmation
+    _local_writes_lack_fill_proof = Passivbot._local_writes_lack_fill_proof
+    _create_order_is_post_only = Passivbot._create_order_is_post_only
+    _ws_order_update_is_self_echo = Passivbot._ws_order_update_is_self_echo
+    order_matches_recent_execution = Passivbot.order_matches_recent_execution
+    order_matches_bot_cancellation = Passivbot.order_matches_bot_cancellation
 
-    def __init__(self, *, loss_gate=False):
+    def __init__(self, *, loss_gate=False, time_in_force="good_till_cancelled"):
         self.loss_gate = loss_gate
+        self.time_in_force = time_in_force
+        self.open_orders = {}
+        self.recent_order_cancellations = []
+        self.recent_order_executions = []
         self.ledger = FreshnessLedger()
         self._authoritative_pending_confirmations = {}
         self._hsl_live = SimpleNamespace(
@@ -48,7 +57,7 @@ class _WriteBot:
         return True
 
     def live_value(self, key):
-        return {"execution_delay_seconds": 5.0}[key]
+        return {"execution_delay_seconds": 5.0, "time_in_force": self.time_in_force}[key]
 
 
 def _limit(name="entry", **changes):
@@ -69,6 +78,15 @@ def _close(name="close", **changes):
         pytest.param(_limit(), {"id": "1", "status": "rejected"}, FULL, id="rejected"),
         pytest.param(_limit(), {"id": "1", "filled": 0.5}, FULL, id="filled-on-create"),
         pytest.param(_limit(), {"id": "1", "status": "closed"}, FULL, id="closed-on-create"),
+        pytest.param(
+            _limit(), {"id": "1", "amount": 10, "remaining": 6}, FULL, id="remaining-only-fill"
+        ),
+        pytest.param(_limit(), {"id": "1", "status": "expired"}, FULL, id="expired-ack"),
+        pytest.param(
+            _limit(), {"id": "1", "info": {"orderStatus": "PartiallyFilled"}}, FULL,
+            id="raw-partial-fill",
+        ),
+        pytest.param(_limit(), {"id": "1", "info": {"status": "error"}}, FULL, id="raw-error"),
         pytest.param(_limit(type="market"), {"id": "1"}, FULL, id="market"),
         pytest.param(
             _close(pb_order_type="close_panic_long"), {"id": "1"}, FULL, id="panic"
@@ -98,6 +116,20 @@ def test_create_confirmation_scope(order, result, expected):
         pytest.param(_close(), {"id": "close"}, OPEN_ORDERS, id="profit-close-no-gate"),
         pytest.param(_limit(), {"status": "ok"}, FULL, id="unacknowledged"),
         pytest.param(_limit(), {"id": "entry", "filled": 0.25}, FULL, id="partially-filled"),
+        pytest.param(
+            _limit(), {"id": "1", "status": "canceled", "amount": 10, "remaining": 6}, FULL,
+            id="remaining-only-fill",
+        ),
+        pytest.param(_limit(), {"id": "1", "status": "rejected"}, FULL, id="rejected-with-id"),
+        pytest.param(_limit(), {"id": "1", "status": "open"}, FULL, id="still-open"),
+        pytest.param(
+            _limit(), {"id": "1", "info": {"status": "failed"}}, FULL, id="raw-failure"
+        ),
+        # Bybit reports leavesQty=0 on a cancelled order; filled is authoritative.
+        pytest.param(
+            _limit(), {"id": "1", "status": "canceled", "filled": 0, "remaining": 0, "amount": 10},
+            OPEN_ORDERS, id="cancelled-zero-remaining",
+        ),
         pytest.param(
             _limit(),
             {"id": "entry", "_passivbot_cancel_requires_full_authoritative_confirmation": True},
@@ -173,23 +205,182 @@ async def test_connector_write_uses_fast_cadence_for_routine_writes(
         assert delay == 5.0
 
 
-def test_open_order_refresh_escalates_when_local_write_is_missing():
-    bot = _WriteBot()
-    bot.ledger.begin_epoch()
-    created = _limit("created")
-    bot.recent_order_cancellations = []
-    bot.recent_order_executions = [
-        {**created, "execution_timestamp": executor._utc_ms()}
-    ]
-    bot.open_orders = {}
-    bot._local_order_open_orders_confirmed = lambda: Passivbot._local_order_open_orders_confirmed(bot)
-    Passivbot._finalize_authoritative_refresh_consistency(bot, {"open_orders"})
-    assert set(bot._authoritative_pending_confirmations) == FULL
+THREE_SURFACE_REFRESH = {"balance", "positions", "open_orders"}
 
+
+def _refreshed(bot, *, rows=(), recorded=None):
+    """Run the production finalizer after the owner's three-surface read."""
+    bot.ledger.begin_epoch()
+    if recorded is not None:
+        bot.recent_order_executions = [
+            {**recorded, "execution_timestamp": executor._utc_ms()}
+        ]
+    rows = [dict(row) for row in rows]
+    bot.open_orders = {}
+    for row in rows:
+        bot.open_orders.setdefault(row["symbol"], []).append(row)
     bot._authoritative_pending_confirmations.clear()
-    bot.open_orders = {created["symbol"]: [dict(created)]}
-    Passivbot._finalize_authoritative_refresh_consistency(bot, {"open_orders"})
+    # Positions are stamped unchanged, so only the write proof can escalate.
+    Passivbot._finalize_authoritative_refresh_consistency(bot, THREE_SURFACE_REFRESH)
+    return set(bot._authoritative_pending_confirmations)
+
+
+# A sparse acknowledgment only carries the venue order id.
+_SPARSE_ACK = {**_limit("gtc"), "id": "9", "custom_id": "pb-gtc"}
+
+
+@pytest.mark.parametrize(
+    "time_in_force, row, expected",
+    [
+        pytest.param("good_till_cancelled", None, FULL, id="missing-filled-create"),
+        pytest.param(
+            "good_till_cancelled",
+            {**_SPARSE_ACK, "amount": 1.0, "filled": 0.4, "remaining": 0.6},
+            FULL, id="same-id-partial-row",
+        ),
+        pytest.param(
+            "good_till_cancelled",
+            {**_SPARSE_ACK, "amount": 1.0, "remaining": 0.6},
+            FULL, id="same-id-remaining-only-row",
+        ),
+        pytest.param(
+            "good_till_cancelled",
+            {**_SPARSE_ACK, "amount": 1.0, "filled": 0.0, "remaining": 1.0},
+            set(), id="same-id-zero-fill-row",
+        ),
+        pytest.param(
+            "good_till_cancelled", {**_SPARSE_ACK}, FULL, id="gtc-row-without-fill-fields",
+        ),
+        pytest.param("post_only", {**_SPARSE_ACK}, set(), id="post-only-row-without-fill-fields"),
+        pytest.param(
+            "post_only",
+            {**_SPARSE_ACK, "amount": 1.0, "filled": 0.4},
+            FULL, id="post-only-partial-row",
+        ),
+        pytest.param(
+            "good_till_cancelled",
+            {**_SPARSE_ACK, "id": "other", "custom_id": "pb-other", "filled": 0.0},
+            FULL, id="different-identity",
+        ),
+    ],
+)
+def test_refresh_proves_zero_fill_by_exact_identity(time_in_force, row, expected):
+    bot = _WriteBot(time_in_force=time_in_force)
+    # The narrow cohort applies at write time for GTC and post-only limits.
+    assert executor.write_confirmation_surfaces(
+        bot, _SPARSE_ACK, "create", result={"id": "9"}
+    ) == OPEN_ORDERS
+    assert _refreshed(bot, rows=[] if row is None else [row], recorded=_SPARSE_ACK) == expected
+    # One escalation per write; its full refresh supplies the fill proof.
+    assert _refreshed(bot, rows=[] if row is None else [row]) == set()
+
+
+def test_kucoin_creates_are_never_proven_post_only():
+    from exchanges.kucoin import KucoinBot
+
+    bot = _WriteBot(time_in_force="post_only")
+    bot._create_order_is_post_only = lambda order: KucoinBot._create_order_is_post_only(bot, order)
+    assert _refreshed(bot, rows=[_SPARSE_ACK], recorded=_SPARSE_ACK) == FULL
+
+
+def test_unreflected_cancel_escalates_on_three_surface_refresh():
+    bot = _WriteBot()
+    cancelled = _limit("cancelled")
+    bot.recent_order_cancellations = [
+        {**cancelled, "execution_timestamp": executor._utc_ms()}
+    ]
+    assert _refreshed(bot, rows=[cancelled]) == FULL
+    assert _refreshed(bot, rows=[]) == set()
+
+
+@pytest.mark.parametrize(
+    "update, self_echo",
+    [
+        pytest.param({"status": "open", "filled": 0.0, "remaining": 1.0}, True, id="open-zero"),
+        pytest.param({"status": "open", "filled": 0.4, "remaining": 0.6}, False, id="open-partial"),
+        pytest.param({"status": "open", "remaining": 0.6}, False, id="open-remaining-only"),
+        pytest.param(
+            {"status": "canceled", "filled": 0.0, "remaining": 0.0}, True,
+            id="cancelled-zero-leaves",
+        ),
+        pytest.param({"status": "canceled", "filled": 0.4}, False, id="cancelled-after-fill"),
+    ],
+)
+def test_ws_self_echo_requires_zero_fill(monkeypatch, update, self_echo):
+    from live import reconciler
+
+    bot = _WriteBot()
+    order = {**_SPARSE_ACK, "amount": 1.0}
+    now = executor._utc_ms()
+    bot.recent_order_executions = [{**order, "execution_timestamp": now}]
+    bot.recent_order_cancellations = [{**order, "execution_timestamp": now}]
+    monkeypatch.setattr(reconciler, "_utc_ms", lambda: now)
+    assert bot._ws_order_update_is_self_echo([{**order, **update}]) is self_echo
+
+
+@pytest.mark.asyncio
+async def test_protection_batch_cancel_requests_fills(monkeypatch):
+    monkeypatch.setattr(executor, "record_cancel_connector_admission", lambda *_: None)
+    bot = _WriteBot()
+    entry = _limit("red-entry")
+    batch = hsl_live.ProtectiveBatch(wave=None, cancels=(entry,), creates=())
+    bot._hsl_live._protective_batch = batch
+
+    @hsl_live.connector_write("cancel")
+    async def cancel(_bot, _order):
+        return {"id": "red-entry", "status": "canceled", "filled": 0}
+
+    await cancel(bot, entry)
+    # An acknowledged entry cancel in a cancel-only RED batch.
+    assert id(entry) in batch.acknowledged_cancels
+    assert batch.confirmations == FULL
     assert bot._authoritative_pending_confirmations == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response, expected_delay",
+    [({"id": "ack"}, 1.0), ({"id": "ack", "filled": 0.5}, 5.0)],
+)
+async def test_live_owner_uses_fast_delay_after_clean_write(monkeypatch, response, expected_delay):
+    bot = _WriteBot()
+    bot.stop_signal_received = False
+    owner = hsl_live.Owner(bot)
+    entry = _limit("owner-entry")
+    reads, delays = [], []
+
+    @hsl_live.connector_write("create")
+    async def create(_bot, _order):
+        return response
+
+    async def cycle():
+        reads.append(sorted(THREE_SURFACE_REFRESH))
+        await create(bot, entry)
+        return {"updated": True}
+
+    async def sleep(delay, *, stage):
+        delays.append((stage, delay))
+        bot.stop_signal_received = True
+
+    owner.cycle = cycle
+    bot._authoritative_confirmation_retry_delay_seconds = (
+        lambda **kwargs: Passivbot._authoritative_confirmation_retry_delay_seconds(bot, **kwargs)
+    )
+    bot._sleep_unless_shutdown = sleep
+    bot._maybe_log_health_summary = bot._maybe_log_trailing_status = lambda: None
+    bot._maybe_log_unstuck_status = lambda: None
+    bot._hsl_live = SimpleNamespace(
+        _write_lock=asyncio.Lock(), admit=lambda order, action=None: True
+    )
+    monkeypatch.setattr(hsl_live, "owner", lambda _bot: bot._hsl_live)
+    await owner.run()
+
+    assert reads == [sorted(THREE_SURFACE_REFRESH)]
+    assert delays == [("hsl_execution_delay", expected_delay)]
+    # The next pass keeps the protective three-surface read.
+    assert set(bot._authoritative_pending_confirmations) == (
+        OPEN_ORDERS if expected_delay == 1.0 else FULL
+    )
 
 
 def test_uncovered_cooldown_pauses_entries_without_cancelling_resting_ones(monkeypatch):

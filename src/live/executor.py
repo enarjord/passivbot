@@ -153,6 +153,33 @@ def _order_is_risk_critical(order: dict) -> bool:
 
 OPEN_ORDER_CONFIRMATION_SURFACES = frozenset({"open_orders"})
 WRITE_ACCOUNT_SURFACES = frozenset({"balance", "positions", "open_orders"})
+_FAILED_WRITE_STATUSES = frozenset({"rejected", "failed", "fail", "error"})
+# A create in any of these states is not a resting order.
+_NOT_RESTING_CREATE_STATUSES = frozenset({"canceled", "cancelled", "expired"})
+
+
+def _write_result_statuses(result) -> set[str]:
+    """Return the unified and raw venue status tokens of one write response."""
+    if not isinstance(result, dict):
+        return set()
+    values = [result.get("status")]
+    info = result.get("info")
+    if isinstance(info, dict):
+        values.extend(info.get(key) for key in ("status", "state", "ordStatus", "orderStatus"))
+    return {value.strip().lower() for value in values if isinstance(value, str) and value.strip()}
+
+
+def _write_result_contradicts_action(result, action: str) -> bool:
+    """Return whether a reply with an ID still reports failure, a fill or the wrong state."""
+    statuses = _write_result_statuses(result)
+    if statuses & _FAILED_WRITE_STATUSES:
+        return True
+    if any("fill" in status and "unfill" not in status for status in statuses):
+        return True
+    if action == "create":
+        return bool(statuses & _NOT_RESTING_CREATE_STATUSES)
+    unified = str(result.get("status") or "").strip().lower()
+    return unified == "open"
 
 
 def write_fill_may_spend_loss_headroom(bot, order: dict, *, resting: bool) -> bool:
@@ -171,10 +198,12 @@ def write_confirmation_surfaces(
 ) -> set[str]:
     """Choose the post-write confirmation cohort for one connector write outcome.
 
-    An acknowledged passive write proves only an open-order change. The
-    open-order refresh escalates to full confirmation when it does not reflect
-    the local write or when positions changed. Fill evidence, uncertainty,
-    market or panic execution and loss-spending closes require fills directly.
+    An acknowledged limit write with no fill evidence proves only an
+    open-order change. The next open-order refresh must then prove zero fill
+    for each local create by exact identity, or it escalates to full
+    confirmation (see ``reconciler.local_writes_lack_fill_proof``). Fill
+    evidence, failed or contradictory replies, uncertainty, market, panic and
+    risk-critical execution and loss-spending closes require fills directly.
     """
     if error is None and isinstance(
         result, (DeferredOrderCreation, DeferredOrderCancellation)
@@ -186,6 +215,7 @@ def write_confirmation_surfaces(
     if action == "create":
         clean = (
             bot.did_create_order(result)
+            and not _write_result_contradicts_action(result, action)
             and not bot._cancel_result_requires_full_authoritative_confirmation(result)
             and not bot._is_market_execution_order(order)
             and not _order_is_panic(order)
@@ -195,6 +225,7 @@ def write_confirmation_surfaces(
     elif action == "cancel":
         clean = (
             bot.did_cancel_order(result, order)
+            and not _write_result_contradicts_action(result, action)
             and not bot._cancel_result_requires_full_authoritative_confirmation(result)
             and not write_fill_may_spend_loss_headroom(bot, order, resting=True)
         )

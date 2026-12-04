@@ -33,6 +33,8 @@ def scenario(monkeypatch):
         state_change_detected_by_symbol=set(),
     )
     bot._ensure_freshness_ledger = lambda: bot.freshness_ledger
+    # Fill proof for local writes has its own regressions.
+    bot._local_writes_lack_fill_proof = lambda: False
     bot._request_authoritative_confirmation = lambda surfaces: bot._authoritative_pending_confirmations.update(
         (name, bot.freshness_ledger.epoch + 1) for name in surfaces
     )

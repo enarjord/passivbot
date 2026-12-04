@@ -272,8 +272,9 @@ def connector_write(action):
                                         bot, order, action, result=result, error=error
                                     )
                                 if batch is not None:
-                                    # Protection reads the account after its batch.
-                                    surfaces |= executor.WRITE_ACCOUNT_SURFACES
+                                    # A protective ack can omit a fill that raced it.
+                                    # Protection itself reads only account surfaces.
+                                    surfaces = set(ACCOUNT_SURFACES)
                                 scope = _priority_confirmations.get()
                                 if rejected and scope and scope[0] is bot and id(order) in scope[1]:
                                     scope[2].update(surfaces)
@@ -2682,6 +2683,30 @@ class Owner:
                         type(exc).__name__,
                     )
 
+    def _execution_delay_seconds(self):
+        """Use the narrow retry cadence while only an open-order confirmation is unmet.
+
+        The next pass still reads balance, positions and open orders for
+        protection; only the wait before it is shortened.
+        """
+        bot = self.bot
+        pending = getattr(bot, "_authoritative_pending_confirmations", {}) or {}
+        unmet = []
+        if pending:
+            ledger = bot._ensure_freshness_ledger()
+            unmet = sorted(
+                surface
+                for surface, epoch in pending.items()
+                if ledger.surface_epoch(surface) < int(epoch or 0)
+            )
+        if unmet:
+            return float(
+                bot._authoritative_confirmation_retry_delay_seconds(
+                    details={"required": unmet}
+                )
+            )
+        return float(bot.live_value("execution_delay_seconds"))
+
     async def run(self):
         """Serialized writes with periodic protection while preparation is pending."""
         from utils import utc_ms
@@ -2743,7 +2768,7 @@ class Owner:
                     "unstuck status", lambda: bot._maybe_log_unstuck_status()
                 )
                 await bot._sleep_unless_shutdown(
-                    max(0.05, float(bot.live_value("execution_delay_seconds"))),
+                    max(0.05, self._execution_delay_seconds()),
                     stage="hsl_execution_delay",
                 )
         finally:
