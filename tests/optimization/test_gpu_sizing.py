@@ -14,7 +14,12 @@ from test_native_backend import execute, guard_cpu, inputs, managed_arrays, Fake
 
 
 @pytest.mark.parametrize("sm_count,blocks_per_sm,expected", [
-    (12, 16, 2048), (46, 16, 8192), (120, 32, 8192),
+    (12, 16, 1024),
+    (46, 16, 1024),
+    (82, 16, 1312),
+    (128, 24, 2048),
+    (170, 24, 2720),
+    (600, 32, 8192),
 ])
 def test_cuda_max_starts_with_packed_replay_demand(monkeypatch, sm_count, blocks_per_sm, expected):
     from optimization.gpu import native, runtime
@@ -29,6 +34,58 @@ def test_cuda_max_starts_with_packed_replay_demand(monkeypatch, sm_count, blocks
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(current_device=lambda: 2)))
     monkeypatch.setattr(runtime, "gpu_device", lambda _torch: "cuda")
     assert native.cuda_initial_candidate_width() == expected
+
+
+@pytest.mark.parametrize("sm_count", [46, 82, 128, 170])
+def test_cuda_initial_candidate_width_matches_packed_replay_block_threshold(monkeypatch, sm_count):
+    import optimization.gpu as gpu_pkg
+    from optimization.gpu import native, runtime
+    from optimization.gpu.model import CUDA_MAX_PACKED_REPLAY_THREADS
+
+    fake_cuda = SimpleNamespace(
+        current_device=lambda: 0,
+        get_device_properties=lambda _device: SimpleNamespace(multi_processor_count=sm_count),
+    )
+    fake_torch = SimpleNamespace(cuda=fake_cuda, version=SimpleNamespace(hip=None))
+    monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(
+        cuda=SimpleNamespace(Device=lambda _index: SimpleNamespace(attributes={"MultiProcessorCount": sm_count})),
+    ))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(runtime, "gpu_device", lambda _torch: "cuda")
+
+    width = native.cuda_initial_candidate_width()
+    runner = SimpleNamespace(
+        hip_replay_lanes=1,
+        cuda_global_replay_side_state=True,
+        cuda_global_replay_block_size=None,
+        cuda_dense_replay_block_size=None,
+        replay_sides=1,
+        bars=SimpleNamespace(device=0),
+    )
+    was_loaded = "optimization.gpu.mps_kernel" in sys.modules
+    if was_loaded:
+        mps_kernel = sys.modules["optimization.gpu.mps_kernel"]
+        monkeypatch.setattr(mps_kernel, "torch", fake_torch)
+        assert mps_kernel._MulticoinReplayRunner._cuda_temporal_block_size(runner, width) == CUDA_MAX_PACKED_REPLAY_THREADS
+        assert mps_kernel._MulticoinReplayRunner._cuda_temporal_block_size(runner, width - 1) < CUDA_MAX_PACKED_REPLAY_THREADS
+    else:
+        try:
+            import optimization.gpu.mps_kernel as mps_kernel
+
+            assert mps_kernel._MulticoinReplayRunner._cuda_temporal_block_size(runner, width) == CUDA_MAX_PACKED_REPLAY_THREADS
+            assert mps_kernel._MulticoinReplayRunner._cuda_temporal_block_size(runner, width - 1) < CUDA_MAX_PACKED_REPLAY_THREADS
+        finally:
+            sys.modules.pop("optimization.gpu.mps_kernel", None)
+            if hasattr(gpu_pkg, "mps_kernel"):
+                delattr(gpu_pkg, "mps_kernel")
+
+
+@pytest.mark.parametrize("bad_sm_count", [0, -1, True, False, 1.5, "128"])
+def test_cuda_packed_replay_min_blocks_rejects_invalid_sm_count(bad_sm_count):
+    from optimization.gpu.model import cuda_packed_replay_min_blocks
+
+    with pytest.raises(ValueError, match="MultiProcessorCount"):
+        cuda_packed_replay_min_blocks(bad_sm_count)
 
 
 @pytest.mark.parametrize("cli_value,expected", [("128", 128), ("auto", None)])
