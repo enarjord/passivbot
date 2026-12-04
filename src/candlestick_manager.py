@@ -61,6 +61,7 @@ from typing import (
     Dict,
     Iterable,
     List,
+    NamedTuple,
     Optional,
     Tuple,
     TypedDict,
@@ -110,6 +111,14 @@ _RMS_EMA_METRICS = {
     "current": "signed_rms_directionality_current",
     "forager": "signed_rms_directionality",
 }
+
+
+class _RmsEmaMemo(NamedTuple):
+    value: float
+    source_end: int
+    cutoff: int
+    unverified_minutes: int
+
 
 # High-volume storage and fetch diagnostics are emitted at TRACE.
 _CANDLE_TRACE_EVENTS = frozenset({
@@ -1399,7 +1408,9 @@ class CandlestickManager:
         ] = {}
         # Cache for EMA computations: per symbol -> {(metric, span, tf): (value, end_ts, computed_at_ms)}
         self._ema_bias_state: dict[tuple[str, tuple], tuple[float, float]] = {}
-        self._ema_cache: Dict[str, Dict[Tuple[str, float, str], Tuple[float, int, int]]] = {}
+        self._ema_cache: Dict[
+            str, Dict[Tuple[str, float, str], Tuple[float, int, int] | _RmsEmaMemo]
+        ] = {}
         self._ema_inputs: Dict[str, Dict[Tuple[str, float, str], np.ndarray]] = {}
         # Compatibility attribute retained for older monitor/tool code.  The
         # candlestick manager no longer owns current in-progress prices.
@@ -4656,6 +4667,23 @@ class CandlestickManager:
             (gap_start, gap_end)
             for gap_start, gap_end in merged
             if gap_start <= int(end_ts) and gap_end >= int(start_ts)
+        ]
+
+    def _oversized_unverified_gap_ranges(
+        self, symbol: str, start_ts: int, end_ts: int, rows: np.ndarray
+    ) -> List[Tuple[int, int]]:
+        """Return missing ranges whose full width exceeds the provisional 1m limit."""
+        tolerance_ms = int(self.provisional_internal_gap_tolerance_minutes * ONE_MIN_MS)
+        index = self._ensure_symbol_index(symbol)
+        gaps = self._unverified_uncovered_gap_ranges(
+            symbol, start_ts, end_ts, index=index, rows=rows
+        ) + self._unverified_internal_candle_gaps(
+            symbol, start_ts, end_ts, index=index, rows=rows
+        )
+        return [
+            (max(start_ts, lo), min(end_ts, hi))
+            for lo, hi in gaps
+            if hi - lo + ONE_MIN_MS > tolerance_ms
         ]
 
     def _due_unverified_gap_ranges(
@@ -9901,25 +9929,9 @@ class CandlestickManager:
             trailing_fill = bool(fill_trailing_gaps)
 
         if allow_provisional_internal_gaps:
-            provisional_tolerance_ms = int(
-                self.provisional_internal_gap_tolerance_minutes * ONE_MIN_MS
+            excluded_synthetic_ranges = self._oversized_unverified_gap_ranges(
+                symbol, start_ts, end_ts, arr
             )
-            index = self._ensure_symbol_index(symbol)
-            excluded_synthetic_ranges = []
-            for full_gap_start, full_gap_end in (
-                self._unverified_uncovered_gap_ranges(symbol, start_ts, end_ts, index=index, rows=arr)
-                + self._unverified_internal_candle_gaps(symbol, start_ts, end_ts, index=index, rows=arr)
-            ):
-                overlap_start = max(int(start_ts), full_gap_start)
-                overlap_end = min(int(end_ts), full_gap_end)
-                if (
-                    provisional_tolerance_ms <= 0
-                    or full_gap_end - full_gap_start + ONE_MIN_MS
-                    > provisional_tolerance_ms
-                ):
-                    excluded_synthetic_ranges.append(
-                        (overlap_start, overlap_end)
-                    )
         else:
             excluded_synthetic_ranges = self._unverified_candle_gap_ranges(
                 symbol, start_ts, end_ts, rows=arr
@@ -10135,25 +10147,22 @@ class CandlestickManager:
         )
         if unverified_mask is None:
             return False
-        unverified_count = int(np.count_nonzero(unverified_mask))
         total_candles = (
             int(window_candles)
             if window_candles is not None
             else max(1, int((int(end_ts) - int(start_ts)) // ONE_MIN_MS) + 1)
         )
-        max_missing = (
-            max(
-                1,
-                int(
-                    math.floor(
-                        total_candles * PROVISIONAL_INTERNAL_GAP_MAX_MISSING_FRACTION
-                    )
-                ),
-            )
-            if total_candles >= 3
-            else 0
+        return int(np.count_nonzero(unverified_mask)) > self._max_unverified_gap_minutes(
+            total_candles
         )
-        return unverified_count > max_missing
+
+    @staticmethod
+    def _max_unverified_gap_minutes(window_candles: int) -> int:
+        if window_candles < 3:
+            return 0
+        return max(
+            1, math.floor(window_candles * PROVISIONAL_INTERNAL_GAP_MAX_MISSING_FRACTION)
+        )
 
     def _ema_from_completed_window(
         self,
@@ -11403,14 +11412,23 @@ class CandlestickManager:
         observation = self._ema_cache.get(symbol, {}).get(self._rms_ema_key(scope, span))
         return observation[:2] if observation is not None else None
 
+    def rms_unverified_gap_minutes(self, symbol: str, scope: str, span: float) -> int:
+        memo = self._ema_cache.get(symbol, {}).get(self._rms_ema_key(scope, span))
+        return memo.unverified_minutes if isinstance(memo, _RmsEmaMemo) else 0
+
     def plan_rms_history_repair(
         self, symbol: str, span: float, *, now_ms: int
     ) -> Optional[Tuple[int, int]]:
         """Find the newest repairable page independently of tail freshness."""
         history_end = _floor_minute(now_ms) - 2 * ONE_MIN_MS
+        cached = self._ema_cache.get(symbol, {})
         for scope in _RMS_EMA_METRICS:
-            memo = self.cached_rms_ema(symbol, scope, span)
-            if memo is not None and history_end <= memo[1] <= history_end + ONE_MIN_MS:
+            memo = cached.get(self._rms_ema_key(scope, span))
+            if (
+                isinstance(memo, _RmsEmaMemo)
+                and not memo.unverified_minutes
+                and history_end <= memo.source_end <= history_end + ONE_MIN_MS
+            ):
                 return None
         count = self.rms_history_candle_count(span)
         report = self.get_completed_candle_health(
@@ -11550,19 +11568,26 @@ class CandlestickManager:
             return np.empty((0,), dtype=CANDLE_DTYPE)
         return self._slice_ts_range(cached, seed_ts, seed_ts)
 
-    def _verified_rms_candle_rows(
+    def _rms_candle_rows(
         self, symbol: str, rows: np.ndarray, start_ts: int, end_ts: int
-    ) -> np.ndarray:
-        """Fill only physically missing minutes proved contiguous with a known close."""
+    ) -> Tuple[np.ndarray, set[int]]:
+        """Fill proved no-trade edges and bounded internal gaps using flat closes."""
         rows = self._slice_ts_range(rows, start_ts, end_ts)
+        synthesized_ts: set[int] = set()
         # No gap evidence lookup is needed for the usual complete history.
         gaps = self._missing_spans(rows, start_ts, end_ts)
         if not gaps:
-            return rows
-        proofs = self._rms_no_trade_spans(symbol)
-        if not proofs:
-            return rows
+            return rows, synthesized_ts
         allowed = []
+        excluded = []
+        if rows.size and self.provisional_internal_gap_tolerance_minutes > 0:
+            first_real, last_real = int(rows[0]["ts"]), int(rows[-1]["ts"])
+            if any(first_real < lo <= hi < last_real for lo, hi in gaps):
+                allowed.append((first_real, last_real))
+                excluded = self._oversized_unverified_gap_ranges(
+                    symbol, first_real, last_real, rows
+                )
+        proofs = self._rms_no_trade_spans(symbol)
         proof_idx = 0
         for lo, hi in gaps:
             while proof_idx < len(proofs) and proofs[proof_idx][1] < lo:
@@ -11577,11 +11602,10 @@ class CandlestickManager:
                 if not seed.size:
                     continue
                 rows = np.concatenate((seed, rows))
-            # Any later proof after the first unknown minute cannot inherit
-            # the previous close. A later real row reestablishes continuity.
+            # Proof alone can extend continuity only through the verified prefix.
             allowed.append((lo, min(hi, known_end)))
         if not allowed:
-            return rows
+            return rows, synthesized_ts
         return self.standardize_gaps(
             rows,
             start_ts=start_ts,
@@ -11589,7 +11613,9 @@ class CandlestickManager:
             assume_sorted=True,
             symbol=symbol,
             allowed_synthetic_ranges=allowed,
-        )
+            excluded_synthetic_ranges=excluded,
+            _synthesized_ts_out=synthesized_ts,
+        ), synthesized_ts
 
     def _rms_ranking_cutoff_has_no_new_evidence(
         self, symbol: str, index: dict, previous_end: int, end_ts: int
@@ -11627,7 +11653,7 @@ class CandlestickManager:
         forager_max_age_ms: int,
         allow_remote_fetch: bool,
     ) -> dict[str, dict[float, Tuple[float, int]]]:
-        """Replay verified completed closes through Rust's RMS estimator."""
+        """Replay completed one-minute closes through Rust's RMS estimator."""
         ages = {"current": 0, "forager": forager_max_age_ms}
         result: dict[str, dict[float, Tuple[float, int]]] = {
             scope: {} for scope in spans_by_scope
@@ -11669,31 +11695,61 @@ class CandlestickManager:
                 raise
             # The deadline may have left enough completed history on disk.
             rows = await self.get_candles(symbol, allow_remote_fetch=False, **read_args)
-        rows = self._verified_rms_candle_rows(symbol, rows, start_ts, end_ts)
+        rows, synthesized_ts = self._rms_candle_rows(symbol, rows, start_ts, end_ts)
         ts = rows["ts"]
+        unverified = (
+            self._unverified_synthetic_mask(symbol, ts, synthesized_ts=synthesized_ts)
+            if synthesized_ts
+            else None
+        )
         stops = np.flatnonzero(np.diff(ts, append=-1) != ONE_MIN_MS) + 1
-        lengths = stops - np.r_[0, stops][:len(stops)]
+        run_starts = np.r_[0, stops][:-1]
+        lengths = stops - run_starts
         stop_ages = end_ts - ts[stops - 1]
+        missing_prefix = np.r_[0, np.cumsum(unverified)] if unverified is not None else None
         scores = {}
         for scope, span in requests:
             result[scope].pop(span, None)
-            complete = stops[(stop_ages <= ages[scope]) & (lengths >= counts[span])]
+            count = counts[span]
+            complete = stops[(stop_ages <= ages[scope]) & (lengths >= count)]
             if not complete.size:
                 continue
             stop = int(complete[-1])
+            missing_count = 0
+            if unverified is not None:
+                # An earlier endpoint inside a run may meet the budget even
+                # when the run's newest window exceeds it.
+                first_stop = int(np.searchsorted(ts, end_ts - ages[scope])) + 1
+                candidates = np.arange(first_stop, stop + 1)
+                starts = run_starts[np.searchsorted(stops, candidates)]
+                candidates = candidates[
+                    (candidates - starts >= count) & ~unverified[candidates - 1]
+                ]
+                missing = missing_prefix[candidates] - missing_prefix[candidates - count]
+                admissible = np.flatnonzero(missing <= self._max_unverified_gap_minutes(count))
+                if not admissible.size:
+                    continue
+                stop = int(candidates[admissible[-1]])
+                missing_count = int(missing[admissible[-1]])
+            window = slice(stop - count, stop)
             source_end = int(ts[stop - 1])
             # I/O can invalidate a memo when candles or gap proofs change.
-            memo = self.cached_rms_ema(symbol, scope, span)
-            if memo is not None and memo[1] == source_end:
-                value = memo[0]
+            cached = self._ema_cache.setdefault(symbol, {})
+            key = self._rms_ema_key(scope, span)
+            memo = cached.get(key)
+            if (
+                isinstance(memo, _RmsEmaMemo)
+                and memo.source_end == source_end
+                and memo.unverified_minutes == missing_count
+            ):
+                value = memo.value
             else:
                 if (span, stop) not in scores:
-                    closes = rows["c"][stop - counts[span]:stop]
+                    closes = rows["c"][window]
                     scores[span, stop] = pbr.calc_signed_rms_directionality(closes.tolist(), span)
                 value = scores[span, stop]
             result[scope][span] = (value, source_end)
-            cached = self._ema_cache.setdefault(symbol, {})
-            cached[self._rms_ema_key(scope, span)] = (value, source_end, end_ts)
+            cached[key] = _RmsEmaMemo(value, source_end, end_ts, missing_count)
         return result
 
     async def get_latest_ema_metric_spans(

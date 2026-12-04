@@ -213,6 +213,12 @@ per-symbol/metric transition diagnostic additionally marks when ranking-input ca
 bounded continuity and later resumes from authoritative candles; it does not retain per-span
 contexts or consecutive-use counters.
 
+Live RMS directionality uses the same per-gap and missing-minute limits over each full RMS
+replay window. A bounded internal gap repeats the previous close on the minute grid. Unverified
+leading and trailing gaps supply no RMS basis. Provisional scores leave background repair
+eligible, and canonical candle repair invalidates any affected score. The event stream reports
+provisional windows that passed the live scope's final availability check.
+
 Protective panic and reduce-only actions may proceed when their own account-critical and
 symbol-scoped requirements are fresh, even if unrelated strategy surfaces are unavailable.
 For ordinary creates, pending per-symbol leverage or margin setup defers exposure-increasing

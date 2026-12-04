@@ -89,6 +89,27 @@ def _log_read_failure(bot, symbol, exc):
         )
 
 
+def _record_provisional_gaps(bot, windows, max_missing_minutes):
+    now = time.monotonic()
+    last = getattr(bot, "_rms_provisional_gap_event_at", None)
+    if last is not None and now - last < 300:
+        return
+    bot._rms_provisional_gap_event_at = now
+    emit_event(bot, {
+        "event_type": EventTypes.EMA_RMS_PROVISIONAL_GAPS_USED,
+        "level": "warning",
+        "component": "ema.rms",
+        "tags": [EventTags.EMA, EventTags.FALLBACK],
+        "status": "degraded",
+        "data": {
+            "current_windows": windows["current"],
+            "forager_windows": windows["forager"],
+            "max_unverified_minutes": max_missing_minutes,
+            "source": "previous_completed_close",
+        },
+    })
+
+
 async def read_required(bot, symbols, cache_only_symbols, forager_age_by_symbol=None):
     """Collect the strict cooldown and bounded-age ranking RMS inputs."""
     current = {symbol: {} for symbol in symbols}
@@ -137,6 +158,8 @@ async def read_required(bot, symbols, cache_only_symbols, forager_age_by_symbol=
 
     final_end = int(bot.get_exchange_time()) // ONE_MIN_MS * ONE_MIN_MS - ONE_MIN_MS
     missing = {}
+    provisional_windows = {"current": 0, "forager": 0}
+    max_missing_minutes = 0
     for symbol, spans in required.items():
         for scope, values in observations.get(symbol, {}).items():
             output = current[symbol] if scope == "current" else ranking[symbol]
@@ -149,10 +172,18 @@ async def read_required(bot, symbols, cache_only_symbols, forager_age_by_symbol=
                     and bot.cm.cached_rms_ema(symbol, scope, span) == observation
                 ):
                     output[span] = value
+                    unverified = bot.cm.rms_unverified_gap_minutes(symbol, scope, span)
+                    provisional_windows[scope] += int(unverified > 0)
+                    max_missing_minutes = max(max_missing_minutes, unverified)
         unavailable = {
             "current": sorted(spans["current"] - current[symbol].keys()),
             "forager": sorted(spans["forager"] - ranking[symbol].keys()),
         }
         if any(unavailable.values()):
             missing[symbol] = unavailable
+    if max_missing_minutes:
+        run_diagnostic_step(
+            "record provisional RMS gaps",
+            lambda: _record_provisional_gaps(bot, provisional_windows, max_missing_minutes),
+        )
     return current, ranking, missing

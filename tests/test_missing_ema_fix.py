@@ -35,6 +35,7 @@ def _bind_live_rms_source(bot, manager, get_candles):
     bot.cm.get_rms_emas = manager.get_rms_emas
     bot.cm.prune_rms_emas = manager.prune_rms_emas
     bot.cm.cached_rms_ema = manager.cached_rms_ema
+    bot.cm.rms_unverified_gap_minutes = manager.rms_unverified_gap_minutes
 
 
 # ---------------------------------------------------------------------------

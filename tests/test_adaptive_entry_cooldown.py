@@ -193,6 +193,8 @@ def _rms_source_fixture(get_candles):
     manager._ema_cache = {}
     manager._ema_inputs = {}
     manager._now_ms = lambda: 0
+    # Keep sparse mock input strict. Canonical-cache gap synthesis has its own tests.
+    manager.provisional_internal_gap_tolerance_minutes = 0
     manager._get_known_gaps_enhanced = lambda symbol: []
     manager._ensure_symbol_index = lambda symbol: {}
     manager.get_candles = get_candles
