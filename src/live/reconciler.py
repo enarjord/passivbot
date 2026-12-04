@@ -229,6 +229,174 @@ def order_matches_recent_execution(bot, order, max_age_ms=180_000) -> bool:
     )
 
 
+# A create stays in flight from transport admission until its reply is classified.
+# An acknowledged create stays until its execution batch records it as a recent
+# execution, which closes the gap while sibling creates are still awaited.
+INFLIGHT_CREATE_MAX_AGE_MS = 60_000
+INFLIGHT_CREATE_MAX_ENTRIES = 256
+
+
+def _inflight_creates(bot) -> dict:
+    registry = getattr(bot, "_inflight_order_creates", None)
+    if not isinstance(registry, dict):
+        registry = {}
+        bot._inflight_order_creates = registry
+    return registry
+
+
+def register_inflight_create(bot, order: dict) -> None:
+    """Track a create whose request entered transport and has no classified reply."""
+    registry = _inflight_creates(bot)
+    now_ms = _utc_ms()
+    _prune_inflight_creates(registry, now_ms)
+    while len(registry) >= INFLIGHT_CREATE_MAX_ENTRIES:
+        registry.pop(next(iter(registry)))
+    registry[id(order)] = {
+        "order": order,
+        "symbol": order.get("symbol"),
+        "side": order.get("side"),
+        "position_side": order.get("position_side"),
+        "price": order.get("price"),
+        "qty": order.get("qty"),
+        "custom_id": extract_order_custom_id(order),
+        "id": "",
+        "admitted_ms": now_ms,
+        "acknowledged": False,
+    }
+
+
+def inflight_create_registered(bot, order: dict) -> bool:
+    registry = getattr(bot, "_inflight_order_creates", None)
+    if not isinstance(registry, dict):
+        return False
+    entry = registry.get(id(order))
+    return entry is not None and entry["order"] is order
+
+
+def settle_inflight_create(bot, order: dict, *, acknowledged: bool, result=None) -> None:
+    """Keep an acknowledged create until recorded; drop any other outcome at once."""
+    if not inflight_create_registered(bot, order):
+        return
+    registry = bot._inflight_order_creates
+    entry = registry[id(order)]
+    if not acknowledged:
+        registry.pop(id(order), None)
+        return
+    entry["acknowledged"] = True
+    if isinstance(result, dict):
+        entry["id"] = extract_order_exchange_id(result)
+        result_custom_id = extract_order_custom_id(result)
+        if (
+            result_custom_id
+            and entry["custom_id"]
+            and canonical_passivbot_custom_id(result_custom_id)
+            != canonical_passivbot_custom_id(entry["custom_id"])
+        ):
+            # A reply that names another client order cannot vouch for an echo.
+            registry.pop(id(order), None)
+
+
+def discard_inflight_create(bot, order: dict) -> None:
+    if inflight_create_registered(bot, order):
+        bot._inflight_order_creates.pop(id(order), None)
+
+
+def discard_acknowledged_inflight_creates(bot) -> None:
+    """Drop settled creates once their execution batch has finished recording them."""
+    registry = getattr(bot, "_inflight_order_creates", None)
+    if isinstance(registry, dict):
+        for key in [key for key, entry in registry.items() if entry["acknowledged"]]:
+            registry.pop(key, None)
+
+
+def _prune_inflight_creates(registry: dict, now_ms: int) -> None:
+    cutoff = now_ms - INFLIGHT_CREATE_MAX_AGE_MS
+    for key in [key for key, entry in registry.items() if entry["admitted_ms"] <= cutoff]:
+        registry.pop(key, None)
+
+
+def _exact_number(value) -> Optional[float]:
+    if value in (None, "") or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def local_write_echo_matches(update: dict, local: dict, *, require_identity: bool) -> bool:
+    """Return whether an order update exactly matches one local write.
+
+    Symbol, side, position side (when both report one), price and quantity
+    must be equal. Conflicting venue or canonical client IDs never match.
+    ``require_identity`` additionally needs one shared venue or client ID.
+    """
+    if not isinstance(update, dict) or not isinstance(local, dict):
+        return False
+    for key in ("symbol", "side"):
+        if not update.get(key) or str(update.get(key)) != str(local.get(key) or ""):
+            return False
+    update_pside, local_pside = update.get("position_side"), local.get("position_side")
+    if update_pside and local_pside and str(update_pside) != str(local_pside):
+        return False
+    update_price, local_price = _exact_number(update.get("price")), _exact_number(
+        local.get("price")
+    )
+    if update_price is None or update_price != local_price:
+        return False
+    update_qty = _exact_number(
+        update.get("qty") if update.get("qty") not in (None, "") else update.get("amount")
+    )
+    local_qty = _exact_number(local.get("qty"))
+    if update_qty is None or local_qty is None or abs(update_qty) != abs(local_qty):
+        return False
+    update_custom_id = canonical_passivbot_custom_id(extract_order_custom_id(update))
+    local_custom_id = canonical_passivbot_custom_id(extract_order_custom_id(local))
+    if update_custom_id and local_custom_id and update_custom_id != local_custom_id:
+        return False
+    update_id = extract_order_exchange_id(update)
+    local_id = extract_order_exchange_id(local)
+    if update_id and local_id and update_id != local_id:
+        return False
+    if require_identity:
+        return bool(
+            (update_custom_id and update_custom_id == local_custom_id)
+            or (update_id and update_id == local_id)
+        )
+    return True
+
+
+def order_matches_inflight_create(bot, order: dict, *, prune: bool = True) -> bool:
+    """Return True when an update exactly echoes a create still awaiting its record."""
+    registry = getattr(bot, "_inflight_order_creates", None)
+    if not isinstance(registry, dict) or not registry:
+        return False
+    now_ms = _utc_ms()
+    if prune:
+        _prune_inflight_creates(registry, now_ms)
+    cutoff = now_ms - INFLIGHT_CREATE_MAX_AGE_MS
+    return any(
+        entry["admitted_ms"] > cutoff
+        and local_write_echo_matches(order, entry, require_identity=False)
+        for entry in list(registry.values())
+    )
+
+
+def order_matches_local_write_identity(
+    bot, order: dict, attribute: str, max_age_ms=180_000
+) -> bool:
+    """Return True when a recent local write shares this update's identity and shape."""
+    cutoff = _utc_ms() - max_age_ms
+    recent = getattr(bot, attribute, None) or ()
+    return any(
+        isinstance(row, dict)
+        and int(row.get("execution_timestamp", 0) or 0) > cutoff
+        and local_write_echo_matches(order, row, require_identity=True)
+        for row in list(recent)[-256:]
+    )
+
+
 def local_order_open_orders_confirmed(bot, max_age_ms=15_000) -> bool:
     """Return True when recent local creates/cancels are reflected in the current open-orders view."""
     age_limit = _utc_ms() - max_age_ms

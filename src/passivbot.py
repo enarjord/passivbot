@@ -10726,12 +10726,27 @@ class Passivbot:
                 return False
             status = str(order.get("status") or "").lower()
             if getattr(self, "exchange", None) == "weex" and status in {"pending", "canceling"}:
-                if cancel_wave is not None or not ws_presentation_self_echo(self, [order]):
+                # Provisional rows must share an identity with a recorded write,
+                # or exactly echo a create whose reply is still being recorded.
+                if cancel_wave is not None:
+                    return False
+                if status == "pending":
+                    matched = reconciler.order_matches_local_write_identity(
+                        self, order, "recent_order_executions"
+                    ) or reconciler.order_matches_inflight_create(self, order)
+                else:
+                    matched = reconciler.order_matches_local_write_identity(
+                        self, order, "recent_order_cancellations"
+                    )
+                if not matched:
                     return False
                 recognized += 1
                 continue
             if status == "open":
-                if cancel_wave is not None or not self.order_matches_recent_execution(order):
+                if cancel_wave is not None or not (
+                    self.order_matches_recent_execution(order)
+                    or reconciler.order_matches_inflight_create(self, order)
+                ):
                     return False
                 recognized += 1
                 continue
@@ -10783,11 +10798,20 @@ class Passivbot:
                     (logging.debug if presentation_echo or routine_hint else logging.info)(_log_msg)
                     self._ws_order_update_last_log_key = _log_key
                     self._ws_order_update_last_log_ts = now
+            if not self_echo:
                 self._mark_account_critical_state_dirty(
                     reason=f"order_ws_{_cause or 'update'}",
                     symbols=_symbols,
                     source="order_ws",
                 )
+            elif provisional:
+                # A provisional self-echo of a fill-free local write only needs
+                # fresh open orders to resolve its final venue state.
+                min_epoch = int(self._ensure_freshness_ledger().epoch) + 1
+                self._request_authoritative_confirmation(
+                    executor.OPEN_ORDER_CONFIRMATION_SURFACES, min_epoch=min_epoch
+                )
+                self.execution_scheduled = True
             else:
                 self.execution_scheduled = True
         return

@@ -101,7 +101,8 @@ that snapshot takes:
 
 A shape-matched order or a different write cannot discharge it. An unproven write requests full
 confirmation, as do positions that changed without a fill refresh. A WebSocket order update counts as a self-echo only without fill evidence; any other
-order or account update requires full confirmation. While only an open-order confirmation is
+order or account update requires full confirmation. An exact echo of a create still awaiting its
+reply or batch record is a self-echo; a conflicting client ID or an unacknowledged reply ends that. While only an open-order confirmation is
 unmet, the live owner waits at most one second before its next protective read.
 
 A connector may explicitly support a bounded ordinary cancellation wave while HSL

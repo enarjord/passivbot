@@ -12041,8 +12041,11 @@ def test_weex_provisional_self_echo_still_requests_refresh(status, cause, monkey
     bot = _unit_bot()
     bot.exchange = "weex"
     _set_authoritative_epoch_state(bot, epoch=1)
+    bot._account_invalidation_generation = 0
+    bot.state_change_detected_by_symbol = set()
     now = 1_000_000
     monkeypatch.setattr(utils, "utc_ms", lambda: now)
+    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: now)
     order = dict(id="local", symbol="BTC/USDT:USDT", side="buy", position_side="long",
                  qty=1.0, price=100.0, status=status)
     recent = [{**order, "execution_timestamp": now}]
@@ -12053,4 +12056,33 @@ def test_weex_provisional_self_echo_still_requests_refresh(status, cause, monkey
     records = [row for row in caplog.records if "[ws] account refresh requested" in row.message]
     assert len(records) == 1 and records[0].levelno == logging.DEBUG
     assert f"cause={cause}" in records[0].message
-    assert set(bot._authoritative_pending_confirmations) == {"balance", "positions", "open_orders", "fills"}
+    # The provisional state still needs fresh open orders, but a fill-free
+    # local write is not an external account change.
+    assert bot._authoritative_pending_confirmations == {"open_orders": 2}
+    assert bot._account_invalidation_generation == 0
+    assert bot.state_change_detected_by_symbol == set()
+    assert bot.execution_scheduled is True
+
+
+@pytest.mark.parametrize("status", ["pending", "canceling"])
+def test_weex_provisional_fill_or_foreign_echo_requests_full_refresh(status, monkeypatch):
+    bot = _unit_bot()
+    bot.exchange = "weex"
+    _set_authoritative_epoch_state(bot, epoch=1)
+    bot._account_invalidation_generation = 0
+    bot.state_change_detected_by_symbol = set()
+    now = 1_000_000
+    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: now)
+    order = dict(id="local", symbol="BTC/USDT:USDT", side="buy", position_side="long",
+                 qty=1.0, price=100.0, status=status)
+    recent = [{**order, "execution_timestamp": now}]
+    bot.recent_order_executions = recent
+    bot.recent_order_cancellations = recent
+    for update in ({**order, "filled": 0.25}, {**order, "id": "foreign"}):
+        bot._authoritative_pending_confirmations = {}
+        bot.handle_order_update([update])
+        assert set(bot._authoritative_pending_confirmations) == {
+            "balance", "positions", "open_orders", "fills"
+        }
+    assert bot._account_invalidation_generation == 2
+    assert bot.state_change_detected_by_symbol == {"BTC/USDT:USDT"}
