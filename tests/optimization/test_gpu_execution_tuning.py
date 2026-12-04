@@ -224,9 +224,35 @@ def test_cuda_max_host_growth_uses_full_width_rate_when_partial_batches_are_slow
 def test_expandable_cuda_producer_persists_a_physical_clamp_without_a_trial():
     policy = prepared_policy(initial=8, expandable_producer=True)
     policy.constrain("a", 5)
+    assert policy.cohort_width == policy.accepted_cohort_width == 5
     assert policy.width("a", 16) == 5
     policy.observe("a", 3, 1, backlog=0, closing=False, cold=True)
     assert policy.cohort_width == policy.accepted_cohort_width == 5
+
+
+def test_expandable_cuda_producer_caps_suite_cohort_and_growth_at_bottleneck_ceiling():
+    policy = ExecutionBatchTuner(initial=2720, expandable_producer=True, headroom=lambda: True)
+    policy.constrain("base", 1500)
+    assert policy.cohort_width == policy.accepted_cohort_width == 1500
+    assert policy.width("base", 8192) == 1500
+
+    policy.constrain("subset_1", 8192)
+    assert policy.cohort_width == policy.accepted_cohort_width == 1500
+    assert policy.width("subset_1", 8192) == 1500
+
+    # Even with repeated full-width warm evidence on the wider-ceiling subset,
+    # neither its growth limit nor the suite cohort width may exceed base's 1500 ceiling.
+    for _ in range(EVIDENCE_SAMPLES):
+        policy.observe("subset_1", 1500, 1.0, backlog=0, closing=False, cold=False)
+    assert policy.cohort_width <= 1500
+    assert policy.accepted_cohort_width == 1500
+    assert policy.width("subset_1", 8192) <= 1500
+
+    # Confirming the bottleneck dataset preserves 1500 without inflating.
+    for _ in range(EVIDENCE_SAMPLES):
+        policy.observe("base", 1500, 1.0, backlog=0, closing=False, cold=False)
+    assert policy.cohort_width <= 1500
+    assert policy.accepted_cohort_width == 1500
 
 
 @pytest.mark.parametrize("ceiling,expected", [(12, 8), (5, 5)])

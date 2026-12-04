@@ -19,22 +19,29 @@ _DEFAULT = object()
 
 
 def cuda_initial_candidate_width():
-    """Seed the CUDA max search with work for packed replay blocks.
+    """Seed the CUDA max search with one full packed-block wave per device.
 
-    This is a startup demand estimate. The worker admits only compatible work
-    within its prepared memory limits and tunes each dataset from warm replays.
+    Matches the two-blocks-per-SM threshold used by ``_cuda_temporal_block_size``
+    to unlock full ``CUDA_MAX_PACKED_REPLAY_THREADS`` packed replay blocks without
+    inflating initial cohorts to theoretical zero-register hardware ceilings.
+    The worker still enforces prepared memory limits and tunes each dataset from
+    warm replays.
     """
     import cupy
     import torch
-    from optimization.gpu.model import CUDA_MAX_BATCH_CANDIDATES, CUDA_MAX_PACKED_REPLAY_THREADS
+    from optimization.gpu.model import (
+        CUDA_MAX_BATCH_CANDIDATES,
+        CUDA_MAX_PACKED_REPLAY_THREADS,
+        cuda_packed_replay_min_blocks,
+    )
     from optimization.gpu.runtime import gpu_device
 
     if gpu_device(torch) != "cuda":
         raise ValueError("CUDA wave sizing requires an NVIDIA CUDA device")
     attributes = cupy.cuda.Device(torch.cuda.current_device()).attributes
-    blocks = attributes["MultiProcessorCount"] * attributes["MaxBlocksPerMultiprocessor"]
-    candidates = 2 * blocks * CUDA_MAX_PACKED_REPLAY_THREADS
-    return min(CUDA_MAX_BATCH_CANDIDATES, 1 << (candidates.bit_length() - 1))
+    min_blocks = cuda_packed_replay_min_blocks(attributes["MultiProcessorCount"])
+    candidates = min_blocks * CUDA_MAX_PACKED_REPLAY_THREADS
+    return min(CUDA_MAX_BATCH_CANDIDATES, candidates)
 
 
 def max_candidate_limits(device):

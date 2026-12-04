@@ -64,6 +64,7 @@ from optimization.gpu.model import (
     MPS_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS,
     CUDA_FACTUAL_HSL_REPLAY_CHUNK_BARS,
     CUDA_MAX_PACKED_REPLAY_THREADS,
+    cuda_packed_replay_min_blocks,
     MAX_INITIAL_REPLAY_BARS,
     CUDA_MAX_INITIAL_BATCH_CANDIDATES,
     ROCM_MAX_INITIAL_BATCH_CANDIDATES,
@@ -2005,7 +2006,7 @@ class _MulticoinReplayRunner:
         # Packed blocks improve lane use. Keep enough blocks to cover the
         # device with two waves before choosing a wider block.
         sm_count = torch.cuda.get_device_properties(self.bars.device).multi_processor_count
-        min_blocks = max(128, 2 * sm_count)
+        min_blocks = cuda_packed_replay_min_blocks(sm_count)
         dense_block_size = self.cuda_dense_replay_block_size
         if dense_block_size is not None and self.replay_sides == 1:
             # Denser directional blocks are useful once enough can run in

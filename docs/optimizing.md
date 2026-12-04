@@ -353,7 +353,10 @@ and offspring cohorts, with the resolved survivor population as a lower bound.
 Supplied seeds are still all evaluated. A smaller cohort can yield more selection
 steps for the same proposal budget, with fewer candidates available to fill each
 GPU dispatch. The dispatch limit and memory policy still use the existing GPU
-settings. Null or `"auto"` follows the existing width policy.
+settings. Null or `"auto"` follows the automatic width policy: on NVIDIA CUDA it
+sizes startup cohorts to the packed-block wave threshold (`max(128, 2 * SM) * 8`,
+capped at 8,192) and bounds automatic suite cohorts by the lowest physical dispatch
+ceiling discovered across active scenarios.
 
 On AMD gfx1030, single-side trailing-martingale replay with at most 16 coins
 uses four independent shared-state slots per block in `max` when the service's

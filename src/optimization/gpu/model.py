@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import operator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,6 +22,8 @@ MPS_MAX_INITIAL_BATCH_CANDIDATES = 3072
 CUDA_TM_MULTICOIN_CHUNK_CANDIDATES = 1024
 CUDA_MAX_BATCH_CANDIDATES = 8192
 CUDA_MAX_PACKED_REPLAY_THREADS = 8
+CUDA_PACKED_REPLAY_MIN_BLOCKS = 128
+CUDA_PACKED_REPLAY_BLOCKS_PER_SM = 2
 CUDA_MAX_INITIAL_BATCH_CANDIDATES = 256
 MAX_INITIAL_REPLAY_BARS = 128
 ROCM_MAX_BATCH_CANDIDATES = 2048
@@ -30,6 +33,19 @@ ROCM_MAX_INITIAL_BATCH_CANDIDATES = 512
 CUDA_FACTUAL_HSL_REPLAY_CHUNK_BARS = 128
 MPS_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS = 2_097_152
 HSL_SIGNAL_MODES = {"portfolio", "pside", "coin"}
+
+
+def cuda_packed_replay_min_blocks(sm_count: int) -> int:
+    """Minimum packed CUDA blocks needed to cover the device with two waves."""
+    if isinstance(sm_count, bool):
+        raise ValueError("CUDA MultiProcessorCount must be a positive integer")
+    try:
+        count = operator.index(sm_count)
+    except TypeError as exc:
+        raise ValueError("CUDA MultiProcessorCount must be a positive integer") from exc
+    if count < 1:
+        raise ValueError("CUDA MultiProcessorCount must be a positive integer")
+    return max(CUDA_PACKED_REPLAY_MIN_BLOCKS, CUDA_PACKED_REPLAY_BLOCKS_PER_SM * count)
 
 
 from config.universe import get_side_universe_sources
