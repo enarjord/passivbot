@@ -1693,6 +1693,9 @@ class Passivbot:
             self.cm.set_persist_batch_observer(self._handle_candle_persist_event)
         if self._live_event_pipeline is not None:
             self.cm.set_disk_load_observer(self._handle_candle_disk_load_event)
+            self.cm.set_ohlc_repair_observer(self._handle_candle_ohlc_repair_event)
+            if hasattr(self.ccp, "set_ohlc_repair_observer"):
+                self.ccp.set_ohlc_repair_observer(self._handle_candle_ohlc_repair_event)
         # TTL (minutes) for EMA candles on non-traded symbols
         ttl_min = require_live_value(config, "inactive_coin_candle_ttl_minutes")
         self.inactive_coin_candle_ttl_ms = int(float(ttl_min) * 60_000)
@@ -6394,6 +6397,10 @@ class Passivbot:
             exc=exc,
             rate_limited=rate_limited,
         )
+
+    def _handle_candle_ohlc_repair_event(self, payload: dict[str, Any]) -> None:
+        """Emit bounded OHLC envelope repair telemetry into the centralized event stream."""
+        live_event_emitters.emit_candle_ohlc_envelope_repaired_event(self, payload)
 
     def _handle_candle_disk_load_event(self, payload: dict[str, Any]) -> None:
         """Emit summarized candle disk-load events without flooding monitor storage."""
@@ -14736,7 +14743,6 @@ class Passivbot:
         ) -> None:
             if (
                 not primary_spans
-                or symbol in cache_only_symbols
                 or not bool(is_forager_mode())
                 or ema_type not in {"m1_volume", "forager_m1_log_range"}
             ):
@@ -16221,15 +16227,25 @@ class Passivbot:
                             "m1_log_range",
                         )
                         lr1m = {**optional_lr1m, **required_lr1m}
-                        # Both consumers request the same strict, cache-only
-                        # finalized window here. The forager keeps its own
-                        # path for projections, overlapping strategy spans and fallbacks.
+                        # Both consumers request the same cache-only finalized
+                        # window with unified bounded internal-gap tolerance.
+                        # The forager keeps its own path for projections,
+                        # overlapping strategy spans and fallbacks.
                         if (
                             sym in cache_only_symbols
                             and optional_spans == m1_lr_spans
                             and complete_primary_batch
                         ):
                             forager_lr1m = dict(optional_lr1m)
+                            record_forager_gap_consumption(
+                                sym,
+                                "forager_m1_log_range",
+                                {
+                                    float(span)
+                                    for span, val in forager_lr1m.items()
+                                    if math.isfinite(float(val))
+                                },
+                            )
                 if is_forager_mode():
                     if forager_lr1m is None:
                         forager_lr1m, _ = await fetch_map(

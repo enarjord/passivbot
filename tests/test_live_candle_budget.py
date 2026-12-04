@@ -5966,11 +5966,13 @@ async def test_cached_forager_metrics_do_not_project_unverified_internal_gap(
     assert set(current) == {"qv", "log_range"}
     assert all(math.isnan(value) for value in current.values())
     cm._ema_cache.clear()
+    # Explicit strict opt-out still fails closed on unverified internal gaps.
     assert math.isnan(
         await cm.get_latest_ema_quote_volume(
             symbol,
             3.0,
             allow_remote_fetch=False,
+            allow_provisional_internal_gaps=False,
         )
     )
     assert math.isnan(
@@ -5978,15 +5980,47 @@ async def test_cached_forager_metrics_do_not_project_unverified_internal_gap(
             symbol,
             3.0,
             allow_remote_fetch=False,
+            allow_provisional_internal_gaps=False,
         )
     )
+    # Unified cache-only reads tolerate a bounded internal gap and skip it
+    # instead of injecting synthetic zeros.
+    expected_qv = cm._ema(np.asarray([200.0, np.nan, 306.0], dtype=np.float64), 3.0)
+    expected_lr = cm._ema(
+        np.asarray([math.log(101.0 / 99.0), np.nan, math.log(103.0 / 101.0)], dtype=np.float64),
+        3.0,
+    )
+    assert (
+        await cm.get_latest_ema_quote_volume(
+            symbol,
+            3.0,
+            allow_remote_fetch=False,
+        )
+        == pytest.approx(expected_qv)
+    )
+    assert (
+        await cm.get_latest_ema_log_range(
+            symbol,
+            3.0,
+            allow_remote_fetch=False,
+        )
+        == pytest.approx(expected_lr)
+    )
 
+    cm._persist_batch(
+        symbol,
+        cm._cache[symbol],
+        timeframe="1m",
+        merge_cache=True,
+        last_refresh_ms=t12,
+    )
     cached = await cm.get_latest_cached_ema_metrics(
         symbol,
         {"qv": 3.0, "log_range": 3.0},
         max_staleness_ms=10 * ONE_MIN_MS,
     )
-    assert cached == {}
+    assert cached["qv"] == pytest.approx(expected_qv)
+    assert cached["log_range"] == pytest.approx(expected_lr)
 
 
 @pytest.mark.asyncio

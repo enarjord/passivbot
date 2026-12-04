@@ -1854,6 +1854,12 @@ class BitunixOrderStream:
         self._ohlc_repair_count = 0
         self._ohlc_repair_max_rel_diff = 0.0
         self._ohlc_repair_samples: set[str] = set()
+        self._ohlc_repair_observer: Callable[[dict[str, Any]], None] | None = None
+
+    def set_ohlc_repair_observer(
+        self, observer: Callable[[dict[str, Any]], None] | None
+    ) -> None:
+        self._ohlc_repair_observer = observer
 
     def _log_ohlc_envelope_repaired(self, symbol: str, rel_diff: float) -> None:
         """Summarize benign OHLC envelope repairs across this stream's sockets."""
@@ -1866,13 +1872,27 @@ class BitunixOrderStream:
         last = self._last_ohlc_repair_log
         if last is not None and now - last < self.MALFORMED_KLINE_LOG_INTERVAL_SECONDS:
             return
-        logging.info(
-            "[bitunix] [candle] ohlc envelope repaired | "
-            "count=%d max_rel_diff=%.4f%% sample=%s",
-            self._ohlc_repair_count,
-            self._ohlc_repair_max_rel_diff * 100.0,
-            ",".join(sorted(self._ohlc_repair_samples)),
-        )
+        samples = sorted(self._ohlc_repair_samples)
+        payload = {
+            "source": "bitunix_ws",
+            "count": int(self._ohlc_repair_count),
+            "max_rel_diff": float(self._ohlc_repair_max_rel_diff),
+            "sample_symbols": samples,
+        }
+        observer = self._ohlc_repair_observer
+        if callable(observer):
+            try:
+                observer(payload)
+            except Exception:
+                pass
+        else:
+            logging.debug(
+                "[bitunix] [candle] ohlc envelope repaired | "
+                "count=%d max_rel_diff=%.4f%% sample=%s",
+                payload["count"],
+                payload["max_rel_diff"] * 100.0,
+                ",".join(samples),
+            )
         self._ohlc_repair_count = 0
         self._ohlc_repair_max_rel_diff = 0.0
         self._ohlc_repair_samples.clear()

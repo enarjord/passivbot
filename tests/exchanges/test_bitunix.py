@@ -1403,6 +1403,7 @@ def test_order_stream_advertises_native_ohlcv_and_normalizes_push_timestamp():
         ({"b": "-1"}, "invalid price or volume"),
         ({"h": "90"}, "inconsistent OHLC"),
         ({"l": "104"}, "inconsistent OHLC"),
+        ({"o": "100", "h": "94", "l": "93", "c": "94"}, "inconsistent OHLC"),
     ],
 )
 def test_order_stream_rejects_malformed_kline_payload(overrides, match):
@@ -1413,19 +1414,24 @@ def test_order_stream_rejects_malformed_kline_payload(overrides, match):
         stream._normalize_ohlcv_payload(_kline_payload(**overrides))
 
 
-def test_order_stream_repairs_benign_ohlc_envelope_drift_without_malformed_drop(caplog):
+def test_order_stream_repairs_benign_ohlc_envelope_drift_without_malformed_drop():
     client = _prepared_client()
     stream = BitunixOrderStream(client)
+    observed = []
+    stream.set_ohlc_repair_observer(observed.append)
 
-    with caplog.at_level("INFO"):
-        symbol, rows = stream._normalize_ohlcv_payload(
-            _kline_payload("BTCUSDT", o="94.17", h="94.22", l="94.18", c="94.22", b="3.5")
-        )
+    symbol, rows = stream._normalize_ohlcv_payload(
+        _kline_payload("BTCUSDT", o="94.17", h="94.22", l="94.18", c="94.22", b="3.5")
+    )
 
     assert symbol == "BTC/USDT:USDT"
     assert rows == [[1_700_000_040_000, 94.17, 94.22, 94.17, 94.22, 3.5]]
     assert stream._malformed_kline_drops == 0
-    assert "ohlc envelope repaired" in caplog.text
+    assert len(observed) == 1
+    assert observed[0]["source"] == "bitunix_ws"
+    assert observed[0]["count"] == 1
+    assert observed[0]["sample_symbols"] == ["BTC/USDT:USDT"]
+    assert observed[0]["max_rel_diff"] == pytest.approx((94.18 - 94.17) / 94.18)
 
 
 @pytest.mark.asyncio

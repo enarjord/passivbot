@@ -189,6 +189,7 @@ class EventTypes:
     EMA_UNAVAILABLE = "ema.unavailable"
     EMA_RMS_READ_FAILED = "ema.rms_read_failed"
     CANDLE_COVERAGE_CHECKED = "candle.coverage_checked"
+    CANDLE_OHLC_ENVELOPE_REPAIRED = "candle.ohlc_envelope_repaired"
     CANDLE_TAIL_PROJECTED = "candle.tail_projected"
     CANDLE_WEBSOCKET_STATUS = "candle.websocket_status"
     CACHE_LOAD_COMPLETED = "cache.load.completed"
@@ -331,6 +332,7 @@ class ReasonCodes:
     BALANCE_CHANGED = "balance_changed"
     CANDLE_DISK_FLUSH_COMPLETED = "candle_disk_flush_completed"
     CANDLE_DISK_LOAD_COMPLETED = "candle_disk_load_completed"
+    OHLC_ENVELOPE_REPAIRED = "ohlc_envelope_repaired"
     CONNECTOR_CALL_STARTED = "connector_call_started"
     EMA_FALLBACK_USED = "ema_fallback_used"
     EXCHANGE_ACKNOWLEDGED = "exchange_acknowledged"
@@ -554,6 +556,7 @@ PHASE1_EVENT_TYPES = {
     EventTypes.EMA_UNAVAILABLE,
     EventTypes.EMA_RMS_READ_FAILED,
     EventTypes.CANDLE_COVERAGE_CHECKED,
+    EventTypes.CANDLE_OHLC_ENVELOPE_REPAIRED,
     EventTypes.CANDLE_TAIL_PROJECTED,
     EventTypes.CANDLE_WEBSOCKET_STATUS,
     EventTypes.CACHE_LOAD_COMPLETED,
@@ -1384,6 +1387,7 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     ),
     EventTypes.EMA_RMS_READ_FAILED: EventRoute(console=True, text=True),
     EventTypes.CANDLE_COVERAGE_CHECKED: EventRoute(console=False, text=False),
+    EventTypes.CANDLE_OHLC_ENVELOPE_REPAIRED: EventRoute(console=False, text=False),
     EventTypes.CANDLE_TAIL_PROJECTED: EventRoute(console=False, text=False),
     EventTypes.CANDLE_WEBSOCKET_STATUS: EventRoute(console=False, text=False),
     EventTypes.CACHE_LOAD_COMPLETED: EventRoute(console=False, text=False),
