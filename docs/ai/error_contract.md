@@ -79,8 +79,15 @@ cancellations and entries. Priority applies only to an existing Rust reduce-only
 Same-scope cancellations, realized-loss allocation, protection and unresolved submission
 reservations retain precedence. Postponed cancellations may proceed from the same current plan
 when every priority close was withheld before submission or explicitly rejected. An acknowledged
-or uncertain submission retains the confirmation barrier. Clean ordinary cancels require account confirmation. Fill-bearing
-or ambiguous terminal outcomes and realized-PnL consumers also require fresh fills.
+or uncertain submission retains the confirmation barrier.
+
+An acknowledged passive limit create or a clean cancel requires fresh open orders, not fresh
+fills. Unacknowledged, rejected, raised or fill-bearing outcomes require balance, positions, open
+orders and fills. So do market, panic and risk-critical creates, and creates or cancels of closes
+that can spend realized-loss headroom or are unstuck closes. If the open-order refresh does not
+reflect the local write, or positions changed without a fill refresh, the next confirmation
+includes balance, positions, open orders and fills. An unexpected open-order or WebSocket account
+change also requires them.
 
 A connector may explicitly support a bounded ordinary cancellation wave while HSL
 is disabled and no panic or risk-critical create is planned. Submit the selected
@@ -90,9 +97,11 @@ enter transport only before account expiry and within one configured execution-d
 interval from the wave start. The initial cancellation and submitted requests retain their normal
 transport timeouts. Stop after an unacknowledged or ambiguous response, changed
 required facts, or newly applicable protection. When at least one member entered
-transport, request fresh account confirmation after the wave. Creates in the same
-plan wait for a fresh ordinary plan. This does not change the reconciliation or
-create-only replacement churn contracts.
+transport, request each member's confirmation after the wave. The wave admits only its cancels and
+ends when they finish. Creates in a cancelled symbol and position-side scope wait for a fresh
+ordinary plan. Every create waits if a cancellation spends realized-loss headroom. Other creates
+use normal connector admission, which still requires the current account cohort. This does not
+change the reconciliation or create-only replacement churn contracts.
 
 An ordinary plan uses the current HSL decision for each planned symbol. Replacement of a fill or
 candle receipt alone does not invalidate an unchanged decision. An ordinary reduce-only limit close
@@ -286,8 +295,8 @@ planning may use the configured lookback only when the cache proves `history_sco
 refresh or deferral, never a neutral history.
 
 Ordinary planning requires current balance, positions, and open orders. An unconfirmed fill
-surface or unproven cooldown horizon restricts entries on the affected symbol and position
-side. Pending, degraded, or uncovered realized PnL disables auto-unstuck and sets an enabled
+surface or unproven cooldown horizon pauses new entries on the affected symbol and position side
+in take-profit-only mode. Resting entries admitted with proven cooldown history are not cancelled. Pending, degraded, or uncovered realized PnL disables auto-unstuck and sets an enabled
 realized-loss gate's loss budget to zero. Rust continues to evaluate non-loss-making closes.
 A contradictory cache or invalid native result remains a contract failure.
 

@@ -31,6 +31,7 @@ from live import position_fill_sync, realized_close_admission
 from live.console_health import observe_ordinary_acceptance, observe_ordinary_outer_cycle
 from live.diagnostic_safety import log_process_recovery
 from live.events import run_diagnostic_step
+from live.freshness import ACCOUNT_SURFACES
 from live.market_snapshot import MarketSnapshotUnavailable
 from live.ordinary_diagnostics import describe_ordinary_admission
 
@@ -96,6 +97,14 @@ def active_protective_batch(bot):
 
 def active_ordinary_cancel_wave(bot):
     return getattr(getattr(bot, "_hsl_live", None), "_ordinary_cancel_wave", None)
+
+
+def end_ordinary_cancel_wave(bot, cancel_wave):
+    """Release the connector once the wave's serial cancels have finished."""
+    instance = getattr(bot, "_hsl_live", None)
+    if getattr(instance, "_ordinary_cancel_wave", None) is cancel_wave:
+        instance._ordinary_cancel_wave = None
+    cancel_wave.confirm(bot)
 
 
 def active_ordinary_create_wave(bot):
@@ -205,11 +214,9 @@ def connector_write(action):
                             transport.callbacks.append(
                                 lambda: ordinary_wave.record_submission(order)
                             )
-                        surfaces = {"balance", "positions", "open_orders"}
-                        if create_wave is not None or bot._orchestrator_uses_realized_pnl():
-                            surfaces.add("fills")
                         needs_confirmation = True
                         rejected = False
+                        result = error = None
                         try:
                             if ordinary_wave is not None and ordinary_wave.continuing:
                                 result = await _submit_before_wave_deadline(
@@ -242,6 +249,7 @@ def connector_write(action):
                             needs_confirmation = False
                             raise
                         except BaseException as exc:
+                            error = exc
                             rejected = (
                                 action == "create"
                                 and executor.definitive_create_rejection(
@@ -256,6 +264,16 @@ def connector_write(action):
                         finally:
                             # A read made during submission cannot confirm its result.
                             if needs_confirmation:
+                                if create_wave is not None:
+                                    # A create wave confirms its account and fills once.
+                                    surfaces = set(ACCOUNT_SURFACES)
+                                else:
+                                    surfaces = executor.write_confirmation_surfaces(
+                                        bot, order, action, result=result, error=error
+                                    )
+                                if batch is not None:
+                                    # Protection reads the account after its batch.
+                                    surfaces |= executor.WRITE_ACCOUNT_SURFACES
                                 scope = _priority_confirmations.get()
                                 if rejected and scope and scope[0] is bot and id(order) in scope[1]:
                                     scope[2].update(surfaces)

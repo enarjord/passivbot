@@ -113,7 +113,9 @@ async def test_degraded_ordinary_planner_preserves_profitable_close(tmp_path, mo
             assert closes and all(order["reduce_only"] and order["price"] > 100 for order in closes)
             entry = {"position_side": "long", "reduce_only": False}
             cancels, _ = bot._apply_mode_filters(symbol, [entry], [])
-            assert cancels == [entry]
+            # Unproven cooldown history pauses new entries but keeps resting
+            # ones; unavailable HSL permission actively cancels them.
+            assert cancels == ([] if damage == "fill_gap" else [entry])
             if damage == "hsl":
                 owner = hsl_live.owner(bot)
                 entry.update(symbol=symbol, side="buy")
@@ -248,7 +250,7 @@ def test_cooldown_coverage_uses_each_symbol_side_horizon(monkeypatch):
     modes = {side: dict.fromkeys(("A", "B"), "normal") for side in ("long", "short")}
     bot._restrict_uncovered_entry_cooldowns(["A", "B"], modes, now)
     assert modes == {
-        "long": {"A": "tp_only_with_active_entry_cancellation", "B": "normal"},
+        "long": {"A": "tp_only", "B": "normal"},
         "short": {"A": "normal", "B": "normal"},
     }
 

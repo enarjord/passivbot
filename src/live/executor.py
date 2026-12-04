@@ -151,6 +151,58 @@ def _order_is_risk_critical(order: dict) -> bool:
     return str(order.get("execution_priority") or "ordinary").lower() == "risk_critical"
 
 
+OPEN_ORDER_CONFIRMATION_SURFACES = frozenset({"open_orders"})
+WRITE_ACCOUNT_SURFACES = frozenset({"balance", "positions", "open_orders"})
+
+
+def write_fill_may_spend_loss_headroom(bot, order: dict, *, resting: bool) -> bool:
+    """Return whether a fill of this close could realize a budgeted loss."""
+    if not _order_is_reduce_only(order):
+        return False
+    if "unstuck" in _order_pb_type(order):
+        return True
+    return bot._loss_gate_enabled() and realized_close_admission.spends_headroom(
+        bot, order, resting=resting
+    )
+
+
+def write_confirmation_surfaces(
+    bot, order: dict, action: str, *, result=None, error=None
+) -> set[str]:
+    """Choose the post-write confirmation cohort for one connector write outcome.
+
+    An acknowledged passive write proves only an open-order change. The
+    open-order refresh escalates to full confirmation when it does not reflect
+    the local write or when positions changed. Fill evidence, uncertainty,
+    market or panic execution and loss-spending closes require fills directly.
+    """
+    if error is None and isinstance(
+        result, (DeferredOrderCreation, DeferredOrderCancellation)
+    ):
+        # Nothing was written; reread the account without claiming fill evidence.
+        return set(WRITE_ACCOUNT_SURFACES)
+    if error is not None:
+        return set(ACCOUNT_SURFACES)
+    if action == "create":
+        clean = (
+            bot.did_create_order(result)
+            and not bot._cancel_result_requires_full_authoritative_confirmation(result)
+            and not bot._is_market_execution_order(order)
+            and not _order_is_panic(order)
+            and not _order_is_risk_critical(order)
+            and not write_fill_may_spend_loss_headroom(bot, order, resting=False)
+        )
+    elif action == "cancel":
+        clean = (
+            bot.did_cancel_order(result, order)
+            and not bot._cancel_result_requires_full_authoritative_confirmation(result)
+            and not write_fill_may_spend_loss_headroom(bot, order, resting=True)
+        )
+    else:
+        raise ValueError(f"unsupported write action {action!r}")
+    return set(OPEN_ORDER_CONFIRMATION_SURFACES if clean else ACCOUNT_SURFACES)
+
+
 def _is_dedicated_protective_market_panic(
     bot, order: dict, *, configure_creations: bool
 ) -> bool:
@@ -1154,22 +1206,25 @@ async def execute_order_plan(
             if (connector_cancel_barrier or account_close_barrier) and protective_batch is None and (
                 ordinary_cancel_wave is None or ordinary_cancel_wave.confirmations
             ):
-                uses_realized_pnl = getattr(bot, "_orchestrator_uses_realized_pnl", None)
-                surfaces = {"balance", "positions", "open_orders"}
+                # Clean passive cancels need only the fast open-order cohort.
+                # That refresh escalates if the cancels are not reflected.
+                surfaces = set(OPEN_ORDER_CONFIRMATION_SURFACES)
                 if (
                     res is None or (postponed_cancels and len(res) != len(to_cancel))
                     or not configure_creations
-                    or account_close_barrier or not callable(uses_realized_pnl) or uses_realized_pnl()
+                    or account_close_barrier
                     or bot.state_change_detected_by_symbol
                 ):
-                    surfaces.add("fills")
+                    surfaces = set(ACCOUNT_SURFACES)
                 _request_authoritative_confirmation(
                     bot,
                     passivbot_cls,
                     surfaces,
                 )
             if ordinary_cancel_wave is not None:
-                ordinary_cancel_wave.confirm(bot)
+                # Later creates use normal connector admission and the scoped
+                # cancel-first barrier below, not the cancel-only wave.
+                hsl_live.end_ordinary_cancel_wave(bot, ordinary_cancel_wave)
             bot._order_wave_in_progress = None
         if order_wave is not None:
             order_wave["cancel_ms"] = int(max(0, _utc_ms() - cancel_started_ms))
@@ -1234,7 +1289,7 @@ async def execute_order_plan(
         def must_wait_for_cancel_confirmation(order: dict) -> bool:
             scope = _cancel_first_scope(bot, order)
             return (
-                ordinary_cancel_wave is not None
+                (ordinary_cancel_wave is not None and account_close_barrier)
                 or (
                     account_close_barrier
                     and _order_is_reduce_only(order)

@@ -5145,6 +5145,9 @@ async def test_execute_orders_parent_records_order_opened_event(monkeypatch):
         )
         _log_market_execution_notice = pb_mod.Passivbot._log_market_execution_notice
         _ensure_freshness_ledger = pb_mod.Passivbot._ensure_freshness_ledger
+        _cancel_result_requires_full_authoritative_confirmation = (
+            pb_mod.Passivbot._cancel_result_requires_full_authoritative_confirmation
+        )
 
         def __init__(self):
             self.monitor_publisher = RecorderPublisher()

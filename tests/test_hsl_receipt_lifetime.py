@@ -260,7 +260,12 @@ async def test_local_write_confirmation_and_external_change_have_distinct_reason
     wave = instance.capture(quotes(), ordinary_receipts=plan[3].ordinary_receipts)
     instance.bind(wave, (), (order,), ordinary=True)
     instance.quotes.update(quotes())
-    bot._orchestrator_uses_realized_pnl = lambda: False
+    from passivbot import Passivbot
+
+    for name in ("did_create_order", "_cancel_result_requires_full_authoritative_confirmation"):
+        setattr(bot, name, getattr(Passivbot, name).__get__(bot))
+    bot._is_market_execution_order = Passivbot._is_market_execution_order
+    bot._loss_gate_enabled = lambda: False
     bot._request_authoritative_confirmation = lambda surfaces: setattr(
         bot, "_authoritative_pending_confirmations",
         {surface: bot._ensure_freshness_ledger().epoch + 1 for surface in surfaces},

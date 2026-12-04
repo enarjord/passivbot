@@ -684,12 +684,8 @@ class TestCCXTBotConnectorCallEvents:
 
         assert result == {"id": "oid-1", "status": "open"}
         assert [marker[0] for marker in markers[:3]] == ["event", "event", "connector"]
-        # The completed write also requests a fresh account confirmation.
-        assert set(bot._authoritative_pending_confirmations) == {
-            "balance",
-            "positions",
-            "open_orders",
-        }
+        # An acknowledged passive create requests open-order confirmation.
+        assert set(bot._authoritative_pending_confirmations) == {"open_orders"}
         assert markers[0][1] == EventTypes.EXECUTION_CREATE_SENT
         _, event_type, event = markers[1]
         assert event_type == EventTypes.EXECUTION_CREATE_CONNECTOR_CALL_STARTED

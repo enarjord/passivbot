@@ -1141,7 +1141,12 @@ async def test_hyperliquid_ordinary_create_and_fill_refresh(owner_handoff, scena
     fixture.ledger.begin_epoch(now_ms=NOW)
     for surface in (*ACCOUNT_SURFACES, "fills"):
         fixture.ledger.stamp(surface, now_ms=NOW)
-    bot._orchestrator_uses_realized_pnl = lambda: False
+    for name in (
+        "did_create_order", "_cancel_result_requires_full_authoritative_confirmation",
+    ):
+        setattr(bot, name, getattr(Passivbot, name).__get__(bot))
+    bot._is_market_execution_order = Passivbot._is_market_execution_order
+    bot._loss_gate_enabled = lambda: False
     confirmations = []
     bot._request_authoritative_confirmation = confirmations.append
     bot.cca = client = hyperliquid({"enableRateLimit": True})
@@ -1233,7 +1238,7 @@ async def test_hyperliquid_ordinary_create_and_fill_refresh(owner_handoff, scena
         if scenario in {"in_flight", "window_repair"}:
             assert result["ordinary_completed"]
             assert results == [{"id": "offline order"}]
-            assert confirmations == [{"balance", "positions", "open_orders"}]
+            assert confirmations == [{"open_orders"}]
             assert fixture.events[4:] == [
                 "queue",
                 "fill_transport",
@@ -1241,7 +1246,13 @@ async def test_hyperliquid_ordinary_create_and_fill_refresh(owner_handoff, scena
                 "transport",
             ]
         else:
-            assert confirmations == [{"balance", "positions", "open_orders"}]
+            # An acknowledged passive create needs only the fast open-order
+            # cohort; a failed transport may have reached the exchange.
+            assert confirmations == [
+                {*ACCOUNT_SURFACES, "fills"}
+                if scenario in {"network_error", "backpressure"}
+                else {"open_orders"}
+            ]
             if scenario in {"network_error", "backpressure"}:
                 assert result["current_io_unavailable"] and not results
             else:

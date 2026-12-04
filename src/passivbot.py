@@ -12216,7 +12216,9 @@ class Passivbot:
                     start = max(0, now_ms - minutes * 60_000)
                     readiness[minutes] = self._cooldown_history_ready(start, now_ms)
                 if not readiness[minutes]:
-                    modes[side][symbol] = "tp_only_with_active_entry_cancellation"
+                    # Pause new entries only. Resting entries were admitted with
+                    # proven history; a transient fill refresh must not cancel them.
+                    modes[side][symbol] = "tp_only"
                     blocked.append((symbol, side))
         if blocked:
             self._report_fill_risk_degradation(

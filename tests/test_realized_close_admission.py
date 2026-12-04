@@ -190,6 +190,7 @@ async def test_fake_connector_cancels_cross_symbol_reservation_before_replanning
     from exchanges.fake import FakeCCXTClient
     from live import hsl_live
     from live.executor import DeferredOrderCreation
+    from passivbot import Passivbot
 
     bot, _ = _bot()
     a, b = "A/USDT:USDT", "B/USDT:USDT"
@@ -216,6 +217,12 @@ async def test_fake_connector_cancels_cross_symbol_reservation_before_replanning
     bot.log_order_action = lambda *_, **__: None
     bot._log_order_action_summary = lambda *_: None
     bot._orchestrator_uses_realized_pnl = lambda: True
+    for name in (
+        "did_create_order", "did_cancel_order",
+        "_cancel_result_requires_full_authoritative_confirmation",
+    ):
+        setattr(bot, name, getattr(Passivbot, name).__get__(bot))
+    bot._is_market_execution_order = Passivbot._is_market_execution_order
     bot.get_exchange_time = lambda: bot.cca.now_ms
     bot._realized_loss_memory_diagnostics = {"now": bot.cca.now_ms}
     confirmations = []
@@ -251,6 +258,7 @@ async def test_fake_connector_cancels_cross_symbol_reservation_before_replanning
     assert isinstance(await create(bot, replacement), DeferredOrderCreation)
     assert not any(row["method"] == "create_order" for row in bot.cca.request_log)
     await cancel(bot, bot.open_orders[a][0])
+    # A cancelled loss-spending close may have filled before cancellation.
     assert confirmations == [{"balance", "positions", "open_orders", "fills"}]
     assert isinstance(await create(bot, replacement), DeferredOrderCreation)
     await observe_orders()
