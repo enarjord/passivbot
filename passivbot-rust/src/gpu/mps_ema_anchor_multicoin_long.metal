@@ -970,6 +970,8 @@ inline bool update_ema_multicoin_side_selection(
             }
         }
     }
+    // Rust's active-set cap counts Organillo-disallowed symbols, which run
+    // in GracefulStop rather than leaving the tradable universe.
     int current_tradable_count = 0;
     for (int c = 0; c < coin_count; ++c) {
         int coin_offset = c * COIN_COLS;
@@ -979,9 +981,6 @@ inline bool update_ema_multicoin_side_selection(
             && finite_positive(bars[bar_offset + 2])
             && coin_override_or(coin_overrides, c, 11, -1.0f) != 0.0f
             && (psize[c] > 0.0f || passes_multicoin_age(coin_settings, coin_offset, k, short_side))
-#ifdef PASSIVBOT_ORGANILLO
-            && ORGANILLO_ALLOWED(k, c, coin_count)
-#endif
         ) {
             current_tradable_count += 1;
         }
@@ -2808,6 +2807,14 @@ inline void passivbot_ema_anchor_multicoin_impl(
         int tradable_count = count_ema_multicoin_tradable_coins(
             bars, coin_settings ORGANILLO_PASS, coin_overrides, k, C, short_side, side.psize
         );
+#ifdef PASSIVBOT_ORGANILLO
+        // Rust's TWEL repair denominator counts GracefulStop symbols.
+        const int twel_tradable_count = count_ema_multicoin_tradable_coins(
+            bars, coin_settings ORGANILLO_PASS, coin_overrides, k, C, short_side, side.psize, false
+        );
+#else
+        const int twel_tradable_count = tradable_count;
+#endif
         const bool post_fill_balance_depleted = isfinite(balance) && balance <= 0.0f;
         const bool past_activation_guard =
             k > max(global_warmup, 1) && k >= requested_start_k;
@@ -2947,7 +2954,7 @@ inline void passivbot_ema_anchor_multicoin_impl(
             generate_ema_multicoin_side_orders(
                 side, config, account,
                 bars, touch_ticks, market_execution_ticks, coin_settings ORGANILLO_PASS, coin_overrides,
-                k, C, short_side, entries_enabled, tradable_count, effective_n_positions,
+                k, C, short_side, entries_enabled, twel_tradable_count, effective_n_positions,
                 current_hsl_mode, market_orders_allowed,
                 market_order_near_touch_fraction, 0ul
             );
@@ -3629,6 +3636,18 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
         int short_tradable_count = count_ema_multicoin_tradable_coins(
             bars, coin_settings ORGANILLO_PASS, short_coin_overrides, k, C, true, short_side.psize
         );
+#ifdef PASSIVBOT_ORGANILLO
+        // Rust's TWEL repair denominator counts GracefulStop symbols.
+        const int long_twel_tradable_count = count_ema_multicoin_tradable_coins(
+            bars, coin_settings ORGANILLO_PASS, long_coin_overrides, k, C, false, long_side.psize, false
+        );
+        const int short_twel_tradable_count = count_ema_multicoin_tradable_coins(
+            bars, coin_settings ORGANILLO_PASS, short_coin_overrides, k, C, true, short_side.psize, false
+        );
+#else
+        const int long_twel_tradable_count = long_tradable_count;
+        const int short_twel_tradable_count = short_tradable_count;
+#endif
         const bool post_fill_balance_depleted =
             isfinite(account.balance) && account.balance <= 0.0f;
         const bool past_activation_guard =
@@ -3787,7 +3806,7 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
             generate_ema_multicoin_side_orders(
                 long_side, long_config, account,
                 bars, touch_ticks, market_execution_ticks, coin_settings ORGANILLO_PASS, long_coin_overrides,
-                k, C, false, long_entries_enabled, long_tradable_count,
+                k, C, false, long_entries_enabled, long_twel_tradable_count,
                 long_effective_n_positions, long_hsl_mode,
                 market_orders_allowed, market_order_near_touch_fraction,
                 long_one_way_order_blocked_mask
@@ -3810,7 +3829,7 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
             generate_ema_multicoin_side_orders(
                 short_side, short_config, account,
                 bars, touch_ticks, market_execution_ticks, coin_settings ORGANILLO_PASS, short_coin_overrides,
-                k, C, true, short_entries_enabled, short_tradable_count,
+                k, C, true, short_entries_enabled, short_twel_tradable_count,
                 short_effective_n_positions, short_hsl_mode,
                 market_orders_allowed, market_order_near_touch_fraction,
                 short_one_way_order_blocked_mask
