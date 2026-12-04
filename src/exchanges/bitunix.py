@@ -10,7 +10,7 @@ import uuid
 from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from urllib.parse import urlencode
 
 import aiohttp
@@ -27,6 +27,7 @@ from ccxt.base.errors import (
 
 from config.access import require_live_value
 from custom_endpoint_overrides import CustomEndpointConfigError
+from candlestick_manager import sanitize_ohlc_envelope
 from exchanges.ccxt_bot import CCXTBot, format_exchange_config_response
 from exchanges.retry_after import retry_after_from_headers
 from live.balance_composition import normalize_bitunix_balance_composition
@@ -1849,6 +1850,53 @@ class BitunixOrderStream:
         self._malformed_kline_drops = 0
         self._malformed_kline_fallbacks = 0
         self._malformed_kline_samples: set[str] = set()
+        self._last_ohlc_repair_log: float | None = None
+        self._ohlc_repair_count = 0
+        self._ohlc_repair_max_rel_diff = 0.0
+        self._ohlc_repair_samples: set[str] = set()
+        self._ohlc_repair_observer: Callable[[dict[str, Any]], None] | None = None
+
+    def set_ohlc_repair_observer(
+        self, observer: Callable[[dict[str, Any]], None] | None
+    ) -> None:
+        self._ohlc_repair_observer = observer
+
+    def _log_ohlc_envelope_repaired(self, symbol: str, rel_diff: float) -> None:
+        """Summarize benign OHLC envelope repairs across this stream's sockets."""
+        self._ohlc_repair_count += 1
+        if rel_diff > self._ohlc_repair_max_rel_diff:
+            self._ohlc_repair_max_rel_diff = rel_diff
+        if len(self._ohlc_repair_samples) < 3:
+            self._ohlc_repair_samples.add(symbol)
+        now = time.monotonic()
+        last = self._last_ohlc_repair_log
+        if last is not None and now - last < self.MALFORMED_KLINE_LOG_INTERVAL_SECONDS:
+            return
+        samples = sorted(self._ohlc_repair_samples)
+        payload = {
+            "source": "bitunix_ws",
+            "count": int(self._ohlc_repair_count),
+            "max_rel_diff": float(self._ohlc_repair_max_rel_diff),
+            "sample_symbols": samples,
+        }
+        observer = self._ohlc_repair_observer
+        if callable(observer):
+            try:
+                observer(payload)
+            except Exception:
+                pass
+        else:
+            logging.debug(
+                "[bitunix] [candle] ohlc envelope repaired | "
+                "count=%d max_rel_diff=%.4f%% sample=%s",
+                payload["count"],
+                payload["max_rel_diff"] * 100.0,
+                ",".join(samples),
+            )
+        self._ohlc_repair_count = 0
+        self._ohlc_repair_max_rel_diff = 0.0
+        self._ohlc_repair_samples.clear()
+        self._last_ohlc_repair_log = now
 
     def _log_malformed_kline(self, symbol: str, reason: str, *, fallback: bool) -> None:
         """Summarize dropped frames across this stream's public sockets."""
@@ -2001,8 +2049,12 @@ class BitunixOrderStream:
         open_price, high, low, close, base_volume = values
         if min(open_price, high, low, close) <= 0.0 or base_volume < 0.0:
             raise ValueError("Bitunix kline websocket has invalid price or volume")
-        if low > min(open_price, close) or high < max(open_price, close) or low > high:
+        sanitized = sanitize_ohlc_envelope(open_price, high, low, close, base_volume)
+        if sanitized is None:
             raise ValueError("Bitunix kline websocket has inconsistent OHLC values")
+        open_price, high, low, close, base_volume, repaired, rel_diff = sanitized
+        if repaired:
+            self._log_ohlc_envelope_repaired(symbol, rel_diff)
         bucket_timestamp = timestamp - timestamp % self.rest.timeframe_milliseconds["1m"]
         return symbol, [
             [bucket_timestamp, open_price, high, low, close, base_volume]

@@ -179,10 +179,12 @@ this acquisition optimization does not relax full-coverage EMA readiness or fabr
    EMA may remain eligible only for the candidate staleness window computed from the same
    refreshable surface count used by the background refresher and measured on the candle manager's
    active live/replay clock; the one-hour bucket interval itself is not counted as one hour of
-   refresh lateness. Cached carry-forward requires full requested-window coverage and must not
-   populate the normal active-strategy EMA cache.
-   Tail-only gaps remain eligible within the configured candidate staleness window; missing basis
-   and internal gaps do not. A known-gap retry cooldown suppresses only the recorded missing
+   refresh lateness. Cached carry-forward requires leading-basis coverage back to the start of the
+   requested window and must not populate the normal active-strategy EMA cache.
+   Tail-only gaps remain eligible within the configured candidate staleness window, and 1m cached
+   carry-forward shares the unified bounded internal-gap tolerance below (missing basis, gaps
+   wider than the per-gap cap, or windows exceeding the 5% total unverified missing cap remain
+   unavailable). A known-gap retry cooldown suppresses only the recorded missing
    prefix; newly finalized candles after that gap and unrelated internal gaps remain fetchable,
    while every fetch path excludes the deferred prefix. Unknown `auto_detected` and
    `fetch_failed` rows remain absent until authoritative candles replace them, including when a
@@ -196,14 +198,17 @@ this acquisition optimization does not relax full-coverage EMA readiness or fabr
    overlap page that already covers the requested end is complete, not terminal-empty. Partial authoritative
    recovery stamps the unresolved remainder with a new retry time, and deferred exclusions remain
    compact timestamp intervals even for large historical gaps.
-   Live EMA reads are the deliberate exception for gaps already bounded by later authoritative
-   candles: they may use non-persistent zero-volume continuity rows so sparse no-trade intervals
-   do not permanently block strategy inputs. The timestamps remain unresolved and retryable;
-   delayed authoritative rows replace the provisional values and invalidate affected EMA caches.
-   This exception is selected explicitly by the consumer: completed-candle forager ranking metrics
-   for current, remote-enabled candidates may bridge bounded internal gaps, while cache-only
-   candidate reads remain strict. This is approximate ranking continuity, not evidence that the
-   missing rows were fetched. Synthetic replacement tracking follows the manager's live/replay
+   Live 1m EMA reads (both remote-enabled and cache-only, including cached carry-forward and
+   open-tail projection) are the deliberate exception for gaps already bounded by later
+   authoritative candles: close EMAs retain non-persistent flat carry-forward continuity across
+   bounded internal gaps, while `volume`, `qv`, `log_range`, and `forager_log_range` EMAs skip
+   unverified internal gap rows rather than injecting synthetic zeros (verified `no_trades` gaps
+   retain authoritative zeros). Every individual unverified internal gap must stay within
+   `live.candles.max_active_candle_tail_gap_minutes`, and total unverified internal missing minutes
+   must stay within 5% of the required span window (minimum 1 minute when span >= 3). The timestamps
+   remain unresolved and retryable; delayed authoritative rows (including shared-cache disk
+   repairs) replace the provisional values and invalidate affected EMA caches. This is approximate
+   ranking continuity, not evidence that the missing rows were fetched. Synthetic replacement tracking follows the manager's live/replay
    clock so delayed authoritative rows invalidate provisional replay EMAs deterministically.
    Existing known-gap and refresh diagnostics expose repair state. Live orchestration derives
    ranking-input consumption from canonical gap state and emits activation/recovery transitions
@@ -390,11 +395,15 @@ this acquisition optimization does not relax full-coverage EMA readiness or fabr
     A failed retry of a persistent recent gap retains the persistent retry
     cadence, and all retry metadata uses the manager's active live/replay clock.
     Missing rows remain unavailable to ordinary candle consumers until an authoritative row
-    arrives. Live strategy EMA reads may provisionally bridge a later-bracketed internal gap with
-    non-persistent flat zero-volume rows only when the gap is no wider than
-    `live.candles.max_active_candle_tail_gap_minutes`; current remote-enabled forager ranking reads use the
-    same bounded internal-gap rule, while cache-only forager ranking carry-forward remains
-    unavailable across an unresolved internal gap.
+    arrives. Live 1m EMA reads (both remote-enabled and cache-only, including cached forager
+    carry-forward) tolerate later-bracketed unverified internal gaps when every individual gap is
+    no wider than `live.candles.max_active_candle_tail_gap_minutes` and total unverified internal
+    missing minutes stay within 5% of the required span window (minimum 1 minute when span >= 3).
+    Close EMAs retain flat carry-forward continuity across those bounded gaps, while `volume`,
+    `qv`, `log_range`, and `forager_log_range` EMAs skip unverified internal gap rows instead of
+    injecting synthetic zeros (verified `no_trades` gaps retain authoritative zero volume and zero
+    log-range). Windows exceeding the per-gap cap, the 5% total missing cap, or tail staleness
+    fail closed (`NaN`).
     Complete rows in the supplied EMA window remain
     authoritative even if stale known-gap metadata still names their timestamps. Recording or
     extending a 1m gap invalidates cached 1m EMA and open-tail projection values. An overlap refresh
@@ -587,7 +596,7 @@ actual CCXT OHLCV requests, so cache-only preparation incurs no artificial per-s
 See [EMA preparation timings](live_events/market_data.md#ema-preparation-timings) for structured attribution.
 
 An optional one-minute log-range EMA read for a cache-only symbol can serve forager
-ranking when its strict primary batch produced every ranking span. Both consumers
+ranking when its primary batch produced every ranking span. Both consumers
 then request the same finalized window and policy. The strategy's required read is
 independent. Overlapping required spans, incomplete batches, and projected or
 fallback results continue through their existing consumer paths.
@@ -731,9 +740,15 @@ risk-history/refold contracts or the existing exposure RMS model.
 ## Failure Semantics And Risks
 
 1. Cache path mismatch by exchange naming.
-2. REST candles require a timestamp aligned to the requested timeframe, explicit volume,
-   valid OHLC bounds and finite storage values. Rejected buckets cannot prove a KuCoin no-trade
-   interval and can invalidate earlier sparse proof.
+2. REST and WebSocket candles require a timestamp aligned to the requested timeframe, explicit
+   non-negative volume, finite positive OHLC values, `low <= high`, and finite storage values.
+   When `open` or `close` sits slightly outside `[low, high]` within a 5% relative sanity bound
+   (e.g., venues setting `open[t] = close[t-1]` while computing `high`/`low` from intra-minute
+   trades), `sanitize_ohlc_envelope` expands `high = max(o, h, c)` and `low = min(o, l, c)` while
+   leaving `open`, `close`, and `base_volume` untouched and emitting a throttled repair counter.
+   Inverted bounds (`low > high`), gross envelope distortion (`> 5%`), non-positive prices, or
+   negative volume are hard-dropped. Rejected buckets cannot prove a KuCoin no-trade interval and
+   can invalidate earlier sparse proof.
 3. Exhausted REST transport retries defer overlapping requests for the same symbol and timeframe
    for 15 seconds. The fetch lock protects the cooldown check and update across refresh, repair
    and EMA reads. Durable successful pages remain available. Typed rate limits and request-local

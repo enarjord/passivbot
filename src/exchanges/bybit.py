@@ -96,29 +96,84 @@ class BybitBot(CCXTBot):
 
     # ═══════════════════ BYBIT-SPECIFIC METHODS ═══════════════════
 
+    @staticmethod
+    def _require_open_order_id(order) -> str:
+        if not isinstance(order, dict):
+            raise AuthoritativeSurfaceUnavailable("open_orders", "invalid_order")
+        order_id = order.get("id")
+        if isinstance(order_id, str) and order_id.strip():
+            return order_id
+        raise AuthoritativeSurfaceUnavailable("open_orders", "invalid_order_id")
+
+    @staticmethod
+    def _open_order_page_cursor(orders: list):
+        """Return the page's non-empty Bybit cursor, if it has one.
+
+        CCXT copies ``nextPageCursor`` onto one raw order before sorting the
+        parsed page, so the cursor may sit on an order already collected.
+        """
+        cursor = None
+        for order in orders:
+            info = order.get("info")
+            if not isinstance(info, dict) or "nextPageCursor" not in info:
+                continue
+            raw_cursor = info.get("nextPageCursor")
+            if raw_cursor in (None, ""):
+                continue
+            if not isinstance(raw_cursor, str) or not raw_cursor.strip():
+                raise AuthoritativeSurfaceUnavailable(
+                    "open_orders", "invalid_pagination_cursor"
+                )
+            if cursor is not None and raw_cursor != cursor:
+                raise AuthoritativeSurfaceUnavailable(
+                    "open_orders", "conflicting_pagination_cursors"
+                )
+            cursor = raw_cursor
+        return cursor
+
     async def _do_fetch_open_orders(self, symbol: str = None) -> list:
-        """Bybit: Handle nextPageCursor pagination."""
+        """Bybit: paginate open orders and fail closed on an incomplete snapshot."""
         open_orders = []
         seen_ids = set()
+        seen_cursors = set()
         limit = 50
-        fetched = await self.cca.fetch_open_orders(symbol=symbol, limit=limit)
+        params = {"paginate": False}
 
-        while True:
-            if all(elm["id"] in seen_ids for elm in fetched):
-                break
-            next_page_cursor = None
-            for elm in fetched:
-                if elm["id"] in seen_ids:
-                    continue
-                seen_ids.add(elm["id"])
-                open_orders.append(elm)
-                if "nextPageCursor" in elm.get("info", {}):
-                    next_page_cursor = elm["info"]["nextPageCursor"]
-            if len(fetched) < limit or next_page_cursor is None:
-                break
+        for _ in range(1000):
             fetched = await self.cca.fetch_open_orders(
-                symbol=symbol, limit=limit, params={"cursor": next_page_cursor}
+                symbol=symbol, limit=limit, params=params
             )
+            if not isinstance(fetched, list):
+                raise AuthoritativeSurfaceUnavailable("open_orders", "invalid_payload")
+            if not fetched:
+                break
+            page_ids = [self._require_open_order_id(order) for order in fetched]
+            # Read the cursor before skipping seen IDs. It is often attached to
+            # the overlapping boundary order from the previous page.
+            next_page_cursor = self._open_order_page_cursor(fetched)
+            added = False
+            for order, order_id in zip(fetched, page_ids):
+                if order_id in seen_ids:
+                    continue
+                seen_ids.add(order_id)
+                open_orders.append(order)
+                added = True
+            if next_page_cursor is None:
+                break
+            if next_page_cursor in seen_cursors:
+                raise AuthoritativeSurfaceUnavailable(
+                    "open_orders", "repeated_pagination_cursor"
+                )
+            # A cursor that adds no orders is incomplete. An overlapping page
+            # with no cursor is the normal final page.
+            if not added:
+                raise AuthoritativeSurfaceUnavailable(
+                    "open_orders", "pagination_did_not_advance"
+                )
+            seen_cursors.add(next_page_cursor)
+            params = {"paginate": False, "cursor": next_page_cursor}
+        else:
+            raise AuthoritativeSurfaceUnavailable("open_orders", "pagination_exhausted")
         return open_orders
 
     def _normalize_open_orders(self, fetched: list) -> list:

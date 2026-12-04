@@ -80,8 +80,18 @@ class ExecutionBatchTuner:
         self._ceilings[dataset_id] = ceiling
         if dataset_id in self._restart_widths:
             self._restart_widths[dataset_id] = min(ceiling, self._restart_widths[dataset_id])
-            if self._expandable_producer:
-                self._update_cohort_widths()
+        if self._expandable_producer:
+            ceiling_cap = min(self._ceilings.values())
+            for other_id, other in list(self.controllers.items()):
+                accepted = self._accepted_width(other)
+                if other.ceiling > ceiling_cap or max(other.width, accepted) > ceiling_cap:
+                    self.controllers.pop(other_id)
+                    self._demand.pop(other_id, None)
+                    self._restart_widths[other_id] = min(ceiling_cap, accepted)
+            for other_id, restart_width in list(self._restart_widths.items()):
+                if restart_width > ceiling_cap:
+                    self._restart_widths[other_id] = ceiling_cap
+            self._update_cohort_widths()
         if self.enabled and (split or transport_changed):
             # Transition and split timings cannot train a single replay shape.
             self._split_observation = dataset_id
@@ -90,12 +100,28 @@ class ExecutionBatchTuner:
     def _accepted_width(controller):
         return controller.width if controller.baseline is None else controller.baseline[0]
 
+    def _effective_ceiling(self, dataset_id, ceiling):
+        limit = min(ceiling, self._ceilings.get(dataset_id, ceiling))
+        if self._expandable_producer and self._ceilings:
+            limit = min(limit, min(self._ceilings.values()))
+        return limit
+
     def _update_cohort_widths(self):
+        ceiling_cap = min(self._ceilings.values(), default=None)
         restarting = max(self._restart_widths.values(), default=0)
-        self.cohort_width = max(restarting, max((value.width for value in self.controllers.values()), default=0))
-        self.accepted_cohort_width = max(
+        cohort = max(restarting, max((value.width for value in self.controllers.values()), default=0))
+        accepted = max(
             restarting, max((self._accepted_width(value) for value in self.controllers.values()), default=0),
         )
+        if cohort == 0:
+            cohort = self.initial
+        if accepted == 0:
+            accepted = self.initial
+        if ceiling_cap is not None:
+            cohort = min(cohort, ceiling_cap)
+            accepted = min(accepted, ceiling_cap)
+        self.cohort_width = cohort
+        self.accepted_cohort_width = accepted
 
     def _growth_limit(self, dataset_id, controller):
         full_width = (controller.last_comparison_count == controller.width
@@ -115,14 +141,17 @@ class ExecutionBatchTuner:
         # physical limit. Never hide multiple serial replays behind a cold batch.
         if dataset_id not in self._ceilings:
             return 1
-        limit = min(ceiling, self._ceilings.get(dataset_id, ceiling))
+        limit = self._effective_ceiling(dataset_id, ceiling)
         if not self.enabled:
             return min(self.initial, limit)
         controller = self.controllers.get(dataset_id)
         if controller is None or controller.ceiling != limit:
+            if controller is not None and self._max_throughput:
+                self._restart_widths[dataset_id] = min(limit, self._accepted_width(controller))
             self._demand[dataset_id] = 0
+            start = self._restart_widths.pop(dataset_id, self.initial)
             controller = BatchController(
-                limit, min(self._restart_widths.pop(dataset_id, self.initial), limit),
+                limit, min(start, limit),
                 allow_partial_batches=True,
                 window_samples=EVIDENCE_SAMPLES,
                 min_seconds=EVIDENCE_SECONDS,

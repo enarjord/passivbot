@@ -34,3 +34,26 @@ Handling in Passivbot:
    history must not be treated as a successful fetch.
 
 Primary reference: `src/fill_events_manager.py` (`BybitFetcher._fetch_positions_history`).
+
+## Open-order pagination
+
+Problem:
+
+1. CCXT attaches Bybit `nextPageCursor` to one raw order before it sorts the
+   parsed page, so the cursor can sit on an order already returned earlier.
+2. A page shorter than the request limit can still carry a cursor.
+3. Treating a repeated cursor, or a cursor that adds no orders, as completion
+   publishes a partial open-order snapshot.
+
+Handling in Passivbot:
+
+1. Read every row's `nextPageCursor` before skipping duplicate order IDs.
+   Follow one non-empty cursor even when the page is short. Stop on an empty
+   page or when the page has no cursor, including a final overlapping page.
+2. Request each page with `paginate` false so CCXT does not paginate again.
+3. Require a list of dict rows with non-empty string order IDs. A non-string or
+   blank cursor, two different non-empty cursors, a repeated cursor, a cursor
+   that adds no new orders, or more than 1000 pages makes open orders
+   unavailable.
+
+Primary reference: `src/exchanges/bybit.py` (`BybitBot._do_fetch_open_orders`).
