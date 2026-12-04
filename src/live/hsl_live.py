@@ -53,6 +53,18 @@ _CHURN_REASONS = frozenset(
         "hsl_candle_receipt_replaced",
     }
 )
+# Pre-plan input retries. No exchange or order state has diverged, so they must
+# not wipe order-replacement churn history.
+_CHURN_PRESERVING_DEFERRALS = frozenset(
+    {
+        "prepared_market_inputs_unavailable",
+        "prepared_strategy_inputs_expired",
+        "current_account_inputs_unavailable",
+        "current_account_refresh_unavailable",
+        "account_refresh_in_progress",
+        "shutdown",
+    }
+)
 _EXCHANGE_BACKPRESSURE_ERRORS = (DDoSProtection, OnMaintenance, RateLimitExceeded)
 
 
@@ -284,6 +296,11 @@ class OrdinaryPlanDeferred(RuntimeError):
         self.missing = tuple(missing)
         self.changed_account_facts = tuple(changed_account_facts)
         super().__init__(self.reason)
+
+    @property
+    def preserves_churn_history(self) -> bool:
+        """True when this retry observed no exchange or order divergence."""
+        return self.reason in _CHURN_PRESERVING_DEFERRALS
 
 
 @dataclass(frozen=True, eq=False)
@@ -1813,8 +1830,8 @@ class Owner:
                     raise OrdinaryPlanDeferred("current_account_inputs_unavailable", ("fills",))
                 self.require_ordinary_account(account)
             return _OrdinaryPreparation(account, strategy, strategy_minute, anchors, quotes)
-        except Exception:
-            reconciler.record_ordinary_planning_failure(bot)
+        except Exception as exc:
+            reconciler.record_ordinary_planning_failure(bot, exc)
             raise
 
     async def _acquire_ordinary_quotes(self, symbols, *, refresh=False):
@@ -1844,8 +1861,8 @@ class Owner:
                 preparation.strategy.symbols, refresh=True
             )
             return replace(preparation, quotes=quotes, quotes_reacquired=True)
-        except Exception:
-            reconciler.record_ordinary_planning_failure(self.bot)
+        except Exception as exc:
+            reconciler.record_ordinary_planning_failure(self.bot, exc)
             raise
 
     def _ready_ordinary_quotes(self, preparation):
@@ -1853,7 +1870,9 @@ class Owner:
         symbols = preparation.strategy.symbols
         if not symbols:
             return {}
-        max_age_ms = bot._live_market_snapshot_fetch_max_age_ms()
+        # Consumption uses the safety TTL. The shorter fetch TTL only refreshes
+        # cache hits while quotes are being acquired.
+        max_age_ms = bot._live_market_snapshot_max_age_ms()
         quotes = bot.market_snapshot_provider.get_cached_snapshots(
             symbols, max_age_ms=max_age_ms
         )
@@ -1872,7 +1891,7 @@ class Owner:
         from utils import utc_ms
 
         now = int(utc_ms())
-        max_age_ms = self.bot._live_market_snapshot_fetch_max_age_ms()
+        max_age_ms = self.bot._live_market_snapshot_max_age_ms()
         quotes = preparation.quotes
         symbols = set(preparation.strategy.symbols)
         required = symbols
@@ -1998,9 +2017,9 @@ class Owner:
                     cancels, creates, wave = reduced
                     plan = cancels, creates, snapshot, wave
             return plan
-        except Exception:
+        except Exception as exc:
             if not reconciling:
-                reconciler.record_ordinary_planning_failure(bot)
+                reconciler.record_ordinary_planning_failure(bot, exc)
             raise
         finally:
             self._release_planning_wave(plan)

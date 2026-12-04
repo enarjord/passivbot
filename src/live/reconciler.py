@@ -960,6 +960,11 @@ def _begin_order_churn_generation(bot):
     return state, state.begin_generation()
 
 
+def _deferral_preserves_churn_history(exc: BaseException) -> bool:
+    """Benign pre-plan input retries are not exchange or order divergence."""
+    return bool(getattr(exc, "preserves_churn_history", False))
+
+
 def _record_ordinary_planning_failure(bot, state, generation):
     _emit_order_churn_evidence_summary(
         bot,
@@ -972,8 +977,14 @@ def _record_ordinary_planning_failure(bot, state, generation):
     )
 
 
-def record_ordinary_planning_failure(bot):
-    """End churn evidence continuity when planning fails before reconciliation."""
+def record_ordinary_planning_failure(bot, exc: BaseException | None = None):
+    """End churn evidence continuity when planning fails before reconciliation.
+
+    A benign pre-plan deferral keeps the existing history. Churn history resets
+    on exchange or order divergence, a planning failure, or process restart.
+    """
+    if exc is not None and _deferral_preserves_churn_history(exc):
+        return
     if connector_supports_order_churn_gate(bot):
         state, generation = _begin_order_churn_generation(bot)
         _record_ordinary_planning_failure(bot, state, generation)
@@ -1002,8 +1013,8 @@ async def calc_orders_to_cancel_and_create(
         )
         ideal_orders = await calculate()
         close_unavailable = _plan_close_unavailable.get()
-    except Exception:
-        if connector_enabled:
+    except Exception as exc:
+        if connector_enabled and not _deferral_preserves_churn_history(exc):
             _record_ordinary_planning_failure(bot, state, generation)
         raise
     finally:
