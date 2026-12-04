@@ -268,6 +268,117 @@ def local_order_open_orders_confirmed(bot, max_age_ms=15_000) -> bool:
     return True
 
 
+def _write_identity(order: dict, result, action: str) -> tuple[str, str]:
+    """Return the exact venue and canonical client identity of one write.
+
+    A cancel is bound to the order it targeted. A create takes its venue id
+    from the acknowledgment.
+    """
+    if isinstance(result, list) and len(result) == 1:
+        result = result[0]
+    reply = result if isinstance(result, dict) and action == "create" else {}
+    exchange_id = extract_order_exchange_id(reply) or extract_order_exchange_id(order)
+    client_id = extract_order_custom_id(order) or extract_order_custom_id(reply)
+    return exchange_id, canonical_passivbot_custom_id(client_id) if client_id else ""
+
+
+def write_reply_conflicts_with_target(order: dict, result) -> bool:
+    """Return whether a reply names a different venue or client order than the target."""
+    if not isinstance(result, dict):
+        return False
+    for extract, canonical in (
+        (extract_order_exchange_id, str),
+        (extract_order_custom_id, canonical_passivbot_custom_id),
+    ):
+        target, replied = extract(order), extract(result)
+        if target and replied and canonical(target) != canonical(replied):
+            return True
+    return False
+
+
+def _row_has_identity(identity: tuple[str, str], row: dict) -> bool:
+    exchange_id, client_id = identity
+    row_id = extract_order_exchange_id(row)
+    if exchange_id and row_id:
+        return exchange_id == row_id
+    row_client = extract_order_custom_id(row)
+    if client_id and row_client:
+        return client_id == canonical_passivbot_custom_id(row_client)
+    return False
+
+
+def record_write_fill_proof(bot, order: dict, action: str, result) -> None:
+    """Register a narrowly confirmed write that a later open-order snapshot must prove.
+
+    Only an open-order surface refreshed after the write may inspect it, and
+    the obligation stays until that snapshot proves it or requests fills.
+    """
+    obligations = getattr(bot, "_write_fill_proofs", None)
+    if obligations is None:
+        obligations = bot._write_fill_proofs = []
+    obligations.append(
+        dict(
+            action=action,
+            symbol=order.get("symbol"),
+            identity=_write_identity(order, result, action),
+            order=order,
+            min_epoch=int(bot._ensure_freshness_ledger().epoch) + 1,
+        )
+    )
+
+
+def _open_row_zero_fill(bot, row: dict) -> bool | None:
+    """Return True for proven zero fill, False for fill evidence, None when unreported."""
+    if bot._cancel_result_requires_full_authoritative_confirmation(row):
+        return False
+    if row.get("filled") not in (None, ""):
+        return True
+    if row.get("remaining") not in (None, "") and row.get("amount") not in (None, ""):
+        return True
+    return None
+
+
+def local_writes_lack_fill_proof(bot) -> bool:
+    """Discharge write proofs that this open-order snapshot can inspect.
+
+    A cancelled order must be absent by exact identity. A created order's
+    exact-identity row must report zero fill; a row without fill fields
+    counts only for a post-only create. Returns True when any inspected
+    write is unproven, so the caller requests balance, positions, open
+    orders and fills.
+    """
+    obligations = getattr(bot, "_write_fill_proofs", None)
+    if not obligations:
+        return False
+    snapshot_epoch = bot._ensure_freshness_ledger().surface_epoch("open_orders")
+    kept, unproven = [], False
+    for obligation in obligations:
+        if snapshot_epoch < obligation["min_epoch"]:
+            # This snapshot may predate the write and cannot prove it.
+            kept.append(obligation)
+            continue
+        # Venue order ids are unique only within a symbol on some exchanges.
+        rows = bot.open_orders.get(obligation["symbol"], []) if obligation["symbol"] else []
+        matches = [row for row in rows if _row_has_identity(obligation["identity"], row)]
+        if obligation["action"] == "cancel":
+            unproven = (
+                unproven
+                or bool(matches)
+                or not any(obligation["identity"])
+                or not obligation["symbol"]
+            )
+            continue
+        proofs = [_open_row_zero_fill(bot, row) for row in matches]
+        proven = bool(proofs) and all(
+            proof is True
+            or (proof is None and bot._create_order_is_post_only(obligation["order"]))
+            for proof in proofs
+        )
+        unproven = unproven or not proven
+    bot._write_fill_proofs = kept
+    return unproven
+
+
 def order_was_recently_updated(bot, order, max_age_ms=15_000) -> float:
     """Return throttle delay if the order was placed within `max_age_ms`."""
     age_limit = _utc_ms() - max_age_ms

@@ -27,10 +27,11 @@ from ccxt.base.errors import (
 )
 
 from live import hsl_runtime as runtime
-from live import position_fill_sync, realized_close_admission
+from live import position_fill_sync, realized_close_admission, reconciler
 from live.console_health import observe_ordinary_acceptance, observe_ordinary_outer_cycle
 from live.diagnostic_safety import log_process_recovery
 from live.events import run_diagnostic_step
+from live.freshness import ACCOUNT_SURFACES
 from live.market_snapshot import MarketSnapshotUnavailable
 from live.ordinary_diagnostics import describe_ordinary_admission
 
@@ -96,6 +97,14 @@ def active_protective_batch(bot):
 
 def active_ordinary_cancel_wave(bot):
     return getattr(getattr(bot, "_hsl_live", None), "_ordinary_cancel_wave", None)
+
+
+def end_ordinary_cancel_wave(bot, cancel_wave):
+    """Release the connector once the wave's serial cancels have finished."""
+    instance = getattr(bot, "_hsl_live", None)
+    if getattr(instance, "_ordinary_cancel_wave", None) is cancel_wave:
+        instance._ordinary_cancel_wave = None
+    cancel_wave.confirm(bot)
 
 
 def active_ordinary_create_wave(bot):
@@ -205,11 +214,9 @@ def connector_write(action):
                             transport.callbacks.append(
                                 lambda: ordinary_wave.record_submission(order)
                             )
-                        surfaces = {"balance", "positions", "open_orders"}
-                        if create_wave is not None or bot._orchestrator_uses_realized_pnl():
-                            surfaces.add("fills")
                         needs_confirmation = True
                         rejected = False
+                        result = error = None
                         try:
                             if ordinary_wave is not None and ordinary_wave.continuing:
                                 result = await _submit_before_wave_deadline(
@@ -242,6 +249,7 @@ def connector_write(action):
                             needs_confirmation = False
                             raise
                         except BaseException as exc:
+                            error = exc
                             rejected = (
                                 action == "create"
                                 and executor.definitive_create_rejection(
@@ -256,6 +264,22 @@ def connector_write(action):
                         finally:
                             # A read made during submission cannot confirm its result.
                             if needs_confirmation:
+                                if create_wave is not None:
+                                    # A create wave confirms its account and fills once.
+                                    surfaces = set(ACCOUNT_SURFACES)
+                                else:
+                                    surfaces = executor.write_confirmation_surfaces(
+                                        bot, order, action, result=result, error=error
+                                    )
+                                if batch is not None:
+                                    # A protective ack can omit a fill that raced it.
+                                    # Protection itself reads only account surfaces.
+                                    surfaces = set(ACCOUNT_SURFACES)
+                                if surfaces == executor.OPEN_ORDER_CONFIRMATION_SURFACES:
+                                    # A later open-order snapshot must prove no fill.
+                                    reconciler.record_write_fill_proof(
+                                        bot, order, action, result
+                                    )
                                 scope = _priority_confirmations.get()
                                 if rejected and scope and scope[0] is bot and id(order) in scope[1]:
                                     scope[2].update(surfaces)
@@ -2664,6 +2688,30 @@ class Owner:
                         type(exc).__name__,
                     )
 
+    def _execution_delay_seconds(self):
+        """Use the narrow retry cadence while only an open-order confirmation is unmet.
+
+        The next pass still reads balance, positions and open orders for
+        protection; only the wait before it is shortened.
+        """
+        bot = self.bot
+        pending = getattr(bot, "_authoritative_pending_confirmations", {}) or {}
+        unmet = []
+        if pending:
+            ledger = bot._ensure_freshness_ledger()
+            unmet = sorted(
+                surface
+                for surface, epoch in pending.items()
+                if ledger.surface_epoch(surface) < int(epoch or 0)
+            )
+        if unmet:
+            return float(
+                bot._authoritative_confirmation_retry_delay_seconds(
+                    details={"required": unmet}
+                )
+            )
+        return float(bot.live_value("execution_delay_seconds"))
+
     async def run(self):
         """Serialized writes with periodic protection while preparation is pending."""
         from utils import utc_ms
@@ -2725,7 +2773,7 @@ class Owner:
                     "unstuck status", lambda: bot._maybe_log_unstuck_status()
                 )
                 await bot._sleep_unless_shutdown(
-                    max(0.05, float(bot.live_value("execution_delay_seconds"))),
+                    max(0.05, self._execution_delay_seconds()),
                     stage="hsl_execution_delay",
                 )
         finally:

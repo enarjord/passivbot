@@ -585,6 +585,10 @@ class KucoinBot(CCXTBot):
             )
         return events
 
+    def _create_order_is_post_only(self, order) -> bool:
+        # Orders are always submitted GTC; see _build_order_params.
+        return False
+
     def _build_order_params(self, order: dict) -> dict:
         margin_mode = self._get_margin_mode_for_symbol(order["symbol"])
         return {

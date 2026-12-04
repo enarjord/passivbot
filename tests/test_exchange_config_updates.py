@@ -1495,12 +1495,8 @@ async def test_execute_order_plan_defers_replacement_until_cancel_confirmation()
     assert bot.cancelled_orders == to_cancel
     assert bot.config_symbols is None
     assert bot.created_orders is None
-    assert set(bot._authoritative_pending_confirmations) == {
-        "balance",
-        "positions",
-        "open_orders",
-        "fills",
-    }
+    # A clean cancel of a non-loss-spending close needs only open orders.
+    assert set(bot._authoritative_pending_confirmations) == {"open_orders"}
     assert bot.execution_scheduled is True
 
 

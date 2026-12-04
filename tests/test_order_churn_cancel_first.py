@@ -46,6 +46,11 @@ class _PlanBot:
     hedge_mode = True
     state_change_detected_by_symbol = set()
     _order_churn_gate_state = None
+    did_create_order = Passivbot.did_create_order
+    did_cancel_order = Passivbot.did_cancel_order
+    _cancel_result_requires_full_authoritative_confirmation = (
+        Passivbot._cancel_result_requires_full_authoritative_confirmation
+    )
 
     def __init__(self, *, cancel_error: Exception | None = None):
         self.cancel_error = cancel_error
@@ -178,6 +183,7 @@ async def test_bitunix_ordinary_cancel_wave(
             return {
                 "execution_delay_seconds": delay_seconds,
                 "max_n_cancellations_per_batch": 2 if scenario == "capped" else 3,
+                "max_n_creations_per_batch": 3,
             }[key]
 
         def remove_order(self, order, **_):
@@ -225,6 +231,17 @@ async def test_bitunix_ordinary_cancel_wave(
 
     bot._handle_order_write_failures = handle_failures
     ordinary = hsl_live.owner(bot)
+    admissions = []
+
+    async def record_creates(orders):
+        # The wave no longer withholds unrelated scopes; connector admission
+        # still requires the account cohort the cancels just changed.
+        assert hsl_live.active_ordinary_cancel_wave(bot) is None
+        admissions.extend(ordinary.admit(order, "create") for order in orders)
+        bot.created = list(orders)
+        return []
+
+    bot.execute_orders_parent = record_creates
     cancels = [
         dict(_order(name), id=name, reduce_only=name.startswith("close"))
         for name in ("close-1", "close-2", "entry")
@@ -254,7 +271,7 @@ async def test_bitunix_ordinary_cancel_wave(
 
         def admit_at_deadline(order, action=None):
             admitted = admit(order, action)
-            if second_in_limiter:
+            if second_in_limiter and action == "cancel":
                 # The event loop has not run the queue timeout yet. The write
                 # guard must detect crossing the deadline during sync admission.
                 ordinary._ordinary_cancel_wave.deadline = asyncio.get_running_loop().time()
@@ -366,12 +383,16 @@ async def test_bitunix_ordinary_cancel_wave(
     assert result is None
     assert sent == recorded == sent_ids
     assert bot.cancelled == expected_cancels
-    assert bot.created == []
     assert hsl_live.active_ordinary_cancel_wave(bot) is None
-    if not legacy:
-        expected = {"balance", "positions", "open_orders"}
+    if legacy or scenario in {"invalidated_in_limiter", "denied_submitted_retry"}:
+        # Same-scope deferral, or an account invalidation, withholds the create.
+        assert bot.created == []
+    else:
+        assert bot.created == creates
+        assert admissions == [False]
+        expected = {"open_orders"}
         if scenario in {"ambiguous", "contradictory_ack", "response_count_mismatch", "denied_submitted_retry"}:
-            expected.add("fills")
+            expected = {"balance", "positions", "open_orders", "fills"}
         assert bot.confirmations == [expected]
     if scenario == "response_count_mismatch":
         assert [
@@ -452,7 +473,7 @@ async def test_stale_actual_defers_normal_create_for_same_symbol_and_pside(
 
     assert bot.cancelled == [stale]
     assert bot.created == []
-    assert bot.confirmations == [{"balance", "positions", "open_orders"}]
+    assert bot.confirmations == [{"open_orders"}]
     [barrier] = [
         event
         for event in events
@@ -485,7 +506,7 @@ async def test_cancel_first_allows_creates_for_unaffected_position_scopes(
 
     assert bot.cancelled == [stale]
     assert bot.created == [other_pside, other_symbol]
-    assert bot.confirmations == [{"balance", "positions", "open_orders"}]
+    assert bot.confirmations == [{"open_orders"}]
     [barrier] = [
         event
         for event in events
@@ -1133,7 +1154,7 @@ async def test_confirmed_uncovered_bitunix_close_executes_after_replan(
     await executor.execute_order_plan(bot, [old], [close])
     assert bot.cancelled == [old]
     assert bot.created == []
-    assert bot.confirmations == [{"balance", "positions", "open_orders"}]
+    assert bot.confirmations == [{"open_orders"}]
 
     bot.fetched_open_orders = []
     capture_account()
@@ -1566,16 +1587,20 @@ async def test_priority_close_connector_confirmation(
     bot.execute_cancellations_parent = cancel_orders
     await executor.execute_order_plan(bot, [stale], [close])
     assert calls == ["create"] + ["cancel"] * cancels
-    expected_surfaces = {"balance", "positions", "open_orders"}
-    matching_confirmations = [
-        attempted for attempted, surfaces in confirmations if expected_surfaces <= surfaces
-    ]
-    assert matching_confirmations
-    if cancels:
-        # Cancel transport, cancel-wave finalization, then deferred create confirmation.
-        assert matching_confirmations == [["create", "cancel"]] * 3
+    full = {"balance", "positions", "open_orders", "fills"}
+    if gateio_ack:
+        # An acknowledged but expired create is not resting and needs fills.
+        assert confirmations[0] == (["create"], full)
+    elif cancels:
+        # The clean postponed cancel requests open orders at transport and at
+        # cancel-first finalization; the rejected priority close needs fills.
+        assert confirmations == [
+            (["create", "cancel"], {"open_orders"}),
+            (["create", "cancel"], {"open_orders"}),
+            (["create", "cancel"], full),
+        ]
     else:
-        assert matching_confirmations[0] == ["create"]
+        assert confirmations[0] == (["create"], full)
     if isinstance(outcome, Exception):
         assert bot.created == ([] if cancels else [close])
     if gateio_ack:

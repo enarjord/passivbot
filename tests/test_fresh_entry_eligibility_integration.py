@@ -192,6 +192,9 @@ async def test_malformed_open_order_snapshot_blocks_every_account_action():
 class _CreateBot:
     _request_authoritative_confirmation = Passivbot._request_authoritative_confirmation
     _ensure_freshness_ledger = Passivbot._ensure_freshness_ledger
+    _cancel_result_requires_full_authoritative_confirmation = (
+        Passivbot._cancel_result_requires_full_authoritative_confirmation
+    )
 
     def __init__(self, trace: FreshEntryEligibilityTrace):
         self._fresh_entry_eligibility_trace = trace
@@ -677,8 +680,10 @@ async def test_connector_bound_create_attempt_is_counted_once_even_when_ambiguou
             "rolling_count": 1,
             "wave": {
                 "event_id": "ow_1",
+                # An ambiguous create may have filled.
                 "requested_confirmations": {
                     "balance": 1,
+                    "fills": 1,
                     "open_orders": 1,
                     "positions": 1,
                 },

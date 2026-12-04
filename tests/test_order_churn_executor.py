@@ -16,6 +16,7 @@ from live.executor import (
 from live.freshness import FreshnessLedger
 from live.order_churn_gate import OrderChurnGateState
 from live.planning_snapshot import PlanningSnapshot
+from passivbot import Passivbot
 
 
 def _order(
@@ -64,6 +65,11 @@ class _Bot:
     @staticmethod
     def _is_market_execution_order(order: dict) -> bool:
         return order.get("type") == "market"
+
+    did_create_order = Passivbot.did_create_order
+    _cancel_result_requires_full_authoritative_confirmation = (
+        Passivbot._cancel_result_requires_full_authoritative_confirmation
+    )
 
 
 def _fill_allowance(bot: _Bot) -> None:
@@ -378,7 +384,6 @@ async def test_uncovered_close_takes_first_serial_write(exchange, cap):
         _write_lock=asyncio.Lock(),
         admit=lambda _order, action=None: not confirmations,
     )
-    bot._orchestrator_uses_realized_pnl = lambda: False
     bot._request_authoritative_confirmation = confirmations.append
 
     @hsl_live.connector_write("create")
@@ -388,7 +393,8 @@ async def test_uncovered_close_takes_first_serial_write(exchange, cap):
 
     results = await asyncio.gather(*(submit(bot, order) for order in selected))
     assert sent == ["replacement"]
-    assert confirmations == [{"balance", "positions", "open_orders"}]
+    # An acknowledged passive close needs only the fast open-order cohort.
+    assert confirmations == [{"open_orders"}]
     assert results[0] == {"id": "working-close"}
     assert len(results) == min(len(orders), cap)
     assert all(isinstance(result, executor_module.DeferredOrderCreation) for result in results[1:])

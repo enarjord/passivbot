@@ -1535,8 +1535,12 @@ async def test_hsl_batch_waits_for_write_then_requires_new_account(
         "_orchestrator_uses_realized_pnl",
         "_loss_gate_enabled",
         "_unstuck_uses_realized_pnl",
+        "did_create_order",
+        "did_cancel_order",
+        "_cancel_result_requires_full_authoritative_confirmation",
     ):
         setattr(bot, method_name, getattr(Passivbot, method_name).__get__(bot))
+    bot._is_market_execution_order = Passivbot._is_market_execution_order
     bot.get_exchange_time = lambda: NOW
     bot.approved_coins_minus_ignored_coins = {"long": {SYMBOL}, "short": set()}
     bot._live_market_snapshot_max_age_ms = lambda: 10_000
@@ -1571,7 +1575,8 @@ async def test_hsl_batch_waits_for_write_then_requires_new_account(
         await release.wait()
         if outcome == "ambiguous":
             raise OSError("offline transport failure")
-        return {"id": "ack"}
+        # A cancel acknowledgment names the order it cancelled.
+        return {"id": args[0] if args else "ack"}
 
     bot.cca = SimpleNamespace(create_order=connector, cancel_order=connector)
     bot._build_order_params = lambda order: {}
@@ -1610,11 +1615,13 @@ async def test_hsl_batch_waits_for_write_then_requires_new_account(
     )
     assert isinstance(results[1], deferred)
     assert records == ["0"]
-    assert set(bot._authoritative_pending_confirmations) == {
-        "balance",
-        "positions",
-        "open_orders",
-    }
+    # A clean cancel proves an open-order change; market fills and uncertain
+    # outcomes require the complete account and fill cohort.
+    assert set(bot._authoritative_pending_confirmations) == (
+        {"open_orders"}
+        if action == "cancel" and outcome == "ok"
+        else {"balance", "positions", "open_orders", "fills"}
+    )
     # The next confirmed cohort may admit a new plan; no permanent write latch.
     ledger.begin_epoch(now_ms=NOW)
     for surface in ("balance", "positions", "open_orders"):
