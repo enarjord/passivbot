@@ -5,6 +5,7 @@ import pytest
 
 from exchanges.binance import BinanceBot
 from fill_events_manager import _build_fetcher_for_bot
+from live import state_refresh
 
 
 HELD = "BTC/USDT:USDT"
@@ -113,41 +114,78 @@ async def test_binance_seeded_account_reads_overlap_without_delta(bot):
     assert timings.keys() == ACCOUNT
 
 
-async def test_binance_seeded_orders_fetch_only_new_position_and_merge_by_id(bot):
+async def test_binance_seeded_orders_skip_new_positions_outside_market_scope(bot):
+    off_market = "BTC/USDC:USDC"
     calls = []
 
     async def positions():
-        return [], [position(HELD), position(NEW)]
+        return [], [position(HELD), position(off_market)]
 
     async def fetch_open_orders(symbol):
         calls.append(symbol)
-        if symbol == HELD:
-            return [order(HELD, "repeated", 4), order(HELD, "held", 2)]
-        if symbol == NEW:
-            return [order(NEW, "new", 1), order(NEW, "repeated", 3)]
-        return []
-
-    async def timed(surface, fetch, timings):
-        result = await fetch
-        timings[surface] = 5
-        return result
+        return [order(symbol, "off-market")] if symbol == off_market else []
 
     bot.capture_positions_snapshot = positions
     bot.cca.fetch_open_orders = fetch_open_orders
-    bot._timed_authoritative_fetch = timed
+    snapshot = await bot.capture_authoritative_state_staged_snapshot({"positions", "open_orders"}, {})
+
+    assert sorted(calls) == sorted([HELD, RESTING, ACTIVE])
+    assert snapshot["positions"] == [position(HELD), position(off_market)]
+    assert snapshot["open_orders"] == []
+
+
+async def test_binance_seeded_order_packet_spans_both_batches(bot, monkeypatch):
+    calls = []
+    events = []
+    first_batch_started = asyncio.Event()
+    now_ms = 1_000
+
+    async def positions():
+        nonlocal now_ms
+        await first_batch_started.wait()
+        now_ms = 1_020
+        return [], [position(HELD), position(NEW)]
+
+    async def fetch_open_orders(symbol):
+        nonlocal now_ms
+        calls.append(symbol)
+        if symbol == HELD:
+            assert now_ms == 1_000
+            first_batch_started.set()
+            return [order(HELD, "repeated", 4), order(HELD, "held", 2)]
+        if symbol == NEW:
+            assert now_ms == 1_020
+            now_ms = 1_035
+            return [order(NEW, "new", 1), order(NEW, "repeated", 3)]
+        return []
+
+    def emit(_bot, *, surface, stage, started_ms, **_kwargs):
+        if surface == "open_orders":
+            events.append((stage, started_ms))
+        return surface
+
+    monkeypatch.setattr(state_refresh, "_utc_ms", lambda: now_ms)
+    monkeypatch.setattr(state_refresh.event_emitters, "emit_authoritative_remote_call_event", emit)
+    bot.capture_positions_snapshot = positions
+    bot.cca.fetch_open_orders = fetch_open_orders
     timings = {}
-    snapshot = await bot.capture_authoritative_state_staged_snapshot(
-        {"positions", "open_orders"}, timings
+    snapshot = await asyncio.wait_for(
+        bot.capture_authoritative_state_staged_snapshot({"positions", "open_orders"}, timings),
+        timeout=3,
     )
     assert calls == sorted([HELD, RESTING, ACTIVE]) + [NEW]
     assert [(row["id"], row["symbol"]) for row in snapshot["open_orders"]] == [
         ("new", NEW), ("held", HELD), ("repeated", NEW)
     ]
-    assert timings == {"positions": 5, "open_orders": 10}
+    packet = bot._pending_live_data_packet_metadata["open_orders"]
+    assert packet.call_started_ts_ms == 1_000
+    assert packet.response_received_ts_ms == 1_035
+    assert events == [("start", 1_000), ("ok", 1_000)]
+    assert timings["open_orders"] == 35
 
 
 @pytest.mark.parametrize("fail_delta", [False, True])
-async def test_binance_seeded_fill_reads_overlap_and_finish_the_same_window(bot, fail_delta):
+async def test_binance_seeded_fill_reads_overlap_and_finish_the_same_window(bot, fail_delta, caplog):
     barrier = Barrier(ACCOUNT | {"fills"})
     trade_calls = []
     income_calls = []
@@ -184,6 +222,14 @@ async def test_binance_seeded_fill_reads_overlap_and_finish_the_same_window(bot,
     fetcher = _build_fetcher_for_bot(bot, [])
     fetcher._fetch_income = fetch_income
     fetcher._fetch_symbol_trades = fetch_trades
+    resolve = fetcher._symbol_resolver
+    fetcher._symbol_resolver = lambda symbol: NEW if symbol == "XRPUSDT" else resolve(symbol)
+
+    async def staged_symbols():
+        canonical = await bot._await_staged_fill_symbols()
+        return (canonical - {NEW}) | {"XRPUSDT", ""}
+
+    fetcher._staged_symbols_provider = staged_symbols
 
     async def fills(**_kwargs):
         await fetcher.fetch(*window, {}, on_batch=published.extend)
@@ -195,6 +241,7 @@ async def test_binance_seeded_fill_reads_overlap_and_finish_the_same_window(bot,
         with pytest.raises(RuntimeError, match="delta trade request failed"):
             await asyncio.wait_for(capture, timeout=3)
         assert published == []
+        assert f"error fetching trades for {NEW} error_type=RuntimeError" in caplog.text
     else:
         snapshot = await asyncio.wait_for(capture, timeout=3)
         assert snapshot["pnls_ok"] is True

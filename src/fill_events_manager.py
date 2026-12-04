@@ -3558,6 +3558,17 @@ class BinanceFetcher(BaseFetcher):
         supported_symbols = await self._get_market_symbols()
         fetched_symbols = set()
 
+        async def fetch_symbol_trades(symbol):
+            try:
+                return await self._fetch_symbol_trades(symbol, since_ms, until_ms)
+            except Exception as exc:
+                logger.error(
+                    "BinanceFetcher.fetch: error fetching trades for %s error_type=%s",
+                    symbol,
+                    bounded_exception_type(exc),
+                )
+                raise
+
         async def fetch_trades(symbols):
             tasks = []
             for symbol in sorted(symbols):
@@ -3565,19 +3576,18 @@ class BinanceFetcher(BaseFetcher):
                     self._note_unsupported_symbol(symbol)
                     continue
                 fetched_symbols.add(symbol)
-                tasks.append(
-                    asyncio.create_task(self._fetch_symbol_trades(symbol, since_ms, until_ms))
-                )
+                tasks.append(asyncio.create_task(fetch_symbol_trades(symbol)))
             async with cancel_tasks_on_error(tasks):
                 batches = await asyncio.gather(*tasks)
             return [trade for batch in batches for trade in batch]
 
         async def fetch_additional_trades():
-            additional = (
+            staged_symbols = (
                 await self._staged_symbols_provider()
                 if self._staged_symbols_provider is not None
                 else set()
             )
+            additional = set(self._collect_symbols(lambda: staged_symbols))
             if not symbol_pool and not additional and self._allow_fallback_symbols:
                 additional = set(self._collect_symbols(lambda: self._fallback_symbols))
             return await fetch_trades(additional - symbol_pool)

@@ -301,30 +301,23 @@ class BinanceBot(CCXTBot):
                     "open_orders", self._fetch_open_orders_for_staged_symbols(symbols), timings_ms
                 )
 
-            orders = await self._timed_authoritative_fetch(
-                "open_orders", self._fetch_open_orders_for_staged_symbols(known_symbols), timings_ms
-            )
-            _raw, positions = await positions_task
-            delta_symbols = {position["symbol"] for position in positions} - known_symbols
-            if not delta_symbols:
-                return orders
-
-            async def fetch_delta():
+            async def fetch_seeded_orders():
+                orders = await self._fetch_open_orders_for_staged_symbols(known_symbols)
+                _raw, positions = await positions_task
+                position_symbols = {position["symbol"] for position in positions}
+                delta_symbols = self._select_open_order_symbols(position_symbols) - known_symbols
+                if not delta_symbols:
+                    return orders
                 delta_orders = await self._fetch_open_orders_for_staged_symbols(delta_symbols)
                 return sorted(
                     self._merge_open_order_fetch_batches(orders, delta_orders),
                     key=lambda order: order["timestamp"],
                 )
 
-            delta_timings = {}
-            try:
-                return await self._timed_authoritative_fetch("open_orders", fetch_delta(), delta_timings)
-            finally:
-                # Waiting for the position snapshot is outside both order fetch intervals.
-                if "open_orders" in delta_timings:
-                    timings_ms["open_orders"] = (
-                        timings_ms.get("open_orders", 0) + delta_timings["open_orders"]
-                    )
+            # The packet spans both batches and is only complete once positions confirm its scope.
+            return await self._timed_authoritative_fetch(
+                "open_orders", fetch_seeded_orders(), timings_ms
+            )
 
         async def capture_account():
             positions_task = asyncio.create_task(
