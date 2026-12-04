@@ -5593,21 +5593,35 @@ class CandlestickManager:
         tf: Optional[str] = None,
     ) -> int:
         """Return the last locally cached finalized timestamp for one timeframe."""
+        tf_norm = self._normalize_timeframe_arg(timeframe, tf)
         idx = self._ensure_symbol_index(symbol, timeframe=timeframe, tf=tf)
         try:
             last_final = int(idx.get("meta", {}).get("last_final_ts", 0) or 0)
         except Exception:
             last_final = 0
-        if last_final > 0:
-            return last_final
-        try:
-            return max(
-                int(shard.get("max_ts", 0) or 0)
-                for shard in (idx.get("shards", {}) or {}).values()
-                if isinstance(shard, dict)
-            )
-        except (TypeError, ValueError):
-            return 0
+        if last_final <= 0:
+            try:
+                last_final = max(
+                    (
+                        int(shard.get("max_ts", 0) or 0)
+                        for shard in (idx.get("shards", {}) or {}).values()
+                        if isinstance(shard, dict)
+                    ),
+                    default=0,
+                )
+            except (TypeError, ValueError):
+                last_final = 0
+        if tf_norm == "1m":
+            mem = self._cache.get(symbol)
+            if mem is not None and len(mem) > 0:
+                latest_expected = (
+                    (self._now_ms() // ONE_MIN_MS) * ONE_MIN_MS - ONE_MIN_MS
+                )
+                ts_vals = mem["ts"]
+                finalized = ts_vals[ts_vals <= latest_expected]
+                if len(finalized) > 0:
+                    last_final = max(last_final, int(np.max(finalized)))
+        return last_final
 
     def _set_last_refresh_meta(
         self, symbol: str, last_refresh_ms: int, last_final_ts: Optional[int] = None
