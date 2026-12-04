@@ -2,14 +2,16 @@ from exchanges.ccxt_bot import CCXTBot, format_exchange_config_response
 from live.balance_composition import (
     normalize_ccxt_balance_composition,
 )
+from live.state_refresh import DeferredAuthoritativeSurface
 from passivbot import logging
 from passivbot_exceptions import FatalBotException
 
 import asyncio
 import math
 import re
+from contextvars import ContextVar
 from ccxt.base.errors import MarginModeAlreadySet
-from utils import symbol_to_coin, ts_to_date, utc_ms
+from utils import cancel_tasks_on_error, symbol_to_coin, ts_to_date, utc_ms
 from pure_funcs import flatten
 from procedures import load_broker_code
 from config.access import require_live_value
@@ -17,6 +19,9 @@ from config.access import require_live_value
 
 class BinanceBot(CCXTBot):
     supports_close_lookup_by_client_id = True
+    _staged_fill_symbols: ContextVar[asyncio.Future[set[str]] | None] = ContextVar(
+        "binance_staged_fill_symbols", default=None
+    )
 
     def __init__(self, config: dict):
         super().__init__(config)
@@ -242,9 +247,11 @@ class BinanceBot(CCXTBot):
     async def _do_fetch_open_orders_for_symbols(self, symbols: set[str]) -> list:
         if not symbols:
             return []
-        results = await asyncio.gather(
-            *[self.cca.fetch_open_orders(symbol=s) for s in sorted(symbols)]
-        )
+        tasks = [
+            asyncio.create_task(self.cca.fetch_open_orders(symbol=s)) for s in sorted(symbols)
+        ]
+        async with cancel_tasks_on_error(tasks):
+            results = await asyncio.gather(*tasks)
         return [x for sublist in results for x in sublist]
 
     def _normalize_open_orders(self, fetched: list) -> list:
@@ -270,65 +277,115 @@ class BinanceBot(CCXTBot):
     async def capture_authoritative_state_staged_snapshot(
         self, plan: set[str], timings_ms: dict[str, int]
     ) -> dict | None:
-        """Fetch Binance positions before open orders so symbol-scoped order fetches are seeded.
-
-        Binance open-order fetching intentionally avoids the expensive all-symbols endpoint.
-        The generic staged path fetches positions and open orders concurrently, which means
-        Binance's symbol selection can see stale local positions during startup. Sequence this
-        exchange-specific surface pair while keeping independent balance/fill fetches parallel.
-        """
+        """Seed order discovery in sequence, then overlap reads for known symbols."""
         if "open_orders" not in plan or "positions" not in plan:
             return None
 
+        seeded = getattr(self, "_binance_open_orders_all_symbols_swept", False)
+        known_symbols = (
+            self._select_open_order_symbols(include_approved_if_unseeded=True)
+            if seeded
+            else set()
+        )
         out = {"plan": set(plan), "pnls_ok": True}
-        tasks = {}
-        if "balance" in plan:
-            tasks["balance"] = asyncio.create_task(
+        fill_symbols = asyncio.get_running_loop().create_future()
+
+        async def capture_open_orders(positions_task):
+            if not seeded:
+                _raw, positions = await positions_task
+                symbols = self._select_open_order_symbols(
+                    [position["symbol"] for position in positions],
+                    include_approved_if_unseeded=True,
+                )
+                return await self._timed_authoritative_fetch(
+                    "open_orders", self._fetch_open_orders_for_staged_symbols(symbols), timings_ms
+                )
+
+            orders = await self._timed_authoritative_fetch(
+                "open_orders", self._fetch_open_orders_for_staged_symbols(known_symbols), timings_ms
+            )
+            _raw, positions = await positions_task
+            delta_symbols = {position["symbol"] for position in positions} - known_symbols
+            if not delta_symbols:
+                return orders
+
+            async def fetch_delta():
+                delta_orders = await self._fetch_open_orders_for_staged_symbols(delta_symbols)
+                return sorted(
+                    self._merge_open_order_fetch_batches(orders, delta_orders),
+                    key=lambda order: order["timestamp"],
+                )
+
+            delta_timings = {}
+            try:
+                return await self._timed_authoritative_fetch("open_orders", fetch_delta(), delta_timings)
+            finally:
+                # Waiting for the position snapshot is outside both order fetch intervals.
+                if "open_orders" in delta_timings:
+                    timings_ms["open_orders"] = (
+                        timings_ms.get("open_orders", 0) + delta_timings["open_orders"]
+                    )
+
+        async def capture_account():
+            positions_task = asyncio.create_task(
                 self._timed_authoritative_fetch(
-                    "balance", self._capture_balance_staged_snapshot(), timings_ms
+                    "positions", self.capture_positions_snapshot(), timings_ms
                 )
             )
-        tasks["positions"] = asyncio.create_task(
-            self._timed_authoritative_fetch(
-                "positions", self.capture_positions_snapshot(), timings_ms
-            )
-        )
-        try:
-            _raw_positions, positions = await tasks["positions"]
-            out["positions"] = positions
-            symbols = self._select_open_order_symbols(
-                [position["symbol"] for position in positions],
-                include_approved_if_unseeded=True,
-            )
-            out["open_orders"] = await self._timed_authoritative_fetch(
-                "open_orders",
-                self._fetch_open_orders_for_staged_symbols(symbols),
-                timings_ms,
-            )
-            if "fills" in plan:
-                position_symbols = {position["symbol"] for position in positions}
-                open_order_symbols = {order["symbol"] for order in out.get("open_orders", [])}
-                self._fill_symbol_scope = sorted(position_symbols | open_order_symbols)
-                try:
-                    out["pnls_ok"] = await self._timed_authoritative_fetch(
-                        "fills", self.update_pnls(source="staged_blocking"), timings_ms
+            orders_task = asyncio.create_task(capture_open_orders(positions_task))
+            tasks = [positions_task, orders_task]
+            balance_task = None
+            if "balance" in plan:
+                balance_task = asyncio.create_task(
+                    self._timed_authoritative_fetch(
+                        "balance", self._capture_balance_staged_snapshot(), timings_ms
                     )
-                finally:
-                    try:
-                        delattr(self, "_fill_symbol_scope")
-                    except AttributeError:
-                        pass
-            if "balance" in tasks:
-                _raw_balance, balance_composition, balance = await tasks["balance"]
+                )
+                tasks.append(balance_task)
+            async with cancel_tasks_on_error(tasks):
+                await asyncio.gather(*tasks)
+            _raw, positions = positions_task.result()
+            orders = orders_task.result()
+            out["positions"] = positions
+            out["open_orders"] = orders
+            if balance_task is not None:
+                _raw_balance, balance_composition, balance = balance_task.result()
                 out["balance"] = balance
                 out["balance_composition"] = balance_composition
-            return out
-        except Exception:
-            for task in tasks.values():
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks.values(), return_exceptions=True)
-            raise
+            if "fills" in plan:
+                fill_symbols.set_result({row["symbol"] for row in positions + orders})
+
+        async def capture_fills():
+            # The fill manager's lock can be held by a routine refresh. Keep this
+            # cohort's scope local to the task, even while waiting for that lock.
+            token = self._staged_fill_symbols.set(fill_symbols)
+            try:
+                out["pnls_ok"] = await self._timed_authoritative_fetch(
+                    "fills", self.update_pnls(source="staged_blocking"), timings_ms
+                )
+            finally:
+                self._staged_fill_symbols.reset(token)
+
+        if seeded and "fills" in plan:
+            tasks = [asyncio.create_task(capture_account()), asyncio.create_task(capture_fills())]
+            async with cancel_tasks_on_error(tasks):
+                await asyncio.gather(*tasks)
+        else:
+            await capture_account()
+            if "fills" in plan:
+                await capture_fills()
+        if (
+            not seeded
+            and out["pnls_ok"]
+            and not isinstance(out.get("balance"), DeferredAuthoritativeSurface)
+        ):
+            self._binance_open_orders_all_symbols_swept = True
+        return out
+
+    @classmethod
+    async def _await_staged_fill_symbols(cls) -> set[str]:
+        scope = cls._staged_fill_symbols.get()
+        return set() if scope is None else await asyncio.shield(scope)
 
     def _normalize_balance_diagnostics(self, fetched: object) -> dict:
         """Expose only CCXT's bounded unified Binance balance maps."""
@@ -338,7 +395,6 @@ class BinanceBot(CCXTBot):
         scoped = await self._do_fetch_open_orders_for_symbols(symbols)
         if not bool(getattr(self, "_binance_open_orders_all_symbols_swept", False)):
             broad = await self._do_fetch_open_orders(all=True)
-            self._binance_open_orders_all_symbols_swept = True
             fetched = self._merge_open_order_fetch_batches(scoped, broad)
             scoped_ids = {str(order.get("id") or "") for order in scoped if order.get("id")}
             extra = sum(
