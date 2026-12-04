@@ -4975,7 +4975,26 @@ class Passivbot:
         if not symbols and not has_pb_modes:
             # Minimal test/legacy fallback: callers that have not populated
             # PB_modes historically used active_symbols as the urgent universe.
-            symbols.update(getattr(self, "active_symbols", []) or [])
+            # In forager mode, active_symbols is the full approved candidate
+            # universe; claiming flat forager candidates as urgent at startup
+            # blocks the background forager refresher and forces synchronous
+            # active fetches across every flat candidate.
+            is_forager = getattr(self, "is_forager_mode", None)
+            if not (callable(is_forager) and bool(is_forager())):
+                symbols.update(getattr(self, "active_symbols", []) or [])
+            else:
+                active = set(getattr(self, "active_symbols", []) or [])
+                approved = getattr(self, "approved_coins_minus_ignored_coins", None)
+                if isinstance(approved, dict):
+                    for pside in ("long", "short"):
+                        try:
+                            side_is_forager = bool(is_forager(pside))
+                        except TypeError:
+                            side_is_forager = True
+                        if not side_is_forager:
+                            symbols.update(
+                                active & set(approved.get(pside, set()) or set())
+                            )
 
         return sorted(symbols)
 
@@ -15095,9 +15114,45 @@ class Passivbot:
             # in ``active_symbols``.
             return bool(dynamic_forager_managed_entry_psides(symbol))
 
+        def has_priority_normal_planning_mode(symbol: str) -> bool:
+            """Return True for explicit, fixed-side, or already-selected normal modes.
+
+            Unselected flat forager candidates that are only present in
+            ``active_symbols`` (before ``PB_modes`` selects them) stay
+            cache-only on the hot planning path and are populated by the
+            background forager refresher.
+            """
+            if has_explicit_normal_planning_mode(symbol):
+                return True
+            pb_modes = getattr(self, "PB_modes", {})
+            for pside in ("long", "short"):
+                from config.activation import side_enabled
+                if not side_enabled(self.config, pside):
+                    continue
+                if not bool(is_forager_mode(pside)):
+                    continue
+                explicit_mode = (modes.get(pside, {}) or {}).get(symbol)
+                if explicit_mode is not None:
+                    continue
+                pside_modes = (
+                    pb_modes.get(pside, {}) if isinstance(pb_modes, dict) else {}
+                )
+                if (
+                    isinstance(pside_modes, dict)
+                    and symbol in pside_modes
+                    and has_default_entry_capacity(pside)
+                    and Passivbot._pb_mode_to_orchestrator_mode(
+                        self, pside_modes.get(symbol)
+                    )
+                    == "normal"
+                ):
+                    return True
+            return False
+
         forager_cached_metric_max_age_by_symbol: dict[str, int] = {}
         forager_projection_max_age_by_symbol: dict[str, int] = {}
         max_calls_i = 0
+        cache_only_stale: set[str] = set()
         if is_forager_mode():
             priority_symbols = []
             secondary_symbols = []
@@ -15108,7 +15163,7 @@ class Passivbot:
                     if hasattr(self, "open_orders")
                     else False
                 )
-                if has_pos or has_oo or has_normal_planning_mode(sym):
+                if has_pos or has_oo or has_priority_normal_planning_mode(sym):
                     priority_symbols.append(sym)
                 else:
                     secondary_symbols.append(sym)
@@ -15162,11 +15217,11 @@ class Passivbot:
                     if never_fetched:
                         cache_only_never_fetched.add(sym)
                         continue
-                    if (
-                        self._candle_staleness_ms(sym, now_ms=now_ms)
-                        > secondary_max_age_ms
-                    ):
+                    staleness_ms = self._candle_staleness_ms(sym, now_ms=now_ms)
+                    if staleness_ms > secondary_max_age_ms:
                         stale_unavailable.add(sym)
+                    elif staleness_ms > ONE_MIN_MS:
+                        cache_only_stale.add(sym)
                 cache_only_never_fetched.update(stale_unavailable)
                 logging.debug(
                     "[candle] orchestrator forager EMA cache-only priority=%d secondary=%d budget=0 max_staleness=%ds unavailable=%d max_ohlcv_fetches_per_minute=%d",
@@ -16391,13 +16446,41 @@ class Passivbot:
                         return {}, {}, {}, {}, {}
             return close, vol, lr1m, h1, forager_lr1m
 
-        # Ordering: symbols with open positions first (they need EMA data
-        # for correct order calculation), remaining symbols shuffled to
-        # avoid alphabetic starvation.
-        symbols_with_pos = [s for s in symbols if self.has_position(symbol=s)]
-        symbols_without_pos = [s for s in symbols if s not in symbols_with_pos]
-        random.shuffle(symbols_without_pos)
-        ordered_symbols = symbols_with_pos + symbols_without_pos
+        # Ordering and phased execution:
+        # 1. Held positions and symbols with open orders run FIRST to completion
+        #    so closes, unstuck, DCA, and order management are never starved by
+        #    flat symbols (even when fetch_delay_s == 0 runs symbols concurrently).
+        # 2. Remaining remote-enabled flat targets (explicit/fixed normal or
+        #    already-selected initial-entry targets) run SECOND, shuffled to
+        #    avoid alphabetic starvation.
+        # 3. Cache-only flat forager candidates run THIRD with
+        #    allow_remote_fetch=False, never consuming the hot-path remote budget.
+        symbols_with_pos = [s for s in symbols if has_position(s)]
+        symbols_with_pos_set = set(symbols_with_pos)
+        symbols_with_oo_only = [
+            s
+            for s in symbols
+            if s not in symbols_with_pos_set and has_position_or_open_order(s)
+        ]
+        managed_priority_symbols = symbols_with_pos + symbols_with_oo_only
+        managed_priority_set = set(managed_priority_symbols)
+        flat_priority_symbols = [
+            s
+            for s in symbols
+            if s not in managed_priority_set and s not in cache_only_symbols
+        ]
+        cache_only_ordered_symbols = [
+            s
+            for s in symbols
+            if s not in managed_priority_set and s in cache_only_symbols
+        ]
+        random.shuffle(flat_priority_symbols)
+        random.shuffle(cache_only_ordered_symbols)
+        ordered_symbols = (
+            managed_priority_symbols
+            + flat_priority_symbols
+            + cache_only_ordered_symbols
+        )
 
         get_fetch_delay_seconds = getattr(self, "_get_fetch_delay_seconds", None)
         if callable(get_fetch_delay_seconds):
@@ -16406,26 +16489,45 @@ class Passivbot:
             fetch_delay_s = float(Passivbot._get_fetch_delay_seconds(self))
         else:
             fetch_delay_s = 0.0
-        if fetch_delay_s > 0:
-            # Preserve serial preparation on paced exchanges. The candle manager
-            # spaces actual remote requests; cached symbols need no extra pause.
-            symbol_results = []
-            for sym in ordered_symbols:
-                Passivbot._raise_if_shutdown_requested(self, "orchestrator_ema_bundle")
-                try:
-                    res = await ema_timings.run_symbol(sym, load_symbol_bundle)
-                except Exception as e:
-                    res = e
-                symbol_results.append(res)
-                # Cached async calls may never suspend; let data maintainers run.
-                await asyncio.sleep(0)
-                Passivbot._raise_if_shutdown_requested(self, "orchestrator_ema_bundle")
-        else:
+
+        async def run_symbol_phase(phase_symbols: list[str]) -> list:
+            if not phase_symbols:
+                return []
+            Passivbot._raise_if_shutdown_requested(self, "orchestrator_ema_bundle")
+            if fetch_delay_s > 0:
+                # Preserve serial preparation on paced exchanges. The candle manager
+                # spaces actual remote requests; cached symbols need no extra pause.
+                phase_results = []
+                for sym in phase_symbols:
+                    Passivbot._raise_if_shutdown_requested(
+                        self, "orchestrator_ema_bundle"
+                    )
+                    try:
+                        res = await ema_timings.run_symbol(sym, load_symbol_bundle)
+                    except Exception as e:
+                        res = e
+                    phase_results.append(res)
+                    # Cached async calls may never suspend; let data maintainers run.
+                    await asyncio.sleep(0)
+                    Passivbot._raise_if_shutdown_requested(
+                        self, "orchestrator_ema_bundle"
+                    )
+                return phase_results
             symbol_tasks = [
                 asyncio.create_task(ema_timings.run_symbol(sym, load_symbol_bundle))
-                for sym in ordered_symbols
+                for sym in phase_symbols
             ]
-            symbol_results = await asyncio.gather(*symbol_tasks, return_exceptions=True)
+            return await asyncio.gather(*symbol_tasks, return_exceptions=True)
+
+        symbol_results = []
+        for phase_symbols in (
+            managed_priority_symbols,
+            flat_priority_symbols,
+            cache_only_ordered_symbols,
+        ):
+            if not phase_symbols:
+                continue
+            symbol_results.extend(await run_symbol_phase(phase_symbols))
 
         m1_close_emas: dict[str, dict[float, float]] = {}
         m1_volume_emas: dict[str, dict[float, float]] = {}
@@ -16751,8 +16853,21 @@ class Passivbot:
                 >= unmanaged_ranking_span
                 for symbol in self.approved_coins_minus_ignored_coins[side]
             }
+            rms_ordered_symbols = (
+                managed_priority_symbols
+                + [
+                    s
+                    for s in symbols
+                    if s not in managed_priority_set and s not in cache_only_symbols
+                ]
+                + [
+                    s
+                    for s in symbols
+                    if s not in managed_priority_set and s in cache_only_symbols
+                ]
+            )
             directional, ranking_directional, missing_directional = await rms_directionality.read_required(
-                self, symbols, cache_only_symbols | history_managed_symbols,
+                self, rms_ordered_symbols, cache_only_symbols | history_managed_symbols,
                 forager_cached_metric_max_age_by_symbol,
             )
             self._orchestrator_signed_rms_directionality = directional
@@ -16797,6 +16912,35 @@ class Passivbot:
         self._forager_rank_feature_unavailable_by_side = (
             rank_feature_unavailable_by_side
         )
+        cache_only_needs_refresh = bool(
+            cache_only_symbols
+            and (
+                cache_only_never_fetched
+                or cache_only_stale
+                or (cache_only_symbols & ema_unavailable_symbols)
+                or any(
+                    cache_only_symbols & unavailable
+                    for unavailable in rank_feature_unavailable_by_side.values()
+                )
+                or (
+                    cache_only_symbols
+                    & set(self._orchestrator_rms_directionality_unavailable)
+                )
+                or (cache_only_symbols & set(forager_cached_ema_fallbacks))
+                or (cache_only_symbols & set(projection_contexts))
+            )
+        )
+        if (
+            cache_only_needs_refresh
+            and max_calls_i > 0
+            and bool(is_forager_mode())
+            and not Passivbot._shutdown_requested(self)
+        ):
+            schedule_forager_refresh = getattr(
+                self, "_schedule_forager_candidate_candle_refresh", None
+            )
+            if callable(schedule_forager_refresh):
+                schedule_forager_refresh()
         candidate_reason_names = {
             reason
             for reason in (
