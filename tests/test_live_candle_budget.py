@@ -6306,6 +6306,9 @@ async def test_ema_bundle_flat_forager_candidates_cache_only_for_emas_and_rms_an
                 return (0.25, now_ms - ONE_MIN_MS)
             return None
 
+        def rms_unverified_gap_minutes(self, symbol, scope, span):
+            return 0
+
         async def get_rms_emas(
             self, symbol, spans, *, end_ts, forager_max_age_ms, allow_remote_fetch
         ):
@@ -6892,7 +6895,8 @@ async def test_ema_bundle_warm_ram_cache_zero_fetch_cap_yields_finite_emas_and_r
     async def get_candles_with_gap(self, symbol, *args, **kwargs):
         rows = await orig_get_candles(self, symbol, *args, **kwargs)
         if symbol == missing and kwargs.get("standardize") is False and len(rows) >= 21:
-            return rows[rows["ts"] != rows[-18]["ts"]]
+            # Exceed the shared bounded 1m gap budget (2 missing minutes in 21 bars).
+            return np.delete(rows, [-18, -16])
         return rows
 
     monkeypatch.setattr(CandlestickManager, "get_candles", get_candles_with_gap)
