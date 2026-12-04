@@ -3427,6 +3427,58 @@ def emit_cache_load_completed_event(bot: Any, *args: Any, **kwargs: Any) -> None
         )
 
 
+def _emit_candle_ohlc_envelope_repaired_event_unchecked(
+    bot: Any,
+    payload: dict[str, Any],
+) -> None:
+    data_in = dict(payload or {})
+    source = str(data_in.get("source") or "rest")
+    count = _safe_int(data_in.get("count")) or 0
+    if count <= 0:
+        return
+    try:
+        max_rel_diff = float(data_in.get("max_rel_diff") or 0.0)
+        if not math.isfinite(max_rel_diff) or max_rel_diff < 0.0:
+            max_rel_diff = 0.0
+    except (TypeError, ValueError):
+        max_rel_diff = 0.0
+    raw_samples = data_in.get("sample_symbols") or ()
+    sample_symbols = sorted(
+        {str(sym) for sym in raw_samples if sym}
+    )[:3]
+    data: dict[str, Any] = {
+        "source": source,
+        "count": int(count),
+        "max_rel_diff": float(max_rel_diff),
+        "sample_symbols": sample_symbols,
+    }
+    _safe_emit(
+        bot,
+        EventTypes.CANDLE_OHLC_ENVELOPE_REPAIRED,
+        level="debug",
+        component="candles.ingress",
+        tags=(EventTags.CANDLE,),
+        cycle_id=current_live_event_cycle_id(bot),
+        symbol=sample_symbols[0] if len(sample_symbols) == 1 else None,
+        status="repaired",
+        reason_code=ReasonCodes.OHLC_ENVELOPE_REPAIRED,
+        data=data,
+    )
+
+
+def emit_candle_ohlc_envelope_repaired_event(
+    bot: Any, *args: Any, **kwargs: Any
+) -> None:
+    try:
+        _emit_candle_ohlc_envelope_repaired_event_unchecked(bot, *args, **kwargs)
+    except Exception as exc:
+        logging.debug(
+            "[event] failed to emit %s: %s",
+            EventTypes.CANDLE_OHLC_ENVELOPE_REPAIRED,
+            _bounded_exception_type(exc),
+        )
+
+
 def _emit_cache_flush_completed_event_unchecked(
     bot: Any,
     payload: dict[str, Any],

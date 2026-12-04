@@ -575,6 +575,60 @@ CANDLE_DTYPE = np.dtype(
 _MAX_CANDLE_TIMESTAMP = np.iinfo(np.int64).max
 _REST_FAILURE_COOLDOWN_SECONDS = 15.0
 _MAX_REST_RETRY_AFTER_SECONDS = 60.0
+OHLC_ENVELOPE_REPAIR_MAX_REL_DIFF = 0.05
+PROVISIONAL_INTERNAL_GAP_MAX_MISSING_FRACTION = 0.05
+_OHLC_ENVELOPE_REPAIR_LOG_INTERVAL_SECONDS = 300.0
+
+
+def sanitize_ohlc_envelope(
+    o: float,
+    h: float,
+    l: float,
+    c: float,
+    bv: float,
+    *,
+    max_rel_diff: float = OHLC_ENVELOPE_REPAIR_MAX_REL_DIFF,
+) -> Optional[Tuple[float, float, float, float, float, bool, float]]:
+    """Validate an OHLCV row and repair benign high/low envelope drift.
+
+    Exchanges such as Bitunix set open[t] = close[t-1] while computing high/low
+    strictly from trades executed inside minute t, so open can sit slightly
+    outside [low, high]. When all values are finite, positive (bv >= 0), l <= h,
+    and any envelope excess is within ``max_rel_diff``, expand h/l to cover o/c
+    while leaving o, c, and bv untouched. Genuinely corrupt rows return None.
+    """
+    if not (
+        math.isfinite(o)
+        and math.isfinite(h)
+        and math.isfinite(l)
+        and math.isfinite(c)
+        and math.isfinite(bv)
+    ):
+        return None
+    if min(o, h, l, c) <= 0.0 or bv < 0.0 or l > h:
+        return None
+    lo_oc = min(o, c)
+    hi_oc = max(o, c)
+    if l <= lo_oc and hi_oc <= h:
+        return (o, h, l, c, bv, False, 0.0)
+    # Use exact Decimal arithmetic on this slow path so inclusive decimal
+    # boundaries (e.g. 0.5985 vs 0.57 or 2.3465 vs 2.47 at max_rel_diff=0.05)
+    # are never rejected by binary float rounding.
+    from decimal import Decimal
+
+    d_max = Decimal(str(max_rel_diff))
+    d_l = Decimal(str(l))
+    d_h = Decimal(str(h))
+    d_lo = Decimal(str(lo_oc))
+    d_hi = Decimal(str(hi_oc))
+    if d_lo < d_l * (Decimal(1) - d_max) or d_hi > d_h * (Decimal(1) + d_max):
+        return None
+    rel_diff = max(
+        0.0,
+        (l - lo_oc) / l if lo_oc < l else 0.0,
+        (hi_oc - h) / h if hi_oc > h else 0.0,
+    )
+    return (o, max(o, h, c), min(o, l, c), c, bv, True, min(rel_diff, max_rel_diff))
 
 _MAX_DECODED_SHARDS = 256
 _MAX_DECODED_SHARD_BYTES = 8 * 1024 * 1024
@@ -1379,6 +1433,8 @@ class CandlestickManager:
         # Track which timestamps were synthesized (per symbol) for EMA recomputation detection
         # When real data arrives for a previously synthetic timestamp, EMAs should be recomputed
         self._synthetic_timestamps: Dict[str, set[int]] = {}  # symbol -> set of synthetic ts (ms)
+        self._ohlc_repair_state: Dict[str, Dict[str, Any]] = {}
+        self._ohlc_repair_observer: Optional[Callable[[Dict[str, Any]], None]] = None
         # Timeout parameters for cross-process fetch locks
         self._lock_timeout_seconds = float(_LOCK_TIMEOUT_SECONDS)
         if lock_timeout_seconds is not None:
@@ -3280,6 +3336,8 @@ class CandlestickManager:
                     and signature == self._disk_rows_signature(load_keys, day_ctx, symbol, tf_norm)):
                 self._remember_disk_rows(reuse_key, signature, merged_disk)
             if tf_norm == "1m":
+                if merged_disk.size:
+                    self._check_synthetic_replacement(symbol, merged_disk)
                 if not merge_memory_cache:
                     return merged_disk
                 return self._merge_disk_rows_into_memory(symbol, merged_disk)
@@ -6230,11 +6288,82 @@ class CandlestickManager:
         i1 = int(np.searchsorted(ts_arr, end_ts, side="right"))
         return arr[i0:i1]
 
-    def _normalize_ccxt_ohlcv(self, rows: list, period_ms: int = ONE_MIN_MS) -> np.ndarray:
+    def set_ohlc_repair_observer(
+        self, observer: Optional[Callable[[Dict[str, Any]], None]]
+    ) -> None:
+        self._ohlc_repair_observer = observer
+
+    def _log_ohlc_envelope_repaired(
+        self,
+        count: int,
+        max_rel_diff: float,
+        *,
+        symbol: Optional[str] = None,
+        source: str = "rest",
+    ) -> None:
+        if count <= 0:
+            return
+        src = str(source or "rest")
+        bucket = self._ohlc_repair_state.setdefault(
+            src,
+            {
+                "count": 0,
+                "max_rel_diff": 0.0,
+                "samples": set(),
+                "last_log": None,
+            },
+        )
+        bucket["count"] += int(count)
+        if max_rel_diff > bucket["max_rel_diff"]:
+            bucket["max_rel_diff"] = float(max_rel_diff)
+        if symbol and len(bucket["samples"]) < 3:
+            bucket["samples"].add(str(symbol))
+        now = time.monotonic()
+        last = bucket["last_log"]
+        if (
+            last is not None
+            and now - last < _OHLC_ENVELOPE_REPAIR_LOG_INTERVAL_SECONDS
+        ):
+            return
+        samples = sorted(bucket["samples"])
+        payload = {
+            "source": src,
+            "count": int(bucket["count"]),
+            "max_rel_diff": float(bucket["max_rel_diff"]),
+            "sample_symbols": samples,
+        }
+        observer = self._ohlc_repair_observer
+        if callable(observer):
+            try:
+                observer(payload)
+            except Exception:
+                pass
+        else:
+            logging.debug(
+                "[candle] ohlc envelope repaired | source=%s count=%d max_rel_diff=%.4f%% sample=%s",
+                payload["source"],
+                payload["count"],
+                payload["max_rel_diff"] * 100.0,
+                ",".join(samples) or "-",
+            )
+        bucket["count"] = 0
+        bucket["max_rel_diff"] = 0.0
+        bucket["samples"].clear()
+        bucket["last_log"] = now
+
+    def _normalize_ccxt_ohlcv(
+        self,
+        rows: list,
+        period_ms: int = ONE_MIN_MS,
+        *,
+        symbol: Optional[str] = None,
+        source: str = "rest",
+    ) -> np.ndarray:
         """Validate unified OHLCV rows on the requested grid and in storage dtype."""
         if rows is None or len(rows) == 0:
             return np.empty((0,), dtype=CANDLE_DTYPE)
         out = []
+        repaired_flags: list[tuple[bool, float]] = []
         for row in rows:
             if not isinstance(row, (list, tuple, np.ndarray)):
                 continue
@@ -6246,10 +6375,13 @@ class CandlestickManager:
                 if not isinstance(raw_ts, (str, bytes)) and raw_ts != ts:
                     continue
                 o, h, l, c, bv = map(float, row[1:6])
-                if not (0.0 < l <= min(o, c) <= max(o, c) <= h and bv >= 0.0):
+                sanitized = sanitize_ohlc_envelope(o, h, l, c, bv)
+                if sanitized is None:
                     continue
+                o, h, l, c, bv, repaired, rel_diff = sanitized
                 bv = normalize_ccxt_volume_to_base(self._ex_id or "", c, bv)
                 out.append((ts, o, h, l, c, bv))
+                repaired_flags.append((repaired, rel_diff))
             except (IndexError, TypeError, ValueError, OverflowError):
                 continue
         with np.errstate(over="ignore", invalid="ignore"):
@@ -6257,6 +6389,17 @@ class CandlestickManager:
         valid = (arr["l"] > 0.0) & (arr["bv"] >= 0.0)
         for field in ("o", "h", "l", "c", "bv"):
             valid &= np.isfinite(arr[field])
+        repaired_count = 0
+        max_rel_diff = 0.0
+        for is_valid, (repaired, rel_diff) in zip(valid.tolist(), repaired_flags):
+            if is_valid and repaired:
+                repaired_count += 1
+                if rel_diff > max_rel_diff:
+                    max_rel_diff = rel_diff
+        if repaired_count > 0:
+            self._log_ohlc_envelope_repaired(
+                repaired_count, max_rel_diff, symbol=symbol, source=source
+            )
         arr = arr[valid]
         arr = arr[np.argsort(arr["ts"], kind="stable")]
         # Later valid duplicates carry forward corrections.
@@ -6297,7 +6440,7 @@ class CandlestickManager:
         latest_finalized = _floor_minute(now) - ONE_MIN_MS
         if latest_finalized < 0:
             return 0
-        arr = self._normalize_ccxt_ohlcv(rows)
+        arr = self._normalize_ccxt_ohlcv(rows, symbol=symbol, source="ws")
         if arr.size == 0:
             return 0
 
@@ -6546,7 +6689,7 @@ class CandlestickManager:
             tf="1m",
             **({"retry": False} if not retry else {}),
         )
-        normalized = self._normalize_ccxt_ohlcv(page)
+        normalized = self._normalize_ccxt_ohlcv(page, symbol=symbol)
         if normalized.size:
             normalized = normalized[
                 (normalized["ts"] >= left_ts)
@@ -6854,7 +6997,7 @@ class CandlestickManager:
                         "the requested end"
                     )
                 break
-            arr = self._normalize_ccxt_ohlcv(page, period_ms)
+            arr = self._normalize_ccxt_ohlcv(page, period_ms, symbol=symbol)
             rejected_payload_timestamps = (
                 self._rejected_ccxt_ohlcv_timestamps(page, arr, period_ms)
                 if self._record_payload_gaps_as_known
@@ -7142,6 +7285,7 @@ class CandlestickManager:
         symbol: Optional[str] = None,
         excluded_synthetic_ranges: Optional[List[Tuple[int, int]]] = None,
         allowed_synthetic_ranges: Optional[List[Tuple[int, int]]] = None,
+        _synthesized_ts_out: Optional[set[int]] = None,
     ) -> np.ndarray:
         """Return a new array with zero-candles synthesized for missing minutes.
 
@@ -7322,8 +7466,12 @@ class CandlestickManager:
         synthesized_count = synthesized_timestamps.size
 
         # Track synthetic timestamps for EMA recomputation detection
-        if symbol and synthesized_count:
-            self._track_synthetic_timestamps(symbol, synthesized_timestamps.tolist())
+        if synthesized_count:
+            synth_list = synthesized_timestamps.tolist()
+            if _synthesized_ts_out is not None:
+                _synthesized_ts_out.update(int(ts) for ts in synth_list)
+            if symbol:
+                self._track_synthetic_timestamps(symbol, synth_list)
 
         # Log when zero-candles were synthesized (rate-limited or batched)
         if synthesized_count > 0 and symbol:
@@ -8459,6 +8607,7 @@ class CandlestickManager:
         allow_remote_fetch: bool = True,
         allow_provisional_internal_gaps: bool = False,
         standardize: bool = True,
+        _synthesized_ts_out: Optional[set[int]] = None,
     ) -> np.ndarray:
         """Return candles in inclusive range [start_ts, end_ts].
 
@@ -9785,6 +9934,7 @@ class CandlestickManager:
             assume_sorted=True,
             symbol=symbol,
             excluded_synthetic_ranges=excluded_synthetic_ranges,
+            _synthesized_ts_out=_synthesized_ts_out,
         )
 
         # Log accumulated gap summaries (throttled)
@@ -9908,7 +10058,116 @@ class CandlestickManager:
             out[i] = previous
         return out
 
-    def _ema_from_completed_window(self, symbol, key, arr, span, end_ts, now, *, values=None, commit=True):
+    async def _get_candles_tracking_synthetics(
+        self, symbol: str, **kwargs
+    ) -> Tuple[np.ndarray, Optional[set[int]]]:
+        """Call get_candles while capturing the exact timestamps synthesized for this read."""
+        synthesized_ts: set[int] = set()
+        try:
+            arr = await self.get_candles(
+                symbol, _synthesized_ts_out=synthesized_ts, **kwargs
+            )
+            return arr, synthesized_ts
+        except TypeError as exc:
+            if "_synthesized_ts_out" not in str(exc):
+                raise
+            arr = await self.get_candles(symbol, **kwargs)
+            return arr, None
+
+    def _unverified_synthetic_mask(
+        self,
+        symbol: str,
+        timestamps: np.ndarray,
+        *,
+        synthesized_ts: Optional[set[int]] = None,
+        index: Optional[dict] = None,
+    ) -> Optional[np.ndarray]:
+        """Return a boolean mask of timestamps synthesized over unverified gaps.
+
+        When ``synthesized_ts`` is supplied from the current ``get_candles`` read,
+        it is authoritative regardless of the 7-day cache-invalidation retention
+        window or cross-process disk repairs. Verified no-trade gaps
+        (GAP_REASON_NO_TRADES) are excluded so their zero rows stay authoritative.
+        """
+        provisional = (
+            synthesized_ts
+            if synthesized_ts is not None
+            else self._synthetic_timestamps.get(symbol)
+        )
+        if not provisional or timestamps.size == 0:
+            return None
+        synth_arr = np.fromiter(provisional, dtype=np.int64, count=len(provisional))
+        mask = np.isin(timestamps, synth_arr)
+        if not np.any(mask):
+            return None
+        idx = index if index is not None else self._ensure_symbol_index(symbol)
+        lo = int(timestamps[0])
+        hi = int(timestamps[-1])
+        for gap in self._gap_records_in_range(idx, lo, hi):
+            if not isinstance(gap, dict):
+                continue
+            if str(gap.get("reason", "")) != GAP_REASON_NO_TRADES:
+                continue
+            try:
+                g_start = int(gap["start_ts"])
+                g_end = int(gap["end_ts"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            mask &= ~((timestamps >= g_start) & (timestamps <= g_end))
+        return mask if np.any(mask) else None
+
+    def _exceeds_unverified_internal_gap_budget(
+        self,
+        symbol: str,
+        timestamps: np.ndarray,
+        start_ts: int,
+        end_ts: int,
+        *,
+        synthesized_ts: Optional[set[int]] = None,
+        index: Optional[dict] = None,
+        window_candles: Optional[int] = None,
+    ) -> bool:
+        """Return True if unverified synthesized minutes in [start_ts, end_ts] exceed 5%."""
+        window_mask = (timestamps >= int(start_ts)) & (timestamps <= int(end_ts))
+        window_ts = timestamps[window_mask]
+        unverified_mask = self._unverified_synthetic_mask(
+            symbol, window_ts, synthesized_ts=synthesized_ts, index=index
+        )
+        if unverified_mask is None:
+            return False
+        unverified_count = int(np.count_nonzero(unverified_mask))
+        total_candles = (
+            int(window_candles)
+            if window_candles is not None
+            else max(1, int((int(end_ts) - int(start_ts)) // ONE_MIN_MS) + 1)
+        )
+        max_missing = (
+            max(
+                1,
+                int(
+                    math.floor(
+                        total_candles * PROVISIONAL_INTERNAL_GAP_MAX_MISSING_FRACTION
+                    )
+                ),
+            )
+            if total_candles >= 3
+            else 0
+        )
+        return unverified_count > max_missing
+
+    def _ema_from_completed_window(
+        self,
+        symbol,
+        key,
+        arr,
+        span,
+        end_ts,
+        now,
+        *,
+        values=None,
+        commit=True,
+        synthesized_ts: Optional[set[int]] = None,
+    ):
         """Advance a validated scalar from an unchanged completed prefix exactly once."""
         cache = self._ema_cache.setdefault(symbol, {}) if commit else self._ema_cache.get(symbol, {})
         inputs = self._ema_inputs.setdefault(symbol, {}) if commit else self._ema_inputs.get(symbol, {})
@@ -9924,6 +10183,22 @@ class CandlestickManager:
                     values = np.asarray(values)[offset:]
         metric = str(key[0]).split(":")[0]
         series = self._ema_metric_series(metric, arr) if values is None else values
+        # Skip unverified internal-gap synthetic rows for volume/log_range EMAs
+        # rather than injecting 0.0 volume or 0.0 log-range. Verified no-trade
+        # gaps retain 0.0; close EMAs retain flat carry-forward continuity.
+        if (
+            period_ms == ONE_MIN_MS
+            and metric in {"volume", "qv", "log_range", "forager_log_range"}
+            and arr.size > 0
+            and str(self.exchange_name or "").lower() != "fake"
+        ):
+            ts_arr = np.asarray(arr["ts"], dtype=np.int64)
+            unverified_mask = self._unverified_synthetic_mask(
+                symbol, ts_arr, synthesized_ts=synthesized_ts
+            )
+            if unverified_mask is not None:
+                series = np.array(series, dtype=np.float64, copy=True)
+                series[unverified_mask] = np.nan
         bias_corrected = metric == "log_range"
         bias_state = self.__dict__.setdefault("_ema_bias_state", {}) if bias_corrected else None
         state = bias_state.get((symbol, key)) if bias_state is not None else None
@@ -10179,7 +10454,7 @@ class CandlestickManager:
             }
         before_cache_keys = set(self._ema_cache.get(symbol, {}).keys())
         before_synthetic = set(self._synthetic_timestamps.get(symbol, set()))
-        arr = await self.get_candles(
+        arr, synthesized_ts = await self._get_candles_tracking_synthetics(
             symbol,
             start_ts=start_ts,
             end_ts=latest_expected,
@@ -10264,6 +10539,13 @@ class CandlestickManager:
             self._synthetic_timestamps[symbol] = before_synthetic
 
         out: Dict[str, Dict[float, float]] = {}
+        pre_tail_end = int(min(last_cached, latest_expected))
+        arr_ts = np.asarray(arr["ts"], dtype=np.int64)
+        proj_index = (
+            self._ensure_symbol_index(symbol)
+            if period_ms == ONE_MIN_MS and str(self.exchange_name or "").lower() != "fake"
+            else None
+        )
         for metric_key, spans in normalized.items():
             series = self._ema_metric_series(metric_key, arr)
             metric_out: Dict[float, float] = {}
@@ -10273,11 +10555,35 @@ class CandlestickManager:
                 if tail.shape[0] == 0:
                     metric_out[span] = float("nan")
                 else:
+                    req_window_candles = max(1, int(math.ceil(span)))
+                    req_start = int(latest_expected - period_ms * (req_window_candles - 1))
+                    if (
+                        period_ms == ONE_MIN_MS
+                        and str(self.exchange_name or "").lower() != "fake"
+                        and self._exceeds_unverified_internal_gap_budget(
+                            symbol,
+                            arr_ts,
+                            req_start,
+                            pre_tail_end,
+                            synthesized_ts=synthesized_ts,
+                            index=proj_index,
+                            window_candles=req_window_candles,
+                        )
+                    ):
+                        metric_out[span] = float("nan")
+                        continue
                     metric_arr = arr[-span_candles:]
                     key = (metric_key, float(span), str(period_ms))
                     metric_out[span] = self._ema_from_completed_window(
-                        symbol, key, metric_arr, span, latest_expected, self._now_ms(),
-                        values=tail, commit=False,
+                        symbol,
+                        key,
+                        metric_arr,
+                        span,
+                        latest_expected,
+                        self._now_ms(),
+                        values=tail,
+                        commit=False,
+                        synthesized_ts=synthesized_ts,
                     )
             out[metric_key] = metric_out
         if shard_files_signature is not None:
@@ -10359,7 +10665,7 @@ class CandlestickManager:
             except Exception:
                 pass
         start_ts = int(last_cached - period_ms * (max_candles - 1))
-        raw = await self.get_candles(
+        raw, synthesized_ts = await self._get_candles_tracking_synthetics(
             symbol,
             start_ts=start_ts,
             end_ts=int(last_cached),
@@ -10369,11 +10675,17 @@ class CandlestickManager:
             max_lookback_candles=max_candles,
             fill_trailing_gaps=False,
             allow_remote_fetch=False,
-            allow_provisional_internal_gaps=False,
+            allow_provisional_internal_gaps=True,
         )
         if raw.size == 0:
             return {}
 
+        is_fake = str(self.exchange_name or "").lower() == "fake"
+        index = (
+            self._ensure_symbol_index(symbol)
+            if period_ms == ONE_MIN_MS and not is_fake
+            else None
+        )
         out: Dict[str, Dict[float, float]] = {
             metric_key: {} for metric_key in normalized
         }
@@ -10384,9 +10696,26 @@ class CandlestickManager:
                 tail = self._slice_ts_range(
                     raw, metric_start_ts, int(last_cached), assume_sorted=True
                 )
-                if tail.size == 0 or not candle_range_has_full_coverage(
+                req_start = int(last_cached - period_ms * (max(1, int(math.ceil(span))) - 1))
+                if tail.size == 0:
+                    continue
+                if period_ms == ONE_MIN_MS and not is_fake:
+                    if (
+                        int(tail[0]["ts"]) > req_start
+                        or not self._ema_window_has_required_coverage(
+                            tail,
+                            req_start,
+                            int(last_cached),
+                            symbol=symbol,
+                            timeframe=timeframe,
+                            index=index,
+                            synthesized_ts=synthesized_ts,
+                        )
+                    ):
+                        continue
+                elif not candle_range_has_full_coverage(
                     tail,
-                    int(last_cached - period_ms * (max(1, int(math.ceil(span))) - 1)),
+                    req_start,
                     int(last_cached),
                     timeframe=timeframe,
                 ):
@@ -10396,7 +10725,14 @@ class CandlestickManager:
                     continue
                 key = (f"{metric_key}:cached", float(span), str(period_ms))
                 val = self._ema_from_completed_window(
-                    symbol, key, tail, span, last_cached, self._now_ms(), values=series
+                    symbol,
+                    key,
+                    tail,
+                    span,
+                    last_cached,
+                    self._now_ms(),
+                    values=series,
+                    synthesized_ts=synthesized_ts,
                 )
                 if math.isfinite(val):
                     out[str(metric_key)][float(span)] = val
@@ -10432,6 +10768,7 @@ class CandlestickManager:
         timeframe: Optional[str] = None,
         tf: Optional[str] = None,
         index: Optional[dict] = None,
+        synthesized_ts: Optional[set[int]] = None,
     ) -> bool:
         # WEEX's recent endpoint silently tail-anchors a 1,000-row response.
         # Requiring the whole window prevents a truncated warmup from looking
@@ -10462,6 +10799,18 @@ class CandlestickManager:
                     ONE_MIN_MS,
                 ):
                     return False
+            # Enforce bounded total unverified missing fraction across the
+            # required window so many small gaps cannot accumulate into an
+            # arbitrary outage.
+            if self._exceeds_unverified_internal_gap_budget(
+                symbol,
+                timestamps,
+                start_ts,
+                end_ts,
+                synthesized_ts=synthesized_ts,
+                index=index,
+            ):
+                return False
         exid = str(self._ex_id or "").lower()
         if "weex" not in exid:
             return self._ema_window_has_expected_tail(arr, end_ts)
@@ -10521,6 +10870,7 @@ class CandlestickManager:
         *,
         timeframe: Optional[str] = None,
         tf: Optional[str] = None,
+        end_ts: Optional[int] = None,
     ) -> bool:
         """Whether current EMA windows use bounded unresolved-gap continuity.
 
@@ -10540,12 +10890,15 @@ class CandlestickManager:
         }
         if not normalized_spans:
             return False
-        end_ts = (
-            (int(self._now_ms()) // int(period_ms)) * int(period_ms)
-            - int(period_ms)
-        )
+        if end_ts is None:
+            resolved_end_ts = (
+                (int(self._now_ms()) // int(period_ms)) * int(period_ms)
+                - int(period_ms)
+            )
+        else:
+            resolved_end_ts = (int(end_ts) // int(period_ms)) * int(period_ms)
         start_ts = int(
-            end_ts
+            resolved_end_ts
             - period_ms
             * (max(1, int(math.ceil(max(normalized_spans)))) - 1)
         )
@@ -10559,7 +10912,7 @@ class CandlestickManager:
         for gap_start, gap_end in self._unverified_uncovered_gap_ranges(
             symbol,
             start_ts,
-            end_ts,
+            resolved_end_ts,
         ):
             gap_width_ms = int(gap_end) - int(gap_start) + ONE_MIN_MS
             if gap_width_ms <= tolerance_ms and int(gap_end) < last_final_ts:
@@ -10592,7 +10945,7 @@ class CandlestickManager:
         )
         key = (cache_metric_key, float(span), tf_key)
         cache = self._ema_cache.setdefault(symbol, {})
-        arr = await self.get_candles(
+        arr, synthesized_ts = await self._get_candles_tracking_synthetics(
             symbol,
             start_ts=start_ts,
             end_ts=end_ts,
@@ -10606,7 +10959,12 @@ class CandlestickManager:
             return float("nan")
         required_start = int(end_ts - period_ms * (max(1, int(math.ceil(span))) - 1))
         if not self._ema_window_has_required_coverage(
-            arr, required_start, end_ts, symbol=symbol, timeframe=out_tf
+            arr,
+            required_start,
+            end_ts,
+            symbol=symbol,
+            timeframe=out_tf,
+            synthesized_ts=synthesized_ts,
         ):
             return float("nan")
         if period_ms > ONE_MIN_MS and not self._candle_range_has_full_coverage(
@@ -10614,7 +10972,16 @@ class CandlestickManager:
         ):
             return float("nan")
         closes = np.asarray(arr["c"], dtype=np.float64)
-        res = self._ema_from_completed_window(symbol, key, arr, span, end_ts, now, values=closes)
+        res = self._ema_from_completed_window(
+            symbol,
+            key,
+            arr,
+            span,
+            end_ts,
+            now,
+            values=closes,
+            synthesized_ts=synthesized_ts,
+        )
         return res
 
     async def get_ema_bounds(
@@ -10834,7 +11201,7 @@ class CandlestickManager:
         now = self._now_ms()
         tf_key = str(period_ms)
         if allow_provisional_internal_gaps is None:
-            allow_provisional_internal_gaps = bool(allow_remote_fetch)
+            allow_provisional_internal_gaps = True
         cache_metric_key = (
             metric_key
             if allow_provisional_internal_gaps
@@ -10842,7 +11209,7 @@ class CandlestickManager:
         )
         key = (cache_metric_key, float(span), tf_key)
         cache = self._ema_cache.setdefault(symbol, {})
-        arr = await self.get_candles(
+        arr, synthesized_ts = await self._get_candles_tracking_synthetics(
             symbol,
             start_ts=start_ts,
             end_ts=end_ts,
@@ -10856,7 +11223,12 @@ class CandlestickManager:
             return float("nan")
         required_start = int(end_ts - period_ms * (max(1, int(math.ceil(span))) - 1))
         if not self._ema_window_has_required_coverage(
-            arr, required_start, end_ts, symbol=symbol, timeframe=out_tf
+            arr,
+            required_start,
+            end_ts,
+            symbol=symbol,
+            timeframe=out_tf,
+            synthesized_ts=synthesized_ts,
         ):
             return float("nan")
         if period_ms > ONE_MIN_MS and not self._candle_range_has_full_coverage(
@@ -10864,7 +11236,16 @@ class CandlestickManager:
         ):
             return float("nan")
         series = series_fn(arr)
-        res = self._ema_from_completed_window(symbol, key, arr, span, end_ts, now, values=series)
+        res = self._ema_from_completed_window(
+            symbol,
+            key,
+            arr,
+            span,
+            end_ts,
+            now,
+            values=series,
+            synthesized_ts=synthesized_ts,
+        )
         return res
 
     async def get_latest_ema_metrics(
@@ -11339,7 +11720,7 @@ class CandlestickManager:
         out_tf = timeframe if timeframe is not None else tf
         period_ms = _tf_to_ms(out_tf)
         if allow_provisional_internal_gaps is None:
-            allow_provisional_internal_gaps = bool(allow_remote_fetch)
+            allow_provisional_internal_gaps = True
         now = self._now_ms()
         tf_key = str(period_ms)
         cache = self._ema_cache.setdefault(symbol, {})
@@ -11366,7 +11747,7 @@ class CandlestickManager:
         start_ts, end_ts = await self._latest_finalized_range(
             max_span, period_ms=period_ms
         )
-        raw = await self.get_candles(
+        raw, synthesized_ts = await self._get_candles_tracking_synthetics(
             symbol,
             start_ts=start_ts,
             end_ts=end_ts,
@@ -11410,6 +11791,7 @@ class CandlestickManager:
                     symbol=symbol,
                     timeframe=out_tf,
                     index=index,
+                    synthesized_ts=synthesized_ts,
                 ):
                     out[metric_key][span] = float("nan")
                     continue
@@ -11423,7 +11805,13 @@ class CandlestickManager:
                     continue
                 key = (cache_metric_key, float(span), tf_key)
                 out[metric_key][span] = self._ema_from_completed_window(
-                    symbol, key, tail, span, end_ts, now
+                    symbol,
+                    key,
+                    tail,
+                    span,
+                    end_ts,
+                    now,
+                    synthesized_ts=synthesized_ts,
                 )
         return out
 

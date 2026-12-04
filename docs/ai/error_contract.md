@@ -200,15 +200,18 @@ latest available fill, exchange position or first-observation timestamp and repo
 The fill's reconstructed entry price is diagnostic only. Compute trailing extrema over available
 finalized post-anchor rows and the live last price. The price alone seeds a fresh window.
 Report incomplete coverage and continue candle repair. Without either input the side is unavailable.
-Forager ranking quote-volume and log-range inputs for current, remote-enabled
-candidates may bridge a later-bounded internal gap when the complete gap length is within
-`live.candles.max_active_candle_tail_gap_minutes`. This is an explicitly approximate ranking-continuity
-policy, not proof that the missing rows were fetched. The rows remain unresolved and retryable,
-are never persisted, and are replaced by delayed authoritative candles. Cache-only candidates
-remain strict across unresolved internal gaps. Existing known-gap and refresh diagnostics expose
-the underlying repair state. A compact per-symbol/metric transition diagnostic additionally marks
-when ranking-input calculation consumes bounded continuity and later resumes from authoritative
-candles; it does not retain per-span contexts or consecutive-use counters.
+Forager ranking quote-volume and log-range inputs (for both remote-enabled and cache-only
+candidates) tolerate later-bounded unverified internal gaps when every individual gap is within
+`live.candles.max_active_candle_tail_gap_minutes` and total unverified internal missing minutes stay
+within 5% of the required span window (minimum 1 minute when span >= 3). Rather than injecting
+synthetic zeros, `volume`, `qv`, `log_range`, and `forager_log_range` EMAs skip unverified internal
+gap rows (verified `no_trades` gaps retain authoritative zero values). This is an explicitly
+approximate ranking-continuity policy, not proof that the missing rows were fetched. The rows remain
+unresolved and retryable, are never persisted, and are replaced by delayed authoritative candles.
+Existing known-gap and refresh diagnostics expose the underlying repair state. A compact
+per-symbol/metric transition diagnostic additionally marks when ranking-input calculation consumes
+bounded continuity and later resumes from authoritative candles; it does not retain per-span
+contexts or consecutive-use counters.
 
 Protective panic and reduce-only actions may proceed when their own account-critical and
 symbol-scoped requirements are fresh, even if unrelated strategy surfaces are unavailable.
@@ -229,10 +232,10 @@ Malformed configuration and producer output remain fatal at their owning boundar
 
 Flat-symbol forager candidates may remain rankable within
 `live.candles.max_forager_candle_staleness_minutes`. Close EMA readiness may use bounded flat-close
-projection. Quote-volume and log-range ranking inputs for current, remote-enabled candidates may
-use flat zero-volume continuity for later-bounded internal gaps within
-`live.candles.max_active_candle_tail_gap_minutes`.
-Cache-only ranking inputs instead carry forward their latest known EMA with age/source metadata;
+projection. Quote-volume and log-range ranking inputs (both remote-enabled and cache-only) skip
+later-bounded unverified internal gaps within `live.candles.max_active_candle_tail_gap_minutes` and
+the 5% total missing-minute window cap rather than injecting synthetic zeros.
+Cache-only ranking inputs carry forward their latest known EMA with age/source metadata;
 they do not receive invented zero tails.
 When the forager setting is unset, its budget-derived acceptable age must not be shorter than
 `live.candles.max_active_candle_tail_gap_minutes`; the refresh budget must not silently reduce the active
