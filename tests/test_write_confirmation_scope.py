@@ -121,6 +121,21 @@ def test_create_confirmation_scope(order, result, expected):
             id="remaining-only-fill",
         ),
         pytest.param(_limit(), {"id": "1", "status": "rejected"}, FULL, id="rejected-with-id"),
+        pytest.param(
+            _limit(), [{"id": "1", "status": "canceled", "filled": 0}], OPEN_ORDERS,
+            id="singleton-list",
+        ),
+        pytest.param(
+            _limit(), [{"id": "1", "status": "canceled", "filled": 0.5}], FULL,
+            id="singleton-list-fill",
+        ),
+        pytest.param(
+            _limit(), {"id": "1", "info": {"orderStatus": "New"}}, FULL, id="raw-still-new"
+        ),
+        pytest.param(
+            _limit(), {"id": "1", "amount": 1.0, "remaining": 1.5}, FULL,
+            id="remaining-above-amount",
+        ),
         pytest.param(_limit(), {"id": "1", "status": "open"}, FULL, id="still-open"),
         pytest.param(
             _limit(), {"id": "1", "info": {"status": "failed"}}, FULL, id="raw-failure"
@@ -169,6 +184,7 @@ def test_loss_spending_close_and_errors_request_fills(action):
     [
         ("create", _limit(), {"id": "ack"}, OPEN_ORDERS),
         ("cancel", _limit(), {"id": "entry"}, OPEN_ORDERS),
+        ("cancel", _limit(), [{"id": "entry", "status": "canceled", "filled": 0}], OPEN_ORDERS),
         ("create", _limit(type="market"), {"id": "ack"}, FULL),
         ("cancel", _limit(), {"id": "entry", "status": "closed"}, FULL),
         ("create", _limit(), NetworkError("offline"), FULL),
@@ -208,17 +224,24 @@ async def test_connector_write_uses_fast_cadence_for_routine_writes(
 THREE_SURFACE_REFRESH = {"balance", "positions", "open_orders"}
 
 
-def _refreshed(bot, *, rows=(), recorded=None):
+async def _write(bot, action, order, response):
+    """Submit through the guarded connector so narrow writes register proofs."""
+
+    @hsl_live.connector_write(action)
+    async def write(_bot, _order):
+        return response
+
+    return await write(bot, order)
+
+
+def _refreshed(bot, *, rows=(), new_snapshot=True):
     """Run the production finalizer after the owner's three-surface read."""
-    bot.ledger.begin_epoch()
-    if recorded is not None:
-        bot.recent_order_executions = [
-            {**recorded, "execution_timestamp": executor._utc_ms()}
-        ]
-    rows = [dict(row) for row in rows]
+    if new_snapshot:
+        bot.ledger.begin_epoch()
+        bot.ledger.stamp("open_orders", now_ms=executor._utc_ms())
     bot.open_orders = {}
     for row in rows:
-        bot.open_orders.setdefault(row["symbol"], []).append(row)
+        bot.open_orders.setdefault(row["symbol"], []).append(dict(row))
     bot._authoritative_pending_confirmations.clear()
     # Positions are stamped unchanged, so only the write proof can escalate.
     Passivbot._finalize_authoritative_refresh_consistency(bot, THREE_SURFACE_REFRESH)
@@ -226,71 +249,119 @@ def _refreshed(bot, *, rows=(), recorded=None):
 
 
 # A sparse acknowledgment only carries the venue order id.
-_SPARSE_ACK = {**_limit("gtc"), "id": "9", "custom_id": "pb-gtc"}
+_SPARSE_ACK = {**_limit("gtc"), "custom_id": "pb-gtc"}
+_SPARSE_ACK.pop("id")
+_ROW = {**_SPARSE_ACK, "id": "9"}
 
 
+@pytest.fixture
+def connector(monkeypatch):
+    monkeypatch.setattr(executor, "record_cancel_connector_admission", lambda *_: None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "time_in_force, row, expected",
     [
         pytest.param("good_till_cancelled", None, FULL, id="missing-filled-create"),
         pytest.param(
             "good_till_cancelled",
-            {**_SPARSE_ACK, "amount": 1.0, "filled": 0.4, "remaining": 0.6},
+            {**_ROW, "amount": 1.0, "filled": 0.4, "remaining": 0.6},
             FULL, id="same-id-partial-row",
         ),
         pytest.param(
             "good_till_cancelled",
-            {**_SPARSE_ACK, "amount": 1.0, "remaining": 0.6},
+            {**_ROW, "amount": 1.0, "remaining": 0.6},
             FULL, id="same-id-remaining-only-row",
         ),
         pytest.param(
+            "post_only",
+            {**_ROW, "amount": 1.0, "remaining": 1.5},
+            FULL, id="remaining-above-amount",
+        ),
+        pytest.param(
             "good_till_cancelled",
-            {**_SPARSE_ACK, "amount": 1.0, "filled": 0.0, "remaining": 1.0},
+            {**_ROW, "amount": 1.0, "filled": 0.0, "remaining": 1.0},
             set(), id="same-id-zero-fill-row",
         ),
         pytest.param(
-            "good_till_cancelled", {**_SPARSE_ACK}, FULL, id="gtc-row-without-fill-fields",
+            "good_till_cancelled",
+            {**_ROW, "amount": 1.0, "remaining": 1.0},
+            set(), id="same-id-full-remaining-row",
         ),
-        pytest.param("post_only", {**_SPARSE_ACK}, set(), id="post-only-row-without-fill-fields"),
+        pytest.param("good_till_cancelled", _ROW, FULL, id="gtc-row-without-fill-fields"),
+        pytest.param("post_only", _ROW, set(), id="post-only-row-without-fill-fields"),
         pytest.param(
-            "post_only",
-            {**_SPARSE_ACK, "amount": 1.0, "filled": 0.4},
-            FULL, id="post-only-partial-row",
+            "post_only", {**_ROW, "amount": 1.0, "filled": 0.4}, FULL,
+            id="post-only-partial-row",
         ),
         pytest.param(
             "good_till_cancelled",
-            {**_SPARSE_ACK, "id": "other", "custom_id": "pb-other", "filled": 0.0},
+            {**_ROW, "id": "other", "custom_id": "pb-other", "filled": 0.0},
             FULL, id="different-identity",
         ),
     ],
 )
-def test_refresh_proves_zero_fill_by_exact_identity(time_in_force, row, expected):
+async def test_refresh_proves_zero_fill_by_exact_identity(
+    connector, time_in_force, row, expected
+):
     bot = _WriteBot(time_in_force=time_in_force)
+    await _write(bot, "create", _SPARSE_ACK, {"id": "9"})
     # The narrow cohort applies at write time for GTC and post-only limits.
-    assert executor.write_confirmation_surfaces(
-        bot, _SPARSE_ACK, "create", result={"id": "9"}
-    ) == OPEN_ORDERS
-    assert _refreshed(bot, rows=[] if row is None else [row], recorded=_SPARSE_ACK) == expected
-    # One escalation per write; its full refresh supplies the fill proof.
-    assert _refreshed(bot, rows=[] if row is None else [row]) == set()
+    assert set(bot._authoritative_pending_confirmations) == OPEN_ORDERS
+    rows = [] if row is None else [row]
+    assert _refreshed(bot, rows=rows) == expected
+    # The snapshot discharged the proof; its full refresh supplies the fills.
+    assert _refreshed(bot, rows=rows) == set()
+
+
+@pytest.mark.asyncio
+async def test_proof_waits_for_a_snapshot_taken_after_the_write(connector, monkeypatch):
+    bot = _WriteBot()
+    bot.ledger.begin_epoch()
+    bot.ledger.stamp("open_orders", now_ms=executor._utc_ms())
+    await _write(bot, "create", _SPARSE_ACK, {"id": "9"})
+    partial = {**_ROW, "amount": 1.0, "filled": 0.4}
+    # A snapshot from before the write cannot inspect or drop the proof.
+    assert _refreshed(bot, rows=[partial], new_snapshot=False) == set()
+    # The first post-write read arrives after more than 15 seconds.
+    from live import reconciler
+
+    later = executor._utc_ms() + 16_000
+    monkeypatch.setattr(reconciler, "_utc_ms", lambda: later)
+    assert _refreshed(bot, rows=[partial]) == FULL
+
+
+@pytest.mark.asyncio
+async def test_same_shape_prior_cancel_cannot_discharge_replacement_proof(connector):
+    bot = _WriteBot()
+    old = {**_SPARSE_ACK, "id": "old", "custom_id": "pb-old"}
+    await _write(bot, "cancel", old, {"id": "old"})
+    await _write(bot, "create", _SPARSE_ACK, {"id": "9"})
+    assert set(bot._authoritative_pending_confirmations) == OPEN_ORDERS
+    # The old order is gone; the replacement's exact-id row shows a fill.
+    assert _refreshed(bot, rows=[{**_ROW, "amount": 1.0, "filled": 0.4}]) == FULL
+
+
+@pytest.mark.asyncio
+async def test_cancel_proof_uses_identity_not_shape(connector):
+    bot = _WriteBot()
+    old = {**_SPARSE_ACK, "id": "old", "custom_id": "pb-old"}
+    await _write(bot, "cancel", old, {"id": "old"})
+    # The still-live original now reports a reduced quantity.
+    assert _refreshed(bot, rows=[{**old, "qty": 0.5}]) == FULL
+
+    bot = _WriteBot()
+    await _write(bot, "cancel", old, {"id": "old"})
+    assert _refreshed(bot, rows=[]) == set()
 
 
 def test_kucoin_creates_are_never_proven_post_only():
     from exchanges.kucoin import KucoinBot
 
     bot = _WriteBot(time_in_force="post_only")
-    bot._create_order_is_post_only = lambda order: KucoinBot._create_order_is_post_only(bot, order)
-    assert _refreshed(bot, rows=[_SPARSE_ACK], recorded=_SPARSE_ACK) == FULL
-
-
-def test_unreflected_cancel_escalates_on_three_surface_refresh():
-    bot = _WriteBot()
-    cancelled = _limit("cancelled")
-    bot.recent_order_cancellations = [
-        {**cancelled, "execution_timestamp": executor._utc_ms()}
-    ]
-    assert _refreshed(bot, rows=[cancelled]) == FULL
-    assert _refreshed(bot, rows=[]) == set()
+    assert KucoinBot._create_order_is_post_only(bot, _SPARSE_ACK) is False
+    assert Passivbot._create_order_is_post_only(bot, _SPARSE_ACK) is True
 
 
 @pytest.mark.parametrize(

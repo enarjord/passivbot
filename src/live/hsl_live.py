@@ -27,7 +27,7 @@ from ccxt.base.errors import (
 )
 
 from live import hsl_runtime as runtime
-from live import position_fill_sync, realized_close_admission
+from live import position_fill_sync, realized_close_admission, reconciler
 from live.console_health import observe_ordinary_acceptance, observe_ordinary_outer_cycle
 from live.diagnostic_safety import log_process_recovery
 from live.events import run_diagnostic_step
@@ -275,6 +275,11 @@ def connector_write(action):
                                     # A protective ack can omit a fill that raced it.
                                     # Protection itself reads only account surfaces.
                                     surfaces = set(ACCOUNT_SURFACES)
+                                if surfaces == executor.OPEN_ORDER_CONFIRMATION_SURFACES:
+                                    # A later open-order snapshot must prove no fill.
+                                    reconciler.record_write_fill_proof(
+                                        bot, order, action, result
+                                    )
                                 scope = _priority_confirmations.get()
                                 if rejected and scope and scope[0] is bot and id(order) in scope[1]:
                                     scope[2].update(surfaces)

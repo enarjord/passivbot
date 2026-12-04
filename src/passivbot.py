@@ -7197,9 +7197,9 @@ class Passivbot:
             self, order, max_age_ms=max_age_ms
         )
 
-    def _local_writes_lack_fill_proof(self, max_age_ms=15_000) -> bool:
-        """Return True once for recent local writes the open-order view does not prove."""
-        return reconciler.local_writes_lack_fill_proof(self, max_age_ms=max_age_ms)
+    def _local_writes_lack_fill_proof(self) -> bool:
+        """Return True when this open-order snapshot leaves a local write unproven."""
+        return reconciler.local_writes_lack_fill_proof(self)
 
     def _create_order_is_post_only(self, order) -> bool:
         """Return whether the connector submits this create as a post-only limit.
@@ -10048,7 +10048,8 @@ class Passivbot:
             return True
         if not (math.isfinite(remaining) and math.isfinite(amount)):
             return True
-        return remaining < amount
+        # Below amount reports a fill; above it is an inconsistent pair.
+        return not math.isclose(remaining, amount, rel_tol=1e-9, abs_tol=1e-12)
 
     def _ambiguous_cancel_success_result(self, order: dict) -> dict:
         result = {

@@ -156,6 +156,10 @@ WRITE_ACCOUNT_SURFACES = frozenset({"balance", "positions", "open_orders"})
 _FAILED_WRITE_STATUSES = frozenset({"rejected", "failed", "fail", "error"})
 # A create in any of these states is not a resting order.
 _NOT_RESTING_CREATE_STATUSES = frozenset({"canceled", "cancelled", "expired"})
+# A cancel reply in any of these unified or raw states left the order live.
+_LIVE_ORDER_STATUSES = frozenset(
+    {"open", "new", "live", "active", "pending", "pending_new", "untriggered"}
+)
 
 
 def _write_result_statuses(result) -> set[str]:
@@ -178,8 +182,7 @@ def _write_result_contradicts_action(result, action: str) -> bool:
         return True
     if action == "create":
         return bool(statuses & _NOT_RESTING_CREATE_STATUSES)
-    unified = str(result.get("status") or "").strip().lower()
-    return unified == "open"
+    return bool(statuses & _LIVE_ORDER_STATUSES)
 
 
 def write_fill_may_spend_loss_headroom(bot, order: dict, *, resting: bool) -> bool:
@@ -205,12 +208,17 @@ def write_confirmation_surfaces(
     evidence, failed or contradictory replies, uncertainty, market, panic and
     risk-critical execution and loss-spending closes require fills directly.
     """
+    if isinstance(result, list) and len(result) == 1:
+        # Connectors may return the supported singleton-list reply shape.
+        result = result[0]
     if error is None and isinstance(
         result, (DeferredOrderCreation, DeferredOrderCancellation)
     ):
         # Nothing was written; reread the account without claiming fill evidence.
         return set(WRITE_ACCOUNT_SURFACES)
     if error is not None:
+        return set(ACCOUNT_SURFACES)
+    if not isinstance(result, dict):
         return set(ACCOUNT_SURFACES)
     if action == "create":
         clean = (

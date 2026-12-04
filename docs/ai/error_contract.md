@@ -82,8 +82,8 @@ when every priority close was withheld before submission or explicitly rejected.
 or uncertain submission retains the confirmation barrier.
 
 An acknowledged limit create or a clean cancel with no fill evidence requires fresh open orders,
-not fresh fills. A reported filled quantity is authoritative; without one, remaining below amount
-is fill evidence. These outcomes require balance, positions, open orders and fills:
+not fresh fills. A reported filled quantity is authoritative; without one, remaining different
+from amount is fill evidence. These outcomes require balance, positions, open orders and fills:
 - unacknowledged, raised or fill-bearing outcomes
 - replies that carry an ID but report a failed, filled or contradictory state
 - market, panic and risk-critical creates
@@ -92,14 +92,15 @@ is fill evidence. These outcomes require balance, positions, open orders and fil
 
 The protective account read and panic admission do not wait for that fill confirmation.
 
-Every later open-order refresh, including the owner's three-surface read, must prove each recent
-local write by exact order identity:
+Each such write records a proof obligation. The first open-order snapshot taken after the write,
+including the owner's three-surface read, must discharge it by exact order identity, however long
+that snapshot takes:
 - A cancelled order must be absent.
 - A created order's row must report zero fill.
 - A row without fill fields counts only for a create the connector submitted post-only.
 
-Each unproven write requests full confirmation once, as do positions that changed without a fill
-refresh. A WebSocket order update counts as a self-echo only without fill evidence; any other
+A shape-matched order or a different write cannot discharge it. An unproven write requests full
+confirmation, as do positions that changed without a fill refresh. A WebSocket order update counts as a self-echo only without fill evidence; any other
 order or account update requires full confirmation. While only an open-order confirmation is
 unmet, the live owner waits at most one second before its next protective read.
 
