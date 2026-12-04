@@ -2743,6 +2743,64 @@ async def test_forager_reuses_only_complete_cache_only_log_range_batch(
 
 
 @pytest.mark.asyncio
+async def test_cached_forager_fallback_on_missing_batch_key_records_gap_consumption(
+    monkeypatch,
+):
+    try:
+        import passivbot as pb_mod
+    except ImportError:
+        pytest.skip("passivbot module not importable in test environment")
+
+    symbol = "AAVE/USDT:USDT"
+    fixed_now = 1_725_590_400_000
+    last_cached = fixed_now - 2 * ONE_MIN_MS
+    monkeypatch.setattr(pb_mod, "utc_ms", lambda: fixed_now)
+    bot = _BundleReproBot(
+        symbol,
+        close_mode="value",
+        projected_close_ema={10.0: 100.0, (10.0 * 20.0) ** 0.5: 100.0, 20.0: 100.0},
+        cached_log_range_ema={20.0: 0.003},
+    )
+    bot.PB_modes = {"long": {symbol: "manual"}, "short": {symbol: "manual"}}
+    bot.active_symbols = []
+    bot.cm.get_last_refresh_ms = lambda _symbol: fixed_now
+    bot.cm.get_last_final_ts = lambda _symbol, timeframe=None: last_cached
+    bot.cm._now_ms = lambda: fixed_now
+    bot._candle_staleness_ms = lambda _symbol, now_ms=None: 0
+    _enable_forager_required_ranking(bot)
+
+    original_bot_value = bot.bot_value
+
+    def bot_value(pside, key):
+        if key == "forager_log_range_ema_span_minutes" and pside == "short":
+            return 20.0
+        return original_bot_value(pside, key)
+
+    bot.bot_value = bot_value
+
+    # Primary batch omits span 20.0 (raising KeyError in fetch_map), triggering cached fallback.
+    async def read_batch(_cm, _symbol, spans_by_metric, **_policy):
+        metric, spans = next(iter(spans_by_metric.items()))
+        if metric in ("log_range", "forager_log_range"):
+            return {metric: {span: 0.001 for span in spans if span != 20.0}}
+        value = 250000.0 if metric == "qv" else 100.0
+        return {metric: {span: value for span in spans}}
+
+    gap_calls = []
+
+    def track_gap(_symbol, spans, *, timeframe="1m", end_ts=None):
+        gap_calls.append((tuple(sorted(spans)), timeframe, end_ts))
+        return end_ts == last_cached and 20.0 in spans
+
+    monkeypatch.setattr(type(bot.cm), "get_latest_ema_metric_spans", read_batch, raising=False)
+    bot.cm.ema_spans_use_provisional_internal_gap = track_gap
+
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, [symbol], bot.PB_modes)
+    assert ((20.0,), "1m", last_cached) in gap_calls
+    assert (symbol, "log_range") in bot._orchestrator_forager_provisional_gap_inputs_active
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("h1_mode", ["timeout", "nan"])
 async def test_required_h1_log_range_ema_is_scoped_when_missing(h1_mode):
     try:

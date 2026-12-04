@@ -14765,7 +14765,9 @@ class Passivbot:
                     if end_ts is not None
                     else getter(symbol, primary_spans, timeframe="1m")
                 )
-            except TypeError:
+            except TypeError as exc:
+                if "end_ts" not in str(exc):
+                    raise
                 used = getter(symbol, primary_spans, timeframe="1m")
             if used:
                 forager_gap_inputs_consumed.add(key)
@@ -15384,6 +15386,7 @@ class Passivbot:
                             )
                         if fallback is not None:
                             out[span] = fallback
+                            cached_fallback_spans.add(span)
                             continue
                     record_optional_ema_drop(
                         ema_type, symbol, span, "exception", ema_error_type(e)

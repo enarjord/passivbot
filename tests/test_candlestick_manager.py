@@ -6989,6 +6989,34 @@ def test_normalize_ccxt_ohlcv_repairs_benign_envelope_and_emits_event(tmp_path):
     assert ev_kwargs["data"]["max_rel_diff"] == pytest.approx((94.18 - 94.17) / 94.18)
 
 
+def test_ohlc_repair_telemetry_isolates_rest_and_ws_sources(tmp_path, monkeypatch):
+    cm = CandlestickManager(
+        exchange=None,
+        exchange_name="bitunix",
+        cache_dir=str(tmp_path / "caches"),
+    )
+    now = 100.0
+    monkeypatch.setattr("candlestick_manager.time.monotonic", lambda: now)
+    observed = []
+    cm.set_ohlc_repair_observer(observed.append)
+
+    # First WS repair flushes immediately (count=1), then 4 more WS repairs accumulate.
+    cm._log_ohlc_envelope_repaired(1, 0.001, symbol="BTC/USDT:USDT", source="ws")
+    cm._log_ohlc_envelope_repaired(4, 0.002, symbol="ETH/USDT:USDT", source="ws")
+    # Interleaved REST repair must emit only its own count=1 with source="rest".
+    cm._log_ohlc_envelope_repaired(1, 0.003, symbol="SOL/USDT:USDT", source="rest")
+    assert len(observed) == 2
+    assert observed[0]["source"] == "ws" and observed[0]["count"] == 1
+    assert observed[1]["source"] == "rest" and observed[1]["count"] == 1
+    assert observed[1]["sample_symbols"] == ["SOL/USDT:USDT"]
+
+    # After interval elapses, next WS repair flushes the accumulated 4 + 1 = 5 WS repairs.
+    now = 450.0
+    cm._log_ohlc_envelope_repaired(1, 0.004, symbol="ADA/USDT:USDT", source="ws")
+    assert len(observed) == 3
+    assert observed[2]["source"] == "ws" and observed[2]["count"] == 5
+
+
 @pytest.mark.asyncio
 async def test_ema_1m_enforces_five_percent_unverified_missing_cap(
     monkeypatch, tmp_path

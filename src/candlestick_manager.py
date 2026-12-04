@@ -1433,10 +1433,7 @@ class CandlestickManager:
         # Track which timestamps were synthesized (per symbol) for EMA recomputation detection
         # When real data arrives for a previously synthetic timestamp, EMAs should be recomputed
         self._synthetic_timestamps: Dict[str, set[int]] = {}  # symbol -> set of synthetic ts (ms)
-        self._ohlc_repair_count: int = 0
-        self._ohlc_repair_max_rel_diff: float = 0.0
-        self._ohlc_repair_samples: set[str] = set()
-        self._last_ohlc_repair_log_monotonic: Optional[float] = None
+        self._ohlc_repair_state: Dict[str, Dict[str, Any]] = {}
         self._ohlc_repair_observer: Optional[Callable[[Dict[str, Any]], None]] = None
         # Timeout parameters for cross-process fetch locks
         self._lock_timeout_seconds = float(_LOCK_TIMEOUT_SECONDS)
@@ -6306,23 +6303,33 @@ class CandlestickManager:
     ) -> None:
         if count <= 0:
             return
-        self._ohlc_repair_count += int(count)
-        if max_rel_diff > self._ohlc_repair_max_rel_diff:
-            self._ohlc_repair_max_rel_diff = float(max_rel_diff)
-        if symbol and len(self._ohlc_repair_samples) < 3:
-            self._ohlc_repair_samples.add(str(symbol))
+        src = str(source or "rest")
+        bucket = self._ohlc_repair_state.setdefault(
+            src,
+            {
+                "count": 0,
+                "max_rel_diff": 0.0,
+                "samples": set(),
+                "last_log": None,
+            },
+        )
+        bucket["count"] += int(count)
+        if max_rel_diff > bucket["max_rel_diff"]:
+            bucket["max_rel_diff"] = float(max_rel_diff)
+        if symbol and len(bucket["samples"]) < 3:
+            bucket["samples"].add(str(symbol))
         now = time.monotonic()
-        last = self._last_ohlc_repair_log_monotonic
+        last = bucket["last_log"]
         if (
             last is not None
             and now - last < _OHLC_ENVELOPE_REPAIR_LOG_INTERVAL_SECONDS
         ):
             return
-        samples = sorted(self._ohlc_repair_samples)
+        samples = sorted(bucket["samples"])
         payload = {
-            "source": str(source or "rest"),
-            "count": int(self._ohlc_repair_count),
-            "max_rel_diff": float(self._ohlc_repair_max_rel_diff),
+            "source": src,
+            "count": int(bucket["count"]),
+            "max_rel_diff": float(bucket["max_rel_diff"]),
             "sample_symbols": samples,
         }
         observer = self._ohlc_repair_observer
@@ -6339,10 +6346,10 @@ class CandlestickManager:
                 payload["max_rel_diff"] * 100.0,
                 ",".join(samples) or "-",
             )
-        self._ohlc_repair_count = 0
-        self._ohlc_repair_max_rel_diff = 0.0
-        self._ohlc_repair_samples.clear()
-        self._last_ohlc_repair_log_monotonic = now
+        bucket["count"] = 0
+        bucket["max_rel_diff"] = 0.0
+        bucket["samples"].clear()
+        bucket["last_log"] = now
 
     def _normalize_ccxt_ohlcv(
         self,
