@@ -344,7 +344,10 @@ async def test_rms_uses_only_contiguous_verified_no_trade_minutes(tmp_path, gap_
         ],
         dtype=CANDLE_DTYPE,
     )
-    with CandlestickManager(exchange_name="fixture", cache_dir=str(tmp_path)) as manager:
+    with CandlestickManager(
+        exchange_name="fixture", cache_dir=str(tmp_path),
+        provisional_internal_gap_tolerance_minutes=0,
+    ) as manager:
         manager._now_ms_callback = lambda: end + ONE_MIN_MS
         manager._persist_batch(symbol, data, timeframe="1m")
         gap_start = base + missing_start * ONE_MIN_MS
@@ -369,6 +372,159 @@ async def test_rms_uses_only_contiguous_verified_no_trade_minutes(tmp_path, gap_
             assert len(raw) == len(data)
         else:
             assert scores == {"forager": {}, "current": {}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "holes, accepted",
+    [
+        ((75,), True),
+        ((72, 73, 76, 77), True),  # At both the per-gap and window limits.
+        ((75, 76, 77), False),  # Within the count limit, beyond the per-gap limit.
+        ((70, 72, 74, 76, 78), False),  # Each gap is small, their sum exceeds 5%.
+    ],
+)
+async def test_rms_uses_shared_internal_gap_limits(tmp_path, holes, accepted):
+    import passivbot_rust as pbr
+
+    symbol = "APT/USDT:USDT"
+    span = 4.0
+    count = CandlestickManager.rms_history_candle_count(span)
+    base = 1_800_000_000_000
+    end = base + (count - 1) * ONE_MIN_MS
+    prices = [100.0 + i for i in range(count)]
+    data = np.array(
+        [
+            (base + i * ONE_MIN_MS, price, price, price, price, 1.0)
+            for i, price in enumerate(prices)
+            if i not in holes
+        ],
+        dtype=CANDLE_DTYPE,
+    )
+    with CandlestickManager(
+        exchange_name="fixture", cache_dir=str(tmp_path),
+        provisional_internal_gap_tolerance_minutes=2,
+    ) as manager:
+        manager._now_ms_callback = lambda: end + ONE_MIN_MS
+        manager._persist_batch(symbol, data, timeframe="1m")
+        # Cover both recorded gaps and unrecorded physical gaps.
+        first_missing = base + holes[0] * ONE_MIN_MS
+        manager._add_known_gap(symbol, first_missing, first_missing, reason="fetch_failed")
+        options = dict(end_ts=end, forager_max_age_ms=20 * ONE_MIN_MS, allow_remote_fetch=False)
+        requests = {"current": {span}, "forager": {span}}
+        scores = await manager.get_rms_emas(symbol, requests, **options)
+        if accepted:
+            for i in holes:
+                prices[i] = prices[i - 1]
+            expected = (pbr.calc_signed_rms_directionality(prices, span), end)
+            assert np.isfinite(expected[0])
+            assert scores == {"current": {span: expected}, "forager": {span: expected}}
+            raw = await manager.get_candles(
+                symbol, start_ts=base, end_ts=end, allow_remote_fetch=False, standardize=False,
+            )
+            np.testing.assert_array_equal(raw, data)
+        else:
+            assert scores == {"current": {}, "forager": {}}
+
+
+@pytest.mark.asyncio
+async def test_rms_bridged_window_preserves_tail_age_limits(tmp_path):
+    symbol = "APT/USDT:USDT"
+    base = 1_800_000_000_000
+    last_real = base + 20 * ONE_MIN_MS
+    end = last_real + 2 * ONE_MIN_MS
+    rows = np.array(
+        [(base + i * ONE_MIN_MS, 100 + i, 100 + i, 100 + i, 100 + i, 1.0)
+         for i in range(21) if i != 18],
+        dtype=CANDLE_DTYPE,
+    )
+    with CandlestickManager(exchange_name="fixture", cache_dir=str(tmp_path)) as manager:
+        manager._now_ms_callback = lambda: end + ONE_MIN_MS
+        manager._persist_batch(symbol, rows, timeframe="1m")
+        requests = {"current": {1.0}, "forager": {1.0}}
+        assert await manager.get_rms_emas(
+            symbol, requests, end_ts=end, forager_max_age_ms=ONE_MIN_MS, allow_remote_fetch=False,
+        ) == {"current": {}, "forager": {}}
+        scores = await manager.get_rms_emas(
+            symbol, requests, end_ts=end, forager_max_age_ms=2 * ONE_MIN_MS, allow_remote_fetch=False,
+        )
+        assert scores["current"] == {}
+        assert scores["forager"][1.0][1] == last_real
+
+
+@pytest.mark.asyncio
+async def test_rms_provisional_memos_replay_after_shared_disk_repair(tmp_path):
+    import passivbot_rust as pbr
+    from live.event_bus import EventTypes, ListEventSink, LiveEventPipeline
+    from live.rms_directionality import read_required
+
+    symbol = "APT/USDT:USDT"
+    span = 4.0
+    base = 1_800_000_000_000
+    count = CandlestickManager.rms_history_candle_count(span)
+    end = base + (count - 1) * ONE_MIN_MS
+    missing = count - 2
+    prices = [100.0 + i for i in range(count)]
+    prices[missing] *= 0.9
+    rows = np.array(
+        [(base + i * ONE_MIN_MS, price, price, price, price, 1.0)
+         for i, price in enumerate(prices)],
+        dtype=CANDLE_DTYPE,
+    )
+    clock = lambda: end + ONE_MIN_MS
+    requests = {"current": {span}, "forager": {span}}
+    options = dict(end_ts=end, forager_max_age_ms=0, allow_remote_fetch=False)
+    with CandlestickManager(exchange_name="fixture", cache_dir=str(tmp_path)) as manager:
+        manager._now_ms_callback = clock
+        manager._persist_batch(symbol, np.delete(rows, missing), timeframe="1m")
+        initial = await manager.get_rms_emas(symbol, requests, **options)
+        ts = int(rows[missing]["ts"])
+        assert manager.plan_rms_history_repair(symbol, span, now_ms=clock()) == (ts, ts)
+        event_sink = ListEventSink()
+        pipeline = LiveEventPipeline(structured_sinks=[event_sink])
+        bot = SimpleNamespace(
+            cm=manager,
+            get_exchange_time=clock,
+            is_pside_enabled=lambda side: side == "long",
+            is_forager_mode=lambda side: True,
+            is_approved=lambda side, symbol: True,
+            bot_value=lambda side, key: {"rms_directionality": 1.0}
+                if key == "forager_score_weights" else span,
+            bp=lambda side, key, symbol: {
+                "entry_cooldown_weights_minutes": {
+                    "exposure_ratio": 0.0, "adverse_directionality": 1.0,
+                },
+                "risk_entry_cooldown_minutes": 0.0,
+                "entry_cooldown_min_duration_minutes": 0.0,
+                "entry_cooldown_max_duration_minutes": 60.0,
+            }[key],
+            _live_event_pipeline=pipeline,
+        )
+        try:
+            for _ in range(2):
+                current, ranking, unavailable = await read_required(bot, [symbol], {symbol})
+                assert current == ranking == {symbol: {span: initial["current"][span][0]}}
+                assert not unavailable
+            assert pipeline.flush()
+        finally:
+            pipeline.close()
+        (telemetry,) = event_sink.events
+        assert telemetry.event_type == EventTypes.EMA_RMS_PROVISIONAL_GAPS_USED
+        assert telemetry.data == {
+            "current_windows": 1, "forager_windows": 1, "max_unverified_minutes": 1,
+            "source": "previous_completed_close",
+        }
+        with CandlestickManager(exchange_name="fixture", cache_dir=str(tmp_path)) as writer:
+            writer._now_ms_callback = clock
+            writer._persist_batch(symbol, rows[missing:missing + 1], timeframe="1m")
+
+        updated = await manager.get_rms_emas(symbol, requests, **options)
+        expected = (pbr.calc_signed_rms_directionality(rows["c"].tolist(), span), end)
+        assert updated == {"current": {span: expected}, "forager": {span: expected}}
+        assert initial["current"][span][0] != expected[0]
+        assert initial["forager"][span][0] != expected[0]
+        assert manager.rms_unverified_gap_minutes(symbol, "forager", span) == 0
+        assert manager.plan_rms_history_repair(symbol, span, now_ms=clock()) is None
 
 
 @pytest.mark.asyncio

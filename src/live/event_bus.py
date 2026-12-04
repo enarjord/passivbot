@@ -188,6 +188,7 @@ class EventTypes:
     EMA_FALLBACK_USED = "ema.fallback_used"
     EMA_UNAVAILABLE = "ema.unavailable"
     EMA_RMS_READ_FAILED = "ema.rms_read_failed"
+    EMA_RMS_PROVISIONAL_GAPS_USED = "ema.rms_provisional_gaps_used"
     CANDLE_COVERAGE_CHECKED = "candle.coverage_checked"
     CANDLE_OHLC_ENVELOPE_REPAIRED = "candle.ohlc_envelope_repaired"
     CANDLE_TAIL_PROJECTED = "candle.tail_projected"
@@ -555,6 +556,7 @@ PHASE1_EVENT_TYPES = {
     EventTypes.EMA_FALLBACK_USED,
     EventTypes.EMA_UNAVAILABLE,
     EventTypes.EMA_RMS_READ_FAILED,
+    EventTypes.EMA_RMS_PROVISIONAL_GAPS_USED,
     EventTypes.CANDLE_COVERAGE_CHECKED,
     EventTypes.CANDLE_OHLC_ENVELOPE_REPAIRED,
     EventTypes.CANDLE_TAIL_PROJECTED,
@@ -1386,6 +1388,7 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
         console=True, text=True, throttle_interval_ms=15 * 60 * 1000
     ),
     EventTypes.EMA_RMS_READ_FAILED: EventRoute(console=True, text=True),
+    EventTypes.EMA_RMS_PROVISIONAL_GAPS_USED: EventRoute(console=False, text=False),
     EventTypes.CANDLE_COVERAGE_CHECKED: EventRoute(console=False, text=False),
     EventTypes.CANDLE_OHLC_ENVELOPE_REPAIRED: EventRoute(console=False, text=False),
     EventTypes.CANDLE_TAIL_PROJECTED: EventRoute(console=False, text=False),

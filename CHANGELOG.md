@@ -5,6 +5,7 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Keep live RMS directionality available across bounded internal 1m candle gaps using the shared EMA gap limits and flat closes. Unresolved gaps remain eligible for repair, and ranking and cooldown enforce their existing completed-candle freshness limits.
 - Accept ordinary live quotes through the 10s market-snapshot safety limit. The 5s fetch limit remains only the proactive refresh used while acquiring quotes. Quotes still inside the safety limit are no longer rejected as unavailable, and benign pre-plan input deferrals no longer clear order-replacement churn history. Churn history still resets on exchange or order divergence, a planning failure, or restart.
 - Match Rust in Organillo GPU replay: symbols rotated out of the schedule run in graceful stop but still count toward the Forager active-set cap and the dynamic-WEL TWEL `reduce_overweight` target, so a newly allowed symbol can open while a disallowed one is still held.
 - Fail closed on incomplete Bybit open-order pagination instead of returning a truncated snapshot when a cursor is dropped, repeated, conflicting, or stalled, including a short page that still has another page.

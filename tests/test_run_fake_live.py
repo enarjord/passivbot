@@ -1050,9 +1050,11 @@ async def test_fake_live_gate_only_shared_memory_backfills_narrow_fill_cache_onc
 
 @pytest.mark.asyncio
 @pytest.mark.fake_live
-async def test_fake_live_forager_enters_healthy_coin_with_incomplete_rms_candidate(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("missing_offsets", [(18,), (18, 16)])
+async def test_fake_live_forager_enforces_rms_window_gap_budget(
+    tmp_path, monkeypatch, missing_offsets,
 ):
+    import numpy as np
     import passivbot_rust as pbr
     from candlestick_manager import CandlestickManager
 
@@ -1076,15 +1078,15 @@ async def test_fake_live_forager_enters_healthy_coin_with_incomplete_rms_candida
 
     get_candles = CandlestickManager.get_candles
 
-    async def get_candles_with_one_unverified_gap(self, symbol, *args, **kwargs):
+    async def get_candles_with_unverified_gaps(self, symbol, *args, **kwargs):
         rows = await get_candles(self, symbol, *args, **kwargs)
-        # Simulate a missing interior candle in the raw cache-only read.
+        # Simulate isolated missing minutes in the raw cache-only RMS read.
         # The recent tail remains complete for ordinary strategy EMAs.
         if symbol == missing and kwargs.get("standardize") is False and len(rows) >= 21:
-            return rows[rows["ts"] != rows[-18]["ts"]]
+            return np.delete(rows, [-offset for offset in missing_offsets])
         return rows
 
-    monkeypatch.setattr(CandlestickManager, "get_candles", get_candles_with_one_unverified_gap)
+    monkeypatch.setattr(CandlestickManager, "get_candles", get_candles_with_unverified_gaps)
     cfg = load_config(str(FAKE_HSL_CONFIG_PATH), verbose=False)
     long = cfg["bot"]["long"]
     long["risk"]["hsl"]["enabled"] = False
@@ -1120,17 +1122,24 @@ async def test_fake_live_forager_enters_healthy_coin_with_incomplete_rms_candida
             event["data"] for event in artifacts["live_events"]
             if event.get("event_type") == EventTypes.FORAGER_SELECTION
             and event["data"].get("source") == "rust_orchestrator"
-            and event["data"].get("excluded_candidates")
         ]
         assert selections
-        assert selections[-1]["excluded_candidates"] == [{
+        used_provisional_gaps = any(
+            event.get("event_type") == EventTypes.EMA_RMS_PROVISIONAL_GAPS_USED
+            for event in artifacts["live_events"]
+        )
+        bridged = len(missing_offsets) == 1
+        assert used_provisional_gaps == bridged
+        excluded = [] if bridged else [{
             "symbol": missing, "feature": "rms_directionality", "reason": "missing_rms",
         }]
+        assert selections[-1]["excluded_candidates"] == excluded
         assert selections[-1]["candidate_count"] == 3
-        assert selections[-1]["eligible_count"] == 2
+        assert selections[-1]["eligible_count"] == 3 - len(excluded)
         orders = json.loads((run_dir / "fake_exchange_state.json").read_text())["open_orders"]
         assert orders
-        assert all(order["symbol"] in healthy for order in orders)
+        eligible = symbols if bridged else healthy
+        assert all(order["symbol"] in eligible for order in orders)
     finally:
         _cleanup_fake_user_state(user)
 

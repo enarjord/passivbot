@@ -110,6 +110,13 @@ responses, or formatted exception-value traceback. A stack diagnostic is marked 
 DEBUG logging accepts it. Reconnect cadence, retry behavior, and connector control flow are
 independent of observability delivery.
 
+## RMS Provisional Gaps
+
+`ema.rms_provisional_gaps_used` reports accepted live RMS windows that used flat closes across
+bounded unverified internal gaps. It counts current and forager windows separately and records
+the largest unverified minute count in any accepted window. The structured event appears at
+most once every five minutes per runtime.
+
 ## EMA Preparation Timings
 
 `ema.bundle.completed` includes an optional `timings` object, without changing its DEBUG,
