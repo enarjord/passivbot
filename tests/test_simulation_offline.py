@@ -414,7 +414,8 @@ async def test_btc_candidates_try_all_local_sources(monkeypatch, use_v2, all_mis
             pass
     async def resolve(**kwargs):
         frame = await kwargs["om"].get_ohlcvs("BTC")
-        return SimpleNamespace(timestamps=ts, values=np.column_stack([frame.close]*4))
+        return SimpleNamespace(timestamps=ts, values=np.column_stack([frame.close]*4),
+                               valid=np.ones(len(ts), dtype=bool))
     monkeypatch.setattr(hp, "HLCVManager", Manager)
     monkeypatch.setattr(hp, "_resolve_v2_store_range", resolve)
     with simulation_data_policy(OFFLINE):
@@ -489,7 +490,8 @@ async def test_multi_venue_btc_prefers_configured_local_sources(
         frame = await kwargs["om"].get_ohlcvs("BTC")
         if frame.empty:
             return None
-        return SimpleNamespace(timestamps=ts, values=np.column_stack([frame.close] * 4))
+        return SimpleNamespace(timestamps=ts, values=np.column_stack([frame.close] * 4),
+                               valid=np.ones(len(ts), dtype=bool))
 
     monkeypatch.setattr(hp, "HLCVManager", Manager)
     monkeypatch.setattr(hp, "_resolve_v2_store_range", resolve)
@@ -709,7 +711,8 @@ async def test_combined_btc_rejects_partial_history(
     async def resolve(**kwargs):
         frame = await kwargs["om"].get_ohlcvs("BTC")
         return SimpleNamespace(timestamps=frame.timestamp.to_numpy(),
-                               values=np.column_stack([frame.close] * 4))
+                               values=np.column_stack([frame.close] * 4),
+                               valid=np.ones(len(frame), dtype=bool))
 
     monkeypatch.setattr(hp, "HLCVManager", Manager)
     monkeypatch.setattr(hp, "_resolve_v2_store_range", resolve)

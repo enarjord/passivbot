@@ -2590,6 +2590,7 @@ class TestValidateArray:
 
     @pytest.mark.parametrize("prices,collateral,valid", [
         ([np.nan] * 4, 0.0, True),
+        ([np.nan] * 4, -0.5, True),
         ([np.nan] * 4, 0.5, False),
         ([1.0, np.nan, 1.0, 1.0], 0.0, False),
         ([0.0] * 4, 0.0, False),

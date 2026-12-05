@@ -62,7 +62,7 @@ pub(crate) fn validate_btc_prices(prices: ArrayView1<'_, f64>, collateral: f64) 
     if !prices.is_empty() && prices.iter().all(|p| p.is_finite() && *p > 0.0) {
         return Ok(());
     }
-    if collateral == 0.0 && !prices.is_empty() && prices.iter().all(|p| p.is_nan()) {
+    if collateral <= 0.0 && !prices.is_empty() && prices.iter().all(|p| p.is_nan()) {
         return Ok(());
     }
     Err("BTC/USD prices must be finite and positive; only USD-only wallets may omit the entire benchmark (all NaN)".into())
@@ -4320,6 +4320,19 @@ mod tests {
     use crate::types::EquityHardStopLossConfig;
     use ndarray::{Array1, Array3};
     use std::fs;
+
+    #[test]
+    fn optional_btc_requires_a_wholly_absent_benchmark_and_a_usd_wallet() {
+        let missing = Array1::from_vec(vec![f64::NAN; 3]);
+        assert!(validate_btc_prices(missing.view(), 0.0).is_ok());
+        assert!(validate_btc_prices(missing.view(), -0.5).is_ok());
+        assert!(validate_btc_prices(missing.view(), 0.5).is_err());
+        assert!(validate_btc_prices(missing.view(), f64::NAN).is_err());
+        for values in [vec![1.0, f64::NAN, 2.0], vec![0.0; 3], vec![f64::INFINITY; 3], vec![]] {
+            assert!(validate_btc_prices(Array1::from_vec(values).view(), 0.0).is_err());
+        }
+        assert!(validate_btc_prices(Array1::from_vec(vec![1.0, 2.0, 3.0]).view(), 0.5).is_ok());
+    }
 
     fn tm_params_for_ema_tests(bot_params: &BotParams) -> TrailingMartingaleParams {
         TrailingMartingaleParams {

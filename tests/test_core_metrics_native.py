@@ -164,18 +164,18 @@ def test_gpu_native_policy_metadata_requires_actual_booleans(flag):
 
 
 @pytest.mark.parametrize("metrics_only", [False, True])
-def test_usd_replay_without_btc_preserves_native_economics(replay, metrics_only):
+@pytest.mark.parametrize("collateral", [0.0, -0.5])
+def test_usd_replay_without_btc_preserves_native_economics(replay, metrics_only, collateral):
     """Absent denomination leaves every USD metric, fill and clock unchanged."""
     config, candles, markets, btc, timestamps, reference = replay
     config = deepcopy(config)
-    config["backtest"]["btc_collateral_target_ratio"] = 0.0
+    config["backtest"]["btc_collateral_target_ratio"] = collateral
+    reference = execute_backtest(build_backtest_payload(
+        candles, markets, config, "binance", btc, timestamps, metrics_only=metrics_only), config)
     payload = build_backtest_payload(candles, markets, config, "binance",
                                      np.full_like(btc, np.nan), timestamps,
                                      metrics_only=metrics_only)
     fills, equity, analysis = execute_backtest(payload, config)
-    if metrics_only:
-        reference = execute_backtest(build_backtest_payload(
-            candles, markets, config, "binance", btc, timestamps, metrics_only=True), config)
     assert analysis == reference[2]
     json.dumps(analysis, allow_nan=False)
     if metrics_only:

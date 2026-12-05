@@ -483,7 +483,7 @@ def _register_exchange_data(
     hlcvs_specs[exchange] = hlcvs_spec
     btc_usd_array = np.asarray(btc_usd_prices, dtype=np.float64, order="C")
     unavailable_btc = (
-        config["backtest"].get("btc_collateral_target_ratio", 0.0) == 0.0
+        config["backtest"].get("btc_collateral_target_ratio", 0.0) <= 0.0
         and btc_usd_array.size > 0
         and np.isnan(btc_usd_array).all()
     )

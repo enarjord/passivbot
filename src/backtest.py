@@ -2059,6 +2059,17 @@ def load_coins_hlcvs_from_cache(
         except BaseException:
             release_materialized_payload(hlcvs)
             raise
+        if np.isnan(btc_usd_prices).all() and (
+            config["backtest"].get("btc_collateral_target_ratio", 0.0) > 0.0
+            or not is_offline()
+        ):
+            release_materialized_payload(hlcvs)
+            logging.info(
+                "[hlcvs] refreshing cache without BTC benchmark: exchange=%s btc_funded=%s offline=%s",
+                exchange, config["backtest"].get("btc_collateral_target_ratio", 0.0) > 0.0,
+                is_offline(),
+            )
+            return None
         logging.info(f"{exchange} Loaded hlcvs data from cache {cache_dir}")
         results_path = oj(
             require_config_value(config, "backtest.base_dir"), exchange, ""
@@ -2126,12 +2137,27 @@ def save_coins_hlcvs_to_cache(
                     if previous is not None and incoming is not None and previous != incoming:
                         corrected.append(coin)
                 if not unresolved and not corrected:
-                    verify_hlcvs_manifest(cache_dir, existing_manifest)
-                    _assert_external_source_unchanged(config, exchange, source_revision)
-                    return cache_dir
-                logging.info(
-                    "[hlcvs] refreshing cache inception: unresolved=%s corrected=%s", unresolved, corrected,
-                )
+                    existing_arrays = {}
+                    try:
+                        verify_hlcvs_manifest(cache_dir, existing_manifest, out_arrays=existing_arrays)
+                        existing_btc = existing_arrays["btc_usd_prices"]
+                        incoming_btc = np.asarray(btc_usd_prices)
+                        upgrades_btc = (
+                            np.isnan(existing_btc).all()
+                            and incoming_btc.size > 0
+                            and np.isfinite(incoming_btc).all()
+                            and np.all(incoming_btc > 0.0)
+                        )
+                        _assert_external_source_unchanged(config, exchange, source_revision)
+                        if not upgrades_btc:
+                            return cache_dir
+                        logging.info("[hlcvs] upgrading cached BTC benchmark: %s", cache_dir)
+                    finally:
+                        release_materialized_payload(existing_arrays.get("hlcvs"))
+                if unresolved or corrected:
+                    logging.info(
+                        "[hlcvs] refreshing cache inception: unresolved=%s corrected=%s", unresolved, corrected,
+                    )
         except (HlcvsManifestError, OSError, TypeError, ValueError) as exc:
             logging.warning(
                 "[hlcvs] existing cache %s failed validation; overwriting: %s",

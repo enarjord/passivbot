@@ -69,6 +69,11 @@
    If none covers it, USD-only replay keeps the coin timeline and marks the entire
    BTC denomination unavailable (all NaN), while BTC collateral still requires
    complete coverage. Never invent BTC prices or backfill from a future close.
+   V2 candidates retain their validity mask for coverage checks; align only real
+   rows so tolerated internal gaps carry the preceding close. Automatic prepared
+   caches without BTC may be reused for offline USD-only replay. Online or BTC-funded
+   preparation retries BTC acquisition, and a complete newly acquired benchmark
+   replaces a BTC-less cache without downgrading an existing complete benchmark.
    Retain internal-gap and offline-tail checks. An existing empty/unreadable daily file
    is an integrity error unless a healthy same-day variant can be loaded.
    Deduplicate external candle rows in memory without rewriting the source files.

@@ -1588,7 +1588,16 @@ async def try_prepare_hlcvs_v2_local(
                 if btc_rng is None:
                     continue
                 btc_df, _btc_gap_count = _dense_hlcv_frame_from_sparse_v2_range(btc_rng)
-                btc_prices = btc_df["close"].to_numpy(dtype=np.float64, copy=False)
+                if not _btc_candidate_covers_range(
+                    btc_df, btc_exchange, global_start_ts, end_ts
+                ):
+                    continue
+                # Align only observed rows: tolerated internal gaps may carry the
+                # previous close, but missing edges must try the next candidate.
+                btc_df = btc_df.loc[btc_df["valid"].eq(True)]
+                btc_prices = _align_btc_prices(
+                    btc_df, np.arange(global_start_ts, end_ts + minute_ms, minute_ms)
+                )
                 btc_source_exchange = btc_exchange
                 break
             except OfflineDataError as exc:
@@ -5686,6 +5695,7 @@ async def _load_combined_btc_prices(
                         {
                             "timestamp": btc_rng.timestamps,
                             "close": btc_rng.values[:, 2].astype(np.float64, copy=False),
+                            "valid": btc_rng.valid,
                         }
                     )
                     if btc_rng is not None
@@ -5696,6 +5706,8 @@ async def _load_combined_btc_prices(
                     btc_df, btc_exchange, int(timestamps[0]), int(timestamps[-1])
                 ):
                     continue
+                if "valid" in btc_df:
+                    btc_df = btc_df.loc[btc_df["valid"].eq(True)]
                 btc_source_exchange = btc_exchange
                 return btc_df.loc[:, ["timestamp", "close"]], btc_source_exchange
             logging.warning(
