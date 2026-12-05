@@ -13894,6 +13894,10 @@ class Passivbot:
     async def _finalize_exchange_ideal_orders(self, ideal_orders, *, market_prices=None):
         return ideal_orders
 
+    def _venue_executable_price(self, symbol, side, price):
+        """Return the price `_finalize_exchange_ideal_orders` will submit."""
+        return price
+
     def _protective_panic_target_psides_by_symbol(self) -> dict[str, set[str]]:
         """Return symbols/psides whose current live mode explicitly requires panic supervision."""
         candidate_symbols: set[str] = set()
@@ -17634,11 +17638,6 @@ class Passivbot:
                 active_entry_cooldowns=active_entry_cooldowns,
             )
             diagnostics = out["diagnostics"]
-            from live import realized_close_admission
-
-            realized_close_admission.bind(
-                self, input_dict, diagnostics["close_allocations"], self._current_planning_snapshot
-            )
             self._order_churn_risk_active_pairs = (
                 reconciler.order_churn_risk_active_pairs_from_rust_output(
                     out, idx_to_symbol
@@ -17746,6 +17745,17 @@ class Passivbot:
             ideal_orders, last_prices
         )
         ideal_orders_f = self._finalize_reduce_only_orders(ideal_orders_f, last_prices)
+        # Bind after reduce-only sizing. Venue price finalization below uses the
+        # same price the exchange finalize step submits, so the loss and the
+        # exact admission key match the order that can reach the wire.
+        from live import realized_close_admission
+
+        close_allocations = realized_close_admission.allocations_for_executable_orders(
+            self, input_dict, diagnostics["close_allocations"], ideal_orders_f
+        )
+        realized_close_admission.bind(
+            self, input_dict, close_allocations, self._current_planning_snapshot
+        )
 
         return ideal_orders_f
 

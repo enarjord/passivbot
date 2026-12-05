@@ -5,6 +5,7 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- On Hyperliquid, reserve realized-close loss at the significant-figure price that will be submitted. Unstuck and loss-gated closes stay admissible after that rounding. A reduce-only close trimmed to the open position reserves loss for the trimmed quantity. An order at any other price or size still fails closed.
 - Include standalone Binance income and commission records in the account-wide realized-loss memory used by auto-unstuck and the realized-loss gate. Their realized PnL and signed fees count without attributing them to either position side.
 - Recognize a private WebSocket echo of the bot's own limit create that arrives before the create reply, or before the batch records the acknowledged create. A fill-free row exactly matching the submitted symbol, side, position side, price and quantity, without a conflicting client ID, no longer invalidates the account plan or requests fill confirmation. A rejected, failed or cancelled create stops matching at once. WEEX `pending` and `canceling` echoes of the bot's own fill-free creates and cancels now request only fresh open orders. Fill-bearing, inexact and unrecognized updates still request full account and fill confirmation.
 - Overlap Binance staged balance, position, open-order, and scheduled fill reads after the initial open-order sweep. Fetch orders for newly discovered positions in the bot's market scope and include newly discovered position or order symbols in the same fill-history window.

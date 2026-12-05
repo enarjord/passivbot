@@ -1,3 +1,5 @@
+import json
+from fractions import Fraction
 from types import SimpleNamespace
 
 import pytest
@@ -769,3 +771,235 @@ async def test_unresolved_reservation_expires_with_distinct_clean_pairs(
     assert alarm["level"] == "warning"
     assert (alarm["symbol"], alarm["pside"]) == ("A", "long")
     assert alarm["data"] == {"age_seconds": 601, "clean_refreshes": 3}
+
+
+def _projection(native, *, pside, qty, price, position, exchange, order_book, enabled, cap):
+    return json.loads(native.project_close_reservation_json(json.dumps({
+        "pside": pside,
+        "qty": qty,
+        "price": price,
+        "execution_type": "limit",
+        "post_only": True,
+        "position": position,
+        "order_book": order_book,
+        "exchange": exchange,
+        "market_order_slippage_fraction": 0.0,
+        "loss_gate_enabled": enabled,
+        "loss_gate_max_drawdown_fraction": cap,
+    }, allow_nan=False)))
+
+
+def _executable_bot(gate_enabled):
+    bot, _events = _bot()
+    bot._loss_gate_enabled = lambda: gate_enabled
+    bot._current_planning_snapshot = SimpleNamespace(
+        symbols=("A",), invalid_details=lambda *, now_ms: [],
+    )
+    return bot
+
+
+def _symbol_inputs(*, position, exchange, order_book, enabled, cap):
+    return {
+        "global": {
+            "loss_gate_enabled": enabled,
+            "loss_gate_max_drawdown_fraction": cap,
+            "realized_pnl_drawdown": 0.0,
+            "limit_orders_post_only": True,
+            "auto_unstuck_allowed": True,
+            "market_order_slippage_fraction": 0.0,
+        },
+        "balance_raw": 1_000_000.0,
+        "symbols": [{
+            "symbol": "A",
+            "symbol_idx": 0,
+            "exchange": exchange,
+            "order_book": order_book,
+            "long": {"position": position["long"]},
+            "short": {"position": position["short"]},
+        }],
+    }
+
+
+@pytest.mark.parametrize(
+    ("pside", "kind", "gate_enabled", "executable_price"),
+    [
+        ("long", "unstuck", True, 12_346.0),
+        ("short", "unstuck", True, 12_345.0),
+        ("long", "unstuck", False, 12_346.0),
+        ("short", "unstuck", False, 12_345.0),
+        ("long", "grid", True, 12_346.0),
+        ("short", "grid", True, 12_345.0),
+    ],
+)
+def test_hyperliquid_close_allocation_uses_sigfig_price(
+    native, pside, kind, gate_enabled, executable_price
+):
+    from exchanges.hyperliquid import HyperliquidBot
+
+    native_price = 12_345.6
+    signed_qty = -1.0 if pside == "long" else 1.0
+    exchange = {
+        "qty_step": 0.001, "price_step": 0.001, "min_qty": 0.001, "min_cost": 0.0,
+        "c_mult": 1.0, "maker_fee_fraction": 0.0, "taker_fee_fraction": 0.0,
+    }
+    order_book = {"bid": 12_000.0, "ask": 13_000.0}
+    position = {
+        "long": {"size": 5.0, "price": 20_000.0},
+        "short": {"size": -5.0, "price": 10_000.0},
+    }
+    cap = 0.5
+    bot = _executable_bot(gate_enabled)
+    bot.n_decimal_places = 6
+    bot.n_significant_figures = 5
+    bot.price_steps = {"A": 0.001}
+    bot._venue_executable_price = HyperliquidBot._venue_executable_price.__get__(
+        bot, HyperliquidBot
+    )
+    order = _close("A", pside=pside, identifier=f"{kind}-{pside}", qty=1.0, order_type=kind)
+    order["price"] = native_price
+    submitted = dict(order)
+    row = {
+        "outcome": "admitted",
+        "symbol_idx": 0,
+        "pside": pside,
+        "order_type": order["pb_order_type"],
+        "final_qty": signed_qty,
+        "price": native_price,
+        "execution_type": "limit",
+        "estimated_loss": 0.0,
+    }
+    inputs = _symbol_inputs(
+        position=position, exchange=exchange, order_book=order_book,
+        enabled=gate_enabled, cap=cap,
+    )
+    adjusted = admission.allocations_for_executable_orders(
+        bot, inputs, [row], {"A": [submitted]}
+    )
+    admission.bind(bot, inputs, adjusted, bot._current_planning_snapshot)
+
+    native_loss = _projection(
+        native, pside=pside, qty=signed_qty, price=native_price,
+        position=position[pside], exchange=exchange, order_book=order_book,
+        enabled=gate_enabled, cap=cap,
+    )["estimated_loss"]
+    executable_loss = _projection(
+        native, pside=pside, qty=signed_qty, price=executable_price,
+        position=position[pside], exchange=exchange, order_book=order_book,
+        enabled=gate_enabled, cap=cap,
+    )["estimated_loss"]
+    assert submitted["price"] == executable_price
+    assert native_loss > executable_loss
+    stored = bot._realized_close_allocation.losses[admission._order_key(submitted)]
+    assert stored == Fraction(executable_loss)
+    assert stored < Fraction(native_loss)
+    assert admission.permits(bot, submitted)
+    assert not admission.permits(bot, {**submitted, "price": native_price})
+    assert not admission.permits(bot, {**submitted, "qty": submitted["qty"] + 1.0})
+
+
+def test_matching_executable_close_keeps_native_loss(native):
+    bot = _executable_bot(True)
+    bot._venue_executable_price = lambda symbol, side, price: price
+    order = _close("A", pside="long", identifier="same", qty=1.0)
+    exchange = {
+        "qty_step": 0.1, "price_step": 0.1, "min_qty": 0.1, "min_cost": 0.0,
+        "c_mult": 1.0, "maker_fee_fraction": 0.0, "taker_fee_fraction": 0.0,
+    }
+    order_book = {"bid": 90.0, "ask": 110.0}
+    position = {
+        "long": {"size": 5.0, "price": 100.0},
+        "short": {"size": -5.0, "price": 100.0},
+    }
+    row = {
+        "outcome": "admitted", "symbol_idx": 0, "pside": "long",
+        "order_type": order["pb_order_type"], "final_qty": -1.0, "price": order["price"],
+        "execution_type": "limit", "estimated_loss": 1.25,
+    }
+    inputs = _symbol_inputs(
+        position=position, exchange=exchange, order_book=order_book, enabled=True, cap=0.5,
+    )
+    adjusted = admission.allocations_for_executable_orders(bot, inputs, [row], {"A": [order]})
+    admission.bind(bot, inputs, adjusted, bot._current_planning_snapshot)
+    assert order["price"] == 99.0
+    assert bot._realized_close_allocation.losses[admission._order_key(order)] == Fraction(1.25)
+
+
+def test_trimmed_reduce_only_close_reserves_submitted_quantity(native):
+    bot = _executable_bot(True)
+    bot._venue_executable_price = lambda symbol, side, price: price
+    order = _close("A", pside="long", identifier="trimmed", qty=1.0)
+    exchange = {
+        "qty_step": 0.001, "price_step": 0.1, "min_qty": 0.001, "min_cost": 0.0,
+        "c_mult": 1.0, "maker_fee_fraction": 0.0, "taker_fee_fraction": 0.0,
+    }
+    order_book = {"bid": 90.0, "ask": 110.0}
+    position = {
+        "long": {"size": 5.0, "price": 150.0},
+        "short": {"size": -5.0, "price": 50.0},
+    }
+    cap = 0.5
+    row = {
+        "outcome": "admitted", "symbol_idx": 0, "pside": "long",
+        "order_type": order["pb_order_type"], "final_qty": -2.0, "price": order["price"],
+        "execution_type": "limit", "estimated_loss": 0.0,
+    }
+    inputs = _symbol_inputs(
+        position=position, exchange=exchange, order_book=order_book, enabled=True, cap=cap,
+    )
+    adjusted = admission.allocations_for_executable_orders(bot, inputs, [row], {"A": [order]})
+    admission.bind(bot, inputs, adjusted, bot._current_planning_snapshot)
+    expected = _projection(
+        native, pside="long", qty=-1.0, price=order["price"],
+        position=position["long"], exchange=exchange, order_book=order_book,
+        enabled=True, cap=cap,
+    )["estimated_loss"]
+    full = _projection(
+        native, pside="long", qty=-2.0, price=order["price"],
+        position=position["long"], exchange=exchange, order_book=order_book,
+        enabled=True, cap=cap,
+    )["estimated_loss"]
+    stored = bot._realized_close_allocation.losses[admission._order_key(order)]
+    assert stored == Fraction(expected)
+    assert stored < Fraction(full)
+    assert admission.permits(bot, order)
+    assert not admission.permits(bot, {**order, "qty": 2.0})
+
+
+def test_collapsed_hyperliquid_prices_fail_closed(native):
+    from exchanges.hyperliquid import HyperliquidBot
+
+    bot = _executable_bot(True)
+    bot.n_decimal_places = 6
+    bot.n_significant_figures = 5
+    bot.price_steps = {"A": 0.001}
+    bot._venue_executable_price = HyperliquidBot._venue_executable_price.__get__(
+        bot, HyperliquidBot
+    )
+    exchange = {
+        "qty_step": 0.001, "price_step": 0.001, "min_qty": 0.001, "min_cost": 0.0,
+        "c_mult": 1.0, "maker_fee_fraction": 0.0, "taker_fee_fraction": 0.0,
+    }
+    order_book = {"bid": 12_000.0, "ask": 13_000.0}
+    position = {
+        "long": {"size": 5.0, "price": 20_000.0},
+        "short": {"size": -5.0, "price": 10_000.0},
+    }
+    inputs = _symbol_inputs(
+        position=position, exchange=exchange, order_book=order_book, enabled=True, cap=0.5,
+    )
+    orders = []
+    rows = []
+    for price in (12_345.6, 12_345.4):
+        order = _close("A", pside="long", identifier=str(price), qty=1.0, order_type="unstuck")
+        order["price"] = price
+        orders.append(order)
+        rows.append({
+            "outcome": "admitted", "symbol_idx": 0, "pside": "long",
+            "order_type": order["pb_order_type"], "final_qty": -1.0, "price": price,
+            "execution_type": "limit", "estimated_loss": 1.0,
+        })
+    adjusted = admission.allocations_for_executable_orders(bot, inputs, rows, {"A": orders})
+    admission.bind(bot, inputs, adjusted, bot._current_planning_snapshot)
+    assert [order["price"] for order in orders] == [12_346.0, 12_346.0]
+    assert all(row["price"] != 12_346.0 for row in adjusted)
+    assert all(not admission.permits(bot, order) for order in orders)

@@ -30,6 +30,24 @@ round_dynamic = pbr.round_dynamic
 round_dynamic_up = pbr.round_dynamic_up
 round_dynamic_dn = pbr.round_dynamic_dn
 
+
+def hyperliquid_executable_price(
+    price, side, *, decimal_places, significant_figures, price_step
+):
+    """Round a limit to the price Hyperliquid will accept.
+
+    Sells round up and buys round down on the significant-figure ladder, then
+    to the price step. The same price is used for realized-close allocation.
+    """
+    decimals = round(price, decimal_places)
+    if side == "sell":
+        rounded = round_dynamic_up(decimals, significant_figures)
+    elif side == "buy":
+        rounded = round_dynamic_dn(decimals, significant_figures)
+    else:
+        rounded = round_dynamic(decimals, significant_figures)
+    return round_(rounded, price_step)
+
 assert_correct_ccxt_version(ccxt=ccxt_async)
 
 # Hyperliquid reports USDC wallet totals with up to 8 decimals and perp uPNL with
@@ -2071,27 +2089,25 @@ class HyperliquidBot(CCXTBot):
     async def update_exchange_config(self):
         pass
 
+    def _venue_executable_price(self, symbol, side, price):
+        return hyperliquid_executable_price(
+            price,
+            side,
+            decimal_places=self.n_decimal_places,
+            significant_figures=self.n_significant_figures,
+            price_step=self.price_steps[symbol],
+        )
+
     async def _finalize_exchange_ideal_orders(self, ideal_orders, *, market_prices=None):
         # hyperliquid needs custom price rounding
-        for sym in ideal_orders:
-            for i in range(len(ideal_orders[sym])):
-                if ideal_orders[sym][i]["side"] == "sell":
-                    ideal_orders[sym][i]["price"] = round_dynamic_up(
-                        round(ideal_orders[sym][i]["price"], self.n_decimal_places),
-                        self.n_significant_figures,
-                    )
-                elif ideal_orders[sym][i]["side"] == "buy":
-                    ideal_orders[sym][i]["price"] = round_dynamic_dn(
-                        round(ideal_orders[sym][i]["price"], self.n_decimal_places),
-                        self.n_significant_figures,
-                    )
-                else:
-                    ideal_orders[sym][i]["price"] = round_dynamic(
-                        round(ideal_orders[sym][i]["price"], self.n_decimal_places),
-                        self.n_significant_figures,
-                    )
-                ideal_orders[sym][i]["price"] = round_(
-                    ideal_orders[sym][i]["price"], self.price_steps[sym]
+        for sym, orders in ideal_orders.items():
+            for order in orders:
+                order["price"] = hyperliquid_executable_price(
+                    order["price"],
+                    order["side"],
+                    decimal_places=self.n_decimal_places,
+                    significant_figures=self.n_significant_figures,
+                    price_step=self.price_steps[sym],
                 )
         return ideal_orders
 
