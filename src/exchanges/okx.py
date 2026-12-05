@@ -364,21 +364,47 @@ class OKXBot(CCXTBot):
 
     async def _configured_leverage_matches(self, symbol: str, margin_mode: str, leverage: int) -> bool:
         try:
-            fetched = await self.cca.fetch_leverage(symbol, params={"marginMode": margin_mode})
-            market_id = self.cca.market(symbol)["id"]
-            rows = fetched["info"]
-            expected_sides = {"long", "short"} if self._okx_hedge_orders() else {"net"}
-            return (
-                isinstance(rows, list)
-                and len(rows) == len(expected_sides)
-                and all(
-                    row["instId"] == market_id
-                    and row["mgnMode"] == margin_mode
-                    and not isinstance(row["lever"], bool)
-                    and float(row["lever"]) == leverage
-                    for row in rows
+            if isinstance(leverage, bool) or not math.isfinite(leverage):
+                return False
+            hedge_orders = bool(self._okx_hedge_orders())
+            if margin_mode == "cross":
+                allowed_side_sets = (
+                    ({""}, {"long", "short"}) if hedge_orders else ({"net"}, {""})
                 )
-                and {row["posSide"] for row in rows} == expected_sides
+            elif margin_mode == "isolated":
+                allowed_side_sets = ({"long", "short"},) if hedge_orders else ({"net"},)
+            else:
+                return False
+
+            fetched = await self.cca.fetch_leverage(symbol, params={"marginMode": margin_mode})
+            market = self.cca.market(symbol)
+            market_id = market.get("id") if isinstance(market, dict) else None
+            if not isinstance(market_id, str) or not market_id:
+                return False
+            rows = fetched.get("info") if isinstance(fetched, dict) else None
+            if not isinstance(rows, list) or not rows:
+                return False
+
+            pos_sides = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    return False
+                if row.get("instId") != market_id or row.get("mgnMode") != margin_mode:
+                    return False
+                raw_lever = row.get("lever")
+                if isinstance(raw_lever, bool) or raw_lever is None:
+                    return False
+                parsed_lever = float(raw_lever)
+                if not math.isfinite(parsed_lever) or parsed_lever != leverage:
+                    return False
+                pos_side = row.get("posSide")
+                if not isinstance(pos_side, str):
+                    return False
+                pos_sides.append(pos_side)
+
+            unique_sides = set(pos_sides)
+            return len(unique_sides) == len(pos_sides) and any(
+                unique_sides == expected for expected in allowed_side_sets
             )
         except Exception as exc:
             logging.debug(

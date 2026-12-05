@@ -16,6 +16,8 @@ sys.modules.setdefault(
     ),
 )
 
+from ccxt.base.errors import MarginModeAlreadySet
+
 from exchanges.okx import OKXBot
 from live.event_bus import EventTypes
 from live.event_emitters import emit_exchange_config_refresh_event
@@ -96,6 +98,45 @@ async def test_okx_59107_emits_unchanged_debug_outcome_and_demotes_legacy_log(ca
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lever_value", ["5", "5.00000000"])
+async def test_okx_59107_accepts_instrument_scoped_cross_leverage_row(caplog, lever_value):
+    cca = types.SimpleNamespace(
+        set_margin_mode=AsyncMock(side_effect=RuntimeError('{"code":"59107","apiKey":"SECRET"}')),
+        market=Mock(return_value={"id": "BTC-USDT-SWAP"}),
+        fetch_leverage=AsyncMock(
+            return_value={
+                "info": [
+                    {
+                        "instId": "BTC-USDT-SWAP",
+                        "mgnMode": "cross",
+                        "posSide": "",
+                        "lever": lever_value,
+                    }
+                ]
+            }
+        ),
+    )
+    bot = _make_bot(cca)
+
+    with caplog.at_level(logging.DEBUG):
+        await bot.update_exchange_config_by_symbols([SYMBOL])
+
+    assert _outcome_event_kwargs(bot) == {
+        "context": "update_exchange_config_by_symbols",
+        "operation": "set_margin_mode",
+        "status": "succeeded",
+        "symbol": SYMBOL,
+        "outcome": "unchanged",
+        "response_code": "59107",
+        "error": None,
+        "level": "debug",
+    }
+    cca.fetch_leverage.assert_awaited_once_with(SYMBOL, params={"marginMode": "cross"})
+    assert "margin=ok (unchanged)" in caplog.text
+    assert "SECRET" not in caplog.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("short_leverage", [None, "5.5", "6"])
 async def test_okx_59107_requires_matching_leverage_on_both_sides(short_leverage):
     exc = RuntimeError('{"code":"59107"}')
@@ -114,6 +155,278 @@ async def test_okx_59107_requires_matching_leverage_on_both_sides(short_leverage
         await bot.update_exchange_config_by_symbols([SYMBOL])
     assert failure.value is exc
     assert _outcome_event_kwargs(bot)["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_okx_isolated_margin_rejects_empty_pos_side_on_already_set():
+    exc = MarginModeAlreadySet("already set")
+    cca = types.SimpleNamespace(
+        set_margin_mode=AsyncMock(side_effect=exc),
+        market=Mock(return_value={"id": "BTC-USDT-SWAP"}),
+        fetch_leverage=AsyncMock(
+            return_value={
+                "info": [
+                    {
+                        "instId": "BTC-USDT-SWAP",
+                        "mgnMode": "isolated",
+                        "posSide": "",
+                        "lever": "5",
+                    }
+                ]
+            }
+        ),
+    )
+    bot = _make_bot(cca)
+    bot._get_margin_mode_for_symbol = lambda symbol: "isolated"
+
+    with pytest.raises(MarginModeAlreadySet) as failure:
+        await bot.update_exchange_config_by_symbols([SYMBOL])
+    assert failure.value is exc
+    assert _outcome_event_kwargs(bot)["status"] == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("margin_mode", "hedge_mode", "leverage", "fetched", "expected"),
+    [
+        # Cross margin + hedge mode: instrument-scoped empty posSide or both long & short
+        (
+            "cross",
+            True,
+            5,
+            {"info": [{"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "", "lever": "5"}]},
+            True,
+        ),
+        (
+            "cross",
+            True,
+            5,
+            {
+                "info": [
+                    {"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "long", "lever": "5"},
+                    {"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "short", "lever": "5"},
+                ]
+            },
+            True,
+        ),
+        (
+            "cross",
+            True,
+            5,
+            {"info": [{"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "long", "lever": "5"}]},
+            False,
+        ),
+        (
+            "cross",
+            True,
+            5,
+            {"info": [{"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "short", "lever": "5"}]},
+            False,
+        ),
+        (
+            "cross",
+            True,
+            5,
+            {"info": [{"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "net", "lever": "5"}]},
+            False,
+        ),
+        # Cross margin + net mode: single row with posSide "net" or ""
+        (
+            "cross",
+            False,
+            5,
+            {"info": [{"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "", "lever": "5"}]},
+            True,
+        ),
+        (
+            "cross",
+            False,
+            5,
+            {"info": [{"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "net", "lever": "5"}]},
+            True,
+        ),
+        (
+            "cross",
+            False,
+            5,
+            {
+                "info": [
+                    {"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "net", "lever": "5"},
+                    {"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "", "lever": "5"},
+                ]
+            },
+            False,
+        ),
+        (
+            "cross",
+            False,
+            5,
+            {
+                "info": [
+                    {"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "long", "lever": "5"},
+                    {"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "short", "lever": "5"},
+                ]
+            },
+            False,
+        ),
+        # Isolated margin: strictly side-specific, never accepts empty posSide
+        (
+            "isolated",
+            True,
+            5,
+            {
+                "info": [
+                    {"instId": "BTC-USDT-SWAP", "mgnMode": "isolated", "posSide": "long", "lever": "5"},
+                    {"instId": "BTC-USDT-SWAP", "mgnMode": "isolated", "posSide": "short", "lever": "5"},
+                ]
+            },
+            True,
+        ),
+        (
+            "isolated",
+            True,
+            5,
+            {"info": [{"instId": "BTC-USDT-SWAP", "mgnMode": "isolated", "posSide": "", "lever": "5"}]},
+            False,
+        ),
+        (
+            "isolated",
+            True,
+            5,
+            {"info": [{"instId": "BTC-USDT-SWAP", "mgnMode": "isolated", "posSide": "net", "lever": "5"}]},
+            False,
+        ),
+        (
+            "isolated",
+            False,
+            5,
+            {"info": [{"instId": "BTC-USDT-SWAP", "mgnMode": "isolated", "posSide": "net", "lever": "5"}]},
+            True,
+        ),
+        (
+            "isolated",
+            False,
+            5,
+            {"info": [{"instId": "BTC-USDT-SWAP", "mgnMode": "isolated", "posSide": "", "lever": "5"}]},
+            False,
+        ),
+        # Duplicate rows, extra rows, field mismatches, non-finite/bool lever, malformed payloads
+        (
+            "cross",
+            True,
+            5,
+            {
+                "info": [
+                    {"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "", "lever": "5"},
+                    {"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "", "lever": "5"},
+                ]
+            },
+            False,
+        ),
+        (
+            "cross",
+            True,
+            5,
+            {
+                "info": [
+                    {"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "long", "lever": "5"},
+                    {"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "short", "lever": "5"},
+                    {"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "", "lever": "5"},
+                ]
+            },
+            False,
+        ),
+        (
+            "cross",
+            True,
+            5,
+            {"info": [{"instId": "ETH-USDT-SWAP", "mgnMode": "cross", "posSide": "", "lever": "5"}]},
+            False,
+        ),
+        (
+            "cross",
+            True,
+            5,
+            {"info": [{"instId": "BTC-USDT-SWAP", "mgnMode": "isolated", "posSide": "", "lever": "5"}]},
+            False,
+        ),
+        (
+            "cross",
+            True,
+            5,
+            {"info": [{"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "", "lever": "6"}]},
+            False,
+        ),
+        (
+            "cross",
+            True,
+            1,
+            {"info": [{"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "", "lever": True}]},
+            False,
+        ),
+        (
+            "cross",
+            True,
+            5,
+            {"info": [{"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "", "lever": "nan"}]},
+            False,
+        ),
+        (
+            "cross",
+            True,
+            5,
+            {"info": [{"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": "", "lever": "inf"}]},
+            False,
+        ),
+        (
+            "cross",
+            True,
+            5,
+            {"info": [{"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "lever": "5"}]},
+            False,
+        ),
+        (
+            "cross",
+            True,
+            5,
+            {"info": [{"instId": "BTC-USDT-SWAP", "mgnMode": "cross", "posSide": None, "lever": "5"}]},
+            False,
+        ),
+        (
+            "cross",
+            True,
+            5,
+            {"info": []},
+            False,
+        ),
+        (
+            "cross",
+            True,
+            5,
+            {"info": "not-a-list"},
+            False,
+        ),
+        (
+            "cross",
+            True,
+            5,
+            {"info": ["not-a-dict"]},
+            False,
+        ),
+    ],
+)
+async def test_okx_configured_leverage_matches_validation(
+    margin_mode, hedge_mode, leverage, fetched, expected
+):
+    cca = types.SimpleNamespace(
+        market=Mock(return_value={"id": "BTC-USDT-SWAP"}),
+        fetch_leverage=AsyncMock(return_value=fetched),
+    )
+    bot = _make_bot(cca)
+    bot.hedge_mode = hedge_mode
+    bot.okx_dual_side = hedge_mode
+
+    assert await bot._configured_leverage_matches(SYMBOL, margin_mode, leverage) is expected
 
 
 @pytest.mark.asyncio
