@@ -262,6 +262,21 @@ def connector_write(action):
                                 batch.needs_refresh = True
                             raise
                         finally:
+                            if action == "create" and reconciler.inflight_create_registered(
+                                bot, order
+                            ):
+                                # Only an acknowledged create may keep vouching for
+                                # its WS echo until the batch records it.
+                                reconciler.settle_inflight_create(
+                                    bot,
+                                    order,
+                                    acknowledged=(
+                                        error is None
+                                        and not rejected
+                                        and bot.did_create_order(result)
+                                    ),
+                                    result=result,
+                                )
                             # A read made during submission cannot confirm its result.
                             if needs_confirmation:
                                 if create_wave is not None:

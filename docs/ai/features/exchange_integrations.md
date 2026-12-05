@@ -80,6 +80,14 @@ surface unavailable.
 Order rows proving fill progress (`filled > 0` or `remaining < amount`) request an authoritative
 account refresh even when their status remains open and they match a recent local creation.
 A creation acknowledgement may be a self-echo; fill progress invalidates the account-wide plan.
+A self-echo can precede the create reply. From transport admission until the reply is classified,
+and for an acknowledged create until its batch records it, a fill-free row that exactly matches the
+submitted symbol, side, position side, price and quantity is the bot's own echo. A client ID that
+conflicts with the submitted one never matches, and a rejected, failed, cancelled or conflicting
+reply drops the pending create at once. A row can omit the client ID only during that window.
+WEEX `pending` and `canceling` self-echoes must share a venue or client ID with a recorded create or
+cancellation, or exactly echo a pending create. They request fresh open orders without an account
+invalidation; a fill-bearing or unmatched provisional row requests full account confirmation.
 
 Authoritative REST open-order reconciliation remains strict. Binance and KuCoin
 private websocket notifications for Passivbot-owned orders may omit native

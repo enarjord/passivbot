@@ -1826,6 +1826,8 @@ def record_create_connector_admission(bot, order: dict) -> None:
         guard.submitted(order)
     realized_close_admission.submitted(bot, order)
     passivbot_cls._record_emitted_order_custom_id(bot, order, status="submitted")
+    # A private WS echo can arrive before the create reply; see connector_write.
+    reconciler.register_inflight_create(bot, order)
     passivbot_cls._record_order_churn_allowance_attempts(bot, 1, action_kind="create")
     passivbot_cls._emit_execution_order_event(
         bot,
@@ -1912,6 +1914,15 @@ class _AllCreatesDeferredOrRejected(list):
 
 async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
     """Submit a batch of orders after throttling and bookkeeping."""
+    try:
+        return await _execute_orders_parent(bot, orders)
+    finally:
+        # Acknowledged creates were recorded as recent executions above, or
+        # their batch outcome was ambiguous and requires full confirmation.
+        reconciler.discard_acknowledged_inflight_creates(bot)
+
+
+async def _execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
     passivbot_cls = _pb_attr("Passivbot")
     create_wave = hsl_live.active_ordinary_create_wave(bot)
     if create_wave is not None:
@@ -2175,6 +2186,7 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
             )
         passivbot_cls._record_emitted_order_custom_id(bot, ex, emitted_ts=emitted_ts)
         bot.add_to_recent_order_executions(ex)
+        reconciler.discard_inflight_create(bot, order)
         passivbot_cls._emit_execution_order_event(
             bot,
             event_type=EventTypes.EXECUTION_CREATE_SUCCEEDED,

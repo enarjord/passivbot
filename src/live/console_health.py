@@ -337,6 +337,10 @@ def ws_presentation_self_echo(bot, orders):
             if getattr(bot, 'exchange', None) == 'weex':
                 status = {'pending': 'open', 'canceling': 'canceled'}.get(status, status)
             if status == 'open':
+                from live import reconciler
+                # The create reply carrying the venue ID may still be in flight.
+                if reconciler.order_matches_inflight_create(bot, order, prune=False):
+                    continue
                 recent = getattr(bot, 'recent_order_executions', ())
             elif status in ('canceled', 'cancelled'):
                 recent = getattr(bot, 'recent_order_cancellations', ())
