@@ -2236,6 +2236,19 @@ The earlier incremental entries are preserved in the
   the existing 60-second candle fallback. Label older/candle valuations as estimates and
   explain unavailable equity without changing trading or risk freshness requirements.
 
+## v8.2.1 - 2026-12-05
+
+Final v8 patch release on `master` before the v9.0.0 cutover. Package version is `8.2.1`;
+config schema remains `v8.6.0` (drop-in upgrade from `v8.2.0`). See the
+[v8.2.1 release notes](docs/release_notes_v8.2.1.md).
+
+- Fix Hyperliquid position replay after flips and partial closes. Reconcile partial-close
+  basis against explicit native `closedPnl` evidence (confirming reported zero only at
+  breakeven and falling back to CCXT `pnl` when native `closedPnl` is empty), split
+  zero-crossing flips into close and open legs with exact fee conservation, and restore
+  legacy flip rows from retained execution evidence. Incorrect entry prices could previously
+  keep close orders waiting for position confirmation.
+
 ## v8.2.0 - 2026-11-29
 
 The final v8 feature release ships package `8.2.0` and config schema `v8.6.0`. Supported

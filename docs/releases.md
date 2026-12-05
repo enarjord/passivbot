@@ -23,8 +23,8 @@ See the migration guide for the changes to HSL and auto-unstuck memory.
 
 ## v8 rollback reference
 
-[v8.2.0](https://github.com/enarjord/passivbot/releases/tag/v8.2.0) is the final v8 release,
-at commit [`d409dfe46e89f009d6eef0d080ce0ceb60cf5685`](https://github.com/enarjord/passivbot/tree/d409dfe46e89f009d6eef0d080ce0ceb60cf5685).
+[v8.2.1](https://github.com/enarjord/passivbot/releases/tag/v8.2.1) is the final v8 release,
+at commit [`b3e2d0dca4147ae37dc38ffa28d271adf0707097`](https://github.com/enarjord/passivbot/tree/b3e2d0dca4147ae37dc38ffa28d271adf0707097).
 For your installation, retain the exact v8 revision that ran it and its matching
 configuration, native extension, environment, and launch command.
 
@@ -56,6 +56,7 @@ Review status output before sharing it; include only relevant public code change
 ## Release history
 
 - [v9.0.0 — 2026-11-29](release_notes_v9.0.0.md)
+- [v8.2.1 — 2026-12-05](release_notes_v8.2.1.md)
 - [v8.2.0 — 2026-11-29](release_notes_v8.2.0.md)
 - [v8.1.0 — 2026-08-10](release_notes_v8.1.0.md)
 - [v8.0.0 — 2026-07-14](release_notes_v8.0.0.md), including the v7 upgrade boundary
