@@ -9672,6 +9672,422 @@ async def test_gateio_reducing_order_rate_limit_still_sleeps(monkeypatch):
     sleep.assert_awaited_once_with(1.0)
 
 
+class _WorkingOrderGateioAPI(_FakeGateioAPI):
+    """Fake Gate.io API with a per-order lookup for resting reducing orders."""
+
+    def __init__(
+        self,
+        trades_batches: List[List[Dict[str, Any]]],
+        orders_batches: List[List[Dict[str, Any]]],
+        lookup: Any,
+    ) -> None:
+        super().__init__(trades_batches, orders_batches)
+        self._lookup = lookup
+        self.lookup_calls: List[Tuple[str, Optional[str]]] = []
+
+    async def fetch_order(self, id: str, symbol: Optional[str] = None, params=None):
+        self.lookup_calls.append((id, symbol))
+        result = self._lookup(id, symbol) if callable(self._lookup) else self._lookup
+        if isinstance(result, BaseException):
+            raise result
+        return deepcopy(result)
+
+
+def _gateio_working_order(
+    order_id: str,
+    *,
+    symbol: str = "BTC/USDT:USDT",
+    status: str = "open",
+    raw_status: Optional[str] = None,
+    size: Any = -3,
+    left: Any = -1,
+    raw_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    return {
+        "id": order_id,
+        "symbol": symbol,
+        "status": status,
+        "reduceOnly": True,
+        "info": {
+            "id": order_id if raw_id is None else raw_id,
+            "status": status if raw_status is None else raw_status,
+            "size": size,
+            "left": left,
+            "is_reduce_only": True,
+            "text": "t-close",
+        },
+    }
+
+
+def _gateio_finished_close_order(order_id: str, pnl: Any, *, size: Any, left: Any) -> Dict[str, Any]:
+    order = _gateio_order_with_raw_pnl(order_id, pnl, reduce_only=True)
+    order["status"] = "closed"
+    order["info"].update({"status": "finished", "size": size, "left": left})
+    return order
+
+
+def _gateio_partial_close_trades(now_ms: int) -> List[Dict[str, Any]]:
+    return [
+        _make_gateio_trade(
+            trade_id="entry-1",
+            order_id="entry-order",
+            ts=now_ms - 300,
+            side="buy",
+            amount=3.0,
+            price=100.0,
+            close_size=0.0,
+        ),
+        _make_gateio_trade(
+            trade_id="close-1",
+            order_id="close-order",
+            ts=now_ms - 200,
+            side="sell",
+            amount=2.0,
+            price=110.0,
+            close_size=2.0,
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_gateio_working_partial_close_publishes_pending_structural_fill():
+    now_ms = 1_700_000_000_000
+    entry_order = _make_gateio_order(order_id="entry-order", ts=now_ms, pnl=0)
+    api = _WorkingOrderGateioAPI(
+        [_gateio_partial_close_trades(now_ms)],
+        [[entry_order]],
+        _gateio_working_order("close-order"),
+    )
+    batches: List[List[Dict[str, Any]]] = []
+    fetcher = GateioFetcher(api, trade_limit=100)
+
+    events = await fetcher.fetch(
+        since_ms=now_ms - 1_000,
+        until_ms=now_ms,
+        detail_cache={},
+        on_batch=batches.append,
+    )
+
+    assert api.lookup_calls == [("close-order", "BTC/USDT:USDT")]
+    assert [[event["id"] for event in batch] for batch in batches] == [["entry-1", "close-1"]]
+    by_id = {event["id"]: event for event in events}
+    _assert_gateio_pending(by_id["close-1"])
+    assert by_id["close-1"]["position_side"] == "long"
+    assert by_id["close-1"]["qty"] == pytest.approx(2.0)
+    assert "pnl_status" not in by_id["entry-1"]
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        fem.OrderNotFound("ORDER_NOT_FOUND"),
+        _gateio_working_order("close-order", status="closed", raw_status="finished", left=0),
+        _gateio_working_order("close-order", status="canceled", raw_status="finished"),
+        _gateio_working_order("close-order", raw_status="finished"),
+        _gateio_working_order("close-order", status="closed"),
+        _gateio_working_order("close-order", left=-3),
+        _gateio_working_order("close-order", size=None),
+        _gateio_working_order("close-order", left="nan"),
+        _gateio_working_order("close-order", left=0),
+        _gateio_working_order("close-order", left="0"),
+        _gateio_working_order("close-order", size=-3, left=1),
+        _gateio_working_order("close-order", size=3, left=-1),
+        _gateio_working_order("close-order", symbol="ETH/USDT:USDT"),
+        _gateio_working_order("other-order"),
+        _gateio_working_order("close-order", raw_id="other-order"),
+        None,
+        [],
+    ],
+    ids=[
+        "not-found",
+        "finished",
+        "cancelled",
+        "raw-finished",
+        "unified-closed",
+        "unfilled",
+        "missing-size",
+        "nonfinite-left",
+        "open-nothing-left",
+        "open-nothing-left-text",
+        "opposite-sign-left-short",
+        "opposite-sign-left-long",
+        "symbol-mismatch",
+        "id-mismatch",
+        "raw-id-mismatch",
+        "none",
+        "non-dict",
+    ],
+)
+@pytest.mark.asyncio
+async def test_gateio_missing_reducing_order_without_working_proof_fails_closed(lookup):
+    now_ms = 1_700_000_000_000
+    entry_order = _make_gateio_order(order_id="entry-order", ts=now_ms, pnl=0)
+    api = _WorkingOrderGateioAPI(
+        [_gateio_partial_close_trades(now_ms)],
+        [[entry_order]],
+        lookup,
+    )
+    batches: List[List[Dict[str, Any]]] = []
+    fetcher = GateioFetcher(api, trade_limit=100)
+
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="short page") as captured:
+        await fetcher.fetch(
+            since_ms=now_ms - 1_000,
+            until_ms=now_ms,
+            detail_cache={},
+            on_batch=batches.append,
+        )
+
+    assert captured.value.surface == "fills"
+    assert "close-order" in str(captured.value)
+    assert "working-order proof" in str(captured.value)
+    assert api.lookup_calls == [("close-order", "BTC/USDT:USDT")]
+    assert batches == []
+
+
+@pytest.mark.asyncio
+async def test_gateio_working_order_lookup_failure_fails_closed_without_error_text():
+    now_ms = 1_700_000_000_000
+    secret = "api_key=gateio-hostile-string"
+    failure = RuntimeError(secret)
+    api = _WorkingOrderGateioAPI(
+        [_gateio_partial_close_trades(now_ms)],
+        [[_make_gateio_order(order_id="entry-order", ts=now_ms, pnl=0)]],
+        failure,
+    )
+    batches: List[List[Dict[str, Any]]] = []
+    fetcher = GateioFetcher(api, trade_limit=100)
+
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="lookup failed") as captured:
+        await fetcher.fetch(
+            since_ms=now_ms - 1_000,
+            until_ms=now_ms,
+            detail_cache={},
+            on_batch=batches.append,
+        )
+
+    assert captured.value.__cause__ is failure
+    assert "error_type=RuntimeError" in str(captured.value)
+    assert secret not in str(captured.value)
+    assert batches == []
+
+
+@pytest.mark.asyncio
+async def test_gateio_rate_limited_working_order_lookup_fails_closed():
+    api = _WorkingOrderGateioAPI([], [[]], RateLimitExceeded("TOO_MANY_REQUESTS"))
+    fetcher = GateioFetcher(api, trade_limit=100)
+
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="lookup failed"):
+        await fetcher._fetch_orders_for_pnl(
+            {"close-order"},
+            {"close-order"},
+            {"close-order": {"BTC/USDT:USDT"}},
+        )
+
+
+@pytest.mark.asyncio
+async def test_gateio_working_order_proof_requires_one_known_symbol():
+    api = _WorkingOrderGateioAPI([], [[], []], _gateio_working_order("close-order"))
+    fetcher = GateioFetcher(api, trade_limit=100)
+
+    for symbols in ({"BTC/USDT:USDT", "ETH/USDT:USDT"}, {""}, set()):
+        api._orders_batches = [[]]
+        with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="empty page"):
+            await fetcher._fetch_orders_for_pnl(
+                {"close-order"}, {"close-order"}, {"close-order": symbols}
+            )
+
+    assert api.lookup_calls == []
+
+
+@pytest.mark.asyncio
+async def test_gateio_one_unproven_order_fails_closed_despite_working_peer():
+    def lookup(order_id, symbol):
+        if order_id == "resting-order":
+            return _gateio_working_order("resting-order")
+        return fem.OrderNotFound("ORDER_NOT_FOUND")
+
+    api = _WorkingOrderGateioAPI([], [[]], lookup)
+    fetcher = GateioFetcher(api, trade_limit=100)
+
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable) as captured:
+        await fetcher._fetch_orders_for_pnl(
+            {"resting-order", "lost-order"},
+            {"resting-order", "lost-order"},
+            {
+                "resting-order": {"BTC/USDT:USDT"},
+                "lost-order": {"BTC/USDT:USDT"},
+            },
+        )
+
+    assert "left 1 reducing order(s)" in str(captured.value)
+    assert "lost-order" in str(captured.value)
+    assert "resting-order" not in str(captured.value)
+
+
+@pytest.mark.asyncio
+async def test_gateio_too_many_missing_reducing_orders_skip_lookups_and_fail_closed():
+    count = fem.GATEIO_MAX_WORKING_ORDER_LOOKUPS + 1
+    order_ids = {f"close-{index}" for index in range(count)}
+    api = _WorkingOrderGateioAPI(
+        [],
+        [[]],
+        lambda order_id, symbol: _gateio_working_order(order_id),
+    )
+    fetcher = GateioFetcher(api, trade_limit=100)
+
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="empty page") as captured:
+        await fetcher._fetch_orders_for_pnl(
+            order_ids,
+            order_ids,
+            {order_id: {"BTC/USDT:USDT"} for order_id in order_ids},
+        )
+
+    assert api.lookup_calls == []
+    assert f"left {count} reducing order(s)" in str(captured.value)
+
+
+@pytest.mark.asyncio
+async def test_gateio_finished_order_pnl_uses_whole_order_fill_quantity():
+    now_ms = 1_700_000_000_000
+    later_close = _make_gateio_trade(
+        trade_id="close-2",
+        order_id="close-order",
+        ts=now_ms - 100,
+        side="sell",
+        amount=1.0,
+        price=111.0,
+        close_size=1.0,
+    )
+    first_close = _gateio_partial_close_trades(now_ms)[1]
+    finished = _gateio_finished_close_order("close-order", "30", size="-3", left="0")
+    fetcher = GateioFetcher(None)
+
+    later_only = fetcher._merge_trades_with_orders([later_close], {"close-order": finished}, {})
+    first_only = fetcher._merge_trades_with_orders([first_close], {"close-order": finished}, {})
+    both = fetcher._merge_trades_with_orders(
+        [first_close, later_close], {"close-order": finished}, {}
+    )
+
+    assert later_only[0]["pnl"] == pytest.approx(10.0)
+    assert first_only[0]["pnl"] == pytest.approx(20.0)
+    assert {event["id"]: event["pnl"] for event in both} == pytest.approx(
+        {"close-1": 20.0, "close-2": 10.0}
+    )
+    for event in later_only + first_only + both:
+        assert event["pnl_status"] == "complete"
+        assert event["pnl_source"] == "authoritative"
+
+
+@pytest.mark.parametrize(
+    ("size", "left", "expected"),
+    [
+        ("-3", "-1", 2.0),
+        ("3", "1", 2.0),
+        ("-3", "0", 3.0),
+        ("3", "0", 3.0),
+        ("-3", "1", None),
+        ("3", "-1", None),
+        ("-3", "-3", None),
+        ("0", "0", None),
+        ("0", "1", None),
+    ],
+)
+def test_gateio_order_filled_qty_rejects_contradictory_size_and_left(size, left, expected):
+    filled = fem._gateio_order_filled_qty({"size": size, "left": left})
+
+    if expected is None:
+        assert filled is None
+    else:
+        assert filled == pytest.approx(expected)
+
+
+def test_gateio_opposite_sign_left_falls_back_to_window_allocation():
+    trade = _make_gateio_trade(
+        trade_id="close-1",
+        order_id="close-order",
+        ts=1_700_000_000_000,
+        side="sell",
+        amount=2.0,
+        close_size=2.0,
+    )
+    finished = _gateio_finished_close_order("close-order", "30", size="-3", left="1")
+
+    events = GateioFetcher(None)._merge_trades_with_orders([trade], {"close-order": finished}, {})
+
+    assert events[0]["pnl"] == pytest.approx(30.0)
+
+
+def test_gateio_inconsistent_order_fill_quantity_never_over_allocates_pnl():
+    trades = [
+        _make_gateio_trade(
+            trade_id=f"close-{index}",
+            order_id="close-order",
+            ts=1_700_000_000_000 + index,
+            side="sell",
+            amount=1.0,
+            close_size=1.0,
+        )
+        for index in range(2)
+    ]
+    finished = _gateio_finished_close_order("close-order", "30", size="-1", left="0")
+
+    events = GateioFetcher(None)._merge_trades_with_orders(trades, {"close-order": finished}, {})
+
+    assert sum(event["pnl"] for event in events) == pytest.approx(30.0)
+
+
+@pytest.mark.asyncio
+async def test_gateio_working_partial_close_upgrades_after_order_finishes(tmp_path: Path):
+    now_ms = 1_700_000_000_000
+    first_trades = _gateio_partial_close_trades(now_ms)
+    later_close = _make_gateio_trade(
+        trade_id="close-2",
+        order_id="close-order",
+        ts=now_ms - 100,
+        side="sell",
+        amount=1.0,
+        price=111.0,
+        close_size=1.0,
+    )
+    entry_order = _make_gateio_order(order_id="entry-order", ts=now_ms, pnl=0)
+    finished = _gateio_finished_close_order("close-order", "30", size="-3", left="0")
+    api = _WorkingOrderGateioAPI(
+        [first_trades, first_trades + [later_close]],
+        [[entry_order], [entry_order, finished]],
+        _gateio_working_order("close-order"),
+    )
+    manager = FillEventsManager(
+        exchange="gateio",
+        user="gateio_working_close",
+        fetcher=GateioFetcher(api, trade_limit=100),
+        cache_path=tmp_path / "fills",
+    )
+
+    await manager.refresh(start_ms=now_ms - 1_000, end_ms=now_ms)
+
+    first = {event.id: event for event in manager.get_events()}
+    assert set(first) == {"entry-1", "close-1"}
+    assert first["close-1"].pnl_source != fem.PNL_SOURCE_AUTHORITATIVE
+    assert [event.id for event in manager.pending_pnl_events(first.values())] + [
+        event.id for event in manager.synthetic_pnl_events(first.values())
+    ] == ["close-1"]
+    assert api.lookup_calls == [("close-order", "BTC/USDT:USDT")]
+
+    await manager.refresh(start_ms=now_ms - 1_000, end_ms=now_ms)
+
+    second = {event.id: event for event in manager.get_events()}
+    assert set(second) == {"entry-1", "close-1", "close-2"}
+    for event_id, pnl in (("close-1", 20.0), ("close-2", 10.0)):
+        assert second[event_id].pnl == pytest.approx(pnl)
+        assert second[event_id].pnl_status == "complete"
+        assert second[event_id].pnl_source == fem.PNL_SOURCE_AUTHORITATIVE
+        assert not second[event_id].pnl_pending
+    assert manager.pending_pnl_events(second.values()) == []
+    assert manager.synthetic_pnl_events(second.values()) == []
+    assert api.lookup_calls == [("close-order", "BTC/USDT:USDT")]
+
+
 class _RawGateioTradesAPI:
     """Return my_trades_timerange rows unchanged.
 

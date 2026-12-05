@@ -57,8 +57,10 @@ Handling in Passivbot:
 
 Propagate unexpected margin or leverage errors so the symbol stays eligible for configuration
 retry. When pending cross-margin orders block the write with code `59107`, treat the setup
-as unchanged only after a fresh leverage read confirms the requested mode and leverage on both
-hedge sides. Pending setup defers entries while eligible reduce-only closes can proceed.
+as unchanged only after a fresh leverage read confirms the requested mode and leverage—either
+via the instrument-scoped cross-margin row (`posSide=""`) or matching side-specific rows on
+both hedge sides (isolated margin still requires side-specific rows). Pending setup defers
+entries while eligible reduce-only closes can proceed.
 
 OKX governs cross derivatives leverage at the account level in Portfolio Margin. When account
 configuration identifies Portfolio Margin (`acctLv: "4"` or the legacy `"pm"` marker),
