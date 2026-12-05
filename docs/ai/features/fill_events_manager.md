@@ -263,9 +263,12 @@ logs, runtime windows, and immutable manifests.
    positions. Its interval half-width is Hyperliquid's fixed 1e-6 quote precision divided by
    the size, plus a relative slack of 1e-9. How the string spells trailing zeros does not
    change it. When the closing execution starts exactly at the proven size, the carried basis
-   is kept if it lies in the intersection of those intervals. Without a carried proof, or on
+   is kept if it lies in the intersection of those intervals. A reported zero confirms a
+   carried basis only at breakeven. When native PnL is absent or empty, explicit CCXT PnL
+   can price a flip or support replay within the same timestamp. Without a carried proof, or on
    disagreement, the basis comes from the exchange's `closedPnl`. That source requires every
-   component to report a nonzero value and the intervals to intersect. The quantity-weighted
+   component to report a nonzero value with a positive implied entry and the intervals
+   to intersect. The quantity-weighted
    implied entry is clamped into that intersection and must be positive. This also works when
    the cache starts mid-position. Component after-sizes use exact native arithmetic for
    component and same-millisecond chain ordering. The proof records the exact remaining
@@ -295,8 +298,8 @@ finite realized PnL. A full page that stalls on a timestamp cannot certify cover
 
 A flip yields two components of the same raw execution with distinct event and source IDs.
 Allocate gross realized PnL to the close and the reported fee in proportion to each leg's
-quantity at the common execution price. The native Hyperliquid fee already includes the
-builder fee. Missing fees continue through the existing best-effort fee policy. Retain raw
+quantity at the common execution price, assigning the fee remainder to the opening leg. The native
+Hyperliquid fee already includes the builder fee. Missing fees continue through the existing best-effort fee policy. Retain raw
 evidence and component roles for same-millisecond position replay. On cache load, reconstruct a
 legacy single-row flip only when its original execution reconciles to the retained identity,
 timestamp, market, side, price, total quantity and gross PnL. Missing or contradictory split
