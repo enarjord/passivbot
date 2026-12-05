@@ -2255,10 +2255,7 @@ async def _resolve_v2_store_range_impl(
                 rng, getattr(om, "gap_tolerance_ohlcvs_minutes", 120.0)
             ) and not _persistent_gaps_overlap_windows(plan.persistent_gaps, invalid_windows):
                 return rng
-            uncovered_windows = _uncovered_invalid_windows(plan.persistent_gaps, invalid_windows)
-        if _persistent_gaps_overlap_windows(plan.persistent_gaps, invalid_windows) and (
-            allow_remote_fetch or not uncovered_windows
-        ):
+        if _persistent_gaps_overlap_windows(plan.persistent_gaps, invalid_windows):
             partial_rng = _usable_partial_coverage_window(
                 rng, getattr(om, "gap_tolerance_ohlcvs_minutes", 120.0)
             )
