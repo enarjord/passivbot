@@ -5063,6 +5063,44 @@ async def test_hyperliquid_flip_is_idempotent_through_overlap_and_restart(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cached_open_fee,expected_open_fee",
+    [(-0.09999999999999999, -0.1), (-0.10000000000000002, None)],
+    ids=["legacy-proportional", "tampered-by-one-ulp"],
+)
+async def test_hyperliquid_migrates_only_exact_legacy_split_fees(
+    tmp_path, cached_open_fee, expected_open_fee
+):
+    trade = _hyperliquid_flip_trade("sell", 2)
+    trade["info"]["fee"] = "0.30"
+    close, opening = HyperliquidFetcher._normalize_trade_components(trade)
+    close["fees"] = [{"currency": "USDC", "rate": None, "fee_paid": -0.3 * (2 / 3)}]
+    opening["fees"] = [{"currency": "USDC", "rate": None, "fee_paid": cached_open_fee}]
+    cache = FillEventCache(tmp_path)
+    cache.save([FillEvent.from_dict(close), FillEvent.from_dict(opening)])
+    manager = FillEventsManager(
+        exchange="hyperliquid", user="test", fetcher=_StaticFetcher([]), cache_path=tmp_path
+    )
+
+    if expected_open_fee is None:
+        with pytest.raises(FillEventCacheContractError) as exc_info:
+            await manager.ensure_loaded()
+        assert str(exc_info.value.__cause__) == (
+            "cached Hyperliquid split leg disagrees with its source"
+        )
+        assert cache.load()[1].fees == opening["fees"]
+        return
+
+    await manager.ensure_loaded()
+
+    events = manager.get_events()
+    assert [event.id for event in events] == ["101:close", "101:open"]
+    assert events[1].fees == [{"currency": "USDC", "rate": None, "fee_paid": expected_open_fee}]
+    assert sum(event.fees[0]["fee_paid"] for event in events) == -0.3
+    assert cache.load() == events
+
+
+@pytest.mark.asyncio
 async def test_hyperliquid_replays_a_legacy_flip_before_new_overlap(tmp_path):
     trade = _hyperliquid_flip_trade("sell", 2)
     timestamp = trade["timestamp"]

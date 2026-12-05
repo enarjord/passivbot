@@ -1665,8 +1665,6 @@ def _restore_hyperliquid_singleton(
     try:
         pieces = HyperliquidFetcher._normalize_trade_components(trade)
         if event_id != trade_id:
-            # Split rows already contain allocated fees and exact source IDs.
-            # Validate them without converting a second time.
             matching = next((piece for piece in pieces if piece["id"] == event_id), None)
             if (
                 matching is None or len(pieces) != 2
@@ -1680,10 +1678,30 @@ def _restore_hyperliquid_singleton(
                 or event["pnl"] != matching["pnl"]
                 or event["c_mult"] != matching["c_mult"]
                 or abs(event["qty"]) != matching["qty"]
-                or not _same_nested_fill_evidence(event["fees"], matching["fees"])
             ):
                 raise FillEventDataError("cached Hyperliquid split leg disagrees with its source")
-            return [event]
+            if _same_nested_fill_evidence(event["fees"], matching["fees"]):
+                return [event]
+
+            # Two normalized legs prove native sizes are available. Reproduce
+            # the old proportional allocation exactly from those sizes.
+            [execution] = HyperliquidFetcher._normalize_trade_components(trade, split_flips=False)
+            before, delta = _hyperliquid_signed_fill_sizes(trade)
+            piece_size = abs(before if matching["raw"][0]["piece"] == "close" else before + delta)
+            ratio = float(piece_size / abs(delta))
+            legacy_fees = []
+            for fee in _fee_entries(execution["fees"]):
+                entry = dict(fee)
+                if _fee_entry_has_reported_amount(entry):
+                    entry = {
+                        "currency": _fee_entry_currency(entry),
+                        "fee_paid": _fee_entry_signed_fee_paid(entry) * ratio,
+                        "rate": entry.get("rate"),
+                    }
+                legacy_fees.append(entry)
+            if _same_nested_fill_evidence(event["fees"], legacy_fees):
+                return [{**event, "fees": matching["fees"]}]
+            raise FillEventDataError("cached Hyperliquid split leg disagrees with its source")
 
         if (
             event["symbol"] != pieces[0]["symbol"]
