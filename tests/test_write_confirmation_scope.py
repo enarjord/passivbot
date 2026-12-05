@@ -28,6 +28,7 @@ class _WriteBot:
     _is_market_execution_order = staticmethod(Passivbot._is_market_execution_order)
     _request_authoritative_confirmation = Passivbot._request_authoritative_confirmation
     _local_writes_lack_fill_proof = Passivbot._local_writes_lack_fill_proof
+    _limit_orders_are_post_only = Passivbot._limit_orders_are_post_only
     _create_order_is_post_only = Passivbot._create_order_is_post_only
     _ws_order_update_is_self_echo = Passivbot._ws_order_update_is_self_echo
     order_matches_recent_execution = Passivbot.order_matches_recent_execution
@@ -397,9 +398,14 @@ async def test_cancel_reply_for_another_order_requests_fills(connector, reply):
 def test_kucoin_creates_are_never_proven_post_only():
     from exchanges.kucoin import KucoinBot
 
-    bot = _WriteBot(time_in_force="post_only")
-    assert KucoinBot._create_order_is_post_only(bot, _SPARSE_ACK) is False
-    assert Passivbot._create_order_is_post_only(bot, _SPARSE_ACK) is True
+    class _KucoinWriteBot(_WriteBot):
+        _limit_orders_are_post_only = KucoinBot._limit_orders_are_post_only
+        _create_order_is_post_only = KucoinBot._create_order_is_post_only
+
+    assert KucoinBot._create_order_is_post_only is Passivbot._create_order_is_post_only
+    bot = _KucoinWriteBot(time_in_force="post_only")
+    assert bot._create_order_is_post_only(_SPARSE_ACK) is False
+    assert _WriteBot(time_in_force="post_only")._create_order_is_post_only(_SPARSE_ACK) is True
 
 
 @pytest.mark.parametrize(

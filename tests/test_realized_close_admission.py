@@ -1,7 +1,7 @@
 import asyncio
 import json
 from fractions import Fraction
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 from ccxt.base.errors import InvalidOrder, NetworkError, OrderNotFound, RateLimitExceeded
@@ -36,10 +36,13 @@ def _close(symbol, *, pside, identifier, qty=1.0, order_type="grid"):
     }
 
 
-def _bot():
+def _bot(connector_type=None):
+    from passivbot import Passivbot
+
+    connector_type = connector_type or Passivbot
     events = []
     ledger = FreshnessLedger()
-    return SimpleNamespace(
+    bot = SimpleNamespace(
         cca=SimpleNamespace(),
         _current_planning_snapshot=object(),
         _canonical_open_order_reduce_only=extract_order_reduce_only,
@@ -57,7 +60,12 @@ def _bot():
             "time_in_force": "post_only", "order_match_tolerance_fraction": 0.01,
         }[key],
         get_exchange_time=lambda: 1_000,
-    ), events
+    )
+    bot._limit_orders_are_post_only = MethodType(
+        connector_type._limit_orders_are_post_only, bot
+    )
+    bot._create_order_is_post_only = MethodType(connector_type._create_order_is_post_only, bot)
+    return bot, events
 
 
 def _use_lookup_connector(bot, connector_type, **client_attributes):
@@ -66,7 +74,10 @@ def _use_lookup_connector(bot, connector_type, **client_attributes):
     bot.realized_close_lookup_routes = connector.realized_close_lookup_routes
 
 
-def _bind(bot, orders, *, cap=0.001, enabled=True, balance=1000.0, drawdown=0.0, symbols=("A", "B")):
+def _bind(
+    bot, orders, *, cap=0.001, enabled=True, balance=1000.0, drawdown=0.0, symbols=("A", "B"),
+    post_only=True,
+):
     exchange = {
         "qty_step": 0.1, "price_step": 0.1, "min_qty": 0.1, "min_cost": 0.0,
         "c_mult": 1.0, "maker_fee_fraction": 0.0, "taker_fee_fraction": 0.0,
@@ -99,7 +110,7 @@ def _bind(bot, orders, *, cap=0.001, enabled=True, balance=1000.0, drawdown=0.0,
         {
             "global": {
                 "loss_gate_enabled": enabled, "loss_gate_max_drawdown_fraction": cap,
-                "realized_pnl_drawdown": drawdown, "limit_orders_post_only": True,
+                "realized_pnl_drawdown": drawdown, "limit_orders_post_only": post_only,
                 "auto_unstuck_allowed": True,
             },
             "balance_raw": balance,
@@ -691,6 +702,50 @@ def test_proven_profit_bypasses_missing_and_stale_allocation(pside):
         bot, dict(close, pb_order_type=f"close_unstuck_{pside}")
     )
     assert not admission.permits(bot, dict(close, type="market"))
+
+
+def _kucoin_bot():
+    from exchanges.kucoin import KucoinBot
+
+    # KuCoin submits GTC limits even when time_in_force is post_only.
+    bot, events = _bot(KucoinBot)
+    assert bot.live_value("time_in_force") == "post_only"
+    assert bot._limit_orders_are_post_only() is False
+    return bot, events
+
+
+@pytest.mark.parametrize("pside", ["long", "short"])
+def test_kucoin_gtc_take_profit_is_not_proven_passive(pside):
+    bot, _ = _kucoin_bot()
+    bot.positions = {"A": {pside: {"size": 1 if pside == "long" else -1, "price": 100}}}
+    bot.price_steps = {"A": 0.1}
+    bot._get_exchange_fee_fractions = lambda _: (0.001, 0.002)
+    close = _close("A", pside=pside, identifier="profitable")
+    close["price"] = 101 if pside == "long" else 99
+
+    assert not admission.proven_profitable_passive_close(bot, close)
+    # Without the passive-profit bypass, a missing allocation fails closed.
+    assert not admission.permits(bot, close)
+    bot._realized_close_allocation = None
+    bot._loss_gate_enabled = lambda: False
+    admission.submitted(bot, dict(close, pb_order_type=f"close_unstuck_{pside}"))
+    (attempt,) = admission._attempts(bot).values()
+    assert attempt.post_only is False
+
+
+def test_kucoin_allocation_binds_connector_submission_policy(native):
+    bot, _ = _kucoin_bot()
+    close = _close("A", pside="long", identifier="kucoin")
+    _bind(bot, [close], post_only=True)
+    assert bot._realized_close_allocation.post_only is True
+    assert not admission.permits(bot, close)
+
+    _bind(bot, [close], post_only=False)
+    assert bot._realized_close_allocation.post_only is False
+    assert admission.permits(bot, close)
+    admission.submitted(bot, close)
+    (attempt,) = admission._attempts(bot).values()
+    assert attempt.post_only is False
 
 
 @pytest.mark.asyncio

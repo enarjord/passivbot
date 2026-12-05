@@ -3091,6 +3091,10 @@ def test_fill_dependent_write_rechecks_even_without_global_requirement(monkeypat
     bot._entry_cooldown_horizon = lambda *_: 5
     bot._loss_gate_enabled = lambda: True
     bot.live_value = lambda _: "post_only"
+    from passivbot import Passivbot
+
+    bot._limit_orders_are_post_only = Passivbot._limit_orders_are_post_only.__get__(bot)
+    bot._create_order_is_post_only = Passivbot._create_order_is_post_only.__get__(bot)
     bot._get_exchange_fee_fractions = lambda _: (0.001, 0.002)
     bot.price_steps = {"A": 0.1, "B": 0.1}
     tp = closes[0]
