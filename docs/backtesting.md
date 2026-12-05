@@ -58,8 +58,15 @@ This priority applies in both online and offline modes, including explicit
 `backtest.ohlcv_source_dir` inputs. Online preparation may fetch missing data for
 the current candidate before trying the next venue; it does not search every
 venue's cache before downloading. Offline preparation uses local inputs only and
-fails if no candidate supplies the required benchmark. Changing the selected BTC
-source can change BTC-denominated metrics and simulations using BTC collateral.
+requires complete benchmark coverage when `backtest.btc_collateral_target_ratio > 0`.
+For a USD-only wallet (`btc_collateral_target_ratio = 0`), an unavailable benchmark
+instead leaves the complete coin replay window and USD/strategy metrics unchanged.
+BTC-denominated balances and equity are unavailable (all `NaN` in numeric artifacts,
+`null` in the read-only dashboard API); `btc_source_exchange` is `null`. No price is
+invented, future-backfilled, or used to truncate older coin history. This applies to
+all instruments, including historical HIP3 stock-perp inputs. When a complete BTC
+source is available, conversion and source priority remain unchanged. Changing the
+selected BTC source can change BTC-denominated views and BTC-collateral simulations.
 
 ## Public candle acquisition
 
@@ -145,7 +152,7 @@ Prepare the requested date range on a connected machine, then copy these caches:
   exchange-specific symbol provenance files
 - Any configured `backtest.ohlcv_source_dir` legacy shards
 
-Include the optimizer's maximum warmup range and BTC benchmark candles. Combined
+Include the optimizer's maximum warmup range and, for BTC collateral, complete BTC benchmark candles. Combined
 runs also need inputs for candidate exchanges used in source selection and volume
 normalization. Copy a consistent cache snapshot while no downloader is writing it;
 SQLite catalog paths must refer to the copied chunks on the receiving machine.
@@ -445,7 +452,7 @@ or migrated coins may end before the requested end date. Small verified source-s
 internal gaps may be filled within `backtest.gap_tolerance_ohlcvs_minutes`; larger
 internal gaps are repaired or excluded from the returned tradable window rather than
 materialized as one continuous tradable span. Backtests still fail when there is no
-usable data inside the requested range, no BTC benchmark data, no tradable candles
+usable data inside the requested range, no required BTC-collateral benchmark data, no tradable candles
 after warmup, missing/mismatched chunk checksums, conflicting duplicate candles, or
 malformed timestamps/OHLCV rows that cannot be normalized.
 

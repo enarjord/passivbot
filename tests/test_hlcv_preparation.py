@@ -1794,9 +1794,12 @@ class TestPrepareHLCVSCombined:
         assert mss["__meta__"]["candidate_report"][0]["reason"] == "partial_window"
 
     @pytest.mark.asyncio
-    async def test_prepare_hlcvs_combined_uses_v2_local_store_for_coin_and_btc(
-        self, sample_config, monkeypatch, tmp_path
+    @pytest.mark.parametrize("btc_available", [True, False])
+    @pytest.mark.parametrize("combined", [True, False])
+    async def test_v2_local_store_with_optional_btc(
+        self, sample_config, monkeypatch, tmp_path, btc_available, combined
     ):
+        """Coin history survives an absent optional BTC v2 series without fetching."""
         monkeypatch.chdir(tmp_path)
         sample_config["backtest"]["exchanges"] = ["binance"]
         set_side_universe_sources(sample_config, 'approved_coins', {"long": ["ETH"], "short": []})
@@ -1816,7 +1819,7 @@ class TestPrepareHLCVSCombined:
                 return None
 
             def has_coin(self, coin):
-                return coin in {"ETH", "BTC"}
+                return coin == "ETH" or (btc_available and coin == "BTC")
 
             def get_symbol(self, coin):
                 return f"{coin}/USDT:USDT"
@@ -1851,13 +1854,11 @@ class TestPrepareHLCVSCombined:
             timestamps,
             np.array([[101.0, 99.0, 100.0, 10.0]], dtype=np.float32),
         )
-        store.write_rows(
-            "binance",
-            "1m",
-            "BTC/USDT:USDT",
-            timestamps,
-            np.array([[50001.0, 49999.0, 50000.0, 100.0]], dtype=np.float32),
-        )
+        if btc_available:
+            store.write_rows(
+                "binance", "1m", "BTC/USDT:USDT", timestamps,
+                np.array([[50001.0, 49999.0, 50000.0, 100.0]], dtype=np.float32),
+            )
 
         async def fake_first_timestamps_unified(coins, exchange=None):
             return {coin: int(start_ts) for coin in coins}
@@ -1869,15 +1870,24 @@ class TestPrepareHLCVSCombined:
             hp, "get_first_timestamps_unified", AsyncMock(return_value={"ETH": int(start_ts)})
         )
 
-        mss, out_timestamps, hlcvs, btc_usd_prices = await prepare_hlcvs_combined(sample_config)
+        if combined:
+            mss, out_timestamps, hlcvs, btc_usd_prices = await prepare_hlcvs_combined(sample_config)
+        else:
+            mss, out_timestamps, hlcvs, btc_usd_prices = await hp.try_prepare_hlcvs_v2_local(
+                sample_config, "binance",
+            )
 
         assert isinstance(hlcvs, np.memmap)
         np.testing.assert_array_equal(out_timestamps, timestamps)
         np.testing.assert_allclose(hlcvs[:, 0, 2], np.array([100.0]))
-        np.testing.assert_allclose(btc_usd_prices, np.array([50000.0]))
+        if btc_available:
+            np.testing.assert_allclose(btc_usd_prices, np.array([50000.0]))
+        else:
+            assert np.isnan(btc_usd_prices).all()
         assert mss["ETH"]["first_valid_index"] == 0
         assert mss["ETH"]["last_valid_index"] == 0
-        assert mss["__meta__"]["btc_source_exchange"] == "binanceusdm"
+        expected_btc_source = ("binanceusdm" if combined else "binance") if btc_available else None
+        assert mss["__meta__"]["btc_source_exchange"] == expected_btc_source
 
     @pytest.mark.asyncio
     async def test_prepare_hlcvs_combined_stable_priority_does_not_call_legacy_get_ohlcvs(

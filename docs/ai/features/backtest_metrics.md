@@ -9,6 +9,12 @@ Definition version 2 attributes executed HSL fills to their originating controll
 episode even when a later risk observation is GREEN. Version 1 excluded such fills.
 Other quantities, trading decisions and lifecycle trigger counts retain their definitions.
 
+BTC denomination is optional for a USD-only wallet. If preparation cannot obtain a
+complete BTC reference, native replay accepts an all-NaN benchmark, preserves USD
+account/strategy equity and metrics, and exports unavailable BTC equity/balances.
+Partial, nonpositive or infinite conversions remain invalid, and BTC collateral
+always requires finite positive prices. No benchmark price is fabricated.
+
 ## Population, clocks and units
 
 - Use exactly 365.25 calendar days per year. Elapsed days are actual timestamp

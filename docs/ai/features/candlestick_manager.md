@@ -66,6 +66,9 @@
    in prepared market settings for offline and online runs. Offline snapshots
    retain their separate range proofs. Never synthesize a leading prefix. BTC
    benchmark candidates must cover the prepared timestamp range before alignment.
+   If none covers it, USD-only replay keeps the coin timeline and marks the entire
+   BTC denomination unavailable (all NaN), while BTC collateral still requires
+   complete coverage. Never invent BTC prices or backfill from a future close.
    Retain internal-gap and offline-tail checks. An existing empty/unreadable daily file
    is an integrity error unless a healthy same-day variant can be loaded.
    Deduplicate external candle rows in memory without rewriting the source files.
