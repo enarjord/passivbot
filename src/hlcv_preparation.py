@@ -1281,6 +1281,16 @@ async def _try_direct_btc_candidate(om, start_ts, end_ts):
     return frame if _btc_candidate_covers_range(frame, om.exchange, start_ts, end_ts) else pd.DataFrame()
 
 
+def _requires_btc_collateral(config):
+    """Only a BTC-funded wallet needs BTC prices to simulate USD trading."""
+    return config.get("backtest", {}).get("btc_collateral_target_ratio", 0.0) > 0.0
+
+
+def _unavailable_btc_prices(n_steps):
+    """Explicit absence, never a fabricated or future-filled conversion rate."""
+    return np.full(n_steps, np.nan, dtype=np.float64)
+
+
 def _align_btc_prices(frame, timestamps):
     prices = (
         frame.set_index("timestamp")["close"]
@@ -1388,7 +1398,7 @@ async def prepare_hlcvs(
                 if btc_fallback_om.cc:
                     await btc_fallback_om.cc.close()
 
-        if btc_df.empty:
+        if btc_df.empty and _requires_btc_collateral(config):
             require_online(
                 f"BTC benchmark {ts_to_date(int(timestamps[0]))}..{ts_to_date(int(timestamps[-1]))} "
                 f"on {exchange} and binanceusdm; cache=caches/ohlcvs or backtest.ohlcv_source_dir"
@@ -1397,9 +1407,12 @@ async def prepare_hlcvs(
                 f"Failed to fetch BTC/USD prices from {exchange} (and binanceusdm fallback)"
             )
 
-        logging.info("using BTC/USD benchmark source: %s", btc_source_exchange)
-
-        btc_usd_prices = _align_btc_prices(btc_df, timestamps)
+        if btc_df.empty:
+            btc_source_exchange = None
+            btc_usd_prices = _unavailable_btc_prices(len(timestamps))
+        else:
+            logging.info("using BTC/USD benchmark source: %s", btc_source_exchange)
+            btc_usd_prices = _align_btc_prices(btc_df, timestamps)
 
         warmup_provided = max(0, int(max(0, requested_start_ts - int(timestamps[0])) // minute_ms))
         candidate_report = mss.pop("__candidate_report__", [])
@@ -1587,11 +1600,13 @@ async def try_prepare_hlcvs_v2_local(
                         await btc_om.cc.close()
 
         if btc_prices is None:
-            require_online(
-                f"BTC benchmark {ts_to_date(global_start_ts)}..{ts_to_date(end_ts)} "
-                f"on {[ex for ex, _ in btc_candidates]}; cache=caches/ohlcvs"
-            )
-            return None
+            if _requires_btc_collateral(config):
+                require_online(
+                    f"BTC benchmark {ts_to_date(global_start_ts)}..{ts_to_date(end_ts)} "
+                    f"on {[ex for ex, _ in btc_candidates]}; cache=caches/ohlcvs"
+                )
+                return None
+            btc_prices = _unavailable_btc_prices((end_ts - global_start_ts) // minute_ms + 1)
 
         run_id = f"{store_exchange}_{uuid4().hex[:12]}"
         synthetic_gap_tradable_coins = _external_stock_perp_gap_coins(
@@ -4725,16 +4740,19 @@ async def prepare_hlcvs_combined(
             force_refetch_gaps=force_refetch_gaps,
             catalog=catalog,
             store=store,
+            required=_requires_btc_collateral(config),
         )
         btc_om = None
 
-        if btc_df.empty:
+        if btc_df.empty and _requires_btc_collateral(config):
             primary = exchanges_to_consider[0] if len(exchanges_to_consider) == 1 else "binanceusdm"
             raise ValueError(f"Failed to fetch BTC/USD prices from {primary} (and binanceusdm fallback)")
 
-        logging.info("using BTC/USD benchmark source: %s", btc_source_exchange)
-
-        btc_usd_prices = _align_btc_prices(btc_df, timestamps)
+        if btc_df.empty:
+            btc_usd_prices = _unavailable_btc_prices(len(timestamps))
+        else:
+            logging.info("using BTC/USD benchmark source: %s", btc_source_exchange)
+            btc_usd_prices = _align_btc_prices(btc_df, timestamps)
 
         warmup_provided = max(0, int(max(0, requested_start_ts - int(timestamps[0])) // minute_ms))
         candidate_report = mss.pop("__candidate_report__", [])
@@ -5613,6 +5631,7 @@ async def _load_combined_btc_prices(
     store: OhlcvStore,
     ohlcv_source_dir: str | None = None,
     use_v2_local: bool = True,
+    required: bool = True,
 ) -> tuple[pd.DataFrame, Optional[str]]:
     # Preserve Binance priority when selected, but use other configured venues
     # before the fallback in both online and offline preparation.
@@ -5691,10 +5710,11 @@ async def _load_combined_btc_prices(
             await btc_om.aclose()
             if btc_om.cc:
                 await btc_om.cc.close()
-    require_online(
-        f"BTC benchmark {ts_to_date(int(timestamps[0]))}..{ts_to_date(int(timestamps[-1]))} "
-        f"on {btc_candidates}; cache=caches/ohlcvs or backtest.ohlcv_source_dir"
-    )
+    if required:
+        require_online(
+            f"BTC benchmark {ts_to_date(int(timestamps[0]))}..{ts_to_date(int(timestamps[-1]))} "
+            f"on {btc_candidates}; cache=caches/ohlcvs or backtest.ohlcv_source_dir"
+        )
     return pd.DataFrame(), btc_source_exchange
 
 

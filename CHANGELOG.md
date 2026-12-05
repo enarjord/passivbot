@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Allow USD-only backtests and optimizations to replay historical coin data without a complete BTC/USD benchmark, including external HIP3 stock history. Preserve the full coin window and USD metrics; mark BTC denomination unavailable instead of inventing prices. BTC-collateral simulations still require complete BTC history.
+
 - On Hyperliquid, reserve realized-close loss at the significant-figure price that will be submitted, and round the order only once, during exchange finalization. Unstuck and loss-gated closes stay admissible after that rounding. A reduce-only close trimmed to the open position reserves loss for the trimmed quantity. An order at any other price or size still fails closed.
 - Accept OKX's single instrument-scoped cross-margin leverage readback row (`posSide=""`) alongside explicit side-specific rows during `59107` / `MarginModeAlreadySet` confirmation while keeping strict side-specific validation for isolated margin, preventing resting cross orders from blocking entries when existing cross leverage already matches.
 - Include standalone Binance income and commission records in the account-wide realized-loss memory used by auto-unstuck and the realized-loss gate. Their realized PnL and signed fees count without attributing them to either position side.

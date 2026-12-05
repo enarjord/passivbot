@@ -55,6 +55,19 @@ const DEBUG_TRACE_COIN_FILTER: Option<&str> = None;
 pub const INTERRUPT_CHECK_BARS: usize = 1024;
 /// Error returned when the interrupt callback stops a run before completion.
 pub const BACKTEST_INTERRUPTED: &str = "backtest interrupted";
+
+/// An all-NaN benchmark means unavailable BTC denomination for a USD-only wallet.
+/// Partial/nonpositive prices are never an acceptable conversion series.
+pub(crate) fn validate_btc_prices(prices: ArrayView1<'_, f64>, collateral: f64) -> Result<(), String> {
+    if !prices.is_empty() && prices.iter().all(|p| p.is_finite() && *p > 0.0) {
+        return Ok(());
+    }
+    if collateral == 0.0 && !prices.is_empty() && prices.iter().all(|p| p.is_nan()) {
+        return Ok(());
+    }
+    Err("BTC/USD prices must be finite and positive; only USD-only wallets may omit the entire benchmark (all NaN)".into())
+}
+
 use ndarray::{ArrayView1, ArrayView3};
 use serde_json;
 use std::fs::{create_dir_all, File};
@@ -1364,17 +1377,18 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         balance.use_btc_collateral = balance.btc_collateral_target_ratio > 0.0;
 
         let starting_balance = backtest_params.starting_balance;
-        let initial_btc_price = btc_usd_prices[0].max(f64::EPSILON);
+        let initial_btc_price = btc_usd_prices[0];
+        assert!(
+            !balance.use_btc_collateral || (initial_btc_price.is_finite() && initial_btc_price > 0.0),
+            "BTC collateral requires a valid BTC/USD conversion"
+        );
 
         balance.usd_cash_wallet = starting_balance;
         balance.btc_cash_wallet = 0.0;
-        balance.usd_total_balance =
-            (balance.btc_cash_wallet * initial_btc_price) + balance.usd_cash_wallet;
-        balance.btc_total_balance = if initial_btc_price > 0.0 {
-            balance.usd_total_balance / initial_btc_price
-        } else {
-            0.0
-        };
+        // No BTC is held yet. Do not let an absent optional benchmark (0 * NaN)
+        // contaminate the authoritative USD wallet or invent a conversion rate.
+        balance.usd_total_balance = starting_balance;
+        balance.btc_total_balance = starting_balance / initial_btc_price;
         balance.usd_total_balance_rounded = balance.usd_total_balance;
 
         let n_timesteps = hlcvs.shape()[0];
@@ -2476,7 +2490,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         if self.core_request.is_some() {
             return;
         }
-        let btc_price = self.btc_usd_prices[k].max(f64::EPSILON);
+        let btc_price = self.btc_usd_prices[k];
         let equity_btc = equity_usd / btc_price;
 
         // Finally push the results into the Equities struct
