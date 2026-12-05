@@ -4,7 +4,7 @@
 
 :warning: **Used at one's own risk** :warning:
 
-Latest tagged release: **[v9.0.0](docs/release_notes_v9.0.0.md)** (2026-11-29).
+Latest tagged release: **[v9.0.0](docs/release_notes_v9.0.0.md)** (2026-12-05).
 See [release selection](docs/releases.md) for pinned tags and
 [Unreleased](CHANGELOG.md#unreleased) for development changes.
 

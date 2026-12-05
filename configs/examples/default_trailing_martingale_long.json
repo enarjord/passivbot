@@ -102,10 +102,7 @@
                 "base_duration_minutes": 4.2367604,
                 "max_duration_minutes": 360.0,
                 "min_duration_minutes": 1.0,
-                "weights_minutes": {
-                    "adverse_directionality": 10.345851,
-                    "exposure_ratio": 14.078595
-                }
+                "weights_minutes": {"adverse_directionality": 10.345851, "exposure_ratio": 14.078595}
             },
             "forager": {
                 "always_include": [],
@@ -235,10 +232,7 @@
             "hedge_mode": false,
             "risk": {
                 "hsl": {"scope": "coin"},
-                "loss_realization": {
-                    "loss_gate": {"enabled": false},
-                    "memory_ema_span_minutes": 85511.137
-                }
+                "loss_realization": {"loss_gate": {"enabled": false}, "memory_ema_span_minutes": 85511.137}
             },
             "strategy_kind": "trailing_martingale",
             "warmup": {"activation_span_fraction": 0.3, "max_minutes": null}
@@ -293,11 +287,7 @@
             "fills_recent_overlap_minutes": 10.0,
             "max_abs_fee_fraction": 0.001
         },
-        "modes": {
-            "disapproved_position": "graceful_stop",
-            "long": null,
-            "short": null
-        },
+        "modes": {"disapproved_position": "graceful_stop", "long": null, "short": null},
         "recovery": {
             "exchange_symbol_unavailable_cooldown_hours": 6.0,
             "max_n_restarts_per_day": 10
@@ -347,10 +337,7 @@
                 "entry_cooldown": {
                     "base_duration_minutes": [1.0, 60.0],
                     "min_duration_minutes": [1.0, 1.0],
-                    "weights_minutes": {
-                        "adverse_directionality": [1.0, 100.0],
-                        "exposure_ratio": [1.0, 100.0]
-                    }
+                    "weights_minutes": {"adverse_directionality": [1.0, 100.0], "exposure_ratio": [1.0, 100.0]}
                 },
                 "forager": {
                     "log_range_ema_span_minutes": [10.0, 3000.0],
@@ -416,9 +403,7 @@
                 }
             },
             "portfolio": {
-                "risk": {
-                    "loss_realization": {"memory_ema_span_minutes": [10080.0, 129600.0]}
-                }
+                "risk": {"loss_realization": {"memory_ema_span_minutes": [10080.0, 129600.0]}}
             }
         },
         "compress_results_file": true,
@@ -429,11 +414,7 @@
             "batch_size": null,
             "checkpoint_interval_seconds": 5.0,
             "max_dispatch_candidate_bars": null,
-            "screening": {
-                "min_survivors": 64,
-                "scenarios": [],
-                "survival_fraction": 0.1
-            },
+            "screening": {"min_survivors": 64, "scenarios": [], "survival_fraction": 0.1},
             "search_cohort_size": null,
             "tuning_mode": "conservative"
         },
@@ -478,9 +459,7 @@
             "algorithm": "auto",
             "algorithms": {
                 "nsga2": {},
-                "nsga3": {
-                    "ref_dirs": {"method": "das_dennis", "n_partitions": "auto"}
-                }
+                "nsga3": {"ref_dirs": {"method": "das_dennis", "n_partitions": "auto"}}
             },
             "shared": {
                 "crossover_distribution_index": 20.0,
