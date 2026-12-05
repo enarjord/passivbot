@@ -146,6 +146,10 @@ async def test_supplied_market_prices_preserve_hyperliquid_price_rounding():
 
     assert prepared == legacy
     assert [order["price"] for order in prepared[symbol]] == [12_345.0, 12_346.0]
+    assert [
+        HyperliquidBot._venue_executable_price(bot, symbol, order["side"], order["price"])
+        for order in ideal_orders[symbol]
+    ] == [12_345.0, 12_346.0]
 
 
 def test_hyperliquid_native_cloid_is_a_client_order_identity():

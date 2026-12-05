@@ -56,6 +56,11 @@ order direction in that scope blocks priority.
 Priority requires the captured account generation, epoch, and confirmed positions and
 open-orders stamps to match the current account state, with required confirmations satisfied.
 With the realized-loss gate enabled, native allocation determines the ordinary order.
+The reservation uses the significant-figure price exchange finalization will submit.
+Sell limits round up and buy limits round down, then to the price step. That rounding is
+applied to the order once, during exchange finalization. The reserved loss and the exact
+admission identity both use that executable price, including an unstuck close while the
+loss gate is off. An order at any other price fails closed.
 Same-scope cancels retain precedence. An uncovered close can use the first ordinary write ahead of unrelated cancels. Capacity applies after local admission. Selected orders still pass
 the final transport checks. Postponed unrelated cancels can proceed before write confirmation
 only when every priority create was deferred or its result proves no execution. Canceled and

@@ -65,6 +65,187 @@ class Allocation:
     fill_cutoff_ms: int
 
 
+def _executable_close_qty(row, qty_abs):
+    signed = row["final_qty"]
+    if signed == 0:
+        signed = -1.0 if row["pside"] == "long" else 1.0
+    return math.copysign(qty_abs, signed)
+
+
+def _project_executable_close(inputs, symbol, row, qty_abs, price):
+    """Project loss for the close that exchange finalization will submit."""
+    policy = inputs["global"]
+    try:
+        projected = json.loads(
+            native.project_close_reservation_json(
+                json.dumps(
+                    {
+                        "pside": row["pside"],
+                        "qty": _executable_close_qty(row, qty_abs),
+                        "price": price,
+                        "execution_type": row["execution_type"],
+                        "post_only": policy["limit_orders_post_only"],
+                        "position": symbol[row["pside"]]["position"],
+                        "order_book": symbol["order_book"],
+                        "exchange": symbol["exchange"],
+                        "market_order_slippage_fraction": policy.get(
+                            "market_order_slippage_fraction", 0.0
+                        ),
+                        "loss_gate_enabled": policy["loss_gate_enabled"],
+                        "loss_gate_max_drawdown_fraction": policy[
+                            "loss_gate_max_drawdown_fraction"
+                        ],
+                    },
+                    allow_nan=False,
+                )
+            )
+        )
+        loss = projected["estimated_loss"]
+        execution_price = projected["execution_price"]
+        if (
+            type(loss) not in (int, float)
+            or type(execution_price) not in (int, float)
+            or not math.isfinite(loss)
+            or loss < 0
+            or not math.isfinite(execution_price)
+            or execution_price <= 0
+        ):
+            raise ValueError("non-finite executable close projection")
+    except FatalBotException:
+        raise
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise FatalBotException(
+            "Cannot project realized close loss at the venue-executable price"
+        ) from exc
+    return projected
+
+
+def _close_allocation_identity(symbol, row):
+    return (
+        symbol,
+        row["pside"],
+        row["order_type"],
+        abs(row["final_qty"]),
+        row["price"],
+        row["execution_type"],
+    )
+
+
+def _match_executable_close(row, symbol, orders, consumed):
+    candidates = []
+    for order in orders:
+        if id(order) in consumed or order.get("reduce_only") is not True:
+            continue
+        if (
+            order.get("symbol") == symbol
+            and order.get("position_side") == row["pside"]
+            and order.get("pb_order_type") == row["order_type"]
+            and order.get("type") == row["execution_type"]
+        ):
+            candidates.append(order)
+    exact = [
+        order
+        for order in candidates
+        if order["price"] == row["price"] and abs(order["qty"]) == abs(row["final_qty"])
+    ]
+    if len(exact) == 1:
+        return exact[0]
+    same_price = [order for order in candidates if order["price"] == row["price"]]
+    if len(same_price) == 1 and abs(same_price[0]["qty"]) < abs(row["final_qty"]):
+        return same_price[0]
+    return None
+
+
+def allocations_for_executable_orders(bot, inputs, allocations, executable_orders):
+    """Point each admitted close at the price and size that can be submitted.
+
+    Hyperliquid significant-figure rounding, and the reduce-only position cap,
+    both run after the native batch is validated. Reproject loss at the price
+    exchange finalization will submit, before `bind` records that identity.
+    Leave every order unchanged: finalization is the only rounding pass, and
+    that rounding is not idempotent. Native rows that collapse onto one
+    executable identity stay unchanged and fail closed.
+    """
+    if not isinstance(allocations, list):
+        return allocations
+    symbols = {row["symbol_idx"]: row for row in inputs["symbols"]}
+    located = []
+    for symbol, orders in executable_orders.items():
+        for order in orders:
+            if isinstance(order, dict):
+                located.append((symbol, order))
+    originals = [dict(row) if isinstance(row, dict) else row for row in allocations]
+    adjusted = [dict(row) if isinstance(row, dict) else row for row in originals]
+    consumed = set()
+    for index, row in enumerate(adjusted):
+        if not isinstance(row, dict) or row.get("outcome") == "blocked":
+            continue
+        symbol_row = symbols.get(row.get("symbol_idx"))
+        if symbol_row is None:
+            continue
+        symbol = symbol_row["symbol"]
+        order = _match_executable_close(
+            row, symbol, [item[1] for item in located], consumed
+        )
+        if order is None:
+            continue
+        bucket = next(bucket for bucket, candidate in located if candidate is order)
+        new_price = bot._venue_executable_price(bucket, order.get("side"), order["price"])
+        new_qty = abs(order["qty"])
+        consumed.add(id(order))
+        if (
+            isinstance(new_price, bool)
+            or not isinstance(new_price, (int, float))
+            or not math.isfinite(new_price)
+            or new_price <= 0
+        ):
+            raise FatalBotException(
+                "Venue-executable close price is not a positive finite number"
+            )
+        if new_qty == 0 or (
+            new_price == row["price"] and new_qty == abs(row["final_qty"])
+        ):
+            continue
+        projected = _project_executable_close(
+            inputs, symbol_row, row, new_qty, new_price
+        )
+        updated = dict(row)
+        updated["price"] = new_price
+        updated["final_qty"] = _executable_close_qty(row, new_qty)
+        updated["estimated_loss"] = projected["estimated_loss"]
+        updated["execution_price"] = projected["execution_price"]
+        adjusted[index] = updated
+
+    # A rounded price can land on another close. Those native identities no
+    # longer describe one submitted order, so neither is rewritten.
+    for _ in range(len(adjusted) + 1):
+        groups = {}
+        for index, row in enumerate(adjusted):
+            if not isinstance(row, dict) or row.get("outcome") == "blocked":
+                continue
+            symbol_row = symbols.get(row.get("symbol_idx"))
+            if symbol_row is None:
+                continue
+            key = _close_allocation_identity(symbol_row["symbol"], row)
+            groups.setdefault(key, []).append(index)
+        duplicates = [
+            index for indexes in groups.values() if len(indexes) > 1 for index in indexes
+        ]
+        if not duplicates:
+            break
+        changed = False
+        for index in duplicates:
+            if adjusted[index] != originals[index]:
+                adjusted[index] = originals[index]
+                changed = True
+        if not changed:
+            raise FatalBotException("Native loss allocation repeated a close identity")
+    else:
+        raise FatalBotException("Native loss allocation repeated a close identity")
+
+    return adjusted
+
+
 def bind(bot, inputs, allocations, snapshot):
     """Preserve the budget and accepted close identities from the Rust batch."""
     policy = inputs["global"]
