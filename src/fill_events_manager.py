@@ -8147,15 +8147,47 @@ def _gateio_reducing_order_id(trade: Dict[str, object]) -> Optional[str]:
     return str(trade.get("order") or info.get("order_id") or "")
 
 
+GATEIO_MAX_WORKING_ORDER_LOOKUPS = 20
+
+
+def _gateio_order_filled_qty(order_info: Dict[str, object]) -> Optional[float]:
+    """Return a Gate.io futures order's filled contracts from raw ``size``/``left``."""
+    size = _gateio_explicit_finite_pnl(order_info.get("size"))
+    left = _gateio_explicit_finite_pnl(order_info.get("left"))
+    if size is None or left is None:
+        return None
+    filled = abs(size) - abs(left)
+    return filled if filled > 0 else None
+
+
+def _gateio_order_is_working_partial(order: object, order_id: str, symbol: str) -> bool:
+    """Return True when a fetched order is the named open order with a partial fill."""
+    if not isinstance(order, dict):
+        return False
+    info = order.get("info")
+    if not isinstance(info, dict):
+        return False
+    if str(order.get("id") or "") != order_id or str(info.get("id") or "") != order_id:
+        return False
+    if str(order.get("symbol") or "") != symbol:
+        return False
+    if str(order.get("status") or "") != "open" or str(info.get("status") or "") != "open":
+        return False
+    return _gateio_order_filled_qty(info) is not None
+
+
 class GateioFetcher(BaseFetcher):
     """Fetches fill events for Gate.io using trades + order PnL.
 
     Uses the my_trades_timerange endpoint for fill-level data (fees, exact prices)
     since the standard my_trades endpoint has a 7-day hard limit. Uses
-    fetch_closed_orders for PnL. Distributes order-level PnL proportionally
-    across fills when an order has multiple trades. A reducing fill stays pending
-    unless its finished order states an explicit finite pnl, including zero. An
-    incomplete closed-order scan that still misses a reducing order is unavailable.
+    fetch_closed_orders for PnL. Distributes order-level PnL across fills in
+    proportion to the order's total filled quantity, so a fetch window holding only
+    some of an order's fills never receives the whole order's PnL. A reducing fill
+    stays pending unless its finished order states an explicit finite pnl,
+    including zero. A reducing order missing from an incomplete closed-order scan
+    is unavailable unless a per-order lookup proves it is still open with a
+    partial fill; that working partial close stays pending until it finishes.
     """
 
     def __init__(
@@ -8192,6 +8224,7 @@ class GateioFetcher(BaseFetcher):
         # before this scan can certify PnL; entry orders may be absent.
         order_ids: set[str] = set()
         reducing_order_ids: set[str] = set()
+        reducing_order_symbols: Dict[str, set[str]] = defaultdict(set)
         for t in trades:
             info = _gateio_trade_info(t)
             oid = str(t.get("order") or info.get("order_id") or "")
@@ -8200,9 +8233,12 @@ class GateioFetcher(BaseFetcher):
             reducing_id = _gateio_reducing_order_id(t)
             if reducing_id:
                 reducing_order_ids.add(reducing_id)
+                reducing_order_symbols[reducing_id].add(str(t.get("symbol") or ""))
 
         # Step 3: Fetch closed orders for PnL
-        orders_by_id = await self._fetch_orders_for_pnl(order_ids, reducing_order_ids)
+        orders_by_id = await self._fetch_orders_for_pnl(
+            order_ids, reducing_order_ids, reducing_order_symbols
+        )
 
         # Step 4: Merge trades with order PnL
         events = self._merge_trades_with_orders(trades, orders_by_id, detail_cache)
@@ -8370,12 +8406,17 @@ class GateioFetcher(BaseFetcher):
         self,
         order_ids: set[str],
         reducing_order_ids: Optional[set[str]] = None,
+        reducing_order_symbols: Optional[Dict[str, set[str]]] = None,
     ) -> Dict[str, Dict[str, object]]:
         """Fetch closed orders to get PnL data.
 
         ``order_ids`` stops the scan once every requested order is present.
         ``reducing_order_ids`` must be found before an empty page, a short page,
         or the pagination cap can return. A partial map is not complete history.
+        The pinned CCXT scan lists only ``status=finished`` orders, so a reducing
+        order still resting with a partial fill is absent. Such an order is
+        accepted only when a per-order lookup proves it is open and partially
+        filled; it stays out of the returned map, so its fills remain pending.
         """
         orders_by_id: Dict[str, Dict[str, object]] = {}
         max_fetches = 400
@@ -8419,15 +8460,64 @@ class GateioFetcher(BaseFetcher):
             oid for oid in (reducing_order_ids or ()) if oid not in orders_by_id
         )
         if missing:
-            sample = ",".join(oid[:64] for oid in missing[:3])
-            raise AuthoritativeSurfaceUnavailable(
-                "fills",
-                "GateioFetcher._fetch_orders_for_pnl: finished-order scan "
-                f"{stop_reason or 'stopped before every reducing order was found'} "
-                f"left {len(missing)} reducing order(s) without PnL (sample={sample})",
+            working = await self._prove_working_reducing_orders(
+                missing, reducing_order_symbols or {}
+            )
+            unproven = [oid for oid in missing if oid not in working]
+            if unproven:
+                sample = ",".join(oid[:64] for oid in unproven[:3])
+                raise AuthoritativeSurfaceUnavailable(
+                    "fills",
+                    "GateioFetcher._fetch_orders_for_pnl: finished-order scan "
+                    f"{stop_reason or 'stopped before every reducing order was found'} "
+                    f"left {len(unproven)} reducing order(s) without PnL or "
+                    f"working-order proof (sample={sample})",
+                )
+            logger.debug(
+                "GateioFetcher._fetch_orders_for_pnl: %d working partial close order(s) "
+                "keep pending PnL",
+                len(working),
             )
 
         return orders_by_id
+
+    async def _prove_working_reducing_orders(
+        self,
+        missing: List[str],
+        reducing_order_symbols: Dict[str, set[str]],
+    ) -> set[str]:
+        """Return missing reducing order ids proven open with a partial fill.
+
+        Each proof is a per-order lookup of the exact id on its one trade symbol.
+        A failed lookup is unavailable. Not-found, finished, cancelled, unfilled,
+        mismatched, or unlooked-up orders stay unproven.
+        """
+        if len(missing) > GATEIO_MAX_WORKING_ORDER_LOOKUPS:
+            return set()
+        fetch_order = getattr(self.api, "fetch_order", None)
+        if not callable(fetch_order):
+            return set()
+        proven: set[str] = set()
+        for oid in missing:
+            symbols = reducing_order_symbols.get(oid) or set()
+            if len(symbols) != 1:
+                continue
+            symbol = next(iter(symbols))
+            if not symbol:
+                continue
+            try:
+                order = await fetch_order(oid, symbol)
+            except OrderNotFound:
+                continue
+            except Exception as exc:
+                raise AuthoritativeSurfaceUnavailable(
+                    "fills",
+                    "GateioFetcher._prove_working_reducing_orders: working-order "
+                    f"lookup failed error_type={bounded_exception_type(exc)}",
+                ) from exc
+            if _gateio_order_is_working_partial(order, oid, symbol):
+                proven.add(oid)
+        return proven
 
     def _merge_trades_with_orders(
         self,
@@ -8457,8 +8547,12 @@ class GateioFetcher(BaseFetcher):
             )
             order_pnl = explicit_pnl if explicit_pnl is not None else 0.0
 
-            # Calculate total qty for proportional distribution
-            total_qty = sum(abs(float(t.get("amount", 0))) for t in order_trades)
+            # Distribute over the order's whole filled quantity. The fetch window
+            # may hold only some of its fills, e.g. after a working partial close
+            # was published pending and the order finished later.
+            window_qty = sum(abs(float(t.get("amount", 0))) for t in order_trades)
+            order_filled = _gateio_order_filled_qty(order_info)
+            total_qty = max(window_qty, order_filled or 0.0)
 
             for t in order_trades:
                 event = self._normalize_trade(

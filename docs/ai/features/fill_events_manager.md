@@ -197,7 +197,20 @@ logs, runtime windows, and immutable manifests.
    Gate.io certifies reducing-fill PnL only from an explicit finite finished-order
    `pnl`, including zero. A reducing fill (nonzero `close_size` or reduce-only) whose
    finished order is still missing after an empty page, a short page, or the
-   closed-order pagination cap is unavailable. Gate.io reports a long close with a
+   closed-order pagination cap is unavailable, unless working-order evidence proves
+   it is still resting. The pinned CCXT scan lists only finished orders, so a
+   reduce-only order with a partial fill and a resting remainder is absent. A
+   per-order lookup on the fill's one symbol must return the same id, the same
+   symbol, unified and raw `open` status, and finite raw `size`/`left` with a
+   nonzero filled quantity. Its fills are then published as pending, never
+   authoritative zero, so structural fill history stays current and the ordinary
+   pending-PnL reconstruction and blocker rules apply. Not-found, finished, cancelled, unfilled, mismatched, or
+   unlooked-up orders and more than twenty missing reducing orders remain
+   unavailable; a failed lookup is unavailable with a bounded error type. Once the
+   order finishes, a refresh certifies its explicit `pnl`. Finished-order PnL is
+   split by the order's raw filled quantity (`|size| - |left|`, never less than the
+   window's fill total), so a window holding only some of its fills receives only
+   their share. Gate.io reports a long close with a
    negative `close_size` and a short close with a positive `close_size`. A matched
    order with missing, blank, malformed, or non-finite `pnl` stays pending and is
    not authoritative zero.
