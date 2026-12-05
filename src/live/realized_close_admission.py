@@ -853,7 +853,7 @@ def proven_profitable_passive_close(bot, order):
         order.get("reduce_only") is not True
         or order.get("type") != "limit"
         or not is_strategy_take_profit(order)
-        or bot.live_value("time_in_force") != "post_only"
+        or not bot._create_order_is_post_only(order)
     ):
         return False
     try:
@@ -928,7 +928,7 @@ def permits(bot, order):
         allocation is None
         or allocation.snapshot is not getattr(bot, "_current_planning_snapshot", None)
         or gate_enabled != (allocation.headroom is not None)
-        or allocation.post_only != (bot.live_value("time_in_force") == "post_only")
+        or allocation.post_only != bot._limit_orders_are_post_only()
         or _order_key(order) not in allocation.losses
     ):
         return False
@@ -1005,7 +1005,7 @@ def submitted(bot, order):
     attempts[key] = SubmittedClose(
         key[0], order["position_side"], key[1], Fraction(str(abs(order["qty"]))), loss,
         order["price"], order["type"], allocation.post_only if allocation is not None else
-        bot.live_value("time_in_force") == "post_only", unstuck, int(bot.get_exchange_time()),
+        bot._limit_orders_are_post_only(), unstuck, int(bot.get_exchange_time()),
         reconciler.extract_order_custom_id(order),
     )
 

@@ -7201,14 +7201,18 @@ class Passivbot:
         """Return True when this open-order snapshot leaves a local write unproven."""
         return reconciler.local_writes_lack_fill_proof(self)
 
-    def _create_order_is_post_only(self, order) -> bool:
-        """Return whether the connector submits this create as a post-only limit.
+    def _limit_orders_are_post_only(self) -> bool:
+        """Return whether the connector submits limit creates as post-only.
 
         Connectors that ignore ``live.execution.time_in_force`` must override this.
         """
+        return self.live_value("time_in_force") == "post_only"
+
+    def _create_order_is_post_only(self, order) -> bool:
+        """Return whether the connector submits this create as a post-only limit."""
         return (
             Passivbot._order_execution_type(order) == "limit"
-            and self.live_value("time_in_force") == "post_only"
+            and self._limit_orders_are_post_only()
         )
 
     def _local_order_open_orders_confirmed(self, max_age_ms=15_000) -> bool:
@@ -17479,7 +17483,7 @@ class Passivbot:
                 "realized_pnl_drawdown": (
                     float(realized_memory["drawdown"]) if realized_memory is not None else 0.0
                 ),
-                "limit_orders_post_only": self.live_value("time_in_force") == "post_only",
+                "limit_orders_post_only": self._limit_orders_are_post_only(),
                 "sort_global": True,
                 "global_bot_params": global_bp,
                 "hedge_mode": effective_hedge_mode,
