@@ -32,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from importlib import import_module
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypedDict
+from typing import Awaitable, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypedDict
 
 import passivbot_rust as pbr
 from ccxt.base.errors import OrderNotFound, RateLimitExceeded
@@ -53,6 +53,7 @@ try:
         MarketIdentifierResolutionError,
         MarketIdentifierExchangeMismatch,
         UnknownMarketIdentifier,
+        cancel_tasks_on_error,
         to_standard_exchange_name,
         ts_to_date,
     )
@@ -62,6 +63,7 @@ except ImportError:  # pragma: no cover - fallback for package-relative executio
         MarketIdentifierResolutionError,
         MarketIdentifierExchangeMismatch,
         UnknownMarketIdentifier,
+        cancel_tasks_on_error,
         to_standard_exchange_name,
         ts_to_date,
     )
@@ -3477,6 +3479,7 @@ class BinanceFetcher(BaseFetcher):
         now_func: Optional[Callable[[], int]] = None,
         positions_provider: Optional[Callable[[], Iterable[str]]] = None,
         open_orders_provider: Optional[Callable[[], Iterable[str]]] = None,
+        staged_symbols_provider: Optional[Callable[[], Awaitable[set[str]]]] = None,
         stop_requested: Optional[Callable[[], bool]] = None,
         fallback_symbols: Optional[Iterable[str]] = None,
         allow_fallback_symbols: bool = False,
@@ -3491,6 +3494,7 @@ class BinanceFetcher(BaseFetcher):
         self._symbol_resolver = symbol_resolver
         self._positions_provider = positions_provider or (lambda: ())
         self._open_orders_provider = open_orders_provider or (lambda: ())
+        self._staged_symbols_provider = staged_symbols_provider
         self._stop_requested = stop_requested or (lambda: False)
         self._fallback_symbols = list(fallback_symbols or [])
         self._allow_fallback_symbols = bool(allow_fallback_symbols)
@@ -3548,54 +3552,66 @@ class BinanceFetcher(BaseFetcher):
         symbol_pool = set(self._collect_symbols(self._positions_provider))
         symbol_pool.update(self._collect_symbols(self._open_orders_provider))
         symbol_pool.update(ev["symbol"] for ev in income_events if ev.get("symbol"))
-        if not symbol_pool and self._allow_fallback_symbols:
-            symbol_pool.update(self._collect_symbols(lambda: self._fallback_symbols))
         if detail_cache is None:
             detail_cache = {}
 
         supported_symbols = await self._get_market_symbols()
-        if supported_symbols:
-            unsupported = [sym for sym in symbol_pool if sym not in supported_symbols]
-            for sym in unsupported:
-                self._note_unsupported_symbol(sym)
-            symbol_pool = {sym for sym in symbol_pool if sym in supported_symbols}
+        fetched_symbols = set()
 
-        trade_events: Dict[str, Dict[str, object]] = {}
-        trade_tasks: Dict[str, asyncio.Task[List[Dict[str, object]]]] = {}
-        for symbol in sorted(symbol_pool):
-            if not symbol:
-                continue
-            trade_tasks[symbol] = asyncio.create_task(
-                self._fetch_symbol_trades(symbol, since_ms, until_ms)
-            )
-        for symbol, task in trade_tasks.items():
-            if self._stop_requested():
-                for pending in trade_tasks.values():
-                    if not pending.done():
-                        pending.cancel()
-                await asyncio.gather(*trade_tasks.values(), return_exceptions=True)
-                raise asyncio.CancelledError("shutdown requested during Binance trade refresh")
+        async def fetch_symbol_trades(symbol):
             try:
-                trades = await task
+                return await self._fetch_symbol_trades(symbol, since_ms, until_ms)
             except Exception as exc:
-                for pending in trade_tasks.values():
-                    if pending is not task and not pending.done():
-                        pending.cancel()
-                await asyncio.gather(*trade_tasks.values(), return_exceptions=True)
                 logger.error(
                     "BinanceFetcher.fetch: error fetching trades for %s error_type=%s",
                     symbol,
                     bounded_exception_type(exc),
                 )
                 raise
-            for trade in trades:
-                event = self._normalize_trade(trade)
-                cached = detail_cache.get(event["id"])
-                if cached:
-                    event.setdefault("client_order_id", cached[0])
-                    if cached[1]:
-                        event.setdefault("pb_order_type", cached[1])
-                trade_events[event["id"]] = event
+
+        async def fetch_trades(symbols):
+            tasks = []
+            for symbol in sorted(symbols):
+                if supported_symbols and symbol not in supported_symbols:
+                    self._note_unsupported_symbol(symbol)
+                    continue
+                fetched_symbols.add(symbol)
+                tasks.append(asyncio.create_task(fetch_symbol_trades(symbol)))
+            async with cancel_tasks_on_error(tasks):
+                batches = await asyncio.gather(*tasks)
+            return [trade for batch in batches for trade in batch]
+
+        async def fetch_additional_trades():
+            staged_symbols = (
+                await self._staged_symbols_provider()
+                if self._staged_symbols_provider is not None
+                else set()
+            )
+            additional = set(self._collect_symbols(lambda: staged_symbols))
+            if not symbol_pool and not additional and self._allow_fallback_symbols:
+                additional = set(self._collect_symbols(lambda: self._fallback_symbols))
+            return await fetch_trades(additional - symbol_pool)
+
+        # Both batches cover the original interval. Publish only after the
+        # staged account scope is complete and all its trade reads succeed.
+        trade_tasks = [
+            asyncio.create_task(fetch_trades(symbol_pool)),
+            asyncio.create_task(fetch_additional_trades()),
+        ]
+        async with cancel_tasks_on_error(trade_tasks):
+            known_trades, additional_trades = await asyncio.gather(*trade_tasks)
+        if self._stop_requested():
+            raise asyncio.CancelledError("shutdown requested during Binance trade refresh")
+
+        trade_events: Dict[str, Dict[str, object]] = {}
+        for trade in known_trades + additional_trades:
+            event = self._normalize_trade(trade)
+            cached = detail_cache.get(event["id"])
+            if cached:
+                event.setdefault("client_order_id", cached[0])
+                if cached[1]:
+                    event.setdefault("pb_order_type", cached[1])
+            trade_events[event["id"]] = event
 
         merged: Dict[str, Dict[str, object]] = {}
 
@@ -3730,41 +3746,38 @@ class BinanceFetcher(BaseFetcher):
                     total_enrichments,
                 )
             completed = 0
-            for task in asyncio.as_completed(enrichment_tasks):
-                if self._stop_requested():
-                    for pending in enrichment_tasks:
-                        if not pending.done():
-                            pending.cancel()
-                    await asyncio.gather(*enrichment_tasks, return_exceptions=True)
-                    raise asyncio.CancelledError(
-                        "shutdown requested during Binance fill enrichment"
-                    )
-                completed += 1
-                try:
-                    event, event_id, res = await task
-                except Exception as exc:
-                    logger.debug(
-                        "BinanceFetcher.fetch: order-detail enrichment failed error_type=%s",
-                        bounded_exception_type(exc),
-                    )
-                    continue
-                if res:
-                    client_oid, pb_type = res
-                    event["client_order_id"] = client_oid
-                    if pb_type:
-                        event["pb_order_type"] = pb_type
-                    if event_id:
-                        detail_cache[event_id] = (client_oid, pb_type or "")
-                if total_enrichments >= 50:
-                    now = time.time()
-                    if completed == total_enrichments or now - last_progress_log >= 30.0:
-                        last_progress_log = now
-                        logger.info(
-                            "BinanceFetcher.fetch: order-detail enrichment progress %d/%d elapsed=%.0fs",
-                            completed,
-                            total_enrichments,
-                            now - started,
+            async with cancel_tasks_on_error(enrichment_tasks):
+                for task in asyncio.as_completed(enrichment_tasks):
+                    if self._stop_requested():
+                        raise asyncio.CancelledError(
+                            "shutdown requested during Binance fill enrichment"
                         )
+                    completed += 1
+                    try:
+                        event, event_id, res = await task
+                    except Exception as exc:
+                        logger.debug(
+                            "BinanceFetcher.fetch: order-detail enrichment failed error_type=%s",
+                            bounded_exception_type(exc),
+                        )
+                        continue
+                    if res:
+                        client_oid, pb_type = res
+                        event["client_order_id"] = client_oid
+                        if pb_type:
+                            event["pb_order_type"] = pb_type
+                        if event_id:
+                            detail_cache[event_id] = (client_oid, pb_type or "")
+                    if total_enrichments >= 50:
+                        now = time.time()
+                        if completed == total_enrichments or now - last_progress_log >= 30.0:
+                            last_progress_log = now
+                            logger.info(
+                                "BinanceFetcher.fetch: order-detail enrichment progress %d/%d elapsed=%.0fs",
+                                completed,
+                                total_enrichments,
+                                now - started,
+                            )
 
         for event_id, ev in merged.items():
             client_oid = ev.get("client_order_id")
@@ -3788,7 +3801,7 @@ class BinanceFetcher(BaseFetcher):
         logger.debug(
             "BinanceFetcher.fetch: done events=%d (symbols=%d)",
             len(ordered),
-            len(symbol_pool),
+            len(fetched_symbols),
         )
         return ordered
 
@@ -9829,9 +9842,6 @@ def _build_fetcher_for_bot(bot, symbols: List[str]) -> BaseFetcher:
     if exchange == "binance":
         def binance_live_symbol_provider() -> Iterable[str]:
             live_symbols: set[str] = set()
-            override_scope = getattr(bot, "_fill_symbol_scope", None)
-            if override_scope is not None:
-                live_symbols.update(str(symbol) for symbol in override_scope if symbol)
             positions = getattr(bot, "positions", {}) or {}
             for symbol, sides in positions.items():
                 if not isinstance(sides, dict):
@@ -9852,6 +9862,7 @@ def _build_fetcher_for_bot(bot, symbols: List[str]) -> BaseFetcher:
             symbol_resolver=resolver,
             positions_provider=binance_live_symbol_provider,
             open_orders_provider=binance_live_symbol_provider,
+            staged_symbols_provider=getattr(bot, "_await_staged_fill_symbols", None),
             stop_requested=getattr(bot, "_shutdown_requested", None),
             fallback_symbols=symbols,
             allow_fallback_symbols=bool(

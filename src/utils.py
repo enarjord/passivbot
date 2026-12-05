@@ -12,6 +12,7 @@ import inspect
 import time
 import warnings
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from typing import Dict, Any, List, Union, Optional
 import logging
 from copy import deepcopy
@@ -46,6 +47,19 @@ _SYMBOL_MAP_LOCK_TIMEOUT = 5  # Seconds to wait for lock acquisition
 _SYMBOL_MAP_STALE_CLEANUP_DONE = False  # Track if cleanup has run this session
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 FIRST_OHLCV_TIMESTAMPS_CACHE_VERSION = 2
+
+
+@asynccontextmanager
+async def cancel_tasks_on_error(tasks):
+    """Cancel and drain sibling tasks before re-raising a failure or cancellation."""
+    try:
+        yield
+    except (Exception, asyncio.CancelledError):
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 class MarketIdentifierResolutionError(ValueError):
