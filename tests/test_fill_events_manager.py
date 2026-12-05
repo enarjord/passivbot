@@ -9788,6 +9788,10 @@ async def test_gateio_working_partial_close_publishes_pending_structural_fill():
         _gateio_working_order("close-order", left=-3),
         _gateio_working_order("close-order", size=None),
         _gateio_working_order("close-order", left="nan"),
+        _gateio_working_order("close-order", left=0),
+        _gateio_working_order("close-order", left="0"),
+        _gateio_working_order("close-order", size=-3, left=1),
+        _gateio_working_order("close-order", size=3, left=-1),
         _gateio_working_order("close-order", symbol="ETH/USDT:USDT"),
         _gateio_working_order("other-order"),
         _gateio_working_order("close-order", raw_id="other-order"),
@@ -9803,6 +9807,10 @@ async def test_gateio_working_partial_close_publishes_pending_structural_fill():
         "unfilled",
         "missing-size",
         "nonfinite-left",
+        "open-nothing-left",
+        "open-nothing-left-text",
+        "opposite-sign-left-short",
+        "opposite-sign-left-long",
         "symbol-mismatch",
         "id-mismatch",
         "raw-id-mismatch",
@@ -9969,6 +9977,45 @@ async def test_gateio_finished_order_pnl_uses_whole_order_fill_quantity():
     for event in later_only + first_only + both:
         assert event["pnl_status"] == "complete"
         assert event["pnl_source"] == "authoritative"
+
+
+@pytest.mark.parametrize(
+    ("size", "left", "expected"),
+    [
+        ("-3", "-1", 2.0),
+        ("3", "1", 2.0),
+        ("-3", "0", 3.0),
+        ("3", "0", 3.0),
+        ("-3", "1", None),
+        ("3", "-1", None),
+        ("-3", "-3", None),
+        ("0", "0", None),
+        ("0", "1", None),
+    ],
+)
+def test_gateio_order_filled_qty_rejects_contradictory_size_and_left(size, left, expected):
+    filled = fem._gateio_order_filled_qty({"size": size, "left": left})
+
+    if expected is None:
+        assert filled is None
+    else:
+        assert filled == pytest.approx(expected)
+
+
+def test_gateio_opposite_sign_left_falls_back_to_window_allocation():
+    trade = _make_gateio_trade(
+        trade_id="close-1",
+        order_id="close-order",
+        ts=1_700_000_000_000,
+        side="sell",
+        amount=2.0,
+        close_size=2.0,
+    )
+    finished = _gateio_finished_close_order("close-order", "30", size="-3", left="1")
+
+    events = GateioFetcher(None)._merge_trades_with_orders([trade], {"close-order": finished}, {})
+
+    assert events[0]["pnl"] == pytest.approx(30.0)
 
 
 def test_gateio_inconsistent_order_fill_quantity_never_over_allocates_pnl():

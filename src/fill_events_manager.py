@@ -8151,17 +8151,26 @@ GATEIO_MAX_WORKING_ORDER_LOOKUPS = 20
 
 
 def _gateio_order_filled_qty(order_info: Dict[str, object]) -> Optional[float]:
-    """Return a Gate.io futures order's filled contracts from raw ``size``/``left``."""
+    """Return a Gate.io futures order's filled contracts from raw ``size``/``left``.
+
+    ``left`` is zero or has the sign of ``size``; an opposite sign is contradictory.
+    """
     size = _gateio_explicit_finite_pnl(order_info.get("size"))
     left = _gateio_explicit_finite_pnl(order_info.get("left"))
     if size is None or left is None:
+        return None
+    if left != 0 and (size > 0) != (left > 0):
         return None
     filled = abs(size) - abs(left)
     return filled if filled > 0 else None
 
 
 def _gateio_order_is_working_partial(order: object, order_id: str, symbol: str) -> bool:
-    """Return True when a fetched order is the named open order with a partial fill."""
+    """Return True when a fetched order is the named open order with a partial fill.
+
+    A resting remainder (nonzero ``left``) is required; an open order with nothing
+    left is contradictory.
+    """
     if not isinstance(order, dict):
         return False
     info = order.get("info")
@@ -8172,6 +8181,9 @@ def _gateio_order_is_working_partial(order: object, order_id: str, symbol: str) 
     if str(order.get("symbol") or "") != symbol:
         return False
     if str(order.get("status") or "") != "open" or str(info.get("status") or "") != "open":
+        return False
+    left = _gateio_explicit_finite_pnl(info.get("left"))
+    if left is None or left == 0:
         return False
     return _gateio_order_filled_qty(info) is not None
 

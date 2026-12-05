@@ -202,7 +202,8 @@ logs, runtime windows, and immutable manifests.
    reduce-only order with a partial fill and a resting remainder is absent. A
    per-order lookup on the fill's one symbol must return the same id, the same
    symbol, unified and raw `open` status, and finite raw `size`/`left` with a
-   nonzero filled quantity. Its fills are then published as pending, never
+   nonzero filled quantity and a nonzero resting `left`. `left` must be zero or
+   share the sign of `size`; an opposite sign proves no fill quantity. Its fills are then published as pending, never
    authoritative zero, so structural fill history stays current and the ordinary
    pending-PnL reconstruction and blocker rules apply. Not-found, finished, cancelled, unfilled, mismatched, or
    unlooked-up orders and more than twenty missing reducing orders remain
