@@ -6,6 +6,7 @@ from passivbot import logging
 from live import hsl_live
 from live.order_cap import trim_to_order_cap
 
+from decimal import Decimal, InvalidOperation
 import math
 from ccxt.base.errors import MarginModeAlreadySet
 from urllib.parse import urlsplit, urlunsplit
@@ -362,9 +363,33 @@ class OKXBot(CCXTBot):
                 bounded_exception_type(exc),
             )
 
+    @staticmethod
+    def _parse_exact_leverage_decimal(value: object) -> Decimal | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, Decimal):
+            parsed = value
+        elif isinstance(value, int):
+            parsed = Decimal(value)
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                return None
+            parsed = Decimal(value)
+        elif isinstance(value, str):
+            if not value or not value.isascii() or value.strip() != value or "_" in value:
+                return None
+            try:
+                parsed = Decimal(value)
+            except InvalidOperation:
+                return None
+        else:
+            return None
+        return parsed if parsed.is_finite() else None
+
     async def _configured_leverage_matches(self, symbol: str, margin_mode: str, leverage: int) -> bool:
         try:
-            if isinstance(leverage, bool) or not math.isfinite(leverage):
+            expected_leverage = self._parse_exact_leverage_decimal(leverage)
+            if expected_leverage is None:
                 return False
             hedge_orders = bool(self._okx_hedge_orders())
             if margin_mode == "cross":
@@ -391,11 +416,8 @@ class OKXBot(CCXTBot):
                     return False
                 if row.get("instId") != market_id or row.get("mgnMode") != margin_mode:
                     return False
-                raw_lever = row.get("lever")
-                if isinstance(raw_lever, bool) or raw_lever is None:
-                    return False
-                parsed_lever = float(raw_lever)
-                if not math.isfinite(parsed_lever) or parsed_lever != leverage:
+                parsed_lever = self._parse_exact_leverage_decimal(row.get("lever"))
+                if parsed_lever is None or parsed_lever != expected_leverage:
                     return False
                 pos_side = row.get("posSide")
                 if not isinstance(pos_side, str):
