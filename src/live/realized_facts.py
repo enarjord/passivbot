@@ -102,8 +102,8 @@ def _chain_helpers():
 def _normalize(event):
     symbol = _text(_field(event, "symbol"), "symbol")
     pside = _field(event, "position_side")
-    if pside not in ("long", "short"):
-        raise RealizedFactsError("realized fill position_side must be long or short")
+    if pside not in ("long", "short", "unknown"):
+        raise RealizedFactsError("realized fill position_side must be long, short, or unknown")
     identity = _text(_field(event, "id"), "id")
     timestamp = _field(event, "timestamp")
     if type(timestamp) is not int or not 0 <= timestamp <= 2**63 - 1:
@@ -119,12 +119,19 @@ def _normalize(event):
     side = _field(event, "side", required=False)
     qty = _field(event, "qty", required=False)
     price = _field(event, "price", required=False)
-    if side is not _MISSING and side not in ("buy", "sell"):
-        raise RealizedFactsError("realized fill side must be buy or sell")
     if qty is not _MISSING:
         qty = _number(qty, "qty")
     if price is not _MISSING:
         price = _number(price, "price")
+    if pside == "unknown":
+        # A standalone income row contributes cashflow without position evidence.
+        if side not in (_MISSING, "") or qty != 0.0 or price != 0.0:
+            raise RealizedFactsError(
+                "unattributed realized income requires empty side and zero qty and price"
+            )
+        return _Fill((symbol, pside, identity), timestamp, pnl, fee, net, None, ("", qty, price))
+    if side is not _MISSING and side not in ("buy", "sell"):
+        raise RealizedFactsError("realized fill side must be buy or sell")
     raw = _field(event, "raw", required=False)
     chain = None
     if _has_chain_evidence(raw):
