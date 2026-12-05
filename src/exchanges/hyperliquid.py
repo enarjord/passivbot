@@ -1923,13 +1923,14 @@ class HyperliquidBot(CCXTBot):
     def _build_order_params(self, order: dict) -> dict:
         params = {
             "reduceOnly": order["reduce_only"],
-            "timeInForce": (
+        }
+        if order.get("type", "limit") == "limit":
+            params["timeInForce"] = (
                 "Alo"
                 if require_live_value(self.config, "time_in_force") == "post_only"
                 else "Gtc"
-            ),
-            "clientOrderId": order["custom_id"],
-        }
+            )
+        params["clientOrderId"] = order["custom_id"]
         if self.user_info["is_vault"]:
             params["vaultAddress"] = self.user_info["wallet_address"]
         return params
