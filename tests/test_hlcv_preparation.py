@@ -2537,6 +2537,69 @@ def test_combined_summary_treats_internal_gaps_as_partial():
     assert summary.status == "partial"
 
 
+def test_pick_best_combined_candidate_ranks_tail_health_and_honors_forced_exchange():
+    df = pd.DataFrame(
+        {"timestamp": np.array([1, 2, 3], dtype=np.int64), "high": [1.0]*3, "low": [1.0]*3, "close": [1.0]*3, "volume": [1.0]*3}
+    )
+    short_hole = hp.CombinedExchangeCandidate(
+        exchange="binanceusdm", df=df, coverage_count=1_505_461, gap_count=89_581,
+        total_volume=10_000_000.0, full_range=False, trailing_gap_count=1440,
+    )
+    complete_end = hp.CombinedExchangeCandidate(
+        exchange="bybit", df=df, coverage_count=1_502_762, gap_count=92_280,
+        total_volume=5_000_000.0, full_range=False, trailing_gap_count=0,
+    )
+    delisted = hp.CombinedExchangeCandidate(
+        exchange="okx", df=df, coverage_count=800_000, gap_count=2_000,
+        total_volume=1_000_000.0, full_range=False, trailing_gap_count=2000,
+    )
+
+    chosen = hp._pick_best_combined_candidate(
+        "ONDO", None, [short_hole, complete_end], exchange_priority=["binanceusdm", "bybit"]
+    )
+    assert chosen.exchange == "bybit"
+    assert hp._combined_candidate_selection_reason(chosen, None, [short_hole, complete_end]) == "covers_requested_end_over_trailing_gap"
+
+    chosen_delist = hp._pick_best_combined_candidate(
+        "DELIST", None, [short_hole, delisted], exchange_priority=["binanceusdm", "okx"]
+    )
+    assert chosen_delist.exchange == "okx"
+    assert hp._combined_candidate_selection_reason(chosen_delist, None, [short_hole, delisted]) == "delisting_tail_over_unclosed_trailing_gap"
+
+    # Explicit coin_sources override still wins over tail rank.
+    forced = hp._pick_best_combined_candidate(
+        "ONDO", "binanceusdm", [short_hole, complete_end], exchange_priority=["binanceusdm", "bybit"]
+    )
+    assert forced.exchange == "binanceusdm"
+    assert hp._combined_candidate_selection_reason(forced, "binanceusdm", [short_hole, complete_end]) == "forced_exchange"
+
+
+def test_combined_summary_from_result_records_trailing_gap_from_valid_mask():
+    start_ts = month_start_ts(2026, 4)
+    end_ts = start_ts + 4 * 60_000
+    df = pd.DataFrame({
+        "timestamp": np.array([start_ts + i * 60_000 for i in range(5)], dtype=np.int64),
+        "high": [np.nan, 2.0, 3.0, np.nan, np.nan],
+        "low": [np.nan, 1.0, 2.0, np.nan, np.nan],
+        "close": [np.nan, 1.5, 2.5, np.nan, np.nan],
+        "volume": [np.nan, 10.0, 20.0, np.nan, np.nan],
+        "valid": [False, True, True, False, False],
+    })
+    candidate, summary = hp._combined_summary_from_result(
+        coin="ONDO", exchange="binance", symbol="ONDO/USDT:USDT",
+        result=("binance", df, 2, 3, 30.0),
+        effective_start_ts=int(start_ts), end_ts=int(end_ts), source_layer="v2_store",
+    )
+    assert candidate.full_range is False
+    assert summary.first_ts == int(start_ts + 60_000)
+    assert summary.last_ts == int(start_ts + 2 * 60_000)
+    assert candidate.trailing_gap_count == 2
+    assert summary.remaining_gaps == (
+        {"start_ts": int(start_ts), "end_ts": int(start_ts)},
+        {"start_ts": int(start_ts + 3 * 60_000), "end_ts": int(end_ts)},
+    )
+
+
 def test_combined_valid_mask_conversion_avoids_pandas_downcast_warning():
     df = pd.DataFrame({"valid": pd.Series([True, np.nan, False], dtype=object)})
 

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import json
 import logging
 import os
+import inspect
 import sys
 import time
 import traceback
@@ -122,7 +123,7 @@ from warmup_utils import compute_backtest_warmup_minutes, compute_per_coin_warmu
 from backtest_universe import effective_backtest_data_coins
 
 
-HLCV_PREPARATION_ALGORITHM_VERSION = 13
+HLCV_PREPARATION_ALGORITHM_VERSION = 14
 VOLUME_NORMALIZATION_LOOKBACK_DAYS = 60
 VOLUME_NORMALIZATION_MIN_COMMON_FRACTION = 0.95
 VOLUME_NORMALIZATION_MIN_ELIGIBLE_DAYS_FRACTION = 0.80
@@ -383,6 +384,7 @@ class CombinedExchangeCandidate:
     total_volume: float
     full_range: bool = True
     summary: Optional[CombinedCandidateSummary] = None
+    trailing_gap_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -1782,26 +1784,31 @@ async def _resolve_v2_store_range_impl(
         else [(int(start_ts), int(end_ts))]
     )
 
-    async def refresh_after_unconfirmed_tail_retry(current_rng, current_plan):
+    async def refresh_after_unconfirmed_tail_retry(
+        current_rng, current_plan, *, retry_results_out=None, raise_on_malformed: bool = True
+    ):
         current_invalid_windows = (
             _iter_invalid_windows(current_rng.timestamps, current_rng.valid)
             if current_rng.valid.any()
             else [(int(start_ts), int(end_ts))]
         )
-        return await _retry_unconfirmed_short_tail_range(
-            om=om,
-            catalog=catalog,
-            store=store,
-            exchange=exchange,
-            coin=coin,
-            symbol=symbol,
-            start_ts=start_ts,
-            end_ts=end_ts,
-            allow_remote_fetch=allow_remote_fetch,
-            rng=current_rng,
-            plan=current_plan,
-            invalid_windows=current_invalid_windows,
+        local_results: list[V2FetchResult] = []
+        next_rng, next_plan, next_invalid_windows, blocked = (
+            await _retry_unconfirmed_short_tail_range(
+                om=om, catalog=catalog, store=store, exchange=exchange, coin=coin, symbol=symbol,
+                start_ts=start_ts, end_ts=end_ts, allow_remote_fetch=allow_remote_fetch,
+                rng=current_rng, plan=current_plan, invalid_windows=current_invalid_windows,
+                retry_results_out=local_results,
+            )
         )
+        if retry_results_out is not None:
+            retry_results_out.extend(local_results)
+        if raise_on_malformed and blocked:
+            _raise_if_malformed_v2_fetch_results(
+                local_results, exchange=exchange, coin=coin, symbol=symbol,
+                start_ts=start_ts, end_ts=end_ts, context="v2 trailing tail confirmation",
+            )
+        return next_rng, next_plan, next_invalid_windows, blocked
 
     rng, plan, invalid_windows, blocked_by_unconfirmed_tail = (
         await refresh_after_unconfirmed_tail_retry(rng, plan)
@@ -1810,26 +1817,29 @@ async def _resolve_v2_store_range_impl(
         return None
     if rng.valid.all():
         return rng
-    if _has_single_leading_invalid_prefix(rng):
-        first_valid_ts = int(rng.timestamps[int(np.flatnonzero(rng.valid)[0])])
+
+    async def resolve_single_leading_prefix(current_rng):
+        if not _has_single_leading_invalid_prefix(current_rng):
+            return False, None
+        first_valid_ts = int(current_rng.timestamps[int(np.flatnonzero(current_rng.valid)[0])])
         proven_end = _confirmed_catalog_prefix_end(
             catalog, exchange, symbol, int(start_ts), first_valid_ts - 60_000,
-            om=om, coin=coin, control_values=rng.values[int(np.flatnonzero(rng.valid)[0])],
+            om=om, coin=coin, control_values=current_rng.values[int(np.flatnonzero(current_rng.valid)[0])],
             allow_remote_fetch=allow_remote_fetch,
         )
         if proven_end == first_valid_ts:
             # Current proof already binds this exact source/range. Reusing it
             # does not require a new metadata request or a new birthdate guess.
-            return _extract_single_valid_window(rng)
+            return True, _extract_single_valid_window(current_rng)
         if is_offline():
             # Preserve legacy evidence bytes. Offline reuse consumes a prior
             # versioned verification; it does not upgrade observation-only notes.
-            return None
+            return True, None
         first_ts_evidence = await _collect_first_timestamp_evidence(
             om=om, exchange=exchange, coin=coin, symbol=symbol
         )
         authoritative_rng = _extract_authoritative_pre_inception_window(
-            rng, first_ts_evidence
+            current_rng, first_ts_evidence
         )
         if authoritative_rng is not None:
             prefix_end_ts = int(authoritative_rng.timestamps[0]) - 60_000
@@ -1860,21 +1870,26 @@ async def _resolve_v2_store_range_impl(
                 ts_to_date(int(authoritative_rng.timestamps[0])),
                 ts_to_date(int(authoritative_rng.timestamps[-1])),
             )
-            return authoritative_rng
+            return True, authoritative_rng
         leading_result = allow_remote_fetch and await _verify_source_leading_unavailable(
             om=om, catalog=catalog, store=store, exchange=exchange, coin=coin, symbol=symbol,
             start_ts=start_ts, first_valid_ts=first_valid_ts,
-            control_values=rng.values[int(np.flatnonzero(rng.valid)[0])],
+            control_values=current_rng.values[int(np.flatnonzero(current_rng.valid)[0])],
         )
         if leading_result == "repaired":
-            return await _resolve_v2_store_range_impl(
+            return True, await _resolve_v2_store_range_impl(
                 om=om, catalog=catalog, store=store, exchange=exchange, coin=coin, symbol=symbol,
                 start_ts=start_ts, end_ts=end_ts, allow_remote_fetch=allow_remote_fetch,
                 allow_partial_window=allow_partial_window, local_hit_log_label=local_hit_log_label,
                 remote_fetch_log_label=remote_fetch_log_label,
             )
         if leading_result == "verified":
-            return _extract_single_valid_window(rng)
+            return True, _extract_single_valid_window(current_rng)
+        return False, None
+
+    handled_leading_prefix, leading_prefix_rng = await resolve_single_leading_prefix(rng)
+    if handled_leading_prefix:
+        return leading_prefix_rng
     if _range_has_tolerable_internal_sparse_gaps(
         rng, getattr(om, "gap_tolerance_ohlcvs_minutes", 120.0)
     ) and not _persistent_gaps_overlap_windows(plan.persistent_gaps, invalid_windows):
@@ -1890,12 +1905,119 @@ async def _resolve_v2_store_range_impl(
     overlapping_persistent_gaps = _persistent_gaps_overlapping_windows(
         plan.persistent_gaps, invalid_windows
     )
+    uncovered_windows = (
+        _uncovered_invalid_windows(overlapping_persistent_gaps, invalid_windows)
+        if overlapping_persistent_gaps
+        else invalid_windows
+    )
+    defer_to_pre_inception_branch = (
+        bool(overlapping_persistent_gaps)
+        and all(str(gap.reason) == "pre_inception" for gap in overlapping_persistent_gaps)
+        and not _pre_inception_gaps_confirm_discovered_boundary(overlapping_persistent_gaps)
+        and any(_gap_retry_due(gap, om) for gap in overlapping_persistent_gaps)
+        and (not rng.valid.any() or not uncovered_windows)
+    )
+    targeted_fetch_windows = (
+        _build_targeted_fetch_windows(overlapping_persistent_gaps, invalid_windows, om)
+        if overlapping_persistent_gaps and not defer_to_pre_inception_branch
+        else []
+    )
+    retried_persistent_gaps = False
+    if (
+        overlapping_persistent_gaps
+        and allow_remote_fetch
+        and targeted_fetch_windows
+        and not defer_to_pre_inception_branch
+    ):
+        attempted_windows = list(targeted_fetch_windows)
+        retried_persistent_gaps = any(
+            str(gap.reason) != "pre_inception" and _gap_retry_due(gap, om)
+            for gap in overlapping_persistent_gaps
+        )
+        logging.info(
+            "[%s] %s for %s: %d targeted invalid local window(s) within %s -> %s",
+            exchange, remote_fetch_log_label, coin, len(attempted_windows),
+            ts_to_date(start_ts), ts_to_date(end_ts),
+        )
+        pre_targeted_valid = np.asarray(rng.valid, dtype=np.bool_).copy()
+        targeted_window_results: list[tuple[tuple[int, int], V2FetchResult]] = []
+        targeted_results = await _fetch_invalid_windows_results_or_legacy(
+            om=om, catalog=catalog, store=store, exchange=exchange, coin=coin, symbol=symbol,
+            timestamps=rng.timestamps, valid=rng.valid,
+            target_windows=attempted_windows, window_results_out=targeted_window_results,
+        )
+        plan = plan_local_symbol_range(
+            catalog=catalog, exchange=exchange, timeframe="1m", symbol=symbol,
+            start_ts=start_ts, end_ts=end_ts,
+        )
+        rng = await _read_v2_range_repairing_corrupt_chunk(
+            om=om, catalog=catalog, store=store, exchange=exchange, coin=coin, symbol=symbol,
+            start_ts=start_ts, end_ts=end_ts, allow_remote_fetch=allow_remote_fetch,
+        )
+        if rng is None:
+            return None
+        if rng.valid.all():
+            logging.info(
+                "[%s] %s for %s after targeted fetch (%s -> %s)",
+                exchange, local_hit_log_label, coin, ts_to_date(start_ts), ts_to_date(end_ts),
+            )
+            return rng
+        tail_confirm_results: list[V2FetchResult] = []
+        rng, plan, invalid_windows, blocked_by_unconfirmed_tail = (
+            await refresh_after_unconfirmed_tail_retry(
+                rng, plan, retry_results_out=tail_confirm_results, raise_on_malformed=False
+            )
+        )
+        _raise_if_malformed_v2_fetch_results(
+            list(targeted_results) + list(tail_confirm_results),
+            exchange=exchange, coin=coin, symbol=symbol,
+            start_ts=start_ts, end_ts=end_ts, context="targeted v2 fetch",
+        )
+        if blocked_by_unconfirmed_tail:
+            return None
+        if rng.valid.all():
+            return rng
+        if not np.array_equal(rng.valid, pre_targeted_valid):
+            handled_leading_prefix, leading_prefix_rng = await resolve_single_leading_prefix(rng)
+            if handled_leading_prefix:
+                return leading_prefix_rng
+        if _range_has_tolerable_internal_sparse_gaps(
+            rng, getattr(om, "gap_tolerance_ohlcvs_minutes", 120.0)
+        ) and not _persistent_gaps_overlap_windows(plan.persistent_gaps, invalid_windows):
+            logging.info(
+                "[%s] %s sparse-valid for %s after targeted fetch (%s -> %s)",
+                exchange, local_hit_log_label, coin, ts_to_date(start_ts), ts_to_date(end_ts),
+            )
+            return rng
+        overlapping_persistent_gaps = _persistent_gaps_overlapping_windows(
+            plan.persistent_gaps, invalid_windows
+        )
+        if _persist_confirmed_short_gaps(
+            catalog=catalog, exchange=exchange, symbol=symbol, om=om,
+            start_ts=start_ts, end_ts=end_ts, rng=rng, invalid_windows=invalid_windows,
+            overlapping_persistent_gaps=overlapping_persistent_gaps,
+            attempted_windows=attempted_windows, targeted_results=targeted_results,
+            targeted_window_results=targeted_window_results,
+        ):
+            plan = plan_local_symbol_range(
+                catalog=catalog, exchange=exchange, timeframe="1m", symbol=symbol,
+                start_ts=start_ts, end_ts=end_ts,
+            )
+            overlapping_persistent_gaps = _persistent_gaps_overlapping_windows(
+                plan.persistent_gaps, invalid_windows
+            )
+        uncovered_windows = (
+            _uncovered_invalid_windows(overlapping_persistent_gaps, invalid_windows)
+            if overlapping_persistent_gaps
+            else invalid_windows
+        )
     if overlapping_persistent_gaps:
         if all(str(gap.reason) == "pre_inception" for gap in overlapping_persistent_gaps):
             partial_rng = (
                 _extract_single_valid_window(rng)
-                if _pre_inception_gaps_confirm_discovered_boundary(overlapping_persistent_gaps)
-                and rng.valid.any()
+                if not uncovered_windows
+                and _has_single_leading_invalid_prefix(rng)
+                and _pre_inception_gaps_confirm_discovered_boundary(overlapping_persistent_gaps)
                 and _confirmed_catalog_prefix_end(
                     catalog, exchange, symbol, int(start_ts), int(end_ts), om=om, coin=coin,
                     allow_remote_fetch=allow_remote_fetch,
@@ -2062,9 +2184,11 @@ async def _resolve_v2_store_range_impl(
                 )
             return None
         retryable_persistent_gaps = [
-            gap for gap in overlapping_persistent_gaps if _gap_retry_due(gap, om)
+            gap
+            for gap in overlapping_persistent_gaps
+            if str(gap.reason) != "pre_inception" and _gap_retry_due(gap, om)
         ]
-        if allow_remote_fetch and retryable_persistent_gaps:
+        if allow_remote_fetch and retryable_persistent_gaps and not retried_persistent_gaps:
             logging.info(
                 "[%s] retrying %d persistent v2 gap window(s) for %s (%s -> %s)",
                 exchange,
@@ -2073,7 +2197,7 @@ async def _resolve_v2_store_range_impl(
                 ts_to_date(start_ts),
                 ts_to_date(end_ts),
             )
-            await _fetch_invalid_windows_into_v2_store(
+            retry_results = await _fetch_invalid_windows_results_or_legacy(
                 om=om,
                 catalog=catalog,
                 store=store,
@@ -2082,6 +2206,23 @@ async def _resolve_v2_store_range_impl(
                 symbol=symbol,
                 timestamps=rng.timestamps,
                 valid=rng.valid,
+            )
+            _raise_if_malformed_v2_fetch_results(
+                retry_results,
+                exchange=exchange,
+                coin=coin,
+                symbol=symbol,
+                start_ts=start_ts,
+                end_ts=end_ts,
+                context="persistent-gap v2 retry",
+            )
+            plan = plan_local_symbol_range(
+                catalog=catalog,
+                exchange=exchange,
+                timeframe="1m",
+                symbol=symbol,
+                start_ts=start_ts,
+                end_ts=end_ts,
             )
             rng = await _read_v2_range_repairing_corrupt_chunk(
                 om=om,
@@ -2114,7 +2255,10 @@ async def _resolve_v2_store_range_impl(
                 rng, getattr(om, "gap_tolerance_ohlcvs_minutes", 120.0)
             ) and not _persistent_gaps_overlap_windows(plan.persistent_gaps, invalid_windows):
                 return rng
-        if _persistent_gaps_overlap_windows(plan.persistent_gaps, invalid_windows):
+            uncovered_windows = _uncovered_invalid_windows(plan.persistent_gaps, invalid_windows)
+        if _persistent_gaps_overlap_windows(plan.persistent_gaps, invalid_windows) and (
+            allow_remote_fetch or not uncovered_windows
+        ):
             partial_rng = _usable_partial_coverage_window(
                 rng, getattr(om, "gap_tolerance_ohlcvs_minutes", 120.0)
             )
@@ -2160,7 +2304,7 @@ async def _resolve_v2_store_range_impl(
             ts_to_date(start_ts),
             ts_to_date(end_ts),
         )
-        await _fetch_invalid_windows_into_v2_store(
+        ordinary_fetch_results = await _fetch_invalid_windows_results_or_legacy(
             om=om,
             catalog=catalog,
             store=store,
@@ -2169,6 +2313,15 @@ async def _resolve_v2_store_range_impl(
             symbol=symbol,
             timestamps=rng.timestamps,
             valid=rng.valid,
+        )
+        _raise_if_malformed_v2_fetch_results(
+            ordinary_fetch_results,
+            exchange=exchange,
+            coin=coin,
+            symbol=symbol,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            context="v2 fetch",
         )
         rng = await _read_v2_range_repairing_corrupt_chunk(
             om=om,
@@ -2816,28 +2969,203 @@ def _is_repairable_chunk_integrity_error(exc: ValueError) -> bool:
 
 
 
-async def _fetch_invalid_windows_into_v2_store(
+def _mask_valid_to_target_windows(
+    timestamps: np.ndarray,
+    valid: np.ndarray,
+    target_windows: Sequence[tuple[int, int]],
+) -> np.ndarray:
+    masked = np.ones(len(timestamps), dtype=np.bool_)
+    if len(timestamps) == 0 or not target_windows:
+        return masked
+    actual_valid = np.asarray(valid, dtype=np.bool_)
+    for w_start, w_end in target_windows:
+        lo = int(np.searchsorted(timestamps, int(w_start), side="left"))
+        hi = int(np.searchsorted(timestamps, int(w_end), side="right"))
+        if lo < hi:
+            masked[lo:hi] = actual_valid[lo:hi]
+    return masked
+
+
+def _uncovered_invalid_windows(
+    gaps,
+    windows: list[tuple[int, int]],
     *,
-    om: HLCVManager,
-    catalog: OhlcvCatalog,
-    store: OhlcvStore,
+    step_ms: int = 60_000,
+) -> list[tuple[int, int]]:
+    persistent_intervals = sorted(
+        (int(gap.start_ts), int(gap.end_ts))
+        for gap in gaps
+        if bool(gap.persistent)
+    )
+    if not persistent_intervals:
+        return [(int(w_start), int(w_end)) for w_start, w_end in windows]
+    uncovered: list[tuple[int, int]] = []
+    for raw_start, raw_end in windows:
+        w_start = int(raw_start)
+        w_end = int(raw_end)
+        cursor = w_start
+        for gap_start, gap_end in persistent_intervals:
+            if gap_end < cursor:
+                continue
+            if gap_start > w_end:
+                break
+            if gap_start > cursor:
+                left_end = ((gap_start - 1) // step_ms) * step_ms
+                if left_end >= cursor:
+                    uncovered.append((cursor, min(left_end, w_end)))
+            next_cursor = ((gap_end // step_ms) + 1) * step_ms
+            if next_cursor > cursor:
+                cursor = next_cursor
+            if cursor > w_end:
+                break
+        if cursor <= w_end:
+            uncovered.append((cursor, w_end))
+    return uncovered
+
+
+def _build_targeted_fetch_windows(
+    overlapping_persistent_gaps,
+    invalid_windows: list[tuple[int, int]],
+    om,
+) -> list[tuple[int, int]]:
+    skipped_persistent_gaps = [
+        gap
+        for gap in overlapping_persistent_gaps
+        if str(gap.reason) == "pre_inception" or not _gap_retry_due(gap, om)
+    ]
+    if skipped_persistent_gaps:
+        return _uncovered_invalid_windows(skipped_persistent_gaps, invalid_windows)
+    return list(invalid_windows)
+
+
+_NON_MALFORMED_V2_FETCH_FAILURE_REASONS = {
+    "empty",
+    "trailing_unavailable_unconfirmed",
+    "terminal_empty_unconfirmed",
+    "failed",
+}
+
+
+def _raise_if_malformed_v2_fetch_results(
+    results: Sequence[V2FetchResult],
+    *,
     exchange: str,
     coin: str,
     symbol: str,
-    timestamps: np.ndarray,
-    valid: np.ndarray,
+    start_ts: int,
+    end_ts: int,
+    context: str = "v2 fetch",
+) -> None:
+    malformed = [
+        result
+        for result in results
+        if not result.ok and result.reason not in _NON_MALFORMED_V2_FETCH_FAILURE_REASONS
+    ]
+    if malformed:
+        reasons = ",".join(str(result.reason) for result in malformed)
+        raise ValueError(
+            f"{exchange} {context} returned malformed response "
+            f"for coin={coin} symbol={symbol} "
+            f"range={ts_to_date(start_ts)}->{ts_to_date(end_ts)} reasons={reasons}"
+        )
+
+
+def _persist_confirmed_short_gaps(
+    *, catalog: OhlcvCatalog, exchange: str, symbol: str, om, start_ts: int, end_ts: int,
+    rng, invalid_windows: list[tuple[int, int]], overlapping_persistent_gaps,
+    attempted_windows: Sequence[tuple[int, int]], targeted_results: Sequence[V2FetchResult],
+    targeted_window_results: Sequence[tuple[tuple[int, int], V2FetchResult]],
+) -> bool:
+    if not rng.valid.any():
+        return False
+    fresh_gaps = [
+        gap for gap in overlapping_persistent_gaps
+        if str(gap.reason) == "pre_inception" or not _gap_retry_due(gap, om)
+    ]
+    unrearmed = _uncovered_invalid_windows(fresh_gaps, invalid_windows) if fresh_gaps else list(invalid_windows)
+    confirmed_attempted = (
+        [win for win, res in targeted_window_results if res.ok or res.reason == "empty"]
+        if targeted_window_results
+        else (list(attempted_windows) if targeted_results and all(r.ok or r.reason == "empty" for r in targeted_results) else [])
+    )
+    if not unrearmed or not confirmed_attempted:
+        return False
+    valid_idx = np.flatnonzero(rng.valid)
+    first_valid_ts, last_valid_ts = int(rng.timestamps[int(valid_idx[0])]), int(rng.timestamps[int(valid_idx[-1])])
+    gap_tol = max(0, int(float(getattr(om, "gap_tolerance_ohlcvs_minutes", 120.0))))
+    now_ms = int(utc_ms())
+    marked_any = False
+    for sub_start, sub_end in unrearmed:
+        if not any(int(a) <= int(sub_start) and int(sub_end) <= int(b) for a, b in confirmed_attempted):
+            continue
+        sub_bars = int((int(sub_end) - int(sub_start)) // 60_000) + 1
+        if int(sub_start) > first_valid_ts and int(sub_end) < last_valid_ts:
+            reason = "internal_gap"
+        elif int(sub_start) > last_valid_ts and int(sub_end) == int(end_ts) and sub_bars <= gap_tol:
+            reason = "trailing_unavailable"
+        else:
+            continue
+        existing_retries = max(
+            (int(g.retry_count or 0) for g in overlapping_persistent_gaps
+             if str(g.reason) == reason and int(g.start_ts) <= int(sub_end) and int(g.end_ts) >= int(sub_start)),
+            default=0,
+        )
+        corroborated = _gap_observation_corroborated(
+            catalog, exchange=exchange, timeframe="1m", symbol=symbol,
+            start_ts=int(sub_start), end_ts=int(sub_end), reason=reason, now_ms=now_ms,
+        )
+        retry_ms = KNOWN_GAP_RETRY_MS if corroborated else GAP_FIRST_OBSERVATION_RETRY_MS
+        catalog.mark_gap(
+            exchange=exchange, timeframe="1m", symbol=symbol,
+            start_ts=int(sub_start), end_ts=int(sub_end), reason=reason,
+            persistent=True, retry_count=existing_retries + 1,
+            next_retry_at=now_ms + retry_ms, note="confirmed_by_v2_fetch",
+        )
+        marked_any = True
+    return marked_any
+
+
+async def _fetch_invalid_windows_into_v2_store(
+    *, om: HLCVManager, catalog: OhlcvCatalog, store: OhlcvStore, exchange: str, coin: str,
+    symbol: str, timestamps: np.ndarray, valid: np.ndarray,
+    target_windows: Sequence[tuple[int, int]] | None = None,
 ) -> bool:
     results = await _fetch_invalid_windows_into_v2_store_results(
-        om=om,
-        catalog=catalog,
-        store=store,
-        exchange=exchange,
-        coin=coin,
-        symbol=symbol,
-        timestamps=timestamps,
-        valid=valid,
+        om=om, catalog=catalog, store=store, exchange=exchange, coin=coin, symbol=symbol,
+        timestamps=timestamps, valid=valid, target_windows=target_windows,
     )
     return any(result.ok for result in results)
+
+
+_DEFAULT_FETCH_INVALID_WINDOWS_INTO_V2_STORE = _fetch_invalid_windows_into_v2_store
+
+
+async def _fetch_invalid_windows_results_or_legacy(
+    *, om: HLCVManager, catalog: OhlcvCatalog, store: OhlcvStore, exchange: str, coin: str,
+    symbol: str, timestamps: np.ndarray, valid: np.ndarray,
+    allow_pre_inception_prefix: bool = False,
+    target_windows: Sequence[tuple[int, int]] | None = None,
+    window_results_out: Optional[list[tuple[tuple[int, int], V2FetchResult]]] = None,
+) -> list[V2FetchResult]:
+    if allow_pre_inception_prefix or _fetch_invalid_windows_into_v2_store is _DEFAULT_FETCH_INVALID_WINDOWS_INTO_V2_STORE:
+        return await _fetch_invalid_windows_into_v2_store_results(
+            om=om, catalog=catalog, store=store, exchange=exchange, coin=coin, symbol=symbol,
+            timestamps=timestamps, valid=valid, allow_pre_inception_prefix=allow_pre_inception_prefix,
+            target_windows=target_windows, window_results_out=window_results_out,
+        )
+    params = inspect.signature(_fetch_invalid_windows_into_v2_store).parameters
+    kwargs = dict(om=om, catalog=catalog, store=store, exchange=exchange, coin=coin,
+                  symbol=symbol, timestamps=timestamps, valid=valid)
+    if target_windows is not None and (
+        "target_windows" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    ):
+        kwargs["target_windows"] = target_windows
+    raw = await _fetch_invalid_windows_into_v2_store(**kwargs)
+    if isinstance(raw, V2FetchResult):
+        return [raw]
+    if isinstance(raw, (list, tuple)) and all(isinstance(item, V2FetchResult) for item in raw):
+        return list(raw)
+    return [V2FetchResult(True, "ok")] if raw else []
 
 
 async def _fetch_invalid_windows_into_v2_store_results(
@@ -2851,8 +3179,11 @@ async def _fetch_invalid_windows_into_v2_store_results(
     timestamps: np.ndarray,
     valid: np.ndarray,
     allow_pre_inception_prefix: bool = False,
+    target_windows: Sequence[tuple[int, int]] | None = None,
+    window_results_out: Optional[list[tuple[tuple[int, int], V2FetchResult]]] = None,
 ) -> list[V2FetchResult]:
     results: list[V2FetchResult] = []
+    raw_valid = np.asarray(valid, dtype=np.bool_)
     archive_capable = _binance_archives_enabled(om, exchange) and callable(
         getattr(om, "get_binance_archive_client", None)
     )
@@ -2865,7 +3196,8 @@ async def _fetch_invalid_windows_into_v2_store_results(
             coin=coin,
             symbol=symbol,
             timestamps=timestamps,
-            valid=valid,
+            valid=raw_valid,
+            target_windows=target_windows,
         )
         if archive_capable
         else 0
@@ -2879,26 +3211,42 @@ async def _fetch_invalid_windows_into_v2_store_results(
             int(timestamps[-1]),
         )
         timestamps = refreshed.timestamps
-        valid = refreshed.valid
-        if valid.all():
-            return [
-                V2FetchResult(
-                    True,
-                    "binance_archive_ok",
-                    wrote_rows=int(archive_rows),
-                    first_ts=int(timestamps[0]),
-                    last_ts=int(timestamps[-1]),
-                )
-            ]
+        raw_valid = np.asarray(refreshed.valid, dtype=np.bool_)
+    effective_valid = (
+        _mask_valid_to_target_windows(timestamps, raw_valid, target_windows)
+        if target_windows is not None
+        else raw_valid
+    )
+    if archive_rows and effective_valid.all():
+        return [
+            V2FetchResult(
+                True,
+                "binance_archive_ok",
+                wrote_rows=int(archive_rows),
+                first_ts=int(timestamps[0]),
+                last_ts=int(timestamps[-1]),
+            )
+        ]
     full_start_ts = int(timestamps[0])
     full_end_ts = int(timestamps[-1])
     context_ms = max(
         60_000,
         int(float(getattr(om, "gap_tolerance_ohlcvs_minutes", 120.0)) * 60_000),
     )
-    for window_start_ts, window_end_ts in _iter_invalid_windows(timestamps, valid):
+    for window_start_ts, window_end_ts in _iter_invalid_windows(timestamps, effective_valid):
         fetch_start_ts = max(full_start_ts, int(window_start_ts) - context_ms)
         fetch_end_ts = min(full_end_ts, int(window_end_ts) + context_ms)
+        if target_windows is not None:
+            lo_idx = int(np.searchsorted(timestamps, int(window_start_ts), side="left"))
+            hi_idx = int(np.searchsorted(timestamps, int(window_end_ts), side="right")) - 1
+            prev_invalid = np.flatnonzero(~raw_valid[:lo_idx])
+            if prev_invalid.size:
+                min_context_start_ts = int(timestamps[int(prev_invalid[-1]) + 1])
+                fetch_start_ts = max(fetch_start_ts, min_context_start_ts)
+            next_invalid = np.flatnonzero(~raw_valid[hi_idx + 1 :])
+            if next_invalid.size:
+                max_context_end_ts = int(timestamps[hi_idx + int(next_invalid[0])])
+                fetch_end_ts = min(fetch_end_ts, max_context_end_ts)
         fetch_range = (
             _fetch_coin_range_via_ccxt_into_v2_store
             if archive_capable
@@ -2921,7 +3269,15 @@ async def _fetch_invalid_windows_into_v2_store_results(
             else V2FetchResult(bool(raw_result), "ok" if raw_result else "failed")
         )
         results.append(result)
+        if window_results_out is not None:
+            window_results_out.append(((int(window_start_ts), int(window_end_ts)), result))
         if not result:
+            if target_windows is not None and result.reason in {
+                "empty",
+                "trailing_unavailable_unconfirmed",
+                "terminal_empty_unconfirmed",
+            }:
+                continue
             break
     return results
 
@@ -3243,13 +3599,19 @@ async def _fetch_binance_archives_into_v2_store(
     symbol: str,
     timestamps: np.ndarray,
     valid: np.ndarray,
+    target_windows: Sequence[tuple[int, int]] | None = None,
 ) -> int:
     if not _binance_archives_enabled(om, exchange):
         return 0
     get_client = getattr(om, "get_binance_archive_client", None)
     if not callable(get_client):
         return 0
-    if len(timestamps) == 0 or bool(np.asarray(valid, dtype=np.bool_).all()):
+    plan_valid = (
+        _mask_valid_to_target_windows(timestamps, valid, target_windows)
+        if target_windows is not None
+        else valid
+    )
+    if len(timestamps) == 0 or bool(np.asarray(plan_valid, dtype=np.bool_).all()):
         return 0
 
     require_online("Binance archive acquisition")
@@ -3263,7 +3625,7 @@ async def _fetch_binance_archives_into_v2_store(
     symbol_code = symbol_to_archive_code(symbol)
     monthly_requests, _ = plan_binance_archive_requests(
         timestamps[plan_start:],
-        valid[plan_start:],
+        plan_valid[plan_start:],
         symbol_code=symbol_code,
         now_ms=now_ms,
     )
@@ -3313,10 +3675,15 @@ async def _fetch_binance_archives_into_v2_store(
         int(timestamps[0]),
         int(timestamps[-1]),
     )
+    refreshed_plan_valid = (
+        _mask_valid_to_target_windows(refreshed.timestamps, refreshed.valid, target_windows)
+        if target_windows is not None
+        else refreshed.valid
+    )
     daily_start = 0 if boundary is None else int(np.searchsorted(refreshed.timestamps, boundary, side="left"))
     _, daily_requests = plan_binance_archive_requests(
         refreshed.timestamps[daily_start:],
-        refreshed.valid[daily_start:],
+        refreshed_plan_valid[daily_start:],
         symbol_code=symbol_code,
         now_ms=now_ms,
         monthly_min_missing_candles=sys.maxsize,
@@ -3554,6 +3921,7 @@ async def _retry_unconfirmed_short_tail_range(
     rng,
     plan,
     invalid_windows: list[tuple[int, int]],
+    retry_results_out: Optional[list[V2FetchResult]] = None,
 ):
     unconfirmed_tail_attempt = _latest_unconfirmed_short_tail_attempt(
         catalog=catalog,
@@ -3584,7 +3952,7 @@ async def _retry_unconfirmed_short_tail_range(
         ts_to_date(fetch_start_ts),
         ts_to_date(fetch_end_ts),
     )
-    if not await _fetch_coin_range_into_v2_store(
+    raw_result = await _fetch_coin_range_into_v2_store(
         om=om,
         catalog=catalog,
         store=store,
@@ -3593,7 +3961,15 @@ async def _retry_unconfirmed_short_tail_range(
         symbol=symbol,
         start_ts=fetch_start_ts,
         end_ts=fetch_end_ts,
-    ):
+    )
+    result = (
+        raw_result
+        if isinstance(raw_result, V2FetchResult)
+        else V2FetchResult(bool(raw_result), "ok" if raw_result else "failed")
+    )
+    if retry_results_out is not None:
+        retry_results_out.append(result)
+    if not result:
         return rng, plan, invalid_windows, True
     plan = plan_local_symbol_range(
         catalog=catalog,
@@ -5165,6 +5541,29 @@ def _plan_combined_coin(
     )
 
 
+def _candidate_trailing_gap_count(candidate: CombinedExchangeCandidate) -> int:
+    if int(candidate.trailing_gap_count) > 0:
+        return int(candidate.trailing_gap_count)
+    summary = candidate.summary
+    if summary is not None and summary.last_ts is not None and summary.remaining_gaps:
+        last_ts = int(summary.last_ts)
+        for gap in summary.remaining_gaps:
+            start_ts = int(gap["start_ts"])
+            end_ts = int(gap["end_ts"])
+            if start_ts == last_ts + 60_000 and end_ts >= start_ts:
+                return int((end_ts - last_ts) // 60_000)
+    return 0
+
+
+def _combined_candidate_tail_rank(candidate: CombinedExchangeCandidate) -> int:
+    trailing = _candidate_trailing_gap_count(candidate)
+    if trailing <= 0:
+        return 0
+    if trailing > 24 * 60:
+        return 1
+    return 2
+
+
 def _pick_best_combined_candidate(
     coin: str,
     forced_exchange: Optional[str],
@@ -5197,11 +5596,14 @@ def _pick_best_combined_candidate(
             ),
         )
 
-    # Partial candidates still compete on data integrity. Configuration order only
-    # breaks exact coverage/gap ties; volume must never choose the candle source.
+    # Partial candidates still compete on data integrity: prefer candidates that
+    # cover through requested end over trailing gaps, and prefer clean >24h
+    # delisting tails over unclosed short trailing holes. Configuration order
+    # only breaks exact quality ties; volume must never choose the candle source.
     return min(
         candidates,
         key=lambda candidate: (
+            _combined_candidate_tail_rank(candidate),
             -int(candidate.coverage_count),
             int(candidate.gap_count),
             priority_rank.get(to_standard_exchange_name(candidate.exchange), len(priority_rank)),
@@ -5220,9 +5622,21 @@ def _combined_candidate_selection_reason(
         return "only_usable_candidate"
     if chosen.full_range:
         return "configured_priority_among_full_range_candidates"
-    best_coverage = max(int(candidate.coverage_count) for candidate in candidates)
+    best_tail_rank = min(_combined_candidate_tail_rank(candidate) for candidate in candidates)
+    tail_peers = [
+        candidate
+        for candidate in candidates
+        if _combined_candidate_tail_rank(candidate) == best_tail_rank
+    ]
+    if len(tail_peers) < len(candidates) and len(tail_peers) == 1:
+        return (
+            "covers_requested_end_over_trailing_gap"
+            if best_tail_rank == 0
+            else "delisting_tail_over_unclosed_trailing_gap"
+        )
+    best_coverage = max(int(candidate.coverage_count) for candidate in tail_peers)
     coverage_peers = [
-        candidate for candidate in candidates if int(candidate.coverage_count) == best_coverage
+        candidate for candidate in tail_peers if int(candidate.coverage_count) == best_coverage
     ]
     if len(coverage_peers) == 1:
         return "highest_partial_coverage"
@@ -5243,10 +5657,28 @@ def _combined_summary_from_result(
     source_layer: str,
 ) -> tuple[CombinedExchangeCandidate, CombinedCandidateSummary]:
     ex, df, coverage_count, gap_count, total_volume = result
-    first_ts = int(df["timestamp"].iloc[0]) if not df.empty else None
-    last_ts = int(df["timestamp"].iloc[-1]) if not df.empty else None
+    if not df.empty:
+        timestamps = df["timestamp"].to_numpy(copy=False)
+        if "valid" in df:
+            observed = df["valid"].eq(True).to_numpy(dtype=bool, copy=False)
+            if observed.any():
+                first_ts = int(timestamps[int(observed.argmax())])
+                last_ts = int(timestamps[-1 - int(observed[::-1].argmax())])
+            else:
+                first_ts, last_ts = None, None
+        else:
+            first_ts = int(timestamps[0])
+            last_ts = int(timestamps[-1])
+    else:
+        first_ts, last_ts = None, None
     requested_rows = int((int(end_ts) - int(effective_start_ts)) // 60_000) + 1
     remaining_gap_count = max(0, requested_rows - int(coverage_count))
+    if last_ts is None:
+        trailing_gap_count = requested_rows
+    elif last_ts < int(end_ts):
+        trailing_gap_count = int((int(end_ts) - int(last_ts)) // 60_000)
+    else:
+        trailing_gap_count = 0
     full_range = (
         first_ts == int(effective_start_ts)
         and last_ts == int(end_ts)
@@ -5287,6 +5719,7 @@ def _combined_summary_from_result(
         total_volume=float(total_volume),
         full_range=full_range,
         summary=summary,
+        trailing_gap_count=trailing_gap_count,
     )
     return candidate, summary
 

@@ -1009,6 +1009,54 @@ def test_gpu_multicoin_forced_delist_requires_representable_final_candle(
         )
 
 
+def test_gpu_preflight_rejects_unclosed_short_trailing_tails_and_allows_safe_cases():
+    from optimization.gpu.service import require_no_unclosed_short_trailing_tails
+
+    # Exact 1440m (24h) missing tail on a tradable coin fails fast.
+    with pytest.raises(
+        ValueError,
+        match=r"ONDO\(last_valid_index=59, candle_count=1500, missing_bars=1440, missing_minutes=1440\)",
+    ):
+        require_no_unclosed_short_trailing_tails(
+            coins=["BTC", "ONDO"], candle_count=1500, first_valid_indices=[0, 0],
+            last_valid_indices=[1499, 59], trade_start_indices=[1, 1],
+            exposure_eligible_coins=[True, True], candle_interval_minutes=1,
+            scenario="base", exchange="combined",
+        )
+
+    # 2 missing bars (last_valid = n - 3) is inside simulated loop (n - 2) -> rejected.
+    with pytest.raises(ValueError, match=r"ONDO\(last_valid_index=97, candle_count=100"):
+        require_no_unclosed_short_trailing_tails(
+            coins=["BTC", "ONDO"], candle_count=100, first_valid_indices=[0, 0],
+            last_valid_indices=[99, 97], trade_start_indices=[1, 1],
+            exposure_eligible_coins=[True, True], candle_interval_minutes=1,
+        )
+
+    # 5m interval: 288 missing bars (24h) rejected; 289 (>24h delist) allowed.
+    with pytest.raises(ValueError, match=r"ONDO\(last_valid_index=11, candle_count=300, missing_bars=288, missing_minutes=1440\)"):
+        require_no_unclosed_short_trailing_tails(
+            coins=["BTC", "ONDO"], candle_count=300, first_valid_indices=[0, 0],
+            last_valid_indices=[299, 11], trade_start_indices=[1, 1],
+            exposure_eligible_coins=[True, True], candle_interval_minutes=5,
+        )
+    require_no_unclosed_short_trailing_tails(
+        coins=["BTC", "ONDO"], candle_count=301, first_valid_indices=[0, 0],
+        last_valid_indices=[300, 11], trade_start_indices=[1, 1],
+        exposure_eligible_coins=[True, True], candle_interval_minutes=5,
+    )
+
+    # Safe cases: full, n-2, >24h delisted, empty, trade_start > last_valid, ineligible.
+    require_no_unclosed_short_trailing_tails(
+        coins=["FULL", "N_MINUS_2", "DELISTED", "EMPTY", "POST_START", "INELIGIBLE"],
+        candle_count=1501,
+        first_valid_indices=[0, 0, 0, 1501, 0, 0],
+        last_valid_indices=[1500, 1499, 59, 1500, 50, 500],
+        trade_start_indices=[1, 1, 1, 1501, 60, 1],
+        exposure_eligible_coins=[True, True, True, True, True, False],
+        candle_interval_minutes=1,
+    )
+
+
 def test_gpu_hsl_requires_contiguous_valid_candles():
     high = np.array([100.0, np.nan, 100.0])
     low = np.array([99.0, np.nan, 99.0])

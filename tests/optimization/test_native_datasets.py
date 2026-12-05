@@ -200,3 +200,114 @@ def test_registry_closes_every_owned_window_and_preserves_original_failure(body_
                 attach_shared_array(spec)
     finally:
         manager.cleanup()
+
+
+def test_registry_fails_fast_on_unclosed_short_trailing_tail_and_respects_exclusions(monkeypatch):
+    import backtest as backtest_mod
+
+    manager = SharedArrayManager()
+    try:
+        base, _candles, _btc, timestamps = fixture(manager)
+        base.msss["binance"]["COIN01"]["last_valid_index"] = 100
+        with pytest.raises(ValueError, match=r"unclosed <=24h trailing candle gap.*COIN01"):
+            NativeDatasetRegistry(base, standalone_candle_coins={"binance": ("COIN00", "COIN01", "COIN02")})
+
+        # Approved-coin exclusion passes preflight.
+        filtered = clean_config(universe_source_view(base.config))
+        columns = deepcopy(base.config["backtest"]["coins"])
+        for side in ("long", "short"):
+            filtered["bot"][side]["universe"]["approved_coins"] = ["COIN00", "COIN02"]
+        filtered = prepare_config(filtered, verbose=False)
+        filtered["backtest"]["coins"] = columns
+        with NativeDatasetRegistry(
+            Evaluator(base.hlcvs_specs, base.btc_usd_specs, base.msss, filtered, timestamps={"binance": timestamps}),
+            standalone_candle_coins={"binance": ("COIN00", "COIN01", "COIN02")},
+        ) as registry:
+            assert registry.bindings
+
+        # Zero-WEL coin_override (direct or exchange-qualified market alias) passes preflight.
+        def _fake_coin_to_symbol(identifier, exchange, verbose=False):
+            text = str(identifier)
+            if "::" in text:
+                prefix, rest = text.split("::", 1)
+                if prefix == exchange:
+                    return rest
+            return text if "/" in text else f"{text}/USDT:USDT"
+
+        msss = deepcopy(base.msss)
+        for coin_name in ("COIN00", "COIN01", "COIN02"):
+            msss["binance"][coin_name]["symbol"] = f"{coin_name}/USDT:USDT"
+            msss["binance"][coin_name]["exchange"] = "binance"
+        monkeypatch.setattr(backtest_mod, "coin_to_symbol", _fake_coin_to_symbol)
+        for override_key in ("COIN01", "binance::COIN01/USDT:USDT"):
+            pinned = clean_config(universe_source_view(base.config))
+            pinned["coin_overrides"] = {
+                override_key: {"bot": {s: {"wallet_exposure_limit_ratio": 0.0} for s in ("long", "short")}}
+            }
+            pinned = prepare_config(pinned, verbose=False)
+            pinned["backtest"]["coins"] = columns
+            with NativeDatasetRegistry(
+                Evaluator(base.hlcvs_specs, base.btc_usd_specs, msss, pinned, timestamps={"binance": timestamps}),
+                standalone_candle_coins={"binance": ("COIN00", "COIN01", "COIN02")},
+            ) as registry:
+                assert registry.bindings
+    finally:
+        manager.cleanup()
+
+
+def test_registry_trailing_tail_preflight_respects_minimum_age_and_organillo(tmp_path):
+    from datetime import datetime, timezone
+    from organillo import read_csv
+
+    manager = SharedArrayManager()
+    try:
+        base, _candles, _btc, timestamps = fixture(manager)
+        columns = deepcopy(base.config["backtest"]["coins"])
+
+        # Young coin under minimum_coin_age_days cannot trade before last_valid_index -> allowed.
+        cfg_age = clean_config(universe_source_view(base.config))
+        cfg_age["bot"]["long"]["universe"]["minimum_coin_age_days"] = 10.0
+        cfg_age["bot"]["short"]["enabled"] = False
+        cfg_age = prepare_config(cfg_age, verbose=False)
+        cfg_age["backtest"]["coins"] = columns
+        msss_young = deepcopy(base.msss)
+        msss_young["binance"]["COIN01"]["last_valid_index"] = 100
+        msss_young["binance"]["COIN01"]["inception_timestamp_ms"] = int(timestamps[0])
+        with NativeDatasetRegistry(
+            Evaluator(base.hlcvs_specs, base.btc_usd_specs, msss_young, cfg_age, timestamps={"binance": timestamps}),
+            standalone_candle_coins={"binance": ("COIN00", "COIN01", "COIN02")},
+        ) as registry:
+            assert registry.bindings
+
+        # Organillo: lone eligible order bar at 23:59 UTC (removed at midnight before fill) is safe;
+        # adjacent eligible order+fill bars (23:58..23:59 UTC) can open a position -> rejected.
+        day0_ms = int(datetime(2024, 1, 1, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        org_csv = tmp_path / "organillo.csv"
+        org_csv.write_text("date,COIN00,COIN01,COIN02\n2024-01-01,1,1,0\n2024-01-02,1,0,1\n", encoding="utf-8")
+        org_sha = read_csv(str(org_csv))[3]
+        for mins_before_midnight, expect_error in ((20, False), (21, True)):
+            start_ms = day0_ms + (24 * 60 - mins_before_midnight) * 60_000
+            ts = start_ms + np.arange(128, dtype=np.int64) * 60_000
+            cfg = clean_config(universe_source_view(base.config))
+            cfg["backtest"]["organillo_csv"] = str(org_csv)
+            cfg["backtest"]["organillo_sha256"] = org_sha
+            cfg["bot"]["portfolio"]["warmup"]["activation_span_fraction"] = 1.0
+            cfg["bot"]["portfolio"]["warmup"]["max_minutes"] = 18
+            cfg = prepare_config(cfg, verbose=False)
+            cfg["backtest"]["coins"] = columns
+            msss_org = deepcopy(base.msss)
+            msss_org["binance"]["__meta__"]["requested_start_ts"] = start_ms
+            msss_org["binance"]["__meta__"]["effective_requested_start_ts"] = start_ms
+            msss_org["binance"]["COIN01"]["last_valid_index"] = 40
+            for c in ("COIN00", "COIN01", "COIN02"):
+                msss_org["binance"][c]["warmup_minutes"] = 18
+                msss_org["binance"][c]["warmup_minutes_source"] = "history"
+            ev = Evaluator(base.hlcvs_specs, base.btc_usd_specs, msss_org, cfg, timestamps={"binance": ts})
+            if expect_error:
+                with pytest.raises(ValueError, match=r"unclosed <=24h trailing candle gap.*COIN01"):
+                    NativeDatasetRegistry(ev, standalone_candle_coins={"binance": ("COIN00", "COIN01", "COIN02")})
+            else:
+                with NativeDatasetRegistry(ev, standalone_candle_coins={"binance": ("COIN00", "COIN01", "COIN02")}) as reg:
+                    assert reg.bindings
+    finally:
+        manager.cleanup()
