@@ -4,7 +4,7 @@
 
 :warning: **Used at one's own risk** :warning:
 
-Latest tagged release: **[v8.2.0](docs/release_notes_v8.2.0.md)**.
+Latest tagged release: **[v8.2.1](docs/release_notes_v8.2.1.md)**.
 A clone of `master` includes subsequent changes listed under
 [Unreleased](CHANGELOG.md#unreleased). See [release status and version meanings](docs/releases.md)
 before choosing a revision; these docs describe the revision you are viewing.

@@ -6,8 +6,18 @@ since the latest release tag; these features may already be available when insta
 
 ## Unreleased
 
-- Fix Hyperliquid position replay after flips and partial closes. Incorrect entry prices
-  could keep close orders waiting for position confirmation.
+## v8.2.1 - 2026-12-05
+
+Final v8 patch release on `master` before the v9.0.0 cutover. Package version is `8.2.1`;
+config schema remains `v8.6.0` (drop-in upgrade from `v8.2.0`). See the
+[v8.2.1 release notes](docs/release_notes_v8.2.1.md).
+
+- Fix Hyperliquid position replay after flips and partial closes. Reconcile partial-close
+  basis against explicit native `closedPnl` evidence (confirming reported zero only at
+  breakeven and falling back to CCXT `pnl` when native `closedPnl` is empty), split
+  zero-crossing flips into close and open legs with exact fee conservation, and restore
+  legacy flip rows from retained execution evidence. Incorrect entry prices could previously
+  keep close orders waiting for position confirmation.
 
 ## v8.2.0 - 2026-11-29
 

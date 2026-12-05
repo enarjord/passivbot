@@ -20,7 +20,7 @@ This guide collects all steps (and common pitfalls) for setting up Passivbot on 
  cd passivbot
 
 # Optional: choose a tagged release instead of master (see releases.md).
-# git switch --detach v8.2.0
+# git switch --detach v8.2.1
 
 # Select the supported interpreter you installed. Use python3 only if it is 3.12 or 3.14.
  PYTHON_BIN=python3.14
