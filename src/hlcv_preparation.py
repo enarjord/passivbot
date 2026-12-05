@@ -3085,6 +3085,11 @@ def _persist_confirmed_short_gaps(
         if targeted_window_results
         else (list(attempted_windows) if targeted_results and all(r.ok or r.reason == "empty" for r in targeted_results) else [])
     )
+    ok_attempted = (
+        [win for win, res in targeted_window_results if res.ok]
+        if targeted_window_results
+        else (list(attempted_windows) if targeted_results and all(r.ok for r in targeted_results) else [])
+    )
     if not unrearmed or not confirmed_attempted:
         return False
     valid_idx = np.flatnonzero(rng.valid)
@@ -3093,12 +3098,16 @@ def _persist_confirmed_short_gaps(
     now_ms = int(utc_ms())
     marked_any = False
     for sub_start, sub_end in unrearmed:
-        if not any(int(a) <= int(sub_start) and int(sub_end) <= int(b) for a, b in confirmed_attempted):
-            continue
         sub_bars = int((int(sub_end) - int(sub_start)) // 60_000) + 1
         if int(sub_start) > first_valid_ts and int(sub_end) < last_valid_ts:
+            if not any(int(a) <= int(sub_start) and int(sub_end) <= int(b) for a, b in confirmed_attempted):
+                continue
             reason = "internal_gap"
         elif int(sub_start) > last_valid_ts and int(sub_end) == int(end_ts) and sub_bars <= gap_tol:
+            # Only certify a trailing gap after a fetch that returned valid rows in the padded window
+            # (never from a zero-row empty response that failed to return even known-good control candles).
+            if not any(int(a) <= int(sub_start) and int(sub_end) <= int(b) for a, b in ok_attempted):
+                continue
             reason = "trailing_unavailable"
         else:
             continue

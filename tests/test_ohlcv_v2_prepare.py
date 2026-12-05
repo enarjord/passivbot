@@ -3792,3 +3792,52 @@ async def test_resolve_v2_store_range_fails_loudly_on_malformed_targeted_fetch(m
             start_ts=int(start), end_ts=int(end), allow_remote_fetch=True, allow_partial_window=True,
             local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
         )
+
+
+@pytest.mark.asyncio
+async def test_resolve_v2_store_range_empty_tail_fetch_does_not_certify_offline_boundary(tmp_path):
+    from simulation_data import OfflineDataError, simulation_data_policy
+
+    catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
+    store = OhlcvStore(tmp_path / "caches" / "ohlcvs", catalog)
+    symbol = "ONDO/USDT:USDT"
+    start = month_start_ts(2026, 4)
+    first, end = start + 200 * 60_000, start + 214 * 60_000
+    ts = np.arange(first, first + 5 * 60_000, 60_000, dtype=np.int64)
+    vals = np.column_stack([np.full(5, v, dtype=np.float32) for v in (101.0, 99.0, 100.0, 10.0)])
+    store.write_rows("okx", "1m", symbol, ts, vals)
+    catalog.mark_gap(
+        exchange="okx", timeframe="1m", symbol=symbol,
+        start_ts=int(start), end_ts=int(first - 60_000), reason="pre_inception",
+        persistent=True, retry_count=0, last_attempt_at=0, next_retry_at=4102444800000,
+        note="corroborated_source_history_boundary_v2",
+    )
+
+    class EmptyFetchManager:
+        gap_tolerance_ohlcvs_minutes = 120.0
+        cm = None
+
+        def update_timestamp_range(self, new_start_ts, new_end_ts):
+            self.start_ts, self.end_ts = int(new_start_ts), int(new_end_ts)
+
+        async def fetch_ohlcvs_for_v2_store(self, coin, *, start_ts, end_ts):
+            return pd.DataFrame(columns=["timestamp", "high", "low", "close", "volume"])
+
+    om = EmptyFetchManager()
+    await _resolve_v2_store_range(
+        om=om, catalog=catalog, store=store, exchange="okx", coin="ONDO", symbol=symbol,
+        start_ts=int(start), end_ts=int(end), allow_remote_fetch=True, allow_partial_window=True,
+        local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+    )
+    tail_gaps = [
+        g for g in catalog.get_persistent_gaps("okx", "1m", symbol, int(first + 5 * 60_000), int(end))
+        if str(g.reason) == "trailing_unavailable"
+    ]
+    assert not tail_gaps
+    with simulation_data_policy({"backtest": {"offline": True}}):
+        with pytest.raises(OfflineDataError):
+            await _resolve_v2_store_range(
+                om=om, catalog=catalog, store=store, exchange="okx", coin="ONDO", symbol=symbol,
+                start_ts=int(start), end_ts=int(end), allow_remote_fetch=False, allow_partial_window=True,
+                local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+            )
