@@ -486,6 +486,43 @@ async def test_rms_forager_uses_newest_older_window_within_gap_budget(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_rms_forager_skips_window_starting_on_unverified_gap(tmp_path):
+    import passivbot_rust as pbr
+
+    symbol = "APT/USDT:USDT"
+    span = 1.0
+    count = CandlestickManager.rms_history_candle_count(span)
+    base = 1_800_000_000_000
+    end = base + count * ONE_MIN_MS
+    prices = [100.0 + i for i in range(count + 1)]
+    rows = np.array(
+        [
+            (base + i * ONE_MIN_MS, price, price, price, price, 1.0)
+            for i, price in enumerate(prices)
+            if i != 1
+        ],
+        dtype=CANDLE_DTYPE,
+    )
+    with CandlestickManager(
+        exchange_name="fixture", cache_dir=str(tmp_path),
+        provisional_internal_gap_tolerance_minutes=1,
+    ) as manager:
+        manager._now_ms_callback = lambda: end + ONE_MIN_MS
+        manager._persist_batch(symbol, rows, timeframe="1m")
+        scores = await manager.get_rms_emas(
+            symbol,
+            {"current": {span}, "forager": {span}},
+            end_ts=end,
+            forager_max_age_ms=ONE_MIN_MS,
+            allow_remote_fetch=False,
+        )
+        # The older window starts on a real candle and bridges the gap internally.
+        prices[1] = prices[0]
+        score = pbr.calc_signed_rms_directionality(prices[:-1], span)
+        assert scores == {"current": {}, "forager": {span: (score, end - ONE_MIN_MS)}}
+
+
+@pytest.mark.asyncio
 async def test_rms_bridged_window_preserves_tail_age_limits(tmp_path):
     symbol = "APT/USDT:USDT"
     base = 1_800_000_000_000
