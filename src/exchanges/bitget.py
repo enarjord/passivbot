@@ -671,7 +671,7 @@ class BitgetBot(CCXTBot):
         return clip_by_timestamp(deduped, start_time, end_time)
 
     def _build_order_params(self, order: dict) -> dict:
-        use_post_only = require_live_value(self.config, "time_in_force") == "post_only"
+        is_limit = order.get("type", "limit") == "limit"
         if getattr(self, "is_uta", False):
             # UTA/elite hedge-mode orders use side + posSide for both entries and
             # closes. reduceOnly is one-way-only on Bitget UTA and is rejected
@@ -680,19 +680,24 @@ class BitgetBot(CCXTBot):
                 "posSide": order["position_side"],
                 "clientOid": order["custom_id"],
             }
-            if use_post_only:
-                params["postOnly"] = True
-            else:
-                params["timeInForce"] = "gtc"
+            if is_limit:
+                if require_live_value(self.config, "time_in_force") == "post_only":
+                    params["postOnly"] = True
+                else:
+                    params["timeInForce"] = "gtc"
             return params
-        tif = "PO" if use_post_only else "GTC"
-        return {
-            "timeInForce": tif,
-            "holdSide": order["position_side"],
-            "reduceOnly": order["reduce_only"],
-            "oneWayMode": False,
-            "clientOid": order["custom_id"],
-        }
+        params = {}
+        if is_limit:
+            params["timeInForce"] = (
+                "PO"
+                if require_live_value(self.config, "time_in_force") == "post_only"
+                else "GTC"
+            )
+        params["holdSide"] = order["position_side"]
+        params["reduceOnly"] = order["reduce_only"]
+        params["oneWayMode"] = False
+        params["clientOid"] = order["custom_id"]
+        return params
 
     async def update_exchange_config_by_symbols(self, symbols):
         for symbol in symbols:
