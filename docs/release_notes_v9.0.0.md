@@ -70,8 +70,8 @@ migrated configuration on the intended markets and data. Follow the
 ## Rollback
 
 Use the exact v8 revision that last ran the account, together with its matching native extension,
-configuration, launch command, and environment. The [final v8 release](releases.md#v8-rollback-reference) is `v8.2.0`
-(commit `d409dfe46e89f009d6eef0d080ce0ceb60cf5685`). Resolve outstanding Bitunix create
+configuration, launch command, and environment. The [final v8 release](releases.md#v8-rollback-reference) is `v8.2.1`
+(commit `b3e2d0dca4147ae37dc38ffa28d271adf0707097`). Resolve outstanding Bitunix create
 attempts before returning to a build that cannot read the journal, and verify positions, resting
 orders, and protection readiness during rollback.
 [Bitunix recovery](ai/features/exchanges/bitunix.md#recovery-of-ordinary-creations)

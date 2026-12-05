@@ -20,7 +20,7 @@ operator-only evidence off public surfaces. The intentional templates under
 ## Branches
 
 `master` is the default branch and the single active release line for v9.0.0 and later.
-`v8.2.0` is the final v8 tag. Choose bases with [the branch runbook](docs/ai/runbooks/branches.md).
+`v8.2.1` is the final v8 tag. Choose bases with [the branch runbook](docs/ai/runbooks/branches.md).
 
 ## Contract Routing
 
