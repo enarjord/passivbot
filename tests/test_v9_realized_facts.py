@@ -138,6 +138,58 @@ def test_exchange_id_can_recur_on_different_pairs_without_deduplication():
     assert result.ambiguous_cohort_count == 1
 
 
+def income_fill():
+    return dict(fill("income", 5.0, pside="unknown", side="", qty=0.0, price=0.0),
+                fee_paid=-2.0)
+
+
+def test_income_only_facts_remain_unattributed_in_same_time_cohort():
+    income = income_fill()
+    missing_side = dict(income)
+    del missing_side["side"]
+    rows = [income, missing_side, fill("income", -10.0)]
+    expected = canonical_realized_facts(rows)
+    for order in permutations(rows):
+        assert canonical_realized_facts(order) == expected
+    assert [json.loads(row["identity"])[1] for row in expected.fills] == ["long", "unknown"]
+    assert [row["net"] for row in expected.fills] == [-10.0, 3.0]
+    assert expected.duplicate_count == 1
+    assert expected.ambiguous_cohort_count == 1
+    assert expected.proven_pair_chain_count == 0
+    assert drawdown(expected.fills) == 7.0
+
+
+@pytest.mark.parametrize("change", [
+    {"qty": -1.0}, {"price": 1.0}, {"side": "buy"}, {"side": None}, {"side": " "},
+    {"position_side": "both"}, {"position_side": "long"},
+    {"position_side": "short", "qty": 1.0, "price": 100.0},
+    {"qty": False}, {"price": "0"},
+])
+def test_malformed_income_only_shape_rejects(change):
+    with pytest.raises(RealizedFactsError):
+        canonical_realized_facts([dict(income_fill(), **change)])
+
+
+@pytest.mark.parametrize("field", ["qty", "price"])
+def test_income_only_shape_requires_explicit_zero_qty_and_price(field):
+    event = income_fill()
+    del event[field]
+    with pytest.raises(RealizedFactsError):
+        canonical_realized_facts([event])
+
+
+@pytest.mark.parametrize("change", [
+    {"pnl": 6.0}, {"fee_paid": -3.0}, {"pnl": 6.0, "fee_paid": -3.0},
+    {"timestamp": 60_001},
+])
+def test_conflicting_income_only_identity_rejects_every_input_order(change):
+    income = income_fill()
+    changed = dict(income, **change)
+    for rows in ([income, changed], [changed, income]):
+        with pytest.raises(RealizedFactsError, match="conflicting realized fill identity"):
+            canonical_realized_facts(rows)
+
+
 @pytest.mark.parametrize("field,value", [
     ("pnl", True), ("pnl", float("nan")), ("fee_paid", float("inf")),
     ("timestamp", True), ("timestamp", 1.5), ("timestamp", -1),

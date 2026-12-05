@@ -13,7 +13,7 @@ import pytest
 from passivbot import Passivbot
 from config.schema import get_expanded_config_prototype
 from backtest import prep_backtest_args
-from fill_events_manager import FillEventsManager
+from fill_events_manager import BinanceFetcher, FillEvent, FillEventsManager
 from live.event_bus import EventTypes, ListEventSink, LiveEventPipeline
 
 # ---------------------------------------------------------------------------
@@ -346,6 +346,33 @@ class TestGetRealizedMemories:
         assert bot._realized_loss_memory_diagnostics["ordering_reasons"] == [
             "ambiguous_same_time_realized_order"
         ]
+
+    @pytest.mark.parametrize("gate_enabled", [True, False], ids=["gate-only", "unstuck-only"])
+    def test_binance_income_only_pnl_and_fee_contribute_to_account_memory(self, gate_enabled):
+        fetcher = BinanceFetcher(api=object(), symbol_resolver=lambda symbol: symbol)
+        entry = {"tradeId": "income", "time": 1_500, "symbol": "BTC/USDT:USDT", "asset": "USDT"}
+        income = fetcher._normalize_income(dict(entry, income="5"))
+        commission = fetcher._normalize_income(dict(entry, income="-2"), income_type="COMMISSION")
+        income["fees"] = commission["fees"]
+        income["raw"].extend(commission["raw"])
+        accounting = FillEvent.from_dict(income)
+        assert (accounting.position_side, accounting.side, accounting.qty, accounting.price) == (
+            "unknown", "", 0.0, 0.0,
+        )
+        assert (accounting.pnl, accounting.fee_paid) == (5.0, -2.0)
+
+        close = _make_fill_event(-8.0, timestamp=1_000)
+        close.position_side = "short"
+        bot = _make_bot_with_events([close, accounting])
+        del bot._orchestrator_uses_realized_pnl
+        del bot._loss_gate_enabled
+        bot.config["bot"]["portfolio"]["risk"]["loss_realization"]["loss_gate"]["enabled"] = gate_enabled
+        bot._unstuck_uses_realized_pnl = lambda: not gate_enabled
+        bot.get_exchange_time = lambda: 2_000
+
+        memory = bot._get_realized_loss_memory()
+        assert memory["drawdown"] == 5.0
+        assert memory["fills"] == 2
 
     def test_idle_decay_once_per_minute_and_repeated_queries_are_inert(self):
         bot = _make_bot_with_events([_make_fill_event(-20.0)])
