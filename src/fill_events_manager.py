@@ -939,6 +939,11 @@ def _hyperliquid_additive_bounds(
     return first, last
 
 
+def _hyperliquid_reported_pnl(trade: Dict[str, object]) -> object:
+    pnl = (trade.get("info") or {}).get("closedPnl")
+    return trade.get("pnl") if pnl in (None, "") else pnl
+
+
 @dataclass(frozen=True, slots=True)
 class _HyperliquidClosedPnlEntry:
     """Entry price implied by one reducing execution's native ``closedPnl``."""
@@ -946,6 +951,7 @@ class _HyperliquidClosedPnlEntry:
     price: Decimal
     qty: Decimal
     tolerance: Decimal
+    can_anchor: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -955,7 +961,7 @@ class _HyperliquidReductionProof:
     before: Decimal
     after: Decimal
     # One item per component in chain order; None when the component has no
-    # usable nonzero closedPnl evidence.
+    # explicit realized PnL evidence.
     entries: Tuple[Optional[_HyperliquidClosedPnlEntry], ...]
 
 
@@ -969,7 +975,7 @@ _HYPERLIQUID_ENTRY_RELATIVE_TOLERANCE = Decimal("1e-9")
 def _hyperliquid_closed_pnl_entry(
     trade: Dict[str, object], price: Decimal, qty: Decimal, is_long: bool,
 ) -> Optional[_HyperliquidClosedPnlEntry]:
-    """Return the entry price implied by native closedPnl, or None if absent.
+    """Return the entry interval supported by reported PnL, or None if absent.
 
     Hyperliquid's ``closedPnl`` is gross of fees and is computed from the
     exchange's exact entry price, so ``entry = px -/+ closedPnl / sz``. The
@@ -978,22 +984,23 @@ def _hyperliquid_closed_pnl_entry(
     indistinguishable from a real zero). Malformed values raise.
     """
     info = trade.get("info") or {}
-    raw_pnl = info.get("closedPnl")
+    native = info.get("closedPnl") not in (None, "")
+    raw_pnl = _hyperliquid_reported_pnl(trade)
     if raw_pnl in (None, ""):
         return None
     pnl = _hyperliquid_native_size(raw_pnl)
-    if trade.get("pnl") is not None and not math.isclose(
-        float(pnl), _fill_float(trade["pnl"]), rel_tol=1e-12, abs_tol=0.0
-    ):
+    if trade.get("pnl") not in (None, "") and _hyperliquid_native_size(trade["pnl"]) != pnl:
         raise FillEventDataError("Hyperliquid realized PnL disagrees with closedPnl")
     if pnl == 0:
-        return None
+        return _HyperliquidClosedPnlEntry(price, qty, Decimal(0), False)
     entry = price - pnl / qty if is_long else price + pnl / qty
+    if entry <= 0:
+        raise FillEventDataError("Hyperliquid realized PnL implies a non-positive entry")
     tolerance = (
         _HYPERLIQUID_CLOSED_PNL_QUANTUM / qty
         + abs(entry) * _HYPERLIQUID_ENTRY_RELATIVE_TOLERANCE
     )
-    return _HyperliquidClosedPnlEntry(entry, qty, tolerance)
+    return _HyperliquidClosedPnlEntry(entry, qty, tolerance, native)
 
 
 def _hyperliquid_reduction_proof(
@@ -1053,7 +1060,7 @@ def _hyperliquid_reduction_proof(
 
 
 def _hyperliquid_reduction_basis(
-    proof: _HyperliquidReductionProof, carried: Optional[float],
+    proof: _HyperliquidReductionProof, carried: Optional[float], *, same_timestamp_only: bool = False,
 ) -> Optional[float]:
     """Return the proven entry basis remaining after a partial close.
 
@@ -1071,14 +1078,16 @@ def _hyperliquid_reduction_basis(
         carried_decimal = Decimal(repr(carried))
         if not evidence or low <= carried_decimal <= high:
             return carried
-    if not evidence or len(evidence) != len(proof.entries) or low > high:
+    if (
+        not evidence or len(evidence) != len(proof.entries) or low > high
+        or (not same_timestamp_only and not all(entry.can_anchor for entry in evidence))
+    ):
         return None
     total_qty = sum(entry.qty for entry in evidence)
     weighted = sum(entry.price * entry.qty for entry in evidence) / total_qty
     basis = min(max(weighted, low), high)
-    if basis <= 0:
-        return None
-    return float(basis)
+    result = float(basis)
+    return result if math.isfinite(result) and result > 0 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1107,15 +1116,13 @@ def apply_hyperliquid_raw_psize_overrides(
     one from its native closedPnl) and its exact remaining native size, so
     later additive chains can continue from it.
     """
-    ambiguous = set()
-    if flat_replay_start_ms:
-        for indexes in _same_timestamp_indexes(events):
-            cohort = [events[index] for index in indexes]
-            chains = [_hyperliquid_fill_position_chain(event) for event in cohort]
-            if any(chain is None for chain in chains) or _unique_position_chain_order(chains) is None:
-                ambiguous.update(map(id, cohort))
     recovered_state: Dict[Tuple[str, str], _HyperliquidReplayState] = {}
-    for ev in events:
+    unproven_order = set()
+    if flat_replay_start_ms:
+        for indexes, order in _hyperliquid_cohort_orders(events):
+            if order != list(range(len(indexes))):
+                unproven_order.update(indexes)
+    for index, ev in enumerate(events):
         key = (str(ev.get("symbol") or ""), _fill_position_side(ev))
         components = _hyperliquid_raw_position_components(ev)
         candidates = [
@@ -1184,7 +1191,8 @@ def apply_hyperliquid_raw_psize_overrides(
         event_timestamp = int(ev.get("timestamp") or 0)
         bounds = None
         reduction = None
-        if 0 < flat_replay_start_ms <= event_timestamp and id(ev) not in ambiguous:
+        covered = index not in unproven_order and 0 < flat_replay_start_ms <= event_timestamp
+        if covered:
             if reducing_candidates:
                 reduction = _hyperliquid_reduction_proof(ev, component_order)
             else:
@@ -1200,6 +1208,7 @@ def apply_hyperliquid_raw_psize_overrides(
         if (
             previous is not None
             and event_timestamp > 0
+            and index not in unproven_order
             and _is_same_position_size(previous.size, first_before)
         ):
             carries_proven = (
@@ -1259,10 +1268,17 @@ def apply_hyperliquid_raw_psize_overrides(
             proven_native_size = None
 
         ev["psize"] = round(position_size, 12)
-        if position_size <= 1e-12 and not from_flat:
+        if position_size <= 1e-12 and proven_native_size is None:
             ev["pprice"] = 0.0
         elif basis is not None and basis > 0.0:
             ev["pprice"] = basis
+        # A reported CCXT PnL can support the rest of this execution cohort.
+        # Only native, consistent evidence may seed a later timestamp.
+        if covered and reducing_candidates and proven_native_size is None:
+            basis = (
+                _hyperliquid_reduction_basis(reduction, None, same_timestamp_only=True)
+                if reduction is not None and reduction.after and not carries_proven else None
+            )
         recovered_state[key] = _HyperliquidReplayState(
             position_size, basis, event_timestamp, proven_native_size
         )
@@ -1373,7 +1389,8 @@ def _hyperliquid_raw_position_components(
         if not isinstance(info, dict) or "startPosition" not in info:
             continue
         try:
-            start_position = abs(float(info.get("startPosition") or 0.0))
+            signed_start = float(info.get("startPosition") or 0.0)
+            start_position = abs(signed_start)
             # Native sz takes precedence over CCXT's rounded amount, as in
             # _hyperliquid_signed_fill_sizes.
             raw_qty = info.get("sz")
@@ -1381,16 +1398,11 @@ def _hyperliquid_raw_position_components(
                 raw_qty = data.get("amount")
             qty = abs(float(raw_qty or 0.0))
             price = float(data.get("price") or info.get("px") or 0.0)
-            explicit_pnl = False
-            if "pnl" in data and data["pnl"] not in (None, ""):
-                pnl_value = data["pnl"]
-                explicit_pnl = True
-            elif "closedPnl" in info and info["closedPnl"] not in (None, ""):
-                pnl_value = info["closedPnl"]
-                explicit_pnl = True
-            else:
-                pnl_value = 0.0
-            pnl = float(pnl_value)
+            pnl_value = _hyperliquid_reported_pnl(data)
+            explicit_pnl = pnl_value not in (None, "")
+            pnl = float(pnl_value) if explicit_pnl else 0.0
+            if isinstance(pnl_value, bool) or not math.isfinite(pnl):
+                continue
         except (TypeError, ValueError):
             continue
         if qty <= 0.0:
@@ -1424,8 +1436,12 @@ def _hyperliquid_raw_position_components(
             elif "long" in direction:
                 position_side = "long"
         if position_side == "short":
+            if signed_start > 0:
+                continue
             reducing = side == "buy"
         elif position_side == "long":
+            if signed_start < 0:
+                continue
             reducing = side == "sell"
         else:
             continue
@@ -1450,6 +1466,8 @@ def _hyperliquid_raw_position_components(
             )
         elif start_position <= 1e-12:
             entry_price = price
+        if not math.isfinite(entry_price):
+            entry_price = 0.0
         components.append(
             (start_position, after_size, qty, price, entry_price, reducing)
         )
@@ -1647,8 +1665,6 @@ def _restore_hyperliquid_singleton(
     try:
         pieces = HyperliquidFetcher._normalize_trade_components(trade)
         if event_id != trade_id:
-            # Split rows already contain allocated fees and exact source IDs.
-            # Validate them without converting a second time.
             matching = next((piece for piece in pieces if piece["id"] == event_id), None)
             if (
                 matching is None or len(pieces) != 2
@@ -1662,10 +1678,30 @@ def _restore_hyperliquid_singleton(
                 or event["pnl"] != matching["pnl"]
                 or event["c_mult"] != matching["c_mult"]
                 or abs(event["qty"]) != matching["qty"]
-                or not _same_nested_fill_evidence(event["fees"], matching["fees"])
             ):
                 raise FillEventDataError("cached Hyperliquid split leg disagrees with its source")
-            return [event]
+            if _same_nested_fill_evidence(event["fees"], matching["fees"]):
+                return [event]
+
+            # Two normalized legs prove native sizes are available. Reproduce
+            # the old proportional allocation exactly from those sizes.
+            [execution] = HyperliquidFetcher._normalize_trade_components(trade, split_flips=False)
+            before, delta = _hyperliquid_signed_fill_sizes(trade)
+            piece_size = abs(before if matching["raw"][0]["piece"] == "close" else before + delta)
+            ratio = float(piece_size / abs(delta))
+            legacy_fees = []
+            for fee in _fee_entries(execution["fees"]):
+                entry = dict(fee)
+                if _fee_entry_has_reported_amount(entry):
+                    entry = {
+                        "currency": _fee_entry_currency(entry),
+                        "fee_paid": _fee_entry_signed_fee_paid(entry) * ratio,
+                        "rate": entry.get("rate"),
+                    }
+                legacy_fees.append(entry)
+            if _same_nested_fill_evidence(event["fees"], legacy_fees):
+                return [{**event, "fees": matching["fees"]}]
+            raise FillEventDataError("cached Hyperliquid split leg disagrees with its source")
 
         if (
             event["symbol"] != pieces[0]["symbol"]
@@ -1752,7 +1788,7 @@ def _expand_hyperliquid_coalesced_events(
         children: List[Dict[str, object]] = []
         for trade_id, trade in unique_trades:
             try:
-                child = HyperliquidFetcher._normalize_trade(trade)
+                [child] = HyperliquidFetcher._normalize_trade_components(trade, split_flips=False)
             except (AttributeError, TypeError, ValueError, OverflowError) as exc:
                 raise FillEventCacheContractError(
                     "malformed Hyperliquid cache aggregate component cannot be "
@@ -1780,7 +1816,8 @@ def _expand_hyperliquid_coalesced_events(
                 f"from exchange fills; id={str(event.get('id') or '')!r} "
                 f"components={len(children)} reason={failure}"
             )
-        expanded.extend(children)
+        for child, (_, trade) in zip(children, unique_trades):
+            expanded.extend(_restore_hyperliquid_singleton(child, trade))
     # A legacy unsplit row and already-split rows, or one surviving leg from
     # a malformed cache, cannot safely certify the full execution.
     split_parents: Dict[str, Dict[str, object]] = defaultdict(dict)
@@ -1807,7 +1844,9 @@ def _expand_hyperliquid_coalesced_events(
     return expanded
 
 
-def _same_timestamp_indexes(events: List[Dict[str, object]]) -> Iterable[List[int]]:
+def _hyperliquid_cohort_orders(
+    events: List[Dict[str, object]],
+) -> Iterable[Tuple[List[int], Optional[List[int]]]]:
     grouped: Dict[Tuple[str, str, int], List[int]] = defaultdict(list)
     for index, ev in enumerate(events):
         key = (
@@ -1817,7 +1856,11 @@ def _same_timestamp_indexes(events: List[Dict[str, object]]) -> Iterable[List[in
         )
         grouped[key].append(index)
 
-    return (indexes for indexes in grouped.values() if len(indexes) > 1)
+    for indexes in grouped.values():
+        if len(indexes) < 2:
+            continue
+        chains = [_hyperliquid_fill_position_chain(events[index]) for index in indexes]
+        yield indexes, None if None in chains else _unique_position_chain_order(chains)
 
 
 def order_same_timestamp_fills(events: List[Dict[str, object]]) -> None:
@@ -1828,11 +1871,7 @@ def order_same_timestamp_fills(events: List[Dict[str, object]]) -> None:
     the position size preceding each fill, the cohort forms a chain whose order
     is unambiguous; ambiguous cohorts are left untouched.
     """
-    for indexes in _same_timestamp_indexes(events):
-        chains = [_hyperliquid_fill_position_chain(events[index]) for index in indexes]
-        if any(chain is None for chain in chains):
-            continue
-        chain_order = _unique_position_chain_order(chains)
+    for indexes, chain_order in _hyperliquid_cohort_orders(events):
         if chain_order is None:
             continue
         reordered = [events[indexes[chain_index]] for chain_index in chain_order]
@@ -7635,7 +7674,9 @@ class HyperliquidFetcher(BaseFetcher):
         return events[0]
 
     @staticmethod
-    def _normalize_trade_components(trade: Dict[str, object]) -> List[Dict[str, object]]:
+    def _normalize_trade_components(
+        trade: Dict[str, object], *, split_flips: bool = True,
+    ) -> List[Dict[str, object]]:
         info = trade.get("info") or {}
         trade_id = str(trade.get("id") or info.get("tid") or "")
         if not trade_id:
@@ -7655,7 +7696,9 @@ class HyperliquidFetcher(BaseFetcher):
             price, _fill_float(trade["price"]), rel_tol=1e-12, abs_tol=0.0
         ):
             raise FillEventDataError("Hyperliquid raw fill price disagrees with CCXT")
-        pnl_raw = info.get("closedPnl", trade.get("pnl"))
+        pnl_raw = _hyperliquid_reported_pnl(trade)
+        if isinstance(pnl_raw, bool):
+            raise FillEventDataError("invalid Hyperliquid realized PnL")
         pnl = _fill_float(pnl_raw) if pnl_raw not in (None, "") else None
         if pnl is not None and not math.isfinite(pnl):
             raise FillEventDataError("invalid Hyperliquid realized PnL")
@@ -7717,26 +7760,27 @@ class HyperliquidFetcher(BaseFetcher):
             raise FillEventDataError("Hyperliquid reducing fill lacks realized PnL")
         if not reducing and pnl not in (None, 0.0):
             raise FillEventDataError("Hyperliquid opening fill has nonzero realized PnL")
-        if sizes is None or not ((before > 0 > after) or (before < 0 < after)):
+        if not split_flips or sizes is None or not ((before > 0 > after) or (before < 0 < after)):
             return [{**event, "qty": qty, "pnl": pnl or 0.0, "position_side": position_side}]
 
+        close_fees, open_fees = [], []
+        close_ratio = float(abs(before / delta))
+        for fee in _fee_entries(event["fees"]):
+            if _fee_entry_has_reported_amount(fee):
+                total = _fee_entry_signed_fee_paid(fee)
+                close_fee = total * close_ratio
+                fields = {"currency": _fee_entry_currency(fee), "rate": fee.get("rate")}
+                close_fees.append({**fields, "fee_paid": close_fee})
+                open_fees.append({**fields, "fee_paid": total - close_fee})
+            else:
+                close_fees.append(dict(fee))
+                open_fees.append(dict(fee))
         events = []
-        for piece, piece_size, piece_side, piece_pnl in (
-            ("close", abs(before), position_side, pnl),
-            ("open", abs(after), "long" if after > 0 else "short", 0.0),
+        for piece, piece_size, piece_side, piece_pnl, entries in (
+            ("close", abs(before), position_side, pnl, close_fees),
+            ("open", abs(after), "long" if after > 0 else "short", 0.0, open_fees),
         ):
             event_id = f"{trade_id}:{piece}"
-            ratio = float(piece_size / abs(delta))
-            entries = []
-            for raw_fee in _fee_entries(fee):
-                entry = dict(raw_fee)
-                if _fee_entry_has_reported_amount(entry):
-                    entry = {
-                        "currency": _fee_entry_currency(entry),
-                        "fee_paid": _fee_entry_signed_fee_paid(entry) * ratio,
-                        "rate": entry.get("rate"),
-                    }
-                entries.append(entry)
             events.append({
                 **event,
                 "id": event_id,

@@ -53,8 +53,9 @@ def test_permutation_stable_account_order_and_individual_clipping():
     ("long", "sell", "buy"), ("short", "buy", "sell"),
 ])
 def test_proven_raw_pair_chain_wins_over_identity_and_input_order(pside, first_side, next_side):
-    rows = [fill("z-first", -10.0, pside=pside, side=first_side, qty=1.0, start=3.0),
-            fill("a-next", 5.0, pside=pside, side=next_side, qty=2.0, start=2.0)]
+    sign = -1.0 if pside == "short" else 1.0
+    rows = [fill("z-first", -10.0, pside=pside, side=first_side, qty=1.0, start=sign * 3.0),
+            fill("a-next", 5.0, pside=pside, side=next_side, qty=2.0, start=sign * 2.0)]
     for order in permutations(rows):
         result = canonical_realized_facts(SimpleNamespace(**row) for row in order)
         assert ids(result) == ["z-first", "a-next"]
