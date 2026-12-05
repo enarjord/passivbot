@@ -1,7 +1,7 @@
 # Releases and development versions
 
 The latest tagged release is **[v9.0.0](https://github.com/enarjord/passivbot/releases/tag/v9.0.0)**,
-published on 2026-11-29. See the [v9.0.0 release notes](release_notes_v9.0.0.md).
+published on 2026-12-05. See the [v9.0.0 release notes](release_notes_v9.0.0.md).
 
 For changes on `master` after that tag, read **Unreleased** in `CHANGELOG.md` at the
 revision you intend to install.
@@ -55,7 +55,7 @@ Review status output before sharing it; include only relevant public code change
 
 ## Release history
 
-- [v9.0.0 — 2026-11-29](release_notes_v9.0.0.md)
+- [v9.0.0 — 2026-12-05](release_notes_v9.0.0.md)
 - [v8.2.1 — 2026-12-05](release_notes_v8.2.1.md)
 - [v8.2.0 — 2026-11-29](release_notes_v8.2.0.md)
 - [v8.1.0 — 2026-08-10](release_notes_v8.1.0.md)
