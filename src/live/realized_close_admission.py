@@ -160,9 +160,11 @@ def allocations_for_executable_orders(bot, inputs, allocations, executable_order
     """Point each admitted close at the price and size that can be submitted.
 
     Hyperliquid significant-figure rounding, and the reduce-only position cap,
-    both run after the native batch is validated. Reproject loss at the
-    resulting order before `bind` records its exact identity. Native rows that
-    collapse onto one executable identity stay unchanged and fail closed.
+    both run after the native batch is validated. Reproject loss at the price
+    exchange finalization will submit, before `bind` records that identity.
+    Leave every order unchanged: finalization is the only rounding pass, and
+    that rounding is not idempotent. Native rows that collapse onto one
+    executable identity stay unchanged and fail closed.
     """
     if not isinstance(allocations, list):
         return allocations
@@ -241,8 +243,6 @@ def allocations_for_executable_orders(bot, inputs, allocations, executable_order
     else:
         raise FatalBotException("Native loss allocation repeated a close identity")
 
-    for symbol, order in located:
-        order["price"] = bot._venue_executable_price(symbol, order.get("side"), order["price"])
     return adjusted
 
 

@@ -1,3 +1,4 @@
+import asyncio
 import json
 from fractions import Fraction
 from types import SimpleNamespace
@@ -887,8 +888,10 @@ def test_hyperliquid_close_allocation_uses_sigfig_price(
         position=position[pside], exchange=exchange, order_book=order_book,
         enabled=gate_enabled, cap=cap,
     )["estimated_loss"]
-    assert submitted["price"] == executable_price
+    assert submitted["price"] == native_price
     assert native_loss > executable_loss
+    asyncio.run(HyperliquidBot._finalize_exchange_ideal_orders(bot, {"A": [submitted]}))
+    assert submitted["price"] == executable_price
     stored = bot._realized_close_allocation.losses[admission._order_key(submitted)]
     assert stored == Fraction(executable_loss)
     assert stored < Fraction(native_loss)
@@ -1000,6 +1003,121 @@ def test_collapsed_hyperliquid_prices_fail_closed(native):
         })
     adjusted = admission.allocations_for_executable_orders(bot, inputs, rows, {"A": orders})
     admission.bind(bot, inputs, adjusted, bot._current_planning_snapshot)
-    assert [order["price"] for order in orders] == [12_346.0, 12_346.0]
+    assert [order["price"] for order in orders] == [12_345.6, 12_345.4]
     assert all(row["price"] != 12_346.0 for row in adjusted)
+    asyncio.run(HyperliquidBot._finalize_exchange_ideal_orders(bot, {"A": orders}))
+    assert [order["price"] for order in orders] == [12_346.0, 12_346.0]
     assert all(not admission.permits(bot, order) for order in orders)
+
+
+@pytest.mark.parametrize(
+    (
+        "pside",
+        "native_price",
+        "once",
+        "twice",
+        "entry_side",
+        "entry_native",
+        "entry_once",
+        "entry_twice",
+    ),
+    [
+        ("long", 512.07, 512.08, 512.09, "buy", 145.395, 145.39, 145.38),
+        ("long", 16.19512, 16.196, 16.197, "sell", 512.07, 512.08, 512.09),
+        ("short", 145.395, 145.39, 145.38, "sell", 16.19512, 16.196, 16.197),
+    ],
+)
+def test_hyperliquid_live_sequence_rounds_non_idempotent_prices_once(
+    native, pside, native_price, once, twice, entry_side, entry_native, entry_once, entry_twice
+):
+    from exchanges.hyperliquid import HyperliquidBot, hyperliquid_executable_price
+
+    step = 0.001
+    assert hyperliquid_executable_price(
+        native_price, "sell" if pside == "long" else "buy",
+        decimal_places=6, significant_figures=5, price_step=step,
+    ) == once
+    assert hyperliquid_executable_price(
+        once, "sell" if pside == "long" else "buy",
+        decimal_places=6, significant_figures=5, price_step=step,
+    ) == twice
+    assert once != twice
+    assert hyperliquid_executable_price(
+        entry_native, entry_side,
+        decimal_places=6, significant_figures=5, price_step=step,
+    ) == entry_once
+    assert hyperliquid_executable_price(
+        entry_once, entry_side,
+        decimal_places=6, significant_figures=5, price_step=step,
+    ) == entry_twice
+    assert entry_once != entry_twice
+
+    signed_qty = -1.0 if pside == "long" else 1.0
+    exchange = {
+        "qty_step": 0.001, "price_step": step, "min_qty": 0.001, "min_cost": 0.0,
+        "c_mult": 1.0, "maker_fee_fraction": 0.0, "taker_fee_fraction": 0.0,
+    }
+    order_book = {"bid": native_price * 0.5, "ask": native_price * 1.5}
+    position = {
+        "long": {"size": 5.0, "price": native_price * 2.0},
+        "short": {"size": -5.0, "price": native_price * 0.5},
+    }
+    cap = 0.5
+    bot = _executable_bot(True)
+    bot.n_decimal_places = 6
+    bot.n_significant_figures = 5
+    bot.price_steps = {"A": step}
+    bot._venue_executable_price = HyperliquidBot._venue_executable_price.__get__(
+        bot, HyperliquidBot
+    )
+    close = _close("A", pside=pside, identifier=f"unstuck-{native_price}", qty=1.0, order_type="unstuck")
+    close["price"] = native_price
+    entry = {
+        "symbol": "A",
+        "position_side": "long" if entry_side == "buy" else "short",
+        "side": entry_side,
+        "qty": 1.0,
+        "price": entry_native,
+        "reduce_only": False,
+        "type": "limit",
+        "pb_order_type": "entry_grid_long" if entry_side == "buy" else "entry_grid_short",
+    }
+    row = {
+        "outcome": "admitted",
+        "symbol_idx": 0,
+        "pside": pside,
+        "order_type": close["pb_order_type"],
+        "final_qty": signed_qty,
+        "price": native_price,
+        "execution_type": "limit",
+        "estimated_loss": 0.0,
+    }
+    inputs = _symbol_inputs(
+        position=position, exchange=exchange, order_book=order_book, enabled=True, cap=cap,
+    )
+    adjusted = admission.allocations_for_executable_orders(
+        bot, inputs, [row], {"A": [close, entry]}
+    )
+    admission.bind(bot, inputs, adjusted, bot._current_planning_snapshot)
+    assert close["price"] == native_price
+    assert entry["price"] == entry_native
+
+    asyncio.run(HyperliquidBot._finalize_exchange_ideal_orders(bot, {"A": [close, entry]}))
+    assert close["price"] == once
+    assert entry["price"] == entry_once
+    executable_loss = _projection(
+        native, pside=pside, qty=signed_qty, price=once,
+        position=position[pside], exchange=exchange, order_book=order_book,
+        enabled=True, cap=cap,
+    )["estimated_loss"]
+    native_loss = _projection(
+        native, pside=pside, qty=signed_qty, price=native_price,
+        position=position[pside], exchange=exchange, order_book=order_book,
+        enabled=True, cap=cap,
+    )["estimated_loss"]
+    stored = bot._realized_close_allocation.losses[admission._order_key(close)]
+    assert stored == Fraction(executable_loss)
+    assert stored != Fraction(native_loss)
+    assert admission.permits(bot, close)
+    assert not admission.permits(bot, {**close, "price": twice})
+    assert not admission.permits(bot, {**close, "price": native_price})

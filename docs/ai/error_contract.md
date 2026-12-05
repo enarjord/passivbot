@@ -133,9 +133,10 @@ An enabled realized-loss gate reserves projected loss across symbols and sides. 
 projection supplies the loss of each remaining resting order and unresolved create. Live binding
 uses the venue-executable close: when exchange finalization changes a close price or reduce-only
 quantity, projection is repeated at that submitted price and size before the exact order key is
-recorded. A later order that differs in symbol, position side, order type, quantity, price, or
-execution type fails closed. A standalone
-post-only strategy close can bypass the allocation when the current exchange position basis and a
+recorded. The planned order keeps its price until that exchange finalization, which applies the
+rounding once. A later order that differs in symbol, position side, order type, quantity, price, or
+execution type fails closed. A standalone post-only strategy close can bypass the allocation when
+the current exchange position basis and a
 conservative fee and tick calculation prove the limit profitable. A loss-spending create rechecks
 its allocation under the connector write lock. A conflicting replacement waits for cancellation,
 account and fill confirmation, and a new plan. An already satisfied ideal and its working exchange

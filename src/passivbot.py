@@ -17745,9 +17745,9 @@ class Passivbot:
             ideal_orders, last_prices
         )
         ideal_orders_f = self._finalize_reduce_only_orders(ideal_orders_f, last_prices)
-        # Bind after reduce-only sizing. Venue price finalization below uses the
-        # same price the exchange finalize step submits, so the loss and the
-        # exact admission key match the order that can reach the wire.
+        # Bind after reduce-only sizing. The reservation uses the price exchange
+        # finalization will submit, without rewriting the order. That later step
+        # is the only rounding pass, so the loss and the admission key match it.
         from live import realized_close_admission
 
         close_allocations = realized_close_admission.allocations_for_executable_orders(
