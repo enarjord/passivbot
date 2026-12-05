@@ -187,7 +187,10 @@ class EventTypes:
     EMA_BUNDLE_COMPLETED = "ema.bundle.completed"
     EMA_FALLBACK_USED = "ema.fallback_used"
     EMA_UNAVAILABLE = "ema.unavailable"
+    EMA_RMS_READ_FAILED = "ema.rms_read_failed"
+    EMA_RMS_PROVISIONAL_GAPS_USED = "ema.rms_provisional_gaps_used"
     CANDLE_COVERAGE_CHECKED = "candle.coverage_checked"
+    CANDLE_OHLC_ENVELOPE_REPAIRED = "candle.ohlc_envelope_repaired"
     CANDLE_TAIL_PROJECTED = "candle.tail_projected"
     CANDLE_WEBSOCKET_STATUS = "candle.websocket_status"
     CACHE_LOAD_COMPLETED = "cache.load.completed"
@@ -215,6 +218,7 @@ class EventTypes:
     EXECUTION_CREATE_REJECTED = "execution.create_rejected"
     EXECUTION_CREATE_DEFERRED = "execution.create_deferred"
     EXECUTION_CREATE_SKIPPED = "execution.create_skipped"
+    ORDER_CLOSE_REPLACEMENT_TIMING = "order.close_replacement_timing"
     ENTRY_INITIAL_ELIGIBILITY = "entry.initial_eligibility"
     ORDER_CHURN_EVIDENCE = "order.churn_evidence"
     ORDER_CHURN_ADMISSION = "order.churn_admission"
@@ -241,6 +245,13 @@ class EventTypes:
     POSITION_CHANGED = "position.changed"
     BALANCE_CHANGED = "balance.changed"
     RISK_MODE_CHANGED = "risk.mode_changed"
+    REALIZED_CLOSE_RECOVERY = "risk.realized_close_recovery"
+    HELD_POSITION_UNCOVERED_CLOSE_STALLED = (
+        "health.held_position_uncovered_close_stalled"
+    )
+    BITUNIX_CREATE_RECOVERY_EXPIRED = "execution.bitunix_create_recovery_expired"
+    REALIZED_CLOSE_RESERVATION_EXPIRED = "risk.realized_close_reservation_expired"
+    ORDINARY_PLANNING_STARVED = "planning.ordinary_planning_starved"
     HSL_TRANSITION = "hsl.transition"
     HSL_STATUS = "hsl.status"
     HSL_RAW_RED_PENDING = "hsl.raw_red_pending"
@@ -248,6 +259,8 @@ class EventTypes:
     HSL_RED_FINALIZED_WITHOUT_ORDER = "hsl.red_finalized_without_order"
     HSL_COOLDOWN_STARTED = "hsl.cooldown_started"
     HSL_COOLDOWN_ENDED = "hsl.cooldown_ended"
+    CLOSE_AVAILABILITY = "strategy.close_availability"
+    RESTING_CLOSE_PRESERVED = "order.resting_close_preserved"
     TRAILING_STATUS = "trailing.status"
     UNSTUCK_STATUS = "unstuck.status"
     UNSTUCK_SELECTION = "unstuck.selection"
@@ -320,6 +333,7 @@ class ReasonCodes:
     BALANCE_CHANGED = "balance_changed"
     CANDLE_DISK_FLUSH_COMPLETED = "candle_disk_flush_completed"
     CANDLE_DISK_LOAD_COMPLETED = "candle_disk_load_completed"
+    OHLC_ENVELOPE_REPAIRED = "ohlc_envelope_repaired"
     CONNECTOR_CALL_STARTED = "connector_call_started"
     EMA_FALLBACK_USED = "ema_fallback_used"
     EXCHANGE_ACKNOWLEDGED = "exchange_acknowledged"
@@ -341,6 +355,9 @@ class ReasonCodes:
     ORDER_CHURN_ALLOWANCE_EXHAUSTED = "order_churn_allowance_exhausted"
     ORDER_CHURN_MARKET_DATA_UNAVAILABLE = "order_churn_market_data_unavailable"
     ACCOUNT_CANCEL_FIRST_BARRIER = "account_cancel_first_barrier"
+    UNRESOLVED_CREATE_ATTEMPT = "unresolved_create_attempt"
+    ORDINARY_CREATE_WAVE_STOPPED = "ordinary_create_wave_stopped"
+    EXCHANGE_MARGIN_RETRY = "exchange_margin_retry"
     CANCEL_BATCH_CAPACITY = "cancel_batch_capacity"
     BATCH_CAPACITY = "batch_capacity"
     LENGTH_MISMATCH = "length_mismatch"
@@ -360,6 +377,9 @@ class ReasonCodes:
     PRE_CREATE_PLANNING_SNAPSHOT_INVALID = "pre_create_planning_snapshot_invalid"
     QUEUE_FULL = "queue_full"
     RANKING_FEATURES_UNAVAILABLE = "ranking_features_unavailable"
+    STARTUP_REFRESH_PENDING = "startup_refresh_pending"
+    PERSISTENT_FEATURE_EXCLUSION = "persistent_feature_exclusion"
+    NO_ENTRIES_WITH_FREE_SLOTS = "no_entries_with_free_slots"
     FORAGER_ELIGIBILITY_MEMBERSHIP_CHANGED = "forager_eligibility_membership_changed"
     CONFIG_MARKET_UNSUPPORTED = "config_market_unsupported"
     CONFIG_ISOLATED_ONLY_MARKET_BLOCKED = "config_isolated_only_market_blocked"
@@ -394,11 +414,25 @@ class ReasonCodes:
     STARTUP_PHASE_READY = "startup_phase_ready"
     STAGED_REFRESH_PROGRESS = "staged_refresh_progress"
     STAGED_REFRESH_TIMING = "staged_refresh_timing"
+    WRITE_CONFIRMATION_PENDING = "write_confirmation_pending"
     STATE_CHANGE_DETECTED = "state_change_detected"
     SUBMITTED_TO_EXCHANGE = "submitted_to_exchange"
     CREATE_FAILURE_STREAK = "create_failure_streak"
     ORDER_WRITE_SIGNER_REJECTED = "order_write_signer_rejected"
     REALIZED_LOSS_GATE_BLOCKED = "realized_loss_gate_blocked"
+    REALIZED_CLOSE_ADMISSION_DEFERRED = "realized_close_admission_deferred"
+    REALIZED_CLOSE_ORDER_EVIDENCE_UNAVAILABLE = "realized_close_order_evidence_unavailable"
+    REALIZED_CLOSE_LOOKUP_UNAVAILABLE = "realized_close_lookup_unavailable"
+    REALIZED_CLOSE_LOOKUP_UNSUPPORTED = "realized_close_lookup_unsupported"
+    REALIZED_CLOSE_DUPLICATE_EXCHANGE_ORDER_ID = "realized_close_duplicate_exchange_order_id"
+    REALIZED_CLOSE_CONFLICTING_FILL_IDENTITY = "realized_close_conflicting_fill_identity"
+    REALIZED_CLOSE_AMBIGUOUS_FILL_IDENTITY = "realized_close_ambiguous_fill_identity"
+    REALIZED_CLOSE_CONFLICTING_FILL_QUANTITY = "realized_close_conflicting_fill_quantity"
+    REALIZED_CLOSE_UNKNOWN_REDUCE_ONLY = "realized_close_unknown_reduce_only"
+    REALIZED_CLOSE_MISSING_REMAINING_QTY = "realized_close_missing_remaining_qty"
+    REALIZED_CLOSE_DUPLICATE_CLIENT_ORDER_ID = "realized_close_duplicate_client_order_id"
+    REALIZED_CLOSE_CONFLICTING_RESTING_SIDE = "realized_close_conflicting_resting_side"
+    REALIZED_CLOSE_UNKNOWN_RESTING_EXECUTION_TYPE = "realized_close_unknown_resting_execution_type"
     TRAILING_STATUS = "trailing_status"
     UNSTUCK_SELECTION = "unstuck_selection"
     UNSTUCK_STATUS = "unstuck_status"
@@ -521,7 +555,10 @@ PHASE1_EVENT_TYPES = {
     EventTypes.EMA_BUNDLE_COMPLETED,
     EventTypes.EMA_FALLBACK_USED,
     EventTypes.EMA_UNAVAILABLE,
+    EventTypes.EMA_RMS_READ_FAILED,
+    EventTypes.EMA_RMS_PROVISIONAL_GAPS_USED,
     EventTypes.CANDLE_COVERAGE_CHECKED,
+    EventTypes.CANDLE_OHLC_ENVELOPE_REPAIRED,
     EventTypes.CANDLE_TAIL_PROJECTED,
     EventTypes.CANDLE_WEBSOCKET_STATUS,
     EventTypes.CACHE_LOAD_COMPLETED,
@@ -547,6 +584,7 @@ PHASE1_EVENT_TYPES = {
     EventTypes.EXECUTION_CREATE_REJECTED,
     EventTypes.EXECUTION_CREATE_DEFERRED,
     EventTypes.EXECUTION_CREATE_SKIPPED,
+    EventTypes.ORDER_CLOSE_REPLACEMENT_TIMING,
     EventTypes.ENTRY_INITIAL_ELIGIBILITY,
     EventTypes.ORDER_CHURN_EVIDENCE,
     EventTypes.ORDER_CHURN_ADMISSION,
@@ -571,12 +609,19 @@ PHASE1_EVENT_TYPES = {
     EventTypes.POSITION_CHANGED,
     EventTypes.BALANCE_CHANGED,
     EventTypes.RISK_MODE_CHANGED,
+    EventTypes.REALIZED_CLOSE_RECOVERY,
+    EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED,
+    EventTypes.BITUNIX_CREATE_RECOVERY_EXPIRED,
+    EventTypes.REALIZED_CLOSE_RESERVATION_EXPIRED,
+    EventTypes.ORDINARY_PLANNING_STARVED,
     EventTypes.HSL_TRANSITION,
     EventTypes.HSL_STATUS,
     EventTypes.HSL_RED_TRIGGERED,
     EventTypes.HSL_RED_FINALIZED_WITHOUT_ORDER,
     EventTypes.HSL_COOLDOWN_STARTED,
     EventTypes.HSL_COOLDOWN_ENDED,
+    EventTypes.CLOSE_AVAILABILITY,
+    EventTypes.RESTING_CLOSE_PRESERVED,
     EventTypes.TRAILING_STATUS,
     EventTypes.UNSTUCK_STATUS,
     EventTypes.UNSTUCK_SELECTION,
@@ -1342,7 +1387,10 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.EMA_UNAVAILABLE: EventRoute(
         console=True, text=True, throttle_interval_ms=15 * 60 * 1000
     ),
+    EventTypes.EMA_RMS_READ_FAILED: EventRoute(console=True, text=True),
+    EventTypes.EMA_RMS_PROVISIONAL_GAPS_USED: EventRoute(console=False, text=False),
     EventTypes.CANDLE_COVERAGE_CHECKED: EventRoute(console=False, text=False),
+    EventTypes.CANDLE_OHLC_ENVELOPE_REPAIRED: EventRoute(console=False, text=False),
     EventTypes.CANDLE_TAIL_PROJECTED: EventRoute(console=False, text=False),
     EventTypes.CANDLE_WEBSOCKET_STATUS: EventRoute(console=False, text=False),
     EventTypes.CACHE_LOAD_COMPLETED: EventRoute(console=False, text=False),
@@ -1373,6 +1421,7 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.EXECUTION_CREATE_REJECTED: EventRoute(console=True, text=True),
     EventTypes.EXECUTION_CREATE_DEFERRED: EventRoute(console=False, text=False),
     EventTypes.EXECUTION_CREATE_SKIPPED: EventRoute(console=True, text=True),
+    EventTypes.ORDER_CLOSE_REPLACEMENT_TIMING: EventRoute(console=False, text=False),
     EventTypes.ENTRY_INITIAL_ELIGIBILITY: EventRoute(console=False, text=False),
     EventTypes.ORDER_CHURN_EVIDENCE: EventRoute(console=False, text=False),
     EventTypes.ORDER_CHURN_ADMISSION: EventRoute(console=False, text=False),
@@ -1391,7 +1440,9 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.EXECUTION_CONFIRMATION_REQUESTED: EventRoute(console=False),
     EventTypes.EXECUTION_CONFIRMATION_SATISFIED: EventRoute(console=True, text=True),
     EventTypes.EXECUTION_CONFIRMATION_TIMEOUT: EventRoute(console=True, text=True),
-    EventTypes.FILLS_REFRESH_SUMMARY: EventRoute(console=False, text=False),
+    EventTypes.FILLS_REFRESH_SUMMARY: EventRoute(
+        console=True, text=False, throttle_interval_ms=900_000
+    ),
     EventTypes.FILL_INGESTED: EventRoute(console=True, text=True),
     EventTypes.FILLS_INGESTED_SUMMARY: EventRoute(console=True, text=True),
     EventTypes.FILL_POSITION_OPEN_BOUNDARY_RECOVERY_USED: EventRoute(
@@ -1403,6 +1454,13 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.POSITION_CHANGED: EventRoute(console=True, text=True),
     EventTypes.BALANCE_CHANGED: EventRoute(console=True, text=True),
     EventTypes.RISK_MODE_CHANGED: EventRoute(console=True, text=True),
+    EventTypes.REALIZED_CLOSE_RECOVERY: EventRoute(console=True, text=True),
+    EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED: EventRoute(
+        console=True, text=True
+    ),
+    EventTypes.BITUNIX_CREATE_RECOVERY_EXPIRED: EventRoute(console=True, text=True),
+    EventTypes.REALIZED_CLOSE_RESERVATION_EXPIRED: EventRoute(console=True, text=True),
+    EventTypes.ORDINARY_PLANNING_STARVED: EventRoute(console=True, text=True),
     EventTypes.HSL_TRANSITION: EventRoute(console=True, text=True),
     EventTypes.HSL_STATUS: EventRoute(console=True, text=True),
     EventTypes.HSL_RAW_RED_PENDING: EventRoute(console=False, text=False),
@@ -1410,6 +1468,8 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.HSL_RED_FINALIZED_WITHOUT_ORDER: EventRoute(console=False, text=False),
     EventTypes.HSL_COOLDOWN_STARTED: EventRoute(console=False, text=False),
     EventTypes.HSL_COOLDOWN_ENDED: EventRoute(console=False, text=False),
+    EventTypes.CLOSE_AVAILABILITY: EventRoute(console=True, text=True),
+    EventTypes.RESTING_CLOSE_PRESERVED: EventRoute(console=True, text=True),
     EventTypes.TRAILING_STATUS: EventRoute(console=True, text=True),
     EventTypes.UNSTUCK_STATUS: EventRoute(console=True, text=True),
     EventTypes.UNSTUCK_SELECTION: EventRoute(console=True, text=True),
@@ -1533,7 +1593,9 @@ _CONSOLE_EVENT_TAGS = {
     EventTypes.RESOURCE_MEMORY_SNAPSHOT: "memory",
     EventTypes.EMA_FALLBACK_USED: "ema",
     EventTypes.EMA_UNAVAILABLE: "ema",
+    EventTypes.EMA_RMS_READ_FAILED: "ema",
     EventTypes.RISK_MODE_CHANGED: "risk",
+    EventTypes.REALIZED_CLOSE_RECOVERY: "risk",
     EventTypes.HSL_TRANSITION: "risk",
     EventTypes.HSL_STATUS: "risk",
     EventTypes.TRAILING_STATUS: "trailing",
@@ -1627,11 +1689,23 @@ def _console_order_wave_summary(event: LiveEvent) -> list[str]:
         value = _data_int(data, key)
         if value:
             parts.append(f"{key}={value}")
+    counts = data.get("filter_counts")
+    if isinstance(counts, Mapping):
+        for reason, label in (
+            (ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED, "rcad"),
+            (ReasonCodes.BATCH_CAPACITY, "batch_cap"),
+            (ReasonCodes.ACCOUNT_CANCEL_FIRST_BARRIER, "cancel_first"),
+            (ReasonCodes.STATE_CHANGE_DETECTED, "state_chg"),
+            (ReasonCodes.WRITE_CONFIRMATION_PENDING, "write_confirm"),
+        ):
+            count = _data_int(counts, reason)
+            if count:
+                parts.append(f"{label}={count}")
     elapsed = _data_int(data, "elapsed_ms")
     if elapsed is not None:
         parts.append(f"elapsed={elapsed}ms")
-    symbols = _compact_csv(data.get("symbols"), limit=4)
-    if symbols:
+    symbols = _compact_csv(data.get("symbols"), limit=2)
+    if symbols and len(" ".join(parts)) + len(symbols) <= 220:
         parts.append(f"symbols={symbols}")
     return parts
 
@@ -1672,6 +1746,9 @@ def _console_order_summary(event: LiveEvent) -> list[str]:
     error_type = _data_str(data, "error_type")
     if error_type:
         parts.append(f"error_type={error_type}")
+    retry_delay = _data_float(data, "retry_delay_seconds")
+    if retry_delay is not None:
+        parts.append(f"retry_delay={retry_delay}s")
     for key in ("error_status", "error_code", "error_label", "error_reason"):
         value = _data_str(data, key)
         if value:
@@ -1692,6 +1769,13 @@ def _console_create_filter_summary(event: LiveEvent) -> list[str]:
     symbols = _compact_csv(data.get("symbols"), limit=4)
     if symbols:
         parts.append(f"symbols={symbols}")
+    if event.reason_code == ReasonCodes.EXCHANGE_MARGIN_RETRY:
+        position_side = _data_str(data, "position_side")
+        if position_side:
+            parts.append(f"pside={position_side}")
+        retry_remaining = _data_number(data, "retry_remaining_seconds")
+        if retry_remaining is not None:
+            parts.append(f"retry_remaining={retry_remaining:.3g}s")
     raw_balance = _data_number(data, "raw_balance")
     quote = _data_str(data, "quote")
     if raw_balance is not None:
@@ -1827,9 +1911,9 @@ def _console_min_effective_cost_summary(event: LiveEvent) -> list[str]:
     effective_limit = _data_number(data, "effective_limit")
     if effective_limit is not None:
         parts.append(f"effective_limit={effective_limit * 100.0:.4f}%")
-    entry_qty_pct = _data_number(data, "entry_initial_qty_pct")
-    if entry_qty_pct is not None:
-        parts.append(f"initial_qty={entry_qty_pct * 100.0:.4f}%")
+    entry_qty_fraction = _data_number(data, "entry_initial_qty_fraction")
+    if entry_qty_fraction is not None:
+        parts.append(f"initial_qty={entry_qty_fraction * 100.0:.4f}%")
     return parts
 
 
@@ -1854,7 +1938,10 @@ def _console_realized_loss_gate_summary(event: LiveEvent) -> list[str]:
     balance_floor = _data_float(data, "balance_floor")
     if balance_floor:
         parts.append(f"floor={balance_floor}")
-    max_loss = _data_number(data, "max_realized_loss_pct")
+    enabled = data.get("loss_gate_enabled")
+    if type(enabled) is bool:
+        parts.append(f"enabled={str(enabled).lower()}")
+    max_loss = _data_number(data, "loss_gate_max_drawdown_fraction")
     if max_loss is not None:
         parts.append(f"max_loss={max_loss * 100.0:.4f}%")
     return parts
@@ -2018,6 +2105,17 @@ def _format_position_console_percentage(value: float | None) -> str:
     return f"{percentage:.4f}%"
 
 
+def format_entry_distance_percent(value: float | None) -> str:
+    if not isinstance(value, (int, float)):
+        return "-"
+    percentage = value * 100.0
+    if not math.isfinite(percentage):
+        return "-"
+    if percentage == 0.0:
+        return "0.00%"
+    return f"{percentage:+.2f}%"
+
+
 def _format_console_label(value: object) -> str:
     text = _ANSI_ESCAPE_RE.sub("", str(value or ""))
     text = _CONTROL_CHARACTER_RE.sub(" ", text)
@@ -2063,6 +2161,11 @@ def _format_console_position_changed(event: LiveEvent) -> str:
             "uPnL=" f"{_format_console_number(_data_number(data, 'upnl'))}",
         )
     )
+    entry_distance = format_entry_distance_percent(
+        _data_number(data, "signed_entry_distance_fraction")
+    )
+    if entry_distance != "-":
+        metrics += f" entry_dist={entry_distance}"
     return (
         f"[pos] {action:>7} {coin:<10} {pside:<5} {old_leg:<22} "
         f"-> {new_leg:<22} | {metrics}"
@@ -2110,7 +2213,7 @@ def _format_console_balance_changed(event: LiveEvent) -> str:
 def format_memory_snapshot_console(data: Mapping[str, Any]) -> str:
     """Project a bounded memory snapshot without retaining diagnostic samples."""
     rss_bytes = _data_int(data, "rss_bytes")
-    delta_pct = _data_number(data, "rss_delta_pct")
+    delta_pct = _data_number(data, "rss_delta_percent")
     cache = data.get("cache") if isinstance(data.get("cache"), Mapping) else {}
     timeframe_cache = (
         data.get("timeframe_cache")
@@ -2202,7 +2305,7 @@ def _console_hsl_transition_summary(event: LiveEvent) -> list[str]:
     for label, key in (
         ("dist_to_red", "dist_to_red"),
         ("drawdown_score", "drawdown_score"),
-        ("red_threshold", "red_threshold"),
+        ("drawdown_threshold_fraction", "drawdown_threshold_fraction"),
     ):
         value = _format_console_ratio(_data_float(data, key))
         if value is not None:
@@ -2254,6 +2357,17 @@ def _console_forager_selection_summary(event: LiveEvent) -> list[str]:
     hysteresis_events = _data_int(data, "hysteresis_event_count")
     if hysteresis_events:
         parts.append(f"hysteresis_events={hysteresis_events}")
+    if event.reason_code == ReasonCodes.NO_ENTRIES_WITH_FREE_SLOTS:
+        stall_ms = _data_int(data, "entry_stall_ms")
+        if stall_ms is not None:
+            parts.append(f"no_entry_for={stall_ms / 60_000:.1f}m")
+    persistent = data.get("persistent_exclusions")
+    if isinstance(persistent, list) and persistent:
+        sample = ",".join(
+            ":".join(str(row.get(key, "-"))[:32] for key in ("symbol", "feature", "reason"))
+            for row in persistent[:3] if isinstance(row, Mapping)
+        )
+        parts.append(f"excluded={sample}")
     source = _data_str(data, "source")
     if source:
         parts.append(f"source={source}")
@@ -2354,20 +2468,6 @@ def _console_health_summary(event: LiveEvent) -> list[str]:
     return parts
 
 
-def _format_console_duration_ms(duration_ms: int) -> str:
-    total_seconds = max(0, duration_ms // 1000)
-    days, remainder = divmod(total_seconds, 86_400)
-    hours, remainder = divmod(remainder, 3_600)
-    minutes, seconds = divmod(remainder, 60)
-    if days:
-        return f"{days}d{hours}h{minutes}m"
-    if hours:
-        return f"{hours}h{minutes}m{seconds}s"
-    if minutes:
-        return f"{minutes}m{seconds}s"
-    return f"{seconds}s"
-
-
 def split_health_console(message: str, prefix: str = "[health]") -> list[str]:
     parts, line = [], prefix
     for word in message.removeprefix(prefix + ' ').split():
@@ -2382,69 +2482,69 @@ def split_health_console(message: str, prefix: str = "[health]") -> list[str]:
 
 def format_periodic_health_summary(data: Mapping[str, Any]) -> str:
     """Render the bounded operator projection for a periodic health summary."""
-    uptime_ms = _data_int(data, "uptime_ms")
-    loop_ms = _data_int(data, "last_loop_duration_ms")
+    progress = data.get("ordinary_progress")
+    progress = progress if isinstance(progress, Mapping) else {}
+    accepted_age = _data_number(progress, "last_accepted_age_ms")
+    ack_age = _data_number(data, "last_order_ack_age_ms")
     long_count = _data_int(data, "positions_long")
     short_count = _data_int(data, "positions_short")
     parts = [
-        f"up={_format_console_duration_ms(uptime_ms or 0)}",
-        (
-            f"last_loop={loop_ms / 1000.0:.1f}s"
-            if loop_ms and loop_ms > 0
-            else "last_loop=n/a"
-        ),
+        f"last_accepted_plan={accepted_age / 1000.:.1f}s" if accepted_age is not None else "last_accepted_plan=?",
+        f"last_order_ack={ack_age / 1000.:.1f}s" if ack_age is not None else "last_order_ack=?",
         f"pos={long_count or 0}L/{short_count or 0}S",
     ]
-
-    label = _data_str(data, "bot_label")
-    if label:
-        parts.insert(0, "bot=" + re.sub(r"[^a-zA-Z0-9_.-]", "_", label)[:32])
-    open_count = _data_int(data, "open_order_count")
-    parts.append(
-        f"open_orders={open_count}" if open_count is not None else "open_orders=?"
-    )
-    if data.get("console_readiness") == "unavailable":
-        parts.append("readiness=unavailable")
+    for key, label in (("open_order_count", "orders"), ("ws_reconnects", "ws_reconn"), ("rate_limits", "rl")):
+        value = _data_int(data, key)
+        if value or (value == 0 and label == "orders"):
+            parts.append(f"{label}={value}")
+    for key, label, minimum in (
+        ("last_loop_duration_ms", "loop", 0), ("account_age_ms", "acct_age", 0),
+        ("health_summary_lag_ms", "summary_late", 1000), ("event_queue_wait_ms_max", "ev_stall", 1000),
+    ):
+        value = _data_int(data, key)
+        if value is not None and value >= minimum:
+            parts.append(f"{label}={value / 1000:.1f}s")
+        elif key == "account_age_ms" and key in data and value is None:
+            parts.append("acct_age=?")
+    if data.get("ordinary_plan_status") == "stale":
+        parts.append("plan=stale")
+    if "equity" in data and data["equity"] is None:
+        parts.append("equity=unavail")
     coverage = data.get("close_coverage")
     if isinstance(coverage, Mapping):
         parts.append(
-            "close="
-            + "/".join(
+            "close=" + "/".join(
                 f"{key}:{_data_int(coverage, key) or 0}"
                 for key in ("resting", "waiting", "blocked", "unknown")
             )
         )
-    age = _data_number(data, "account_age_ms")
-    parts.append(
-        f"account_age={age / 1000.:.1f}s" if age is not None else "account_age=?"
-    )
+    if progress.get("stalled") is True:
+        stalled_for = _data_number(progress, "without_acceptance_ms")
+        parts.append(
+            "ordinary_progress=stalled"
+            + (f"/{stalled_for / 1000.:.1f}s" if stalled_for is not None else "")
+        )
+    if data.get("console_readiness") == "unavailable":
+        parts.append("readiness=unavailable")
     pending = data.get("account_pending")
     if isinstance(pending, list) and pending:
         parts.append("account_pending=" + ",".join(str(x) for x in pending[:3]))
-    fills_ages = data.get("account_surface_ages_ms", {})
-    if isinstance(fills_ages, Mapping):
-        age = _data_number(fills_ages, "fills")
-        if age is not None:
-            parts.append(f"fills_age={age / 1000.:.1f}s")
     if data.get("fills_pending") is True:
         parts.append("fills_pending=yes")
-    pending_age = _data_number(data, "ordinary_pending_age_ms")
-    if pending_age is not None:
-        parts.append(f"ordinary_pending={pending_age / 1000.:.1f}s")
-    ordinary_progress = data.get("ordinary_progress")
-    if isinstance(ordinary_progress, Mapping):
-        age = _data_number(ordinary_progress, "last_accepted_age_ms")
-        parts.append(
-            f"ordinary_accepted_age={age / 1000.:.1f}s"
-            if age is not None
-            else "ordinary_accepted_age=?"
-        )
-        if ordinary_progress.get("stalled") is True:
-            stalled_for = _data_number(ordinary_progress, "without_acceptance_ms")
-            parts.append(
-                "ordinary_progress=stalled"
-                + (f"/{stalled_for / 1000.:.1f}s" if stalled_for is not None else "")
+    restricted = _data_int(data, "ordinary_restricted_held_count")
+    if restricted:
+        parts.append(f"ordinary_held_restricted={restricted}")
+        samples = data.get("ordinary_restricted_sample")
+        if isinstance(samples, list) and samples and isinstance(samples[0], Mapping):
+            row = samples[0]
+            label = ":".join(
+                re.sub(r"[^a-zA-Z0-9_./:-]", "_", str(row.get(key, "?")))[:32]
+                for key in ("symbol", "pside", "effective_mode")
             )
+            parts.append("ordinary_scope=" + label)
+            reason = row.get("hsl_unavailable_reason")
+            if reason:
+                parts.append("ordinary_hsl_cause=" + re.sub(r"[^a-z_]", "_", str(reason))[:64])
     waits = _data_int(data, "trailing_wait_count")
     if waits:
         age = _data_number(data, "trailing_wait_max_ms")
@@ -2457,29 +2557,13 @@ def format_periodic_health_summary(data: Mapping[str, Any]) -> str:
         row = samples[0]
         parts.append("wait_scope=" + re.sub(r"[^a-zA-Z0-9_./:-]", "_", str(row.get("symbol", "?")))[:32]
                      + ":" + re.sub(r"[^a-zA-Z0-9_]", "_", str(row.get("phase", "?")))[:24])
-    for field, label in (("last_cycle_completed_age_ms", "last_cycle"), ("last_write_age_ms", "last_write")):
-        age = _data_number(data, field)
-        parts.append(f"{label}={age / 1000.:.1f}s" if age is not None else f"{label}=?")
-    cpu = _data_number(data, "cpu_percent")
-    if cpu is not None:
-        parts.append(f"cpu={cpu:.0f}%")
-
     errors = _data_int(data, "errors_last_hour")
-    error_budget_max = _data_int(data, "error_budget_max")
-    parts.append(f"errors_1h={errors or 0}/{error_budget_max or 10}")
-
-    ws = _data_int(data, "ws_reconnects")
-    if ws:
-        parts.append(f"ws_reconnects_total={ws}")
-    rate_limits = _data_int(data, "rate_limits")
-    if rate_limits:
-        parts.append(f"rate_limits_total={rate_limits}")
-    rss_bytes = _data_int(data, "rss_bytes")
-    if rss_bytes is not None:
-        parts.append(f"rss={rss_bytes / 1024.0 / 1024.0:.1f}MiB")
-    summary_lag_ms = _data_int(data, "health_summary_lag_ms")
-    if summary_lag_ms:
-        parts.append(f"summary_late={summary_lag_ms / 1000.0:.1f}s")
+    if errors:
+        error_budget_max = _data_int(data, "error_budget_max")
+        parts.append(f"execution_errors_1h={errors}/{error_budget_max or 10}")
+    async_errors = _data_int(data, "async_errors_total")
+    if async_errors:
+        parts.append(f"async_errors_total={async_errors}")
 
     slow_phases = data.get("slow_phases")
     if isinstance(slow_phases, list):
@@ -2494,14 +2578,6 @@ def format_periodic_health_summary(data: Mapping[str, Any]) -> str:
         if shown:
             parts.append("slow=" + ",".join(shown))
 
-    queue_depth = _data_int(data, "event_queue_depth")
-    if queue_depth:
-        queue_max = _data_int(data, "event_queue_maxsize")
-        parts.append(
-            f"event_q={queue_depth}/{queue_max}"
-            if queue_max
-            else f"event_q={queue_depth}"
-        )
     dropped = _data_int(data, "event_dropped_total")
     if dropped:
         parts.append(f"event_drop={dropped}")
@@ -2542,7 +2618,7 @@ def _console_hsl_status_summary(event: LiveEvent) -> list[str]:
     for label, key in (
         ("dist_to_red", "dist_to_red"),
         ("drawdown_score", "drawdown_score"),
-        ("red_threshold", "red_threshold"),
+        ("drawdown_threshold_fraction", "drawdown_threshold_fraction"),
     ):
         value = _format_console_ratio(_data_float(data, key))
         if value is not None:
@@ -2646,23 +2722,23 @@ def _format_console_trailing_status(event: LiveEvent) -> str | None:
     if gate_states:
         parts.append(f"gates={'/'.join(gate_states)}")
 
-    threshold_pct = _data_number(data, "threshold_pct")
+    threshold_fraction = _data_number(data, "threshold_fraction")
     threshold_price = _data_number(data, "threshold_price")
-    if threshold_pct is not None and threshold_price:
-        parts.append(f"threshold={threshold_pct * 100.0:.4f}%@{threshold_price:g}")
-    elif threshold_pct is not None:
-        parts.append(f"threshold={threshold_pct * 100.0:.4f}%")
+    if threshold_fraction is not None and threshold_price:
+        parts.append(f"threshold={threshold_fraction * 100.0:.4f}%@{threshold_price:g}")
+    elif threshold_fraction is not None:
+        parts.append(f"threshold={threshold_fraction * 100.0:.4f}%")
     elif threshold_price:
         parts.append(f"threshold={threshold_price:g}")
 
-    retracement_pct = _data_number(data, "retracement_pct")
+    retracement_fraction = _data_number(data, "retracement_fraction")
     retracement_price = _data_number(data, "retracement_price")
-    if retracement_pct is not None and retracement_price:
+    if retracement_fraction is not None and retracement_price:
         parts.append(
-            f"retracement={retracement_pct * 100.0:.4f}%@{retracement_price:g}"
+            f"retracement={retracement_fraction * 100.0:.4f}%@{retracement_price:g}"
         )
-    elif retracement_pct is not None:
-        parts.append(f"retracement={retracement_pct * 100.0:.4f}%")
+    elif retracement_fraction is not None:
+        parts.append(f"retracement={retracement_fraction * 100.0:.4f}%")
     elif retracement_price:
         parts.append(f"retracement={retracement_price:g}")
 
@@ -2695,10 +2771,10 @@ def _console_unstuck_status_summary(event: LiveEvent) -> list[str]:
             target_price = _data_number(info, "next_target_price")
             if target_price:
                 bit += f" target={target_price:g}"
-            target_dist = _data_number(info, "next_target_distance_ratio")
+            target_dist = _data_number(info, "next_target_price_offset_fraction")
             if target_dist is not None:
                 bit += f" target_dist={target_dist * 100.0:.4f}%"
-            trigger_dist = _data_number(info, "next_unstuck_trigger_distance_ratio")
+            trigger_dist = _data_number(info, "next_unstuck_trigger_price_offset_fraction")
             if trigger_dist is not None:
                 bit += f" ema_gate_dist={trigger_dist * 100.0:.4f}%"
             side_parts.append(bit)
@@ -2721,9 +2797,11 @@ def _console_unstuck_selection_summary(event: LiveEvent) -> list[str]:
     current_price = _data_number(data, "current_price")
     if current_price:
         parts.append(f"current={current_price:g}")
-    diff_pct = _data_number(data, "price_diff_pct")
-    if diff_pct is not None:
-        parts.append(f"pos_pnl_dist={diff_pct:.4f}%")
+    entry_distance = format_entry_distance_percent(
+        _data_number(data, "signed_entry_distance_fraction")
+    )
+    if entry_distance != "-":
+        parts.append(f"entry_dist={entry_distance}")
     allowance = _data_number(data, "allowance")
     if allowance is not None:
         parts.append(f"allowance={allowance:g}")
@@ -2759,6 +2837,8 @@ def _console_data_summary(event: LiveEvent) -> list[str]:
         ]
     if event.event_type == EventTypes.BOT_STARTUP_TIMING:
         return _console_startup_timing_summary(event)
+    if event.event_type == EventTypes.FILLS_REFRESH_SUMMARY:
+        return [f"elapsed={(_data_int(event.data, 'elapsed_ms') or 0) / 1000:.1f}s"]
     if event.event_type == EventTypes.ORDER_WAVE_COMPLETED:
         return _console_order_wave_summary(event)
     if event.event_type == EventTypes.OPEN_ORDERS_SNAPSHOT_DELTA:
@@ -2823,6 +2903,8 @@ def _operator_sink_event_visible(event: LiveEvent) -> bool:
     data = event.data if isinstance(event.data, Mapping) else {}
     if data.get("operator_visible") is False:
         return False
+    if event.event_type == EventTypes.FILLS_REFRESH_SUMMARY:
+        return (_data_int(data, "elapsed_ms") or 0) >= 10_000
     if event.event_type == EventTypes.STATE_REFRESH_TIMING:
         return (
             data.get("summary") is True or _state_refresh_timing_wall_ms(data) >= 10_000
@@ -2830,7 +2912,7 @@ def _operator_sink_event_visible(event: LiveEvent) -> bool:
     if event.event_type == EventTypes.FILL_INGESTED:
         return True
     if event.event_type == EventTypes.FORAGER_SELECTION:
-        return str(data.get("source") or "") != "rust_orchestrator"
+        return event.level == "warning" or data.get("source") != "rust_orchestrator"
     if event.event_type == EventTypes.HSL_STATUS:
         return _hsl_status_operator_visible(event)
     if event.event_type == EventTypes.EMA_FALLBACK_USED:
@@ -3188,6 +3270,16 @@ def _ema_unavailable_console_ema_type(group: Mapping[str, Any]) -> str | None:
     return None
 
 
+def format_rms_read_failed_console(data: Mapping[str, Any]) -> str:
+    symbol = _bounded_ema_console_text(str(data.get("sample") or "unknown"), limit=32)
+    error = _bounded_ema_console_text(str(data.get("error_type") or "Exception"), limit=32)
+    failures = _data_int(data, "failures") or 1
+    return (
+        f"[ema] RMS directionality unavailable | sample={symbol} "
+        f"error_type={error} failures={failures}"
+    )
+
+
 def format_ema_unavailable_console(data: Mapping[str, Any]) -> str:
     """Project required EMA unavailability without reducing structured diagnostics."""
     candidate_unavailable = data.get("candidate_unavailable")
@@ -3380,9 +3472,7 @@ def _hsl_input_console(data: Mapping) -> tuple[Mapping | None, str | None]:
     return row, _hsl_candle_source_console(data)
 
 
-def _format_hsl_console(event: LiveEvent) -> str:
-    data = event.data
-
+def format_hsl_status_console(data: Mapping) -> str:
     # Explicit input quality rather than an ambiguous generic "degraded" label.
     # Cycle correlation and individual estimation reasons remain in the event.
     def token(value: Any, limit: int) -> str:
@@ -3395,28 +3485,26 @@ def _format_hsl_console(event: LiveEvent) -> str:
         value = _data_int(counts, key)
         return "?" if value is None or value < 0 else str(min(value, 999_999))
 
-    if _hsl_observation_only_expired(data, level=event.level, status=event.status):
-        return " ".join(
-            (
-                "[risk] HSL stale",
-                "mode=" + token(data.get("signal_mode"), 8),
-                "stale_reason=input_expired",
-                f"last_green={count('green')}",
-                f"last_inactive={count('inactive')}",
-                f"estimated={count('estimated')}",
-            )
-        )
-
     parts = [
         "[risk] HSL",
-        token(data.get("observation_status"), 22),
-        "mode=" + token(data.get("signal_mode"), 8),
-        *(
-            f"{key}={count(key)}"
-            for key in ("green", "red", "inactive", "unavailable", "estimated")
-        ),
+        "observation=" + token(data.get("observation_status"), 22),
+        "mode=" + token(data.get("signal_mode"), 13),
+        *(f"{key}={count(key)}" for key in ("green", "red", "inactive")),
+        f"unavailable_scopes={count('unavailable')}",
+        f"estimated={count('estimated')}",
     ]
     row, input_cause = _hsl_input_console(data)
+    if not input_cause and count("unavailable") == "0" and hsl_observation_can_be_superseded(data):
+        # Keep a real freshness loss visible in one compact record. Earlier
+        # scope details remain in the structured observation.
+        return " ".join((
+            "[risk] HSL observation=stale",
+            "mode=" + token(data.get("signal_mode"), 13),
+            "stale_reason=" + token(data["stale_reasons"][0], 26),
+            f"last_green={count('green')}",
+            f"last_inactive={count('inactive')}",
+            f"estimated={count('estimated')}",
+        ))
     if input_cause:
         parts.append(input_cause)
 
@@ -3429,7 +3517,12 @@ def _format_hsl_console(event: LiveEvent) -> str:
         optional("account=" + ",".join(token(value, 12) for value in missing[:3]))
     stale_reasons = data.get("stale_reasons")
     if isinstance(stale_reasons, list) and stale_reasons:
-        optional("stale_reason=" + token(stale_reasons[0], 64))
+        cause = (
+            "account_generation_changed"
+            if "account_generation_changed" in stale_reasons
+            else stale_reasons[0]
+        )
+        optional("stale_reason=" + token(cause, 64))
     if row is not None:
         optional(
             "scope=" + token(row.get("symbol"), 24) + "/" + token(row.get("pside"), 5)
@@ -3441,13 +3534,62 @@ def _format_hsl_console(event: LiveEvent) -> str:
 
 
 def format_console_event(event: LiveEvent) -> str:
+    if event.event_type == EventTypes.ORDINARY_PLANNING_STARVED:
+        return (
+            f"[risk] ordinary planning starved | deferrals={event.data['deferral_count']} "
+            f"elapsed={event.data['stalled_seconds']:.1f}s reason={event.reason_code}"
+        )
+    if event.event_type in {
+        EventTypes.REALIZED_CLOSE_RESERVATION_EXPIRED,
+        EventTypes.BITUNIX_CREATE_RECOVERY_EXPIRED,
+    }:
+        hold = (
+            "Bitunix create hold"
+            if event.event_type == EventTypes.BITUNIX_CREATE_RECOVERY_EXPIRED
+            else "realized-close reservation"
+        )
+        return (
+            f"[risk] {event.symbol} {event.pside} {hold} expired | "
+            f"clean_refreshes={event.data['clean_refreshes']} age={event.data['age_seconds']:.1f}s"
+        )
+    if event.event_type == EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED:
+        return (
+            f"[risk] {event.symbol} {event.pside} held position close stalled | "
+            f"elapsed={event.data['stalled_seconds']:.1f}s reason={event.data['blocking_reason']} "
+            f"resting_close_qty={event.data['resting_close_qty']} "
+            f"close_available={event.data['close_available']}"
+        )
+    if event.event_type == EventTypes.CLOSE_AVAILABILITY:
+        prefix = f"[risk] {event.symbol} {event.pside}"
+        if event.data.get("degraded_threshold_only"):
+            return f"{prefix} trailing unavailable; using passive threshold-only close"
+        if event.data.get("status") == "close_unavailable":
+            suffix = "; suppressing entries" if event.data.get("entries_suppressed") else ""
+            return f"{prefix} close inputs unavailable{suffix}"
+        return f"{prefix} degraded close handling ended"
+    if event.event_type == EventTypes.RESTING_CLOSE_PRESERVED:
+        return (
+            f"[order] {event.symbol} {event.pside} close unavailable; preserving "
+            f"{event.data.get('order_count')} resting closes totaling "
+            f"{event.data.get('remaining_qty')} of position {event.data.get('position_qty')}"
+        )
+    if event.event_type == EventTypes.UNSTUCK_STATUS:
+        sides = event.data.get("sides", {})
+        if isinstance(sides, Mapping) and any(
+            isinstance(v, Mapping) and v.get("native") is True for v in sides.values()
+        ):
+            from live.unstuck_diagnostics import format_sides
+
+            return "\n".join(format_sides(sides))
     if event.event_type == EventTypes.HSL_STATUS and event.data.get("engine") == "hsl":
-        return _format_hsl_console(event)
+        return format_hsl_status_console(event.data)
     if (
         event.event_type == EventTypes.HEALTH_SUMMARY
         and event.reason_code == ReasonCodes.PERIODIC_HEALTH_SUMMARY
     ):
         return format_periodic_health_summary(event.data)
+    if event.event_type == EventTypes.BOT_READY:
+        return "[boot] startup checks complete"
     if event.event_type == EventTypes.FILL_INGESTED:
         return _format_console_fill_ingested(event)
     if event.event_type == EventTypes.FILLS_INGESTED_SUMMARY:
@@ -3469,6 +3611,8 @@ def format_console_event(event: LiveEvent) -> str:
         )
     if event.event_type == EventTypes.EMA_FALLBACK_USED:
         return format_ema_fallback_console(event.data)
+    if event.event_type == EventTypes.EMA_RMS_READ_FAILED:
+        return format_rms_read_failed_console(event.data)
     if event.event_type == EventTypes.EMA_UNAVAILABLE:
         return format_ema_unavailable_console(event.data)
     if event.event_type == EventTypes.FORAGER_ELIGIBILITY_CHANGED:
@@ -3486,9 +3630,18 @@ def format_console_event(event: LiveEvent) -> str:
         if trailing_status is not None:
             return trailing_status
     base = f"[{_console_tag(event)}]"
-    if event.status:
-        base += f" {event.status}"
-    if event.cycle_id and event.event_type != EventTypes.ORDER_WAVE_COMPLETED:
+    status = event.status
+    order_wave = event.event_type == EventTypes.ORDER_WAVE_COMPLETED
+    if order_wave and status in {"deferred", "skipped"} and any(
+        (_data_int(event.data, field) or 0) > 0
+        for field in ("cancel_posted", "create_posted")
+    ):
+        status = "partially executed"
+    if status:
+        base += f" {status}"
+    if order_wave and event.reason_code:
+        base += f" reason={event.reason_code}"
+    if event.cycle_id and not order_wave:
         base += f" cycle={event.cycle_id}"
     for part in _console_data_summary(event):
         base += f" {part}"
@@ -3496,11 +3649,31 @@ def format_console_event(event: LiveEvent) -> str:
         base += f" symbol={event.symbol}"
     if event.pside:
         base += f" pside={event.pside}"
-    if event.reason_code:
+    if event.reason_code and not order_wave:
         base += f" reason={event.reason_code}"
     if event.message:
         base += f" {event.message}"
     return base
+
+
+def hsl_observation_can_be_superseded(data: Mapping) -> bool:
+    """Recognize expiry without a concurrent account, candle, or scope warning."""
+    counts = data.get("counts")
+    sources = data.get("candle_sources")
+    return (
+        data.get("observation_status") == "stale"
+        and data.get("stale_reasons") == ["input_expired"]
+        and data.get("account_unavailable") == []
+        and data.get("unavailable_scope") is None
+        and isinstance(counts, Mapping)
+        and type(counts.get("red")) is int
+        and counts["red"] == 0
+        and type(counts.get("unavailable")) is int
+        and counts["unavailable"] == 0
+        and isinstance(sources, Mapping)
+        and type(sources.get("failure_count")) is int
+        and sources["failure_count"] == 0
+    )
 
 
 def _hsl_console_state(event: LiveEvent) -> tuple | None:
@@ -3524,33 +3697,13 @@ def _hsl_console_state(event: LiveEvent) -> tuple | None:
         )
     ):
         return None
-    return (token, observation, tuple(sorted(missing)), event.level, event.status)
-
-
-def _hsl_observation_only_expired(
-    data: Mapping[str, Any],
-    *,
-    level: str,
-    status: str,
-) -> bool:
-    """Recognize an expired diagnostic with no observed input or scope outage."""
-    counts = data.get("counts")
-    sources = data.get("candle_sources")
     return (
-        level == "warning"
-        and status == "degraded"
-        and data.get("observation_status") == "stale"
-        and data.get("stale_reasons") == ["input_expired"]
-        and data.get("account_unavailable") == []
-        and data.get("unavailable_scope") is None
-        and isinstance(counts, Mapping)
-        and type(counts.get("red")) is int
-        and counts["red"] == 0
-        and type(counts.get("unavailable")) is int
-        and counts["unavailable"] == 0
-        and isinstance(sources, Mapping)
-        and type(sources.get("failure_count")) is int
-        and sources["failure_count"] == 0
+        token,
+        observation,
+        tuple(sorted(missing)),
+        event.level,
+        event.status,
+        hsl_observation_can_be_superseded(data),
     )
 
 
@@ -3567,12 +3720,14 @@ class ConsoleSummarySink:
 
     def write(self, event: LiveEvent) -> str | None:
         key = (event.exchange, event.user, event.bot_id, event.event_type)
-        expiry_key = (*key, "hsl_observation_expiry")
         state = _hsl_console_state(event)
-        expiry_only = state is not None and _hsl_observation_only_expired(
-            event.data, level=event.level, status=event.status
-        )
-        if expiry_only and event.data.get("console_replaced_observation") is True:
+        if (
+            state is not None
+            and event.level == "warning"
+            and event.status == "degraded"
+            and event.data.get("console_replaced_observation") is True
+            and hsl_observation_can_be_superseded(event.data)
+        ):
             count, age = self._replaced_hsl.get(key, (0, 0))
             self._replaced_hsl[key] = (
                 min(count + 1, 999999),
@@ -3584,23 +3739,19 @@ class ConsoleSummarySink:
             self.logger.log(logging.DEBUG, format_console_event(event))
             return None
         message = format_console_event(event)
-        if state is not None and not expiry_only and key in self._replaced_hsl:
+        if state is not None and key in self._replaced_hsl:
             count, age = self._replaced_hsl[key]
             message += f" replaced_samples={count} max_sample_age={age / 1000.:.1f}s"
 
         def emit(text):
             if state is not None:
                 main, separator, detail = text.partition(' replaced_samples=')
-                # Equivalent GREEN replacement churn remains durable detail.
+                # Equivalent historical replacement churn remains durable detail.
                 # Do not spend another INFO record on unchanged observation ages.
                 for line in split_health_console(main, '[risk]'):
                     self.logger.log(_logging_level(event.level), line)
                 if separator:
                     self.logger.log(logging.DEBUG, '[risk] prior observations replaced; count=' + detail)
-                if not expiry_only and event.level in {"warning", "error", "critical"}:
-                    # Preserve the next visible transition out of a substantive
-                    # warning even when the plain expiry itself repeats.
-                    self.admission.forget(expiry_key)
             else:
                 if len(text) > 170 and event.level not in ('debug', 'trace'):
                     prefix = text.split(' ', 1)[0]
@@ -3608,21 +3759,8 @@ class ConsoleSummarySink:
                         self.logger.log(_logging_level(event.level), line)
                 else:
                     self.logger.log(_logging_level(event.level), text)
-        if expiry_only:
-            def emit_expiry(text: str) -> None:
-                emit(text)
-                # An operator who saw this expiry still needs the next current
-                # observation. Suppressed expiry repeats leave that state alone.
-                self.admission.forget(key)
-
-            return self.admission.write(
-                expiry_key,
-                state,
-                message,
-                emit_expiry,
-                reminder_seconds=300.0,
-            )
         if state is not None:
+            key = (event.exchange, event.user, event.bot_id, event.event_type)
             written = self.admission.write(
                 key,
                 state,
@@ -3630,14 +3768,21 @@ class ConsoleSummarySink:
                 emit,
                 reminder_seconds=(
                     300.0
-                    if event.status == "degraded" or key in self._replaced_hsl
+                    if event.status == "degraded"
                     else None
                 ),
             )
             if written is not None:
                 self._replaced_hsl.pop(key, None)
             return written
-        if (
+        counts = event.data.get("filter_counts")
+        cancel_first_only = (
+            event.event_type == EventTypes.ORDER_WAVE_COMPLETED
+            and isinstance(counts, Mapping)
+            and counts == {ReasonCodes.ACCOUNT_CANCEL_FIRST_BARRIER: event.data.get("deferred_create")}
+            and not any(event.data.get(key) for key in ("create_posted", "cancel_posted", "skipped_create", "skipped_cancel"))
+        )
+        if cancel_first_only or (
             event.event_type == EventTypes.STATE_REFRESH_TIMING
             and event.data.get("summary") is True
         ):
@@ -3647,6 +3792,9 @@ class ConsoleSummarySink:
             and event.reason_code == ReasonCodes.PERIODIC_HEALTH_SUMMARY
         ):
             for line in split_health_console(message):
+                emit(line)
+        elif event.event_type == EventTypes.UNSTUCK_STATUS:
+            for line in message.splitlines():
                 emit(line)
         else:
             emit(message)
@@ -4492,7 +4640,12 @@ class LiveEventPipeline:
         self, sink_name: str, event: LiveEvent, route: EventRoute
     ) -> bool:
         interval_ms = int(route.throttle_interval_ms or 0)
-        if interval_ms <= 0:
+        if event.event_type == EventTypes.EXECUTION_CREATE_SKIPPED and event.reason_code == ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED:
+            interval_ms = 900_000
+        if interval_ms <= 0 or (
+            event.event_type == EventTypes.FORAGER_SELECTION and event.level == "warning"
+        ):
+            # The forager observer rate-limits warnings per side and condition.
             return True
         key = (str(sink_name), event.event_type)
         now_ms = int(event.ts_ms)

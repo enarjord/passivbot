@@ -16,6 +16,9 @@ from strategy_warmup import (
 )
 
 
+from config.access import get_optional_config_value
+from config.universe import get_side_universe_sources
+
 def _to_float(value, *, context: str) -> float:
     try:
         numeric = float(value)
@@ -26,11 +29,24 @@ def _to_float(value, *, context: str) -> float:
     return numeric
 
 
-def _require_max_warmup_minutes(config: dict) -> float:
-    return _to_float(
-        require_live_value(config, "max_warmup_minutes"),
-        context="live.max_warmup_minutes",
+def _require_max_warmup_minutes(config: dict) -> float | None:
+    from config.control_sentinels import warmup_cap
+
+    return warmup_cap(
+        require_config_value(config, 'bot.portfolio.warmup.max_minutes'),
+        path='bot.portfolio.warmup.max_minutes',
     )
+
+
+def ceil_warmup_minutes(minutes: float) -> int:
+    """Round history up at the whole-minute candle acquisition boundary."""
+    return math.ceil(minutes)
+
+
+def live_warmup_cap_minutes(config: dict) -> int:
+    """Return a whole-minute acquisition cap; internal zero means uncapped."""
+    cap = _require_max_warmup_minutes(config)
+    return 0 if cap is None else ceil_warmup_minutes(cap)
 
 
 def _accumulate_max_minutes(max_minutes: float, *values, context: str) -> float:
@@ -42,7 +58,7 @@ def _accumulate_max_minutes(max_minutes: float, *values, context: str) -> float:
 
 def _iter_param_sets(config: dict) -> Iterator[Tuple[str, dict, dict]]:
     bot_cfg = config.get("bot", {})
-    strategy_kind = normalize_strategy_kind(config.get("live", {}).get("strategy_kind"))
+    strategy_kind = normalize_strategy_kind(get_optional_config_value(config, 'bot.portfolio.strategy_kind'))
     strategy_cfg = get_active_strategy_config(config, strategy_kind=strategy_kind)
     base_long = flatten_shared_bot_side(bot_cfg.get("long", {}) or {})
     base_short = flatten_shared_bot_side(bot_cfg.get("short", {}) or {})
@@ -126,18 +142,17 @@ def _unstuck_gate_may_run(config: dict, coin: str, pside: str, params: dict) -> 
         return False
     bounds = flatten_optimize_bounds(
         config.get("optimize", {}).get("bounds", {}),
-        strategy_kind=config.get("live", {}).get("strategy_kind"),
+        strategy_kind=get_optional_config_value(config, 'bot.portfolio.strategy_kind'),
     )
     pinned = flatten_shared_bot_side(
         config.get("coin_overrides", {}).get(coin, {}).get("bot", {}).get(pside, {})
     )
-    if pinned.get("wallet_exposure_limit") == 0:
+    if pinned.get("wallet_exposure_limit_ratio") == 0:
         return False
     for key in (
-        "unstuck_loss_allowance_pct",
-        "unstuck_close_pct",
-        "unstuck_threshold",
-        "total_wallet_exposure_limit",
+        "unstuck_loss_allowance_fraction",
+        "unstuck_exposure_trigger_ratio",
+        "total_wallet_exposure_limit_ratio",
         "n_positions",
     ):
         if key not in params or _to_float(params[key], context=key) > 0.0:
@@ -150,7 +165,7 @@ def _unstuck_gate_may_run(config: dict, coin: str, pside: str, params: dict) -> 
 
 def rms_side_enabled(params, pside, *, bounds=None):
     """RMS consumers need an enabled fixed side or an optimizer-reachable side."""
-    gates = ("total_wallet_exposure_limit", "n_positions")
+    gates = ("total_wallet_exposure_limit_ratio", "n_positions")
     fixed = [float(params.get(key, 0.0)) for key in gates]
     if all(value > 0.0 for value in fixed):
         return True
@@ -167,9 +182,9 @@ def rms_side_enabled(params, pside, *, bounds=None):
 def _rms_warmup_minutes(params, pside, *, bounds=None, for_trade_activation=False, ranking_possible=True):
     if not rms_side_enabled(params, pside, bounds=None if for_trade_activation else bounds):
         return 0
-    scoring = params.get("forager_score_weights", {}).get("unilateralness", 0.0)
+    scoring = params.get("forager_score_weights", {}).get("rms_directionality", 0.0)
     adverse = params.get("entry_cooldown_weights_minutes", {}).get("adverse_directionality", 0.0)
-    span = params.get("unilateralness_ema_span_1m")
+    span = params.get("rms_directionality_ema_span_minutes")
     if bounds and not for_trade_activation:
         def upper(key, fixed):
             raw = bounds.get(f"{pside}_{key}")
@@ -178,9 +193,9 @@ def _rms_warmup_minutes(params, pside, *, bounds=None, for_trade_activation=Fals
             high = _to_float(Bound.from_config(key, raw).high, context=f"{pside}_{key}")
             return max(fixed, high) if fixed is not None else high
 
-        scoring = upper("forager_score_weights_unilateralness", scoring)
+        scoring = upper("forager_score_weights_rms_directionality", scoring)
         adverse = upper("entry_cooldown_weights_minutes_adverse_directionality", adverse)
-        span = upper("unilateralness_ema_span_1m", span)
+        span = upper("rms_directionality_ema_span_minutes", span)
     from config.entry_cooldown import constant_duration
     duration_params = dict(params)
     if bounds and not for_trade_activation:
@@ -195,7 +210,11 @@ def _rms_warmup_minutes(params, pside, *, bounds=None, for_trade_activation=Fals
         adverse = 0.0
     if adverse <= 0.0 and (for_trade_activation or not ranking_possible or scoring <= 0.0):
         return 0
-    n_returns = math.ceil(_to_float(span, context=f"{pside}.unilateralness_ema_span_1m") * 20.0)
+    from passivbot_rust import rms_directionality_warmup_returns
+
+    n_returns = rms_directionality_warmup_returns(
+        _to_float(span, context=f"{pside}.rms_directionality_ema_span_minutes")
+    )
     # N returns need N+1 closes, available at offset N from the first valid close.
     return n_returns if for_trade_activation else n_returns + 1
 
@@ -263,7 +282,7 @@ def _rms_policy_keys(config, eligible, overrides):
     return policies
 
 
-def _rms_param_sets(config, bounds, *, param_sets=None):
+def _rms_param_sets(config, bounds, *, param_sets=None, for_trade_activation=False):
     """Size RMS from eligible coin-side policies, retaining unresolved defaults."""
     from backtest_universe import normalize_backtest_coin
     from utils import heuristic_symbol_to_coin, looks_like_exact_market_identifier
@@ -274,7 +293,7 @@ def _rms_param_sets(config, bounds, *, param_sets=None):
         normalize_backtest_coin(coin) for group in groups
         if isinstance(group, (list, tuple, set)) for coin in group
     }
-    approved = config.get("live", {}).get("approved_coins", {})
+    approved = get_side_universe_sources(config, 'approved_coins', {})
     if not selected and isinstance(approved, dict):
         selected = {
             normalize_backtest_coin(coin) for group in approved.values()
@@ -298,17 +317,22 @@ def _rms_param_sets(config, bounds, *, param_sets=None):
     for side, eligible in by_side.items():
         eligible_counts[side] = None if eligible is None else sum(
             any(
-                overrides.get(key, {}).get("bot", {}).get(side, {}).get("wallet_exposure_limit") != 0.0
+                overrides.get(key, {}).get("bot", {}).get(side, {}).get("wallet_exposure_limit_ratio") != 0.0
                 for key in _rms_policy_keys(config, {coin}, overrides)
             )
             for coin in eligible
         )
     for coin, long, short, *_ in (param_sets if param_sets is not None else _iter_param_sets(config)):
         for side, params in (("long", long), ("short", short)):
+            from config.activation import optimizer_side_may_activate, side_enabled
+            if not side_enabled(config, side) and (
+                for_trade_activation or not optimizer_side_may_activate(config, side)
+            ):
+                continue
             if coin not in policies_by_side[side]:
                 continue
             patch = flatten_shared_bot_side(overrides.get(coin, {}).get("bot", {}).get(side, {}))
-            if patch.get("wallet_exposure_limit") == 0.0:
+            if patch.get("wallet_exposure_limit_ratio") == 0.0:
                 continue
             # Coin pins supersede global search dimensions for this side.
             effective_bounds = dict(bounds)
@@ -385,12 +409,12 @@ def compute_backtest_warmup_minutes(
     max_minutes = 0.0
     unstuck_gate_sides = set()
     minute_fields = [
-        "ema_span_0",
-        "ema_span_1",
-        "unstuck_ema_span_0",
-        "unstuck_ema_span_1",
-        "forager_volume_ema_span_1m",
-        "forager_volatility_ema_span_1m",
+        "ema_span_0_minutes",
+        "ema_span_1_minutes",
+        "unstuck_ema_span_0_minutes",
+        "unstuck_ema_span_1_minutes",
+        "forager_volume_ema_span_minutes",
+        "forager_log_range_ema_span_minutes",
     ]
 
     for (
@@ -431,16 +455,16 @@ def compute_backtest_warmup_minutes(
 
     bounds = flatten_optimize_bounds(
         config.get("optimize", {}).get("bounds", {}),
-        strategy_kind=config.get("live", {}).get("strategy_kind"),
+        strategy_kind=get_optional_config_value(config, 'bot.portfolio.strategy_kind'),
     )
     bound_keys_minutes = [
-        "long_forager_volume_ema_span_1m",
-        "long_forager_volatility_ema_span_1m",
-        "short_forager_volume_ema_span_1m",
-        "short_forager_volatility_ema_span_1m",
+        "long_forager_volume_ema_span_minutes",
+        "long_forager_log_range_ema_span_minutes",
+        "short_forager_volume_ema_span_minutes",
+        "short_forager_log_range_ema_span_minutes",
     ]
     bound_keys_minutes.extend(
-        f"{side}_unstuck_ema_span_{i}"
+        f"{side}_unstuck_ema_span_{i}_minutes"
         for side in sorted(unstuck_gate_sides)
         for i in (0, 1)
     )
@@ -458,14 +482,14 @@ def compute_backtest_warmup_minutes(
             return 0
         max_minutes = max(max_minutes, extracted * 60.0)
 
-    warmup_ratio = _to_float(
-        require_config_value(config, "live.warmup_ratio"),
-        context="live.warmup_ratio",
+    activation_span_fraction = _to_float(
+        require_config_value(config, 'bot.portfolio.warmup.activation_span_fraction'),
+        context='bot.portfolio.warmup.activation_span_fraction',
     )
     limit = _require_max_warmup_minutes(config)
 
-    warmup_minutes = max_minutes * max(0.0, warmup_ratio)
-    if limit > 0:
+    warmup_minutes = max_minutes * max(0.0, activation_span_fraction)
+    if limit is not None:
         warmup_minutes = min(warmup_minutes, limit)
     if include_rms:
         warmup_minutes = max(
@@ -479,35 +503,37 @@ def compute_backtest_warmup_minutes(
                     for rms_config, rms_bounds in (
                         [(config, {})] if for_trade_activation else _rms_history_configs(config, bounds)
                     )
-                    for _, side, params, effective_bounds, ranking_possible in _rms_param_sets(rms_config, rms_bounds)
+                    for _, side, params, effective_bounds, ranking_possible in _rms_param_sets(
+                        rms_config, rms_bounds, for_trade_activation=for_trade_activation)
                 ),
                 default=0,
             ),
         )
-    return int(math.ceil(warmup_minutes)) if warmup_minutes > 0.0 else 0
+    return ceil_warmup_minutes(warmup_minutes) if warmup_minutes > 0.0 else 0
 
 
 def compute_per_coin_warmup_minutes(
     config: dict, *, for_trade_activation: bool = False, include_rms: bool = True
 ) -> dict:
-    warmup_ratio = _to_float(
-        require_config_value(config, "live.warmup_ratio"),
-        context="live.warmup_ratio",
+    activation_span_fraction = _to_float(
+        require_config_value(config, 'bot.portfolio.warmup.activation_span_fraction'),
+        context='bot.portfolio.warmup.activation_span_fraction',
     )
     limit = _require_max_warmup_minutes(config)
     per_coin = {}
     param_sets = list(_iter_param_sets(config))
     rms_pairs = {
         (coin, side): ranking_possible
-        for coin, side, _, _, ranking_possible in _rms_param_sets(config, {}, param_sets=param_sets)
+        for coin, side, _, _, ranking_possible in _rms_param_sets(
+            config, {}, param_sets=param_sets, for_trade_activation=for_trade_activation)
     } if include_rms else {}
     minute_fields = [
-        "ema_span_0",
-        "ema_span_1",
-        "unstuck_ema_span_0",
-        "unstuck_ema_span_1",
-        "forager_volume_ema_span_1m",
-        "forager_volatility_ema_span_1m",
+        "ema_span_0_minutes",
+        "ema_span_1_minutes",
+        "unstuck_ema_span_0_minutes",
+        "unstuck_ema_span_1_minutes",
+        "forager_volume_ema_span_minutes",
+        "forager_log_range_ema_span_minutes",
     ]
     for coin, long_params, short_params, long_strategy, short_strategy in param_sets:
         max_minutes = 0.0
@@ -538,8 +564,8 @@ def compute_per_coin_warmup_minutes(
                 requirements.max_1m_span_minutes,
                 requirements.max_h1_span_hours * 60.0,
             )
-        warmup_minutes = max_minutes * max(0.0, warmup_ratio)
-        if limit > 0:
+        warmup_minutes = max_minutes * max(0.0, activation_span_fraction)
+        if limit is not None:
             warmup_minutes = min(warmup_minutes, limit)
         if include_rms:
             for side, params in (("long", long_params), ("short", short_params)):
@@ -552,7 +578,7 @@ def compute_per_coin_warmup_minutes(
                         ranking_possible=rms_pairs[coin, side],
                     ),
                 )
-        per_coin[coin] = int(math.ceil(warmup_minutes)) if warmup_minutes > 0.0 else 0
+        per_coin[coin] = ceil_warmup_minutes(warmup_minutes) if warmup_minutes > 0.0 else 0
     return per_coin
 
 

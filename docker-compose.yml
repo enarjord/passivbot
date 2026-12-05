@@ -7,12 +7,16 @@ services:
       dockerfile: Dockerfile
     image: passivbot:latest
     container_name: passivbot
-    restart: on-failure:5
+    restart: "no"
+    stop_grace_period: 60s
     volumes:
       - ./:/app/
     working_dir: /app
     # Default command runs src/main.py; override as needed
-
+    #command: python src/main.py /app/configs/live.json
+    #command: python src/backtest.py configs/examples/default_trailing_martingale_long.json
+    #command: python src/optimize.py configs/examples/default_trailing_martingale_long.json
+    
   passivbot-live:
     profiles:
      - live
@@ -21,7 +25,8 @@ services:
       dockerfile: Dockerfile_live
     image: passivbot-live:latest
     container_name: passivbot-live
-    restart: on-failure:5
+    restart: "no"
+    stop_grace_period: 60s
     environment:
       PB_USER: ${PB_USER:-}
       PB_CONFIG_PATH: ${PB_CONFIG_PATH:-/data/configs/live.json}
@@ -33,6 +38,7 @@ services:
       - ./api-keys.json:/data/api-keys.json:ro
       - ./logs/:/data/logs/
       - ./monitor/:/data/monitor/
+      - "${PB_STATE_DIR:-./var}:/app/var"
     working_dir: /app
     # Example:
     # PB_USER=bitget_01 docker compose --profile live up passivbot-live

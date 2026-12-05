@@ -9,12 +9,15 @@ import pandas as pd
 
 import passivbot_rust as pbr
 from config.access import require_config_value
+from config.result_records import extract_result_config
 from config.strategy import EMA_ANCHOR_STRATEGY_KIND, get_active_strategy_side, normalize_strategy_kind
 
 
 EMA_ANCHOR_BID_FILL_TYPES = {"entry_ema_anchor_long", "close_ema_anchor_short"}
 EMA_ANCHOR_ASK_FILL_TYPES = {"close_ema_anchor_long", "entry_ema_anchor_short"}
 
+
+from config.access import get_optional_config_value
 
 def _load_json(path: Path) -> Any:
     with open(path) as f:
@@ -30,10 +33,10 @@ def _load_npy(path: Path) -> np.ndarray:
 
 def _ensure_ema_anchor_config(config: dict) -> dict:
     normalized = deepcopy(config)
-    strategy_kind = normalize_strategy_kind(normalized.get("live", {}).get("strategy_kind"))
+    strategy_kind = normalize_strategy_kind(get_optional_config_value(normalized, 'bot.portfolio.strategy_kind'))
     if strategy_kind != EMA_ANCHOR_STRATEGY_KIND:
         raise ValueError(
-            f"ema_anchor analysis helpers require live.strategy_kind = {EMA_ANCHOR_STRATEGY_KIND!r}; got {strategy_kind!r}"
+            f"ema_anchor analysis helpers require bot.portfolio.strategy_kind = {EMA_ANCHOR_STRATEGY_KIND!r}; got {strategy_kind!r}"
         )
     return normalized
 
@@ -93,7 +96,7 @@ def _get_ema_anchor_side_params(config: dict, side: str) -> dict:
     )
     if not side_cfg:
         raise KeyError(f"config.bot.{side}.strategy.{EMA_ANCHOR_STRATEGY_KIND} is required")
-    return side_cfg
+    return deepcopy(side_cfg)
 
 
 def _calc_quote_series(
@@ -115,14 +118,14 @@ def _calc_quote_series(
         np.ascontiguousarray(np.asarray(balances, dtype=float)),
         np.ascontiguousarray(np.asarray(position_sizes, dtype=float)),
         price_step=price_step,
-        ema_span_0=float(params["ema_span_0"]),
-        ema_span_1=float(params["ema_span_1"]),
-        offset=float(params["offset"]),
-        offset_volatility_ema_span_1m=float(params["offset_volatility_ema_span_1m"]),
-        offset_volatility_1m_weight=float(params["offset_volatility_1m_weight"]),
-        offset_volatility_ema_span_1h=float(params["offset_volatility_ema_span_1h"]),
-        offset_volatility_1h_weight=float(params["offset_volatility_1h_weight"]),
-        offset_psize_weight=float(params["offset_psize_weight"]),
+        ema_span_0_minutes=float(params["ema_span_0_minutes"]),
+        ema_span_1_minutes=float(params["ema_span_1_minutes"]),
+        offset_base=float(params["offset_base"]),
+        offset_log_range_ema_span_minutes=float(params["offset_log_range_ema_span_minutes"]),
+        offset_log_range_1m_slope=float(params["offset_log_range_1m_slope"]),
+        offset_log_range_ema_span_1h_candles=float(params["offset_log_range_ema_span_1h_candles"]),
+        offset_log_range_1h_slope=float(params["offset_log_range_1h_slope"]),
+        inventory_offset_exposure_coefficient=float(params["inventory_offset_exposure_coefficient"]),
     )
     return np.asarray(bids, dtype=float), np.asarray(asks, dtype=float)
 
@@ -346,10 +349,11 @@ def calc_ema_anchor_inventory_bands(
 def load_backtest_artifact_dataset(artifact_dir: str | Path, *, coin: str | None = None) -> dict:
     artifact_dir = Path(artifact_dir)
     dataset_meta = _load_json(artifact_dir / "dataset.json")
-    config = _load_json(artifact_dir / "config.json")
+    config = extract_result_config(_load_json(artifact_dir / "config.json"))
     analysis = _load_json(artifact_dir / "analysis.json")
     fills_df = pd.read_csv(artifact_dir / "fills.csv")
-    balance_df = pd.read_csv(artifact_dir / "balance_and_equity.csv.gz")
+    from backtest_results import load_equity_frame
+    balance_df = load_equity_frame(artifact_dir).rename_axis("timestamp").reset_index()
 
     coins = list(dataset_meta["coins"])
     if not coins:

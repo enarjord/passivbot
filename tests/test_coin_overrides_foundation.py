@@ -1,38 +1,50 @@
 from copy import deepcopy
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
-from config.load import prepare_config
+from config.load import load_prepared_config, prepare_config
 from config.overrides import parse_overrides
 from config.runtime_compile import compile_runtime_config
-from config.schema import get_template_config
+from config.schema import get_expanded_config_prototype, get_template_config
 from config.strategy import merge_runtime_bot_side
+from config_utils import dump_config, sanitize_prepared_config_for_dump
 from passivbot import Passivbot
 
 
 def _prepared_config(overrides):
     source = get_template_config()
-    source["live"]["user"] = "tester"
+    source["live"]["account"]["user"] = "tester"
     source["coin_overrides"] = deepcopy(overrides)
     return prepare_config(source, verbose=False, log_config_transforms=False)
 
 
 def _parse(overrides, *, loaded=None, symbol_normalizer=lambda coin: coin):
-    prepared = _prepared_config(overrides)
-    return parse_overrides(
-        prepared,
-        verbose=False,
-        override_loader=lambda config, coin: deepcopy(loaded or {}),
-        symbol_normalizer=symbol_normalizer,
-    )
+    with TemporaryDirectory() as directory:
+        overrides = deepcopy(overrides)
+        for patch in overrides.values():
+            if "override_config_path" in patch:
+                path = Path(directory) / "override.json"
+                path.write_text(json.dumps(loaded or {}))
+                patch["override_config_path"] = str(path)
+        prepared = _prepared_config(overrides)
+        return parse_overrides(
+            prepared,
+            verbose=False,
+            override_loader=lambda config, coin: deepcopy(loaded or {}),
+            symbol_normalizer=symbol_normalizer,
+        )
+
 
 
 def test_explicit_inline_values_equal_to_global_are_retained():
-    template = get_template_config()
+    template = get_expanded_config_prototype()
     threshold = template["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_base_pct"
+        "threshold_base"
     ]
-    enabled = template["bot"]["long"]["unstuck"]["enabled"]
+    enabled = template["bot"]["long"]["risk"]["unstuck"]["enabled"]
     parsed = _parse(
         {
             "BTC": {
@@ -40,10 +52,10 @@ def test_explicit_inline_values_equal_to_global_are_retained():
                     "long": {
                         "strategy": {
                             "trailing_martingale": {
-                                "entry": {"threshold_base_pct": threshold}
+                                "entry": {"threshold_base": threshold}
                             }
                         },
-                        "unstuck": {"enabled": enabled},
+                        "risk": {"unstuck": {"enabled": enabled}},
                     }
                 }
             }
@@ -52,10 +64,10 @@ def test_explicit_inline_values_equal_to_global_are_retained():
 
     override = parsed["coin_overrides"]["BTC"]["bot"]["long"]
     assert (
-        override["strategy"]["trailing_martingale"]["entry"]["threshold_base_pct"]
+        override["strategy"]["trailing_martingale"]["entry"]["threshold_base"]
         == threshold
     )
-    assert override["unstuck"]["enabled"] is enabled
+    assert override["risk"]["unstuck"]["enabled"] is enabled
 
 
 def test_partial_file_extracts_only_explicit_values_and_inline_wins():
@@ -63,15 +75,17 @@ def test_partial_file_extracts_only_explicit_values_and_inline_wins():
         {
             "BTC": {
                 "override_config_path": "unused-by-test.json",
-                "bot": {"long": {"unstuck": {"enabled": False}}},
+                "bot": {"long": {"risk": {"unstuck": {"enabled": False}}}},
             }
         },
         loaded={
             "bot": {
                 "long": {
-                    "unstuck": {
-                        "enabled": True,
-                        "loss_allowance_pct": 0.02,
+                    "risk": {
+                        "unstuck": {
+                            "enabled": True,
+                            "loss_allowance_fraction": 0.02,
+                        },
                     }
                 }
             }
@@ -82,25 +96,23 @@ def test_partial_file_extracts_only_explicit_values_and_inline_wins():
     assert override == {
         "bot": {
             "long": {
-                "unstuck": {
-                    "enabled": False,
-                    "loss_allowance_pct": 0.02,
+                "risk": {
+                    "unstuck": {
+                        "enabled": False,
+                        "loss_allowance_fraction": 0.02,
+                    },
                 }
             }
         }
     }
 
 
-@pytest.mark.parametrize(
-    ("value", "error", "message"),
-    [
-        ("false", TypeError, "must be numeric or boolean, not a string"),
-        (None, TypeError, "may not be null"),
-    ],
-)
-def test_invalid_boolean_override_types_fail(value, error, message):
-    with pytest.raises(error, match=message):
-        _parse({"BTC": {"bot": {"long": {"unstuck": {"enabled": value}}}}})
+@pytest.mark.parametrize("value", ["false", None])
+def test_invalid_boolean_override_types_fail(value):
+    with pytest.raises(
+        TypeError, match=r"coin_overrides\.BTC\.bot\.long\.risk\.unstuck\.enabled must be a boolean"
+    ):
+        _parse({"BTC": {"bot": {"long": {"risk": {"unstuck": {"enabled": value}}}}}})
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
@@ -113,7 +125,7 @@ def test_non_finite_override_values_fail(value):
                         "long": {
                             "strategy": {
                                 "trailing_martingale": {
-                                    "entry": {"threshold_base_pct": value}
+                                    "entry": {"threshold_base": value}
                                 }
                             }
                         }
@@ -134,8 +146,10 @@ def test_effective_config_cross_field_validation_fails_with_coin_context():
                     "bot": {
                         "long": {
                             "risk": {
-                                "position_exposure_enforcer_enabled": True,
-                                "position_exposure_enforcer_threshold": 0.0,
+                                "position_exposure_enforcer": {
+                                    "enabled": True,
+                                    'threshold_ratio': 0.0,
+                                },
                             }
                         }
                     }
@@ -149,19 +163,19 @@ def test_unstuck_ema_distance_validation_applies_to_effective_config():
         ValueError,
         match=r"coin_overrides\.BTC produces an invalid config after file and inline precedence resolution",
     ):
-        _parse({"BTC": {"bot": {"long": {"unstuck": {"ema_dist": -1.0}}}}})
+        _parse({"BTC": {"bot": {"long": {"risk": {"unstuck": {"ema_distance_fraction": -1.0}}}}}})
 
 
 def test_effective_validation_normalization_is_retained_in_patch():
-    parsed = _parse({"BTC": {"bot": {"long": {"unstuck": {"threshold": 1e-12}}}}})
+    parsed = _parse({"BTC": {"bot": {"long": {"risk": {"unstuck": {"exposure_trigger_ratio": 1e-12}}}}}})
 
-    assert parsed["coin_overrides"]["BTC"]["bot"]["long"]["unstuck"]["threshold"] == 0.0
+    assert parsed["coin_overrides"]["BTC"]["bot"]["long"]["risk"]["unstuck"]["exposure_trigger_ratio"] == 0.0
 
 
 def test_runtime_compilation_must_follow_override_parsing():
     source = get_template_config()
     source["coin_overrides"] = {
-        "BTC": {"bot": {"long": {"filter_volume_drop_pct": 0.25}}}
+        "BTC": {"bot": {"long": {"risk": {"unstuck": {"loss_allowance_fraction": 0.25}}}}}
     }
     runtime_config = prepare_config(
         source,
@@ -180,32 +194,81 @@ def test_runtime_compilation_must_follow_override_parsing():
         log_config_transforms=False,
         target="live",
     )
-    with pytest.raises(
-        ValueError,
-        match=r"coin_overrides\.BTC\.bot\.long\.filter_volume_drop_pct is not overridable",
-    ):
-        parse_overrides(canonical_config, verbose=False)
+    parsed = parse_overrides(canonical_config, verbose=False)
+    assert parsed["coin_overrides"]["BTC"]["bot"]["long"]["risk"]["unstuck"]["loss_allowance_fraction"] == 0.25
+
+
+def test_retired_volume_filter_fails_before_runtime_compilation():
+    source = get_template_config()
+    source["coin_overrides"] = {"BTC": {"bot": {"long": {"filter_volume_drop_pct": 0.25}}}}
+    original = deepcopy(source)
+    with pytest.raises(ValueError, match=r"filter_volume_drop_pct.*retired"):
+        prepare_config(source, verbose=False, runtime="live")
+    assert source == original
 
 
 def test_runtime_compilation_after_parsing_preserves_normalized_patch():
-    parsed = _parse({"BTC": {"bot": {"long": {"unstuck": {"threshold": 1e-12}}}}})
+    parsed = _parse({"BTC": {"bot": {"long": {"risk": {"unstuck": {"exposure_trigger_ratio": 1e-12}}}}}})
 
     runtime_config = compile_runtime_config(parsed, runtime="live")
 
     assert (
-        runtime_config["coin_overrides"]["BTC"]["bot"]["long"]["unstuck"]["threshold"]
+        runtime_config["coin_overrides"]["BTC"]["bot"]["long"]["risk"]["unstuck"]["exposure_trigger_ratio"]
         == 0.0
     )
+
+
+def test_exported_runtime_config_round_trips_canonical_coin_policy(tmp_path):
+    patch = {
+        "bot": {
+            "long": {
+                "strategy": {
+                    "trailing_martingale": {"entry": {"initial_qty_fraction": 0.02}}
+                },
+                "risk": {
+                    "unstuck": {"enabled": False, "ema_distance_fraction": 0.012},
+                    "hsl": {"drawdown_threshold_fraction": 0.19},
+                },
+                "wallet_exposure_limit_ratio": 0.125,
+            }
+        }
+    }
+    source = get_template_config()
+    source["bot"]["portfolio"]["risk"]["hsl"]["scope"] = "coin"
+    source["coin_overrides"] = {"BTC": patch}
+    prepared = prepare_config(source, verbose=False)
+    compiled = compile_runtime_config(prepared, runtime="live")
+    assert compiled["coin_overrides"] == prepared["coin_overrides"] == {"BTC": patch}
+
+    path = tmp_path / "export.json"
+    dump_config(sanitize_prepared_config_for_dump(compiled), str(path))
+    reloaded = load_prepared_config(str(path), verbose=False, runtime="live")
+    assert reloaded["coin_overrides"] == compiled["coin_overrides"]
+
+    symbol = "BTC/USDT:USDT"
+    bot = Passivbot.__new__(Passivbot)
+    bot.config = reloaded
+    bot.coin_overrides = {symbol: reloaded["coin_overrides"]["BTC"]}
+    native = merge_runtime_bot_side(
+        reloaded["bot"]["long"], pside="long", override_side=patch["bot"]["long"]
+    )
+    for key, value in {
+        "unstuck_enabled": False,
+        "unstuck_ema_distance_fraction": 0.012,
+        "hsl_drawdown_threshold_fraction": 0.19,
+        "wallet_exposure_limit_ratio": 0.125,
+    }.items():
+        assert native[key] == bot.bp("long", key, symbol) == value
 
 
 def test_unknown_and_disallowed_inline_paths_fail():
     with pytest.raises(ValueError, match=r"coin_overrides\.BTC\.bot\.long\.mystery"):
         _parse({"BTC": {"bot": {"long": {"mystery": 1.0}}}})
     with pytest.raises(
-        ValueError, match=r"total_wallet_exposure_limit.*not overridable"
+        ValueError, match=r"total_wallet_exposure_limit_ratio.*not overridable"
     ):
         _parse(
-            {"BTC": {"bot": {"long": {"risk": {"total_wallet_exposure_limit": 1.0}}}}}
+            {"BTC": {"bot": {"long": {"risk": {"total_wallet_exposure_limit_ratio": 1.0}}}}}
         )
 
 
@@ -218,7 +281,7 @@ def test_strategy_kind_mismatch_fails_in_inline_patch():
                 "BTC": {
                     "bot": {
                         "long": {
-                            "strategy": {"ema_anchor": {"entry": {"ema_dist": -0.01}}}
+                            "strategy": {"ema_anchor": {"entry": {"ema_distance_fraction": -0.01}}}
                         }
                     }
                 }
@@ -227,9 +290,9 @@ def test_strategy_kind_mismatch_fails_in_inline_patch():
 
 
 def test_inactive_strategy_subtrees_in_full_override_file_are_ignored():
-    loaded = get_template_config()
+    loaded = get_expanded_config_prototype()
     loaded["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-        "threshold_base_pct"
+        "threshold_base"
     ] = 0.123
     parsed = _parse(
         {"BTC": {"override_config_path": "unused-by-test.json"}},
@@ -238,13 +301,13 @@ def test_inactive_strategy_subtrees_in_full_override_file_are_ignored():
 
     strategy = parsed["coin_overrides"]["BTC"]["bot"]["long"]["strategy"]
     assert set(strategy) == {"trailing_martingale"}
-    assert strategy["trailing_martingale"]["entry"]["threshold_base_pct"] == 0.123
+    assert strategy["trailing_martingale"]["entry"]["threshold_base"] == 0.123
 
 
 def test_override_file_strategy_kind_mismatch_fails():
     loaded = get_template_config()
-    loaded["live"]["strategy_kind"] = "ema_anchor"
-    with pytest.raises(ValueError, match=r"live\.strategy_kind.*does not match"):
+    loaded['bot']["portfolio"]['strategy_kind'] = "ema_anchor"
+    with pytest.raises(ValueError, match=r"bot\.portfolio\.strategy_kind.*does not match"):
         _parse(
             {"BTC": {"override_config_path": "unused-by-test.json"}},
             loaded=loaded,
@@ -257,7 +320,7 @@ def test_override_file_strategy_kind_mismatch_fails():
             {"BTC": {"override_config_path": "unused-by-test.json"}},
             loaded={
                 "bot": {
-                    "long": {"strategy": {"ema_anchor": {"entry": {"ema_dist": -0.01}}}}
+                    "long": {"strategy": {"ema_anchor": {"ema_span_0_minutes": 17.5}}}
                 }
             },
         )
@@ -265,8 +328,8 @@ def test_override_file_strategy_kind_mismatch_fails():
 
 @pytest.mark.parametrize("value", [0, -1.0])
 def test_non_positive_leverage_override_fails(value):
-    with pytest.raises(ValueError, match=r"live\.leverage .*must be > 0\.0"):
-        _parse({"BTC": {"live": {"leverage": value}}})
+    with pytest.raises(ValueError, match="live\\.account\\.leverage .*must be > 0\\.0"):
+        _parse({"BTC": {"live": {"account": {"leverage": value}}}})
 
 
 def test_normalized_coin_collision_fails():
@@ -282,28 +345,28 @@ def test_invalid_normalized_coin_fails():
         _parse({"???": {}}, symbol_normalizer=lambda coin: "")
 
 
-def test_wallet_exposure_limit_from_partial_file_is_retained_and_validated():
+def test_wallet_exposure_limit_ratio_from_partial_file_is_retained_and_validated():
     parsed = _parse(
         {"BTC": {"override_config_path": "unused-by-test.json"}},
-        loaded={"bot": {"short": {"wallet_exposure_limit": 0.125}}},
+        loaded={"bot": {"short": {"wallet_exposure_limit_ratio": 0.125}}},
     )
     assert (
-        parsed["coin_overrides"]["BTC"]["bot"]["short"]["wallet_exposure_limit"]
+        parsed["coin_overrides"]["BTC"]["bot"]["short"]["wallet_exposure_limit_ratio"]
         == 0.125
     )
 
     with pytest.raises(
-        ValueError, match=r"wallet_exposure_limit .*must be finite and >= 0\.0"
+        ValueError, match=r"wallet_exposure_limit_ratio .*must be finite and >= 0\.0"
     ):
         _parse(
             {"BTC": {"override_config_path": "unused-by-test.json"}},
-            loaded={"bot": {"short": {"wallet_exposure_limit": -0.1}}},
+            loaded={"bot": {"short": {"wallet_exposure_limit_ratio": -0.1}}},
         )
 
 
 def test_parse_overrides_is_idempotent():
     parsed_once = _parse(
-        {"BTC": {"bot": {"long": {"unstuck": {"loss_allowance_pct": 0.02}}}}}
+        {"BTC": {"bot": {"long": {"risk": {"unstuck": {"loss_allowance_fraction": 0.02}}}}}}
     )
     parsed_twice = parse_overrides(
         parsed_once,
@@ -318,7 +381,7 @@ def test_programmatic_override_added_after_prepare_is_retained():
     prepared = _prepared_config({})
     assert prepared["_raw"]["coin_overrides"] == {}
     prepared["coin_overrides"] = {
-        "BTC": {"bot": {"long": {"unstuck": {"loss_allowance_pct": 0.027}}}}
+        "BTC": {"bot": {"long": {"risk": {"unstuck": {"loss_allowance_fraction": 0.027}}}}}
     }
 
     parsed = parse_overrides(
@@ -329,31 +392,31 @@ def test_programmatic_override_added_after_prepare_is_retained():
     )
 
     assert (
-        parsed["coin_overrides"]["BTC"]["bot"]["long"]["unstuck"]["loss_allowance_pct"]
+        parsed["coin_overrides"]["BTC"]["bot"]["long"]["risk"]["unstuck"]["loss_allowance_fraction"]
         == 0.027
     )
 
 
 def test_canonical_grouped_patch_has_live_and_backtest_consumer_parity():
     parsed = _parse(
-        {"BTC": {"bot": {"long": {"unstuck": {"loss_allowance_pct": 0.031}}}}}
+        {"BTC": {"bot": {"long": {"risk": {"unstuck": {"loss_allowance_fraction": 0.031}}}}}}
     )
     override_side = parsed["coin_overrides"]["BTC"]["bot"]["long"]
     merged = merge_runtime_bot_side(
         parsed["bot"]["long"],
         pside="long",
         override_side=override_side,
-        strategy_kind=parsed["live"]["strategy_kind"],
+        strategy_kind=parsed['bot']["portfolio"]['strategy_kind'],
     )
 
     bot = Passivbot.__new__(Passivbot)
     bot.config = parsed
     bot.coin_overrides = {"BTC/USDT:USDT": parsed["coin_overrides"]["BTC"]}
 
-    assert merged["unstuck_loss_allowance_pct"] == 0.031
+    assert merged["unstuck_loss_allowance_fraction"] == 0.031
     assert (
         bot.config_get(
-            ["bot", "long", "unstuck_loss_allowance_pct"],
+            ["bot", "long", "unstuck_loss_allowance_fraction"],
             "BTC/USDT:USDT",
         )
         == 0.031
@@ -362,7 +425,7 @@ def test_canonical_grouped_patch_has_live_and_backtest_consumer_parity():
 
 @pytest.mark.parametrize("pside", ["long", "short"])
 def test_complete_current_active_strategy_and_shared_allowlist_is_accepted(pside):
-    template = get_template_config()
+    template = get_expanded_config_prototype()
     side = template["bot"][pside]
     parsed = _parse(
         {
@@ -376,34 +439,28 @@ def test_complete_current_active_strategy_and_shared_allowlist_is_accepted(pside
                         },
                         "entry_cooldown": deepcopy(side["entry_cooldown"]),
                         "risk": {
-                            "position_exposure_enforcer_enabled": side["risk"][
-                                "position_exposure_enforcer_enabled"
+                            "we_excess_allowance_fraction": side["risk"][
+                                "we_excess_allowance_fraction"
                             ],
-                            "position_exposure_enforcer_threshold": side["risk"][
-                                "position_exposure_enforcer_threshold"
-                            ],
-                            "we_excess_allowance_pct": side["risk"][
-                                "we_excess_allowance_pct"
-                            ],
+                            "position_exposure_enforcer": {
+                                "enabled": side["risk"]["position_exposure_enforcer"][
+                                    "enabled"
+                                ],
+                                'threshold_ratio': side["risk"]["position_exposure_enforcer"][
+                                    "threshold_ratio"
+                                ],
+                            },
+                            "unstuck": deepcopy(side["risk"]["unstuck"]),
                         },
-                        "unstuck": {
-                            "close_pct": side["unstuck"]["close_pct"],
-                            "ema_dist": side["unstuck"]["ema_dist"],
-                            "ema_gating_enabled": side["unstuck"]["ema_gating_enabled"],
-                            "enabled": side["unstuck"]["enabled"],
-                            "loss_allowance_pct": side["unstuck"]["loss_allowance_pct"],
-                            "threshold": side["unstuck"]["threshold"],
-                        },
-                        "wallet_exposure_limit": 0.1,
+                        "wallet_exposure_limit_ratio": 0.1,
                     }
                 },
                 "live": {
-                    "forced_mode_long": "",
-                    "forced_mode_short": "normal",
-                    "leverage": template["live"]["leverage"],
+                    "modes": {"long": None, "short": "normal"},
+                    "account": {"leverage": template["live"]["account"]["leverage"]},
                 },
             }
         }
     )
 
-    assert parsed["coin_overrides"]["BTC"]["bot"][pside]["wallet_exposure_limit"] == 0.1
+    assert parsed["coin_overrides"]["BTC"]["bot"][pside]["wallet_exposure_limit_ratio"] == 0.1

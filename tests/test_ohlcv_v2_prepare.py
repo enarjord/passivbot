@@ -11,6 +11,8 @@ import pytest
 from candlestick_manager import CANDLE_DTYPE, OhlcvFetchError, OhlcvTerminalEmptyPage
 from hlcv_preparation import (
     HLCVManager,
+    SourceHistoryUnavailable,
+    V2FetchResult,
     _dense_hlcv_frame_from_sparse_v2_range,
     _fetch_coin_range_into_v2_store,
     _resolve_v2_store_range,
@@ -19,7 +21,7 @@ from hlcv_preparation import (
     try_prepare_hlcvs_v2_local,
 )
 from ohlcv_catalog import OhlcvCatalog
-from ohlcv_legacy_import import resolve_legacy_symbol_dir
+from ohlcv_legacy_import import import_legacy_range_into_store, resolve_legacy_symbol_dir
 from ohlcv_store import OhlcvStore, month_end_ts, month_start_ts
 
 
@@ -41,20 +43,31 @@ def _write_day(root, exchange, symbol, day, rows):
     np.save(symbol_dir / f"{day}.npy", np.array(rows, dtype=LEGACY_DTYPE))
 
 
-def _minimal_bot_config():
+def _minimal_bot_config(approved_coins):
     return {
+        "portfolio": {"strategy_kind": "trailing_martingale", "warmup": {"activation_span_fraction": 0.0, "max_minutes": None}}, "global": {"universe": {}},
         "long": {
-            "n_positions": 1,
-            "total_wallet_exposure_limit": 1.0,
-            "wallet_exposure_limit": 1.0,
+            "enabled": True,
+            "risk": {"max_positions": 1, "total_wallet_exposure_limit_ratio": 1.0},
+            "universe": {"minimum_coin_age_days": 0.0, "approved_coins": approved_coins["long"], "ignored_coins": []},
         },
         "short": {
-            "n_positions": 0,
-            "total_wallet_exposure_limit": 0.0,
-            "wallet_exposure_limit": 0.0,
+            "enabled": False,
+            "risk": {"max_positions": 0, "total_wallet_exposure_limit_ratio": 0.0},
+            "universe": {"minimum_coin_age_days": 0.0, "approved_coins": approved_coins["short"], "ignored_coins": []},
         },
     }
 
+
+
+def _bind_listing_metadata(manager_type, exchange, symbol, boundary):
+    """Synthetic independently published launch metadata, separate from candles."""
+    native_id = symbol.split("/")[0] + "USDT"
+    field = "onboardDate" if exchange == "binance" else "launchTime"
+    manager_type.exchange = exchange
+    manager_type.markets = {symbol: {"id": native_id, "symbol": symbol,
+        "info": {"symbol": native_id, field: str(boundary)}}}
+    manager_type.get_symbol = lambda self, coin: symbol
 
 @pytest.mark.asyncio
 async def test_fetch_coin_range_into_v2_store_preserves_intraday_end(tmp_path):
@@ -200,7 +213,6 @@ async def test_fetch_coin_range_into_v2_store_accepts_sparse_within_tolerance(tm
         om=manager,
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="binance",
         coin="ETH",
         symbol="ETH/USDT:USDT",
@@ -215,7 +227,7 @@ async def test_fetch_coin_range_into_v2_store_accepts_sparse_within_tolerance(tm
 
 
 @pytest.mark.asyncio
-async def test_fetch_coin_range_into_v2_store_accepts_edge_sparse_within_tolerance(tmp_path):
+async def test_fetch_preserves_sparse_edge_but_tolerance_does_not_prove_listing(tmp_path):
     catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
     store = OhlcvStore(tmp_path / "caches" / "ohlcvs", catalog)
     start_ts = month_start_ts(2026, 4)
@@ -263,7 +275,6 @@ async def test_fetch_coin_range_into_v2_store_accepts_edge_sparse_within_toleran
         om=manager,
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="binance",
         coin="ETH",
         symbol="ETH/USDT:USDT",
@@ -273,8 +284,7 @@ async def test_fetch_coin_range_into_v2_store_accepts_edge_sparse_within_toleran
         local_hit_log_label="test local hit",
         remote_fetch_log_label="test remote fetch",
     )
-    assert resolved is not None
-    np.testing.assert_array_equal(resolved.valid, np.array([False, True, True]))
+    assert resolved is None  # internal-gap tolerance cannot verify a leading boundary
 
 
 @pytest.mark.asyncio
@@ -348,7 +358,6 @@ async def test_fetch_coin_range_short_tail_requires_corroboration(tmp_path):
         om=manager,
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="bybit",
         coin="ETH",
         symbol="ETH/USDT:USDT",
@@ -475,7 +484,6 @@ async def test_resolve_v2_store_range_retries_mixed_sparse_tail_before_partial(t
         om=manager,
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="bybit",
         coin="ETH",
         symbol="ETH/USDT:USDT",
@@ -487,12 +495,7 @@ async def test_resolve_v2_store_range_retries_mixed_sparse_tail_before_partial(t
     )
 
     assert manager.fetch_calls == 2
-    assert rng is not None
-    np.testing.assert_array_equal(
-        rng.timestamps,
-        np.array([start_ts + 3 * 60_000, start_ts + 4 * 60_000], dtype=np.int64),
-    )
-    assert rng.valid.all()
+    assert rng is None  # the missing prefix remains unverified after tail retry
     attempts = catalog.list_fetch_attempts("bybit", "1m", "ETH/USDT:USDT", start_ts, end_ts)
     assert "unconfirmed_short_tail_return" in (attempts[-2].note or "")
     assert "confirmed_short_tail_return" in (attempts[-1].note or "")
@@ -552,7 +555,6 @@ async def test_resolve_v2_store_range_retries_pure_tail_before_partial(tmp_path)
         om=manager,
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="bybit",
         coin="ETH",
         symbol=symbol,
@@ -665,7 +667,6 @@ async def test_fetch_coin_range_terminal_empty_tail_requires_corroboration(tmp_p
         om=manager,
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="bybit",
         coin="ETH",
         symbol="ETH/USDT:USDT",
@@ -719,7 +720,7 @@ async def test_fetch_coin_range_into_v2_store_does_not_persist_gaps_on_fetch_fai
 
 
 @pytest.mark.asyncio
-async def test_fetch_coin_range_into_v2_store_accepts_leading_unavailable_prefix(tmp_path):
+async def test_fetch_retains_leading_unavailable_rows_without_qualifying_the_prefix(tmp_path):
     catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
     store = OhlcvStore(tmp_path / "caches" / "ohlcvs", catalog)
     start_ts = month_start_ts(2026, 4)
@@ -770,7 +771,6 @@ async def test_fetch_coin_range_into_v2_store_accepts_leading_unavailable_prefix
         om=manager,
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="bitget",
         coin="BTC",
         symbol="BTC/USDT:USDT",
@@ -780,11 +780,7 @@ async def test_fetch_coin_range_into_v2_store_accepts_leading_unavailable_prefix
         local_hit_log_label="test local hit",
         remote_fetch_log_label="test remote fetch",
     )
-    assert resolved is not None
-    np.testing.assert_array_equal(
-        resolved.valid,
-        np.array([True]),
-    )
+    assert resolved is None
 
 
 def test_dense_hlcv_frame_from_sparse_v2_range_preserves_invalid_rows():
@@ -915,7 +911,7 @@ async def test_fetch_coin_range_into_v2_store_rejects_conflicting_pagination_dup
 
 
 @pytest.mark.asyncio
-async def test_resolve_v2_store_range_repairs_invalid_windows_from_partial_legacy(
+async def test_resolve_v2_store_range_uses_explicitly_imported_partial_legacy(
     monkeypatch, tmp_path
 ):
     monkeypatch.chdir(tmp_path)
@@ -934,10 +930,8 @@ async def test_resolve_v2_store_range_repairs_invalid_windows_from_partial_legac
         ]
     )
 
-    # V2 has bounded local data but one invalid middle minute. The requested
-    # range spans into 2026-04-02, which is absent from legacy, so full-range
-    # legacy inspection is intentionally partial even though the missing v2
-    # minute is repairable from the 2026-04-01 legacy shard.
+    # Import the historical middle minute explicitly before ordinary preparation.
+    # The second UTC day is absent from the source; current valid rows survive.
     store.write_rows("binance", "1m", symbol, timestamps[[0, 2]], values[[0, 2]])
     _write_day(
         legacy_root,
@@ -947,8 +941,13 @@ async def test_resolve_v2_store_range_repairs_invalid_windows_from_partial_legac
         [(int(timestamps[1]), 0.0, 203.0, 201.0, 202.0, 22.0)],
     )
 
+    assert import_legacy_range_into_store(
+        store=store, legacy_root=legacy_root, exchange="binance", timeframe="1m",
+        symbol=symbol, start_ts=int(timestamps[0]), end_ts=int(timestamps[-1]),
+    ) == 1
+
     async def fail_remote_fetch(*args, **kwargs):
-        raise AssertionError("legacy repair should happen before remote fetch")
+        raise AssertionError("explicitly imported local data must prevent remote fetch")
 
     monkeypatch.setattr("hlcv_preparation._fetch_coin_range_into_v2_store", fail_remote_fetch)
 
@@ -956,7 +955,6 @@ async def test_resolve_v2_store_range_repairs_invalid_windows_from_partial_legac
         om=object(),
         catalog=catalog,
         store=store,
-        legacy_root=legacy_root,
         exchange="binance",
         coin="ETH",
         symbol=symbol,
@@ -1016,7 +1014,6 @@ async def test_resolve_v2_store_range_fetches_invalid_windows_with_context(monke
         om=StrictGapManager(),
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="binance",
         coin="ETH",
         symbol=symbol,
@@ -1084,7 +1081,6 @@ async def test_resolve_v2_store_range_ignores_persistent_gap_after_local_repair(
         om=StrictGapManager(),
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="binance",
         coin="ETH",
         symbol=symbol,
@@ -1141,7 +1137,6 @@ async def test_resolve_v2_store_range_keeps_verified_internal_gap_after_retry(
         om=object(),
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="binance",
         coin="ETH",
         symbol=symbol,
@@ -1207,7 +1202,6 @@ async def test_resolve_v2_store_range_retries_persistent_gap_when_due(
         om=object(),
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="binance",
         coin="ETH",
         symbol=symbol,
@@ -1257,7 +1251,6 @@ async def test_resolve_v2_store_range_excludes_large_internal_gap_from_partial_w
         om=StrictGapManager(),
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="binance",
         coin="ETH",
         symbol=symbol,
@@ -1340,7 +1333,6 @@ async def test_resolve_v2_store_range_repairs_stale_pre_inception_gap(monkeypatc
         om=FakeManager(),
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="binance",
         coin="CC",
         symbol=symbol,
@@ -1362,8 +1354,9 @@ async def test_resolve_v2_store_range_repairs_stale_pre_inception_gap(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure_reason", ["empty", "invalid_timestamp_values", "conflicting_duplicate_timestamps"])
 async def test_resolve_v2_store_range_fails_loudly_on_unrepaired_stale_pre_inception_gap(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, failure_reason
 ):
     monkeypatch.chdir(tmp_path)
     catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
@@ -1421,12 +1414,16 @@ async def test_resolve_v2_store_range_fails_loudly_on_unrepaired_stale_pre_incep
                 }
             )
 
+    if failure_reason != "empty":
+        async def malformed_repair(**kwargs):
+            return [V2FetchResult(False, failure_reason)]
+        monkeypatch.setattr("hlcv_preparation._fetch_invalid_windows_into_v2_store_results", malformed_repair)
+
     with pytest.raises(ValueError) as exc_info:
         await _resolve_v2_store_range(
             om=FakeManager(),
             catalog=catalog,
             store=store,
-            legacy_root=None,
             exchange="binance",
             coin="CC",
             symbol=symbol,
@@ -1437,6 +1434,7 @@ async def test_resolve_v2_store_range_fails_loudly_on_unrepaired_stale_pre_incep
             remote_fetch_log_label="v2 fetching missing range",
         )
 
+    assert isinstance(exc_info.value, SourceHistoryUnavailable) is (failure_reason == "empty")
     message = str(exc_info.value)
     assert "strict v2 HLCV repair failed for stale pre-inception gap" in message
     assert "coin=CC" in message
@@ -1537,7 +1535,6 @@ async def test_resolve_v2_store_range_keeps_unrepaired_stale_pre_inception_gap(
             om=FakeManager(),
             catalog=catalog,
             store=store,
-            legacy_root=None,
             exchange="binance",
             coin="CC",
             symbol=symbol,
@@ -1548,6 +1545,7 @@ async def test_resolve_v2_store_range_keeps_unrepaired_stale_pre_inception_gap(
             remote_fetch_log_label="v2 fetching missing range",
         )
 
+    assert isinstance(exc_info.value, SourceHistoryUnavailable)
     assert "strict v2 HLCV repair failed for stale pre-inception gap" in str(exc_info.value)
     first_remaining = catalog.get_persistent_gaps(
         "binance", "1m", symbol, first_gap_start, first_gap_end
@@ -1600,7 +1598,7 @@ async def test_resolve_v2_store_range_accepts_discovered_pre_inception_boundary(
     )
 
     async def fake_first_timestamps_unified(coins, exchange=None):
-        return {coin: int(start) for coin in coins}
+        return {coin: int(first) for coin in coins}
 
     monkeypatch.setattr("hlcv_preparation.get_first_timestamps_unified", fake_first_timestamps_unified)
 
@@ -1627,11 +1625,12 @@ async def test_resolve_v2_store_range_accepts_discovered_pre_inception_boundary(
                 }
             )
 
+    _bind_listing_metadata(FakeManager, "binance", symbol, first)
+
     rng = await _resolve_v2_store_range(
         om=FakeManager(),
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="binance",
         coin="HYPE",
         symbol=symbol,
@@ -1651,7 +1650,7 @@ async def test_resolve_v2_store_range_accepts_discovered_pre_inception_boundary(
     prefix_gaps = catalog.get_persistent_gaps("binance", "1m", symbol, int(start), int(first - 60_000))
     assert len(prefix_gaps) == 1
     assert prefix_gaps[0].reason == "pre_inception"
-    assert prefix_gaps[0].note == "discovered_first_candle_during_stale_repair"
+    assert prefix_gaps[0].note == "corroborated_source_history_boundary_v2"
     repaired_gaps = catalog.get_persistent_gaps("binance", "1m", symbol, int(first), int(end))
     assert repaired_gaps == []
 
@@ -1692,7 +1691,7 @@ async def test_discovered_pre_inception_boundary_replaces_overlapping_stale_gap(
     )
 
     async def fake_first_timestamps_unified(coins, exchange=None):
-        return {coin: int(requested_start) for coin in coins}
+        return {coin: int(first) for coin in coins}
 
     monkeypatch.setattr("hlcv_preparation.get_first_timestamps_unified", fake_first_timestamps_unified)
 
@@ -1722,11 +1721,12 @@ async def test_discovered_pre_inception_boundary_replaces_overlapping_stale_gap(
                 }
             )
 
+    _bind_listing_metadata(FakeManager, "binance", symbol, first)
+
     first_rng = await _resolve_v2_store_range(
         om=FakeManager(),
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="binance",
         coin="HYPE",
         symbol=symbol,
@@ -1746,7 +1746,7 @@ async def test_discovered_pre_inception_boundary_replaces_overlapping_stale_gap(
     assert len(prefix_gaps) == 1
     assert prefix_gaps[0].start_ts == int(requested_start)
     assert prefix_gaps[0].end_ts == int(first - 60_000)
-    assert prefix_gaps[0].note == "discovered_first_candle_during_stale_repair"
+    assert prefix_gaps[0].note == "corroborated_source_history_boundary_v2"
     prior_gaps = catalog.get_persistent_gaps(
         "binance", "1m", symbol, int(stale_gap_start), int(requested_start - 60_000)
     )
@@ -1757,7 +1757,6 @@ async def test_discovered_pre_inception_boundary_replaces_overlapping_stale_gap(
         om=FakeManager(),
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="binance",
         coin="HYPE",
         symbol=symbol,
@@ -1822,7 +1821,7 @@ async def test_resolve_v2_store_range_accepts_authoritative_leading_boundary_wit
     )
 
     async def fake_first_timestamps_unified(coins, exchange=None):
-        return {coin: int(start) for coin in coins}
+        return {coin: int(first) for coin in coins}
 
     monkeypatch.setattr("hlcv_preparation.get_first_timestamps_unified", fake_first_timestamps_unified)
 
@@ -1842,11 +1841,12 @@ async def test_resolve_v2_store_range_accepts_authoritative_leading_boundary_wit
             raise AssertionError("authoritative local boundary should not fetch remote data")
 
     caplog.set_level("INFO")
+    _bind_listing_metadata(FakeManager, "bybit", symbol, first)
+
     rng = await _resolve_v2_store_range(
         om=FakeManager(),
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="bybit",
         coin="OKB",
         symbol=symbol,
@@ -1865,7 +1865,7 @@ async def test_resolve_v2_store_range_accepts_authoritative_leading_boundary_wit
     assert prefix_gaps[0].start_ts == int(start)
     assert prefix_gaps[0].end_ts == int(first - 60_000)
     assert prefix_gaps[0].reason == "pre_inception"
-    assert prefix_gaps[0].note == "authoritative_first_candle_boundary"
+    assert prefix_gaps[0].note == "verified_source_history_boundary_v2"
     suffix_gaps = catalog.get_persistent_gaps("bybit", "1m", symbol, int(first), int(end))
     assert suffix_gaps == []
     assert any(
@@ -1906,7 +1906,7 @@ async def test_resolve_v2_store_range_accepts_confirmed_boundary_with_trailing_u
         retry_count=3,
         last_attempt_at=0,
         next_retry_at=4102444800000,
-        note="authoritative_first_candle_boundary",
+        note="verified_source_history_boundary_v2",
     )
     catalog.mark_gap(
         exchange="bybit",
@@ -1919,7 +1919,20 @@ async def test_resolve_v2_store_range_accepts_confirmed_boundary_with_trailing_u
         retry_count=3,
         last_attempt_at=0,
         next_retry_at=4102444800000,
-        note="authoritative_first_candle_boundary",
+        note="verified_source_history_boundary_v2",
+    )
+    catalog.mark_gap(
+        exchange="bybit",
+        timeframe="1m",
+        symbol=symbol,
+        start_ts=int(last + 60_000),
+        end_ts=int(end),
+        reason="trailing_unavailable",
+        persistent=True,
+        retry_count=3,
+        last_attempt_at=0,
+        next_retry_at=4102444800000,
+        note="confirmed_trailing_unavailable_fixture",
     )
 
     class FakeManager:
@@ -1937,7 +1950,6 @@ async def test_resolve_v2_store_range_accepts_confirmed_boundary_with_trailing_u
         om=manager,
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="bybit",
         coin="OKB",
         symbol=symbol,
@@ -1949,17 +1961,16 @@ async def test_resolve_v2_store_range_accepts_confirmed_boundary_with_trailing_u
     )
 
     assert rng is not None
-    np.testing.assert_array_equal(rng.timestamps, timestamps)
-    assert rng.valid.all()
+    np.testing.assert_array_equal(rng.timestamps[rng.valid], timestamps)
     assert manager.fetch_calls == 0
     assert any(
-        "[bybit] using confirmed v2 pre-inception boundary for OKB" in rec.message
+        "[bybit] using verified partial v2 coverage for OKB despite known gap(s)" in rec.message
         for rec in caplog.records
     )
 
 
 @pytest.mark.asyncio
-async def test_resolve_v2_store_range_accepts_legacy_mirrored_leading_boundary(
+async def test_resolve_v2_store_range_rejects_legacy_mirrored_leading_boundary(
     monkeypatch, tmp_path, caplog
 ):
     catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
@@ -2007,7 +2018,7 @@ async def test_resolve_v2_store_range_accepts_legacy_mirrored_leading_boundary(
 
         async def fetch_ohlcvs_for_v2_store(self, coin, *, start_ts, end_ts):
             self.fetch_calls += 1
-            raise AssertionError("legacy mirrored leading boundary should not fetch remote data")
+            return pd.DataFrame()
 
     manager = FakeManager()
     caplog.set_level("INFO")
@@ -2015,7 +2026,6 @@ async def test_resolve_v2_store_range_accepts_legacy_mirrored_leading_boundary(
         om=manager,
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="bybit",
         coin="SOL",
         symbol=symbol,
@@ -2025,19 +2035,10 @@ async def test_resolve_v2_store_range_accepts_legacy_mirrored_leading_boundary(
         local_hit_log_label="v2 local hit",
         remote_fetch_log_label="v2 fetching missing range",
     )
-
-    assert rng is not None
-    np.testing.assert_array_equal(rng.timestamps, timestamps)
-    assert rng.valid.all()
+    assert rng is None
     assert manager.fetch_calls == 0
     gaps = catalog.get_persistent_gaps("bybit", "1m", symbol, int(start), int(first - 60_000))
-    assert len(gaps) == 1
-    assert gaps[0].note == "mirrored_from_candlestick_manager"
-    assert any(
-        "[bybit] using legacy mirrored v2 pre-inception boundary for SOL" in rec.message
-        for rec in caplog.records
-    )
-
+    assert any(gap.note == "mirrored_from_candlestick_manager" for gap in gaps)
 
 @pytest.mark.asyncio
 async def test_resolve_v2_store_range_keeps_internal_gap_metadata_during_boundary_repair(
@@ -2074,7 +2075,7 @@ async def test_resolve_v2_store_range_keeps_internal_gap_metadata_during_boundar
     )
 
     async def fake_first_timestamps_unified(coins, exchange=None):
-        return {coin: int(start) for coin in coins}
+        return {coin: int(first) for coin in coins}
 
     monkeypatch.setattr("hlcv_preparation.get_first_timestamps_unified", fake_first_timestamps_unified)
 
@@ -2100,11 +2101,12 @@ async def test_resolve_v2_store_range_keeps_internal_gap_metadata_during_boundar
                 }
             )
 
+    _bind_listing_metadata(FakeManager, "binance", symbol, first)
+
     rng = await _resolve_v2_store_range(
         om=FakeManager(),
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="binance",
         coin="HYPE",
         symbol=symbol,
@@ -2127,7 +2129,7 @@ async def test_resolve_v2_store_range_keeps_internal_gap_metadata_during_boundar
 
 
 @pytest.mark.asyncio
-async def test_try_prepare_hlcvs_v2_local_uses_local_cache(monkeypatch, tmp_path):
+async def test_try_prepare_hlcvs_v2_local_uses_explicitly_imported_cache(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     legacy_root = tmp_path / "caches" / "ohlcv"
     (tmp_path / "caches" / "binance").mkdir(parents=True, exist_ok=True)
@@ -2156,6 +2158,15 @@ async def test_try_prepare_hlcvs_v2_local_uses_local_cache(monkeypatch, tmp_path
             (int(ts[2]), 0.0, 50021.0, 50019.0, 50020.0, 102.0),
         ],
     )
+
+    current_root = tmp_path / "caches" / "ohlcvs"
+    catalog = OhlcvCatalog(current_root / "catalog.sqlite")
+    store = OhlcvStore(current_root, catalog)
+    for symbol in ("ETH/USDT:USDT", "BTC/USDT:USDT"):
+        assert import_legacy_range_into_store(
+            store=store, legacy_root=legacy_root, exchange="binance", timeframe="1m",
+            symbol=symbol, start_ts=int(ts[0]), end_ts=int(ts[-1]),
+        ) == 3
 
     with open(tmp_path / "caches" / "binance" / "first_timestamps.json", "w", encoding="utf-8") as f:
         json.dump({"ETH": int(ts[0]), "BTC": int(ts[0])}, f)
@@ -2194,13 +2205,7 @@ async def test_try_prepare_hlcvs_v2_local_uses_local_cache(monkeypatch, tmp_path
             "cm_debug_level": 0,
             "cm_progress_log_interval_seconds": 0.0,
         },
-        "live": {
-            "approved_coins": {"long": ["ETH"], "short": []},
-            "minimum_coin_age_days": 0.0,
-            "warmup_ratio": 0.0,
-            "max_warmup_minutes": 0.0,
-        },
-        "bot": _minimal_bot_config(),
+        "bot": _minimal_bot_config({"long": ["ETH"], "short": []}),
     }
 
     prepared = await try_prepare_hlcvs_v2_local(config, "binance")
@@ -2215,10 +2220,36 @@ async def test_try_prepare_hlcvs_v2_local_uses_local_cache(monkeypatch, tmp_path
     assert mss["__meta__"]["btc_source_exchange"] == "binance"
 
 
-@pytest.mark.asyncio
-async def test_prepare_hlcvs_mss_prefers_local_v2_before_full_prepare(monkeypatch, tmp_path):
+def _fresh_backtest(monkeypatch):
     import rust_utils
 
+    monkeypatch.setattr(rust_utils, "check_and_maybe_compile", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        rust_utils,
+        "verify_loaded_runtime_extension",
+        lambda *args, **kwargs: {"skipped": "test"},
+    )
+    # Record the old entry even when backtest has never been imported.
+    monkeypatch.setitem(sys.modules, "backtest", None)
+    del sys.modules["backtest"]
+    monkeypatch.setattr(sys, "argv", sys.argv.copy())
+    return importlib.import_module("backtest")
+
+
+def test_fresh_backtest_import_restores_existing_module(monkeypatch):
+    original = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "backtest", original)
+    argv = sys.argv
+    with monkeypatch.context() as scoped:
+        fresh = _fresh_backtest(scoped)
+        assert sys.modules["backtest"] is fresh
+        assert fresh is not original
+    assert sys.modules["backtest"] is original
+    assert sys.argv is argv
+
+
+@pytest.mark.asyncio
+async def test_prepare_hlcvs_mss_prefers_local_v2_before_full_prepare(monkeypatch, tmp_path):
     prepared = (
         {
             "ETH": {"first_valid_index": 0, "last_valid_index": 0},
@@ -2232,26 +2263,15 @@ async def test_prepare_hlcvs_mss_prefers_local_v2_before_full_prepare(monkeypatc
     config = {
         "backtest": {
             "base_dir": str(tmp_path / "results"),
+            "exchanges": ["binance"],
             "start_date": "2026-04-01",
             "end_date": "2026-04-01",
             "gap_tolerance_ohlcvs_minutes": 120.0,
         },
-        "live": {
-            "approved_coins": {"long": ["ETH"], "short": []},
-            "warmup_ratio": 0.0,
-            "max_warmup_minutes": 0.0,
-        },
-        "bot": _minimal_bot_config(),
+        "bot": _minimal_bot_config({"long": ["ETH"], "short": []}),
     }
 
-    monkeypatch.setattr(rust_utils, "check_and_maybe_compile", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        rust_utils,
-        "verify_loaded_runtime_extension",
-        lambda *args, **kwargs: {"skipped": "test"},
-    )
-    sys.modules.pop("backtest", None)
-    backtest = importlib.import_module("backtest")
+    backtest = _fresh_backtest(monkeypatch)
 
     monkeypatch.setattr(backtest, "load_coins_hlcvs_from_cache", lambda *args, **kwargs: None)
 
@@ -2283,8 +2303,6 @@ async def test_prepare_hlcvs_mss_prefers_local_v2_before_full_prepare(monkeypatc
 async def test_prepare_hlcvs_mss_releases_payload_when_cache_save_interrupted(
     monkeypatch, tmp_path
 ):
-    import rust_utils
-
     hlcvs = np.array([[[101.0, 99.0, 100.0, 10.0]]], dtype=np.float64)
     prepared = (
         {
@@ -2298,26 +2316,15 @@ async def test_prepare_hlcvs_mss_releases_payload_when_cache_save_interrupted(
     config = {
         "backtest": {
             "base_dir": str(tmp_path / "results"),
+            "exchanges": ["binance"],
             "start_date": "2026-04-01",
             "end_date": "2026-04-01",
             "gap_tolerance_ohlcvs_minutes": 120.0,
         },
-        "live": {
-            "approved_coins": {"long": ["ETH"], "short": []},
-            "warmup_ratio": 0.0,
-            "max_warmup_minutes": 0.0,
-        },
-        "bot": _minimal_bot_config(),
+        "bot": _minimal_bot_config({"long": ["ETH"], "short": []}),
     }
 
-    monkeypatch.setattr(rust_utils, "check_and_maybe_compile", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        rust_utils,
-        "verify_loaded_runtime_extension",
-        lambda *args, **kwargs: {"skipped": "test"},
-    )
-    sys.modules.pop("backtest", None)
-    backtest = importlib.import_module("backtest")
+    backtest = _fresh_backtest(monkeypatch)
     monkeypatch.setattr(backtest, "load_coins_hlcvs_from_cache", lambda *args, **kwargs: None)
 
     async def fake_try_prepare(*args, **kwargs):
@@ -2341,8 +2348,6 @@ async def test_prepare_hlcvs_mss_releases_payload_when_cache_save_interrupted(
 async def test_prepare_hlcvs_mss_rejects_outer_v2_miss_without_legacy_fallback(
     monkeypatch, tmp_path
 ):
-    import rust_utils
-
     config = {
         "backtest": {
             "base_dir": str(tmp_path / "results"),
@@ -2350,22 +2355,10 @@ async def test_prepare_hlcvs_mss_rejects_outer_v2_miss_without_legacy_fallback(
             "end_date": "2026-04-01",
             "gap_tolerance_ohlcvs_minutes": 120.0,
         },
-        "live": {
-            "approved_coins": {"long": ["ETH"], "short": []},
-            "warmup_ratio": 0.0,
-            "max_warmup_minutes": 0.0,
-        },
-        "bot": _minimal_bot_config(),
+        "bot": _minimal_bot_config({"long": ["ETH"], "short": []}),
     }
 
-    monkeypatch.setattr(rust_utils, "check_and_maybe_compile", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        rust_utils,
-        "verify_loaded_runtime_extension",
-        lambda *args, **kwargs: {"skipped": "test"},
-    )
-    sys.modules.pop("backtest", None)
-    backtest = importlib.import_module("backtest")
+    backtest = _fresh_backtest(monkeypatch)
 
     monkeypatch.setattr(backtest, "load_coins_hlcvs_from_cache", lambda *args, **kwargs: None)
     calls = {"outer_v2": 0}
@@ -2389,8 +2382,6 @@ async def test_prepare_hlcvs_mss_rejects_outer_v2_miss_without_legacy_fallback(
 
 @pytest.mark.asyncio
 async def test_prepare_hlcvs_mss_strict_reraises_outer_v2_exception(monkeypatch, tmp_path):
-    import rust_utils
-
     config = {
         "backtest": {
             "base_dir": str(tmp_path / "results"),
@@ -2398,22 +2389,10 @@ async def test_prepare_hlcvs_mss_strict_reraises_outer_v2_exception(monkeypatch,
             "end_date": "2026-04-01",
             "gap_tolerance_ohlcvs_minutes": 120.0,
         },
-        "live": {
-            "approved_coins": {"long": ["ETH"], "short": []},
-            "warmup_ratio": 0.0,
-            "max_warmup_minutes": 0.0,
-        },
-        "bot": _minimal_bot_config(),
+        "bot": _minimal_bot_config({"long": ["ETH"], "short": []}),
     }
 
-    monkeypatch.setattr(rust_utils, "check_and_maybe_compile", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        rust_utils,
-        "verify_loaded_runtime_extension",
-        lambda *args, **kwargs: {"skipped": "test"},
-    )
-    sys.modules.pop("backtest", None)
-    backtest = importlib.import_module("backtest")
+    backtest = _fresh_backtest(monkeypatch)
 
     monkeypatch.setattr(backtest, "load_coins_hlcvs_from_cache", lambda *args, **kwargs: None)
 
@@ -2438,8 +2417,6 @@ async def test_prepare_hlcvs_mss_strict_reraises_outer_v2_exception(monkeypatch,
 async def test_prepare_hlcvs_mss_does_not_fallback_after_outer_v2_exception(
     monkeypatch, tmp_path
 ):
-    import rust_utils
-
     config = {
         "backtest": {
             "base_dir": str(tmp_path / "results"),
@@ -2447,22 +2424,10 @@ async def test_prepare_hlcvs_mss_does_not_fallback_after_outer_v2_exception(
             "end_date": "2026-04-01",
             "gap_tolerance_ohlcvs_minutes": 120.0,
         },
-        "live": {
-            "approved_coins": {"long": ["ETH"], "short": []},
-            "warmup_ratio": 0.0,
-            "max_warmup_minutes": 0.0,
-        },
-        "bot": _minimal_bot_config(),
+        "bot": _minimal_bot_config({"long": ["ETH"], "short": []}),
     }
 
-    monkeypatch.setattr(rust_utils, "check_and_maybe_compile", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        rust_utils,
-        "verify_loaded_runtime_extension",
-        lambda *args, **kwargs: {"skipped": "test"},
-    )
-    sys.modules.pop("backtest", None)
-    backtest = importlib.import_module("backtest")
+    backtest = _fresh_backtest(monkeypatch)
 
     monkeypatch.setattr(backtest, "load_coins_hlcvs_from_cache", lambda *args, **kwargs: None)
 
@@ -2482,8 +2447,6 @@ async def test_prepare_hlcvs_mss_does_not_fallback_after_outer_v2_exception(
 
 @pytest.mark.asyncio
 async def test_prepare_hlcvs_mss_strict_rejects_outer_v2_none(monkeypatch, tmp_path):
-    import rust_utils
-
     config = {
         "backtest": {
             "base_dir": str(tmp_path / "results"),
@@ -2491,22 +2454,10 @@ async def test_prepare_hlcvs_mss_strict_rejects_outer_v2_none(monkeypatch, tmp_p
             "end_date": "2026-04-01",
             "gap_tolerance_ohlcvs_minutes": 120.0,
         },
-        "live": {
-            "approved_coins": {"long": ["ETH"], "short": []},
-            "warmup_ratio": 0.0,
-            "max_warmup_minutes": 0.0,
-        },
-        "bot": _minimal_bot_config(),
+        "bot": _minimal_bot_config({"long": ["ETH"], "short": []}),
     }
 
-    monkeypatch.setattr(rust_utils, "check_and_maybe_compile", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        rust_utils,
-        "verify_loaded_runtime_extension",
-        lambda *args, **kwargs: {"skipped": "test"},
-    )
-    sys.modules.pop("backtest", None)
-    backtest = importlib.import_module("backtest")
+    backtest = _fresh_backtest(monkeypatch)
 
     monkeypatch.setattr(backtest, "load_coins_hlcvs_from_cache", lambda *args, **kwargs: None)
 
@@ -2529,23 +2480,17 @@ async def test_prepare_hlcvs_mss_strict_rejects_outer_v2_none(monkeypatch, tmp_p
 async def test_prepare_hlcvs_mss_stock_perp_source_dir_uses_direct_prepare(
     monkeypatch, tmp_path
 ):
-    import rust_utils
-
     source_dir = tmp_path / "ohlcv_source"
     config = {
         "backtest": {
             "base_dir": str(tmp_path / "results"),
+            "exchanges": ["hyperliquid"],
             "ohlcv_source_dir": str(source_dir),
             "start_date": "2026-04-01",
             "end_date": "2026-04-01",
             "gap_tolerance_ohlcvs_minutes": 120.0,
         },
-        "live": {
-            "approved_coins": {"long": ["xyz:AAPL"], "short": []},
-            "warmup_ratio": 0.0,
-            "max_warmup_minutes": 0.0,
-        },
-        "bot": _minimal_bot_config(),
+        "bot": _minimal_bot_config({"long": ["xyz:AAPL"], "short": []}),
     }
     prepared = (
         {
@@ -2557,14 +2502,7 @@ async def test_prepare_hlcvs_mss_stock_perp_source_dir_uses_direct_prepare(
         np.array([50_000.0], dtype=np.float64),
     )
 
-    monkeypatch.setattr(rust_utils, "check_and_maybe_compile", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        rust_utils,
-        "verify_loaded_runtime_extension",
-        lambda *args, **kwargs: {"skipped": "test"},
-    )
-    sys.modules.pop("backtest", None)
-    backtest = importlib.import_module("backtest")
+    backtest = _fresh_backtest(monkeypatch)
 
     monkeypatch.setattr(backtest, "load_coins_hlcvs_from_cache", lambda *args, **kwargs: None)
     direct_prepare_calls = []
@@ -2599,23 +2537,17 @@ async def test_prepare_hlcvs_mss_stock_perp_source_dir_uses_direct_prepare(
 async def test_prepare_hlcvs_mss_crypto_source_dir_uses_direct_prepare(
     monkeypatch, tmp_path
 ):
-    import rust_utils
-
     source_dir = tmp_path / "ohlcv_source"
     config = {
         "backtest": {
             "base_dir": str(tmp_path / "results"),
+            "exchanges": ["binance"],
             "ohlcv_source_dir": str(source_dir),
             "start_date": "2026-04-01",
             "end_date": "2026-04-01",
             "gap_tolerance_ohlcvs_minutes": 120.0,
         },
-        "live": {
-            "approved_coins": {"long": ["ETH"], "short": []},
-            "warmup_ratio": 0.0,
-            "max_warmup_minutes": 0.0,
-        },
-        "bot": _minimal_bot_config(),
+        "bot": _minimal_bot_config({"long": ["ETH"], "short": []}),
     }
     prepared = (
         {
@@ -2627,14 +2559,7 @@ async def test_prepare_hlcvs_mss_crypto_source_dir_uses_direct_prepare(
         np.array([50_000.0], dtype=np.float64),
     )
 
-    monkeypatch.setattr(rust_utils, "check_and_maybe_compile", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        rust_utils,
-        "verify_loaded_runtime_extension",
-        lambda *args, **kwargs: {"skipped": "test"},
-    )
-    sys.modules.pop("backtest", None)
-    backtest = importlib.import_module("backtest")
+    backtest = _fresh_backtest(monkeypatch)
 
     monkeypatch.setattr(backtest, "load_coins_hlcvs_from_cache", lambda *args, **kwargs: None)
     direct_prepare_calls = []
@@ -2669,8 +2594,6 @@ async def test_prepare_hlcvs_mss_crypto_source_dir_uses_direct_prepare(
 async def test_prepare_hlcvs_mss_stock_perp_without_source_dir_keeps_strict_boundary(
     monkeypatch, tmp_path
 ):
-    import rust_utils
-
     config = {
         "backtest": {
             "base_dir": str(tmp_path / "results"),
@@ -2678,22 +2601,10 @@ async def test_prepare_hlcvs_mss_stock_perp_without_source_dir_keeps_strict_boun
             "end_date": "2026-04-01",
             "gap_tolerance_ohlcvs_minutes": 120.0,
         },
-        "live": {
-            "approved_coins": {"long": ["xyz:AAPL"], "short": []},
-            "warmup_ratio": 0.0,
-            "max_warmup_minutes": 0.0,
-        },
-        "bot": _minimal_bot_config(),
+        "bot": _minimal_bot_config({"long": ["xyz:AAPL"], "short": []}),
     }
 
-    monkeypatch.setattr(rust_utils, "check_and_maybe_compile", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        rust_utils,
-        "verify_loaded_runtime_extension",
-        lambda *args, **kwargs: {"skipped": "test"},
-    )
-    sys.modules.pop("backtest", None)
-    backtest = importlib.import_module("backtest")
+    backtest = _fresh_backtest(monkeypatch)
 
     monkeypatch.setattr(backtest, "load_coins_hlcvs_from_cache", lambda *args, **kwargs: None)
     strict_calls = []
@@ -2719,8 +2630,6 @@ async def test_prepare_hlcvs_mss_stock_perp_without_source_dir_keeps_strict_boun
 async def test_prepare_hlcvs_mss_mixed_stock_without_source_dir_does_not_downgrade_crypto(
     monkeypatch, tmp_path
 ):
-    import rust_utils
-
     config = {
         "backtest": {
             "base_dir": str(tmp_path / "results"),
@@ -2728,22 +2637,10 @@ async def test_prepare_hlcvs_mss_mixed_stock_without_source_dir_does_not_downgra
             "end_date": "2026-04-01",
             "gap_tolerance_ohlcvs_minutes": 120.0,
         },
-        "live": {
-            "approved_coins": {"long": ["ETH", "xyz:AAPL"], "short": []},
-            "warmup_ratio": 0.0,
-            "max_warmup_minutes": 0.0,
-        },
-        "bot": _minimal_bot_config(),
+        "bot": _minimal_bot_config({"long": ["ETH", "xyz:AAPL"], "short": []}),
     }
 
-    monkeypatch.setattr(rust_utils, "check_and_maybe_compile", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        rust_utils,
-        "verify_loaded_runtime_extension",
-        lambda *args, **kwargs: {"skipped": "test"},
-    )
-    sys.modules.pop("backtest", None)
-    backtest = importlib.import_module("backtest")
+    backtest = _fresh_backtest(monkeypatch)
 
     monkeypatch.setattr(backtest, "load_coins_hlcvs_from_cache", lambda *args, **kwargs: None)
     strict_calls = []
@@ -2771,8 +2668,6 @@ async def test_prepare_hlcvs_mss_stock_perp_source_dir_loads_real_values(
 ):
     import hlcv_preparation as hp
     from ohlcv_utils import dump_ohlcv_data
-    import rust_utils
-
     source_dir = tmp_path / "ohlcv_source"
     start_ts = month_start_ts(2026, 4)
     stock_dir = source_dir / "hyperliquid" / "1m" / "xyz:AAPL"
@@ -2794,18 +2689,13 @@ async def test_prepare_hlcvs_mss_stock_perp_source_dir_loads_real_values(
     config = {
         "backtest": {
             "base_dir": str(tmp_path / "results"),
+            "exchanges": ["hyperliquid"],
             "ohlcv_source_dir": str(source_dir),
             "start_date": "2026-04-01",
             "end_date": "2026-04-01",
             "gap_tolerance_ohlcvs_minutes": 120.0,
         },
-        "live": {
-            "approved_coins": {"long": ["xyz:AAPL"], "short": []},
-            "minimum_coin_age_days": 0.0,
-            "warmup_ratio": 0.0,
-            "max_warmup_minutes": 0.0,
-        },
-        "bot": _minimal_bot_config(),
+        "bot": _minimal_bot_config({"long": ["xyz:AAPL"], "short": []}),
     }
 
     class FakeCm:
@@ -2850,12 +2740,6 @@ async def test_prepare_hlcvs_mss_stock_perp_source_dir_loads_real_values(
         self.cc = FakeExchange()
         self.cm = FakeCm()
 
-    monkeypatch.setattr(rust_utils, "check_and_maybe_compile", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        rust_utils,
-        "verify_loaded_runtime_extension",
-        lambda *args, **kwargs: {"skipped": "test"},
-    )
     monkeypatch.setattr(hp, "_has_tradfi_provider_config", lambda: True)
 
     async def fake_first_timestamps(_coins, exchange=None):
@@ -2865,8 +2749,7 @@ async def test_prepare_hlcvs_mss_stock_perp_source_dir_loads_real_values(
     monkeypatch.setattr(hp, "get_first_timestamps_unified", fake_first_timestamps)
     monkeypatch.setattr(hp.HLCVManager, "load_markets", fake_load_markets)
     monkeypatch.setattr(hp.HLCVManager, "load_cc", fake_load_cc)
-    sys.modules.pop("backtest", None)
-    backtest = importlib.import_module("backtest")
+    backtest = _fresh_backtest(monkeypatch)
 
     monkeypatch.setattr(backtest, "load_coins_hlcvs_from_cache", lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -2985,13 +2868,7 @@ async def test_prepare_hlcvs_internal_masks_invalid_direct_fetch_rows(monkeypatc
             return {}
 
     config = {
-        "live": {
-            "approved_coins": {"long": ["ETH"], "short": []},
-            "minimum_coin_age_days": 0.0,
-            "warmup_ratio": 0.0,
-            "max_warmup_minutes": 0.0,
-        },
-        "bot": _minimal_bot_config(),
+        "bot": _minimal_bot_config({"long": ["ETH"], "short": []}),
     }
 
     mss, timestamps, aligned = await prepare_hlcvs_internal(
@@ -3029,12 +2906,7 @@ async def test_prepare_hlcvs_prefers_local_v2_before_legacy_prepare(monkeypatch)
             "end_date": "2026-04-01",
             "gap_tolerance_ohlcvs_minutes": 120.0,
         },
-        "live": {
-            "approved_coins": {"long": ["ETH"], "short": []},
-            "warmup_ratio": 0.0,
-            "max_warmup_minutes": 0.0,
-        },
-        "bot": _minimal_bot_config(),
+        "bot": _minimal_bot_config({"long": ["ETH"], "short": []}),
     }
 
     async def fake_try_prepare(*args, **kwargs):
@@ -3121,13 +2993,7 @@ async def test_try_prepare_hlcvs_v2_local_fetches_missing_remote_range_into_stor
             "cm_debug_level": 0,
             "cm_progress_log_interval_seconds": 0.0,
         },
-        "live": {
-            "approved_coins": {"long": ["ETH"], "short": []},
-            "minimum_coin_age_days": 0.0,
-            "warmup_ratio": 0.0,
-            "max_warmup_minutes": 0.0,
-        },
-        "bot": _minimal_bot_config(),
+        "bot": _minimal_bot_config({"long": ["ETH"], "short": []}),
     }
 
     prepared = await try_prepare_hlcvs_v2_local(config, "binance")
@@ -3213,13 +3079,7 @@ async def test_try_prepare_hlcvs_v2_local_persists_persistent_cm_gap_after_empty
             "cm_debug_level": 0,
             "cm_progress_log_interval_seconds": 0.0,
         },
-        "live": {
-            "approved_coins": {"long": ["ETH"], "short": []},
-            "minimum_coin_age_days": 0.0,
-            "warmup_ratio": 0.0,
-            "max_warmup_minutes": 0.0,
-        },
-        "bot": _minimal_bot_config(),
+        "bot": _minimal_bot_config({"long": ["ETH"], "short": []}),
     }
 
     prepared = await try_prepare_hlcvs_v2_local(config, "binance")
@@ -3302,7 +3162,6 @@ async def test_resolve_v2_store_range_refetches_corrupt_chunk(tmp_path):
         om=FakeManager(),
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="binance",
         coin="ETH",
         symbol="ETH/USDT:USDT",
@@ -3357,7 +3216,6 @@ async def test_resolve_v2_store_range_repairs_missing_checksum_chunk(tmp_path):
         om=manager,
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="binance",
         coin="ETH",
         symbol="ETH/USDT:USDT",
@@ -3421,7 +3279,6 @@ async def test_corrupt_chunk_repair_rebuilds_full_chunk_not_only_requested_slice
         om=FakeManager(),
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="binance",
         coin="ETH",
         symbol="ETH/USDT:USDT",
@@ -3487,7 +3344,6 @@ async def test_corrupt_chunk_repair_clears_unreturned_rows_in_refetch_window(tmp
         om=FakeManager(),
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="binance",
         coin="ETH",
         symbol="ETH/USDT:USDT",
@@ -3551,7 +3407,6 @@ async def test_corrupt_chunk_failed_repair_preserves_existing_rows(tmp_path):
         om=FakeManager(),
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchange="binance",
         coin="ETH",
         symbol="ETH/USDT:USDT",
@@ -3744,3 +3599,245 @@ async def test_stalled_corrected_pages_preserve_usable_v2_partial_progress(tmp_p
     saved = store.read_range("kucoin", "1m", symbol, start, end)
     assert list(saved.valid) == [True, True, True, False, False, False]
     assert np.all(saved.values[:3, 2] == 98)
+
+
+def test_uncovered_invalid_windows_subtracts_persistent_gaps_only():
+    from hlcv_preparation import _uncovered_invalid_windows
+
+    start, m = month_start_ts(2026, 4), 60_000
+    gaps = [
+        SimpleNamespace(start_ts=start, end_ts=start + 4 * m, persistent=True),
+        SimpleNamespace(start_ts=start + 8 * m, end_ts=start + 9 * m, persistent=False),
+        SimpleNamespace(start_ts=start + 12 * m, end_ts=start + 14 * m, persistent=True),
+    ]
+    windows = [(start, start + 6 * m), (start + 8 * m, start + 16 * m), (start + 20 * m, start + 25 * m)]
+    assert _uncovered_invalid_windows(gaps, windows) == [
+        (start + 5 * m, start + 6 * m),
+        (start + 8 * m, start + 11 * m),
+        (start + 15 * m, start + 16 * m),
+        (start + 20 * m, start + 25 * m),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resolve_v2_store_range_fetches_uncovered_trailing_window_without_refetching_prefix(tmp_path):
+    catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
+    store = OhlcvStore(tmp_path / "caches" / "ohlcvs", catalog)
+    symbol = "ONDO/USDT:USDT"
+    start = month_start_ts(2026, 4)
+    first, end = start + 200 * 60_000, start + 214 * 60_000
+    full_ts = np.arange(first, end + 1, 60_000, dtype=np.int64)
+    full_vals = np.column_stack([np.full(len(full_ts), v, dtype=np.float32) for v in (101.0, 99.0, 100.0, 10.0)])
+    store.write_rows("binance", "1m", symbol, full_ts[:5], full_vals[:5])
+    catalog.mark_gap(
+        exchange="binance", timeframe="1m", symbol=symbol,
+        start_ts=int(start), end_ts=int(first - 60_000), reason="pre_inception",
+        persistent=True, retry_count=0, last_attempt_at=0, next_retry_at=4102444800000,
+        note="corroborated_source_history_boundary_v2",
+    )
+
+    calls = []
+
+    class FakeManager:
+        gap_tolerance_ohlcvs_minutes = 120.0
+        cm = None
+
+        def update_timestamp_range(self, new_start_ts, new_end_ts):
+            self.start_ts, self.end_ts = int(new_start_ts), int(new_end_ts)
+
+        async def fetch_ohlcvs_for_v2_store(self, coin, *, start_ts, end_ts):
+            calls.append((int(start_ts), int(end_ts)))
+            mask = (full_ts >= int(start_ts)) & (full_ts <= int(end_ts))
+            return pd.DataFrame({
+                "timestamp": full_ts[mask], "high": full_vals[mask, 0],
+                "low": full_vals[mask, 1], "close": full_vals[mask, 2], "volume": full_vals[mask, 3],
+            })
+
+    rng = await _resolve_v2_store_range(
+        om=FakeManager(), catalog=catalog, store=store, exchange="binance", coin="ONDO", symbol=symbol,
+        start_ts=int(start), end_ts=int(end), allow_remote_fetch=True, allow_partial_window=True,
+        local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+    )
+    assert rng is not None and rng.valid.all()
+    np.testing.assert_array_equal(rng.timestamps, full_ts)
+    assert len(calls) == 1 and calls[0][0] >= int(first) and calls[0][1] == int(end)
+
+
+@pytest.mark.asyncio
+async def test_resolve_v2_store_range_offline_rejects_uncovered_trailing_window_with_confirmed_prefix(tmp_path):
+    from simulation_data import OfflineDataError, simulation_data_policy
+
+    catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
+    store = OhlcvStore(tmp_path / "caches" / "ohlcvs", catalog)
+    symbol = "ONDO/USDT:USDT"
+    start = month_start_ts(2026, 4)
+    first = start + 200 * 60_000
+    end = first + 184 * 60_000
+    ts = np.array([first + i * 60_000 for i in range(5)], dtype=np.int64)
+    vals = np.column_stack([np.full(5, v, dtype=np.float32) for v in (101.0, 99.0, 100.0, 10.0)])
+    store.write_rows("binance", "1m", symbol, ts, vals)
+    catalog.mark_gap(
+        exchange="binance", timeframe="1m", symbol=symbol,
+        start_ts=int(start), end_ts=int(first - 60_000), reason="pre_inception",
+        persistent=True, retry_count=0, last_attempt_at=0, next_retry_at=4102444800000,
+        note="corroborated_source_history_boundary_v2",
+    )
+    om = SimpleNamespace(gap_tolerance_ohlcvs_minutes=120.0, cm=None)
+    assert await _resolve_v2_store_range(
+        om=om, catalog=catalog, store=store, exchange="binance", coin="ONDO", symbol=symbol,
+        start_ts=int(start), end_ts=int(end), allow_remote_fetch=False, allow_partial_window=True,
+        local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+    ) is None
+    with simulation_data_policy({"backtest": {"offline": True}}):
+        with pytest.raises(OfflineDataError):
+            await _resolve_v2_store_range(
+                om=om, catalog=catalog, store=store, exchange="binance", coin="ONDO", symbol=symbol,
+                start_ts=int(start), end_ts=int(end), allow_remote_fetch=False, allow_partial_window=True,
+                local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+            )
+
+
+@pytest.mark.asyncio
+async def test_resolve_v2_store_range_persists_confirmed_short_gaps_and_continues_after_empty_window(tmp_path):
+    from simulation_data import simulation_data_policy
+
+    catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
+    store = OhlcvStore(tmp_path / "caches" / "ohlcvs", catalog)
+    symbol = "BTC/USDT:USDT"
+    start = month_start_ts(2026, 4)
+    full_ts = np.arange(start, start + 100 * 60_000, 60_000, dtype=np.int64)
+    end = int(full_ts[-1])
+    full_vals = np.column_stack([np.full(100, v, dtype=np.float32) for v in (101.0, 99.0, 100.0, 10.0)])
+
+    # Local cache has bars 0..9 and 20..90; bars 10..19 are a due internal gap that stays empty,
+    # bars 91..97 are repairable, and bars 98..99 stay empty (short trailing gap <= tolerance).
+    store.write_rows("okx", "1m", symbol, np.concatenate([full_ts[:10], full_ts[20:91]]),
+                     np.vstack([full_vals[:10], full_vals[20:91]]))
+    catalog.mark_gap(
+        exchange="okx", timeframe="1m", symbol=symbol,
+        start_ts=int(full_ts[10]), end_ts=int(full_ts[19]), reason="internal_gap",
+        persistent=True, retry_count=1, last_attempt_at=0, next_retry_at=1,
+        note="earlier_internal_gap",
+    )
+
+    calls = []
+
+    class FakeManager:
+        gap_tolerance_ohlcvs_minutes = 120.0
+        cm = None
+
+        def update_timestamp_range(self, new_start_ts, new_end_ts):
+            self.start_ts, self.end_ts = int(new_start_ts), int(new_end_ts)
+
+        async def fetch_ohlcvs_for_v2_store(self, coin, *, start_ts, end_ts):
+            calls.append((int(start_ts), int(end_ts)))
+            if int(end_ts) <= int(full_ts[90]):
+                return pd.DataFrame(columns=["timestamp", "high", "low", "close", "volume"])
+            mask = (full_ts >= int(start_ts)) & (full_ts <= int(full_ts[97]))
+            return pd.DataFrame({
+                "timestamp": full_ts[mask], "high": full_vals[mask, 0],
+                "low": full_vals[mask, 1], "close": full_vals[mask, 2], "volume": full_vals[mask, 3],
+            })
+
+    online_rng = await _resolve_v2_store_range(
+        om=FakeManager(), catalog=catalog, store=store, exchange="okx", coin="BTC", symbol=symbol,
+        start_ts=int(start), end_ts=int(end), allow_remote_fetch=True, allow_partial_window=True,
+        local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+    )
+    assert online_rng is not None
+    assert len(calls) == 2  # continued past empty first window to repair trailing window
+    assert int(online_rng.timestamps[int(np.flatnonzero(online_rng.valid)[-1])]) == int(full_ts[97])
+
+    # Short leftover tail (98..99) was persisted so offline mode reproduces the cache.
+    tail_gaps = [g for g in catalog.get_persistent_gaps("okx", "1m", symbol, int(full_ts[98]), int(end))
+                 if str(g.reason) == "trailing_unavailable"]
+    assert tail_gaps and int(tail_gaps[0].start_ts) == int(full_ts[98]) and int(tail_gaps[0].end_ts) == int(end)
+    with simulation_data_policy({"backtest": {"offline": True}}):
+        offline_rng = await _resolve_v2_store_range(
+            om=FakeManager(), catalog=catalog, store=store, exchange="okx", coin="BTC", symbol=symbol,
+            start_ts=int(start), end_ts=int(end), allow_remote_fetch=False, allow_partial_window=True,
+            local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+        )
+    assert offline_rng is not None
+    assert int(offline_rng.timestamps[int(np.flatnonzero(offline_rng.valid)[-1])]) == int(full_ts[97])
+
+
+@pytest.mark.asyncio
+async def test_resolve_v2_store_range_fails_loudly_on_malformed_targeted_fetch(monkeypatch, tmp_path):
+    from hlcv_preparation import V2FetchResult
+
+    catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
+    store = OhlcvStore(tmp_path / "caches" / "ohlcvs", catalog)
+    symbol = "ONDO/USDT:USDT"
+    start = month_start_ts(2026, 4)
+    first, end = start + 200 * 60_000, start + 214 * 60_000
+    ts = np.arange(first, first + 5 * 60_000, 60_000, dtype=np.int64)
+    vals = np.column_stack([np.full(5, v, dtype=np.float32) for v in (101.0, 99.0, 100.0, 10.0)])
+    store.write_rows("binance", "1m", symbol, ts, vals)
+    catalog.mark_gap(
+        exchange="binance", timeframe="1m", symbol=symbol,
+        start_ts=int(start), end_ts=int(first - 60_000), reason="pre_inception",
+        persistent=True, retry_count=0, last_attempt_at=0, next_retry_at=4102444800000,
+        note="corroborated_source_history_boundary_v2",
+    )
+
+    async def malformed_repair(**kwargs):
+        return [V2FetchResult(False, "malformed_payload")]
+
+    monkeypatch.setattr("hlcv_preparation._fetch_invalid_windows_into_v2_store_results", malformed_repair)
+    with pytest.raises(ValueError, match="malformed response.*malformed_payload"):
+        await _resolve_v2_store_range(
+            om=SimpleNamespace(gap_tolerance_ohlcvs_minutes=120.0, cm=None),
+            catalog=catalog, store=store, exchange="binance", coin="ONDO", symbol=symbol,
+            start_ts=int(start), end_ts=int(end), allow_remote_fetch=True, allow_partial_window=True,
+            local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+        )
+
+
+@pytest.mark.asyncio
+async def test_resolve_v2_store_range_empty_tail_fetch_does_not_certify_offline_boundary(tmp_path):
+    from simulation_data import OfflineDataError, simulation_data_policy
+
+    catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
+    store = OhlcvStore(tmp_path / "caches" / "ohlcvs", catalog)
+    symbol = "ONDO/USDT:USDT"
+    start = month_start_ts(2026, 4)
+    first, end = start + 200 * 60_000, start + 214 * 60_000
+    ts = np.arange(first, first + 5 * 60_000, 60_000, dtype=np.int64)
+    vals = np.column_stack([np.full(5, v, dtype=np.float32) for v in (101.0, 99.0, 100.0, 10.0)])
+    store.write_rows("okx", "1m", symbol, ts, vals)
+    catalog.mark_gap(
+        exchange="okx", timeframe="1m", symbol=symbol,
+        start_ts=int(start), end_ts=int(first - 60_000), reason="pre_inception",
+        persistent=True, retry_count=0, last_attempt_at=0, next_retry_at=4102444800000,
+        note="corroborated_source_history_boundary_v2",
+    )
+
+    class EmptyFetchManager:
+        gap_tolerance_ohlcvs_minutes = 120.0
+        cm = None
+
+        def update_timestamp_range(self, new_start_ts, new_end_ts):
+            self.start_ts, self.end_ts = int(new_start_ts), int(new_end_ts)
+
+        async def fetch_ohlcvs_for_v2_store(self, coin, *, start_ts, end_ts):
+            return pd.DataFrame(columns=["timestamp", "high", "low", "close", "volume"])
+
+    om = EmptyFetchManager()
+    await _resolve_v2_store_range(
+        om=om, catalog=catalog, store=store, exchange="okx", coin="ONDO", symbol=symbol,
+        start_ts=int(start), end_ts=int(end), allow_remote_fetch=True, allow_partial_window=True,
+        local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+    )
+    tail_gaps = [
+        g for g in catalog.get_persistent_gaps("okx", "1m", symbol, int(first + 5 * 60_000), int(end))
+        if str(g.reason) == "trailing_unavailable"
+    ]
+    assert not tail_gaps
+    with simulation_data_policy({"backtest": {"offline": True}}):
+        with pytest.raises(OfflineDataError):
+            await _resolve_v2_store_range(
+                om=om, catalog=catalog, store=store, exchange="okx", coin="ONDO", symbol=symbol,
+                start_ts=int(start), end_ts=int(end), allow_remote_fetch=False, allow_partial_window=True,
+                local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+            )

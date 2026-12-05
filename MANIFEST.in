@@ -1,0 +1,7 @@
+include schemas/config-v9.schema.json
+include requirements-live.txt requirements-full.txt requirements-dev.txt requirements-rust.txt
+include rust-toolchain.toml passivbot-rust/Cargo.toml passivbot-rust/Cargo.lock passivbot-rust/build.rs
+recursive-include passivbot-rust/src *.rs *.metal
+include src/monitor_dashboard_static/*
+recursive-include src/tools/backtest_dashboard_static *.html *.css *.js
+recursive-include src/tools/fills_report_static *.html *.js

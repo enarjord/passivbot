@@ -11,6 +11,7 @@ Tests cover:
 - Inception timestamp tracking
 - Parallel fetching behavior
 """
+from config.universe import set_side_universe_sources
 
 import asyncio
 import json
@@ -36,6 +37,7 @@ import utils
 from hlcv_preparation import HLCVManager, prepare_hlcvs, prepare_hlcvs_combined
 from candlestick_manager import CandlestickManager, CANDLE_DTYPE
 from ohlcv_catalog import OhlcvCatalog
+from ohlcv_legacy_import import import_legacy_range_into_store
 from ohlcv_store import OhlcvStore, month_start_ts
 
 LEGACY_DTYPE = np.dtype(
@@ -210,36 +212,33 @@ def sample_config():
             "long": {
                 "enabled": True,
                 "n_positions": 2,
-                "total_wallet_exposure_limit": 1.0,
-                "wallet_exposure_limit": 0.5,
-                "ema_span_0": 1000.0,
-                "ema_span_1": 1500.0,
-                "forager_volume_ema_span_1m": 2000.0,
-                "forager_volatility_ema_span_1m": 100.0,
-                "entry_volatility_ema_span_1h": 1.0,
+                "total_wallet_exposure_limit_ratio": 1.0,
+                "wallet_exposure_limit_ratio": 0.5,
+                "ema_span_0_minutes": 1000.0,
+                "ema_span_1_minutes": 1500.0,
+                "forager_volume_ema_span_minutes": 2000.0,
+                "forager_log_range_ema_span_minutes": 100.0,
+                "entry_log_range_ema_span_1h_candles": 1.0,
+                "universe": {"minimum_coin_age_days": 0.0,
+                    "approved_coins": ["BTC/USDT:USDT", "ETH/USDT:USDT"],
+                    "ignored_coins": [],
+                },
             },
             "short": {
                 "enabled": True,
                 "n_positions": 1,
-                "total_wallet_exposure_limit": 0.5,
-                "wallet_exposure_limit": 0.5,
-                "ema_span_0": 1000.0,
-                "ema_span_1": 1500.0,
-                "forager_volume_ema_span_1m": 2000.0,
-                "forager_volatility_ema_span_1m": 100.0,
-                "entry_volatility_ema_span_1h": 1.0,
+                "total_wallet_exposure_limit_ratio": 0.5,
+                "wallet_exposure_limit_ratio": 0.5,
+                "ema_span_0_minutes": 1000.0,
+                "ema_span_1_minutes": 1500.0,
+                "forager_volume_ema_span_minutes": 2000.0,
+                "forager_log_range_ema_span_minutes": 100.0,
+                "entry_log_range_ema_span_1h_candles": 1.0,
+                "universe": {"minimum_coin_age_days": 0.0, "approved_coins": ["BTC/USDT:USDT"], "ignored_coins": []},
             },
+            "portfolio": {"warmup": {"max_minutes": None, "activation_span_fraction": 3.0}}, "global": {"universe": {}},
         },
-        "live": {
-            "approved_coins": {
-                "long": ["BTC/USDT:USDT", "ETH/USDT:USDT"],
-                "short": ["BTC/USDT:USDT"],
-            },
-            "ignored_coins": {"long": [], "short": []},
-            "minimum_coin_age_days": 0.0,
-            "max_warmup_minutes": 0.0,
-            "warmup_ratio": 3.0,
-        },
+        "live": {},
         "backtest": {
             "start_date": "2024-01-01",
             "end_date": "2024-01-02",
@@ -248,9 +247,7 @@ def sample_config():
             "cm_debug_level": 0,
             "cm_progress_log_interval_seconds": 10.0,
         },
-        "optimize": {
-            "bounds": {},
-        },
+        "optimize": {"bounds": {}},
     }
 
 
@@ -637,7 +634,8 @@ class TestPrepareHLCVSBtcFallback:
     """Regression tests for BTC benchmark fallback behavior."""
 
     @pytest.mark.asyncio
-    async def test_prepare_hlcvs_uses_binance_fallback_for_btc(self, sample_config):
+    @pytest.mark.parametrize("native_partial", [False, True])
+    async def test_prepare_hlcvs_uses_binance_fallback_for_btc(self, sample_config, native_partial):
         timestamps = np.array([1704067200000, 1704067260000], dtype=np.int64)
         hlcvs = np.zeros((2, 1, 6), dtype=np.float32)
         calls = []
@@ -650,6 +648,11 @@ class TestPrepareHLCVSBtcFallback:
                 return pd.DataFrame(columns=["timestamp", "close"])
             calls.append(self.exchange)
             if self.exchange == "hyperliquid":
+                if native_partial:
+                    return pd.DataFrame({
+                        "timestamp": timestamps, "close": [60000.0, 60000.0],
+                        "valid": [True, False],
+                    })
                 return pd.DataFrame(columns=["timestamp", "close"])
             return pd.DataFrame(
                 {
@@ -735,6 +738,41 @@ class TestPrepareHLCVSBtcFallback:
         np.testing.assert_allclose(btc_usd_prices, np.array([50000.0, 50010.0]))
         assert mss["BTC"]["first_valid_index"] == 0
         assert mss["BTC"]["last_valid_index"] == 1
+
+
+@pytest.mark.asyncio
+async def test_prepare_external_hyperliquid_frames_scope_synthetic_gap_tradeability(
+    sample_config, tmp_path, monkeypatch,
+):
+    import hlcv_preparation as hp
+
+    monkeypatch.chdir(tmp_path)
+    sample_config["backtest"]["ohlcv_source_dir"] = str(tmp_path / "source")
+    sample_config["backtest"]["exchanges"] = ["hyperliquid"]
+    start_ts = 1704067200000
+    timestamps = start_ts + np.arange(3, dtype=np.int64) * 60_000
+    aligned = np.array([
+        [101.0, 99.0, 100.0, 10.0],
+        [np.nan, np.nan, np.nan, np.nan],
+        [102.0, 100.0, 101.0, 11.0],
+    ])
+    coins = ("BTC", "xyz:AAPL")
+
+    async def prepare_frames(*args, **kwargs):
+        return {coin: {} for coin in coins}, timestamps, {coin: aligned for coin in coins}
+
+    async def get_btc(self, coin):
+        assert coin == "BTC"
+        return pd.DataFrame({"timestamp": timestamps, "close": [50_000.0] * 3})
+
+    monkeypatch.setattr(hp, "prepare_hlcvs_internal", prepare_frames)
+    monkeypatch.setattr(hp.HLCVManager, "get_ohlcvs", get_btc)
+    mss, _, _, _ = await hp.prepare_hlcvs(sample_config, "hyperliquid")
+
+    assert mss["xyz:AAPL"]["last_valid_index"] == 2
+    assert mss["xyz:AAPL"]["synthetic_gap_fill_tradable"] is True
+    assert mss["BTC"]["last_valid_index"] == 0
+    assert "synthetic_gap_fill_tradable" not in mss["BTC"]
 
 
 @pytest.mark.asyncio
@@ -824,87 +862,36 @@ async def test_prepare_hlcvs_internal_raises_on_coin_fetch_failure(
             60_000,
             FakeManager(),
         )
-    first_timestamps_mock.assert_awaited_once_with(
-        ["BAD", "GOOD"], exchange="binance"
-    )
+    first_timestamps_mock.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_prepare_hlcvs_internal_raises_on_first_timestamp_failure(
-    sample_config, monkeypatch
+async def test_prepare_hlcvs_internal_keeps_age_out_of_candle_preparation(
+    sample_config, monkeypatch,
 ):
-    sample_config["live"]["minimum_coin_age_days"] = 1.0
-
+    start = 1_704_067_200_000
+    sample_config["bot"]["long"]["universe"]["minimum_coin_age_days"] = 60.0
+    sample_config["bot"]["short"]["universe"]["minimum_coin_age_days"] = 7.0
+    requested = []
     class FakeManager:
-        async def load_markets(self):
-            return None
-
-        def has_coin(self, coin):
-            return True
-
+        async def load_markets(self): return None
+        def has_coin(self, coin): return True
         async def get_first_timestamp(self, coin):
-            raise RuntimeError("simulated timestamp outage")
-
-        def update_date_range(self, start_ts):
-            raise AssertionError("get_ohlcvs should not run after first timestamp failure")
-
+            pytest.fail("admission does not request a second fabricated inception")
+        def update_date_range(self, timestamp): requested.append(timestamp)
         async def get_ohlcvs(self, coin):
-            raise AssertionError("get_ohlcvs should not run after first timestamp failure")
-
-        def get_market_specific_settings(self, coin):
-            return {"exchange": "binance", "symbol": f"{coin}/USDT:USDT"}
-
-    monkeypatch.setattr(
-        hp,
-        "get_first_timestamps_unified",
-        AsyncMock(return_value={"BAD": 1, "GOOD": 1}),
-    )
-
-    with pytest.raises(RuntimeError, match="get_first_timestamp failed for BAD"):
-        await hp.prepare_hlcvs_internal(
-            sample_config,
-            ["BAD", "GOOD"],
-            "binance",
-            0,
-            0,
-            60_000,
-            FakeManager(),
-        )
-
-
-@pytest.mark.asyncio
-async def test_prepare_hlcvs_internal_rejects_zero_inception_when_age_filter_enabled(
-    sample_config, monkeypatch
-):
-    sample_config["live"]["minimum_coin_age_days"] = 30.0
-
-    class FakeManager:
-        async def load_markets(self):
-            return None
-
-        def has_coin(self, _coin):
-            return True
-
-        async def get_first_timestamp(self, _coin):
-            pytest.fail("zero unified inception must fail before exchange age lookup")
-
-        async def get_ohlcvs(self, _coin):
-            pytest.fail("coin with unknown inception must not fetch tradable candles")
-
-    monkeypatch.setattr(
-        hp, "get_first_timestamps_unified", AsyncMock(return_value={"NEW": 0.0})
-    )
-
-    with pytest.raises(ValueError, match="No valid coins found with data"):
-        await hp.prepare_hlcvs_internal(
-            sample_config,
-            ["NEW"],
-            "kucoinfutures",
-            0,
-            0,
-            60_000,
-            FakeManager(),
-        )
+            return pd.DataFrame([[start + k * 60_000, 101.0, 99.0, 100.0, 10.0] for k in range(3)], columns=["timestamp", "high", "low", "close", "volume"])
+        def get_market_specific_settings(self, coin): return {"exchange": "binance"}
+    lookup = AsyncMock(side_effect=AssertionError("age is resolved after candle preparation"))
+    monkeypatch.setattr(hp, "get_first_timestamps_unified", lookup)
+    mss, timestamps, values = await hp.prepare_hlcvs_internal(
+        sample_config, ["NEW"], "binance", start, start + 60_000, start + 120_000, FakeManager())
+    assert requested == [start]
+    assert timestamps.tolist() == [start, start + 60_000, start + 120_000]
+    assert values["NEW"].shape == (3, 4)
+    assert "inception_timestamp_ms" not in mss["NEW"]
+    lookup.assert_not_awaited()
+    assert mss["NEW"]["first_valid_index"] == 0
 
 
 # ============================================================================
@@ -1590,8 +1577,8 @@ class TestOHLCVSourceDir:
             assert len(df) == 1441  # standardized to full inclusive window
 
     @pytest.mark.asyncio
-    async def test_source_dir_corrupt_npz_fallback(self, tmp_path, mock_exchange):
-        """Test fallback when .npz file is corrupt/malformed."""
+    async def test_source_dir_corrupt_npz_is_integrity_error(self, tmp_path, mock_exchange):
+        """Known corruption must not silently switch the requested external data source."""
         from utils import date_to_ts
 
         # Setup source dir with malformed .npz
@@ -1627,19 +1614,15 @@ class TestOHLCVSourceDir:
             }
         }
 
-        # Mock CandlestickManager fallback
-        with patch.object(CandlestickManager, "get_candles") as mock_get_candles:
-            timestamps = np.arange(day_ts, day_ts + 24 * 60 * 60 * 1000, 60_000, dtype=np.int64)
-            mock_candles = np.zeros(len(timestamps), dtype=CANDLE_DTYPE)
-            mock_candles["ts"] = timestamps
-            mock_candles["c"] = 50000.0
-            mock_get_candles.return_value = mock_candles
+        from hlcv_preparation import HlcvsDataIntegrityError
 
-            df = await om.get_ohlcvs("BTC")
-
-            # Verify fallback was triggered
-            mock_get_candles.assert_called_once()
-            assert not df.empty
+        try:
+            with patch.object(CandlestickManager, "get_candles") as mock_get_candles:
+                with pytest.raises(HlcvsDataIntegrityError, match="Invalid external OHLCV day"):
+                    await om.get_ohlcvs("BTC")
+                mock_get_candles.assert_not_called()
+        finally:
+            await om.aclose()
 
 
 # ============================================================================
@@ -1670,7 +1653,7 @@ class TestPrepareHLCVSCombined:
         self, sample_config, monkeypatch
     ):
         sample_config["backtest"]["exchanges"] = ["binance", "bybit"]
-        sample_config["live"]["approved_coins"] = {"long": ["BTC"], "short": []}
+        set_side_universe_sources(sample_config, 'approved_coins', {"long": ["BTC"], "short": []})
 
         class FakeManager:
             def __init__(self, exchange, start_date, end_date, **kwargs):
@@ -1725,7 +1708,7 @@ class TestPrepareHLCVSCombined:
     ):
         monkeypatch.chdir(tmp_path)
         sample_config["backtest"]["exchanges"] = ["binance"]
-        sample_config["live"]["approved_coins"] = {"long": ["ETH"], "short": []}
+        set_side_universe_sources(sample_config, 'approved_coins', {"long": ["ETH"], "short": []})
 
         class FakeManager:
             def __init__(self, exchange, start_date, end_date, **kwargs):
@@ -1744,7 +1727,7 @@ class TestPrepareHLCVSCombined:
             def get_symbol(self, coin):
                 return f"{coin}/USDT:USDT"
 
-            def update_date_range(self, start_ts, end_ts):
+            def update_timestamp_range(self, start_ts, end_ts):
                 self.start_ts = start_ts
                 self.end_ts = end_ts
 
@@ -1816,7 +1799,7 @@ class TestPrepareHLCVSCombined:
     ):
         monkeypatch.chdir(tmp_path)
         sample_config["backtest"]["exchanges"] = ["binance"]
-        sample_config["live"]["approved_coins"] = {"long": ["ETH"], "short": []}
+        set_side_universe_sources(sample_config, 'approved_coins', {"long": ["ETH"], "short": []})
         sample_config["backtest"]["start_date"] = "2026-04-01"
         sample_config["backtest"]["end_date"] = "2026-04-01"
         sample_config["backtest"]["cm_progress_log_interval_seconds"] = 0.0
@@ -1838,7 +1821,7 @@ class TestPrepareHLCVSCombined:
             def get_symbol(self, coin):
                 return f"{coin}/USDT:USDT"
 
-            def update_date_range(self, start_ts, end_ts):
+            def update_timestamp_range(self, start_ts, end_ts):
                 self.start_ts = start_ts
                 self.end_ts = end_ts
 
@@ -1902,7 +1885,7 @@ class TestPrepareHLCVSCombined:
     ):
         monkeypatch.chdir(tmp_path)
         sample_config["backtest"]["exchanges"] = ["binance", "bybit"]
-        sample_config["live"]["approved_coins"] = {"long": ["ETH", "SOL"], "short": []}
+        set_side_universe_sources(sample_config, 'approved_coins', {"long": ["ETH", "SOL"], "short": []})
         sample_config["backtest"]["start_date"] = "2026-04-01"
         sample_config["backtest"]["end_date"] = "2026-04-01"
         sample_config["backtest"]["cm_progress_log_interval_seconds"] = 0.0
@@ -1928,7 +1911,7 @@ class TestPrepareHLCVSCombined:
             def get_symbol(self, coin):
                 return f"{coin}/USDT:USDT"
 
-            def update_date_range(self, start_ts, end_ts):
+            def update_timestamp_range(self, start_ts, end_ts):
                 self.start_ts = int(start_ts)
                 self.end_ts = int(end_ts)
 
@@ -2000,8 +1983,9 @@ class TestPrepareHLCVSCombined:
 
 
 @pytest.mark.asyncio
-async def test_fetch_data_for_coin_and_exchange_uses_partial_v2_window_for_persistent_prefix_gap(
-    tmp_path,
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_fetch_data_for_coin_and_exchange_requires_current_prefix_proof(
+    tmp_path, confirmed,
 ):
     class FakeManager:
         def has_coin(self, coin):
@@ -2040,7 +2024,7 @@ async def test_fetch_data_for_coin_and_exchange_uses_partial_v2_window_for_persi
         reason="pre_inception",
         persistent=True,
         retry_count=3,
-        note="test_prefix_gap",
+        note="verified_source_history_boundary_v2" if confirmed else "test_prefix_gap",
     )
 
     result = await hp.fetch_data_for_coin_and_exchange(
@@ -2051,10 +2035,12 @@ async def test_fetch_data_for_coin_and_exchange_uses_partial_v2_window_for_persi
         int(start_ts + 120_000),
         catalog=catalog,
         store=store,
-        legacy_root=None,
         use_v2_local=True,
     )
 
+    if not confirmed:
+        assert result is None
+        return
     assert result is not None
     ex, df, coverage_count, gap_count, total_volume = result
     assert ex == "binanceusdm"
@@ -2108,7 +2094,6 @@ async def test_fetch_data_for_coin_and_exchange_counts_sparse_v2_valid_rows(tmp_
         int(start_ts + 120_000),
         catalog=catalog,
         store=store,
-        legacy_root=None,
         use_v2_local=True,
     )
 
@@ -2327,9 +2312,6 @@ def test_forced_only_exchanges_are_normalization_only_for_unforced_coins():
         coin="SOL",
         base_start_ts=0,
         end_ts=1,
-        first_timestamps_unified={"SOL": 0},
-        minimum_coin_age_days=0.0,
-        min_coin_age_ms=0,
         tradfi_for_stock_perps=False,
         forced_sources={"BTC": "okx"},
         exchanges_to_consider=configured,
@@ -2339,9 +2321,6 @@ def test_forced_only_exchanges_are_normalization_only_for_unforced_coins():
         coin="BTC",
         base_start_ts=0,
         end_ts=1,
-        first_timestamps_unified={"BTC": 0},
-        minimum_coin_age_days=0.0,
-        min_coin_age_ms=0,
         tradfi_for_stock_perps=False,
         forced_sources={"BTC": "okx"},
         exchanges_to_consider=configured,
@@ -2366,21 +2345,13 @@ def test_forced_only_exchanges_are_normalization_only_for_unforced_coins():
     )
 
 
-def test_plan_combined_coin_rejects_unknown_inception_when_minimum_age_enabled():
-    assert (
-        hp._plan_combined_coin(
-            coin="NEW",
-            base_start_ts=1_700_000_000_000,
-            end_ts=1_800_000_000_000,
-            first_timestamps_unified={"NEW": 0.0},
-            minimum_coin_age_days=30.0,
-            min_coin_age_ms=30 * 24 * 60 * 60 * 1000,
-            tradfi_for_stock_perps=False,
-            forced_sources={},
-            exchanges_to_consider=["bybit", "hyperliquid"],
-        )
-        is None
+def test_plan_combined_coin_retains_authored_history_for_rust_admission():
+    plan = hp._plan_combined_coin(
+        coin="NEW", base_start_ts=1_700_000_000_000, end_ts=1_800_000_000_000,
+        tradfi_for_stock_perps=False,
+        forced_sources={}, exchanges_to_consider=["bybit", "hyperliquid"],
     )
+    assert plan.effective_start_ts == 1_700_000_000_000
 
 
 def test_exact_forced_source_key_matches_active_alias(tmp_path, monkeypatch):
@@ -2564,6 +2535,69 @@ def test_combined_summary_treats_internal_gaps_as_partial():
     assert candidate.full_range is False
     assert candidate.gap_count == 1
     assert summary.status == "partial"
+
+
+def test_pick_best_combined_candidate_ranks_tail_health_and_honors_forced_exchange():
+    df = pd.DataFrame(
+        {"timestamp": np.array([1, 2, 3], dtype=np.int64), "high": [1.0]*3, "low": [1.0]*3, "close": [1.0]*3, "volume": [1.0]*3}
+    )
+    short_hole = hp.CombinedExchangeCandidate(
+        exchange="binanceusdm", df=df, coverage_count=1_505_461, gap_count=89_581,
+        total_volume=10_000_000.0, full_range=False, trailing_gap_count=1440,
+    )
+    complete_end = hp.CombinedExchangeCandidate(
+        exchange="bybit", df=df, coverage_count=1_502_762, gap_count=92_280,
+        total_volume=5_000_000.0, full_range=False, trailing_gap_count=0,
+    )
+    delisted = hp.CombinedExchangeCandidate(
+        exchange="okx", df=df, coverage_count=800_000, gap_count=2_000,
+        total_volume=1_000_000.0, full_range=False, trailing_gap_count=2000,
+    )
+
+    chosen = hp._pick_best_combined_candidate(
+        "ONDO", None, [short_hole, complete_end], exchange_priority=["binanceusdm", "bybit"]
+    )
+    assert chosen.exchange == "bybit"
+    assert hp._combined_candidate_selection_reason(chosen, None, [short_hole, complete_end]) == "covers_requested_end_over_trailing_gap"
+
+    chosen_delist = hp._pick_best_combined_candidate(
+        "DELIST", None, [short_hole, delisted], exchange_priority=["binanceusdm", "okx"]
+    )
+    assert chosen_delist.exchange == "okx"
+    assert hp._combined_candidate_selection_reason(chosen_delist, None, [short_hole, delisted]) == "delisting_tail_over_unclosed_trailing_gap"
+
+    # Explicit coin_sources override still wins over tail rank.
+    forced = hp._pick_best_combined_candidate(
+        "ONDO", "binanceusdm", [short_hole, complete_end], exchange_priority=["binanceusdm", "bybit"]
+    )
+    assert forced.exchange == "binanceusdm"
+    assert hp._combined_candidate_selection_reason(forced, "binanceusdm", [short_hole, complete_end]) == "forced_exchange"
+
+
+def test_combined_summary_from_result_records_trailing_gap_from_valid_mask():
+    start_ts = month_start_ts(2026, 4)
+    end_ts = start_ts + 4 * 60_000
+    df = pd.DataFrame({
+        "timestamp": np.array([start_ts + i * 60_000 for i in range(5)], dtype=np.int64),
+        "high": [np.nan, 2.0, 3.0, np.nan, np.nan],
+        "low": [np.nan, 1.0, 2.0, np.nan, np.nan],
+        "close": [np.nan, 1.5, 2.5, np.nan, np.nan],
+        "volume": [np.nan, 10.0, 20.0, np.nan, np.nan],
+        "valid": [False, True, True, False, False],
+    })
+    candidate, summary = hp._combined_summary_from_result(
+        coin="ONDO", exchange="binance", symbol="ONDO/USDT:USDT",
+        result=("binance", df, 2, 3, 30.0),
+        effective_start_ts=int(start_ts), end_ts=int(end_ts), source_layer="v2_store",
+    )
+    assert candidate.full_range is False
+    assert summary.first_ts == int(start_ts + 60_000)
+    assert summary.last_ts == int(start_ts + 2 * 60_000)
+    assert candidate.trailing_gap_count == 2
+    assert summary.remaining_gaps == (
+        {"start_ts": int(start_ts), "end_ts": int(start_ts)},
+        {"start_ts": int(start_ts + 3 * 60_000), "end_ts": int(end_ts)},
+    )
 
 
 def test_combined_valid_mask_conversion_avoids_pandas_downcast_warning():
@@ -2923,7 +2957,6 @@ async def test_load_combined_coin_candidates_raises_failed_non_forced_exchange(m
             force_refetch_gaps=False,
             catalog=catalog,
             store=store,
-            legacy_root=None,
             exchanges_to_consider=("binanceusdm", "bybit"),
             candidate_report=report,
         )
@@ -2976,7 +3009,6 @@ async def test_load_combined_coin_candidates_tolerates_failed_normalization_only
         force_refetch_gaps=False,
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchanges_to_consider=("binanceusdm",),
         candidate_report=report,
     )
@@ -3024,7 +3056,6 @@ async def test_load_combined_coin_candidates_bounds_normalization_only_exchange_
         force_refetch_gaps=False,
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchanges_to_consider=("binanceusdm",),
     )
 
@@ -3078,7 +3109,6 @@ async def test_load_combined_coin_candidates_can_bypass_v2_for_source_dir(monkey
         force_refetch_gaps=False,
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchanges_to_consider=("binanceusdm",),
         use_v2_local=False,
         candidate_report=candidate_report,
@@ -3148,7 +3178,6 @@ async def test_combined_force_refetch_uses_v2_resolver_for_large_internal_gap(
         force_refetch_gaps=True,
         catalog=catalog,
         store=store,
-        legacy_root=None,
         exchanges_to_consider=("binanceusdm",),
         candidate_report=report,
     )
@@ -3184,7 +3213,7 @@ async def test_combined_force_refetch_btc_prices_rejects_truncated_v2_range(monk
             self.force_refetch_gaps = bool(kwargs.get("force_refetch_gaps", False))
             self.cc = None
 
-        def update_date_range(self, start_ts, end_ts):
+        def update_timestamp_range(self, start_ts, end_ts):
             self.start_ts = int(start_ts)
             self.end_ts = int(end_ts)
 
@@ -3225,7 +3254,6 @@ async def test_combined_force_refetch_btc_prices_rejects_truncated_v2_range(monk
         force_refetch_gaps=True,
         catalog=catalog,
         store=store,
-        legacy_root=None,
     )
 
     # The resolver truncates at the unsupported internal gap. A partial BTC
@@ -3244,7 +3272,7 @@ async def test_combined_btc_source_dir_uses_source_dir_only(monkeypatch, tmp_pat
             self.exchange = exchange
             self.cc = None
 
-        def update_date_range(self, start_ts, end_ts):
+        def update_timestamp_range(self, start_ts, end_ts):
             self.start_ts = int(start_ts)
             self.end_ts = int(end_ts)
 
@@ -3273,7 +3301,6 @@ async def test_combined_btc_source_dir_uses_source_dir_only(monkeypatch, tmp_pat
         force_refetch_gaps=False,
         catalog=catalog,
         store=OhlcvStore(tmp_path / "ohlcvs", catalog),
-        legacy_root=None,
         ohlcv_source_dir=str(tmp_path / "source"),
         use_v2_local=False,
     )
@@ -3309,6 +3336,14 @@ async def test_try_prepare_hlcvs_v2_local_logs_start_before_work(monkeypatch, tm
     btc_source_symbol_dir = legacy_root / "binance" / "1m" / "BTC_USDT:USDT"
     btc_source_symbol_dir.mkdir(parents=True, exist_ok=True)
     np.save(btc_source_symbol_dir / "2026-04-01.npy", btc_arr)
+    current_root = tmp_path / "caches" / "ohlcvs"
+    catalog = OhlcvCatalog(current_root / "catalog.sqlite")
+    store = OhlcvStore(current_root, catalog)
+    for symbol in ("ETH/USDT:USDT", "BTC/USDT:USDT"):
+        assert import_legacy_range_into_store(
+            store=store, legacy_root=legacy_root, exchange="binance", timeframe="1m",
+            symbol=symbol, start_ts=int(start_ts), end_ts=int(start_ts),
+        ) == 1
     with open(tmp_path / "caches" / "binance" / "first_timestamps.json", "w", encoding="utf-8") as f:
         json.dump({"ETH": int(start_ts), "BTC": int(start_ts)}, f)
 
@@ -3347,25 +3382,25 @@ async def test_try_prepare_hlcvs_v2_local_logs_start_before_work(monkeypatch, tm
             "cm_progress_log_interval_seconds": 0.0,
             "ohlcv_source_dir": str(legacy_root),
         },
-        "live": {
-            "approved_coins": {"long": ["ETH"], "short": []},
-            "minimum_coin_age_days": 0.0,
-            "warmup_ratio": 0.0,
-            "max_warmup_minutes": 0.0,
-        },
+        "live": {},
         "bot": {
             "long": {
                 "n_positions": 1,
-                "total_wallet_exposure_limit": 1.0,
-                "wallet_exposure_limit": 1.0,
+                "total_wallet_exposure_limit_ratio": 1.0,
+                "wallet_exposure_limit_ratio": 1.0,
+                "universe": {"minimum_coin_age_days": 0.0, "approved_coins": ["ETH"]},
             },
             "short": {
                 "n_positions": 0,
-                "total_wallet_exposure_limit": 0.0,
-                "wallet_exposure_limit": 0.0,
+                "total_wallet_exposure_limit_ratio": 0.0,
+                "wallet_exposure_limit_ratio": 0.0,
+                "universe": {"minimum_coin_age_days": 0.0, "approved_coins": []},
             },
+            "portfolio": {"warmup": {"activation_span_fraction": 0.0, "max_minutes": None}}, "global": {"universe": {}},
         },
     }
+    config["bot"]["long"]["enabled"] = True
+    config["bot"]["short"]["enabled"] = False
 
     with caplog.at_level("INFO"):
         await hp.try_prepare_hlcvs_v2_local(config, "binance")

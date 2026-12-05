@@ -1,3 +1,6 @@
+from config.schema import get_expanded_config_prototype
+from config.universe import require_side_universe_sources
+from config.universe import set_side_universe_sources
 import asyncio
 import sys
 from copy import deepcopy
@@ -23,10 +26,9 @@ from suite_runner import (
     _coalesce_master_coins,
     _prepare_dataset_subset,
     _run_combined_dataset,
-    summarize_scenario_metrics,
-    validate_suite_side_coin_lists,
     _compute_dataset_available_exchanges,
     run_backtest_scenario,
+    validate_suite_side_coin_lists,
 )
 
 
@@ -36,7 +38,7 @@ def test_extract_suite_config_merges_override():
         "backtest": {
             "suite_enabled": True,
             "scenarios": [{"label": "base"}],
-            "aggregate": {"default": "mean"},
+            "reducer": {"default": "mean"},
         }
     }
     override = {"scenarios": [{"label": "override"}]}
@@ -89,12 +91,13 @@ def test_build_scenarios_flattens_nested_overrides_but_keeps_coin_overrides_atom
                 {
                     "label": "nested",
                     "overrides": {
-                        "live": {"hedge_mode": True},
+                        "live": {},
                         "bot": {
-                            "short": {"risk": {"total_wallet_exposure_limit": 0.0}}
+                            "short": {"risk": {"total_wallet_exposure_limit_ratio": 0.0}},
+                            "portfolio": {"hedge_mode": True},
                         },
                         "coin_overrides": {
-                            "ETH": {"live": {"forced_mode_long": "normal"}}
+                            "ETH": {"live": {"modes": {"long": "normal"}}}
                         },
                     },
                 }
@@ -104,9 +107,9 @@ def test_build_scenarios_flattens_nested_overrides_but_keeps_coin_overrides_atom
     )
 
     assert scenarios[0].overrides == {
-        "live.hedge_mode": True,
-        "bot.short.risk.total_wallet_exposure_limit": 0.0,
-        "coin_overrides": {"ETH": {"live": {"forced_mode_long": "normal"}}},
+        "bot.portfolio.hedge_mode": True,
+        "bot.short.risk.total_wallet_exposure_limit_ratio": 0.0,
+        "coin_overrides": {"ETH": {"live": {"modes": {"long": "normal"}}}},
     }
 
 
@@ -164,7 +167,7 @@ def test_build_scenarios_accepts_documented_scenario_keys():
                 "ignored_coins": ["ETH"],
                 "exchanges": "binance",
                 "coin_sources": {"BTC": "binance"},
-                "overrides": {"bot.long.risk.n_positions": 1},
+                "overrides": {"bot.long.risk.max_positions": 1},
             }
         ]
     }
@@ -176,7 +179,7 @@ def test_build_scenarios_accepts_documented_scenario_keys():
     assert scenarios[0].coins == ["BTC"]
     assert scenarios[0].ignored_coins == ["ETH"]
     assert scenarios[0].coin_sources == {"BTC": "binance"}
-    assert scenarios[0].overrides == {"bot.long.risk.n_positions": 1}
+    assert scenarios[0].overrides == {"bot.long.risk.max_positions": 1}
 
 
 def test_build_scenarios_rejects_unknown_scenario_keys():
@@ -225,9 +228,10 @@ def test_apply_scenario_filters_unavailable_coins():
             "cache_dir": {},
             "exchanges": ["binance"],
         },
-        "live": {
-            "approved_coins": {"long": [], "short": []},
-            "ignored_coins": {"long": [], "short": []},
+        "live": {},
+        "bot": {
+            "long": {"universe": {"approved_coins": [], "ignored_coins": []}},
+            "short": {"universe": {"approved_coins": [], "ignored_coins": []}},
         },
     }
     scenario = SuiteScenario(
@@ -247,7 +251,7 @@ def test_apply_scenario_filters_unavailable_coins():
         base_coin_sources={"BTC": "binance"},
     )
     assert coins == ["BTC"]
-    assert cfg["live"]["approved_coins"]["long"] == ["BTC"]
+    assert cfg['bot']["long"]['universe']['approved_coins'] == ["BTC"]
     assert cfg["backtest"]["coin_sources"] == {"BTC": "binance"}
 
 
@@ -260,18 +264,19 @@ def test_collect_union_keeps_base_approved_with_explicit_scenario_subsets():
     assert master == ["BTC", "ETH", "OM", "SOL"]
 
 
-def test_summarize_scenario_metrics_prefers_mean():
-    metrics = {
-        "stats": {
-            "adg_btc": {"mean": 0.1, "min": 0.05, "max": 0.2, "std": 0.01},
-            "mdg_btc": 0.2,
-            "drawdown": {"max": -0.1},
-        }
-    }
-    simplified = summarize_scenario_metrics(metrics)
-    assert simplified["adg_btc"] == 0.1
-    assert simplified["mdg_btc"] == 0.2
-    assert simplified["drawdown"] == -0.1
+def test_scenario_available_members_follow_stable_candle_column_order():
+    config = get_expanded_config_prototype()
+    set_side_universe_sources(config, "approved_coins", ["SOL", "ETH", "BTC", "AVAX"])
+    scenario = SuiteScenario(label="subset", start_date=None, end_date=None, coins=["SOL", "BTC", "ETH"],
+                             ignored_coins=None)
+    available = {"SOL", "ETH", "BTC", "AVAX"}
+    prepared, coins = apply_scenario(
+        config, scenario, master_coins=sorted(available), master_ignored=[],
+        available_exchanges=["binance"], available_coins=available,
+    )
+    assert coins == ["BTC", "ETH", "SOL"]
+    approvals = require_side_universe_sources(prepared, "approved_coins")
+    assert all(approvals[side].available_members == tuple(coins) for side in ("long", "short"))
 
 
 def test_apply_scenario_records_transform_log():
@@ -283,9 +288,10 @@ def test_apply_scenario_records_transform_log():
             "cache_dir": {},
             "exchanges": ["binance"],
         },
-        "live": {
-            "approved_coins": {"long": [], "short": []},
-            "ignored_coins": {"long": [], "short": []},
+        "live": {},
+        "bot": {
+            "long": {"universe": {"approved_coins": [], "ignored_coins": []}},
+            "short": {"universe": {"approved_coins": [], "ignored_coins": []}},
         },
     }
     scenario = SuiteScenario(
@@ -319,9 +325,10 @@ def test_apply_scenario_rejects_asymmetric_side_coin_lists():
             "cache_dir": {},
             "exchanges": ["binance"],
         },
-        "live": {
-            "approved_coins": {"long": ["BTC"], "short": ["ETH"]},
-            "ignored_coins": {"long": [], "short": []},
+        "live": {},
+        "bot": {
+            "long": {"universe": {"approved_coins": ["BTC"], "ignored_coins": []}},
+            "short": {"universe": {"approved_coins": ["ETH"], "ignored_coins": []}},
         },
     }
     scenario = SuiteScenario(
@@ -332,7 +339,7 @@ def test_apply_scenario_rejects_asymmetric_side_coin_lists():
         ignored_coins=[],
     )
 
-    with pytest.raises(ValueError, match="asymmetric live.approved_coins"):
+    with pytest.raises(ValueError, match="asymmetric bot.<side>.universe.approved_coins"):
         apply_scenario(
             base_config,
             scenario,
@@ -345,17 +352,11 @@ def test_apply_scenario_rejects_asymmetric_side_coin_lists():
 
 def test_apply_scenario_rejects_asymmetric_exact_side_coin_lists():
     base_config = {
-        "backtest": {
-            "coins": {},
-            "cache_dir": {},
-            "exchanges": ["bitget"],
-        },
-        "live": {
-            "approved_coins": {
-                "long": ["1000ABCUSDT"],
-                "short": ["ABCUSDT"],
-            },
-            "ignored_coins": {"long": [], "short": []},
+        "backtest": {"coins": {}, "cache_dir": {}, "exchanges": ["bitget"]},
+        "live": {},
+        "bot": {
+            "long": {"universe": {"approved_coins": ["1000ABCUSDT"], "ignored_coins": []}},
+            "short": {"universe": {"approved_coins": ["ABCUSDT"], "ignored_coins": []}},
         },
     }
     scenario = SuiteScenario(
@@ -366,7 +367,7 @@ def test_apply_scenario_rejects_asymmetric_exact_side_coin_lists():
         ignored_coins=[],
     )
 
-    with pytest.raises(ValueError, match="asymmetric live.approved_coins"):
+    with pytest.raises(ValueError, match="asymmetric bot.<side>.universe.approved_coins"):
         apply_scenario(
             base_config,
             scenario,
@@ -393,9 +394,10 @@ def test_apply_scenario_reconciles_exact_ignored_id_to_available_alias(
     assert utils.create_coin_symbol_map_cache("bitget", markets, verbose=False)
     base_config = {
         "backtest": {"coins": {}, "cache_dir": {}, "exchanges": ["bitget"]},
-        "live": {
-            "approved_coins": {"long": ["BTC"], "short": ["BTC"]},
-            "ignored_coins": {"long": [], "short": []},
+        "live": {},
+        "bot": {
+            "long": {"universe": {"approved_coins": ["BTC"], "ignored_coins": []}},
+            "short": {"universe": {"approved_coins": ["BTC"], "ignored_coins": []}},
         },
     }
     scenario = SuiteScenario(
@@ -416,7 +418,7 @@ def test_apply_scenario_reconciles_exact_ignored_id_to_available_alias(
     )
 
     assert coins == ["BTC"]
-    assert cfg["live"]["ignored_coins"] == {
+    assert require_side_universe_sources(cfg, 'ignored_coins') == {
         "long": ["BTC"],
         "short": ["BTC"],
     }
@@ -435,10 +437,11 @@ def test_suite_side_validation_compares_resolved_market_identity(tmp_path, monke
     }
     assert utils.create_coin_symbol_map_cache("bitget", markets, verbose=False)
     config = {
-        "live": {
-            "approved_coins": {"long": ["BTC"], "short": ["BTCUSDT"]},
-            "ignored_coins": {"long": [], "short": []},
-        }
+        "live": {},
+        "bot": {
+            "long": {"universe": {"approved_coins": ["BTC"], "ignored_coins": []}},
+            "short": {"universe": {"approved_coins": ["BTCUSDT"], "ignored_coins": []}},
+        },
     }
 
     validate_suite_side_coin_lists(config, ["bitget"])
@@ -460,6 +463,26 @@ def test_suite_coin_sources_coalesce_master_aliases_to_forced_key(tmp_path, monk
     assert _coalesce_master_coins(
         ["BTC", "BTCUSDT"], {"BTCUSDT": "bitget"}, ["bitget"]
     ) == ["BTCUSDT"]
+
+
+@pytest.mark.parametrize("source_coin", ["SOL", "UNLISTED/USDT:USDT"])
+def test_suite_coin_sources_do_not_add_unapproved_coins(tmp_path, monkeypatch, source_coin):
+    monkeypatch.chdir(tmp_path)
+    markets = {
+        f"{coin}/USDT:USDT": {
+            "id": f"{coin}USDT",
+            "swap": True,
+            "linear": True,
+            "active": True,
+            "base": coin,
+        }
+        for coin in ("HBAR", "SOL")
+    }
+    assert utils.create_coin_symbol_map_cache("bitget", markets, verbose=False)
+
+    assert _coalesce_master_coins(
+        ["HBAR"], {"HBARUSDT": "bitget", source_coin: "bitget"}, ["bitget"]
+    ) == ["HBARUSDT"]
 
 
 def test_suite_master_coins_coalesce_resolved_aliases_without_forced_source(
@@ -551,16 +574,18 @@ def test_suite_side_validation_retains_qualified_venue_scope(tmp_path, monkeypat
     for exchange in ("bitget", "bybit"):
         assert utils.create_coin_symbol_map_cache(exchange, markets, verbose=False)
     config = {
-        "live": {
-            "approved_coins": {
-                "long": ["bitget::BTCUSDT"],
-                "short": ["bybit::BTCUSDT"],
+        "live": {},
+        "bot": {
+            "long": {
+                "universe": {"approved_coins": ["bitget::BTCUSDT"], "ignored_coins": []}
             },
-            "ignored_coins": {"long": [], "short": []},
-        }
+            "short": {
+                "universe": {"approved_coins": ["bybit::BTCUSDT"], "ignored_coins": []}
+            },
+        },
     }
 
-    with pytest.raises(ValueError, match="asymmetric live.approved_coins"):
+    with pytest.raises(ValueError, match="asymmetric bot.<side>.universe.approved_coins"):
         validate_suite_side_coin_lists(config, ["bitget", "bybit"])
 
 
@@ -573,11 +598,17 @@ def test_apply_scenario_overrides_update_config():
             "cache_dir": {},
             "exchanges": ["binance"],
         },
-        "live": {
-            "approved_coins": {"long": [], "short": []},
-            "ignored_coins": {"long": [], "short": []},
+        "live": {},
+        "bot": {
+            "long": {
+                "risk": {"max_positions": 8},
+                "universe": {"approved_coins": [], "ignored_coins": []},
+            },
+            "short": {
+                "risk": {"max_positions": 8},
+                "universe": {"approved_coins": [], "ignored_coins": []},
+            },
         },
-        "bot": {"long": {"n_positions": 8}, "short": {"n_positions": 8}},
     }
     scenario = SuiteScenario(
         label="override",
@@ -585,7 +616,7 @@ def test_apply_scenario_overrides_update_config():
         end_date=None,
         coins=["BTC"],
         ignored_coins=[],
-        overrides={"bot.long.n_positions": 3},
+        overrides={"bot.long.risk.max_positions": 3},
     )
     cfg, _ = apply_scenario(
         base_config,
@@ -596,11 +627,11 @@ def test_apply_scenario_overrides_update_config():
         available_coins={"BTC"},
         base_coin_sources={"BTC": "binance"},
     )
-    assert cfg["bot"]["long"]["risk"]["n_positions"] == 3
-    assert "n_positions" not in cfg["bot"]["long"]
+    assert cfg["bot"]["long"]["risk"]["max_positions"] == 3
+    assert "max_positions" not in cfg["bot"]["long"]
     entry = cfg["_transform_log"][-1]
     paths = [change["path"] for change in entry["details"]["changes"] if "path" in change]
-    assert "bot.long.risk.n_positions" in paths
+    assert "bot.long.risk.max_positions" in paths
 
 
 def test_apply_scenario_rejects_unknown_override_path():
@@ -612,13 +643,16 @@ def test_apply_scenario_rejects_unknown_override_path():
             "cache_dir": {},
             "exchanges": ["binance"],
         },
-        "live": {
-            "approved_coins": {"long": [], "short": []},
-            "ignored_coins": {"long": [], "short": []},
-        },
+        "live": {},
         "bot": {
-            "long": {"risk": {"n_positions": 8}},
-            "short": {"risk": {"n_positions": 8}},
+            "long": {
+                "risk": {"max_positions": 8},
+                "universe": {"approved_coins": [], "ignored_coins": []},
+            },
+            "short": {
+                "risk": {"max_positions": 8},
+                "universe": {"approved_coins": [], "ignored_coins": []},
+            },
         },
     }
     scenario = SuiteScenario(
@@ -627,10 +661,10 @@ def test_apply_scenario_rejects_unknown_override_path():
         end_date=None,
         coins=["BTC"],
         ignored_coins=[],
-        overrides={"bot.long.risk.n_positons": 3},
+        overrides={"bot.long.risk.max_positons": 3},
     )
 
-    with pytest.raises(KeyError, match="n_positons"):
+    with pytest.raises(KeyError, match="max_positons"):
         apply_scenario(
             base_config,
             scenario,
@@ -641,10 +675,10 @@ def test_apply_scenario_rejects_unknown_override_path():
             base_coin_sources={"BTC": "binance"},
         )
 
-    assert "n_positons" not in base_config["bot"]["long"]["risk"]
+    assert "max_positons" not in base_config["bot"]["long"]["risk"]
 
 
-def test_apply_scenario_overrides_use_shared_canonical_path_resolver():
+def test_apply_scenario_overrides_use_canonical_paths():
     base_config = {
         "backtest": {
             "start_date": "2021-01-01",
@@ -653,18 +687,14 @@ def test_apply_scenario_overrides_use_shared_canonical_path_resolver():
             "cache_dir": {},
             "exchanges": ["binance"],
         },
-        "live": {
-            "approved_coins": {"long": [], "short": []},
-            "ignored_coins": {"long": [], "short": []},
-        },
+        "live": {},
         "bot": {
             "long": {
-                "hsl": {"red_threshold": 0.3},
-                "hsl_red_threshold": 0.1,
-                "risk": {"entry_cooldown_minutes": 0.0},
-                "risk_entry_cooldown_minutes": 9.0,
+                "risk": {"hsl": {"drawdown_threshold_fraction": 0.3}},
+                "entry_cooldown": {"base_duration_minutes": 0.0},
+                "universe": {"approved_coins": [], "ignored_coins": []},
             },
-            "short": {},
+            "short": {"universe": {"approved_coins": [], "ignored_coins": []}},
         },
     }
     scenario = SuiteScenario(
@@ -674,8 +704,8 @@ def test_apply_scenario_overrides_use_shared_canonical_path_resolver():
         coins=["BTC"],
         ignored_coins=[],
         overrides={
-            "bot.long.hsl_red_threshold": 1.0,
-            "bot.long.risk.entry_cooldown_minutes": 2.5,
+            "bot.long.risk.hsl.drawdown_threshold_fraction": 1.0,
+            "bot.long.entry_cooldown.base_duration_minutes": 2.5,
         },
     )
 
@@ -689,9 +719,9 @@ def test_apply_scenario_overrides_use_shared_canonical_path_resolver():
         base_coin_sources={"BTC": "binance"},
     )
 
-    assert cfg["bot"]["long"]["hsl"]["red_threshold"] == pytest.approx(1.0)
+    assert cfg["bot"]["long"]["risk"]["hsl"]["drawdown_threshold_fraction"] == pytest.approx(1.0)
     assert cfg["bot"]["long"]["entry_cooldown"]["base_duration_minutes"] == pytest.approx(2.5)
-    assert "hsl_red_threshold" not in cfg["bot"]["long"]
+    assert "hsl_drawdown_threshold_fraction" not in cfg["bot"]["long"]
     assert "risk_entry_cooldown_minutes" not in cfg["bot"]["long"]
 
 
@@ -741,9 +771,10 @@ async def test_prepare_master_datasets_uses_scenario_windows_for_individual_exch
             "exchanges": ["binance", "bybit"],
             "coins": {},
         },
-        "live": {
-            "approved_coins": {"long": ["BTC"], "short": ["BTC"]},
-            "ignored_coins": {"long": [], "short": []},
+        "live": {},
+        "bot": {
+            "long": {"universe": {"minimum_coin_age_days": 0.0, "approved_coins": ["BTC"], "ignored_coins": []}},
+            "short": {"universe": {"minimum_coin_age_days": 0.0, "approved_coins": ["BTC"], "ignored_coins": []}},
         },
     }
     scenarios = [
@@ -774,13 +805,13 @@ async def test_prepare_master_datasets_uses_scenario_windows_for_individual_exch
     ]
     calls = []
 
-    async def fake_prepare_hlcvs_mss(config, exchange, *, force_refetch_gaps=False):
+    async def fake_prepare_hlcvs_mss(config, exchange, *, force_refetch_gaps=False, inception_fact_coins=None):
         calls.append(
             (
                 exchange,
                 config["backtest"]["start_date"],
                 config["backtest"]["end_date"],
-                config["live"]["approved_coins"]["long"],
+                config['bot']["long"]['universe']['approved_coins'],
             )
         )
         timestamps = np.array([0, 60_000], dtype=np.int64)
@@ -826,69 +857,70 @@ async def test_prepare_master_datasets_uses_scenario_windows_for_individual_exch
 
 
 @pytest.mark.asyncio
-async def test_prepare_master_datasets_matches_configured_pool_for_windows_and_coins(
+async def test_prepare_master_datasets_assigns_dates_coins_and_inception_by_configured_pool(
     monkeypatch,
 ):
-    from suite_runner import _determine_needed_individual_exchanges
+    from suite_runner import _determine_needed_individual_exchanges, _prepare_scenario_universes
 
     base_exchanges = ["binance", "bybit"]
-    base_config = {
-        "backtest": {
-            "start_date": "2024-01-01",
-            "end_date": "2024-01-03",
-            "exchanges": base_exchanges,
-            "coins": {},
-        },
-        "live": {
-            "approved_coins": {"long": ["BTC", "ETH"], "short": ["BTC", "ETH"]},
-            "ignored_coins": {"long": [], "short": []},
-        },
-    }
+    base_config = get_expanded_config_prototype()
+    base_config["backtest"].update(
+        start_date="2024-01-01", end_date="2024-01-03", exchanges=base_exchanges,
+        coins={},
+    )
+    set_side_universe_sources(base_config, "approved_coins", ["BTC", "ETH"])
+    set_side_universe_sources(base_config, "ignored_coins", [])
+    base_config["bot"]["long"]["enabled"] = True
+    base_config["bot"]["short"]["enabled"] = False
+    for side in ("long", "short"):
+        base_config["bot"][side]["universe"]["minimum_coin_age_days"] = 0.0
     scenarios, _ = build_scenarios(
-        {
-            "scenarios": [
-                {"label": "base_pool", "start_date": "2024-01-01",
-                 "end_date": "2024-01-02", "coins": ["ETH"]},
-                {"label": "expanded_pool", "start_date": "2024-01-02",
-                 "end_date": "2024-01-03", "coins": ["BTC"],
-                 "exchanges": ["binance", "bybit", "bitget"]},
-            ]
-        },
+        {"scenarios": [
+            {"label": "base_pool", "start_date": "2024-01-01",
+             "end_date": "2024-01-02", "coins": ["ETH"], "overrides": {
+                 "bot.long.universe.minimum_coin_age_days": 2.0}},
+            {"label": "expanded_pool", "start_date": "2024-01-02",
+             "end_date": "2024-01-03", "coins": ["BTC"],
+             "exchanges": ["binance", "bybit", "bitget"], "overrides": {
+                 "bot.long.universe.minimum_coin_age_days": 3.0}},
+        ]},
         base_exchanges=base_exchanges,
     )
     individual = _determine_needed_individual_exchanges(scenarios, base_exchanges)
     exchanges = sorted(set(base_exchanges) | individual)
+    contexts = _prepare_scenario_universes(
+        base_config, scenarios, master_coins=["BTC", "ETH"], master_ignored=[],
+        available_exchanges=exchanges,
+    )
+    original_config, original_scenarios = deepcopy(base_config), deepcopy(scenarios)
+    original_contexts = deepcopy(contexts)
     calls = []
 
-    async def prepare(config, exchange):
+    async def prepare(config, exchange, *, inception_fact_coins):
         start = config["backtest"]["start_date"]
         end = config["backtest"]["end_date"]
-        coins = config["live"]["approved_coins"]["long"]
-        assert config["live"]["approved_coins"]["short"] == coins
-        calls.append((exchange, start, end, list(coins)))
+        coins = require_side_universe_sources(config, "approved_coins")["long"]
+        assert require_side_universe_sources(config, "approved_coins")["short"] == coins
+        calls.append((exchange, start, end, list(coins), inception_fact_coins))
         timestamps = np.array([utils.date_to_ts(start), utils.date_to_ts(end)], dtype=np.int64)
         source = base_exchanges[0] if exchange == "combined" else exchange
         return (
-            coins,
-            np.ones((2, len(coins), 4), dtype=np.float64),
-            {coin: {"exchange": source} for coin in coins},
-            "",
-            f"/tmp/{exchange}",
-            np.ones(2, dtype=np.float64),
-            timestamps,
+            coins, np.ones((2, len(coins), 4), dtype=np.float64),
+            {coin: {"exchange": source} for coin in coins}, "", f"/tmp/{exchange}",
+            np.ones(2, dtype=np.float64), timestamps,
         )
 
     monkeypatch.setitem(sys.modules, "backtest", SimpleNamespace(prepare_hlcvs_mss=prepare))
     datasets = await prepare_master_datasets(
-        base_config, exchanges, needed_individual_exchanges=individual, scenarios=scenarios
+        base_config, exchanges, needed_individual_exchanges=individual, scenarios=scenarios,
+        prepared_universes=contexts, scenario_policy_config=base_config,
     )
 
-    assert individual == {"binance", "bybit", "bitget"}
     assert calls == [
-        ("combined", "2024-01-01", "2024-01-02", ["ETH"]),
-        ("binance", "2024-01-02", "2024-01-03", ["BTC"]),
-        ("bitget", "2024-01-02", "2024-01-03", ["BTC"]),
-        ("bybit", "2024-01-02", "2024-01-03", ["BTC"]),
+        ("combined", "2024-01-01", "2024-01-02", ["ETH"], frozenset({"ETH"})),
+        ("binance", "2024-01-02", "2024-01-03", ["BTC"], frozenset({"BTC"})),
+        ("bitget", "2024-01-02", "2024-01-03", ["BTC"], frozenset({"BTC"})),
+        ("bybit", "2024-01-02", "2024-01-03", ["BTC"], frozenset({"BTC"})),
     ]
     assert datasets["combined"].available_exchanges == base_exchanges
     assert datasets["combined"].coins == ["ETH"]
@@ -896,11 +928,14 @@ async def test_prepare_master_datasets_matches_configured_pool_for_windows_and_c
         exchange: dataset.coins for exchange, dataset in datasets.items()
         if exchange != "combined"
     } == {exchange: ["BTC"] for exchange in individual}
+    assert base_config == original_config
+    assert scenarios == original_scenarios
+    assert contexts == original_contexts
 
 
 @pytest.mark.asyncio
 async def test_prepare_master_datasets_preserves_combined_source_exchanges(monkeypatch):
-    async def fake_prepare_hlcvs_mss(config, exchange, *, force_refetch_gaps=False):
+    async def fake_prepare_hlcvs_mss(config, exchange, *, force_refetch_gaps=False, inception_fact_coins=None):
         assert exchange == "combined"
         timestamps = np.array([0, 60_000], dtype=np.int64)
         return (
@@ -925,9 +960,10 @@ async def test_prepare_master_datasets_preserves_combined_source_exchanges(monke
             "exchanges": ["binance", "bybit"],
             "coins": {},
         },
-        "live": {
-            "approved_coins": {"long": ["ETH"], "short": ["ETH"]},
-            "ignored_coins": {"long": [], "short": []},
+        "live": {},
+        "bot": {
+            "long": {"universe": {"minimum_coin_age_days": 0.0, "approved_coins": ["ETH"], "ignored_coins": []}},
+            "short": {"universe": {"minimum_coin_age_days": 0.0, "approved_coins": ["ETH"], "ignored_coins": []}},
         },
     }
     scenarios = [
@@ -1009,9 +1045,10 @@ async def test_prepare_master_datasets_copies_materialized_arrays_directly_to_sh
             "exchanges": ["binance"],
             "coins": {},
         },
-        "live": {
-            "approved_coins": {"long": ["BTC", "ETH"], "short": []},
-            "ignored_coins": {"long": [], "short": []},
+        "live": {},
+        "bot": {
+            "long": {"universe": {"approved_coins": ["BTC", "ETH"], "ignored_coins": []}},
+            "short": {"universe": {"approved_coins": [], "ignored_coins": []}},
         },
     }
 
@@ -1035,22 +1072,22 @@ def test_reduce_metrics_computes_stats():
         ScenarioResult(
             scenario=SuiteScenario("a", None, None, None, None),
             per_exchange={},
-            metrics={"stats": {"metric": {"mean": 1.0, "min": 1.0, "max": 1.0, "std": 0.0}}},
+            metrics={"definition_version": 2, "stats": {"cagr_fraction_strategy_equity": {"mean": 1.0, "min": 1.0, "max": 1.0, "std": 0.0}}},
             elapsed_seconds=0.0,
             output_path=None,
         ),
         ScenarioResult(
             scenario=SuiteScenario("b", None, None, None, None),
             per_exchange={},
-            metrics={"stats": {"metric": {"mean": 3.0, "min": 3.0, "max": 3.0, "std": 0.0}}},
+            metrics={"definition_version": 2, "stats": {"cagr_fraction_strategy_equity": {"mean": 3.0, "min": 3.0, "max": 3.0, "std": 0.0}}},
             elapsed_seconds=0.0,
             output_path=None,
         ),
     ]
-    summary = reduce_metrics(scenario_results, {"default": "mean"})
-    assert summary["aggregated"]["metric"] == pytest.approx(2.0)
-    assert summary["stats"]["metric"]["max"] == pytest.approx(3.0)
-    assert summary["stats"]["metric"]["median"] == pytest.approx(2.0)
+    summary = reduce_metrics(scenario_results, {"default": "mean"}, requested_reducers={"cagr_fraction_strategy_equity": {"mean", "max", "median"}})
+    assert summary["aggregated"]["cagr_fraction_strategy_equity"] == pytest.approx(2.0)
+    assert summary["stats"]["cagr_fraction_strategy_equity"]["max"] == pytest.approx(3.0)
+    assert summary["stats"]["cagr_fraction_strategy_equity"]["median"] == pytest.approx(2.0)
 
 
 def test_prepare_dataset_subset_clips_dates(monkeypatch):
@@ -1065,15 +1102,18 @@ def test_prepare_dataset_subset_clips_dates(monkeypatch):
         coin_exchange={coin: "combined" for coin in coins},
         available_exchanges=["combined"],
         hlcvs=hlcvs,
-        mss={coin: {} for coin in coins},
+        mss={**{coin: {} for coin in coins}, "__meta__": {"effective_requested_start_ts": 0}},
         btc_usd_prices=btc_prices,
         timestamps=timestamps,
         cache_dir="/tmp",
     )
     scenario_config = {
-        "backtest": {"start_date": "1970-01-01T00:01:00", "end_date": "1970-01-01T00:03:00"},
-        "live": {"warmup_ratio": 0.0},
-        "bot": {"long": {}, "short": {}},
+        "backtest": {
+            "start_date": "1970-01-01T00:01:00",
+            "end_date": "1970-01-01T00:03:00",
+        },
+        "live": {},
+        "bot": {"long": {}, "short": {}, "portfolio": {"warmup": {'activation_span_fraction': 0.0}}},
         "optimize": {"bounds": {}},
     }
     monkeypatch.setattr(
@@ -1094,6 +1134,8 @@ def test_prepare_dataset_subset_clips_dates(monkeypatch):
     meta = subset_mss["__meta__"]
     assert meta["requested_start_ts"] == 60_000
     assert meta["requested_end_ts"] == 180_000
+    assert "effective_requested_start_ts" not in meta
+    assert dataset.mss["__meta__"]["effective_requested_start_ts"] == 0
     assert "warmup_minutes_requested" in meta
 
 
@@ -1114,9 +1156,12 @@ def test_prepare_dataset_subset_recomputes_warmup_from_scenario(monkeypatch):
         cache_dir="/tmp",
     )
     scenario_config = {
-        "backtest": {"start_date": "1970-01-01T00:00:00", "end_date": "1970-01-01T00:05:00"},
-        "live": {"warmup_ratio": 0.0},
-        "bot": {"long": {}, "short": {}},
+        "backtest": {
+            "start_date": "1970-01-01T00:00:00",
+            "end_date": "1970-01-01T00:05:00",
+        },
+        "live": {},
+        "bot": {"long": {}, "short": {}, "portfolio": {"warmup": {'activation_span_fraction': 0.0}}},
         "optimize": {"bounds": {}},
     }
     monkeypatch.setattr("suite_runner.compute_backtest_warmup_minutes", lambda cfg: 0)
@@ -1163,8 +1208,12 @@ def test_run_combined_dataset_passes_payload_timestamps_to_post_process(tmp_path
             "start_date": "1970-01-01T00:00:00",
             "end_date": "1970-01-01T00:02:00",
         },
-        "live": {"warmup_ratio": 0.0, "max_warmup_minutes": 0.0},
-        "bot": {"long": {}, "short": {}},
+        "live": {},
+        "bot": {
+            "long": {"enabled": False},
+            "short": {"enabled": False},
+            "portfolio": {"warmup": {"activation_span_fraction": 0.0, "max_minutes": None}},
+        },
         "optimize": {"bounds": {}},
     }
     seen = {}
@@ -1207,45 +1256,39 @@ def test_run_combined_dataset_passes_payload_timestamps_to_post_process(tmp_path
     assert seen["plot_context"].hard_stop_plot_data == {"sample": True}
 
 
-@pytest.mark.parametrize("reducer_name", ["n_days", "fills_analysis_duration_days"])
-def test_reduce_metrics_applies_one_policy_to_duration_aliases(reducer_name):
+def test_reduce_metrics_applies_configured_policy_to_canonical_holding_duration():
+    reducer_name = "position_held_max_days"
     results = [
         ScenarioResult(
             scenario=SuiteScenario(str(days), None, None, None, None),
             per_exchange={},
-            metrics={"stats": {
-                "n_days": {"mean": days},
-                "fills_analysis_duration_days": {"mean": days},
+            metrics={"definition_version": 2, "stats": {
+                "position_held_max_days": {"mean": days},
             }},
             elapsed_seconds=0.0, output_path=None,
         )
         for days in (1.0, 3.0)
     ]
     summary = reduce_metrics(results, {"default": "mean", reducer_name: "max"})
-    assert summary["aggregated"]["n_days"] == 3.0
-    assert summary["aggregated"]["fills_analysis_duration_days"] == 3.0
+    assert summary["aggregated"]["position_held_max_days"] == 3.0
 
 
 def test_saved_suite_config_preserves_effective_exchange_defaults(monkeypatch, tmp_path):
     import json
     import suite_runner as suite
-    from config_utils import get_template_config
 
-    config = get_template_config()
+    config = get_expanded_config_prototype()
+    config["bot"]["long"]["enabled"] = True
     config["backtest"]["exchanges"] = ["binance"]
-    config["live"]["approved_coins"] = {"long": ["BTC"], "short": []}
-    config["live"]["ignored_coins"] = {"long": [], "short": []}
+    set_side_universe_sources(config, 'approved_coins', {"long": ["BTC"], "short": []})
+    set_side_universe_sources(config, 'ignored_coins', {"long": [], "short": []})
     suite_cfg = {"scenarios": [{"label": "external"}], "exchanges": ["bybit"]}
 
     async def noop(*args, **kwargs):
         pass
 
     async def datasets(*args, **kwargs):
-        return {
-            "bybit": SimpleNamespace(
-                exchange="bybit", coins=["BTC"], available_exchanges=["bybit"]
-            )
-        }
+        return {"bybit": SimpleNamespace(exchange="bybit", coins=["BTC"])}
 
     observed = []
 
@@ -1308,7 +1351,10 @@ def test_saved_suite_config_preserves_effective_exchange_defaults(monkeypatch, t
             )
         )
     saved = json.loads((tmp_path / "config.json").read_text())
-    resumed, _ = build_scenarios(saved["backtest"], base_exchanges=saved["backtest"]["exchanges"])
+    assert saved["result_version"] == 1
+    assert saved["provenance"] == {"suite_summary": "suite_summary.json"}
+    backtest = saved["config"]["backtest"]
+    resumed, _ = build_scenarios(backtest, base_exchanges=backtest["exchanges"])
     assert observed == [["bybit"]]
     assert resumed[0].exchanges == observed[0]
     assert config["backtest"]["exchanges"] == ["binance"]

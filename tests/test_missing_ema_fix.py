@@ -23,6 +23,21 @@ def _make_cm(tmp_path):
     return CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches"))
 
 
+@pytest.fixture
+def live_rms_candle_manager(tmp_path):
+    with _make_cm(tmp_path) as manager:
+        yield manager
+
+
+def _bind_live_rms_source(bot, manager, get_candles):
+    # Keep the real window, memo and scope logic while stubbing other indicators.
+    manager.get_candles = get_candles
+    bot.cm.get_rms_emas = manager.get_rms_emas
+    bot.cm.prune_rms_emas = manager.prune_rms_emas
+    bot.cm.cached_rms_ema = manager.cached_rms_ema
+    bot.cm.rms_unverified_gap_minutes = manager.rms_unverified_gap_minutes
+
+
 # ---------------------------------------------------------------------------
 # get_latest_ema_close with leading gaps → finite result
 # ---------------------------------------------------------------------------
@@ -69,40 +84,37 @@ async def test_get_latest_ema_close_no_candles_returns_nan(tmp_path, monkeypatch
 
 def _rust_bot_params(**overrides):
     params = {
-        "close_grid_qty_pct": 1.0,
-        "close_trailing_retracement_pct": 0.0,
-        "close_trailing_qty_pct": 0.0,
-        "close_trailing_threshold_pct": 0.0,
-        "entry_grid_double_down_factor": 1.0,
-        "entry_weight_volatility_1h": 0.0,
-        "entry_weight_volatility_1m": 0.0,
-        "entry_we_weight": 0.0,
-        "entry_grid_spacing_pct": 0.02,
-        "entry_volatility_ema_span_1h": 0.0,
-        "entry_volatility_ema_span_1m": 60.0,
-        "entry_initial_ema_dist": 0.0,
-        "entry_initial_qty_pct": 0.1,
-        "entry_trailing_double_down_factor": 0.0,
-        "entry_trailing_retracement_pct": 0.0,
-        "entry_trailing_threshold_pct": 0.0,
-        "filter_volatility_ema_span_1m": 10.0,
-        "filter_volatility_drop_pct": 0.0,
-        "filter_volume_ema_span_1m": 10.0,
-        "filter_volume_drop_pct": 0.0,
-        "ema_span_0": 10.0,
-        "ema_span_1": 20.0,
+        "close_grid_qty_fraction": 1.0,
+        "close_trailing_retracement_base": 0.0,
+        "close_trailing_qty_fraction": 0.0,
+        "close_trailing_threshold_base": 0.0,
+        "entry_grid_reentry_qty_multiplier": 1.0,
+        "entry_log_range_1h_slope": 0.0,
+        "entry_log_range_1m_slope": 0.0,
+        "entry_exposure_ratio_slope": 0.0,
+        "entry_grid_threshold_base": 0.02,
+        "entry_log_range_ema_span_1h_candles": 0.0,
+        "entry_log_range_ema_span_minutes": 60.0,
+        "entry_initial_ema_distance_fraction": 0.0,
+        "entry_initial_qty_fraction": 0.1,
+        "entry_trailing_reentry_qty_multiplier": 0.0,
+        "entry_trailing_retracement_base": 0.0,
+        "entry_trailing_threshold_base": 0.0,
+        "forager_log_range_ema_span_minutes": 10.0,
+        "forager_volume_ema_span_minutes": 10.0,
+        "ema_span_0_minutes": 10.0,
+        "ema_span_1_minutes": 20.0,
         "n_positions": 1,
-        "total_wallet_exposure_limit": 1.0,
-        "wallet_exposure_limit": 1.0,
-        "risk_wel_enforcer_threshold": 0.0,
-        "risk_twel_enforcer_threshold": 0.0,
-        "risk_we_excess_allowance_pct": 0.0,
-        "unstuck_close_pct": 0.0,
-        "unstuck_ema_dist": 0.0,
-        "unstuck_ema_span_0": 10.0,
-        "unstuck_ema_span_1": 20.0,
-        "unstuck_loss_allowance_pct": 0.0,
-        "unstuck_threshold": 0.0,
+        "total_wallet_exposure_limit_ratio": 1.0,
+        "wallet_exposure_limit_ratio": 1.0,
+        "risk_wel_enforcer_threshold_ratio": 0.0,
+        "risk_twel_enforcer_threshold_ratio": 0.0,
+        "risk_we_excess_allowance_fraction": 0.0,
+        "unstuck_ema_distance_fraction": 0.0,
+        "unstuck_ema_span_0_minutes": 10.0,
+        "unstuck_ema_span_1_minutes": 20.0,
+        "unstuck_loss_allowance_fraction": 0.0,
+        "unstuck_exposure_trigger_ratio": 0.0,
     }
     params.update(overrides)
     return params
@@ -110,37 +122,37 @@ def _rust_bot_params(**overrides):
 
 def _rust_strategy_params(**overrides):
     params = {
-        "volatility_ema_span_1h": 0.0,
-        "volatility_ema_span_1m": 60.0,
+        "log_range_ema_span_1h_candles": 0.0,
+        "log_range_ema_span_minutes": 60.0,
         "entry": {
-            "ema_span_0": 10.0,
-            "ema_span_1": 20.0,
-            "double_down_factor": 1.0,
-            "initial_ema_dist": 0.0,
-            "initial_qty_pct": 0.1,
-            "threshold_base_pct": 0.02,
-            "threshold_we_weight": 0.0,
-            "threshold_volatility_1h_weight": 0.0,
-            "threshold_volatility_1m_weight": 0.0,
-            "retracement_base_pct": 0.0,
-            "retracement_we_weight": 0.0,
-            "retracement_volatility_1h_weight": 0.0,
-            "retracement_volatility_1m_weight": 0.0,
+            "ema_span_0_minutes": 10.0,
+            "ema_span_1_minutes": 20.0,
+            "reentry_qty_multiplier": 1.0,
+            "initial_ema_distance_fraction": 0.0,
+            "initial_qty_fraction": 0.1,
+            "threshold_base": 0.02,
+            "threshold_exposure_ratio_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
+            "threshold_log_range_1m_slope": 0.0,
+            "retracement_base": 0.0,
+            "retracement_exposure_ratio_slope": 0.0,
+            "retracement_log_range_1h_slope": 0.0,
+            "retracement_log_range_1m_slope": 0.0,
         },
         "close": {
-            "qty_pct": 1.0,
-            "threshold_base_pct": 0.01,
-            "threshold_we_weight": 0.0,
-            "threshold_volatility_1h_weight": 0.0,
-            "threshold_volatility_1m_weight": 0.0,
-            "retracement_base_pct": 0.0,
-            "retracement_volatility_1h_weight": 0.0,
-            "retracement_volatility_1m_weight": 0.0,
+            "qty_fraction": 1.0,
+            "threshold_base": 0.01,
+            "threshold_exposure_ratio_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
+            "threshold_log_range_1m_slope": 0.0,
+            "retracement_base": 0.0,
+            "retracement_log_range_1h_slope": 0.0,
+            "retracement_log_range_1m_slope": 0.0,
         },
     }
     legacy_map = {
-        "entry_volatility_ema_span_1h": ("volatility_ema_span_1h",),
-        "entry_weight_volatility_1h": ("entry", "threshold_volatility_1h_weight"),
+        "entry_log_range_ema_span_1h_candles": ("log_range_ema_span_1h_candles",),
+        "entry_log_range_1h_slope": ("entry", "threshold_log_range_1h_slope"),
     }
     for key, value in overrides.items():
         path = legacy_map.get(key)
@@ -154,39 +166,6 @@ def _rust_strategy_params(**overrides):
     return params
 
 
-def _rust_trailing_grid_v7_strategy_params():
-    return {
-        "ema_span_0": 10.0,
-        "ema_span_1": 20.0,
-        "entry": {
-            "grid_double_down_factor": 1.0,
-            "grid_spacing_pct": 0.01,
-            "grid_spacing_we_weight": 0.0,
-            "grid_spacing_volatility_weight": 0.0,
-            "initial_ema_dist": 0.0,
-            "initial_qty_pct": 0.1,
-            "trailing_double_down_factor": 1.0,
-            "trailing_grid_ratio": 0.0,
-            "trailing_retracement_pct": 0.01,
-            "trailing_retracement_we_weight": 0.0,
-            "trailing_retracement_volatility_weight": 0.0,
-            "trailing_threshold_pct": 0.01,
-            "trailing_threshold_we_weight": 0.0,
-            "trailing_threshold_volatility_weight": 0.0,
-            "volatility_ema_span_hours": 1.0,
-        },
-        "close": {
-            "grid_markup_start": 0.01,
-            "grid_markup_end": 0.005,
-            "grid_qty_pct": 0.2,
-            "trailing_grid_ratio": 0.0,
-            "trailing_qty_pct": 0.1,
-            "trailing_retracement_pct": 0.005,
-            "trailing_threshold_pct": 0.01,
-        },
-    }
-
-
 def _make_orchestrator_payload(symbol, m1_close_pairs, m1_volume_pairs, m1_lr_pairs):
     trailing = {
         "min_since_open": 0.0,
@@ -196,17 +175,22 @@ def _make_orchestrator_payload(symbol, m1_close_pairs, m1_volume_pairs, m1_lr_pa
     }
     return {
         "balance": 1000.0,
+        "balance_raw": 1000.0,
         "global": {
-            "filter_by_min_effective_cost": False,
+            # Explicit known-empty continuous realized memory for these order fixtures.
+            "side_activation": {"long": True, "short": True},
+            "forager_score_hysteresis": {"long": 0.0, "short": 0.0},
+            "realized_pnl_drawdown": 0.0,
+            "filter_by_min_effective_cost": {"long": False, "short": False},
             "unstuck_allowance_long": 0.0,
             "unstuck_allowance_short": 0.0,
-            "max_realized_loss_pct": 1.0,
-            "realized_pnl_cumsum_max": 0.0,
-            "realized_pnl_cumsum_last": 0.0,
+            "loss_gate_enabled": False,
+            "loss_gate_max_drawdown_fraction": None,
+            "limit_orders_post_only": False,
             "sort_global": True,
             "global_bot_params": {
                 "long": _rust_bot_params(),
-                "short": _rust_bot_params(n_positions=0, total_wallet_exposure_limit=0.0),
+                "short": _rust_bot_params(n_positions=0, total_wallet_exposure_limit_ratio=0.0),
             },
             "hedge_mode": True,
             "strategy_kind": "trailing_martingale",
@@ -221,8 +205,8 @@ def _make_orchestrator_payload(symbol, m1_close_pairs, m1_volume_pairs, m1_lr_pa
                     "min_qty": 0.0,
                     "min_cost": 0.0,
                     "c_mult": 1.0,
-                    "maker_fee": 0.0002,
-                    "taker_fee": 0.00055,
+                    "maker_fee_fraction": 0.0002,
+                    "taker_fee_fraction": 0.00055,
                 },
                 "tradable": True,
                 "next_candle": None,
@@ -235,19 +219,19 @@ def _make_orchestrator_payload(symbol, m1_close_pairs, m1_volume_pairs, m1_lr_pa
                     },
                     "h1": {"close": [], "log_range": [], "volume": []},
                 },
-                "long": {
+                "long": {"minimum_coin_age_days": 0.0,
                     "mode": "normal",
                     "position": {"size": 0.0, "price": 0.0},
                     "trailing": trailing,
                     "bot_params": _rust_bot_params(),
                     "strategy_params": _rust_strategy_params(),
                 },
-                "short": {
+                "short": {"minimum_coin_age_days": 0.0,
                     "mode": "manual",
                     "position": {"size": 0.0, "price": 0.0},
                     "trailing": trailing,
                     "bot_params": _rust_bot_params(
-                        n_positions=0, total_wallet_exposure_limit=0.0
+                        n_positions=0, total_wallet_exposure_limit_ratio=0.0
                     ),
                     "strategy_params": _rust_strategy_params(),
                 },
@@ -313,7 +297,10 @@ class _BundleReproBot:
         self.cached_metric_error = cached_metric_error
         self.completed_candle_health_calls = 0
         self._orchestrator_close_ema_fallback_counts = {}
-        self.config = {"live": {"max_forager_candle_staleness_minutes": 10}}
+        self.config = {
+            "live": {"candles": {"max_forager_candle_staleness_minutes": 10}}
+        }
+        self.config["bot"] = {"long": {"enabled": True}, "short": {"enabled": True}}
         self.exchange = "kucoin"
         now_ms = int(time.time() * 1000)
         if prev_close_ema is None:
@@ -500,13 +487,14 @@ class _BundleReproBot:
                     span = float(spans_by_metric["qv"])
                     if span in self.outer.cached_qv_ema:
                         out["qv"] = float(self.outer.cached_qv_ema[span])
-                if (
-                    self.outer.cached_log_range_ema is not None
-                    and "log_range" in spans_by_metric
-                ):
-                    span = float(spans_by_metric["log_range"])
-                    if span in self.outer.cached_log_range_ema:
-                        out["log_range"] = float(self.outer.cached_log_range_ema[span])
+                for lr_key in ("log_range", "forager_log_range"):
+                    if (
+                        self.outer.cached_log_range_ema is not None
+                        and lr_key in spans_by_metric
+                    ):
+                        span = float(spans_by_metric[lr_key])
+                        if span in self.outer.cached_log_range_ema:
+                            out[lr_key] = float(self.outer.cached_log_range_ema[span])
                 return out
 
         self.cm = _CM(self)
@@ -522,28 +510,28 @@ class _BundleReproBot:
     def bp(self, pside, key, symbol=None):
         if key == "entry_cooldown_weights_minutes":
             return {"exposure_ratio": 0.0, "adverse_directionality": 0.0}
-        if key == "ema_span_0":
+        if key == "ema_span_0_minutes":
             return 10.0
-        if key == "ema_span_1":
+        if key == "ema_span_1_minutes":
             return 20.0
-        if key in {"entry_volatility_ema_span_1h", "volatility_ema_span_1h"}:
+        if key in {"entry_log_range_ema_span_1h_candles", "log_range_ema_span_1h_candles"}:
             return self.entry_h1_span_hours
         return 0.0
 
     def _strategy_params_to_rust_dict(self, pside, symbol=None):
         params = _rust_strategy_params(
-            entry_volatility_ema_span_1h=self.entry_h1_span_hours,
-            entry_weight_volatility_1h=1.0 if self.entry_h1_span_hours > 0.0 else 0.0,
+            entry_log_range_ema_span_1h_candles=self.entry_h1_span_hours,
+            entry_log_range_1h_slope=1.0 if self.entry_h1_span_hours > 0.0 else 0.0,
         )
-        params["entry"]["threshold_volatility_1m_weight"] = self.entry_m1_weight
+        params["entry"]["threshold_log_range_1m_slope"] = self.entry_m1_weight
         return params
 
     def _strategy_value(self, pside, key, symbol=None):
         params = self._strategy_params_to_rust_dict(pside, symbol)
-        if key == "volatility_ema_span_1h":
+        if key == "log_range_ema_span_1h_candles":
             return params[key]
-        if key == "entry_volatility_ema_span_1h":
-            return params["volatility_ema_span_1h"]
+        if key == "entry_log_range_ema_span_1h_candles":
+            return params["log_range_ema_span_1h_candles"]
         return params[key]
 
     def is_pside_enabled(self, pside):
@@ -553,19 +541,19 @@ class _BundleReproBot:
 
     def bot_value(self, pside, key):
         if key == "forager_score_weights":
-            return {"volume": 0.0, "ema_readiness": 0.0, "volatility": 1.0, "unilateralness": 0.0}
+            return {"volume": 0.0, "ema_readiness": 0.0, "log_range": 1.0, "rms_directionality": 0.0}
         if key in (
             "filter_volume_ema_span",
-            "filter_volume_ema_span_1m",
+            "forager_volume_ema_span_minutes",
             "forager_volume_ema_span",
-            "forager_volume_ema_span_1m",
+            "forager_volume_ema_span_minutes",
         ):
             return 10.0
         if key in (
             "filter_volatility_ema_span",
-            "filter_volatility_ema_span_1m",
-            "forager_volatility_ema_span",
-            "forager_volatility_ema_span_1m",
+            "forager_log_range_ema_span_minutes",
+            "forager_log_range_ema_ema_span",
+            "forager_log_range_ema_span_minutes",
         ):
             return 10.0
         return 0.0
@@ -952,7 +940,7 @@ async def test_disabled_opposite_side_does_not_block_flat_forager_degradation():
 
     def bot_value(pside, key):
         if key == "forager_score_weights":
-            return {"volume": 1.0, "volatility": 1.0}
+            return {"volume": 1.0, "log_range": 1.0}
         if key == "forager_volume_drop_pct":
             return 0.0
         return original_bot_value(pside, key)
@@ -1131,7 +1119,7 @@ async def test_forager_ranking_degradation_authorizes_only_affected_side():
         if key == "forager_score_weights":
             return {
                 "volume": 1.0 if pside == "long" else 0.0,
-                "volatility": 0.0,
+                "log_range": 0.0,
             }
         if key == "forager_volume_drop_pct":
             return 0.0
@@ -1204,7 +1192,7 @@ async def test_orchestrator_ema_bundle_clears_stale_rank_feature_failures():
     }
 
 
-def test_trailing_grid_v7_py_orchestrator_rejects_incomplete_strategy_params():
+def test_py_orchestrator_rejects_retired_strategy_before_indicator_planning():
     try:
         import passivbot_rust as pbr
     except ImportError:
@@ -1224,12 +1212,7 @@ def test_trailing_grid_v7_py_orchestrator_rejects_incomplete_strategy_params():
         m1_lr_pairs=[],
     )
     payload["global"]["strategy_kind"] = "trailing_grid_v7"
-    params = _rust_trailing_grid_v7_strategy_params()
-    params["close"].pop("trailing_threshold_pct")
-    payload["symbols"][0]["long"]["strategy_params"] = params
-    payload["symbols"][0]["short"]["strategy_params"] = _rust_trailing_grid_v7_strategy_params()
-
-    with pytest.raises(ValueError, match="trailing_threshold_pct"):
+    with pytest.raises(ValueError, match="unknown variant `trailing_grid_v7`"):
         pbr.compute_ideal_orders_json(json.dumps(payload))
 
 
@@ -1425,7 +1408,7 @@ async def test_candidate_ema_unavailable_logs_single_warning_summary(caplog):
 
     def bot_value(pside, key):
         if key == "forager_score_weights":
-            return {"volume": 1.0, "volatility": 1.0}
+            return {"volume": 1.0, "log_range": 1.0}
         if key == "forager_volume_drop_pct":
             return 0.0
         return original_bot_value(pside, key)
@@ -1484,7 +1467,7 @@ async def test_candidate_ema_unavailable_event_console_owns_normal_warning(caplo
 
     def bot_value(pside, key):
         if key == "forager_score_weights":
-            return {"volume": 1.0, "volatility": 1.0}
+            return {"volume": 1.0, "log_range": 1.0}
         if key == "forager_volume_drop_pct":
             return 0.0
         return original_bot_value(pside, key)
@@ -1575,7 +1558,7 @@ def _enable_forager_required_ranking(bot):
 
     def bot_value(pside, key):
         if key == "forager_score_weights":
-            return {"volume": 1.0, "volatility": 1.0}
+            return {"volume": 1.0, "log_range": 1.0}
         if key == "forager_volume_drop_pct":
             return 0.0
         return original_bot_value(pside, key)
@@ -1700,7 +1683,7 @@ async def test_forager_gap_consumption_logs_only_activation_and_recovery(caplog)
     ]
     assert len(activation_logs) == 2
     assert all(
-        "source=synthetic_zero_volume_continuity" in msg
+        "source=skipped_internal_gap_continuity" in msg
         for msg in activation_logs
     )
     assert bot._orchestrator_forager_provisional_gap_inputs_active == {
@@ -1887,8 +1870,8 @@ async def test_active_forager_open_tail_projects_strategy_required_log_range():
     )
 
     def colliding_strategy_params(_pside, _symbol=None):
-        params = _rust_strategy_params(volatility_ema_span_1m=10.0)
-        params["entry"]["threshold_volatility_1m_weight"] = 1.0
+        params = _rust_strategy_params(log_range_ema_span_minutes=10.0)
+        params["entry"]["threshold_log_range_1m_slope"] = 1.0
         return params
 
     bot._strategy_params_to_rust_dict = colliding_strategy_params
@@ -2029,7 +2012,7 @@ async def test_cache_only_optional_metric_gaps_are_candidate_unavailable():
 
     def bot_value(pside, key):
         if key == "forager_score_weights":
-            return {"volume": 0.0, "volatility": 0.0}
+            return {"volume": 0.0, "log_range": 0.0}
         if key == "forager_volume_drop_pct":
             return 0.0
         return original_bot_value(pside, key)
@@ -2500,7 +2483,8 @@ async def test_close_ema_fallback_scopes_symbol_when_previous_ema_is_stale(caplo
         prev_close_ema=prev,
         prev_age_ms=11 * 60_000,
     )
-    bot.config = {"live": {"max_forager_candle_staleness_minutes": 10}}
+    bot.config = {"live": {"candles": {"max_forager_candle_staleness_minutes": 10}}}
+    bot.config["bot"] = {"long": {"enabled": True}, "short": {"enabled": True}}
 
     with caplog.at_level(logging.WARNING):
         result = await pb_mod.Passivbot._load_orchestrator_ema_bundle(
@@ -2635,7 +2619,7 @@ async def test_batched_ema_failure_retries_each_span_before_carry_forward(monkey
     assert {next(iter(request)) for request, _allow_provisional in batch_requests} >= {
         "close",
         "qv",
-        "log_range",
+        "forager_log_range",
     }
     request_flags = [
         (next(iter(request)), allow_provisional)
@@ -2643,7 +2627,178 @@ async def test_batched_ema_failure_retries_each_span_before_carry_forward(monkey
     ]
     assert ("close", True) in request_flags
     assert ("qv", True) in request_flags
-    assert ("log_range", True) in request_flags
+    assert ("forager_log_range", True) in request_flags
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,expected_lr_windows",
+    [
+        ("complete", [(10.0, 20.0)]),
+        ("partial", [(10.0, 20.0), (10.0, 20.0)]),
+        ("batch_failure", [(10.0, 20.0), (10.0, 20.0)]),
+        ("remote_enabled", [(10.0, 20.0), (10.0, 20.0)]),
+        ("disjoint_required_strategy", [(60.0,), (10.0, 20.0)]),
+        ("overlapping_required_strategy", [(60.0,), (10.0,), (10.0, 60.0)]),
+    ],
+)
+async def test_forager_reuses_only_complete_cache_only_log_range_batch(
+    case, expected_lr_windows, monkeypatch
+):
+    try:
+        import passivbot as pb_mod
+    except ImportError:
+        pytest.skip("passivbot module not importable in test environment")
+
+    symbol = "AAVE/USDT:USDT"
+    fixed_now = 1_725_590_400_000
+    monkeypatch.setattr(pb_mod, "utc_ms", lambda: fixed_now)
+    requires_strategy_lr = case in {"disjoint_required_strategy", "overlapping_required_strategy"}
+    short_ranking_span = 60.0 if case == "overlapping_required_strategy" else 20.0
+    bot = _BundleReproBot(
+        symbol,
+        close_mode="value",
+        entry_m1_weight=1.0 if requires_strategy_lr else 0.0,
+        projected_close_ema={10.0: 100.0, (10.0 * 20.0) ** 0.5: 100.0, 20.0: 100.0},
+        cached_log_range_ema={20.0: 0.003},
+    )
+    remote_enabled = case == "remote_enabled"
+    if not remote_enabled:
+        bot.PB_modes = {"long": {symbol: "manual"}, "short": {symbol: "manual"}}
+    bot.active_symbols = []
+    bot.cm.get_last_refresh_ms = lambda _symbol: fixed_now
+    bot.cm.get_last_final_ts = lambda _symbol, timeframe=None: fixed_now - ONE_MIN_MS
+    bot.cm._now_ms = lambda: fixed_now
+    bot._candle_staleness_ms = lambda _symbol, now_ms=None: 0
+    _enable_forager_required_ranking(bot)
+    original_bot_value = bot.bot_value
+
+    def bot_value(pside, key):
+        if key == "forager_log_range_ema_span_minutes" and pside == "short":
+            return short_ranking_span
+        return original_bot_value(pside, key)
+
+    bot.bot_value = bot_value
+    source_lr = {10.0: 0.001, 20.0: 0.002, 60.0: 0.006}
+    lr_requests = []
+
+    async def read_batch(_cm, _symbol, spans_by_metric, **policy):
+        metric, spans = next(iter(spans_by_metric.items()))
+        if metric in ("log_range", "forager_log_range"):
+            lr_requests.append(
+                (
+                    tuple(spans),
+                    policy["timeframe"],
+                    policy["allow_remote_fetch"],
+                    policy["allow_provisional_internal_gaps"],
+                )
+            )
+            if case == "batch_failure":
+                raise TimeoutError("local widest window unavailable")
+            return {
+                metric: {
+                    span: source_lr[span]
+                    for span in spans
+                    if case != "partial" or span != 20.0
+                }
+            }
+        value = 250000.0 if metric == "qv" else 100.0
+        return {metric: {span: value for span in spans}}
+
+    monkeypatch.setattr(type(bot.cm), "get_latest_ema_metric_spans", read_batch, raising=False)
+
+    result = await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, [symbol], bot.PB_modes)
+
+    assert lr_requests == [
+        (window, "1m", remote_enabled, True)
+        for window in expected_lr_windows
+    ]
+    expected_ranking = {10.0: source_lr[10.0], short_ranking_span: source_lr[short_ranking_span]}
+    if case == "partial":
+        expected_ranking[20.0] = 0.003
+        assert [call["spans_by_metric"] for call in bot.cached_metric_calls] == [
+            {"forager_log_range": 20.0},
+            {"forager_log_range": 20.0},
+        ]
+    else:
+        assert not bot.cached_metric_calls
+    if case == "batch_failure":
+        expected_ranking = {10.0: 0.0015, 20.0: 0.0015}
+        assert bot.lr_provisional_flags == [("1m", None)] * 2 + [("1m", True)] * 2
+    else:
+        assert not bot.lr_provisional_flags
+    assert bot._orchestrator_forager_m1_log_range_emas[symbol] == expected_ranking
+    expected_strategy = dict(expected_ranking)
+    if requires_strategy_lr:
+        expected_strategy[60.0] = source_lr[60.0]
+    assert result[2][symbol] == expected_strategy
+
+    if case == "complete":
+        # A corrected finalized source in the next bundle replaces both values.
+        source_lr[20.0] = 0.004
+        lr_requests.clear()
+        result = await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, [symbol], bot.PB_modes)
+        assert lr_requests == [((10.0, 20.0), "1m", False, True)]
+        assert result[2][symbol] == {10.0: 0.001, 20.0: 0.004}
+        assert bot._orchestrator_forager_m1_log_range_emas[symbol] == result[2][symbol]
+
+
+@pytest.mark.asyncio
+async def test_cached_forager_fallback_on_missing_batch_key_records_gap_consumption(
+    monkeypatch,
+):
+    try:
+        import passivbot as pb_mod
+    except ImportError:
+        pytest.skip("passivbot module not importable in test environment")
+
+    symbol = "AAVE/USDT:USDT"
+    fixed_now = 1_725_590_400_000
+    last_cached = fixed_now - 2 * ONE_MIN_MS
+    monkeypatch.setattr(pb_mod, "utc_ms", lambda: fixed_now)
+    bot = _BundleReproBot(
+        symbol,
+        close_mode="value",
+        projected_close_ema={10.0: 100.0, (10.0 * 20.0) ** 0.5: 100.0, 20.0: 100.0},
+        cached_log_range_ema={20.0: 0.003},
+    )
+    bot.PB_modes = {"long": {symbol: "manual"}, "short": {symbol: "manual"}}
+    bot.active_symbols = []
+    bot.cm.get_last_refresh_ms = lambda _symbol: fixed_now
+    bot.cm.get_last_final_ts = lambda _symbol, timeframe=None: last_cached
+    bot.cm._now_ms = lambda: fixed_now
+    bot._candle_staleness_ms = lambda _symbol, now_ms=None: 0
+    _enable_forager_required_ranking(bot)
+
+    original_bot_value = bot.bot_value
+
+    def bot_value(pside, key):
+        if key == "forager_log_range_ema_span_minutes" and pside == "short":
+            return 20.0
+        return original_bot_value(pside, key)
+
+    bot.bot_value = bot_value
+
+    # Primary batch omits span 20.0 (raising KeyError in fetch_map), triggering cached fallback.
+    async def read_batch(_cm, _symbol, spans_by_metric, **_policy):
+        metric, spans = next(iter(spans_by_metric.items()))
+        if metric in ("log_range", "forager_log_range"):
+            return {metric: {span: 0.001 for span in spans if span != 20.0}}
+        value = 250000.0 if metric == "qv" else 100.0
+        return {metric: {span: value for span in spans}}
+
+    gap_calls = []
+
+    def track_gap(_symbol, spans, *, timeframe="1m", end_ts=None):
+        gap_calls.append((tuple(sorted(spans)), timeframe, end_ts))
+        return end_ts == last_cached and 20.0 in spans
+
+    monkeypatch.setattr(type(bot.cm), "get_latest_ema_metric_spans", read_batch, raising=False)
+    bot.cm.ema_spans_use_provisional_internal_gap = track_gap
+
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, [symbol], bot.PB_modes)
+    assert ((20.0,), "1m", last_cached) in gap_calls
+    assert (symbol, "log_range") in bot._orchestrator_forager_provisional_gap_inputs_active
 
 
 @pytest.mark.asyncio
@@ -2760,7 +2915,7 @@ async def test_cache_only_forager_uses_bounded_cached_h1_log_range(monkeypatch):
     )
     bot.PB_modes = {"long": {symbol: "manual"}, "short": {symbol: "manual"}}
     bot.active_symbols = []
-    bot.config["live"]["max_ohlcv_fetches_per_minute"] = 1
+    bot.config["live"]["candles"]["max_ohlcv_fetches_per_minute"] = 1
     bot.cm.get_last_refresh_ms = lambda _symbol: fixed_now_ms
     bot.cm.get_last_final_ts = (
         lambda _symbol, timeframe=None: 8 * hour_ms
@@ -2807,7 +2962,7 @@ async def test_cache_only_forager_uses_bounded_cached_h1_log_range(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_trailing_grid_v7_grid_spacing_volatility_requires_h1_log_range():
+async def test_trailing_martingale_threshold_volatility_requires_h1_log_range():
     try:
         import passivbot as pb_mod
     except ImportError:
@@ -2822,26 +2977,19 @@ async def test_trailing_grid_v7_grid_spacing_volatility_requires_h1_log_range():
         entry_h1_span_hours=0.0,
     )
     bot.config = {
-        "live": {
-            "strategy_kind": "trailing_grid_v7",
-            "max_forager_candle_staleness_minutes": 10,
-        }
+        "live": {"candles": {"max_forager_candle_staleness_minutes": 10}},
+        "bot": {"portfolio": {"strategy_kind": "trailing_martingale"}},
     }
+    bot.config["bot"]["long"] = {"enabled": True}
+    bot.config["bot"]["short"] = {"enabled": True}
 
-    def trailing_grid_v7_params(_pside, _symbol=None):
-        return {
-            "ema_span_0": 10.0,
-            "ema_span_1": 20.0,
-            "entry": {
-                "volatility_ema_span_hours": 4.0,
-                "grid_spacing_volatility_weight": 1.0,
-                "trailing_threshold_volatility_weight": 0.0,
-                "trailing_retracement_volatility_weight": 0.0,
-            },
-            "close": {},
-        }
+    def trailing_martingale_params(_pside, _symbol=None):
+        params = _rust_strategy_params()
+        params["log_range_ema_span_1h_candles"] = 4.0
+        params["entry"]["threshold_log_range_1h_slope"] = 1.0
+        return params
 
-    bot._strategy_params_to_rust_dict = trailing_grid_v7_params
+    bot._strategy_params_to_rust_dict = trailing_martingale_params
 
     (
         _m1_close_emas,
@@ -2856,7 +3004,7 @@ async def test_trailing_grid_v7_grid_spacing_volatility_requires_h1_log_range():
 
 
 @pytest.mark.asyncio
-async def test_trailing_grid_v7_grid_spacing_h1_missing_is_scoped_in_rust():
+async def test_trailing_martingale_threshold_h1_missing_is_scoped_in_rust():
     try:
         import passivbot as pb_mod
     except ImportError:
@@ -2870,26 +3018,19 @@ async def test_trailing_grid_v7_grid_spacing_h1_missing_is_scoped_in_rust():
         entry_h1_span_hours=0.0,
     )
     bot.config = {
-        "live": {
-            "strategy_kind": "trailing_grid_v7",
-            "max_forager_candle_staleness_minutes": 10,
-        }
+        "live": {"candles": {"max_forager_candle_staleness_minutes": 10}},
+        "bot": {"portfolio": {"strategy_kind": "trailing_martingale"}},
     }
+    bot.config["bot"]["long"] = {"enabled": True}
+    bot.config["bot"]["short"] = {"enabled": True}
 
-    def trailing_grid_v7_params(_pside, _symbol=None):
-        return {
-            "ema_span_0": 10.0,
-            "ema_span_1": 20.0,
-            "entry": {
-                "volatility_ema_span_hours": 4.0,
-                "grid_spacing_volatility_weight": 1.0,
-                "trailing_threshold_volatility_weight": 0.0,
-                "trailing_retracement_volatility_weight": 0.0,
-            },
-            "close": {},
-        }
+    def trailing_martingale_params(_pside, _symbol=None):
+        params = _rust_strategy_params()
+        params["log_range_ema_span_1h_candles"] = 4.0
+        params["entry"]["threshold_log_range_1h_slope"] = 1.0
+        return params
 
-    bot._strategy_params_to_rust_dict = trailing_grid_v7_params
+    bot._strategy_params_to_rust_dict = trailing_martingale_params
 
     result = await pb_mod.Passivbot._load_orchestrator_ema_bundle(
         bot, [symbol], bot.PB_modes
@@ -2901,7 +3042,7 @@ async def test_trailing_grid_v7_grid_spacing_h1_missing_is_scoped_in_rust():
 
 
 @pytest.mark.asyncio
-async def test_trailing_grid_v7_present_none_grid_spacing_weight_fails_loudly():
+async def test_trailing_martingale_present_none_threshold_weight_fails_loudly():
     try:
         import passivbot as pb_mod
     except ImportError:
@@ -2915,30 +3056,23 @@ async def test_trailing_grid_v7_present_none_grid_spacing_weight_fails_loudly():
         entry_h1_span_hours=0.0,
     )
     bot.config = {
-        "live": {
-            "strategy_kind": "trailing_grid_v7",
-            "max_forager_candle_staleness_minutes": 10,
-        }
+        "live": {"candles": {"max_forager_candle_staleness_minutes": 10}},
+        "bot": {"portfolio": {"strategy_kind": "trailing_martingale"}},
     }
+    bot.config["bot"]["long"] = {"enabled": True}
+    bot.config["bot"]["short"] = {"enabled": True}
 
-    def trailing_grid_v7_params(_pside, _symbol=None):
-        return {
-            "ema_span_0": 10.0,
-            "ema_span_1": 20.0,
-            "entry": {
-                "volatility_ema_span_hours": 4.0,
-                "grid_spacing_volatility_weight": None,
-                "trailing_threshold_volatility_weight": 0.0,
-                "trailing_retracement_volatility_weight": 0.0,
-            },
-            "close": {},
-        }
+    def trailing_martingale_params(_pside, _symbol=None):
+        params = _rust_strategy_params()
+        params["log_range_ema_span_1h_candles"] = 4.0
+        params["entry"]["threshold_log_range_1h_slope"] = None
+        return params
 
-    bot._strategy_params_to_rust_dict = trailing_grid_v7_params
+    bot._strategy_params_to_rust_dict = trailing_martingale_params
 
     with pytest.raises(
         ValueError,
-        match=r"entry\.grid_spacing_volatility_weight.*None",
+        match=r"entry\.threshold_log_range_1h_slope.*None",
     ):
         await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, [symbol], bot.PB_modes)
 
@@ -2959,21 +3093,21 @@ async def test_trailing_martingale_weight_group_uses_later_nonzero_path():
 
     def trailing_martingale_params(_pside, _symbol=None):
         return {
-            "volatility_ema_span_1m": 6.0,
-            "volatility_ema_span_1h": 0.0,
+            "log_range_ema_span_minutes": 6.0,
+            "log_range_ema_span_1h_candles": 0.0,
             "entry": {
-                "ema_span_0": 10.0,
-                "ema_span_1": 20.0,
-                "threshold_volatility_1m_weight": 0.0,
-                "retracement_volatility_1m_weight": 1.0,
-                "threshold_volatility_1h_weight": 0.0,
-                "retracement_volatility_1h_weight": 0.0,
+                "ema_span_0_minutes": 10.0,
+                "ema_span_1_minutes": 20.0,
+                "threshold_log_range_1m_slope": 0.0,
+                "retracement_log_range_1m_slope": 1.0,
+                "threshold_log_range_1h_slope": 0.0,
+                "retracement_log_range_1h_slope": 0.0,
             },
             "close": {
-                "threshold_volatility_1m_weight": 0.0,
-                "retracement_volatility_1m_weight": 0.0,
-                "threshold_volatility_1h_weight": 0.0,
-                "retracement_volatility_1h_weight": 0.0,
+                "threshold_log_range_1m_slope": 0.0,
+                "retracement_log_range_1m_slope": 0.0,
+                "threshold_log_range_1h_slope": 0.0,
+                "retracement_log_range_1h_slope": 0.0,
             },
         }
 
@@ -3007,28 +3141,28 @@ async def test_ema_anchor_h1_offset_weight_path_is_tuple_not_character_path():
         entry_h1_span_hours=0.0,
     )
     bot.config = {
-        "live": {
-            "strategy_kind": "ema_anchor",
-            "max_forager_candle_staleness_minutes": 10,
-        }
+        "live": {"candles": {"max_forager_candle_staleness_minutes": 10}},
+        "bot": {"portfolio": {"strategy_kind": "ema_anchor"}},
     }
+    bot.config["bot"]["long"] = {"enabled": True}
+    bot.config["bot"]["short"] = {"enabled": True}
 
     def ema_anchor_params(_pside, _symbol=None):
         return {
-            "ema_span_0": 10.0,
-            "ema_span_1": 20.0,
-            "base_qty_pct": 0.01,
+            "ema_span_0_minutes": 10.0,
+            "ema_span_1_minutes": 20.0,
+            "base_qty_fraction": 0.01,
             "inventory_skew_factor": 0.0,
-            "entry_double_down_factor": 1.0,
-            "entry_initial_ema_dist": 0.0,
-            "entry_initial_qty_pct": 0.01,
+            "entry_qty_exposure_coefficient": 1.0,
+            "entry_initial_ema_distance_fraction": 0.0,
+            "entry_initial_qty_fraction": 0.01,
             "entry_spacing_pct": 0.01,
             "offset_base_pct": 0.01,
             "offset_wallet_exposure_weight": 0.0,
-            "offset_volatility_ema_span_1m": 0.0,
-            "offset_volatility_ema_span_1h": 4.0,
-            "offset_volatility_1m_weight": 0.0,
-            "offset_volatility_1h_weight": 1.0,
+            "offset_log_range_ema_span_minutes": 0.0,
+            "offset_log_range_ema_span_1h_candles": 4.0,
+            "offset_log_range_1m_slope": 0.0,
+            "offset_log_range_1h_slope": 1.0,
         }
 
     bot._strategy_params_to_rust_dict = ema_anchor_params
@@ -3096,6 +3230,7 @@ class _PacingProbeBot:
     def __init__(self, exchange: str, sleep_fn):
         self.exchange = exchange
         self.config = {"live": {}}
+        self.config["bot"] = {"long": {"enabled": True}, "short": {"enabled": True}}
         self.positions = {}
         self.cm = _PacingProbeCM(sleep_fn)
 
@@ -3110,7 +3245,7 @@ class _PacingProbeBot:
     def bp(self, pside, key, symbol=None):
         if key == "entry_cooldown_weights_minutes":
             return {"exposure_ratio": 0.0, "adverse_directionality": 0.0}
-        if key == "ema_span_0":
+        if key == "ema_span_0_minutes":
             return 10.0
         return 0.0
 
@@ -3121,7 +3256,7 @@ class _PacingProbeBot:
 
     def bot_value(self, pside, key):
         if key == "forager_score_weights":
-            return {"volume": 0.0, "ema_readiness": 0.0, "volatility": 1.0, "unilateralness": 0.0}
+            return {"volume": 0.0, "ema_readiness": 0.0, "log_range": 1.0, "rms_directionality": 0.0}
         return 0.0
 
 
@@ -3243,12 +3378,11 @@ async def test_unstuck_only_ema_absence_preserves_strategy_inputs(
         return {
             "unstuck_enabled": True,
             "unstuck_ema_gating_enabled": True,
-            "unstuck_ema_span_0": 1000.0,
-            "unstuck_ema_span_1": 2000.0,
-            "unstuck_loss_allowance_pct": 0.1,
-            "unstuck_close_pct": 0.1,
-            "unstuck_threshold": 0.2,
-            "total_wallet_exposure_limit": 1.0,
+            "unstuck_ema_span_0_minutes": 1000.0,
+            "unstuck_ema_span_1_minutes": 2000.0,
+            "unstuck_loss_allowance_fraction": 0.1,
+            "unstuck_exposure_trigger_ratio": 0.2,
+            "total_wallet_exposure_limit_ratio": 1.0,
         }.get(key, original_bp(side, key, symbol))
 
     bot.bp = bp
@@ -3300,8 +3434,8 @@ async def test_unstuck_only_ema_absence_preserves_strategy_inputs(
     sym_input["long"]["position"] = {"size": 10.0 if held else 0.0, "price": 30.0 if held else 0.0}
     sym_input["long"]["bot_params"].update(
         unstuck_enabled=True, unstuck_ema_gating_enabled=True,
-        unstuck_ema_span_0=1000.0, unstuck_ema_span_1=2000.0,
-        unstuck_close_pct=0.1, unstuck_threshold=0.2, unstuck_loss_allowance_pct=0.1,
+        unstuck_ema_span_0_minutes=1000.0, unstuck_ema_span_1_minutes=2000.0,
+        unstuck_exposure_trigger_ratio=0.2, unstuck_loss_allowance_fraction=0.1,
     )
     payload["global"]["unstuck_allowance_long"] = 100.0
     import passivbot_rust as pbr
@@ -3323,10 +3457,9 @@ async def test_unstuck_only_ema_absence_preserves_strategy_inputs(
     [
         "manual",
         "panic",
-        "unstuck_loss_allowance_pct",
-        "unstuck_close_pct",
-        "unstuck_threshold",
-        "total_wallet_exposure_limit",
+        "unstuck_loss_allowance_fraction",
+        "unstuck_exposure_trigger_ratio",
+        "total_wallet_exposure_limit_ratio",
     ],
 )
 async def test_ineligible_unstuck_consumer_does_not_read_emas(
@@ -3346,12 +3479,11 @@ async def test_ineligible_unstuck_consumer_does_not_read_emas(
     values = {
         "unstuck_enabled": True,
         "unstuck_ema_gating_enabled": True,
-        "unstuck_ema_span_0": 1000.0,
-        "unstuck_ema_span_1": 2000.0,
-        "unstuck_loss_allowance_pct": 0.1,
-        "unstuck_close_pct": 0.1,
-        "unstuck_threshold": 0.2,
-        "total_wallet_exposure_limit": 1.0,
+        "unstuck_ema_span_0_minutes": 1000.0,
+        "unstuck_ema_span_1_minutes": 2000.0,
+        "unstuck_loss_allowance_fraction": 0.1,
+        "unstuck_exposure_trigger_ratio": 0.2,
+        "total_wallet_exposure_limit_ratio": 1.0,
     }
     if skip_reason in values:
         values[skip_reason] = 0.0
@@ -3389,22 +3521,21 @@ def test_zero_exposure_held_side_does_not_require_unstuck_band_in_rust(pside):
     sym[pside]["position"] = {"size": 10.0 if pside == "long" else -10.0, "price": 30.0}
     sym[pside]["bot_params"].update(
         n_positions=1,
-        total_wallet_exposure_limit=0.0,
+        total_wallet_exposure_limit_ratio=0.0,
         unstuck_enabled=True,
         unstuck_ema_gating_enabled=True,
-        unstuck_ema_span_0=1000.0,
-        unstuck_ema_span_1=2000.0,
-        unstuck_close_pct=0.1,
-        unstuck_threshold=0.2,
-        unstuck_loss_allowance_pct=0.1,
+        unstuck_ema_span_0_minutes=1000.0,
+        unstuck_ema_span_1_minutes=2000.0,
+        unstuck_exposure_trigger_ratio=0.2,
+        unstuck_loss_allowance_fraction=0.1,
     )
     payload["global"]["global_bot_params"][pside].update(
-        n_positions=1, total_wallet_exposure_limit=1.0
+        n_positions=1, total_wallet_exposure_limit_ratio=1.0
     )
     result = json.loads(pbr.compute_ideal_orders_json(json.dumps(payload)))
     assert any("close" in order["order_type"] for order in result["orders"]), result
-    sym[pside]["bot_params"]["total_wallet_exposure_limit"] = 1.0
-    payload["global"]["global_bot_params"][pside]["total_wallet_exposure_limit"] = 1.0
+    sym[pside]["bot_params"]["total_wallet_exposure_limit_ratio"] = 1.0
+    payload["global"]["global_bot_params"][pside]["total_wallet_exposure_limit_ratio"] = 1.0
     with pytest.raises(ValueError, match="MissingEma"):
         pbr.compute_ideal_orders_json(json.dumps(payload))
 
@@ -3412,7 +3543,7 @@ def test_zero_exposure_held_side_does_not_require_unstuck_band_in_rust(pside):
 @pytest.mark.asyncio
 async def test_missing_live_rms_does_not_authorize_unrelated_ema_omissions(monkeypatch):
     from passivbot import Passivbot
-    from live import unilateralness
+    from live import rms_directionality
 
     symbol = "BTC/USDT:USDT"
     bot = _BundleReproBot(symbol, close_mode="value")
@@ -3420,22 +3551,22 @@ async def test_missing_live_rms_does_not_authorize_unrelated_ema_omissions(monke
     bot.is_forager_mode = lambda side=None: side in (None, "long")
     original = bot.bot_value
     bot.bot_value = lambda side, key: (
-        {"volume": 0.0, "volatility": 1.0, "ema_readiness": 0.0, "unilateralness": 1.0}
+        {"volume": 0.0, "log_range": 1.0, "ema_readiness": 0.0, "rms_directionality": 1.0}
         if key == "forager_score_weights" else original(side, key)
     )
     missing = {symbol: {"current": [60.0], "forager": []}}
-    async def load(*args):
+    async def missing_current(*args):
         return {symbol: {}}, {symbol: {60.0: 0.2}}, missing
-    monkeypatch.setattr(unilateralness, "load", load)
+    monkeypatch.setattr(rms_directionality, "read_required", missing_current)
     await Passivbot._load_orchestrator_ema_bundle(bot, [symbol], bot.PB_modes)
-    assert bot._orchestrator_unilateralness_unavailable == missing
+    assert bot._orchestrator_rms_directionality_unavailable == missing
     assert bot._orchestrator_allow_missing_strategy_inputs_symbols == set()
     # A subsequent complete bundle clears the RMS marker too.
     async def ready(*args):
         return {symbol: {60.0: 0.2}}, {symbol: {60.0: 0.2}}, {}
-    monkeypatch.setattr(unilateralness, "load", ready)
+    monkeypatch.setattr(rms_directionality, "read_required", ready)
     await Passivbot._load_orchestrator_ema_bundle(bot, [symbol], bot.PB_modes)
-    assert bot._orchestrator_unilateralness_unavailable == {}
+    assert bot._orchestrator_rms_directionality_unavailable == {}
 
 
 @pytest.mark.asyncio
@@ -3443,10 +3574,12 @@ async def test_missing_live_rms_does_not_authorize_unrelated_ema_omissions(monke
 @pytest.mark.parametrize("ranking", [False, True])
 @pytest.mark.parametrize("adverse", [False, True])
 @pytest.mark.parametrize("approved", [False, True])
-async def test_live_bundle_loads_rms_only_for_possible_consumers(monkeypatch, side, ranking, adverse, approved):
+async def test_live_bundle_loads_rms_only_for_possible_consumers(
+    monkeypatch, live_rms_candle_manager, side, ranking, adverse, approved,
+):
     import numpy as np
     from candlestick_manager import CANDLE_DTYPE
-    from live import unilateralness
+    from live import rms_directionality
     from passivbot import Passivbot
 
     symbol = "BTC/USDT:USDT"
@@ -3460,8 +3593,8 @@ async def test_live_bundle_loads_rms_only_for_possible_consumers(monkeypatch, si
 
     def bot_value(pside, key):
         if key == "forager_score_weights":
-            return {**original_bot_value(pside, key), "unilateralness": 1.0}
-        if key == "unilateralness_ema_span_1m":
+            return {**original_bot_value(pside, key), "rms_directionality": 1.0}
+        if key == "rms_directionality_ema_span_minutes":
             # The opposite side never ranks or consumes adverse RMS. Its huge
             # configured span must not enlarge an active side's candle request.
             return 1.0 if pside == side else 100000.0
@@ -3491,24 +3624,32 @@ async def test_live_bundle_loads_rms_only_for_possible_consumers(monkeypatch, si
         rows["c"] = 100.0
         return rows
 
-    bot.cm.get_candles = candles
+    _bind_live_rms_source(bot, live_rms_candle_manager, candles)
     if not ranking and not consumes_adverse:
-        async def unexpected_load(*args, **kwargs):
-            pytest.fail("unused score-only RMS must skip the loader entirely")
-        monkeypatch.setattr(unilateralness, "load", unexpected_load)
+        async def unexpected_read(*args, **kwargs):
+            pytest.fail("unused score-only RMS must skip the reader entirely")
+        monkeypatch.setattr(rms_directionality, "read_required", unexpected_read)
     await Passivbot._load_orchestrator_ema_bundle(bot, [symbol], bot.PB_modes)
     assert len(calls) == int(ranking or consumes_adverse)
     if ranking or consumes_adverse:
-        assert bot._orchestrator_signed_unilateralness == {symbol: {1.0: 0.0}}
+        assert bot._orchestrator_signed_rms_directionality == {
+            symbol: {1.0: 0.0} if consumes_adverse else {}
+        }
+        assert bot._orchestrator_forager_signed_rms_directionality == {
+            symbol: {1.0: 0.0} if ranking else {}
+        }
     else:
-        assert bot._orchestrator_signed_unilateralness == {}
-    assert bot._orchestrator_unilateralness_unavailable == {}
+        assert bot._orchestrator_signed_rms_directionality == {}
+        assert bot._orchestrator_forager_signed_rms_directionality == {}
+    assert bot._orchestrator_rms_directionality_unavailable == {}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side", ["long", "short"])
 @pytest.mark.parametrize("held_eligibility", ["outside", "approved", "age", "inactive", "zero_exposure"])
-async def test_live_rms_ranks_competitors_after_ineligible_position_occupies_slot(side, held_eligibility):
+async def test_live_rms_ranks_competitors_after_ineligible_position_occupies_slot(
+    live_rms_candle_manager, side, held_eligibility,
+):
     import numpy as np
     import passivbot_rust as pbr
     from candlestick_manager import CANDLE_DTYPE
@@ -3531,7 +3672,7 @@ async def test_live_rms_ranks_competitors_after_ineligible_position_occupies_slo
     original_bp = bot.bp
     bot.bp = lambda s, key, symbol=None: (
         (0.0 if symbol == names[0] and held_eligibility == "zero_exposure" else 1.0)
-        if key == "wallet_exposure_limit" else original_bp(s, key, symbol)
+        if key == "wallet_exposure_limit_ratio" else original_bp(s, key, symbol)
     )
     slots = 2 if held_eligibility == "outside" else 3
     span = 100000.0 if held_eligibility in {"approved", "age"} else 1.0
@@ -3544,11 +3685,11 @@ async def test_live_rms_ranks_competitors_after_ineligible_position_occupies_slo
     bot.is_pside_enabled = lambda s: s == side
     bot.get_exchange_time = lambda: 21 * 60000
     original = bot.bot_value
-    weights = {"volume": 0.0, "volatility": 0.0, "ema_readiness": 0.0, "unilateralness": 1.0}
+    weights = {"volume": 0.0, "log_range": 0.0, "ema_readiness": 0.0, "rms_directionality": 1.0}
 
     def bot_value(s, key):
-        values = {"forager_score_weights": weights, "unilateralness_ema_span_1m": span,
-                  "total_wallet_exposure_limit": 1.0, "n_positions": slots}
+        values = {"forager_score_weights": weights, "rms_directionality_ema_span_minutes": span,
+                  "total_wallet_exposure_limit_ratio": 1.0, "n_positions": slots}
         return values[key] if key in values else original(s, key)
 
     bot.bot_value = bot_value
@@ -3564,13 +3705,13 @@ async def test_live_rms_ranks_competitors_after_ineligible_position_occupies_slo
         rows["c"] = 100.0 if name == calm else 100 * np.exp(np.arange(21) * 0.001)
         return rows[:-1] if name == missing else rows
 
-    bot.cm.get_candles = candles
-    params = {"n_positions": slots, "total_wallet_exposure_limit": 1.0,
-              "forager_score_weights": weights, "unilateralness_ema_span_1m": span}
+    _bind_live_rms_source(bot, live_rms_candle_manager, candles)
+    params = {"n_positions": slots, "total_wallet_exposure_limit_ratio": 1.0,
+              "forager_score_weights": weights, "rms_directionality_ema_span_minutes": span}
     symbols = [make_symbol(i, bid=100.0, ask=100.0, **{f"{side}_bp": params}) for i in range(3)]
     symbols[0]["tradable"] = held_eligibility in {"approved", "age", "zero_exposure"}
     if held_eligibility == "zero_exposure":
-        symbols[0][side]["bot_params"]["wallet_exposure_limit"] = 0.0
+        symbols[0][side]["bot_params"]["wallet_exposure_limit_ratio"] = 0.0
     symbols[0][side]["position"] = bot.positions[names[0]][side].copy()
     for symbol in symbols:
         symbol[side]["mode"] = None
@@ -3579,9 +3720,9 @@ async def test_live_rms_ranks_competitors_after_ineligible_position_occupies_slo
     async def selection():
         await Passivbot._load_orchestrator_ema_bundle(bot, names, bot.PB_modes)
         for name, symbol in zip(names, symbols):
-            symbol["emas"]["m1"]["signed_unilateralness"] = sorted(bot._orchestrator_signed_unilateralness.get(name, {}).items())
-            symbol["forager_m1"] = {**symbol["emas"]["m1"], "signed_unilateralness": sorted(bot._orchestrator_forager_signed_unilateralness.get(name, {}).items())}
-            symbol["unilateralness_unavailable"] = bot._orchestrator_unilateralness_unavailable.get(name, {})
+            symbol["emas"]["m1"]["signed_rms_directionality"] = sorted(bot._orchestrator_signed_rms_directionality.get(name, {}).items())
+            symbol["forager_m1"] = {**symbol["emas"]["m1"], "signed_rms_directionality": sorted(bot._orchestrator_forager_signed_rms_directionality.get(name, {}).items())}
+            symbol["rms_directionality_unavailable"] = bot._orchestrator_rms_directionality_unavailable.get(name, {})
         out = compute(pbr, inp)
         result = next(x for x in out["diagnostics"]["forager_selections"] if x["pside"] == side)
         assert result["ranking_required"] == (held_eligibility not in {"approved", "age"})
@@ -3594,13 +3735,91 @@ async def test_live_rms_ranks_competitors_after_ineligible_position_occupies_slo
         return
     assert await selection() == [2]
     assert set(calls) == set(names)
-    # Every bundle must replay fresh scores, and missing data must not reuse a
-    # prior score or silently rank only the available competitor.
+    # Invalidate the memo when the fixture replaces its underlying rows.
+    # A missing competitor remains excluded while its peer can fill the slot.
     calm = names[1]
+    for name in names[1:]:
+        live_rms_candle_manager._invalidate_ema_cache(name)
     assert await selection() == [1]
     missing = names[1]
-    assert await selection() == []
-    assert bot._orchestrator_forager_signed_unilateralness[names[1]] == {}
-    assert bot._orchestrator_unilateralness_unavailable[names[1]]["forager"] == [1.0]
+    live_rms_candle_manager._invalidate_ema_cache(missing)
+    assert await selection() == [2]
+    assert bot._orchestrator_forager_signed_rms_directionality[names[1]] == {}
+    assert bot._orchestrator_rms_directionality_unavailable[names[1]]["forager"] == [1.0]
     missing = None
     assert await selection() == [1]
+
+
+@pytest.mark.asyncio
+async def test_shared_live_acquisition_budget_includes_rms_and_preserves_cached_inputs(
+    live_rms_candle_manager, monkeypatch,
+):
+    import passivbot as pb_mod
+    from live import rms_directionality
+
+    slow, ready = "SLOW/USDT:USDT", "READY/USDT:USDT"
+    symbols = [slow, ready]
+    bot = _BundleReproBot(slow, close_mode="value")
+    bot.PB_modes = {
+        "long": {symbol: "normal" for symbol in symbols},
+        "short": {symbol: "manual" for symbol in symbols},
+    }
+    bot.positions = {
+        symbol: {"long": {"size": 0.0, "price": 0.0}, "short": {"size": 0.0, "price": 0.0}}
+        for symbol in symbols
+    }
+    # Held symbols are prepared first. Use that order to show that an expired
+    # remote budget does not skip the later symbol's valid local values.
+    bot.positions[slow]["long"]["size"] = 1.0
+    bot._get_fetch_delay_seconds = lambda: 1.0
+    bot.get_exchange_time = lambda: 21 * ONE_MIN_MS
+    bot.is_pside_enabled = lambda side: side == "long"
+    original_bot_value = bot.bot_value
+    bot.bot_value = lambda side, key: (
+        1.0 if key == "rms_directionality_ema_span_minutes" else original_bot_value(side, key)
+    )
+    monkeypatch.setattr(rms_directionality, "adverse_enabled", lambda bot, side, symbol: side == "long")
+    manager = live_rms_candle_manager
+    budgets = []
+
+    def budget(seconds):
+        budgets.append(seconds)
+        return manager.remote_fetch_budget(0.01)
+
+    bot.cm.remote_fetch_budget = budget
+    attempted = set()
+
+    async def symbol_close(symbol, span, **_kwargs):
+        attempted.add(symbol)
+        if symbol == slow:
+            await asyncio.sleep(0.02)
+            manager._remote_fetch_time_remaining()
+        # Local complete input remains usable even when remote time is spent.
+        return 123.0
+
+    rms_reads = []
+
+    async def rms_candles(symbol, *, allow_remote_fetch, **kwargs):
+        rms_reads.append((symbol, allow_remote_fetch))
+        if symbol == slow and allow_remote_fetch:
+            manager._remote_fetch_time_remaining()
+        rows = np.zeros(21, dtype=CANDLE_DTYPE)
+        rows["ts"] = np.arange(21) * ONE_MIN_MS
+        rows["c"] = 123.0
+        return rows
+
+    bot.cm.get_latest_ema_close = symbol_close
+    _bind_live_rms_source(bot, manager, rms_candles)
+    result = await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, bot.PB_modes)
+    assert budgets == [10.0]
+    assert attempted == set(symbols)
+    assert set(result[0]) == set(symbols)
+    assert result[0][slow] == {}
+    assert set(result[0][ready].values()) == {123.0}
+    assert bot._orchestrator_allow_missing_strategy_inputs_symbols == {slow}
+    assert rms_reads == [(slow, True), (slow, False), (ready, True)]
+    assert bot._orchestrator_signed_rms_directionality == {slow: {1.0: 0.0}, ready: {1.0: 0.0}}
+    assert not bot._orchestrator_rms_directionality_unavailable
+    # The missing close EMA still belongs to the original cohort. Successful
+    # local RMS recovery has no effect on other strategy input readiness.
+    assert bot._orchestrator_ema_unavailable_symbols == set()

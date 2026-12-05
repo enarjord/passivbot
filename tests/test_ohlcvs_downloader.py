@@ -165,7 +165,11 @@ async def test_download_uses_backtest_materialization_path(monkeypatch, tmp_path
             "end_date": "2026-01-02",
             "gap_tolerance_ohlcvs_minutes": 120.0,
         },
-        "live": {"approved_coins": {"long": ["BTC"], "short": []}},
+        "live": {},
+        "bot": {
+            "long": {"universe": {"approved_coins": ["BTC"]}},
+            "short": {"universe": {"approved_coins": []}},
+        },
     }
 
     await ohlcv_download.warm_ohlcv_caches(config, force_refetch_gaps=True)
@@ -320,3 +324,23 @@ async def test_compute_exchange_volume_ratios_simple(monkeypatch):
     # Pair order follows (ex0, ex1) as constructed; exA < exB
     assert ("exA", "exB") in ratios
     assert ratios[("exA", "exB")] == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["auto", "rest"])
+@pytest.mark.parametrize("for_optimize", [False, True])
+async def test_download_cli_forwards_acquisition_mode(monkeypatch, mode, for_optimize):
+    from config.schema import get_template_config
+    config = get_template_config()
+    argv = ["download", "--acquisition-mode", mode]
+    if for_optimize:
+        argv.append("--for-optimize")
+    monkeypatch.setattr("sys.argv", argv)
+    monkeypatch.setattr(ohlcv_download, "load_input_config", lambda path, **kwargs: (config, None, None))
+    seen = []
+    async def warm(prepared, **kwargs):
+        assert kwargs == {"for_optimize": for_optimize}
+        seen.append(prepared["backtest"]["acquisition_mode"])
+    monkeypatch.setattr(ohlcv_download, "warm_ohlcv_caches", warm)
+    await ohlcv_download.main()
+    assert seen == [mode]

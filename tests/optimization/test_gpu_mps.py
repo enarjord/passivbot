@@ -1,7 +1,10 @@
+from config.universe import set_side_universe_sources
 import ast
 from functools import lru_cache
 import inspect
 import textwrap
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[2]
 
 import numpy as np
 import pytest
@@ -15,7 +18,7 @@ from optimization.gpu.runtime import (
 )
 
 
-def compile_shader(source):
+def compile_shader(source, **kwargs):
     # Standalone math probes share the full kernel source but do not allocate
     # an HSL history window. Production runners specialize these dimensions.
     if "struct HslState" in source and "#define PASSIVBOT_HSL_CAPACITY" not in source:
@@ -23,20 +26,20 @@ def compile_shader(source):
             "#define PASSIVBOT_HSL_CAPACITY 1\n#define PASSIVBOT_HSL_TREE_SIZE 1\n#define PASSIVBOT_HSL_LOOKBACK 0\n"
             + source
         )
-    return _compile_shader(source)
+    return _compile_shader(source, **kwargs)
 
 
 GPU_AVAILABLE = torch.backends.mps.is_available() or torch.cuda.is_available()
 
 from optimization.gpu.model import (
     EMA_ANCHOR_COIN_OVERRIDE_COLS,
+    EMA_ANCHOR_COIN_OVERRIDE_WALLET_EXPOSURE_LIMIT_RATIO_COLUMN,
     EMA_ANCHOR_COIN_OVERRIDE_UNSTUCK_EMA_START_COLUMN,
     EMA_ANCHOR_COIN_OVERRIDE_COOLDOWN_COLUMN,
     EMA_ANCHOR_COIN_OVERRIDE_FORCED_ACTIVE_COLUMN,
     EMA_ANCHOR_COIN_OVERRIDE_HSL_START_COLUMN,
     EMA_ANCHOR_COIN_OVERRIDE_STRATEGY_KEYS,
     EMA_ANCHOR_MULTICOIN_PARAM_KEYS,
-    EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS,
     ProxyMarket,
     ProxyRun,
     TRAILING_MARTINGALE_COIN_OVERRIDE_COLS,
@@ -47,62 +50,45 @@ from optimization.gpu.model import (
     TRAILING_MARTINGALE_COIN_OVERRIDE_GATE_REENTRY_COLUMN,
     TRAILING_MARTINGALE_COIN_OVERRIDE_HSL_START_COLUMN,
     TRAILING_MARTINGALE_COIN_OVERRIDE_PATHS,
-    TRAILING_MARTINGALE_COIN_OVERRIDE_ALLOWANCE_PCT_COLUMN,
-    TRAILING_MARTINGALE_COIN_OVERRIDE_WALLET_EXPOSURE_COLUMN,
+    TRAILING_MARTINGALE_COIN_OVERRIDE_ALLOWANCE_FRACTION_COLUMN,
+    TRAILING_MARTINGALE_COIN_OVERRIDE_WALLET_EXPOSURE_LIMIT_RATIO_COLUMN,
     TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS,
-    TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS,
     _build_hourly_log_range,
     _directional_touch_ticks,
     _maximum_effective_min_cost,
     _minimum_entry_qty_encoding,
     _strict_fill_tick_boundaries,
-    build_mps_data,
     build_mps_multicoin_data,
 )
 from optimization.gpu.mps_kernel import (
+    _pack_replay_control,
+    MPS_MULTICOIN_FUSED_SCALAR_COLS,
     MpsEmaAnchorMulticoinRunner,
-    MpsEmaAnchorRunner,
     MpsEmaAnchorMulticoinFusedRunner,
-    MpsTrailingMartingaleRunner,
     MpsTrailingMartingaleMulticoinFusedRunner,
-    _decode_entry_interval_outputs,
     _cached_library_with_miss,
     _decode_multicoin_fused_outputs,
-    _encode_max_realized_loss_pct,
+    _encode_loss_gate_policy,
     _pack_tm_parameter_matrix,
     _TM_DECIMAL_WORDS,
-    _tm_dispatch_specialization,
     _scale_directional_minute_parameters,
     _scale_ema_multicoin_coin_overrides,
     _scale_tm_multicoin_coin_overrides,
-    _scale_single_coin_minute_parameters,
-    _upgrade_legacy_single_coin_wel_params,
-    _with_btc_risk,
     _with_dynamic_wel_by_tradability,
-    _with_entry_interval,
     _hsl_layout,
     _with_hsl,
-    _with_hsl_ema_tail,
-    _with_hsl_features,
-    _with_recovery_distribution,
-    _with_tm_dispatch_features,
-    strategy_eq_recovery_distribution_from_samples,
+    _with_tm_loss_gate_disabled,
 )
-from optimization.gpu.metrics import (
-    _entry_interval_metrics,
-    _fill_gap_metrics,
-    compute_objectives,
-)
-from optimization.gpu.service import MpsMulticoinEmaProxy
+from optimization.gpu.service import SharedAccountReplay
 
 
 def _tm_probe_tensor(values, **kwargs):
     """Direct shader probes use the same private parameter packing as replay."""
     raw = np.asarray(values, dtype=np.float64)
     width = raw.shape[-1]
-    if width in (len(TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS),
-                 2 * len(TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS)):
-        keys = TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS
+    if width in (len(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS),
+                 2 * len(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS)):
+        keys = TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
     elif width in (len(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS),
                    2 * len(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS)):
         keys = TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
@@ -125,15 +111,14 @@ def _tm_probe_full(shape, value, **kwargs):
 @pytest.mark.parametrize(
     ("runner_cls", "dispatch_name"),
     [
-        (MpsEmaAnchorRunner, "dispatch_once"),
-        (MpsTrailingMartingaleRunner, "dispatch_once"),
         (MpsEmaAnchorMulticoinRunner, "_dispatch"),
     ],
 )
 def test_strategy_runner_valid_evaluation_has_one_kernel_dispatch(
     runner_cls, dispatch_name
 ):
-    source = inspect.getsource(runner_cls.run)
+    method = runner_cls._run_factual_attempt
+    source = inspect.getsource(method)
     tree = ast.parse(textwrap.dedent(source))
     dispatch_calls = [
         node
@@ -164,66 +149,67 @@ def test_profiled_library_classifies_shared_cache_miss_not_runner_age():
     assert second_missed is False
 
 
+def _core_metric_rows(runner, output, names):
+    from optimization.gpu.core_metrics import finalize_observations
+
+    run = runner.run_config
+    return finalize_observations(
+        output["core_observations"], names,
+        origin_timestamp_ms=run.first_ts_ms,
+        observation_interval_ms=run.interval_ms,
+        intended_end_timestamp_ms=run.first_ts_ms + (runner.n - 1) * run.interval_ms,
+        ew_half_life_days=runner.core_ew_half_life_days,
+    )
+
+
+def _metric_mask(names):
+    from optimization.gpu.core_metrics import metric_mask
+
+    return metric_mask(names)
+
+
+def _core_observation(output, name):
+    from optimization.gpu.core_metrics import observation_catalog
+
+    return output["core_observations"][:, observation_catalog()["fields"].index(name)]
+
+
+def _assert_core_values_close(actual, expected, names, *, rel=3e-3):
+    for name in names:
+        if actual[name] is None or expected[name] is None:
+            assert actual[name] is expected[name] is None, name
+            assert actual["metric_status"][name]["status"] == expected["metric_status"][name]["status"], name
+        else:
+            assert actual[name] == pytest.approx(expected[name], rel=rel, abs=1e-6), name
+
+
+def _clock_ms(output, name, interval_ms=60_000):
+    """Scale exact raw steps on the host for minute replay diagnostics."""
+    return output[f"{name}_step"].detach().cpu().to(torch.float64) * interval_ms
+
+
 def _assert_fill_scalar_contract(output):
     fill_count = output["fill_count"]
     assert torch.equal(fill_count, fill_count.round())
     assert (fill_count >= 0.0).all()
     assert (fill_count >= output["fill_count_entry"]).all()
     assert (fill_count >= output["fill_count_long"]).all()
-    assert torch.equal(fill_count, output["day_fill_count"].sum(dim=1))
-    active_days = output["fills_active_days_count"]
-    assert torch.equal(active_days, active_days.round())
-    assert (active_days >= 0.0).all()
-    duration_days = (output["last_eq_ts"] - output["first_eq_ts"]).clamp(
-        min=0.0
-    ) / 86_400_000.0
-    assert (active_days <= duration_days.ceil().clamp(min=1.0)).all()
-    pnl_recovery = output["pnl_recovery_max_ms"]
-    assert (pnl_recovery >= 0.0).all()
-    no_fills = fill_count == 0.0
-    assert (pnl_recovery[no_fills] == 0.0).all()
-    held_count = output["held_count"]
-    held_sum = output["held_sum_ms"]
-    assert torch.equal(held_count, held_count.round())
-    assert (held_count >= 0.0).all()
-    assert (held_sum >= 0.0).all()
-    assert (held_sum[held_count == 0.0] == 0.0).all()
-    if (held_count > 0.0).any():
-        assert (
-            held_sum[held_count > 0.0]
-            <= output["held_max_ms"][held_count > 0.0] * held_count[held_count > 0.0]
-        ).all()
-    has_fills = ~no_fills
-    if has_fills.any():
-        first_fill_step = torch.round(output["first_fill_ts"] / 60_000.0)
-        last_eq_step = torch.round(output["last_eq_ts"] / 60_000.0)
-        recovery_steps = torch.round(pnl_recovery / 60_000.0)
-        assert (
-            recovery_steps[has_fills]
-            <= (last_eq_step - first_fill_step).clamp(min=0.0)[has_fills]
-        ).all()
-    account_recovery = output["account_recovery_max_ms"]
-    assert (account_recovery >= 0.0).all()
-    equity_span = output["last_eq_ts"] - output["first_eq_ts"]
-    has_equity = torch.isfinite(equity_span) & (equity_span >= 0.0)
-    assert (account_recovery[has_equity] <= equity_span[has_equity] + 1.0e-6).all()
-    assert (account_recovery[~has_equity] == 0.0).all()
 
 
 def test_tm_parameter_packing_preserves_positive_underflow_mode_per_side():
-    width = len(TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS)
+    width = len(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS)
     params = np.zeros((1, width * 2), dtype=np.float64)
-    entry_column = TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index(
-        "entry_retracement_base_pct"
+    entry_column = TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(
+        "entry_retracement_base"
     )
-    close_column = TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index(
-        "close_retracement_base_pct"
+    close_column = TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(
+        "close_retracement_base"
     )
     params[0, entry_column] = 1.0e-50
     params[0, width + close_column] = 1.0e-50
 
     packed = _pack_tm_parameter_matrix(
-        params, TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS, sides=2
+        params, TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, sides=2
     )
 
     assert packed[0, entry_column] == np.finfo(np.float32).tiny
@@ -233,343 +219,48 @@ def test_tm_parameter_packing_preserves_positive_underflow_mode_per_side():
     assert packed[0, packed_width + entry_column] == 0.0
 
 
-@pytest.mark.parametrize(
-    "side_width,strategy_start",
-    [
-        (len(EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS), 1),
-        (len(TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS), 0),
-    ],
-)
-@pytest.mark.parametrize("missing_wel", [False, True])
-def test_legacy_single_coin_rows_gain_explicit_unstuck_spans(
-    side_width, strategy_start, missing_wel
-):
-    legacy_width = side_width - 7 - 2 - int(missing_wel)
-    params = np.arange(legacy_width * 2, dtype=np.float64).reshape(1, -1)
-    upgraded = _upgrade_legacy_single_coin_wel_params(params, side_width=side_width)
-    assert upgraded.shape == (1, side_width * 2)
-    for side in (0, 1):
-        original = params[0, side * legacy_width : (side + 1) * legacy_width]
-        actual = upgraded[0, side * side_width : (side + 1) * side_width]
-        np.testing.assert_array_equal(actual[:legacy_width], original)
-        if missing_wel:
-            assert actual[-10] == -1.0
-        np.testing.assert_array_equal(
-            actual[-9:-7], original[strategy_start : strategy_start + 2]
-        )
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize(
-    ("base_wel", "allowance_pct", "scale_budget", "expected_allowed_wel"),
-    [
-        (0.4, 0.25, False, 0.5),
-        (0.4, 2.0, False, 0.9),
-        (0.4, 2.0, True, 0.9),
-        (-1.0, 0.25, False, 0.9),
-    ],
-)
-def test_mps_single_coin_wallet_exposure_override_keeps_twel_separate(
-    strategy_kind,
-    base_wel,
-    allowance_pct,
-    scale_budget,
-    expected_allowed_wel,
-):
-    import passivbot_rust
 
-    if strategy_kind == "ema_anchor":
-        keys = EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS
-        source = passivbot_rust.mps_ema_anchor_source_py()
-        side_type = "EmaSide"
-    else:
-        keys = TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS
-        source = passivbot_rust.mps_trailing_martingale_source_py()
-        side_type = "TmSide"
-    values = {key: float(index + 1) for index, key in enumerate(keys)}
-    values.update(
-        {
-            "total_wallet_exposure_limit": 0.9,
-            "wallet_exposure_limit": base_wel,
-            "we_excess_allowance_pct": allowance_pct,
-            "hsl_scale_budget_with_excess_allowance": float(scale_budget),
-        }
+
+
+
+@pytest.mark.parametrize("cap", [None, 0.0, 0.05, float(np.nextafter(1.0, 0.0))])
+def test_mps_dormant_loss_gate_caps_have_identical_device_encoding(cap):
+    assert _encode_loss_gate_policy(False, cap) == _encode_loss_gate_policy(False, None) == 0.0
+
+
+@pytest.mark.parametrize("cap", [0.0, 0.05, float(np.nextafter(1.0, 0.0))])
+def test_mps_rejects_enabled_realized_loss_sizing(cap):
+    with pytest.raises(ValueError, match="use a CPU backend"):
+        _encode_loss_gate_policy(True, cap)
+
+
+@pytest.mark.parametrize("cap", [1.0, -0.1, float("inf"), float("nan")])
+def test_mps_rejects_invalid_dormant_gate_cap(cap):
+    with pytest.raises(ValueError, match="loss_gate_max_drawdown_fraction"):
+        _encode_loss_gate_policy(False, cap)
+
+
+def test_mps_requires_explicit_gate_boolean():
+    with pytest.raises(TypeError):
+        _encode_loss_gate_policy(cap=None)
+    with pytest.raises(ValueError, match="explicit boolean"):
+        _encode_loss_gate_policy(0.0, None)
+
+
+def test_decode_multicoin_fused_outputs_retains_account_positions_and_fill_facts():
+    daily = torch.zeros(1, dtype=torch.float32)
+    scalars = torch.arange(MPS_MULTICOIN_FUSED_SCALAR_COLS, dtype=torch.float32).reshape(
+        1, MPS_MULTICOIN_FUSED_SCALAR_COLS
     )
-    params = _tm_probe_tensor(
-        [values[key] for key in keys], dtype=torch.float32, device=gpu_device()
-    )
-    output = torch.zeros(2, dtype=torch.float32, device=gpu_device())
-    probe_kernel = f"""
-kernel void passivbot_single_coin_wel_probe(
-    constant float* packed,
-    device float* result,
-    uint b [[thread_position_in_grid]]
-) {{
-    if (b > 0) return;
-    {side_type} side = load_side(packed, 0, 100.0f);
-    result[0] = side.twel;
-    result[1] = side.allowed_wel;
-}}
-"""
-    library = compile_shader(source + probe_kernel)
-    library.passivbot_single_coin_wel_probe(params, output, threads=(1, 1, 1))
-    synchronize()
-
-    assert output[0].item() == pytest.approx(0.9)
-    assert output[1].item() == pytest.approx(expected_allowed_wel)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize(
-    ("side", "expected_entry_ticks"),
-    [("long", 97.0), ("short", 103.0)],
-)
-def test_mps_ema_inventory_ratio_uses_single_coin_base_wel(side, expected_entry_ticks):
-    import passivbot_rust
-
-    values = {key: 0.0 for key in EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS}
-    values.update(
-        {
-            "base_qty_pct": 0.1,
-            "ema_span_0": 2.0,
-            "ema_span_1": 3.0,
-            "offset_psize_weight": 0.1,
-            "total_wallet_exposure_limit": 0.9,
-            "twel_enforcer_threshold": 1.0,
-            "wallet_exposure_limit": 0.4,
-        }
-    )
-    params = torch.tensor(
-        [values[key] for key in EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS],
-        dtype=torch.float32,
-        device=gpu_device(),
-    )
-    output = torch.zeros(2, dtype=torch.float32, device=gpu_device())
-    generator = "generate_long_orders" if side == "long" else "generate_short_orders"
-    probe_kernel = f"""
-kernel void passivbot_ema_base_wel_inventory_probe(
-    constant float* packed,
-    device float* result,
-    uint b [[thread_position_in_grid]]
-) {{
-    if (b > 0) return;
-    EmaSide state = load_side(packed, 0, 100.0f);
-    state.psize = 1.0f;
-    state.pprice = 100.0f;
-    {generator}(
-        state,
-        1000.0f,
-        100.0f,
-        100,
-        100,
-        0.001f,
-        1.0f,
-        0.001f,
-        0.0f,
-        1.0f,
-        0.0f,
-        false,
-        false,
-        0.0f
-    );
-    result[0] = float(state.entry_ticks);
-    result[1] = state.base_wel;
-}}
-"""
-    library = compile_shader(passivbot_rust.mps_ema_anchor_source_py() + probe_kernel)
-    library.passivbot_ema_base_wel_inventory_probe(params, output, threads=(1, 1, 1))
-    synchronize()
-
-    # With current WE=0.1, exact Rust's base-WEL ratio is 0.1 / 0.4 = 0.25.
-    # Dividing by TWEL=0.9 instead would produce ticks 98/102.
-    assert output[0].item() == expected_entry_ticks
-    assert output[1].item() == pytest.approx(0.4)
-
-
-@pytest.mark.parametrize(
-    "value", [0.0, 0.05, 0.999999999, float(np.nextafter(1.0, 0.0))]
-)
-def test_mps_realized_loss_limit_float32_encoding_never_loosens(value):
-    encoded = _encode_max_realized_loss_pct(value)
-
-    assert encoded <= value
-    assert encoded < 1.0
-
-
-@pytest.mark.parametrize("value", [1.0, 2.0, 1.0e100])
-def test_mps_disabled_realized_loss_limit_has_finite_float32_encoding(value):
-    assert _encode_max_realized_loss_pct(value) == 1.0
-
-
-def test_decode_multicoin_fused_outputs_maps_directional_reductions():
-    daily = torch.zeros((1, 1, 9), dtype=torch.float32)
-    daily[:, :, 1].fill_(float("inf"))
-    daily[:, :, 5].fill_(float("inf"))
-    scalars = torch.arange(72, dtype=torch.float32).reshape(1, 72)
-    gaps = torch.zeros((1, 128), dtype=torch.int32)
-
-    output = _decode_multicoin_fused_outputs(daily, scalars, gaps)
-
-    assert "entry_initial_balance_pct" not in output
-    assert torch.equal(output["entry_initial_balance_pct_long"], scalars[:, 21])
-    assert torch.equal(output["hsl_drawdown_ema_max_long"], scalars[:, 55])
-    assert torch.equal(output["hsl_drawdown_ema_max_short"], scalars[:, 56])
-    assert torch.equal(output["entry_initial_balance_pct_short"], scalars[:, 57])
-    assert torch.equal(output["profit_sum_long"], scalars[:, 58])
-    assert torch.equal(output["loss_sum_long"], scalars[:, 59])
-    assert torch.equal(output["profit_sum_short"], scalars[:, 60])
-    assert torch.equal(output["loss_sum_short"], scalars[:, 61])
-    assert torch.equal(output["hsl_strategy_eq_recovery_max_ms_long"], scalars[:, 62])
-    assert torch.equal(output["hsl_strategy_eq_recovery_max_ms_short"], scalars[:, 63])
-    assert torch.equal(output["hsl_drawdown_ema_mean_worst_1pct_long"], scalars[:, 64])
-    assert torch.equal(output["hsl_drawdown_ema_mean_worst_1pct_short"], scalars[:, 65])
-    assert torch.equal(output["hsl_drawdown_raw_max_long"], scalars[:, 66])
-    assert torch.equal(output["hsl_drawdown_raw_max_short"], scalars[:, 67])
-    assert torch.equal(output["hsl_drawdown_raw_mean_worst_1pct_long"], scalars[:, 68])
-    assert torch.equal(output["hsl_drawdown_raw_mean_worst_1pct_short"], scalars[:, 69])
-
-
-def test_hsl_ema_tail_source_variant_is_opt_in_and_guarded():
-    source = "#ifndef PASSIVBOT_HSL_EMA_TAIL_ENABLED\nbody"
-
-    assert _with_hsl_ema_tail(source, False) is source
-    assert _with_hsl_ema_tail(source, True) == (
-        "#define PASSIVBOT_HSL_EMA_TAIL_ENABLED 1\n" + source
-    )
-    with pytest.raises(RuntimeError, match="feature guard"):
-        _with_hsl_ema_tail("body", True)
-
-
-def test_hsl_raw_drawdown_source_variant_is_opt_in_and_guarded():
-    source = "#ifndef PASSIVBOT_HSL_RAW_DRAWDOWN_ENABLED\nbody"
-
-    assert (
-        _with_hsl_features(
-            source,
-            ema_tail_enabled=False,
-            raw_drawdown_enabled=False,
-            raw_tail_enabled=False,
-        )
-        is source
-    )
-    assert _with_hsl_features(
-        source,
-        ema_tail_enabled=False,
-        raw_drawdown_enabled=True,
-        raw_tail_enabled=False,
-    ) == ("#define PASSIVBOT_HSL_RAW_DRAWDOWN_ENABLED 1\n" + source)
-    with pytest.raises(RuntimeError, match="raw-drawdown feature guard"):
-        _with_hsl_features(
-            "body",
-            ema_tail_enabled=False,
-            raw_drawdown_enabled=True,
-            raw_tail_enabled=False,
-        )
-    with pytest.raises(ValueError, match="require raw-drawdown"):
-        _with_hsl_features(
-            source,
-            ema_tail_enabled=False,
-            raw_drawdown_enabled=False,
-            raw_tail_enabled=True,
-        )
-
-
-def test_hsl_raw_tail_source_variant_is_separately_opt_in_and_guarded():
-    source = (
-        "#ifndef PASSIVBOT_HSL_RAW_DRAWDOWN_ENABLED\n"
-        "#ifndef PASSIVBOT_HSL_RAW_TAIL_ENABLED\nbody"
-    )
-
-    assert _with_hsl_features(
-        source,
-        ema_tail_enabled=False,
-        raw_drawdown_enabled=True,
-        raw_tail_enabled=True,
-    ) == (
-        "#define PASSIVBOT_HSL_RAW_TAIL_ENABLED 1\n"
-        "#define PASSIVBOT_HSL_RAW_DRAWDOWN_ENABLED 1\n" + source
-    )
-    with pytest.raises(RuntimeError, match="raw-tail feature guard"):
-        _with_hsl_features(
-            "#ifndef PASSIVBOT_HSL_RAW_DRAWDOWN_ENABLED\nbody",
-            ema_tail_enabled=False,
-            raw_drawdown_enabled=True,
-            raw_tail_enabled=True,
-        )
-
-
-def test_hsl_diagnostics_source_variant_is_opt_out_and_fail_closed():
-    source = "#ifndef PASSIVBOT_HSL_DIAGNOSTICS_ENABLED\nbody"
-
-    assert _with_hsl_features(
-        source,
-        ema_tail_enabled=False,
-        raw_drawdown_enabled=False,
-        raw_tail_enabled=False,
-        diagnostics_enabled=False,
-    ) == ("#define PASSIVBOT_HSL_DIAGNOSTICS_ENABLED 0\n" + source)
-    with pytest.raises(ValueError, match="require diagnostics"):
-        _with_hsl_features(
-            source,
-            ema_tail_enabled=True,
-            raw_drawdown_enabled=False,
-            raw_tail_enabled=False,
-            diagnostics_enabled=False,
-        )
-    with pytest.raises(RuntimeError, match="diagnostics feature guard"):
-        _with_hsl_features(
-            "body",
-            ema_tail_enabled=False,
-            raw_drawdown_enabled=False,
-            raw_tail_enabled=False,
-            diagnostics_enabled=False,
-        )
-
-
-def test_recovery_distribution_source_variant_is_opt_in_and_guarded():
-    source = "#ifdef PASSIVBOT_STRATEGY_EQ_RECOVERY_DISTRIBUTION_ENABLED\nbody"
-
-    assert _with_recovery_distribution(source, False) is source
-    assert _with_recovery_distribution(source, True) == (
-        "#define PASSIVBOT_STRATEGY_EQ_RECOVERY_DISTRIBUTION_ENABLED 1\n" + source
-    )
-    with pytest.raises(RuntimeError, match="recovery-distribution feature guard"):
-        _with_recovery_distribution("body", True)
-
-
-def test_entry_interval_source_variant_is_opt_in_and_guarded():
-    source = "inline void record_initial_entry_interval(\nbody"
-
-    assert _with_entry_interval(source, False) is source
-    assert _with_entry_interval(source, True) == (
-        "#define PASSIVBOT_ENTRY_INTERVAL_ENABLED 1\n" + source
-    )
-    with pytest.raises(RuntimeError, match="entry-interval contract"):
-        _with_entry_interval("body", True)
-
-
-def test_decode_entry_interval_outputs_preserves_accumulator_columns():
-    stats = torch.arange(4, dtype=torch.float32).reshape(2, 2)
-    counts = torch.arange(258, dtype=torch.int32).reshape(2, 129)
-    counts[0, 0] = 16_777_217
-    counts[0, 1] = 16_777_217
-
-    output = _decode_entry_interval_outputs(stats, counts)
-
-    assert torch.equal(output["entry_interval_sum_steps"], stats[:, 0])
-    assert torch.equal(output["entry_interval_count"], counts[:, 0])
-    assert torch.equal(output["entry_interval_max_steps"], stats[:, 1])
-    assert torch.equal(output["entry_interval_hist"], counts[:, 1:])
-    assert output["entry_interval_count"][0].item() == 16_777_217
-    assert output["entry_interval_hist"][0, 0].item() == 16_777_217
-
-    with pytest.raises(RuntimeError, match="partially present"):
-        _decode_entry_interval_outputs(stats, None)
-    with pytest.raises(RuntimeError, match="stats have an invalid shape"):
-        _decode_entry_interval_outputs(torch.zeros((2, 1)), counts)
-    with pytest.raises(RuntimeError, match="counts have an invalid shape"):
-        _decode_entry_interval_outputs(stats, torch.zeros((2, 128)))
+    output = _decode_multicoin_fused_outputs(daily, scalars)
+    assert torch.equal(output["psize"], scalars[:, 11])
+    assert torch.equal(output["short_psize"], scalars[:, 15])
+    assert not any(key.startswith(("profit_sum", "loss_sum", "day_")) for key in output)
+    assert torch.equal(output["balance"], scalars[:, 10])
+    assert torch.equal(output["fill_count"], scalars[:, 24])
+    assert not any(any(fragment in key for fragment in ("drawdown", "recovery", "initial_entry_balance_fraction", "rms_ratio")) for key in output)
 
 
 def test_fixed_wel_denominator_source_variant_is_opt_in_and_guarded():
@@ -583,605 +274,18 @@ def test_fixed_wel_denominator_source_variant_is_opt_in_and_guarded():
         _with_dynamic_wel_by_tradability("body", False)
 
 
-def test_btc_risk_source_variant_is_opt_in_and_guarded():
-    source = "struct BtcRiskState { float peak; };\nbody"
-
-    assert _with_btc_risk(source, False) is source
-    assert _with_btc_risk(source, True) == (
-        "#define PASSIVBOT_BTC_RISK_ENABLED 1\n" + source
-    )
-    with pytest.raises(RuntimeError, match="shared BTC-risk contract"):
-        _with_btc_risk("body", True)
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_strategy_eq_recovery_distribution_matches_strict_rust_contract():
-    matrix = torch.tensor(
-        [
-            [100.0, 90.0, 95.0, 101.0, 100.0, 102.0],
-            [100.0, 100.0, 101.0, float("nan"), float("nan"), float("nan")],
-        ],
-        dtype=torch.float32,
-        device=gpu_device(),
-    )
-
-    actual = (
-        strategy_eq_recovery_distribution_from_samples(
-            matrix, sample_interval_days=1.0 / 24.0
-        )
-        .cpu()
-        .numpy()
-    )
-
-    assert actual[0].tolist() == pytest.approx(
-        [value / 24.0 for value in [8.0 / 6.0, 1.0, 2.75, 2.95, 3.0, 3.0, 3.0]]
-    )
-    assert actual[1].tolist() == pytest.approx(
-        [value / 24.0 for value in [1.0, 1.0, 1.9, 1.98, 2.0, 2.0, 2.0]]
-    )
 
 
-def test_trailing_martingale_no_hsl_specialization_keeps_base_scalar_abi(
-    monkeypatch,
-):
-    from optimization.gpu.mps_kernel import (
-        MpsEmaAnchorRunner,
-        MpsTrailingMartingaleRunner,
-    )
-
-    def fake_base_init(self, *args, **kwargs):
-
-        self.hsl_capacity = 0
-        self.long_enabled = True
-        self.short_enabled = False
-        self.hsl_ema_tail_enabled = bool(kwargs["hsl_ema_tail_enabled"])
-        self.hsl_raw_drawdown_enabled = bool(kwargs["hsl_raw_drawdown_enabled"])
-        self.hsl_raw_tail_enabled = bool(kwargs["hsl_raw_tail_enabled"])
-
-    monkeypatch.setattr(MpsEmaAnchorRunner, "__init__", fake_base_init)
-    monkeypatch.setattr(
-        MpsTrailingMartingaleRunner,
-        "_encode_hour_boundary_flags",
-        lambda self: None,
-    )
-    runner = MpsTrailingMartingaleRunner(
-        None,
-        None,
-        None,
-        pnl_lookback_bars=1440,
-        hsl_enabled=False,
-        hsl_ema_tail_enabled=True,
-        hsl_raw_drawdown_enabled=True,
-        hsl_raw_tail_enabled=True,
-    )
-
-    assert runner.shader_topology == "generic"
-    assert runner.hsl_ema_tail_enabled is True
-    assert runner.hsl_raw_drawdown_enabled is True
-    assert runner.hsl_raw_tail_enabled is True
 
 
-def test_trailing_martingale_hsl_specialization_keeps_requested_features(
-    monkeypatch,
-):
-    from optimization.gpu.mps_kernel import (
-        MpsEmaAnchorRunner,
-        MpsTrailingMartingaleRunner,
-    )
-
-    def fake_base_init(self, *args, **kwargs):
-
-        self.hsl_capacity = 0
-        self.long_enabled = False
-        self.short_enabled = True
-        self.hsl_ema_tail_enabled = bool(kwargs["hsl_ema_tail_enabled"])
-        self.hsl_raw_drawdown_enabled = bool(kwargs["hsl_raw_drawdown_enabled"])
-        self.hsl_raw_tail_enabled = bool(kwargs["hsl_raw_tail_enabled"])
-
-    monkeypatch.setattr(MpsEmaAnchorRunner, "__init__", fake_base_init)
-    monkeypatch.setattr(
-        MpsTrailingMartingaleRunner,
-        "_encode_hour_boundary_flags",
-        lambda self: None,
-    )
-    runner = MpsTrailingMartingaleRunner(
-        None,
-        None,
-        None,
-        pnl_lookback_bars=1440,
-        hsl_enabled=True,
-        hsl_ema_tail_enabled=True,
-        hsl_raw_drawdown_enabled=True,
-        hsl_raw_tail_enabled=True,
-    )
-
-    assert runner.shader_topology == "generic"
-    assert runner.hsl_ema_tail_enabled is True
-    assert runner.hsl_raw_drawdown_enabled is True
-    assert runner.hsl_raw_tail_enabled is True
 
 
-def test_trailing_martingale_hsl_specialization_disables_unrequested_diagnostics(
-    monkeypatch,
-):
-    from optimization.gpu.mps_kernel import (
-        MpsEmaAnchorRunner,
-        MpsTrailingMartingaleRunner,
-    )
-
-    def fake_base_init(self, *args, **kwargs):
-
-        self.hsl_capacity = 0
-        self.long_enabled = True
-        self.short_enabled = False
-        self.hsl_ema_tail_enabled = False
-        self.hsl_raw_drawdown_enabled = False
-        self.hsl_raw_tail_enabled = False
-        self.recovery_distribution_enabled = False
-        self.btc_risk_enabled = False
-        self.equity_balance_diff_enabled = False
-
-    monkeypatch.setattr(MpsEmaAnchorRunner, "__init__", fake_base_init)
-    monkeypatch.setattr(
-        MpsTrailingMartingaleRunner,
-        "_encode_hour_boundary_flags",
-        lambda self: None,
-    )
-    runner = MpsTrailingMartingaleRunner(
-        None,
-        None,
-        None,
-        pnl_lookback_bars=1440,
-        hsl_enabled=True,
-        hsl_diagnostics_enabled=False,
-    )
-
-    assert runner.shader_topology == "generic"
-    assert runner.hsl_diagnostics_enabled is False
-    assert runner._shader_library_cache_call()[1][-3] is False
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_tm_hsl_diagnostic_opt_out_preserves_strategy_outputs():
-    count = 30
-    close = np.full(count, 100.0)
-    close[8:] = 70.0
-    high = close * 1.02
-    low = close * 0.98
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.0)
-    row[6] = 0.5
-    row[7] = 0.5
-    row[16] = 0.5
-    for key, value in {
-        "hsl_enabled": 1.0,
-        "hsl_red_threshold": 0.01,
-        "hsl_ema_span_minutes": 1.0,
-        "hsl_cooldown_minutes_after_red": 0.0,
-        "hsl_restart_policy": 2.0,
-        "hsl_signal_mode": 2.0,
-        "hsl_slot_count": 1.0,
-    }.items():
-        row[TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index(key)] = value
-    matrix = np.asarray([row + row], dtype=np.float64)
-
-    full = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-        hsl_enabled=True,
-        hsl_diagnostics_enabled=True,
-    ).run(matrix)
-    lean = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-        hsl_enabled=True,
-        hsl_diagnostics_enabled=False,
-    ).run(matrix)
-    synchronize()
-
-    for key in (
-        "day_end_eq",
-        "day_min_eq",
-        "day_max_dd",
-        "fill_count",
-        "psize",
-        "pprice",
-        "liq_step",
-    ):
-        torch.testing.assert_close(lean[key], full[key], rtol=0.0, atol=0.0)
-    assert full["hsl_triggers_long"].item() > 0.0
-    assert lean["hsl_triggers_long"].item() == 0.0
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize(
-    ("interval_ms", "history_start_step", "trade_start_step"),
-    [
-        (60_000, 59, 80),
-        (45 * 60_000, 1, 4),
-    ],
-)
-def test_mps_tm_history_window_preserves_full_run_and_selects_recent_suffix(
-    interval_ms, history_start_step, trade_start_step
-):
-    count = 120
-    steps = np.arange(count, dtype=np.float64)
-    close = 100.0 + np.sin(steps / 7.0)
-    high = close + 0.2
-    low = close - 0.2
-    first_ts_ms = (1_700_000_000_000 // 3_600_000) * 3_600_000
-    timestamps = first_ts_ms + steps.astype(np.int64) * interval_ms
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        interval_ms,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.0)
-    row_two = _tm_single_row(initial_ema_dist=0.002)
-    matrix = np.asarray([row + row, row_two + row_two], dtype=np.float64)
-    volatility_column = TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index(
-        "entry_threshold_volatility_1h_weight"
-    )
-    matrix[:, volatility_column] = [0.25, 0.5]
-
-    def run_once(end_step=None, history_start_step=None, trade_start_step=None):
-        runner = MpsTrailingMartingaleRunner(
-            market,
-            run,
-            data,
-            pnl_lookback_bars=1440,
-            long_enabled=True,
-            short_enabled=False,
-            hsl_enabled=False,
-            recovery_distribution_enabled=True,
-        )
-        return runner.run(
-            matrix,
-            end_step=end_step,
-            history_start_step=history_start_step,
-            trade_start_step=trade_start_step,
-        )
-
-    ordinary = run_once()
-    explicit_full = run_once(count)
-    truncated = run_once(60)
-    recent = run_once(
-        history_start_step=history_start_step,
-        trade_start_step=trade_start_step,
-    )
-    sliced_run = ProxyRun(
-        1_000.0,
-        trade_start_step - history_start_step - 1,
-        trade_start_step - history_start_step,
-        int(timestamps[trade_start_step]),
-        int(timestamps[trade_start_step]),
-        int(timestamps[history_start_step]),
-        interval_ms,
-        0.05,
-        0,
-        count - history_start_step - 1,
-    )
-    sliced_data = build_mps_data(
-        high[history_start_step:],
-        low[history_start_step:],
-        close[history_start_step:],
-        timestamps[history_start_step:],
-        sliced_run,
-        market,
-    )
-    sliced = MpsTrailingMartingaleRunner(
-        market,
-        sliced_run,
-        sliced_data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-        hsl_enabled=False,
-        recovery_distribution_enabled=True,
-    ).run(matrix)
-    synchronize()
-
-    for key in ordinary:
-        if isinstance(ordinary[key], torch.Tensor):
-            torch.testing.assert_close(
-                ordinary[key],
-                explicit_full[key],
-                rtol=0.0,
-                atol=0.0,
-                equal_nan=True,
-            )
-    assert truncated["last_eq_ts"][0].item() < ordinary["last_eq_ts"][0].item()
-    assert recent["first_eq_ts"][0].item() == trade_start_step * interval_ms
-    assert recent["last_eq_ts"][0].item() == ordinary["last_eq_ts"][0].item()
-    for key in (
-        "balance",
-        "psize",
-        "pprice",
-        "fill_count",
-        "fill_count_entry",
-        "max_dd",
-        "held_max_ms",
-        "held_sum_ms",
-    ):
-        torch.testing.assert_close(recent[key], sliced[key], rtol=0.0, atol=0.0)
-    torch.testing.assert_close(
-        recent["strategy_eq_recovery_samples"],
-        sliced["strategy_eq_recovery_samples"][
-            :, : recent["strategy_eq_recovery_samples"].shape[1]
-        ],
-        rtol=0.0,
-        atol=0.0,
-        equal_nan=True,
-    )
-    assert recent["first_eq_ts"][0].item() == (
-        sliced["first_eq_ts"][0].item() + history_start_step * interval_ms
-    )
-    assert recent["last_eq_ts"][0].item() == (
-        sliced["last_eq_ts"][0].item() + history_start_step * interval_ms
-    )
-
-
-@pytest.mark.parametrize("recovery_enabled", [False, True])
-@pytest.mark.parametrize("runner_name", ["ema_anchor", "trailing_martingale"])
-def test_single_coin_size_buffer_packs_last_valid_before_recovery_fields(
-    runner_name, recovery_enabled
-):
-    from optimization.gpu.mps_kernel import (
-        MpsEmaAnchorRunner,
-        MpsTrailingMartingaleRunner,
-    )
-
-    runner_cls = (
-        MpsEmaAnchorRunner
-        if runner_name == "ema_anchor"
-        else MpsTrailingMartingaleRunner
-    )
-    runner = object.__new__(runner_cls)
-    runner.n = 17
-    runner.n_days = 2
-    runner.run_config = ProxyRun(1_000.0, 1, 1, 0, 0, 0, 60_000, 0.05, 3, 11)
-    runner.pnl_lookback_bars = 7
-    runner.recovery_distribution_enabled = recovery_enabled
-    runner.recovery_stride = 60
-    runner.n_recovery_samples = 4
-
-    actual = runner._single_coin_size_values(5, 13)
-
-    assert actual == [5, 17, 2, 13, 3, 7, 11] + ([60, 4] if recovery_enabled else [])
-
-    truncated = runner._single_coin_size_values(5, 13, end_step=12)
-    assert truncated == [5, 12, 2, 13, 3, 7, 11] + ([60, 4] if recovery_enabled else [])
-
-    with pytest.raises(ValueError, match="end_step"):
-        runner._single_coin_size_values(5, 13, end_step=18)
-
-
-@pytest.mark.parametrize("recovery_enabled", [False, True])
-def test_tm_size_buffer_appends_recent_window_after_recovery_fields(
-    recovery_enabled,
-):
-    runner = object.__new__(MpsTrailingMartingaleRunner)
-    runner.n = 17
-    runner.n_days = 2
-    runner.run_config = ProxyRun(1_000.0, 1, 1, 0, 0, 0, 60_000, 0.05, 3, 11)
-    runner.pnl_lookback_bars = 7
-    runner.recovery_distribution_enabled = recovery_enabled
-    runner.recovery_stride = 2
-    runner.n_recovery_samples = 10
-
-    ordinary = runner._trailing_single_coin_size_values(5, 13)
-    recent = runner._trailing_single_coin_size_values(
-        5,
-        13,
-        history_start_step=5,
-        trade_start_step=10,
-    )
-
-    recovery = [2, 10] if recovery_enabled else [0, 0]
-    assert ordinary == [5, 17, 2, 13, 3, 7, 11] + recovery + [
-        -1,
-        -1,
-        10 if recovery_enabled else 0,
-        -1,
-        0,
-        -1,
-    ]
-    assert recent == [5, 17, 2, 13, 3, 7, 11] + recovery + [
-        5,
-        10,
-        5 if recovery_enabled else 0,
-        17,
-        0,
-        5,
-    ]
-    with pytest.raises(ValueError, match="requires both"):
-        runner._trailing_single_coin_size_values(5, 13, history_start_step=5)
-
-
-def test_trailing_martingale_runner_accepts_ordinary_market_execution(monkeypatch):
-    from optimization.gpu.mps_kernel import MpsEmaAnchorRunner
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    def fake_base_init(self, *args, **kwargs):
-
-        self.hsl_capacity = 0
-        self.long_enabled = True
-        self.short_enabled = False
-        self.hsl_ema_tail_enabled = False
-        self.hsl_raw_drawdown_enabled = False
-        self.hsl_raw_tail_enabled = False
-        self.recovery_distribution_enabled = False
-
-    monkeypatch.setattr(MpsEmaAnchorRunner, "__init__", fake_base_init)
-    monkeypatch.setattr(
-        MpsTrailingMartingaleRunner,
-        "_encode_hour_boundary_flags",
-        lambda self: None,
-    )
-    runner = MpsTrailingMartingaleRunner(
-        None,
-        None,
-        None,
-        pnl_lookback_bars=1440,
-        market_orders_allowed=True,
-        hsl_enabled=False,
-    )
-
-    assert runner.shader_topology == "generic"
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_hsl_strategy_equity_recovery_matches_exact_rust_recurrence():
-    import passivbot_rust
-
-    probe_kernel = r"""
-kernel void passivbot_hsl_strategy_equity_recovery_probe(
-    constant float* samples,
-    device float* output,
-    uint b [[thread_position_in_grid]]
-) {
-    if (b > 0) return;
-    HslStrategyEquityStats stats = init_hsl_strategy_equity_stats();
-    for (int k = 0; k < 7; ++k) {
-        update_hsl_strategy_equity_stats(stats, samples[k], 0);
-    }
-    output[0] = hsl_strategy_equity_recovery_max_steps(stats);
-    HslStrategyEquityStats resumed = init_hsl_strategy_equity_stats();
-    update_hsl_strategy_equity_stats(resumed, samples[0], 0);
-    update_hsl_strategy_equity_stats(resumed, samples[2], 0);
-    update_hsl_strategy_equity_stats(resumed, samples[3], 0);
-    update_hsl_strategy_equity_stats(resumed, samples[4], 0);
-    output[1] = hsl_strategy_equity_recovery_max_steps(resumed);
-}
-"""
-    samples = torch.tensor(
-        [100.0, 100.0, 90.0, 95.0, 101.0, 101.0, 99.0],
-        dtype=torch.float32,
-        device=gpu_device(),
-    )
-    output = torch.zeros(2, dtype=torch.float32, device=gpu_device())
-    library = compile_shader(passivbot_rust.mps_ema_anchor_source_py() + probe_kernel)
-
-    library.passivbot_hsl_strategy_equity_recovery_probe(
-        samples, output, threads=(1, 1, 1)
-    )
-    synchronize()
-
-    # Exact Rust waits for a strictly greater sample, so the equal sample at
-    # k=1 remains underwater until 101 at k=4.
-    assert output[0].item() == 4.0
-    # Exact Rust compacts away halted cooldown bars before recovery analysis.
-    # The resumed sequence has four eligible samples, so recovery is three
-    # samples even though its source candle indices span five steps.
-    assert output[1].item() == 3.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_hsl_drawdown_ema_tail_reducer_matches_exact_unambiguous_bins():
-    import passivbot_rust
-
-    probe_kernel = r"""
-kernel void passivbot_hsl_drawdown_ema_tail_probe(
-    constant float* samples,
-    device float* output,
-    uint b [[thread_position_in_grid]]
-) {
-    if (b > 0) return;
-    HslDrawdownEmaTailStats stats = init_hsl_drawdown_ema_tail_stats();
-    for (int k = 0; k < 200; ++k) {
-        update_hsl_drawdown_ema_tail_stats(stats, samples[k]);
-    }
-    output[0] = hsl_drawdown_ema_mean_worst_1pct(stats);
-}
-"""
-    samples = torch.tensor(
-        [0.01] * 196 + [0.2, 0.2, 0.4, 0.4],
-        dtype=torch.float32,
-        device=gpu_device(),
-    )
-    output = torch.zeros(1, dtype=torch.float32, device=gpu_device())
-    source = _with_hsl_ema_tail(passivbot_rust.mps_ema_anchor_source_py(), True)
-    library = compile_shader(source + probe_kernel)
-    library.passivbot_hsl_drawdown_ema_tail_probe(samples, output, threads=(1, 1, 1))
-    synchronize()
-
-    # floor(200 * 1%) is two, and the two worst values occupy the highest bin.
-    assert output.item() == pytest.approx(0.4, abs=1.0e-6)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_hsl_strategy_equity_raw_drawdown_matches_exact_peak_contract():
-    import passivbot_rust
-
-    probe_kernel = r"""
-kernel void passivbot_hsl_strategy_equity_raw_drawdown_probe(
-    constant float* samples,
-    device float* output,
-    uint b [[thread_position_in_grid]]
-) {
-    if (b > 0) return;
-    HslStrategyEquityStats stats = init_hsl_strategy_equity_stats();
-    for (int k = 0; k < 5; ++k) {
-        update_hsl_strategy_equity_stats(stats, samples[k], k / 2);
-    }
-    output[0] = hsl_strategy_equity_drawdown_max(stats);
-    output[1] = hsl_strategy_equity_drawdown_mean_worst_1pct(stats);
-}
-"""
-    samples = torch.tensor(
-        [100.0, 90.0, 110.0, 88.0, 120.0],
-        dtype=torch.float32,
-        device=gpu_device(),
-    )
-    output = torch.zeros(2, dtype=torch.float32, device=gpu_device())
-    source = _with_hsl_features(
-        passivbot_rust.mps_ema_anchor_source_py(),
-        ema_tail_enabled=False,
-        raw_drawdown_enabled=True,
-        raw_tail_enabled=True,
-    )
-    library = compile_shader(source + probe_kernel)
-    library.passivbot_hsl_strategy_equity_raw_drawdown_probe(
-        samples, output, threads=(1, 1, 1)
-    )
-    synchronize()
-
-    assert output[0].item() == pytest.approx(0.2, abs=1.0e-6)
-    # The two intraday lows reduce to daily worst values of 0.1 and 0.2;
-    # the open terminal day contributes zero. With three observed days, Rust's
-    # floor(1%) contract retains the single worst day.
-    assert output[1].item() == pytest.approx(0.2, abs=1.0e-6)
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -1206,8 +310,8 @@ kernel void passivbot_ema_multicoin_side_state_isolation_probe(
     short_side.hsl.enabled = false;
     long_side.coin_hsl[0].triggers = 5.0f;
     short_side.coin_hsl[0].triggers = 6.0f;
-    long_side.coin_hsl_entry_blocked_mask = 7ul;
-    short_side.coin_hsl_entry_blocked_mask = 8ul;
+    long_side.entry_qty[0] = 7.0f;
+    short_side.entry_qty[0] = 8.0f;
     output[0] = long_side.psize[0];
     output[1] = short_side.psize[0];
     output[2] = float(long_side.entry_tick[0]);
@@ -1217,8 +321,8 @@ kernel void passivbot_ema_multicoin_side_state_isolation_probe(
     output[6] = long_side.coin_hsl[0].triggers
         + short_side.coin_hsl[0].triggers;
     output[7] = float(
-        long_side.coin_hsl_entry_blocked_mask
-            + short_side.coin_hsl_entry_blocked_mask
+        long_side.entry_qty[0]
+            + short_side.entry_qty[0]
     );
 }
 """
@@ -1237,62 +341,40 @@ kernel void passivbot_ema_multicoin_side_state_isolation_probe(
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_ema_multicoin_fused_reducers_share_loss_budget_and_fallback():
+@pytest.mark.parametrize(
+    "cap,long_order",
+    [
+        pytest.param(0.006, [0.0, 0.0, 0.0, 0.0], id="no-headroom-after-short"),
+        pytest.param(0.011, [1.0, 1.0, 1.0, 1.0], id="same-sized-unstuck-wins"),
+        pytest.param(0.012, [2.0, 1.0, 1.0, 0.0], id="positive-quota-rounds-up"),
+    ],
+)
+def test_mps_ema_multicoin_fused_reducers_share_loss_budget_and_fallback(cap, long_order):
     import passivbot_rust
 
     probe_kernel = r"""
 kernel void passivbot_ema_multicoin_fused_reducer_budget_probe(
+    constant int* market_execution_ticks,
     constant float* bars,
     constant float* coin_settings,
     device float* output,
+    constant float& cap,
     uint b [[thread_position_in_grid]]
 ) {
     if (b > 0) return;
-    EmaMulticoinSideState long_side;
-    EmaMulticoinSideState short_side;
-    for (int c = 0; c < MAX_COINS; ++c) {
-        long_side.psize[c] = 0.0f;
-        long_side.pprice[c] = 0.0f;
-        long_side.close_qty[c] = 0.0f;
-        long_side.close_tick[c] = 0;
-        long_side.close_market[c] = false;
-        long_side.secondary_close_qty[c] = 0.0f;
-        long_side.secondary_close_tick[c] = 0;
-        long_side.secondary_close_market[c] = false;
-        long_side.twel_close_qty[c] = 0.0f;
-        long_side.twel_close_tick[c] = 0;
-        long_side.unstuck_close_qty[c] = 0.0f;
-        long_side.unstuck_close_tick[c] = 0;
-        long_side.close_is_protective_reducer[c] = false;
-        long_side.close_is_unstuck_reducer[c] = false;
-        long_side.close_is_hsl_panic[c] = false;
-
-        short_side.psize[c] = 0.0f;
-        short_side.pprice[c] = 0.0f;
-        short_side.close_qty[c] = 0.0f;
-        short_side.close_tick[c] = 0;
-        short_side.close_market[c] = false;
-        short_side.secondary_close_qty[c] = 0.0f;
-        short_side.secondary_close_tick[c] = 0;
-        short_side.secondary_close_market[c] = false;
-        short_side.twel_close_qty[c] = 0.0f;
-        short_side.twel_close_tick[c] = 0;
-        short_side.unstuck_close_qty[c] = 0.0f;
-        short_side.unstuck_close_tick[c] = 0;
-        short_side.close_is_protective_reducer[c] = false;
-        short_side.close_is_unstuck_reducer[c] = false;
-        short_side.close_is_hsl_panic[c] = false;
-    }
-
-    // The long preferred TWEL close loses 15 and cannot spend the 10 budget.
-    // Its unstuck fallback loses 5. The short TWEL close loses 6, wins the
-    // next global quantity comparison, and leaves only 4 for that fallback.
+    EmaMulticoinSideState long_side = {};
+    EmaMulticoinSideState short_side = {};
+    // The short TWEL close wins the global priority and spends 6 first.
+    // The remaining quota, at 5 loss per long lot, determines the nominee.
     long_side.psize[0] = 5.0f;
     long_side.pprice[0] = 105.0f;
     long_side.twel_close_qty[0] = 3.0f;
     long_side.twel_close_tick[0] = 100;
     long_side.unstuck_close_qty[0] = 1.0f;
     long_side.unstuck_close_tick[0] = 100;
+    long_side.unstuck_close_allowance[0] = 10.0f;
+    long_side.unstuck_close_wel[0] = 1.0f;
+    long_side.unstuck_close_trigger[0] = 0.1f;
 
     short_side.psize[1] = 5.0f;
     short_side.pprice[1] = 97.0f;
@@ -1300,10 +382,12 @@ kernel void passivbot_ema_multicoin_fused_reducer_budget_probe(
     short_side.twel_close_tick[1] = 100;
 
     JointPortfolioAccount account = init_joint_portfolio_account(1000.0f);
+    // This probe uses zero slippage and an aligned touch in both directions.
     finalize_ema_multicoin_reducers_fused(
+        market_execution_ticks, market_execution_ticks,
         long_side, short_side, account,
         bars, coin_settings, 1, 2,
-        true, true, true, 0.0f, 0.0f, 0.01f
+        true, true, true, 0.0f, cap, true
     );
 
     output[0] = long_side.close_qty[0];
@@ -1335,6 +419,8 @@ kernel void passivbot_ema_multicoin_fused_reducer_budget_probe(
                 1.0,
                 0.0,
                 0.0,
+                 0.0,
+                 0.0,
             ],
             [
                 1.0,
@@ -1350,6 +436,8 @@ kernel void passivbot_ema_multicoin_fused_reducer_budget_probe(
                 1.0,
                 0.0,
                 0.0,
+                 0.0,
+                 0.0,
             ],
         ],
         dtype=torch.float32,
@@ -1357,17 +445,20 @@ kernel void passivbot_ema_multicoin_fused_reducer_budget_probe(
     )
     output = torch.zeros(8, dtype=torch.float32, device=gpu_device())
     library = compile_shader(
-        passivbot_rust.mps_ema_anchor_multicoin_source_py() + probe_kernel
+        passivbot_rust.mps_ema_anchor_multicoin_source_py() + probe_kernel,
+        mps_coin_capacity=2, cuda_coin_capacity=2,
     )
     library.passivbot_ema_multicoin_fused_reducer_budget_probe(
+        _probe_market_execution_ticks(bars, [1.0, 1.0]),
         bars,
         coin_settings,
         output,
+        cap,
         threads=(1, 1, 1),
     )
     synchronize()
 
-    assert output.cpu().tolist() == [0.0, 0.0, 0.0, 0.0, 2.0, 1.0, 1.0, 0.0]
+    assert output.cpu().tolist() == long_order + [2.0, 1.0, 1.0, 0.0]
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -1466,48 +557,27 @@ kernel void passivbot_tm_multicoin_fill_state_probe(
     JointPortfolioAccount account = init_joint_portfolio_account(1000.0f);
     TrailingMartingaleMulticoinFillState fills =
         init_trailing_martingale_multicoin_fill_state();
-    record_tm_multicoin_gross_pnl(4.0f, fills, false);
-    record_tm_multicoin_gross_pnl(-2.0f, fills, false);
-    record_tm_multicoin_gross_pnl(3.0f, fills, true);
-    record_tm_multicoin_gross_pnl(-5.0f, fills, true);
     record_realized_net(
         -1.0f, account,
-        fills.day_fill_count, fills.fill_count,
-        fills.fill_count_entry, fills.fill_count_long,
-        fills.pnl_recovery_peak, fills.pnl_recovery_peak_k,
-        fills.pnl_recovery_max_min, 10.0f, true, true
+        fills.fill_count,
+        fills.fill_count_entry, fills.fill_count_long, 10.0f, true, true
     );
     record_realized_net(
         2.0f, account,
-        fills.day_fill_count, fills.fill_count,
-        fills.fill_count_entry, fills.fill_count_long,
-        fills.pnl_recovery_peak, fills.pnl_recovery_peak_k,
-        fills.pnl_recovery_max_min, 20.0f, false, false
+        fills.fill_count,
+        fills.fill_count_entry, fills.fill_count_long, 20.0f, false, false
     );
     output[0] = account.balance;
     output[1] = account.realized_pnl_total;
     output[2] = account.realized_pnl_long;
     output[3] = account.realized_pnl_short;
-    output[4] = fills.profit_sum;
-    output[5] = fills.loss_sum;
-    output[6] = fills.profit_sum_long;
-    output[7] = fills.loss_sum_long;
-    output[8] = fills.profit_sum_short;
-    output[9] = fills.loss_sum_short;
-    output[10] = fills.fill_count;
-    output[11] = fills.fill_count_entry;
-    output[12] = fills.fill_count_long;
-    output[13] = fills.day_fill_count;
-    output[14] = fills.pnl_recovery_peak;
-    output[15] = fills.pnl_recovery_peak_k;
-    output[16] = fills.pnl_recovery_max_min;
-    output[17] = fills.held_max_min + fills.held_sum_min
-        + fills.held_count + fills.position_unchanged_max_min
-        + fills.day_volume;
+    output[4] = fills.fill_count;
+    output[5] = fills.fill_count_entry;
+    output[6] = fills.fill_count_long;
 }
 """
 
-    output = torch.zeros(18, dtype=torch.float32, device=gpu_device())
+    output = torch.zeros(7, dtype=torch.float32, device=gpu_device())
     library = compile_shader(
         passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel
     )
@@ -1519,20 +589,9 @@ kernel void passivbot_tm_multicoin_fill_state_probe(
         1.0,
         -1.0,
         2.0,
-        7.0,
-        7.0,
-        4.0,
-        2.0,
-        3.0,
-        5.0,
         2.0,
         1.0,
         1.0,
-        2.0,
-        1.0,
-        20.0,
-        10.0,
-        0.0,
     ]
 
 
@@ -1548,50 +607,53 @@ kernel void passivbot_tm_multicoin_close_fill_probe(
     uint b [[thread_position_in_grid]]
 ) {
     if (b > 0) return;
-    TrailingMartingaleMulticoinSideState long_side;
-    TrailingMartingaleMulticoinSideState short_side;
+    TrailingMartingaleMulticoinSideState long_side = {};
+    TrailingMartingaleMulticoinSideState short_side = {};
     long_side.hsl = load_hsl(hsl_params, 0, 0);
     long_side.coin_hsl[0] = load_hsl(hsl_params, 0, 0);
     short_side.hsl = load_hsl(hsl_params, 7, 0);
     short_side.coin_hsl[0] = load_hsl(hsl_params, 7, 0);
+    // These are partial reductions of already-RED scopes, so their loss
+    // anchors remain available for the reporting assertions below.
+    long_side.psize[0] = short_side.psize[0] = 2.0f;
+    long_side.pprice[0] = 110.0f;
+    short_side.pprice[0] = 90.0f;
+    long_side.coin_hsl[0].red_active_now = true;
+    short_side.hsl.red_active_now = true;
+    // Panic orders carry the nonzero HSL generation that created them.
+    long_side.close_hsl_origin[0] = 1u;
+    short_side.close_hsl_origin[0] = 1u;
     long_side.coin_realized_pnl[0] = 0.0f;
     short_side.coin_realized_pnl[0] = 0.0f;
     JointPortfolioAccount account = init_joint_portfolio_account(1000.0f);
     TrailingMartingaleMulticoinFillState fills =
         init_trailing_martingale_multicoin_fill_state();
-    float long_equity = 1000.0f;
-    float short_equity = 989.0f;
     coin_fill_counts[0] = 0.0f;
     record_tm_multicoin_close_fill(
         long_side, account, fills, coin_fill_counts,
         0, 1, 0, 10, -10.0f, -11.0f, 1.0f,
-        110.0f, 100.0f, 1.0f, false, true, true, long_equity
+        100.0f, 1.0f, 1.0f, 110.0f, false, true, true
     );
     record_tm_multicoin_close_fill(
         short_side, account, fills, coin_fill_counts,
         0, 1, 0, 11, -10.0f, -11.0f, 1.0f,
-        90.0f, 100.0f, 1.0f, true, true, true, short_equity
+        100.0f, 1.0f, 1.0f, 90.0f, true, true, true
     );
     output[0] = account.balance;
     output[1] = account.realized_pnl_total;
     output[2] = account.realized_pnl_long;
     output[3] = account.realized_pnl_short;
-    output[4] = fills.profit_sum;
-    output[5] = fills.loss_sum;
-    output[6] = fills.fill_count;
-    output[7] = fills.fill_count_entry;
-    output[8] = fills.fill_count_long;
-    output[9] = fills.day_fill_count;
-    output[10] = long_equity;
-    output[11] = short_equity;
-    output[12] = long_side.coin_realized_pnl[0];
-    output[13] = short_side.coin_realized_pnl[0];
-    output[14] = long_side.coin_realized_pnl[0];
-    output[15] = long_side.coin_hsl[0].panic_event_start_equity;
-    output[16] = long_side.coin_hsl[0].panic_event_loss;
-    output[17] = short_side.hsl.panic_event_start_equity;
-    output[18] = short_side.hsl.panic_event_loss;
-    output[19] = coin_fill_counts[0];
+    output[4] = fills.fill_count;
+    output[5] = fills.fill_count_entry;
+    output[6] = fills.fill_count_long;
+    output[7] = long_side.coin_realized_pnl[0];
+    output[8] = short_side.coin_realized_pnl[0];
+    output[9] = long_side.coin_realized_pnl[0];
+    output[10] = long_side.coin_hsl[0].panic_event_start_equity;
+    output[11] = long_side.coin_hsl[0].panic_event_loss;
+    output[12] = short_side.hsl.panic_event_start_equity;
+    output[13] = short_side.hsl.panic_event_loss;
+    output[14] = coin_fill_counts[0];
 }
 """
 
@@ -1616,9 +678,10 @@ kernel void passivbot_tm_multicoin_close_fill_probe(
         device=gpu_device(),
     )
     coin_fill_counts = torch.zeros(1, dtype=torch.float32, device=gpu_device())
-    output = torch.zeros(20, dtype=torch.float32, device=gpu_device())
+    output = torch.zeros(15, dtype=torch.float32, device=gpu_device())
     library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel
+        passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel,
+        mps_coin_capacity=1, cuda_coin_capacity=1,
     )
     library.passivbot_tm_multicoin_close_fill_probe(
         hsl_params, coin_fill_counts, output, threads=(1, 1, 1)
@@ -1630,14 +693,9 @@ kernel void passivbot_tm_multicoin_close_fill_probe(
         -22.0,
         -11.0,
         -11.0,
-        0.0,
-        20.0,
         2.0,
         0.0,
         1.0,
-        2.0,
-        999.0,
-        989.0,
         -11.0,
         -11.0,
         -11.0,
@@ -1661,8 +719,8 @@ kernel void passivbot_tm_multicoin_entry_fill_probe(
     uint b [[thread_position_in_grid]]
 ) {
     if (b > 0) return;
-    TrailingMartingaleMulticoinSideState long_side;
-    TrailingMartingaleMulticoinSideState short_side;
+    TrailingMartingaleMulticoinSideState long_side = {};
+    TrailingMartingaleMulticoinSideState short_side = {};
     long_side.hsl = load_hsl(hsl_params, 0, 0);
     long_side.coin_hsl[0] = load_hsl(hsl_params, 0, 0);
     short_side.hsl = load_hsl(hsl_params, 7, 0);
@@ -1672,18 +730,14 @@ kernel void passivbot_tm_multicoin_entry_fill_probe(
     JointPortfolioAccount account = init_joint_portfolio_account(1000.0f);
     TrailingMartingaleMulticoinFillState fills =
         init_trailing_martingale_multicoin_fill_state();
-    float long_equity = 1000.0f;
-    float short_equity = 990.0f;
     coin_fill_counts[0] = 0.0f;
     record_tm_multicoin_entry_fill(
         long_side, account, fills, coin_fill_counts,
-        0, 1, 0, 10, 10.0f, 1.0f,
-        110.0f, 100.0f, 1.0f, false, true, long_equity
+        0, 1, 0, 10, 10.0f, 110.0f, false, true
     );
     record_tm_multicoin_entry_fill(
         short_side, account, fills, coin_fill_counts,
-        0, 1, 0, 11, 10.0f, 1.0f,
-        90.0f, 100.0f, 1.0f, true, true, short_equity
+        0, 1, 0, 11, 10.0f, 90.0f, true, true
     );
     output[0] = account.balance;
     output[1] = account.realized_pnl_total;
@@ -1692,15 +746,10 @@ kernel void passivbot_tm_multicoin_entry_fill_probe(
     output[4] = fills.fill_count;
     output[5] = fills.fill_count_entry;
     output[6] = fills.fill_count_long;
-    output[7] = fills.day_fill_count;
-    output[8] = long_equity;
-    output[9] = short_equity;
-    output[10] = long_side.coin_realized_pnl[0];
-    output[11] = short_side.coin_realized_pnl[0];
-    output[12] = long_side.coin_realized_pnl[0];
-    output[13] = fills.profit_sum;
-    output[14] = fills.loss_sum;
-    output[15] = coin_fill_counts[0];
+    output[7] = long_side.coin_realized_pnl[0];
+    output[8] = short_side.coin_realized_pnl[0];
+    output[9] = long_side.coin_realized_pnl[0];
+    output[10] = coin_fill_counts[0];
 }
 """
 
@@ -1725,9 +774,10 @@ kernel void passivbot_tm_multicoin_entry_fill_probe(
         device=gpu_device(),
     )
     coin_fill_counts = torch.zeros(1, dtype=torch.float32, device=gpu_device())
-    output = torch.zeros(16, dtype=torch.float32, device=gpu_device())
+    output = torch.zeros(11, dtype=torch.float32, device=gpu_device())
     library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel
+        passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel,
+        mps_coin_capacity=1, cuda_coin_capacity=1,
     )
     library.passivbot_tm_multicoin_entry_fill_probe(
         hsl_params, coin_fill_counts, output, threads=(1, 1, 1)
@@ -1742,14 +792,9 @@ kernel void passivbot_tm_multicoin_entry_fill_probe(
         2.0,
         2.0,
         1.0,
-        2.0,
-        980.0,
-        990.0,
         -10.0,
         -10.0,
         -10.0,
-        0.0,
-        0.0,
         2.0,
     ]
 
@@ -1764,10 +809,12 @@ kernel void passivbot_tm_multicoin_fill_position_probe(
     uint b [[thread_position_in_grid]]
 ) {
     if (b > 0) return;
-    TrailingMartingaleMulticoinSideState close_side;
-    TrailingMartingaleMulticoinSideState entry_side;
+    TrailingMartingaleMulticoinSideState close_side = {};
+    TrailingMartingaleMulticoinSideState entry_side = {};
     TrailingMartingaleMulticoinFillState fills =
         init_trailing_martingale_multicoin_fill_state();
+    JointPortfolioAccount account = init_joint_portfolio_account(1000.0f);
+    entry_side.coin_hsl[0] = {};
     for (int c = 0; c < 2; ++c) {
         close_side.psize[c] = c == 0 ? 0.0f : 1.0f;
         close_side.pprice[c] = 100.0f;
@@ -1791,11 +838,11 @@ kernel void passivbot_tm_multicoin_fill_position_probe(
     entry_side.entry_qty[0] = 1.0f;
     entry_side.filled_coin[0] = false;
     apply_tm_multicoin_entry_position(
-        entry_side, fills, 0, 20, 1.0f, 120.0f, 1.0f, 1.0f, 1000.0f
+        entry_side, fills, account, 0, 20, 1.0f, 120.0f, 1.0f, 1.0f, 1000.0f, 0.0f, false, 120
     );
     entry_side.entry_qty[0] = 1.0f;
     apply_tm_multicoin_entry_position(
-        entry_side, fills, 0, 21, 1.0f, 100.0f, 1.0f, 1.0f, 1000.0f
+        entry_side, fills, account, 0, 21, 1.0f, 100.0f, 1.0f, 1.0f, 1000.0f, 0.0f, false, 100
     );
     update_tm_multicoin_position_fill_timestamp(entry_side, fills, 0, 21);
 
@@ -1811,10 +858,6 @@ kernel void passivbot_tm_multicoin_fill_position_probe(
     output[9] = close_side.pprice[1];
     output[10] = close_side.position_open_k[1];
     output[11] = close_side.filled_coin[1] ? 1.0f : 0.0f;
-    output[12] = fills.held_max_min;
-    output[13] = fills.held_sum_min;
-    output[14] = fills.held_count;
-    output[15] = fills.position_unchanged_max_min;
     output[16] = entry_side.psize[0];
     output[17] = entry_side.pprice[0];
     output[18] = entry_side.position_open_k[0];
@@ -1822,19 +865,19 @@ kernel void passivbot_tm_multicoin_fill_position_probe(
     output[20] = entry_side.entry_qty[0];
     output[21] = entry_side.filled_coin[0] ? 1.0f : 0.0f;
     output[22] = entry_side.position_last_fill_k[0];
-    output[23] = fills.day_volume;
 }
 """
 
     output = torch.zeros(24, dtype=torch.float32, device=gpu_device())
     library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel
+        passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel,
+        mps_coin_capacity=2, cuda_coin_capacity=2,
     )
     library.passivbot_tm_multicoin_fill_position_probe(output, threads=(1, 1, 1))
     synchronize()
 
     np.testing.assert_allclose(
-        output.cpu().numpy(),
+        output.cpu().numpy()[list(range(12)) + list(range(16, 23))],
         [
             0.0,
             -1.0,
@@ -1848,10 +891,6 @@ kernel void passivbot_tm_multicoin_fill_position_probe(
             100.0,
             5.0,
             1.0,
-            15.0,
-            15.0,
-            1.0,
-            10.0,
             2.0,
             110.0,
             20.0,
@@ -1859,7 +898,6 @@ kernel void passivbot_tm_multicoin_fill_position_probe(
             0.0,
             1.0,
             21.0,
-            0.22,
         ],
         rtol=1e-5,
         atol=1e-6,
@@ -1872,6 +910,7 @@ def test_mps_tm_multicoin_side_fill_pass_shares_account_chronology():
 
     probe_kernel = r"""
 kernel void passivbot_tm_multicoin_side_fill_pass_probe(
+    constant int* market_execution_ticks,
     constant float* bars,
     constant int* fill_ticks,
     constant int* touch_ticks,
@@ -1886,8 +925,8 @@ kernel void passivbot_tm_multicoin_side_fill_pass_probe(
     uint b [[thread_position_in_grid]]
 ) {
     if (b > 0) return;
-    TrailingMartingaleMulticoinSideState long_side;
-    TrailingMartingaleMulticoinSideState short_side;
+    TrailingMartingaleMulticoinSideState long_side = {};
+    TrailingMartingaleMulticoinSideState short_side = {};
     TrailingMartingaleMulticoinSideConfig long_config = {};
     TrailingMartingaleMulticoinSideConfig short_config = {};
     long_config.coin_hsl_mode = false;
@@ -1907,18 +946,23 @@ kernel void passivbot_tm_multicoin_side_fill_pass_probe(
         short_side.position_last_fill_k[c] = -1.0f;
         long_side.entry_qty[c] = 1.0f;
         short_side.entry_qty[c] = 1.0f;
+        long_side.entry_strategy_qty[c] = short_side.entry_strategy_qty[c] = 1.0f;
+        long_side.entry_gen_balance[c] = short_side.entry_gen_balance[c] = 1000.0f;
+        long_side.entry_gen_allowed_wel[c] = short_side.entry_gen_allowed_wel[c] = 1.0f;
+        long_side.entry_gen_market_price[c] = short_side.entry_gen_market_price[c] = 100.0f;
+        long_side.entry_gen_pprice_tick[c] = short_side.entry_gen_pprice_tick[c] = -1;
         long_side.entry_tick[c] = 100;
         short_side.entry_tick[c] = 100;
-        long_side.entry_recursive_market_mode[c] = false;
-        short_side.entry_recursive_market_mode[c] = false;
+        long_side.entry_recursive_mode[c] = false;
+        short_side.entry_recursive_mode[c] = false;
         long_side.close_qty[c] = 0.0f;
         short_side.close_qty[c] = 0.0f;
         long_side.secondary_close_qty[c] = 0.0f;
         short_side.secondary_close_qty[c] = 0.0f;
         long_side.close_reconstruct_after_reducer[c] = false;
         short_side.close_reconstruct_after_reducer[c] = false;
-        long_side.close_recursive_market_mode[c] = false;
-        short_side.close_recursive_market_mode[c] = false;
+        long_side.close_recursive_mode[c] = false;
+        short_side.close_recursive_mode[c] = false;
         long_side.close_is_unstuck_reducer[c] = false;
         short_side.close_is_unstuck_reducer[c] = false;
         long_side.close_is_hsl_panic[c] = false;
@@ -1930,45 +974,45 @@ kernel void passivbot_tm_multicoin_side_fill_pass_probe(
     TrailingMartingaleMulticoinFillState fills =
         init_trailing_martingale_multicoin_fill_state();
     coin_fill_counts[0] = 0.0f;
-    float long_equity = 1000.0f;
-    float short_equity = 1000.0f;
     bool long_entry = process_tm_multicoin_side_fills(
+        market_execution_ticks,
         long_side, long_config, account, fills,
         bars, fill_ticks, touch_ticks, touch_nearest_ticks,
         touch_min_qty_bits, touch_min_qty_relation,
         coin_settings, coin_overrides, coin_fill_counts,
         0, 1, 1, false, true, true, false,
-        1.0f, 0.0f, 0.0f, false, long_equity
+        false, 0.0f, 0.0f, false
     );
     bool short_entry = process_tm_multicoin_side_fills(
+        market_execution_ticks,
         short_side, short_config, account, fills,
         bars, fill_ticks, touch_ticks, touch_nearest_ticks,
         touch_min_qty_bits, touch_min_qty_relation,
         coin_settings, coin_overrides, coin_fill_counts,
         0, 1, 1, true, true, true, false,
-        1.0f, 0.0f, 0.0f, false, short_equity
+        false, 0.0f, 0.0f, false
     );
     long_side.close_qty[0] = 1.0f;
     short_side.close_qty[0] = 1.0f;
     long_side.close_tick[0] = 100;
     short_side.close_tick[0] = 100;
-    long_equity = 1000.0f;
-    short_equity = 1000.0f;
     bool long_close = process_tm_multicoin_side_fills(
+        market_execution_ticks,
         long_side, long_config, account, fills,
         bars, fill_ticks, touch_ticks, touch_nearest_ticks,
         touch_min_qty_bits, touch_min_qty_relation,
         coin_settings, coin_overrides, coin_fill_counts,
         0, 2, 1, false, true, true, false,
-        1.0f, 0.0f, 0.0f, false, long_equity
+        false, 0.0f, 0.0f, false
     );
     bool short_close = process_tm_multicoin_side_fills(
+        market_execution_ticks,
         short_side, short_config, account, fills,
         bars, fill_ticks, touch_ticks, touch_nearest_ticks,
         touch_min_qty_bits, touch_min_qty_relation,
         coin_settings, coin_overrides, coin_fill_counts,
         0, 2, 1, true, true, true, false,
-        1.0f, 0.0f, 0.0f, false, short_equity
+        false, 0.0f, 0.0f, false
     );
     output[0] = long_entry && short_entry && long_close && short_close
         ? 1.0f : 0.0f;
@@ -1981,11 +1025,6 @@ kernel void passivbot_tm_multicoin_side_fill_pass_probe(
     output[7] = short_side.psize[0];
     output[8] = long_side.pprice[0];
     output[9] = short_side.pprice[0];
-    output[10] = fills.held_max_min;
-    output[11] = fills.held_sum_min;
-    output[12] = fills.held_count;
-    output[13] = fills.position_unchanged_max_min;
-    output[14] = fills.day_volume;
     output[15] = coin_fill_counts[0];
 }
 """
@@ -2010,7 +1049,7 @@ kernel void passivbot_tm_multicoin_side_fill_pass_probe(
         dtype=torch.int8 if gpu_device() == "cuda" else torch.int32,
         device=gpu_device(),
     )
-    coin_settings = torch.zeros((1, 13), dtype=torch.float32, device=gpu_device())
+    coin_settings = torch.zeros((1, 15), dtype=torch.float32, device=gpu_device())
     coin_settings[0, 0] = 1.0
     coin_settings[0, 1] = 1.0
     coin_settings[0, 2] = 1.0
@@ -2023,16 +1062,18 @@ kernel void passivbot_tm_multicoin_side_fill_pass_probe(
         device=gpu_device(),
     )
     hsl_params = torch.tensor(
-        [1.0, 0.2, 60.0, 0.0, 0.0, 1.0, 1.0],
+        [0.0, 0.2, 60.0, 0.0, 43200.0, 1.0, 0.0],
         dtype=torch.float32,
         device=gpu_device(),
     )
     coin_fill_counts = torch.zeros(1, dtype=torch.float32, device=gpu_device())
     output = torch.zeros(16, dtype=torch.float32, device=gpu_device())
     library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel
+        passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel,
+        mps_coin_capacity=1, cuda_coin_capacity=1,
     )
     library.passivbot_tm_multicoin_side_fill_pass_probe(
+        _probe_market_execution_ticks(bars, [1.0]),
         bars,
         fill_ticks,
         touch_ticks,
@@ -2049,7 +1090,7 @@ kernel void passivbot_tm_multicoin_side_fill_pass_probe(
     synchronize()
 
     np.testing.assert_allclose(
-        output.cpu().numpy(),
+        output.cpu().numpy()[list(range(10)) + [15]],
         [
             1.0,
             1000.0,
@@ -2061,11 +1102,6 @@ kernel void passivbot_tm_multicoin_side_fill_pass_probe(
             0.0,
             0.0,
             0.0,
-            1.0,
-            2.0,
-            2.0,
-            1.0,
-            0.4,
             4.0,
         ],
         rtol=1e-5,
@@ -2092,16 +1128,14 @@ kernel void passivbot_tm_multicoin_selection_phase_probe(
     TrailingMartingaleMulticoinSideConfig short_config = {};
     long_config.coin_hsl_mode = true;
     short_config.coin_hsl_mode = false;
-    long_config.volume_drop = 0.0f;
-    short_config.volume_drop = 0.0f;
     long_config.w_volume = 1.0f;
     short_config.w_volume = 1.0f;
     long_config.w_ready = 0.0f;
     short_config.w_ready = 0.0f;
-    long_config.w_volatility = 0.0f;
-    short_config.w_volatility = 0.0f;
-    long_config.initial_ema_dist = 0.0f;
-    short_config.initial_ema_dist = 0.0f;
+    long_config.w_log_range = 0.0f;
+    short_config.w_log_range = 0.0f;
+    long_config.initial_ema_distance_fraction = 0.0f;
+    short_config.initial_ema_distance_fraction = 0.0f;
     long_config.n_positions = 1;
     short_config.n_positions = 1;
     for (int c = 0; c < 3; ++c) {
@@ -2121,10 +1155,10 @@ kernel void passivbot_tm_multicoin_selection_phase_probe(
         short_side.ema0[c] = 100.0f;
         short_side.ema1[c] = 100.0f;
         short_side.ema2[c] = 100.0f;
-        long_side.forager_volume[c] = float(3 - c) * 100.0f;
-        short_side.forager_volume[c] = float(c + 1) * 100.0f;
-        long_side.forager_volatility[c] = 0.0f;
-        short_side.forager_volatility[c] = 0.0f;
+        long_side.forager_volume_ema[c] = float(3 - c) * 100.0f;
+        short_side.forager_volume_ema[c] = float(c + 1) * 100.0f;
+        long_side.forager_log_range_ema[c] = 0.0f;
+        short_side.forager_log_range_ema[c] = 0.0f;
         long_side.coin_hsl[c].enabled = false;
         long_side.coin_hsl[c].halted = false;
         long_side.coin_hsl[c].tier = 0;
@@ -2137,7 +1171,7 @@ kernel void passivbot_tm_multicoin_selection_phase_probe(
     compute_tm_multicoin_one_way_initial_blocks(
         long_side, long_config, coin_overrides,
         short_side, short_config, coin_overrides,
-        bars, coin_settings, 1, 3, 0, 0, 1, 1, true, true, false, 0.0f,
+        bars, coin_settings, 1, 3, 0, 0, 1, 1, true, true, false, false, 0.0f,
         long_selection_blocked_mask, short_selection_blocked_mask,
         long_order_blocked_mask, short_order_blocked_mask
     );
@@ -2191,7 +1225,7 @@ kernel void passivbot_tm_multicoin_selection_phase_probe(
         dtype=torch.float32,
         device=gpu_device(),
     )
-    coin_settings = torch.zeros((3, 13), dtype=torch.float32, device=gpu_device())
+    coin_settings = torch.zeros((3, 15), dtype=torch.float32, device=gpu_device())
     coin_settings[:, 7] = 10.0
     coin_settings[1, 7] = 1.0
     coin_overrides = _tm_probe_full(
@@ -2203,10 +1237,8 @@ kernel void passivbot_tm_multicoin_selection_phase_probe(
     output = torch.zeros(16, dtype=torch.float32, device=gpu_device())
 
     library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_multicoin_source_py().replace(
-            "constant int MAX_COINS = 64;", "constant int MAX_COINS = 3;"
-        )
-        + probe_kernel
+        passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel,
+        mps_coin_capacity=3, cuda_coin_capacity=3,
     )
     library.passivbot_tm_multicoin_selection_phase_probe(
         bars, coin_settings, coin_overrides, output, threads=(1, 1, 1)
@@ -2271,16 +1303,14 @@ kernel void passivbot_tm_multicoin_order_phase_probe(
         bars, touch_ticks, touch_nearest_ticks,
         touch_min_qty_bits, touch_min_qty_relation,
         coin_settings, coin_overrides,
-        1, 1, false, 1, 1, 0, false, 1.0f,
-        false, 0.001f, 0.0f, -2, 0ul
+        1, 1, false, true, 1, 1, 0, false, false, 0.001f, 0ul
     );
     generate_tm_multicoin_side_orders(
         short_side, short_config, account,
         bars, touch_ticks, touch_nearest_ticks,
         touch_min_qty_bits, touch_min_qty_relation,
         coin_settings, coin_overrides,
-        1, 1, true, 1, 1, 0, false, 1.0f,
-        false, 0.001f, 0.0f, -2, 0ul
+        1, 1, true, true, 1, 1, 0, false, false, 0.001f, 0ul
     );
     output[0] = long_side.entry_qty[0];
     output[1] = short_side.entry_qty[0];
@@ -2295,8 +1325,7 @@ kernel void passivbot_tm_multicoin_order_phase_probe(
         bars, touch_ticks, touch_nearest_ticks,
         touch_min_qty_bits, touch_min_qty_relation,
         coin_settings, coin_overrides,
-        1, 1, false, 1, 1, 0, false, 1.0f,
-        false, 0.001f, 0.0f, -2, 1ul
+        1, 1, false, true, 1, 1, 0, false, false, 0.001f, 1ul
     );
     output[8] = long_side.entry_qty[0];
     output[9] = long_side.entry_candidate[0] ? 1.0f : 0.0f;
@@ -2307,11 +1336,11 @@ kernel void passivbot_tm_multicoin_order_phase_probe(
     _, row = _multicoin_exposure_fixture(
         "trailing_martingale", "long", count=3, closes=(100.0, 100.0)
     )
-    row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_initial_ema_dist")] = 0.01
+    row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_initial_ema_distance_fraction")] = 0.01
     row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("gate_initial")] = 1.0
     short_row = list(row)
     short_row[
-        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_initial_qty_pct")
+        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_initial_qty_fraction")
     ] = 0.5
     params = _tm_probe_tensor([row, short_row], dtype=torch.float32, device=gpu_device())
     bars = torch.tensor(
@@ -2333,7 +1362,7 @@ kernel void passivbot_tm_multicoin_order_phase_probe(
         dtype=torch.int8 if gpu_device() == "cuda" else torch.int32,
         device=gpu_device(),
     )
-    coin_settings = torch.zeros((1, 13), dtype=torch.float32, device=gpu_device())
+    coin_settings = torch.zeros((1, 15), dtype=torch.float32, device=gpu_device())
     coin_settings[0, 0] = 0.001
     coin_settings[0, 1] = 0.01
     coin_settings[0, 2] = 0.001
@@ -2350,7 +1379,8 @@ kernel void passivbot_tm_multicoin_order_phase_probe(
     output = torch.zeros(11, dtype=torch.float32, device=gpu_device())
 
     library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel
+        passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel,
+        mps_coin_capacity=1, cuda_coin_capacity=1,
     )
     library.passivbot_tm_multicoin_order_phase_probe(
         bars,
@@ -2384,20 +1414,21 @@ def test_mps_ema_multicoin_candle_helpers_advance_independent_sides():
 kernel void passivbot_ema_multicoin_candle_helpers_probe(
     constant float* bars,
     constant float* hour_log_ranges,
+    constant int* bootstrap_counts,
     constant float* coin_settings,
     constant float* coin_overrides,
     device float* output,
     uint b [[thread_position_in_grid]]
 ) {
     if (b > 0) return;
-    EmaMulticoinSideState long_side;
-    EmaMulticoinSideState short_side;
+    EmaMulticoinSideState long_side = {};
+    EmaMulticoinSideState short_side = {};
     EmaMulticoinSideConfig long_config = {};
     EmaMulticoinSideConfig short_config = {};
     long_config.alpha_forager_volume = 1.0f;
-    long_config.alpha_forager_volatility = 1.0f;
+    long_config.alpha_forager_log_range = 1.0f;
     short_config.alpha_forager_volume = 0.5f;
-    short_config.alpha_forager_volatility = 0.5f;
+    short_config.alpha_forager_log_range = 0.5f;
     for (int c = 0; c < 2; ++c) {
         float seed = c == 0 ? 90.0f : 190.0f;
         long_side.ema0[c] = seed;
@@ -2420,10 +1451,10 @@ kernel void passivbot_ema_multicoin_candle_helpers_probe(
         short_side.volatility_1m[c] = 0.0f;
         long_side.volatility_1h[c] = 0.0f;
         short_side.volatility_1h[c] = 0.0f;
-        long_side.forager_volume[c] = 0.0f;
-        short_side.forager_volume[c] = 0.0f;
-        long_side.forager_volatility[c] = 0.0f;
-        short_side.forager_volatility[c] = 0.0f;
+        long_side.forager_volume_ema[c] = 0.0f;
+        short_side.forager_volume_ema[c] = 0.0f;
+        long_side.forager_log_range_ema[c] = 0.0f;
+        short_side.forager_log_range_ema[c] = 0.0f;
         long_side.psize[c] = c == 0 ? 2.0f : 0.2f;
         long_side.pprice[c] = c == 0 ? 90.0f : 100.0f;
         short_side.psize[c] = c == 0 ? 3.0f : 0.2f;
@@ -2437,23 +1468,23 @@ kernel void passivbot_ema_multicoin_candle_helpers_probe(
     );
     update_ema_multicoin_side_indicators(
         long_side, long_config, bars, hour_log_ranges,
-        coin_settings, 1, 2
+        coin_settings, 1, 2, coin_overrides, bootstrap_counts, false
     );
     update_ema_multicoin_side_indicators(
         short_side, short_config, bars, hour_log_ranges,
-        coin_settings, 1, 2
+        coin_settings, 1, 2, coin_overrides, bootstrap_counts, false
     );
     output[2] = float(count_ema_multicoin_tradable_coins(
-        bars, coin_settings, coin_overrides, 1, 2
+        bars, coin_settings, coin_overrides, 1, 2, false, long_side.psize
     ));
     output[3] = ema_multicoin_side_has_position(long_side, 2) ? 1.0f : 0.0f;
     output[4] = ema_multicoin_side_has_position(short_side, 2) ? 1.0f : 0.0f;
     output[5] = long_side.ema0[0];
     output[6] = short_side.ema0[0];
-    output[7] = long_side.forager_volatility[0];
-    output[8] = short_side.forager_volatility[0];
-    output[9] = long_side.forager_volume[0];
-    output[10] = short_side.forager_volume[0];
+    output[7] = long_side.forager_log_range_ema[0];
+    output[8] = short_side.forager_log_range_ema[0];
+    output[9] = long_side.forager_volume_ema[0];
+    output[10] = short_side.forager_volume_ema[0];
     output[11] = long_side.volatility_1h[0];
 }
 """
@@ -2466,7 +1497,7 @@ kernel void passivbot_ema_multicoin_candle_helpers_probe(
         dtype=torch.float32,
         device=gpu_device(),
     )
-    coin_settings = torch.zeros((2, 13), dtype=torch.float32, device=gpu_device())
+    coin_settings = torch.zeros((2, 15), dtype=torch.float32, device=gpu_device())
     coin_settings[:, 4] = 1.0
     coin_settings[:, 7] = 10.0
     coin_overrides = torch.full(
@@ -2481,14 +1512,18 @@ kernel void passivbot_ema_multicoin_candle_helpers_probe(
         dtype=torch.float32,
         device=gpu_device(),
     )
+    # Advance the seeded state without replay bootstrap in this helper probe.
+    bootstrap_counts = torch.zeros((2, 10), dtype=torch.int32, device=gpu_device())
     output = torch.zeros(12, dtype=torch.float32, device=gpu_device())
 
     library = compile_shader(
-        passivbot_rust.mps_ema_anchor_multicoin_source_py() + probe_kernel
+        passivbot_rust.mps_ema_anchor_multicoin_source_py() + probe_kernel,
+        mps_coin_capacity=2, cuda_coin_capacity=2,
     )
     library.passivbot_ema_multicoin_candle_helpers_probe(
         bars,
         hour_log_ranges,
+        bootstrap_counts,
         coin_settings,
         coin_overrides,
         output,
@@ -2527,20 +1562,21 @@ def test_mps_tm_multicoin_candle_helpers_advance_independent_sides():
 kernel void passivbot_tm_multicoin_candle_helpers_probe(
     constant float* bars,
     constant float* hour_log_ranges,
+    constant int* bootstrap_counts,
     constant float* coin_settings,
     constant float* coin_overrides,
     device float* output,
     uint b [[thread_position_in_grid]]
 ) {
     if (b > 0) return;
-    TrailingMartingaleMulticoinSideState long_side;
-    TrailingMartingaleMulticoinSideState short_side;
+    TrailingMartingaleMulticoinSideState long_side = {};
+    TrailingMartingaleMulticoinSideState short_side = {};
     TrailingMartingaleMulticoinSideConfig long_config = {};
     TrailingMartingaleMulticoinSideConfig short_config = {};
     long_config.alpha_forager_volume = 1.0f;
-    long_config.alpha_forager_volatility = 1.0f;
+    long_config.alpha_forager_log_range = 1.0f;
     short_config.alpha_forager_volume = 0.5f;
-    short_config.alpha_forager_volatility = 0.5f;
+    short_config.alpha_forager_log_range = 0.5f;
     for (int c = 0; c < 2; ++c) {
         float seed = c == 0 ? 90.0f : 190.0f;
         long_side.ema0[c] = seed;
@@ -2563,16 +1599,18 @@ kernel void passivbot_tm_multicoin_candle_helpers_probe(
         short_side.volatility_1m[c] = 0.0f;
         long_side.volatility_1h[c] = 0.0f;
         short_side.volatility_1h[c] = 0.0f;
-        long_side.forager_volume[c] = 0.0f;
-        short_side.forager_volume[c] = 0.0f;
-        long_side.forager_volatility[c] = 0.0f;
-        short_side.forager_volatility[c] = 0.0f;
+        long_side.forager_volume_ema[c] = 0.0f;
+        short_side.forager_volume_ema[c] = 0.0f;
+        long_side.forager_log_range_ema[c] = 0.0f;
+        short_side.forager_log_range_ema[c] = 0.0f;
         long_side.psize[c] = c == 0 ? 2.0f : 0.0f;
         long_side.pprice[c] = 90.0f;
         short_side.psize[c] = c == 0 ? 3.0f : 0.0f;
         short_side.pprice[c] = 110.0f;
         long_side.filled_coin[c] = false;
         short_side.filled_coin[c] = c == 0;
+        long_side.track_trailing_extrema[c] = true;
+        short_side.track_trailing_extrema[c] = true;
         long_side.min_since_open[c] = c == 0 ? 95.0f : INFINITY;
         long_side.max_since_min[c] = c == 0 ? 96.0f : 0.0f;
         long_side.max_since_open[c] = c == 0 ? 105.0f : 0.0f;
@@ -2589,22 +1627,24 @@ kernel void passivbot_tm_multicoin_candle_helpers_probe(
         short_side, bars, coin_settings, 1, 2, true, 1000.0f
     );
     update_tm_multicoin_side_indicators(
-        long_side, long_config, bars, hour_log_ranges, coin_settings, 1, 2
+        long_side, long_config, bars, hour_log_ranges, coin_settings, 1, 2,
+        coin_overrides, bootstrap_counts, false
     );
     update_tm_multicoin_side_indicators(
-        short_side, short_config, bars, hour_log_ranges, coin_settings, 1, 2
+        short_side, short_config, bars, hour_log_ranges, coin_settings, 1, 2,
+        coin_overrides, bootstrap_counts, false
     );
     output[2] = float(count_tm_multicoin_tradable_coins(
-        bars, coin_settings, coin_overrides, 1, 2
+        bars, coin_settings, coin_overrides, 1, 2, false, long_side.psize
     ));
     output[3] = tm_multicoin_side_has_position(long_side, 2) ? 1.0f : 0.0f;
     output[4] = tm_multicoin_side_has_position(short_side, 2) ? 1.0f : 0.0f;
     output[5] = long_side.ema0[0];
     output[6] = short_side.ema0[0];
-    output[7] = long_side.forager_volatility[0];
-    output[8] = short_side.forager_volatility[0];
-    output[9] = long_side.forager_volume[0];
-    output[10] = short_side.forager_volume[0];
+    output[7] = long_side.forager_log_range_ema[0];
+    output[8] = short_side.forager_log_range_ema[0];
+    output[9] = long_side.forager_volume_ema[0];
+    output[10] = short_side.forager_volume_ema[0];
     output[11] = long_side.volatility_1h[0];
     output[12] = long_side.min_since_open[0];
     output[13] = long_side.max_since_min[0];
@@ -2625,7 +1665,7 @@ kernel void passivbot_tm_multicoin_candle_helpers_probe(
         dtype=torch.float32,
         device=gpu_device(),
     )
-    coin_settings = torch.zeros((2, 13), dtype=torch.float32, device=gpu_device())
+    coin_settings = torch.zeros((2, 15), dtype=torch.float32, device=gpu_device())
     coin_settings[:, 4] = 1.0
     coin_settings[:, 7] = 10.0
     coin_overrides = _tm_probe_full(
@@ -2637,14 +1677,18 @@ kernel void passivbot_tm_multicoin_candle_helpers_probe(
     coin_overrides[1, 24] = 0.0
     hour_log_ranges = torch.full((2, 2), -1.0, dtype=torch.float32, device=gpu_device())
     hour_log_ranges[1, 0] = np.log(105.0 / 95.0)
+    # Advance the seeded state without replay bootstrap in this helper probe.
+    bootstrap_counts = torch.zeros((2, 10), dtype=torch.int32, device=gpu_device())
     output = torch.zeros(20, dtype=torch.float32, device=gpu_device())
 
     library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel
+        passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel,
+        mps_coin_capacity=2, cuda_coin_capacity=2,
     )
     library.passivbot_tm_multicoin_candle_helpers_probe(
         bars,
         hour_log_ranges,
+        bootstrap_counts,
         coin_settings,
         coin_overrides,
         output,
@@ -2690,6 +1734,7 @@ def test_mps_ema_multicoin_fill_phase_shares_account_across_sides():
 
     probe_kernel = r"""
 kernel void passivbot_ema_multicoin_shared_fill_phase_probe(
+    constant int* market_execution_ticks,
     constant float* bars,
     constant int* fill_ticks,
     constant float* coin_settings,
@@ -2729,17 +1774,19 @@ kernel void passivbot_ema_multicoin_shared_fill_phase_probe(
     JointPortfolioAccount account = init_joint_portfolio_account(1000.0f);
     EmaMulticoinFillState fills = init_ema_multicoin_fill_state();
     bool long_filled = process_ema_multicoin_side_fills(
+        market_execution_ticks,
         long_side, account, fills,
         bars, fill_ticks, coin_settings, coin_overrides,
         coin_fill_counts, 0, 1, 1, false, true,
-        false, 0.0f, false, 1000.0f
+        false, 0.0f, false
     );
     float balance_after_long = account.balance;
     bool short_filled = process_ema_multicoin_side_fills(
+        market_execution_ticks,
         short_side, account, fills,
         bars, fill_ticks, coin_settings, coin_overrides,
         coin_fill_counts, 0, 1, 1, true, true,
-        false, 0.0f, false, balance_after_long
+        false, 0.0f, false
     );
 
     output[0] = long_filled ? 1.0f : 0.0f;
@@ -2752,11 +1799,10 @@ kernel void passivbot_ema_multicoin_shared_fill_phase_probe(
     output[7] = fills.fill_count;
     output[8] = fills.fill_count_entry;
     output[9] = fills.fill_count_long;
-    output[10] = fills.day_fill_count;
-    output[11] = long_side.psize[0];
-    output[12] = short_side.psize[0];
-    output[13] = long_side.pprice[0];
-    output[14] = short_side.pprice[0];
+    output[10] = long_side.psize[0];
+    output[11] = short_side.psize[0];
+    output[12] = long_side.pprice[0];
+    output[13] = short_side.pprice[0];
 }
 """
 
@@ -2768,7 +1814,7 @@ kernel void passivbot_ema_multicoin_shared_fill_phase_probe(
     fill_ticks = torch.tensor(
         [[[100, 100]], [[110, 90]]], dtype=torch.int32, device=gpu_device()
     )
-    coin_settings = torch.zeros((1, 13), dtype=torch.float32, device=gpu_device())
+    coin_settings = torch.zeros((1, 15), dtype=torch.float32, device=gpu_device())
     coin_settings[0, 0] = 1.0
     coin_settings[0, 1] = 1.0
     coin_settings[0, 4] = 1.0
@@ -2781,12 +1827,14 @@ kernel void passivbot_ema_multicoin_shared_fill_phase_probe(
         device=gpu_device(),
     )
     coin_fill_counts = torch.zeros(1, dtype=torch.float32, device=gpu_device())
-    output = torch.zeros(15, dtype=torch.float32, device=gpu_device())
+    output = torch.zeros(14, dtype=torch.float32, device=gpu_device())
 
     library = compile_shader(
-        passivbot_rust.mps_ema_anchor_multicoin_source_py() + probe_kernel
+        passivbot_rust.mps_ema_anchor_multicoin_source_py() + probe_kernel,
+        mps_coin_capacity=1, cuda_coin_capacity=1,
     )
     library.passivbot_ema_multicoin_shared_fill_phase_probe(
+        _probe_market_execution_ticks(bars, [1.0]),
         bars,
         fill_ticks,
         coin_settings,
@@ -2806,11 +1854,10 @@ kernel void passivbot_ema_multicoin_shared_fill_phase_probe(
             996.95,
             -3.05,
             -0.95,
-            -2.10,
+            -2.1,
             2.0,
             2.0,
             1.0,
-            2.0,
             1.0,
             2.0,
             95.0,
@@ -2834,33 +1881,27 @@ kernel void passivbot_ema_multicoin_selection_phase_probe(
     uint b [[thread_position_in_grid]]
 ) {
     if (b > 0) return;
-    EmaMulticoinSideState long_side;
-    EmaMulticoinSideState short_side;
+    EmaMulticoinSideState long_side = {};
+    EmaMulticoinSideState short_side = {};
     EmaMulticoinSideConfig long_config = {};
     EmaMulticoinSideConfig short_config = {};
     long_config.coin_hsl_mode = false;
     short_config.coin_hsl_mode = false;
-    long_config.volume_drop = 0.0f;
-    short_config.volume_drop = 0.0f;
     long_config.w_volume = 1.0f;
     short_config.w_volume = 1.0f;
     long_config.w_ready = 0.0f;
     short_config.w_ready = 0.0f;
-    long_config.w_volatility = 0.0f;
-    short_config.w_volatility = 0.0f;
-    long_config.offset = 0.0f;
-    short_config.offset = 0.0f;
+    long_config.w_log_range = 0.0f;
+    short_config.w_log_range = 0.0f;
+    long_config.offset_base = 0.0f;
+    short_config.offset_base = 0.0f;
     long_config.n_positions = 1;
     short_config.n_positions = 1;
-    long_side.selection_initialized = false;
-    short_side.selection_initialized = false;
-    long_side.previous_effective_n_positions = 0;
-    short_side.previous_effective_n_positions = 0;
-    long_side.one_way_initial_blocked_mask = 0ul;
-    short_side.one_way_initial_blocked_mask = 0ul;
     for (int c = 0; c < 3; ++c) {
         long_side.psize[c] = 0.0f;
         short_side.psize[c] = 0.0f;
+        long_side.entry_qty[c] = 0.0f;
+        short_side.entry_qty[c] = 0.0f;
         long_side.selected[c] = false;
         short_side.selected[c] = false;
         long_side.incumbent[c] = false;
@@ -2873,10 +1914,10 @@ kernel void passivbot_ema_multicoin_selection_phase_probe(
         short_side.ema0[c] = 100.0f;
         short_side.ema1[c] = 100.0f;
         short_side.ema2[c] = 100.0f;
-        long_side.forager_volume[c] = float(3 - c) * 100.0f;
-        short_side.forager_volume[c] = float(c + 1) * 100.0f;
-        long_side.forager_volatility[c] = 0.0f;
-        short_side.forager_volatility[c] = 0.0f;
+        long_side.forager_volume_ema[c] = float(3 - c) * 100.0f;
+        short_side.forager_volume_ema[c] = float(c + 1) * 100.0f;
+        long_side.forager_log_range_ema[c] = 0.0f;
+        short_side.forager_log_range_ema[c] = 0.0f;
     }
     ulong long_selection_blocked_mask = 0ul;
     ulong short_selection_blocked_mask = 0ul;
@@ -2885,7 +1926,7 @@ kernel void passivbot_ema_multicoin_selection_phase_probe(
     compute_ema_multicoin_one_way_initial_blocks(
         long_side, long_config, coin_overrides,
         short_side, short_config, coin_overrides,
-        bars, coin_settings, 1, 3, 0, 0, 1, 1, true, true, false, 0.0f,
+        bars, coin_settings, 1, 3, 0, 0, 1, 1, true, true, false, false, 0.0f,
         long_selection_blocked_mask, short_selection_blocked_mask,
         long_order_blocked_mask, short_order_blocked_mask
     );
@@ -2901,10 +1942,6 @@ kernel void passivbot_ema_multicoin_selection_phase_probe(
         output[c] = long_side.selected[c] ? 1.0f : 0.0f;
         output[3 + c] = short_side.selected[c] ? 1.0f : 0.0f;
     }
-    output[6] = long_side.selection_initialized ? 1.0f : 0.0f;
-    output[7] = short_side.selection_initialized ? 1.0f : 0.0f;
-    output[8] = float(long_side.previous_effective_n_positions);
-    output[9] = float(short_side.previous_effective_n_positions);
     // Opposite-held eligibility changes outside the side's own fills.
     // The mask transition must evict the blocked incumbent and promote next.
     update_ema_multicoin_side_selection(
@@ -2912,13 +1949,12 @@ kernel void passivbot_ema_multicoin_selection_phase_probe(
         1, 3, true, false, 1, 0.0f, 4ul, false, 0.0f
     );
     for (int c = 0; c < 3; ++c) {
-        output[10 + c] = short_side.selected[c] ? 1.0f : 0.0f;
+        output[6 + c] = short_side.selected[c] ? 1.0f : 0.0f;
     }
-    output[13] = float(short_side.one_way_initial_blocked_mask);
-    output[14] = float(long_selection_blocked_mask);
-    output[15] = float(short_selection_blocked_mask);
-    output[16] = float(long_order_blocked_mask);
-    output[17] = float(short_order_blocked_mask);
+    output[9] = float(long_selection_blocked_mask);
+    output[10] = float(short_selection_blocked_mask);
+    output[11] = float(long_order_blocked_mask);
+    output[12] = float(short_order_blocked_mask);
 
     // No fill or mask transition occurs at k=2, but coin zero has reached
     // its tail. The validity transition must evict the flat incumbent.
@@ -2927,18 +1963,16 @@ kernel void passivbot_ema_multicoin_selection_phase_probe(
         2, 3, false, false, 1, 0.0f, 0ul, false, 0.0f
     );
     for (int c = 0; c < 3; ++c) {
-        output[19 + c] = long_side.selected[c] ? 1.0f : 0.0f;
+        output[14 + c] = long_side.selected[c] ? 1.0f : 0.0f;
     }
 
     // With an existing position, the caller cannot prove a positive exact
     // cash-balance floor. A zero lower bound must keep every other flat slot
     // out of the Forager selection even when its exchange minimum is small.
     long_config.twel = 1.0f;
-    long_config.allowance_pct = 0.0f;
-    long_config.scale_budget_allowance = false;
-    long_config.base_qty_pct = 1.0f;
-    long_side.selection_initialized = false;
-    long_side.previous_effective_n_positions = 0;
+    long_config.allowance_fraction = 0.0f;
+    long_config.scale_hsl_budget = false;
+    long_config.base_qty_fraction = 1.0f;
     for (int c = 0; c < 3; ++c) {
         long_side.psize[c] = c == 0 ? 1.0f : 0.0f;
         long_side.selected[c] = false;
@@ -2949,7 +1983,7 @@ kernel void passivbot_ema_multicoin_selection_phase_probe(
         long_side, long_config, bars, coin_settings, coin_overrides,
         1, 3, false, true, 1, 0.0f, 0ul, true, 0.0f
     );
-    output[18] = long_side.selected[1] || long_side.selected[2] ? 1.0f : 0.0f;
+    output[13] = long_side.selected[1] || long_side.selected[2] ? 1.0f : 0.0f;
 }
 """
 
@@ -2962,7 +1996,7 @@ kernel void passivbot_ema_multicoin_selection_phase_probe(
         dtype=torch.float32,
         device=gpu_device(),
     )
-    coin_settings = torch.zeros((3, 13), dtype=torch.float32, device=gpu_device())
+    coin_settings = torch.zeros((3, 15), dtype=torch.float32, device=gpu_device())
     coin_settings[:, 7] = 10.0
     coin_settings[0, 7] = 1.0
     coin_settings[:, 12] = 1.0
@@ -2972,10 +2006,11 @@ kernel void passivbot_ema_multicoin_selection_phase_probe(
         dtype=torch.float32,
         device=gpu_device(),
     )
-    output = torch.zeros(22, dtype=torch.float32, device=gpu_device())
+    output = torch.zeros(17, dtype=torch.float32, device=gpu_device())
 
     library = compile_shader(
-        passivbot_rust.mps_ema_anchor_multicoin_source_py() + probe_kernel
+        passivbot_rust.mps_ema_anchor_multicoin_source_py() + probe_kernel,
+        mps_coin_capacity=3, cuda_coin_capacity=3,
     )
     library.passivbot_ema_multicoin_selection_phase_probe(
         bars, coin_settings, coin_overrides, output, threads=(1, 1, 1)
@@ -2983,28 +2018,11 @@ kernel void passivbot_ema_multicoin_selection_phase_probe(
     synchronize()
 
     assert output.cpu().tolist() == [
-        1.0,
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 7.0,
         0.0,
-        0.0,
-        0.0,
-        0.0,
-        1.0,
-        1.0,
-        1.0,
-        1.0,
-        1.0,
-        0.0,
-        1.0,
-        0.0,
-        4.0,
-        0.0,
-        0.0,
-        0.0,
-        7.0,
-        0.0,
-        0.0,
-        1.0,
-        0.0,
+        0.0, 1.0, 0.0,
     ]
 
 
@@ -3040,15 +2058,15 @@ kernel void passivbot_ema_multicoin_order_phase_probe(
     JointPortfolioAccount account = init_joint_portfolio_account(1000.0f);
     generate_ema_multicoin_side_orders(
         long_side, long_config, account,
-        bars, touch_ticks, coin_settings, coin_overrides,
-        1, 1, false, 1, 1, 0,
-        false, 0.001f, -2, 0ul
+        bars, touch_ticks, touch_ticks, coin_settings, coin_overrides,
+        1, 1, false, true, 1, 1, 0,
+        false, 0.001f, 0ul
     );
     generate_ema_multicoin_side_orders(
         short_side, short_config, account,
-        bars, touch_ticks, coin_settings, coin_overrides,
-        1, 1, true, 1, 1, 0,
-        false, 0.001f, -2, 0ul
+        bars, touch_ticks, touch_ticks, coin_settings, coin_overrides,
+        1, 1, true, true, 1, 1, 0,
+        false, 0.001f, 0ul
     );
     output[0] = long_side.entry_qty[0];
     output[1] = short_side.entry_qty[0];
@@ -3060,9 +2078,9 @@ kernel void passivbot_ema_multicoin_order_phase_probe(
     output[7] = account.realized_pnl_total;
     generate_ema_multicoin_side_orders(
         long_side, long_config, account,
-        bars, touch_ticks, coin_settings, coin_overrides,
-        1, 1, false, 1, 1, 0,
-        false, 0.001f, -2, 1ul
+        bars, touch_ticks, touch_ticks, coin_settings, coin_overrides,
+        1, 1, false, true, 1, 1, 0,
+        false, 0.001f, 1ul
     );
     output[8] = long_side.entry_qty[0];
     output[9] = long_side.entry_candidate[0] ? 1.0f : 0.0f;
@@ -3073,9 +2091,9 @@ kernel void passivbot_ema_multicoin_order_phase_probe(
     _, row = _multicoin_exposure_fixture(
         "ema_anchor", "long", count=3, closes=(100.0, 100.0)
     )
-    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset")] = 0.01
+    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_base")] = 0.01
     short_row = list(row)
-    short_row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("base_qty_pct")] = 0.5
+    short_row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("base_qty_fraction")] = 0.5
     params = torch.tensor([row, short_row], dtype=torch.float32, device=gpu_device())
     bars = torch.tensor(
         [[[100.0, 100.0, 100.0, 1.0]], [[101.0, 99.0, 100.0, 1.0]]],
@@ -3087,7 +2105,7 @@ kernel void passivbot_ema_multicoin_order_phase_probe(
         dtype=torch.int32,
         device=gpu_device(),
     )
-    coin_settings = torch.zeros((1, 13), dtype=torch.float32, device=gpu_device())
+    coin_settings = torch.zeros((1, 15), dtype=torch.float32, device=gpu_device())
     coin_settings[0, 0] = 0.001
     coin_settings[0, 1] = 0.01
     coin_settings[0, 2] = 0.001
@@ -3147,19 +2165,18 @@ def _tm_twel_enforcer_fields(
     enabled=False,
     unstuck_enabled=False,
     unstuck_ema_gating_enabled=True,
-    unstuck_close_pct=0.1,
-    unstuck_ema_dist=0.0,
-    unstuck_loss_allowance_pct=0.1,
-    unstuck_threshold=0.5,
+    unstuck_ema_distance_fraction=0.0,
+    unstuck_loss_allowance_fraction=0.1,
+    unstuck_exposure_trigger_ratio=0.5,
 ):
     return [
         float(enabled),
         float(unstuck_enabled),
         float(unstuck_ema_gating_enabled),
-        unstuck_close_pct,
-        unstuck_ema_dist,
-        unstuck_loss_allowance_pct,
-        unstuck_threshold,
+        0.0,
+        unstuck_ema_distance_fraction,
+        unstuck_loss_allowance_fraction,
+        unstuck_exposure_trigger_ratio,
     ] + list(_HSL_DISABLED_VALUES.values())
 
 
@@ -3170,9 +2187,9 @@ _ADAPTIVE_DISABLED_VALUES = dict(
             "entry_cooldown_max_duration_minutes",
             "entry_cooldown_exposure_weight",
             "entry_cooldown_adverse_weight",
-            "unilateralness_ema_span_1m",
-            "forager_score_weights_unilateralness",
-            "unilateralness_window",
+            "rms_directionality_ema_span_minutes",
+            "forager_score_weights_rms_directionality",
+            "rms_directionality_window",
         ),
         (0.0, -1.0, 0.0, 0.0, 60.0, 0.0, 1200.0),
     )
@@ -3181,64 +2198,55 @@ _ADAPTIVE_DISABLED_VALUES = dict(
 _UNSTUCK_DISABLED_VALUES = {
     "unstuck_enabled": 0.0,
     "unstuck_ema_gating_enabled": 1.0,
-    "unstuck_close_pct": 0.1,
-    "unstuck_ema_dist": 0.0,
-    "unstuck_loss_allowance_pct": 0.1,
-    "unstuck_threshold": 0.5,
+    "reserved_unstuck_sizing_slot": 0.0,
+    "unstuck_ema_distance_fraction": 0.0,
+    "unstuck_loss_allowance_fraction": 0.1,
+    "unstuck_exposure_trigger_ratio": 0.5,
 }
 
 _HSL_DISABLED_VALUES = {
     "hsl_enabled": 0.0,
-    "hsl_red_threshold": 0.2,
-    "hsl_ema_span_minutes": 60.0,
-    "hsl_cooldown_minutes_after_red": 0.0,
-    "hsl_restart_policy": 2.0,
+    "hsl_drawdown_threshold_fraction": 0.2,
+    "hsl_drawdown_fraction_ema_span_minutes": 60.0,
+    'hsl_cooldown_ms_lo': 0.0,
+    'hsl_memory_ema_span_minutes': 43200.0,
     "hsl_signal_mode": 0.0,
-    "hsl_slot_count": 1.0,
+    'hsl_cooldown_ms_hi': 0.0,
 }
 
 
-def _single_coin_param_row(values, keys):
-    merged = {
-        **_UNSTUCK_DISABLED_VALUES,
-        **_ADAPTIVE_DISABLED_VALUES,
-        "unstuck_ema_span_0": 2.0,
-        "unstuck_ema_span_1": 3.0,
-        **_HSL_DISABLED_VALUES,
-        "wallet_exposure_limit": -1.0,
-        **values,
-    }
-    return [merged[key] for key in keys]
 
 
 @pytest.mark.parametrize(
-    ("keys", "minute_span_key", "hour_span_key"),
+    ("keys", "minute_span_key", "hour_span_key", "price_span_prefix"),
     [
         (
-            EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS,
-            "offset_volatility_ema_span_1m",
-            "offset_volatility_ema_span_1h",
+            EMA_ANCHOR_MULTICOIN_PARAM_KEYS,
+            "offset_log_range_ema_span_minutes",
+            "offset_log_range_ema_span_1h_candles",
+            "ema_span",
         ),
         (
-            TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS,
-            "volatility_ema_span_1m",
-            "volatility_ema_span_1h",
+            TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS,
+            "log_range_ema_span_minutes",
+            "log_range_ema_span_1h_candles",
+            "entry_ema_span",
         ),
     ],
 )
 def test_single_coin_interval_packing_scales_only_elapsed_minute_inputs(
-    keys, minute_span_key, hour_span_key
+    keys, minute_span_key, hour_span_key, price_span_prefix
 ):
     side = {key: float(index + 1) for index, key in enumerate(keys)}
     side.update(
         {
-            "ema_span_0": 30.0,
-            "ema_span_1": 90.0,
+            f"{price_span_prefix}_0_minutes": 30.0,
+            f"{price_span_prefix}_1_minutes": 90.0,
             minute_span_key: 120.0,
             hour_span_key: 24.0,
             "entry_cooldown_minutes": 2.0,
-            "hsl_ema_span_minutes": 60.0,
-            "hsl_cooldown_minutes_after_red": 7.5,
+            "hsl_drawdown_fraction_ema_span_minutes": 60.0,
+            'hsl_cooldown_ms_lo': 450000.0,
         }
     )
     side.update(_ADAPTIVE_DISABLED_VALUES)
@@ -3246,7 +2254,7 @@ def test_single_coin_interval_packing_scales_only_elapsed_minute_inputs(
         [[side[key] for key in keys] * 2], dtype=np.float64
     )
 
-    scaled = _scale_single_coin_minute_parameters(
+    scaled = _scale_directional_minute_parameters(
         original, keys, sides=2, interval_minutes=5.0
     )
 
@@ -3256,19 +2264,19 @@ def test_single_coin_interval_packing_scales_only_elapsed_minute_inputs(
     )
     for side_index in range(2):
         offset = side_index * len(keys)
-        assert scaled[0, offset + keys.index("ema_span_0")] == 6.0
-        assert scaled[0, offset + keys.index("ema_span_1")] == 18.0
+        assert scaled[0, offset + keys.index(f"{price_span_prefix}_0_minutes")] == 6.0
+        assert scaled[0, offset + keys.index(f"{price_span_prefix}_1_minutes")] == 18.0
         assert scaled[0, offset + keys.index(minute_span_key)] == 24.0
         assert scaled[0, offset + keys.index("entry_cooldown_minutes")] == 0.4
         assert (
             scaled[
                 0,
-                offset + keys.index("hsl_cooldown_minutes_after_red"),
+                offset + keys.index("hsl_cooldown_ms_lo"),
             ]
-            == 1.5
+            == 450000.0
         )
         assert scaled[0, offset + keys.index(hour_span_key)] == 24.0
-        hsl_span = scaled[0, offset + keys.index("hsl_ema_span_minutes")]
+        hsl_span = scaled[0, offset + keys.index("hsl_drawdown_fraction_ema_span_minutes")]
         alpha_1m = 2.0 / 61.0
         alpha_5m = 2.0 / (hsl_span + 1.0)
         assert alpha_5m == pytest.approx(1.0 - (1.0 - alpha_1m) ** 5)
@@ -3278,28 +2286,28 @@ def test_single_coin_interval_packing_scales_only_elapsed_minute_inputs(
 def test_single_coin_interval_packing_compounds_hsl_elapsed_minute_decay(span):
     side = {
         key: float(index + 1)
-        for index, key in enumerate(EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS)
+        for index, key in enumerate(EMA_ANCHOR_MULTICOIN_PARAM_KEYS)
     }
     side.update(_ADAPTIVE_DISABLED_VALUES)
-    side["hsl_ema_span_minutes"] = span
+    side["hsl_drawdown_fraction_ema_span_minutes"] = span
     original = np.asarray(
-        [[side[key] for key in EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS] * 2],
+        [[side[key] for key in EMA_ANCHOR_MULTICOIN_PARAM_KEYS] * 2],
         dtype=np.float64,
     )
 
-    scaled = _scale_single_coin_minute_parameters(
+    scaled = _scale_directional_minute_parameters(
         original,
-        EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS,
+        EMA_ANCHOR_MULTICOIN_PARAM_KEYS,
         sides=2,
         interval_minutes=5.0,
     )
 
     alpha_1m = 2.0 / (span + 1.0)
     for side_index in range(2):
-        offset = side_index * len(EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS)
+        offset = side_index * len(EMA_ANCHOR_MULTICOIN_PARAM_KEYS)
         effective_span = scaled[
             0,
-            offset + EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS.index("hsl_ema_span_minutes"),
+            offset + EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("hsl_drawdown_fraction_ema_span_minutes"),
         ]
         alpha_5m = 2.0 / (effective_span + 1.0)
         assert alpha_5m == pytest.approx(1.0 - (1.0 - alpha_1m) ** 5)
@@ -3308,25 +2316,25 @@ def test_single_coin_interval_packing_compounds_hsl_elapsed_minute_decay(span):
 def test_single_coin_interval_packing_preserves_one_minute_hsl_span_exactly():
     values = np.arange(
         1,
-        len(EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS) * 2 + 1,
+        len(EMA_ANCHOR_MULTICOIN_PARAM_KEYS) * 2 + 1,
         dtype=np.float64,
     ).reshape(1, -1)
     for side_index in range(2):
         for key, value in _ADAPTIVE_DISABLED_VALUES.items():
             values[
                 0,
-                side_index * len(EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS)
-                + EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS.index(key),
+                side_index * len(EMA_ANCHOR_MULTICOIN_PARAM_KEYS)
+                + EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index(key),
             ] = value
         values[
             0,
-            side_index * len(EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS)
-            + EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS.index("hsl_ema_span_minutes"),
+            side_index * len(EMA_ANCHOR_MULTICOIN_PARAM_KEYS)
+            + EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("hsl_drawdown_fraction_ema_span_minutes"),
         ] = 5.5
 
-    scaled = _scale_single_coin_minute_parameters(
+    scaled = _scale_directional_minute_parameters(
         values,
-        EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS,
+        EMA_ANCHOR_MULTICOIN_PARAM_KEYS,
         sides=2,
         interval_minutes=1.0,
     )
@@ -3335,12 +2343,12 @@ def test_single_coin_interval_packing_preserves_one_minute_hsl_span_exactly():
 
 
 def test_single_coin_interval_packing_rejects_invalid_interval():
-    values = np.zeros((1, len(EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS) * 2), dtype=np.float64)
+    values = np.zeros((1, len(EMA_ANCHOR_MULTICOIN_PARAM_KEYS) * 2), dtype=np.float64)
 
     with pytest.raises(ValueError, match="at least one minute"):
-        _scale_single_coin_minute_parameters(
+        _scale_directional_minute_parameters(
             values,
-            EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS,
+            EMA_ANCHOR_MULTICOIN_PARAM_KEYS,
             sides=2,
             interval_minutes=0.0,
         )
@@ -3353,15 +2361,15 @@ def test_multicoin_ema_interval_packing_scales_forager_and_directional_spans():
     }
     values.update(
         {
-            "ema_span_0": 30.0,
-            "ema_span_1": 90.0,
-            "offset_volatility_ema_span_1h": 24.0,
-            "offset_volatility_ema_span_1m": 120.0,
-            "forager_volume_ema_span_1m": 180.0,
-            "forager_volatility_ema_span_1m": 240.0,
+            "ema_span_0_minutes": 30.0,
+            "ema_span_1_minutes": 90.0,
+            "offset_log_range_ema_span_1h_candles": 24.0,
+            "offset_log_range_ema_span_minutes": 120.0,
+            "forager_volume_ema_span_minutes": 180.0,
+            "forager_log_range_ema_span_minutes": 240.0,
             "entry_cooldown_minutes": 15.0,
-            "hsl_ema_span_minutes": 60.0,
-            "hsl_cooldown_minutes_after_red": 35.0,
+            "hsl_drawdown_fraction_ema_span_minutes": 60.0,
+            'hsl_cooldown_ms_lo': 2100000.0,
         }
     )
     values.update(_ADAPTIVE_DISABLED_VALUES)
@@ -3380,13 +2388,13 @@ def test_multicoin_ema_interval_packing_scales_forager_and_directional_spans():
     for side_index in range(2):
         offset = side_index * len(EMA_ANCHOR_MULTICOIN_PARAM_KEYS)
         for key, expected in (
-            ("ema_span_0", 6.0),
-            ("ema_span_1", 18.0),
-            ("offset_volatility_ema_span_1m", 24.0),
-            ("forager_volume_ema_span_1m", 36.0),
-            ("forager_volatility_ema_span_1m", 48.0),
+            ("ema_span_0_minutes", 6.0),
+            ("ema_span_1_minutes", 18.0),
+            ("offset_log_range_ema_span_minutes", 24.0),
+            ("forager_volume_ema_span_minutes", 36.0),
+            ("forager_log_range_ema_span_minutes", 48.0),
             ("entry_cooldown_minutes", 3.0),
-            ("hsl_cooldown_minutes_after_red", 7.0),
+            ("hsl_cooldown_ms_lo", 2100000.0),
         ):
             assert (
                 scaled[0, offset + EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index(key)]
@@ -3397,7 +2405,7 @@ def test_multicoin_ema_interval_packing_scales_forager_and_directional_spans():
                 0,
                 offset
                 + EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index(
-                    "offset_volatility_ema_span_1h"
+                    "offset_log_range_ema_span_1h_candles"
                 ),
             ]
             == 24.0
@@ -3406,10 +2414,10 @@ def test_multicoin_ema_interval_packing_scales_forager_and_directional_spans():
 
 def test_multicoin_ema_interval_packing_scales_only_finite_coin_overrides():
     overrides = np.full((2, EMA_ANCHOR_COIN_OVERRIDE_COLS), np.nan, dtype=np.float64)
-    ema0_column = EMA_ANCHOR_COIN_OVERRIDE_STRATEGY_KEYS.index("ema_span_0")
-    ema1_column = EMA_ANCHOR_COIN_OVERRIDE_STRATEGY_KEYS.index("ema_span_1")
+    ema0_column = EMA_ANCHOR_COIN_OVERRIDE_STRATEGY_KEYS.index("ema_span_0_minutes")
+    ema1_column = EMA_ANCHOR_COIN_OVERRIDE_STRATEGY_KEYS.index("ema_span_1_minutes")
     volatility_1m_column = EMA_ANCHOR_COIN_OVERRIDE_STRATEGY_KEYS.index(
-        "offset_volatility_ema_span_1m"
+        "offset_log_range_ema_span_minutes"
     )
     hsl_span_column = EMA_ANCHOR_COIN_OVERRIDE_HSL_START_COLUMN + 2
     hsl_cooldown_column = EMA_ANCHOR_COIN_OVERRIDE_HSL_START_COLUMN + 3
@@ -3426,7 +2434,7 @@ def test_multicoin_ema_interval_packing_scales_only_finite_coin_overrides():
     assert scaled[0, ema1_column] == 10.0
     assert scaled[0, volatility_1m_column] == 20.0
     assert scaled[0, EMA_ANCHOR_COIN_OVERRIDE_COOLDOWN_COLUMN] == 3.0
-    assert scaled[0, hsl_cooldown_column] == 4.0
+    assert scaled[0, hsl_cooldown_column] == 28.0
     alpha_7m = 2.0 / (float(scaled[0, hsl_span_column]) + 1.0)
     assert alpha_7m == pytest.approx(1.0 - (1.0 - 2.0 / 61.0) ** 7)
     assert np.isnan(scaled[1]).all()
@@ -3439,15 +2447,15 @@ def test_multicoin_tm_interval_packing_scales_forager_and_directional_spans():
     }
     values.update(
         {
-            "ema_span_0": 30.0,
-            "ema_span_1": 90.0,
-            "volatility_ema_span_1h": 24.0,
-            "volatility_ema_span_1m": 120.0,
-            "forager_volume_ema_span_1m": 180.0,
-            "forager_volatility_ema_span_1m": 240.0,
+            "entry_ema_span_0_minutes": 30.0,
+            "entry_ema_span_1_minutes": 90.0,
+            "log_range_ema_span_1h_candles": 24.0,
+            "log_range_ema_span_minutes": 120.0,
+            "forager_volume_ema_span_minutes": 180.0,
+            "forager_log_range_ema_span_minutes": 240.0,
             "entry_cooldown_minutes": 15.0,
-            "hsl_ema_span_minutes": 60.0,
-            "hsl_cooldown_minutes_after_red": 35.0,
+            "hsl_drawdown_fraction_ema_span_minutes": 60.0,
+            'hsl_cooldown_ms_lo': 2100000.0,
         }
     )
     values.update(_ADAPTIVE_DISABLED_VALUES)
@@ -3466,13 +2474,13 @@ def test_multicoin_tm_interval_packing_scales_forager_and_directional_spans():
     for side_index in range(2):
         offset = side_index * len(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS)
         for key, expected in (
-            ("ema_span_0", 6.0),
-            ("ema_span_1", 18.0),
-            ("volatility_ema_span_1m", 24.0),
-            ("forager_volume_ema_span_1m", 36.0),
-            ("forager_volatility_ema_span_1m", 48.0),
+            ("entry_ema_span_0_minutes", 6.0),
+            ("entry_ema_span_1_minutes", 18.0),
+            ("log_range_ema_span_minutes", 24.0),
+            ("forager_volume_ema_span_minutes", 36.0),
+            ("forager_log_range_ema_span_minutes", 48.0),
             ("entry_cooldown_minutes", 3.0),
-            ("hsl_cooldown_minutes_after_red", 7.0),
+            ("hsl_cooldown_ms_lo", 2100000.0),
         ):
             assert (
                 scaled[
@@ -3486,7 +2494,7 @@ def test_multicoin_tm_interval_packing_scales_forager_and_directional_spans():
                 0,
                 offset
                 + TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(
-                    "volatility_ema_span_1h"
+                    "log_range_ema_span_1h_candles"
                 ),
             ]
             == 24.0
@@ -3498,10 +2506,10 @@ def test_multicoin_tm_interval_packing_scales_only_finite_coin_overrides():
         (2, TRAILING_MARTINGALE_COIN_OVERRIDE_COLS), np.nan, dtype=np.float64
     )
     override_keys = tuple(key for key, _path in TRAILING_MARTINGALE_COIN_OVERRIDE_PATHS)
-    ema0_column = override_keys.index("ema_span_0")
-    ema1_column = override_keys.index("ema_span_1")
-    volatility_1m_column = override_keys.index("volatility_ema_span_1m")
-    volatility_1h_column = override_keys.index("volatility_ema_span_1h")
+    ema0_column = override_keys.index("entry_ema_span_0_minutes")
+    ema1_column = override_keys.index("entry_ema_span_1_minutes")
+    volatility_1m_column = override_keys.index("log_range_ema_span_minutes")
+    volatility_1h_column = override_keys.index("log_range_ema_span_1h_candles")
     hsl_span_column = TRAILING_MARTINGALE_COIN_OVERRIDE_HSL_START_COLUMN + 2
     hsl_cooldown_column = TRAILING_MARTINGALE_COIN_OVERRIDE_HSL_START_COLUMN + 3
     overrides[0, ema0_column] = 35.0
@@ -3519,7 +2527,7 @@ def test_multicoin_tm_interval_packing_scales_only_finite_coin_overrides():
     assert scaled[0, volatility_1m_column] == 20.0
     assert scaled[0, volatility_1h_column] == 24.0
     assert scaled[0, TRAILING_MARTINGALE_COIN_OVERRIDE_COOLDOWN_COLUMN] == 3.0
-    assert scaled[0, hsl_cooldown_column] == 4.0
+    assert scaled[0, hsl_cooldown_column] == 28.0
     alpha_7m = 2.0 / (float(scaled[0, hsl_span_column]) + 1.0)
     assert alpha_7m == pytest.approx(1.0 - (1.0 - 2.0 / 61.0) ** 7)
     assert np.isnan(scaled[1]).all()
@@ -3527,679 +2535,15 @@ def test_multicoin_tm_interval_packing_scales_only_finite_coin_overrides():
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-def test_mps_single_coin_five_minute_shader_smoke(strategy_kind):
-    from optimization.gpu.mps_kernel import (
-        MpsEmaAnchorRunner,
-        MpsTrailingMartingaleRunner,
-    )
-
-    count = 32
-    interval_ms = 5 * 60_000
-    phase = np.linspace(0.0, 4.0 * np.pi, count)
-    close = 100.0 + np.sin(phase)
-    high = close * 1.01
-    low = close * 0.99
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * interval_ms
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        2,
-        2,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        interval_ms,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    if strategy_kind == "ema_anchor":
-        row = _single_coin_param_row(
-            {
-                "base_qty_pct": 0.1,
-                "ema_span_0": 10.0,
-                "ema_span_1": 30.0,
-                "entry_double_down_factor": 1.5,
-                "offset": 0.01,
-                "offset_psize_weight": 0.0,
-                "offset_volatility_1h_weight": 0.0,
-                "offset_volatility_1m_weight": 0.0,
-                "offset_volatility_ema_span_1h": 60.0,
-                "offset_volatility_ema_span_1m": 60.0,
-                "entry_cooldown_minutes": 2.0,
-                "total_wallet_exposure_limit": 1.0,
-                "we_excess_allowance_pct": 0.0,
-                "hsl_scale_budget_with_excess_allowance": 0.0,
-                "twel_entry_gate_enabled": 1.0,
-                "twel_enforcer_threshold": 1.0,
-                "twel_enforcer_enabled": 0.0,
-            },
-            EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS,
-        )
-        runner_cls = MpsEmaAnchorRunner
-        keys = EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS
-    else:
-        row = _tm_single_row(initial_ema_dist=0.01)
-        row[TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index("ema_span_0")] = 10.0
-        row[TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index("ema_span_1")] = 30.0
-        row[
-            TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index("entry_cooldown_minutes")
-        ] = 2.0
-        runner_cls = MpsTrailingMartingaleRunner
-        keys = TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS
-    params = np.asarray([row + row], dtype=np.float64)
-
-    runner = runner_cls(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=0,
-        hsl_enabled=False,
-        long_enabled=True,
-        short_enabled=False,
-    )
-    packed = runner._pack_params(params)
-    output = runner.run(params)
-    synchronize()
-
-    assert runner.interval_minutes == 5.0
-    assert packed[0, keys.index("ema_span_0")] == pytest.approx(2.0)
-    assert packed[0, keys.index("entry_cooldown_minutes")] == pytest.approx(0.4)
-    packed_hsl_span = packed[0, keys.index("hsl_ema_span_minutes")]
-    assert 2.0 / (packed_hsl_span + 1.0) == pytest.approx(1.0 - (1.0 - 2.0 / 61.0) ** 5)
-    assert output["balance"].device.type == gpu_device()
-    assert torch.isfinite(output["balance"]).all()
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("hsl_enabled", [False, True])
-@pytest.mark.parametrize("forced_delist", [False, True])
-def test_mps_single_coin_invalid_tail_matches_forced_delist_boundary(
-    strategy_kind, side, hsl_enabled, forced_delist
-):
-    from optimization.gpu.mps_kernel import (
-        MpsEmaAnchorRunner,
-        MpsTrailingMartingaleRunner,
-    )
-
-    last_valid = 6
-    count = last_valid + 1401 if forced_delist else 10
-    close = np.full(count, np.nan)
-    high = np.full(count, np.nan)
-    low = np.full(count, np.nan)
-    close[: last_valid + 1] = 100.0
-    high[: last_valid + 1] = 100.0
-    low[: last_valid + 1] = 100.0
-    if side == "long":
-        low[3] = 98.0
-        high[last_valid] = 80.0
-        low[last_valid] = 80.0
-        close[last_valid] = 80.0
-    else:
-        high[3] = 102.0
-        high[last_valid] = 120.0
-        low[last_valid] = 120.0
-        close[last_valid] = 120.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        last_valid,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    if strategy_kind == "ema_anchor":
-        row = _single_coin_param_row(
-            {
-                "base_qty_pct": 0.1,
-                "ema_span_0": 2.0,
-                "ema_span_1": 3.0,
-                "entry_double_down_factor": 0.0,
-                "offset": 0.01,
-                "offset_psize_weight": 0.0,
-                "offset_volatility_1h_weight": 0.0,
-                "offset_volatility_1m_weight": 0.0,
-                "offset_volatility_ema_span_1h": 2.0,
-                "offset_volatility_ema_span_1m": 2.0,
-                "entry_cooldown_minutes": 100.0,
-                "total_wallet_exposure_limit": 1.0,
-                "we_excess_allowance_pct": 0.0,
-                "hsl_scale_budget_with_excess_allowance": 0.0,
-                "twel_entry_gate_enabled": 1.0,
-                "twel_enforcer_threshold": 1.0,
-                "twel_enforcer_enabled": 0.0,
-            },
-            EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS,
-        )
-        runner_cls = MpsEmaAnchorRunner
-        keys = EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS
-    else:
-        row = _tm_single_row(initial_ema_dist=0.01)
-        row[
-            TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index("entry_cooldown_minutes")
-        ] = 100.0
-        runner_cls = MpsTrailingMartingaleRunner
-        keys = TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS
-
-    if hsl_enabled:
-        for key, value in {
-            "hsl_enabled": 1.0,
-            "hsl_red_threshold": 0.005,
-            "hsl_ema_span_minutes": 1.0,
-            "hsl_cooldown_minutes_after_red": 0.0,
-            "hsl_restart_policy": 2.0,
-            "hsl_signal_mode": 0.0,
-            "hsl_slot_count": 1.0,
-        }.items():
-            row[keys.index(key)] = value
-
-    runner_kwargs = {}
-    if strategy_kind == "trailing_martingale":
-        runner_kwargs["hsl_enabled"] = hsl_enabled
-
-    runner = runner_cls(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        **runner_kwargs,
-    )
-    if not forced_delist:
-        with pytest.raises(ValueError, match="held-position valuation"):
-            runner.run(np.asarray([row + row], dtype=np.float64))
-        return
-    output = runner.run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    if forced_delist:
-        assert output[size_key].item() == 0.0
-        assert output["fill_count"].item() >= 2.0
-        assert output["hsl_panic_close_loss_sum"].item() > 0.0
-    else:
-        assert output[size_key].item() > 0.0
-    assert output["day_end_eq"][0, 0].item() == pytest.approx(output["balance"].item())
-    if hsl_enabled:
-        expected_hsl_samples = (
-            output["last_eq_ts"] - output["first_eq_ts"]
-        ) / 60_000.0 + 1.0
-        assert output["hsl_tier_samples_total"].item() == pytest.approx(
-            expected_hsl_samples.item()
-        )
-        # The delisting close itself is the RED terminal sample; once flat,
-        # subsequent bars are cooldown, not retained panic.
-        assert output[f"hsl_triggers_{side}"].item() == 1.0
-        assert output["hsl_tier_samples_red"].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-def test_mps_single_coin_forced_delist_closes_both_hedged_sides(strategy_kind):
-    from optimization.gpu.mps_kernel import (
-        MpsEmaAnchorRunner,
-        MpsTrailingMartingaleRunner,
-    )
-
-    last_valid = 6
-    count = last_valid + 1401
-    close = np.full(count, np.nan)
-    high = np.full(count, np.nan)
-    low = np.full(count, np.nan)
-    close[: last_valid + 1] = 100.0
-    high[: last_valid + 1] = 100.0
-    low[: last_valid + 1] = 100.0
-    high[3] = 102.0
-    low[3] = 98.0
-    close[last_valid] = 90.0
-    high[last_valid] = 90.0
-    low[last_valid] = 90.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        last_valid,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    if strategy_kind == "ema_anchor":
-        row = _single_coin_param_row(
-            {
-                "base_qty_pct": 0.1,
-                "ema_span_0": 2.0,
-                "ema_span_1": 3.0,
-                "entry_double_down_factor": 0.0,
-                "offset": 0.01,
-                "offset_psize_weight": 0.0,
-                "offset_volatility_1h_weight": 0.0,
-                "offset_volatility_1m_weight": 0.0,
-                "offset_volatility_ema_span_1h": 2.0,
-                "offset_volatility_ema_span_1m": 2.0,
-                "entry_cooldown_minutes": 100.0,
-                "total_wallet_exposure_limit": 1.0,
-                "we_excess_allowance_pct": 0.0,
-                "hsl_scale_budget_with_excess_allowance": 0.0,
-                "twel_entry_gate_enabled": 1.0,
-                "twel_enforcer_threshold": 1.0,
-                "twel_enforcer_enabled": 0.0,
-            },
-            EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS,
-        )
-        runner_cls = MpsEmaAnchorRunner
-        runner_kwargs = {}
-    else:
-        row = _tm_single_row(initial_ema_dist=0.01)
-        row[
-            TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index("entry_cooldown_minutes")
-        ] = 100.0
-        runner_cls = MpsTrailingMartingaleRunner
-        runner_kwargs = {"hsl_enabled": False}
-
-    output = runner_cls(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=True,
-        hedge_mode=True,
-        **runner_kwargs,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    assert output["psize"].item() == 0.0
-    assert output["short_psize"].item() == 0.0
-    assert output["fill_count"].item() >= 4.0
-    assert output["fill_count_long"].item() >= 2.0
-    assert output["fill_count"].item() - output["fill_count_long"].item() >= 2.0
-    assert output["loss_sum_long"].item() > 0.0
-    assert output["profit_sum_short"].item() > 0.0
-    assert output["hsl_panic_close_loss_sum"].item() > 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("inactive_hsl_enabled", [False, True])
-def test_mps_single_coin_service_dispatches_forced_delist_tail(
-    strategy_kind, inactive_hsl_enabled
-):
-    from backtest import run_backtest
-    from config.schema import get_template_config
-    from optimization.gpu.service import MpsSingleCoinProxy
-
-    entry_k = 7
-    last_valid = 10
-    count = last_valid + 1401
-    hlcvs = np.full((count, 1, 4), np.nan, dtype=np.float64)
-    hlcvs[: last_valid + 1, 0] = [100.0, 100.0, 100.0, 1.0]
-    hlcvs[entry_k, 0, 1] = 98.0
-    hlcvs[last_valid, 0] = [80.0, 80.0, 80.0, 1.0]
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market_settings = {
-        "BTC": {
-            "qty_step": 0.001,
-            "price_step": 0.01,
-            "min_qty": 0.001,
-            "min_cost": 5.0,
-            "c_mult": 1.0,
-            "maker": 0.0,
-            "taker": 0.001,
-            "exchange": "bybit",
-            "first_valid_index": 0,
-            "last_valid_index": last_valid,
-            "warmup_minutes": 1,
-        },
-        "__meta__": {
-            "requested_start_ts": int(timestamps[0]),
-            "requested_start_date": "2023-11-14",
-            "warmup_minutes_requested": 1,
-        },
-    }
-    config = get_template_config()
-    config["live"]["strategy_kind"] = strategy_kind
-    config["live"]["max_warmup_minutes"] = 1
-    config["live"]["approved_coins"] = {"long": ["BTC"], "short": []}
-    config["backtest"]["coins"] = {"bybit": ["BTC"]}
-    config["backtest"]["exchanges"] = ["bybit"]
-    for side, enabled in (("long", True), ("short", False)):
-        risk = config["bot"][side]["risk"]
-        risk["total_wallet_exposure_limit"] = 1.0 if enabled else 0.0
-        risk["n_positions"] = 1 if enabled else 0
-        risk["we_excess_allowance_pct"] = 0.0
-        risk["position_exposure_enforcer_enabled"] = False
-        risk["total_exposure_enforcer_enabled"] = False
-        config["bot"][side]["hsl"]["enabled"] = (
-            inactive_hsl_enabled if not enabled else False
-        )
-        config["bot"][side]["unstuck"]["enabled"] = False
-    if strategy_kind == "ema_anchor":
-        config["bot"]["long"]["strategy"]["ema_anchor"].update(
-            {
-                "base_qty_pct": 0.1,
-                "ema_span_0": 2.0,
-                "ema_span_1": 3.0,
-                "offset": 0.01,
-                "offset_psize_weight": 0.0,
-            }
-        )
-    else:
-        strategy = config["bot"]["long"]["strategy"]["trailing_martingale"]
-        strategy["entry"]["ema_span_0"] = 2.0
-        strategy["entry"]["ema_span_1"] = 3.0
-        strategy["entry"]["initial_qty_pct"] = 0.1
-        strategy["entry"]["initial_ema_dist"] = 0.01
-
-    # The first tracked no-position sample sees the higher BTC price, then the
-    # first entry fills after the drop. Exact Rust seeds its BTC balance from
-    # that first fill and applies it to the earlier sample too.
-    btc_prices = np.full(count, 40_000.0)
-    btc_prices[:entry_k] = 60_000.0
-    proxy = MpsSingleCoinProxy(
-        config=config,
-        hlcvs=hlcvs,
-        mss=market_settings,
-        btc=btc_prices,
-        timestamps=timestamps,
-        exchange="bybit",
-        batch_size=1,
-        needed_metrics={
-            "backtest_completion_ratio",
-            "fills_per_day",
-            "adg_btc",
-            "drawdown_worst_btc",
-            "equity_balance_diff_neg_max_btc",
-            "equity_balance_diff_neg_max_usd",
-            "equity_balance_diff_neg_mean_btc",
-            "equity_balance_diff_neg_mean_usd",
-            "expected_shortfall_1pct_btc",
-            "entry_interval_hours_max",
-            "paper_loss_mean_ratio_btc",
-            "paper_loss_mean_ratio_usd",
-            "paper_loss_ratio_btc",
-            "paper_loss_ratio_usd",
-            "strategy_eq_recovery_days_p99",
-        },
-    )
-    assert proxy.runner.shader_topology == "generic"
-    result = proxy.evaluate([{}])[0]
-    exact_fills, _, exact_analysis = run_backtest(
-        hlcvs,
-        market_settings,
-        config,
-        "bybit",
-        btc_prices,
-        timestamps,
-    )
-
-    assert len(exact_fills) == exact_analysis["fills_count"]
-    assert result["fills_per_day"] == pytest.approx(
-        exact_analysis["fills_per_day"], rel=1.0e-5
-    )
-    assert np.isfinite(result["entry_interval_hours_max"])
-    assert np.isfinite(result["strategy_eq_recovery_days_p99"])
-    assert result["adg_btc"] == pytest.approx(exact_analysis["adg_btc"], rel=2.0e-3)
-    assert result["drawdown_worst_btc"] == pytest.approx(
-        exact_analysis["drawdown_worst_btc"], rel=2.0e-3
-    )
-    assert result["expected_shortfall_1pct_btc"] == pytest.approx(
-        exact_analysis["expected_shortfall_1pct_btc"], rel=2.0e-3
-    )
-    for metric in (
-        "equity_balance_diff_neg_max_btc",
-        "equity_balance_diff_neg_max_usd",
-        "equity_balance_diff_neg_mean_btc",
-        "equity_balance_diff_neg_mean_usd",
-        "paper_loss_mean_ratio_btc",
-        "paper_loss_mean_ratio_usd",
-        "paper_loss_ratio_btc",
-        "paper_loss_ratio_usd",
-    ):
-        assert result[metric] == pytest.approx(
-            exact_analysis[metric], rel=3.0e-3, abs=1.0e-8
-        ), metric
-    assert proxy.btc_risk_enabled is True
-    assert proxy.equity_balance_diff_enabled is True
-    assert result["backtest_completion_ratio"] > 0.99
-
-    ebd_only_proxy = MpsSingleCoinProxy(
-        config=config,
-        hlcvs=hlcvs,
-        mss=market_settings,
-        btc=btc_prices,
-        timestamps=timestamps,
-        exchange="bybit",
-        batch_size=1,
-        needed_metrics={"paper_loss_ratio_btc"},
-    )
-    ebd_only_result = ebd_only_proxy.evaluate([{}])[0]
-    assert ebd_only_proxy.btc_risk_enabled is False
-    assert ebd_only_proxy.equity_balance_diff_enabled is True
-    assert ebd_only_result["paper_loss_ratio_btc"] == pytest.approx(
-        exact_analysis["paper_loss_ratio_btc"], rel=3.0e-3, abs=1.0e-8
-    )
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize(
-    ("topology", "hedge_mode"),
-    [
-        ("long", False),
-        ("short", False),
-        ("fused", True),
-        ("fused", False),
-    ],
-)
-def test_mps_single_coin_overrides_shadow_candidates_and_track_exact(
-    strategy_kind, topology, hedge_mode
-):
-    from backtest import run_backtest
-    from config.schema import get_template_config
-    from optimization.gpu.service import MpsSingleCoinProxy
-
-    count = 80
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    hlcvs = np.empty((count, 1, 4), dtype=np.float64)
-    hlcvs[:, 0] = [110.0, 90.0, 100.0, 1.0]
-    market_settings = {
-        "ETH": {
-            "qty_step": 0.001,
-            "price_step": 0.01,
-            "min_qty": 0.001,
-            "min_cost": 0.0,
-            "c_mult": 1.0,
-            "maker": 0.0,
-            "taker": 0.0,
-            "exchange": "bybit",
-            "first_valid_index": 0,
-            "last_valid_index": count - 1,
-            "warmup_minutes": 1,
-        },
-        "__meta__": {
-            "requested_start_ts": int(timestamps[0]),
-            "requested_start_date": "2023-11-14",
-            "warmup_minutes_requested": 1,
-        },
-    }
-    enabled_sides = ("long", "short") if topology == "fused" else (topology,)
-    config = get_template_config()
-    config["live"]["strategy_kind"] = strategy_kind
-    config["live"]["max_warmup_minutes"] = 1
-    config["live"]["approved_coins"] = {
-        side: ["ETH"] if side in enabled_sides else [] for side in ("long", "short")
-    }
-    config["live"]["hedge_mode"] = hedge_mode
-    config["backtest"]["coins"] = {"bybit": ["ETH"]}
-    config["backtest"]["exchanges"] = ["bybit"]
-    for side in ("long", "short"):
-        enabled = side in enabled_sides
-        risk = config["bot"][side]["risk"]
-        risk["total_wallet_exposure_limit"] = 0.9 if enabled else 0.0
-        risk["n_positions"] = 1 if enabled else 0
-        config["bot"][side]["entry_cooldown"]["base_duration_minutes"] = 0.0
-        risk["we_excess_allowance_pct"] = 0.0
-        risk["total_exposure_entry_gate_enabled"] = False
-        risk["position_exposure_enforcer_enabled"] = False
-        risk["total_exposure_enforcer_enabled"] = False
-        config["bot"][side]["hsl"]["enabled"] = False
-        config["bot"][side]["unstuck"]["enabled"] = False
-
-    side_overrides = {}
-    candidate = {}
-    for side in enabled_sides:
-        if strategy_kind == "ema_anchor":
-            strategy = config["bot"][side]["strategy"]["ema_anchor"]
-            strategy.update(
-                {
-                    "base_qty_pct": 0.1,
-                    "ema_span_0": 2.0,
-                    "ema_span_1": 3.0,
-                    "entry_double_down_factor": 0.0,
-                    "offset": 0.4,
-                    "offset_psize_weight": 0.0,
-                }
-            )
-            strategy_patch = {"offset": 0.01}
-            candidate[f"{side}_offset"] = 0.4
-            locked_key = "offset"
-            locked_value = 0.01
-        else:
-            strategy = config["bot"][side]["strategy"]["trailing_martingale"]
-            strategy["entry"]["ema_span_0"] = 2.0
-            strategy["entry"]["ema_span_1"] = 3.0
-            strategy["entry"]["initial_qty_pct"] = 0.1
-            strategy["entry"]["initial_ema_dist"] = 0.4
-            strategy["entry"]["double_down_factor"] = 0.0
-            strategy["close"]["threshold_base_pct"] = 0.01
-            strategy_patch = {
-                "entry": {"initial_ema_dist": 0.01},
-            }
-            candidate[f"{side}_entry_initial_ema_dist"] = 0.4
-            locked_key = "entry_initial_ema_dist"
-            locked_value = 0.01
-        candidate[f"{side}_entry_cooldown_minutes"] = 0.0
-        candidate[f"{side}_total_wallet_exposure_limit"] = 0.9
-        candidate[f"{side}_we_excess_allowance_pct"] = 0.0
-        candidate[f"{side}_unstuck_close_pct"] = 0.9
-        candidate[f"{side}_hsl_red_threshold"] = 0.8
-        risk_patch = {
-            "we_excess_allowance_pct": 0.25,
-        }
-        if strategy_kind == "trailing_martingale":
-            risk_patch.update(
-                {
-                    "position_exposure_enforcer_enabled": False,
-                    "position_exposure_enforcer_threshold": 0.7,
-                }
-            )
-            candidate[f"{side}_wel_enforcer_enabled"] = 1.0
-            candidate[f"{side}_wel_enforcer_threshold"] = 0.9
-        side_overrides[side] = {
-            "strategy": {strategy_kind: strategy_patch},
-            "risk": risk_patch,
-            "entry_cooldown": {"base_duration_minutes": 1000.0},
-            "wallet_exposure_limit": 0.4,
-            "unstuck": {"close_pct": 0.2},
-            "hsl": {"red_threshold": 0.2},
-        }
-    config["coin_overrides"] = {"ETH": {"bot": side_overrides}}
-
-    proxy = MpsSingleCoinProxy(
-        config=config,
-        hlcvs=hlcvs,
-        mss=market_settings,
-        btc=np.full(count, 50_000.0),
-        timestamps=timestamps,
-        exchange="bybit",
-        batch_size=1,
-        needed_metrics={"fills_per_day"},
-    )
-    parameter_matrix = proxy._parameter_matrix([candidate])
-    side_width = len(proxy.param_keys)
-    for side in enabled_sides:
-        side_offset = 0 if side == "long" else side_width
-        assert parameter_matrix[
-            0, side_offset + proxy.param_keys.index(locked_key)
-        ] == pytest.approx(locked_value)
-        assert parameter_matrix[
-            0, side_offset + proxy.param_keys.index("entry_cooldown_minutes")
-        ] == pytest.approx(1_000.0)
-        assert parameter_matrix[
-            0,
-            side_offset + proxy.param_keys.index("total_wallet_exposure_limit"),
-        ] == pytest.approx(0.9)
-        assert parameter_matrix[
-            0,
-            side_offset + proxy.param_keys.index("wallet_exposure_limit"),
-        ] == pytest.approx(0.4)
-        assert parameter_matrix[
-            0, side_offset + proxy.param_keys.index("we_excess_allowance_pct")
-        ] == pytest.approx(0.25)
-        assert parameter_matrix[
-            0, side_offset + proxy.param_keys.index("unstuck_close_pct")
-        ] == pytest.approx(0.2)
-        assert parameter_matrix[
-            0, side_offset + proxy.param_keys.index("hsl_red_threshold")
-        ] == pytest.approx(0.2)
-        if strategy_kind == "trailing_martingale":
-            assert parameter_matrix[
-                0, side_offset + proxy.param_keys.index("wel_enforcer_enabled")
-            ] == pytest.approx(0.0)
-            assert parameter_matrix[
-                0, side_offset + proxy.param_keys.index("wel_enforcer_threshold")
-            ] == pytest.approx(0.7)
-
-    result = proxy.evaluate([candidate])[0]
-    _, _, exact_analysis = run_backtest(
-        hlcvs,
-        market_settings,
-        config,
-        "bybit",
-        np.full(count, 50_000.0),
-        timestamps,
-    )
-
-    assert result["fills_per_day"] > 0.0
-    fill_rate_drift = abs(result["fills_per_day"] - exact_analysis["fills_per_day"])
-    # TM's float32 screening path may cross one recursive fill boundary that
-    # exact Rust's float64 path does not. The exact optimizer validation remains
-    # authoritative; this matrix is proving override dispatch and bounded drift.
-    fill_count_equivalent_drift = (
-        fill_rate_drift * exact_analysis["fills_analysis_duration_days"]
-    )
-    allowed_fill_drift = 0.0 if strategy_kind == "ema_anchor" else 1.0
-    assert fill_count_equivalent_drift <= allowed_fill_drift + 1.0e-9
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("topology", ["long", "short", "fused"])
 def test_mps_multicoin_service_dispatches_forced_delist_tail(strategy_kind, topology):
     from backtest import run_backtest
-    from config.schema import get_template_config
-    from optimization.gpu.service import MpsMulticoinProxy
+    from config.schema import get_expanded_config_prototype
+    from optimization.gpu.service import SharedAccountReplay
 
     entry_k = 7
     last_valid = 10
-    count = last_valid + 1401
+    count = last_valid + 1442
     hlcvs = np.full((count, 2, 4), np.nan, dtype=np.float64)
     hlcvs[: last_valid + 1, 0] = [100.0, 100.0, 100.0, 1.0]
     hlcvs[:, 1] = [200.0, 200.0, 200.0, 1.0]
@@ -4240,51 +2584,62 @@ def test_mps_multicoin_service_dispatches_forced_delist_tail(strategy_kind, topo
         "requested_start_date": "2023-11-14",
         "warmup_minutes_requested": 1,
     }
-    config = get_template_config()
-    config["live"]["strategy_kind"] = strategy_kind
-    config["live"]["max_warmup_minutes"] = 1
+    config = get_expanded_config_prototype()
+    config['bot']["portfolio"]['strategy_kind'] = strategy_kind
+    config['bot']["portfolio"]['warmup']['max_minutes'] = 1
     enabled_sides = ("long", "short") if topology == "fused" else (topology,)
-    config["live"]["approved_coins"] = {
+    set_side_universe_sources(config, 'approved_coins', {
         side: ["BTC"] if side in enabled_sides else [] for side in ("long", "short")
-    }
-    config["live"]["hedge_mode"] = topology == "fused"
+    })
+    config['bot']["portfolio"]['hedge_mode'] = topology == "fused"
     config["backtest"]["coins"] = {"bybit": ["BTC", "ETH"]}
     config["backtest"]["exchanges"] = ["bybit"]
     for side in ("long", "short"):
         enabled = side in enabled_sides
+        config["bot"][side]["enabled"] = enabled
+        config["bot"][side]["universe"]["minimum_coin_age_days"] = 0.0
         risk = config["bot"][side]["risk"]
-        risk["total_wallet_exposure_limit"] = 0.1 if enabled else 0.0
-        risk["n_positions"] = 1 if enabled else 0
+        risk["total_wallet_exposure_limit_ratio"] = 0.1 if enabled else 0.0
+        risk["max_positions"] = 1 if enabled else 0
         config["bot"][side]["entry_cooldown"]["base_duration_minutes"] = 100.0
-        risk["we_excess_allowance_pct"] = 0.0
-        risk["position_exposure_enforcer_enabled"] = False
-        risk["total_exposure_enforcer_enabled"] = False
-        config["bot"][side]["hsl"]["enabled"] = False
-        config["bot"][side]["unstuck"]["enabled"] = False
+        risk["we_excess_allowance_fraction"] = 0.0
+        risk['position_exposure_enforcer']['enabled'] = False
+        risk['total_exposure_enforcer']['enabled'] = False
+        config["bot"][side]["risk"]["hsl"]["enabled"] = False
+        config["bot"][side]["risk"]["unstuck"]["enabled"] = False
     for side in enabled_sides:
+        # This fixture uses fixed price offsets; unused volatility-dependent
+        # inputs must not require an hourly bootstrap before its short warmup.
+        strategy_policy = config["bot"][side]["strategy"][strategy_kind]
+        sections = (strategy_policy,) if strategy_kind == "ema_anchor" else (strategy_policy["entry"], strategy_policy["close"])
+        for section in sections:
+            for key in section:
+                if key.endswith(("_slope", "_coefficient")):
+                    section[key] = 0.0
         if strategy_kind == "ema_anchor":
             config["bot"][side]["strategy"]["ema_anchor"].update(
                 {
-                    "base_qty_pct": 1.0,
-                    "ema_span_0": 2.0,
-                    "ema_span_1": 3.0,
-                    "offset": 0.1,
-                    "offset_psize_weight": 0.0,
+                    "base_qty_fraction": 1.0,
+                    "ema_span_0_minutes": 2.0,
+                    "ema_span_1_minutes": 3.0,
+                    "offset_base": 0.1,
+                    "inventory_offset_exposure_coefficient": 0.0,
                 }
             )
         else:
             strategy = config["bot"][side]["strategy"]["trailing_martingale"]
-            strategy["entry"]["ema_span_0"] = 2.0
-            strategy["entry"]["ema_span_1"] = 3.0
-            strategy["entry"]["initial_qty_pct"] = 1.0
-            strategy["entry"]["initial_ema_dist"] = 0.1
-            strategy["entry"]["double_down_factor"] = 0.0
-            strategy["close"]["threshold_base_pct"] = 0.5
+            strategy["entry"]["ema_span_0_minutes"] = 2.0
+            strategy["entry"]["ema_span_1_minutes"] = 3.0
+            strategy["entry"]["initial_qty_fraction"] = 1.0
+            strategy["entry"]["initial_ema_distance_fraction"] = 0.1
+            strategy["entry"]["reentry_qty_multiplier"] = 0.0
+            strategy["close"]["threshold_base"] = 0.5
 
-    # Exercise the canonical pre-fill BTC replay before the delayed entry.
-    btc_prices = np.full(count, 40_000.0)
+    # The account-conversion input remains factual even though duplicate BTC
+    # metric/report variants have been retired.
+    btc_prices = np.full(count, 50_000.0)
     btc_prices[:entry_k] = 60_000.0
-    proxy = MpsMulticoinProxy(
+    proxy = SharedAccountReplay(
         config=config,
         hlcvs=hlcvs,
         mss=market_settings,
@@ -4293,21 +2648,9 @@ def test_mps_multicoin_service_dispatches_forced_delist_tail(strategy_kind, topo
         exchange="bybit",
         batch_size=1,
         needed_metrics={
-            "backtest_completion_ratio",
-            "fills_per_day",
-            "adg_btc",
-            "drawdown_worst_btc",
-            "equity_balance_diff_neg_max_btc",
-            "equity_balance_diff_neg_max_usd",
-            "equity_balance_diff_neg_mean_btc",
-            "equity_balance_diff_neg_mean_usd",
-            "expected_shortfall_1pct_btc",
-            "entry_interval_hours_max",
-            "paper_loss_mean_ratio_btc",
-            "paper_loss_mean_ratio_usd",
-            "paper_loss_ratio_btc",
-            "paper_loss_ratio_usd",
-            "strategy_eq_recovery_days_p99",
+            "backtest_completion_fraction", "gross_turnover_ratio_per_day",
+            "loss_profit_ratio", "drawdown_max_fraction_strategy_equity",
+            "position_held_max_days", "position_held_time_weighted_mean_hours",
         },
     )
     result = proxy.evaluate([{}])[0]
@@ -4319,61 +2662,17 @@ def test_mps_multicoin_service_dispatches_forced_delist_tail(strategy_kind, topo
         btc_prices,
         timestamps,
     )
-    expected_fills = 4.0 if topology == "fused" else 2.0
-    assert exact_analysis["fills_count"] == expected_fills
-    assert len(exact_fills) == exact_analysis["fills_count"]
-    assert result["fills_per_day"] == pytest.approx(
-        exact_analysis["fills_per_day"], rel=1.0e-5
-    )
-    assert np.isfinite(result["entry_interval_hours_max"])
-    assert np.isfinite(result["strategy_eq_recovery_days_p99"])
+    expected_fills = 4 if topology == "fused" else 2
+    assert len(exact_fills) == expected_fills
+    assert exact_analysis["metric_metadata"]["fill_count"] == expected_fills
+    assert result["metric_metadata"]["fill_count"] == expected_fills
     exact_order_types = {row[13] for row in exact_fills}
-    expected_panic_types = {f"close_panic_{side}" for side in enabled_sides}
-    assert expected_panic_types <= exact_order_types
-    assert result["adg_btc"] == pytest.approx(exact_analysis["adg_btc"], rel=2.0e-3)
-    assert result["drawdown_worst_btc"] == pytest.approx(
-        exact_analysis["drawdown_worst_btc"], rel=2.0e-3
-    )
-    assert result["expected_shortfall_1pct_btc"] == pytest.approx(
-        exact_analysis["expected_shortfall_1pct_btc"], rel=2.0e-3
-    )
-    for metric in (
-        "equity_balance_diff_neg_max_btc",
-        "equity_balance_diff_neg_max_usd",
-        "equity_balance_diff_neg_mean_btc",
-        "equity_balance_diff_neg_mean_usd",
-        "paper_loss_mean_ratio_btc",
-        "paper_loss_mean_ratio_usd",
-        "paper_loss_ratio_btc",
-        "paper_loss_ratio_usd",
-    ):
-        assert result[metric] == pytest.approx(
-            exact_analysis[metric], rel=3.0e-3, abs=1.0e-8
-        ), metric
-    assert proxy.btc_risk_enabled is True
-    assert proxy.equity_balance_diff_enabled is True
-    assert result["backtest_completion_ratio"] > 0.99
-
-    if topology == "long":
-        ebd_only_proxy = MpsMulticoinProxy(
-            config=config,
-            hlcvs=hlcvs,
-            mss=market_settings,
-            btc=btc_prices,
-            timestamps=timestamps,
-            exchange="bybit",
-            batch_size=1,
-            needed_metrics={"paper_loss_ratio_btc"},
-        )
-        ebd_only_result = ebd_only_proxy.evaluate([{}])[0]
-        assert ebd_only_proxy.btc_risk_enabled is False
-        assert ebd_only_proxy.equity_balance_diff_enabled is True
-        assert ebd_only_result["paper_loss_ratio_btc"] == pytest.approx(
-            exact_analysis["paper_loss_ratio_btc"],
-            rel=3.0e-3,
-            abs=1.0e-8,
-        )
-
+    assert {f"close_panic_{side}" for side in enabled_sides} <= exact_order_types
+    assert result["backtest_completion_fraction"] > 0.99
+    for metric in ("gross_turnover_ratio_per_day", "loss_profit_ratio",
+                   "drawdown_max_fraction_strategy_equity", "position_held_max_days",
+                   "position_held_time_weighted_mean_hours"):
+        _assert_core_values_close(result, exact_analysis, [metric])
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
@@ -4383,7 +2682,7 @@ def test_mps_multicoin_service_dispatches_forced_delist_tail(strategy_kind, topo
     [
         (12, (0, 0), (6, 7)),
         (12, (0, 9), (6, 11)),
-        (1408, (0, 0), (6, 7)),
+        (1449, (0, 0), (6, 7)),
     ],
     ids=[
         "all-coins-ended-tail",
@@ -4395,8 +2694,8 @@ def test_mps_multicoin_service_matches_exact_declared_all_invalid_time(
     strategy_kind, topology, count, first_valid_indices, last_valid_indices
 ):
     from backtest import run_backtest
-    from config.schema import get_template_config
-    from optimization.gpu.service import MpsMulticoinProxy
+    from config.schema import get_expanded_config_prototype
+    from optimization.gpu.service import SharedAccountReplay
 
     hlcvs = np.full((count, 2, 4), 100.0, dtype=np.float64)
     hlcvs[:, :, 3] = 1.0
@@ -4428,51 +2727,61 @@ def test_mps_multicoin_service_matches_exact_declared_all_invalid_time(
         "requested_start_date": "2023-11-14",
         "warmup_minutes_requested": 1,
     }
-    config = get_template_config()
-    config["live"]["strategy_kind"] = strategy_kind
-    config["live"]["max_warmup_minutes"] = 1
+    config = get_expanded_config_prototype()
+    config['bot']["portfolio"]['strategy_kind'] = strategy_kind
+    config['bot']["portfolio"]['warmup']['max_minutes'] = 1
     enabled_sides = ("long", "short") if topology.startswith("fused-") else (topology,)
-    config["live"]["approved_coins"] = {
+    set_side_universe_sources(config, 'approved_coins', {
         side: ["BTC"] if side in enabled_sides else [] for side in ("long", "short")
-    }
-    config["live"]["hedge_mode"] = topology == "fused-hedge"
+    })
+    config['bot']["portfolio"]['hedge_mode'] = topology == "fused-hedge"
     config["backtest"]["coins"] = {"bybit": ["BTC", "ETH"]}
     config["backtest"]["exchanges"] = ["bybit"]
     config["backtest"]["dynamic_wel_by_tradability"] = False
     for side in ("long", "short"):
         enabled = side in enabled_sides
+        config["bot"][side]["enabled"] = enabled
+        config["bot"][side]["universe"]["minimum_coin_age_days"] = 0.0
         risk = config["bot"][side]["risk"]
-        risk["total_wallet_exposure_limit"] = 0.1 if enabled else 0.0
-        risk["n_positions"] = 2 if enabled else 0
+        risk["total_wallet_exposure_limit_ratio"] = 0.1 if enabled else 0.0
+        risk["max_positions"] = 2 if enabled else 0
         config["bot"][side]["entry_cooldown"]["base_duration_minutes"] = 100.0
-        risk["we_excess_allowance_pct"] = 0.0
-        risk["position_exposure_enforcer_enabled"] = False
-        risk["total_exposure_enforcer_enabled"] = False
-        config["bot"][side]["hsl"]["enabled"] = enabled
-        config["bot"][side]["hsl"]["red_threshold"] = 0.9
-        config["bot"][side]["hsl"]["ema_span_minutes"] = 1.0
-        config["bot"][side]["unstuck"]["enabled"] = False
+        risk["we_excess_allowance_fraction"] = 0.0
+        risk['position_exposure_enforcer']['enabled'] = False
+        risk['total_exposure_enforcer']['enabled'] = False
+        config["bot"][side]["risk"]["hsl"]["enabled"] = enabled
+        config["bot"][side]["risk"]["hsl"]["drawdown_threshold_fraction"] = 0.9
+        config["bot"][side]["risk"]["hsl"]["drawdown_fraction_ema_span_minutes"] = 1.0
+        config["bot"][side]["risk"]["unstuck"]["enabled"] = False
     for side in enabled_sides:
+        # This fixture uses fixed price offsets; unused volatility-dependent
+        # inputs must not require an hourly bootstrap before its short warmup.
+        strategy_policy = config["bot"][side]["strategy"][strategy_kind]
+        sections = (strategy_policy,) if strategy_kind == "ema_anchor" else (strategy_policy["entry"], strategy_policy["close"])
+        for section in sections:
+            for key in section:
+                if key.endswith(("_slope", "_coefficient")):
+                    section[key] = 0.0
         if strategy_kind == "ema_anchor":
             config["bot"][side]["strategy"]["ema_anchor"].update(
                 {
-                    "base_qty_pct": 1.0,
-                    "ema_span_0": 2.0,
-                    "ema_span_1": 3.0,
-                    "offset": 0.1,
-                    "offset_psize_weight": 0.0,
+                    "base_qty_fraction": 1.0,
+                    "ema_span_0_minutes": 2.0,
+                    "ema_span_1_minutes": 3.0,
+                    "offset_base": 0.1,
+                    "inventory_offset_exposure_coefficient": 0.0,
                 }
             )
         else:
             strategy = config["bot"][side]["strategy"]["trailing_martingale"]
-            strategy["entry"]["ema_span_0"] = 2.0
-            strategy["entry"]["ema_span_1"] = 3.0
-            strategy["entry"]["initial_qty_pct"] = 1.0
-            strategy["entry"]["initial_ema_dist"] = 0.1
-            strategy["entry"]["double_down_factor"] = 0.0
-            strategy["close"]["threshold_base_pct"] = 0.5
+            strategy["entry"]["ema_span_0_minutes"] = 2.0
+            strategy["entry"]["ema_span_1_minutes"] = 3.0
+            strategy["entry"]["initial_qty_fraction"] = 1.0
+            strategy["entry"]["initial_ema_distance_fraction"] = 0.1
+            strategy["entry"]["reentry_qty_multiplier"] = 0.0
+            strategy["close"]["threshold_base"] = 0.5
 
-    proxy = MpsMulticoinProxy(
+    proxy = SharedAccountReplay(
         config=config,
         hlcvs=hlcvs,
         mss=market_settings,
@@ -4481,15 +2790,12 @@ def test_mps_multicoin_service_matches_exact_declared_all_invalid_time(
         exchange="bybit",
         batch_size=1,
         needed_metrics={
-            "backtest_completion_ratio",
-            "entry_initial_balance_pct_long",
-            "entry_initial_balance_pct_short",
-            "fills_per_day",
-            "position_held_days_max",
-            "position_held_time_weighted_mean_hours",
+            "backtest_completion_fraction", "gross_turnover_ratio_per_day",
+            "loss_profit_ratio", "drawdown_max_fraction_strategy_equity",
+            "position_held_max_days", "position_held_time_weighted_mean_hours",
         },
     )
-    if count < 1400:
+    if count - 1 - last_valid_indices[0] <= 1440:
         with pytest.raises(ValueError, match="held-position valuation"):
             proxy.evaluate([{}])
         with pytest.raises(ValueError, match="held-position valuation"):
@@ -4512,168 +2818,31 @@ def test_mps_multicoin_service_matches_exact_declared_all_invalid_time(
         timestamps,
     )
 
-    assert len(exact_fills) == exact_analysis["fills_count"]
-    assert result["fills_per_day"] == pytest.approx(
-        exact_analysis["fills_per_day"], rel=1.0e-5
-    )
-    for side in enabled_sides:
-        metric = f"entry_initial_balance_pct_{side}"
-        assert result[metric] == pytest.approx(exact_analysis[metric], rel=1.0e-5)
-    # The synthetic exact helper retains the template's calendar date span,
-    # whereas the proxy receives this prepared span directly. The
-    # proxy must nevertheless cover the all-invalid tail through its endpoint.
-    assert result["backtest_completion_ratio"] > 0.9
+    assert len(exact_fills) == exact_analysis["metric_metadata"]["fill_count"]
+    assert result["metric_metadata"]["fill_count"] == len(exact_fills)
+    for metric in ("gross_turnover_ratio_per_day", "loss_profit_ratio",
+                   "drawdown_max_fraction_strategy_equity"):
+        _assert_core_values_close(result, exact_analysis, [metric])
+    # The all-invalid tail remains inside the observed evaluated interval.
+    assert result["backtest_completion_fraction"] > 0.9
     assert result["position_held_time_weighted_mean_hours"] == pytest.approx(
         exact_analysis["position_held_time_weighted_mean_hours"], rel=1.0e-5
     )
-    assert result["position_held_days_max"] == pytest.approx(
-        exact_analysis["position_held_days_max"], rel=1.0e-5
+    assert result["position_held_max_days"] == pytest.approx(
+        exact_analysis["position_held_max_days"], rel=1.0e-5
     )
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_single_coin_hsl_can_restart_during_invalid_tail(strategy_kind, side):
-    from optimization.gpu.mps_kernel import (
-        MpsEmaAnchorRunner,
-        MpsTrailingMartingaleRunner,
-    )
-
-    count = 15
-    last_valid = 10
-    close = np.full(count, np.nan)
-    close[:8] = 100.0
-    close[8 : last_valid + 1] = 70.0 if side == "long" else 130.0
-    high = np.where(np.isfinite(close), close * 1.02, np.nan)
-    low = np.where(np.isfinite(close), close * 0.98, np.nan)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        last_valid,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    if strategy_kind == "trailing_martingale":
-        row = _tm_single_row(initial_ema_dist=0.0)
-        row[6] = 0.5
-        row[7] = 0.5
-        row[16] = 0.5
-        keys = TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS
-        runner_cls = MpsTrailingMartingaleRunner
-    else:
-        row = _single_coin_param_row(
-            {
-                "base_qty_pct": 0.5,
-                "ema_span_0": 2.0,
-                "ema_span_1": 3.0,
-                "entry_double_down_factor": 1.0,
-                "offset": 0.0,
-                "offset_psize_weight": 0.0,
-                "offset_volatility_1h_weight": 0.0,
-                "offset_volatility_1m_weight": 0.0,
-                "offset_volatility_ema_span_1h": 2.0,
-                "offset_volatility_ema_span_1m": 2.0,
-                "entry_cooldown_minutes": 0.0,
-                "total_wallet_exposure_limit": 1.0,
-                "we_excess_allowance_pct": 0.0,
-                "hsl_scale_budget_with_excess_allowance": 0.0,
-                "twel_entry_gate_enabled": 1.0,
-                "twel_enforcer_threshold": 1.0,
-                "twel_enforcer_enabled": 0.0,
-            },
-            EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS,
-        )
-        keys = EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS
-        runner_cls = MpsEmaAnchorRunner
-    for key, value in {
-        "hsl_enabled": 1.0,
-        "hsl_red_threshold": 0.01,
-        "hsl_ema_span_minutes": 1.0,
-        "hsl_cooldown_minutes_after_red": 2.0,
-        "hsl_restart_policy": 0.0,
-        "hsl_signal_mode": 0.0,
-        "hsl_slot_count": 1.0,
-    }.items():
-        row[keys.index(key)] = value
-
-    runner_kwargs = {}
-    if strategy_kind == "trailing_martingale":
-        runner_kwargs["hsl_enabled"] = True
-    output = runner_cls(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        **runner_kwargs,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    assert output[size_key].item() == 0.0
-    assert output[f"hsl_triggers_{side}"].item() == 1.0
-    assert output[f"hsl_restarts_{side}"].item() == 1.0
-    assert output["last_eq_ts"].item() > last_valid * run.interval_ms
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-def test_mps_single_coin_active_fill_day_bucket_uses_elapsed_time(
-    strategy_kind,
-):
+def _probe_market_execution_ticks(bars, price_steps):
     import passivbot_rust
-
-    cases = np.asarray(
-        [
-            [1_439.0, 0.0, 60_000.0],
-            [1_440.0, 0.0, 60_000.0],
-            [297.0, 10.0, 5.0 * 60_000.0],
-            [298.0, 10.0, 5.0 * 60_000.0],
-            [215.0, 10.0, 7.0 * 60_000.0],
-            [216.0, 10.0, 7.0 * 60_000.0],
-        ],
-        dtype=np.float32,
+    closes = bars.detach().cpu().numpy().reshape(-1, len(price_steps), 4)[:, :, 2].astype(np.float64)
+    ticks = passivbot_rust.prepare_gpu_market_execution_ticks(
+        closes, price_steps, 0.0, [0] * len(price_steps),
+        [len(closes) - 1] * len(price_steps),
     )
-    expected = [0, 1, 0, 1, 0, 1]
-    probe_kernel = r"""
-kernel void passivbot_elapsed_fill_day_bucket_probe(
-    constant float* cases [[buffer(0)]],
-    device int* output [[buffer(1)]],
-    uint b [[thread_position_in_grid]]
-) {
-    int offset = int(b) * 3;
-    output[b] = elapsed_fill_day_bucket(
-        cases[offset], cases[offset + 1], cases[offset + 2]
-    );
-}
-"""
-    source = (
-        passivbot_rust.mps_ema_anchor_source_py()
-        if strategy_kind == "ema_anchor"
-        else passivbot_rust.mps_trailing_martingale_source_py()
-    )
-    library = compile_shader(source + probe_kernel)
-    inputs = torch.tensor(cases, dtype=torch.float32, device=gpu_device()).contiguous()
-    output = torch.zeros(len(cases), dtype=torch.int32, device=gpu_device())
-
-    library.passivbot_elapsed_fill_day_bucket_probe(
-        inputs,
-        output,
-        threads=(len(cases), 1, 1),
-    )
-    synchronize()
-
-    assert output.cpu().tolist() == expected
+    return torch.as_tensor(ticks, dtype=torch.int32, device=bars.device)
 
 
 def _multicoin_exposure_fixture(
@@ -4686,23 +2855,24 @@ def _multicoin_exposure_fixture(
     closes=(100.0, 120.0),
     highs=None,
     lows=None,
-    max_realized_loss_pct=1.0,
+    loss_gate_max_drawdown_fraction=None,
     first_valid_indices=(0, 0),
     last_valid_indices=None,
-    liquidation_threshold=0.05,
+    equity_floor_fraction=0.05,
     collect_coin_fill_counts=False,
     filter_by_min_effective_cost=False,
-    market_order_slippage_pct=0.0,
+    market_order_slippage_fraction=0.0,
     market_orders_allowed=False,
-    market_order_near_touch_threshold=0.001,
+    market_order_near_touch_fraction=0.001,
     hsl_panic_market=False,
-    recovery_distribution_enabled=False,
-    entry_interval_enabled=False,
     dynamic_wel_by_tradability=True,
     requested_start_index=0,
     return_context=False,
     interval_minutes=1,
+    core_metrics=(),
 ):
+    from optimization.gpu.core_metrics import metric_mask
+    core_mask = metric_mask(core_metrics) if core_metrics else 0
     coin_count = 2
     if last_valid_indices is None:
         last_valid_indices = (count - 1,) * coin_count
@@ -4735,7 +2905,7 @@ def _multicoin_exposure_fixture(
             int(timestamps[requested_start_index]),
             int(timestamps[0]),
             interval_ms,
-            liquidation_threshold,
+            equity_floor_fraction,
             first_valid_indices[coin],
             last_valid_indices[coin],
         )
@@ -4747,124 +2917,130 @@ def _multicoin_exposure_fixture(
         runs,
         markets,
         include_hourly_ranges=True,
+        market_order_slippage_fraction=market_order_slippage_fraction,
     )
     if strategy_kind == "ema_anchor":
         values = {
-            "base_qty_pct": 1.0,
-            "ema_span_0": 2.0,
-            "ema_span_1": 3.0,
-            "entry_double_down_factor": 0.0,
-            "offset": 0.0,
-            "offset_psize_weight": 0.0,
-            "offset_volatility_1h_weight": 0.0,
-            "offset_volatility_1m_weight": 0.0,
-            "offset_volatility_ema_span_1h": 2.0,
-            "offset_volatility_ema_span_1m": 2.0,
+            "base_qty_fraction": 1.0,
+            "ema_span_0_minutes": 2.0,
+            "ema_span_1_minutes": 3.0,
+            "entry_qty_exposure_coefficient": 0.0,
+            "offset_base": 0.0,
+            "inventory_offset_exposure_coefficient": 0.0,
+            "offset_log_range_1h_slope": 0.0,
+            "offset_log_range_1m_slope": 0.0,
+            "offset_log_range_ema_span_1h_candles": 2.0,
+            "offset_log_range_ema_span_minutes": 2.0,
             "entry_cooldown_minutes": 0.0,
-            "total_wallet_exposure_limit": 1.0,
-            "forager_volume_ema_span_1m": 2.0,
-            "forager_volatility_ema_span_1m": 2.0,
-            "forager_volume_drop_pct": 0.0,
+            "total_wallet_exposure_limit_ratio": 1.0,
+            "forager_volume_ema_span_minutes": 2.0,
+            "forager_log_range_ema_span_minutes": 2.0,
             "forager_score_weights_volume": 1.0,
             "forager_score_weights_ema_readiness": 0.0,
-            "forager_score_weights_volatility": 0.0,
+            "forager_score_weights_log_range": 0.0,
             "n_positions": 2.0,
-            "we_excess_allowance_pct": 0.0,
+            "we_excess_allowance_fraction": 0.0,
             "hsl_scale_budget_with_excess_allowance": 0.0,
             "twel_entry_gate_enabled": 1.0,
-            "twel_enforcer_threshold": 1.0,
+            "twel_enforcer_threshold_ratio": 1.0,
             "twel_enforcer_enabled": 0.0,
             "twel_enforcer_reduce_portfolio": 0.0,
             **_UNSTUCK_DISABLED_VALUES,
             **_ADAPTIVE_DISABLED_VALUES,
-            "unstuck_ema_span_0": 2.0,
-            "unstuck_ema_span_1": 3.0,
+            "unstuck_ema_span_0_minutes": 2.0,
+            "unstuck_ema_span_1_minutes": 3.0,
             **_HSL_DISABLED_VALUES,
+        "realized_loss_memory_ema_span_minutes": 43200.0,
+        "loss_gate_max_drawdown_fraction": 0.0,
         }
         row = [values[key] for key in EMA_ANCHOR_MULTICOIN_PARAM_KEYS]
         runner = MpsEmaAnchorMulticoinRunner(
             runs[0],
-            data,
+            data, loss_gate_enabled=False,
             pnl_lookback_bars=1440 if interval_minutes == 1 else 0,
+            core_metric_mask=core_mask,
             side=side,
             coin_overrides=coin_overrides,
-            max_realized_loss_pct=max_realized_loss_pct,
+            loss_gate_max_drawdown_fraction=loss_gate_max_drawdown_fraction,
             collect_coin_fill_counts=collect_coin_fill_counts,
-            filter_by_min_effective_cost=filter_by_min_effective_cost,
-            market_order_slippage_pct=market_order_slippage_pct,
+            side_activation={"long": True, "short": True},
+            filter_by_min_effective_cost={"long": filter_by_min_effective_cost, "short": filter_by_min_effective_cost},
+            market_order_slippage_fraction=market_order_slippage_fraction,
             market_orders_allowed=market_orders_allowed,
-            market_order_near_touch_threshold=market_order_near_touch_threshold,
+            market_order_near_touch_fraction=market_order_near_touch_fraction,
             hsl_panic_market=hsl_panic_market,
-            recovery_distribution_enabled=recovery_distribution_enabled,
             dynamic_wel_by_tradability=dynamic_wel_by_tradability,
+            forager_score_hysteresis={"long": 0.0, "short": 0.0},
         )
     else:
         values = {
-            "ema_span_0": 2.0,
-            "ema_span_1": 3.0,
-            "volatility_ema_span_1h": 2.0,
-            "volatility_ema_span_1m": 2.0,
-            "entry_double_down_factor": 0.0,
-            "entry_initial_ema_dist": 0.0,
-            "entry_initial_qty_pct": 1.0,
-            "entry_threshold_base_pct": 10.0,
-            "entry_threshold_we_weight": 0.0,
-            "entry_threshold_volatility_1h_weight": 0.0,
-            "entry_threshold_volatility_1m_weight": 0.0,
-            "entry_retracement_base_pct": 0.0,
-            "entry_retracement_we_weight": 0.0,
-            "entry_retracement_volatility_1h_weight": 0.0,
-            "entry_retracement_volatility_1m_weight": 0.0,
-            "close_qty_pct": 1.0,
-            "close_threshold_base_pct": 10.0,
-            "close_threshold_we_weight": 0.0,
-            "close_threshold_volatility_1h_weight": 0.0,
-            "close_threshold_volatility_1m_weight": 0.0,
-            "close_retracement_base_pct": 0.0,
-            "close_retracement_volatility_1h_weight": 0.0,
-            "close_retracement_volatility_1m_weight": 0.0,
+            "entry_ema_span_0_minutes": 2.0,
+            "entry_ema_span_1_minutes": 3.0,
+            "log_range_ema_span_1h_candles": 2.0,
+            "log_range_ema_span_minutes": 2.0,
+            "entry_reentry_qty_multiplier": 0.0,
+            "entry_initial_ema_distance_fraction": 0.0,
+            "entry_initial_qty_fraction": 1.0,
+            "entry_threshold_base": 10.0,
+            "entry_threshold_exposure_ratio_slope": 0.0,
+            "entry_threshold_log_range_1h_slope": 0.0,
+            "entry_threshold_log_range_1m_slope": 0.0,
+            "entry_retracement_base": 0.0,
+            "entry_retracement_exposure_ratio_slope": 0.0,
+            "entry_retracement_log_range_1h_slope": 0.0,
+            "entry_retracement_log_range_1m_slope": 0.0,
+            "close_qty_fraction": 1.0,
+            "close_threshold_base": 10.0,
+            "close_threshold_exposure_ratio_slope": 0.0,
+            "close_threshold_log_range_1h_slope": 0.0,
+            "close_threshold_log_range_1m_slope": 0.0,
+            "close_retracement_base": 0.0,
+            "close_retracement_log_range_1h_slope": 0.0,
+            "close_retracement_log_range_1m_slope": 0.0,
             "entry_cooldown_minutes": 0.0,
-            "total_wallet_exposure_limit": 1.0,
+            "total_wallet_exposure_limit_ratio": 1.0,
             "gate_initial": 0.0,
             "gate_reentry": 0.0,
-            "forager_volume_ema_span_1m": 2.0,
-            "forager_volatility_ema_span_1m": 2.0,
-            "forager_volume_drop_pct": 0.0,
+            "forager_volume_ema_span_minutes": 2.0,
+            "forager_log_range_ema_span_minutes": 2.0,
             "forager_score_weights_volume": 1.0,
             "forager_score_weights_ema_readiness": 0.0,
-            "forager_score_weights_volatility": 0.0,
+            "forager_score_weights_log_range": 0.0,
             "n_positions": 2.0,
-            "we_excess_allowance_pct": 0.0,
+            "we_excess_allowance_fraction": 0.0,
             "hsl_scale_budget_with_excess_allowance": 0.0,
             "twel_entry_gate_enabled": 1.0,
-            "twel_enforcer_threshold": 1.0,
+            "twel_enforcer_threshold_ratio": 1.0,
             "wel_enforcer_enabled": 0.0,
-            "wel_enforcer_threshold": 1.0,
+            "wel_enforcer_threshold_ratio": 1.0,
             "twel_enforcer_enabled": 0.0,
             "twel_enforcer_reduce_portfolio": 0.0,
             **_UNSTUCK_DISABLED_VALUES,
             **_ADAPTIVE_DISABLED_VALUES,
-            "unstuck_ema_span_0": 2.0,
-            "unstuck_ema_span_1": 3.0,
+            "unstuck_ema_span_0_minutes": 2.0,
+            "unstuck_ema_span_1_minutes": 3.0,
             **_HSL_DISABLED_VALUES,
+        "realized_loss_memory_ema_span_minutes": 43200.0,
+        "loss_gate_max_drawdown_fraction": 0.0,
         }
         row = [values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]
         runner = MpsTrailingMartingaleMulticoinRunner(
             runs[0],
-            data,
+            data, loss_gate_enabled=False,
             pnl_lookback_bars=1440 if interval_minutes == 1 else 0,
+            core_metric_mask=core_mask,
             side=side,
             coin_overrides=coin_overrides,
-            max_realized_loss_pct=max_realized_loss_pct,
+            loss_gate_max_drawdown_fraction=loss_gate_max_drawdown_fraction,
             collect_coin_fill_counts=collect_coin_fill_counts,
-            filter_by_min_effective_cost=filter_by_min_effective_cost,
-            market_order_slippage_pct=market_order_slippage_pct,
+            side_activation={"long": True, "short": True},
+            filter_by_min_effective_cost={"long": filter_by_min_effective_cost, "short": filter_by_min_effective_cost},
+            market_order_slippage_fraction=market_order_slippage_fraction,
             market_orders_allowed=market_orders_allowed,
-            market_order_near_touch_threshold=market_order_near_touch_threshold,
+            market_order_near_touch_fraction=market_order_near_touch_fraction,
             hsl_panic_market=hsl_panic_market,
-            recovery_distribution_enabled=recovery_distribution_enabled,
-            entry_interval_enabled=entry_interval_enabled,
             dynamic_wel_by_tradability=dynamic_wel_by_tradability,
+            forager_score_hysteresis={"long": 0.0, "short": 0.0},
         )
     if return_context:
         return runner, row, runs[0], data
@@ -4875,12 +3051,12 @@ def _multicoin_exposure_fixture(
 @pytest.mark.parametrize("side", ["long", "short"])
 @pytest.mark.parametrize("forced_delist", [False, True])
 @pytest.mark.parametrize("collect_counts", [False, True])
+@pytest.mark.parametrize("signal_mode", [0, 1, 2])
 def test_ema_disabled_hsl_preserves_optional_fill_counts(
-    side, forced_delist, collect_counts
+    side, forced_delist, collect_counts, signal_mode
 ):
-    from optimization.gpu.metrics import _fill_activity_metrics
 
-    count = 1509 if forced_delist else 313
+    count = 1539 if forced_delist else 313
     steps = np.arange(count)
     closes = np.column_stack(
         [
@@ -4899,15 +3075,26 @@ def test_ema_disabled_hsl_preserves_optional_fill_counts(
         return_context=True,
     )
     params = np.asarray([row] * 3, dtype=np.float64)
-    params[:, EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("hsl_signal_mode")] = [0, 1, 2]
+    params[:, EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("hsl_signal_mode")] = signal_mode
 
     output = runner.run(params)
     synchronize()
-    compact = {key: value.cpu() for key, value in output.items()}
+    compact = {key: value.cpu().clone() for key, value in output.items()}
+    assert runner.dispatch_hsl_disabled is (signal_mode != 2)
+    runner.hsl_disabled_specialization = False
+    baseline = runner.run(params)
+    assert runner.dispatch_hsl_disabled is False
+    assert compact.keys() == baseline.keys()
+    for key, expected in compact.items():
+        torch.testing.assert_close(
+            baseline[key].cpu(), expected, rtol=0, atol=0, equal_nan=True,
+            msg=lambda message: f"{key}: {message}",
+        )
     assert torch.all(compact["fill_count_entry"] > 0)
     assert torch.all(compact["fill_count"] > compact["fill_count_entry"])
+    assert torch.all(compact["hsl_panic_close_loss_sum"] == 0.0)
     if forced_delist:
-        assert torch.all(compact["hsl_panic_close_loss_sum"] > 0)
+        assert torch.all(compact["open_positions"] == 0.0)
     assert ("coin_fill_counts" in compact) is collect_counts
     if collect_counts:
         torch.testing.assert_close(
@@ -4916,11 +3103,36 @@ def test_ema_disabled_hsl_preserves_optional_fill_counts(
             rtol=0,
             atol=0,
         )
-        requested = {"fills_top_symbol_share", "fills_active_symbols_count"}
-        metrics = _fill_activity_metrics(compact, run, requested)
-        assert torch.all(metrics["fills_active_symbols_count"] == 2)
-        assert torch.all(metrics["fills_top_symbol_share"] >= 0.5)
-        assert torch.all(metrics["fills_top_symbol_share"] <= 1.0)
+
+
+@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_ema_disabled_hsl_mixed_batch_preserves_each_candidate(side):
+    count = 1539
+    steps = np.arange(count)
+    closes = np.column_stack(
+        [base * (1.0 + 0.09 * np.sin(steps / 17.0 + coin))
+         for coin, base in enumerate((100.0, 120.0))]
+    )
+    runner, row = _multicoin_exposure_fixture(
+        "ema_anchor", side, count=count, closes=closes,
+        last_valid_indices=(89, 97), collect_coin_fill_counts=True,
+        markets=[ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.001, 0.02)] * 2,
+    )
+    params = np.asarray([row] * 3, dtype=np.float64)
+    params[:, EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("hsl_signal_mode")] = [0, 1, 2]
+    mixed = {key: value.cpu().clone() for key, value in runner.run(params).items()}
+    assert runner.dispatch_hsl_disabled is False
+    assert torch.all(mixed["hsl_panic_close_loss_sum"] == 0.0)
+    for index, mode in enumerate((0, 1, 2)):
+        individual = runner.run(params[index:index + 1])
+        assert runner.dispatch_hsl_disabled is (mode != 2)
+        for key, expected in mixed.items():
+            torch.testing.assert_close(
+                individual[key].cpu(), expected[index:index + 1],
+                rtol=0, atol=0, equal_nan=True,
+                msg=lambda message: f"{key}: {message}",
+            )
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -4952,29 +3164,24 @@ def test_tm_multicoin_temporal_replay_preserves_every_output(
         for key, value in (
             ("unstuck_enabled", 1.0),
             ("unstuck_ema_gating_enabled", 1.0),
-            ("unstuck_ema_span_0", 7.25),
-            ("unstuck_ema_span_1", 133.5),
+            ("unstuck_ema_span_0_minutes", 7.25),
+            ("unstuck_ema_span_1_minutes", 133.5),
             ("hsl_enabled", 1.0),
             ("hsl_signal_mode", 2.0),
-            ("hsl_red_threshold", 0.02),
-            ("hsl_ema_span_minutes", 1.0),
-            ("hsl_cooldown_minutes_after_red", 3.0),
+            ("hsl_drawdown_threshold_fraction", 0.02),
+            ("hsl_drawdown_fraction_ema_span_minutes", 1.0),
+            ("hsl_cooldown_ms_lo", 3.0),
         ):
             row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
     kwargs = dict(
         side=side,
         collect_coin_fill_counts=True,
-        recovery_distribution_enabled=features,
-        entry_interval_enabled=features,
-        hsl_ema_tail_enabled=features,
-        hsl_raw_drawdown_enabled=features,
-        hsl_raw_tail_enabled=features,
-        btc_risk_enabled=features,
-        equity_balance_diff_enabled=features,
-        btc_prices=30_000.0 + steps if features else None,
     )
     generic = MpsTrailingMartingaleMulticoinRunner(
-        run, data, pnl_lookback_bars=1440, **kwargs
+        run, data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None, pnl_lookback_bars=1440, **kwargs,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     )
     # Include empty and early-finished candidates alongside a full replay. The
     # boundary crosses activation, hours, UTC days, and HSL episodes.
@@ -4987,10 +3194,13 @@ def test_tm_multicoin_temporal_replay_preserves_every_output(
     }
     chunked = MpsTrailingMartingaleMulticoinRunner(
         run,
-        data,
+        data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
         pnl_lookback_bars=1440,
         max_dispatch_candidate_bars=batch_size * 2 * 47,
         **kwargs,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     )
     for _ in range(2):
         actual = chunked.run(params, profile=True, end_steps=ends)
@@ -5027,11 +3237,14 @@ def test_tm_multicoin_temporal_replay_interrupt_does_not_leak_partial_state():
 
     chunked = MpsTrailingMartingaleMulticoinRunner(
         run,
-        data,
+        data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
         pnl_lookback_bars=1440,
         side="long",
         max_dispatch_candidate_bars=2 * 7,
         interrupt_check=interrupt,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     )
     with pytest.raises(InterruptedError, match="test interruption"):
         chunked.run(matrix)
@@ -5056,10 +3269,13 @@ def test_tm_multicoin_temporal_replay_preserves_unavailable_valuation():
     )
     chunked = MpsTrailingMartingaleMulticoinRunner(
         run,
-        data,
+        data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
         pnl_lookback_bars=1440,
         side="long",
         max_dispatch_candidate_bars=2 * 7,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     )
     for runner in (generic, chunked):
         with pytest.raises(ValueError, match="unavailable held-position valuation"):
@@ -5076,7 +3292,7 @@ def test_tm_multicoin_temporal_replay_preserves_unavailable_valuation():
         (-4, ValueError, "HSL controller inputs"),
     ],
 )
-def test_tm_multicoin_temporal_continuation_preserves_fatal_marker(
+def test_tm_multicoin_temporal_replay_stops_on_fatal_marker(
     side, marker, error, message
 ):
     from optimization.gpu.mps_kernel import MpsTrailingMartingaleMulticoinRunner
@@ -5091,21 +3307,27 @@ def test_tm_multicoin_temporal_continuation_preserves_fatal_marker(
         calls += 1
         if calls == 2:
             # A completed early dispatch reported fatal input/history failure.
-            # Later real GPU dispatches must not restore state or overwrite it.
+            # The next compact status check must stop replay immediately.
             runner._buffers[1][1][0, 9] = marker
 
     runner = MpsTrailingMartingaleMulticoinRunner(
         run,
-        data,
+        data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
         side=side,
         pnl_lookback_bars=1440,
         max_dispatch_candidate_bars=2 * 7,
         interrupt_check=inject_failure,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     )
     matrix = np.asarray([row], dtype=np.float64)
     with pytest.raises(error, match=message):
         runner.run(matrix)
-    assert calls > 2 and runner._buffers[1][1][0, 9].item() == marker
+    # Fatal statuses are checked after every completed chunk. Waiting for a
+    # third interrupt callback would require continuing work after that failure.
+    assert calls == 2
+    assert runner._buffers[1][1][0, 9].item() == marker
     runner.interrupt_check = lambda: None
     assert runner.run(matrix)["alive"].item()  # A new replay resets fatal state.
 
@@ -5113,7 +3335,7 @@ def test_tm_multicoin_temporal_continuation_preserves_fatal_marker(
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_equity_recovery_includes_unrecovered_final_tail(strategy_kind, side):
+def test_mps_core_peak_recovery_includes_unrecovered_final_tail(strategy_kind, side):
     count = 32
     final_multiplier = 0.7 if side == "long" else 1.3
     closes = np.column_stack(
@@ -5129,16 +3351,17 @@ def test_mps_equity_recovery_includes_unrecovered_final_tail(strategy_kind, side
         closes=closes,
         highs=closes if side == "long" else closes * 1.01,
         lows=closes * 0.99 if side == "long" else closes,
+        core_metrics=['peak_recovery_max_days_strategy_equity'],
     )
     output = runner.run(np.asarray([row], dtype=np.float64))
     synchronize()
 
     assert output["fill_count"].item() > 0.0
-    # Every mark after the first is below the account's initial equity peak.
-    # The still-open drawdown must span the complete recorded equity interval.
-    duration = output["last_eq_ts"] - output["first_eq_ts"]
-    assert duration.item() > 0.0
-    assert output["account_recovery_max_ms"].item() == duration.item()
+    rows = _core_metric_rows(runner, output, ["peak_recovery_max_days_strategy_equity"])
+    duration_days = (_clock_ms(output, "last_eq") - _clock_ms(output, "first_eq")).item() / 86_400_000.0
+    # The final economic mark remains below the high. Recovery includes that
+    # unfinished tail under the shared native definition.
+    assert 0.0 < rows[0]["peak_recovery_max_days_strategy_equity"] <= duration_days
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -5173,111 +3396,8 @@ def test_mps_runner_profile_distinguishes_cold_warm_and_disabled(strategy_kind):
     assert second_runner.last_profile == {}
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("topology", ["long", "short", "fused"])
-def test_mps_tm_multicoin_entry_intervals_remain_coin_and_side_local(topology):
-    count = 45
-    closes = np.full((count, 2), 100.0)
-    highs = closes.copy()
-    lows = closes.copy()
-    entry_steps_by_coin = ((5, 15, 35), (7, 27))
-    close_steps_by_coin = ((6, 16, 36), (8, 28))
-    for coin in range(2):
-        entries = list(entry_steps_by_coin[coin])
-        closes_for_coin = list(close_steps_by_coin[coin])
-        if topology in {"long", "fused"}:
-            lows[entries, coin] = 98.0
-            highs[closes_for_coin, coin] = 102.0
-        else:
-            highs[entries, coin] = 102.0
-            lows[closes_for_coin, coin] = 98.0
-
-    runner, row, run, data = _multicoin_exposure_fixture(
-        "trailing_martingale",
-        "short" if topology == "short" else "long",
-        count=count,
-        closes=closes,
-        highs=highs,
-        lows=lows,
-        entry_interval_enabled=True,
-        return_context=True,
-    )
-    values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, row))
-    values.update(
-        {
-            "entry_initial_ema_dist": 0.01,
-            "entry_initial_qty_pct": 0.1,
-            "entry_retracement_base_pct": 0.0,
-            "close_threshold_base_pct": 0.01,
-            "close_retracement_base_pct": 0.0,
-            "gate_initial": 1.0,
-            "n_positions": 2.0,
-        }
-    )
-    row = [values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]
-    candidates = np.asarray([row], dtype=np.float64)
-    if topology == "fused":
-        runner = MpsTrailingMartingaleMulticoinFusedRunner(
-            run,
-            data,
-            pnl_lookback_bars=1440,
-            entry_interval_enabled=True,
-        )
-        candidates = np.asarray([row + row], dtype=np.float64)
-
-    output = runner.run(candidates)
-    synchronize()
-    output = {key: value.cpu() for key, value in output.items()}
-    metrics = _entry_interval_metrics(output, run, "trailing_martingale")
-
-    expected_count = 6.0 if topology == "fused" else 3.0
-    assert output["entry_interval_count"].item() == expected_count
-    assert output["entry_interval_hist"].sum().item() == expected_count
-    assert metrics["entry_interval_hours_mean"].item() == pytest.approx(
-        50.0 / 3.0 / 60.0
-    )
-    assert metrics["entry_interval_hours_max"].item() == pytest.approx(1.0 / 3.0)
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("topology", ["single_side", "fused"])
-def test_mps_multicoin_retains_synchronized_btc_risk_surface(strategy_kind, topology):
-    _, row, run, data = _multicoin_exposure_fixture(
-        strategy_kind, "long", count=5, return_context=True
-    )
-    btc_prices = np.array([100.0, 100.0, 50.0, 200.0, 100.0])
-    if strategy_kind == "ema_anchor":
-        row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("base_qty_pct")] = 0.0
-        runner_cls = (
-            MpsEmaAnchorMulticoinFusedRunner
-            if topology == "fused"
-            else MpsEmaAnchorMulticoinRunner
-        )
-    else:
-        row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_initial_qty_pct")] = (
-            0.0
-        )
-        runner_cls = (
-            MpsTrailingMartingaleMulticoinFusedRunner
-            if topology == "fused"
-            else MpsTrailingMartingaleMulticoinRunner
-        )
-    if topology == "fused":
-        runner = runner_cls(run, data, pnl_lookback_bars=1440, btc_prices=btc_prices)
-        candidates = np.asarray([row + row], dtype=np.float64)
-    else:
-        runner = runner_cls(
-            run, data, pnl_lookback_bars=1440, side="long", btc_prices=btc_prices
-        )
-        candidates = np.asarray([row], dtype=np.float64)
-
-    output = runner.run(candidates)
-    synchronize()
-
-    assert output["btc_day_end_eq"][0, 0].item() == pytest.approx(5.0)
-    assert output["btc_day_min_eq"][0, 0].item() == pytest.approx(5.0)
-    assert output["btc_day_max_dd"][0, 0].item() == pytest.approx(0.75)
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -5317,6 +3437,9 @@ def test_mps_multicoin_forced_normal_reserves_active_slots(strategy_kind, topolo
             pnl_lookback_bars=1440,
             collect_coin_fill_counts=True,
             hedge_mode=True,
+            side_activation={"long": True, "short": True},
+            filter_by_min_effective_cost={"long": False, "short": False},
+            forager_score_hysteresis={"long": 0.0, "short": 0.0},
         )
         forced_runner = fused_runner_cls(
             run,
@@ -5326,6 +3449,9 @@ def test_mps_multicoin_forced_normal_reserves_active_slots(strategy_kind, topolo
             short_coin_overrides=forced,
             collect_coin_fill_counts=True,
             hedge_mode=True,
+            side_activation={"long": True, "short": True},
+            filter_by_min_effective_cost={"long": False, "short": False},
+            forager_score_hysteresis={"long": 0.0, "short": 0.0},
         )
         parameters = np.asarray([row + row], dtype=np.float64)
     else:
@@ -5352,8 +3478,8 @@ def test_mps_multicoin_forced_normal_service_matches_exact_active_symbols(
     strategy_kind, topology
 ):
     from backtest import run_backtest
-    from config.schema import get_template_config
-    from optimization.gpu.service import MpsMulticoinProxy
+    from config.schema import get_expanded_config_prototype
+    from optimization.gpu.service import SharedAccountReplay
 
     count = 10
     timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
@@ -5384,56 +3510,65 @@ def test_mps_multicoin_forced_normal_service_matches_exact_active_symbols(
         "requested_start_date": "2023-11-14",
         "warmup_minutes_requested": 1,
     }
-    config = get_template_config()
-    config["live"]["strategy_kind"] = strategy_kind
-    config["live"]["max_warmup_minutes"] = 1
+    config = get_expanded_config_prototype()
+    config['bot']["portfolio"]['strategy_kind'] = strategy_kind
+    config['bot']["portfolio"]['warmup']['max_minutes'] = 1
     enabled_sides = ("long", "short") if topology == "fused" else (topology,)
-    config["live"]["approved_coins"] = {
+    set_side_universe_sources(config, 'approved_coins', {
         side: ["BTC", "ETH"] if side in enabled_sides else []
         for side in ("long", "short")
-    }
-    config["live"]["hedge_mode"] = topology == "fused"
+    })
+    config['bot']["portfolio"]['hedge_mode'] = topology == "fused"
     config["backtest"]["coins"] = {"bybit": ["BTC", "ETH"]}
     config["backtest"]["exchanges"] = ["bybit"]
     config["backtest"]["dynamic_wel_by_tradability"] = True
     for side in ("long", "short"):
         enabled = side in enabled_sides
+        config["bot"][side]["enabled"] = enabled
+        config["bot"][side]["universe"]["minimum_coin_age_days"] = 0.0
         risk = config["bot"][side]["risk"]
-        risk["total_wallet_exposure_limit"] = 0.2 if enabled else 0.0
-        risk["n_positions"] = 1 if enabled else 0
+        risk["total_wallet_exposure_limit_ratio"] = 0.2 if enabled else 0.0
+        risk["max_positions"] = 1 if enabled else 0
         config["bot"][side]["entry_cooldown"]["base_duration_minutes"] = 100.0
-        risk["we_excess_allowance_pct"] = 0.0
-        risk["total_exposure_entry_gate_enabled"] = False
-        risk["position_exposure_enforcer_enabled"] = False
-        risk["total_exposure_enforcer_enabled"] = False
-        config["bot"][side]["hsl"]["enabled"] = False
-        config["bot"][side]["unstuck"]["enabled"] = False
+        risk["we_excess_allowance_fraction"] = 0.0
+        risk['position_exposure_enforcer']['enabled'] = False
+        risk['total_exposure_enforcer']['enabled'] = False
+        config["bot"][side]["risk"]["hsl"]["enabled"] = False
+        config["bot"][side]["risk"]["unstuck"]["enabled"] = False
     for side in enabled_sides:
+        # This fixture uses fixed price offsets; unused volatility-dependent
+        # inputs must not require an hourly bootstrap before its short warmup.
+        strategy_policy = config["bot"][side]["strategy"][strategy_kind]
+        sections = (strategy_policy,) if strategy_kind == "ema_anchor" else (strategy_policy["entry"], strategy_policy["close"])
+        for section in sections:
+            for key in section:
+                if key.endswith(("_slope", "_coefficient")):
+                    section[key] = 0.0
         if strategy_kind == "ema_anchor":
             config["bot"][side]["strategy"]["ema_anchor"].update(
                 {
-                    "base_qty_pct": 1.0,
-                    "ema_span_0": 2.0,
-                    "ema_span_1": 3.0,
-                    "entry_double_down_factor": 0.0,
-                    "offset": 0.1,
-                    "offset_psize_weight": 0.0,
+                    "base_qty_fraction": 0.5,
+                    "ema_span_0_minutes": 2.0,
+                    "ema_span_1_minutes": 3.0,
+                    "entry_qty_exposure_coefficient": 0.0,
+                    "offset_base": 0.1,
+                    "inventory_offset_exposure_coefficient": 0.0,
                 }
             )
         else:
             strategy = config["bot"][side]["strategy"]["trailing_martingale"]
-            strategy["entry"]["ema_span_0"] = 2.0
-            strategy["entry"]["ema_span_1"] = 3.0
-            strategy["entry"]["initial_qty_pct"] = 1.0
-            strategy["entry"]["initial_ema_dist"] = 0.1
-            strategy["entry"]["double_down_factor"] = 0.0
-            strategy["close"]["threshold_base_pct"] = 0.5
+            strategy["entry"]["ema_span_0_minutes"] = 2.0
+            strategy["entry"]["ema_span_1_minutes"] = 3.0
+            strategy["entry"]["initial_qty_fraction"] = 0.5
+            strategy["entry"]["initial_ema_distance_fraction"] = 0.1
+            strategy["entry"]["reentry_qty_multiplier"] = 0.0
+            strategy["close"]["threshold_base"] = 0.5
     config["coin_overrides"] = {
-        coin: {"live": {f"forced_mode_{side}": "normal" for side in enabled_sides}}
+        coin: {"live": {"modes": {side: "normal" for side in enabled_sides}}}
         for coin in ("BTC", "ETH")
     }
 
-    proxy = MpsMulticoinProxy(
+    proxy = SharedAccountReplay(
         config=config,
         hlcvs=hlcvs,
         mss=market_settings,
@@ -5441,12 +3576,12 @@ def test_mps_multicoin_forced_normal_service_matches_exact_active_symbols(
         timestamps=timestamps,
         exchange="bybit",
         batch_size=1,
-        needed_metrics={"fills_active_symbols_count"},
+        needed_metrics={"gross_turnover_ratio_per_day", "position_held_max_days"},
     )
     for side in enabled_sides:
         assert proxy.base_params[side]["entry_cooldown_minutes"] == 100.0
     result = proxy.evaluate([{}])[0]
-    _, _, exact_analysis = run_backtest(
+    exact_fills, _, exact_analysis = run_backtest(
         hlcvs,
         market_settings,
         config,
@@ -5455,12 +3590,11 @@ def test_mps_multicoin_forced_normal_service_matches_exact_active_symbols(
         timestamps,
     )
 
-    assert result["fills_active_symbols_count"] == 2.0
-    assert (
-        result["fills_active_symbols_count"]
-        == exact_analysis["fills_active_symbols_count"]
-    )
-
+    assert {fill[2] for fill in exact_fills} == {"BTC", "ETH"}
+    assert result["metric_metadata"]["fill_count"] == len(exact_fills)
+    assert result["metric_metadata"]["holding_episode_count"] == 2 * len(enabled_sides)
+    assert result["gross_turnover_ratio_per_day"] == pytest.approx(
+        exact_analysis["gross_turnover_ratio_per_day"], rel=3e-3)
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("interval_minutes", [5, 7])
@@ -5479,8 +3613,8 @@ def test_mps_ema_multicoin_aggregated_interval_directional_smoke(
     synchronize()
 
     assert runner.interval_minutes == interval_minutes
-    assert torch.isfinite(output["day_end_eq"]).any().item()
-    assert torch.isfinite(output["last_eq_ts"]).all().item()
+    assert torch.isfinite(output["balance"]).all().item()
+    assert torch.isfinite(_clock_ms(output, "last_eq")).all().item()
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -5493,14 +3627,14 @@ def test_mps_ema_multicoin_aggregated_interval_fused_smoke(interval_minutes):
         interval_minutes=interval_minutes,
         return_context=True,
     )
-    runner = MpsEmaAnchorMulticoinFusedRunner(run, data, pnl_lookback_bars=0)
+    runner = MpsEmaAnchorMulticoinFusedRunner(run, data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None, pnl_lookback_bars=0, side_activation={"long": True, "short": True}, filter_by_min_effective_cost={"long": False, "short": False}, forager_score_hysteresis={"long": 0.0, "short": 0.0})
 
     output = runner.run(np.asarray([row + row], dtype=np.float64))
     synchronize()
 
     assert runner.interval_minutes == interval_minutes
-    assert torch.isfinite(output["day_end_eq"]).any().item()
-    assert torch.isfinite(output["last_eq_ts"]).all().item()
+    assert torch.isfinite(output["balance"]).all().item()
+    assert torch.isfinite(_clock_ms(output, "last_eq")).all().item()
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -5518,8 +3652,8 @@ def test_mps_tm_multicoin_aggregated_interval_directional_smoke(interval_minutes
     synchronize()
 
     assert runner.interval_minutes == interval_minutes
-    assert torch.isfinite(output["day_end_eq"]).any().item()
-    assert torch.isfinite(output["last_eq_ts"]).all().item()
+    assert torch.isfinite(output["balance"]).all().item()
+    assert torch.isfinite(_clock_ms(output, "last_eq")).all().item()
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -5532,25 +3666,27 @@ def test_mps_tm_multicoin_aggregated_interval_fused_smoke(interval_minutes):
         interval_minutes=interval_minutes,
         return_context=True,
     )
-    runner = MpsTrailingMartingaleMulticoinFusedRunner(run, data, pnl_lookback_bars=0)
+    runner = MpsTrailingMartingaleMulticoinFusedRunner(run, data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None, pnl_lookback_bars=0, side_activation={"long": True, "short": True}, filter_by_min_effective_cost={"long": False, "short": False}, forager_score_hysteresis={"long": 0.0, "short": 0.0})
 
     output = runner.run(np.asarray([row + row], dtype=np.float64))
     synchronize()
 
     assert runner.interval_minutes == interval_minutes
-    assert torch.isfinite(output["day_end_eq"]).any().item()
-    assert torch.isfinite(output["last_eq_ts"]).all().item()
+    assert torch.isfinite(output["balance"]).all().item()
+    assert torch.isfinite(_clock_ms(output, "last_eq")).all().item()
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("topology", ["long", "short", "fused"])
 @pytest.mark.parametrize("forced_delist", [False, True])
+@pytest.mark.parametrize("interval_minutes", [1, 5])
 def test_mps_multicoin_staggered_tail_keeps_balance_only_equity_and_hsl(
-    strategy_kind, topology, forced_delist
+    strategy_kind, topology, forced_delist, interval_minutes
 ):
     last_valid = 6
-    count = last_valid + 1401 if forced_delist else 12
+    count = last_valid + 1 + 1440 // interval_minutes + int(forced_delist)
+    pnl_lookback_bars = 1440 if interval_minutes == 1 else 0
     closes = np.full((count, 2), 100.0)
     # Keep a positive packed mark after the explicit validity window so this
     # exercises the index boundary rather than relying on NaNs becoming zero.
@@ -5584,15 +3720,17 @@ def test_mps_multicoin_staggered_tail_keeps_balance_only_equity_and_hsl(
         lows=lows,
         last_valid_indices=(last_valid, count - 1),
         return_context=True,
+        interval_minutes=interval_minutes,
+        core_metrics=("backtest_completion_fraction",) if interval_minutes == 1 else (),
     )
     for key, value in {
-        "hsl_enabled": 1.0,
-        "hsl_red_threshold": 0.9,
-        "hsl_ema_span_minutes": 1.0,
-        "hsl_cooldown_minutes_after_red": 0.0,
-        "hsl_restart_policy": 2.0,
+        "hsl_enabled": float(interval_minutes == 1),
+        "hsl_drawdown_threshold_fraction": 0.9,
+        "hsl_drawdown_fraction_ema_span_minutes": 1.0,
+        'hsl_cooldown_ms_lo': 0.0,
+        'hsl_memory_ema_span_minutes': 43200.0,
         "hsl_signal_mode": 0.0,
-        "hsl_slot_count": 1.0,
+        'hsl_cooldown_ms_hi': 0.0,
     }.items():
         row[keys.index(key)] = value
 
@@ -5600,13 +3738,19 @@ def test_mps_multicoin_staggered_tail_keeps_balance_only_equity_and_hsl(
         runner = fused_runner_cls(
             run,
             data,
-            pnl_lookback_bars=1440,
+            pnl_lookback_bars=pnl_lookback_bars,
             long_coin_overrides=overrides,
             short_coin_overrides=overrides,
+            side_activation={"long": True, "short": True},
+            filter_by_min_effective_cost={"long": False, "short": False},
+            forager_score_hysteresis={"long": 0.0, "short": 0.0},
+            core_metric_mask=(
+                _metric_mask(["backtest_completion_fraction"]) if interval_minutes == 1 else 0
+            ),
         )
         short_row = list(row)
         qty_key = (
-            "base_qty_pct" if strategy_kind == "ema_anchor" else "entry_initial_qty_pct"
+            "base_qty_fraction" if strategy_kind == "ema_anchor" else "entry_initial_qty_fraction"
         )
         short_row[keys.index(qty_key)] *= 0.5
         params = np.asarray([row + short_row], dtype=np.float64)
@@ -5625,14 +3769,15 @@ def test_mps_multicoin_staggered_tail_keeps_balance_only_equity_and_hsl(
     if topology in {"short", "fused"}:
         assert (output["short_psize"].item() == 0.0) is forced_delist
     expected_min_fills = 4.0 if topology == "fused" else 2.0
-    if forced_delist:
-        assert output["fill_count"].item() >= expected_min_fills
-        assert output["hsl_panic_close_loss_sum"].item() > 0.0
-    else:
-        assert output["hsl_panic_close_loss_sum"].item() == 0.0
-    assert output["day_end_eq"][0, 0].item() == pytest.approx(output["balance"].item())
-    assert output["last_eq_ts"].item() > last_valid * run.interval_ms
-    assert output["hsl_tier_samples_total"].item() > last_valid
+    assert output["fill_count"].item() >= expected_min_fills
+    assert output["balance"].item() < run.starting_balance
+    # A forced listing-end close incurs its actual loss/fee without creating HSL loss.
+    assert output["hsl_panic_close_loss_sum"].item() == 0.0
+    if interval_minutes == 1:
+        assert _core_observation(output, "last_equity").item() == pytest.approx(output["balance"].item())
+    assert _clock_ms(output, "last_eq").item() > last_valid * run.interval_ms
+    if interval_minutes == 1:
+        assert output["hsl_tier_samples_total"].item() > last_valid
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -5693,6 +3838,7 @@ def test_mps_multicoin_all_invalid_time_keeps_equity_and_hsl_clock(
         last_valid_indices=last_valid_indices,
         requested_start_index=requested_start_index,
         return_context=True,
+        core_metrics=['backtest_completion_fraction'],
     )
     if strategy_kind == "ema_anchor":
         keys = EMA_ANCHOR_MULTICOIN_PARAM_KEYS
@@ -5702,17 +3848,17 @@ def test_mps_multicoin_all_invalid_time_keeps_equity_and_hsl_clock(
         fused_runner_cls = MpsTrailingMartingaleMulticoinFusedRunner
     for key, value in {
         "hsl_enabled": 1.0,
-        "hsl_red_threshold": 0.9,
-        "hsl_ema_span_minutes": 1.0,
-        "hsl_cooldown_minutes_after_red": 0.0,
-        "hsl_restart_policy": 2.0,
+        "hsl_drawdown_threshold_fraction": 0.9,
+        "hsl_drawdown_fraction_ema_span_minutes": 1.0,
+        'hsl_cooldown_ms_lo': 0.0,
+        'hsl_memory_ema_span_minutes': 43200.0,
         "hsl_signal_mode": 0.0,
-        "hsl_slot_count": 1.0,
+        'hsl_cooldown_ms_hi': 0.0,
     }.items():
         row[keys.index(key)] = value
 
     if topology == "fused":
-        runner = fused_runner_cls(run, data, pnl_lookback_bars=1440)
+        runner = fused_runner_cls(run, data, pnl_lookback_bars=1440, side_activation={"long": True, "short": True}, filter_by_min_effective_cost={"long": False, "short": False}, forager_score_hysteresis={"long": 0.0, "short": 0.0}, core_metric_mask=_metric_mask(["backtest_completion_fraction"]))
         params = np.asarray([row + row], dtype=np.float64)
     else:
         params = np.asarray([row], dtype=np.float64)
@@ -5721,21 +3867,20 @@ def test_mps_multicoin_all_invalid_time_keeps_equity_and_hsl_clock(
 
     assert output["balance"].item() > 0.0
     assert output["fill_count"].item() == 0.0
-    assert output["first_eq_ts"].item() == pytest.approx(
+    assert _clock_ms(output, "first_eq").item() == pytest.approx(
         expected_first_eq_index * run.interval_ms
     )
-    assert output["last_eq_ts"].item() >= invalid_end * run.interval_ms
-    expected_hsl_samples = (
-        output["last_eq_ts"].item() - output["first_eq_ts"].item()
-    ) / run.interval_ms + 1.0
-    assert output["hsl_tier_samples_total"].item() == pytest.approx(
-        expected_hsl_samples
-    )
-    day_samples = output["day_end_eq"][0]
-    assert torch.isfinite(day_samples).any().item()
-    assert day_samples[torch.isfinite(day_samples)][-1].item() == pytest.approx(
-        output["balance"].item()
-    )
+    assert _clock_ms(output, "last_eq").item() >= invalid_end * run.interval_ms
+    # HSL elapsed time covers the declared evaluation, including flat gaps.
+    # Its completed terminal close is one interval after the raw candle index.
+    declared_start = max(max(run.warmup_bars, 1) + 1, requested_start_index)
+    expected_hsl_samples = (count - 1) - declared_start
+    observed = _core_metric_rows(runner, output, ["backtest_completion_fraction"])[0]
+    metadata = observed["metric_metadata"]
+    assert metadata["start_timestamp_ms"] == run.first_ts_ms + declared_start * run.interval_ms
+    assert metadata["actual_end_timestamp_ms"] == run.first_ts_ms + (count - 1) * run.interval_ms
+    assert output["hsl_tier_samples_total"].item() == pytest.approx(expected_hsl_samples)
+    assert _core_observation(output, "last_equity").item() == pytest.approx(output["balance"].item())
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -5776,12 +3921,12 @@ def test_mps_multicoin_fused_hsl_restarts_during_all_coins_ended_tail(
     )
     for key, value in {
         "hsl_enabled": 1.0,
-        "hsl_red_threshold": 0.01,
-        "hsl_ema_span_minutes": 1.0,
-        "hsl_cooldown_minutes_after_red": 2.0,
-        "hsl_restart_policy": 0.0,
+        "hsl_drawdown_threshold_fraction": 0.01,
+        "hsl_drawdown_fraction_ema_span_minutes": 1.0,
+        'hsl_cooldown_ms_lo': 120000.0,
+        'hsl_memory_ema_span_minutes': 43200.0,
         "hsl_signal_mode": 1.0,
-        "hsl_slot_count": 1.0,
+        'hsl_cooldown_ms_hi': 0.0,
     }.items():
         row[keys.index(key)] = value
 
@@ -5789,19 +3934,22 @@ def test_mps_multicoin_fused_hsl_restarts_during_all_coins_ended_tail(
     # retain an unrelated profitable trailing position past its valid range.
     long_row, short_row = list(row), list(row)
     inactive_row = short_row if adverse_side == "long" else long_row
-    inactive_row[keys.index("total_wallet_exposure_limit")] = 0.0
+    inactive_row[keys.index("total_wallet_exposure_limit_ratio")] = 0.0
     output = fused_runner_cls(
         run,
         data,
         pnl_lookback_bars=1440,
         long_coin_overrides=overrides,
         short_coin_overrides=overrides,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     ).run(np.asarray([long_row + short_row], dtype=np.float64))
     synchronize()
 
     assert output[f"hsl_triggers_{adverse_side}"].item() == 1.0
     assert output[f"hsl_restarts_{adverse_side}"].item() == 1.0
-    assert output["last_eq_ts"].item() > last_valid * run.interval_ms
+    assert _clock_ms(output, "last_eq").item() > last_valid * run.interval_ms
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -5809,6 +3957,7 @@ def test_mps_multicoin_fused_hsl_restarts_during_all_coins_ended_tail(
     "strategy_kind, change",
     [
         ("ema_anchor", "candle"),
+        ("ema_anchor", "ranking"),
         ("trailing_martingale", "candle"),
         ("trailing_martingale", "ranking"),
     ],
@@ -5867,22 +4016,22 @@ kernel void passivbot_multicoin_candidate_recovery_probe(
     {init_state}(
         candidate_side, config, coin_settings, coin_overrides, C
     );
-    candidate_side.forager_volume[0] = 200.0f;
-    candidate_side.forager_volume[1] = 100.0f;
+    candidate_side.forager_volume_ema[0] = 200.0f;
+    candidate_side.forager_volume_ema[1] = 100.0f;
     {update_selection}(
         candidate_side, config, bars, coin_settings, coin_overrides,
         1, C, short_side, false, 1, 0.0f, 0ul, false, 0.0f
     );
     output[0] = candidate_side.selected[0] ? 1.0f : 0.0f;
     output[1] = candidate_side.selected[1] ? 1.0f : 0.0f;
-    {"candidate_side.forager_volume[1] = 300.0f;" if change == "ranking" else ""}
+    {"candidate_side.forager_volume_ema[1] = 300.0f;" if change == "ranking" else ""}
     {update_selection}(
         candidate_side, config, bars, coin_settings, coin_overrides,
         2, C, short_side, false, 1, 0.0f, 0ul, false, 0.0f
     );
     output[2] = candidate_side.selected[0] ? 1.0f : 0.0f;
     output[3] = candidate_side.selected[1] ? 1.0f : 0.0f;
-    {"candidate_side.forager_volume[1] = 100.0f;" if change == "ranking" else ""}
+    {"candidate_side.forager_volume_ema[1] = 100.0f;" if change == "ranking" else ""}
     {update_selection}(
         candidate_side, config, bars, coin_settings, coin_overrides,
         3, C, short_side, false, 1, 0.0f, 0ul, false, 0.0f
@@ -5909,18 +4058,20 @@ kernel void passivbot_multicoin_candidate_recovery_probe(
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
+@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("side", ["long", "short"])
 @pytest.mark.parametrize("prior_entry", [False, True])
-def test_mps_tm_hysteresis_requires_prior_entry_order(side, prior_entry):
+def test_mps_multicoin_hysteresis_requires_prior_entry_order(strategy_kind, side, prior_entry):
     import passivbot_rust
 
     runner, row, _, data = _multicoin_exposure_fixture(
-        "trailing_martingale",
+        strategy_kind,
         side,
         count=4,
         return_context=True,
     )
-    keys = TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
+    keys = (EMA_ANCHOR_MULTICOIN_PARAM_KEYS if strategy_kind == "ema_anchor"
+            else TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS)
     row[keys.index("n_positions")] = 1.0
     probe = r"""
 kernel void passivbot_tm_incumbent_probe(
@@ -5938,14 +4089,13 @@ kernel void passivbot_tm_incumbent_probe(
         load_trailing_martingale_multicoin_side_config(params, 0);
     config.w_volume = 0.01f;
     config.w_ready = 0.0f;
-    config.w_volatility = 0.99f;
-    config.volume_drop = 0.0f;
+    config.w_log_range = 0.99f;
     TrailingMartingaleMulticoinSideState state;
     init_trailing_martingale_multicoin_side_state(
         state, config, coin_settings, coin_overrides, 2
     );
-    state.forager_volume[0] = 100.0f;
-    state.forager_volume[1] = 200.0f;
+    state.forager_volume_ema[0] = 100.0f;
+    state.forager_volume_ema[1] = 200.0f;
     // A held coin stays selected regardless of its score.
     state.psize[0] = 1.0f;
     update_tm_multicoin_side_selection(
@@ -5966,9 +4116,15 @@ kernel void passivbot_tm_incumbent_probe(
     output[3] = state.selected[1];
 }
 """
+    if strategy_kind == "ema_anchor":
+        probe = (probe.replace("load_trailing_martingale_", "load_ema_")
+                 .replace("init_trailing_martingale_", "init_ema_")
+                 .replace("TrailingMartingale", "Ema")
+                 .replace("trailing_martingale", "ema_anchor")
+                 .replace("update_tm_", "update_ema_"))
     output = torch.zeros(4, dtype=torch.float32, device=gpu_device())
     library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe
+        getattr(passivbot_rust, f"mps_{strategy_kind}_multicoin_source_py")() + probe
     )
     library.passivbot_tm_incumbent_probe(
         data["bars"],
@@ -6020,13 +4176,13 @@ def test_mps_tm_recursive_entry_twel_gate_does_not_expand_invalid_coin(
     values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, row))
     values.update(
         {
-            "entry_double_down_factor": 1.0,
-            "entry_initial_qty_pct": 0.1,
-            "entry_threshold_base_pct": 0.01,
-            "total_wallet_exposure_limit": 1.0,
+            "entry_reentry_qty_multiplier": 1.0,
+            "entry_initial_qty_fraction": 0.1,
+            "entry_threshold_base": 0.01,
+            "total_wallet_exposure_limit_ratio": 1.0,
             "n_positions": 1.0,
             "twel_entry_gate_enabled": 1.0,
-            "twel_enforcer_threshold": 1.0,
+            "twel_enforcer_threshold_ratio": 1.0,
         }
     )
     params = _tm_probe_tensor(
@@ -6074,10 +4230,10 @@ kernel void passivbot_tm_multicoin_tail_recursive_gate_probe(
     side.entry_gen_pprice[0] = 100.0f;
     side.entry_gen_initial_price[0] = 100.0f;
     side.entry_gen_touch_tick[0] = short_side ? 0 : 100000000;
-    side.entry_recursive_market_mode[0] = true;
+    side.entry_recursive_mode[0] = true;
     apply_tm_multicoin_recursive_entry_twel_gate(
         side, config, bars, fill_ticks, coin_settings, coin_overrides,
-        k, C, short_side, 0.001f
+        k, C, short_side, true, 0.001f
     );
     output[0] = side.entry_qty[0];
     output[1] = float(side.entry_gate_suffix_keep_count[0]);
@@ -6107,8 +4263,9 @@ kernel void passivbot_tm_multicoin_tail_recursive_gate_probe(
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("side", ["long", "short"])
 @pytest.mark.parametrize("mark_case", ["tail", "in_range_zero"])
+@pytest.mark.parametrize("activation", [False, True])
 def test_mps_multicoin_risk_reducers_exclude_tail_but_keep_its_exposure(
-    strategy_kind, side, mark_case
+    strategy_kind, side, mark_case, activation
 ):
     import passivbot_rust
 
@@ -6139,26 +4296,20 @@ kernel void passivbot_ema_multicoin_tail_twel_probe(
     side.pprice[0] = 100.0f;
     side.pprice[1] = 100.0f;
     JointPortfolioAccount account = init_joint_portfolio_account(1000.0f);
-    float selected_diff = INFINITY;
-    int selected_unstuck = select_ema_multicoin_unstuck_coin(
-        side, config, account, bars, touch_ticks, coin_settings,
-        coin_overrides, 1, 2, short_side, 1, selected_diff
-    );
     generate_ema_multicoin_side_orders(
         side, config, account,
-        bars, touch_ticks, coin_settings, coin_overrides,
-        1, 2, short_side, 1, 1, 0,
-        false, 0.001f, -2, 0ul
+        bars, touch_ticks, touch_ticks, coin_settings, coin_overrides,
+        1, 2, short_side, true, 1, 1, 0,
+        false, 0.001f, 0ul
     );
     output[0] = side.twel_close_qty[0];
     output[1] = side.twel_close_qty[1];
     output[2] = side.unstuck_close_qty[0];
     output[3] = side.unstuck_close_qty[1];
-    output[4] = float(selected_unstuck);
+    output[4] = output[2] > 0.0f ? 0.0f : (output[3] > 0.0f ? 1.0f : -1.0f);
     output[5] = accumulate_ema_multicoin_side_unrealized_pnl(
         side, bars, coin_settings, 1, 2, short_side, 0.0f
     );
-    side.selection_initialized = false;
     side.psize[1] = 0.0f;
     side.selected[0] = false;
     side.selected[1] = false;
@@ -6203,24 +4354,18 @@ kernel void passivbot_tm_multicoin_tail_twel_probe(
     side.pprice[0] = 100.0f;
     side.pprice[1] = 100.0f;
     JointPortfolioAccount account = init_joint_portfolio_account(1000.0f);
-    float selected_diff = INFINITY;
-    int selected_unstuck = select_tm_multicoin_unstuck_coin(
-        side, config, account, bars, touch_ticks, coin_settings,
-        coin_overrides, 1, 2, short_side, 1, selected_diff
-    );
     generate_tm_multicoin_side_orders(
         side, config, account,
         bars, touch_ticks, touch_nearest_ticks,
         touch_min_qty_bits, touch_min_qty_relation,
         coin_settings, coin_overrides,
-        1, 2, short_side, 1, 1, 0, false, 1.0f,
-        false, 0.001f, 0.0f, -2, 0ul
+        1, 2, short_side, true, 1, 1, 0, true, false, 0.001f, 0ul
     );
     output[0] = side.twel_close_qty[0];
     output[1] = side.twel_close_qty[1];
-    output[2] = side.unstuck_close_qty[0];
-    output[3] = side.unstuck_close_qty[1];
-    output[4] = float(selected_unstuck);
+    output[2] = side.close_admission[0].valid ? side.close_admission[0].reducers[2].qty : 0.0f;
+    output[3] = side.close_admission[1].valid ? side.close_admission[1].reducers[2].qty : 0.0f;
+    output[4] = output[2] > 0.0f ? 0.0f : (output[3] > 0.0f ? 1.0f : -1.0f);
     output[5] = accumulate_tm_multicoin_side_unrealized_pnl(
         side, bars, coin_settings, 1, 2, short_side, 0.0f
     );
@@ -6239,6 +4384,8 @@ kernel void passivbot_tm_multicoin_tail_twel_probe(
         kernel_name = "passivbot_tm_multicoin_tail_twel_probe"
         keys = TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
 
+    probe_kernel = probe_kernel.replace("short_side, true, 1, 1, 0",
+        "short_side, " + ("true" if activation else "false") + ", 1, 1, 0")
     closes = np.full((3, 2), 100.0)
     last_valid_indices = (0, 2)
     if mark_case == "in_range_zero":
@@ -6258,16 +4405,15 @@ kernel void passivbot_tm_multicoin_tail_twel_probe(
     values.update(
         {
             "n_positions": 2.0,
-            "total_wallet_exposure_limit": 1.0,
+            "total_wallet_exposure_limit_ratio": 1.0,
             "twel_entry_gate_enabled": 0.0,
-            "twel_enforcer_threshold": 0.5,
+            "twel_enforcer_threshold_ratio": 0.5,
             "twel_enforcer_enabled": 1.0,
             "twel_enforcer_reduce_portfolio": 1.0,
             "unstuck_enabled": 1.0,
             "unstuck_ema_gating_enabled": 0.0,
-            "unstuck_close_pct": 0.1,
-            "unstuck_loss_allowance_pct": 1.0,
-            "unstuck_threshold": 0.1,
+            "unstuck_loss_allowance_fraction": 1.0,
+            "unstuck_exposure_trigger_ratio": 0.1,
         }
     )
     params = _tm_probe_tensor(
@@ -6323,7 +4469,7 @@ kernel void passivbot_tm_multicoin_tail_twel_probe(
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_multicoin_min_cost_rejection_blocks_concurrent_flat_coins(
+def test_mps_multicoin_min_cost_admits_funded_concurrent_flat_coins(
     strategy_kind, side
 ):
     markets = [
@@ -6354,18 +4500,17 @@ def test_mps_multicoin_min_cost_rejection_blocks_concurrent_flat_coins(
     assert unfiltered_output["coin_fill_counts"].cpu().tolist()[0][1] > 0.0
     assert filtered.settings.cpu()[-1].item() == 1.0
     filtered_counts = filtered_output["coin_fill_counts"].cpu().tolist()[0]
-    assert filtered_counts[0] == 0.0
-    assert filtered_counts[1] == 0.0
+    assert filtered_counts == unfiltered_output["coin_fill_counts"].cpu().tolist()[0]
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_multicoin_min_cost_rejection_never_reuses_flat_cash_floor(
+def test_mps_multicoin_min_cost_rejected_coin_does_not_block_later_funded_coin(
     strategy_kind, side
 ):
     markets = [
-        ProxyMarket(0.001, 0.01, 0.001, min_cost, 1.0, 0.0) for min_cost in (60.0, 5.0)
+        ProxyMarket(0.001, 0.01, 0.001, min_cost, 1.0, 0.0) for min_cost in (1500.0, 5.0)
     ]
     filtered, row = _multicoin_exposure_fixture(
         strategy_kind,
@@ -6380,16 +4525,15 @@ def test_mps_multicoin_min_cost_rejection_never_reuses_flat_cash_floor(
     output = filtered.run(np.asarray([row], dtype=np.float64))
     synchronize()
 
-    # Coin zero is screened while the proxy is flat. Exact Rust may admit that
-    # false negative using its higher current cash balance, so Metal must not
-    # reuse the liquidation floor when coin one becomes tradable later.
-    assert output["coin_fill_counts"].cpu().tolist()[0] == [0.0, 0.0]
+    counts = output["coin_fill_counts"].cpu().tolist()[0]
+    assert counts[0] == 0.0
+    assert counts[1] > 0.0
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_multicoin_min_cost_floor_expires_after_first_selection(
+def test_mps_multicoin_min_cost_keeps_funded_slots_eligible_after_selection(
     strategy_kind, side
 ):
     count = 10
@@ -6431,13 +4575,15 @@ def test_mps_multicoin_min_cost_floor_expires_after_first_selection(
     synchronize()
 
     assert unfiltered_output["coin_fill_counts"].cpu().tolist()[0][1] > 0.0
-    assert filtered_output["coin_fill_counts"].cpu().tolist()[0] == [0.0, 0.0]
+    assert filtered_output["coin_fill_counts"].cpu().tolist()[0] == (
+        unfiltered_output["coin_fill_counts"].cpu().tolist()[0]
+    )
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("hedge_mode", [False, True])
-def test_mps_fused_min_cost_rejection_never_reuses_flat_cash_floor(
+def test_mps_fused_min_cost_admits_funded_coins_with_both_account_modes(
     strategy_kind, hedge_mode
 ):
     markets = [
@@ -6461,13 +4607,15 @@ def test_mps_fused_min_cost_rejection_never_reuses_flat_cash_floor(
         data,
         pnl_lookback_bars=1440,
         hedge_mode=hedge_mode,
-        filter_by_min_effective_cost=True,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": True, "short": True},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     )
 
     output = runner.run(np.asarray([row + row], dtype=np.float64))
     synchronize()
 
-    assert output["fill_count"].item() == 0.0
+    assert output["fill_count"].item() > 0.0
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -6487,23 +4635,23 @@ def test_mps_multicoin_min_effective_cost_uses_per_coin_overrides(
         overrides[0, qty_column] = 0.1
         passing_overrides = overrides.copy()
         passing_overrides[0, qty_column] = 1.0
-        min_cost = 5.0
+        min_cost = 60.0
     else:
         wel_column = (
             11
             if strategy_kind == "ema_anchor"
-            else TRAILING_MARTINGALE_COIN_OVERRIDE_WALLET_EXPOSURE_COLUMN
+            else TRAILING_MARTINGALE_COIN_OVERRIDE_WALLET_EXPOSURE_LIMIT_RATIO_COLUMN
         )
         allowance_column = (
             12
             if strategy_kind == "ema_anchor"
-            else TRAILING_MARTINGALE_COIN_OVERRIDE_ALLOWANCE_PCT_COLUMN
+            else TRAILING_MARTINGALE_COIN_OVERRIDE_ALLOWANCE_FRACTION_COLUMN
         )
         overrides[:, wel_column] = 0.1
         overrides[1, allowance_column] = 1.0
         passing_overrides = overrides.copy()
         passing_overrides[0, allowance_column] = 1.0
-        min_cost = 7.0
+        min_cost = 150.0
     markets = [ProxyMarket(0.001, 0.01, 0.001, min_cost, 1.0, 0.0) for _ in range(2)]
     runner, row = _multicoin_exposure_fixture(
         strategy_kind,
@@ -6530,13 +4678,14 @@ def test_mps_multicoin_min_effective_cost_uses_per_coin_overrides(
 
     counts = output["coin_fill_counts"].cpu().tolist()[0]
     passing_counts = passing_output["coin_fill_counts"].cpu().tolist()[0]
-    assert counts == [0.0, 0.0]
+    assert counts[0] == 0.0
+    assert counts[1] > 0.0
     assert passing_counts[0] > 0.0
     assert passing_counts[1] > 0.0
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_tm_multicoin_min_cost_blocks_new_flat_slot_while_portfolio_is_open():
+def test_mps_tm_multicoin_min_cost_admits_funded_slot_while_portfolio_is_open():
     strategy_kind = "trailing_martingale"
     highs = np.tile(np.asarray([100.0, 120.0]), (10, 1))
     lows = highs * 0.99
@@ -6563,7 +4712,7 @@ def test_mps_tm_multicoin_min_cost_blocks_new_flat_slot_while_portfolio_is_open(
         filter_by_min_effective_cost=True,
     )
 
-    row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_initial_qty_pct")] = 0.5
+    row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_initial_qty_fraction")] = 0.5
     parameters = np.asarray([row], dtype=np.float64)
     unfiltered_output = unfiltered.run(parameters)
     filtered_output = filtered.run(parameters)
@@ -6574,7 +4723,7 @@ def test_mps_tm_multicoin_min_cost_blocks_new_flat_slot_while_portfolio_is_open(
     assert unfiltered_counts[0] > 0.0
     assert unfiltered_counts[1] > 0.0
     assert filtered_counts[0] > 0.0
-    assert filtered_counts[1] == 0.0
+    assert filtered_counts[1] > 0.0
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -6594,11 +4743,11 @@ def test_mps_fused_one_way_min_cost_rejection_blocks_side_arbitration(strategy_k
         else TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
     )
     qty_key = (
-        "base_qty_pct" if strategy_kind == "ema_anchor" else "entry_initial_qty_pct"
+        "base_qty_fraction" if strategy_kind == "ema_anchor" else "entry_initial_qty_fraction"
     )
     long_row = list(row)
     short_row = list(row)
-    long_row[keys.index(qty_key)] = 0.01
+    long_row[keys.index(qty_key)] = 0.001
     short_row[keys.index(qty_key)] = 1.0
     runner_cls = (
         MpsEmaAnchorMulticoinFusedRunner
@@ -6610,20 +4759,22 @@ def test_mps_fused_one_way_min_cost_rejection_blocks_side_arbitration(strategy_k
         data,
         pnl_lookback_bars=1440,
         hedge_mode=False,
-        filter_by_min_effective_cost=True,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": True, "short": True},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     )
 
     output = runner.run(np.asarray([long_row + short_row], dtype=np.float64))
     synchronize()
 
     assert output["fill_count_long"].item() == 0.0
-    assert output["fill_count"].item() == 0.0
+    assert output["fill_count"].item() > 0.0
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("signal_mode", ["unified", "pside"])
+@pytest.mark.parametrize("signal_mode", ["portfolio", "pside"])
 def test_mps_one_sided_multicoin_hsl_panics_the_portfolio(
     strategy_kind, side, signal_mode
 ):
@@ -6637,6 +4788,7 @@ def test_mps_one_sided_multicoin_hsl_panics_the_portfolio(
         count=count,
         closes=closes,
         collect_coin_fill_counts=True,
+        core_metrics=['hsl_panic_episode_loss_max_fraction', 'hsl_panic_episode_loss_mean_fraction', 'hsl_triggers_per_year'],
     )
     keys = (
         EMA_ANCHOR_MULTICOIN_PARAM_KEYS
@@ -6645,12 +4797,12 @@ def test_mps_one_sided_multicoin_hsl_panics_the_portfolio(
     )
     for key, value in {
         "hsl_enabled": 1.0,
-        "hsl_red_threshold": 0.05,
-        "hsl_ema_span_minutes": 1.0,
-        "hsl_cooldown_minutes_after_red": 0.0,
-        "hsl_restart_policy": 2.0,
-        "hsl_signal_mode": 0.0 if signal_mode == "unified" else 1.0,
-        "hsl_slot_count": 1.0,
+        "hsl_drawdown_threshold_fraction": 0.05,
+        "hsl_drawdown_fraction_ema_span_minutes": 1.0,
+        'hsl_cooldown_ms_lo': 6_000_000.0,
+        'hsl_memory_ema_span_minutes': 43200.0,
+        "hsl_signal_mode": 0.0 if signal_mode == "portfolio" else 1.0,
+        'hsl_cooldown_ms_hi': 0.0,
     }.items():
         row[keys.index(key)] = value
 
@@ -6663,111 +4815,17 @@ def test_mps_one_sided_multicoin_hsl_panics_the_portfolio(
     assert not output[f"hsl_{other_side}_enabled"].item()
     assert output[f"hsl_triggers_{side}"].item() == 1.0
     assert output[f"hsl_triggers_{other_side}"].item() == 0.0
-    assert output["hsl_trigger_drawdown_count"].item() == 1.0
-    assert output["hsl_panic_loss_drawdown_count"].item() == 1.0
     assert output["hsl_panic_close_loss_sum"].item() > 0.0
     assert (output["coin_fill_counts"][0] >= 2.0).all().item()
     assert output["open_positions"].item() == 0.0
 
+    metric_row = _core_metric_rows(runner, output,
+        ["hsl_panic_episode_loss_max_fraction", "hsl_panic_episode_loss_mean_fraction", "hsl_triggers_per_year"])[0]
+    assert metric_row["metric_metadata"]["hsl_execution_episode_count"] == 1
+    assert metric_row["hsl_panic_episode_loss_max_fraction"] > 0.0
+    assert metric_row["hsl_panic_episode_loss_mean_fraction"] == metric_row["hsl_panic_episode_loss_max_fraction"]
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-def test_mps_dual_multicoin_pside_hsl_runs_both_directional_controllers(
-    strategy_kind,
-):
-    count = 128
-    closes = np.tile(np.asarray([100.0, 120.0]), (count, 1))
-    closes[20:60] *= 1.3
-    closes[60:] *= 0.65
-    outputs = {}
-    runners = {}
-    rows = {}
-    for side in ("long", "short"):
-        runner, row = _multicoin_exposure_fixture(
-            strategy_kind,
-            side,
-            count=count,
-            closes=closes,
-            collect_coin_fill_counts=True,
-        )
-        keys = (
-            EMA_ANCHOR_MULTICOIN_PARAM_KEYS
-            if strategy_kind == "ema_anchor"
-            else TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
-        )
-        for key, value in {
-            "hsl_enabled": 1.0,
-            "hsl_red_threshold": 0.05,
-            "hsl_ema_span_minutes": 1.0,
-            "hsl_cooldown_minutes_after_red": 0.0,
-            "hsl_restart_policy": 2.0,
-            "hsl_signal_mode": 1.0,
-            "hsl_slot_count": 1.0,
-        }.items():
-            row[keys.index(key)] = value
-        runners[side] = runner
-        rows[side] = row
-        outputs[side] = runner.run(np.asarray([row], dtype=np.float64))
-    synchronize()
 
-    for side in ("long", "short"):
-        other_side = "short" if side == "long" else "long"
-        output = outputs[side]
-        assert output[f"hsl_{side}_enabled"].item()
-        assert not output[f"hsl_{other_side}_enabled"].item()
-        assert output[f"hsl_triggers_{side}"].item() == 1.0
-        assert output[f"hsl_triggers_{other_side}"].item() == 0.0
-        assert output["hsl_trigger_drawdown_count"].item() == 1.0
-        assert output["hsl_panic_loss_drawdown_count"].item() == 1.0
-        assert output[f"hsl_strategy_eq_recovery_max_ms_{side}"].item() > 0.0
-        assert output[f"hsl_strategy_eq_recovery_max_ms_{other_side}"].item() == 0.0
-        assert output["open_positions"].item() == 0.0
-
-    from optimization.gpu.metrics import (
-        _hard_stop_lifecycle_metrics,
-        _hard_stop_panic_loss_metrics,
-    )
-    from optimization.gpu.service import (
-        CORE_OUTPUT_KEYS,
-        DIRECTIONAL_HSL_OUTPUT_KEYS,
-        _combine_hedged_multicoin_outputs,
-    )
-
-    side_outputs = {
-        side: {
-            key: value.cpu()
-            for key, value in outputs[side].items()
-            if key in CORE_OUTPUT_KEYS | DIRECTIONAL_HSL_OUTPUT_KEYS
-        }
-        for side in ("long", "short")
-    }
-    run = runners["long"].run_config
-    combined = _combine_hedged_multicoin_outputs(
-        side_outputs["long"],
-        side_outputs["short"],
-        run.starting_balance,
-        run.liquidation_threshold,
-        runners["long"].start_minute_of_day,
-        run.interval_ms,
-    )
-    lifecycle = _hard_stop_lifecycle_metrics(combined, run)
-    panic = _hard_stop_panic_loss_metrics(combined, run)
-    assert lifecycle["hard_stop_triggers"].item() == 2.0
-    assert lifecycle["hard_stop_triggers_long"].item() == 1.0
-    assert lifecycle["hard_stop_triggers_short"].item() == 1.0
-    assert panic["hard_stop_panic_close_loss_sum"].item() > 0.0
-    assert panic["hard_stop_panic_close_loss_drawdown_pct_max"].item() > 0.0
-
-    truncated = {
-        side: runners[side].run(
-            np.asarray([rows[side]], dtype=np.float64),
-            end_steps=np.asarray([60], dtype=np.int32),
-        )
-        for side in ("long", "short")
-    }
-    synchronize()
-    assert truncated["long"]["hsl_triggers_long"].item() == 0.0
-    assert truncated["short"]["hsl_triggers_short"].item() == 1.0
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -6789,8 +4847,8 @@ def test_mps_one_sided_multicoin_coin_hsl_isolates_each_coin_episode(
                 0.001,
                 0.0,
                 1.0,
-                maker_fee=0.0,
-                taker_fee=0.01,
+                maker_fee_fraction=0.0,
+                taker_fee_fraction=0.01,
             )
             for _ in range(2)
         ]
@@ -6804,8 +4862,9 @@ def test_mps_one_sided_multicoin_coin_hsl_isolates_each_coin_episode(
         closes=closes,
         markets=markets,
         collect_coin_fill_counts=True,
-        market_order_slippage_pct=0.02 if shock_coin == "both" else 0.0,
+        market_order_slippage_fraction=0.02 if shock_coin == "both" else 0.0,
         hsl_panic_market=shock_coin == "both",
+        core_metrics=['hsl_panic_episode_loss_max_fraction', 'hsl_panic_episode_loss_mean_fraction', 'hsl_triggers_per_year'],
     )
     keys = (
         EMA_ANCHOR_MULTICOIN_PARAM_KEYS
@@ -6814,53 +4873,44 @@ def test_mps_one_sided_multicoin_coin_hsl_isolates_each_coin_episode(
     )
     for key, value in {
         "hsl_enabled": 1.0,
-        "hsl_red_threshold": 0.05,
-        "hsl_ema_span_minutes": 1.0,
-        "hsl_cooldown_minutes_after_red": 0.0,
-        "hsl_restart_policy": 2.0,
+        "hsl_drawdown_threshold_fraction": 0.05,
+        "hsl_drawdown_fraction_ema_span_minutes": 1.0,
+        'hsl_cooldown_ms_lo': 6_000_000.0,
+        'hsl_memory_ema_span_minutes': 43200.0,
         "hsl_signal_mode": 2.0,
         # The kernel must derive the effective value of two; this packed
         # single-coin default is deliberately not pre-adjusted by Python.
-        "hsl_slot_count": 1.0,
+        'hsl_cooldown_ms_hi': 0.0,
     }.items():
         row[keys.index(key)] = value
 
     packed_slot_variant = list(row)
-    packed_slot_variant[keys.index("hsl_slot_count")] = 64.0
+    packed_slot_variant[keys.index("n_positions")] = 64.0
     output = runner.run(np.asarray([row, packed_slot_variant], dtype=np.float64))
     synchronize()
 
     assert output[f"hsl_{side}_enabled"].all().item()
     expected_episode_count = 2.0 if shock_coin == "both" else 1.0
     assert (output[f"hsl_triggers_{side}"] == expected_episode_count).all().item()
-    assert (output["hsl_trigger_drawdown_count"] == expected_episode_count).all().item()
-    assert (
-        (output["hsl_panic_loss_drawdown_count"] == expected_episode_count).all().item()
-    )
+    metric_rows = _core_metric_rows(runner, output,
+        ["hsl_panic_episode_loss_max_fraction", "hsl_panic_episode_loss_mean_fraction", "hsl_triggers_per_year"])
+    assert all(row["metric_metadata"]["hsl_execution_episode_count"] == expected_episode_count for row in metric_rows)
+    assert all(row["hsl_panic_episode_loss_max_fraction"] > 0.0 for row in metric_rows)
     assert (output["hsl_panic_close_loss_sum"] > 0.0).all().item()
-    assert (output[f"hsl_strategy_eq_recovery_max_ms_{side}"] > 0.0).all().item()
     if shock_coin == "both":
         assert (output["coin_fill_counts"] >= 2.0).all().item()
-        assert (
-            (
-                output["hsl_panic_loss_drawdown_max"]
-                > output["hsl_panic_loss_drawdown_min"]
-            )
-            .all()
-            .item()
-        )
-        assert output["hsl_panic_loss_drawdown_sum"][0].item() == pytest.approx(
-            output["hsl_panic_loss_drawdown_min"][0].item()
-            + output["hsl_panic_loss_drawdown_max"][0].item()
-        )
+        # Different pre-first-fill balances produce different episode losses;
+        # the maximum is at least their arithmetic mean under native version1.
+        assert all(row["hsl_panic_episode_loss_max_fraction"] >= row["hsl_panic_episode_loss_mean_fraction"] for row in metric_rows)
         expected_open_positions = 0.0
     else:
         assert (output["coin_fill_counts"][:, shock_coin] >= 2.0).all().item()
-        expected_open_positions = 1.0 if strategy_kind == "trailing_martingale" else 0.0
+        # A stopped coin cannot suppress the healthy flat coin's next entry.
+        # CPU replay and both GPU strategies leave that unaffected coin open.
+        assert (output["coin_fill_counts"][:, 1 - shock_coin] >= 1.0).all().item()
+        expected_open_positions = 1.0
     assert (output["open_positions"] == expected_open_positions).all().item()
-    assert output["hsl_trigger_drawdown_sum"][0].item() == pytest.approx(
-        output["hsl_trigger_drawdown_sum"][1].item()
-    )
+    assert metric_rows[0]["hsl_triggers_per_year"] == metric_rows[1]["hsl_triggers_per_year"]
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -6909,12 +4959,12 @@ def test_mps_multicoin_coin_hsl_override_controls_enablement(
     )
     for key, value in {
         "hsl_enabled": float(global_enabled),
-        "hsl_red_threshold": 0.05,
-        "hsl_ema_span_minutes": 1.0,
-        "hsl_cooldown_minutes_after_red": 0.0,
-        "hsl_restart_policy": 2.0,
+        "hsl_drawdown_threshold_fraction": 0.05,
+        "hsl_drawdown_fraction_ema_span_minutes": 1.0,
+        'hsl_cooldown_ms_lo': 0.0,
+        'hsl_memory_ema_span_minutes': 43200.0,
         "hsl_signal_mode": 2.0,
-        "hsl_slot_count": 1.0,
+        'hsl_cooldown_ms_hi': 0.0,
     }.items():
         row[keys.index(key)] = value
 
@@ -6931,7 +4981,7 @@ def test_mps_multicoin_coin_hsl_override_controls_enablement(
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_multicoin_coin_hsl_recovery_uses_total_exposure_contract(
+def test_mps_coin_hsl_policy_survives_entry_ineligibility(
     strategy_kind, side
 ):
     count = 64
@@ -6946,7 +4996,7 @@ def test_mps_multicoin_coin_hsl_recovery_uses_total_exposure_contract(
     hsl_start = 19 if strategy_kind == "ema_anchor" else 34
     overrides = np.full((2, override_cols), np.nan, dtype=np.float32)
     # A fixed per-coin WEL of zero disables entries, but does not change that
-    # coin's positive side total_wallet_exposure_limit. Exact Rust's HSL
+    # coin's positive side total_wallet_exposure_limit_ratio. Exact Rust's HSL
     # reporting contract checks the latter, so the enabled controller still
     # samples aggregate side equity while coin one trades.
     overrides[0, wel_index] = 0.0
@@ -6958,6 +5008,7 @@ def test_mps_multicoin_coin_hsl_recovery_uses_total_exposure_contract(
         count=count,
         closes=closes,
         collect_coin_fill_counts=True,
+        core_metrics=['drawdown_max_fraction_strategy_equity', 'peak_recovery_max_days_strategy_equity'],
     )
     keys = (
         EMA_ANCHOR_MULTICOIN_PARAM_KEYS
@@ -6966,12 +5017,12 @@ def test_mps_multicoin_coin_hsl_recovery_uses_total_exposure_contract(
     )
     for key, value in {
         "hsl_enabled": 1.0,
-        "hsl_red_threshold": 0.05,
-        "hsl_ema_span_minutes": 1.0,
-        "hsl_cooldown_minutes_after_red": 0.0,
-        "hsl_restart_policy": 2.0,
+        "hsl_drawdown_threshold_fraction": 0.05,
+        "hsl_drawdown_fraction_ema_span_minutes": 1.0,
+        'hsl_cooldown_ms_lo': 0.0,
+        'hsl_memory_ema_span_minutes': 43200.0,
         "hsl_signal_mode": 2.0,
-        "hsl_slot_count": 1.0,
+        'hsl_cooldown_ms_hi': 0.0,
     }.items():
         row[keys.index(key)] = value
 
@@ -6979,7 +5030,13 @@ def test_mps_multicoin_coin_hsl_recovery_uses_total_exposure_contract(
     synchronize()
 
     assert output["coin_fill_counts"][0, 1].item() >= 1.0
-    assert output[f"hsl_strategy_eq_recovery_max_ms_{side}"].item() > 0.0
+    metric_row = _core_metric_rows(runner, output,
+        ["drawdown_max_fraction_strategy_equity", "peak_recovery_max_days_strategy_equity"])[0]
+    # Coin one can trade without its controller while the entry-ineligible
+    # admitted coin retains its own risk policy. Strategy risk remains factual.
+    assert metric_row["drawdown_max_fraction_strategy_equity"] > 0.0
+    assert metric_row["peak_recovery_max_days_strategy_equity"] > 0.0
+    assert output[f"hsl_triggers_{side}"].item() == 0.0
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -7028,8 +5085,8 @@ def test_mps_multicoin_coin_hsl_override_selects_market_panic(strategy_kind, sid
             0.001,
             0.0,
             1.0,
-            maker_fee=0.0,
-            taker_fee=0.01,
+            maker_fee_fraction=0.0,
+            taker_fee_fraction=0.01,
         )
         for _ in range(2)
     ]
@@ -7057,7 +5114,7 @@ def test_mps_multicoin_coin_hsl_override_selects_market_panic(strategy_kind, sid
             count=count,
             closes=closes,
             markets=markets,
-            market_order_slippage_pct=0.02,
+            market_order_slippage_fraction=0.02,
             hsl_panic_market=False,
         )
         keys = (
@@ -7102,12 +5159,13 @@ def test_mps_multicoin_coin_hsl_reselects_around_blocked_forager_coin(
     for key, value in {
         "n_positions": 1.0,
         "hsl_enabled": 1.0,
-        "hsl_red_threshold": 0.05,
-        "hsl_ema_span_minutes": 1.0,
-        "hsl_cooldown_minutes_after_red": 0.0,
-        "hsl_restart_policy": 2.0,
+        "hsl_drawdown_threshold_fraction": 0.05,
+        "hsl_drawdown_fraction_ema_span_minutes": 1.0,
+        # Keep the executed stop blocked through this 64-minute fixture.
+        'hsl_cooldown_ms_lo': 6_000_000.0,
+        'hsl_memory_ema_span_minutes': 43200.0,
         "hsl_signal_mode": 2.0,
-        "hsl_slot_count": 1.0,
+        'hsl_cooldown_ms_hi': 0.0,
     }.items():
         row[keys.index(key)] = value
 
@@ -7135,8 +5193,8 @@ def test_mps_one_sided_multicoin_hsl_market_panic_applies_taker_costs(
             0.001,
             0.0,
             1.0,
-            maker_fee=0.0,
-            taker_fee=0.01,
+            maker_fee_fraction=0.0,
+            taker_fee_fraction=0.01,
         )
         for _ in range(2)
     ]
@@ -7149,7 +5207,7 @@ def test_mps_one_sided_multicoin_hsl_market_panic_applies_taker_costs(
         count=count,
         closes=closes,
         markets=markets,
-        market_order_slippage_pct=0.02,
+        market_order_slippage_fraction=0.02,
         hsl_panic_market=True,
     )
     keys = (
@@ -7159,12 +5217,13 @@ def test_mps_one_sided_multicoin_hsl_market_panic_applies_taker_costs(
     )
     for key, value in {
         "hsl_enabled": 1.0,
-        "hsl_red_threshold": 0.05,
-        "hsl_ema_span_minutes": 1.0,
-        "hsl_cooldown_minutes_after_red": 0.0,
-        "hsl_restart_policy": 2.0,
+        "hsl_drawdown_threshold_fraction": 0.05,
+        "hsl_drawdown_fraction_ema_span_minutes": 1.0,
+        # Keep the executed stop blocked through this 64-minute fixture.
+        'hsl_cooldown_ms_lo': 6_000_000.0,
+        'hsl_memory_ema_span_minutes': 43200.0,
         "hsl_signal_mode": 1.0,
-        "hsl_slot_count": 1.0,
+        'hsl_cooldown_ms_hi': 0.0,
     }.items():
         row[keys.index(key)] = value
     params = np.asarray([row], dtype=np.float64)
@@ -7192,27 +5251,21 @@ def test_mps_one_sided_multicoin_hsl_market_panic_applies_taker_costs(
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_multicoin_tracks_position_unchanged_max(strategy_kind, side):
-    runner, row = _multicoin_exposure_fixture(strategy_kind, side, count=16)
+def test_mps_multicoin_retains_factual_fill_and_account_activity(strategy_kind, side):
+    runner, row = _multicoin_exposure_fixture(strategy_kind, side, count=16,
+        core_metrics=["position_held_max_days", "position_held_time_weighted_mean_hours"])
 
     output = runner.run(np.asarray([row], dtype=np.float64))
     synchronize()
 
     assert "coin_fill_counts" not in output
-    unchanged_ms = output["position_unchanged_max_ms"].item()
-    assert unchanged_ms > 0.0
-    assert unchanged_ms <= output["held_max_ms"].item()
-    assert output["entry_initial_balance_pct"].item() == pytest.approx(0.5)
-    assert output["total_wallet_exposure_max"].item() > 0.0
-    assert (
-        output["total_wallet_exposure_max"].item()
-        >= output["total_wallet_exposure_mean"].item()
-    )
-    fill_days = output["day_has_fill"].bool()
-    assert torch.isfinite(output["day_net_pnl"][fill_days]).all()
-    assert (output["day_last_fill_balance"][fill_days] > 0.0).all()
-    assert (output["day_fill_count"][fill_days] >= 1.0).all()
-    assert torch.equal(output["day_fill_count"], output["day_fill_count"].round())
+    row_metrics = _core_metric_rows(runner, output,
+        ["position_held_max_days", "position_held_time_weighted_mean_hours"])[0]
+    assert row_metrics["position_held_max_days"] > 0.0
+    assert row_metrics["position_held_time_weighted_mean_hours"] > 0.0
+    assert row_metrics["metric_metadata"]["fill_count"] == output["fill_count"].item()
+    assert torch.isfinite(output["balance"]).all()
+    assert (output["balance"] > 0.0).all()
     _assert_fill_scalar_contract(output)
     if side == "long":
         assert torch.equal(output["fill_count_long"], output["fill_count"])
@@ -7231,7 +5284,8 @@ def test_mps_multicoin_fixed_wel_uses_configured_position_denominator(
         if strategy_kind == "ema_anchor"
         else TRAILING_MARTINGALE_COIN_OVERRIDE_COLS
     )
-    wallet_exposure_column = 11 if strategy_kind == "ema_anchor" else 24
+    wallet_exposure_column = (EMA_ANCHOR_COIN_OVERRIDE_WALLET_EXPOSURE_LIMIT_RATIO_COLUMN
+        if strategy_kind == "ema_anchor" else TRAILING_MARTINGALE_COIN_OVERRIDE_WALLET_EXPOSURE_LIMIT_RATIO_COLUMN)
     overrides = np.full((2, override_cols), np.nan, dtype=np.float32)
     overrides[1, wallet_exposure_column] = 0.0
     fixed_runner, row = _multicoin_exposure_fixture(
@@ -7248,15 +5302,18 @@ def test_mps_multicoin_fixed_wel_uses_configured_position_denominator(
     )
 
     parameters = np.asarray([row], dtype=np.float64)
-    fixed = fixed_runner.run(parameters)
-    dynamic = dynamic_runner.run(parameters)
+    fixed = fixed_runner.run(parameters, end_steps=np.array([4], dtype=np.int32))
+    dynamic = dynamic_runner.run(parameters, end_steps=np.array([4], dtype=np.int32))
     synchronize()
 
     # Fixed WEL allocates TWEL 1.0 across both configured slots even though
     # the second prepared coin is explicitly ineligible for this side. Dynamic
     # mode allocates the same TWEL to its one observed eligible slot.
-    assert fixed["entry_initial_balance_pct"].item() == pytest.approx(0.5)
-    assert dynamic["entry_initial_balance_pct"].item() == pytest.approx(1.0)
+    cost_key = "pprice" if side == "long" else "short_pprice"
+    # Raw total entry cost confirms the actual position sizing, independently
+    # of the removed initial-entry reporting ratio.
+    assert fixed[cost_key].item() == pytest.approx(500.0, abs=0.15)
+    assert dynamic[cost_key].item() == pytest.approx(1000.0, abs=0.15)
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -7280,7 +5337,8 @@ def test_mps_fused_multicoin_fixed_wel_uses_each_configured_denominator(
         if strategy_kind == "ema_anchor"
         else TRAILING_MARTINGALE_COIN_OVERRIDE_COLS
     )
-    wallet_exposure_column = 11 if strategy_kind == "ema_anchor" else 24
+    wallet_exposure_column = (EMA_ANCHOR_COIN_OVERRIDE_WALLET_EXPOSURE_LIMIT_RATIO_COLUMN
+        if strategy_kind == "ema_anchor" else TRAILING_MARTINGALE_COIN_OVERRIDE_WALLET_EXPOSURE_LIMIT_RATIO_COLUMN)
     overrides = np.full((2, override_cols), np.nan, dtype=np.float32)
     overrides[1, wallet_exposure_column] = 0.0
     runner = runner_cls(
@@ -7291,34 +5349,44 @@ def test_mps_fused_multicoin_fixed_wel_uses_each_configured_denominator(
         short_coin_overrides=overrides,
         hedge_mode=hedge_mode,
         dynamic_wel_by_tradability=False,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     )
 
-    output = runner.run(np.asarray([row + row], dtype=np.float64))
+    output = runner.run(np.asarray([row + row], dtype=np.float64), end_steps=np.array([4], dtype=np.int32))
     synchronize()
 
-    assert output["entry_initial_balance_pct_long"].item() == pytest.approx(0.5)
-    assert output["entry_initial_balance_pct_short"].item() == pytest.approx(0.5)
+    long_cost, short_cost = output["pprice"].item(), output["short_pprice"].item()
+    assert 0.0 <= long_cost <= 500.15
+    assert 0.0 <= short_cost <= 500.15
+    assert max(long_cost, short_cost) == pytest.approx(500.0, abs=0.15)
+    if hedge_mode:
+        assert min(long_cost, short_cost) == pytest.approx(500.0, abs=0.15)
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_multicoin_active_fill_days_use_equity_start_buckets(strategy_kind, side):
-    runner, row = _multicoin_exposure_fixture(strategy_kind, side, count=3 * 1440 + 32)
+def test_mps_multicoin_multiday_activity_retains_continuous_fill_support(strategy_kind, side):
+    runner, row = _multicoin_exposure_fixture(strategy_kind, side, count=3 * 1440 + 32, core_metrics=['fills_gap_max_days', 'backtest_completion_fraction'])
     if strategy_kind == "trailing_martingale":
         row[
-            TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_threshold_base_pct")
+            TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_threshold_base")
         ] = 0.0
         row[
-            TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_threshold_base_pct")
+            TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_threshold_base")
         ] = 0.0
 
     output = runner.run(np.asarray([row], dtype=np.float64))
     synchronize()
 
-    duration_days = (output["last_eq_ts"] - output["first_eq_ts"]).item() / 86_400_000.0
-    assert output["fills_active_days_count"].item() == int(np.ceil(duration_days))
-    assert output["fills_active_days_count"].item() >= 3.0
+    duration_days = (_clock_ms(output, "last_eq") - _clock_ms(output, "first_eq")).item() / 86_400_000.0
+    assert duration_days >= 3.0
+    observed = _core_metric_rows(runner, output, ["fills_gap_max_days", "backtest_completion_fraction"])[0]
+    assert observed["backtest_completion_fraction"] == 1.0
+    assert observed["metric_metadata"]["fill_count"] == output["fill_count"].item() > 3.0
+    assert observed["fills_gap_max_days"] < 1.0
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -7342,7 +5410,7 @@ def test_mps_multicoin_tracks_fill_counts_by_symbol(strategy_kind, side):
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_multicoin_initial_entry_pct_uses_first_coin_override(strategy_kind, side):
+def test_mps_multicoin_initial_entry_uses_first_coin_override(strategy_kind, side):
     override_cols = (
         EMA_ANCHOR_COIN_OVERRIDE_COLS
         if strategy_kind == "ema_anchor"
@@ -7353,21 +5421,26 @@ def test_mps_multicoin_initial_entry_pct_uses_first_coin_override(strategy_kind,
     overrides = np.full((2, override_cols), np.nan, dtype=np.float32)
     overrides[0, initial_qty_column] = 0.25
     overrides[0, allowance_column] = 0.5
+    wel_column = (EMA_ANCHOR_COIN_OVERRIDE_WALLET_EXPOSURE_LIMIT_RATIO_COLUMN
+        if strategy_kind == "ema_anchor" else TRAILING_MARTINGALE_COIN_OVERRIDE_WALLET_EXPOSURE_LIMIT_RATIO_COLUMN)
+    overrides[1, wel_column] = 0.0
     runner, row = _multicoin_exposure_fixture(
-        strategy_kind, side, coin_overrides=overrides, count=16
+        strategy_kind, side, coin_overrides=overrides, count=16, dynamic_wel_by_tradability=False
     )
 
-    output = runner.run(np.asarray([row], dtype=np.float64))
+    output = runner.run(np.asarray([row], dtype=np.float64), end_steps=np.array([4], dtype=np.int32))
     synchronize()
 
     # TWEL 1.0 / two effective positions, with a bounded 50% allowance.
-    assert output["entry_initial_balance_pct"].item() == pytest.approx(0.1875)
+    cost_key = "pprice" if side == "long" else "short_pprice"
+    assert output[cost_key].item() == pytest.approx(187.5, abs=0.15)
+    assert output["fill_count_entry"].item() == 1.0
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_multicoin_initial_entry_pct_freezes_denominator_at_liquidation(
+def test_mps_liquidation_precedes_later_coin_activation(
     strategy_kind, side
 ):
     runner, row = _multicoin_exposure_fixture(
@@ -7375,22 +5448,23 @@ def test_mps_multicoin_initial_entry_pct_freezes_denominator_at_liquidation(
         side,
         count=20,
         first_valid_indices=(0, 12),
-        liquidation_threshold=1.0,
+        equity_floor_fraction=1.0,
+        collect_coin_fill_counts=True,
     )
 
     output = runner.run(np.asarray([row], dtype=np.float64))
     synchronize()
 
     assert not output["alive"].item()
-    # The liquidation floor terminates before the second coin becomes
-    # tradable, so exact Rust retains a one-position divisor.
-    assert output["entry_initial_balance_pct"].item() == pytest.approx(1.0)
+    assert output["liq_step"].item() < 12
+    assert output["balance"].item() == 1000.0
+    assert output["coin_fill_counts"][0, 1].item() == 0.0
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
 @pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_multicoin_initial_entry_pct_freezes_before_post_fill_balance_depletion(
+def test_mps_depleted_fill_balance_precedes_new_coin_budget_activation(
     strategy_kind, side
 ):
     markets = [
@@ -7403,16 +5477,19 @@ def test_mps_multicoin_initial_entry_pct_freezes_before_post_fill_balance_deplet
         count=12,
         markets=markets,
         first_valid_indices=(0, 3),
+        collect_coin_fill_counts=True,
     )
 
     output = runner.run(np.asarray([row], dtype=np.float64))
     synchronize()
 
     assert not output["alive"].item()
-    # Coin one fills and its fee depletes balance on the same candle that coin
-    # two first becomes tradable. Exact Rust liquidates before growing the
-    # effective-position denominator.
-    assert output["entry_initial_balance_pct"].item() == pytest.approx(1.0)
+    # The first fill's real fee depletes balance before the next coin may
+    # change capacity or open an order on that execution candle.
+    assert output["balance"].item() < 0.0
+    assert output["fill_count"].item() == 1.0
+    assert output["coin_fill_counts"][0, 1].item() == 0.0
+    assert output["liq_step"].item() <= 3
 
 
 def test_directional_touch_ticks_preserve_alignment_and_round_non_aligned_prices():
@@ -7453,10 +5530,7 @@ def test_maximum_effective_min_cost_preserves_float64_executable_threshold():
 
 from optimization.gpu.mps_kernel import (
     MpsEmaAnchorMulticoinRunner,
-    MpsEmaAnchorMulticoinLongRunner,
-    MpsEmaAnchorRunner,
     MpsTrailingMartingaleMulticoinRunner,
-    MpsTrailingMartingaleRunner,
 )
 
 
@@ -7509,7 +5583,7 @@ def test_initial_single_candle_hour_bucket_matches_rust_skip_contract():
         guard_ts_ms=int(timestamps[0]),
         first_ts_ms=int(timestamps[0]),
         interval_ms=60_000,
-        liquidation_threshold=0.05,
+        equity_floor_fraction=0.05,
         first_valid_idx=0,
         last_valid_idx=len(timestamps) - 1,
     )
@@ -7539,7 +5613,7 @@ def test_nondivisor_interval_hour_bucket_matches_rust_boundary_overlap():
         guard_ts_ms=0,
         first_ts_ms=0,
         interval_ms=interval_ms,
-        liquidation_threshold=0.05,
+        equity_floor_fraction=0.05,
         first_valid_idx=0,
         last_valid_idx=len(timestamps) - 1,
     )
@@ -7553,366 +5627,16 @@ def test_nondivisor_interval_hour_bucket_matches_rust_boundary_overlap():
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_coin_hsl_realized_loss_uses_reconstructed_equity_peak():
-    from test_gpu_hsl_window import run_controller
-
-    # A 500 budget earns 100, then realizes a 10 loss while exposure remains.
-    # Current equity is 590 and the historical equity peak is 600.
-    events = [
-        (0, 500, 0, 0, False, False),
-        (1, 600, 100, 0, True, False),
-        (2, 590, 90, 0, True, False),
-    ]
-    result = run_controller(events, span=1.0, never=False)
-    np.testing.assert_allclose(result[-1], [0, 10 / 600, 10 / 600], atol=1e-7)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_ema_anchor_shader_smoke():
-    import passivbot_rust
-
-    source = passivbot_rust.mps_ema_anchor_source_py()
-    assert "kernel void passivbot_ema_anchor" in source
-    assert f"constant int SIDE_PARAMS = {len(EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS)}" in source
-    assert "total_exposure_reducer_qty" in source
-    assert "secondary_close_qty" in source
-    assert "realized_loss_gate_allows" in source
-    assert "float32_floor_nonnegative" in source
-    assert "record_realized_net" in source
-    assert "const float max_realized_loss_pct = settings[14]" in source
-    assert "const float taker_fee = settings[15]" in source
-    assert "const float market_order_slippage_pct = fmax(settings[16], 0.0f)" in source
-    assert "const bool long_hsl_panic_market = settings[17] > 0.5f" in source
-    assert "const bool short_hsl_panic_market = settings[18] > 0.5f" in source
-    assert "const bool market_orders_allowed = settings[19] > 0.5f" in source
-    assert (
-        "const float market_order_near_touch_threshold = fmax(settings[20], 0.0f)"
-        in source
-    )
-    assert "market_execution ? taker_fee : maker_fee" in source
-    assert "if (variant.is_panic) return true" in source
-    ordering_start = source.index("restore_ordinary_close(long_side)")
-    assert source.index(
-        "prepare_ordinary_market_close(", ordering_start
-    ) < source.index("gate_reducer_variant(", ordering_start)
-    assert "constant int SCALAR_COLS = 66" in source
-    assert "scalars[so + 48] = fill_count" in source
-    assert "scalars[so + 49] = fill_count_entry" in source
-    assert "scalars[so + 50] = fill_count_long" in source
-    assert "scalars[so + 51] = fills_active_days_count" in source
-    assert "scalars[so + 52] = pnl_recovery_max_min * interval_ms" in source
-    assert "scalars[so + 53] = held_sum_min * interval_ms" in source
-    assert "scalars[so + 54] = held_count" in source
-    assert "scalars[so + 55] = account_recovery_max_min * interval_ms" in source
-    assert "scalars[so + 56] = profit_sum_long" in source
-    assert "scalars[so + 59] = loss_sum_short" in source
-    assert "scalars[so + 60] = long_hsl.enabled" in source
-    assert "long_hsl.drawdown_ema_max" in source
-    assert "scalars[so + 61] = short_hsl.enabled" in source
-    assert "record_gross_pnl" in source
-    assert "hsl_tier_samples_total" in source
-    assert "h.restart_retrigger_count" in source
-    assert "record_hsl_panic_fill(" in source
-    assert "side.psize * price_now * c_mult / balance" in source
-    assert "short_side.psize * c_mult * (short_side.pprice - close)" in source
-    assert "long_close_fill || long_entry_fill" in source
-    assert "short_close_fill || short_entry_fill" in source
-    assert "fabs(adj) * cp * c_mult /" not in source
-    assert "fabs(eq) * ep * c_mult /" not in source
-    assert "fabs(adj) * cp / balance" in source
-    assert "fabs(eq) * ep / balance" in source
-    assert "floor(value / step + 0.5f) * step" in source
-    assert "rint(value / step)" not in source
-    assert source.count("touch_down_ticks") >= 3
-    assert source.count("touch_up_ticks") >= 3
-    assert "nearest_ticks(price_now, price_step)" not in source
-    assert "nextafter(" not in source
-    assert "(run_peak - eqf) / fmax(fabs(run_peak)" in source
-    assert "fabs(raw_steps - nearest_count) <= 1.0e-8f" in source
-    assert "if (current_cost_we >= cap" in source
-    assert "const bool filter_by_min_effective_cost" in source
-    assert "passes_min_effective_cost" in source
-    assert "projected_cost_lower" in source
-    assert "float guaranteed_balance_lower" in source
-    assert "accumulate_min_cost_balance_error" not in source
-    assert source.index("float eqf = liq ? liq_floor : equity") < source.index(
-        "(run_peak - eqf) / fmax(fabs(run_peak)"
-    )
-
-    count = 512
-    phase = np.linspace(0.0, 10.0 * np.pi, count)
-    close = 100.0 + np.sin(phase) * 5.0
-    high = close * 1.01
-    low = close * 0.99
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(
-        qty_step=0.001,
-        price_step=0.01,
-        min_qty=0.001,
-        min_cost=5.0,
-        c_mult=1.0,
-        maker_fee=0.0002,
-    )
-    run = ProxyRun(
-        starting_balance=1_000.0,
-        warmup_bars=10,
-        trade_start_idx=10,
-        requested_start_ts_ms=int(timestamps[0]),
-        guard_ts_ms=int(timestamps[0]),
-        first_ts_ms=int(timestamps[0]),
-        interval_ms=60_000,
-        liquidation_threshold=0.05,
-        first_valid_idx=0,
-        last_valid_idx=count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = [
-        0.1,
-        10.0,
-        30.0,
-        1.5,
-        0.01,
-        0.0,
-        0.0,
-        0.0,
-        60.0,
-        60.0,
-        0.0,
-        1.0,
-    ]
-    row += _single_coin_exposure_fields() + _tm_twel_enforcer_fields()
-    parameters = np.array([row + row, row + row], dtype=np.float64)
-
-    runner = MpsEmaAnchorRunner(market, run, data, pnl_lookback_bars=1440)
-    output = runner.run(parameters)
-    synchronize()
-
-    assert runner._buffers[2][1].shape == (2, 66)
-    assert (output["hsl_drawdown_ema_mean_worst_1pct_long"] == 0.0).all()
-    assert (output["hsl_drawdown_ema_mean_worst_1pct_short"] == 0.0).all()
-    assert output["balance"].device.type == gpu_device()
-    assert output["balance"].shape == (2,)
-    assert torch.isfinite(output["balance"]).all()
-    assert output["day_has_fill"].sum().item() > 0
-    fill_days = output["day_has_fill"]
-    assert torch.isfinite(output["day_net_pnl"][fill_days]).all()
-    assert (output["day_last_fill_balance"][fill_days] > 0.0).all()
-    assert (output["day_fill_count"][fill_days] >= 1.0).all()
-    assert torch.equal(output["day_fill_count"], output["day_fill_count"].round())
-    _assert_fill_scalar_contract(output)
-    assert (output["total_wallet_exposure_max"] > 0.0).all()
-    assert (
-        output["total_wallet_exposure_max"] >= output["total_wallet_exposure_mean"]
-    ).all()
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_ema_anchor_near_touch_market_entry_uses_next_close_and_taker_fee(side):
-    count = 5
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(
-        qty_step=0.001,
-        price_step=0.01,
-        min_qty=0.001,
-        min_cost=0.0,
-        c_mult=1.0,
-        maker_fee=0.0,
-        taker_fee=0.01,
-    )
-    run = ProxyRun(
-        starting_balance=1_000.0,
-        warmup_bars=1,
-        trade_start_idx=1,
-        requested_start_ts_ms=int(timestamps[0]),
-        guard_ts_ms=int(timestamps[0]),
-        first_ts_ms=int(timestamps[0]),
-        interval_ms=60_000,
-        liquidation_threshold=0.05,
-        first_valid_idx=0,
-        last_valid_idx=count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = [
-        0.1,
-        2.0,
-        3.0,
-        0.0,
-        0.0005,
-        0.0,
-        0.0,
-        0.0,
-        2.0,
-        2.0,
-        0.0,
-        1.0,
-    ]
-    row += _single_coin_exposure_fields() + _tm_twel_enforcer_fields()
-    parameters = np.asarray([row + row], dtype=np.float64)
-    common = {
-        "long_enabled": side == "long",
-        "short_enabled": side == "short",
-        "hedge_mode": True,
-        "hsl_enabled": False,
-    }
-
-    resting = MpsEmaAnchorRunner(
-        market, run, data, pnl_lookback_bars=1440, **common
-    ).run(parameters)
-    promoted_runner = MpsEmaAnchorRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
-        market_order_slippage_pct=0.01,
-        taker_fee=market.taker_fee,
-        **common,
-    )
-    promoted = promoted_runner.run(parameters)
-    generic = MpsEmaAnchorRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
-        market_order_slippage_pct=0.01,
-        taker_fee=market.taker_fee,
-        **{**common, "hsl_enabled": True},
-    ).run(parameters)
-    synchronize()
-
-    assert promoted_runner.settings[19].item() == 1.0
-    assert promoted_runner.settings[20].item() == pytest.approx(0.001)
-    assert promoted_runner.shader_topology == "generic"
-    assert resting["fill_count"].item() == 0.0
-    assert promoted["fill_count"].item() == 1.0
-    assert promoted.keys() == generic.keys()
-    for key in promoted:
-        torch.testing.assert_close(
-            promoted[key].cpu(),
-            generic[key].cpu(),
-            rtol=1.0e-6,
-            atol=1.0e-6,
-            equal_nan=True,
-        )
-    if side == "long":
-        expected_qty = 1.001
-        expected_price = 101.0
-        assert promoted["psize"].item() == pytest.approx(expected_qty)
-        assert promoted["pprice"].item() == pytest.approx(expected_price)
-    else:
-        expected_qty = 1.0
-        expected_price = 99.0
-        assert promoted["short_psize"].item() == pytest.approx(expected_qty)
-        assert promoted["short_pprice"].item() == pytest.approx(expected_price)
-    expected_balance = 1_000.0 - expected_qty * expected_price * market.taker_fee
-    assert promoted["balance"].item() == pytest.approx(expected_balance, abs=2.0e-4)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize(
-    ("taker_fee", "market_order_slippage_pct"),
-    [(0.01, 0.0), (0.0, 0.01)],
-)
-def test_mps_ema_market_close_loss_gate_projects_execution_cost(
-    side, taker_fee, market_order_slippage_pct
-):
-    count = 6
-    close = np.full(count, 100.0)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(
-        qty_step=0.001,
-        price_step=0.01,
-        min_qty=0.001,
-        min_cost=0.0,
-        c_mult=1.0,
-        maker_fee=0.0,
-        taker_fee=taker_fee,
-    )
-    run = ProxyRun(
-        starting_balance=1_000.0,
-        warmup_bars=1,
-        trade_start_idx=1,
-        requested_start_ts_ms=int(timestamps[0]),
-        guard_ts_ms=int(timestamps[0]),
-        first_ts_ms=int(timestamps[0]),
-        interval_ms=60_000,
-        liquidation_threshold=0.05,
-        first_valid_idx=0,
-        last_valid_idx=count - 1,
-    )
-    data = build_mps_data(close, close, close, timestamps, run, market)
-    row = _single_coin_param_row(
-        {
-            "base_qty_pct": 0.1,
-            "ema_span_0": 2.0,
-            "ema_span_1": 3.0,
-            "entry_double_down_factor": 0.0,
-            # Both the initial entry and subsequent ordinary close cross touch.
-            "offset": -0.005,
-            "offset_psize_weight": 0.0,
-            "offset_volatility_1h_weight": 0.0,
-            "offset_volatility_1m_weight": 0.0,
-            "offset_volatility_ema_span_1h": 2.0,
-            "offset_volatility_ema_span_1m": 2.0,
-            "entry_cooldown_minutes": 100.0,
-            "total_wallet_exposure_limit": 1.0,
-            "we_excess_allowance_pct": 0.0,
-            "hsl_scale_budget_with_excess_allowance": 0.0,
-            "twel_entry_gate_enabled": 1.0,
-            "twel_enforcer_threshold": 1.0,
-            "twel_enforcer_enabled": 0.0,
-        },
-        EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS,
-    )
-    parameters = np.asarray([row + row], dtype=np.float64)
-    common = {
-        "long_enabled": side == "long",
-        "short_enabled": side == "short",
-        "market_orders_allowed": True,
-        "market_order_near_touch_threshold": 0.0,
-        "taker_fee": market.taker_fee,
-        "market_order_slippage_pct": market_order_slippage_pct,
-    }
-
-    ungated = MpsEmaAnchorRunner(
-        market, run, data, pnl_lookback_bars=1440, max_realized_loss_pct=1.0, **common
-    ).run(parameters)
-    gated = MpsEmaAnchorRunner(
-        market, run, data, pnl_lookback_bars=1440, max_realized_loss_pct=0.0, **common
-    ).run(parameters)
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    assert ungated["fill_count"].item() == 2.0
-    assert ungated[size_key].item() == pytest.approx(0.0)
-    assert gated["fill_count"].item() == 1.0
-    assert gated[size_key].item() > 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("side", ["long", "short"])
 def test_mps_ema_anchor_multicoin_directional_shader_smoke(side):
     import passivbot_rust
 
-    source = _with_hsl_features(
-        passivbot_rust.mps_ema_anchor_multicoin_source_py(),
-        ema_tail_enabled=True,
-        raw_drawdown_enabled=True,
-        raw_tail_enabled=True,
-    )
+    source = passivbot_rust.mps_ema_anchor_multicoin_source_py()
     assert "kernel void passivbot_ema_anchor_multicoin" in source
     assert "kernel void passivbot_ema_anchor_multicoin_long" in source
     assert f"constant int PARAM_COLS = {len(EMA_ANCHOR_MULTICOIN_PARAM_KEYS)}" in source
     assert f"constant int OVERRIDE_COLS = {EMA_ANCHOR_COIN_OVERRIDE_COLS}" in source
-    assert "allowed_wallet_exposure_limit" in source
+    assert "allowed_wallet_exposure_limit_ratio" in source
     assert "twel_entry_gate_enabled" in source
     assert "twel_enforcer_enabled" in source
     assert "twel_enforcer_reduce_portfolio" in source
@@ -7920,13 +5644,13 @@ def test_mps_ema_anchor_multicoin_directional_shader_smoke(side):
     assert "secondary_close_qty" in source
     assert "finalize_ema_multicoin_reducers_one_side(" in source
     assert "finalize_ema_multicoin_reducers_fused(" in source
-    assert "gate_ema_multicoin_close(" in source
+    assert "size_capped_replay_unstuck(" in source
+    assert "finalize_ema_multicoin_closes(" in source
     assert "realized_loss_proxy_allows_close" not in source
-    assert "constant int DAILY_COLS = 9" in source
-    assert "day_min_balance" in source
+    assert "day_min_balance" not in source
     assert "coin_override_or" in source
     assert "const float score_hysteresis = fmax(run_settings[4], 0.0f)" in source
-    assert "incumbent[c] = selected[c] && psize[c] <= 0.0f" in source
+    assert "incumbent[c] = side.entry_qty[c] > 0.0f && psize[c] <= 0.0f" in source
     assert "if (!selected[c] || incumbent[c] || !survivor[c]) continue" in source
     assert "score[challenger] - score[incumbent_coin]" in source
     count = 512
@@ -7959,114 +5683,109 @@ def test_mps_ema_anchor_multicoin_directional_shader_smoke(side):
         for _ in range(coin_count)
     ]
     data = build_mps_multicoin_data(hlcvs, timestamps, runs, markets)
-    row = [
-        0.1,
-        10.0,
-        30.0,
-        1.5,
-        0.01,
-        0.0,
-        0.0,
-        0.0,
-        60.0,
-        60.0,
-        0.0,
-        1.0,
-        60.0,
-        60.0,
-        0.0,
-        1.0,
-        0.0,
-        0.0,
-        2.0,
-    ]
-    row += _single_coin_exposure_fields() + [0.0, 0.0]
-    row += list(_UNSTUCK_DISABLED_VALUES.values())
-    row += list(_HSL_DISABLED_VALUES.values()) + [2.0, 3.0]
-    row += list(_ADAPTIVE_DISABLED_VALUES.values())
+    parameter_values = {key: 0.0 for key in EMA_ANCHOR_MULTICOIN_PARAM_KEYS}
+    parameter_values.update(
+        base_qty_fraction=0.1,
+        ema_span_0_minutes=10.0,
+        ema_span_1_minutes=30.0,
+        entry_qty_exposure_coefficient=1.5,
+        offset_base=0.01,
+        offset_log_range_ema_span_1h_candles=60.0,
+        offset_log_range_ema_span_minutes=60.0,
+        total_wallet_exposure_limit_ratio=1.0,
+        forager_volume_ema_span_minutes=60.0,
+        forager_log_range_ema_span_minutes=60.0,
+        forager_score_weights_ema_readiness=1.0,
+        n_positions=2.0,
+        twel_entry_gate_enabled=1.0,
+        twel_enforcer_threshold_ratio=1.0,
+        unstuck_ema_span_0_minutes=2.0,
+        unstuck_ema_span_1_minutes=3.0,
+        realized_loss_memory_ema_span_minutes=43200.0,
+        loss_gate_max_drawdown_fraction=0.0,
+    )
+    parameter_values.update(_UNSTUCK_DISABLED_VALUES)
+    parameter_values.update(_HSL_DISABLED_VALUES)
+    parameter_values.update(_ADAPTIVE_DISABLED_VALUES)
+    row = [parameter_values[key] for key in EMA_ANCHOR_MULTICOIN_PARAM_KEYS]
 
     runner = MpsEmaAnchorMulticoinRunner(
         runs[0],
-        data,
+        data, loss_gate_enabled=False,
         pnl_lookback_bars=1440,
         side=side,
-        forager_score_hysteresis_pct=0.02,
-        max_realized_loss_pct=0.1,
+        forager_score_hysteresis={"long": 0.02, "short": 0.02},
+        loss_gate_max_drawdown_fraction=0.1,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.003,
-        hsl_raw_drawdown_enabled=True,
-        recovery_distribution_enabled=True,
+        market_order_near_touch_fraction=0.003,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
     )
     assert runner.settings.cpu()[4].item() == pytest.approx(0.02)
-    assert runner.settings.cpu()[5].item() <= 0.1
+    assert runner.settings.cpu()[5].item() == 0.0
     assert runner.settings.cpu()[9].item() == 1.0
     assert runner.settings.cpu()[10].item() == pytest.approx(0.003)
     output = runner.run(np.array([row, row], dtype=np.float64))
     synchronize()
 
-    assert runner._buffers[2][1].shape == (2, 65)
-    assert (output["hsl_drawdown_ema_mean_worst_1pct_long"] == 0.0).all()
-    assert (output["hsl_drawdown_ema_mean_worst_1pct_short"] == 0.0).all()
-    assert (output["hsl_drawdown_raw_max_long"] == 0.0).all()
-    assert (output["hsl_drawdown_raw_max_short"] == 0.0).all()
+    assert runner._buffers[2][1].shape == (2, 62)
     assert output["balance"].device.type == gpu_device()
     assert output["balance"].shape == (2,)
     assert torch.isfinite(output["balance"]).all()
-    assert output["day_min_balance"].shape == output["day_min_eq"].shape
-    assert torch.isfinite(
-        output["day_min_balance"][output["day_min_eq"].isfinite()]
-    ).all()
-    assert output["day_has_fill"].sum().item() > 0
+    assert output["fill_count"].sum().item() > 0
     assert (output["open_positions"] <= 2.0).all()
     _assert_fill_scalar_contract(output)
     if side == "long":
         assert torch.equal(output["fill_count_long"], output["fill_count"])
     else:
         assert (output["fill_count_long"] == 0.0).all()
-    recovery = strategy_eq_recovery_distribution_from_samples(
-        output["strategy_eq_recovery_samples"],
-        sample_interval_days=output["strategy_eq_recovery_sample_interval_days"],
-    )
-    assert torch.isfinite(recovery).all().item()
-    assert (recovery[:, 3] > 0.0).all().item()
 
     with pytest.raises(ValueError, match="finite and non-negative"):
         MpsEmaAnchorMulticoinRunner(
             runs[0],
-            data,
+            data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
             pnl_lookback_bars=1440,
             side=side,
-            forager_score_hysteresis_pct=-0.01,
+            forager_score_hysteresis={"long": -0.01, "short": 0.02},
+            side_activation={"long": True, "short": True},
+            filter_by_min_effective_cost={"long": False, "short": False},
         )
-    with pytest.raises(ValueError, match="max_realized_loss_pct"):
+    with pytest.raises(ValueError, match="loss_gate_max_drawdown_fraction"):
         MpsEmaAnchorMulticoinRunner(
             runs[0],
-            data,
+            data, loss_gate_enabled=False,
             pnl_lookback_bars=1440,
             side=side,
-            max_realized_loss_pct=float("nan"),
+            loss_gate_max_drawdown_fraction=float("nan"),
+            side_activation={"long": True, "short": True},
+            filter_by_min_effective_cost={"long": False, "short": False},
+            forager_score_hysteresis={"long": 0.0, "short": 0.0},
         )
-    with pytest.raises(ValueError, match="market_order_near_touch_threshold"):
+    with pytest.raises(ValueError, match="market_order_near_touch_fraction"):
         MpsEmaAnchorMulticoinRunner(
             runs[0],
-            data,
+            data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
             pnl_lookback_bars=1440,
             side=side,
-            market_order_near_touch_threshold=float("nan"),
+            market_order_near_touch_fraction=float("nan"),
+            side_activation={"long": True, "short": True},
+            filter_by_min_effective_cost={"long": False, "short": False},
+            forager_score_hysteresis={"long": 0.0, "short": 0.0},
         )
 
-    legacy_long = MpsEmaAnchorMulticoinLongRunner(runs[0], data)
-    assert legacy_long.side == "long"
 
     disabled = np.full(
         (coin_count, EMA_ANCHOR_COIN_OVERRIDE_COLS), np.nan, dtype=np.float32
     )
     disabled[:, 11] = 0.0
     disabled_output = MpsEmaAnchorMulticoinRunner(
-        runs[0], data, pnl_lookback_bars=1440, side=side, coin_overrides=disabled
+        runs[0], data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None, pnl_lookback_bars=1440, side=side, coin_overrides=disabled,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     ).run(np.array([row], dtype=np.float64))
     synchronize()
-    assert disabled_output["day_has_fill"].sum().item() == 0
+    assert disabled_output["fill_count"].sum().item() == 0
     assert disabled_output["open_positions"].item() == 0.0
 
     exact_last = np.full(
@@ -8088,14 +5807,17 @@ def test_mps_ema_anchor_multicoin_directional_shader_smoke(side):
         30.0,
     ]
     exact_last_output = MpsEmaAnchorMulticoinRunner(
-        runs[0], data, pnl_lookback_bars=1440, side=side, coin_overrides=exact_last
+        runs[0], data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None, pnl_lookback_bars=1440, side=side, coin_overrides=exact_last,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     ).run(np.array([row, changed_candidate], dtype=np.float64))
     synchronize()
     assert torch.equal(
-        exact_last_output["day_has_fill"][0], exact_last_output["day_has_fill"][1]
+        exact_last_output["fill_count"][0], exact_last_output["fill_count"][1]
     )
     assert torch.equal(
-        exact_last_output["day_end_eq"][0], exact_last_output["day_end_eq"][1]
+        exact_last_output["balance"][0], exact_last_output["balance"][1]
     )
 
 
@@ -8113,8 +5835,8 @@ def test_mps_ema_multicoin_market_entry_uses_stored_next_close_intent(side):
             0.001,
             0.0,
             1.0,
-            maker_fee=0.0,
-            taker_fee=0.01,
+            maker_fee_fraction=0.0,
+            taker_fee_fraction=0.01,
         )
         for _ in range(2)
     ]
@@ -8138,10 +5860,10 @@ def test_mps_ema_multicoin_market_entry_uses_stored_next_close_intent(side):
         markets=markets,
         collect_coin_fill_counts=True,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
-        market_order_slippage_pct=0.01,
+        market_order_near_touch_fraction=0.001,
+        market_order_slippage_fraction=0.01,
     )
-    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset")] = 0.0005
+    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_base")] = 0.0005
     row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("entry_cooldown_minutes")] = 100.0
     params = np.asarray([row], dtype=np.float64)
 
@@ -8172,8 +5894,8 @@ def test_mps_tm_multicoin_trailing_market_entry_uses_stored_next_close_intent(si
             0.001,
             0.0,
             1.0,
-            maker_fee=0.0,
-            taker_fee=0.01,
+            maker_fee_fraction=0.0,
+            taker_fee_fraction=0.01,
         )
         for _ in range(2)
     ]
@@ -8197,16 +5919,16 @@ def test_mps_tm_multicoin_trailing_market_entry_uses_stored_next_close_intent(si
         markets=markets,
         collect_coin_fill_counts=True,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
-        market_order_slippage_pct=0.01,
+        market_order_near_touch_fraction=0.001,
+        market_order_slippage_fraction=0.01,
     )
     row[
-        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_retracement_base_pct")
+        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_retracement_base")
     ] = 0.01
     row[
-        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_retracement_base_pct")
+        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_retracement_base")
     ] = 0.01
-    row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_initial_ema_dist")] = (
+    row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_initial_ema_distance_fraction")] = (
         0.0005
     )
     row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_cooldown_minutes")] = (
@@ -8241,14 +5963,14 @@ def test_mps_tm_multicoin_recursive_market_entry_does_not_expose_suffix(side):
         lows=closes,
         collect_coin_fill_counts=True,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
+        market_order_near_touch_fraction=0.001,
     )
     for key, value in {
-        "entry_initial_qty_pct": 0.1,
-        "entry_initial_ema_dist": 0.0005,
-        "entry_threshold_base_pct": 0.01,
-        "entry_retracement_base_pct": 0.0,
-        "close_retracement_base_pct": 0.01,
+        "entry_initial_qty_fraction": 0.1,
+        "entry_initial_ema_distance_fraction": 0.0005,
+        "entry_threshold_base": 0.01,
+        "entry_retracement_base": 0.0,
+        "close_retracement_base": 0.01,
         "twel_entry_gate_enabled": 0.0,
     }.items():
         row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
@@ -8283,22 +6005,22 @@ def test_mps_tm_multicoin_batch_selects_market_mode_per_candidate(side):
         first_valid_indices=(2, 2),
         collect_coin_fill_counts=True,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
+        market_order_near_touch_fraction=0.001,
     )
     for key, value in {
-        "entry_double_down_factor": 1.0,
-        "entry_initial_qty_pct": 0.1,
-        "entry_initial_ema_dist": 0.0005,
-        "entry_threshold_base_pct": 0.01,
-        "entry_retracement_base_pct": 0.0,
-        "close_retracement_base_pct": 0.01,
+        "entry_reentry_qty_multiplier": 1.0,
+        "entry_initial_qty_fraction": 0.1,
+        "entry_initial_ema_distance_fraction": 0.0005,
+        "entry_threshold_base": 0.01,
+        "entry_retracement_base": 0.0,
+        "close_retracement_base": 0.01,
         "twel_entry_gate_enabled": 0.0,
         "entry_cooldown_minutes": 0.0,
     }.items():
         recursive[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
     trailing = recursive.copy()
     trailing[
-        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_retracement_base_pct")
+        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_retracement_base")
     ] = 0.01
 
     output = runner.run(np.asarray([recursive, trailing], dtype=np.float64))
@@ -8338,8 +6060,8 @@ def test_mps_tm_multicoin_coin_override_controls_initial_ema_gate(side):
         collect_coin_fill_counts=True,
     )
     for key, value in {
-        "entry_initial_ema_dist": 0.1,
-        "entry_initial_qty_pct": 0.1,
+        "entry_initial_ema_distance_fraction": 0.1,
+        "entry_initial_qty_fraction": 0.1,
         "gate_initial": 1.0,
         "gate_reentry": 1.0,
     }.items():
@@ -8381,11 +6103,11 @@ def test_mps_tm_multicoin_coin_override_controls_reentry_ema_gate(side):
         collect_coin_fill_counts=True,
     )
     for key, value in {
-        "entry_double_down_factor": 1.0,
-        "entry_initial_ema_dist": 0.1,
-        "entry_initial_qty_pct": 0.1,
-        "entry_threshold_base_pct": 0.01,
-        "entry_retracement_base_pct": 0.0,
+        "entry_reentry_qty_multiplier": 1.0,
+        "entry_initial_ema_distance_fraction": 0.1,
+        "entry_initial_qty_fraction": 0.1,
+        "entry_threshold_base": 0.01,
+        "entry_retracement_base": 0.0,
         "gate_initial": 0.0,
         "gate_reentry": 1.0,
     }.items():
@@ -8428,19 +6150,22 @@ def test_mps_tm_fused_coin_overrides_resolve_ema_gates_per_side():
         return_context=True,
     )
     for key, value in {
-        "entry_initial_ema_dist": 0.1,
-        "entry_initial_qty_pct": 0.1,
+        "entry_initial_ema_distance_fraction": 0.1,
+        "entry_initial_qty_fraction": 0.1,
         "gate_initial": 1.0,
         "gate_reentry": 1.0,
     }.items():
         row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
     runner = MpsTrailingMartingaleMulticoinFusedRunner(
         run,
-        data,
+        data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
         pnl_lookback_bars=1440,
         long_coin_overrides=long_overrides,
         short_coin_overrides=short_overrides,
         collect_coin_fill_counts=True,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     )
 
     output = runner.run(np.asarray([row + row], dtype=np.float64))
@@ -8454,8 +6179,10 @@ def test_mps_tm_fused_coin_overrides_resolve_ema_gates_per_side():
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("side", ["long", "short"])
 @pytest.mark.parametrize("cooldown, expands", [(0.0, True), (100.0, False)])
+@pytest.mark.parametrize("market_orders_allowed", [False, True])
 def test_mps_tm_multicoin_recursive_market_entry_passive_suffix(
-    side, cooldown, expands
+    side, cooldown, expands,
+    market_orders_allowed,
 ):
     count = 6
     closes = np.tile(np.asarray([100.0, 120.0]), (count, 1))
@@ -8474,16 +6201,16 @@ def test_mps_tm_multicoin_recursive_market_entry_passive_suffix(
         lows=lows,
         first_valid_indices=(2, 2),
         collect_coin_fill_counts=True,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
+        market_orders_allowed=market_orders_allowed,
+        market_order_near_touch_fraction=0.001,
     )
     for key, value in {
-        "entry_double_down_factor": 1.0,
-        "entry_initial_qty_pct": 0.1,
-        "entry_initial_ema_dist": 0.0005,
-        "entry_threshold_base_pct": 0.01,
-        "entry_retracement_base_pct": 0.0,
-        "close_retracement_base_pct": 0.01,
+        "entry_reentry_qty_multiplier": 1.0,
+        "entry_initial_qty_fraction": 0.1,
+        "entry_initial_ema_distance_fraction": 0.0005,
+        "entry_threshold_base": 0.01,
+        "entry_retracement_base": 0.0,
+        "close_retracement_base": 0.01,
         "twel_entry_gate_enabled": 0.0,
         "entry_cooldown_minutes": cooldown,
     }.items():
@@ -8524,15 +6251,15 @@ def test_mps_tm_multicoin_recursive_market_entry_stops_duplicate_tick_suffix(
         first_valid_indices=(2, 2),
         collect_coin_fill_counts=True,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
+        market_order_near_touch_fraction=0.001,
     )
     for key, value in {
-        "entry_double_down_factor": 1.0,
-        "entry_initial_qty_pct": 0.1,
-        "entry_initial_ema_dist": 0.0005,
-        "entry_threshold_base_pct": 0.0,
-        "entry_retracement_base_pct": 0.0,
-        "close_retracement_base_pct": 0.01,
+        "entry_reentry_qty_multiplier": 1.0,
+        "entry_initial_qty_fraction": 0.1,
+        "entry_initial_ema_distance_fraction": 0.0005,
+        "entry_threshold_base": 0.0,
+        "entry_retracement_base": 0.0,
+        "close_retracement_base": 0.01,
         "twel_entry_gate_enabled": 0.0,
     }.items():
         row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
@@ -8550,10 +6277,12 @@ def test_mps_tm_multicoin_recursive_market_entry_stops_duplicate_tick_suffix(
     "threshold, expected_counts",
     [(0.06, [0.0, 1.0]), (0.16, [1.0, 2.0])],
 )
+@pytest.mark.parametrize("market_orders_allowed", [False, True])
 def test_mps_tm_multicoin_recursive_entry_gate_orders_cross_coin_ladders(
     side,
     threshold,
     expected_counts,
+    market_orders_allowed,
 ):
     count = 5
     closes = np.tile(np.asarray([100.0, 100.0]), (count, 1))
@@ -8574,20 +6303,20 @@ def test_mps_tm_multicoin_recursive_entry_gate_orders_cross_coin_ladders(
         markets=markets,
         first_valid_indices=(2, 2),
         collect_coin_fill_counts=True,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
+        market_orders_allowed=market_orders_allowed,
+        market_order_near_touch_fraction=0.001,
     )
     for key, value in {
-        "entry_double_down_factor": 1.0,
-        "entry_initial_qty_pct": 0.1,
-        "entry_initial_ema_dist": 0.0005,
-        "entry_threshold_base_pct": 0.01,
-        "entry_retracement_base_pct": 0.0,
-        "close_retracement_base_pct": 0.01,
-        "total_wallet_exposure_limit": 1.0,
+        "entry_reentry_qty_multiplier": 1.0,
+        "entry_initial_qty_fraction": 0.1,
+        "entry_initial_ema_distance_fraction": 0.0005,
+        "entry_threshold_base": 0.01,
+        "entry_retracement_base": 0.0,
+        "close_retracement_base": 0.01,
+        "total_wallet_exposure_limit_ratio": 1.0,
         "n_positions": 2.0,
         "twel_entry_gate_enabled": 1.0,
-        "twel_enforcer_threshold": threshold,
+        "twel_enforcer_threshold_ratio": threshold,
     }.items():
         row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
 
@@ -8600,7 +6329,8 @@ def test_mps_tm_multicoin_recursive_entry_gate_orders_cross_coin_ladders(
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_multicoin_recursive_entry_gate_keeps_partial_boundary(side):
+@pytest.mark.parametrize("market_orders_allowed", [False, True])
+def test_mps_tm_multicoin_recursive_entry_gate_keeps_partial_boundary(side, market_orders_allowed):
     count = 5
     closes = np.tile(np.asarray([100.0, 100.0]), (count, 1))
     highs = closes.copy()
@@ -8618,20 +6348,20 @@ def test_mps_tm_multicoin_recursive_entry_gate_keeps_partial_boundary(side):
         lows=lows,
         first_valid_indices=(2, 2),
         collect_coin_fill_counts=True,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
+        market_orders_allowed=market_orders_allowed,
+        market_order_near_touch_fraction=0.001,
     )
     for key, value in {
-        "entry_double_down_factor": 1.0,
-        "entry_initial_qty_pct": 0.1,
-        "entry_initial_ema_dist": 0.0005,
-        "entry_threshold_base_pct": 0.01,
-        "entry_retracement_base_pct": 0.0,
-        "close_retracement_base_pct": 0.01,
-        "total_wallet_exposure_limit": 1.0,
+        "entry_reentry_qty_multiplier": 1.0,
+        "entry_initial_qty_fraction": 0.1,
+        "entry_initial_ema_distance_fraction": 0.0005,
+        "entry_threshold_base": 0.01,
+        "entry_retracement_base": 0.0,
+        "close_retracement_base": 0.01,
+        "total_wallet_exposure_limit_ratio": 1.0,
         "n_positions": 2.0,
         "twel_entry_gate_enabled": 1.0,
-        "twel_enforcer_threshold": 0.18,
+        "twel_enforcer_threshold_ratio": 0.18,
     }.items():
         row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
 
@@ -8640,8 +6370,8 @@ def test_mps_tm_multicoin_recursive_entry_gate_keeps_partial_boundary(side):
 
     assert output["fill_count_entry"].item() == 4.0
     assert output["coin_fill_counts"].cpu().tolist() == [[2.0, 2.0]]
-    exposure = output["total_wallet_exposure_max"].item()
-    assert 0.17 < exposure < 0.18
+    cost_key = "pprice" if side == "long" else "short_pprice"
+    assert 170.0 < output[cost_key].item() < 180.0
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -8670,17 +6400,17 @@ def test_mps_tm_multicoin_coin_override_selects_recursive_market_entry(side):
         first_valid_indices=(2, 2),
         collect_coin_fill_counts=True,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
+        market_order_near_touch_fraction=0.001,
     )
     for key, value in {
-        "entry_double_down_factor": 1.0,
-        "entry_initial_qty_pct": 0.1,
-        "entry_initial_ema_dist": 0.0005,
-        "entry_threshold_base_pct": 0.01,
-        "entry_retracement_base_pct": 0.01,
-        "close_retracement_base_pct": 0.01,
+        "entry_reentry_qty_multiplier": 1.0,
+        "entry_initial_qty_fraction": 0.1,
+        "entry_initial_ema_distance_fraction": 0.0005,
+        "entry_threshold_base": 0.01,
+        "entry_retracement_base": 0.01,
+        "close_retracement_base": 0.01,
         "twel_entry_gate_enabled": 1.0,
-        "twel_enforcer_threshold": 1.0,
+        "twel_enforcer_threshold_ratio": 1.0,
     }.items():
         row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
 
@@ -8721,8 +6451,8 @@ def test_mps_tm_multicoin_trailing_market_close_uses_stored_next_close_intent(si
             0.001,
             0.0,
             1.0,
-            maker_fee=0.0,
-            taker_fee=0.01,
+            maker_fee_fraction=0.0,
+            taker_fee_fraction=0.01,
         )
         for _ in range(2)
     ]
@@ -8736,16 +6466,16 @@ def test_mps_tm_multicoin_trailing_market_close_uses_stored_next_close_intent(si
         markets=markets,
         collect_coin_fill_counts=True,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
-        market_order_slippage_pct=0.01,
+        market_order_near_touch_fraction=0.001,
+        market_order_slippage_fraction=0.01,
     )
     for key, value in {
-        "entry_initial_ema_dist": 0.0005,
-        "entry_threshold_base_pct": 10.0,
-        "entry_retracement_base_pct": 0.01,
-        "close_qty_pct": 1.0,
-        "close_threshold_base_pct": 0.02,
-        "close_retracement_base_pct": 0.01,
+        "entry_initial_ema_distance_fraction": 0.0005,
+        "entry_threshold_base": 10.0,
+        "entry_retracement_base": 0.01,
+        "close_qty_fraction": 1.0,
+        "close_threshold_base": 0.02,
+        "close_retracement_base": 0.01,
         "entry_cooldown_minutes": 100.0,
     }.items():
         row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
@@ -8784,8 +6514,8 @@ def test_mps_tm_multicoin_recursive_next_close_promotes_without_suffix(side):
             0.001,
             0.0,
             1.0,
-            maker_fee=0.0,
-            taker_fee=0.01,
+            maker_fee_fraction=0.0,
+            taker_fee_fraction=0.01,
         )
         for _ in range(2)
     ]
@@ -8799,14 +6529,14 @@ def test_mps_tm_multicoin_recursive_next_close_promotes_without_suffix(side):
         markets=markets,
         collect_coin_fill_counts=True,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
+        market_order_near_touch_fraction=0.001,
     )
     for key, value in {
-        "entry_initial_ema_dist": 0.0005,
-        "entry_retracement_base_pct": 0.001,
-        "close_qty_pct": 1.0,
-        "close_threshold_base_pct": 0.0005,
-        "close_retracement_base_pct": 0.0,
+        "entry_initial_ema_distance_fraction": 0.0005,
+        "entry_retracement_base": 0.001,
+        "close_qty_fraction": 1.0,
+        "close_threshold_base": 0.0005,
+        "close_retracement_base": 0.0,
         "entry_cooldown_minutes": 100.0,
     }.items():
         row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
@@ -8826,7 +6556,8 @@ def test_mps_tm_multicoin_recursive_next_close_promotes_without_suffix(side):
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_multicoin_expanded_recursive_close_promotes_each_group(side):
+@pytest.mark.parametrize("market_orders_allowed", [False, True])
+def test_mps_tm_multicoin_expanded_recursive_close_promotes_each_group(side, market_orders_allowed):
     count = 6
     base = np.asarray([100.0, 120.0])
     closes = np.tile(base, (count, 1))
@@ -8837,6 +6568,9 @@ def test_mps_tm_multicoin_expanded_recursive_close_promotes_each_group(side):
         highs[4] = base * (1.0 + trigger_distance)
     else:
         lows[4] = base * (1.0 - trigger_distance)
+    if not market_orders_allowed:
+        highs[3] = base * 1.01
+        lows[3] = base * 0.99
     markets = [
         ProxyMarket(
             0.001,
@@ -8844,8 +6578,8 @@ def test_mps_tm_multicoin_expanded_recursive_close_promotes_each_group(side):
             0.001,
             0.0,
             1.0,
-            maker_fee=0.0,
-            taker_fee=0.01,
+            maker_fee_fraction=0.0,
+            taker_fee_fraction=0.01,
         )
         for _ in range(2)
     ]
@@ -8858,17 +6592,17 @@ def test_mps_tm_multicoin_expanded_recursive_close_promotes_each_group(side):
         lows=lows,
         markets=markets,
         collect_coin_fill_counts=True,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.1,
+        market_orders_allowed=market_orders_allowed,
+        market_order_near_touch_fraction=0.1,
     )
     for key, value in {
-        "entry_initial_ema_dist": 0.0005,
-        "entry_initial_qty_pct": 1.0,
-        "entry_retracement_base_pct": 0.001,
-        "close_qty_pct": 0.25,
-        "close_threshold_base_pct": 0.005,
-        "close_threshold_we_weight": 0.01,
-        "close_retracement_base_pct": 0.0,
+        "entry_initial_ema_distance_fraction": 0.0005,
+        "entry_initial_qty_fraction": 1.0,
+        "entry_retracement_base": 0.001,
+        "close_qty_fraction": 0.25,
+        "close_threshold_base": 0.005,
+        "close_threshold_exposure_ratio_slope": 0.01,
+        "close_retracement_base": 0.0,
         "entry_cooldown_minutes": 100.0,
     }.items():
         row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
@@ -8889,7 +6623,11 @@ def test_mps_tm_multicoin_expanded_recursive_close_promotes_each_group(side):
     )
     assert all(count > 2.0 for count in output["coin_fill_counts"][0].cpu())
     assert output[size_key].item() == 0.0
-    assert output["balance"].item() < 1_000.0
+    if market_orders_allowed:
+        assert output["balance"].item() < 1_000.0
+    else:
+        # No taker fees or market promotion: filled passive close groups profit.
+        assert output["balance"].item() > 1_000.0
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -8912,14 +6650,14 @@ def test_mps_tm_multicoin_coin_override_selects_recursive_market_close(side):
         lows=closes,
         collect_coin_fill_counts=True,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
+        market_order_near_touch_fraction=0.001,
     )
     for key, value in {
-        "entry_initial_ema_dist": 0.0005,
-        "entry_retracement_base_pct": 0.001,
-        "close_qty_pct": 1.0,
-        "close_threshold_base_pct": 0.0005,
-        "close_retracement_base_pct": 0.01,
+        "entry_initial_ema_distance_fraction": 0.0005,
+        "entry_retracement_base": 0.001,
+        "close_qty_fraction": 1.0,
+        "close_threshold_base": 0.0005,
+        "close_retracement_base": 0.01,
         "entry_cooldown_minutes": 100.0,
     }.items():
         row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
@@ -8960,15 +6698,15 @@ def test_mps_tm_multicoin_recursive_market_close_uses_executable_minimum(side):
         markets=markets,
         collect_coin_fill_counts=True,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.02,
+        market_order_near_touch_fraction=0.02,
     )
     for key, value in {
-        "entry_initial_ema_dist": 0.0005,
-        "entry_retracement_base_pct": 0.001,
-        "close_qty_pct": 0.1,
-        "close_threshold_base_pct": 0.0005,
-        "close_threshold_we_weight": 0.01,
-        "close_retracement_base_pct": 0.0,
+        "entry_initial_ema_distance_fraction": 0.0005,
+        "entry_retracement_base": 0.001,
+        "close_qty_fraction": 0.1,
+        "close_threshold_base": 0.0005,
+        "close_threshold_exposure_ratio_slope": 0.01,
+        "close_retracement_base": 0.0,
         "entry_cooldown_minutes": 100.0,
     }.items():
         row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
@@ -9016,15 +6754,15 @@ def test_mps_tm_multicoin_recursive_market_close_preserves_below_min_position():
         markets=markets,
         collect_coin_fill_counts=True,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.02,
+        market_order_near_touch_fraction=0.02,
     )
     for key, value in {
-        "entry_initial_ema_dist": 0.0005,
-        "entry_retracement_base_pct": 0.001,
-        "close_qty_pct": 0.1,
-        "close_threshold_base_pct": 0.0005,
-        "close_threshold_we_weight": 0.01,
-        "close_retracement_base_pct": 0.0,
+        "entry_initial_ema_distance_fraction": 0.0005,
+        "entry_retracement_base": 0.001,
+        "close_qty_fraction": 0.1,
+        "close_threshold_base": 0.0005,
+        "close_threshold_exposure_ratio_slope": 0.01,
+        "close_retracement_base": 0.0,
         "entry_cooldown_minutes": 100.0,
     }.items():
         row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
@@ -9066,10 +6804,10 @@ def test_mps_ema_multicoin_short_market_entry_uses_executable_minimum():
         markets=markets,
         collect_coin_fill_counts=True,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
+        market_order_near_touch_fraction=0.001,
     )
-    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("base_qty_pct")] = 0.0001
-    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset")] = 0.0005
+    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("base_qty_fraction")] = 0.0001
+    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_base")] = 0.0005
     params = np.asarray([row], dtype=np.float64)
 
     output = runner.run(params)
@@ -9104,13 +6842,13 @@ def test_mps_tm_multicoin_short_market_entry_uses_executable_minimum():
         markets=markets,
         collect_coin_fill_counts=True,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
+        market_order_near_touch_fraction=0.001,
     )
     for key, value in {
-        "entry_initial_qty_pct": 0.0001,
-        "entry_initial_ema_dist": 0.0005,
-        "entry_retracement_base_pct": 0.01,
-        "close_retracement_base_pct": 0.01,
+        "entry_initial_qty_fraction": 0.0001,
+        "entry_initial_ema_distance_fraction": 0.0005,
+        "entry_retracement_base": 0.01,
+        "close_retracement_base": 0.01,
     }.items():
         row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
 
@@ -9144,11 +6882,11 @@ def test_mps_ema_multicoin_market_entry_cap_uses_market_touch(side):
         lows=lows,
         markets=markets,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.003,
+        market_order_near_touch_fraction=0.003,
     )
-    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("base_qty_pct")] = 1.0
-    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset")] = 0.002
-    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("total_wallet_exposure_limit")] = 0.2
+    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("base_qty_fraction")] = 1.0
+    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_base")] = 0.002
+    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("total_wallet_exposure_limit_ratio")] = 0.2
     row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("n_positions")] = 2.0
     params = np.asarray([row], dtype=np.float64)
 
@@ -9157,12 +6895,12 @@ def test_mps_ema_multicoin_market_entry_cap_uses_market_touch(side):
 
     size_key = "psize" if side == "long" else "short_psize"
     assert promoted["fill_count"].item() == 2.0
-    expected_size = 1.998 if side == "long" else 1.996
+    # Rust retains the full 1.002 long clip on one coin and portfolio-clips
+    # the other to .997 at the market touch. Short clips are .998 each.
+    expected_size = 1.999 if side == "long" else 1.996
     assert promoted[size_key].item() == pytest.approx(expected_size)
-    assert promoted["total_wallet_exposure_max"].item() == pytest.approx(
-        expected_size * 100.0 / 1_000.0
-    )
-    assert promoted["total_wallet_exposure_max"].item() < 0.2
+    # The two actual market-touch clips stay below the 200 USD portfolio cap.
+    assert promoted[size_key].item() * 100.0 < 200.0
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -9186,14 +6924,14 @@ def test_mps_tm_multicoin_market_entry_cap_uses_market_touch(side):
         lows=lows,
         markets=markets,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.003,
+        market_order_near_touch_fraction=0.003,
     )
     for key, value in {
-        "entry_initial_qty_pct": 1.0,
-        "entry_initial_ema_dist": 0.002,
-        "entry_retracement_base_pct": 0.01,
-        "close_retracement_base_pct": 0.01,
-        "total_wallet_exposure_limit": 0.2,
+        "entry_initial_qty_fraction": 1.0,
+        "entry_initial_ema_distance_fraction": 0.002,
+        "entry_retracement_base": 0.01,
+        "close_retracement_base": 0.01,
+        "total_wallet_exposure_limit_ratio": 0.2,
         "n_positions": 2.0,
     }.items():
         row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
@@ -9207,10 +6945,8 @@ def test_mps_tm_multicoin_market_entry_cap_uses_market_touch(side):
     assert promoted[size_key].item() == pytest.approx(expected_size)
     passive_limit_size = 2.003 if side == "long" else 1.995
     assert promoted[size_key].item() != pytest.approx(passive_limit_size)
-    assert promoted["total_wallet_exposure_max"].item() == pytest.approx(
-        expected_size * 100.0 / 1_000.0
-    )
-    assert promoted["total_wallet_exposure_max"].item() < 0.2
+    # The two actual market-touch clips stay below the 200 USD portfolio cap.
+    assert promoted[size_key].item() * 100.0 < 200.0
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -9227,8 +6963,8 @@ def test_mps_ema_multicoin_market_close_uses_stored_next_close_intent(side):
             0.001,
             0.0,
             1.0,
-            maker_fee=0.0,
-            taker_fee=0.01,
+            maker_fee_fraction=0.0,
+            taker_fee_fraction=0.01,
         )
         for _ in range(2)
     ]
@@ -9252,10 +6988,10 @@ def test_mps_ema_multicoin_market_close_uses_stored_next_close_intent(side):
         markets=markets,
         collect_coin_fill_counts=True,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
-        market_order_slippage_pct=0.01,
+        market_order_near_touch_fraction=0.001,
+        market_order_slippage_fraction=0.01,
     )
-    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset")] = 0.0005
+    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_base")] = 0.0005
     row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("entry_cooldown_minutes")] = 100.0
     params = np.asarray([row], dtype=np.float64)
 
@@ -9289,8 +7025,8 @@ def test_mps_ema_multicoin_fused_market_execution_covers_both_sides():
             0.001,
             0.0,
             1.0,
-            maker_fee=0.0,
-            taker_fee=0.01,
+            maker_fee_fraction=0.0,
+            taker_fee_fraction=0.01,
         )
         for _ in range(2)
     ]
@@ -9303,31 +7039,39 @@ def test_mps_ema_multicoin_fused_market_execution_covers_both_sides():
         lows=closes,
         markets=markets,
         return_context=True,
+        market_order_slippage_fraction=0.01,
     )
-    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset")] = 0.0005
+    row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_base")] = 0.0005
     row[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("entry_cooldown_minutes")] = 100.0
     params = np.asarray([row + row, row + row], dtype=np.float64)
     overrides = np.full((2, EMA_ANCHOR_COIN_OVERRIDE_COLS), np.nan, dtype=np.float32)
     resting_runner = MpsEmaAnchorMulticoinFusedRunner(
         run,
-        data,
+        data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
         pnl_lookback_bars=1440,
         long_coin_overrides=overrides,
         short_coin_overrides=overrides,
         collect_coin_fill_counts=True,
         hedge_mode=True,
+        market_order_slippage_fraction=0.01,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     )
     market_runner = MpsEmaAnchorMulticoinFusedRunner(
         run,
-        data,
+        data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
         pnl_lookback_bars=1440,
         long_coin_overrides=overrides,
         short_coin_overrides=overrides,
         collect_coin_fill_counts=True,
         hedge_mode=True,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
-        market_order_slippage_pct=0.01,
+        market_order_near_touch_fraction=0.001,
+        market_order_slippage_fraction=0.01,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     )
 
     end_steps = np.asarray([count - 2, count - 1], dtype=np.int32)
@@ -9363,8 +7107,8 @@ def test_mps_tm_multicoin_fused_trailing_market_entries_respect_position_mode(
             0.001,
             0.0,
             1.0,
-            maker_fee=0.0,
-            taker_fee=0.01,
+            maker_fee_fraction=0.0,
+            taker_fee_fraction=0.01,
         )
         for _ in range(2)
     ]
@@ -9377,11 +7121,12 @@ def test_mps_tm_multicoin_fused_trailing_market_entries_respect_position_mode(
         lows=closes,
         markets=markets,
         return_context=True,
+        market_order_slippage_fraction=0.01,
     )
     for key, value in {
-        "entry_initial_ema_dist": 0.0005,
-        "entry_retracement_base_pct": 0.01,
-        "close_retracement_base_pct": 0.01,
+        "entry_initial_ema_distance_fraction": 0.0005,
+        "entry_retracement_base": 0.01,
+        "close_retracement_base": 0.01,
         "entry_cooldown_minutes": 100.0,
     }.items():
         row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
@@ -9391,24 +7136,31 @@ def test_mps_tm_multicoin_fused_trailing_market_entries_respect_position_mode(
     )
     resting_runner = MpsTrailingMartingaleMulticoinFusedRunner(
         run,
-        data,
+        data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
         pnl_lookback_bars=1440,
         long_coin_overrides=overrides,
         short_coin_overrides=overrides,
         collect_coin_fill_counts=True,
         hedge_mode=hedge_mode,
+        market_order_slippage_fraction=0.01,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     )
     market_runner = MpsTrailingMartingaleMulticoinFusedRunner(
         run,
-        data,
+        data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
         pnl_lookback_bars=1440,
         long_coin_overrides=overrides,
         short_coin_overrides=overrides,
         collect_coin_fill_counts=True,
         hedge_mode=hedge_mode,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
-        market_order_slippage_pct=0.01,
+        market_order_near_touch_fraction=0.001,
+        market_order_slippage_fraction=0.01,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     )
 
     resting = resting_runner.run(params)
@@ -9437,8 +7189,10 @@ def test_mps_tm_multicoin_fused_trailing_market_entries_respect_position_mode(
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("hedge_mode", [True, False])
+@pytest.mark.parametrize("market_orders_allowed", [False, True])
 def test_mps_tm_multicoin_fused_recursive_market_entries_respect_position_mode(
     hedge_mode,
+    market_orders_allowed,
 ):
     count = 6
     closes = np.tile(np.asarray([100.0, 120.0]), (count, 1))
@@ -9457,14 +7211,14 @@ def test_mps_tm_multicoin_fused_recursive_market_entries_respect_position_mode(
         return_context=True,
     )
     for key, value in {
-        "entry_double_down_factor": 1.0,
-        "entry_initial_qty_pct": 0.1,
-        "entry_initial_ema_dist": 0.0005,
-        "entry_threshold_base_pct": 0.01,
-        "entry_retracement_base_pct": 0.0,
-        "close_retracement_base_pct": 0.01,
+        "entry_reentry_qty_multiplier": 1.0,
+        "entry_initial_qty_fraction": 0.1,
+        "entry_initial_ema_distance_fraction": 0.0005,
+        "entry_threshold_base": 0.01,
+        "entry_retracement_base": 0.0,
+        "close_retracement_base": 0.01,
         "twel_entry_gate_enabled": 1.0,
-        "twel_enforcer_threshold": 1.0,
+        "twel_enforcer_threshold_ratio": 1.0,
     }.items():
         row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
     params = np.asarray([row + row], dtype=np.float64)
@@ -9473,14 +7227,17 @@ def test_mps_tm_multicoin_fused_recursive_market_entries_respect_position_mode(
     )
     runner = MpsTrailingMartingaleMulticoinFusedRunner(
         run,
-        data,
+        data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
         pnl_lookback_bars=1440,
         long_coin_overrides=overrides,
         short_coin_overrides=overrides,
         collect_coin_fill_counts=True,
         hedge_mode=hedge_mode,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
+        market_orders_allowed=market_orders_allowed,
+        market_order_near_touch_fraction=0.001,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     )
 
     output = runner.run(params)
@@ -9500,8 +7257,10 @@ def test_mps_tm_multicoin_fused_recursive_market_entries_respect_position_mode(
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("hedge_mode", [True, False])
+@pytest.mark.parametrize("market_orders_allowed", [False, True])
 def test_mps_tm_multicoin_fused_recursive_market_closes_respect_position_mode(
     hedge_mode,
+    market_orders_allowed,
 ):
     count = 6
     base = np.asarray([100.0, 120.0])
@@ -9510,6 +7269,9 @@ def test_mps_tm_multicoin_fused_recursive_market_closes_respect_position_mode(
     lows = closes.copy()
     highs[4] = base * 1.06
     lows[4] = base * 0.94
+    if not market_orders_allowed:
+        highs[3] = base * 1.01
+        lows[3] = base * 0.99
     markets = [
         ProxyMarket(
             0.001,
@@ -9517,8 +7279,8 @@ def test_mps_tm_multicoin_fused_recursive_market_closes_respect_position_mode(
             0.001,
             0.0,
             1.0,
-            maker_fee=0.0,
-            taker_fee=0.01,
+            maker_fee_fraction=0.0,
+            taker_fee_fraction=0.01,
         )
         for _ in range(2)
     ]
@@ -9533,13 +7295,13 @@ def test_mps_tm_multicoin_fused_recursive_market_closes_respect_position_mode(
         return_context=True,
     )
     for key, value in {
-        "entry_initial_ema_dist": 0.0005,
-        "entry_initial_qty_pct": 1.0,
-        "entry_retracement_base_pct": 0.001,
-        "close_qty_pct": 0.25,
-        "close_threshold_base_pct": 0.005,
-        "close_threshold_we_weight": 0.01,
-        "close_retracement_base_pct": 0.0,
+        "entry_initial_ema_distance_fraction": 0.0005,
+        "entry_initial_qty_fraction": 1.0,
+        "entry_retracement_base": 0.001,
+        "close_qty_fraction": 0.25,
+        "close_threshold_base": 0.005,
+        "close_threshold_exposure_ratio_slope": 0.01,
+        "close_retracement_base": 0.0,
         "entry_cooldown_minutes": 100.0,
     }.items():
         row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(key)] = value
@@ -9549,14 +7311,17 @@ def test_mps_tm_multicoin_fused_recursive_market_closes_respect_position_mode(
     )
     runner = MpsTrailingMartingaleMulticoinFusedRunner(
         run,
-        data,
+        data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
         pnl_lookback_bars=1440,
         long_coin_overrides=overrides,
         short_coin_overrides=overrides,
         collect_coin_fill_counts=True,
         hedge_mode=hedge_mode,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.1,
+        market_orders_allowed=market_orders_allowed,
+        market_order_near_touch_fraction=0.1,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     )
 
     output = runner.run(params)
@@ -9571,21 +7336,20 @@ def test_mps_tm_multicoin_fused_recursive_market_closes_respect_position_mode(
     assert all(
         count > expected_min_coin_fills for count in output["coin_fill_counts"][0].cpu()
     )
-    assert output["balance"].item() < 1_000.0
+    if market_orders_allowed:
+        assert output["balance"].item() < 1_000.0
+    else:
+        # No taker fees or market promotion: filled passive close groups profit.
+        assert output["balance"].item() > 1_000.0
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 def test_mps_ema_anchor_multicoin_fused_kernel_smoke_all_hsl_modes():
     import passivbot_rust
 
-    source = _with_hsl_features(
-        passivbot_rust.mps_ema_anchor_multicoin_source_py(),
-        ema_tail_enabled=True,
-        raw_drawdown_enabled=True,
-        raw_tail_enabled=True,
-    )
+    source = passivbot_rust.mps_ema_anchor_multicoin_source_py()
     assert "kernel void passivbot_ema_anchor_multicoin_fused" in source
-    assert "constant int FUSED_SCALAR_COLS = 72" in source
+    assert "constant int FUSED_SCALAR_COLS = 67" in source
 
     count = 512
     coin_count = 3
@@ -9618,38 +7382,22 @@ def test_mps_ema_anchor_multicoin_fused_kernel_smoke_all_hsl_modes():
     ]
     data = build_mps_multicoin_data(hlcvs, timestamps, runs, markets)
 
-    base = [
-        0.1,
-        10.0,
-        30.0,
-        1.5,
-        0.01,
-        0.0,
-        0.0,
-        0.0,
-        60.0,
-        60.0,
-        0.0,
-        1.0,
-        60.0,
-        60.0,
-        0.0,
-        1.0,
-        0.0,
-        0.0,
-        2.0,
-    ]
-    base += _single_coin_exposure_fields() + [0.0, 0.0]
-    base += list(_UNSTUCK_DISABLED_VALUES.values())
+    candidate_values = {key: 0.0 for key in EMA_ANCHOR_MULTICOIN_PARAM_KEYS}
+    candidate_values.update(base_qty_fraction=.1, ema_span_0_minutes=10., ema_span_1_minutes=30.,
+        entry_qty_exposure_coefficient=1.5, offset_base=.01,
+        offset_log_range_ema_span_1h_candles=60., offset_log_range_ema_span_minutes=60.,
+        total_wallet_exposure_limit_ratio=1., forager_volume_ema_span_minutes=60.,
+        forager_log_range_ema_span_minutes=60., forager_score_weights_ema_readiness=1.,
+        n_positions=2., twel_entry_gate_enabled=1., twel_enforcer_threshold_ratio=1.,
+        unstuck_ema_span_0_minutes=2., unstuck_ema_span_1_minutes=3.,
+        realized_loss_memory_ema_span_minutes=43200., loss_gate_max_drawdown_fraction=0.0)
+    candidate_values.update(_UNSTUCK_DISABLED_VALUES)
+    candidate_values.update(_ADAPTIVE_DISABLED_VALUES)
+    candidate_values.update(_HSL_DISABLED_VALUES)
 
     def side_row(signal_mode):
-        hsl = dict(_HSL_DISABLED_VALUES)
-        hsl["hsl_enabled"] = 1.0
-        hsl["hsl_red_threshold"] = 0.9
-        hsl["hsl_signal_mode"] = float(signal_mode)
-        row = base + list(hsl.values()) + [2.0, 3.0] + list(_ADAPTIVE_DISABLED_VALUES.values())
-        assert len(row) == len(EMA_ANCHOR_MULTICOIN_PARAM_KEYS)
-        return row
+        side_values = {**candidate_values, "hsl_enabled": 1., "hsl_signal_mode": float(signal_mode)}
+        return [side_values[key] for key in EMA_ANCHOR_MULTICOIN_PARAM_KEYS]
 
     unstuck_long = side_row(0)
     unstuck_long[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("unstuck_enabled")] = 1.0
@@ -9676,26 +7424,16 @@ def test_mps_ema_anchor_multicoin_fused_kernel_smoke_all_hsl_modes():
         dtype=torch.float32,
         device=gpu_device(),
     )
-    run_settings = torch.tensor(
-        [
-            1_000.0,
-            50.0,
-            60_000.0,
-            0.0,
-            0.02,
-            1.0,
-            1.0,
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-            0.0,
-            0.001,
-            0.0,
-        ],
-        dtype=torch.float32,
-        device=gpu_device(),
-    )
+    abi_runner = MpsEmaAnchorMulticoinFusedRunner(runs[0], data, loss_gate_enabled=False, pnl_lookback_bars=1440,
+        collect_coin_fill_counts=True, forager_score_hysteresis={"long": .02, "short": .02},
+        loss_gate_max_drawdown_fraction=None, side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False})
+    run_settings = abi_runner.settings
+    from optimization.gpu.ema_bootstrap import pack_bootstrap_counts
+    bootstrap_counts = torch.as_tensor(pack_bootstrap_counts(
+        np.asarray(rows, dtype=np.float64), EMA_ANCHOR_MULTICOIN_PARAM_KEYS,
+        (np.full((coin_count, overrides.shape[1]), np.nan),) * 2,
+        interval_minutes=1, available=count), dtype=torch.int32, device=gpu_device())
     sizes = torch.tensor(
         [
             batch_size,
@@ -9713,17 +7451,20 @@ def test_mps_ema_anchor_multicoin_fused_kernel_smoke_all_hsl_modes():
     end_steps = torch.full(
         (batch_size,), data["n"] - 1, dtype=torch.int32, device=gpu_device()
     )
-    daily = torch.zeros(
-        (batch_size, data["n_days"], 9), dtype=torch.float32, device=gpu_device()
+    daily = torch.zeros(1, dtype=torch.float32, device=gpu_device())
+    scalars = torch.zeros(
+        (batch_size, MPS_MULTICOIN_FUSED_SCALAR_COLS),
+        dtype=torch.float32,
+        device=gpu_device(),
     )
-    daily[:, :, 1].fill_(float("inf"))
-    daily[:, :, 5].fill_(float("inf"))
-    scalars = torch.zeros((batch_size, 72), dtype=torch.float32, device=gpu_device())
-    gaps = torch.zeros((batch_size, 128), dtype=torch.int32, device=gpu_device())
     coin_fill_counts = torch.zeros(
         (batch_size, coin_count), dtype=torch.float32, device=gpu_device()
     )
 
+    core_output = torch.empty(
+        (batch_size, len(passivbot_rust.get_core_gpu_observation_catalog()["fields"])),
+        dtype=torch.float32, device=gpu_device(),
+    )
     # Match the production history specialization and scratch ABI.
     capacity = min(count + 2, 1440 + 2)
     _, nodes = _hsl_layout(capacity)
@@ -9740,11 +7481,9 @@ def test_mps_ema_anchor_multicoin_fused_kernel_smoke_all_hsl_modes():
         ),
     )
     source = "#define PASSIVBOT_HSL_LOOKBACK 1440\n" + _with_hsl(source, capacity)
-    source = source.replace(
-        "constant int MAX_COINS = 64;", f"constant int MAX_COINS = {coin_count};"
-    )
-    library = compile_shader(source)
+    library = compile_shader(source, mps_coin_capacity=4, cuda_coin_capacity=4)
     library.passivbot_ema_anchor_multicoin_fused(
+        data["market_execution_ticks"],
         data["bars"],
         data["fill_ticks"],
         data["touch_ticks"],
@@ -9753,13 +7492,13 @@ def test_mps_ema_anchor_multicoin_fused_kernel_smoke_all_hsl_modes():
         overrides,
         overrides,
         params,
+        bootstrap_counts,
         run_settings,
-        sizes,
-        end_steps,
+        _pack_replay_control(sizes, end_steps),
         daily,
         scalars,
-        gaps,
         coin_fill_counts,
+        core_output,
         *hsl_buffers,
         threads=(batch_size, 1, 1),
     )
@@ -9772,15 +7511,6 @@ def test_mps_ema_anchor_multicoin_fused_kernel_smoke_all_hsl_modes():
     assert (values[:3, 24] - values[:3, 26] > 0.0).all()
     assert values[:3, 32:34].tolist() == [[1.0, 1.0]] * 3
     assert (values[:3, 38] > 0.0).all()
-    assert (values[:3, 64] > 0.0).all()
-    assert (values[:3, 65] > 0.0).all()
-    assert (values[:3, 66] > 0.0).all()
-    assert (values[:3, 67] > 0.0).all()
-    np.testing.assert_allclose(values[:3, 18], values[:3, 58] + values[:3, 60])
-    np.testing.assert_allclose(values[:3, 19], values[:3, 59] + values[:3, 61])
-    np.testing.assert_allclose(values[:3, 24], daily[:3, :, 8].sum(dim=1).cpu().numpy())
-    # Rust analyzes abs(long TWE + signed short TWE), not gross exposure.
-    assert (values[:3, 22] <= 1.01).all()
     assert (coin_fill_counts[:3].sum(dim=1).cpu().numpy() > 0.0).all()
     # Mixed/unknown signal modes remain fail closed. Auto-unstuck is valid on
     # either or both directional surfaces; the fused kernel chooses only one
@@ -9798,17 +7528,15 @@ def test_mps_ema_anchor_multicoin_fused_kernel_smoke_all_hsl_modes():
     )
     runner = MpsEmaAnchorMulticoinFusedRunner(
         runs[0],
-        data,
+        data, loss_gate_enabled=False,
         pnl_lookback_bars=1440,
         long_coin_overrides=override_matrix,
         short_coin_overrides=override_matrix,
-        forager_score_hysteresis_pct=0.02,
-        max_realized_loss_pct=1.0,
+        forager_score_hysteresis={"long": 0.02, "short": 0.02},
+        loss_gate_max_drawdown_fraction=None,
         collect_coin_fill_counts=True,
-        hsl_ema_tail_enabled=True,
-        hsl_raw_drawdown_enabled=True,
-        hsl_raw_tail_enabled=True,
-        recovery_distribution_enabled=True,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
     )
     torch.testing.assert_close(runner.settings, run_settings)
     for invalid_row in rows[3:5]:
@@ -9819,63 +7547,8 @@ def test_mps_ema_anchor_multicoin_fused_kernel_smoke_all_hsl_modes():
         np.asarray(rows, dtype=np.float64)[valid_indices], profile=True
     )
     synchronize()
-    torch.testing.assert_close(runner_output["day_end_eq"], daily[valid_indices, :, 0])
-    torch.testing.assert_close(runner_output["day_min_eq"], daily[valid_indices, :, 1])
     torch.testing.assert_close(runner_output["fill_count"], scalars[valid_indices, 24])
-    torch.testing.assert_close(
-        runner_output["entry_initial_balance_pct_long"], scalars[valid_indices, 21]
-    )
-    torch.testing.assert_close(
-        runner_output["entry_initial_balance_pct_short"], scalars[valid_indices, 57]
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_drawdown_ema_max_long"], scalars[valid_indices, 55]
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_drawdown_ema_max_short"], scalars[valid_indices, 56]
-    )
-    torch.testing.assert_close(
-        runner_output["profit_sum_long"], scalars[valid_indices, 58]
-    )
-    torch.testing.assert_close(
-        runner_output["loss_sum_long"], scalars[valid_indices, 59]
-    )
-    torch.testing.assert_close(
-        runner_output["profit_sum_short"], scalars[valid_indices, 60]
-    )
-    torch.testing.assert_close(
-        runner_output["loss_sum_short"], scalars[valid_indices, 61]
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_strategy_eq_recovery_max_ms_long"],
-        scalars[valid_indices, 62],
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_strategy_eq_recovery_max_ms_short"],
-        scalars[valid_indices, 63],
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_drawdown_ema_mean_worst_1pct_long"],
-        scalars[valid_indices, 64],
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_drawdown_ema_mean_worst_1pct_short"],
-        scalars[valid_indices, 65],
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_drawdown_raw_max_long"], scalars[valid_indices, 66]
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_drawdown_raw_max_short"], scalars[valid_indices, 67]
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_drawdown_raw_mean_worst_1pct_long"],
-        scalars[valid_indices, 68],
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_drawdown_raw_mean_worst_1pct_short"],
-        scalars[valid_indices, 69],
-    )
+    torch.testing.assert_close(runner_output["balance"], scalars[valid_indices, 10])
     assert runner_output["alive"].cpu().tolist() == [
         True,
         True,
@@ -9887,132 +7560,7 @@ def test_mps_ema_anchor_multicoin_fused_kernel_smoke_all_hsl_modes():
     assert torch.equal(
         runner_output["coin_fill_counts"], coin_fill_counts[valid_indices]
     )
-    recovery = strategy_eq_recovery_distribution_from_samples(
-        runner_output["strategy_eq_recovery_samples"],
-        sample_interval_days=runner_output["strategy_eq_recovery_sample_interval_days"],
-    )
-    assert torch.isfinite(recovery).all().item()
-    assert (recovery[:, 3] > 0.0).all().item()
     assert runner.last_profile["kernel_seconds"] >= 0.0
-
-    metric_rows = []
-    red_threshold_index = EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("hsl_red_threshold")
-    restart_policy_index = EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("hsl_restart_policy")
-    for signal_mode in range(3):
-        row = side_row(signal_mode) + side_row(signal_mode)
-        for side_offset in (0, len(EMA_ANCHOR_MULTICOIN_PARAM_KEYS)):
-            row[side_offset + red_threshold_index] = 0.001
-            row[side_offset + restart_policy_index] = 2.0
-        metric_rows.append(row)
-
-    proxy = MpsMulticoinEmaProxy.__new__(MpsMulticoinEmaProxy)
-    proxy.hsl_engine = "legacy"
-    proxy.batch_size = 3
-    proxy._torch = torch
-    proxy.profile_enabled = False
-    proxy.metrics_data = {"ts0": data["ts0"], "n": data["n"]}
-    proxy.run = runs[0]
-    proxy.sides = ["long", "short"]
-    proxy.needed_metrics = {
-        "hard_stop_panic_close_loss_drawdown_pct_mean",
-        "hard_stop_time_in_red_pct",
-        "hard_stop_triggers",
-        "hard_stop_triggers_long",
-        "hard_stop_triggers_short",
-        "drawdown_worst_ema_strategy_eq",
-        "drawdown_worst_ema_strategy_eq_long",
-        "drawdown_worst_ema_strategy_eq_short",
-        "drawdown_worst_mean_1pct_ema_strategy_eq",
-        "drawdown_worst_mean_1pct_ema_strategy_eq_long",
-        "drawdown_worst_mean_1pct_ema_strategy_eq_short",
-        "drawdown_worst_strategy_eq_long",
-        "drawdown_worst_strategy_eq_short",
-        "peak_recovery_hours_strategy_eq_long",
-        "peak_recovery_hours_strategy_eq_short",
-        "peak_recovery_days_strategy_eq_long",
-        "peak_recovery_days_strategy_eq_short",
-    }
-    proxy.param_keys = EMA_ANCHOR_MULTICOIN_PARAM_KEYS
-    width = len(EMA_ANCHOR_MULTICOIN_PARAM_KEYS)
-    proxy.base_params = {
-        "long": dict(zip(EMA_ANCHOR_MULTICOIN_PARAM_KEYS, metric_rows[0][:width])),
-        "short": dict(zip(EMA_ANCHOR_MULTICOIN_PARAM_KEYS, metric_rows[0][width:])),
-    }
-    proxy.fused_runner = runner
-    proxy.runners = {}
-    candidates = [
-        {
-            **{
-                f"long_{key}": row[index]
-                for index, key in enumerate(EMA_ANCHOR_MULTICOIN_PARAM_KEYS)
-            },
-            **{
-                f"short_{key}": row[width + index]
-                for index, key in enumerate(EMA_ANCHOR_MULTICOIN_PARAM_KEYS)
-            },
-        }
-        for row in metric_rows
-    ]
-    np.testing.assert_allclose(
-        proxy._parameter_matrix(candidates, "long"),
-        np.asarray(metric_rows, dtype=np.float64)[:, :width],
-    )
-    np.testing.assert_allclose(
-        proxy._parameter_matrix(candidates, "short"),
-        np.asarray(metric_rows, dtype=np.float64)[:, width:],
-    )
-    seen_hsl_triggers = {}
-
-    def reduce_service_output(output, *args, **kwargs):
-        seen_hsl_triggers["long"] = output["hsl_triggers_long"].clone()
-        seen_hsl_triggers["short"] = output["hsl_triggers_short"].clone()
-        return compute_objectives(output, *args, **kwargs)
-
-    proxy._compute_objectives = reduce_service_output
-    service_results = proxy.evaluate(candidates)
-    assert (seen_hsl_triggers["long"] + seen_hsl_triggers["short"] > 0.0).all()
-    assert all(item["hard_stop_triggers"] > 0.0 for item in service_results)
-    assert all(
-        item["hard_stop_triggers"]
-        == item["hard_stop_triggers_long"] + item["hard_stop_triggers_short"]
-        for item in service_results
-    )
-    assert all(item["hard_stop_time_in_red_pct"] > 0.0 for item in service_results)
-    assert all(
-        item["hard_stop_panic_close_loss_drawdown_pct_mean"] > 0.0
-        for item in service_results
-    )
-    assert all(
-        item["drawdown_worst_ema_strategy_eq"]
-        == max(
-            item["drawdown_worst_ema_strategy_eq_long"],
-            item["drawdown_worst_ema_strategy_eq_short"],
-        )
-        for item in service_results
-    )
-    assert all(
-        item["drawdown_worst_mean_1pct_ema_strategy_eq"]
-        == max(
-            item["drawdown_worst_mean_1pct_ema_strategy_eq_long"],
-            item["drawdown_worst_mean_1pct_ema_strategy_eq_short"],
-        )
-        and item["drawdown_worst_mean_1pct_ema_strategy_eq"] > 0.0
-        for item in service_results
-    )
-    assert all(
-        item["drawdown_worst_strategy_eq_long"] > 0.0
-        and item["drawdown_worst_strategy_eq_short"] > 0.0
-        for item in service_results
-    )
-    assert all(
-        item["peak_recovery_hours_strategy_eq_long"] >= 0.0
-        and item["peak_recovery_hours_strategy_eq_short"] >= 0.0
-        and item["peak_recovery_days_strategy_eq_long"]
-        == pytest.approx(item["peak_recovery_hours_strategy_eq_long"] / 24.0)
-        and item["peak_recovery_days_strategy_eq_short"]
-        == pytest.approx(item["peak_recovery_hours_strategy_eq_short"] / 24.0)
-        for item in service_results
-    )
 
     with pytest.raises(ValueError, match=f"{2 * len(EMA_ANCHOR_MULTICOIN_PARAM_KEYS)} columns"):
         runner.run(np.asarray([side_row(0)], dtype=np.float64))
@@ -10021,7 +7569,7 @@ def test_mps_ema_anchor_multicoin_fused_kernel_smoke_all_hsl_modes():
         end_steps=np.asarray([60], dtype=np.int32),
     )
     synchronize()
-    assert truncated["last_eq_ts"].item() <= 59 * 60_000.0
+    assert _clock_ms(truncated, "last_eq").item() <= 59 * 60_000.0
     assert truncated["fill_count"].item() <= values[0, 24]
 
     # Coin overrides can enable auto-unstuck even when the side template does
@@ -10030,17 +7578,17 @@ def test_mps_ema_anchor_multicoin_fused_kernel_smoke_all_hsl_modes():
     override_unstuck[0, 13] = 1.0
     override_sizes = sizes.clone()
     override_sizes[0] = 1
-    override_daily = torch.zeros(
-        (1, data["n_days"], 9), dtype=torch.float32, device=gpu_device()
+    override_daily = torch.zeros(1, dtype=torch.float32, device=gpu_device())
+    override_scalars = torch.zeros(
+        (1, MPS_MULTICOIN_FUSED_SCALAR_COLS),
+        dtype=torch.float32,
+        device=gpu_device(),
     )
-    override_daily[:, :, 1].fill_(float("inf"))
-    override_daily[:, :, 5].fill_(float("inf"))
-    override_scalars = torch.zeros((1, 72), dtype=torch.float32, device=gpu_device())
-    override_gaps = torch.zeros((1, 128), dtype=torch.int32, device=gpu_device())
     override_coin_fills = torch.zeros(
         (1, coin_count), dtype=torch.float32, device=gpu_device()
     )
     library.passivbot_ema_anchor_multicoin_fused(
+        data["market_execution_ticks"],
         data["bars"],
         data["fill_ticks"],
         data["touch_ticks"],
@@ -10049,13 +7597,13 @@ def test_mps_ema_anchor_multicoin_fused_kernel_smoke_all_hsl_modes():
         override_unstuck,
         overrides,
         params[:1],
+        bootstrap_counts[:1],
         run_settings,
-        override_sizes,
-        end_steps[:1],
+        _pack_replay_control(override_sizes, end_steps[:1]),
         override_daily,
         override_scalars,
-        override_gaps,
         override_coin_fills,
+        core_output,
         *hsl_buffers,
         threads=(1, 1, 1),
     )
@@ -10107,42 +7655,54 @@ def test_mps_fused_multicoin_one_way_arbitrates_each_flat_symbol(
     ]
     data = build_mps_multicoin_data(hlcvs, timestamps, runs, markets)
     values = {key: 0.0 for key in param_keys}
+    values.update(_UNSTUCK_DISABLED_VALUES)
+    values.update(_HSL_DISABLED_VALUES)
+    values.update(_ADAPTIVE_DISABLED_VALUES)
     values.update(
         {
             "n_positions": 2.0,
-            "total_wallet_exposure_limit": 1.0,
+            "total_wallet_exposure_limit_ratio": 1.0,
             "forager_score_weights_ema_readiness": 1.0,
         }
     )
     if runner_cls is MpsEmaAnchorMulticoinFusedRunner:
         values.update(
             {
-                "base_qty_pct": 0.1,
-                "ema_span_0": 2.0,
-                "ema_span_1": 3.0,
-                "offset": 0.01,
+                "base_qty_fraction": 0.1,
+                "ema_span_0_minutes": 2.0,
+                "ema_span_1_minutes": 3.0,
+                "offset_base": 0.01,
             }
         )
     else:
         values.update(
             {
-                "ema_span_0": 2.0,
-                "ema_span_1": 3.0,
-                "entry_initial_ema_dist": 0.01,
-                "entry_initial_qty_pct": 0.1,
+                "entry_ema_span_0_minutes": 2.0,
+                "entry_ema_span_1_minutes": 3.0,
+                "entry_initial_ema_distance_fraction": 0.01,
+                "entry_initial_qty_fraction": 0.1,
                 "gate_initial": 1.0,
                 "gate_reentry": 1.0,
             }
         )
-    values.update(unstuck_ema_span_0=17.25, unstuck_ema_span_1=211.75)
+    values.update(
+        unstuck_ema_span_0_minutes=17.25, unstuck_ema_span_1_minutes=211.75,
+        realized_loss_memory_ema_span_minutes=43200.0, loss_gate_max_drawdown_fraction=0.0,
+    )
     side_row = [values[key] for key in param_keys]
     params = np.asarray([side_row + side_row], dtype=np.float64)
 
     hedge_output = runner_cls(
-        runs[0], data, pnl_lookback_bars=1440, hedge_mode=True
+        runs[0], data, pnl_lookback_bars=1440, hedge_mode=True,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     ).run(params)
     one_way_output = runner_cls(
-        runs[0], data, pnl_lookback_bars=1440, hedge_mode=False
+        runs[0], data, pnl_lookback_bars=1440, hedge_mode=False,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     ).run(params)
     override_cols = (
         EMA_ANCHOR_COIN_OVERRIDE_COLS
@@ -10161,6 +7721,9 @@ def test_mps_fused_multicoin_one_way_arbitrates_each_flat_symbol(
         long_coin_overrides=long_overrides,
         short_coin_overrides=short_overrides,
         hedge_mode=False,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     ).run(params)
     synchronize()
 
@@ -10178,14 +7741,9 @@ def test_mps_fused_multicoin_one_way_arbitrates_each_flat_symbol(
 def test_mps_trailing_martingale_multicoin_fused_kernel_smoke_all_hsl_modes():
     import passivbot_rust
 
-    source = _with_hsl_features(
-        passivbot_rust.mps_trailing_martingale_multicoin_source_py(),
-        ema_tail_enabled=True,
-        raw_drawdown_enabled=True,
-        raw_tail_enabled=True,
-    )
+    source = passivbot_rust.mps_trailing_martingale_multicoin_source_py()
     assert "kernel void passivbot_trailing_martingale_multicoin_fused" in source
-    assert "constant int FUSED_SCALAR_COLS = 72" in source
+    assert "constant int FUSED_SCALAR_COLS = 67" in source
 
     count = 512
     coin_count = 3
@@ -10219,59 +7777,59 @@ def test_mps_trailing_martingale_multicoin_fused_kernel_smoke_all_hsl_modes():
     data = build_mps_multicoin_data(hlcvs, timestamps, runs, markets)
 
     values = {
-        "ema_span_0": 10.0,
-        "ema_span_1": 30.0,
-        "volatility_ema_span_1h": 60.0,
-        "volatility_ema_span_1m": 60.0,
-        "entry_double_down_factor": 1.5,
-        "entry_initial_ema_dist": 0.01,
-        "entry_initial_qty_pct": 0.1,
-        "entry_threshold_base_pct": 0.02,
-        "entry_threshold_we_weight": 0.0,
-        "entry_threshold_volatility_1h_weight": 0.0,
-        "entry_threshold_volatility_1m_weight": 0.0,
-        "entry_retracement_base_pct": 0.0,
-        "entry_retracement_we_weight": 0.0,
-        "entry_retracement_volatility_1h_weight": 0.0,
-        "entry_retracement_volatility_1m_weight": 0.0,
-        "close_qty_pct": 0.2,
-        "close_threshold_base_pct": 0.01,
-        "close_threshold_we_weight": 0.0,
-        "close_threshold_volatility_1h_weight": 0.0,
-        "close_threshold_volatility_1m_weight": 0.0,
-        "close_retracement_base_pct": 0.0,
-        "close_retracement_volatility_1h_weight": 0.0,
-        "close_retracement_volatility_1m_weight": 0.0,
+        "entry_ema_span_0_minutes": 10.0,
+        "entry_ema_span_1_minutes": 30.0,
+        "log_range_ema_span_1h_candles": 60.0,
+        "log_range_ema_span_minutes": 60.0,
+        "entry_reentry_qty_multiplier": 1.5,
+        "entry_initial_ema_distance_fraction": 0.01,
+        "entry_initial_qty_fraction": 0.1,
+        "entry_threshold_base": 0.02,
+        "entry_threshold_exposure_ratio_slope": 0.0,
+        "entry_threshold_log_range_1h_slope": 0.0,
+        "entry_threshold_log_range_1m_slope": 0.0,
+        "entry_retracement_base": 0.0,
+        "entry_retracement_exposure_ratio_slope": 0.0,
+        "entry_retracement_log_range_1h_slope": 0.0,
+        "entry_retracement_log_range_1m_slope": 0.0,
+        "close_qty_fraction": 0.2,
+        "close_threshold_base": 0.01,
+        "close_threshold_exposure_ratio_slope": 0.0,
+        "close_threshold_log_range_1h_slope": 0.0,
+        "close_threshold_log_range_1m_slope": 0.0,
+        "close_retracement_base": 0.0,
+        "close_retracement_log_range_1h_slope": 0.0,
+        "close_retracement_log_range_1m_slope": 0.0,
         "entry_cooldown_minutes": 0.0,
-        "total_wallet_exposure_limit": 1.0,
+        "total_wallet_exposure_limit_ratio": 1.0,
         "gate_initial": 1.0,
         "gate_reentry": 1.0,
-        "forager_volume_ema_span_1m": 60.0,
-        "forager_volatility_ema_span_1m": 60.0,
-        "forager_volume_drop_pct": 0.0,
+        "forager_volume_ema_span_minutes": 60.0,
+        "forager_log_range_ema_span_minutes": 60.0,
         "forager_score_weights_volume": 1.0,
         "forager_score_weights_ema_readiness": 0.0,
-        "forager_score_weights_volatility": 0.0,
+        "forager_score_weights_log_range": 0.0,
         "n_positions": 2.0,
-        "we_excess_allowance_pct": 0.0,
+        "we_excess_allowance_fraction": 0.0,
         "hsl_scale_budget_with_excess_allowance": 0.0,
         "twel_entry_gate_enabled": 1.0,
-        "twel_enforcer_threshold": 1.0,
+        "twel_enforcer_threshold_ratio": 1.0,
         "wel_enforcer_enabled": 0.0,
-        "wel_enforcer_threshold": 1.0,
+        "wel_enforcer_threshold_ratio": 1.0,
         "twel_enforcer_enabled": 0.0,
         "twel_enforcer_reduce_portfolio": 0.0,
         **_UNSTUCK_DISABLED_VALUES,
         **_ADAPTIVE_DISABLED_VALUES,
-        "unstuck_ema_span_0": 2.0,
-        "unstuck_ema_span_1": 3.0,
+        "unstuck_ema_span_0_minutes": 2.0,
+        "unstuck_ema_span_1_minutes": 3.0,
         **_HSL_DISABLED_VALUES,
+        "realized_loss_memory_ema_span_minutes": 43200.0,
+        "loss_gate_max_drawdown_fraction": 0.0,
     }
 
     def side_row(signal_mode):
         side_values = dict(values)
         side_values["hsl_enabled"] = 1.0
-        side_values["hsl_red_threshold"] = 0.9
         side_values["hsl_signal_mode"] = float(signal_mode)
         return [side_values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]
 
@@ -10294,35 +7852,23 @@ def test_mps_trailing_martingale_multicoin_fused_kernel_smoke_all_hsl_modes():
         unstuck_long + unstuck_short,
     ]
     batch_size = len(rows)
-    params = torch.as_tensor(
-        np.asarray(rows, dtype=np.float32), device=gpu_device()
-    ).contiguous()
-    overrides = torch.full(
+    params = _tm_probe_tensor(rows, dtype=torch.float32, device=gpu_device()).contiguous()
+    overrides = _tm_probe_full(
         (coin_count, TRAILING_MARTINGALE_COIN_OVERRIDE_COLS),
         float("nan"),
         dtype=torch.float32,
         device=gpu_device(),
     )
-    run_settings = torch.tensor(
-        [
-            1_000.0,
-            50.0,
-            60_000.0,
-            0.0,
-            0.02,
-            1.0,
-            1.0,
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-            0.0,
-            0.001,
-            0.0,
-        ],
-        dtype=torch.float32,
-        device=gpu_device(),
-    )
+    abi_runner = MpsTrailingMartingaleMulticoinFusedRunner(runs[0], data, loss_gate_enabled=False, pnl_lookback_bars=1440,
+        collect_coin_fill_counts=True, forager_score_hysteresis={"long": .02, "short": .02},
+        loss_gate_max_drawdown_fraction=None, side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False})
+    run_settings = abi_runner.settings
+    from optimization.gpu.ema_bootstrap import pack_bootstrap_counts
+    bootstrap_counts = torch.as_tensor(pack_bootstrap_counts(
+        np.asarray(rows, dtype=np.float64), TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS,
+        (np.full((coin_count, TRAILING_MARTINGALE_COIN_OVERRIDE_COLS), np.nan),) * 2,
+        interval_minutes=1, available=count), dtype=torch.int32, device=gpu_device())
     sizes = torch.tensor(
         [
             batch_size,
@@ -10340,17 +7886,20 @@ def test_mps_trailing_martingale_multicoin_fused_kernel_smoke_all_hsl_modes():
     end_steps = torch.full(
         (batch_size,), data["n"] - 1, dtype=torch.int32, device=gpu_device()
     )
-    daily = torch.zeros(
-        (batch_size, data["n_days"], 9), dtype=torch.float32, device=gpu_device()
+    daily = torch.zeros(1, dtype=torch.float32, device=gpu_device())
+    scalars = torch.zeros(
+        (batch_size, MPS_MULTICOIN_FUSED_SCALAR_COLS),
+        dtype=torch.float32,
+        device=gpu_device(),
     )
-    daily[:, :, 1].fill_(float("inf"))
-    daily[:, :, 5].fill_(float("inf"))
-    scalars = torch.zeros((batch_size, 72), dtype=torch.float32, device=gpu_device())
-    gaps = torch.zeros((batch_size, 128), dtype=torch.int32, device=gpu_device())
     coin_fill_counts = torch.zeros(
         (batch_size, coin_count), dtype=torch.float32, device=gpu_device()
     )
 
+    core_output = torch.empty(
+        (batch_size, len(passivbot_rust.get_core_gpu_observation_catalog()["fields"])),
+        dtype=torch.float32, device=gpu_device(),
+    )
     # Match the production history specialization and scratch ABI.
     capacity = min(count + 2, 1440 + 2)
     _, nodes = _hsl_layout(capacity)
@@ -10367,11 +7916,9 @@ def test_mps_trailing_martingale_multicoin_fused_kernel_smoke_all_hsl_modes():
         ),
     )
     source = "#define PASSIVBOT_HSL_LOOKBACK 1440\n" + _with_hsl(source, capacity)
-    source = source.replace(
-        "constant int MAX_COINS = 64;", f"constant int MAX_COINS = {coin_count};"
-    )
-    library = compile_shader(source)
+    library = compile_shader(source, mps_coin_capacity=4, cuda_coin_capacity=4)
     library.passivbot_trailing_martingale_multicoin_fused(
+        data["market_execution_ticks"],
         data["bars"],
         data["fill_ticks"],
         data["touch_ticks"],
@@ -10383,13 +7930,13 @@ def test_mps_trailing_martingale_multicoin_fused_kernel_smoke_all_hsl_modes():
         overrides,
         overrides,
         params,
+        bootstrap_counts,
         run_settings,
-        sizes,
-        end_steps,
+        _pack_replay_control(sizes, end_steps),
         daily,
         scalars,
-        gaps,
         coin_fill_counts,
+        core_output,
         *hsl_buffers,
         threads=(batch_size, 1, 1),
     )
@@ -10402,14 +7949,6 @@ def test_mps_trailing_martingale_multicoin_fused_kernel_smoke_all_hsl_modes():
     assert (output[:3, 24] - output[:3, 26] > 0.0).all()
     assert output[:3, 32:34].tolist() == [[1.0, 1.0]] * 3
     assert (output[:3, 38] > 0.0).all()
-    assert (output[:3, 64] > 0.0).all()
-    assert (output[:3, 65] > 0.0).all()
-    assert (output[:3, 66] > 0.0).all()
-    assert (output[:3, 67] > 0.0).all()
-    np.testing.assert_allclose(output[:3, 18], output[:3, 58] + output[:3, 60])
-    np.testing.assert_allclose(output[:3, 19], output[:3, 59] + output[:3, 61])
-    np.testing.assert_allclose(output[:3, 24], daily[:3, :, 8].sum(dim=1).cpu().numpy())
-    assert (output[:3, 22] <= 1.01).all()
     assert (coin_fill_counts[:3].sum(dim=1).cpu().numpy() > 0.0).all()
     assert output[3:5, 9].tolist() == [0.0, 0.0]
     assert output[3:5, 13].tolist() == [0.0, 0.0]
@@ -10425,17 +7964,15 @@ def test_mps_trailing_martingale_multicoin_fused_kernel_smoke_all_hsl_modes():
     )
     runner = MpsTrailingMartingaleMulticoinFusedRunner(
         runs[0],
-        data,
+        data, loss_gate_enabled=False,
         pnl_lookback_bars=1440,
         long_coin_overrides=override_matrix,
         short_coin_overrides=override_matrix,
-        forager_score_hysteresis_pct=0.02,
-        max_realized_loss_pct=1.0,
+        forager_score_hysteresis={"long": 0.02, "short": 0.02},
+        loss_gate_max_drawdown_fraction=None,
         collect_coin_fill_counts=True,
-        hsl_ema_tail_enabled=True,
-        hsl_raw_drawdown_enabled=True,
-        hsl_raw_tail_enabled=True,
-        recovery_distribution_enabled=True,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
     )
     torch.testing.assert_close(runner.settings, run_settings)
     for invalid_row in rows[3:5]:
@@ -10446,55 +7983,8 @@ def test_mps_trailing_martingale_multicoin_fused_kernel_smoke_all_hsl_modes():
         np.asarray(rows, dtype=np.float64)[valid_indices], profile=True
     )
     synchronize()
-    torch.testing.assert_close(runner_output["day_end_eq"], daily[valid_indices, :, 0])
-    torch.testing.assert_close(runner_output["day_min_eq"], daily[valid_indices, :, 1])
     torch.testing.assert_close(runner_output["fill_count"], scalars[valid_indices, 24])
-    torch.testing.assert_close(
-        runner_output["entry_initial_balance_pct_long"], scalars[valid_indices, 21]
-    )
-    torch.testing.assert_close(
-        runner_output["entry_initial_balance_pct_short"], scalars[valid_indices, 57]
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_drawdown_ema_max_long"], scalars[valid_indices, 55]
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_drawdown_ema_max_short"], scalars[valid_indices, 56]
-    )
-    torch.testing.assert_close(
-        runner_output["profit_sum_long"], scalars[valid_indices, 58]
-    )
-    torch.testing.assert_close(
-        runner_output["loss_sum_long"], scalars[valid_indices, 59]
-    )
-    torch.testing.assert_close(
-        runner_output["profit_sum_short"], scalars[valid_indices, 60]
-    )
-    torch.testing.assert_close(
-        runner_output["loss_sum_short"], scalars[valid_indices, 61]
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_strategy_eq_recovery_max_ms_long"],
-        scalars[valid_indices, 62],
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_strategy_eq_recovery_max_ms_short"],
-        scalars[valid_indices, 63],
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_drawdown_ema_mean_worst_1pct_long"],
-        scalars[valid_indices, 64],
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_drawdown_ema_mean_worst_1pct_short"],
-        scalars[valid_indices, 65],
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_drawdown_raw_max_long"], scalars[valid_indices, 66]
-    )
-    torch.testing.assert_close(
-        runner_output["hsl_drawdown_raw_max_short"], scalars[valid_indices, 67]
-    )
+    torch.testing.assert_close(runner_output["balance"], scalars[valid_indices, 10])
     assert runner_output["alive"].cpu().tolist() == [
         True,
         True,
@@ -10506,177 +7996,46 @@ def test_mps_trailing_martingale_multicoin_fused_kernel_smoke_all_hsl_modes():
     assert torch.equal(
         runner_output["coin_fill_counts"], coin_fill_counts[valid_indices]
     )
-    recovery = strategy_eq_recovery_distribution_from_samples(
-        runner_output["strategy_eq_recovery_samples"],
-        sample_interval_days=runner_output["strategy_eq_recovery_sample_interval_days"],
-    )
-    assert torch.isfinite(recovery).all().item()
-    assert (recovery[:, 3] > 0.0).all().item()
     assert runner.last_profile["kernel_seconds"] >= 0.0
-
-    metric_rows = []
-    red_threshold_index = TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(
-        "hsl_red_threshold"
-    )
-    restart_policy_index = TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(
-        "hsl_restart_policy"
-    )
-    for signal_mode in range(3):
-        row = side_row(signal_mode) + side_row(signal_mode)
-        for side_offset in (
-            0,
-            len(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS),
-        ):
-            row[side_offset + red_threshold_index] = 0.001
-            row[side_offset + restart_policy_index] = 2.0
-        metric_rows.append(row)
-
-    proxy = MpsMulticoinEmaProxy.__new__(MpsMulticoinEmaProxy)
-
-    proxy.batch_size = 3
-    proxy._torch = torch
-    proxy.profile_enabled = False
-    proxy.metrics_data = {"ts0": data["ts0"], "n": data["n"]}
-    proxy.run = runs[0]
-    proxy.sides = ["long", "short"]
-    proxy.needed_metrics = {
-        "hard_stop_panic_close_loss_drawdown_pct_mean",
-        "hard_stop_time_in_red_pct",
-        "hard_stop_triggers_per_year",
-        "fills_per_day",
-        "drawdown_worst_ema_strategy_eq",
-        "drawdown_worst_ema_strategy_eq_long",
-        "drawdown_worst_ema_strategy_eq_short",
-        "drawdown_worst_mean_1pct_ema_strategy_eq",
-        "drawdown_worst_mean_1pct_ema_strategy_eq_long",
-        "drawdown_worst_mean_1pct_ema_strategy_eq_short",
-        "drawdown_worst_strategy_eq_long",
-        "drawdown_worst_strategy_eq_short",
-        "peak_recovery_hours_strategy_eq_long",
-        "peak_recovery_hours_strategy_eq_short",
-        "peak_recovery_days_strategy_eq_long",
-        "peak_recovery_days_strategy_eq_short",
-    }
-    proxy.param_keys = TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
-    width = len(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS)
-    proxy.base_params = {
-        "long": dict(
-            zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, metric_rows[0][:width])
-        ),
-        "short": dict(
-            zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, metric_rows[0][width:])
-        ),
-    }
-    proxy.fused_runner = runner
-    proxy.runners = {}
-    candidates = [
-        {
-            **{
-                f"long_{key}": row[index]
-                for index, key in enumerate(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS)
-            },
-            **{
-                f"short_{key}": row[width + index]
-                for index, key in enumerate(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS)
-            },
-        }
-        for row in metric_rows
-    ]
-    np.testing.assert_allclose(
-        proxy._parameter_matrix(candidates, "long"),
-        np.asarray(metric_rows, dtype=np.float64)[:, :width],
-    )
-    np.testing.assert_allclose(
-        proxy._parameter_matrix(candidates, "short"),
-        np.asarray(metric_rows, dtype=np.float64)[:, width:],
-    )
-    seen_hsl_triggers = {}
-
-    def reduce_service_output(output, *args, **kwargs):
-        seen_hsl_triggers["long"] = output["hsl_triggers_long"].clone()
-        seen_hsl_triggers["short"] = output["hsl_triggers_short"].clone()
-        seen_hsl_triggers["samples"] = output["hsl_tier_samples_total"].clone()
-        return compute_objectives(output, *args, **kwargs)
-
-    proxy._compute_objectives = reduce_service_output
-    service_results = proxy.evaluate(candidates)
-    assert (seen_hsl_triggers["samples"] > 0.0).all()
-    assert (seen_hsl_triggers["long"] >= 0.0).all()
-    assert (seen_hsl_triggers["short"] >= 0.0).all()
-    assert all(item["fills_per_day"] > 0.0 for item in service_results)
-    assert all(item["hard_stop_triggers_per_year"] >= 0.0 for item in service_results)
-    assert all(item["hard_stop_time_in_red_pct"] >= 0.0 for item in service_results)
-    assert all(
-        item["hard_stop_panic_close_loss_drawdown_pct_mean"] >= 0.0
-        for item in service_results
-    )
-    assert all(
-        item["drawdown_worst_ema_strategy_eq"]
-        == max(
-            item["drawdown_worst_ema_strategy_eq_long"],
-            item["drawdown_worst_ema_strategy_eq_short"],
-        )
-        for item in service_results
-    )
-    assert all(
-        item["drawdown_worst_mean_1pct_ema_strategy_eq"]
-        == max(
-            item["drawdown_worst_mean_1pct_ema_strategy_eq_long"],
-            item["drawdown_worst_mean_1pct_ema_strategy_eq_short"],
-        )
-        and item["drawdown_worst_mean_1pct_ema_strategy_eq"] > 0.0
-        for item in service_results
-    )
-    assert all(
-        item["drawdown_worst_strategy_eq_long"] > 0.0
-        and item["drawdown_worst_strategy_eq_short"] > 0.0
-        for item in service_results
-    )
-    assert all(
-        item["peak_recovery_hours_strategy_eq_long"] >= 0.0
-        and item["peak_recovery_hours_strategy_eq_short"] >= 0.0
-        and item["peak_recovery_days_strategy_eq_long"]
-        == pytest.approx(item["peak_recovery_hours_strategy_eq_long"] / 24.0)
-        and item["peak_recovery_days_strategy_eq_short"]
-        == pytest.approx(item["peak_recovery_hours_strategy_eq_short"] / 24.0)
-        for item in service_results
-    )
 
     with pytest.raises(ValueError, match=f"{2 * len(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS)} columns"):
         runner.run(np.asarray([side_row(0)], dtype=np.float64))
     with pytest.raises(ValueError, match="short override matrix shaped"):
         MpsTrailingMartingaleMulticoinFusedRunner(
             runs[0],
-            data,
+            data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
             pnl_lookback_bars=1440,
             short_coin_overrides=np.empty(
                 (coin_count, TRAILING_MARTINGALE_COIN_OVERRIDE_COLS - 1),
                 dtype=np.float32,
             ),
+            side_activation={"long": True, "short": True},
+            filter_by_min_effective_cost={"long": False, "short": False},
+            forager_score_hysteresis={"long": 0.0, "short": 0.0},
         )
     truncated = runner.run(
         np.asarray([rows[0]], dtype=np.float64),
         end_steps=np.asarray([60], dtype=np.int32),
     )
     synchronize()
-    assert truncated["last_eq_ts"].item() <= 59 * 60_000.0
+    assert _clock_ms(truncated, "last_eq").item() <= 59 * 60_000.0
     assert truncated["fill_count"].item() <= output[0, 24]
 
     override_unstuck = overrides.clone()
     override_unstuck[0, 28] = 1.0
     override_sizes = sizes.clone()
     override_sizes[0] = 1
-    override_daily = torch.zeros(
-        (1, data["n_days"], 9), dtype=torch.float32, device=gpu_device()
+    override_daily = torch.zeros(1, dtype=torch.float32, device=gpu_device())
+    override_scalars = torch.zeros(
+        (1, MPS_MULTICOIN_FUSED_SCALAR_COLS),
+        dtype=torch.float32,
+        device=gpu_device(),
     )
-    override_daily[:, :, 1].fill_(float("inf"))
-    override_daily[:, :, 5].fill_(float("inf"))
-    override_scalars = torch.zeros((1, 72), dtype=torch.float32, device=gpu_device())
-    override_gaps = torch.zeros((1, 128), dtype=torch.int32, device=gpu_device())
     override_coin_fills = torch.zeros(
         (1, coin_count), dtype=torch.float32, device=gpu_device()
     )
     library.passivbot_trailing_martingale_multicoin_fused(
+        data["market_execution_ticks"],
         data["bars"],
         data["fill_ticks"],
         data["touch_ticks"],
@@ -10688,13 +8047,13 @@ def test_mps_trailing_martingale_multicoin_fused_kernel_smoke_all_hsl_modes():
         override_unstuck,
         overrides,
         params[:1],
+        bootstrap_counts[:1],
         run_settings,
-        override_sizes,
-        end_steps[:1],
+        _pack_replay_control(override_sizes, end_steps[:1]),
         override_daily,
         override_scalars,
-        override_gaps,
         override_coin_fills,
+        core_output,
         *hsl_buffers,
         threads=(1, 1, 1),
     )
@@ -10721,17 +8080,18 @@ def test_mps_trailing_martingale_multicoin_directional_shader_smoke(side):
         f"constant int OVERRIDE_COLS = {TRAILING_MARTINGALE_COIN_OVERRIDE_COLS + _TM_DECIMAL_WORDS}"
         in source
     )
-    assert "allowed_wallet_exposure_limit" in source
+    assert "allowed_wallet_exposure_limit_ratio" in source
     assert "twel_entry_gate_enabled" in source
     assert "coin_override_or" in source
     assert "merge_reducer" not in source
     assert "finalized_reducer_qty" in source
-    assert "realized_loss_proxy_allows_close" in source
+    assert "apply_tm_multicoin_close_admission" in source
+    assert "realized_loss_proxy_allows_close" not in source
     assert "recursive_grid_close_would_expand" in source
-    assert "close_recursive_market_mode" in source
+    assert "close_recursive_mode" in source
     assert "close_gen_market_price" in source
-    assert "selected.market = should_use_ordinary_market_execution" in source
-    assert "const bool loss_gate_enabled = run_settings[5] < 1.0f" in source
+    assert "group.market = should_use_ordinary_market_execution" in source
+    assert "const bool loss_gate_enabled = !PASSIVBOT_TM_LOSS_GATE_DISABLED" in source
 
     count = 512
     coin_count = 3
@@ -10768,84 +8128,77 @@ def test_mps_trailing_martingale_multicoin_directional_shader_smoke(side):
     assert data["touch_min_qty_bits"].shape == (count, coin_count)
     assert data["touch_min_qty_relation"].shape == (count, coin_count)
     values = {
-        "ema_span_0": 10.0,
-        "ema_span_1": 30.0,
-        "volatility_ema_span_1h": 60.0,
-        "volatility_ema_span_1m": 60.0,
-        "entry_double_down_factor": 1.5,
-        "entry_initial_ema_dist": 0.01,
-        "entry_initial_qty_pct": 0.1,
-        "entry_threshold_base_pct": 0.02,
-        "entry_threshold_we_weight": 0.0,
-        "entry_threshold_volatility_1h_weight": 0.0,
-        "entry_threshold_volatility_1m_weight": 0.0,
-        "entry_retracement_base_pct": 0.0,
-        "entry_retracement_we_weight": 0.0,
-        "entry_retracement_volatility_1h_weight": 0.0,
-        "entry_retracement_volatility_1m_weight": 0.0,
-        "close_qty_pct": 0.2,
-        "close_threshold_base_pct": 0.01,
-        "close_threshold_we_weight": 0.0,
-        "close_threshold_volatility_1h_weight": 0.0,
-        "close_threshold_volatility_1m_weight": 0.0,
-        "close_retracement_base_pct": 0.0,
-        "close_retracement_volatility_1h_weight": 0.0,
-        "close_retracement_volatility_1m_weight": 0.0,
+        "entry_ema_span_0_minutes": 10.0,
+        "entry_ema_span_1_minutes": 30.0,
+        "log_range_ema_span_1h_candles": 60.0,
+        "log_range_ema_span_minutes": 60.0,
+        "entry_reentry_qty_multiplier": 1.5,
+        "entry_initial_ema_distance_fraction": 0.01,
+        "entry_initial_qty_fraction": 0.1,
+        "entry_threshold_base": 0.02,
+        "entry_threshold_exposure_ratio_slope": 0.0,
+        "entry_threshold_log_range_1h_slope": 0.0,
+        "entry_threshold_log_range_1m_slope": 0.0,
+        "entry_retracement_base": 0.0,
+        "entry_retracement_exposure_ratio_slope": 0.0,
+        "entry_retracement_log_range_1h_slope": 0.0,
+        "entry_retracement_log_range_1m_slope": 0.0,
+        "close_qty_fraction": 0.2,
+        "close_threshold_base": 0.01,
+        "close_threshold_exposure_ratio_slope": 0.0,
+        "close_threshold_log_range_1h_slope": 0.0,
+        "close_threshold_log_range_1m_slope": 0.0,
+        "close_retracement_base": 0.0,
+        "close_retracement_log_range_1h_slope": 0.0,
+        "close_retracement_log_range_1m_slope": 0.0,
         "entry_cooldown_minutes": 0.0,
-        "total_wallet_exposure_limit": 1.0,
+        "total_wallet_exposure_limit_ratio": 1.0,
         "gate_initial": 1.0,
         "gate_reentry": 1.0,
-        "forager_volume_ema_span_1m": 60.0,
-        "forager_volatility_ema_span_1m": 60.0,
-        "forager_volume_drop_pct": 0.0,
+        "forager_volume_ema_span_minutes": 60.0,
+        "forager_log_range_ema_span_minutes": 60.0,
         "forager_score_weights_volume": 1.0,
         "forager_score_weights_ema_readiness": 0.0,
-        "forager_score_weights_volatility": 0.0,
+        "forager_score_weights_log_range": 0.0,
         "n_positions": 2.0,
-        "we_excess_allowance_pct": 0.0,
+        "we_excess_allowance_fraction": 0.0,
         "hsl_scale_budget_with_excess_allowance": 0.0,
         "twel_entry_gate_enabled": 1.0,
-        "twel_enforcer_threshold": 1.0,
+        "twel_enforcer_threshold_ratio": 1.0,
         "wel_enforcer_enabled": 0.0,
-        "wel_enforcer_threshold": 1.0,
+        "wel_enforcer_threshold_ratio": 1.0,
         "twel_enforcer_enabled": 0.0,
         "twel_enforcer_reduce_portfolio": 0.0,
         **_UNSTUCK_DISABLED_VALUES,
         **_ADAPTIVE_DISABLED_VALUES,
-        "unstuck_ema_span_0": 2.0,
-        "unstuck_ema_span_1": 3.0,
+        "unstuck_ema_span_0_minutes": 2.0,
+        "unstuck_ema_span_1_minutes": 3.0,
         **_HSL_DISABLED_VALUES,
+        "realized_loss_memory_ema_span_minutes": 43200.0,
+        "loss_gate_max_drawdown_fraction": 0.0,
     }
     row = [values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]
 
     runner = MpsTrailingMartingaleMulticoinRunner(
         runs[0],
-        data,
+        data, loss_gate_enabled=False,
         pnl_lookback_bars=1440,
         side=side,
-        forager_score_hysteresis_pct=0.02,
-        max_realized_loss_pct=0.1,
-        hsl_raw_drawdown_enabled=True,
-        recovery_distribution_enabled=True,
+        forager_score_hysteresis={"long": 0.02, "short": 0.02},
+        loss_gate_max_drawdown_fraction=0.1,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
     )
-    assert runner.settings.cpu()[5].item() <= 0.1
+    assert runner.settings.cpu()[5].item() == 0.0
     output = runner.run(np.array([row, row], dtype=np.float64))
     synchronize()
 
     assert output["balance"].device.type == gpu_device()
     assert output["balance"].shape == (2,)
-    assert runner._buffers[2][1].shape == (2, 65)
-    assert (output["hsl_drawdown_raw_max_long"] == 0.0).all()
-    assert (output["hsl_drawdown_raw_max_short"] == 0.0).all()
+    assert runner._buffers[2][1].shape == (2, 62)
     assert torch.isfinite(output["balance"]).all()
-    assert output["day_has_fill"].sum().item() > 0
+    assert output["fill_count"].sum().item() > 0
     assert (output["open_positions"] <= 2.0).all()
-    recovery = strategy_eq_recovery_distribution_from_samples(
-        output["strategy_eq_recovery_samples"],
-        sample_interval_days=output["strategy_eq_recovery_sample_interval_days"],
-    )
-    assert torch.isfinite(recovery).all().item()
-    assert (recovery[:, 3] > 0.0).all().item()
 
     disabled = np.full(
         (coin_count, TRAILING_MARTINGALE_COIN_OVERRIDE_COLS),
@@ -10854,10 +8207,13 @@ def test_mps_trailing_martingale_multicoin_directional_shader_smoke(side):
     )
     disabled[:, 24] = 0.0
     disabled_output = MpsTrailingMartingaleMulticoinRunner(
-        runs[0], data, pnl_lookback_bars=1440, side=side, coin_overrides=disabled
+        runs[0], data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None, pnl_lookback_bars=1440, side=side, coin_overrides=disabled,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     ).run(np.array([row], dtype=np.float64))
     synchronize()
-    assert disabled_output["day_has_fill"].sum().item() == 0
+    assert disabled_output["fill_count"].sum().item() == 0
     assert disabled_output["open_positions"].item() == 0.0
 
     exact_last = np.full(
@@ -10895,16 +8251,19 @@ def test_mps_trailing_martingale_multicoin_directional_shader_smoke(side):
         1.0,
     ]
     exact_last_output = MpsTrailingMartingaleMulticoinRunner(
-        runs[0], data, pnl_lookback_bars=1440, side=side, coin_overrides=exact_last
+        runs[0], data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None, pnl_lookback_bars=1440, side=side, coin_overrides=exact_last,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     ).run(np.array([row, changed_candidate], dtype=np.float64))
     synchronize()
     assert torch.equal(
-        exact_last_output["day_has_fill"][0],
-        exact_last_output["day_has_fill"][1],
+        exact_last_output["fill_count"][0],
+        exact_last_output["fill_count"][1],
     )
     assert torch.equal(
-        exact_last_output["day_end_eq"][0],
-        exact_last_output["day_end_eq"][1],
+        exact_last_output["balance"][0],
+        exact_last_output["balance"][1],
     )
 
 
@@ -10914,20 +8273,20 @@ def test_mps_trailing_martingale_multicoin_directional_shader_smoke(side):
 def test_mps_multicoin_bounded_allowance_with_gate_disabled_expands_volume(
     strategy_kind, side
 ):
-    runner, baseline = _multicoin_exposure_fixture(strategy_kind, side)
+    runner, baseline = _multicoin_exposure_fixture(strategy_kind, side, core_metrics=['gross_turnover_ratio_per_day'])
     expanded = list(baseline)
     keys = (
         EMA_ANCHOR_MULTICOIN_PARAM_KEYS
         if strategy_kind == "ema_anchor"
         else TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
     )
-    expanded[keys.index("we_excess_allowance_pct")] = 0.5
+    expanded[keys.index("we_excess_allowance_fraction")] = 0.5
     expanded[keys.index("hsl_scale_budget_with_excess_allowance")] = 1.0
     expanded[keys.index("twel_entry_gate_enabled")] = 0.0
 
     output = runner.run(np.asarray([baseline, expanded], dtype=np.float64))
     synchronize()
-    volume = output["day_volume"].sum(dim=1).cpu().numpy()
+    volume = _core_observation(output, "turnover_sum").cpu().numpy()
 
     assert volume[0] > 0.0
     assert volume[1] > volume[0] * 1.1
@@ -10944,9 +8303,10 @@ def test_mps_multicoin_coin_override_allowance_expands_one_symbol(strategy_kind)
     allowance_column = 12 if strategy_kind == "ema_anchor" else 25
     overrides = np.full((2, override_cols), np.nan, dtype=np.float32)
     overrides[0, allowance_column] = 1.0
-    baseline_runner, baseline = _multicoin_exposure_fixture(strategy_kind, "long")
+    baseline_runner, baseline = _multicoin_exposure_fixture(strategy_kind, "long", core_metrics=['gross_turnover_ratio_per_day'])
     override_runner, overridden = _multicoin_exposure_fixture(
-        strategy_kind, "long", overrides
+        strategy_kind, "long", overrides,
+        core_metrics=['gross_turnover_ratio_per_day'],
     )
     keys = (
         EMA_ANCHOR_MULTICOIN_PARAM_KEYS
@@ -10960,8 +8320,8 @@ def test_mps_multicoin_coin_override_allowance_expands_one_symbol(strategy_kind)
     override_output = override_runner.run(np.asarray([overridden], dtype=np.float64))
     synchronize()
 
-    baseline_volume = baseline_output["day_volume"].sum().item()
-    override_volume = override_output["day_volume"].sum().item()
+    baseline_volume = _core_observation(baseline_output, "turnover_sum").sum().item()
+    override_volume = _core_observation(override_output, "turnover_sum").sum().item()
     assert baseline_volume > 0.0
     assert override_volume > baseline_volume * 1.1
 
@@ -10969,18 +8329,18 @@ def test_mps_multicoin_coin_override_allowance_expands_one_symbol(strategy_kind)
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
 def test_mps_multicoin_twel_threshold_reduces_entry_volume(strategy_kind):
-    runner, full_cap = _multicoin_exposure_fixture(strategy_kind, "long")
+    runner, full_cap = _multicoin_exposure_fixture(strategy_kind, "long", core_metrics=['gross_turnover_ratio_per_day'])
     reduced_cap = list(full_cap)
     keys = (
         EMA_ANCHOR_MULTICOIN_PARAM_KEYS
         if strategy_kind == "ema_anchor"
         else TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
     )
-    reduced_cap[keys.index("twel_enforcer_threshold")] = 0.5
+    reduced_cap[keys.index("twel_enforcer_threshold_ratio")] = 0.5
 
     output = runner.run(np.asarray([full_cap, reduced_cap], dtype=np.float64))
     synchronize()
-    volume = output["day_volume"].sum(dim=1).cpu().numpy()
+    volume = _core_observation(output, "turnover_sum").cpu().numpy()
 
     assert volume[0] > 0.0
     assert 0.0 < volume[1] < volume[0] * 0.75
@@ -10996,7 +8356,8 @@ def test_mps_multicoin_equal_distance_twel_tie_keeps_higher_coin_index(
         if strategy_kind == "ema_anchor"
         else TRAILING_MARTINGALE_COIN_OVERRIDE_COLS
     )
-    wallet_exposure_column = 11 if strategy_kind == "ema_anchor" else 24
+    wallet_exposure_column = (EMA_ANCHOR_COIN_OVERRIDE_WALLET_EXPOSURE_LIMIT_RATIO_COLUMN
+        if strategy_kind == "ema_anchor" else TRAILING_MARTINGALE_COIN_OVERRIDE_WALLET_EXPOSURE_LIMIT_RATIO_COLUMN)
     overrides = np.full((2, override_cols), np.nan, dtype=np.float32)
     overrides[0, wallet_exposure_column] = 0.4
     overrides[1, wallet_exposure_column] = 0.5
@@ -11008,17 +8369,18 @@ def test_mps_multicoin_equal_distance_twel_tie_keeps_higher_coin_index(
         count=6,
         markets=markets,
         closes=(100.0, 100.0),
+        core_metrics=['gross_turnover_ratio_per_day'],
     )
     keys = (
         EMA_ANCHOR_MULTICOIN_PARAM_KEYS
         if strategy_kind == "ema_anchor"
         else TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
     )
-    candidate[keys.index("twel_enforcer_threshold")] = 0.5
+    candidate[keys.index("twel_enforcer_threshold_ratio")] = 0.5
 
     output = runner.run(np.asarray([candidate], dtype=np.float64))
     synchronize()
-    volume = output["day_volume"].sum().item()
+    volume = _core_observation(output, "turnover_sum").sum().item()
 
     # Exact Rust removes equal-distance entries by ascending symbol index.
     # That leaves the higher-index coin's 0.5-WEL order. Keeping index zero
@@ -11029,5146 +8391,105 @@ def test_mps_multicoin_equal_distance_twel_tie_keeps_higher_coin_index(
     assert expected_volume - 0.05 < volume < expected_volume + 0.05
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_ema_anchor_preserves_tick_aligned_computed_target():
-    count = 5
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.array([100.0, 100.0, 100.0, 99.99, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = [0.1, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 0.0, 1.0]
-    row += _single_coin_exposure_fields() + _tm_twel_enforcer_fields()
-
-    output = MpsEmaAnchorRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    # A 100.00 bid must fill when the following candle trades one tick below.
-    # Unconditionally nudging the aligned target down to 99.99 misses this fill.
-    assert output["psize"].item() > 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_ema_anchor_directionally_rounds_non_aligned_candle_touch():
-    count = 5
-    close = np.full(count, 100.006)
-    high = np.full(count, 100.006)
-    low = np.array([100.006, 100.006, 100.006, 100.005, 100.006])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = [0.1, 2.0, 3.0, 0.0, -0.01, 0.0, 0.0, 0.0, 2.0, 2.0, 0.0, 1.0]
-    row += _single_coin_exposure_fields() + _tm_twel_enforcer_fields()
-
-    output = MpsEmaAnchorRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    # Rust rounds a bid clamped to 100.006 down to 100.00. Nearest snapping
-    # would place 100.01 and incorrectly fill on the 100.005 low.
-    assert output["psize"].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_recovery_captures_early_post_fill_liquidation_endpoint():
-    count = 64
-    close = np.full(count, 100.0)
-    high = np.full(count, 101.0)
-    low = np.full(count, 99.0)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(
-        qty_step=0.001,
-        price_step=0.01,
-        min_qty=0.001,
-        min_cost=5.0,
-        c_mult=1.0,
-        maker_fee=2.0,
-    )
-    run = ProxyRun(
-        starting_balance=1_000.0,
-        warmup_bars=1,
-        trade_start_idx=1,
-        requested_start_ts_ms=int(timestamps[0]),
-        guard_ts_ms=int(timestamps[0]),
-        first_ts_ms=int(timestamps[0]),
-        interval_ms=60_000,
-        liquidation_threshold=0.05,
-        first_valid_idx=0,
-        last_valid_idx=count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = [1.0, 2.0, 3.0, 0.0, 0.0001, 0.0, 0.0, 0.0, 2.0, 2.0, 0.0, 1.0]
-    row += _single_coin_exposure_fields() + _tm_twel_enforcer_fields()
-    safe_row = list(row)
-    safe_row[0] = 0.0
-    parameters = np.array(
-        [row + row, safe_row + safe_row],
-        dtype=np.float64,
-    )
-    btc_prices = np.full(count, 50_000.0)
-
-    runner = MpsEmaAnchorRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        recovery_distribution_enabled=True,
-        btc_prices=btc_prices,
-        btc_risk_enabled=False,
-        equity_balance_diff_enabled=True,
-    )
-    output = runner.run(parameters)
-    synchronize()
-
-    assert output["day_has_fill"].sum().item() > 0
-    assert output["day_volume"][0].sum().item() < 0.0
-    assert not output["alive"][0].item()
-    assert output["alive"][1].item()
-    for name in (
-        "equity_balance_diff_neg_max",
-        "equity_balance_diff_neg_mean",
-        "equity_balance_diff_pos_max",
-        "equity_balance_diff_pos_mean",
-        "equity_balance_diff_neg_max_btc",
-        "equity_balance_diff_neg_mean_btc",
-        "equity_balance_diff_pos_max_btc",
-        "equity_balance_diff_pos_mean_btc",
-    ):
-        assert torch.isfinite(output[name]).all().item(), name
-    assert output["equity_balance_diff_neg_max"][0].item() > 1.9
-    assert output["equity_balance_diff_neg_max_btc"][0].item() == pytest.approx(
-        output["equity_balance_diff_neg_max"][0].item(), rel=1.0e-6
-    )
-    samples = output["strategy_eq_recovery_samples"][0]
-    finite_samples = samples[torch.isfinite(samples)]
-    assert finite_samples.numel() >= 2
-    assert finite_samples[-1].item() == pytest.approx(
-        run.starting_balance * run.liquidation_threshold
-    )
-    recovery = strategy_eq_recovery_distribution_from_samples(
-        output["strategy_eq_recovery_samples"],
-        sample_interval_days=output["strategy_eq_recovery_sample_interval_days"],
-    )
-    assert recovery[0, 3].item() > 0.0
-    assert (
-        output["account_recovery_max_ms"][0].item()
-        == (output["last_eq_ts"][0] - output["first_eq_ts"][0]).item()
-    )
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("hedge_mode", [False, True])
-@pytest.mark.parametrize("market_orders_allowed", [False, True])
-def test_mps_dual_side_respects_one_way_initial_arbitration(
-    hedge_mode, market_orders_allowed
-):
-    count = 5
-    close = np.full(count, 100.0)
-    high = np.array([100.0, 100.0, 100.0, 102.0, 100.0])
-    low = np.array([100.0, 100.0, 100.0, 98.0, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(
-        qty_step=0.001,
-        price_step=0.01,
-        min_qty=0.001,
-        min_cost=5.0,
-        c_mult=1.0,
-        maker_fee=0.0002,
-    )
-    run = ProxyRun(
-        starting_balance=1_000.0,
-        warmup_bars=1,
-        trade_start_idx=1,
-        requested_start_ts_ms=int(timestamps[0]),
-        guard_ts_ms=int(timestamps[0]),
-        first_ts_ms=int(timestamps[0]),
-        interval_ms=60_000,
-        liquidation_threshold=0.05,
-        first_valid_idx=0,
-        last_valid_idx=count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = [0.1, 2.0, 3.0, 0.0, 0.01, 0.0, 0.0, 0.0, 2.0, 2.0, 0.0, 1.0]
-    row += _single_coin_exposure_fields() + _tm_twel_enforcer_fields()
-
-    output = MpsEmaAnchorRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=True,
-        hedge_mode=hedge_mode,
-        market_orders_allowed=market_orders_allowed,
-        market_order_near_touch_threshold=0.02,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    assert output["psize"].item() > 0.0
-    assert (output["short_psize"].item() > 0.0) is hedge_mode
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_short_only_opens_short_position():
-    count = 5
-    close = np.full(count, 100.0)
-    high = np.array([100.0, 100.0, 100.0, 102.0, 100.0])
-    low = np.full(count, 100.0)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = [0.1, 2.0, 3.0, 0.0, 0.01, 0.0, 0.0, 0.0, 2.0, 2.0, 0.0, 1.0]
-    row += _single_coin_exposure_fields() + _tm_twel_enforcer_fields()
-
-    output = MpsEmaAnchorRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=False,
-        short_enabled=True,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    assert output["psize"].item() == 0.0
-    assert output["short_psize"].item() > 0.0
-
-
-def _tm_row(*, initial_ema_dist=0.01, gate_initial=1.0, gate_reentry=1.0):
+def _tm_row(*, initial_ema_distance_fraction=0.01, gate_initial=1.0, gate_reentry=1.0):
     return [
-        2.0,  # ema_span_0
-        3.0,  # ema_span_1
-        2.0,  # volatility_ema_span_1h
-        2.0,  # volatility_ema_span_1m
-        1.0,  # entry_double_down_factor
-        initial_ema_dist,
-        0.1,  # entry_initial_qty_pct
-        0.01,  # entry_threshold_base_pct
-        0.0,  # entry_threshold_we_weight
-        0.0,  # entry_threshold_volatility_1h_weight
-        0.0,  # entry_threshold_volatility_1m_weight
-        0.001,  # entry_retracement_base_pct
-        0.0,  # entry_retracement_we_weight
-        0.0,  # entry_retracement_volatility_1h_weight
-        0.0,  # entry_retracement_volatility_1m_weight
-        1.0,  # close_qty_pct
-        0.01,  # close_threshold_base_pct
-        0.0,  # close_threshold_we_weight
-        0.0,  # close_threshold_volatility_1h_weight
-        0.0,  # close_threshold_volatility_1m_weight
-        0.001,  # close_retracement_base_pct
-        0.0,  # close_retracement_volatility_1h_weight
-        0.0,  # close_retracement_volatility_1m_weight
+        2.0,  # ema_span_0_minutes
+        3.0,  # ema_span_1_minutes
+        2.0,  # log_range_ema_span_1h_candles
+        2.0,  # log_range_ema_span_minutes
+        1.0,  # entry_reentry_qty_multiplier
+        initial_ema_distance_fraction,
+        0.1,  # entry_initial_qty_fraction
+        0.01,  # entry_threshold_base
+        0.0,  # entry_threshold_exposure_ratio_slope
+        0.0,  # entry_threshold_log_range_1h_slope
+        0.0,  # entry_threshold_log_range_1m_slope
+        0.001,  # entry_retracement_base
+        0.0,  # entry_retracement_exposure_ratio_slope
+        0.0,  # entry_retracement_log_range_1h_slope
+        0.0,  # entry_retracement_log_range_1m_slope
+        1.0,  # close_qty_fraction
+        0.01,  # close_threshold_base
+        0.0,  # close_threshold_exposure_ratio_slope
+        0.0,  # close_threshold_log_range_1h_slope
+        0.0,  # close_threshold_log_range_1m_slope
+        0.001,  # close_retracement_base
+        0.0,  # close_retracement_log_range_1h_slope
+        0.0,  # close_retracement_log_range_1m_slope
         0.0,  # entry_cooldown_minutes
-        1.0,  # total_wallet_exposure_limit
+        1.0,  # total_wallet_exposure_limit_ratio
         gate_initial,
         gate_reentry,
     ]
 
 
-def _tm_single_row(
-    *,
-    initial_ema_dist=0.01,
-    gate_initial=1.0,
-    gate_reentry=1.0,
-    allowance_pct=0.0,
-    scale_budget=False,
-    entry_gate=True,
-    threshold=1.0,
-    wel_enforcer_enabled=False,
-    wel_enforcer_threshold=1.0,
-    twel_enforcer_enabled=False,
-    unstuck_enabled=False,
-    unstuck_ema_gating_enabled=True,
-    unstuck_close_pct=0.1,
-    unstuck_ema_dist=0.0,
-    unstuck_loss_allowance_pct=0.1,
-    unstuck_threshold=0.5,
-):
-    return (
-        _tm_row(
-            initial_ema_dist=initial_ema_dist,
-            gate_initial=gate_initial,
-            gate_reentry=gate_reentry,
-        )
-        + _single_coin_exposure_fields(
-            allowance_pct=allowance_pct,
-            scale_budget=scale_budget,
-            entry_gate=entry_gate,
-            threshold=threshold,
-        )
-        + _tm_wel_enforcer_fields(
-            enabled=wel_enforcer_enabled,
-            threshold=wel_enforcer_threshold,
-        )
-        + _tm_twel_enforcer_fields(
-            enabled=twel_enforcer_enabled,
-            unstuck_enabled=unstuck_enabled,
-            unstuck_ema_gating_enabled=unstuck_ema_gating_enabled,
-            unstuck_close_pct=unstuck_close_pct,
-            unstuck_ema_dist=unstuck_ema_dist,
-            unstuck_loss_allowance_pct=unstuck_loss_allowance_pct,
-            unstuck_threshold=unstuck_threshold,
-        )
-        + [-1.0, 2.0, 3.0]
-        + list(_ADAPTIVE_DISABLED_VALUES.values())
-    )
+def _tm_parameter_row():
+    values = dict.fromkeys(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, 0.0)
+    values.update(dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, _tm_row())))
+    values.update(_UNSTUCK_DISABLED_VALUES)
+    values.update(_HSL_DISABLED_VALUES)
+    values.update(_ADAPTIVE_DISABLED_VALUES)
+    values.update(unstuck_ema_span_0_minutes=2.0, unstuck_ema_span_1_minutes=3.0,
+                  realized_loss_memory_ema_span_minutes=43200.0,
+                  loss_gate_max_drawdown_fraction=0.0)
+    return [values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]
 
 
-def test_tm_dispatch_specialization_requires_every_enabled_side_and_row():
-    row = _tm_single_row()
-    matrix = np.asarray([row + row, row + row], dtype=np.float32)
+def test_tm_loss_gate_specialization_is_explicit_and_guarded():
+    source = (ROOT / "passivbot-rust/src/gpu/mps_trailing_martingale_multicoin.metal").read_text()
+    assert _with_tm_loss_gate_disabled(source, False) == source
+    assert _with_tm_loss_gate_disabled(source, True).startswith("#define PASSIVBOT_TM_LOSS_GATE_DISABLED 1\n")
+    with pytest.raises(RuntimeError, match="loss-gate specialization"):
+        _with_tm_loss_gate_disabled("", True)
 
-    assert _tm_dispatch_specialization(
-        matrix,
-        long_enabled=True,
-        short_enabled=False,
-        market_orders_allowed=False,
-        loss_gate_enabled=False,
-    ) == (True, False, True, True, True, True, True)
 
-    entry_column = TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index(
-        "entry_retracement_base_pct"
-    )
-    matrix[1, entry_column] = 0.0
-    assert _tm_dispatch_specialization(
-        matrix,
-        long_enabled=True,
-        short_enabled=False,
-        market_orders_allowed=True,
-        loss_gate_enabled=True,
-    ) == (False, False, True, True, False, False, True)
 
-    matrix[:, entry_column] = 0.0
-    assert _tm_dispatch_specialization(
-        matrix,
-        long_enabled=True,
-        short_enabled=False,
-        market_orders_allowed=False,
-        loss_gate_enabled=False,
-    )[:2] == (False, True)
 
-    volatility_column = TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index(
-        "entry_threshold_volatility_1m_weight"
-    )
-    matrix[1, volatility_column] = 0.1
-    assert (
-        _tm_dispatch_specialization(
-            matrix,
-            long_enabled=True,
-            short_enabled=False,
-            market_orders_allowed=False,
-            loss_gate_enabled=False,
-        )[6]
-        is False
-    )
-    matrix[1, volatility_column] = 0.0
 
-    matrix[:, entry_column] = 0.001
-    side_width = len(TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS)
-    short_wel_column = side_width + TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index(
-        "wel_enforcer_enabled"
-    )
-    matrix[:, short_wel_column] = 1.0
-    assert (
-        _tm_dispatch_specialization(
-            matrix,
-            long_enabled=True,
-            short_enabled=False,
-            market_orders_allowed=False,
-            loss_gate_enabled=False,
-        )[3]
-        is True
-    )
-    assert (
-        _tm_dispatch_specialization(
-            matrix,
-            long_enabled=True,
-            short_enabled=True,
-            market_orders_allowed=False,
-            loss_gate_enabled=False,
-        )[3]
-        is False
-    )
 
 
-def test_tm_dispatch_feature_defines_are_opt_in_and_guarded():
-    import passivbot_rust
 
-    source = passivbot_rust.mps_trailing_martingale_long_no_hsl_source_py()
-    transformed = _with_tm_dispatch_features(
-        source,
-        trailing_entry_only=True,
-        recursive_entry_only=False,
-        trailing_close_only=True,
-        reducers_disabled=True,
-        market_orders_disabled=True,
-        loss_gate_disabled=True,
-        volatility_disabled=True,
-    )
 
-    for name in (
-        "PASSIVBOT_TM_TRAILING_ENTRY_ONLY",
-        "PASSIVBOT_TM_TRAILING_CLOSE_ONLY",
-        "PASSIVBOT_TM_REDUCERS_DISABLED",
-        "PASSIVBOT_TM_MARKET_ORDERS_DISABLED",
-        "PASSIVBOT_TM_LOSS_GATE_DISABLED",
-        "PASSIVBOT_TM_VOLATILITY_DISABLED",
-    ):
-        assert f"#define {name} 1" in transformed
-        assert f"#ifndef {name}" in transformed
 
-    assert (
-        _with_tm_dispatch_features(
-            source,
-            trailing_entry_only=False,
-            recursive_entry_only=False,
-            trailing_close_only=False,
-            reducers_disabled=False,
-            market_orders_disabled=False,
-            loss_gate_disabled=False,
-            volatility_disabled=False,
-        )
-        == source
-    )
 
-    recursive = _with_tm_dispatch_features(
-        source,
-        trailing_entry_only=False,
-        recursive_entry_only=True,
-        trailing_close_only=False,
-        reducers_disabled=False,
-        market_orders_disabled=False,
-        loss_gate_disabled=False,
-        volatility_disabled=False,
-    )
-    assert "#define PASSIVBOT_TM_RECURSIVE_ENTRY_ONLY 1" in recursive
-    assert "#ifndef PASSIVBOT_TM_RECURSIVE_ENTRY_ONLY" in recursive
 
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        _with_tm_dispatch_features(
-            source,
-            trailing_entry_only=True,
-            recursive_entry_only=True,
-            trailing_close_only=False,
-            reducers_disabled=False,
-            market_orders_disabled=False,
-            loss_gate_disabled=False,
-            volatility_disabled=False,
-        )
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_recursive_entry_specialization_matches_generic(monkeypatch, side):
-    import optimization.gpu.mps_kernel as mps_kernel
 
-    count = 512
-    steps = np.arange(count, dtype=np.float64)
-    close = 100.0 + np.sin(steps / 17.0) * 6.0
-    high = close + 0.75
-    low = close - 0.75
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.0, gate_initial=0.0, gate_reentry=0.0)
-    row[
-        TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index("entry_double_down_factor")
-    ] = 1.5
-    row[TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index("entry_initial_qty_pct")] = (
-        0.05
-    )
-    row[
-        TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index("entry_retracement_base_pct")
-    ] = 0.0
-    parameters = np.asarray([row + row], dtype=np.float64)
 
-    specialized_runner = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        hsl_enabled=False,
-    )
-    specialized = specialized_runner.run(parameters, profile=True)
-    original_specialization = mps_kernel._tm_dispatch_specialization
 
-    def force_generic_recursive_entry(*args, **kwargs):
-        features = original_specialization(*args, **kwargs)
-        return (features[0], False, *features[2:])
 
-    monkeypatch.setattr(
-        mps_kernel,
-        "_tm_dispatch_specialization",
-        force_generic_recursive_entry,
-    )
-    generic_runner = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        hsl_enabled=False,
-    )
-    generic = generic_runner.run(parameters, profile=True)
-    synchronize()
 
-    assert (
-        specialized_runner.last_profile["dispatch_specialization"][
-            "recursive_entry_only"
-        ]
-        is True
-    )
-    assert (
-        generic_runner.last_profile["dispatch_specialization"]["recursive_entry_only"]
-        is False
-    )
-    assert specialized.keys() == generic.keys()
-    for key in specialized:
-        if isinstance(specialized[key], torch.Tensor):
-            torch.testing.assert_close(
-                specialized[key].cpu(),
-                generic[key].cpu(),
-                rtol=0.0,
-                atol=0.0,
-                equal_nan=True,
-            )
-        else:
-            assert specialized[key] == generic[key]
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize(
-    ("topology", "hsl_enabled"),
-    [
-        ("long", True),
-        ("short", True),
-        ("long", False),
-        ("short", False),
-        ("dual", True),
-    ],
-)
-def test_mps_tm_zero_volatility_specialization_matches_generic(
-    monkeypatch, topology, hsl_enabled
-):
-    import optimization.gpu.mps_kernel as mps_kernel
 
-    count = 512
-    steps = np.arange(count, dtype=np.float64)
-    close = 100.0 + np.sin(steps / 17.0) * 3.0
-    high = close + 0.5
-    low = close - 0.5
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    rows = []
-    for initial_dist, threshold in ((0.005, 0.03), (0.01, 0.08)):
-        row = _tm_single_row(initial_ema_dist=initial_dist)
-        row[TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index("hsl_enabled")] = float(
-            hsl_enabled
-        )
-        row[TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index("hsl_red_threshold")] = (
-            threshold
-        )
-        rows.append(row + row)
-    parameters = np.asarray(rows, dtype=np.float64)
 
-    specialized_runner = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=topology != "short",
-        short_enabled=topology != "long",
-        hsl_enabled=hsl_enabled,
-    )
-    specialized = specialized_runner.run(parameters, profile=True)
-    original_specialization = mps_kernel._tm_dispatch_specialization
 
-    def force_generic_volatility(*args, **kwargs):
-        features = original_specialization(*args, **kwargs)
-        return (*features[:6], False)
 
-    monkeypatch.setattr(
-        mps_kernel, "_tm_dispatch_specialization", force_generic_volatility
-    )
-    generic_runner = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=topology != "short",
-        short_enabled=topology != "long",
-        hsl_enabled=hsl_enabled,
-    )
-    generic = generic_runner.run(parameters, profile=True)
-    synchronize()
 
-    assert (
-        specialized_runner.last_profile["dispatch_specialization"][
-            "volatility_disabled"
-        ]
-        is True
-    )
-    assert (
-        generic_runner.last_profile["dispatch_specialization"]["volatility_disabled"]
-        is False
-    )
-    assert specialized.keys() == generic.keys()
-    for key in specialized:
-        if isinstance(specialized[key], torch.Tensor):
-            torch.testing.assert_close(
-                specialized[key].cpu(),
-                generic[key].cpu(),
-                rtol=0.0,
-                atol=0.0,
-                equal_nan=True,
-            )
-        else:
-            assert specialized[key] == generic[key]
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_reducer_free_recursive_close_matches_generic(monkeypatch, side):
-    import optimization.gpu.mps_kernel as mps_kernel
-
-    count = 512
-    steps = np.arange(count, dtype=np.float64)
-    close = 100.0 + np.sin(steps / 17.0) * 3.0
-    high = close + 0.5
-    low = close - 0.5
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row()
-    for key, value in (
-        ("close_qty_pct", 0.25),
-        ("close_threshold_we_weight", 0.02),
-        ("close_retracement_base_pct", 0.0),
-    ):
-        row[TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index(key)] = value
-    parameters = np.asarray([row + row], dtype=np.float64)
-
-    specialized_runner = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        hsl_enabled=False,
-    )
-    specialized = specialized_runner.run(parameters, profile=True)
-    original_specialization = mps_kernel._tm_dispatch_specialization
-
-    def force_generic_reducers(*args, **kwargs):
-        features = original_specialization(*args, **kwargs)
-        return (*features[:3], False, *features[4:])
-
-    monkeypatch.setattr(
-        mps_kernel, "_tm_dispatch_specialization", force_generic_reducers
-    )
-    generic_runner = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        hsl_enabled=False,
-    )
-    generic = generic_runner.run(parameters, profile=True)
-    synchronize()
-
-    assert (
-        specialized_runner.last_profile["dispatch_specialization"]["reducers_disabled"]
-        is True
-    )
-    assert (
-        generic_runner.last_profile["dispatch_specialization"]["reducers_disabled"]
-        is False
-    )
-    assert specialized.keys() == generic.keys()
-    for key in specialized:
-        if isinstance(specialized[key], torch.Tensor):
-            torch.testing.assert_close(
-                specialized[key].cpu(),
-                generic[key].cpu(),
-                rtol=0.0,
-                atol=0.0,
-                equal_nan=True,
-            )
-        else:
-            assert specialized[key] == generic[key]
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("topology", ["long", "short", "fused"])
-def test_mps_tm_single_coin_entry_intervals_track_only_fresh_positions(topology):
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 45
-    close = np.full(count, 100.0)
-    high = close.copy()
-    low = close.copy()
-    entry_steps = (5, 15, 35)
-    close_steps = (6, 16, 36)
-    if topology in {"long", "fused"}:
-        low[list(entry_steps)] = 98.0
-        high[list(close_steps)] = 102.0
-    else:
-        high[list(entry_steps)] = 102.0
-        low[list(close_steps)] = 98.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.01)
-    row[11] = 0.0
-    row[20] = 0.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=topology in {"long", "fused"},
-        short_enabled=topology in {"short", "fused"},
-        hsl_enabled=False,
-        entry_interval_enabled=True,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-    output = {key: value.cpu() for key, value in output.items()}
-    metrics = _entry_interval_metrics(output, run, "trailing_martingale")
-
-    expected_count = 4.0 if topology == "fused" else 2.0
-    assert output["entry_interval_count"].item() == expected_count
-    assert output["entry_interval_hist"].sum().item() == expected_count
-    assert metrics["entry_interval_hours_mean"].item() == pytest.approx(0.25)
-    assert metrics["entry_interval_hours_max"].item() == pytest.approx(1.0 / 3.0)
-    assert metrics["entry_interval_hours_median"].item() >= 0.25
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_same_candle_close_then_reentry_is_not_an_initial_entry(side):
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 7
-    close = np.full(count, 100.0)
-    high = close.copy()
-    low = close.copy()
-    if side == "long":
-        low[2] = 98.0
-        high[3], low[3] = 102.0, 97.0
-    else:
-        high[2] = 102.0
-        high[3], low[3] = 103.0, 98.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.01)
-    row[11] = 0.0
-    row[20] = 0.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        hsl_enabled=False,
-        entry_interval_enabled=True,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    assert output["fill_count"].item() >= 3.0
-    assert output["entry_interval_count"].item() == 0
-    assert output["entry_interval_hist"].sum().item() == 0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-def test_mps_single_coin_retains_synchronized_btc_risk_surface(strategy_kind):
-    from optimization.gpu.mps_kernel import (
-        MpsEmaAnchorRunner,
-        MpsTrailingMartingaleRunner,
-    )
-
-    count = 5
-    prices = np.full(count, 100.0)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(prices, prices, prices, timestamps, run, market)
-    btc_prices = np.array([100.0, 100.0, 50.0, 200.0, 100.0])
-    if strategy_kind == "trailing_martingale":
-        row = _tm_single_row()
-        row[6] = 0.0
-        runner_cls = MpsTrailingMartingaleRunner
-    else:
-        row = [0.0, 2.0, 3.0, 0.0, 0.01, 0.0, 0.0, 0.0, 2.0, 2.0, 0.0, 1.0]
-        row += _single_coin_exposure_fields() + _tm_twel_enforcer_fields()
-        runner_cls = MpsEmaAnchorRunner
-
-    output = runner_cls(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        btc_prices=btc_prices,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    assert output["btc_day_end_eq"][0, 0].item() == pytest.approx(5.0)
-    assert output["btc_day_min_eq"][0, 0].item() == pytest.approx(5.0)
-    assert output["btc_day_max_dd"][0, 0].item() == pytest.approx(0.75)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_no_hsl_specializations_retain_synchronized_btc_risk_surface(
-    side,
-):
-    count = 5
-    prices = np.full(count, 100.0)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(prices, prices, prices, timestamps, run, market)
-    row = _tm_single_row()
-    row[6] = 0.0
-    runner = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        hsl_enabled=False,
-        btc_prices=np.array([100.0, 100.0, 50.0, 200.0, 100.0]),
-    )
-
-    output = runner.run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    assert runner.shader_topology == "generic"
-    assert output["btc_day_end_eq"][0, 0].item() == pytest.approx(5.0)
-    assert output["btc_day_min_eq"][0, 0].item() == pytest.approx(5.0)
-    assert output["btc_day_max_dd"][0, 0].item() == pytest.approx(0.75)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize(
-    "btc_prices",
-    [
-        np.array([100.0, 101.0]),
-        np.array([100.0, 0.0, 102.0]),
-        np.array([100.0, np.nan, 102.0]),
-        np.array([100.0, np.inf, 102.0]),
-        np.array([100.0, 1.0e-50, 102.0]),
-    ],
-)
-def test_mps_btc_risk_prices_fail_closed_after_float32_packing(btc_prices):
-    from optimization.gpu.mps_kernel import _btc_risk_price_tensor
-
-    with pytest.raises(ValueError, match="MPS BTC-risk prices"):
-        _btc_risk_price_tensor(btc_prices, expected_count=3)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("recursive_entry", [False, True])
-def test_mps_tm_near_touch_market_entry_uses_taker_fill(side, recursive_entry):
-    count = 5
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.001)
-    row[11] = 0.0 if recursive_entry else 0.001
-    row[16] = 10.0
-    row[20] = 0.001
-    params = np.asarray([row + row], dtype=np.float64)
-    common = {
-        "long_enabled": side == "long",
-        "short_enabled": side == "short",
-        "hsl_enabled": False,
-    }
-
-    resting = MpsTrailingMartingaleRunner(
-        market, run, data, pnl_lookback_bars=1440, **common
-    ).run(params)
-    market_output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        taker_fee=0.01,
-        market_order_slippage_pct=0.01,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.002,
-        **common,
-    ).run(params)
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    price_key = "pprice" if side == "long" else "short_pprice"
-    assert resting[size_key].item() == 0.0
-    assert market_output[size_key].item() > 0.0
-    assert market_output[price_key].item() == pytest.approx(
-        101.0 if side == "long" else 99.0, abs=1.0e-4
-    )
-    assert market_output["balance"].item() < 1_000.0
-    # Market promotion guarantees rung zero, but exact Rust does not expand a
-    # recursive ladder unless the original passive order strictly crosses.
-    assert market_output["fill_count_entry"].item() == 1.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_batch_selects_recursive_or_trailing_market_mode_per_candidate(side):
-    count = 5
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    low[3] = 99.89
-    high[3] = 100.11
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    recursive = _tm_single_row(
-        initial_ema_dist=0.001,
-        gate_initial=False,
-        gate_reentry=False,
-        entry_gate=True,
-        threshold=0.1202,
-    )
-    recursive[4] = 1.0
-    recursive[6] = 0.05
-    recursive[7] = 0.001
-    recursive[11] = 0.0
-    recursive[16] = 10.0
-    recursive[20] = 0.001
-    trailing = recursive.copy()
-    trailing[11] = 0.001
-    params = np.asarray([recursive + recursive, trailing + trailing], dtype=np.float64)
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        hsl_enabled=False,
-        taker_fee=0.01,
-        market_order_slippage_pct=0.01,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.003,
-    ).run(params)
-    synchronize()
-
-    assert output["fill_count_entry"].cpu().tolist() == [3.0, 1.0]
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize(
-    ("side", "threshold", "expected_size"),
-    [("long", 0.1202, 1.201), ("short", 0.15, 1.499)],
-)
-def test_mps_tm_recursive_market_entry_retains_exact_twel_prefix(
-    side, threshold, expected_size
-):
-    count = 5
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    # Strictly cross the near passive prefix on the next candle. Exact Rust
-    # then expands the immutable ladder; near-touch promotion makes one later
-    # rung executable without requiring its passive price to cross.
-    low[3] = 99.89
-    high[3] = 100.11
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        initial_ema_dist=0.001,
-        gate_initial=False,
-        gate_reentry=False,
-        entry_gate=True,
-        threshold=threshold,
-    )
-    row[4] = 1.0
-    row[6] = 0.05
-    row[7] = 0.001
-    row[11] = 0.0
-    row[16] = 10.0
-    row[20] = 0.001
-    params = np.asarray([row + row], dtype=np.float64)
-    common = {
-        "long_enabled": side == "long",
-        "short_enabled": side == "short",
-        "hsl_enabled": False,
-    }
-
-    resting = MpsTrailingMartingaleRunner(
-        market, run, data, pnl_lookback_bars=1440, **common
-    ).run(params)
-    promoted = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        taker_fee=0.01,
-        market_order_slippage_pct=0.01,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.003,
-        **common,
-    ).run(params)
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    assert resting["fill_count_entry"].item() >= 1.0
-    # Exact Rust retains the nearest full rungs plus at most one partially
-    # TWEL-cropped boundary rung.  It never lets a farther order reappear.
-    assert promoted["fill_count_entry"].item() == 3.0
-    assert promoted["fill_count_entry"].item() > resting["fill_count_entry"].item()
-    assert promoted[size_key].item() == pytest.approx(expected_size, abs=1.0e-4)
-    # Rust's entry gate measures wallet exposure at the executable market
-    # snapshot, before backtest-only adverse slippage is applied to the fill.
-    assert promoted[size_key].item() * 100.0 / 1_000.0 < threshold
-    assert promoted["balance"].item() < 1_000.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_coin_hsl_accepts_recursive_same_candle_entry_fees(side):
-    count = 5
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    low[3] = 99.89
-    high[3] = 100.11
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        initial_ema_dist=0.001,
-        gate_initial=False,
-        gate_reentry=False,
-        entry_gate=True,
-        threshold=0.15,
-    )
-    for key, value in {
-        "entry_double_down_factor": 1.0,
-        "entry_initial_qty_pct": 0.05,
-        "entry_threshold_base_pct": 0.001,
-        "entry_retracement_base_pct": 0.0,
-        "close_threshold_base_pct": 10.0,
-        "close_retracement_base_pct": 0.001,
-        "hsl_enabled": 1.0,
-        "hsl_red_threshold": 1.0,
-        "hsl_signal_mode": 2.0,
-    }.items():
-        row[TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index(key)] = value
-    params = np.asarray([row + row], dtype=np.float64)
-    runner = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        pnl_lookback_bars=1440,
-        taker_fee=0.01,
-        market_order_slippage_pct=0.01,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.003,
-    )
-    # Three ladder fills and their fees land on one candle; the HSL history
-    # accepts the whole batch without blocking the next evaluation.
-
-    output = runner.run(params)
-    synchronize()
-
-    assert output["fill_count_entry"].item() == 3.0
-    assert output["alive"].item()
-    assert output["balance"].item() > 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_recursive_market_entry_applies_twel_at_executable_touch(side):
-    count = 5
-    close = np.full(count, 100.0)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(close, close, close, timestamps, run, market)
-    row = _tm_single_row(
-        initial_ema_dist=0.001,
-        entry_gate=True,
-        threshold=0.12,
-    )
-    row[6] = 1.0
-    row[11] = 0.0
-    row[16] = 10.0
-    params = np.asarray([row + row], dtype=np.float64)
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        hsl_enabled=False,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.003,
-    ).run(params)
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    assert output["fill_count_entry"].item() == 1.0
-    assert output[size_key].item() == pytest.approx(1.199, abs=1.0e-4)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_tm_long_market_entry_crop_requires_total_exposure_gate():
-    count = 5
-    close = np.full(count, 100.0)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(close, close, close, timestamps, run, market)
-    disabled = _tm_single_row(initial_ema_dist=0.02, entry_gate=False)
-    enabled = _tm_single_row(initial_ema_dist=0.02, entry_gate=True)
-    disabled[6] = enabled[6] = 1.0
-    disabled[16] = enabled[16] = 10.0
-    disabled[20] = enabled[20] = 0.001
-    common = {
-        "long_enabled": True,
-        "short_enabled": False,
-        "hsl_enabled": False,
-        "market_orders_allowed": True,
-        "market_order_near_touch_threshold": 0.03,
-    }
-
-    without_gate = MpsTrailingMartingaleRunner(
-        market, run, data, pnl_lookback_bars=1440, **common
-    ).run(np.asarray([disabled + disabled], dtype=np.float64))
-    with_gate = MpsTrailingMartingaleRunner(
-        market, run, data, pnl_lookback_bars=1440, **common
-    ).run(np.asarray([enabled + enabled], dtype=np.float64))
-    synchronize()
-
-    assert without_gate["psize"].item() > with_gate["psize"].item()
-    assert without_gate["psize"].item() == pytest.approx(10.204, abs=1.0e-3)
-    assert 9.997 <= with_gate["psize"].item() < 10.0
-    assert with_gate["psize"].item() * 100.0 / run.starting_balance < 1.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_market_entry_gate_drops_unexecutable_cap_remainder(side):
-    count = 5
-    close = np.full(count, 100.0)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 1.0, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(close, close, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.02, entry_gate=True)
-    row[6] = 1.0
-    row[20] = 0.001
-    row[24] = 0.05
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        hsl_enabled=False,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.03,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    assert output["fill_count_entry"].item() == 0.0
-    assert output["psize" if side == "long" else "short_psize"].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_market_entry_gate_handles_qty_step_below_float32_ulp(side):
-    count = 5
-    close = np.full(count, 1.0e-7)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 1.0e-9, 1.0, 5.0, 1.0, 0.0)
-    run = ProxyRun(
-        10.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(close, close, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.02, entry_gate=True)
-    row[6] = 1.0
-    row[20] = 0.001
-    row[24] = 0.5
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        hsl_enabled=False,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.03,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    assert np.spacing(np.float32(50_000_000.0)) > market.qty_step
-    assert output["fill_count_entry"].item() == 0.0
-    assert output["psize" if side == "long" else "short_psize"].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_recursive_next_close_promotes_without_expanding_ladder(side):
-    count = 7
-    close = np.full(count, 99.0 if side == "long" else 101.0)
-    close[:3] = 100.0
-    high = close.copy()
-    low = close.copy()
-    if side == "long":
-        high[3] = 100.0
-        low[3] = 98.0
-    else:
-        high[3] = 102.0
-        low[3] = 100.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.01)
-    row[11] = 0.001
-    row[16] = 0.005
-    row[20] = 0.0
-    params = np.asarray([row + row], dtype=np.float64)
-    common = {
-        "long_enabled": side == "long",
-        "short_enabled": side == "short",
-        "hsl_enabled": False,
-    }
-
-    resting = MpsTrailingMartingaleRunner(
-        market, run, data, pnl_lookback_bars=1440, **common
-    ).run(params)
-    zero_cost_market = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.006,
-        **common,
-    ).run(params)
-    costly_market = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        taker_fee=0.01,
-        market_order_slippage_pct=0.01,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.006,
-        **common,
-    ).run(params)
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    assert resting[size_key].item() > 0.0
-    assert resting["fill_count"].item() == 1.0
-    # No passive recursive close crosses. Exact Rust emits only calc_next_close,
-    # then promotes that one order; market policy must not expose farther rungs.
-    assert zero_cost_market["fill_count"].item() == 2.0
-    assert zero_cost_market[size_key].item() == 0.0
-    assert costly_market["fill_count"].item() == 2.0
-    assert costly_market[size_key].item() == 0.0
-    assert costly_market["balance"].item() < zero_cost_market["balance"].item()
-    assert costly_market["loss_sum"].item() > 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("risk_reducer", [False, True])
-def test_mps_tm_expanded_recursive_close_promotes_each_emitted_group(
-    side, risk_reducer
-):
-    # One post-entry execution candle: multiple close fills therefore prove
-    # that the emitted recursive grid, rather than repeated calc_next_close
-    # generations, was promoted group by group.
-    count = 6
-    close = np.full(count, 99.0 if side == "long" else 101.0)
-    close[:3] = 100.0
-    high = close.copy()
-    low = close.copy()
-    trigger_distance = 0.0054
-    if side == "long":
-        high[3], low[3] = 100.0, 98.0
-        high[4] = 99.0 * (1.0 + trigger_distance)
-    else:
-        high[3], low[3] = 102.0, 100.0
-        low[4] = 101.0 * (1.0 - trigger_distance)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        initial_ema_dist=0.01,
-        wel_enforcer_enabled=risk_reducer,
-        wel_enforcer_threshold=0.5,
-    )
-    row[6] = 1.0
-    row[11] = 0.001
-    row[15] = 0.25
-    row[16] = 0.005
-    row[17] = 0.001
-    row[20] = 0.0
-    params = np.asarray([row + row], dtype=np.float64)
-    common = {
-        "long_enabled": side == "long",
-        "short_enabled": side == "short",
-        "hsl_enabled": False,
-    }
-
-    resting = MpsTrailingMartingaleRunner(
-        market, run, data, pnl_lookback_bars=1440, **common
-    ).run(params)
-    promoted = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        taker_fee=0.01,
-        market_order_slippage_pct=0.01,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.008,
-        **common,
-    ).run(params)
-    gated = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        taker_fee=0.01,
-        market_order_slippage_pct=0.01,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.008,
-        max_realized_loss_pct=0.0,
-        **common,
-    ).run(params)
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    assert resting["fill_count"].item() == (3.0 if risk_reducer else 2.0)
-    assert resting[size_key].item() > 0.0
-    # One passive group expands the immutable ladder. Market policy promotes
-    # every emitted group against the generation snapshot. With WEL enabled,
-    # the independently promoted reducer executes in canonical price order and
-    # the ordinary ladder is trimmed around its quantity before all closes fill.
-    assert promoted["fill_count"].item() == (4.0 if risk_reducer else 5.0)
-    assert promoted[size_key].item() == 0.0
-    assert promoted["balance"].item() < resting["balance"].item()
-    assert gated["fill_count"].item() == 1.0
-    assert gated[size_key].item() > resting[size_key].item()
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_recursive_market_loss_gate_uses_generation_projection(side):
-    count = 6
-    entry_market = 99.0 if side == "long" else 101.0
-    favorable_next = 110.0 if side == "long" else 90.0
-    close = np.asarray(
-        [100.0, 100.0, 100.0, entry_market, favorable_next, favorable_next]
-    )
-    high = close.copy()
-    low = close.copy()
-    if side == "long":
-        high[3], low[3] = 100.0, 98.0
-        high[4], low[4] = 110.0, 99.0
-    else:
-        high[3], low[3] = 102.0, 100.0
-        high[4], low[4] = 101.0, 90.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.01)
-    row[6] = 1.0
-    row[11] = 0.001
-    row[15] = 0.25
-    row[16] = 0.005
-    row[17] = 0.001
-    row[20] = 0.0
-    row[23] = 100.0
-    params = np.asarray([row + row], dtype=np.float64)
-    common = {
-        "long_enabled": side == "long",
-        "short_enabled": side == "short",
-        "hsl_enabled": False,
-        "taker_fee": 0.01,
-        "market_order_slippage_pct": 0.01,
-        "market_orders_allowed": True,
-        "market_order_near_touch_threshold": 0.02,
-    }
-
-    ungated = MpsTrailingMartingaleRunner(
-        market, run, data, pnl_lookback_bars=1440, **common
-    ).run(params)
-    gated = MpsTrailingMartingaleRunner(
-        market, run, data, pnl_lookback_bars=1440, max_realized_loss_pct=0.0, **common
-    ).run(params)
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    # The next candle gaps far enough to make its actual market fills
-    # profitable. Exact Rust nevertheless removed these recursive market
-    # groups when their generation-time projected slippage and taker fee were
-    # lossy; the favorable next-candle price must not re-admit them.
-    assert ungated["fill_count"].item() > 1.0
-    assert ungated[size_key].item() == 0.0
-    assert gated["fill_count"].item() == 1.0
-    assert gated[size_key].item() > 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_market_reducer_is_not_regated_at_next_candle_price(side):
-    count = 7
-    entry_price = 99.0 if side == "long" else 101.0
-    generation_price = 102.0 if side == "long" else 98.0
-    adverse_fill_price = 90.0 if side == "long" else 110.0
-    close = np.asarray(
-        [
-            100.0,
-            100.0,
-            100.0,
-            entry_price,
-            generation_price,
-            adverse_fill_price,
-            adverse_fill_price,
-        ]
-    )
-    high = close.copy()
-    low = close.copy()
-    if side == "long":
-        high[3], low[3] = 100.0, 98.0
-        high[5], low[5] = 105.0, adverse_fill_price
-    else:
-        high[3], low[3] = 102.0, 100.0
-        high[5], low[5] = adverse_fill_price, 95.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        initial_ema_dist=0.01,
-        entry_gate=False,
-        wel_enforcer_enabled=True,
-        wel_enforcer_threshold=0.1,
-    )
-    row[6] = 1.0
-    row[11] = 0.001
-    row[15] = 0.25
-    row[16] = 0.005
-    row[17] = 0.001
-    row[20] = 0.0
-    row[23] = 100.0
-    params = np.asarray([row + row], dtype=np.float64)
-    common = {
-        "long_enabled": side == "long",
-        "short_enabled": side == "short",
-        "hsl_enabled": False,
-        "taker_fee": 0.001,
-        "market_order_slippage_pct": 0.01,
-        "market_orders_allowed": True,
-        "market_order_near_touch_threshold": 0.02,
-        "max_realized_loss_pct": 0.0,
-    }
-
-    output = MpsTrailingMartingaleRunner(
-        market, run, data, pnl_lookback_bars=1440, **common
-    ).run(params)
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    # The reducer is profitable after projected slippage at generation and is
-    # therefore emitted. Its actual next-candle market fill gaps through the
-    # position price and realizes a loss, but that later price cannot revoke
-    # an order which exact Rust already admitted.
-    assert output["fill_count"].item() > 1.0
-    assert output[size_key].item() < 10.0
-    assert output["balance"].item() < 1_000.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("winning_reducer", ["wel", "twel"])
-def test_mps_tm_same_tick_wel_merges_into_recursive_market_group(side, winning_reducer):
-    count = 6
-    close = np.full(count, 99.0 if side == "long" else 101.0)
-    close[:3] = 100.0
-    high = close.copy()
-    low = close.copy()
-    if side == "long":
-        high[3], low[3] = 100.0, 98.0
-        high[4] = 100.0
-    else:
-        high[3], low[3] = 102.0, 100.0
-        low[4] = 100.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        initial_ema_dist=0.01,
-        entry_gate=False,
-        wel_enforcer_enabled=True,
-        wel_enforcer_threshold=0.5,
-        twel_enforcer_enabled=winning_reducer == "twel",
-        threshold=0.25 if winning_reducer == "twel" else 1.0,
-    )
-    row[6] = 1.0
-    row[15] = 0.25
-    row[16] = -0.01
-    row[17] = 0.0
-    row[20] = 0.0
-    row[23] = 100.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        hsl_enabled=False,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.02,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    # calc_closes_* emits WEL first and then an ordinary close at the same
-    # quantized touch. Rust merges them before orchestration chooses the
-    # protective reducer, retaining the later ordinary type. The merged WEL
-    # quantity therefore remains in the ordinary group even when larger TWEL
-    # wins; market execution and loss gating still close the full position.
-    assert output["fill_count"].item() == (2.0 if winning_reducer == "wel" else 3.0)
-    assert output[size_key].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_recursive_close_sizing_uses_generation_market(side):
-    import passivbot_rust
-
-    row = _tm_single_row(initial_ema_dist=0.0)
-    row[15] = 0.5
-    row[16] = 0.1 if side == "long" else -0.1
-    row[17] = 0.01 if side == "long" else -0.01
-    row[20] = 0.0
-    row[24] = 0.01
-    params = _tm_probe_tensor(row, dtype=torch.float32, device=gpu_device())
-    probe_kernel = r"""
-kernel void passivbot_tm_recursive_close_generation_market_probe(
-    constant float* params,
-    device float* output,
-    constant int& is_long_raw,
-    uint b [[thread_position_in_grid]]
-) {
-    if (b > 0) return;
-    bool is_long = is_long_raw != 0;
-    TmSide source = load_side(params, 0, 100.0f);
-    source.close_gen_balance = 1000.0f;
-    source.close_gen_psize = 0.1f;
-    source.close_gen_pprice = 100.0f;
-    source.close_gen_market_price = is_long ? 80.0f : 140.0f;
-    source.close_gen_touch_down_ticks = is_long ? 7999 : 13999;
-    source.close_gen_touch_up_ticks = is_long ? 8001 : 14001;
-    source.close_gen_touch_nearest_ticks = is_long ? 8000 : 14000;
-    source.close_gen_touch_min_qty = is_long ? 0.063f : 0.036f;
-    source.close_gen_touch_min_qty_relation = 0;
-    source.market_order_near_touch_threshold = 0.12f;
-
-    CloseGroup group;
-    source.market_orders_allowed = true;
-    output[0] = float(recursive_close_groups(
-        source, is_long, 0, 0.001f, 0.01f, 0.001f, 5.005f, 1.0f,
-        0.1f, 0, 0.0f, 500, group
-    ));
-    output[1] = group.qty;
-    recursive_close_groups(
-        source, is_long, 1, 0.001f, 0.01f, 0.001f, 5.005f, 1.0f,
-        0.1f, 0, 0.0f, 500, group
-    );
-    output[2] = group.qty;
-
-    source.market_orders_allowed = false;
-    output[3] = float(recursive_close_groups(
-        source, is_long, 0, 0.001f, 0.01f, 0.001f, 5.005f, 1.0f,
-        0.1f, 0, 0.0f, 500, group
-    ));
-    output[4] = group.qty;
-    recursive_close_groups(
-        source, is_long, 1, 0.001f, 0.01f, 0.001f, 5.005f, 1.0f,
-        0.1f, 0, 0.0f, 500, group
-    );
-    output[5] = group.qty;
-}
-"""
-    output = torch.zeros(6, dtype=torch.float32, device=gpu_device())
-    library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_source_py() + probe_kernel
-    )
-    library.passivbot_tm_recursive_close_generation_market_probe(
-        params,
-        output,
-        1 if side == "long" else 0,
-        threads=(1, 1, 1),
-    )
-    synchronize()
-
-    values = output.cpu().numpy()
-    assert values[0] >= 2.0
-    np.testing.assert_allclose(values[:3], values[3:], atol=1.0e-6)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_recursive_close_group_uses_market_touch_minimum(side):
-    import passivbot_rust
-
-    row = _tm_single_row(initial_ema_dist=0.0)
-    row[15] = 0.01
-    row[16] = 0.001
-    row[17] = 0.1
-    row[20] = 0.0
-    params = _tm_probe_tensor(row, dtype=torch.float32, device=gpu_device())
-    probe_kernel = r"""
-kernel void passivbot_tm_recursive_close_market_minimum_probe(
-    constant float* params,
-    device float* output,
-    constant int& is_long_raw,
-    uint b [[thread_position_in_grid]]
-) {
-    if (b > 0) return;
-    bool is_long = is_long_raw != 0;
-    TmSide source = load_side(params, 0, 100.0f);
-    source.close_gen_balance = 1000.0f;
-    source.close_gen_psize = 1.0f;
-    source.close_gen_pprice = 100.0f;
-    source.close_gen_market_price = 100.0f;
-    source.close_gen_touch_down_ticks = 9999;
-    source.close_gen_touch_up_ticks = 10001;
-    source.close_gen_touch_nearest_ticks = 10000;
-    source.close_gen_touch_min_qty = 0.201f;
-    source.close_gen_touch_min_qty_relation = 0;
-    source.market_order_near_touch_threshold = 0.02f;
-
-    CloseGroup group;
-    source.market_orders_allowed = true;
-    recursive_close_groups(
-        source, is_long, 0, 0.001f, 0.01f, 0.001f, 20.01f, 1.0f,
-        1.0f, 0, 0.0f, 500, group
-    );
-    output[0] = group.qty;
-    output[1] = group.market ? 1.0f : 0.0f;
-
-    source.market_orders_allowed = false;
-    recursive_close_groups(
-        source, is_long, 0, 0.001f, 0.01f, 0.001f, 20.01f, 1.0f,
-        1.0f, 0, 0.0f, 500, group
-    );
-    output[2] = group.qty;
-    output[3] = group.market ? 1.0f : 0.0f;
-}
-"""
-    output = torch.zeros(4, dtype=torch.float32, device=gpu_device())
-    library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_source_py() + probe_kernel
-    )
-    library.passivbot_tm_recursive_close_market_minimum_probe(
-        params,
-        output,
-        1 if side == "long" else 0,
-        threads=(1, 1, 1),
-    )
-    synchronize()
-
-    values = output.cpu().numpy()
-    assert values[1] == 1.0
-    assert values[3] == 0.0
-    if side == "long":
-        # The sell limit sits above the market snapshot, so its passive
-        # minimum is smaller. Promotion raises it at executable bid touch.
-        assert values[0] == pytest.approx(0.201, abs=1.0e-6)
-        assert values[2] == pytest.approx(0.198, abs=1.0e-6)
-    else:
-        # The buy limit sits below the market snapshot and already satisfies
-        # the (smaller) executable-ask minimum, so sizing remains unchanged.
-        assert values[0] == pytest.approx(0.203, abs=1.0e-6)
-        assert values[2] == pytest.approx(0.203, abs=1.0e-6)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_tm_recursive_wel_seed_precedes_market_resize():
-    import passivbot_rust
-
-    row = _tm_single_row(
-        initial_ema_dist=0.0,
-        wel_enforcer_enabled=True,
-        wel_enforcer_threshold=0.049,
-    )
-    params = _tm_probe_tensor(row, dtype=torch.float32, device=gpu_device())
-    probe_kernel = r"""
-kernel void passivbot_tm_recursive_wel_seed_probe(
-    constant float* params,
-    device float* output,
-    uint b [[thread_position_in_grid]]
-) {
-    if (b > 0) return;
-    TmSide source = load_side(params, 0, 100.0f);
-    float psize = 0.5f;
-    float passive_price = 99.01f;
-    float market_price = 99.004f;
-    float passive_wel_qty = exposure_reducer_qty(
-        psize, 100.0f, 1000.0f,
-        source.allowed_wel * source.wel_enforcer_threshold,
-        passive_price, 0.001f, 0.001f, 19.801f, 1.0f
-    );
-    float executable_wel_qty = resize_market_close_qty(
-        passive_wel_qty, psize, market_price,
-        0.001f, 0.001f, 19.801f, 1.0f
-    );
-    output[0] = passive_wel_qty;
-    output[1] = executable_wel_qty;
-    output[2] = round_step(psize - passive_wel_qty, 0.001f);
-    output[3] = round_step(psize - executable_wel_qty, 0.001f);
-}
-"""
-    output = torch.zeros(4, dtype=torch.float32, device=gpu_device())
-    library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_source_py() + probe_kernel
-    )
-    library.passivbot_tm_recursive_wel_seed_probe(
-        params,
-        output,
-        threads=(1, 1, 1),
-    )
-    synchronize()
-
-    values = output.cpu().tolist()
-    assert values[0] == pytest.approx(0.2, abs=1.0e-6)
-    assert values[1] == pytest.approx(0.201, abs=1.0e-6)
-    assert values[2] == pytest.approx(0.3, abs=1.0e-6)
-    assert values[3] == pytest.approx(0.299, abs=1.0e-6)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_recursive_expansion_keeps_pregate_wel_reachability(side):
-    import passivbot_rust
-
-    row = _tm_single_row(
-        initial_ema_dist=0.0,
-        wel_enforcer_enabled=True,
-        wel_enforcer_threshold=0.05,
-    )
-    row[15] = 0.25
-    row[16] = 0.1
-    row[17] = 0.0
-    row[20] = 0.0
-    params = _tm_probe_tensor(row, dtype=torch.float32, device=gpu_device())
-    probe_kernel = r"""
-kernel void passivbot_tm_recursive_close_pregate_wel_probe(
-    constant float* params,
-    device float* output,
-    constant int& is_long_raw,
-    uint b [[thread_position_in_grid]]
-) {
-    if (b > 0) return;
-    bool is_long = is_long_raw != 0;
-    TmSide source = load_side(params, 0, 100.0f);
-    source.close_gen_balance = 1000.0f;
-    source.close_gen_psize = 1.0f;
-    source.close_gen_pprice = 100.0f;
-    source.close_gen_market_price = 100.0f;
-    source.close_gen_touch_down_ticks = 10000;
-    source.close_gen_touch_up_ticks = 10000;
-    source.close_gen_touch_nearest_ticks = 10000;
-    source.close_gen_touch_min_qty = 0.001f;
-    source.close_gen_touch_min_qty_relation = 0;
-
-    source.close_loss_gate_disabled_reducers = false;
-    output[0] = recursive_strategy_close_would_expand(
-        source, is_long, 10000, 9999,
-        0.001f, 0.01f, 0.001f, 0.0f, 1.0f
-    ) ? 1.0f : 0.0f;
-    source.close_loss_gate_disabled_reducers = true;
-    output[1] = recursive_strategy_close_would_expand(
-        source, is_long, 10000, 9999,
-        0.001f, 0.01f, 0.001f, 0.0f, 1.0f
-    ) ? 1.0f : 0.0f;
-}
-"""
-    output = torch.zeros(2, dtype=torch.float32, device=gpu_device())
-    library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_source_py() + probe_kernel
-    )
-    library.passivbot_tm_recursive_close_pregate_wel_probe(
-        params,
-        output,
-        1 if side == "long" else 0,
-        threads=(1, 1, 1),
-    )
-    synchronize()
-
-    assert output.cpu().tolist() == [1.0, 1.0]
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_tm_recursive_close_quantity_tolerance_scales_with_magnitude():
-    import passivbot_rust
-
-    probe_kernel = r"""
-kernel void passivbot_tm_recursive_close_quantity_tolerance_probe(
-    device float* output,
-    uint b [[thread_position_in_grid]]
-) {
-    if (b > 0) return;
-    output[0] = quantity_is_meaningfully_below(9.5e-6f, 1.0e-5f)
-        ? 1.0f : 0.0f;
-    output[1] = quantity_is_meaningfully_below(9.999995e-6f, 1.0e-5f)
-        ? 1.0f : 0.0f;
-    output[2] = quantity_is_meaningfully_below(1.0e-5f, 1.0e-5f)
-        ? 1.0f : 0.0f;
-    output[3] = quantity_is_meaningfully_below(0.95f, 1.0f)
-        ? 1.0f : 0.0f;
-    output[4] = quantity_is_meaningfully_below(0.9999995f, 1.0f)
-        ? 1.0f : 0.0f;
-    output[5] = quantity_is_meaningfully_below(1.0f, 1.0f)
-        ? 1.0f : 0.0f;
-}
-"""
-    output = torch.zeros(6, dtype=torch.float32, device=gpu_device())
-    library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_source_py() + probe_kernel
-    )
-    library.passivbot_tm_recursive_close_quantity_tolerance_probe(
-        output,
-        threads=(1, 1, 1),
-    )
-    synchronize()
-
-    # The first sub-micro-step case was admitted by the former fixed +1e-6
-    # epsilon. The near-boundary cases remain equal within the same 1e-6
-    # relative tolerance at both tested quantity magnitudes.
-    assert output.cpu().tolist() == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_tm_recursive_market_groups_trim_to_position_before_fill():
-    count = 8
-    close = np.asarray([100.0, 100.0, 100.0, 100.0, 90.0, 90.0, 90.0, 90.0])
-    high = close.copy()
-    low = close.copy()
-    low[3] = 98.0
-    high[5] = 102.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 10.01, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.0)
-    row[6] = 0.041
-    row[15] = 0.01
-    row[16] = 0.005
-    row[17] = -0.01
-    row[20] = 0.0
-    row[23] = 100.0
-    params = np.asarray([row + row], dtype=np.float64)
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.2,
-    ).run(params)
-    synchronize()
-
-    # Multiple recursive groups resize against the same generation position.
-    # Rust trims their aggregate first, so no final below-minimum fragment is
-    # executed as a separate fill.
-    assert output["fill_count"].item() == 4.0
-    assert output["psize"].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_tm_recursive_ladder_refinalizes_requested_reducer_qty():
-    count = 7
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    low[3] = 98.0
-    high[4] = 201.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.5, 0.01, 0.5, 500.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        initial_ema_dist=0.01,
-        gate_initial=1.0,
-        gate_reentry=0.0,
-        entry_gate=False,
-        threshold=0.3,
-        twel_enforcer_enabled=True,
-    )
-    row[6] = 1.0
-    row[7] = 10.0
-    row[11] = 0.0
-    row[15] = 0.3
-    row[16] = 1.0
-    row[17] = 0.0
-    row[20] = 0.0
-    row[23] = 100.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-        hsl_enabled=False,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.001,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    # The near-touch TWEL request leaves a remainder below its own executable
-    # minimum, so singular finalization expands it to the whole position. The
-    # immutable recursive ladder also has a farther passive rung whose lower
-    # price-specific minimum admits that remainder. Exact Rust re-finalizes
-    # the original TWEL request with the expanded set, yielding two closes.
-    assert output["fill_count"].item() == 3.0
-    assert output["psize"].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_tm_recursive_reselects_after_candidate_finalization():
-    import passivbot_rust
-
-    row = _tm_single_row(
-        initial_ema_dist=0.01,
-        gate_initial=1.0,
-        gate_reentry=0.0,
-        entry_gate=False,
-        threshold=0.3,
-    )
-    row[6] = 1.0
-    row[7] = 10.0
-    row[11] = 0.0
-    row[15] = 0.3
-    row[16] = 1.0
-    row[17] = 0.0
-    row[20] = 0.0
-    row[23] = 100.0
-    params = _tm_probe_tensor(row, dtype=torch.float32, device=gpu_device())
-    probe_kernel = r"""
-kernel void passivbot_tm_recursive_candidate_reselection_probe(
-    constant float* params,
-    device float* output,
-    uint b [[thread_position_in_grid]]
-) {
-    if (b > 0) return;
-    TmSide source = load_side(params, 0, 100.0f);
-    source.close_gen_balance = 1000.0f;
-    source.close_gen_psize = 10.0f;
-    source.close_gen_pprice = 100.0f;
-    source.close_gen_market_price = 100.0f;
-    source.close_gen_touch_down_ticks = 9999;
-    source.close_gen_touch_up_ticks = 10001;
-    source.close_gen_touch_nearest_ticks = 10000;
-    source.close_gen_touch_min_qty = 5.0f;
-    source.close_gen_touch_min_qty_relation = 0;
-    source.wel_enforcer_enabled = false;
-    source.twel_enforcer_enabled = false;
-    source.unstuck_enabled = false;
-    source.market_orders_allowed = true;
-    source.market_order_near_touch_threshold = 0.001f;
-
-    CloseGroup group;
-    int group_count = recursive_close_groups(
-        source, true, -1, 0.5f, 0.01f, 0.5f, 500.0f, 1.0f,
-        10.0f, 0, 0.0f, 500, group
-    );
-    float requested_a = 5.5f;
-    float requested_b = 6.0f;
-    float singular_a = finalized_reducer_qty(
-        10.0f, requested_a, 100.0f,
-        0.5f, 0.5f, 500.0f, 1.0f
-    );
-    float singular_b = finalized_reducer_qty(
-        10.0f, requested_b, 200.0f,
-        0.5f, 0.5f, 500.0f, 1.0f
-    );
-    RecursiveCloseAllocation allocation_a = recursive_close_allocation(
-        source, true, group_count, 10.0f, requested_a, 100.0f, true,
-        0.5f, 0.01f, 0.5f, 500.0f, 1.0f,
-        0, 0.0f, 500
-    );
-    RecursiveCloseAllocation allocation_b = recursive_close_allocation(
-        source, true, group_count, 10.0f, requested_b, 200.0f, false,
-        0.5f, 0.01f, 0.5f, 500.0f, 1.0f,
-        0, 0.0f, 500
-    );
-    output[0] = float(group_count);
-    output[1] = singular_a;
-    output[2] = singular_b;
-    output[3] = allocation_a.reducer_qty;
-    output[4] = allocation_b.reducer_qty;
-    output[5] = reducer_candidate_preferred(
-        allocation_b.reducer_qty, 20000, 10,
-        allocation_a.reducer_qty, 10000, 24, true
-    ) ? 1.0f : 0.0f;
-}
-"""
-    output = torch.zeros(6, dtype=torch.float32, device=gpu_device())
-    library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_source_py() + probe_kernel
-    )
-    library.passivbot_tm_recursive_candidate_reselection_probe(
-        params, output, threads=(1, 1, 1)
-    )
-    synchronize()
-
-    values = output.cpu().tolist()
-    assert values[0] >= 1.0
-    # Singular finalization makes A appear larger by absorbing its otherwise
-    # uncloseable remainder. The expanded ordinary ladder can carry that
-    # remainder, so A returns to 5.5 and B's independently finalized 6.0 must
-    # become the preferred reducer.
-    assert values[1:] == [10.0, 6.0, 5.5, 6.0, 1.0]
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_tm_recursive_finalization_drops_mixed_minimum_reducer():
-    import passivbot_rust
-
-    row = _tm_single_row(initial_ema_dist=0.01)
-    row[15] = 0.3
-    row[16] = 1.0
-    row[17] = 0.0
-    row[20] = 0.0
-    params = _tm_probe_tensor(row, dtype=torch.float32, device=gpu_device())
-    probe_kernel = r"""
-kernel void passivbot_tm_recursive_mixed_minimum_reducer_probe(
-    constant float* params,
-    device float* output,
-    uint b [[thread_position_in_grid]]
-) {
-    if (b > 0) return;
-    TmSide source = load_side(params, 0, 100.0f);
-    source.close_gen_balance = 1000.0f;
-    source.close_gen_psize = 4.0f;
-    source.close_gen_pprice = 100.0f;
-    source.close_gen_market_price = 100.0f;
-    source.close_gen_touch_down_ticks = 9999;
-    source.close_gen_touch_up_ticks = 10001;
-    source.close_gen_touch_nearest_ticks = 10000;
-    source.close_gen_touch_min_qty = 5.0f;
-    source.close_gen_touch_min_qty_relation = 0;
-    source.wel_enforcer_enabled = false;
-    source.twel_enforcer_enabled = false;
-    source.unstuck_enabled = false;
-    source.market_orders_allowed = true;
-    source.market_order_near_touch_threshold = 0.001f;
-
-    CloseGroup group;
-    int group_count = recursive_close_groups(
-        source, true, -1, 0.5f, 0.01f, 0.5f, 500.0f, 1.0f,
-        4.0f, 0, 0.0f, 500, group
-    );
-    RecursiveCloseAllocation allocation = recursive_close_allocation(
-        source, true, group_count, 4.0f, 4.0f, 100.0f, true,
-        0.5f, 0.01f, 0.5f, 500.0f, 1.0f,
-        0, 0.0f, 500
-    );
-    output[0] = float(group_count);
-    output[1] = allocation.reducer_qty;
-    output[2] = allocation.ordinary_budget;
-    output[3] = allocation.normalize_close_groups ? 1.0f : 0.0f;
-}
-"""
-    output = torch.zeros(4, dtype=torch.float32, device=gpu_device())
-    library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_source_py() + probe_kernel
-    )
-    library.passivbot_tm_recursive_mixed_minimum_reducer_probe(
-        params, output, threads=(1, 1, 1)
-    )
-    synchronize()
-
-    values = output.cpu().tolist()
-    assert values[0] >= 1.0
-    # The full position is below the reducer's market-touch minimum (5.0),
-    # but the farther 200-price ordinary group has a 2.5 minimum. Exact Rust
-    # therefore filters the reducer and reallocates all 4.0 units to ordinary
-    # closes instead of collapsing to the protective order.
-    assert values[1:] == [0.0, 4.0, 1.0]
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_recursive_reducer_gate_falls_back_to_next_candidate(side):
-    import passivbot_rust
-
-    row = _tm_single_row()
-    params = _tm_probe_tensor(row, dtype=torch.float32, device=gpu_device())
-    probe_kernel = r"""
-kernel void passivbot_tm_recursive_reducer_gate_fallback_probe(
-    constant float* params,
-    device float* output,
-    constant int& is_long_raw,
-    uint b [[thread_position_in_grid]]
-) {
-    if (b > 0) return;
-    bool is_long = is_long_raw != 0;
-    TmSide source = load_side(params, 0, 100.0f);
-    source.close_gen_balance = 1000.0f;
-    source.close_gen_pprice = 100.0f;
-    source.close_gen_market_price = 100.0f;
-    ReducerCandidate candidates[3];
-    for (int i = 0; i < 3; ++i) {
-        candidates[i] = empty_reducer_candidate();
-    }
-    candidates[0].finalized_qty = 6.0f;
-    candidates[0].ticks = is_long ? 9000 : 11000;
-    candidates[0].price = is_long ? 90.0f : 110.0f;
-    candidates[0].order_type_id = is_long ? 24 : 25;
-    candidates[1].finalized_qty = 5.0f;
-    candidates[1].ticks = is_long ? 11000 : 9000;
-    candidates[1].price = is_long ? 110.0f : 90.0f;
-    candidates[1].order_type_id = is_long ? 10 : 21;
-    int selected = select_recursive_close_reducer(
-        candidates, is_long, source, 0.01f, 0.0f,
-        0.0f, 0.0f, 1.0f, true, 0.0f
-    );
-    output[0] = float(selected);
-}
-"""
-    output = torch.zeros(1, dtype=torch.float32, device=gpu_device())
-    library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_source_py() + probe_kernel
-    )
-    library.passivbot_tm_recursive_reducer_gate_fallback_probe(
-        params,
-        output,
-        1 if side == "long" else 0,
-        threads=(1, 1, 1),
-    )
-    synchronize()
-
-    assert output.item() == 1.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_recursive_reducer_gate_uses_generation_market_snapshot(side):
-    import passivbot_rust
-
-    row = _tm_single_row()
-    params = _tm_probe_tensor(row, dtype=torch.float32, device=gpu_device())
-    probe_kernel = r"""
-kernel void passivbot_tm_recursive_reducer_generation_gate_probe(
-    constant float* params,
-    device float* output,
-    constant int& is_long_raw,
-    uint b [[thread_position_in_grid]]
-) {
-    if (b > 0) return;
-    bool is_long = is_long_raw != 0;
-    TmSide source = load_side(params, 0, 100.0f);
-    source.close_gen_balance = 1000.0f;
-    source.close_gen_pprice = is_long ? 99.0f : 101.0f;
-    source.close_gen_market_price = is_long ? 102.0f : 98.0f;
-    ReducerCandidate candidates[3];
-    for (int i = 0; i < 3; ++i) {
-        candidates[i] = empty_reducer_candidate();
-    }
-    candidates[0].finalized_qty = 1.0f;
-    candidates[0].ticks = is_long ? 10200 : 9800;
-    candidates[0].price = source.close_gen_market_price;
-    candidates[0].order_type_id = is_long ? 24 : 25;
-    candidates[0].market = true;
-    int selected = select_recursive_close_reducer(
-        candidates, is_long, source, 0.01f, 0.01f,
-        0.0f, 0.001f, 1.0f, true, 0.0f
-    );
-    float adverse_next_fill = is_long ? 89.1f : 111.1f;
-    bool adverse_next_allowed = realized_loss_proxy_allows_reducer(
-        1.0f, adverse_next_fill, source.close_gen_pprice, is_long,
-        false, 1.0f, 0.001f, true, source.close_gen_balance,
-        0.0f, 0.0f, 0.0f
-    );
-    output[0] = float(selected);
-    output[1] = adverse_next_allowed ? 1.0f : 0.0f;
-}
-"""
-    output = torch.zeros(2, dtype=torch.float32, device=gpu_device())
-    library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_source_py() + probe_kernel
-    )
-    library.passivbot_tm_recursive_reducer_generation_gate_probe(
-        params,
-        output,
-        1 if side == "long" else 0,
-        threads=(1, 1, 1),
-    )
-    synchronize()
-
-    # Generation-time projection admits candidate zero. The adverse next-bar
-    # fill would fail the same gate, proving that execution must not consult it
-    # again after the order has already been emitted.
-    assert output.cpu().tolist() == [0.0, 0.0]
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_recursive_reducer_gate_uses_generation_pnl_snapshot(side):
-    import passivbot_rust
-
-    row = _tm_single_row()
-    params = _tm_probe_tensor(row, dtype=torch.float32, device=gpu_device())
-    probe_kernel = r"""
-kernel void passivbot_tm_recursive_reducer_generation_pnl_probe(
-    constant float* params,
-    device float* output,
-    constant int& is_long_raw,
-    uint b [[thread_position_in_grid]]
-) {
-    if (b > 0) return;
-    bool is_long = is_long_raw != 0;
-    TmSide source = load_side(params, 0, 100.0f);
-    source.close_gen_balance = 1000.0f;
-    source.close_gen_pprice = 100.0f;
-    source.close_gen_market_price = 100.0f;
-    ReducerCandidate candidates[3];
-    for (int i = 0; i < 3; ++i) {
-        candidates[i] = empty_reducer_candidate();
-    }
-    candidates[0].finalized_qty = 1.0f;
-    candidates[0].ticks = is_long ? 9900 : 10100;
-    candidates[0].price = is_long ? 99.0f : 101.0f;
-    candidates[0].order_type_id = is_long ? 9 : 20;
-    candidates[0].is_unstuck = true;
-
-    source.close_gen_realized_pnl_cumsum_last = 0.0f;
-    source.close_gen_realized_pnl_cumsum_max = 0.0f;
-    output[0] = float(select_recursive_close_reducer(
-        candidates, is_long, source, 0.01f, 0.0f,
-        0.0f, 0.0f, 1.0f, true, 0.01f
-    ));
-    source.close_gen_realized_pnl_cumsum_last = -10.0f;
-    source.close_gen_realized_pnl_cumsum_max = 0.0f;
-    output[1] = float(select_recursive_close_reducer(
-        candidates, is_long, source, 0.01f, 0.0f,
-        0.0f, 0.0f, 1.0f, true, 0.01f
-    ));
-}
-"""
-    output = torch.zeros(2, dtype=torch.float32, device=gpu_device())
-    library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_source_py() + probe_kernel
-    )
-    library.passivbot_tm_recursive_reducer_generation_pnl_probe(
-        params,
-        output,
-        1 if side == "long" else 0,
-        threads=(1, 1, 1),
-    )
-    synchronize()
-
-    # A fresh 1% budget admits the one-unit losing unstuck close. A generation
-    # snapshot already 10 units below its realized-PnL peak has no remaining
-    # room and rejects it, regardless of fills which occur on the next candle.
-    assert output.cpu().tolist() == [0.0, -1.0]
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_hsl_panic_replacement_clears_ordinary_market_state(side):
-    import passivbot_rust
-
-    params = _tm_probe_tensor(_tm_single_row(), dtype=torch.float32, device=gpu_device())
-    probe_kernel = r"""
-kernel void passivbot_tm_hsl_panic_state_probe(
-    constant float* params,
-    device float* output,
-    constant int& is_long_raw,
-    uint b [[thread_position_in_grid]]
-) {
-    if (b > 0) return;
-    bool is_long = is_long_raw != 0;
-    TmSide side = load_side(params, 0, 100.0f);
-    side.psize = 0.2f;
-    side.close_market = true;
-    side.secondary_close_market = true;
-    side.secondary_close_qty = 0.1f;
-    side.close_is_exposure_reducer = true;
-    side.close_is_twel_reducer = true;
-    side.close_is_unstuck_reducer = true;
-    install_hsl_panic_close(side, is_long, 9999, 10001, 0.01f);
-
-    output[0] = float(side.close_ticks);
-    output[1] = side.close_price;
-    output[2] = side.close_qty;
-    output[3] = side.secondary_close_qty;
-    output[4] = float(side.close_market);
-    output[5] = float(side.secondary_close_market);
-    output[6] = float(side.close_is_exposure_reducer);
-    output[7] = float(side.close_is_twel_reducer);
-    output[8] = float(side.close_is_unstuck_reducer);
-    output[9] = float(side.close_is_panic);
-}
-"""
-    output = torch.zeros(10, dtype=torch.float32, device=gpu_device())
-    library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_source_py() + probe_kernel
-    )
-    library.passivbot_tm_hsl_panic_state_probe(
-        params,
-        output,
-        1 if side == "long" else 0,
-        threads=(1, 1, 1),
-    )
-    synchronize()
-
-    values = output.cpu().numpy()
-    expected_ticks = 9998.0 if side == "long" else 10002.0
-    assert values[0] == expected_ticks
-    assert values[1] == pytest.approx(expected_ticks * 0.01)
-    assert values[2] == pytest.approx(0.2)
-    assert values[3:9].tolist() == [0.0] * 6
-    assert values[9] == 1.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("hedge_mode", [False, True])
-def test_mps_tm_dual_side_market_entries_respect_position_mode(hedge_mode):
-    count = 5
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.001)
-    row[16] = 10.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=True,
-        hedge_mode=hedge_mode,
-        hsl_enabled=False,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.002,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    assert output["psize"].item() > 0.0
-    assert (output["short_psize"].item() > 0.0) is hedge_mode
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_position_unchanged_includes_open_tail(strategy_kind, side):
-    count = 10
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    if side == "long":
-        low[3] = 98.0
-    else:
-        high[3] = 102.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    if strategy_kind == "trailing_martingale":
-        row = _tm_single_row(initial_ema_dist=0.01)
-        runner_cls = MpsTrailingMartingaleRunner
-    else:
-        row = _single_coin_param_row(
-            {
-                "base_qty_pct": 0.1,
-                "ema_span_0": 2.0,
-                "ema_span_1": 3.0,
-                "entry_double_down_factor": 0.0,
-                "offset": 0.01,
-                "offset_psize_weight": 0.0,
-                "offset_volatility_1h_weight": 0.0,
-                "offset_volatility_1m_weight": 0.0,
-                "offset_volatility_ema_span_1h": 2.0,
-                "offset_volatility_ema_span_1m": 2.0,
-                "entry_cooldown_minutes": 0.0,
-                "total_wallet_exposure_limit": 1.0,
-                "we_excess_allowance_pct": 0.0,
-                "hsl_scale_budget_with_excess_allowance": 0.0,
-                "twel_entry_gate_enabled": 1.0,
-                "twel_enforcer_threshold": 1.0,
-                "twel_enforcer_enabled": 0.0,
-            },
-            EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS,
-        )
-        runner_cls = MpsEmaAnchorRunner
-
-    output = runner_cls(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    position_size = output["psize" if side == "long" else "short_psize"]
-    assert position_size.item() > 0.0
-    expected_open_tail_ms = output["last_eq_ts"] - output["last_fill_ts"]
-    assert expected_open_tail_ms.item() > 0.0
-    assert output["position_unchanged_max_ms"].item() == pytest.approx(
-        expected_open_tail_ms.item()
-    )
-    expected_held_ms = output["last_eq_ts"] - output["first_fill_ts"]
-    assert output["held_sum_squared_hours"].item() == pytest.approx(
-        (expected_held_ms.item() / 3_600_000.0) ** 2
-    )
-    assert output["held_count"].item() == 1.0
-    assert output["held_sum_ms"].item() == pytest.approx(expected_held_ms.item())
-    assert output["held_max_ms"].item() == pytest.approx(expected_held_ms.item())
-    expected_long = 0.1 if side == "long" else 0.0
-    expected_short = 0.1 if side == "short" else 0.0
-    assert output["entry_initial_balance_pct_long"].item() == pytest.approx(
-        expected_long
-    )
-    assert output["entry_initial_balance_pct_short"].item() == pytest.approx(
-        expected_short
-    )
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("signal_mode", ["unified", "pside", "coin"])
-def test_mps_dual_side_single_coin_hsl_respects_signal_scope(
-    strategy_kind, signal_mode
-):
-    count = 48
-    close = np.full(count, 100.0)
-    close[8:20] = 70.0
-    close[20:32] = 100.0
-    close[32:] = 130.0
-    high = close * 1.02
-    low = close * 0.98
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    if strategy_kind == "trailing_martingale":
-        baseline = _tm_single_row(initial_ema_dist=0.0)
-        baseline[6] = 0.5
-        baseline[7] = 0.5
-        baseline[16] = 0.5
-        keys = TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS
-        runner_cls = MpsTrailingMartingaleRunner
-    else:
-        baseline = _single_coin_param_row(
-            {
-                "base_qty_pct": 0.5,
-                "ema_span_0": 2.0,
-                "ema_span_1": 3.0,
-                "entry_double_down_factor": 1.0,
-                "offset": 0.0,
-                "offset_psize_weight": 0.0,
-                "offset_volatility_1h_weight": 0.0,
-                "offset_volatility_1m_weight": 0.0,
-                "offset_volatility_ema_span_1h": 2.0,
-                "offset_volatility_ema_span_1m": 2.0,
-                "entry_cooldown_minutes": 0.0,
-                "total_wallet_exposure_limit": 1.0,
-                "we_excess_allowance_pct": 0.0,
-                "hsl_scale_budget_with_excess_allowance": 0.0,
-                "twel_entry_gate_enabled": 1.0,
-                "twel_enforcer_threshold": 1.0,
-                "twel_enforcer_enabled": 0.0,
-            },
-            EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS,
-        )
-        keys = EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS
-        runner_cls = MpsEmaAnchorRunner
-    hsl = list(baseline)
-    for key, value in {
-        "hsl_enabled": 1.0,
-        "hsl_red_threshold": 0.01,
-        "hsl_ema_span_minutes": 1.0,
-        "hsl_cooldown_minutes_after_red": 0.0,
-        "hsl_restart_policy": 2.0,
-        "hsl_signal_mode": {"unified": 0.0, "pside": 1.0, "coin": 2.0}[signal_mode],
-        "hsl_slot_count": 1.0,
-    }.items():
-        hsl[keys.index(key)] = value
-    inactive = list(baseline)
-    inactive[keys.index("hsl_signal_mode")] = hsl[keys.index("hsl_signal_mode")]
-    long_hsl = list(hsl)
-    short_hsl = list(hsl)
-    if signal_mode == "unified":
-        qty_key = (
-            "entry_initial_qty_pct"
-            if strategy_kind == "trailing_martingale"
-            else "base_qty_pct"
-        )
-        short_hsl[keys.index(qty_key)] = 0.1
-    mismatched_short_hsl = list(short_hsl)
-    mismatched_short_hsl[keys.index("hsl_signal_mode")] = (
-        hsl[keys.index("hsl_signal_mode")] + 1.0
-    ) % 3.0
-    rows = np.asarray(
-        [
-            long_hsl + inactive,
-            inactive + short_hsl,
-            long_hsl + short_hsl,
-            long_hsl + mismatched_short_hsl,
-        ],
-        dtype=np.float64,
-    )
-    runner = runner_cls(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=True,
-        hsl_ema_tail_enabled=True,
-        hsl_raw_drawdown_enabled=True,
-        hsl_raw_tail_enabled=True,
-    )
-    with pytest.raises(ValueError, match="HSL"):
-        runner.run(rows[3:4])
-    if signal_mode == "unified":
-        # A portfolio policy cannot be independently enabled on one view.
-        for invalid_row in rows[:2]:
-            with pytest.raises(ValueError, match="HSL"):
-                runner.run(invalid_row[None, :])
-        output = runner.run(rows[2:3])
-        both = 0
-    else:
-        output = runner.run(rows[:3])
-        both = 2
-    synchronize()
-
-    if signal_mode != "unified":
-        assert output["hsl_triggers_long"][0].item() == 1.0
-        assert output["hsl_triggers_short"][0].item() == 0.0
-        assert output["hsl_triggers_long"][1].item() == 0.0
-        assert output["hsl_triggers_short"][1].item() == 1.0
-    assert output["hsl_triggers_long"][both].item() == 1.0
-    assert output["hsl_triggers_short"][both].item() == 1.0
-    assert output["hsl_trigger_drawdown_count"][both].item() == 2.0
-    assert output["hsl_strategy_eq_recovery_max_ms_long"][both].item() > 0.0
-    assert output["hsl_strategy_eq_recovery_max_ms_short"][both].item() > 0.0
-    assert output["hsl_drawdown_ema_mean_worst_1pct_long"][both].item() > 0.0
-    assert output["hsl_drawdown_ema_mean_worst_1pct_short"][both].item() > 0.0
-    assert output["hsl_drawdown_raw_max_long"][both].item() > 0.0
-    assert output["hsl_drawdown_raw_max_short"][both].item() > 0.0
-    assert output["hsl_drawdown_raw_mean_worst_1pct_long"][both].item() > 0.0
-    assert output["hsl_drawdown_raw_mean_worst_1pct_short"][both].item() > 0.0
-    if signal_mode == "unified":
-        assert output["hsl_panic_loss_drawdown_count"][both].item() >= 1.0
-    else:
-        assert output["hsl_panic_loss_drawdown_count"][both].item() == 2.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize(
-    ("strategy_kind", "market_orders_allowed"),
-    [
-        ("ema_anchor", False),
-        ("ema_anchor", True),
-        ("trailing_martingale", False),
-        ("trailing_martingale", True),
-    ],
-)
-@pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("fill_buffer", [0.0, 0.0015])
-def test_mps_single_coin_auto_unstuck_reduces_eligible_position(
-    strategy_kind, market_orders_allowed, side, fill_buffer
-):
-    count = 6
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.01)
-    low = np.full(count, 100.0)
-    if side == "long":
-        low[3] = 98.0
-    else:
-        high[:] = 100.0
-        high[3] = 102.0
-        low[:] = 99.99
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 1.0, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(
-        high,
-        low,
-        close,
-        timestamps,
-        run,
-        market,
-        limit_order_fill_buffer_pct=fill_buffer,
-    )
-
-    def candidate(unstuck_enabled, *, ema_gating=False, ema_dist=0.0):
-        if strategy_kind == "trailing_martingale":
-            row = _tm_single_row(
-                initial_ema_dist=0.01,
-                gate_initial=1.0,
-                gate_reentry=0.0,
-                entry_gate=True,
-                unstuck_enabled=unstuck_enabled,
-                unstuck_ema_gating_enabled=ema_gating,
-                unstuck_close_pct=0.1,
-                unstuck_ema_dist=ema_dist,
-                unstuck_loss_allowance_pct=0.2,
-                unstuck_threshold=0.5,
-            )
-            row[6] = 1.0
-            row[7] = 10.0
-            row[11] = 0.001 if market_orders_allowed else 0.0
-            row[16] = 0.5
-            row[20] = 0.001 if market_orders_allowed else 0.0
-            row[23] = 100.0
-            return row + row
-        row = [
-            1.0,
-            2.0,
-            3.0,
-            0.0,
-            0.01,
-            0.0,
-            0.0,
-            0.0,
-            2.0,
-            2.0,
-            100.0,
-            1.0,
-        ]
-        row += _single_coin_exposure_fields(entry_gate=True)
-        row += _tm_twel_enforcer_fields(
-            unstuck_enabled=unstuck_enabled,
-            unstuck_ema_gating_enabled=ema_gating,
-            unstuck_close_pct=0.1,
-            unstuck_ema_dist=ema_dist,
-            unstuck_loss_allowance_pct=0.2,
-            unstuck_threshold=0.5,
-        )
-        return row + row
-
-    runner_cls = (
-        MpsTrailingMartingaleRunner
-        if strategy_kind == "trailing_martingale"
-        else MpsEmaAnchorRunner
-    )
-    output = runner_cls(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        max_realized_loss_pct=0.05,
-        market_orders_allowed=market_orders_allowed,
-        market_order_near_touch_threshold=0.001,
-    ).run(
-        np.asarray(
-            [
-                candidate(False),
-                candidate(True),
-                candidate(True, ema_gating=True, ema_dist=0.1),
-            ],
-            dtype=np.float64,
-        )
-    )
-    synchronize()
-
-    key = "psize" if side == "long" else "short_psize"
-    remaining = output[key].cpu().numpy()
-    # At the 101 short-entry limit, exact Rust's strict TWEL gate retains 9
-    # whole contracts; both strategy kernels must share that result.
-    initial_size = 9.0 if side == "short" else 10.0
-    assert remaining[0] == pytest.approx(initial_size)
-    assert remaining[1] == pytest.approx(
-        initial_size
-        if fill_buffer and not market_orders_allowed
-        else initial_size - 1.0
-    )
-    assert remaining[2] == pytest.approx(initial_size)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_single_coin_auto_unstuck_scales_loss_to_own_allowance(strategy_kind, side):
-    count = 6
-    close = np.full(count, 100.0)
-    if side == "long":
-        close[3:] = 98.0
-        high = close + 0.01
-        low = close.copy()
-    else:
-        close[3:] = 102.0
-        high = close.copy()
-        low = close - 0.01
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 1.0, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-
-    def candidate(*, unstuck_enabled, loss_allowance_pct):
-        if strategy_kind == "trailing_martingale":
-            row = _tm_single_row(
-                initial_ema_dist=0.01,
-                gate_initial=1.0,
-                gate_reentry=0.0,
-                entry_gate=True,
-                unstuck_enabled=unstuck_enabled,
-                unstuck_ema_gating_enabled=False,
-                unstuck_close_pct=1.0,
-                unstuck_loss_allowance_pct=loss_allowance_pct,
-                unstuck_threshold=0.5,
-            )
-            row[6] = 1.0
-            row[7] = 10.0
-            row[11] = 0.0
-            row[16] = 0.5
-            row[20] = 0.0
-            row[23] = 100.0
-            return row + row
-        row = [
-            1.0,
-            2.0,
-            3.0,
-            0.0,
-            0.01,
-            0.0,
-            0.0,
-            0.0,
-            2.0,
-            2.0,
-            100.0,
-            1.0,
-        ]
-        row += _single_coin_exposure_fields(entry_gate=True)
-        row += _tm_twel_enforcer_fields(
-            unstuck_enabled=unstuck_enabled,
-            unstuck_ema_gating_enabled=False,
-            unstuck_close_pct=1.0,
-            unstuck_loss_allowance_pct=loss_allowance_pct,
-            unstuck_threshold=0.5,
-        )
-        return row + row
-
-    runner_cls = (
-        MpsTrailingMartingaleRunner
-        if strategy_kind == "trailing_martingale"
-        else MpsEmaAnchorRunner
-    )
-    output = runner_cls(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        max_realized_loss_pct=0.05,
-    ).run(
-        np.asarray(
-            [
-                candidate(unstuck_enabled=False, loss_allowance_pct=0.0005),
-                candidate(unstuck_enabled=True, loss_allowance_pct=0.0005),
-                candidate(unstuck_enabled=True, loss_allowance_pct=0.02),
-            ],
-            dtype=np.float64,
-        )
-    )
-    synchronize()
-
-    key = "psize" if side == "long" else "short_psize"
-    remaining = output[key].cpu().numpy()
-    initial_size = 9.0 if side == "short" else 10.0
-    assert remaining[0] == pytest.approx(initial_size)
-    assert remaining[1] == pytest.approx(initial_size - 1.0)
-    assert remaining[2] == pytest.approx(0.0)
-
-    strict_output = runner_cls(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        max_realized_loss_pct=0.0005,
-    ).run(
-        np.asarray(
-            [candidate(unstuck_enabled=True, loss_allowance_pct=0.02)],
-            dtype=np.float64,
-        )
-    )
-    synchronize()
-    assert strict_output[key].item() == pytest.approx(initial_size)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_single_side_multicoin_auto_unstuck_selects_only_one_coin(
-    strategy_kind, side
-):
-    count = 6
-    closes = np.full((count, 2), 100.0)
-    if side == "long":
-        closes[3:, 0] = 97.5
-        closes[3:, 1] = 98.5
-        highs = closes + 0.01
-        lows = closes.copy()
-    else:
-        closes[3:, 0] = 102.5
-        closes[3:, 1] = 101.5
-        highs = closes.copy()
-        lows = closes - 0.01
-    markets = [
-        ProxyMarket(1.0, 0.01, 1.0, 0.0, 1.0, 0.0),
-        ProxyMarket(1.0, 0.01, 2.0, 0.0, 1.0, 0.0),
-    ]
-    runner, disabled = _multicoin_exposure_fixture(
-        strategy_kind,
-        side,
-        count=count,
-        markets=markets,
-        closes=closes,
-        highs=highs,
-        lows=lows,
-        max_realized_loss_pct=0.05,
-        market_orders_allowed=strategy_kind == "ema_anchor",
-        market_order_near_touch_threshold=0.001,
-        market_order_slippage_pct=0.01,
-    )
-    keys = (
-        EMA_ANCHOR_MULTICOIN_PARAM_KEYS
-        if strategy_kind == "ema_anchor"
-        else TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
-    )
-    disabled[keys.index("entry_cooldown_minutes")] = 100.0
-    disabled[keys.index("forager_volume_drop_pct")] = 1.0
-    disabled[keys.index("twel_entry_gate_enabled")] = 0.0
-    if strategy_kind == "ema_anchor":
-        disabled[keys.index("offset")] = 0.01
-    else:
-        disabled[keys.index("entry_initial_ema_dist")] = 0.01
-        disabled[keys.index("entry_initial_qty_pct")] = 1.0
-        disabled[keys.index("entry_threshold_base_pct")] = 10.0
-        disabled[keys.index("entry_retracement_base_pct")] = 0.0
-        disabled[keys.index("close_threshold_base_pct")] = 0.5
-        disabled[keys.index("close_retracement_base_pct")] = 0.0
-        disabled[keys.index("gate_initial")] = 1.0
-    enabled = list(disabled)
-    enabled[keys.index("unstuck_enabled")] = 1.0
-    enabled[keys.index("unstuck_ema_gating_enabled")] = 0.0
-    enabled[keys.index("unstuck_close_pct")] = 0.1
-    enabled[keys.index("unstuck_loss_allowance_pct")] = 0.2
-    enabled[keys.index("unstuck_threshold")] = 0.5
-    gated = list(enabled)
-    gated[keys.index("unstuck_ema_gating_enabled")] = 1.0
-    gated[keys.index("unstuck_ema_dist")] = 0.1
-    allowance_disabled = list(disabled)
-    allowance_disabled[keys.index("we_excess_allowance_pct")] = 1.0
-    allowance_disabled[keys.index("twel_entry_gate_enabled")] = 1.0
-    allowance_disabled[keys.index("twel_enforcer_threshold")] = 0.5
-    allowance_enabled = list(enabled)
-    allowance_enabled[keys.index("we_excess_allowance_pct")] = 1.0
-    allowance_enabled[keys.index("twel_entry_gate_enabled")] = 1.0
-    allowance_enabled[keys.index("twel_enforcer_threshold")] = 0.5
-
-    output = runner.run(
-        np.asarray(
-            [
-                disabled,
-                enabled,
-                gated,
-                allowance_disabled,
-                allowance_enabled,
-            ],
-            dtype=np.float64,
-        )
-    )
-    synchronize()
-    key = "psize" if side == "long" else "short_psize"
-    remaining = output[key].cpu().numpy()
-    open_positions = output["open_positions"].cpu().tolist()
-    assert open_positions[:3] == [2.0] * 3
-    assert remaining[0] > 1.0
-    # Coin one is less stuck and has a two-unit minimum. Selecting coin zero,
-    # or selecting both coins, would produce a different aggregate remainder.
-    assert remaining[1] == pytest.approx(remaining[0] - 2.0)
-    assert remaining[2] == pytest.approx(remaining[0])
-    # The bounded allowance doubles each 0.5 per-coin WEL to 1.0, while the
-    # side-wide entry gate caps exposure at 0.5. Exact Rust evaluates unstuck's
-    # threshold against the allowed limit, so the position does not exceed it.
-    assert open_positions[4] == open_positions[3]
-    assert remaining[4] == pytest.approx(remaining[3])
-
-    strict_runner, _ = _multicoin_exposure_fixture(
-        strategy_kind,
-        side,
-        count=count,
-        markets=markets,
-        closes=closes,
-        highs=highs,
-        lows=lows,
-        max_realized_loss_pct=0.0005,
-        market_orders_allowed=strategy_kind == "ema_anchor",
-        market_order_near_touch_threshold=0.001,
-        market_order_slippage_pct=0.01,
-    )
-    strict_output = strict_runner.run(np.asarray([enabled], dtype=np.float64))
-    synchronize()
-    assert strict_output[key].item() == pytest.approx(remaining[0])
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-def test_mps_single_coin_auto_unstuck_selects_one_least_stuck_side(strategy_kind):
-    count = 6
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.01)
-    low = np.full(count, 99.99)
-    high[3] = 102.0
-    low[3] = 98.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 1.0, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-
-    if strategy_kind == "trailing_martingale":
-        row = _tm_single_row(
-            initial_ema_dist=0.01,
-            gate_initial=1.0,
-            gate_reentry=0.0,
-            entry_gate=True,
-            unstuck_enabled=True,
-            unstuck_ema_gating_enabled=False,
-            unstuck_close_pct=0.1,
-            unstuck_loss_allowance_pct=0.2,
-            unstuck_threshold=0.5,
-        )
-        row[6] = 1.0
-        row[7] = 10.0
-        row[11] = 0.0
-        row[16] = 0.5
-        row[20] = 0.0
-        row[23] = 100.0
-    else:
-        row = [
-            1.0,
-            2.0,
-            3.0,
-            0.0,
-            0.01,
-            0.0,
-            0.0,
-            0.0,
-            2.0,
-            2.0,
-            100.0,
-            1.0,
-        ]
-        row += _single_coin_exposure_fields(entry_gate=True)
-        row += _tm_twel_enforcer_fields(
-            unstuck_enabled=True,
-            unstuck_ema_gating_enabled=False,
-            unstuck_close_pct=0.1,
-            unstuck_loss_allowance_pct=0.2,
-            unstuck_threshold=0.5,
-        )
-
-    runner_cls = (
-        MpsTrailingMartingaleRunner
-        if strategy_kind == "trailing_martingale"
-        else MpsEmaAnchorRunner
-    )
-    output = runner_cls(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=True,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    assert output["psize"].item() == pytest.approx(9.0)
-    assert output["short_psize"].item() == pytest.approx(9.0)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_equal_unstuck_twel_reducers_keep_nearer_twel(side):
-    count = 6
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    if side == "long":
-        low[3] = 98.0
-    else:
-        high[3] = 102.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 1.0, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        initial_ema_dist=0.01,
-        gate_initial=1.0,
-        gate_reentry=0.0,
-        entry_gate=True,
-        twel_enforcer_enabled=True,
-        threshold=0.5,
-        unstuck_enabled=True,
-        unstuck_ema_gating_enabled=False,
-        unstuck_close_pct=0.5,
-        unstuck_loss_allowance_pct=0.2,
-        unstuck_threshold=0.5,
-    )
-    row[6] = 1.0
-    row[7] = 10.0
-    row[11] = 0.0
-    row[16] = 10.0
-    row[20] = 0.0
-    row[23] = 100.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        max_realized_loss_pct=0.05,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    # The equal-size TWEL reducer is one price band more executable than the
-    # auto-unstuck reducer. The next candle crosses TWEL but only touches
-    # unstuck, proving selection follows Rust's reachability tie-break.
-    # The strict entry gate starts the short fixture at 9 rather than 10, so
-    # its equal-size selected reducer leaves 4 contracts instead of 5.
-    expected_size = 5.0 if side == "long" else 4.0
-    assert output[size_key].item() == pytest.approx(expected_size)
-    assert output["total_wallet_exposure_max"].item() > 0.0
-    fill_days = output["day_has_fill"]
-    assert torch.isfinite(output["day_net_pnl"][fill_days]).all()
-    assert (output["day_last_fill_balance"][fill_days] > 0.0).all()
-    assert (output["day_fill_count"][fill_days] >= 1.0).all()
-    assert torch.equal(output["day_fill_count"], output["day_fill_count"].round())
-    assert (
-        output["total_wallet_exposure_max"].item()
-        >= output["total_wallet_exposure_mean"].item()
-    )
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_tm_unstuck_finalization_keeps_valid_ordinary_close_remainder():
-    count = 7
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    low[3] = 98.0
-    high[4] = 201.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.5, 0.01, 0.5, 500.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        initial_ema_dist=0.01,
-        gate_initial=1.0,
-        gate_reentry=0.0,
-        entry_gate=True,
-        threshold=1.0,
-        wel_enforcer_enabled=True,
-        wel_enforcer_threshold=0.2,
-        unstuck_enabled=True,
-        unstuck_ema_gating_enabled=False,
-        unstuck_close_pct=0.7,
-        unstuck_loss_allowance_pct=0.2,
-        unstuck_threshold=0.5,
-    )
-    row[6] = 1.0
-    row[7] = 10.0
-    row[11] = 0.0
-    row[15] = 0.3
-    row[16] = 1.0
-    row[20] = 0.01
-    row[23] = 100.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-        max_realized_loss_pct=0.05,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    # At the 100 touch, the requested unstuck close is 7 and its minimum is 5.
-    # The ordinary close near 198 has a 3-unit quantity above its ~2.5 minimum,
-    # so exact finalization keeps the unstuck selection key at 7 instead of
-    # promoting it to the full 10. The genuinely larger WEL reducer therefore
-    # wins and leaves less than the unstuck request would have left.
-    assert output["psize"].item() < 3.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_tm_multicoin_unstuck_finalization_keeps_ordinary_close_remainder():
-    count = 7
-    closes = np.full((count, 2), 100.0)
-    highs = np.full((count, 2), 100.0)
-    lows = np.full((count, 2), 100.0)
-    lows[3, 0] = 98.0
-    highs[4, 0] = 201.0
-    markets = [
-        ProxyMarket(0.5, 0.01, 0.5, 500.0, 1.0, 0.0),
-        ProxyMarket(0.5, 0.01, 0.5, 0.0, 1.0, 0.0),
-    ]
-    overrides = np.full(
-        (2, TRAILING_MARTINGALE_COIN_OVERRIDE_COLS), np.nan, dtype=np.float32
-    )
-    overrides[1, 24] = 0.0
-    runner, candidate = _multicoin_exposure_fixture(
-        "trailing_martingale",
-        "long",
-        coin_overrides=overrides,
-        count=count,
-        markets=markets,
-        closes=closes,
-        highs=highs,
-        lows=lows,
-        max_realized_loss_pct=0.05,
-    )
-    values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, candidate))
-    values.update(
-        {
-            "entry_initial_ema_dist": 0.01,
-            "entry_initial_qty_pct": 1.0,
-            "entry_threshold_base_pct": 10.0,
-            "entry_retracement_base_pct": 0.0,
-            "close_qty_pct": 0.3,
-            "close_threshold_base_pct": 1.0,
-            "close_retracement_base_pct": 0.01,
-            "entry_cooldown_minutes": 100.0,
-            "gate_initial": 1.0,
-            "n_positions": 1.0,
-            "wel_enforcer_enabled": 1.0,
-            "wel_enforcer_threshold": 0.2,
-            "unstuck_enabled": 1.0,
-            "unstuck_ema_gating_enabled": 0.0,
-            "unstuck_close_pct": 0.7,
-            "unstuck_loss_allowance_pct": 0.2,
-            "unstuck_threshold": 0.5,
-        }
-    )
-    candidate = [values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]
-
-    output = runner.run(np.asarray([candidate], dtype=np.float64))
-    synchronize()
-
-    # As in the directional kernel regression above, the valid ordinary close
-    # keeps unstuck's finalized selection key below the larger WEL reducer.
-    assert output["psize"].item() < 3.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_single_coin_exposure_headroom_and_entry_gate(strategy_kind, side):
-    count = 6
-    close = np.full(count, 100.0)
-    high = np.array([100.0, 100.0, 100.0, 102.0, 100.0, 100.0])
-    low = np.array([100.0, 100.0, 100.0, 98.0, 100.0, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-
-    def row(*, scale_budget, entry_gate):
-        exposure = _single_coin_exposure_fields(
-            allowance_pct=0.5,
-            scale_budget=scale_budget,
-            entry_gate=entry_gate,
-            threshold=0.5,
-        )
-        if strategy_kind == "trailing_martingale":
-            values = _tm_row(
-                initial_ema_dist=0.01,
-                gate_initial=1.0,
-                gate_reentry=1.0,
-            )
-            values[6] = 1.0
-            return (
-                values
-                + exposure
-                + _tm_wel_enforcer_fields()
-                + _tm_twel_enforcer_fields()
-            )
-        values = [
-            1.0,
-            2.0,
-            3.0,
-            0.0,
-            0.01,
-            0.0,
-            0.0,
-            0.0,
-            2.0,
-            2.0,
-            0.0,
-            1.0,
-        ]
-        return values + exposure + _tm_twel_enforcer_fields()
-
-    runner_cls = (
-        MpsTrailingMartingaleRunner
-        if strategy_kind == "trailing_martingale"
-        else MpsEmaAnchorRunner
-    )
-    runner = runner_cls(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-    )
-    rows = [
-        row(scale_budget=False, entry_gate=False),
-        row(scale_budget=True, entry_gate=False),
-        row(scale_budget=True, entry_gate=True),
-    ]
-    output = runner.run(
-        np.asarray([values + values for values in rows], dtype=np.float64)
-    )
-    synchronize()
-    sizes = (output["psize"] if side == "long" else output["short_psize"]).cpu().numpy()
-
-    assert sizes[0] > 0.0
-    assert sizes[1] == pytest.approx(sizes[0])
-    assert sizes[2] < sizes[0] * 0.6
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("market_orders_allowed", [False, True])
-def test_mps_tm_position_exposure_repair_reduces_strictly_below_target(
-    side, market_orders_allowed
-):
-    count = 10
-    close = np.full(count, 100.0)
-    high = np.full(count, 102.0)
-    low = np.full(count, 98.0)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    baseline = _tm_single_row()
-    baseline[6] = 1.0
-    baseline[7] = 10.0
-    baseline[11] = 0.001 if market_orders_allowed else 0.0
-    baseline[16] = 10.0
-    baseline[20] = 0.001 if market_orders_allowed else 0.0
-    repaired = list(baseline)
-    repaired[
-        TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index("wel_enforcer_enabled")
-    ] = 1.0
-    repaired[
-        TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index("wel_enforcer_threshold")
-    ] = 0.5
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        market_orders_allowed=market_orders_allowed,
-        market_order_near_touch_threshold=0.001,
-    ).run(np.asarray([baseline + baseline, repaired + repaired], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    sizes = output[size_key].cpu().numpy()
-    assert sizes[0] > 9.0
-    repaired_we = (
-        sizes[1]
-        * output["pprice" if side == "long" else "short_pprice"][1].item()
-        / output["balance"][1].item()
-    )
-    assert 0.0 < sizes[1] < sizes[0]
-    assert 0.45 < repaired_we < 0.5
-    assert output["day_volume"][1].sum().item() > output["day_volume"][0].sum().item()
-    other_side = "short" if side == "long" else "long"
-    assert torch.allclose(output[f"profit_sum_{side}"], output["profit_sum"])
-    assert torch.allclose(output[f"loss_sum_{side}"], output["loss_sum"])
-    assert (output[f"profit_sum_{other_side}"] == 0.0).all()
-    assert (output[f"loss_sum_{other_side}"] == 0.0).all()
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("market_orders_allowed", [False, True])
-def test_mps_tm_single_coin_total_exposure_repair(side, market_orders_allowed):
-    count = 10
-    close = np.full(count, 100.0)
-    high = np.full(count, 102.0)
-    low = np.full(count, 98.0)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    # A coarse quantity step makes the semantic distinction observable:
-    # TWEL repair rounds up to the target, while WEL repair intentionally
-    # takes one additional step to finish strictly below its target.
-    market = ProxyMarket(1.0, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    baseline = _tm_single_row(entry_gate=False, threshold=0.5)
-    baseline[6] = 1.0
-    baseline[7] = 10.0
-    baseline[11] = 0.001 if market_orders_allowed else 0.0
-    baseline[16] = 10.0
-    baseline[20] = 0.001 if market_orders_allowed else 0.0
-    repaired = list(baseline)
-    repaired[
-        TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index("twel_enforcer_enabled")
-    ] = 1.0
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        market_orders_allowed=market_orders_allowed,
-        market_order_near_touch_threshold=0.001,
-    ).run(np.asarray([baseline + baseline, repaired + repaired], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    sizes = output[size_key].cpu().numpy()
-    assert sizes[0] > 9.0
-    assert sizes[1] == pytest.approx(5.0)
-    assert output["day_volume"][1].sum().item() > output["day_volume"][0].sum().item()
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("market_orders_allowed", [False, True])
-def test_mps_ema_single_coin_total_exposure_repair(side, market_orders_allowed):
-    count = 10
-    close = np.full(count, 100.0)
-    high = np.full(count, 102.0)
-    low = np.full(count, 98.0)
-    if side == "long":
-        close[2:] = 99.9
-        high[2:] = 99.9
-        low[3] = 98.0
-        low[4:] = 99.9
-    else:
-        close[2:] = 100.1
-        high[3] = 102.0
-        high[4:] = 100.1
-        low[2:] = 100.1
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    values = {
-        "base_qty_pct": 1.0,
-        "ema_span_0": 2.0,
-        "ema_span_1": 3.0,
-        "entry_double_down_factor": 0.0,
-        # Keep the ordinary close passive in the market-enabled case so this
-        # fixture isolates the immediately executable TWEL reducer.
-        "offset": 0.01 if market_orders_allowed else 0.0,
-        "offset_psize_weight": 0.0,
-        "offset_volatility_1h_weight": 0.0,
-        "offset_volatility_1m_weight": 0.0,
-        "offset_volatility_ema_span_1h": 2.0,
-        "offset_volatility_ema_span_1m": 2.0,
-        "entry_cooldown_minutes": 100.0,
-        "total_wallet_exposure_limit": 1.0,
-        "we_excess_allowance_pct": 0.0,
-        "hsl_scale_budget_with_excess_allowance": 0.0,
-        "twel_entry_gate_enabled": 0.0,
-        "twel_enforcer_threshold": 0.5,
-        "twel_enforcer_enabled": 0.0,
-    }
-    baseline = _single_coin_param_row(values, EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS)
-    repaired_values = dict(values, twel_enforcer_enabled=1.0)
-    repaired = _single_coin_param_row(
-        repaired_values, EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS
-    )
-    output = MpsEmaAnchorRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        market_orders_allowed=market_orders_allowed,
-        market_order_near_touch_threshold=0.001,
-    ).run(np.asarray([baseline + baseline, repaired + repaired], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    sizes = output[size_key].cpu().numpy()
-    assert sizes[0] > 8.0
-    pprice_key = "pprice" if side == "long" else "short_pprice"
-    repaired_we = sizes[1] * output[pprice_key][1].item() / output["balance"][1].item()
-    assert 0.0 < sizes[1] < sizes[0]
-    assert 0.35 < repaired_we <= 0.51
-    assert output["day_volume"][1].sum().item() > output["day_volume"][0].sum().item()
-    other_side = "short" if side == "long" else "long"
-    assert torch.allclose(output[f"profit_sum_{side}"], output["profit_sum"])
-    assert torch.allclose(output[f"loss_sum_{side}"], output["loss_sum"])
-    assert (output[f"profit_sum_{other_side}"] == 0.0).all()
-    assert (output[f"loss_sum_{other_side}"] == 0.0).all()
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("market_orders_allowed", [False, True])
-def test_mps_ema_realized_loss_gate_blocks_lossy_total_exposure_repair(
-    side, market_orders_allowed
-):
-    count = 10
-    close = np.full(count, 100.0)
-    high = np.full(count, 102.0)
-    low = np.full(count, 98.0)
-    if side == "long":
-        close[2:] = 99.9
-        high[2:] = 99.9
-        low[3] = 98.0
-        low[4:] = 99.9
-    else:
-        close[2:] = 100.1
-        high[3] = 102.0
-        high[4:] = 100.1
-        low[2:] = 100.1
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    values = {
-        "base_qty_pct": 1.0,
-        "ema_span_0": 2.0,
-        "ema_span_1": 3.0,
-        "entry_double_down_factor": 0.0,
-        "offset": 0.0,
-        "offset_psize_weight": 0.0,
-        "offset_volatility_1h_weight": 0.0,
-        "offset_volatility_1m_weight": 0.0,
-        "offset_volatility_ema_span_1h": 2.0,
-        "offset_volatility_ema_span_1m": 2.0,
-        "entry_cooldown_minutes": 100.0,
-        "total_wallet_exposure_limit": 1.0,
-        "we_excess_allowance_pct": 0.0,
-        "hsl_scale_budget_with_excess_allowance": 0.0,
-        "twel_entry_gate_enabled": 0.0,
-        "twel_enforcer_threshold": 0.5,
-        "twel_enforcer_enabled": 1.0,
-    }
-    row = _single_coin_param_row(values, EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS)
-    kwargs = {
-        "long_enabled": side == "long",
-        "short_enabled": side == "short",
-        "market_orders_allowed": market_orders_allowed,
-        "market_order_near_touch_threshold": 0.001,
-        "market_order_slippage_pct": 0.01,
-        "taker_fee": 0.01,
-    }
-
-    ungated = MpsEmaAnchorRunner(
-        market, run, data, pnl_lookback_bars=1440, max_realized_loss_pct=1.0, **kwargs
-    ).run(np.asarray([row + row], dtype=np.float64))
-    gated = MpsEmaAnchorRunner(
-        market, run, data, pnl_lookback_bars=1440, max_realized_loss_pct=0.0, **kwargs
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    assert ungated[size_key][0].item() < gated[size_key][0].item()
-    assert gated[size_key][0].item() > 8.0
-    assert gated["balance"][0].item() >= ungated["balance"][0].item()
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_ema_realized_loss_gate_shares_budget_between_sides():
-    count = 8
-    close = np.full(count, 100.0)
-    high = np.full(count, 102.0)
-    low = np.full(count, 98.0)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 0.001, 0.0, 1.0, 0.001)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    values = {
-        "base_qty_pct": 1.0,
-        "ema_span_0": 2.0,
-        "ema_span_1": 3.0,
-        "entry_double_down_factor": 0.0,
-        "offset": 0.0,
-        "offset_psize_weight": 0.0,
-        "offset_volatility_1h_weight": 0.0,
-        "offset_volatility_1m_weight": 0.0,
-        "offset_volatility_ema_span_1h": 2.0,
-        "offset_volatility_ema_span_1m": 2.0,
-        "entry_cooldown_minutes": 100.0,
-        "total_wallet_exposure_limit": 1.0,
-        "we_excess_allowance_pct": 0.0,
-        "hsl_scale_budget_with_excess_allowance": 0.0,
-        "twel_entry_gate_enabled": 0.0,
-        "twel_enforcer_threshold": 0.5,
-        "twel_enforcer_enabled": 1.0,
-    }
-    row = _single_coin_param_row(values, EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS)
-
-    output = MpsEmaAnchorRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=True,
-        hedge_mode=True,
-        max_realized_loss_pct=0.0031,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    sizes = sorted([output["psize"][0].item(), output["short_psize"][0].item()])
-    assert sizes[0] < 8.0
-    assert sizes[1] > 8.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_ema_realized_loss_gate_reserves_unfilled_batch_loss():
-    count = 6
-    close = np.array([100.0, 100.0, 100.0, 100.0, 99.9, 99.9])
-    high = np.array([100.0, 100.0, 100.0, 100.01, 99.9, 99.9])
-    low = np.array([100.0, 100.0, 100.0, 99.99, 99.9, 99.9])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 0.001, 0.0, 1.0, 0.001)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    values = {
-        "base_qty_pct": 1.0,
-        "ema_span_0": 2.0,
-        "ema_span_1": 3.0,
-        "entry_double_down_factor": 0.0,
-        "offset": 0.0,
-        "offset_psize_weight": 0.0,
-        "offset_volatility_1h_weight": 0.0,
-        "offset_volatility_1m_weight": 0.0,
-        "offset_volatility_ema_span_1h": 2.0,
-        "offset_volatility_ema_span_1m": 2.0,
-        "entry_cooldown_minutes": 100.0,
-        "total_wallet_exposure_limit": 1.0,
-        "we_excess_allowance_pct": 0.0,
-        "hsl_scale_budget_with_excess_allowance": 0.0,
-        "twel_entry_gate_enabled": 0.0,
-        "twel_enforcer_threshold": 0.5,
-        "twel_enforcer_enabled": 1.0,
-    }
-    row = _single_coin_param_row(values, EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS)
-    common = {
-        "long_enabled": True,
-        "short_enabled": True,
-        "hedge_mode": True,
-    }
-
-    ungated = MpsEmaAnchorRunner(
-        market, run, data, pnl_lookback_bars=1440, max_realized_loss_pct=1.0, **common
-    ).run(np.asarray([row + row], dtype=np.float64))
-    gated = MpsEmaAnchorRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        max_realized_loss_pct=0.0031,
-        **common,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    sizes = {
-        "ungated_long": ungated["psize"][0].item(),
-        "ungated_short": ungated["short_psize"][0].item(),
-        "gated_long": gated["psize"][0].item(),
-        "gated_short": gated["short_psize"][0].item(),
-    }
-    assert sizes["ungated_long"] > 8.0, sizes
-    assert sizes["ungated_short"] < 8.0, sizes
-    assert sizes["gated_long"] > 8.0, sizes
-    assert sizes["gated_short"] > 8.0, sizes
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_ema_zero_loss_budget_blocks_loss_below_balance_ulp():
-    count = 6
-    close = np.full(count, 100.0)
-    high = np.array([100.0, 100.0, 100.0, 100.01, 100.01, 100.0])
-    low = np.array([100.0, 100.0, 100.0, 99.99, 99.99, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.000001, 0.01, 0.000001, 0.0, 1.0, 0.001)
-    run = ProxyRun(
-        100_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    values = {
-        "base_qty_pct": 0.000001,
-        "ema_span_0": 2.0,
-        "ema_span_1": 3.0,
-        "entry_double_down_factor": 0.0,
-        "offset": 0.0,
-        "offset_psize_weight": 0.0,
-        "offset_volatility_1h_weight": 0.0,
-        "offset_volatility_1m_weight": 0.0,
-        "offset_volatility_ema_span_1h": 2.0,
-        "offset_volatility_ema_span_1m": 2.0,
-        "entry_cooldown_minutes": 100.0,
-        "total_wallet_exposure_limit": 1.0,
-        "we_excess_allowance_pct": 0.0,
-        "hsl_scale_budget_with_excess_allowance": 0.0,
-        "twel_entry_gate_enabled": 0.0,
-        "twel_enforcer_threshold": 1.0,
-        "twel_enforcer_enabled": 0.0,
-    }
-    row = _single_coin_param_row(values, EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS)
-
-    ungated = MpsEmaAnchorRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-        max_realized_loss_pct=1.0,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    gated = MpsEmaAnchorRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-        max_realized_loss_pct=0.0,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    assert ungated["psize"][0].item() == pytest.approx(0.0)
-    assert gated["psize"][0].item() > 0.0009
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("market_orders_allowed", [False, True])
-def test_mps_tm_realized_loss_gate_blocks_lossy_total_exposure_repair(
-    side, market_orders_allowed
-):
-    count = 8
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    high[3], low[3] = 105.0, 95.0
-    if side == "long":
-        close[4:] = 98.0
-        high[4:] = 98.0
-        low[4:] = 97.9
-    else:
-        close[4:] = 102.0
-        high[4:] = 102.1
-        low[4:] = 102.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        entry_gate=False,
-        threshold=0.5,
-        twel_enforcer_enabled=True,
-    )
-    row[6] = 1.0
-    row[7] = 10.0
-    row[11] = 0.001 if market_orders_allowed else 0.0
-    row[16] = 10.0
-    row[20] = 0.001 if market_orders_allowed else 0.0
-    kwargs = {
-        "long_enabled": side == "long",
-        "short_enabled": side == "short",
-        "market_orders_allowed": market_orders_allowed,
-        "market_order_near_touch_threshold": 0.001,
-        "market_order_slippage_pct": 0.01,
-        "taker_fee": 0.01,
-    }
-
-    ungated = MpsTrailingMartingaleRunner(
-        market, run, data, pnl_lookback_bars=1440, max_realized_loss_pct=1.0, **kwargs
-    ).run(np.asarray([row + row], dtype=np.float64))
-    gated = MpsTrailingMartingaleRunner(
-        market, run, data, pnl_lookback_bars=1440, max_realized_loss_pct=0.1, **kwargs
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    assert ungated[size_key][0].item() < gated[size_key][0].item()
-    assert gated[size_key][0].item() > 9.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_loss_gate_rebuilds_profitable_ordinary_close_after_reducer(side):
-    count = 8
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    high[3], low[3] = 105.0, 95.0
-    if side == "long":
-        close[4] = high[4] = 98.0
-        low[4] = 97.9
-        high[5] = 100.1
-        low[5] = 98.0
-    else:
-        close[4] = low[4] = 102.0
-        high[4] = 102.1
-        high[5] = 102.0
-        low[5] = 99.9
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        entry_gate=False,
-        threshold=0.5,
-        twel_enforcer_enabled=True,
-    )
-    row[6] = 1.0
-    row[7] = 10.0
-    row[11] = 0.0
-    row[16] = 0.01
-    row[20] = 0.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        max_realized_loss_pct=0.1,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    assert output[size_key][0].item() == pytest.approx(0.0)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("market_orders_allowed", [False, True])
-def test_mps_tm_realized_loss_gate_blocks_fee_only_ordinary_close(
-    side, market_orders_allowed
-):
-    count = 7
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    if side == "long":
-        low[2] = 99.99
-        close[3:] = 99.0
-        high[3] = 99.0
-        low[3] = 98.9
-        high[4] = 99.6
-        low[4] = 99.0
-    else:
-        high[2] = 100.01
-        close[3:] = 101.0
-        high[3] = 101.1
-        low[3] = 101.0
-        high[4] = 101.0
-        low[4] = 100.4
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.001)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        initial_ema_dist=0.0,
-        gate_initial=False,
-        gate_reentry=False,
-        entry_gate=False,
-    )
-    row[6] = 0.1
-    row[7] = 10.0
-    row[11] = 0.001 if market_orders_allowed else 0.0
-    row[16] = -0.005
-    row[17] = 0.0
-    row[20] = 0.001 if market_orders_allowed else 0.0
-    kwargs = {
-        "long_enabled": side == "long",
-        "short_enabled": side == "short",
-        "market_orders_allowed": market_orders_allowed,
-        "market_order_near_touch_threshold": 0.001,
-        "market_order_slippage_pct": 0.01,
-        "taker_fee": 0.01,
-    }
-
-    ungated = MpsTrailingMartingaleRunner(
-        market, run, data, pnl_lookback_bars=1440, max_realized_loss_pct=1.0, **kwargs
-    ).run(np.asarray([row + row], dtype=np.float64))
-    gated = MpsTrailingMartingaleRunner(
-        market, run, data, pnl_lookback_bars=1440, max_realized_loss_pct=0.1, **kwargs
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    assert ungated[size_key][0].item() == pytest.approx(0.0)
-    assert gated[size_key][0].item() > 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_equal_wel_twel_reducers_keep_nearer_wel(side):
-    count = 6
-    close = np.full(count, 100.0)
-    high = np.array([100.0, 100.0, 100.0, 105.0, 100.0, 100.0])
-    low = np.array([100.0, 100.0, 100.0, 95.0, 100.0, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        entry_gate=False,
-        threshold=0.5,
-        wel_enforcer_enabled=True,
-        wel_enforcer_threshold=0.5,
-        twel_enforcer_enabled=True,
-    )
-    row[6] = 1.0
-    row[7] = 10.0
-    row[11] = 0.0
-    row[16] = 10.0
-    row[20] = 0.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    # The WEL reducer rests at 100.00 and is not strictly touched by the next
-    # candle.  Choosing the farther TWEL reducer would close half the position.
-    assert output[size_key][0].item() == pytest.approx(10.0)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_finalized_reducer_tie_keeps_nearer_wel(side):
-    count = 6
-    close = np.full(count, 100.0)
-    high = np.array([100.0, 100.0, 100.0, 105.0, 100.0, 100.0])
-    low = np.array([100.0, 100.0, 100.0, 95.0, 100.0, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 9.0, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        entry_gate=False,
-        threshold=0.05,
-        wel_enforcer_enabled=True,
-        wel_enforcer_threshold=0.1,
-        twel_enforcer_enabled=True,
-    )
-    row[6] = 1.0
-    row[7] = 10.0
-    row[11] = 0.0
-    row[16] = 10.0
-    row[20] = 0.0
-
-    twel_only = list(row)
-    twel_only[
-        TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index("wel_enforcer_enabled")
-    ] = 0.0
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-    ).run(np.asarray([row + row, twel_only + twel_only], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    # Raw TWEL is larger, but both candidates absorb their sub-minimum tail and
-    # finalize to the full position. Exact Rust then selects the nearer WEL,
-    # which is only touched (not strictly crossed) by the next candle.
-    assert output[size_key][0].item() > 9.0
-    assert output[size_key][1].item() == pytest.approx(0.0)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_twel_offsets_raw_close_before_tick_quantization(side):
-    count = 6
-    close = np.full(count, 100.019)
-    high = np.full(count, 100.019)
-    low = np.full(count, 100.019)
-    high[3] = 105.0
-    low[3] = 95.0
-    if side == "long":
-        close[4] = 99.95
-        high[4] = 99.955
-        low[4] = 99.90
-    else:
-        close[4] = 100.08
-        high[4] = 100.10
-        low[4] = 100.075
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        entry_gate=False,
-        threshold=0.5,
-        twel_enforcer_enabled=True,
-    )
-    row[6] = 1.0
-    row[7] = 10.0
-    row[11] = 0.0
-    row[16] = 10.0
-    row[20] = 0.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    # Exact raw-first quantization emits 99.96 long / 100.07 short, neither of
-    # which is strictly touched.  Rounding the close first moves the order one
-    # tick farther and incorrectly fills it.
-    assert output[size_key][0].item() == pytest.approx(10.0)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_twel_repair_preserves_triggered_trailing_close(side):
-    count = 7
-    close = np.full(count, 100.0)
-    high = np.array([100.0, 100.0, 100.0, 105.0, 99.9, 105.0, 100.0])
-    low = np.array([100.0, 100.0, 100.0, 95.0, 98.0, 95.0, 100.0])
-    if side == "long":
-        close[4] = 99.0
-    else:
-        close[4] = 101.0
-        high[4] = 102.0
-        low[4] = 100.1
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        entry_gate=False,
-        threshold=0.5,
-        twel_enforcer_enabled=True,
-    )
-    row[6] = 1.0
-    row[7] = 10.0
-    row[11] = 0.0
-    row[15] = 0.2
-    row[16] = 0.0
-    row[20] = 0.001
-    row[23] = 100.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    # TWEL repair alone leaves five contracts.  The independently triggered
-    # trailing close must therefore reduce the position further in the same
-    # candle without exceeding the original position.
-    assert 0.0 < output[size_key][0].item() < 5.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_wel_repair_suppresses_triggered_trailing_close(side):
-    count = 7
-    close = np.full(count, 100.0)
-    high = np.array([100.0, 100.0, 100.0, 105.0, 99.9, 105.0, 100.0])
-    low = np.array([100.0, 100.0, 100.0, 95.0, 98.0, 95.0, 100.0])
-    if side == "long":
-        close[4] = 99.0
-    else:
-        close[4] = 101.0
-        high[4] = 102.0
-        low[4] = 100.1
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    trailing = _tm_single_row(
-        entry_gate=False,
-        wel_enforcer_enabled=True,
-        wel_enforcer_threshold=0.5,
-    )
-    trailing[6] = 1.0
-    trailing[7] = 10.0
-    trailing[11] = 0.0
-    trailing[15] = 0.2
-    trailing[16] = 0.0
-    trailing[20] = 0.001
-    trailing[23] = 100.0
-    nontrailing = list(trailing)
-    nontrailing[16] = 10.0
-    nontrailing[20] = 0.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-    ).run(np.asarray([trailing + trailing, nontrailing + nontrailing]))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    # Strategy WEL takes precedence inside calc_closes_*; unlike an appended
-    # TWEL reducer, it must not retain a triggered trailing close.
-    assert output[size_key][0].item() == pytest.approx(output[size_key][1].item())
-    assert output[size_key][0].item() > 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_twel_and_trailing_close_absorb_dust_in_signed_order(side):
-    count = 7
-    close = np.full(count, 100.0)
-    high = np.array([100.0, 100.0, 100.0, 105.0, 99.9, 105.0, 100.0])
-    low = np.array([100.0, 100.0, 100.0, 95.0, 98.0, 95.0, 100.0])
-    if side == "long":
-        close[4] = 99.0
-        threshold = 0.4
-        entry_price = 99.0
-    else:
-        close[4] = 101.0
-        high[4] = 102.0
-        low[4] = 100.1
-        threshold = 0.5
-        entry_price = 101.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 2.0, 0.0, 1.0, 0.001)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        entry_gate=False,
-        threshold=threshold,
-        twel_enforcer_enabled=True,
-    )
-    row[6] = 1.0
-    row[7] = 10.0
-    row[11] = 0.0
-    row[15] = 0.3
-    row[16] = 0.0
-    row[20] = 0.001
-    row[23] = 100.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    assert output[size_key][0].item() == pytest.approx(0.0)
-
-    # Both orders are generated on the retracement candle (99 long / 101
-    # short), not on the following fill candle.
-    reducer_price = 98.95 if side == "long" else 101.06
-    ordinary_price = 99.0 if side == "long" else 101.0
-    balance = 1_000.0 - 10.0 * entry_price * market.maker_fee
-    expected_volume = 10.0 * entry_price / balance
-    reducer_pnl = 6.0 * (
-        reducer_price - entry_price if side == "long" else entry_price - reducer_price
-    )
-    balance += reducer_pnl - 6.0 * reducer_price * market.maker_fee
-    expected_volume += 6.0 * reducer_price / balance
-    ordinary_pnl = 4.0 * (
-        ordinary_price - entry_price if side == "long" else entry_price - ordinary_price
-    )
-    balance += ordinary_pnl - 4.0 * ordinary_price * market.maker_fee
-    expected_volume += 4.0 * ordinary_price / balance
-    # The TWEL order is marketable and therefore has a negative signed
-    # distance; exact canonical ordering executes it before the touch close.
-    assert output["day_volume"].sum().item() == pytest.approx(
-        expected_volume, rel=2.0e-5
-    )
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_twel_grid_uses_pre_repair_strategy_state(side):
-    count = 6
-    close = np.full(count, 100.0)
-    high = np.array([100.0, 100.0, 100.0, 105.0, 105.0, 100.0])
-    low = np.array([100.0, 100.0, 100.0, 95.0, 95.0, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 1.0, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        entry_gate=False,
-        threshold=0.5,
-        twel_enforcer_enabled=True,
-    )
-    row[6] = 1.0
-    row[7] = 10.0
-    row[11] = 0.0
-    row[15] = 1.0
-    row[16] = 0.0
-    row[17] = 0.08
-    row[20] = 0.0
-    row[23] = 100.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    # The original-position grid is outside this candle while the TWEL order
-    # fills. Rebuilding from the post-TWEL position moves the grid inward and
-    # incorrectly closes the remainder.
-    assert output[size_key][0].item() > 3.5
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_position_reducer_reachability_survives_grid_pruning(side):
-    count = 6
-    close = np.full(count, 100.0)
-    high = np.full(count, 102.0)
-    low = np.full(count, 98.0)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    candidate = _tm_single_row(wel_enforcer_enabled=True, wel_enforcer_threshold=0.5)
-    candidate[6] = 1.0
-    candidate[7] = 10.0
-    candidate[11] = 0.0
-    candidate[16] = 0.10
-    candidate[17] = 0.10
-    candidate[20] = 0.0
-    candidate[23] = 100.0
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-    ).run(np.asarray([candidate + candidate], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    pprice_key = "pprice" if side == "long" else "short_pprice"
-    size = output[size_key].item()
-    repaired_we = size * output[pprice_key].item() / output["balance"].item()
-    assert 0.0 < repaired_we < 0.5
-    assert output["day_volume"].sum().item() > 1.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_grid_can_fill_without_off_tick_reducer(side):
-    count = 6
-    generation_touch = 100.4 if side == "long" else 100.6
-    close = np.array([100.0, 100.0, 100.0, generation_touch, 100.0, 100.0])
-    high = np.array([100.0, 100.0, 100.0, 102.0, 100.5, 100.0])
-    low = np.array([100.0, 100.0, 100.0, 98.0, 100.5, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 1.0, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    candidate = _tm_single_row(wel_enforcer_enabled=True, wel_enforcer_threshold=0.5)
-    candidate[6] = 1.0
-    candidate[7] = 10.0
-    candidate[11] = 0.0
-    candidate[16] = 0.0
-    candidate[17] = 0.0
-    candidate[20] = 0.0
-    candidate[23] = 100.0
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-    ).run(np.asarray([candidate + candidate], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    # Long: the 100.4 touch makes a reducer at 101 and rebuilt grid at 100;
-    # high=100.5 reaches only the grid.  Short is the mirror image: reducer
-    # 100, grid 101, low=100.5.  The residual grid quantity therefore closes
-    # while the reducer-sized half remains open.
-    assert output[size_key].item() == pytest.approx(5.05, abs=0.1)
-    assert 1.0 < output["day_volume"].sum().item() < 2.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_off_tick_grid_precedes_reducer_for_volume(side):
-    count = 6
-    generation_touch = 100.4 if side == "long" else 100.6
-    close = np.array([100.0, 100.0, 100.0, generation_touch, 100.0, 100.0])
-    high = np.array([100.0, 100.0, 100.0, 102.0, 101.5, 100.0])
-    low = np.array([100.0, 100.0, 100.0, 98.0, 99.5, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 1.0, 0.001, 0.0, 1.0, 0.001)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    candidate = _tm_single_row(wel_enforcer_enabled=True, wel_enforcer_threshold=0.5)
-    candidate[6] = 1.0
-    candidate[7] = 10.0
-    candidate[11] = 0.0
-    candidate[16] = 0.0
-    candidate[17] = 0.0
-    candidate[20] = 0.0
-    candidate[23] = 100.0
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-    ).run(np.asarray([candidate + candidate], dtype=np.float64))
-    synchronize()
-
-    entry_price = 99.0 if side == "long" else 101.0
-    # Exact Rust's strict TWEL gate floors the short entry from the strategy's
-    # nearest-rounded 9.901 to 9.900 at the 101 limit price.
-    entry_qty = 10.101 if side == "long" else 9.9
-    grid_price = 100.0 if side == "long" else 101.0
-    grid_qty = 5.045 if side == "long" else 4.945
-    reducer_price = 101.0 if side == "long" else 100.0
-    reducer_qty = entry_qty - grid_qty
-    balance = 1_000.0 - entry_qty * entry_price * market.maker_fee
-    expected_volume = entry_qty * entry_price / balance
-    grid_pnl = grid_qty * (
-        grid_price - entry_price if side == "long" else entry_price - grid_price
-    )
-    balance += grid_pnl - grid_qty * grid_price * market.maker_fee
-    expected_volume += grid_qty * grid_price / balance
-    reducer_pnl = reducer_qty * (
-        reducer_price - entry_price if side == "long" else entry_price - reducer_price
-    )
-    balance += reducer_pnl - reducer_qty * reducer_price * market.maker_fee
-    expected_volume += reducer_qty * reducer_price / balance
-
-    assert output["balance"].item() == pytest.approx(balance, abs=3.0e-4)
-    assert output["profit_sum"].item() == pytest.approx(
-        grid_pnl + reducer_pnl, abs=3.0e-4
-    )
-    assert output["loss_sum"].item() == 0.0
-    other_side = "short" if side == "long" else "long"
-    assert output[f"profit_sum_{side}"].item() == pytest.approx(
-        grid_pnl + reducer_pnl, abs=3.0e-4
-    )
-    assert output[f"loss_sum_{side}"].item() == 0.0
-    assert output[f"profit_sum_{other_side}"].item() == 0.0
-    assert output[f"loss_sum_{other_side}"].item() == 0.0
-    assert output["day_volume"].sum().item() == pytest.approx(
-        expected_volume, rel=2.0e-5
-    )
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_reducer_consumes_one_recursive_close_slot(side):
-    count = 6
-    generation_touch = 100.4 if side == "long" else 100.6
-    close = np.array([100.0, 100.0, 100.0, generation_touch, 100.0, 100.0])
-    high = np.array([100.0, 100.0, 100.0, 102.0, 101.5, 100.0])
-    low = np.array([100.0, 100.0, 100.0, 98.0, 99.5, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 1.0, 0.001, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    candidate = _tm_single_row(wel_enforcer_enabled=True, wel_enforcer_threshold=0.5)
-    candidate[6] = 1.0
-    candidate[7] = 10.0
-    candidate[11] = 0.0
-    candidate[15] = 0.0001
-    candidate[16] = 0.0
-    candidate[17] = 1.0e-6
-    candidate[20] = 0.0
-    candidate[23] = 100.0
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-    ).run(np.asarray([candidate + candidate], dtype=np.float64))
-    synchronize()
-
-    # One reducer plus 499 ordinary closes exhausts Rust's shared 500-order
-    # generation loop.  A fresh 500-rung proxy loop would remove one extra
-    # quantity step here.
-    expected_size = 4.052 if side == "long" else 4.451
-    size_key = "psize" if side == "long" else "short_psize"
-    assert output[size_key].item() == pytest.approx(expected_size, abs=2.0e-4)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_small_excess_reducer_crosses_strict_target(side):
-    count = 6
-    entry_price = 99.0 if side == "long" else 101.0
-    close = np.array([100.0, 100.0, 100.0, entry_price, entry_price, entry_price])
-    high = np.array([100.0, 100.0, 100.0, 102.0, 102.0, 102.0])
-    low = np.array([100.0, 100.0, 100.0, 98.0, 98.0, 98.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0e-8, 1.0, 1.0e-8, 0.0, 1.0, 0.0)
-    run = ProxyRun(
-        1.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    target = 0.99999
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    candidate = _tm_single_row(wel_enforcer_enabled=True, wel_enforcer_threshold=target)
-    candidate[6] = 1.0
-    candidate[7] = 10.0
-    candidate[11] = 0.0
-    candidate[20] = 0.001
-    candidate[23] = 100.0
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-    ).run(np.asarray([candidate + candidate], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    pprice_key = "pprice" if side == "long" else "short_pprice"
-    exposure = (
-        output[size_key].item() * output[pprice_key].item() / output["balance"].item()
-    )
-    assert output[size_key].item() > 0.0
-    assert exposure < target
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_same_tick_twel_and_grid_use_separate_volume_denominators(side):
-    count = 6
-    generation_touch = 100.4 if side == "long" else 100.6
-    close = np.array([100.0, 100.0, 100.0, generation_touch, 100.0, 100.0])
-    high = np.array([100.0, 100.0, 100.0, 102.0, 101.5, 100.0])
-    low = np.array([100.0, 100.0, 100.0, 98.0, 99.5, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 1.0, 0.001, 0.0, 1.0, 0.001)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    candidate = _tm_single_row(
-        entry_gate=False, threshold=0.5, twel_enforcer_enabled=True
-    )
-    candidate[6] = 1.0
-    candidate[7] = 10.0
-    candidate[11] = 0.0
-    candidate[16] = 0.0
-    candidate[17] = 0.0
-    candidate[20] = 0.0
-    candidate[23] = 100.0
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-    ).run(np.asarray([candidate + candidate], dtype=np.float64))
-    synchronize()
-
-    # The coarse price step sends both the raw-touch grid and the offset TWEL
-    # reducer to the same tick. Exact Rust nevertheless keeps them as separate
-    # orders, executing the grid first by order-type ID.
-    entry_price = 99.0 if side == "long" else 101.0
-    entry_qty = 10.101 if side == "long" else 9.901
-    grid_qty = 5.045
-    reducer_qty = entry_qty - grid_qty
-    close_price = 100.0 if side == "long" else 101.0
-    balance_after_entry = 1_000.0 - entry_qty * entry_price * 0.001
-    grid_pnl = grid_qty * (
-        close_price - entry_price if side == "long" else entry_price - close_price
-    )
-    balance_after_grid = balance_after_entry + grid_pnl - grid_qty * close_price * 0.001
-    reducer_pnl = reducer_qty * (
-        close_price - entry_price if side == "long" else entry_price - close_price
-    )
-    balance_after_close = (
-        balance_after_grid + reducer_pnl - reducer_qty * close_price * 0.001
-    )
-    expected_volume = entry_qty * entry_price / balance_after_entry
-    expected_volume += grid_qty * close_price / balance_after_grid
-    expected_volume += reducer_qty * close_price / balance_after_close
-    assert output["balance"].item() == pytest.approx(balance_after_close, abs=2.0e-4)
-    assert output["day_volume"].sum().item() == pytest.approx(
-        expected_volume, rel=2.0e-5
-    )
 
 
 def _tm_multicoin_off_tick_reducer_case(
     side,
     *,
-    maker_fee,
-    taker_fee=0.0,
+    maker_fee_fraction,
+    taker_fee_fraction=0.0,
     price_step=1.0,
-    close_qty_pct=1.0,
+    close_qty_fraction=1.0,
     close_threshold_base=0.0,
     close_threshold_we=0.0,
     next_high=101.5,
     next_low=99.5,
     market_orders_allowed=False,
-    market_order_near_touch_threshold=0.02,
-    market_order_slippage_pct=0.0,
+    market_order_near_touch_fraction=0.02,
+    market_order_slippage_fraction=0.0,
     generation_touch=None,
     next_close=100.0,
     min_cost=0.0,
     collect_coin_fill_counts=False,
+    core_metrics=(),
 ):
     count = 6
     timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
@@ -16190,7 +8511,7 @@ def _tm_multicoin_off_tick_reducer_case(
     hlcvs[:, 1, 1] = 119.0
     hlcvs[:, 1, 2] = 120.0
     hlcvs[:, 1, 3] = 100.0
-    market = ProxyMarket(0.001, price_step, 0.001, min_cost, 1.0, maker_fee, taker_fee)
+    market = ProxyMarket(0.001, price_step, 0.001, min_cost, 1.0, maker_fee_fraction, taker_fee_fraction)
     run = ProxyRun(
         1_000.0,
         1,
@@ -16203,24 +8524,25 @@ def _tm_multicoin_off_tick_reducer_case(
         0,
         count - 1,
     )
-    data = build_mps_multicoin_data(hlcvs, timestamps, [run, run], [market, market])
+    data = build_mps_multicoin_data(hlcvs, timestamps, [run, run], [market, market],
+                                    market_order_slippage_fraction=market_order_slippage_fraction)
     _, row = _multicoin_exposure_fixture("trailing_martingale", side, count=count)
     values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, row))
     values.update(
         {
-            "entry_initial_ema_dist": 0.01,
-            "entry_initial_qty_pct": 1.0,
-            "entry_threshold_base_pct": 10.0,
-            "entry_retracement_base_pct": 0.0,
+            "entry_initial_ema_distance_fraction": 0.01,
+            "entry_initial_qty_fraction": 1.0,
+            "entry_threshold_base": 10.0,
+            "entry_retracement_base": 0.0,
             "entry_cooldown_minutes": 100.0,
             "gate_initial": 1.0,
             "n_positions": 1.0,
-            "close_qty_pct": close_qty_pct,
-            "close_threshold_base_pct": close_threshold_base,
-            "close_threshold_we_weight": close_threshold_we,
-            "close_retracement_base_pct": 0.0,
+            "close_qty_fraction": close_qty_fraction,
+            "close_threshold_base": close_threshold_base,
+            "close_threshold_exposure_ratio_slope": close_threshold_we,
+            "close_retracement_base": 0.0,
             "wel_enforcer_enabled": 1.0,
-            "wel_enforcer_threshold": 0.5,
+            "wel_enforcer_threshold_ratio": 0.5,
         }
     )
     candidate = [values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]
@@ -16230,14 +8552,18 @@ def _tm_multicoin_off_tick_reducer_case(
     overrides[1, 24] = 0.0
     runner = MpsTrailingMartingaleMulticoinRunner(
         run,
-        data,
+        data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
         pnl_lookback_bars=1440,
         side=side,
         coin_overrides=overrides,
         market_orders_allowed=market_orders_allowed,
-        market_order_near_touch_threshold=market_order_near_touch_threshold,
-        market_order_slippage_pct=market_order_slippage_pct,
+        market_order_near_touch_fraction=market_order_near_touch_fraction,
+        market_order_slippage_fraction=market_order_slippage_fraction,
         collect_coin_fill_counts=collect_coin_fill_counts,
+        core_metric_mask=_metric_mask(core_metrics),
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     )
     return runner, candidate, market
 
@@ -16279,8 +8605,7 @@ kernel void passivbot_tm_multicoin_market_wel_reservation_probe(
         bars, touch_ticks, touch_nearest_ticks,
         touch_min_qty_bits, touch_min_qty_relation,
         coin_settings, coin_overrides,
-        1, 1, short_side, 1, 1, 0, false, 1.0f,
-        true, 1.1f, 0.0f, -2, 0ul
+        1, 1, short_side, true, 1, 1, 0, false, true, 1.1f, 0ul
     );
     output[0] = side.close_qty[0];
     output[1] = side.close_grid_gen_psize[0];
@@ -16295,14 +8620,14 @@ kernel void passivbot_tm_multicoin_market_wel_reservation_probe(
     values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, row))
     values.update(
         {
-            "entry_initial_qty_pct": 0.0,
-            "close_threshold_base_pct": 10.0,
-            "close_threshold_we_weight": 0.0,
-            "close_retracement_base_pct": 0.0,
+            "entry_initial_qty_fraction": 0.0,
+            "close_threshold_base": 10.0,
+            "close_threshold_exposure_ratio_slope": 0.0,
+            "close_retracement_base": 0.0,
             "n_positions": 1.0,
-            "total_wallet_exposure_limit": 1.0,
+            "total_wallet_exposure_limit_ratio": 1.0,
             "wel_enforcer_enabled": 1.0,
-            "wel_enforcer_threshold": 0.99,
+            "wel_enforcer_threshold_ratio": 0.99,
         }
     )
     params = _tm_probe_tensor(
@@ -16325,7 +8650,7 @@ kernel void passivbot_tm_multicoin_market_wel_reservation_probe(
         dtype=torch.int8 if gpu_device() == "cuda" else torch.int32,
         device=gpu_device(),
     )
-    coin_settings = torch.zeros((1, 13), dtype=torch.float32, device=gpu_device())
+    coin_settings = torch.zeros((1, 15), dtype=torch.float32, device=gpu_device())
     coin_settings[0, 0] = 0.001
     coin_settings[0, 1] = 0.01
     coin_settings[0, 2] = 0.001
@@ -16365,228 +8690,8 @@ kernel void passivbot_tm_multicoin_market_wel_reservation_probe(
     )
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_multicoin_market_unstuck_sizes_at_touch_without_reseeding_grid(
-    side,
-):
-    import passivbot_rust
-
-    probe_kernel = r"""
-kernel void passivbot_tm_multicoin_market_unstuck_reservation_probe(
-    constant float* bars,
-    constant int* touch_ticks,
-    constant int* touch_nearest_ticks,
-    constant int* touch_min_qty_bits,
-    constant int* touch_min_qty_relation,
-    constant float* coin_settings,
-    constant float* coin_overrides,
-    constant float* params,
-    device float* output,
-    constant int& short_side_raw,
-    uint b [[thread_position_in_grid]]
-) {
-    if (b > 0) return;
-    bool short_side = short_side_raw != 0;
-    TrailingMartingaleMulticoinSideConfig config =
-        load_trailing_martingale_multicoin_side_config(params, 0);
-    TrailingMartingaleMulticoinSideState state;
-    init_trailing_martingale_multicoin_side_state(
-        state, config, coin_settings, coin_overrides, 1
-    );
-    state.selected[0] = true;
-    state.psize[0] = 10.0f;
-    state.pprice[0] = 100.0f;
-    state.position_open_k[0] = 0.0f;
-    state.position_last_fill_k[0] = 0.0f;
-    JointPortfolioAccount account = init_joint_portfolio_account(1000.0f);
-    generate_tm_multicoin_side_orders(
-        state, config, account,
-        bars, touch_ticks, touch_nearest_ticks,
-        touch_min_qty_bits, touch_min_qty_relation,
-        coin_settings, coin_overrides,
-        1, 1, short_side, 1, 1, 0, false, 1.0f,
-        true, 1.1f, 0.0f, 0, 0ul
-    );
-    output[0] = state.close_qty[0];
-    output[1] = state.close_grid_gen_psize[0];
-    output[2] = state.close_market[0] ? 1.0f : 0.0f;
-    output[3] = state.close_is_exposure_reducer[0] ? 1.0f : 0.0f;
-    output[4] = state.close_is_unstuck_reducer[0] ? 1.0f : 0.0f;
-    output[5] = state.close_gen_market_price[0];
-    output[6] = float(state.close_grid_max_rungs[0]);
-}
-"""
-    _, row = _multicoin_exposure_fixture(
-        "trailing_martingale", side, count=3, closes=(100.0, 100.0)
-    )
-    values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, row))
-    values.update(
-        {
-            "entry_initial_qty_pct": 0.0,
-            "close_threshold_base_pct": 10.0,
-            "close_threshold_we_weight": 0.0,
-            "close_retracement_base_pct": 0.0,
-            "n_positions": 1.0,
-            "total_wallet_exposure_limit": 1.0,
-            "wel_enforcer_enabled": 0.0,
-            "twel_enforcer_enabled": 0.0,
-            "unstuck_enabled": 1.0,
-            "unstuck_ema_gating_enabled": 0.0,
-            "unstuck_close_pct": 0.1,
-            "unstuck_loss_allowance_pct": 0.2,
-            "unstuck_threshold": 0.5,
-        }
-    )
-    params = _tm_probe_tensor(
-        [values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS],
-        dtype=torch.float32,
-        device=gpu_device(),
-    )
-    bars = torch.tensor(
-        [[[100.0, 100.0, 100.0, 1.0]], [[100.0, 100.0, 100.0, 1.0]]],
-        dtype=torch.float32,
-        device=gpu_device(),
-    )
-    touch_ticks = torch.full((2, 1, 2), 20_000, dtype=torch.int32, device=gpu_device())
-    touch_nearest_ticks = torch.full(
-        (2, 1), 20_000, dtype=torch.int32, device=gpu_device()
-    )
-    touch_min_qty_bits = torch.zeros((2, 1), dtype=torch.int32, device=gpu_device())
-    touch_min_qty_relation = torch.zeros(
-        (2, 1),
-        dtype=torch.int8 if gpu_device() == "cuda" else torch.int32,
-        device=gpu_device(),
-    )
-    coin_settings = torch.zeros((1, 13), dtype=torch.float32, device=gpu_device())
-    coin_settings[0, 0] = 0.001
-    coin_settings[0, 1] = 0.01
-    coin_settings[0, 2] = 0.001
-    coin_settings[0, 3] = 100.0
-    coin_settings[0, 4] = 1.0
-    coin_settings[0, 7] = 10.0
-    coin_overrides = _tm_probe_full(
-        (1, TRAILING_MARTINGALE_COIN_OVERRIDE_COLS),
-        float("nan"),
-        dtype=torch.float32,
-        device=gpu_device(),
-    )
-    output = torch.zeros(7, dtype=torch.float32, device=gpu_device())
-    library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel
-    )
-    library.passivbot_tm_multicoin_market_unstuck_reservation_probe(
-        bars,
-        touch_ticks,
-        touch_nearest_ticks,
-        touch_min_qty_bits,
-        touch_min_qty_relation,
-        coin_settings,
-        coin_overrides,
-        params,
-        output,
-        int(side == "short"),
-        threads=(1, 1, 1),
-    )
-    synchronize()
-
-    # The passive unstuck request is 0.5 at price 200. Market policy enlarges
-    # the emitted reducer to the executable-touch minimum of 1.0 at 100, but
-    # external unstuck does not reseed Rust's full-size strategy ladder.
-    assert output.cpu().tolist() == pytest.approx(
-        [1.0, 10.0, 1.0, 1.0, 1.0, 100.0, 500.0], abs=2.0e-4
-    )
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_multicoin_market_unstuck_override_pays_slippage_and_taker_fee(
-    side,
-):
-    count = 6
-    closes = np.full((count, 2), 100.0)
-    if side == "long":
-        closes[3:, 0] = 97.5
-        closes[3:, 1] = 98.5
-        highs = closes + 0.01
-        lows = closes.copy()
-    else:
-        closes[3:, 0] = 102.5
-        closes[3:, 1] = 101.5
-        highs = closes.copy()
-        lows = closes - 0.01
-
-    def run_case(*, slippage, taker_fee, max_realized_loss_pct=1.0):
-        markets = [
-            ProxyMarket(1.0, 0.01, 1.0, 0.0, 1.0, 0.0, taker_fee),
-            ProxyMarket(1.0, 0.01, 2.0, 0.0, 1.0, 0.0, taker_fee),
-        ]
-        overrides = np.full(
-            (2, TRAILING_MARTINGALE_COIN_OVERRIDE_COLS), np.nan, dtype=np.float32
-        )
-        # Exercise the effective per-coin runtime: the side template remains
-        # disabled while coin one alone enables auto-unstuck.
-        overrides[1, 28] = 1.0
-        runner, candidate = _multicoin_exposure_fixture(
-            "trailing_martingale",
-            side,
-            coin_overrides=overrides,
-            count=count,
-            markets=markets,
-            closes=closes,
-            highs=highs,
-            lows=lows,
-            market_orders_allowed=True,
-            market_order_near_touch_threshold=0.001,
-            market_order_slippage_pct=slippage,
-            max_realized_loss_pct=max_realized_loss_pct,
-        )
-        values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, candidate))
-        values.update(
-            {
-                "entry_initial_ema_dist": 0.01,
-                "entry_initial_qty_pct": 1.0,
-                "entry_threshold_base_pct": 10.0,
-                "entry_retracement_base_pct": 0.0,
-                "close_threshold_base_pct": 0.5,
-                "close_retracement_base_pct": 0.0,
-                "entry_cooldown_minutes": 100.0,
-                "gate_initial": 1.0,
-                "unstuck_enabled": 0.0,
-                "unstuck_ema_gating_enabled": 0.0,
-                "unstuck_close_pct": 0.1,
-                "unstuck_loss_allowance_pct": 0.2,
-                "unstuck_threshold": 0.5,
-            }
-        )
-        output = runner.run(
-            np.asarray(
-                [[values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]],
-                dtype=np.float64,
-            )
-        )
-        synchronize()
-        return output
-
-    no_cost = run_case(slippage=0.0, taker_fee=0.0)
-    slipped = run_case(slippage=0.01, taker_fee=0.0)
-    charged = run_case(slippage=0.01, taker_fee=0.002)
-    strict = run_case(slippage=0.01, taker_fee=0.002, max_realized_loss_pct=0.0)
-    position_key = "psize" if side == "long" else "short_psize"
-
-    assert no_cost["fill_count"].item() > 2.0
-    assert slipped["fill_count"].item() == no_cost["fill_count"].item()
-    assert charged["fill_count"].item() == slipped["fill_count"].item()
-    assert slipped[position_key].item() == pytest.approx(
-        no_cost[position_key].item(), abs=2.0e-4
-    )
-    assert charged[position_key].item() == pytest.approx(
-        slipped[position_key].item(), abs=2.0e-4
-    )
-    assert strict[position_key].item() > charged[position_key].item()
-    assert slipped["balance"].item() < no_cost["balance"].item()
-    assert charged["balance"].item() < slipped["balance"].item()
-    assert strict["balance"].item() >= charged["balance"].item()
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -16595,6 +8700,7 @@ def test_mps_tm_multicoin_market_reducer_keeps_generation_dust_allocation():
 
     probe_kernel = r"""
 kernel void passivbot_tm_multicoin_market_reducer_dust_probe(
+    constant int* market_execution_ticks,
     constant float* bars,
     constant int* fill_ticks,
     constant int* touch_ticks,
@@ -16625,33 +8731,36 @@ kernel void passivbot_tm_multicoin_market_reducer_dust_probe(
     side.close_market[0] = true;
     side.close_is_exposure_reducer[0] = true;
     side.close_reconstruct_after_reducer[0] = true;
-    side.close_recursive_market_mode[0] = true;
+    side.close_recursive_mode[0] = true;
     side.close_gen_balance[0] = 1000.0f;
     side.close_gen_allowed_wel[0] = 0.016f;
     side.close_gen_market_price[0] = 100.0f;
     side.close_grid_gen_psize[0] = 0.4f;
     side.close_grid_max_rungs[0] = 1;
     CloseGroup probe_group;
-    int probe_group_count = recursive_grid_close_groups_after_reducer(
+    TmCloseGridContext probe_context = {
         false, 0.4f, 40.0f, 1000.0f, 0.016f,
         390, 400, 400, 0.0f, 0,
-        config.close_qty_pct, config.close_threshold_base,
-        config.close_threshold_we, config.close_threshold_v1h,
-        config.close_threshold_v1m, 0.0f, 0.0f,
-        0.1f, 0.1f, 0.1f, 40.0f, 1.0f, 0, 0.0f, 1, 0,
-        100.0f, true, 0.001f, 0.4f, probe_group
+        config.close_qty_fraction, config.close_threshold_base,
+        config.close_threshold_exposure_ratio_slope, config.close_threshold_log_range_1h_slope,
+        config.close_threshold_log_range_1m_slope, 0.0f, 0.0f,
+        0.1f, 0.1f, 0.1f, 40.0f, 1.0f, 0, 0.0f, 1,
+        100.0f, true, 0.001f, 0.4f
+    };
+    int probe_group_count = recursive_grid_close_groups_after_reducer(
+        probe_context, 0, probe_group
     );
     JointPortfolioAccount account = init_joint_portfolio_account(1000.0f);
     TrailingMartingaleMulticoinFillState fills =
         init_trailing_martingale_multicoin_fill_state();
-    float hsl_equity_before_fills = 1000.0f;
     process_tm_multicoin_side_fills(
+        market_execution_ticks,
         side, config, account, fills,
         bars, fill_ticks, touch_ticks, touch_nearest_ticks,
         touch_min_qty_bits, touch_min_qty_relation,
         coin_settings, coin_overrides, coin_fill_counts,
         0, 1, 1, false, true, false, false,
-        1.0f, 0.0f, 0.001f, false, hsl_equity_before_fills
+        true, 0.0f, 0.001f, false
     );
     output[0] = side.psize[0];
     output[1] = fills.fill_count;
@@ -16670,10 +8779,10 @@ kernel void passivbot_tm_multicoin_market_reducer_dust_probe(
     values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, row))
     values.update(
         {
-            "close_qty_pct": 1.0,
-            "close_threshold_base_pct": 2.75,
-            "close_threshold_we_weight": 0.0,
-            "close_retracement_base_pct": 0.0,
+            "close_qty_fraction": 1.0,
+            "close_threshold_base": 2.75,
+            "close_threshold_exposure_ratio_slope": 0.0,
+            "close_retracement_base": 0.0,
         }
     )
     params = _tm_probe_tensor(
@@ -16696,7 +8805,7 @@ kernel void passivbot_tm_multicoin_market_reducer_dust_probe(
         dtype=torch.int8 if gpu_device() == "cuda" else torch.int32,
         device=gpu_device(),
     )
-    coin_settings = torch.zeros((1, 13), dtype=torch.float32, device=gpu_device())
+    coin_settings = torch.zeros((1, 15), dtype=torch.float32, device=gpu_device())
     coin_settings[0, 0] = 0.1
     coin_settings[0, 1] = 0.1
     coin_settings[0, 2] = 0.1
@@ -16710,7 +8819,8 @@ kernel void passivbot_tm_multicoin_market_reducer_dust_probe(
         device=gpu_device(),
     )
     library = compile_shader(
-        passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel
+        passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe_kernel,
+        mps_coin_capacity=1, cuda_coin_capacity=1,
     )
 
     remaining_sizes = []
@@ -16726,6 +8836,7 @@ kernel void passivbot_tm_multicoin_market_reducer_dust_probe(
         coin_fill_counts = torch.zeros(1, dtype=torch.float32, device=gpu_device())
         output = torch.zeros(7, dtype=torch.float32, device=gpu_device())
         library.passivbot_tm_multicoin_market_reducer_dust_probe(
+            _probe_market_execution_ticks(bars, [0.1]),
             bars,
             fill_ticks,
             touch_ticks,
@@ -16763,7 +8874,8 @@ kernel void passivbot_tm_multicoin_market_reducer_dust_probe(
 @pytest.mark.parametrize("side", ["long", "short"])
 def test_mps_tm_multicoin_off_tick_grid_precedes_reducer_for_volume(side):
     runner, candidate, market = _tm_multicoin_off_tick_reducer_case(
-        side, maker_fee=0.001
+        side, maker_fee_fraction=0.001,
+        core_metrics=['gross_turnover_ratio_per_day'],
     )
     output = runner.run(np.asarray([candidate], dtype=np.float64))
     synchronize()
@@ -16775,25 +8887,22 @@ def test_mps_tm_multicoin_off_tick_grid_precedes_reducer_for_volume(side):
     grid_qty = 5.045 if side == "long" else 4.945
     reducer_price = 101.0 if side == "long" else 100.0
     reducer_qty = entry_qty - grid_qty
-    balance = 1_000.0 - entry_qty * entry_price * market.maker_fee
+    balance = 1_000.0
     expected_volume = entry_qty * entry_price / balance
+    balance -= entry_qty * entry_price * market.maker_fee_fraction
     grid_pnl = grid_qty * (
         grid_price - entry_price if side == "long" else entry_price - grid_price
     )
-    balance += grid_pnl - grid_qty * grid_price * market.maker_fee
     expected_volume += grid_qty * grid_price / balance
+    balance += grid_pnl - grid_qty * grid_price * market.maker_fee_fraction
     reducer_pnl = reducer_qty * (
         reducer_price - entry_price if side == "long" else entry_price - reducer_price
     )
-    balance += reducer_pnl - reducer_qty * reducer_price * market.maker_fee
     expected_volume += reducer_qty * reducer_price / balance
+    balance += reducer_pnl - reducer_qty * reducer_price * market.maker_fee_fraction
 
     assert output["balance"].item() == pytest.approx(balance, abs=3.0e-4)
-    assert output["profit_sum"].item() == pytest.approx(
-        grid_pnl + reducer_pnl, abs=3.0e-4
-    )
-    assert output["loss_sum"].item() == 0.0
-    assert output["day_volume"].sum().item() == pytest.approx(
+    assert _core_observation(output, "turnover_sum").sum().item() == pytest.approx(
         expected_volume, rel=2.0e-5
     )
 
@@ -16805,11 +8914,12 @@ def test_mps_tm_multicoin_market_grid_precedes_farther_reducer_for_volume(
 ):
     runner, candidate, market = _tm_multicoin_off_tick_reducer_case(
         side,
-        maker_fee=0.001,
-        taker_fee=0.002,
+        maker_fee_fraction=0.001,
+        taker_fee_fraction=0.002,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.006,
-        market_order_slippage_pct=0.01,
+        market_order_near_touch_fraction=0.006,
+        market_order_slippage_fraction=0.01,
+        core_metrics=['gross_turnover_ratio_per_day'],
     )
     output = runner.run(np.asarray([candidate], dtype=np.float64))
     synchronize()
@@ -16819,25 +8929,26 @@ def test_mps_tm_multicoin_market_grid_precedes_farther_reducer_for_volume(
     grid_qty = 5.045 if side == "long" else 4.945
     reducer_qty = entry_qty - grid_qty
     market_fill_price = 99.0 if side == "long" else 101.0
-    balance = 1_000.0 - entry_qty * entry_price * market.maker_fee
+    balance = 1_000.0
     expected_volume = entry_qty * entry_price / balance
+    balance -= entry_qty * entry_price * market.maker_fee_fraction
     grid_pnl = grid_qty * (
         market_fill_price - entry_price
         if side == "long"
         else entry_price - market_fill_price
     )
-    balance += grid_pnl - grid_qty * market_fill_price * market.taker_fee
     expected_volume += grid_qty * market_fill_price / balance
+    balance += grid_pnl - grid_qty * market_fill_price * market.taker_fee_fraction
     reducer_pnl = reducer_qty * (
         market_fill_price - entry_price
         if side == "long"
         else entry_price - market_fill_price
     )
-    balance += reducer_pnl - reducer_qty * market_fill_price * market.taker_fee
     expected_volume += reducer_qty * market_fill_price / balance
+    balance += reducer_pnl - reducer_qty * market_fill_price * market.taker_fee_fraction
 
     assert output["balance"].item() == pytest.approx(balance, abs=3.0e-4)
-    assert output["day_volume"].sum().item() == pytest.approx(
+    assert _core_observation(output, "turnover_sum").sum().item() == pytest.approx(
         expected_volume, rel=2.0e-5
     )
 
@@ -16847,22 +8958,22 @@ def test_mps_tm_multicoin_market_grid_precedes_farther_reducer_for_volume(
 def test_mps_tm_multicoin_same_tick_wel_resizes_merged_market_group_once(side):
     runner, candidate, _ = _tm_multicoin_off_tick_reducer_case(
         side,
-        maker_fee=0.0,
+        maker_fee_fraction=0.0,
         price_step=1.0,
-        close_qty_pct=0.1,
+        close_qty_fraction=0.1,
         close_threshold_base=0.01,
         close_threshold_we=-0.02,
         next_high=99.0 if side == "long" else 101.0,
         next_low=99.0 if side == "long" else 101.0,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.005,
+        market_order_near_touch_fraction=0.005,
         generation_touch=99.0 if side == "long" else 101.0,
         next_close=99.0 if side == "long" else 101.0,
         min_cost=50.0,
         collect_coin_fill_counts=True,
     )
     values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, candidate))
-    values["wel_enforcer_threshold"] = 0.99
+    values["wel_enforcer_threshold_ratio"] = 0.99
     candidate = [values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]
 
     output = runner.run(np.asarray([candidate], dtype=np.float64))
@@ -16879,22 +8990,194 @@ def test_mps_tm_multicoin_same_tick_wel_resizes_merged_market_group_once(side):
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_multicoin_early_market_reducer_charges_taker_fee(side):
+def test_mps_tm_multicoin_same_tick_wel_unexpanded_market_only_fill_parity(side):
+    from backtest import run_backtest
+    from config.schema import get_expanded_config_prototype
+
+    gen_touch = 99.0 if side == "long" else 101.0
+    next_price = 98.0 if side == "long" else 102.0
+    common = dict(
+        maker_fee_fraction=0.0,
+        price_step=1.0,
+        close_qty_fraction=0.1,
+        next_high=next_price,
+        next_low=next_price,
+        market_orders_allowed=True,
+        market_order_near_touch_fraction=0.005,
+        generation_touch=gen_touch,
+        next_close=next_price,
+        min_cost=0.0,
+        collect_coin_fill_counts=True,
+    )
+    same_tick_runner, same_tick_candidate, _ = _tm_multicoin_off_tick_reducer_case(
+        side,
+        close_threshold_base=0.01,
+        close_threshold_we=-0.02,
+        **common,
+    )
+    far_grid_runner, far_grid_candidate, _ = _tm_multicoin_off_tick_reducer_case(
+        side,
+        close_threshold_base=0.5,
+        close_threshold_we=0.0,
+        **common,
+    )
+    for candidate in (same_tick_candidate, far_grid_candidate):
+        idx = TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index(
+            "wel_enforcer_threshold_ratio"
+        )
+        candidate[idx] = 0.99
+
+    same_tick_out = same_tick_runner.run(
+        np.asarray([same_tick_candidate], dtype=np.float64)
+    )
+    far_grid_out = far_grid_runner.run(
+        np.asarray([far_grid_candidate], dtype=np.float64)
+    )
+    synchronize()
+
+    size_key = "psize" if side == "long" else "short_psize"
+    # Passive sell/buy at generation touch is unreachable on the next bar, so
+    # exact Rust does not expand calc_closes_* and emits raw calc_next_close_*
+    # WEL alone; near-touch market promotion must liquidate only that raw WEL.
+    assert same_tick_out["fill_count"].item() == 2.0
+    assert same_tick_out["coin_fill_counts"][0, 0].item() == 2.0
+    assert same_tick_out[size_key].item() == pytest.approx(
+        far_grid_out[size_key].item(), abs=1.0e-5
+    )
+    assert same_tick_out["balance"].item() == pytest.approx(
+        far_grid_out["balance"].item(), abs=1.0e-4
+    )
+
+    # Verify direct CPU/Rust backtest parity on the exact same fixture.
+    count = 6
+    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
+    hlcvs = np.zeros((count, 2, 4), dtype=np.float64)
+    hlcvs[:, 0, 0] = [100.0, 100.0, 100.0, 102.0, next_price, 100.0]
+    hlcvs[:, 0, 1] = [100.0, 100.0, 100.0, 98.0, next_price, 100.0]
+    hlcvs[:, 0, 2] = [100.0, 100.0, 100.0, gen_touch, next_price, 100.0]
+    hlcvs[:, 0, 3] = 100.0
+    hlcvs[:, 1, 0] = 121.0
+    hlcvs[:, 1, 1] = 119.0
+    hlcvs[:, 1, 2] = 120.0
+    hlcvs[:, 1, 3] = 100.0
+    market_settings = {
+        coin: {
+            "qty_step": 0.001,
+            "price_step": 1.0,
+            "min_qty": 0.001,
+            "min_cost": 0.0,
+            "c_mult": 1.0,
+            "maker": 0.0,
+            "taker": 0.0,
+            "exchange": "bybit",
+            "first_valid_index": 0,
+            "last_valid_index": count - 1,
+            "warmup_minutes": 1,
+        }
+        for coin in ("BTC", "ETH")
+    }
+    market_settings["__meta__"] = {
+        "requested_start_ts": int(timestamps[0]),
+        "requested_start_date": "2023-11-14",
+        "warmup_minutes_requested": 1,
+    }
+    config = get_expanded_config_prototype()
+    config["bot"]["portfolio"]["strategy_kind"] = "trailing_martingale"
+    config["bot"]["portfolio"]["warmup"]["max_minutes"] = 1
+    config["bot"]["portfolio"]["hedge_mode"] = False
+    config["bot"]["portfolio"]["execution"]["market_orders_allowed"] = True
+    config["bot"]["portfolio"]["execution"]["market_order_near_touch_fraction"] = 0.005
+    config["backtest"]["starting_balance"] = 1_000.0
+    config["backtest"]["market_order_slippage_fraction"] = 0.0
+    config["backtest"]["limit_order_fill_buffer_fraction"] = 0.0
+    config["backtest"]["maker_fee_override_fraction"] = 0.0
+    config["backtest"]["taker_fee_override_fraction"] = 0.0
+    config["backtest"]["coins"] = {"bybit": ["BTC", "ETH"]}
+    config["backtest"]["exchanges"] = ["bybit"]
+    set_side_universe_sources(
+        config,
+        "approved_coins",
+        {s: ["BTC"] if s == side else [] for s in ("long", "short")},
+    )
+    for s in ("long", "short"):
+        enabled = s == side
+        config["bot"][s]["enabled"] = enabled
+        config["bot"][s]["universe"]["minimum_coin_age_days"] = 0.0
+        config["bot"][s]["universe"]["filter_by_min_effective_cost"] = False
+        config["bot"][s]["entry_cooldown"]["base_duration_minutes"] = 100.0
+        config["bot"][s]["entry_cooldown"]["min_duration_minutes"] = 0.0
+        config["bot"][s]["entry_cooldown"]["weights_minutes"] = {
+            "exposure_ratio": 0.0,
+            "adverse_directionality": 0.0,
+        }
+        config["bot"][s]["forager"]["score_weights"] = {
+            "rms_directionality": 0.0,
+            "ema_readiness": 0.0,
+            "log_range": 0.0,
+            "volume": 1.0,
+        }
+        config["bot"][s]["forager"]["volume_ema_span_minutes"] = 1.0
+        config["bot"][s]["forager"]["log_range_ema_span_minutes"] = 1.0
+        config["bot"][s]["forager"]["rms_directionality_ema_span_minutes"] = 1.0
+        risk = config["bot"][s]["risk"]
+        risk["total_wallet_exposure_limit_ratio"] = 1.0 if enabled else 0.0
+        risk["max_positions"] = 1 if enabled else 0
+        risk["we_excess_allowance_fraction"] = 0.0
+        risk["position_exposure_enforcer"]["enabled"] = enabled
+        risk["position_exposure_enforcer"]["threshold_ratio"] = 0.99
+        risk["total_exposure_enforcer"]["enabled"] = False
+        risk["hsl"]["enabled"] = False
+        risk["unstuck"]["enabled"] = False
+        strategy = config["bot"][s]["strategy"]["trailing_martingale"]
+        for section in (strategy["entry"], strategy["close"]):
+            for key in section:
+                if key.endswith(("_slope", "_coefficient")):
+                    section[key] = 0.0
+        strategy["entry"]["ema_span_0_minutes"] = 2.0
+        strategy["entry"]["ema_span_1_minutes"] = 3.0
+        strategy["entry"]["initial_qty_fraction"] = 1.0
+        strategy["entry"]["initial_ema_distance_fraction"] = 0.01
+        strategy["entry"]["threshold_base"] = 10.0
+        strategy["entry"]["retracement_base"] = 0.0
+        strategy["entry"]["reentry_qty_multiplier"] = 0.0
+        strategy["close"]["qty_fraction"] = 0.1
+        strategy["close"]["threshold_base"] = 0.01
+        strategy["close"]["threshold_exposure_ratio_slope"] = -0.02
+        strategy["close"]["retracement_base"] = 0.0
+
+    btc_prices = np.full(count, 50_000.0)
+    exact_fills, _, _ = run_backtest(
+        hlcvs, market_settings, config, "bybit", btc_prices, timestamps
+    )
+    assert len(exact_fills) == 2
+    assert exact_fills[-1][13] == f"close_auto_reduce_wel_{side}"
+    assert exact_fills[-1][14] == "taker"
+    assert same_tick_out[size_key].item() == pytest.approx(
+        abs(float(exact_fills[-1][11])), abs=1.0e-4
+    )
+    assert same_tick_out["balance"].item() == pytest.approx(
+        float(exact_fills[-1][7]), abs=1.0e-3
+    )
+
+
+@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_mps_tm_multicoin_early_market_reducer_charges_taker_fee_fraction(side):
     common = {
         "side": side,
-        "maker_fee": 0.0,
+        "maker_fee_fraction": 0.0,
         "price_step": 0.1,
         "close_threshold_base": 0.02,
         "next_high": 102.5,
         "next_low": 97.5,
         "market_orders_allowed": True,
-        "market_order_near_touch_threshold": 0.005,
+        "market_order_near_touch_fraction": 0.005,
     }
     free_runner, candidate, _ = _tm_multicoin_off_tick_reducer_case(
-        taker_fee=0.0, **common
+        taker_fee_fraction=0.0, **common
     )
     charged_runner, _, _ = _tm_multicoin_off_tick_reducer_case(
-        taker_fee=0.002, **common
+        taker_fee_fraction=0.002, **common
     )
 
     free = free_runner.run(np.asarray([candidate], dtype=np.float64))
@@ -16905,7 +9188,7 @@ def test_mps_tm_multicoin_early_market_reducer_charges_taker_fee(side):
     assert charged[size_key].item() == pytest.approx(free[size_key].item(), abs=2.0e-4)
     # Only the near-touch WEL reducer is promoted; the farther recursive
     # groups stay passive.  The reducer sorts before the first group, so a
-    # lower balance here specifically proves that early path used taker_fee.
+    # lower balance here specifically proves that early path used taker_fee_fraction.
     assert charged["balance"].item() < free["balance"].item() - 0.01
 
 
@@ -16914,8 +9197,8 @@ def test_mps_tm_multicoin_early_market_reducer_charges_taker_fee(side):
 def test_mps_tm_multicoin_reducer_consumes_one_recursive_close_slot(side):
     runner, candidate, _ = _tm_multicoin_off_tick_reducer_case(
         side,
-        maker_fee=0.0,
-        close_qty_pct=0.0001,
+        maker_fee_fraction=0.0,
+        close_qty_fraction=0.0001,
         close_threshold_we=1.0e-6,
     )
     output = runner.run(np.asarray([candidate], dtype=np.float64))
@@ -16930,14 +9213,15 @@ def test_mps_tm_multicoin_reducer_consumes_one_recursive_close_slot(side):
 @pytest.mark.parametrize("side", ["long", "short"])
 def test_mps_tm_multicoin_global_position_exposure_repair(side):
     runner, baseline = _multicoin_exposure_fixture(
-        "trailing_martingale", side, count=10
+        "trailing_martingale", side, count=10,
+        core_metrics=['gross_turnover_ratio_per_day'],
     )
     repaired = list(baseline)
     repaired[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("wel_enforcer_enabled")] = (
         1.0
     )
     repaired[
-        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("wel_enforcer_threshold")
+        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("wel_enforcer_threshold_ratio")
     ] = 0.5
     output = runner.run(np.asarray([baseline, repaired], dtype=np.float64))
     synchronize()
@@ -16945,19 +9229,19 @@ def test_mps_tm_multicoin_global_position_exposure_repair(side):
     size_key = "psize" if side == "long" else "short_psize"
     sizes = output[size_key].cpu().numpy()
     assert 0.0 < sizes[1] < sizes[0]
-    assert output["day_volume"][1].sum().item() > output["day_volume"][0].sum().item()
+    assert _core_observation(output, "turnover_sum")[1].item() > _core_observation(output, "turnover_sum")[0].item()
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("side", ["long", "short"])
 @pytest.mark.parametrize("repair_kind", ["position", "total"])
-def test_mps_tm_multicoin_market_exposure_repair_uses_slippage_and_taker_fee(
+def test_mps_tm_multicoin_market_exposure_repair_uses_slippage_and_taker_fee_fraction(
     side, repair_kind
 ):
     market_no_fee = [
         ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0, 0.0) for _ in range(2)
     ]
-    market_with_taker_fee = [
+    market_with_taker_fee_fraction = [
         ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0, 0.002) for _ in range(2)
     ]
     passive_runner, row = _multicoin_exposure_fixture(
@@ -16972,25 +9256,25 @@ def test_mps_tm_multicoin_market_exposure_repair_uses_slippage_and_taker_fee(
         count=10,
         markets=market_no_fee,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.002,
-        market_order_slippage_pct=0.01,
+        market_order_near_touch_fraction=0.002,
+        market_order_slippage_fraction=0.01,
     )
     fee_runner, _ = _multicoin_exposure_fixture(
         "trailing_martingale",
         side,
         count=10,
-        markets=market_with_taker_fee,
+        markets=market_with_taker_fee_fraction,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.002,
-        market_order_slippage_pct=0.01,
+        market_order_near_touch_fraction=0.002,
+        market_order_slippage_fraction=0.01,
     )
     values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, row))
     values.update(
         {
             "entry_cooldown_minutes": 100.0,
             "twel_entry_gate_enabled": 0.0,
-            "wel_enforcer_threshold": 0.5,
-            "twel_enforcer_threshold": 0.5,
+            "wel_enforcer_threshold_ratio": 0.5,
+            "twel_enforcer_threshold_ratio": 0.5,
             "wel_enforcer_enabled": float(repair_kind == "position"),
             "twel_enforcer_enabled": float(repair_kind == "total"),
             "twel_enforcer_reduce_portfolio": float(repair_kind == "total"),
@@ -17008,7 +9292,6 @@ def test_mps_tm_multicoin_market_exposure_repair_uses_slippage_and_taker_fee(
 
     # The promoted protective reducer crosses immediately at an adverse
     # directional price; adding a nonzero taker fee then lowers balance again.
-    assert promoted["loss_sum"].item() > passive["loss_sum"].item() + 1.0
     assert promoted["balance"].item() < passive["balance"].item() - 1.0
     assert charged["balance"].item() < promoted["balance"].item()
 
@@ -17024,16 +9307,16 @@ def test_mps_tm_multicoin_trailing_market_exposure_repair_stays_partial(side):
         side,
         count=10,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.002,
+        market_order_near_touch_fraction=0.002,
     )
     values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, row))
     values.update(
         {
             "entry_cooldown_minutes": 100.0,
-            "close_threshold_base_pct": 10.0,
-            "close_retracement_base_pct": 0.01,
+            "close_threshold_base": 10.0,
+            "close_retracement_base": 0.01,
             "wel_enforcer_enabled": 1.0,
-            "wel_enforcer_threshold": 0.5,
+            "wel_enforcer_threshold_ratio": 0.5,
         }
     )
     candidate = np.asarray(
@@ -17086,44 +9369,51 @@ def test_mps_fused_dual_multicoin_exposure_repair(
         strategy_kind,
         "long",
         return_context=True,
+        market_order_slippage_fraction=0.01,
         **fixture_kwargs,
     )
     if strategy_kind == "ema_anchor":
         runner = MpsEmaAnchorMulticoinFusedRunner(
             run,
-            data,
+            data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
             pnl_lookback_bars=1440,
             market_orders_allowed=market_orders_allowed,
-            market_order_near_touch_threshold=0.002,
-            market_order_slippage_pct=0.01,
+            market_order_near_touch_fraction=0.002,
+            market_order_slippage_fraction=0.01,
+            side_activation={"long": True, "short": True},
+            filter_by_min_effective_cost={"long": False, "short": False},
+            forager_score_hysteresis={"long": 0.0, "short": 0.0},
         )
         param_keys = EMA_ANCHOR_MULTICOIN_PARAM_KEYS
     else:
         runner = MpsTrailingMartingaleMulticoinFusedRunner(
             run,
-            data,
+            data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
             pnl_lookback_bars=1440,
             market_orders_allowed=market_orders_allowed,
-            market_order_near_touch_threshold=0.002,
-            market_order_slippage_pct=0.01,
+            market_order_near_touch_fraction=0.002,
+            market_order_slippage_fraction=0.01,
+            side_activation={"long": True, "short": True},
+            filter_by_min_effective_cost={"long": False, "short": False},
+            forager_score_hysteresis={"long": 0.0, "short": 0.0},
         )
         param_keys = TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
 
     baseline = list(baseline)
     baseline[param_keys.index("entry_cooldown_minutes")] = 100.0
     if strategy_kind == "ema_anchor":
-        baseline[param_keys.index("offset")] = 0.01
+        baseline[param_keys.index("offset_base")] = 0.01
     else:
-        baseline[param_keys.index("entry_initial_ema_dist")] = 0.01
+        baseline[param_keys.index("entry_initial_ema_distance_fraction")] = 0.01
     repaired = list(baseline)
     if repair_kind == "total":
         repaired[param_keys.index("twel_entry_gate_enabled")] = 0.0
-        repaired[param_keys.index("twel_enforcer_threshold")] = 0.5
+        repaired[param_keys.index("twel_enforcer_threshold_ratio")] = 0.5
         repaired[param_keys.index("twel_enforcer_enabled")] = 1.0
         repaired[param_keys.index("twel_enforcer_reduce_portfolio")] = 1.0
     else:
         repaired[param_keys.index("wel_enforcer_enabled")] = 1.0
-        repaired[param_keys.index("wel_enforcer_threshold")] = 0.5
+        repaired[param_keys.index("wel_enforcer_threshold_ratio")] = 0.5
 
     output = runner.run(
         np.asarray([baseline + baseline, repaired + repaired], dtype=np.float64)
@@ -17145,23 +9435,30 @@ def test_mps_tm_fused_one_way_multicoin_market_exposure_repair(repair_kind):
         "trailing_martingale",
         "long",
         count=10,
+        # Identical symbol quotes give identical one-way tie decisions. Different
+        # symbols can otherwise legitimately choose opposite position sides.
+        closes=(100.0, 100.0),
         return_context=True,
+        market_order_slippage_fraction=0.01,
     )
     runner = MpsTrailingMartingaleMulticoinFusedRunner(
         run,
-        data,
+        data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None,
         pnl_lookback_bars=1440,
         hedge_mode=False,
         market_orders_allowed=True,
-        market_order_near_touch_threshold=0.002,
-        market_order_slippage_pct=0.01,
+        market_order_near_touch_fraction=0.002,
+        market_order_slippage_fraction=0.01,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     )
     baseline = list(baseline)
     baseline[
         TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_cooldown_minutes")
     ] = 100.0
     baseline[
-        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_initial_ema_dist")
+        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_initial_ema_distance_fraction")
     ] = 0.01
     repaired = list(baseline)
     if repair_kind == "position":
@@ -17169,14 +9466,14 @@ def test_mps_tm_fused_one_way_multicoin_market_exposure_repair(repair_kind):
             TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("wel_enforcer_enabled")
         ] = 1.0
         repaired[
-            TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("wel_enforcer_threshold")
+            TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("wel_enforcer_threshold_ratio")
         ] = 0.5
     else:
         repaired[
             TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("twel_entry_gate_enabled")
         ] = 0.0
         repaired[
-            TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("twel_enforcer_threshold")
+            TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("twel_enforcer_threshold_ratio")
         ] = 0.5
         repaired[
             TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("twel_enforcer_enabled")
@@ -17218,7 +9515,7 @@ def test_mps_tm_multicoin_total_exposure_repair_policy(side):
         TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("twel_entry_gate_enabled")
     ] = 0.0
     overweight[
-        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("twel_enforcer_threshold")
+        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("twel_enforcer_threshold_ratio")
     ] = 0.5
     overweight[
         TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("twel_enforcer_enabled")
@@ -17237,266 +9534,14 @@ def test_mps_tm_multicoin_total_exposure_repair_policy(side):
     assert (total_twe < 0.5).all()
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("market_orders_allowed", [False, True])
-def test_mps_tm_multicoin_loss_gate_blocks_lossy_total_exposure_repair(
-    side, market_orders_allowed
-):
-    overrides = np.full(
-        (2, TRAILING_MARTINGALE_COIN_OVERRIDE_COLS), np.nan, dtype=np.float32
-    )
-    overrides[0, 24] = 0.1
-    runner_kwargs = {
-        "strategy_kind": "trailing_martingale",
-        "side": side,
-        "coin_overrides": overrides,
-        "count": 10,
-        "closes": (100.0, 100.0),
-        "market_orders_allowed": market_orders_allowed,
-        "market_order_near_touch_threshold": 1.1,
-        "market_order_slippage_pct": 0.01,
-    }
-    ungated_runner, candidate = _multicoin_exposure_fixture(
-        max_realized_loss_pct=1.0, **runner_kwargs
-    )
-    gated_runner, _ = _multicoin_exposure_fixture(
-        max_realized_loss_pct=0.1, **runner_kwargs
-    )
-    values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, candidate))
-    values.update(
-        {
-            "entry_cooldown_minutes": 100.0,
-            "twel_entry_gate_enabled": 0.0,
-            "twel_enforcer_threshold": 0.5,
-            "twel_enforcer_enabled": 1.0,
-            "twel_enforcer_reduce_portfolio": 1.0,
-        }
-    )
-    candidate = [values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]
-
-    ungated = ungated_runner.run(np.asarray([candidate], dtype=np.float64))
-    gated = gated_runner.run(np.asarray([candidate], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    assert ungated[size_key].item() < gated[size_key].item()
-    assert gated["open_positions"].item() == pytest.approx(2.0)
-    assert gated["balance"].item() >= ungated["balance"].item()
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("market_orders_allowed", [False, True])
-def test_mps_tm_multicoin_loss_gate_blocks_fee_only_ordinary_close(
-    side, market_orders_allowed
-):
-    markets = [
-        ProxyMarket(
-            0.001,
-            0.01,
-            0.001,
-            0.0,
-            1.0,
-            0.0 if market_orders_allowed else 0.001,
-            0.001,
-        )
-        for _ in range(2)
-    ]
-    runner_kwargs = {
-        "strategy_kind": "trailing_martingale",
-        "side": side,
-        "count": 10,
-        "closes": (100.0, 100.0),
-        "markets": markets,
-        "market_orders_allowed": market_orders_allowed,
-        "market_order_near_touch_threshold": 1.1,
-        "market_order_slippage_pct": 0.001,
-    }
-    ungated_runner, candidate = _multicoin_exposure_fixture(
-        max_realized_loss_pct=1.0, **runner_kwargs
-    )
-    gated_runner, _ = _multicoin_exposure_fixture(
-        max_realized_loss_pct=0.1, **runner_kwargs
-    )
-    values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, candidate))
-    values.update(
-        {
-            "close_qty_pct": 1.0,
-            "close_threshold_base_pct": 0.0,
-            "close_threshold_we_weight": 0.0,
-            "entry_cooldown_minutes": 100.0,
-        }
-    )
-    candidate = [values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]
-
-    ungated = ungated_runner.run(np.asarray([candidate], dtype=np.float64))
-    gated = gated_runner.run(np.asarray([candidate], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    assert ungated[size_key].item() == pytest.approx(0.0)
-    assert gated[size_key].item() > 0.0
-    assert gated["balance"].item() >= ungated["balance"].item()
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_multicoin_loss_gate_preserves_profitable_close_after_repair(side):
-    overrides = np.full(
-        (2, TRAILING_MARTINGALE_COIN_OVERRIDE_COLS), np.nan, dtype=np.float32
-    )
-    overrides[0, 24] = 0.1
-    count = 10
-    blocked_highs = np.full((count, 2), 100.5)
-    blocked_lows = np.full((count, 2), 99.5)
-    recovery_highs = blocked_highs.copy()
-    recovery_lows = blocked_lows.copy()
-    if side == "long":
-        recovery_highs[7:, :] = 102.0
-    else:
-        recovery_lows[7:, :] = 98.0
-    common = {
-        "strategy_kind": "trailing_martingale",
-        "side": side,
-        "coin_overrides": overrides,
-        "count": count,
-        "closes": (100.0, 100.0),
-        "max_realized_loss_pct": 0.1,
-    }
-    blocked_runner, candidate = _multicoin_exposure_fixture(
-        highs=blocked_highs, lows=blocked_lows, **common
-    )
-    recovery_runner, _ = _multicoin_exposure_fixture(
-        highs=recovery_highs, lows=recovery_lows, **common
-    )
-    values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, candidate))
-    values.update(
-        {
-            "close_qty_pct": 1.0,
-            "close_threshold_base_pct": 0.01,
-            "close_threshold_we_weight": 0.0,
-            "entry_cooldown_minutes": 100.0,
-            "twel_entry_gate_enabled": 0.0,
-            "twel_enforcer_threshold": 0.5,
-            "twel_enforcer_enabled": 1.0,
-            "twel_enforcer_reduce_portfolio": 1.0,
-        }
-    )
-    candidate = [values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]
-
-    blocked = blocked_runner.run(np.asarray([candidate], dtype=np.float64))
-    recovered = recovery_runner.run(np.asarray([candidate], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    assert blocked[size_key].item() > 0.0
-    assert recovered[size_key].item() == pytest.approx(0.0)
-    assert recovered["balance"].item() > blocked["balance"].item()
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_multicoin_loss_gate_scans_past_blocked_recursive_rung(side):
-    count = 10
-    highs = np.full((count, 2), 100.5)
-    lows = np.full((count, 2), 99.5)
-    if side == "long":
-        highs[5:, 0] = 102.0
-    else:
-        lows[5:, 0] = 98.0
-    overrides = np.full(
-        (2, TRAILING_MARTINGALE_COIN_OVERRIDE_COLS), np.nan, dtype=np.float32
-    )
-    overrides[1, 24] = 0.0
-    runner, candidate = _multicoin_exposure_fixture(
-        "trailing_martingale",
-        side,
-        coin_overrides=overrides,
-        count=count,
-        closes=(100.0, 100.0),
-        highs=highs,
-        lows=lows,
-        max_realized_loss_pct=0.1,
-    )
-    values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, candidate))
-    values.update(
-        {
-            "close_qty_pct": 0.25,
-            "close_threshold_base_pct": 0.015,
-            "close_threshold_we_weight": -0.025,
-            "entry_cooldown_minutes": 100.0,
-            "gate_initial": 1.0,
-            "n_positions": 1.0,
-        }
-    )
-    candidate = [values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]
-
-    output = runner.run(np.asarray([candidate], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    # The first immutable recursive rungs are below break-even, but later
-    # rungs become profitable as their simulated exposure falls. Exact Rust
-    # filters the early rungs independently and retains those later closes.
-    assert output[size_key].item() < 5.0
-    assert output["balance"].item() > 1_000.0
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_tm_multicoin_loss_gate_does_not_reallocate_blocked_twel(side):
-    count = 10
-    closes = np.full((count, 2), 100.0)
-    if side == "long":
-        closes[5:, 1] = 102.0
-    else:
-        closes[5:, 1] = 98.0
-    highs = closes * 1.01
-    lows = closes * 0.99
-    markets = [ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.001) for _ in range(2)]
-    overrides = np.full(
-        (2, TRAILING_MARTINGALE_COIN_OVERRIDE_COLS), np.nan, dtype=np.float32
-    )
-    overrides[0, 24] = 0.6
-    overrides[1, 24] = 0.4
-    runner, candidate = _multicoin_exposure_fixture(
-        "trailing_martingale",
-        side,
-        coin_overrides=overrides,
-        count=count,
-        closes=closes,
-        highs=highs,
-        lows=lows,
-        markets=markets,
-        max_realized_loss_pct=0.1,
-    )
-    values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, candidate))
-    values.update(
-        {
-            "entry_cooldown_minutes": 100.0,
-            "twel_entry_gate_enabled": 0.0,
-            "twel_enforcer_threshold": 0.5,
-            "twel_enforcer_reduce_portfolio": 1.0,
-        }
-    )
-    baseline = [values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]
-    repaired_values = dict(values, twel_enforcer_enabled=1.0)
-    repaired = [
-        repaired_values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
-    ]
-
-    output = runner.run(np.asarray([baseline, repaired], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    # Coin zero wins TWEL's equal-adverse tie and alone reaches the target, but
-    # its fee-only reducer is loss-gated. Exact Rust does not then reallocate
-    # that action to profitable coin one.
-    assert output["open_positions"].cpu().tolist() == pytest.approx([2.0, 2.0])
-    assert output[size_key][1].item() == pytest.approx(
-        output[size_key][0].item(), abs=2.0e-4
-    )
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -17521,10 +9566,10 @@ def test_mps_ema_multicoin_total_exposure_repair_policy(side):
         lows=lows,
     )
     overweight = list(baseline)
-    overweight[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset")] = 0.01
+    overweight[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("offset_base")] = 0.01
     overweight[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("entry_cooldown_minutes")] = 100.0
     overweight[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("twel_entry_gate_enabled")] = 0.0
-    overweight[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("twel_enforcer_threshold")] = 0.5
+    overweight[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("twel_enforcer_threshold_ratio")] = 0.5
     overweight[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("twel_enforcer_enabled")] = 1.0
     portfolio = list(overweight)
     portfolio[
@@ -17540,97 +9585,8 @@ def test_mps_ema_multicoin_total_exposure_repair_policy(side):
     assert (total_twe < 0.5).all()
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_ema_multicoin_loss_gate_blocks_lossy_total_exposure_repair(side):
-    overrides = np.full((2, EMA_ANCHOR_COIN_OVERRIDE_COLS), np.nan, dtype=np.float32)
-    overrides[0, 11] = 0.1
-    count = 70
-    closes = np.full((count, 2), 100.0)
-    highs = np.full((count, 2), 100.5)
-    lows = np.full((count, 2), 99.5)
-    if side == "long":
-        lows[62, :] = 98.0
-        closes[63:, :] = 98.0
-        highs[63:, :] = 98.0
-        lows[63:, :] = 97.9
-    else:
-        highs[62, :] = 102.0
-        closes[63:, :] = 102.0
-        highs[63:, :] = 102.1
-        lows[63:, :] = 102.0
-
-    runner_kwargs = {
-        "strategy_kind": "ema_anchor",
-        "side": side,
-        "coin_overrides": overrides,
-        "count": count,
-        "closes": closes,
-        "highs": highs,
-        "lows": lows,
-        "market_orders_allowed": True,
-        "market_order_near_touch_threshold": 0.001,
-        "market_order_slippage_pct": 0.01,
-    }
-    ungated_runner, candidate = _multicoin_exposure_fixture(
-        max_realized_loss_pct=1.0, **runner_kwargs
-    )
-    gated_runner, _ = _multicoin_exposure_fixture(
-        max_realized_loss_pct=0.001, **runner_kwargs
-    )
-    values = dict(zip(EMA_ANCHOR_MULTICOIN_PARAM_KEYS, candidate))
-    values.update(
-        {
-            "offset": 0.01,
-            "entry_cooldown_minutes": 100.0,
-            "twel_entry_gate_enabled": 0.0,
-            "twel_enforcer_threshold": 0.5,
-            "twel_enforcer_enabled": 1.0,
-            "twel_enforcer_reduce_portfolio": 1.0,
-        }
-    )
-    candidate = [values[key] for key in EMA_ANCHOR_MULTICOIN_PARAM_KEYS]
-
-    ungated = ungated_runner.run(np.asarray([candidate], dtype=np.float64))
-    gated = gated_runner.run(np.asarray([candidate], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    assert ungated[size_key].item() < gated[size_key].item()
-    # Both paths keep the same symbol open, but the shared loss allowance
-    # blocks part of the lossy repair and therefore retains more quantity.
-    assert ungated["open_positions"].item() == pytest.approx(1.0)
-    assert gated["open_positions"].item() == pytest.approx(1.0)
-    assert gated["balance"].item() >= ungated["balance"].item()
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_ema_multicoin_loss_gate_blocks_fee_only_ordinary_close(side):
-    markets = [ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.001) for _ in range(2)]
-    runner_kwargs = {
-        "strategy_kind": "ema_anchor",
-        "side": side,
-        "count": 70,
-        "closes": (100.0, 100.0),
-        "markets": markets,
-    }
-    ungated_runner, candidate = _multicoin_exposure_fixture(
-        max_realized_loss_pct=1.0, **runner_kwargs
-    )
-    gated_runner, _ = _multicoin_exposure_fixture(
-        max_realized_loss_pct=0.0, **runner_kwargs
-    )
-    candidate[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("entry_cooldown_minutes")] = 100.0
-
-    ungated = ungated_runner.run(np.asarray([candidate], dtype=np.float64))
-    gated = gated_runner.run(np.asarray([candidate], dtype=np.float64))
-    synchronize()
-
-    size_key = "psize" if side == "long" else "short_psize"
-    assert ungated[size_key].item() == pytest.approx(0.0)
-    assert gated[size_key].item() > 0.0
-    assert gated["balance"].item() >= ungated["balance"].item()
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -17671,7 +9627,7 @@ def test_mps_tm_multicoin_rejects_held_tails_before_twel_repair(side):
         {
             "entry_cooldown_minutes": 100.0,
             "twel_entry_gate_enabled": 0.0,
-            "twel_enforcer_threshold": 0.75,
+            "twel_enforcer_threshold_ratio": 0.75,
             "twel_enforcer_enabled": 1.0,
             "twel_enforcer_reduce_portfolio": 1.0,
         }
@@ -17683,7 +9639,10 @@ def test_mps_tm_multicoin_rejects_held_tails_before_twel_repair(side):
     ] = 0.0
     with pytest.raises(ValueError, match="held-position valuation"):
         MpsTrailingMartingaleMulticoinRunner(
-            runs[1], data, pnl_lookback_bars=1440, side=side
+            runs[1], data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None, pnl_lookback_bars=1440, side=side,
+            side_activation={"long": True, "short": True},
+            filter_by_min_effective_cost={"long": False, "short": False},
+            forager_score_hysteresis={"long": 0.0, "short": 0.0},
         ).run(np.asarray([baseline, repaired], dtype=np.float64))
 
 
@@ -17724,10 +9683,10 @@ def test_mps_ema_multicoin_rejects_held_tails_before_twel_repair(side):
     values = dict(zip(EMA_ANCHOR_MULTICOIN_PARAM_KEYS, row))
     values.update(
         {
-            "offset": 0.2,
+            "offset_base": 0.2,
             "entry_cooldown_minutes": 100.0,
             "twel_entry_gate_enabled": 0.0,
-            "twel_enforcer_threshold": 0.75,
+            "twel_enforcer_threshold_ratio": 0.75,
             "twel_enforcer_enabled": 1.0,
             "twel_enforcer_reduce_portfolio": 1.0,
         }
@@ -17737,7 +9696,10 @@ def test_mps_ema_multicoin_rejects_held_tails_before_twel_repair(side):
     baseline[EMA_ANCHOR_MULTICOIN_PARAM_KEYS.index("twel_enforcer_enabled")] = 0.0
     with pytest.raises(ValueError, match="held-position valuation"):
         MpsEmaAnchorMulticoinRunner(
-            runs[1], data, pnl_lookback_bars=1440, side=side
+            runs[1], data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None, pnl_lookback_bars=1440, side=side,
+            side_activation={"long": True, "short": True},
+            filter_by_min_effective_cost={"long": False, "short": False},
+            forager_score_hysteresis={"long": 0.0, "short": 0.0},
         ).run(np.asarray([baseline, repaired], dtype=np.float64))
 
 
@@ -17768,18 +9730,18 @@ def test_mps_tm_multicoin_twel_repair_preserves_trailing_closes(side):
         highs=highs,
         lows=lows,
     )
-    row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_qty_pct")] = 0.2
-    row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_threshold_base_pct")] = (
+    row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_qty_fraction")] = 0.2
+    row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_threshold_base")] = (
         0.0
     )
     row[
-        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_retracement_base_pct")
+        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_retracement_base")
     ] = 0.001
     row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_cooldown_minutes")] = (
         100.0
     )
     row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("twel_entry_gate_enabled")] = 0.0
-    row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("twel_enforcer_threshold")] = 0.8
+    row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("twel_enforcer_threshold_ratio")] = 0.8
     row[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("twel_enforcer_enabled")] = 1.0
     row[
         TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("twel_enforcer_reduce_portfolio")
@@ -17799,34 +9761,34 @@ def test_mps_tm_multicoin_twel_repair_preserves_trailing_closes(side):
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("side", ["long", "short"])
 def test_mps_tm_multicoin_reducer_retains_reachable_post_repair_grid(side):
-    runner, row = _multicoin_exposure_fixture("trailing_martingale", side, count=6)
+    runner, row = _multicoin_exposure_fixture("trailing_martingale", side, count=6, core_metrics=['gross_turnover_ratio_per_day'])
     enabled = list(row)
     enabled[TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("wel_enforcer_enabled")] = (
         1.0
     )
     enabled[
-        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("wel_enforcer_threshold")
+        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("wel_enforcer_threshold_ratio")
     ] = 0.5
     enabled[
         TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_cooldown_minutes")
     ] = 100.0
     reducer_only = list(enabled)
     reducer_only[
-        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_retracement_base_pct")
+        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_retracement_base")
     ] = 0.001
     repaired_grid = list(enabled)
     repaired_grid[
-        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_threshold_base_pct")
+        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_threshold_base")
     ] = 0.0
     repaired_grid[
-        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_threshold_we_weight")
+        TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("close_threshold_exposure_ratio_slope")
     ] = 0.0
     output = runner.run(np.asarray([reducer_only, repaired_grid], dtype=np.float64))
     synchronize()
 
     size_key = "psize" if side == "long" else "short_psize"
     sizes = output[size_key].cpu().numpy()
-    volumes = output["day_volume"].sum(dim=1).cpu().numpy()
+    volumes = _core_observation(output, "turnover_sum").cpu().numpy()
     assert sizes[0] > 0.0
     assert sizes[1] == pytest.approx(0.0)
     assert volumes[1] > volumes[0]
@@ -17861,18 +9823,18 @@ def test_mps_tm_multicoin_grid_can_fill_without_off_tick_reducer(side):
         count - 1,
     )
     data = build_mps_multicoin_data(hlcvs, timestamps, [run, run], [market, market])
-    _, row = _multicoin_exposure_fixture("trailing_martingale", side, count=count)
+    _, row = _multicoin_exposure_fixture("trailing_martingale", side, count=count, core_metrics=['gross_turnover_ratio_per_day'])
     values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, row))
     values.update(
         {
-            "entry_initial_ema_dist": 0.01,
+            "entry_initial_ema_distance_fraction": 0.01,
             "entry_cooldown_minutes": 100.0,
             "gate_initial": 1.0,
             "n_positions": 1.0,
-            "close_threshold_base_pct": 0.0,
-            "close_threshold_we_weight": 0.0,
+            "close_threshold_base": 0.0,
+            "close_threshold_exposure_ratio_slope": 0.0,
             "wel_enforcer_enabled": 1.0,
-            "wel_enforcer_threshold": 0.5,
+            "wel_enforcer_threshold_ratio": 0.5,
         }
     )
     candidate = [values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]
@@ -17881,13 +9843,17 @@ def test_mps_tm_multicoin_grid_can_fill_without_off_tick_reducer(side):
     )
     overrides[1, 24] = 0.0
     output = MpsTrailingMartingaleMulticoinRunner(
-        run, data, pnl_lookback_bars=1440, side=side, coin_overrides=overrides
+        run, data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None, pnl_lookback_bars=1440, side=side, coin_overrides=overrides,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
+        core_metric_mask=_metric_mask(['gross_turnover_ratio_per_day']),
     ).run(np.asarray([candidate], dtype=np.float64))
     synchronize()
 
     size_key = "psize" if side == "long" else "short_psize"
     assert output[size_key].item() == pytest.approx(5.0, abs=0.1)
-    assert 1.0 < output["day_volume"].sum().item() < 2.0
+    assert 1.0 < _core_observation(output, "turnover_sum").sum().item() < 2.0
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -17925,9 +9891,9 @@ def test_mps_tm_multicoin_small_excess_reducer_crosses_strict_target(side):
         {
             "entry_cooldown_minutes": 100.0,
             "n_positions": 1.0,
-            "close_retracement_base_pct": 0.001,
+            "close_retracement_base": 0.001,
             "wel_enforcer_enabled": 1.0,
-            "wel_enforcer_threshold": target,
+            "wel_enforcer_threshold_ratio": target,
         }
     )
     candidate = [values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]
@@ -17936,7 +9902,10 @@ def test_mps_tm_multicoin_small_excess_reducer_crosses_strict_target(side):
     )
     overrides[1, 24] = 0.0
     output = MpsTrailingMartingaleMulticoinRunner(
-        run, data, pnl_lookback_bars=1440, side=side, coin_overrides=overrides
+        run, data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None, pnl_lookback_bars=1440, side=side, coin_overrides=overrides,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     ).run(np.asarray([candidate], dtype=np.float64))
     synchronize()
 
@@ -17979,10 +9948,10 @@ def test_mps_tm_multicoin_short_post_repair_grid_uses_negative_target_tick():
         {
             "entry_cooldown_minutes": 100.0,
             "n_positions": 1.0,
-            "close_threshold_base_pct": -0.01,
-            "close_threshold_we_weight": 0.0,
+            "close_threshold_base": -0.01,
+            "close_threshold_exposure_ratio_slope": 0.0,
             "wel_enforcer_enabled": 1.0,
-            "wel_enforcer_threshold": 0.5,
+            "wel_enforcer_threshold_ratio": 0.5,
         }
     )
     candidate = [values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]
@@ -17991,7 +9960,10 @@ def test_mps_tm_multicoin_short_post_repair_grid_uses_negative_target_tick():
     )
     overrides[1, 24] = 0.0
     output = MpsTrailingMartingaleMulticoinRunner(
-        run, data, pnl_lookback_bars=1440, side="short", coin_overrides=overrides
+        run, data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None, pnl_lookback_bars=1440, side="short", coin_overrides=overrides,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     ).run(np.asarray([candidate], dtype=np.float64))
     synchronize()
 
@@ -18013,15 +9985,16 @@ def test_mps_tm_multicoin_post_repair_grid_volume_uses_per_fill_balance(side):
         count=6,
         markets=markets,
         closes=(100.0, 100.0),
+        core_metrics=['gross_turnover_ratio_per_day'],
     )
     values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, row))
     values.update(
         {
             "entry_cooldown_minutes": 100.0,
-            "close_threshold_base_pct": 0.009,
-            "close_threshold_we_weight": 0.0,
+            "close_threshold_base": 0.009,
+            "close_threshold_exposure_ratio_slope": 0.0,
             "wel_enforcer_enabled": 1.0,
-            "wel_enforcer_threshold": 0.5,
+            "wel_enforcer_threshold_ratio": 0.5,
         }
     )
     candidate = [values[key] for key in TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS]
@@ -18036,15 +10009,14 @@ def test_mps_tm_multicoin_post_repair_grid_volume_uses_per_fill_balance(side):
     grid_pnl = grid_qty * abs(grid_price - 100.0)
     balance_0 = 1_000.0
     balance_1 = balance_0 + grid_pnl
-    balance_2 = balance_1 + grid_pnl
     # Total-entry headroom clips the second exact-0.5-WEL entry by one step.
     expected_volume = 0.5 + 0.4999
     expected_volume += first_reducer_qty * reducer_price / balance_0
-    expected_volume += grid_qty * grid_price / balance_1
+    expected_volume += grid_qty * grid_price / balance_0
     expected_volume += second_reducer_qty * reducer_price / balance_1
-    expected_volume += grid_qty * grid_price / balance_2
+    expected_volume += grid_qty * grid_price / balance_1
 
-    assert output["day_volume"].sum().item() == pytest.approx(
+    assert _core_observation(output, "turnover_sum").sum().item() == pytest.approx(
         expected_volume, rel=2.0e-5
     )
 
@@ -18053,14 +10025,15 @@ def test_mps_tm_multicoin_post_repair_grid_volume_uses_per_fill_balance(side):
 @pytest.mark.parametrize("side", ["long", "short"])
 def test_mps_tm_multicoin_same_tick_twel_and_grid_use_separate_denominators(side):
     runner, candidate, market = _tm_multicoin_off_tick_reducer_case(
-        side, maker_fee=0.001
+        side, maker_fee_fraction=0.001,
+        core_metrics=['gross_turnover_ratio_per_day'],
     )
     values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, candidate))
     values.update(
         {
             "wel_enforcer_enabled": 0.0,
             "twel_entry_gate_enabled": 0.0,
-            "twel_enforcer_threshold": 0.5,
+            "twel_enforcer_threshold_ratio": 0.5,
             "twel_enforcer_enabled": 1.0,
         }
     )
@@ -18073,24 +10046,24 @@ def test_mps_tm_multicoin_same_tick_twel_and_grid_use_separate_denominators(side
     grid_qty = 5.045 if side == "long" else 4.945
     reducer_qty = entry_qty - grid_qty
     close_price = 100.0 if side == "long" else 101.0
-    balance_after_entry = 1_000.0 - entry_qty * entry_price * market.maker_fee
-    expected_volume = entry_qty * entry_price / balance_after_entry
+    balance_after_entry = 1_000.0 - entry_qty * entry_price * market.maker_fee_fraction
+    expected_volume = entry_qty * entry_price / 1_000.0
     grid_pnl = grid_qty * (
         close_price - entry_price if side == "long" else entry_price - close_price
     )
     balance_after_grid = (
-        balance_after_entry + grid_pnl - grid_qty * close_price * market.maker_fee
+        balance_after_entry + grid_pnl - grid_qty * close_price * market.maker_fee_fraction
     )
-    expected_volume += grid_qty * close_price / balance_after_grid
+    expected_volume += grid_qty * close_price / balance_after_entry
     reducer_pnl = reducer_qty * (
         close_price - entry_price if side == "long" else entry_price - close_price
     )
     balance_after_close = (
-        balance_after_grid + reducer_pnl - reducer_qty * close_price * market.maker_fee
+        balance_after_grid + reducer_pnl - reducer_qty * close_price * market.maker_fee_fraction
     )
-    expected_volume += reducer_qty * close_price / balance_after_close
+    expected_volume += reducer_qty * close_price / balance_after_grid
     assert output["balance"].item() == pytest.approx(balance_after_close, abs=3.0e-4)
-    assert output["day_volume"].sum().item() == pytest.approx(
+    assert _core_observation(output, "turnover_sum").sum().item() == pytest.approx(
         expected_volume, rel=2.0e-5
     )
 
@@ -18130,17 +10103,17 @@ def test_mps_tm_multicoin_finalized_reducer_tie_keeps_nearer_wel(side):
     values = dict(zip(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, row))
     values.update(
         {
-            "entry_initial_qty_pct": 1.0,
-            "entry_threshold_base_pct": 10.0,
-            "entry_retracement_base_pct": 0.0,
+            "entry_initial_qty_fraction": 1.0,
+            "entry_threshold_base": 10.0,
+            "entry_retracement_base": 0.0,
             "entry_cooldown_minutes": 100.0,
-            "close_threshold_base_pct": 10.0,
-            "close_retracement_base_pct": 0.0,
+            "close_threshold_base": 10.0,
+            "close_retracement_base": 0.0,
             "n_positions": 1.0,
             "twel_entry_gate_enabled": 0.0,
-            "twel_enforcer_threshold": 0.05,
+            "twel_enforcer_threshold_ratio": 0.05,
             "wel_enforcer_enabled": 1.0,
-            "wel_enforcer_threshold": 0.1,
+            "wel_enforcer_threshold_ratio": 0.1,
             "twel_enforcer_enabled": 1.0,
         }
     )
@@ -18155,7 +10128,10 @@ def test_mps_tm_multicoin_finalized_reducer_tie_keeps_nearer_wel(side):
     )
     overrides[1, 24] = 0.0
     output = MpsTrailingMartingaleMulticoinRunner(
-        run, data, pnl_lookback_bars=1440, side=side, coin_overrides=overrides
+        run, data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None, pnl_lookback_bars=1440, side=side, coin_overrides=overrides,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     ).run(np.asarray([candidate, twel_only], dtype=np.float64))
     synchronize()
 
@@ -18181,7 +10157,8 @@ def test_mps_tm_multicoin_static_override_repairs_only_selected_symbol(
         side,
         count=10,
         market_orders_allowed=market_orders_allowed,
-        market_order_near_touch_threshold=0.002,
+        market_order_near_touch_fraction=0.002,
+        core_metrics=['gross_turnover_ratio_per_day'],
     )
     override_runner, overridden = _multicoin_exposure_fixture(
         "trailing_martingale",
@@ -18189,7 +10166,8 @@ def test_mps_tm_multicoin_static_override_repairs_only_selected_symbol(
         overrides,
         count=10,
         market_orders_allowed=market_orders_allowed,
-        market_order_near_touch_threshold=0.002,
+        market_order_near_touch_fraction=0.002,
+        core_metrics=['gross_turnover_ratio_per_day'],
     )
     baseline_output = baseline_runner.run(np.asarray([baseline], dtype=np.float64))
     override_output = override_runner.run(np.asarray([overridden], dtype=np.float64))
@@ -18198,358 +10176,14 @@ def test_mps_tm_multicoin_static_override_repairs_only_selected_symbol(
     size_key = "psize" if side == "long" else "short_psize"
     assert 0.0 < override_output[size_key].item() < baseline_output[size_key].item()
     assert (
-        override_output["day_volume"].sum().item()
-        > baseline_output["day_volume"].sum().item()
-    )
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_single_coin_min_effective_cost_filter_blocks_only_flat_entries(
-    strategy_kind, side
-):
-    count = 8
-    close = np.full(count, 100.0)
-    high = np.array([100.0, 100.0, 100.0, 102.0, 102.0, 103.0, 102.0, 100.0])
-    low = np.array([100.0, 100.0, 100.0, 98.0, 98.0, 97.0, 98.0, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 200.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    ema_row = [
-        0.1,
-        2.0,
-        3.0,
-        0.0,
-        0.01,
-        0.0,
-        0.0,
-        0.0,
-        2.0,
-        2.0,
-        0.0,
-        1.0,
-    ]
-    ema_row += _single_coin_exposure_fields() + _tm_twel_enforcer_fields()
-    row = _tm_single_row() if strategy_kind == "trailing_martingale" else ema_row
-    runner_cls = (
-        MpsTrailingMartingaleRunner
-        if strategy_kind == "trailing_martingale"
-        else MpsEmaAnchorRunner
-    )
-    common = {
-        "long_enabled": side == "long",
-        "short_enabled": side == "short",
-        "hedge_mode": True,
-    }
-
-    promoted = runner_cls(market, run, data, pnl_lookback_bars=1440, **common).run(
-        np.array([row + row], dtype=np.float64)
-    )
-    filtered_runner = runner_cls(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        filter_by_min_effective_cost=True,
-        **common,
-    )
-    filtered = filtered_runner.run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    assert filtered_runner.settings.cpu()[12].item() == 1.0
-    assert promoted["day_has_fill"].sum().item() > 0
-    assert filtered["day_has_fill"].sum().item() == 0
-    assert filtered["psize"].item() == 0.0
-    assert filtered["short_psize"].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_min_effective_cost_uses_downward_projected_cost_bound():
-    count = 5
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.array([100.0, 100.0, 100.0, 98.0, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0e-9, 0.01, 1.0e-9, 10.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    base_qty_pct = 0.199999999
-    row = [
-        base_qty_pct,
-        2.0,
-        3.0,
-        0.0,
-        0.01,
-        0.0,
-        0.0,
-        0.0,
-        2.0,
-        2.0,
-        0.0,
-        1.0,
-    ]
-    row += _single_coin_exposure_fields() + _tm_twel_enforcer_fields()
-    guaranteed_balance_lower = run.starting_balance * run.liquidation_threshold
-    rounded_projection = np.float32(guaranteed_balance_lower) * np.float32(base_qty_pct)
-
-    assert guaranteed_balance_lower * base_qty_pct < 10.0
-    assert rounded_projection >= np.float32(data["max_effective_min_cost"])
-
-    output = MpsEmaAnchorRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        filter_by_min_effective_cost=True,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    assert output["day_has_fill"].sum().item() == 0
-    assert output["psize"].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-def test_mps_short_market_entry_respects_eligible_min_effective_cost_filter(
-    strategy_kind,
-):
-    count = 5
-    close = np.full(count, 100.0)
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 4.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(close, close, close, timestamps, run, market)
-    if strategy_kind == "trailing_martingale":
-        row = _tm_single_row(initial_ema_dist=0.001)
-        row[6] = 0.2
-        runner_cls = MpsTrailingMartingaleRunner
-        expected_psize = 1.998
-    else:
-        row = [
-            0.1,
-            2.0,
-            3.0,
-            0.0,
-            0.0005,
-            0.0,
-            0.0,
-            0.0,
-            2.0,
-            2.0,
-            0.0,
-            1.0,
-        ]
-        row += _single_coin_exposure_fields() + _tm_twel_enforcer_fields()
-        runner_cls = MpsEmaAnchorRunner
-        expected_psize = 1.0
-
-    output = runner_cls(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=False,
-        short_enabled=True,
-        filter_by_min_effective_cost=True,
-        market_orders_allowed=True,
-        market_order_near_touch_threshold=0.002,
-    ).run(np.asarray([row + row], dtype=np.float64))
-    synchronize()
-
-    assert output["fill_count"].item() == 1.0
-    assert output["short_psize"].item() == pytest.approx(expected_psize)
-    assert output["short_pprice"].item() == pytest.approx(100.0)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("hedge_mode", [False, True])
-def test_mps_dual_single_coin_min_cost_rejection_blocks_other_side(
-    strategy_kind, hedge_mode
-):
-    count = 5
-    close = np.full(count, 100.0)
-    high = np.array([100.0, 100.0, 100.0, 102.0, 100.0])
-    low = np.array([100.0, 100.0, 100.0, 97.0, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 4.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    if strategy_kind == "trailing_martingale":
-        long_row = _tm_single_row(initial_ema_dist=0.02)
-        short_row = _tm_single_row(initial_ema_dist=0.01)
-        short_row[6] = 0.01
-        runner_cls = MpsTrailingMartingaleRunner
-    else:
-        long_row = [
-            0.1,
-            2.0,
-            3.0,
-            0.0,
-            0.02,
-            0.0,
-            0.0,
-            0.0,
-            2.0,
-            2.0,
-            0.0,
-            1.0,
-        ]
-        long_row += _single_coin_exposure_fields() + _tm_twel_enforcer_fields()
-        short_row = list(long_row)
-        short_row[0] = 0.01
-        short_row[4] = 0.01
-        runner_cls = MpsEmaAnchorRunner
-
-    output = runner_cls(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=True,
-        hedge_mode=hedge_mode,
-        filter_by_min_effective_cost=True,
-    ).run(np.array([long_row + short_row], dtype=np.float64))
-    synchronize()
-
-    assert output["day_has_fill"].sum().item() == 0
-    assert output["psize"].item() == 0.0
-    assert output["short_psize"].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_min_effective_cost_filter_keeps_managing_an_open_position(side):
-    count = 7
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    if side == "long":
-        low[3] = 98.0
-        high[4] = 102.0
-    else:
-        high[3] = 102.0
-        low[4] = 98.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    # Leave enough headroom above the liquidation-floor projection to open the
-    # position; this test targets management after opening, not equality.
-    market = ProxyMarket(0.001, 0.01, 0.001, 4.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = [
-        0.1,
-        2.0,
-        3.0,
-        0.0,
-        0.01,
-        0.0,
-        0.0,
-        0.0,
-        2.0,
-        2.0,
-        0.0,
-        1.0,
-    ]
-    row += _single_coin_exposure_fields() + _tm_twel_enforcer_fields()
-
-    output = MpsEmaAnchorRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=side == "long",
-        short_enabled=side == "short",
-        hedge_mode=True,
-        filter_by_min_effective_cost=True,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    assert output["day_has_fill"].sum().item() > 0
-    assert output["gap_hist"].sum().item() >= 1
-    assert output["psize"].item() == 0.0
-    assert output["short_psize"].item() == 0.0
-    gap_metrics = _fill_gap_metrics(
-        {
-            key: output[key].cpu()
-            for key in (
-                "gap_hist",
-                "gap_sum_squared_hours",
-                "first_fill_ts",
-                "last_fill_ts",
-                "first_eq_ts",
-                "last_eq_ts",
-            )
-        },
-        run,
-    )
-    assert all(torch.isfinite(value).all().item() for value in gap_metrics.values())
-    assert (
-        gap_metrics["fills_gap_p99_hours"].item()
-        >= gap_metrics["fills_gap_p95_hours"].item()
+        _core_observation(override_output, "turnover_sum").sum().item()
+        > _core_observation(baseline_output, "turnover_sum").sum().item()
     )
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("side", ["long", "short"])
-def test_mps_trailing_martingale_multicoin_sizes_raw_touch_close_before_price_finalization(
+def test_mps_trailing_martingale_multicoin_drops_subminimum_final_touch_close(
     side,
 ):
     count = 6
@@ -18597,7 +10231,6 @@ def test_mps_trailing_martingale_multicoin_sizes_raw_touch_close_before_price_fi
         [
             60.0,  # forager volume span
             60.0,  # forager volatility span
-            0.0,  # volume drop
             1.0,  # volume score weight
             0.0,  # EMA readiness score weight
             0.0,  # volatility score weight
@@ -18612,1119 +10245,42 @@ def test_mps_trailing_martingale_multicoin_sizes_raw_touch_close_before_price_fi
     row.extend(_HSL_DISABLED_VALUES.values())
     row.extend([2.0, 3.0])
     row.extend(_ADAPTIVE_DISABLED_VALUES.values())
+    row.extend([43200.0, 43200.0])
 
     output = MpsTrailingMartingaleMulticoinRunner(
-        runs[0], data, pnl_lookback_bars=1440, side=side
+        runs[0], data, loss_gate_enabled=False, loss_gate_max_drawdown_fraction=None, pnl_lookback_bars=1440, side=side,
+        side_activation={"long": True, "short": True},
+        filter_by_min_effective_cost={"long": False, "short": False},
+        forager_score_hysteresis={"long": 0.0, "short": 0.0},
     ).run(np.array([row], dtype=np.float64))
     synchronize()
 
-    # Exact Rust sizes against the raw 100.004 touch before finalizing the
-    # executable close to 100.00. The raw minimum is 0.100; recomputing it
-    # after finalization would yield 0.101 and leave the wrong remainder.
+    # Raw-touch sizing proposes 0.100, but its finalized limit price is 100.00:
+    # notional 10.0 is below 10.0004. Rust's final close normalization drops
+    # this leg; the position is not itself dust, so the full-position exception
+    # does not apply. Sizing at the raw touch does not bypass final admission.
     position_key = "psize" if side == "long" else "short_psize"
-    assert output[position_key].item() == pytest.approx(0.9, abs=1e-6)
+    assert 0.1 * 100.0 < markets[0].min_cost
+    assert output[position_key].item() == pytest.approx(1.0, abs=1e-6)
+    assert output["fill_count"].item() == 1
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize(
-    ("long_enabled", "short_enabled"),
-    [(True, False), (False, True), (True, True)],
-)
-def test_mps_trailing_martingale_shader_contract_and_directional_smoke(
-    long_enabled, short_enabled
-):
-    import passivbot_rust
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
 
-    source = passivbot_rust.mps_trailing_martingale_source_py()
-    assert "kernel void passivbot_trailing_martingale" in source
-    assert f"constant int SIDE_PARAMS = {len(TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS) + _TM_DECIMAL_WORDS}" in source
-    assert "s.allowed_wel" in source
-    assert "s.entry_cap" in source
-    assert "min_since_open" in source
-    assert "max_since_min" in source
-    assert "max_since_open" in source
-    assert "min_since_max" in source
-    assert "s.entry_retracement_base > 0.0f" in source
-    assert "s.close_retracement_base > 0.0f" in source
-    assert "entry_gen_balance" in source
-    assert "close_gen_balance" in source
-    assert "merge_reducer" not in source
-    assert "finalized_reducer_qty" in source
-    assert "finalized_reducer_qty_with_ordinary" in source
-    assert "reducer_candidate_preferred" in source
-    assert "strict distance to the executable" in source
-    assert "for (int rung = 0; rung < 500; ++rung)" in source
-    assert "ladder_side, ladder_balance" in source
-    assert "recursive_close_groups" in source
-    assert "recursive_strategy_close_would_expand" in source
-    assert "selected.market = should_use_ordinary_market_execution" in source
-    assert source.count("bool all_below_min") == 1
-    assert source.count("bool normalize_close_groups") == 3
-    assert source.count("int collapse_ordinary_rank") == 3
-    assert source.count("recursive_close_allocation(") == 7
-    assert source.count("select_recursive_close_reducer(") == 3
-    assert source.count("#if PASSIVBOT_TM_REDUCERS_DISABLED") == 2
-    assert source.count("ReducerCandidate candidates[3]") == 2
-    assert source.count("candidate_allocations[candidate_idx]") == 4
-    assert source.count("candidates[candidate_idx].finalized_qty") == 4
-    assert source.count("close_gen_psize - strategy_wel_qty") == 2
-    assert "strategy_wel_qty = reducer_qty" not in source
-    assert source.count("group.market ?") >= 5
-    assert source.count("float reducer_fee_rate = reducer_market") == 4
-    assert "realized_loss_proxy_allows_close" in source
-    assert "const float max_realized_loss_pct = settings[14]" in source
-    assert "const bool loss_gate_enabled = !PASSIVBOT_TM_LOSS_GATE_DISABLED" in source
-    assert "const float taker_fee = settings[15]" in source
-    assert "const float market_order_slippage_pct = fmax(settings[16], 0.0f)" in source
-    assert "const bool long_hsl_panic_market = settings[17] > 0.5f" in source
-    assert "const bool short_hsl_panic_market = settings[18] > 0.5f" in source
-    assert "market_execution ? taker_fee : maker_fee" in source
-    assert (
-        "const bool market_orders_allowed = !PASSIVBOT_TM_MARKET_ORDERS_DISABLED"
-        in source
-    )
-    assert "#ifndef PASSIVBOT_TM_TRAILING_ENTRY_ONLY" in source
-    assert "#ifndef PASSIVBOT_TM_RECURSIVE_ENTRY_ONLY" in source
-    assert "#ifndef PASSIVBOT_TM_TRAILING_CLOSE_ONLY" in source
-    assert "#ifndef PASSIVBOT_TM_REDUCERS_DISABLED" in source
-    assert (
-        "const float market_order_near_touch_threshold = fmax(settings[20], 0.0f)"
-        in source
-    )
-    assert "should_use_ordinary_market_execution(" in source
-    assert "ordinary_market_fill_price(" in source
-    assert "resize_market_close_qty(" in source
-    assert (
-        "float reducer_exec_price = reducer_market ? price_now : reducer_price"
-        in source
-    )
-    assert "s.secondary_close_market = s.close_market" in source
-    assert "s.close_market = reducer_market" in source
-    assert "entry_gen_market_price" in source
-    assert "close_gen_market_price" in source
-    assert "preferred.finalized_qty, gate_price" in source
-    assert "source.close_gen_market_price, !is_long" in source
-    assert "close_gen_realized_pnl_cumsum_last" in source
-    assert "close_gen_realized_pnl_cumsum_max" in source
-    assert source.count("for (int allocation_pass = 0;") == 1
-    assert "reducer_below_min && !all_below_min" in source
-    assert "include_reducer = false" in source
-    assert "allocation.normalize_close_groups = allocation_pass > 0" in source
-    assert "reducer_qty, reducer_fill_price" not in source
-    assert "adj, reducer_fill_price" not in source
-    assert "sim.market_orders_allowed = false" in source
-    assert source.count("ladder_side.market_orders_allowed = false") == 2
-    assert source.count("ladder_side.twel_entry_gate_enabled = false") == 2
-    assert source.count("ladder_side.psize + strategy_eq") == 2
-    assert "bool entry_market = rung == 0" not in source
-    assert "entry_ticks, true, ladder_market_price" in source
-    assert "entry_ticks, false, ladder_market_price" in source
-    assert source.count("entry_strategy_qty") == 5
-    assert source.count("if (!(eq > 0.0f)) break;") == 2
-    assert source.count("if (twel_boundary_partial) break;") == 2
-    assert source.count("entry_passive_reachable") >= 6
-    assert "gate_market_entry_by_twel_strict" not in source
-    assert source.count("gate_entry_by_twel_strict(") == 4
-    assert "s.entry_retracement_base > 0.0f" in source
-    assert "#if PASSIVBOT_TM_RECURSIVE_ENTRY_ONLY" in source
-    assert "s.close_retracement_base > 0.0f" in source
-    assert "the proxy uses a zero-loss envelope" in source
-    assert "const bool filter_by_min_effective_cost" in source
-    assert "passes_min_effective_cost" in source
-    assert "projected_cost_lower" in source
-    assert "float guaranteed_balance_lower" in source
-    assert "accumulate_min_cost_balance_error" not in source
-    assert "cooldown_min != 0.0f" in source
-    assert "int entry_touch = is_long ? touch_down_ticks : touch_up_ticks" in source
-    assert "int raw_reentry_ticks = reentry_target_is_touch" in source
-    assert "int cticks = touch_controls ? touch_nearest_ticks : target_ticks" in source
-    assert "entry_raw_touch" not in source
-    assert "close_raw_touch" not in source
-    # Quantity-unit recovery checks float spacing; price tick comparisons
-    # retain their ban on physical-price perturbations.
-    before_quantity, quantity_and_rest = source.split("inline float aligned_qty_difference(", 1)
-    _, after_quantity = quantity_and_rest.split("inline float min_entry_qty(", 1)
-    before_quantity = before_quantity.split("// PASSIVBOT_DECIMAL_ROUNDING_END", 1)[-1]
-    assert "nextafter(" not in before_quantity
-    assert "nextafter(" not in after_quantity
 
-    count = 8
-    close = np.full(count, 100.0)
-    high = np.array([100.0, 100.0, 100.0, 102.0, 102.0, 103.0, 102.0, 100.0])
-    low = np.array([100.0, 100.0, 100.0, 98.0, 98.0, 97.0, 98.0, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row()
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=long_enabled,
-        short_enabled=short_enabled,
-        hedge_mode=True,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    assert output["day_has_fill"].sum().item() > 0
-    assert (output["psize"].item() > 0.0) is long_enabled
-    assert (output["short_psize"].item() > 0.0) is short_enabled
-    _assert_fill_scalar_contract(output)
-    if long_enabled and not short_enabled:
-        assert torch.equal(output["fill_count_long"], output["fill_count"])
-    if short_enabled and not long_enabled:
-        assert output["fill_count_long"].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("is_long", [True, False])
-@pytest.mark.parametrize("fill_buffer", [0.0, 0.0015])
-def test_mps_trailing_martingale_fills_recursive_entry_ladder(is_long, fill_buffer):
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 7
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    if is_long:
-        low[2] = 99.8  # Fill the initial entry generated on the prior bar.
-        low[3] = 90.0  # Strictly cross several pre-generated recursive rungs.
-    else:
-        high[2] = 100.2
-        high[3] = 110.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(
-        high,
-        low,
-        close,
-        timestamps,
-        run,
-        market,
-        limit_order_fill_buffer_pct=fill_buffer,
-    )
-    row = _tm_single_row(initial_ema_dist=0.0, gate_initial=0.0, gate_reentry=0.0)
-    row[4] = 1.5  # entry double-down factor
-    row[6] = 0.05  # initial entry uses 5% of the exposure budget
-    row[11] = 0.0  # recursive entry mode
-    row[16] = 1.0  # keep trailing closes unreachable in this fixture
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=is_long,
-        short_enabled=not is_long,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    position = output["psize" if is_long else "short_psize"].item()
-    # Initial qty is 0.5 and the first reentry is 0.75. Crossing more than
-    # those two orders proves the recursive ladder, not merely one reentry,
-    # was filled in the same candle.
-    assert position > 1.25
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_trailing_martingale_fills_recursive_entry_ladders_in_hedge_mode():
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 7
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    low[2], high[2] = 99.99, 100.01
-    low[3], high[3] = 90.0, 110.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.0, gate_initial=0.0, gate_reentry=0.0)
-    row[4], row[6], row[11], row[16] = 1.5, 0.05, 0.0, 1.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=True,
-        hedge_mode=True,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    assert output["psize"].item() > 1.25
-    assert output["short_psize"].item() > 1.25
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("is_long", [True, False])
-@pytest.mark.parametrize("close_threshold_we", [-0.005, 0.005])
-def test_mps_trailing_martingale_fills_sorted_recursive_close_grid(
-    is_long, close_threshold_we
-):
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 7
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    if is_long:
-        low[3] = 99.0  # Fill the initial entry generated on the prior bar.
-        high[4] = 100.85 if close_threshold_we > 0.0 else 100.6
-    else:
-        high[3] = 101.0
-        low[4] = 99.15 if close_threshold_we > 0.0 else 99.4
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.0, gate_initial=0.0, gate_reentry=0.0)
-    row[6] = 0.1  # Open a 1-unit position.
-    row[7] = 0.01  # Exposure cap prevents reentries in this fixture.
-    row[15] = 0.05  # Two recursive close rungs at the standard lower bound.
-    row[16] = 0.005 if close_threshold_we > 0.0 else 0.01
-    row[17] = close_threshold_we * 10.0
-    row[20] = 0.0  # Recursive close mode.
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=is_long,
-        short_enabled=not is_long,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    position = output["psize" if is_long else "short_psize"].item()
-    # The candle strictly crosses one of two sorted 0.5-unit closes. With
-    # positive WE weight, the generated grid must be reversed before filling;
-    # its first generated (farthest) order is deliberately not crossed.
-    assert position == pytest.approx(0.5, abs=1e-6)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_trailing_martingale_fills_recursive_close_grids_in_hedge_mode():
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 8
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.full(count, 100.0)
-    low[3], high[3] = 99.0, 101.0
-    low[4], high[4] = 99.15, 100.85
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.0, gate_initial=0.0, gate_reentry=0.0)
-    row[6], row[7], row[15] = 1.0, 1.0, 0.2
-    row[16], row[17], row[20] = 0.005, 0.005, 0.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=True,
-        hedge_mode=True,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    assert output["psize"].item() == pytest.approx(4.0, abs=1e-6)
-    assert output["short_psize"].item() == pytest.approx(4.0, abs=1e-6)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_trailing_martingale_preserves_tick_aligned_computed_target():
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 5
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.array([100.0, 100.0, 100.0, 99.99, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.0)
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    assert output["psize"].item() > 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_trailing_martingale_quantizes_non_aligned_entry_down():
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 5
-    close = np.full(count, 100.006)
-    high = np.full(count, 100.006)
-    low = np.array([100.006, 100.006, 100.006, 100.005, 100.006])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(gate_initial=0.0, gate_reentry=0.0)
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    # Exact Rust selects the raw 100.006 bid, then finalize_next_entry floors
-    # the executable long order to 100.00. The 100.005 low must not fill it.
-    assert not output["day_has_fill"].any().item()
-    assert output["psize"].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_trailing_martingale_quantizes_non_aligned_short_entry_up():
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 5
-    close = np.full(count, 100.006, dtype=np.float64)
-    high = np.array([100.006, 100.006, 100.006, 100.007, 100.006])
-    low = close.copy()
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(gate_initial=0.0, gate_reentry=0.0)
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=False,
-        short_enabled=True,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    # finalize_next_entry ceils the selected 100.006 short touch to 100.01.
-    # A 100.007 high remains below the executable order and must not fill it.
-    assert not output["day_has_fill"].any().item()
-    assert output["short_psize"].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_trailing_entry_quantizes_before_strict_fill():
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 5
-    close = np.full(count, 100.000003, dtype=np.float64)
-    high = close.copy()
-    low = np.array(
-        [100.000003, 100.000003, 100.000003, 100.000001, 100.000003],
-        dtype=np.float64,
-    )
-    assert np.float32(close[2]) == np.float32(low[3])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(gate_initial=0.0, gate_reentry=0.0)
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    # Exact Rust first chooses the raw touch, then floors the executable long
-    # entry to 100.00. A low above 100.00 must not fill it.
-    assert not output["day_has_fill"].any().item()
-    assert output["psize"].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_trailing_initial_gate_chooses_tick_before_float32_collapse():
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 5
-    close = np.full(count, 100.000003, dtype=np.float64)
-    high = close.copy()
-    low = np.array(
-        [100.000003, 100.000003, 100.000003, 100.000001, 100.000003],
-        dtype=np.float64,
-    )
-    assert np.float32(close[2]) == np.float32(low[3])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.0, gate_initial=1.0)
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    # Exact Rust's min(raw bid, EMA target) chooses the 100.00 tick. The
-    # following 100.000001 low must not fill it. A float32 pre-comparison
-    # incorrectly retained the raw 100.000003 bid and filled.
-    assert not output["day_has_fill"].any().item()
-    assert output["psize"].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_trailing_quantizes_selected_raw_close_to_nearest_tick():
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 6
-    close = np.full(count, 100.000003, dtype=np.float64)
-    high = np.array(
-        [100.000003, 100.000003, 100.000003, 100.000003, 100.000002, 100.000003],
-        dtype=np.float64,
-    )
-    low = np.array(
-        [100.000003, 100.000003, 100.000003, 100.000001, 100.000003, 100.000003],
-        dtype=np.float64,
-    )
-    assert np.float32(close[3]) == np.float32(high[4])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(gate_initial=0.0, gate_reentry=0.0)
-    row[16] = 0.0  # tick-aligned close target at the float32 position price
-    row[20] = 0.0  # disable trailing-close touch override
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    # Exact Rust chooses the raw 100.000003 ask over the 100.00 target, then
-    # calc_closes_long quantizes it to the nearest tick, 100.00. The following
-    # 100.000002 high must therefore close it.
-    assert output["psize"].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_trailing_sizes_raw_touch_close_before_price_finalization():
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 6
-    close = np.full(count, 100.004, dtype=np.float64)
-    high = np.array([100.004, 100.004, 100.004, 100.004, 101.0, 100.004])
-    low = np.array([100.004, 100.004, 100.004, 99.0, 100.004, 100.004])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 10.0004, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(gate_initial=0.0, gate_reentry=0.0)
-    row[15] = 0.01
-    row[16] = 0.199
-    row[17] = -2.0  # keep later grid closes above this fixture's high
-    row[20] = 0.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    # The raw 100.004 ask implies a 0.100 minimum close. Only after sizing does
-    # Rust finalize the executable close to 100.00, whose minimum would be
-    # 0.101 if it were incorrectly used for sizing. The 1.000 position must
-    # therefore retain 0.900 after the close.
-    assert output["psize"].item() == pytest.approx(0.9, abs=1e-6)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_trailing_preserves_just_above_aligned_raw_touch_minimum():
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 6
-    close = np.full(count, 0.088, dtype=np.float64)
-    high = np.array([0.088, 0.088, 0.088, 0.088, 0.1, 0.088])
-    low = np.array([0.088, 0.088, 0.088, 0.07, 0.088, 0.088])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(1.0, 0.01, 0.0, 11.0, 1.0, 0.0)
-    run = ProxyRun(
-        200.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(gate_initial=0.0, gate_reentry=0.0)
-    # Open 250 units when entry sizing uses the raw 0.088 touch. The close
-    # below then leaves exactly the nominal 125-unit minimum in the control.
-    row[6] = 0.11
-    row[15] = 0.05
-    row[16] = 0.299
-    row[17] = -3.0  # keep a possible second grid close above the high
-    row[20] = 0.0
-
-    rounded_only_data = dict(data)
-    rounded_only_data["touch_min_qty_relation"] = torch.zeros_like(
-        data["touch_min_qty_relation"]
-    )
-    rounded_only = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        rounded_only_data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-    assert rounded_only["psize"].item() == 125.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    # Rust's raw-touch minimum is 125.00000000000001. A nominal 125-unit
-    # remainder is therefore below the effective minimum, so the 250-unit
-    # position must be closed in full rather than leaving half open.
-    assert output["psize"].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_trailing_quantizes_selected_short_close_to_nearest_tick():
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 6
-    close = np.full(count, 100.004, dtype=np.float64)
-    high = np.array([100.004, 100.004, 100.004, 101.0, 100.004, 100.004])
-    low = np.array([100.004, 100.004, 100.004, 100.004, 100.001, 100.004])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(gate_initial=0.0, gate_reentry=0.0)
-    row[16] = 0.0
-    row[20] = 0.0
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=False,
-        short_enabled=True,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    # The short opens at the ceiled 100.01 entry. Rust then selects the raw
-    # 100.004 bid for its close and rounds it to 100.00. A 100.001 low is not
-    # strictly below that executable close, so the position must remain open.
-    assert output["short_psize"].item() > 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_trailing_martingale_one_way_arbitrates_initial_entry():
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 5
-    close = np.full(count, 100.0)
-    high = np.array([100.0, 100.0, 100.0, 102.0, 100.0])
-    low = np.array([100.0, 100.0, 100.0, 98.0, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row()
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=True,
-        hedge_mode=False,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    assert output["psize"].item() > 0.0
-    assert output["short_psize"].item() == 0.0
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_trailing_martingale_entry_cap_uses_rust_nearest_step_rounding():
-    """Guard the one-quantity divergence that can split a later trailing path."""
-
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 8
-    close = np.full(count, 100.0)
-    high = np.full(count, 100.0)
-    low = np.array([100.0, 100.0, 100.0, 99.0, 100.0, 100.0, 100.0, 100.0])
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(
-        initial_ema_dist=0.0,
-        gate_initial=0.0,
-        gate_reentry=0.0,
-        entry_gate=False,
-    )
-    row[6] = 2.0  # Oversize the initial order so the exposure cap crops it.
-    row[7] = 0.5  # Keep any subsequent reentry far below the fixture market.
-    row[16] = 0.5  # Keep the close above the fixture market.
-    row[20] = 0.0
-    row[24] = 0.24036  # Exact cap quantity is 2.4036 at price 100.
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    # Rust finalization rounds the cap to the nearest quantity step. Flooring
-    # this to 2.403 was enough to change a later close/reentry decision.
-    assert output["psize"].item() == pytest.approx(2.404, abs=1.0e-6)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_trailing_touch_close_uses_nearest_not_directional_tick():
-    """Match nearest-tick finalization when an off-tick touch controls a close."""
-
-    from optimization.gpu.mps_kernel import MpsTrailingMartingaleRunner
-
-    count = 9
-    close = np.array(
-        [
-            100.0,
-            100.0,
-            100.004,
-            100.004,
-            100.004,
-            100.004,
-            100.004,
-            100.004,
-            100.004,
-        ]
-    )
-    high = np.array(
-        [
-            100.0,
-            100.0,
-            100.004,
-            100.005,
-            100.005,
-            100.005,
-            100.005,
-            100.005,
-            100.004,
-        ]
-    )
-    low = np.array(
-        [
-            100.0,
-            100.0,
-            99.0,
-            100.003,
-            100.003,
-            100.003,
-            100.004,
-            100.004,
-            100.004,
-        ]
-    )
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0)
-    run = ProxyRun(
-        1_000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.0, gate_initial=0.0, gate_reentry=0.0)
-    row[7] = 0.5  # Prevent another entry in this fixture.
-    row[16] = 0.0  # Use the current touch after the close trail retraces.
-    row[20] = 0.000001
-
-    output = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        pnl_lookback_bars=1440,
-        long_enabled=True,
-        short_enabled=False,
-    ).run(np.array([row + row], dtype=np.float64))
-    synchronize()
-
-    # Nearest-tick finalization rounds the 100.004 ask to 100.00, which fills
-    # at the next 100.005 high. Rounding up to 100.01 would leave it open.
-    assert output["psize"].item() == 0.0
-
-
-@pytest.mark.parametrize("topology", ["single", "multicoin", "fused"])
-@pytest.mark.parametrize("tail_columns", [0, 2, 4, 6])
-def test_holding_duration_scalar_does_not_alias_optional_hsl_outputs(
-    topology, tail_columns
-):
-    from optimization.gpu.mps_kernel import (
-        _decode_outputs,
-        _decode_directional_outputs,
-        _decode_multicoin_fused_outputs,
-    )
-
-    base_columns = 63 if topology == "multicoin" else 68
-    daily_columns = 8 if topology == "single" else 9
-    daily = torch.zeros((1, 1, daily_columns), dtype=torch.float32)
-    scalars = torch.zeros((1, base_columns + tail_columns), dtype=torch.float32)
-    scalars[:, -2] = 123.0
-    scalars[:, -1] = 456.0
-    decoder = {
-        "single": _decode_directional_outputs,
-        "multicoin": _decode_outputs,
-        "fused": _decode_multicoin_fused_outputs,
-    }[topology]
-    output = decoder(daily, scalars, torch.zeros((1, 128), dtype=torch.int32))
-    assert output["held_sum_squared_hours"].item() == 123.0
-    assert output["gap_sum_squared_hours"].item() == 456.0
-    for key in output:
-        if key.startswith("hsl_drawdown_"):
-            assert output[key].item() == 0.0, key
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("topology", ["single", "multicoin", "fused"])
-@pytest.mark.parametrize("interval_minutes", [1, 5])
-def test_streamed_gap_moment_matches_distinct_fill_timestamps(
-    strategy_kind, topology, interval_minutes
-):
-    count = 20
-    multi, row, run, data = _multicoin_exposure_fixture(
-        strategy_kind,
-        "long",
-        count=count,
-        return_context=True,
-        interval_minutes=interval_minutes,
-    )
-    keys = (
-        EMA_ANCHOR_MULTICOIN_PARAM_KEYS
-        if strategy_kind == "ema_anchor"
-        else TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
-    )
-    values = dict(zip(keys, row))
-    if strategy_kind == "trailing_martingale":
-        values.update(close_threshold_base_pct=0.0, close_retracement_base_pct=0.0)
-    values["total_wallet_exposure_limit"] = 0.5
-    row = [values[key] for key in keys]
-    if topology == "multicoin":
-        runner, matrix = multi, np.asarray([row])
-    elif topology == "fused":
-        cls = (
-            MpsEmaAnchorMulticoinFusedRunner
-            if strategy_kind == "ema_anchor"
-            else MpsTrailingMartingaleMulticoinFusedRunner
-        )
-        runner, matrix = cls(run, data, pnl_lookback_bars=0), np.asarray([row + row])
-    else:
-        market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-        timestamps = (
-            run.first_ts_ms + np.arange(count, dtype=np.int64) * run.interval_ms
-        )
-        single_data = build_mps_data(
-            np.full(count, 101.0),
-            np.full(count, 99.0),
-            np.full(count, 100.0),
-            timestamps,
-            run,
-            market,
-        )
-        keys = (
-            EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS
-            if strategy_kind == "ema_anchor"
-            else TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS
-        )
-        single = _single_coin_param_row(values, keys)
-        cls = (
-            MpsEmaAnchorRunner
-            if strategy_kind == "ema_anchor"
-            else MpsTrailingMartingaleRunner
-        )
-        runner, matrix = cls(
-            market,
-            run,
-            single_data,
-            pnl_lookback_bars=0,
-            hsl_enabled=False,
-            long_enabled=True,
-            short_enabled=True,
-        ), np.asarray([single + single])
-    fill_timestamps = set()
-    for end in range(3, count):
-        output = (
-            runner.run(matrix, end_step=end)
-            if topology == "single"
-            else runner.run(matrix, end_steps=np.array([end], dtype=np.int32))
-        )
-        timestamp = output["last_fill_ts"].item()
-        if np.isfinite(timestamp):
-            fill_timestamps.add(timestamp)
-    gaps = np.diff(sorted(fill_timestamps)) / 3_600_000.0
-    assert len(gaps) >= 2, "fixture must include multiple coalesced fill gaps"
-    assert output["gap_hist"].sum().item() == len(gaps)
-    assert output["gap_sum_squared_hours"].item() == pytest.approx(
-        float(np.square(gaps).sum()), rel=2e-6
-    )
-    boundaries = [
-        output["first_eq_ts"].item(),
-        *sorted(fill_timestamps),
-        output["last_eq_ts"].item(),
-    ]
-    all_gaps = np.diff(boundaries) / 3_600_000.0
-    expected = np.square(all_gaps).sum() / all_gaps.sum()
-    metrics = _fill_gap_metrics(
-        {key: value.cpu() for key, value in output.items()}, run
-    )
-    assert metrics["fills_gap_time_weighted_mean_hours"].item() == pytest.approx(
-        expected, rel=2e-6
-    )
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize(
     "source_name",
     [
-        "mps_ema_anchor_source_py",
-        "mps_trailing_martingale_source_py",
         "mps_ema_anchor_multicoin_source_py",
         "mps_trailing_martingale_multicoin_source_py",
     ],
 )
 @pytest.mark.parametrize("spans", [(2.5, 91.75), (0.1, 0.9), (100000.5, 2.25)])
-def test_mps_independent_unstuck_band_matches_adjusted_recurrence(source_name, spans):
+def test_mps_independent_unstuck_band_matches_seeded_scalar_recurrence(source_name, spans):
     import passivbot_rust
+    import pandas as pd
 
     closes = np.array([100.0, 97.0, 93.0, 98.0, 104.0, 91.0], dtype=np.float32)
     probe = r"""
@@ -19743,150 +10299,27 @@ kernel void unstuck_band_probe(constant float* inputs, device float* output,
     output = torch.zeros(12, dtype=torch.float32, device=gpu_device())
     library = compile_shader(getattr(passivbot_rust, source_name)() + probe)
     library.unstuck_band_probe(inputs, output, threads=(1, 1, 1))
-    expected = []
-    # Use the Rust price EMA reference, including its price/1 initialization.
-    # Backtests clamp sub-candle spans to alpha=1 (equivalent to span=1).
-    for i in range(len(closes)):
-        values = [
-            passivbot_rust.ema_last(closes[: i + 1].astype(np.float64), max(1.0, span))
-            for span in (*spans, np.sqrt(spans[0] * spans[1]))
-        ]
-        expected.extend([min(values), max(values)])
+    # The supplied seed has already finalized bootstrap normalization. Future
+    # completed candles use the ordinary scalar recurrence; re-running ema_last
+    # on each growing prefix would normalize the bootstrap again at every tick.
+    series = pd.Series(closes.astype(np.float64))
+    columns = np.column_stack([
+        series.ewm(span=max(1.0, span), adjust=False).mean().to_numpy()
+        for span in (*spans, np.sqrt(spans[0] * spans[1]))
+    ])
+    expected = np.column_stack([columns.min(axis=1), columns.max(axis=1)]).reshape(-1)
     np.testing.assert_allclose(output.cpu().numpy(), expected, rtol=2e-6, atol=2e-5)
 
 
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("interval_minutes", [1, 5])
-@pytest.mark.parametrize("single_coin", [False, True])
-def test_mps_independent_unstuck_horizons_change_reducer_only(
-    strategy_kind, side, interval_minutes, single_coin
-):
-    count = 6
-    closes = np.full((count, 2), 100.0)
-    closes[3:] = 98.0 if side == "long" else 102.0
-    runner, row, run, _ = _multicoin_exposure_fixture(
-        strategy_kind,
-        side,
-        count=count,
-        closes=closes,
-        highs=closes + 0.01,
-        lows=closes - 0.01,
-        interval_minutes=interval_minutes,
-        return_context=True,
-    )
-    keys = (
-        EMA_ANCHOR_MULTICOIN_PARAM_KEYS
-        if strategy_kind == "ema_anchor"
-        else TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
-    )
-    values = dict(zip(keys, row))
-    values.update(
-        entry_cooldown_minutes=1000.0,
-        unstuck_enabled=1.0,
-        unstuck_ema_gating_enabled=1.0,
-        unstuck_close_pct=0.1,
-        unstuck_loss_allowance_pct=0.2,
-        unstuck_threshold=0.5,
-        unstuck_ema_dist=-0.01,
-        twel_entry_gate_enabled=0.0,
-    )
-    if strategy_kind == "ema_anchor":
-        values["offset"] = 0.01
-    else:
-        values.update(
-            entry_initial_ema_dist=0.01, gate_initial=1.0, close_threshold_base_pct=0.5
-        )
-    if single_coin:
-        market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0)
-        timestamps = (
-            1_700_000_000_000
-            + np.arange(count, dtype=np.int64) * interval_minutes * 60_000
-        )
-        data = build_mps_data(
-            closes[:, 0] + 0.01,
-            closes[:, 0] - 0.01,
-            closes[:, 0],
-            timestamps,
-            run,
-            market,
-        )
-        cls = (
-            MpsEmaAnchorRunner
-            if strategy_kind == "ema_anchor"
-            else MpsTrailingMartingaleRunner
-        )
-        runner = cls(
-            market,
-            run,
-            data,
-            pnl_lookback_bars=0,
-            hsl_enabled=False,
-            long_enabled=side == "long",
-            short_enabled=side == "short",
-        )
-        keys = (
-            EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS
-            if strategy_kind == "ema_anchor"
-            else TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS
-        )
-        values["wallet_exposure_limit"] = -1.0
-    rows = []
-    for enabled, span in [
-        (True, 0.5),
-        (True, 100000.5),
-        (False, 0.5),
-        (False, 100000.5),
-    ]:
-        values.update(
-            unstuck_enabled=float(enabled),
-            unstuck_ema_span_0=span,
-            unstuck_ema_span_1=span,
-        )
-        packed = [values[key] for key in keys]
-        rows.append(packed * (2 if single_coin else 1))
-    output = runner.run(np.asarray(rows, dtype=np.float64))
-    positions = output["psize" if side == "long" else "short_psize"].cpu().numpy()
-    assert abs(positions[0]) < abs(positions[1])
-    assert positions[1] == positions[2] == positions[3]
-    # Disabled unstuck horizons cannot change strategy entries, closes or metrics.
-    for result in output.values():
-        np.testing.assert_array_equal(result[2].cpu().numpy(), result[3].cpu().numpy())
-    if not single_coin:
-        cols = (
-            EMA_ANCHOR_COIN_OVERRIDE_COLS
-            if strategy_kind == "ema_anchor"
-            else TRAILING_MARTINGALE_COIN_OVERRIDE_COLS
-        )
-        overrides = np.full((2, cols), np.nan)
-        ema_start = (EMA_ANCHOR_COIN_OVERRIDE_UNSTUCK_EMA_START_COLUMN
-                     if strategy_kind == "ema_anchor"
-                     else TRAILING_MARTINGALE_COIN_OVERRIDE_UNSTUCK_EMA_START_COLUMN)
-        overrides[:, ema_start:ema_start + 2] = 0.5  # Pin both unstuck spans.
-        pinned_runner, _ = _multicoin_exposure_fixture(
-            strategy_kind,
-            side,
-            count=count,
-            closes=closes,
-            highs=closes + 0.01,
-            lows=closes - 0.01,
-            interval_minutes=interval_minutes,
-            coin_overrides=overrides,
-        )
-        pinned = pinned_runner.run(np.asarray([rows[1]], dtype=np.float64))
-        assert pinned[
-            "psize" if side == "long" else "short_psize"
-        ].item() == pytest.approx(positions[0])
 
 
 @pytest.mark.parametrize("span", [0.0, -1.0, float("nan"), float("inf"), 1e100, 1e-100])
 def test_unstuck_spans_fail_closed_if_not_representable_in_packed_candles(span):
-    keys = TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS
-    row = _tm_single_row()
-    row[keys.index("unstuck_ema_span_0")] = span
+    keys = TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
+    row = _tm_parameter_row()
+    row[keys.index("unstuck_ema_span_0_minutes")] = span
     with pytest.raises(ValueError, match="unstuck EMA spans"):
-        _scale_single_coin_minute_parameters(
+        _scale_directional_minute_parameters(
             np.asarray([row * 2]), keys, sides=2, interval_minutes=5
         )
 
@@ -19914,306 +10347,6 @@ def test_independent_unstuck_coin_spans_scale_without_changing_strategy(strategy
         scale(matrix, 5)
 
 
-def _tm_directional_temporal_fixture(features=False, hedge_mode=False):
-    count = 1513
-    steps = np.arange(count)
-    close = 100.0 * (1 + 0.15 * np.sin(steps / 23.0))
-    timestamps = 1_700_000_000_000 + steps.astype(np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 0.0, 1.0, 0.0002)
-    run = ProxyRun(
-        1000.0,
-        1,
-        11,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        count - 1,
-    )
-    data = build_mps_data(close * 1.02, close * 0.98, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.0, unstuck_enabled=features)
-    for key, value in {
-        "hsl_enabled": float(features),
-        "hsl_red_threshold": 0.02,
-        "hsl_ema_span_minutes": 1.0,
-        "hsl_cooldown_minutes_after_red": 3.0,
-        "hsl_signal_mode": 2.0,
-        "hsl_slot_count": 1.0,
-        "entry_threshold_volatility_1m_weight": 0.1 if features else 0.0,
-        "unstuck_ema_span_0": 7.25,
-        "unstuck_ema_span_1": 133.5,
-    }.items():
-        row[TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index(key)] = value
-    kwargs = dict(
-        long_enabled=True,
-        short_enabled=True,
-        hedge_mode=hedge_mode,
-        hsl_enabled=features,
-        pnl_lookback_bars=1440 if features else 0,
-        hsl_ema_tail_enabled=features,
-        hsl_raw_drawdown_enabled=features,
-        hsl_raw_tail_enabled=features,
-        recovery_distribution_enabled=features,
-        entry_interval_enabled=features,
-        btc_risk_enabled=features,
-        equity_balance_diff_enabled=features,
-        btc_prices=30_000.0 + steps if features else None,
-    )
-    return market, run, data, row, kwargs
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("features", [False, True])
-@pytest.mark.parametrize("hedge_mode", [False, True])
-@pytest.mark.parametrize("recent", [False, True])
-def test_tm_directional_temporal_replay_preserves_every_output(
-    features, hedge_mode, recent
-):
-    market, run, data, row, kwargs = _tm_directional_temporal_fixture(
-        features, hedge_mode
-    )
-    matrix = np.asarray([row + row] * 3, dtype=np.float64)
-    history = dict(history_start_step=73, trade_start_step=113) if recent else {}
-    original = MpsTrailingMartingaleRunner(market, run, data, **kwargs)
-    expected = {
-        k: v.cpu().clone() if isinstance(v, torch.Tensor) else v
-        for k, v in original.run(matrix, **history).items()
-    }
-    chunked = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        max_dispatch_candidate_bars=3 * 2 * 47,
-        **kwargs,
-    )
-    for _ in range(2):
-        actual = chunked.run(matrix, profile=True, **history)
-        assert actual.keys() == expected.keys()
-        for key, value in actual.items():
-            if isinstance(value, torch.Tensor):
-                torch.testing.assert_close(
-                    value.cpu(), expected[key], rtol=0, atol=0, equal_nan=True
-                )
-            else:
-                assert value == expected[key]
-        assert chunked.last_profile["temporal_chunk_bars"] == 47
-        begin = 74 if recent else 1
-        assert chunked.last_profile["kernel_candidate_steps"] == 3 * (1512 - begin)
-        assert chunked.last_profile["dispatch_count"] == int(
-            np.ceil((1512 - begin) / 47)
-        )
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_tm_directional_temporal_interruption_starts_next_run_fresh():
-    market, run, data, row, kwargs = _tm_directional_temporal_fixture(True)
-    matrix = np.asarray([row + row], dtype=np.float64)
-    expected = {
-        k: v.cpu().clone() if isinstance(v, torch.Tensor) else v
-        for k, v in MpsTrailingMartingaleRunner(market, run, data, **kwargs)
-        .run(matrix)
-        .items()
-    }
-    calls = 0
-
-    def interrupt():
-        nonlocal calls
-        calls += 1
-        if calls == 3:
-            raise InterruptedError("test interruption")
-
-    runner = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        max_dispatch_candidate_bars=2 * 47,
-        interrupt_check=interrupt,
-        **kwargs,
-    )
-    with pytest.raises(InterruptedError):
-        runner.run(matrix)
-    runner.interrupt_check = lambda: None
-    for key, value in runner.run(matrix).items():
-        if isinstance(value, torch.Tensor):
-            torch.testing.assert_close(
-                value.cpu(), expected[key], rtol=0, atol=0, equal_nan=True
-            )
-        else:
-            assert value == expected[key]
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_tm_directional_temporal_state_abi_tracks_dispatch_features():
-    market, run, data, row, kwargs = _tm_directional_temporal_fixture(True)
-    plain = MpsTrailingMartingaleRunner(market, run, data, **kwargs)
-    chunked = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        max_dispatch_candidate_bars=2 * 113,
-        **kwargs,
-    )
-    for weight in (0.0, 0.1, 0.0):
-        row[
-            TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index(
-                "entry_threshold_volatility_1m_weight"
-            )
-        ] = weight
-        matrix = np.asarray([row + row], dtype=np.float64)
-        expected = {
-            k: v.cpu().clone() if isinstance(v, torch.Tensor) else v
-            for k, v in plain.run(matrix).items()
-        }
-        for key, value in chunked.run(matrix).items():
-            if isinstance(value, torch.Tensor):
-                torch.testing.assert_close(
-                    value.cpu(), expected[key], rtol=0, atol=0, equal_nan=True
-                )
-            else:
-                assert value == expected[key]
-    assert len(chunked._replay_state_sizes) == 2
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("chunk_bars", [2, 9])
-def test_tm_directional_temporal_preserves_invalid_valuation(chunk_bars):
-    count = 20
-    close = np.full(count, np.nan)
-    high = close.copy()
-    low = close.copy()
-    close[:7] = high[:7] = low[:7] = 100.0
-    low[3] = 98.0
-    high[6] = low[6] = close[6] = 80.0
-    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
-    market = ProxyMarket(0.001, 0.01, 0.001, 5.0, 1.0, 0.0)
-    run = ProxyRun(
-        1000.0,
-        1,
-        1,
-        int(timestamps[0]),
-        int(timestamps[0]),
-        int(timestamps[0]),
-        60_000,
-        0.05,
-        0,
-        6,
-    )
-    data = build_mps_data(high, low, close, timestamps, run, market)
-    row = _tm_single_row(initial_ema_dist=0.01)
-    row[TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index("entry_cooldown_minutes")] = (
-        100.0
-    )
-    short = list(row)
-    short[TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index("entry_initial_qty_pct")] = (
-        0.0
-    )
-    matrix = np.asarray([row + short], dtype=np.float64)
-    for cap in (None, 2 * chunk_bars):
-        runner = MpsTrailingMartingaleRunner(
-            market,
-            run,
-            data,
-            hsl_enabled=False,
-            long_enabled=True,
-            short_enabled=True,
-            max_dispatch_candidate_bars=cap,
-        )
-        for _ in range(2):
-            with pytest.raises(ValueError, match="held-position valuation"):
-                runner.run(matrix)
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_tm_directional_temporal_preserves_early_liquidation_outputs():
-    from dataclasses import replace
-
-    market, run, data, row, kwargs = _tm_directional_temporal_fixture(True)
-    market = replace(market, maker_fee=2.0)
-    row[TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS.index("entry_initial_qty_pct")] = 1.0
-    matrix = np.asarray([row + row], dtype=np.float64)
-    original = MpsTrailingMartingaleRunner(market, run, data, **kwargs)
-    expected = {
-        k: v.cpu().clone() if isinstance(v, torch.Tensor) else v
-        for k, v in original.run(matrix).items()
-    }
-    assert not expected["alive"].item()
-    chunked = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        max_dispatch_candidate_bars=2 * 47,
-        **kwargs,
-    )
-    for key, value in chunked.run(matrix).items():
-        if isinstance(value, torch.Tensor):
-            torch.testing.assert_close(
-                value.cpu(), expected[key], rtol=0, atol=0, equal_nan=True
-            )
-        else:
-            assert value == expected[key]
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-@pytest.mark.parametrize("side", ["long", "short", "both"])
-@pytest.mark.parametrize("features", [False, True])
-def test_tm_production_tuning_chunks_preserve_all_single_coin_outputs(side, features):
-    market, run, data, row, kwargs = _tm_directional_temporal_fixture(features)
-    kwargs.update(long_enabled=side != "short", short_enabled=side != "long")
-    matrix = np.asarray([row + row] * 3, dtype=np.float64)
-    expected = {
-        k: v.cpu().clone() if isinstance(v, torch.Tensor) else v
-        for k, v in MpsTrailingMartingaleRunner(market, run, data, **kwargs)
-        .run(matrix)
-        .items()
-    }
-    runner = MpsTrailingMartingaleRunner(market, run, data, **kwargs)
-    runner.tuning_chunk_bars = 47
-    market_storage = runner.bars.data_ptr()
-    for _ in range(2):
-        runner.release_replay_scratch()
-        assert runner.bars.data_ptr() == market_storage
-        actual = runner.run(matrix, profile=True)
-        for key, value in actual.items():
-            if isinstance(value, torch.Tensor):
-                torch.testing.assert_close(
-                    value.cpu(), expected[key], rtol=0, atol=0, equal_nan=True
-                )
-            else:
-                assert value == expected[key]
-        assert runner.last_profile["temporal_chunk_bars"] == 47
-        assert runner.last_profile["dispatch_count"] == 33
-
-
-@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_tm_directional_chunking_uses_actual_batch_work_and_switches_safely():
-    market, run, data, row, kwargs = _tm_directional_temporal_fixture(True)
-    original = MpsTrailingMartingaleRunner(market, run, data, **kwargs)
-    runner = MpsTrailingMartingaleRunner(
-        market,
-        run,
-        data,
-        max_dispatch_candidate_bars=2 * 1513,
-        **kwargs,
-    )
-    for count in (1, 3, 1):
-        matrix = np.asarray([row + row] * count, dtype=np.float64)
-        expected = {
-            k: v.cpu().clone() if isinstance(v, torch.Tensor) else v
-            for k, v in original.run(matrix).items()
-        }
-        for key, value in runner.run(matrix, profile=True).items():
-            if isinstance(value, torch.Tensor):
-                torch.testing.assert_close(
-                    value.cpu(), expected[key], rtol=0, atol=0, equal_nan=True
-                )
-            else:
-                assert value == expected[key]
-        assert runner.last_profile["dispatch_count"] == (1 if count == 1 else 3)
-        assert ("temporal_chunk_bars" in runner.last_profile) == (count == 3)
-
-
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
 @pytest.mark.parametrize("side", ["long", "short"])
 def test_tm_multicoin_scenario_batch_matches_separate_candidate_batches(side):
@@ -20226,7 +10359,7 @@ def test_tm_multicoin_scenario_batch_matches_separate_candidate_batches(side):
         "trailing_martingale", side, count=count, closes=closes
     )
     position_column = TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("n_positions")
-    qty_column = TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_initial_qty_pct")
+    qty_column = TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS.index("entry_initial_qty_fraction")
     matrices, separate = [], []
     for slots in (1, 2):
         matrix = np.asarray([row] * 3, dtype=np.float64)
@@ -20252,150 +10385,40 @@ def test_tm_multicoin_scenario_batch_matches_separate_candidate_batches(side):
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
-def test_mps_unstuck_rolling_pnl_window_expires_and_resets_fill_events():
+def test_mps_gate_only_realized_memory_clips_fills_and_queries_are_pure():
     import passivbot_rust
 
-    dense_round_trip_count = 2_096
-    fills_per_round_trip = 4
-    # Ordinary unstuck keeps one coalesced event per candle.
-    dense_capacity = dense_round_trip_count
-    probe_kernel = (
-        r"""
-kernel void passivbot_rolling_pnl_probe(
-    device float2* values,
-    device int2* indices,
-    device float* output,
-    uint b [[thread_position_in_grid]]
-) {
-    if (b > 0) return;
-    RollingPnlWindow window = init_rolling_pnl_window();
-    const int capacity = 4;
-    const int lookback_bars = 2;
-    record_rolling_pnl(
-        window, values, indices, 0, capacity, 0, lookback_bars, true, 50.0f
-    );
-    RollingPnlSignal first = effective_rolling_pnl(
-        window, values, indices, 0, capacity, 0, lookback_bars
-    );
-    record_rolling_pnl(
-        window, values, indices, 0, capacity, 1, lookback_bars, true, -80.0f
-    );
-    RollingPnlSignal second = effective_rolling_pnl(
-        window, values, indices, 0, capacity, 1, lookback_bars
-    );
-    RollingPnlSignal expired = effective_rolling_pnl(
-        window, values, indices, 0, capacity, 3, lookback_bars
-    );
-    record_rolling_pnl(
-        window, values, indices, 0, capacity, 4, lookback_bars, true, 55.0f
-    );
-    RollingPnlSignal final_signal = effective_rolling_pnl(
-        window, values, indices, 0, capacity, 4, lookback_bars
-    );
-    reset_rolling_pnl_window(window);
-    RollingPnlSignal reset_signal = effective_rolling_pnl(
-        window, values, indices, 0, capacity, 4, lookback_bars
-    );
-
-    output[0] = first.peak;
-    output[1] = first.current;
-    output[2] = second.peak;
-    output[3] = second.current;
-    output[4] = expired.peak;
-    output[5] = expired.current;
-    output[6] = final_signal.peak;
-    output[7] = final_signal.current;
-    output[8] = reset_signal.peak;
-    output[9] = reset_signal.current;
-
-    RollingPnlWindow inactive = init_rolling_pnl_window();
-    record_rolling_pnl(
-        inactive, values, indices, 4, 2, 0, 10, false, 1.0f
-    );
-    record_rolling_pnl(
-        inactive, values, indices, 4, 2, 1, 10, false, 1.0f
-    );
-    record_rolling_pnl(
-        inactive, values, indices, 4, 2, 2, 10, false, 1.0f
-    );
-    output[10] = inactive.overflowed ? 1.0f : 0.0f;
-
-    RollingPnlWindow overflow = init_rolling_pnl_window();
-    record_rolling_pnl(
-        overflow, values, indices, 4, 2, 0, 10, true, 1.0f
-    );
-    record_rolling_pnl(
-        overflow, values, indices, 4, 2, 1, 10, true, 1.0f
-    );
-    record_rolling_pnl(
-        overflow, values, indices, 4, 2, 2, 10, true, 1.0f
-    );
-    output[11] = overflow.overflowed ? 1.0f : 0.0f;
-
-    RollingPnlWindow dense = init_rolling_pnl_window();
-    for (int k = 0; k < __DENSE_ROUND_TRIP_COUNT__; ++k) {
-        for (int fill = 0; fill < __FILLS_PER_ROUND_TRIP__; ++fill) {
-            record_rolling_pnl(
-                dense, values, indices, 6, __DENSE_CAPACITY__, k,
-                __DENSE_ROUND_TRIP_COUNT__ + 1, true, -0.1f
-            );
-        }
-        record_rolling_pnl(
-            dense, values, indices, 6, __DENSE_CAPACITY__, k,
-            __DENSE_ROUND_TRIP_COUNT__ + 1, true, 1.0f
-        );
-    }
-    output[12] = dense.overflowed ? 1.0f : 0.0f;
-    output[13] = float(dense.event_count);
-
-    RollingPnlWindow coalesced = init_rolling_pnl_window();
-    record_rolling_pnl(
-        coalesced, values, indices, 6, __DENSE_CAPACITY__, 0, 2, true, 50.0f
-    );
-    record_rolling_pnl(
-        coalesced, values, indices, 6, __DENSE_CAPACITY__, 0, 2, true, -80.0f
-    );
-    RollingPnlSignal coalesced_signal = effective_rolling_pnl(
-        coalesced, values, indices, 6, __DENSE_CAPACITY__, 0, 2
-    );
-    output[14] = coalesced_signal.peak;
-    output[15] = coalesced_signal.current;
-    output[16] = float(coalesced.event_count);
+    probe = r"""
+kernel void shared_realized_memory_probe(device float* output,
+    uint b [[thread_position_in_grid]]) {
+    if (b != 0) return;
+    JointPortfolioAccount account = init_joint_portfolio_account(1000.0f);
+    configure_joint_realized_memory(account, 3.0f, 3.0f, false, true, 1);
+    record_joint_portfolio_fill(account, -80.0f, true);
+    record_joint_portfolio_fill(account, 100.0f, false);
+    record_joint_portfolio_fill(account, -20.0f, true);
+    output[0] = account.loss_gate_memory.drawdown;
+    advance_joint_realized_memory(account, 1);
+    output[1] = account.loss_gate_memory.drawdown;
+    float allowance = 0.0f;
+    output[2] = float(joint_realized_loss_allowance(account, 0.1f, allowance));
+    output[3] = allowance;
+    joint_realized_loss_allowance(account, 0.1f, allowance);
+    output[4] = account.loss_gate_memory.drawdown;
+    account.loss_gate_memory.enabled = false;
+    record_joint_portfolio_fill(account, -5.0f, false);
+    output[5] = account.loss_gate_memory.drawdown;
+    output[6] = account.balance;
 }
-""".replace("__DENSE_ROUND_TRIP_COUNT__", str(dense_round_trip_count))
-        .replace("__FILLS_PER_ROUND_TRIP__", str(fills_per_round_trip))
-        .replace("__DENSE_CAPACITY__", str(dense_capacity))
-    )
-    buffer_size = 6 + dense_capacity
-    values = torch.empty((buffer_size, 2), dtype=torch.float32, device=gpu_device())
-    indices = torch.empty((buffer_size, 2), dtype=torch.int32, device=gpu_device())
-    output = torch.zeros(17, dtype=torch.float32, device=gpu_device())
-    library = compile_shader(
-        passivbot_rust.mps_ema_anchor_multicoin_source_py() + probe_kernel
-    )
-
-    library.passivbot_rolling_pnl_probe(values, indices, output, threads=(1, 1, 1))
+"""
+    output = torch.zeros(7, dtype=torch.float32, device=gpu_device())
+    source = "#define PASSIVBOT_UNSTUCK_ENABLED 0\n" + passivbot_rust.mps_ema_anchor_multicoin_source_py()
+    library = compile_shader(source + probe)
+    library.shared_realized_memory_probe(output, threads=(1, 1, 1))
     synchronize()
-
-    assert output.cpu().tolist() == [
-        50.0,
-        50.0,
-        50.0,
-        -30.0,
-        0.0,
-        -80.0,
-        55.0,
-        55.0,
-        0.0,
-        0.0,
-        0.0,
-        1.0,
-        0.0,
-        float(dense_round_trip_count),
-        50.0,
-        -30.0,
-        1.0,
-    ]
+    # The first loss is fully repaid before the final loss: summing this batch
+    # before clipping would incorrectly report zero drawdown.
+    assert output.cpu().tolist() == [20.0, 10.0, 1.0, 91.0, 10.0, 10.0, 995.0]
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -20425,12 +10448,12 @@ def test_multicoin_excess_allowance_changes_coin_hsl_signal(strategy_kind, side)
     )
     for key, value in {
         "hsl_enabled": 1.0,
-        "hsl_red_threshold": 0.2,
-        "hsl_ema_span_minutes": 1.0,
-        "hsl_cooldown_minutes_after_red": 0.0,
-        "hsl_restart_policy": 2.0,
+        "hsl_drawdown_threshold_fraction": 0.2,
+        "hsl_drawdown_fraction_ema_span_minutes": 1.0,
+        'hsl_cooldown_ms_lo': 0.0,
+        'hsl_memory_ema_span_minutes': 43200.0,
         "hsl_signal_mode": 2.0,
-        "we_excess_allowance_pct": 1.0,
+        "we_excess_allowance_fraction": 1.0,
     }.items():
         row[keys.index(key)] = value
     scaled = list(row)
@@ -20440,6 +10463,54 @@ def test_multicoin_excess_allowance_changes_coin_hsl_signal(strategy_kind, side)
     assert out[f"hsl_triggers_{side}"][0].item() > 0
     assert out[f"hsl_triggers_{side}"][1].item() == 0
     assert (out["coin_fill_counts"] >= 1).all().item()
+
+
+@pytest.mark.parametrize("profile", [False, True])
+def test_multicoin_pipeline_lookup_is_profiled_only_when_enabled(monkeypatch, profile):
+    from optimization.gpu import mps_kernel
+
+    runner = mps_kernel._MulticoinReplayRunner.__new__(mps_kernel._MulticoinReplayRunner)
+    runner.replay_kernel_name = "replay"
+    runner._profile_pipeline = profile
+    runner._pipeline_seconds = 0.0
+    runner._temporal_replay_enabled = lambda: False
+    calls = []
+    clock = iter([10.0, 13.0])
+    def tick():
+        assert profile, "disabled profiling must not read the clock"
+        return next(clock)
+    class Library:
+        @property
+        def replay(self):
+            def kernel(*args, **kwargs):
+                calls.append((args, kwargs))
+            kernel.max_threads_per_threadgroup = 1024
+            kernel.thread_execution_width = 32
+            return kernel
+    monkeypatch.setattr(mps_kernel.time, "perf_counter", tick)
+    monkeypatch.setattr(mps_kernel, "gpu_device", lambda *_: "mps")
+    runner._dispatch_replay(Library(), ("input",), None, batch_size=2, scalars=None)
+    assert runner._pipeline_seconds == (3.0 if profile else 0.0)
+    assert calls == [(("input",), {"threads": (2, 1, 1), "group_size": (2, 1, 1)})]
+
+
+@pytest.mark.parametrize("profile", [False, True])
+def test_all_replay_kernel_lookup_profiles_only_when_enabled(monkeypatch, profile):
+    from optimization.gpu import mps_kernel
+    clock = iter([10.0, 13.0])
+    def tick():
+        assert profile, "disabled profiling must not read the clock"
+        return next(clock)
+    kernel = object()
+    class Library:
+        @property
+        def replay(self):
+            return kernel
+    monkeypatch.setattr(mps_kernel.time, "perf_counter", tick)
+    actual, seconds, prepared = mps_kernel._lookup_replay_kernel(Library(), "replay", profile=profile)
+    assert actual is kernel
+    assert seconds == (3.0 if profile else 0.0)
+    assert prepared == (13.0 if profile else 0.0)
 
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
@@ -20522,3 +10593,67 @@ kernel void strict_cap_probe(constant float* inputs, device float* output,
     assert np.all(np.isfinite(result))
     assert np.all(result[:,0]>=0)
     assert np.all(result[:,1]<rows[:,1])
+
+
+@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
+@pytest.mark.parametrize("strategy_kind", ["ema_anchor", "trailing_martingale"])
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_market_entries_use_original_precision_execution_tick(strategy_kind, side):
+    import passivbot_rust
+    # BUY is nextafter(167.93 / 1.0005, +inf); SELL is the observed downward
+    # boundary. Each legacy float32 path loses one different execution tick.
+    close = 167.8460769615193 if side == "long" else 167.84391568013112
+    step, slip = .01, .0005
+    native_price = (passivbot_rust.round_dn(close * (1.0 - slip), step) if side == "short"
+                    else passivbot_rust.round_up(close * (1.0 + slip), step))
+    native_tick = round(native_price / step)
+    slipped32 = np.float32(close) * (np.float32(1.0) + np.float32(slip) if side == "long"
+                                   else np.float32(1.0) - np.float32(slip))
+    units32 = np.float32(slipped32 / np.float32(step))
+    legacy_tick = int(np.ceil(np.float32(units32 - np.float32(1e-6))) if side == "long"
+                      else np.floor(np.float32(units32 + np.float32(1e-6))))
+    assert native_tick == (16794 if side == "long" else 16775)
+    assert legacy_tick == native_tick + (-1 if side == "long" else 1)
+    closes = np.full((6, 2), close, dtype=np.float64)
+    markets = [ProxyMarket(.001, step, .001, 0.0, 1.0, 0.0, .0001)] * 2
+    runner, row = _multicoin_exposure_fixture(
+        strategy_kind, side, count=6, closes=closes, highs=closes, lows=closes,
+        markets=markets, market_orders_allowed=True,
+        market_order_near_touch_fraction=.001, market_order_slippage_fraction=slip,
+    )
+    keys = EMA_ANCHOR_MULTICOIN_PARAM_KEYS if strategy_kind == "ema_anchor" else TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS
+    row[keys.index("entry_cooldown_minutes")] = 100.0
+    if strategy_kind == "ema_anchor": row[keys.index("offset_base")] = 0.0
+    else: row[keys.index("entry_initial_ema_distance_fraction")] = 0.0
+    # First planning is k=2; stored intent fills at k=3. Stops are exclusive.
+    output = runner.run(np.asarray([row], dtype=np.float64), end_steps=np.asarray([4], dtype=np.int32))
+    synchronize()
+    assert output["fill_count_entry"].item() == 2.0
+    assert output["open_positions"].item() == 2.0
+    assert output["fill_count"].item() == output["fill_count_entry"].item()
+    size = output["short_psize" if side == "short" else "psize"].item()
+    cost = output["short_pprice" if side == "short" else "pprice"].item()
+    assert size > 0.0
+    assert cost / size == pytest.approx(native_price, abs=5e-5)
+
+
+@pytest.mark.skipif(not GPU_AVAILABLE, reason="Apple MPS and NVIDIA CUDA unavailable")
+def test_market_execution_decode_retains_native_effective_step_clamp():
+    import passivbot_rust
+    probe = r"""
+kernel void market_effective_step_probe(
+    constant int* ticks, constant float* steps, device float* output,
+    uint b [[thread_position_in_grid]]
+) {
+    output[b] = ordinary_market_fill_price(ticks[b % 2], steps[b / 2]);
+}
+"""
+    steps64 = np.asarray([0.0, 2.0**-53, 2.0**-52, 2.0**-51])
+    ticks = torch.tensor([1, 3], dtype=torch.int32, device=gpu_device())
+    steps = torch.as_tensor(steps64.astype(np.float32), device=gpu_device())
+    output = torch.empty(8, dtype=torch.float32, device=gpu_device())
+    library = compile_shader(passivbot_rust.mps_ema_anchor_multicoin_source_py() + probe)
+    library.market_effective_step_probe(ticks, steps, output, threads=(8, 1, 1))
+    synchronize()
+    expected = np.asarray([[1.0, 3.0]] * 4) * np.maximum(steps64[:, None], 2.0**-52)
+    np.testing.assert_array_equal(output.cpu().numpy(), expected.astype(np.float32).reshape(-1))

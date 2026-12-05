@@ -4,21 +4,32 @@ from copy import deepcopy
 from .normalize import normalize_config
 from .parse import load_raw_config
 from .project import project_config
+from .result_records import extract_result_config
 from .runtime_compile import compile_runtime_config
-from .schema import get_template_config
+from .schema import get_starter_config, get_template_config
 
 
 def load_input_config(
-    config_path: str | None, *, log_info: bool = True
+    config_path: str | None,
+    *,
+    log_info: bool = True,
+    allow_result_records: bool = False,
+    use_starter: bool = False,
 ) -> tuple[dict, str, dict]:
+    """Load authored input or select the in-code profile for an omitted path."""
     if config_path:
         if log_info:
             logging.info("loading config %s", config_path)
         source = load_raw_config(config_path)
+        if allow_result_records:
+            source = extract_result_config(source)
         return source, config_path, deepcopy(source)
     if log_info:
-        logging.info("loading schema defaults from src/config/schema.py")
-    source = get_template_config()
+        logging.info(
+            "loading %s from src/config/schema.py",
+            "starter config" if use_starter else "schema defaults",
+        )
+    source = get_starter_config() if use_starter else get_template_config()
     return source, "", deepcopy(source)
 
 
@@ -34,6 +45,8 @@ def prepare_config(
     raw_snapshot: dict | None = None,
     effective_snapshot: dict | None = None,
 ) -> dict:
+    if not isinstance(config, dict):
+        raise TypeError("config must be a dict")
     source = deepcopy(config)
     if raw_snapshot is None:
         raw_snapshot = deepcopy(source.get("_raw", source))
@@ -65,8 +78,11 @@ def load_prepared_config(
     target: str = "canonical",
     runtime: str | None = None,
     log_info: bool = True,
+    allow_result_records: bool = False,
 ) -> dict:
-    source, base_config_path, raw_snapshot = load_input_config(config_path, log_info=log_info)
+    source, base_config_path, raw_snapshot = load_input_config(
+        config_path, log_info=log_info, allow_result_records=allow_result_records,
+    )
     return prepare_config(
         source,
         base_config_path=base_config_path,

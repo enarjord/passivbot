@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+import asyncio
+import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from ccxt.base.errors import (
+    DDoSProtection, DuplicateOrderId, ExchangeError, ExchangeNotAvailable, InsufficientFunds,
+    InvalidOrder, NetworkError, OperationRejected, OrderNotCached, OrderNotFound,
+    RateLimitExceeded, RequestTimeout,
+)
 
-from live import executor, reconciler
+from exchanges.bitunix import BitunixClient
+from exchanges.ccxt_bot import CCXTBot
+from exchanges.gateio import GateIOBot
+from live import executor, hsl_live, hsl_runtime, position_fill_sync, realized_close_admission
 from live.event_bus import EventTypes, ReasonCodes
 from live.freshness import FreshnessLedger
 from live.order_churn_gate import OrderChurnGateState
@@ -35,6 +46,11 @@ class _PlanBot:
     hedge_mode = True
     state_change_detected_by_symbol = set()
     _order_churn_gate_state = None
+    did_create_order = Passivbot.did_create_order
+    did_cancel_order = Passivbot.did_cancel_order
+    _cancel_result_requires_full_authoritative_confirmation = (
+        Passivbot._cancel_result_requires_full_authoritative_confirmation
+    )
 
     def __init__(self, *, cancel_error: Exception | None = None):
         self.cancel_error = cancel_error
@@ -48,6 +64,12 @@ class _PlanBot:
 
     def get_raw_balance(self):
         return 100.0
+
+    def _loss_gate_enabled(self):
+        return False
+
+    def _orchestrator_uses_realized_pnl(self):
+        return False
 
     def _is_market_execution_order(self, order):
         return order.get("type") == "market"
@@ -109,6 +131,336 @@ def execution_shell(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario, sent_ids, expected_cancels",
+    [
+        ("capped", ["close-1", "close-2"], ["close-1", "close-2"]),
+        ("ambiguous", ["close-1"], []),
+        ("contradictory_ack", ["close-1", "close-2"], ["close-1"]),
+        ("invalidated_in_limiter", ["close-1"], ["close-1"]),
+        ("position_fill_settling", ["close-1"], ["close-1"]),
+        ("queued_past_deadline", ["close-1"], ["close-1"]),
+        ("queued_past_account_expiry", ["close-1"], ["close-1"]),
+        ("admission_crosses_deadline", ["close-1"], ["close-1"]),
+        ("hsl_enables_in_limiter", ["close-1"], ["close-1"]),
+        ("slow_wire_response", ["close-1", "close-2"], ["close-1", "close-2"]),
+        ("response_count_mismatch", ["close-1", "close-2"], ["close-1"]),
+        ("denied_submitted_retry", ["close-1", "close-2"], ["close-1"]),
+        ("hsl_enabled", ["close-1"], ["close-1"]),
+        ("hsl_override_enabled", ["close-1"], ["close-1"]),
+        ("risk_critical_create", ["close-1"], ["close-1"]),
+        ("forced_panic_create", ["close-1"], ["close-1"]),
+    ],
+)
+async def test_bitunix_ordinary_cancel_wave(
+    execution_shell, monkeypatch, scenario, sent_ids, expected_cancels
+):
+    from test_hsl_runtime import NOW, bot as make_account
+    from live.position_fill_sync import PositionFillSync
+
+    class Bot(_PlanBot):
+        exchange = "bitunix"
+        execute_cancellations_parent = Passivbot.execute_cancellations_parent
+        execute_cancellation = Passivbot.execute_cancellation
+        execute_cancellations = CCXTBot.execute_cancellations
+        execute_order_plan_to_exchange = Passivbot.execute_order_plan_to_exchange
+        did_cancel_order = Passivbot.did_cancel_order
+        _cancel_result_requires_full_authoritative_confirmation = (
+            Passivbot._cancel_result_requires_full_authoritative_confirmation
+        )
+        _ambiguous_cancel_success_result = Passivbot._ambiguous_cancel_success_result
+
+        def _request_authoritative_confirmation(self, surfaces):
+            super()._request_authoritative_confirmation(surfaces)
+            Passivbot._request_authoritative_confirmation(self, surfaces)
+
+        def live_value(self, key):
+            delay_seconds = {
+                "queued_past_deadline": 0.05,
+                "queued_past_account_expiry": 2.0,
+                "slow_wire_response": 0.05,
+            }.get(scenario, 0.25)
+            return {
+                "execution_delay_seconds": delay_seconds,
+                "max_n_cancellations_per_batch": 2 if scenario == "capped" else 3,
+                "max_n_creations_per_batch": 3,
+            }[key]
+
+        def remove_order(self, order, **_):
+            self.cancelled.append(order["id"])
+            self.open_orders[order["symbol"]].remove(
+                next(row for row in self.open_orders[order["symbol"]] if row["id"] == order["id"])
+            )
+
+    bot = Bot()
+    vars(bot).update(vars(make_account()))
+    bot.config["bot"]["long"]["risk"]["hsl"]["enabled"] = scenario == "hsl_enabled"
+    if scenario == "hsl_override_enabled":
+        bot.coin_overrides = {"ALT/USDT:USDT": {"bot": {"long": {"risk": {"hsl": {"enabled": True}}}}}}
+    bot._account_invalidation_generation = 0
+    bot._health_orders_cancelled = 0
+    bot._live_market_snapshot_max_age_ms = lambda: 10_000
+    bot._ensure_freshness_ledger().stamp("open_orders", now_ms=NOW - 100)
+    if scenario == "queued_past_account_expiry":
+        bot._ensure_freshness_ledger().stamp("positions", now_ms=NOW - 9750)
+    bot._emit_execution_connector_call_started_event = lambda **kw: None
+    bot._monitor_record_event = lambda *args, **kwargs: None
+    bot._monitor_order_payload = lambda *args, **kwargs: {}
+    bot.log_order_action = lambda *args, **kwargs: None
+    bot._log_order_action_summary = lambda *args, **kwargs: None
+    bot._resolve_pb_order_type = lambda order: order["pb_order_type"]
+    bot.order_matches_bot_cancellation = lambda _: True
+    bot.add_to_recent_order_cancellations = lambda order: recorded.append(order["id"])
+    bot._position_fill_sync = PositionFillSync(lambda: 0.0)
+    symbol = "BTC/USDT:USDT"
+    position_key = (symbol, "long")
+    bot._position_fill_sync.observe({position_key: (0.0, 0.0)})
+    monkeypatch.setattr("utils.utc_ms", lambda: NOW)
+    order_events = []
+    monkeypatch.setattr(
+        Passivbot, "_emit_execution_order_event", lambda *a, **kw: order_events.append(kw)
+    )
+
+    async def handle_failures(failures):
+        if scenario == "denied_submitted_retry" and failures:
+            [(action, order, error)] = failures
+            assert action == "cancel" and order["id"] == "close-2"
+            assert isinstance(error, NetworkError)
+        else:
+            assert not failures
+
+    bot._handle_order_write_failures = handle_failures
+    ordinary = hsl_live.owner(bot)
+    admissions = []
+
+    async def record_creates(orders):
+        # The wave no longer withholds unrelated scopes; connector admission
+        # still requires the account cohort the cancels just changed.
+        assert hsl_live.active_ordinary_cancel_wave(bot) is None
+        admissions.extend(ordinary.admit(order, "create") for order in orders)
+        bot.created = list(orders)
+        return []
+
+    bot.execute_orders_parent = record_creates
+    cancels = [
+        dict(_order(name), id=name, reduce_only=name.startswith("close"))
+        for name in ("close-1", "close-2", "entry")
+    ]
+    if scenario == "capped":
+        cancels.reverse()
+        cancels[1], cancels[2] = cancels[2], cancels[1]
+    creates = [dict(_order("unrelated"), symbol="ETH/USDT:USDT")]
+    if scenario == "risk_critical_create":
+        creates[0]["execution_priority"] = "risk_critical"
+    elif scenario == "forced_panic_create":
+        creates[0]["pb_order_type"] = "close_panic_long"
+    bot.open_orders = {symbol: [dict(order) for order in cancels]}
+    wave = hsl_live.Wave(
+        NOW, NOW - 100, (), (), (), hsl_runtime.observe_positions(bot).payload,
+        hsl_runtime.observe_open_orders(bot), bot.get_raw_balance(), 0,
+    )
+    # The real final admission checks account state. This fixture isolates
+    # transport by providing a fixed risk evaluation result.
+    ordinary.capture = lambda **kwargs: wave
+    ordinary.bind(wave, cancels, creates)
+    sent, recorded = [], []
+    second_in_limiter = False
+
+    if scenario == "admission_crosses_deadline":
+        admit = ordinary.admit
+
+        def admit_at_deadline(order, action=None):
+            admitted = admit(order, action)
+            if second_in_limiter and action == "cancel":
+                # The event loop has not run the queue timeout yet. The write
+                # guard must detect crossing the deadline during sync admission.
+                ordinary._ordinary_cancel_wave.deadline = asyncio.get_running_loop().time()
+            return admitted
+
+        ordinary.admit = admit_at_deadline
+
+    async def throttle(**_):
+        nonlocal second_in_limiter
+        if len(sent) != 1:
+            return
+        second_in_limiter = True
+        if scenario == "invalidated_in_limiter":
+            bot._account_invalidation_generation += 1
+        elif scenario == "position_fill_settling":
+            bot._position_fill_sync.observe({position_key: (1.0, 100.0)})
+        elif scenario in {"queued_past_deadline", "queued_past_account_expiry"}:
+            await asyncio.Future()
+        elif scenario == "hsl_enables_in_limiter":
+            bot.config["bot"]["long"]["risk"]["hsl"]["enabled"] = True
+        elif scenario == "capped":
+            echo = dict(symbol=symbol, id="close-1", status="canceled", info={"tradeQty": "0"})
+            assert Passivbot._ws_order_update_is_self_echo(bot, [echo])
+            for unexpected in (
+                dict(echo, id="other-order"),
+                dict(echo, status="open"),
+                dict(echo, info={}),
+                dict(echo, info={"tradeQty": "0.01"}),
+            ):
+                assert not Passivbot._ws_order_update_is_self_echo(bot, [unexpected])
+
+    class Response:
+        status = 200
+
+        def __init__(self, order_id):
+            self.order_id = order_id
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def text(self):
+            if scenario == "slow_wire_response" and self.order_id == "close-2":
+                await asyncio.sleep(0.1)
+            if scenario == "ambiguous":
+                return json.dumps({
+                    "code": 0,
+                    "data": {"failureList": [
+                        {"orderId": self.order_id, "errorCode": "20007", "errorMsg": "order not found"}
+                    ]},
+                })
+            data = {"successList": [{"orderId": self.order_id}]}
+            if scenario == "contradictory_ack" and self.order_id == "close-2":
+                data["failureList"] = [{"orderId": self.order_id, "errorCode": "20007"}]
+            return json.dumps({"code": 0, "data": data})
+
+    class Session:
+        def request(self, method, url, *, data, **_):
+            order_id = json.loads(data)["orderList"][0]["orderId"]
+            sent.append(order_id)
+            return Response(order_id)
+
+    async def session():
+        return Session()
+
+    client = BitunixClient()
+    client.market = lambda _: {"id": "BTCUSDT"}
+    client._signed_headers = lambda *_: {}
+    client._get_session = session
+    client._throttle = throttle
+    bot.cca = client
+
+    if scenario == "denied_submitted_retry":
+        cancel_order = client.cancel_order
+
+        async def cancel_twice(order_id, symbol):
+            result = await cancel_order(order_id, symbol)
+            if order_id == "close-2":
+                bot._account_invalidation_generation += 1
+                return await cancel_order(order_id, symbol)
+            return result
+
+        client.cancel_order = cancel_twice
+    if scenario == "response_count_mismatch":
+        execute_cancellations = bot.execute_cancellations
+
+        async def invalidate_response(orders):
+            result = await execute_cancellations(orders)
+            return [] if orders[0]["id"] == "close-2" else result
+
+        bot.execute_cancellations = invalidate_response
+
+    legacy = scenario in {
+        "hsl_enabled", "hsl_override_enabled", "risk_critical_create", "forced_panic_create"
+    }
+    if legacy:
+        # Keep the legacy case focused on same-scope cancellation deferral.
+        creates[0]["symbol"] = symbol
+    snapshot = SimpleNamespace(account_invalidation_generation=0)
+    result = await asyncio.wait_for(
+        ordinary._service_ordinary(
+            (cancels, creates, snapshot, wave), {"ordinary_execute": 0}, now=NOW
+        ),
+        1.0,
+    )
+
+    assert result is None
+    assert sent == recorded == sent_ids
+    assert bot.cancelled == expected_cancels
+    assert hsl_live.active_ordinary_cancel_wave(bot) is None
+    if legacy or scenario in {"invalidated_in_limiter", "denied_submitted_retry"}:
+        # Same-scope deferral, or an account invalidation, withholds the create.
+        assert bot.created == []
+    else:
+        assert bot.created == creates
+        assert admissions == [False]
+        expected = {"open_orders"}
+        if scenario in {"ambiguous", "contradictory_ack", "response_count_mismatch", "denied_submitted_retry"}:
+            expected = {"balance", "positions", "open_orders", "fills"}
+        assert bot.confirmations == [expected]
+    if scenario == "response_count_mismatch":
+        assert [
+            event["order"]["id"]
+            for event in order_events
+            if event["reason_code"] == ReasonCodes.LENGTH_MISMATCH
+        ] == ["close-2"]
+    if scenario in {"ambiguous", "contradictory_ack"}:
+        assert [
+            event["order"]["id"]
+            for event in order_events
+            if event["event_type"] == EventTypes.EXECUTION_CANCEL_AMBIGUOUS_TERMINAL
+        ] == sent_ids[-1:]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocker", [None, "cancel", "risk", "unstuck"])
+async def test_create_wave_binding_respects_original_plan(
+    execution_shell, monkeypatch, blocker
+):
+    bot = _PlanBot()
+    bot.cca = SimpleNamespace(
+        supports_ordinary_create_wave=True, ordinary_create_recovery=object()
+    )
+    bot._hsl_live = SimpleNamespace(_ordinary_create_wave=None)
+    bot._current_planning_snapshot = SimpleNamespace(account_invalidation_generation=0)
+    cancelled = (
+        [{**_order("stale"), "symbol": "SOL/USDT:USDT"}] if blocker == "cancel" else []
+    )
+    planned = [
+        {
+            **_order(name),
+            "symbol": symbol,
+            "side": "sell",
+            "reduce_only": True,
+            "pb_order_type": "close_grid_long",
+        }
+        for name, symbol in (("one", "BTC/USDT:USDT"), ("two", "ETH/USDT:USDT"))
+    ]
+    if blocker == "risk":
+        planned.append(_order("panic", panic=True))
+    elif blocker == "unstuck":
+        planned.append({**planned[0], "pb_order_type": "close_unstuck_long"})
+    bound = []
+    confirmed = []
+    create_wave = SimpleNamespace(confirm=lambda _: confirmed.append(True))
+
+    def bind(owner, orders, snapshot):
+        assert owner is bot and snapshot is bot._current_planning_snapshot
+        bound.append(tuple(orders))
+        return create_wave
+
+    async def submit(orders):
+        assert hsl_live.active_ordinary_create_wave(bot) is (
+            create_wave if blocker is None else None
+        )
+        return orders
+
+    monkeypatch.setattr(hsl_live, "bind_ordinary_create_wave", bind)
+    bot.execute_orders_parent = submit
+    await executor.execute_order_plan(bot, cancelled, planned)
+    assert bot.cancelled == cancelled
+    assert bound == ([tuple(planned)] if blocker is None else [])
+    assert confirmed == ([True] if blocker is None else [])
+    assert hsl_live.active_ordinary_create_wave(bot) is None
+
+
+@pytest.mark.asyncio
 async def test_stale_actual_defers_normal_create_for_same_symbol_and_pside(
     execution_shell,
 ):
@@ -121,7 +473,7 @@ async def test_stale_actual_defers_normal_create_for_same_symbol_and_pside(
 
     assert bot.cancelled == [stale]
     assert bot.created == []
-    assert bot.confirmations == [{"balance", "positions", "open_orders", "fills"}]
+    assert bot.confirmations == [{"open_orders"}]
     [barrier] = [
         event
         for event in events
@@ -154,7 +506,7 @@ async def test_cancel_first_allows_creates_for_unaffected_position_scopes(
 
     assert bot.cancelled == [stale]
     assert bot.created == [other_pside, other_symbol]
-    assert bot.confirmations == [{"balance", "positions", "open_orders", "fills"}]
+    assert bot.confirmations == [{"open_orders"}]
     [barrier] = [
         event
         for event in events
@@ -341,7 +693,7 @@ async def test_final_churn_distance_recheck_runs_after_exchange_config_writes(
             "order_replacement_churn_gate_activation_count": 1,
             "order_replacement_churn_gate_window_minutes": 10.0,
             "max_n_creations_per_batch": 20,
-            "order_replacement_churn_gate_market_dist_pct": 0.005,
+            "order_replacement_churn_gate_market_distance_fraction": 0.005,
         }[key]
 
     async def update_configs(symbols):
@@ -424,215 +776,281 @@ async def test_risk_first_capacity_applies_after_exchange_config_writes(
     assert ordinary["_churn_gate_reason"] == "batch_capacity"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "case, prefer_close",
-    [
-        ("uncovered", True),
-        ("resting_entry", True),
-        ("covered", False),
-        ("ambiguous_resting_order", False),
-        ("flat", False),
-        ("position_size_unavailable", False),
-        ("stale_signature", False),
-        ("pending_confirmation", False),
-        ("position_fill_sync", False),
-        ("loss_gate", False),
-        ("other_exchange", False),
-    ],
-)
-async def test_hyperliquid_creation_capacity_prioritizes_confirmed_uncovered_close(
-    execution_shell, case, prefer_close
-):
-    _, events = execution_shell
-    bot = _PlanBot()
-    bot.exchange = "hyperliquid" if case != "other_exchange" else "bybit"
-    bot.hedge_mode = False
-    bot._order_churn_gate_enabled_for_connector = False
-    bot.live_value = {"max_n_creations_per_batch": 3}.__getitem__
-    bot._live_max_realized_loss_pct = lambda: 0.1 if case == "loss_gate" else 1.0
-    close = dict(
-        _order("uncovered_close"), side="sell", reduce_only=True,
-        pb_order_type="close_grid_long",
-    )
-    size = {
-        "flat": 0.0,
-        "position_size_unavailable": None,
-    }.get(case, 2.0)
-    bot.positions = {close["symbol"]: {"long": {"size": size}}}
-    bot.fetched_open_orders = []
-    if case == "covered":
-        bot.fetched_open_orders = [dict(close)]
-    elif case == "resting_entry":
-        bot.fetched_open_orders = [_order("resting_entry")]
-    elif case == "ambiguous_resting_order":
-        bot.fetched_open_orders = [{"symbol": close["symbol"], "side": "sell"}]
-
-    ledger = FreshnessLedger()
-    ledger.begin_epoch()
-    surfaces = ("balance", "positions", "open_orders")
-    for surface in surfaces:
-        ledger.stamp(surface, surface, now_ms=100)
-    bot._ensure_freshness_ledger = lambda: ledger
-    bot._current_planning_snapshot = PlanningSnapshot.capture(
-        ts_ms=100,
-        exchange=bot.exchange,
-        user="test",
-        ledger=ledger,
-        required_surfaces=surfaces,
-        min_epochs=dict.fromkeys(surfaces, 1),
-        symbols=[close["symbol"]],
-        market_snapshots={},
-        market_snapshot_max_age_ms=100,
-    )
-    if case == "stale_signature":
-        ledger.stamp("open_orders", "changed", now_ms=101)
-    if case == "pending_confirmation":
-        bot._authoritative_pending_confirmations = {"fills": 2}
-    if case == "position_fill_sync":
-        bot._position_fill_sync = SimpleNamespace(
-            blocked=lambda scope: scope == (close["symbol"], close["position_side"]),
-        )
-
-    entry = dict(_order("entry"), symbol="ETH/USDT:USDT")
-    risk_first = dict(_order("risk_first", panic=True), symbol="LTC/USDT:USDT")
-    risk_second = dict(close, name="risk_second", execution_priority="risk_critical")
-    await executor.execute_order_plan(
-        bot, [], [entry, risk_first, close, risk_second]
+def _limit_close(name, *, pside="long"):
+    return dict(
+        _order(name), position_side=pside, reduce_only=True,
+        side={"long": "sell", "short": "buy"}[pside],
+        pb_order_type=f"close_grid_{pside}",
     )
 
-    expected = [risk_first, risk_second, close if prefer_close else entry]
-    assert bot.created == expected
-    assert (entry if prefer_close else close)["_churn_gate_reason"] == "batch_capacity"
-    (capacity,) = [
-        event for event in events if event["reason_code"] == ReasonCodes.BATCH_CAPACITY
-    ]
-    diagnostic = capacity["data"].get("uncovered_close_priority")
-    if prefer_close or case == "other_exchange":
-        assert diagnostic is None
-        return
-    expected_reason = {
-        "covered": "resting_close_present",
-        "ambiguous_resting_order": "ambiguous_resting_order",
-        "flat": "position_not_held",
-        "position_size_unavailable": "position_size_unavailable",
-        "stale_signature": "surface_signature_changed",
-        "pending_confirmation": "authoritative_confirmation_pending",
-        "position_fill_sync": "position_fill_settling",
-        "loss_gate": "realized_loss_order_preserved",
-    }[case]
-    assert diagnostic["deferred_sample"] == [{
-        "symbol": close["symbol"], "position_side": "long", "eligibility": expected_reason,
-    }]
-    assert diagnostic["selected_risk_critical"] == 2
-    assert diagnostic["selected_uncovered"] == 0
-    if case in {"pending_confirmation", "stale_signature"}:
-        assert diagnostic["proof"]["surface"] == (
-            "fills" if case == "pending_confirmation" else "open_orders"
-        )
 
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("invalidate_generation", [False, True])
-async def test_unrelated_cancel_delays_uncovered_close_priority(
-    execution_shell, invalidate_generation
-):
-    _, events = execution_shell
+def _hyperliquid_capacity_bot(*, cap=1):
     bot = _PlanBot()
     bot.exchange = "hyperliquid"
-    bot._order_churn_gate_enabled_for_connector = True
+    bot.hedge_mode = False
+    bot.live_value = {"max_n_creations_per_batch": cap}.__getitem__
+    bot.positions = {"BTC/USDT:USDT": {"long": {"size": 2.0}}}
+    bot.fetched_open_orders = []
     bot._account_invalidation_generation = 0
-    bot.live_value = {"max_n_creations_per_batch": 3}.__getitem__
-    bot._live_max_realized_loss_pct = lambda: 1.0
-    entries = [
-        dict(_order(f"entry_{i}"), symbol=f"{coin}/USDT:USDT")
-        for i, coin in enumerate(("DOGE", "LTC", "LINK"))
-    ]
-    closes = [
-        dict(
-            _order(f"close_{i}"),
-            price=100.0 + i,
-            side="sell",
-            reduce_only=True,
-            pb_order_type="close_grid_long",
-        )
-        for i in range(2)
-    ]
-    symbol = closes[0]["symbol"]
-    bot.positions = {symbol: {"long": {"size": 2.0}}}
-    stale = dict(closes[0], name="stale", symbol="ETH/USDT:USDT")
-    replacement = dict(stale, name="replacement", price=102.0)
-    bot.fetched_open_orders = [stale]
     ledger = FreshnessLedger()
     bot._ensure_freshness_ledger = lambda: ledger
-    bot._request_authoritative_confirmation = (
-        Passivbot._request_authoritative_confirmation.__get__(bot)
-    )
+    return bot, ledger
 
-    def confirm_account():
-        epoch = ledger.begin_epoch()
-        surfaces = ("balance", "positions", "open_orders", "fills")
-        for name in surfaces:
-            ledger.stamp(name, name, now_ms=epoch * 100)
-        bot._current_planning_snapshot = PlanningSnapshot.capture(
-            ts_ms=epoch * 100,
-            exchange=bot.exchange,
-            user="test",
-            ledger=ledger,
-            required_surfaces=surfaces,
-            min_epochs=dict.fromkeys(surfaces, epoch),
-            symbols=[symbol, stale["symbol"], *(order["symbol"] for order in entries)],
-            market_snapshots={},
-            market_snapshot_max_age_ms=100,
-            account_invalidation_generation=bot._account_invalidation_generation,
+
+def _capture_close_capacity_snapshot(bot, ledger, **overrides):
+    epoch = ledger.begin_epoch()
+    signatures = {
+        "balance": 100.0,
+        "positions": tuple(
+            (symbol, side, position.get("size"))
+            for symbol, sides in bot.positions.items() for side, position in sides.items()
+        ),
+        "open_orders": tuple(
+            (order.get("symbol"), order.get("position_side"), order.get("side"))
+            for order in bot.fetched_open_orders
+            if isinstance(order, dict)
+        ),
+        "fills": (),
+    }
+    for surface, signature in signatures.items():
+        ledger.stamp(surface, signature, now_ms=epoch * 100)
+    kwargs = {
+        "required_surfaces": signatures,
+        "min_epochs": dict.fromkeys(signatures, epoch),
+        **overrides,
+    }
+    bot._current_planning_snapshot = PlanningSnapshot.capture(
+        ts_ms=epoch * 100, exchange=bot.exchange, user="test", ledger=ledger,
+        symbols=(), market_snapshots={}, market_snapshot_max_age_ms=1000,
+        account_invalidation_generation=bot._account_invalidation_generation,
+        **kwargs,
+    )
+    return bot._current_planning_snapshot
+
+
+@pytest.mark.parametrize(
+    "case, eligibility, proof_reason, surface",
+    [
+        ("uncovered", None, None, None),
+        ("resting_entry", None, None, None),
+        ("covered", "resting_close_present", "account_snapshot_confirmed", None),
+        ("opposite_side_close", "resting_close_present", "account_snapshot_confirmed", None),
+        ("ambiguous", "ambiguous_resting_order", "account_snapshot_confirmed", None),
+        ("flat", "position_not_held", "account_snapshot_confirmed", None),
+        ("missing_size", "position_size_unavailable", "account_snapshot_confirmed", None),
+        ("null_size", "position_size_unavailable", "account_snapshot_confirmed", None),
+        ("nan_size", "position_size_unavailable", "account_snapshot_confirmed", None),
+        ("infinite_size", "position_size_unavailable", "account_snapshot_confirmed", None),
+        ("fill_sync", "position_fill_settling", "account_snapshot_confirmed", None),
+        ("no_snapshot", None, "planning_snapshot_missing", None),
+        ("missing_generation", None, "account_generation_missing", None),
+        ("generation", None, "account_generation_changed", None),
+        ("missing_stamp", None, "missing_snapshot_surfaces", None),
+        ("account_epoch", None, "account_epoch_changed", None),
+        ("surface_epoch", None, "surface_epoch_changed", "positions"),
+        ("unconfirmed_stamp", None, "snapshot_surface_unconfirmed", "positions"),
+        ("stale_signature", None, "surface_signature_changed", "open_orders"),
+        ("missing_signature", None, "surface_signature_missing", "positions"),
+        ("pending_fill", None, "authoritative_confirmation_pending", "fills"),
+        ("pending_unknown", None, "authoritative_confirmation_pending", "other"),
+        ("missing_committed", None, "committed_open_orders_unavailable", None),
+        ("malformed_committed", None, "committed_open_order_malformed", None),
+    ],
+)
+def test_hyperliquid_capacity_uses_confirmed_uncovered_close(
+    execution_shell, case, eligibility, proof_reason, surface
+):
+    _, events = execution_shell
+    bot, ledger = _hyperliquid_capacity_bot()
+    close = _limit_close("close")
+    entry = dict(_order("entry"), symbol="ETH/USDT:USDT")
+    position = bot.positions[close["symbol"]]["long"]
+    if case in {"flat", "null_size", "nan_size", "infinite_size"}:
+        position["size"] = {
+            "flat": 0.0, "null_size": None, "nan_size": float("nan"),
+            "infinite_size": float("inf"),
+        }[case]
+    elif case == "missing_size":
+        position.clear()
+    if case == "covered":
+        bot.fetched_open_orders = [close.copy()]
+        bot.open_orders = {}
+    elif case == "opposite_side_close":
+        bot.fetched_open_orders = [_limit_close("resting", pside="short")]
+    elif case == "ambiguous":
+        bot.fetched_open_orders = [close.copy(), {"symbol": close["symbol"], "side": "sell"}]
+    elif case == "resting_entry":
+        bot.fetched_open_orders = [_order("resting")]
+        bot.open_orders = {close["symbol"]: [close.copy()]}
+    elif case == "malformed_committed":
+        bot.fetched_open_orders = [{"side": "sell"}]
+
+    snapshot = _capture_close_capacity_snapshot(bot, ledger)
+    if case == "no_snapshot":
+        snapshot = None
+    elif case == "missing_generation":
+        snapshot = SimpleNamespace(epoch=snapshot.epoch, surfaces=snapshot.surfaces)
+    elif case == "generation":
+        bot._account_invalidation_generation += 1
+    elif case == "missing_stamp":
+        snapshot = replace(
+            snapshot, surfaces=tuple(stamp for stamp in snapshot.surfaces if stamp.name != "positions")
         )
-
-    cancel = bot.execute_cancellations_parent
-
-    async def cancel_and_maybe_invalidate(orders):
-        result = await cancel(orders)
-        if result and invalidate_generation:
-            reconciler.mark_account_critical_state_dirty(
-                bot, reason="test_order_update", symbols=[stale["symbol"]]
+    elif case == "account_epoch":
+        ledger.begin_epoch()
+    elif case == "surface_epoch":
+        ledger.stamp("positions", ledger.surface_signature("positions"), now_ms=101, epoch=2)
+    elif case == "unconfirmed_stamp":
+        snapshot = _capture_close_capacity_snapshot(
+            bot, ledger, min_epochs=dict.fromkeys(snapshot.required_surfaces, ledger.epoch + 2)
+        )
+    elif case == "stale_signature":
+        ledger.stamp("open_orders", ("changed",), now_ms=101)
+    elif case == "missing_signature":
+        ledger.stamp("positions", now_ms=101)
+        snapshot = replace(
+            snapshot, surfaces=tuple(
+                replace(stamp, signature=None) if stamp.name == "positions" else stamp
+                for stamp in snapshot.surfaces
             )
-        return result
+        )
+    elif case in {"pending_fill", "pending_unknown"}:
+        bot._authoritative_pending_confirmations = {
+            "fills" if case == "pending_fill" else "private-surface": ledger.epoch + 1
+        }
+        ledger.stamp("open_orders", ("also changed",), now_ms=101)
+    elif case == "missing_committed":
+        del bot.fetched_open_orders
+    elif case == "fill_sync":
+        bot.config = {"bot": {"portfolio": {"risk": {"hsl": {"scope": "coin"}}}}}
+        bot._position_fill_sync = position_fill_sync.PositionFillSync(clock=lambda: 0.0)
+        bot._position_fill_sync.observe({})
+        bot._position_fill_sync.observe({(close["symbol"], "long"): (2.0, 100.0)})
 
-    bot.execute_cancellations_parent = cancel_and_maybe_invalidate
-    confirm_account()
-    await executor.execute_order_plan(bot, [stale], [*entries, *closes, replacement])
-
-    assert bot.cancelled == [stale]
-    assert bot._authoritative_pending_confirmations == dict.fromkeys(
-        bot._authoritative_full_confirmation_surfaces(), 2
+    selected = executor._apply_creation_batch_capacity(
+        bot, [entry, close], planning_snapshot=snapshot
     )
-    barrier, capacity, *skipped = events
-    assert barrier["reason_code"] == ReasonCodes.ACCOUNT_CANCEL_FIRST_BARRIER
-    assert barrier["symbols"] == [stale["symbol"]]
-    assert capacity["reason_code"] == ReasonCodes.BATCH_CAPACITY
-    blocked = capacity["data"]["uncovered_close_priority"]
-    assert blocked["deferred_ordinary_closes"] == 2
-    if invalidate_generation:
-        assert blocked["proof"] == {"reason": "account_generation_changed"}
-        assert bot.created == []
-        (state_change,) = skipped
-        assert state_change["reason_code"] == ReasonCodes.STATE_CHANGE_DETECTED
-        assert state_change["order_count"] == 3
+    (event,) = events
+    assert event["event_type"] == EventTypes.EXECUTION_CREATE_DEFERRED
+    assert event["reason_code"] == ReasonCodes.BATCH_CAPACITY
+    if proof_reason is None:
+        assert selected == [close]
+        assert entry["_churn_gate_reason"] == "batch_capacity"
+        assert "uncovered_close_priority" not in event["data"]
     else:
-        assert blocked["proof"]["reason"] == "authoritative_confirmation_pending"
-        assert blocked["proof"]["surface"] in bot._authoritative_pending_confirmations
-        assert bot.created == entries
-        assert not skipped
+        assert selected == [entry]
+        assert event["data"]["uncovered_close_priority"] == {
+            "proof": {"reason": proof_reason, **({"surface": surface} if surface else {})},
+            "selected_risk_critical": 0,
+            "selected_uncovered": 0,
+            "selected_ordinary": 1,
+            "deferred_ordinary_closes": 1,
+            "deferred_sample": [{
+                "symbol": close["symbol"], "position_side": "long",
+                "eligibility": eligibility or proof_reason,
+            }],
+        }
 
-    events.clear()
-    bot.fetched_open_orders = []
-    confirm_account()
-    bot.state_change_detected_by_symbol.clear()
-    await executor.execute_order_plan(bot, [], [*entries, *closes])
 
-    assert bot.created == [*closes, entries[0]]
-    (capacity,) = events
-    assert capacity["reason_code"] == ReasonCodes.BATCH_CAPACITY
-    assert "uncovered_close_priority" not in capacity["data"]
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lose_sink", [False, True])
+async def test_hyperliquid_close_capacity_stable_tiers_and_bounded_sample(
+    execution_shell, monkeypatch, lose_sink
+):
+    _, events = execution_shell
+    bot, ledger = _hyperliquid_capacity_bot(cap=4)
+    close_orders = [_limit_close(f"close-{i}") for i in range(11)]
+    for i, order in enumerate(close_orders):
+        order["symbol"] = f"COIN{i}/USDT:USDT"
+        bot.positions[order["symbol"]] = {"long": {"size": 2.0}}
+    risk_orders = [
+        _order("panic", panic=True),
+        _limit_close("protective-close"),
+    ]
+    risk_orders[1]["execution_priority"] = "risk_critical"
+    entry = dict(_order("entry"), symbol="ETH/USDT:USDT")
+    _capture_close_capacity_snapshot(bot, ledger)
+
+    if lose_sink:
+        def fail_capacity_event(_bot, **event):
+            events.append(event)
+            raise RuntimeError("unavailable diagnostic sink")
+
+        monkeypatch.setattr(Passivbot, "_emit_execution_create_filter_event", fail_capacity_event)
+
+    await executor.execute_order_plan(
+        bot, [], [entry, close_orders[0], risk_orders[0], *close_orders[1:], risk_orders[1]]
+    )
+
+    assert bot.created == [*risk_orders, *close_orders[:2]]
+    assert all(order["_churn_gate_reason"] == "batch_capacity" for order in close_orders[2:])
+    (event,) = events
+    diagnostic = event["data"]["uncovered_close_priority"]
+    assert diagnostic["selected_risk_critical"] == 2
+    assert diagnostic["selected_uncovered"] == 2
+    assert diagnostic["selected_ordinary"] == 0
+    assert diagnostic["deferred_ordinary_closes"] == 9
+    assert diagnostic["deferred_sample"] == [
+        {"symbol": order["symbol"], "position_side": "long", "eligibility": "eligible_for_priority"}
+        for order in close_orders[2:10]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_hyperliquid_capacity_preserves_native_realized_loss_order(execution_shell):
+    _, events = execution_shell
+    bot, ledger = _hyperliquid_capacity_bot(cap=2)
+    bot._loss_gate_enabled = lambda: True
+    snapshot = _capture_close_capacity_snapshot(bot, ledger)
+    uncovered = _limit_close("uncovered")
+    allocated = dict(_limit_close("allocated"), symbol="ETH/USDT:USDT")
+    risk = _order("risk", panic=True)
+    bot._realized_close_allocation = SimpleNamespace(
+        snapshot=snapshot, headroom=1, priority={realized_close_admission._order_key(allocated): 0}
+    )
+    await executor.execute_order_plan(bot, [], [uncovered, risk, allocated])
+
+    assert bot.created == [risk, allocated]
+    (event,) = events
+    diagnostic = event["data"]["uncovered_close_priority"]
+    assert diagnostic["proof"] == {"reason": "realized_loss_order_preserved"}
+    assert diagnostic["deferred_sample"][0]["eligibility"] == "realized_loss_order_preserved"
+
+
+@pytest.mark.parametrize("exchange, cap, ordinary_close", [
+    ("bybit", 1, True), ("hyperliquid", 2, True), ("hyperliquid", 1, False),
+])
+def test_uncovered_close_capacity_payload_absent_when_inapplicable(
+    execution_shell, exchange, cap, ordinary_close
+):
+    _, events = execution_shell
+    bot, ledger = _hyperliquid_capacity_bot(cap=cap)
+    bot.exchange = exchange
+    entry = _order("entry")
+    close = _limit_close("close")
+    if not ordinary_close:
+        close["type"] = "market"
+    orders = [entry, close]
+    snapshot = _capture_close_capacity_snapshot(bot, ledger)
+    expected = [close, entry] if ordinary_close else orders
+    assert executor._apply_creation_batch_capacity(bot, orders, planning_snapshot=snapshot) == expected[:cap]
+    assert len(events) == 2 - cap
+    assert all("uncovered_close_priority" not in event["data"] for event in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["hyperliquid", "kucoin", "bitget", "bybit"])
+async def test_uncovered_close_precedes_unrelated_cancel(execution_shell, exchange):
+    bot, ledger = _hyperliquid_capacity_bot()
+    bot.exchange = exchange
+    entry = dict(_order("entry"), symbol="ETH/USDT:USDT")
+    close = _limit_close("uncovered-close")
+    stale = dict(_limit_close("stale"), symbol="LTC/USDT:USDT")
+    bot.fetched_open_orders = [stale]
+    _capture_close_capacity_snapshot(bot, ledger)
+    await executor.execute_order_plan(bot, [stale], [entry, close])
+    assert bot.cancelled == []
+    assert bot.created == [close]
 
 
 @pytest.mark.asyncio
@@ -651,7 +1069,7 @@ async def test_capacity_selects_later_admissible_order_after_churn_deferral(
             "max_n_creations_per_batch": 1,
             "order_replacement_churn_gate_activation_count": 1,
             "order_replacement_churn_gate_window_minutes": 10.0,
-            "order_replacement_churn_gate_market_dist_pct": 0.005,
+            "order_replacement_churn_gate_market_distance_fraction": 0.005,
         }[key]
 
     async def update_configs(symbols):
@@ -672,6 +1090,89 @@ async def test_capacity_selects_later_admissible_order_after_churn_deferral(
     assert bot.configured == [[stable["symbol"], far_churn["symbol"]]]
     assert bot.created == [stable]
     assert far_churn["_churn_gate_reason"] == "allowance_exhausted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deferred_sibling", [False, True])
+@pytest.mark.parametrize("strategy_hedge_mode", [False, True])
+async def test_confirmed_uncovered_bitunix_close_executes_after_replan(
+    execution_shell, deferred_sibling, strategy_hedge_mode
+):
+    from live.freshness import FreshnessLedger
+    from live.planning_snapshot import PlanningSnapshot
+
+    bot = _PlanBot()
+    bot.exchange = "bitunix"
+    bot._config_hedge_mode = strategy_hedge_mode
+    ledger = FreshnessLedger()
+    bot._ensure_freshness_ledger = lambda: ledger
+    bot._order_churn_gate_state = OrderChurnGateState()
+    bot._order_churn_gate_state.record_action_attempts(
+        1, now_monotonic=executor.time.monotonic()
+    )
+    bot._authoritative_pending_confirmations = {}
+    bot.live_value = {
+        "max_n_creations_per_batch": 1,
+        "order_replacement_churn_gate_activation_count": 1,
+        "order_replacement_churn_gate_window_minutes": 10.0,
+        "order_replacement_churn_gate_market_distance_fraction": 0.005,
+    }.__getitem__
+    close = dict(
+        _order("replacement"),
+        side="sell",
+        reduce_only=True,
+        pb_order_type="close_grid_long",
+        _churn_evidence=True,
+        _churn_gate_market_distance=0.01,
+    )
+    old = dict(close, id="old", price=98.0)
+    symbol = close["symbol"]
+    bot.positions = {symbol: {"long": {"size": 2.0}}}
+    bot.fetched_open_orders = [old]
+
+    def capture_account():
+        ledger.begin_epoch()
+        signatures = {
+            "positions": ((symbol, "long", 2.0),),
+            "open_orders": tuple(order["id"] for order in bot.fetched_open_orders),
+        }
+        for surface, signature in signatures.items():
+            ledger.stamp(surface, signature, now_ms=1000)
+        bot._current_planning_snapshot = PlanningSnapshot.capture(
+            ts_ms=1000,
+            exchange=bot.exchange,
+            user="test",
+            ledger=ledger,
+            required_surfaces=signatures,
+            min_epochs=dict.fromkeys(signatures, ledger.epoch),
+            symbols=(),
+            market_snapshots={},
+            market_snapshot_max_age_ms=1000,
+        )
+
+    capture_account()
+    await executor.execute_order_plan(bot, [old], [close])
+    assert bot.cancelled == [old]
+    assert bot.created == []
+    assert bot.confirmations == [{"open_orders"}]
+
+    bot.fetched_open_orders = []
+    capture_account()
+    entry = dict(_order("entry"), symbol="ETH/USDT:USDT")
+    plan = [entry, close]
+    if deferred_sibling:
+        sibling = dict(close, name="recent-close", price=103.0)
+        plan.append(sibling)
+        bot.order_was_recently_updated = lambda order: 1000 if order is sibling else 0
+    await executor.execute_order_plan(bot, [], plan)
+
+    if deferred_sibling:
+        assert bot.created == [entry]
+        assert close["_churn_gate_reason"] == "allowance_exhausted"
+    else:
+        assert bot.created == [close]
+        assert close["_churn_gate_reason"] == "uncovered_close_exempt"
+        assert entry["_churn_gate_reason"] == "batch_capacity"
 
 
 @pytest.mark.asyncio
@@ -776,7 +1277,9 @@ async def test_account_invalidation_rechecked_inside_each_connector_task(
     admitted_generation = getattr(bot, "_account_invalidation_generation", 0)
     admission = SimpleNamespace(
         _write_lock=asyncio.Lock(),
-        admit=lambda order: getattr(bot, "_account_invalidation_generation", 0)
+        admit=lambda order, action=None: getattr(
+            bot, "_account_invalidation_generation", 0
+        )
         == admitted_generation,
     )
     monkeypatch.setattr(hsl_live, "owner", lambda bot: admission)
@@ -788,7 +1291,7 @@ async def test_account_invalidation_rechecked_inside_each_connector_task(
         "max_n_creations_per_batch": 10,
         "order_replacement_churn_gate_activation_count": 10,
         "order_replacement_churn_gate_window_minutes": 10.0,
-        "order_replacement_churn_gate_market_dist_pct": 0.005,
+        "order_replacement_churn_gate_market_distance_fraction": 0.005,
     }[key]
     ledger = FreshnessLedger()
     ledger.begin_epoch()
@@ -907,3 +1410,258 @@ async def test_account_invalidation_rechecked_inside_each_connector_task(
         )
         == 2 - expected_calls
     )
+
+
+@pytest.mark.parametrize("response, requires_fills", [
+    ({"status": "canceled", "filled": "0"}, False),
+    ({"status": "canceled", "filled": "0.25"}, True),
+    ({"status": "closed"}, True),
+    ({"status": "partially_filled"}, True),
+    ({"filled": "unavailable"}, True),
+    ({"_passivbot_cancel_requires_full_authoritative_confirmation": True}, True),
+])
+def test_cancel_fill_evidence_controls_full_confirmation(response, requires_fills):
+    assert Passivbot._cancel_result_requires_full_authoritative_confirmation(None, response) is requires_fills
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["rejected", "raw_rejection", "uncertain", "generation", "symbol"])
+async def test_postponed_cancel_after_priority_submission(execution_shell, monkeypatch, outcome):
+    bot, ledger = _hyperliquid_capacity_bot()
+    close = _limit_close("priority")
+    stale = dict(_limit_close("stale"), symbol="LTC/USDT:USDT")
+    bot.fetched_open_orders = [stale]
+    _capture_close_capacity_snapshot(bot, ledger)
+    bot.log_order_action = bot._log_order_action_summary = lambda *a, **kw: None
+    bot.did_create_order = lambda result: False
+    bot._resolve_pb_order_type = lambda order: order["pb_order_type"]
+    monkeypatch.setattr(Passivbot, "_emit_execution_order_event", lambda *a, **kw: None)
+    bot.execute_orders_parent = lambda orders: executor.execute_orders_parent(bot, orders)
+
+    async def submit(orders):
+        assert orders == [close]
+        if outcome == "generation":
+            bot._account_invalidation_generation += 1
+        if outcome == "symbol":
+            bot.state_change_detected_by_symbol.add(close["symbol"])
+        if outcome == "raw_rejection":
+            return [{"info": {"ordStatus": "Rejected"}}]
+        return [{} if outcome == "uncertain" else {"status": "rejected"}]
+
+    async def unacknowledged_cancel(orders):
+        bot.cancelled.extend(orders)
+        return []
+
+    bot.execute_orders = submit
+    bot.execute_cancellations_parent = unacknowledged_cancel
+    await executor.execute_order_plan(bot, [stale], [close])
+    assert bot.cancelled == ([stale] if outcome in {"rejected", "raw_rejection"} else [])
+    if outcome in {"rejected", "uncertain"}:
+        assert "fills" in bot.confirmations[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome, cancels", [
+    ({"info": {"orderStatus": "Rejected"}}, 1),
+    ({"status": "rejected"}, 1),
+    ({"id": "1", "status": "canceled", "filled": 0.0}, 1),
+    ({"id": "1", "status": "failed", "info": {"cumExecQty": "0"}}, 1),
+    ({"id": "1", "status": "canceled", "filled": 0.5}, 0),
+    ({"id": "1", "status": "expired", "filled": "0.25"}, 0),
+    ({"id": "1", "status": "canceled"}, 0),
+    ({"id": "1", "status": "rejected"}, 0),
+    ({"status": "rejected", "info": {"ordId": "1"}}, 0),
+    ({"status": "failed", "info": {"cumQty": "NaN"}}, 0),
+    ({"status": "rejected", "filled": "Infinity"}, 0),
+    ({"status": "canceled", "filled": "0", "info": {"accFillSz": "0.01"}}, 0),
+    ({"status": "canceled", "filled": "0", "info": {"status": "PART_FILLED_CANCELED"}}, 0),
+    (InvalidOrder('okx {"code":"51016","msg":"too many orders"}'), 0),
+    (InvalidOrder('okx {"sCode":"51011"}'), 0),
+    (InvalidOrder('binanceusdm {"code":-4116}'), 0),
+    (InvalidOrder('bybit {"retCode":170141}'), 0),
+    (InvalidOrder('bybit {"retCode":110072}'), 0),
+    (DuplicateOrderId("Too many open orders"), 0),
+    (OrderNotFound("Order was never placed, already canceled, or filled."), 0),
+    (OrderNotCached("too many orders"), 0),
+    (InvalidOrder("unknown order error"), 0),
+    (ExchangeError("unclassified exchange error"), 0),
+    (InsufficientFunds("client order id already exists"), 0),
+    (ExchangeNotAvailable("too many orders"), 0),
+    (DDoSProtection("too many orders"), 0),
+    (RateLimitExceeded("too many orders"), 0),
+    pytest.param(InvalidOrder("Bitunix error 30099"), 0, id="pending-unrecognized-bitunix"),
+    pytest.param(InsufficientFunds("Bitunix error 20003"), 0, id="pending-bitunix-veto"),
+    pytest.param({"status": "expired", "id": "1", "filled": 0}, 0, id="gateio-ack"),
+    (ExchangeError('okx {"sCode":"51025"}'), 1),
+    (ExchangeError('kucoin {"code":"126011"}'), 1),
+    (OperationRejected('binanceusdm {"code":-2025}'), 1),
+    (InvalidOrder("order count exceeds the limit"), 1),
+    (InsufficientFunds("insufficient funds"), 1),
+    pytest.param(None, 1, id="proven-bitunix-rejection"),
+    (ExchangeError("Too many open orders"), 1),
+    (NetworkError("offline"), 0),
+    (RequestTimeout("timeout"), 0),
+    ({}, 0),
+    ({"status": "open"}, 0),
+])
+async def test_priority_close_connector_confirmation(
+    execution_shell, monkeypatch, request, outcome, cancels
+):
+    from test_hsl_runtime import NOW, bot as make_account
+
+    bot, ledger = _hyperliquid_capacity_bot()
+    vars(bot).update(vars(make_account()))
+    bot._ensure_freshness_ledger = lambda: ledger
+    bot.config["bot"]["long"]["risk"]["hsl"]["enabled"] = False
+    close = dict(_limit_close("priority"), symbol=next(iter(bot.positions)))
+    bot.add_to_recent_order_cancellations = lambda order: None
+    bot.add_to_recent_order_executions = lambda order: bot.created.append(order)
+    stale = dict(_limit_close("stale"), symbol="LTC/USDT:USDT", id="stale")
+    bot.open_orders = {stale["symbol"]: [stale]}
+    bot.fetched_open_orders = [stale]
+    _capture_close_capacity_snapshot(bot, ledger)
+    bot._live_market_snapshot_max_age_ms = lambda: 10_000
+    for surface, state in ledger.surfaces.items():
+        ledger.stamp(surface, state.signature, now_ms=NOW)
+    monkeypatch.setattr("utils.utc_ms", lambda: NOW)
+    owner = hsl_live.owner(bot)
+    wave = hsl_live.Wave(
+        NOW, NOW, (), (), (), hsl_runtime.observe_positions(bot).payload,
+        hsl_runtime.observe_open_orders(bot), bot.get_raw_balance(), 0,
+    )
+    owner.capture = lambda **kwargs: wave
+    owner.bind(wave, [stale], [close])
+    calls = []
+    recovery = SimpleNamespace(pending=False)
+    pending_bitunix = isinstance(outcome, Exception) and "Bitunix" in str(outcome)
+    confirmations = []
+
+    def request_confirmation(surfaces):
+        confirmations.append((list(calls), set(surfaces)))
+        Passivbot._request_authoritative_confirmation(bot, surfaces)
+
+    async def fetch(action, method):
+        calls.append(action)
+        if action == "cancel":
+            assert not getattr(bot, "_authoritative_pending_confirmations", {})
+            return {"id": "stale"}
+        if outcome is None:
+            BitunixClient._raise_api_error("30003", "placement rejected", placement_rejected=True)
+        if isinstance(outcome, Exception):
+            recovery.pending = pending_bitunix
+            raise outcome
+        return outcome
+
+    bot.cca = SimpleNamespace(fetch=fetch, ordinary_create_recovery=recovery)
+    bot._ordinary_create_recovery_pending = lambda: recovery.pending
+    bot._request_authoritative_confirmation = request_confirmation
+    bot.log_order_action = bot._log_order_action_summary = lambda *a, **kw: None
+    gateio_ack = request.node.callspec.id == "gateio-ack"
+    did_create_order = GateIOBot.did_create_order if gateio_ack else Passivbot.did_create_order
+    bot.did_create_order = did_create_order.__get__(bot)
+    bot._health_orders_placed = 0
+    bot.add_new_order = lambda order, *, source: None
+    bot._monitor_record_event = lambda *args, **kwargs: None
+    bot._monitor_order_payload = lambda order, *, source: order
+    bot._resolve_pb_order_type = lambda order: order["pb_order_type"]
+    monkeypatch.setattr(Passivbot, "_emit_execution_order_event", lambda *a, **kw: None)
+    bot.execute_orders_parent = lambda orders: executor.execute_orders_parent(bot, orders)
+
+    @hsl_live.connector_write("create")
+    async def create(bot, order):
+        return await bot.cca.fetch("create", "POST")
+
+    @hsl_live.connector_write("cancel")
+    async def cancel(bot, order):
+        return await bot.cca.fetch("cancel", "DELETE")
+
+    async def submit(orders):
+        results = await asyncio.gather(*(create(bot, order) for order in orders), return_exceptions=True)
+        assert bool(getattr(bot, "_authoritative_pending_confirmations", {})) == (cancels == 0)
+        return results
+
+    async def cancel_orders(orders):
+        return [await cancel(bot, order) for order in orders]
+
+    bot.execute_orders = submit
+    bot.execute_cancellations_parent = cancel_orders
+    await executor.execute_order_plan(bot, [stale], [close])
+    assert calls == ["create"] + ["cancel"] * cancels
+    full = {"balance", "positions", "open_orders", "fills"}
+    if gateio_ack:
+        # An acknowledged but expired create is not resting and needs fills.
+        assert confirmations[0] == (["create"], full)
+    elif cancels:
+        # The clean postponed cancel requests open orders at transport and at
+        # cancel-first finalization; the rejected priority close needs fills.
+        assert confirmations == [
+            (["create", "cancel"], {"open_orders"}),
+            (["create", "cancel"], {"open_orders"}),
+            (["create", "cancel"], full),
+        ]
+    else:
+        assert confirmations[0] == (["create"], full)
+    if isinstance(outcome, Exception):
+        assert bot.created == ([] if cancels else [close])
+    if gateio_ack:
+        assert bot._health_orders_placed == 1
+    assert bot._authoritative_pending_confirmations["open_orders"] > ledger.epoch
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["missing", "stale", "invalid", "failed_refresh", "missing_at_plan"])
+async def test_missing_flat_quote_allows_held_close_to_reach_submission(
+    execution_shell, monkeypatch, damage
+):
+    from live import market_data
+    from live.market_snapshot import MarketSnapshot, MarketSnapshotUnavailable
+    from live.planning_snapshot import PlanningMarketSnapshot
+    from utils import utc_ms
+
+    bot, ledger = _hyperliquid_capacity_bot(cap=2)
+    bot.exchange = "bybit"
+    close = _limit_close("take-profit")
+    entry = dict(_order("entry"), symbol="ETH/USDT:USDT")
+    held, flat = close["symbol"], entry["symbol"]
+    now = utc_ms()
+    quotes = {
+        symbol: MarketSnapshot(symbol, 100, 100, 100, now, "test")
+        for symbol in (held, flat)
+    }
+    snapshot = _capture_close_capacity_snapshot(bot, ledger)
+    bot._current_planning_snapshot = replace(
+        snapshot, symbols=(held, flat), market_snapshots=tuple(
+            PlanningMarketSnapshot.from_snapshot(row) for row in quotes.values()
+            if damage != "missing_at_plan" or row.symbol == held
+        )
+    )
+    bot.config = {}
+    bot._market_snapshot_signature = lambda symbols, rows: market_data.market_snapshot_signature(bot, symbols, rows)
+    bot._record_market_snapshot_surface = lambda symbols, rows: market_data.record_market_snapshot_surface(bot, symbols, rows)
+    bot._market_snapshot_signature_invalid = lambda symbols: market_data.market_snapshot_signature_invalid(bot, symbols)
+    bot._live_market_snapshot_max_age_ms = lambda: 10_000
+    bot._log_symbols = Passivbot._log_symbols
+    bot._log_compact_symbol_payload = str
+    bot._emit_execution_create_filter_event = lambda **kwargs: execution_shell[1].append(kwargs)
+    from live.planning_gates import current_planning_snapshot_invalid_for_creations
+    bot._current_planning_snapshot_invalid_for_creations = (
+        lambda symbols: current_planning_snapshot_invalid_for_creations(bot, symbols)
+    )
+    if damage == "missing":
+        del quotes[flat]
+    elif damage == "invalid":
+        quotes[flat] = replace(quotes[flat], bid=0)
+    elif damage == "stale":
+        quotes[flat] = replace(quotes[flat], fetched_ms=now - 20_000)
+
+    async def read(symbols, **_):
+        if damage == "failed_refresh" and flat in symbols:
+            raise MarketSnapshotUnavailable("flat quote unavailable")
+        return {s: quotes[s] for s in symbols if s in quotes}
+
+    bot._get_live_market_snapshots = read
+    monkeypatch.setattr(Passivbot, "_filter_fresh_market_snapshot_creations",
+                        market_data.filter_fresh_market_snapshot_creations)
+    await executor.execute_order_plan(bot, [], [entry, close])
+    assert bot.created == [close]
+    assert any(event.get("symbols") == [flat] for event in execution_shell[1])

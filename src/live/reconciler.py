@@ -6,8 +6,11 @@ import math
 import sys
 import time
 from collections import Counter
+from contextvars import ContextVar
+from decimal import Decimal
 from typing import Iterable, Optional
 
+from live import event_emitters
 from live.diagnostic_safety import bounded_exception_type
 from live.fresh_entry_eligibility import FreshEntryEligibilityTrace
 from live.freshness import ACCOUNT_SURFACES
@@ -17,6 +20,7 @@ from live.order_churn_gate import (
     connector_supports_order_churn_gate,
     deterministic_one_to_one_matches,
     normalize_ideal_orders,
+    order_cohort,
 )
 from passivbot_exceptions import FatalBotException
 from pure_funcs import determine_side_from_order_tuple, filter_orders, shorten_custom_id
@@ -225,6 +229,174 @@ def order_matches_recent_execution(bot, order, max_age_ms=180_000) -> bool:
     )
 
 
+# A create stays in flight from transport admission until its reply is classified.
+# An acknowledged create stays until its execution batch records it as a recent
+# execution, which closes the gap while sibling creates are still awaited.
+INFLIGHT_CREATE_MAX_AGE_MS = 60_000
+INFLIGHT_CREATE_MAX_ENTRIES = 256
+
+
+def _inflight_creates(bot) -> dict:
+    registry = getattr(bot, "_inflight_order_creates", None)
+    if not isinstance(registry, dict):
+        registry = {}
+        bot._inflight_order_creates = registry
+    return registry
+
+
+def register_inflight_create(bot, order: dict) -> None:
+    """Track a create whose request entered transport and has no classified reply."""
+    registry = _inflight_creates(bot)
+    now_ms = _utc_ms()
+    _prune_inflight_creates(registry, now_ms)
+    while len(registry) >= INFLIGHT_CREATE_MAX_ENTRIES:
+        registry.pop(next(iter(registry)))
+    registry[id(order)] = {
+        "order": order,
+        "symbol": order.get("symbol"),
+        "side": order.get("side"),
+        "position_side": order.get("position_side"),
+        "price": order.get("price"),
+        "qty": order.get("qty"),
+        "custom_id": extract_order_custom_id(order),
+        "id": "",
+        "admitted_ms": now_ms,
+        "acknowledged": False,
+    }
+
+
+def inflight_create_registered(bot, order: dict) -> bool:
+    registry = getattr(bot, "_inflight_order_creates", None)
+    if not isinstance(registry, dict):
+        return False
+    entry = registry.get(id(order))
+    return entry is not None and entry["order"] is order
+
+
+def settle_inflight_create(bot, order: dict, *, acknowledged: bool, result=None) -> None:
+    """Keep an acknowledged create until recorded; drop any other outcome at once."""
+    if not inflight_create_registered(bot, order):
+        return
+    registry = bot._inflight_order_creates
+    entry = registry[id(order)]
+    if not acknowledged:
+        registry.pop(id(order), None)
+        return
+    entry["acknowledged"] = True
+    if isinstance(result, dict):
+        entry["id"] = extract_order_exchange_id(result)
+        result_custom_id = extract_order_custom_id(result)
+        if (
+            result_custom_id
+            and entry["custom_id"]
+            and canonical_passivbot_custom_id(result_custom_id)
+            != canonical_passivbot_custom_id(entry["custom_id"])
+        ):
+            # A reply that names another client order cannot vouch for an echo.
+            registry.pop(id(order), None)
+
+
+def discard_inflight_create(bot, order: dict) -> None:
+    if inflight_create_registered(bot, order):
+        bot._inflight_order_creates.pop(id(order), None)
+
+
+def discard_acknowledged_inflight_creates(bot) -> None:
+    """Drop settled creates once their execution batch has finished recording them."""
+    registry = getattr(bot, "_inflight_order_creates", None)
+    if isinstance(registry, dict):
+        for key in [key for key, entry in registry.items() if entry["acknowledged"]]:
+            registry.pop(key, None)
+
+
+def _prune_inflight_creates(registry: dict, now_ms: int) -> None:
+    cutoff = now_ms - INFLIGHT_CREATE_MAX_AGE_MS
+    for key in [key for key, entry in registry.items() if entry["admitted_ms"] <= cutoff]:
+        registry.pop(key, None)
+
+
+def _exact_number(value) -> Optional[float]:
+    if value in (None, "") or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def local_write_echo_matches(update: dict, local: dict, *, require_identity: bool) -> bool:
+    """Return whether an order update exactly matches one local write.
+
+    Symbol, side, position side (when both report one), price and quantity
+    must be equal. Conflicting venue or canonical client IDs never match.
+    ``require_identity`` additionally needs one shared venue or client ID.
+    """
+    if not isinstance(update, dict) or not isinstance(local, dict):
+        return False
+    for key in ("symbol", "side"):
+        if not update.get(key) or str(update.get(key)) != str(local.get(key) or ""):
+            return False
+    update_pside, local_pside = update.get("position_side"), local.get("position_side")
+    if update_pside and local_pside and str(update_pside) != str(local_pside):
+        return False
+    update_price, local_price = _exact_number(update.get("price")), _exact_number(
+        local.get("price")
+    )
+    if update_price is None or update_price != local_price:
+        return False
+    update_qty = _exact_number(
+        update.get("qty") if update.get("qty") not in (None, "") else update.get("amount")
+    )
+    local_qty = _exact_number(local.get("qty"))
+    if update_qty is None or local_qty is None or abs(update_qty) != abs(local_qty):
+        return False
+    update_custom_id = canonical_passivbot_custom_id(extract_order_custom_id(update))
+    local_custom_id = canonical_passivbot_custom_id(extract_order_custom_id(local))
+    if update_custom_id and local_custom_id and update_custom_id != local_custom_id:
+        return False
+    update_id = extract_order_exchange_id(update)
+    local_id = extract_order_exchange_id(local)
+    if update_id and local_id and update_id != local_id:
+        return False
+    if require_identity:
+        return bool(
+            (update_custom_id and update_custom_id == local_custom_id)
+            or (update_id and update_id == local_id)
+        )
+    return True
+
+
+def order_matches_inflight_create(bot, order: dict, *, prune: bool = True) -> bool:
+    """Return True when an update exactly echoes a create still awaiting its record."""
+    registry = getattr(bot, "_inflight_order_creates", None)
+    if not isinstance(registry, dict) or not registry:
+        return False
+    now_ms = _utc_ms()
+    if prune:
+        _prune_inflight_creates(registry, now_ms)
+    cutoff = now_ms - INFLIGHT_CREATE_MAX_AGE_MS
+    return any(
+        entry["admitted_ms"] > cutoff
+        and local_write_echo_matches(order, entry, require_identity=False)
+        for entry in list(registry.values())
+    )
+
+
+def order_matches_local_write_identity(
+    bot, order: dict, attribute: str, max_age_ms=180_000
+) -> bool:
+    """Return True when a recent local write shares this update's identity and shape."""
+    cutoff = _utc_ms() - max_age_ms
+    recent = getattr(bot, attribute, None) or ()
+    return any(
+        isinstance(row, dict)
+        and int(row.get("execution_timestamp", 0) or 0) > cutoff
+        and local_write_echo_matches(order, row, require_identity=True)
+        for row in list(recent)[-256:]
+    )
+
+
 def local_order_open_orders_confirmed(bot, max_age_ms=15_000) -> bool:
     """Return True when recent local creates/cancels are reflected in the current open-orders view."""
     age_limit = _utc_ms() - max_age_ms
@@ -262,6 +434,117 @@ def local_order_open_orders_confirmed(bot, max_age_ms=15_000) -> bool:
         ):
             return False
     return True
+
+
+def _write_identity(order: dict, result, action: str) -> tuple[str, str]:
+    """Return the exact venue and canonical client identity of one write.
+
+    A cancel is bound to the order it targeted. A create takes its venue id
+    from the acknowledgment.
+    """
+    if isinstance(result, list) and len(result) == 1:
+        result = result[0]
+    reply = result if isinstance(result, dict) and action == "create" else {}
+    exchange_id = extract_order_exchange_id(reply) or extract_order_exchange_id(order)
+    client_id = extract_order_custom_id(order) or extract_order_custom_id(reply)
+    return exchange_id, canonical_passivbot_custom_id(client_id) if client_id else ""
+
+
+def write_reply_conflicts_with_target(order: dict, result) -> bool:
+    """Return whether a reply names a different venue or client order than the target."""
+    if not isinstance(result, dict):
+        return False
+    for extract, canonical in (
+        (extract_order_exchange_id, str),
+        (extract_order_custom_id, canonical_passivbot_custom_id),
+    ):
+        target, replied = extract(order), extract(result)
+        if target and replied and canonical(target) != canonical(replied):
+            return True
+    return False
+
+
+def _row_has_identity(identity: tuple[str, str], row: dict) -> bool:
+    exchange_id, client_id = identity
+    row_id = extract_order_exchange_id(row)
+    if exchange_id and row_id:
+        return exchange_id == row_id
+    row_client = extract_order_custom_id(row)
+    if client_id and row_client:
+        return client_id == canonical_passivbot_custom_id(row_client)
+    return False
+
+
+def record_write_fill_proof(bot, order: dict, action: str, result) -> None:
+    """Register a narrowly confirmed write that a later open-order snapshot must prove.
+
+    Only an open-order surface refreshed after the write may inspect it, and
+    the obligation stays until that snapshot proves it or requests fills.
+    """
+    obligations = getattr(bot, "_write_fill_proofs", None)
+    if obligations is None:
+        obligations = bot._write_fill_proofs = []
+    obligations.append(
+        dict(
+            action=action,
+            symbol=order.get("symbol"),
+            identity=_write_identity(order, result, action),
+            order=order,
+            min_epoch=int(bot._ensure_freshness_ledger().epoch) + 1,
+        )
+    )
+
+
+def _open_row_zero_fill(bot, row: dict) -> bool | None:
+    """Return True for proven zero fill, False for fill evidence, None when unreported."""
+    if bot._cancel_result_requires_full_authoritative_confirmation(row):
+        return False
+    if row.get("filled") not in (None, ""):
+        return True
+    if row.get("remaining") not in (None, "") and row.get("amount") not in (None, ""):
+        return True
+    return None
+
+
+def local_writes_lack_fill_proof(bot) -> bool:
+    """Discharge write proofs that this open-order snapshot can inspect.
+
+    A cancelled order must be absent by exact identity. A created order's
+    exact-identity row must report zero fill; a row without fill fields
+    counts only for a post-only create. Returns True when any inspected
+    write is unproven, so the caller requests balance, positions, open
+    orders and fills.
+    """
+    obligations = getattr(bot, "_write_fill_proofs", None)
+    if not obligations:
+        return False
+    snapshot_epoch = bot._ensure_freshness_ledger().surface_epoch("open_orders")
+    kept, unproven = [], False
+    for obligation in obligations:
+        if snapshot_epoch < obligation["min_epoch"]:
+            # This snapshot may predate the write and cannot prove it.
+            kept.append(obligation)
+            continue
+        # Venue order ids are unique only within a symbol on some exchanges.
+        rows = bot.open_orders.get(obligation["symbol"], []) if obligation["symbol"] else []
+        matches = [row for row in rows if _row_has_identity(obligation["identity"], row)]
+        if obligation["action"] == "cancel":
+            unproven = (
+                unproven
+                or bool(matches)
+                or not any(obligation["identity"])
+                or not obligation["symbol"]
+            )
+            continue
+        proofs = [_open_row_zero_fill(bot, row) for row in matches]
+        proven = bool(proofs) and all(
+            proof is True
+            or (proof is None and bot._create_order_is_post_only(obligation["order"]))
+            for proof in proofs
+        )
+        unproven = unproven or not proven
+    bot._write_fill_proofs = kept
+    return unproven
 
 
 def order_was_recently_updated(bot, order, max_age_ms=15_000) -> float:
@@ -948,30 +1231,73 @@ def mark_account_critical_state_dirty(
     )
 
 
-async def calc_orders_to_cancel_and_create(bot):
-    """Determine which existing orders to cancel and which new ones to place."""
-    bot._fresh_entry_eligibility_trace = None
-    connector_enabled = connector_supports_order_churn_gate(bot)
+def _begin_order_churn_generation(bot):
     state = getattr(bot, "_order_churn_gate_state", None)
     if not isinstance(state, OrderChurnGateState):
         state = OrderChurnGateState()
         bot._order_churn_gate_state = state
-    generation = state.begin_generation()
+    return state, state.begin_generation()
+
+
+def _deferral_preserves_churn_history(exc: BaseException) -> bool:
+    """Benign pre-plan input retries are not exchange or order divergence."""
+    return bool(getattr(exc, "preserves_churn_history", False))
+
+
+def _record_ordinary_planning_failure(bot, state, generation):
+    _emit_order_churn_evidence_summary(
+        bot,
+        state=state,
+        generation=generation,
+        reset=state.clear_history(),
+        decisions=[ChurnDecision(False, "planning_failed")],
+        symbols=getattr(bot, "active_symbols", []) or [],
+        snapshot_status="skipped",
+    )
+
+
+def record_ordinary_planning_failure(bot, exc: BaseException | None = None):
+    """End churn evidence continuity when planning fails before reconciliation.
+
+    A benign pre-plan deferral keeps the existing history. Churn history resets
+    on exchange or order divergence, a planning failure, or process restart.
+    """
+    if exc is not None and _deferral_preserves_churn_history(exc):
+        return
+    if connector_supports_order_churn_gate(bot):
+        state, generation = _begin_order_churn_generation(bot)
+        _record_ordinary_planning_failure(bot, state, generation)
+
+
+# Planning may await exchange-specific finalization before reconciliation.
+# Keep the diagnostic attached to the task performing this ordinary plan.
+_plan_close_unavailable = ContextVar("plan_close_unavailable", default=None)
+
+
+async def calc_orders_to_cancel_and_create(
+    bot, *, calculate_ideal_orders=None, sort_prices=None
+):
+    """Determine which existing orders to cancel and which new ones to place."""
+    bot._fresh_entry_eligibility_trace = None
+    connector_enabled = connector_supports_order_churn_gate(bot)
+    state, generation = _begin_order_churn_generation(bot)
+    # The ordinary Rust plan records its close-unavailable pairs while it is
+    # calculated; never let a prior plan's set leak into this reconciliation.
+    token = _plan_close_unavailable.set(frozenset())
     try:
-        ideal_orders = await bot.calc_ideal_orders()
-    except Exception:
-        if connector_enabled:
-            reset = state.clear_history()
-            _emit_order_churn_evidence_summary(
-                bot,
-                state=state,
-                generation=generation,
-                reset=reset,
-                decisions=[ChurnDecision(False, "planning_failed")],
-                symbols=getattr(bot, "active_symbols", []) or [],
-                snapshot_status="skipped",
-            )
+        calculate = (
+            bot.calc_ideal_orders
+            if calculate_ideal_orders is None
+            else calculate_ideal_orders
+        )
+        ideal_orders = await calculate()
+        close_unavailable = _plan_close_unavailable.get()
+    except Exception as exc:
+        if connector_enabled and not _deferral_preserves_churn_history(exc):
+            _record_ordinary_planning_failure(bot, state, generation)
         raise
+    finally:
+        _plan_close_unavailable.reset(token)
     validate_rust_ideal_orders(ideal_orders)
     if connector_enabled:
         prepare_order_churn_evidence(bot, ideal_orders, generation=generation)
@@ -981,9 +1307,15 @@ async def calc_orders_to_cancel_and_create(bot):
 
     wave = bot._hsl_planning_wave
     snapshot = bot._current_planning_snapshot
-    cancels, creates = await calc_orders_to_cancel_and_create_from_ideal(
-        bot, ideal_orders
-    )
+    extra = {"close_unavailable": close_unavailable} if close_unavailable else {}
+    if sort_prices is None:
+        cancels, creates = await calc_orders_to_cancel_and_create_from_ideal(
+            bot, ideal_orders, **extra
+        )
+    else:
+        cancels, creates = await calc_orders_to_cancel_and_create_from_ideal(
+            bot, ideal_orders, sort_prices=sort_prices, **extra
+        )
     hsl_live.owner(bot).bind(wave, cancels, creates, ordinary=True)
     bot._current_planning_snapshot = snapshot
     return cancels, creates
@@ -1022,6 +1354,38 @@ def _validated_rust_finite_number(value: object, context: str) -> float:
     if not math.isfinite(value_f):
         raise FatalBotException(error)
     return value_f
+
+
+def strategy_retracement_mode(strategy, leg, *, context) -> str:
+    """Return 'trailing', 'grid', or 'dynamic' for a TM leg's retracement branch.
+
+    Because effective_retracement = base + max(0, adj):
+    - base > 0 is strictly positive at runtime -> always 'trailing'
+    - base <= 0 with no positive active slope is <= 0 at runtime -> always 'grid'
+    - base <= 0 with at least one positive active slope can evaluate to either
+      0 (grid) or > 0 (trailing) depending on live exposure and log-range EMAs -> 'dynamic'
+    """
+    params = strategy.get(leg, {})
+    if not isinstance(params, dict):
+        raise FatalBotException(f"{context} has invalid {leg} parameters")
+
+    def number(node, key):
+        return _validated_rust_finite_number(node.get(key, 0.0), f"{context} has invalid {leg} {key}")
+
+    if number(params, "retracement_base") > 0.0:
+        return "trailing"
+    has_positive_slope = False
+    if leg == "entry":
+        has_positive_slope |= number(params, "retracement_exposure_ratio_slope") > 0.0
+    for horizon, span_key in (("1h", "log_range_ema_span_1h_candles"), ("1m", "log_range_ema_span_minutes")):
+        span = number(strategy, span_key)
+        slope = number(params, f"retracement_log_range_{horizon}_slope")
+        has_positive_slope |= span > 0.0 and slope > 0.0
+    return "dynamic" if has_positive_slope else "grid"
+
+
+def strategy_retracement_enabled(strategy, leg, *, context):
+    return strategy_retracement_mode(strategy, leg, context=context) != "grid"
 
 
 def _validated_rust_u64(value: object, context: str) -> int:
@@ -1155,8 +1519,8 @@ def _validate_rust_order_family_for_submitted_mode(
 def _validate_rust_order_family_for_submitted_strategy(
     order_type: str,
     strategy_kind: str,
-    entry_retracement_enabled: bool,
-    close_retracement_enabled: bool,
+    entry_retracement_mode: str | bool,
+    close_retracement_mode: str | bool,
     context: str,
 ) -> None:
     """Reject ordinary strategy families the submitted Rust strategy cannot emit."""
@@ -1172,22 +1536,26 @@ def _validate_rust_order_family_for_submitted_strategy(
         )
     if strategy_kind != "trailing_martingale":
         return
+    if isinstance(entry_retracement_mode, bool):
+        entry_retracement_mode = "trailing" if entry_retracement_mode else "grid"
+    if isinstance(close_retracement_mode, bool):
+        close_retracement_mode = "trailing" if close_retracement_mode else "grid"
     order_family = order_type.rsplit("_", 1)[0]
     grid_reentry = order_family in {"entry_grid_normal", "entry_grid_cropped"}
     trailing_reentry = order_family in {
         "entry_trailing_normal",
         "entry_trailing_cropped",
     }
-    if (grid_reentry and entry_retracement_enabled) or (
-        trailing_reentry and not entry_retracement_enabled
+    if (grid_reentry and entry_retracement_mode == "trailing") or (
+        trailing_reentry and entry_retracement_mode == "grid"
     ):
         raise FatalBotException(
             f"{context} has entry family inconsistent with submitted retracement mode"
         )
     grid_close = order_family == "close_grid"
     trailing_close = order_family == "close_trailing"
-    if (grid_close and close_retracement_enabled) or (
-        trailing_close and not close_retracement_enabled
+    if (grid_close and close_retracement_mode == "trailing") or (
+        trailing_close and close_retracement_mode in {"grid", "degraded"}
     ):
         raise FatalBotException(
             f"{context} has close family inconsistent with submitted retracement mode"
@@ -1267,28 +1635,6 @@ def _validate_rust_limit_price_exchange_constraints(
         )
 
 
-def _rust_tolerant_touch_step_count(
-    value: float, price_step: float, *, round_up: bool
-) -> int | float:
-    """Return Rust's representation-tolerant directional touch tick."""
-    step_count = value / price_step
-    if not math.isfinite(step_count):
-        return math.inf
-    nearest_step_count = round(step_count)
-    nearest_price = nearest_step_count * price_step
-    representation_tolerance = (
-        sys.float_info.epsilon * max(abs(value), abs(nearest_price)) * 4.0
-    )
-    if math.isclose(
-        value,
-        nearest_price,
-        rel_tol=0.0,
-        abs_tol=representation_tolerance,
-    ):
-        return nearest_step_count
-    return math.ceil(step_count) if round_up else math.floor(step_count)
-
-
 def _validate_rust_panic_limit_price(
     price: float,
     pside: str,
@@ -1303,19 +1649,8 @@ def _validate_rust_panic_limit_price(
 
 def _validate_rust_panic_price(price, pside, order_book, price_step, context):
     bid, ask = order_book
-    if pside == "long":
-        expected_step_count = max(
-            _rust_tolerant_touch_step_count(ask, price_step, round_up=False) - 1,
-            1,
-        )
-    else:
-        expected_step_count = (
-            _rust_tolerant_touch_step_count(bid, price_step, round_up=True) + 1
-        )
-    expected_price = expected_step_count * price_step
-    representation_tolerance = (
-        sys.float_info.epsilon * max(abs(price), abs(expected_price)) * 4.0
-    )
+    expected_price = _pb_attr("pbr").panic_limit_price_py(pside, bid, ask, price_step)
+    representation_tolerance = _rust_representation_tolerance(price, expected_price)
     if not math.isclose(
         price,
         expected_price,
@@ -1330,29 +1665,8 @@ def _validate_rust_panic_price(price, pside, order_book, price_step, context):
 def _rust_effective_min_qty(
     price: float, exchange: tuple[float, float, float, float, float]
 ) -> float:
-    """Mirror Rust's compact effective-minimum calculation for boundary checks."""
     qty_step, _price_step, min_qty, min_cost, c_mult = exchange
-    raw_min = max(min_qty, min_cost / price / c_mult)
-    raw_min_steps = raw_min / qty_step
-    if not math.isfinite(raw_min_steps):
-        return math.inf
-    nearest_step_count = round(raw_min_steps)
-    nearest_step = nearest_step_count * qty_step
-    representation_tolerance = (
-        sys.float_info.epsilon * max(abs(raw_min), abs(nearest_step)) * 4.0
-    )
-    if raw_min == 0.0:
-        return 0.0
-    if (
-        nearest_step_count > 0
-        and abs(raw_min_steps - nearest_step_count) <= 1e-8
-        and (
-            nearest_step >= raw_min
-            or raw_min - nearest_step <= representation_tolerance
-        )
-    ):
-        return max(nearest_step, raw_min)
-    return math.ceil(raw_min_steps) * qty_step
+    return _pb_attr("pbr").calc_min_entry_qty_py(price, c_mult, qty_step, min_qty, min_cost)
 
 
 def _validate_rust_close_exchange_constraints(
@@ -1373,9 +1687,6 @@ def _validate_rust_close_exchange_constraints(
             f"{context} cannot close a submitted position at or below Rust's dust threshold"
         )
     market_price = order_book[1] if qty > 0.0 else order_book[0]
-    effective_min_qty = _rust_effective_min_qty(
-        market_price if minimum_price is None else minimum_price, exchange
-    )
     closes_exact_remaining_position = math.isclose(
         qty_abs,
         position_abs,
@@ -1393,6 +1704,9 @@ def _validate_rust_close_exchange_constraints(
         raise FatalBotException(
             f"{context} quantity is inconsistent with submitted qty_step"
         )
+    effective_min_qty = _rust_effective_min_qty(
+        market_price if minimum_price is None else minimum_price, exchange
+    )
     minimum_qty_tolerance = _rust_representation_tolerance(qty_abs, effective_min_qty)
     if qty_abs + minimum_qty_tolerance < effective_min_qty:
         raise FatalBotException(
@@ -1401,11 +1715,9 @@ def _validate_rust_close_exchange_constraints(
 
 
 def _expected_rust_effective_mode(
-    input_mode: str | None, has_position: bool, globally_enabled: bool
+    input_mode: str | None, has_position: bool
 ) -> str:
     """Return Rust's deterministic generation mode for one submitted side."""
-    if not globally_enabled:
-        return "manual"
     if input_mode == "graceful_stop" and has_position:
         return "normal"
     return "normal" if input_mode is None else input_mode
@@ -1447,15 +1759,18 @@ def _expected_rust_execution_type(
     if (qty > 0.0 and price >= market_price) or (qty < 0.0 and price <= market_price):
         return "market"
     threshold = _validated_rust_finite_number(
-        global_input.get("market_order_near_touch_threshold", 0.001),
-        "global input has invalid market_order_near_touch_threshold",
+        global_input.get("market_order_near_touch_fraction", 0.001),
+        "global input has invalid market_order_near_touch_fraction",
     )
     price_diff = abs(price / market_price - 1.0)
     return "market" if price_diff <= max(threshold, 0.0) else "limit"
 
 
 def _submitted_rust_input_context(
-    orchestrator_input: dict, expected_symbol_idxs: set[int]
+    orchestrator_input: dict,
+    expected_symbol_idxs: set[int],
+    *,
+    active_entry_cooldowns: set[tuple[int, str]] | None = None,
 ) -> tuple[
     dict[tuple[int, str], object],
     dict[int, tuple[float, float]],
@@ -1517,6 +1832,11 @@ def _submitted_rust_input_context(
     global_bot_params = global_input.get("global_bot_params")
     if not isinstance(global_bot_params, dict):
         raise FatalBotException("Rust orchestrator global input has invalid bot params")
+    from config.activation import validate_side_activation
+    try:
+        activation = validate_side_activation(global_input["side_activation"])
+    except (KeyError, TypeError) as exc:
+        raise FatalBotException("Rust orchestrator global input has invalid side_activation") from exc
     global_side_enablement: dict[str, bool] = {}
     global_side_n_positions: dict[str, int] = {}
     global_twel_enforcer_enablement: dict[str, bool] = {}
@@ -1526,9 +1846,9 @@ def _submitted_rust_input_context(
             raise FatalBotException(
                 f"Rust orchestrator global input has invalid {pside} bot params"
             )
-        total_wallet_exposure_limit = _validated_rust_finite_number(
-            side_params.get("total_wallet_exposure_limit"),
-            f"global input has invalid {pside} total_wallet_exposure_limit",
+        total_wallet_exposure_limit_ratio = _validated_rust_finite_number(
+            side_params.get("total_wallet_exposure_limit_ratio"),
+            f"global input has invalid {pside} total_wallet_exposure_limit_ratio",
         )
         n_positions = side_params.get("n_positions")
         if (
@@ -1538,7 +1858,7 @@ def _submitted_rust_input_context(
         ):
             raise FatalBotException(f"global input has invalid {pside} n_positions")
         global_side_enablement[pside] = (
-            total_wallet_exposure_limit > 0.0 and n_positions > 0
+            activation[pside] and total_wallet_exposure_limit_ratio > 0.0 and n_positions > 0
         )
         global_side_n_positions[pside] = n_positions
         twel_enabled = side_params.get("risk_twel_enforcer_enabled", True)
@@ -1547,7 +1867,7 @@ def _submitted_rust_input_context(
                 f"Rust orchestrator global input has invalid {pside} TWEL enforcer flag"
             )
         twel_threshold = _validated_rust_finite_number(
-            side_params.get("risk_twel_enforcer_threshold", 0.0),
+            side_params.get("risk_twel_enforcer_threshold_ratio", 0.0),
             f"global input has invalid {pside} TWEL enforcer threshold",
         )
         global_twel_enforcer_enablement[pside] = twel_enabled and twel_threshold > 0.0
@@ -1557,7 +1877,6 @@ def _submitted_rust_input_context(
     strategy_kind = global_input.get("strategy_kind", "trailing_martingale")
     if not isinstance(strategy_kind, str) or strategy_kind not in {
         "trailing_martingale",
-        "trailing_grid_v7",
         "ema_anchor",
     }:
         raise FatalBotException(
@@ -1707,30 +2026,28 @@ def _submitted_rust_input_context(
                     f"Rust orchestrator symbol input {input_idx} has invalid {pside} risk_entry_cooldown_minutes"
                 )
             entry_cooldown_positive[(symbol_idx, pside)] = cooldown_minutes > 0.0
-            entry_sequential_staging[(symbol_idx, pside)] = False
-            close_retracement_enabled[(symbol_idx, pside)] = False
+            entry_sequential_staging[(symbol_idx, pside)] = "grid"
+            close_retracement_enabled[(symbol_idx, pside)] = "grid"
             strategy_params = side_input.get("strategy_params")
             if strategy_kind == "trailing_martingale" and isinstance(
                 strategy_params, dict
             ):
-                entry_params = strategy_params.get("entry")
-                if isinstance(entry_params, dict):
-                    retracement_base_pct = _validated_rust_finite_number(
-                        entry_params.get("retracement_base_pct", 0.0),
-                        f"symbol input {input_idx} has invalid {pside} entry retracement_base_pct",
+                context = f"symbol input {input_idx} {pside}"
+                entry_sequential_staging[(symbol_idx, pside)] = strategy_retracement_mode(
+                    strategy_params, "entry", context=context,
+                )
+                close_retracement_enabled[(symbol_idx, pside)] = strategy_retracement_mode(
+                    strategy_params, "close", context=context,
+                )
+                trailing_available = side_input.get("trailing_available", True)
+                if not isinstance(trailing_available, bool):
+                    raise FatalBotException(
+                        f"Rust orchestrator {context} has invalid trailing_available"
                     )
-                    entry_sequential_staging[(symbol_idx, pside)] = (
-                        retracement_base_pct > 0.0
-                    )
-                close_params = strategy_params.get("close")
-                if isinstance(close_params, dict):
-                    close_retracement_base_pct = _validated_rust_finite_number(
-                        close_params.get("retracement_base_pct", 0.0),
-                        f"symbol input {input_idx} has invalid {pside} close retracement_base_pct",
-                    )
-                    close_retracement_enabled[(symbol_idx, pside)] = (
-                        close_retracement_base_pct > 0.0
-                    )
+                if not trailing_available and close_retracement_enabled[(symbol_idx, pside)] != "grid":
+                    # Without trailing extrema Rust can emit only the passive
+                    # threshold-only (grid) close or no strategy close at all.
+                    close_retracement_enabled[(symbol_idx, pside)] = "degraded"
             last_fill_timestamp_ms = side_input.get("last_increase_fill_timestamp_ms")
             if last_fill_timestamp_ms is not None:
                 last_fill_timestamp_ms = _validated_rust_u64(
@@ -1754,12 +2071,14 @@ def _submitted_rust_input_context(
                 entry_cooldown_active[(symbol_idx, pside)] = False
             if cooldown_unavailable:
                 entry_cooldown_active[(symbol_idx, pside)] = True
-            wallet_exposure_limit = _validated_rust_finite_number(
-                bot_params.get("wallet_exposure_limit"),
-                f"symbol input {input_idx} has invalid {pside} wallet_exposure_limit",
+            elif active_entry_cooldowns is not None and entry_cooldown_active[(symbol_idx, pside)]:
+                active_entry_cooldowns.add((symbol_idx, pside))
+            wallet_exposure_limit_ratio = _validated_rust_finite_number(
+                bot_params.get("wallet_exposure_limit_ratio"),
+                f"symbol input {input_idx} has invalid {pside} wallet_exposure_limit_ratio",
             )
             symbol_side_eligibility[(symbol_idx, pside)] = (
-                tradable and wallet_exposure_limit != 0.0
+                tradable and wallet_exposure_limit_ratio != 0.0
             )
             wel_enabled = bot_params.get("risk_wel_enforcer_enabled", True)
             if not isinstance(wel_enabled, bool):
@@ -1767,7 +2086,7 @@ def _submitted_rust_input_context(
                     f"Rust orchestrator symbol input {input_idx} has invalid {pside} WEL enforcer flag"
                 )
             wel_threshold = _validated_rust_finite_number(
-                bot_params.get("risk_wel_enforcer_threshold", 0.0),
+                bot_params.get("risk_wel_enforcer_threshold_ratio", 0.0),
                 f"symbol input {input_idx} has invalid {pside} WEL enforcer threshold",
             )
             unstuck_enabled = bot_params.get("unstuck_enabled", True)
@@ -1781,9 +2100,8 @@ def _submitted_rust_input_context(
                     f"symbol input {input_idx} has invalid {pside} {field}",
                 )
                 for field in (
-                    "unstuck_loss_allowance_pct",
-                    "unstuck_close_pct",
-                    "unstuck_threshold",
+                    "unstuck_loss_allowance_fraction",
+                    "unstuck_exposure_trigger_ratio",
                 )
             }
             enabled_families: set[str] = set()
@@ -1860,10 +2178,151 @@ def rust_order_conversion_identity(
     )
 
 
+_CLOSE_AVAILABILITY_STATUSES = frozenset(
+    {"evaluated_with_orders", "evaluated_none", "close_unavailable"}
+)
+_CLOSE_AVAILABILITY_FIELDS = frozenset(
+    {"symbol_idx", "pside", "status", "degraded_threshold_only", "entries_suppressed"}
+)
+
+
+def _validate_rust_close_availability(
+    rows: object,
+    orders: list,
+    orchestrator_input: dict,
+    expected_symbol_idxs: set[int],
+    submitted_position_sizes: dict[tuple[int, str], float],
+) -> None:
+    """Validate per held side close-branch availability against the batch.
+
+    ``close_unavailable`` is a fail-closed planning fact: the batch must carry no
+    entry and no ordinary strategy close for that side; only independent risk
+    reducers may remain. ``degraded_threshold_only`` requires that the submitted
+    side declared its trailing extrema unavailable.
+    """
+    if not isinstance(rows, list):
+        raise FatalBotException("Rust orchestrator close_availability must be a list")
+    trailing_available: dict[tuple[int, str], bool] = {}
+    for row in orchestrator_input["symbols"]:
+        for pside in ("long", "short"):
+            value = row[pside].get("trailing_available", True)
+            trailing_available[(row["symbol_idx"], pside)] = value is not False
+    seen: set[tuple[int, str]] = set()
+    unavailable: set[tuple[int, str]] = set()
+    for row_idx, row in enumerate(rows):
+        context = f"Rust orchestrator close_availability {row_idx}"
+        if not isinstance(row, dict) or set(row) != _CLOSE_AVAILABILITY_FIELDS:
+            raise FatalBotException(f"{context} has invalid fields")
+        symbol_idx = row["symbol_idx"]
+        if (
+            isinstance(symbol_idx, bool)
+            or not isinstance(symbol_idx, int)
+            or symbol_idx not in expected_symbol_idxs
+        ):
+            raise FatalBotException(f"{context} has invalid symbol_idx")
+        pside = row["pside"]
+        if not isinstance(pside, str) or pside not in {"long", "short"}:
+            raise FatalBotException(f"{context} has invalid pside")
+        status = row["status"]
+        if not isinstance(status, str) or status not in _CLOSE_AVAILABILITY_STATUSES:
+            raise FatalBotException(f"{context} has invalid status")
+        degraded = row["degraded_threshold_only"]
+        suppressed = row["entries_suppressed"]
+        if not isinstance(degraded, bool) or not isinstance(suppressed, bool):
+            raise FatalBotException(f"{context} has invalid flags")
+        pair = (symbol_idx, pside)
+        if pair in seen:
+            raise FatalBotException(f"{context} duplicates a position side")
+        seen.add(pair)
+        if submitted_position_sizes[pair] == 0.0:
+            raise FatalBotException(f"{context} reports a flat submitted side")
+        if degraded and (
+            trailing_available[pair]
+            or status not in {"evaluated_with_orders", "evaluated_none"}
+        ):
+            raise FatalBotException(
+                f"{context} reports a degraded close inconsistent with submitted trailing"
+            )
+        if suppressed and status != "close_unavailable":
+            raise FatalBotException(
+                f"{context} suppresses entries without an unavailable close branch"
+            )
+        if status == "close_unavailable":
+            unavailable.add(pair)
+    for symbol in orchestrator_input["symbols"]:
+        for pside in ("long", "short"):
+            pair = (symbol["symbol_idx"], pside)
+            side = symbol[pside]
+            if (
+                submitted_position_sizes[pair] != 0.0
+                and side.get("mode") not in {"manual", "panic"}
+                and (symbol.get("allow_missing_strategy_inputs") or not trailing_available[pair])
+                and pair not in seen
+            ):
+                raise FatalBotException("Rust orchestrator missing held-side close_availability")
+    for order_idx, order in enumerate(orders):
+        pair = (order["symbol_idx"], order["pside"])
+        if pair not in unavailable:
+            continue
+        order_type = str(order["order_type"])
+        family = order_type.rsplit("_", 1)[0]
+        if order_type.startswith("entry_") or family in {
+            "close_grid",
+            "close_trailing",
+            "close_ema_anchor",
+        }:
+            raise FatalBotException(
+                f"Rust orchestrator order {order_idx} is inconsistent with an "
+                "unavailable close branch"
+            )
+
+
+def close_unavailable_pairs_from_rust_output(
+    out: dict, idx_to_symbol: dict[int, str]
+) -> frozenset[tuple[str, str]]:
+    """Return validated symbol/pside pairs whose Rust close branch is unavailable."""
+    rows = out["diagnostics"].get("close_availability", [])
+    return frozenset(
+        (idx_to_symbol[row["symbol_idx"]], row["pside"])
+        for row in rows
+        if row["status"] == "close_unavailable"
+    )
+
+
+def observe_close_availability(
+    bot, out: dict, idx_to_symbol: dict[int, str]
+) -> frozenset[tuple[str, str]]:
+    """Record this plan's close-unavailable pairs and log availability transitions."""
+    rows = out["diagnostics"].get("close_availability", [])
+    unavailable = close_unavailable_pairs_from_rust_output(out, idx_to_symbol)
+    previous = getattr(bot, "_close_availability_log_state", {})
+    current = {
+        (idx_to_symbol[row["symbol_idx"]], row["pside"]): (
+            row["status"], row["degraded_threshold_only"], row["entries_suppressed"]
+        )
+        for row in rows
+    }
+    affected = {pair: state for pair, state in current.items() if state[1] or pair in unavailable}
+    for pair in sorted(affected.keys() | previous.keys()):
+        state = current.get(pair, ("not_requested", False, False))
+        if previous.get(pair) != state:
+            event_emitters.emit_close_availability(bot, *pair, *state)
+    bot._close_availability_log_state = affected
+    remembered = getattr(bot, "_close_unavailable_preserved_log", {})
+    bot._close_unavailable_preserved_log = {
+        pair: value for pair, value in remembered.items() if pair in unavailable
+    }
+    if _plan_close_unavailable.get() is not None:
+        _plan_close_unavailable.set(unavailable)
+    return unavailable
+
+
 def validate_rust_orchestrator_output(
     out: object,
     idx_to_symbol: dict[int, str],
     orchestrator_input: object,
+    *,
+    active_entry_cooldowns: set[tuple[int, str]] | None = None,
 ) -> list[dict]:
     """Validate the required Rust output envelope before any result is consumed."""
     if not isinstance(orchestrator_input, dict) or not isinstance(
@@ -1900,7 +2359,9 @@ def validate_rust_orchestrator_output(
         submitted_entry_sequential_staging,
         submitted_close_retracement_enabled,
         submitted_hsl_execution_policy,
-    ) = _submitted_rust_input_context(orchestrator_input, expected_symbol_idxs)
+    ) = _submitted_rust_input_context(
+        orchestrator_input, expected_symbol_idxs, active_entry_cooldowns=active_entry_cooldowns
+    )
     seen_conversion_identities: dict[tuple[object, float, float, str], int] = {}
     aggregate_close_qty: dict[tuple[int, str], float] = {}
     ema_anchor_entry_count: dict[tuple[int, str], int] = {}
@@ -1971,7 +2432,7 @@ def validate_rust_orchestrator_output(
                 f"Rust orchestrator order {order_idx} qty sign disagrees with order_type"
             )
         pair = (symbol_idx, pside)
-        if not submitted_global_side_enablement[pside]:
+        if order_type.startswith("entry_") and not submitted_global_side_enablement[pside]:
             raise FatalBotException(
                 f"Rust orchestrator order {order_idx} is inconsistent with globally disabled {pside}"
             )
@@ -2101,6 +2562,8 @@ def validate_rust_orchestrator_output(
             qty,
             price,
         )
+        if order_type.startswith("close_grid_") and submitted_close_retracement_enabled[pair] == "degraded":
+            expected_execution_type = "limit"
         if execution_type != expected_execution_type:
             raise FatalBotException(
                 f"Rust orchestrator order {order_idx} has execution_type "
@@ -2166,7 +2629,7 @@ def validate_rust_orchestrator_output(
         seen_conversion_identities[conversion_identity] = order_idx
         if (
             order_type.startswith("entry_")
-            and submitted_entry_sequential_staging[pair]
+            and submitted_entry_sequential_staging[pair] != "grid"
             and entry_order_count[pair] > 1
         ):
             raise FatalBotException(
@@ -2331,7 +2794,6 @@ def validate_rust_orchestrator_output(
             expected_effective_mode = _expected_rust_effective_mode(
                 submitted_input_modes[(symbol_idx, pside)],
                 submitted_position_sizes[(symbol_idx, pside)] != 0.0,
-                submitted_global_side_enablement[pside],
             )
             if effective_mode != expected_effective_mode:
                 raise FatalBotException(
@@ -2344,6 +2806,8 @@ def validate_rust_orchestrator_output(
                         f"Rust orchestrator symbol_state {state_idx} has invalid {pside} {field}"
                     )
             submitted_symbol_states[(symbol_idx, pside)] = side_state
+            if side_state["allow_initial"] and not submitted_global_side_enablement[pside]:
+                raise FatalBotException("Rust orchestrator disabled side reports initial-entry permission")
             if side_state["active"] and (
                 not submitted_symbol_side_eligibility[(symbol_idx, pside)]
                 or (
@@ -2488,21 +2952,35 @@ def validate_rust_orchestrator_output(
     loss_gate_blocks = diagnostics["loss_gate_blocks"]
     if not isinstance(loss_gate_blocks, list):
         raise FatalBotException("Rust orchestrator loss_gate_blocks must be a list")
-    submitted_max_realized_loss_pct: float | None = None
-    if loss_gate_blocks:
-        submitted_max_realized_loss_pct = _validated_rust_finite_number(
-            global_input.get("max_realized_loss_pct"),
-            "submitted global input has invalid max_realized_loss_pct",
+    gate_enabled = global_input.get("loss_gate_enabled")
+    if type(gate_enabled) is not bool or "loss_gate_max_drawdown_fraction" not in global_input:
+        raise FatalBotException("Rust orchestrator submitted malformed realized-loss gate policy")
+    submitted_loss_gate_max_drawdown_fraction = global_input["loss_gate_max_drawdown_fraction"]
+    if submitted_loss_gate_max_drawdown_fraction is None:
+        if gate_enabled:
+            raise FatalBotException("Rust orchestrator submitted enabled realized-loss gate without a cap")
+    else:
+        submitted_loss_gate_max_drawdown_fraction = _validated_rust_finite_number(
+            submitted_loss_gate_max_drawdown_fraction,
+            "submitted global input has invalid loss_gate_max_drawdown_fraction",
         )
-        if submitted_max_realized_loss_pct < 0.0:
-            raise FatalBotException(
-                "Rust orchestrator submitted global input has invalid max_realized_loss_pct"
+        if not 0.0 <= submitted_loss_gate_max_drawdown_fraction < 1.0:
+            raise FatalBotException("Rust orchestrator submitted invalid realized-loss gate cap")
+    expected_floor = None
+    if loss_gate_blocks:
+        if not gate_enabled:
+            raise FatalBotException("Rust orchestrator reported loss-gate blocks while the gate is disabled")
+        raw_balance = _validated_rust_finite_number(
+            orchestrator_input.get("balance_raw"), "submitted global input has invalid raw balance",
+        )
+        try:
+            allowance = _pb_attr("pbr").calc_loss_gate_headroom_v9(
+                raw_balance, gate_enabled, submitted_loss_gate_max_drawdown_fraction,
+                global_input["realized_pnl_drawdown"],
             )
-        if submitted_max_realized_loss_pct >= 1.0:
-            raise FatalBotException(
-                "Rust orchestrator loss_gate_blocks present while submitted "
-                "realized-loss gate is disabled"
-            )
+            expected_floor = raw_balance - allowance
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise FatalBotException("Rust loss-gate blocks require valid shared headroom") from exc
     finite_fields = (
         "qty",
         "price",
@@ -2511,7 +2989,7 @@ def validate_rust_orchestrator_output(
         "projected_balance_after",
         "balance_peak",
         "balance_floor",
-        "max_realized_loss_pct",
+        "loss_gate_max_drawdown_fraction",
     )
     for block_idx, block in enumerate(loss_gate_blocks):
         if not isinstance(block, dict):
@@ -2553,11 +3031,6 @@ def validate_rust_orchestrator_output(
                 "bypasses the realized-loss gate"
             )
         pair = (symbol_idx, pside)
-        if not submitted_global_side_enablement[pside]:
-            raise FatalBotException(
-                f"Rust orchestrator loss_gate_block {block_idx} is inconsistent "
-                f"with globally disabled {pside}"
-            )
         if submitted_position_sizes[pair] == 0.0:
             raise FatalBotException(
                 f"Rust orchestrator loss_gate_block {block_idx} requires a submitted position"
@@ -2598,6 +3071,10 @@ def validate_rust_orchestrator_output(
                 raise FatalBotException(
                     f"Rust orchestrator loss_gate_block {block_idx} has invalid price"
                 )
+        if block.get("loss_gate_enabled") is not True:
+            raise FatalBotException(
+                f"Rust orchestrator loss_gate_block {block_idx} reports disabled gate"
+            )
         qty = finite_values["qty"]
         _validate_rust_limit_price_exchange_constraints(
             finite_values["price"],
@@ -2616,6 +3093,8 @@ def validate_rust_orchestrator_output(
             qty,
             finite_values["price"],
         )
+        if order_type.startswith("close_grid_") and submitted_close_retracement_enabled[pair] == "degraded":
+            block_execution_type = "limit"
         _validate_rust_close_exchange_constraints(
             qty,
             submitted_position_sizes[pair],
@@ -2638,22 +3117,22 @@ def validate_rust_orchestrator_output(
         projected_balance_after = finite_values["projected_balance_after"]
         balance_peak = finite_values["balance_peak"]
         balance_floor = finite_values["balance_floor"]
-        max_realized_loss_pct = finite_values["max_realized_loss_pct"]
+        loss_gate_max_drawdown_fraction = finite_values["loss_gate_max_drawdown_fraction"]
         if projected_pnl >= 0.0:
             raise FatalBotException(
                 f"Rust orchestrator loss_gate_block {block_idx} must have negative projected_pnl"
             )
-        if balance_before <= 0.0 or balance_peak <= 0.0 or balance_floor <= 0.0:
+        if balance_peak <= 0.0 or balance_before < balance_floor:
             raise FatalBotException(
                 f"Rust orchestrator loss_gate_block {block_idx} has invalid balance state"
             )
-        if not 0.0 <= max_realized_loss_pct < 1.0:
+        if not 0.0 <= loss_gate_max_drawdown_fraction < 1.0:
             raise FatalBotException(
-                f"Rust orchestrator loss_gate_block {block_idx} has invalid max_realized_loss_pct"
+                f"Rust orchestrator loss_gate_block {block_idx} has invalid loss_gate_max_drawdown_fraction"
             )
-        if max_realized_loss_pct != submitted_max_realized_loss_pct:
+        if loss_gate_max_drawdown_fraction != submitted_loss_gate_max_drawdown_fraction:
             raise FatalBotException(
-                f"Rust orchestrator loss_gate_block {block_idx} max_realized_loss_pct "
+                f"Rust orchestrator loss_gate_block {block_idx} loss_gate_max_drawdown_fraction "
                 "is inconsistent with submitted policy"
             )
         if not math.isclose(
@@ -2667,17 +3146,17 @@ def validate_rust_orchestrator_output(
             )
         if not math.isclose(
             balance_floor,
-            balance_peak * (1.0 - max_realized_loss_pct),
+            expected_floor,
             rel_tol=1e-12,
             abs_tol=1e-12,
         ):
             raise FatalBotException(
                 f"Rust orchestrator loss_gate_block {block_idx} has inconsistent balance floor"
             )
-        if projected_balance_after >= balance_floor - 1e-12:
-            raise FatalBotException(
-                f"Rust orchestrator loss_gate_block {block_idx} does not cross balance floor"
-            )
+
+    from live.realized_close_admission import validate_allocations
+
+    validate_allocations(diagnostics.get("close_allocations"), orders, orchestrator_input)
 
     def validate_diagnostic_symbol_idx(value: object, context: str) -> None:
         if (
@@ -2719,7 +3198,7 @@ def validate_rust_orchestrator_output(
     min_cost_finite_fields = (
         "balance",
         "effective_limit",
-        "entry_initial_qty_pct",
+        "entry_initial_qty_fraction",
         "projected_initial_cost",
         "effective_min_cost",
     )
@@ -2742,8 +3221,8 @@ def validate_rust_orchestrator_output(
         "score",
         "volume_component",
         "ema_readiness_component",
-        "volatility_component",
-        "unilateralness_component",
+        "log_range_component",
+        "rms_directionality_component",
     )
     event_finite_fields = (
         "incumbent_score",
@@ -2751,26 +3230,34 @@ def validate_rust_orchestrator_output(
         "score_gap",
     )
     forager_selected_pairs: set[tuple[int, str]] = set()
+    forager_selection_sides: set[str] = set()
+    exclusion_features = {
+        "missing_volume": "volume",
+        "missing_log_range": "log_range",
+        "missing_ema_bands": "ema_bands",
+        "invalid_ema_bands": "ema_bands",
+        "invalid_entry_offset": "ema_bands",
+        "missing_rms": "rms_directionality",
+        "rms_warmup": "rms_directionality",
+    }
     for selection_idx, selection in enumerate(forager_selections):
         context = f"forager_selection {selection_idx}"
         if not isinstance(selection, dict):
             raise FatalBotException(f"Rust orchestrator {context} must be a mapping")
         selection_pside = selection.get("pside")
         validate_diagnostic_pside(selection_pside, context)
-        slots_to_fill = selection.get("slots_to_fill")
-        if (
-            isinstance(slots_to_fill, bool)
-            or not isinstance(slots_to_fill, int)
-            or slots_to_fill < 0
-        ):
-            raise FatalBotException(
-                f"Rust orchestrator {context} has invalid slots_to_fill"
-            )
+        if selection_pside in forager_selection_sides:
+            raise FatalBotException(f"Rust orchestrator {context} repeats a selection side")
+        forager_selection_sides.add(selection_pside)
+        for field in ("slots_to_fill", "candidate_count", "eligible_count"):
+            value = selection.get(field)
+            if type(value) is not int or value < 0:
+                raise FatalBotException(f"Rust orchestrator {context} has invalid {field}")
         if not isinstance(selection.get("ranking_required"), bool):
             raise FatalBotException(
                 f"Rust orchestrator {context} has invalid ranking_required"
             )
-        validate_diagnostic_finite_fields(selection, ("score_hysteresis_pct",), context)
+        validate_diagnostic_finite_fields(selection, ("score_hysteresis_margin",), context)
         for field in ("selected_symbol_indices", "incumbent_symbol_indices"):
             validate_diagnostic_symbol_idx_list(
                 selection.get(field), f"{context} {field}"
@@ -2785,6 +3272,41 @@ def validate_rust_orchestrator_output(
                     "disagree with submitted flat active symbol states"
                 )
             forager_selected_pairs.add(pair)
+
+        excluded = selection.get("excluded_candidates")
+        if not isinstance(excluded, list):
+            raise FatalBotException(f"Rust orchestrator {context} excluded_candidates must be a list")
+        excluded_indices = set()
+        for row in excluded:
+            if not isinstance(row, dict):
+                raise FatalBotException(f"Rust orchestrator {context} exclusion must be a mapping")
+            idx = row.get("symbol_idx")
+            validate_diagnostic_symbol_idx(idx, f"{context} exclusion")
+            reason = row.get("reason")
+            if (
+                not isinstance(reason, str)
+                or reason not in exclusion_features
+                or row.get("feature") != exclusion_features[reason]
+                or idx in excluded_indices
+                or idx in selected_symbol_indices
+            ):
+                raise FatalBotException(f"Rust orchestrator {context} has invalid exclusion")
+            excluded_indices.add(idx)
+        deferral = selection.get("deferral_reason")
+        if "deferral_reason" not in selection or deferral not in (None, "startup_refresh_pending"):
+            raise FatalBotException(f"Rust orchestrator {context} has invalid deferral_reason")
+        startup_ready = orchestrator_input.get("forager_ranking_ready", {}).get(
+            selection_pside, True
+        )
+        expected_deferral = not startup_ready and selection["candidate_count"] > 0
+        has_result = selected_symbol_indices or excluded or selection["eligible_count"]
+        if bool(deferral) != expected_deferral or (deferral and has_result):
+            raise FatalBotException(f"Rust orchestrator {context} has inconsistent startup deferral")
+        if not deferral and (
+            len(selected_symbol_indices) > selection["eligible_count"]
+            or selection["eligible_count"] + len(excluded) != selection["candidate_count"]
+        ):
+            raise FatalBotException(f"Rust orchestrator {context} has inconsistent candidate counts")
 
         top_scores = selection.get("top_scores")
         if not isinstance(top_scores, list):
@@ -2845,8 +3367,7 @@ def validate_rust_orchestrator_output(
     for pair, position_size in submitted_position_sizes.items():
         symbol_idx, pside = pair
         if (
-            submitted_global_side_enablement[pside]
-            and submitted_input_modes[pair] == "panic"
+            submitted_input_modes[pair] == "panic"
             and position_size > 1e-12
             and pair not in panic_close_pairs
         ):
@@ -2854,6 +3375,13 @@ def validate_rust_orchestrator_output(
                 f"Rust orchestrator panic {pside} batch for symbol_idx {symbol_idx} "
                 "is missing required full-position panic close"
             )
+    _validate_rust_close_availability(
+        diagnostics.get("close_availability", []),
+        orders,
+        orchestrator_input,
+        expected_symbol_idxs,
+        submitted_position_sizes,
+    )
     return orders
 
 
@@ -2947,6 +3475,8 @@ def parse_and_validate_rust_orchestrator_output(
     out_json: object,
     idx_to_symbol: dict[int, str],
     orchestrator_input: object,
+    *,
+    active_entry_cooldowns: set[tuple[int, str]] | None = None,
 ) -> tuple[dict, list[dict]]:
     """Decode and validate Rust output, preserving malformed-output fatality."""
     try:
@@ -2958,7 +3488,9 @@ def parse_and_validate_rust_orchestrator_output(
         )
     except (TypeError, ValueError, RecursionError, OverflowError) as exc:
         raise FatalBotException("Rust orchestrator returned malformed JSON") from exc
-    orders = validate_rust_orchestrator_output(out, idx_to_symbol, orchestrator_input)
+    orders = validate_rust_orchestrator_output(
+        out, idx_to_symbol, orchestrator_input, active_entry_cooldowns=active_entry_cooldowns
+    )
     return out, orders
 
 
@@ -3101,7 +3633,7 @@ def prepare_order_churn_evidence(bot, ideal_orders: dict, *, generation: int) ->
     decisions = state.evaluate_and_record(
         complete_ideals,
         now_monotonic=time.monotonic(),
-        tolerance=float(bot.live_value("order_match_tolerance_pct")),
+        tolerance=float(bot.live_value("order_match_tolerance_fraction")),
         stability_seconds=stability_seconds,
         window_seconds=window_seconds,
         max_sample_gap_seconds=_order_churn_max_generation_gap_seconds(bot),
@@ -3141,8 +3673,18 @@ async def calc_orders_to_cancel_and_create_from_ideal(
     actual_psides_by_symbol: Optional[dict[str, Iterable[str]]] = None,
     apply_mode_filters: bool = True,
     collect_fresh_entry_eligibility: bool = True,
+    sort_prices=None,
+    close_unavailable: Optional[Iterable[tuple[str, str]]] = None,
 ):
-    """Reconcile exchange orders against a supplied ideal order map."""
+    """Reconcile exchange orders against a supplied ideal order map.
+
+    ``close_unavailable`` holds Rust-reported (symbol, pside) pairs whose close
+    branch could not be evaluated; their valid resting reduce-only closes are
+    preserved instead of cancelled (see ``reconcile_symbol_orders``).
+    """
+    close_unavailable_psides: dict[str, set[str]] = {}
+    for symbol, pside in close_unavailable or ():
+        close_unavailable_psides.setdefault(symbol, set()).add(pside)
     bot._fresh_entry_eligibility_trace = None
     if not hasattr(bot, "_last_plan_detail"):
         bot._last_plan_detail = {}
@@ -3155,7 +3697,8 @@ async def calc_orders_to_cancel_and_create_from_ideal(
             | set((getattr(bot, "positions", {}) or {}).keys())
         )
     actual_orders = bot._snapshot_actual_orders(
-        actual_symbols, psides_by_symbol=actual_psides_by_symbol
+        actual_symbols, psides_by_symbol=actual_psides_by_symbol,
+        **({"close_unavailable": close_unavailable_psides} if close_unavailable_psides else {}),
     )
     trace = (
         _initialize_fresh_entry_trace(bot, ideal_orders, actual_orders)
@@ -3168,7 +3711,10 @@ async def calc_orders_to_cancel_and_create_from_ideal(
     malformed_actual_counts = dict(
         getattr(bot, "_malformed_actual_order_counts", {}) or {}
     )
-    connector_enabled = connector_supports_order_churn_gate(bot)
+    connector_enabled = (
+        connector_supports_order_churn_gate(bot)
+        or (apply_mode_filters and bot._loss_gate_enabled())
+    )
     keys = (
         (
             "symbol",
@@ -3210,6 +3756,11 @@ async def calc_orders_to_cancel_and_create_from_ideal(
                 )
             )
             continue
+        preserve = (
+            {"close_unavailable_psides": close_unavailable_psides[symbol]}
+            if symbol in close_unavailable_psides
+            else {}
+        )
         if trace is not None:
             cancel_, create_, raw_create = bot._reconcile_symbol_orders(
                 symbol,
@@ -3217,6 +3768,7 @@ async def calc_orders_to_cancel_and_create_from_ideal(
                 ideal_list,
                 keys,
                 apply_mode_filters=apply_mode_filters,
+                **preserve,
                 return_unfiltered_create=True,
             )
             trace = _trace_record(
@@ -3238,12 +3790,22 @@ async def calc_orders_to_cancel_and_create_from_ideal(
                 ideal_list,
                 keys,
                 apply_mode_filters=apply_mode_filters,
+                **preserve,
             )
         pre_cancel = len(cancel_)
         pre_create = len(create_)
         cancel_, create_ = bot._annotate_order_deltas(cancel_, create_)
         before_tolerance_create = list(create_)
+        # Unavailable-side leftovers are definite cancels (including excess size).
+        # An approximate match to a new reducer could retain too much exposure.
+        forced = []
+        if symbol in close_unavailable_psides:
+            psides = close_unavailable_psides[symbol]
+            forced = [order for order in cancel_ if order["position_side"] in psides]
+            cancel_ = [order for order in cancel_ if order["position_side"] not in psides]
         cancel_, create_, skipped = bot._apply_order_match_tolerance(cancel_, create_)
+        if forced:
+            cancel_ = [*cancel_, *forced]
         trace = _trace_record(
             trace,
             "record_satisfied_orders",
@@ -3276,8 +3838,12 @@ async def calc_orders_to_cancel_and_create_from_ideal(
             len(blocked_cancellations),
             len(blocked),
         )
-    to_cancel = await bot._sort_orders_by_market_diff(to_cancel, "to_cancel")
-    to_create = await bot._sort_orders_by_market_diff(to_create, "to_create")
+    if sort_prices is None:
+        to_cancel = await bot._sort_orders_by_market_diff(to_cancel, "to_cancel")
+        to_create = await bot._sort_orders_by_market_diff(to_create, "to_create")
+    else:
+        to_cancel = bot._sort_orders_at_market_prices(to_cancel, "to_cancel", sort_prices)
+        to_create = bot._sort_orders_at_market_prices(to_create, "to_create", sort_prices)
     if plan_summaries:
         total_pre_cancel = sum(p[1] for p in plan_summaries)
         total_cancel = sum(p[2] for p in plan_summaries)
@@ -3317,19 +3883,7 @@ async def calc_orders_to_cancel_and_create_from_ideal(
                     extra.append(f"unchanged_cancel={untouched_cancel}")
                 if untouched_create:
                     extra.append(f"unchanged_create={untouched_create}")
-                log_level = (
-                    logging.INFO
-                    if bot._order_plan_summary_is_interesting(
-                        total_pre_cancel=total_pre_cancel,
-                        total_cancel=total_cancel,
-                        total_pre_create=total_pre_create,
-                        total_create=total_create,
-                        total_skipped=total_skipped,
-                    )
-                    else logging.DEBUG
-                )
-                logging.log(
-                    log_level,
+                logging.debug(
                     "[order] order plan summary | cancel %d->%d | create %d->%d | skipped=%d%s%s",
                     total_pre_cancel,
                     total_cancel,
@@ -3349,9 +3903,10 @@ def snapshot_actual_orders(
     symbols: Optional[Iterable[str]] = None,
     *,
     psides_by_symbol: Optional[dict[str, Iterable[str]]] = None,
+    close_unavailable: Optional[dict[str, set[str]]] = None,
 ) -> dict[str, list[dict]]:
     """Return a normalized snapshot of currently open orders keyed by symbol."""
-    connector_enabled = connector_supports_order_churn_gate(bot)
+    connector_enabled = connector_supports_order_churn_gate(bot) or bot._loss_gate_enabled()
     actual_orders: dict[str, list[dict]] = {}
     malformed_symbols: set[str] = set()
     malformed_counts: dict[str, int] = {}
@@ -3435,23 +3990,6 @@ def snapshot_actual_orders(
                 ]
                 if missing:
                     raise ValueError(f"missing required fields {','.join(missing)}")
-                if connector_enabled:
-                    remaining_qty = extract_order_remaining_qty(order)
-                else:
-                    remaining_qty = abs(float(order["qty"])) if "qty" in order else None
-                if remaining_qty is None or remaining_qty <= 0.0:
-                    raise ValueError(
-                        "missing or contradictory authoritative remaining quantity"
-                    )
-                qty = float(remaining_qty)
-                price = float(order["price"])
-                if (
-                    not math.isfinite(qty)
-                    or not math.isfinite(price)
-                    or qty <= 0.0
-                    or price <= 0.0
-                ):
-                    raise ValueError("non-positive or non-finite qty or price")
                 raw_symbol = order["symbol"]
                 raw_side = order["side"]
                 raw_position_side = order["position_side"]
@@ -3483,10 +4021,33 @@ def snapshot_actual_orders(
                     reduce_only = (position_side == "long" and side == "sell") or (
                         position_side == "short" and side == "buy"
                     )
+                preserve_candidate = close_unavailable and position_side in close_unavailable.get(symbol, ())
+                if preserve_candidate and not connector_enabled:
+                    resolver = getattr(bot, "_canonical_open_order_reduce_only", extract_order_reduce_only)
+                    reduce_only = resolver(order) is True and order_symbol == symbol
+                if connector_enabled or (preserve_candidate and reduce_only):
+                    remaining_qty = extract_order_remaining_qty(order)
+                else:
+                    remaining_qty = abs(float(order["qty"])) if "qty" in order else None
+                if remaining_qty is None or remaining_qty <= 0.0:
+                    raise ValueError(
+                        "missing or contradictory authoritative remaining quantity"
+                    )
+                qty = float(remaining_qty)
+                price = float(order["price"])
+                if (
+                    not math.isfinite(qty)
+                    or not math.isfinite(price)
+                    or qty <= 0.0
+                    or price <= 0.0
+                ):
+                    raise ValueError("non-positive or non-finite qty or price")
                 raw_execution_type = str(
                     order.get("type") or order.get("execution_type") or ""
                 ).lower()
                 execution_type = "limit" if raw_execution_type == "limit" else "unknown"
+                if preserve_candidate and raw_execution_type == "market":
+                    execution_type = "market"
                 custom_id = extract_order_custom_id(order)
                 pb_order_type = (
                     str(_pb_attr("custom_id_to_snake")(custom_id)).lower()
@@ -3563,15 +4124,128 @@ def reconcile_symbol_orders(
     *,
     apply_mode_filters: bool = True,
     return_unfiltered_create: bool = False,
+    close_unavailable_psides: Iterable[str] = (),
 ) -> tuple[list[dict], list[dict]] | tuple[list[dict], list[dict], list[dict]]:
     """Return cancel/create lists for a single symbol after mode filtering."""
-    to_cancel, to_create = filter_orders(actual_orders, ideal_orders, keys)
+    if close_unavailable_psides:
+        # A legacy connector normally matches on price, size and direction.
+        # Its inferred direction alone cannot satisfy an independent risk close.
+        ineligible = [
+            order for order in actual_orders
+            if order["position_side"] in close_unavailable_psides
+            and order.get("reduce_only") is not True
+        ]
+        ineligible_ids = {id(order) for order in ineligible}
+        matchable = [order for order in actual_orders if id(order) not in ineligible_ids]
+        to_cancel, to_create = filter_orders(matchable, ideal_orders, keys)
+        to_cancel = preserve_close_unavailable_resting_closes(
+            bot, symbol, ideal_orders, to_cancel, close_unavailable_psides
+        )
+        cancel_ids = ineligible_ids | {id(order) for order in to_cancel}
+        to_cancel = [order for order in actual_orders if id(order) in cancel_ids]
+    else:
+        to_cancel, to_create = filter_orders(actual_orders, ideal_orders, keys)
     raw_create = list(to_create)
     if apply_mode_filters:
         to_cancel, to_create = bot._apply_mode_filters(symbol, to_cancel, to_create)
     if return_unfiltered_create:
         return to_cancel, to_create, raw_create
     return to_cancel, to_create
+
+
+def _held_position_size(bot, symbol: str, pside: str) -> Optional[float]:
+    positions = getattr(bot, "positions", None)
+    if not isinstance(positions, dict):
+        return None
+    sides = positions.get(symbol)
+    side = sides.get(pside) if isinstance(sides, dict) else None
+    if not isinstance(side, dict):
+        return None
+    raw_size = side.get("size")
+    if isinstance(raw_size, bool) or raw_size is None:
+        return None
+    try:
+        size = float(raw_size)
+    except (TypeError, ValueError):
+        return None
+    return size if math.isfinite(size) else None
+
+
+def preserve_close_unavailable_resting_closes(
+    bot,
+    symbol: str,
+    ideal_orders: list[dict],
+    to_cancel: list[dict],
+    close_unavailable_psides: Iterable[str],
+) -> list[dict]:
+    """Keep valid resting reduce-only closes for sides whose Rust close branch is unavailable.
+
+    An empty Rust close set for such a side means "not evaluated", not "no close
+    desired". A resting close is preserved only when the side is not in panic or
+    manual mode, Rust planned no panic close for it, the matching position is
+    held with the expected sign, the order is reduce-only on the closing order
+    side, and the cumulative preserved quantity (plus resting closes Rust kept
+    and reduce-only creates it planned) stays within the held size. Everything
+    else, including entries and excess or conflicting closes, is still cancelled.
+    """
+    preserved: set[int] = set()
+    modes = getattr(bot, "PB_modes", None) or {}
+    for pside in sorted(set(close_unavailable_psides)):
+        mode = (modes.get(pside) or {}).get(symbol)
+        if mode in {"panic", "manual"}:
+            continue
+        if any(
+            order.get("position_side") == pside and _order_is_panic(order)
+            for order in ideal_orders
+        ):
+            continue
+        size = _held_position_size(bot, symbol, pside)
+        if size is None or size == 0.0 or (size > 0.0) != (pside == "long"):
+            continue
+        close_side = "sell" if pside == "long" else "buy"
+        budget = Decimal(str(abs(size)))
+        # Exact matches and planned replacements already consume their ideal quantity.
+        budget -= sum(
+            Decimal(str(order["qty"]))
+            for order in ideal_orders
+            if order.get("position_side") == pside and order.get("reduce_only") is True
+        )
+        candidates = [
+            order
+            for order in to_cancel
+            if order.get("position_side") == pside
+            and order.get("reduce_only") is True
+            and order.get("side") == close_side
+            and str(order.get("type") or "").lower() != "market"
+            and not _order_is_panic(order)
+            and not str(order.get("pb_order_type", "")).startswith("entry_")
+        ]
+        # Nearest-to-touch first: lowest sell above a long, highest buy below a short.
+        candidates.sort(key=lambda order: float(order["price"]), reverse=pside == "short")
+        kept = []
+        for order in candidates:
+            qty = Decimal(str(order["qty"]))
+            if 0 < qty <= budget:
+                preserved.add(id(order))
+                kept.append(order)
+                budget -= qty
+        if kept:
+            log_key = (symbol, pside)
+            log_value = (abs(size), tuple(
+                (order.get("id"), float(order["qty"]), float(order["price"])) for order in kept
+            ))
+            log_state = getattr(bot, "_close_unavailable_preserved_log", None)
+            if not isinstance(log_state, dict):
+                log_state = {}
+                bot._close_unavailable_preserved_log = log_state
+            if log_state.get(log_key) != log_value:
+                log_state[log_key] = log_value
+                event_emitters.emit_resting_close_preserved(bot, symbol, pside, kept, abs(size))
+        else:
+            getattr(bot, "_close_unavailable_preserved_log", {}).pop((symbol, pside), None)
+    if not preserved:
+        return to_cancel
+    return [order for order in to_cancel if id(order) not in preserved]
 
 
 def _order_is_reduce_only(order: dict) -> bool:
@@ -3688,7 +4362,7 @@ def annotate_order_deltas(
         cancel_order.setdefault("_context", "retire")
         cancel_order.setdefault("_reason", "retire")
 
-    def pct(a: float, b: float) -> float:
+    def relative_difference_percent(a: float, b: float) -> float:
         if a == 0 and b == 0:
             return 0.0
         if a == 0:
@@ -3711,11 +4385,11 @@ def annotate_order_deltas(
                 float(c[1].get("price", 0.0)) - float(cancel_order.get("price", 0.0))
             ),
         )
-        raw_price_diff = pct(
+        raw_price_diff = relative_difference_percent(
             float(cancel_order.get("price", 0.0)),
             float(best_order.get("price", 0.0)),
         )
-        raw_qty_diff = pct(
+        raw_qty_diff = relative_difference_percent(
             float(cancel_order.get("qty", 0.0)), float(best_order.get("qty", 0.0))
         )
         price_diff = (
@@ -3735,20 +4409,20 @@ def annotate_order_deltas(
         cancel_order["_delta"] = {
             "price_old": cancel_order.get("price"),
             "price_new": best_order.get("price"),
-            "price_pct_diff": price_diff,
+            "price_difference_percent": price_diff,
             "qty_old": cancel_order.get("qty"),
             "qty_new": best_order.get("qty"),
-            "qty_pct_diff": qty_diff,
+            "qty_difference_percent": qty_diff,
         }
         cancel_order["_context"] = "replace"
         cancel_order["_reason"] = reason
         best_order["_delta"] = {
             "price_old": cancel_order.get("price"),
             "price_new": best_order.get("price"),
-            "price_pct_diff": price_diff,
+            "price_difference_percent": price_diff,
             "qty_old": cancel_order.get("qty"),
             "qty_new": best_order.get("qty"),
-            "qty_pct_diff": qty_diff,
+            "qty_difference_percent": qty_diff,
         }
         best_order["_context"] = "replace"
         best_order["_reason"] = reason
@@ -3767,9 +4441,22 @@ def apply_order_match_tolerance(
 
     Returns (remaining_cancel, remaining_create, skipped_pairs)
     """
-    tolerance = float(bot.live_value("order_match_tolerance_pct"))
+    tolerance = float(bot.live_value("order_match_tolerance_fraction"))
     if tolerance <= 0.0:
         return to_cancel, to_create, 0
+
+    gate_enabled = bot._loss_gate_enabled()
+    from live import realized_close_admission
+
+    def exact_close(order, *, resting=False):
+        if not _order_is_reduce_only(order):
+            return False
+        if _order_pb_type(order).startswith("close_unstuck_"):
+            return True
+        return gate_enabled and (
+            order.get("type") != "limit"
+            or realized_close_admission.spends_headroom(bot, order, resting=resting)
+        )
 
     def pct_diff(a: float, b: float) -> float:
         if b == 0:
@@ -3782,10 +4469,17 @@ def apply_order_match_tolerance(
         skipped = 0
         for order in to_create:
             match_idx = None
+            if exact_close(order):
+                kept_create.append(order)
+                continue
             for idx, existing in enumerate(to_cancel):
-                if idx in used_cancel:
+                if idx in used_cancel or exact_close(existing, resting=True):
                     continue
                 try:
+                    if gate_enabled and (
+                        _order_is_reduce_only(order) or _order_is_reduce_only(existing)
+                    ) and order_cohort(order) != order_cohort(existing):
+                        continue
                     if _pb_attr("orders_matching")(
                         order,
                         existing,
@@ -3823,8 +4517,11 @@ def apply_order_match_tolerance(
             skipped,
         )
 
+    matchable_create_indices = [
+        idx for idx, order in enumerate(to_create) if not exact_close(order)
+    ]
     try:
-        current = normalize_ideal_orders(to_create)
+        current = normalize_ideal_orders([to_create[idx] for idx in matchable_create_indices])
     except (KeyError, TypeError, ValueError):
         # Current ideals are expected to be complete. Preserve the pre-existing
         # fail-open behavior here; validation at the producer boundary owns the
@@ -3834,6 +4531,8 @@ def apply_order_match_tolerance(
     matchable_cancel: list[dict] = []
     matchable_cancel_indices: list[int] = []
     for idx, order in enumerate(to_cancel):
+        if exact_close(order, resting=True):
+            continue
         try:
             normalize_ideal_orders([order])
         except (KeyError, TypeError, ValueError):
@@ -3846,14 +4545,16 @@ def apply_order_match_tolerance(
         matchable_cancel_indices[previous[previous_idx].source_index]
         for previous_idx in matches.values()
     }
-    matched_create = {current[current_idx].source_index for current_idx in matches}
+    matched_create = {
+        matchable_create_indices[current[current_idx].source_index] for current_idx in matches
+    }
     kept_create = [
         order for idx, order in enumerate(to_create) if idx not in matched_create
     ]
     skipped = len(matches)
 
     for current_idx, previous_idx in sorted(matches.items()):
-        create_idx = current[current_idx].source_index
+        create_idx = matchable_create_indices[current[current_idx].source_index]
         order = to_create[create_idx]
         match_idx = matchable_cancel_indices[previous[previous_idx].source_index]
         try:

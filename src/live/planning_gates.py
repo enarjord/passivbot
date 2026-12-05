@@ -9,8 +9,30 @@ from live.console_health import observe_ordinary_defer
 from live.freshness import ACCOUNT_SURFACES
 from live.market_snapshot import MarketSnapshot
 from live.events import run_diagnostic_step
-from live.planning_snapshot import PlanningSnapshot
+from live.planning_snapshot import PlanningSnapshot, PlanningSnapshotUnavailable
 from utils import utc_ms
+
+
+class StagedPlannerInputsUnavailable(RuntimeError):
+    """Required live planner inputs failed readiness before snapshot capture."""
+
+    def __init__(self, message: str, *, context: str, details: dict):
+        invalid, invalid_counts = _group_invalid_details(
+            dict(row, surface=surface)
+            for surface, rows in details["invalid"].items()
+            for row in rows
+        )
+        self.details = {
+            "context": context,
+            "epoch": details["epoch"],
+            "required": details["required"],
+            "min_epochs": details["min_epochs"],
+            "missing": details["missing"],
+            "invalid": invalid,
+            "invalid_counts": invalid_counts,
+            "defer_reason": "staged_planner_inputs_not_fresh",
+        }
+        super().__init__(message)
 
 
 def _utc_ms() -> int:
@@ -25,19 +47,7 @@ def staged_planner_required_surfaces(
     bot, *, include_market_snapshot: bool = True
 ) -> frozenset[str]:
     """Return live input surfaces required before staged order planning may proceed."""
-    surfaces = set(ACCOUNT_SURFACES)
-    from config.pnl_lookback import parse_pnls_max_lookback_days
-
-    now = int(bot.get_exchange_time())
-    start = parse_pnls_max_lookback_days(
-        bot.config["live"]["pnls_max_lookback_days"]
-    ).event_history_start_ms(now)
-    required, _ = bot._required_fill_history_start_ms(now, pnl_start_ms=start)
-    if not required:
-        # HSL can estimate history. Other enabled fill/PnL
-        # consumers retain the canonical strict surface; trailing input
-        # availability is scoped separately by the strategy reader.
-        surfaces.discard("fills")
+    surfaces = set(ACCOUNT_SURFACES) - {"fills"}
     if include_market_snapshot:
         surfaces.add("market_snapshot")
     return frozenset(surfaces)
@@ -70,12 +80,16 @@ def staged_planner_precondition_state(
         include_market_snapshot=include_market_snapshot
     )
     min_epochs = bot._staged_planner_surface_min_epochs(required)
-    missing = sorted(
-        surface
-        for surface in required
-        if ledger.surface_epoch(surface) < int(min_epochs.get(surface, 0) or 0)
-    )
+    missing = []
     invalid: dict[str, list] = {}
+    for surface in required:
+        epoch = ledger.surface_epoch(surface)
+        minimum = min_epochs[surface]
+        if epoch < minimum:
+            missing.append(surface)
+            invalid[surface] = [
+                {"reason": "surface_epoch_too_old", "epoch": epoch, "min_epoch": minimum}
+            ]
     if (
         include_market_snapshot
         and "market_snapshot" in required
@@ -116,10 +130,12 @@ def assert_staged_planner_preconditions(
         return
     missing = ",".join(details["missing"])
     required = ",".join(details["required"])
-    raise RuntimeError(
+    raise StagedPlannerInputsUnavailable(
         f"staged planner precondition failed before {context}: "
         f"missing current-epoch surfaces={missing} epoch={details['epoch']} "
-        f"required={required}"
+        f"required={required}",
+        context=context,
+        details=details,
     )
 
 
@@ -155,6 +171,8 @@ def format_staged_execution_defer_message(bot, details: dict) -> str:
         "will_retry=automatic",
         f"epoch={int(details.get('epoch', 0) or 0)}",
     ]
+    if details.get("changed_account_facts"):
+        parts.append("changed_account_facts=" + ",".join(details["changed_account_facts"]))
     if missing:
         parts.append("action=refresh_required_surfaces_then_retry")
     if invalid:
@@ -170,18 +188,49 @@ def format_staged_execution_defer_message(bot, details: dict) -> str:
             reason = first.get("reason") or "invalid"
             symbol = first.get("symbol")
             suffix = f":{bot._log_symbol(symbol)}" if symbol else ""
-            if reason == "account_surface_expired" and first.get("age_ms") is not None:
-                suffix = f"({first['age_ms']}ms/{first['max_age_ms']}ms)"
             summaries.append(f"{surface}:{reason}{suffix}")
         if summaries:
             parts.append("details=" + ",".join(summaries[:4]))
     return " | ".join(parts)
 
 
+def _group_invalid_details(items: Iterable[dict]) -> tuple[dict, dict]:
+    invalid: dict[str, list] = {}
+    counts: dict[str, int] = {}
+    for item in items:
+        surface = item["surface"]
+        counts[surface] = counts.get(surface, 0) + 1
+        rows = invalid.setdefault(surface, [])
+        if len(rows) < 8:
+            row = dict(item)
+            if "symbols" in row:
+                symbols = row["symbols"]
+                row["symbols"] = symbols[:12]
+                row["symbols_count"] = len(symbols)
+            rows.append(row)
+    return invalid, counts
+
+
 def handle_staged_execution_precondition_error(
     bot, exc: RuntimeError
 ) -> tuple[bool, dict]:
     """Classify staged precondition failures as safe live-loop defers."""
+    if isinstance(exc, StagedPlannerInputsUnavailable):
+        return True, exc.details
+    if isinstance(exc, PlanningSnapshotUnavailable):
+        invalid, counts = _group_invalid_details(exc.invalid_details)
+        # The mutable provider may already be fresh. Preserve the failure of
+        # the exact immutable cohort that was rejected instead of re-reading it.
+        return True, {
+            "context": exc.context,
+            "epoch": exc.epoch,
+            "required": list(exc.required_surfaces),
+            "min_epochs": dict(exc.min_epochs),
+            "missing": sorted(invalid),
+            "invalid": invalid,
+            "invalid_counts": counts,
+            "defer_reason": "captured_planning_snapshot_unavailable",
+        }
     message = str(exc)
     transient_prefixes = (
         "staged planner precondition failed",
@@ -200,33 +249,40 @@ def handle_staged_execution_precondition_error(
 
 
 def log_staged_execution_defer(bot, details: dict, *, ordinary_discard: bool = False) -> None:
-    """Log a throttled non-trading defer while staged inputs settle."""
-    run_diagnostic_step(
-        "record ordinary planning defer", lambda: observe_ordinary_defer(bot, details)
+    """Coalesce staged waits and keep one structured event per ordinary discard."""
+    now_ms = _utc_ms()
+    ordinary = run_diagnostic_step(
+        "record ordinary planning defer",
+        lambda: observe_ordinary_defer(bot, details, now_ms),
     )
     missing = tuple(details.get("missing", ()))
     required = tuple(details.get("required", ()))
     context = str(details.get("context") or "planning")
     invalid = details.get("invalid") or {}
-    log_key = (context, missing, required, tuple(sorted(invalid)))
-    now_ms = _utc_ms()
+    changed_account_facts = tuple(details.get("changed_account_facts", ()))
+    log_key = (context, missing, required, tuple(sorted(invalid)), changed_account_facts)
     last_log_ms = int(getattr(bot, "_staged_execution_defer_last_log_ms", 0) or 0)
     throttle_ms = 15_000
     throttled = (
         log_key == getattr(bot, "_staged_execution_defer_last_log_key", None)
         and now_ms - last_log_ms < throttle_ms
     )
+    if not throttled:
+        bot._staged_execution_defer_last_log_key = log_key
+        bot._staged_execution_defer_last_log_ms = now_ms
     emitter = getattr(bot, "_emit_planning_unavailable_diagnostic", None)
     if callable(emitter) and (ordinary_discard or not throttled):
+        # Extra durable records must not advance the console or text throttle.
+        event_details = dict(details, operator_visible=False) if throttled else details
         run_diagnostic_step(
             "emit planning_unavailable diagnostic",
-            lambda: emitter(details),
+            lambda: emitter(event_details),
         )
     if throttled:
         return
-    bot._staged_execution_defer_last_log_key = log_key
-    bot._staged_execution_defer_last_log_ms = now_ms
-    logging.info("[state] %s", bot._format_staged_execution_defer_message(details))
+    level = logging.DEBUG if ordinary else logging.INFO
+    if logging.getLogger().isEnabledFor(level):
+        logging.log(level, "[state] %s", bot._format_staged_execution_defer_message(details))
     if invalid:
         logging.debug("[state] staged execution deferred details | invalid=%s", invalid)
 
@@ -237,7 +293,7 @@ async def defer_staged_execution_cycle(bot, details: dict, loop_start_ms: int) -
     bot._last_loop_duration_ms = _utc_ms() - loop_start_ms
     bot._maybe_log_health_summary()
     bot._maybe_log_trailing_status()
-    bot._maybe_log_unstuck_status()
+    run_diagnostic_step("unstuck status", lambda: bot._maybe_log_unstuck_status())
     bot._set_log_silence_watchdog_context(phase="runtime", stage="flush_snapshot")
     await bot._monitor_flush_snapshot()
     bot._set_log_silence_watchdog_context(
@@ -259,7 +315,11 @@ def build_staged_planning_snapshot(
         include_market_snapshot=True, symbols=ordered_symbols
     )
     if not ok:
-        raise RuntimeError(f"planning snapshot invalid before capture: {details}")
+        raise StagedPlannerInputsUnavailable(
+            "planning snapshot invalid before capture",
+            context="rust order calculation",
+            details=details,
+        )
     ledger = bot._ensure_freshness_ledger()
     required = bot._staged_planner_required_surfaces(include_market_snapshot=True)
     min_epochs = bot._staged_planner_surface_min_epochs(required)
@@ -281,7 +341,7 @@ def build_staged_planning_snapshot(
         ),
         ts_ms=_utc_ms(),
         exchange=str(getattr(bot, "exchange", "")),
-        user=str(bot.config_get(["live", "user"]) or ""),
+        user=str(bot.config_get(["live", "account", "user"]) or ""),
         ledger=ledger,
         required_surfaces=required,
         min_epochs=min_epochs,
@@ -349,7 +409,7 @@ def build_protective_planning_snapshot(
         ),
         ts_ms=_utc_ms(),
         exchange=str(getattr(bot, "exchange", "")),
-        user=str(bot.config_get(["live", "user"]) or ""),
+        user=str(bot.config_get(["live", "account", "user"]) or ""),
         ledger=ledger,
         required_surfaces=required,
         min_epochs=min_epochs,
@@ -390,7 +450,17 @@ def current_planning_snapshot_invalid_for_creations(
                 "symbols": list(ordered_symbols),
             }
         ]
-    invalid = list(snapshot.invalid_details(now_ms=_utc_ms()))
+    invalid = []
+    for row in snapshot.invalid_details(now_ms=_utc_ms()):
+        if row.get("surface") == "market_snapshot":
+            if "symbol" in row and row["symbol"] not in ordered_symbols:
+                continue
+            if row.get("reason") == "missing_symbols":
+                missing = sorted(set(row["symbols"]).intersection(ordered_symbols))
+                if not missing:
+                    continue
+                row = {**row, "symbols": missing}
+        invalid.append(row)
     snapshot_symbols = set(snapshot.symbols)
     missing_order_symbols = [
         symbol for symbol in ordered_symbols if symbol not in snapshot_symbols

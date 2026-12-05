@@ -23,6 +23,7 @@ except ImportError:  # pragma: no cover - exercised by a subprocess import test
 
 import aiohttp
 
+from live.event_bus import format_entry_distance_percent
 from logging_setup import resolve_stable_log_alias
 
 TERMINAL_CONTROL_SUPPORTED = termios is not None and tty is not None
@@ -487,6 +488,11 @@ def _format_event_line(message: dict[str, Any]) -> str:
         parts.append(f"[{pside}]")
     payload = message.get("payload", {})
     if isinstance(payload, dict):
+        entry_distance = format_entry_distance_percent(
+            payload.get("signed_entry_distance_fraction")
+        )
+        if entry_distance != "-":
+            parts.append(f"entry_dist={entry_distance}")
         if "equity" in payload:
             parts.append(f"eq={_fmt_float(payload.get('equity'), 2)}")
         elif "price" in payload and "qty" in payload:
@@ -762,10 +768,10 @@ def _render_positions_twe_summary(rows: list[dict[str, Any]]) -> list[str]:
             try:
                 if (
                     total_limit is None
-                    and float(pos.get("total_wallet_exposure_limit", 0.0) or 0.0) > 0.0
+                    and float(pos.get("total_wallet_exposure_limit_ratio", 0.0) or 0.0) > 0.0
                 ):
                     total_limit = float(
-                        pos.get("total_wallet_exposure_limit", 0.0) or 0.0
+                        pos.get("total_wallet_exposure_limit_ratio", 0.0) or 0.0
                     )
             except (TypeError, ValueError):
                 pass
@@ -831,9 +837,9 @@ def _render_forager_panel(snapshot: dict[str, Any]) -> list[str]:
             if isinstance(ranking.get("top_volume"), dict)
             else {}
         )
-        top_volatility = (
-            ranking.get("top_volatility", {})
-            if isinstance(ranking.get("top_volatility"), dict)
+        top_log_range = (
+            ranking.get("top_log_range", {})
+            if isinstance(ranking.get("top_log_range"), dict)
             else {}
         )
         top_ema = (
@@ -848,11 +854,15 @@ def _render_forager_panel(snapshot: dict[str, Any]) -> list[str]:
         )
         next_parts = [
             f"next={_symbol_label(str(next_symbol)) if next_symbol else '-'}",
-            f"dist={_fmt_pct_delta(entry.get('next_entry_distance_ratio'))}",
+            f"dist={_fmt_pct_delta(entry.get('next_entry_price_gap_fraction'))}",
             f"trg={_fmt_compact_float(entry.get('next_entry_trigger_price'), digits=4)}",
             f"uni={universe}",
         ]
         lines.append(f"      {' | '.join(next_parts)}")
+        entry_stall = entry.get("entry_stall")
+        if isinstance(entry_stall, dict) and entry_stall.get("duration_ms"):
+            minutes = entry_stall["duration_ms"] / 60_000
+            lines.append(f"      Warning: free slots with no working entry for {minutes:.1f}m")
         ranking_parts: list[str] = []
         if top_total:
             ranking_parts.append(
@@ -864,10 +874,10 @@ def _render_forager_panel(snapshot: dict[str, Any]) -> list[str]:
                 f"vol={_symbol_label(str(top_volume.get('symbol', '-')))}"
                 f"({_fmt_compact_float(top_volume.get('raw_score'), digits=3)})"
             )
-        if top_volatility:
+        if top_log_range:
             ranking_parts.append(
-                f"vola={_symbol_label(str(top_volatility.get('symbol', '-')))}"
-                f"({_fmt_compact_float(top_volatility.get('raw_score'), digits=3)})"
+                f"vola={_symbol_label(str(top_log_range.get('symbol', '-')))}"
+                f"({_fmt_compact_float(top_log_range.get('raw_score'), digits=3)})"
             )
         if top_ema:
             ranking_parts.append(
@@ -901,8 +911,8 @@ def _render_unstuck_panel(snapshot: dict[str, Any]) -> list[str]:
                 "allowance_live",
                 "next_symbol",
                 "next_target_price",
-                "next_target_distance_ratio",
-                "next_unstuck_trigger_distance_ratio",
+                "next_target_price_offset_fraction",
+                "next_unstuck_trigger_price_offset_fraction",
             )
         ) or bool(entry.get("ema_bands"))
         if status == "disabled" and not has_details:
@@ -927,9 +937,9 @@ def _render_unstuck_panel(snapshot: dict[str, Any]) -> list[str]:
         lines.append(
             f"      band={ema_text} "
             f"trigger={_fmt_compact_float(ema_bands.get('unstuck_trigger_price'), digits=4)} "
-            f"dist={_fmt_pct_delta(entry.get('next_unstuck_trigger_distance_ratio'))} "
+            f"dist={_fmt_pct_delta(entry.get('next_unstuck_trigger_price_offset_fraction'))} "
             f"target={_fmt_compact_float(entry.get('next_target_price'), digits=4)} "
-            f"target_dist={_fmt_pct_delta(entry.get('next_target_distance_ratio'))}"
+            f"target_dist={_fmt_pct_delta(entry.get('next_target_price_offset_fraction'))}"
         )
     return lines
 
@@ -992,13 +1002,14 @@ def _format_position_side_line(row: dict[str, Any], pside: str) -> str:
     pos = row.get(pside, {}) if isinstance(row.get(pside), dict) else {}
     size_text = _fmt_compact_float(pos.get("size"), digits=4)
     price_text = _fmt_compact_float(pos.get("price"), digits=4)
+    entry_distance = format_entry_distance_percent(pos.get("signed_entry_distance_fraction"))
     return (
         f"{str(row.get('label', row.get('symbol', '?'))):<10} "
         f"{pside:<5} "
         f"{size_text:>7}@{price_text:<9} "
+        f"{entry_distance:<16} "
         f"WE={_fmt_compact_float(pos.get('wallet_exposure'), digits=4):>6} | "
         f"{_fmt_pct_ratio(pos.get('wel_ratio')):>4}/{_fmt_pct_ratio(pos.get('wele_ratio')):<4} | "
-        f"PA={_fmt_compact_float(pos.get('price_action_distance'), digits=4):>7} "
         f"uPnL={_fmt_compact_float(pos.get('upnl'), digits=3):>8} "
         f"o{int(row.get('orders', 0) or 0)}"
     )
@@ -1326,7 +1337,7 @@ def render_screen(
             )
             summary_lines.append(
                 f"  {label}: {row.get('action') or row.get('tier') or row.get('availability')} "
-                f"DD={_fmt_float(row.get('score'), 4)} threshold={_fmt_float(row.get('threshold'), 4)} "
+                f"DD={_fmt_float(row.get('trigger_signal_fraction'), 4)} threshold={_fmt_float(row.get('drawdown_threshold_fraction'), 4)} "
                 f"quality={'estimated' if row.get('estimated') else row.get('availability', '-')}"
             )
         omitted = max(0, hsl.get("scope_count", 0) - 3)
@@ -1338,7 +1349,8 @@ def render_screen(
     rows = _active_position_rows(snapshot)[:8]
     positions_lines = _render_positions_twe_summary(rows)
     positions_lines.append(
-        "symbol      side    size@price        WE | WEL/WELe | PA / uPnL / o"
+        f"{'symbol':<10} {'side':<5} {'size@price':>17} "
+        f"Entry Distance % {'WE':>9} | WEL/WELe | uPnL / o"
     )
     if rows:
         emitted = 0

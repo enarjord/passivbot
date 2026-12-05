@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from collections import deque
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
 import passivbot_rust as pbr
 import pytest
 
@@ -13,10 +18,138 @@ from exchanges.kucoin import KucoinBot
 from exchanges.okx import OKXBot
 from exchanges.weex import WeexBot
 from live import reconciler
+from live.order_churn_gate import OrderChurnGateState
 
 
 def _client_id(pb_order_type: str) -> str:
     return f"pb-0x{pbr.order_type_snake_to_id(pb_order_type):04x}-test"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outside_reconciler", [False, True])
+async def test_ordinary_planning_failure_ends_churn_history(outside_reconciler):
+    symbol = "BTC/USDT:USDT"
+    state = OrderChurnGateState()
+    state.history_by_symbol[symbol] = deque()
+    emit = Mock()
+    bot = SimpleNamespace(
+        exchange="okx",
+        active_symbols=[symbol],
+        _order_churn_gate_state=state,
+        _emit_order_churn_evidence_event=emit,
+        calc_ideal_orders=AsyncMock(side_effect=RuntimeError("planner unavailable")),
+    )
+
+    if outside_reconciler:
+        reconciler.record_ordinary_planning_failure(bot)
+        bot.calc_ideal_orders.assert_not_awaited()
+    else:
+        with pytest.raises(RuntimeError, match="planner unavailable"):
+            await reconciler.calc_orders_to_cancel_and_create(bot)
+
+    assert state.generation == state.reset_count == 1
+    assert not state.history_by_symbol
+    emit.assert_called_once_with(
+        generation=1,
+        reset=True,
+        reset_count=1,
+        reason_counts={"planning_failed": 1},
+        churn_count=0,
+        order_count=1,
+        symbols=[symbol],
+        history_symbol_count=0,
+        snapshot_status="skipped",
+    )
+
+
+def test_ordinary_planning_failure_skips_unsupported_churn_connector():
+    bot = SimpleNamespace(_order_churn_gate_enabled_for_connector=False)
+
+    reconciler.record_ordinary_planning_failure(bot)
+
+    assert not hasattr(bot, "_order_churn_gate_state")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("connector", "context", "limit"),
+    [
+        (OKXBot, "okx_order_cap_sort", 100),
+        (BitgetBot, "bitget_order_cap_sort", 100),
+        (KucoinBot, "kucoin_order_cap_sort", 150),
+    ],
+)
+async def test_supplied_market_prices_preserve_exchange_order_cap(connector, context, limit):
+    symbols = ["BTC/USDT:USDT", "ETH/USDT:USDT"]
+    market_prices = {symbol: 100.0 for symbol in symbols}
+    ideal_orders = {
+        symbol: [
+            {"symbol": symbol, "side": "buy", "price": float(price)}
+            for price in range(10, 100)
+        ]
+        for symbol in symbols
+    }
+    get_prices = AsyncMock(return_value=market_prices)
+    bot = SimpleNamespace(active_symbols=symbols, _get_live_last_prices=get_prices)
+    finalize = connector._finalize_exchange_ideal_orders
+
+    legacy = await finalize(bot, ideal_orders)
+    get_prices.assert_awaited_once_with(
+        ideal_orders.keys(),
+        max_age_ms=10_000,
+        context=context,
+        allow_completed_candle_fallback=True,
+    )
+    get_prices.reset_mock()
+    prepared = await finalize(bot, ideal_orders, market_prices=market_prices)
+
+    get_prices.assert_not_awaited()
+    assert prepared == legacy
+    assert sum(map(len, prepared.values())) == limit
+    for orders in prepared.values():
+        assert [order["price"] for order in orders] == list(range(99, 99 - limit // 2, -1))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connector", [OKXBot, BitgetBot, KucoinBot])
+async def test_cap_retains_nonactive_close_without_a_quote(connector):
+    entries = [{"side": "buy", "price": 99.0} for _ in range(160)]
+    close = {"side": "sell", "price": 500.0, "reduce_only": True}
+    bot = SimpleNamespace(active_symbols=["active"])
+    result = await connector._finalize_exchange_ideal_orders(
+        bot, {"active": entries, "held": [close], "other": entries},
+        market_prices={"active": 100.0},
+    )
+    assert result["held"][0]["reduce_only"]
+    assert result["other"] == []
+    assert sum(map(len, result.values())) == (150 if connector is KucoinBot else 100)
+
+
+@pytest.mark.asyncio
+async def test_supplied_market_prices_preserve_hyperliquid_price_rounding():
+    symbol = "BTC/USDC:USDC"
+    ideal_orders = {
+        symbol: [
+            {"side": "buy", "price": 12_345.6},
+            {"side": "sell", "price": 12_345.6},
+        ]
+    }
+    bot = SimpleNamespace(
+        n_decimal_places=6, n_significant_figures=5, price_steps={symbol: 0.001}
+    )
+    finalize = HyperliquidBot._finalize_exchange_ideal_orders
+
+    legacy = await finalize(bot, deepcopy(ideal_orders))
+    prepared = await finalize(
+        bot, deepcopy(ideal_orders), market_prices={symbol: 12_345.6}
+    )
+
+    assert prepared == legacy
+    assert [order["price"] for order in prepared[symbol]] == [12_345.0, 12_346.0]
+    assert [
+        HyperliquidBot._venue_executable_price(bot, symbol, order["side"], order["price"])
+        for order in ideal_orders[symbol]
+    ] == [12_345.0, 12_346.0]
 
 
 def test_hyperliquid_native_cloid_is_a_client_order_identity():
@@ -755,6 +888,8 @@ def test_bitget_classic_one_way_uses_trade_side_without_reduce_only(
 
 
 class _SnapshotBot:
+    _loss_gate_enabled = staticmethod(lambda: False)
+
     def __init__(self, orders):
         self.active_symbols = []
         self.open_orders = {"BTC/USDT:USDT": orders}
@@ -1125,9 +1260,11 @@ def _normalized_order(price: float) -> dict:
 
 def test_tolerance_reconciliation_maximizes_one_to_one_matches():
     class Bot:
+        _loss_gate_enabled = staticmethod(lambda: False)
+
         @staticmethod
         def live_value(key):
-            assert key == "order_match_tolerance_pct"
+            assert key == "order_match_tolerance_fraction"
             return 0.0002
 
     # The first current order can match either actual; the second can match only
@@ -1147,9 +1284,11 @@ def test_tolerance_reconciliation_maximizes_one_to_one_matches():
 
 def test_tolerance_reconciliation_maps_sorted_matches_back_to_source_orders():
     class Bot:
+        _loss_gate_enabled = staticmethod(lambda: False)
+
         @staticmethod
         def live_value(key):
-            assert key == "order_match_tolerance_pct"
+            assert key == "order_match_tolerance_fraction"
             return 0.0002
 
     unmatched_actual = _normalized_order(200.0)
@@ -1170,9 +1309,11 @@ def test_tolerance_reconciliation_maps_sorted_matches_back_to_source_orders():
 
 def test_churn_evidence_never_preserves_a_stale_actual_order():
     class Bot:
+        _loss_gate_enabled = staticmethod(lambda: False)
+
         @staticmethod
         def live_value(key):
-            assert key == "order_match_tolerance_pct"
+            assert key == "order_match_tolerance_fraction"
             return 0.0002
 
     actual = _normalized_order(100.0)
@@ -1264,11 +1405,13 @@ def test_semantic_identity_mismatches_require_reconciliation(field, replacement)
 
 def test_unsupported_generic_connector_preserves_legacy_tolerance_matching():
     class Bot:
+        _loss_gate_enabled = staticmethod(lambda: False)
+
         _order_churn_gate_enabled_for_connector = False
 
         @staticmethod
         def live_value(key):
-            assert key == "order_match_tolerance_pct"
+            assert key == "order_match_tolerance_fraction"
             return 0.0002
 
     actual = {
@@ -1317,3 +1460,122 @@ def test_rust_risk_active_pairs_cover_risk_orders_and_loss_gate_blocks():
     assert reconciler.order_churn_risk_active_pairs_from_rust_output(
         out, idx_to_symbol
     ) == (("ETH/USDT:USDT", "short"), ("SOL/USDT:USDT", "long"))
+
+
+@pytest.mark.parametrize("field", ["id", "clientOid", "reduceOnly", "remaining", "filled", "price", "side", "status", "execution_type", "execution_priority", "posSide", "positionIdx", "ps", "is_reduce_only", "posMode", "holdMode", "holdSide"])
+def test_order_observation_projects_reconciliation_fields(field):
+    from live.hsl_runtime import observe_open_orders
+
+    row = {"symbol": "symbol", "info": {"updatedAt": 123}}
+    bot = SimpleNamespace(open_orders={"symbol": [row]})
+    before = observe_open_orders(bot)
+    row["info"]["updatedAt"] += 1
+    assert observe_open_orders(bot) == before
+    row["info"][field] = 1
+    assert observe_open_orders(bot) != before
+
+
+def test_order_observation_distinguishes_empty_info_from_venue_metadata():
+    from live.hsl_runtime import observe_open_orders
+
+    order = {"info": {}}
+    bot = SimpleNamespace(open_orders={"symbol": [order]})
+    empty = observe_open_orders(bot)
+    order["info"]["updatedAt"] = 123
+    assert observe_open_orders(bot) != empty
+
+
+@pytest.mark.parametrize("pside,side,size", [("long", "sell", 1.0), ("short", "buy", -1.0)])
+@pytest.mark.parametrize("mode,held,preserve", [
+    ("normal", 1, True), ("panic", 1, False), ("manual", 1, False),
+    ("normal", 0, False), ("normal", -1, False),
+])
+def test_unavailable_close_reconciliation(pside, side, size, mode, held, preserve):
+    symbol = "BTC/USDT:USDT"
+    bot = SimpleNamespace(positions={symbol: {pside: {"size": size * held}}},
+                          PB_modes={pside: {symbol: mode}})
+    near = dict(symbol=symbol, position_side=pside, side=side, reduce_only=True,
+                qty=0.6, price=100.0)
+    far = dict(near, price=110.0 if pside == "long" else 90.0)
+    entry = dict(near, reduce_only=False, side="buy" if pside == "long" else "sell")
+    cancel, create = reconciler.reconcile_symbol_orders(
+        bot, symbol, [far, near, entry], [], ("price",), apply_mode_filters=False,
+        close_unavailable_psides=[pside],
+    )
+    assert create == []
+    assert cancel == ([far, entry] if preserve else [far, near, entry])
+
+
+@pytest.mark.parametrize("native_reduce_only", [True, False, None])
+def test_unavailable_close_requires_confirmed_close_only_semantics(native_reduce_only):
+    symbol = "BTC/USDT:USDT"
+    order = dict(id="1", symbol=symbol, side="sell", position_side="long", qty=0.25, price=102)
+    if native_reduce_only is not None:
+        order["reduceOnly"] = native_reduce_only
+    bot = _SnapshotBot([order])
+    bot._order_churn_gate_enabled_for_connector = False
+    [normalized] = reconciler.snapshot_actual_orders(bot, close_unavailable={symbol: {"long"}})[symbol]
+    assert normalized["reduce_only"] is (native_reduce_only is True)
+
+
+def test_preserved_closes_share_quantity_with_matched_and_new_reducers():
+    symbol = "BTC/USDT:USDT"
+    bot = SimpleNamespace(positions={symbol: {"long": {"size": 1.0}}})
+    matched = dict(symbol=symbol, position_side="long", side="sell", reduce_only=True,
+                   qty=0.3, price=102)
+    new = dict(matched, qty=0.4, price=100)
+    fits = dict(matched, price=101)
+    excess = dict(matched, qty=0.1, price=103)
+    cancel, create = reconciler.reconcile_symbol_orders(
+        bot, symbol, [matched, fits, excess], [matched.copy(), new], ("price", "qty"),
+        apply_mode_filters=False, close_unavailable_psides={"long"},
+    )
+    assert cancel == [excess]
+    assert create == [new]
+
+
+def test_unconfirmed_close_cannot_satisfy_an_independent_reducer():
+    symbol = "BTC/USDT:USDT"
+    bot = SimpleNamespace(positions={symbol: {"long": {"size": 1.0}}})
+    actual = dict(symbol=symbol, position_side="long", side="sell", reduce_only=False,
+                  qty=1.0, price=102)
+    reducer = dict(actual, reduce_only=True)
+    cancel, create = reconciler.reconcile_symbol_orders(
+        bot, symbol, [actual], [reducer], ("price", "qty"), apply_mode_filters=False,
+        close_unavailable_psides={"long"},
+    )
+    assert cancel == [actual]
+    assert create == [reducer]
+
+
+def test_partial_generic_close_preserves_remainder_and_emits_structured_observations():
+    from live.event_bus import EventTypes, LiveEvent, format_console_event
+
+    symbol = "BTC/USDT:USDT"
+    order = dict(id="partial-1", symbol=symbol, position_side="long", side="sell",
+                 price=103.0, reduceOnly=True, qty=1.0, amount=1.0, filled=0.4, remaining=0.6)
+    bot = _SnapshotBot([order])
+    bot._order_churn_gate_enabled_for_connector = False
+    bot.positions = {symbol: {"long": {"size": 0.6}}}
+    events = []
+    bot._emit_live_event = lambda kind, **kwargs: events.append(LiveEvent(kind, **kwargs))
+    row = dict(symbol_idx=0, pside="long", status="close_unavailable",
+               degraded_threshold_only=False, entries_suppressed=True)
+    for _ in range(2):
+        reconciler.observe_close_availability(bot, {"diagnostics": {"close_availability": [row]}}, {0: symbol})
+        actual = reconciler.snapshot_actual_orders(bot, close_unavailable={symbol: {"long"}})[symbol]
+        assert actual[0]["qty"] == 0.6
+        assert reconciler.reconcile_symbol_orders(
+            bot, symbol, actual, [], ("price", "qty"), apply_mode_filters=False,
+            close_unavailable_psides={"long"},
+        ) == ([], [])
+    transition, preservation = events
+    assert (transition.event_type, transition.symbol, transition.pside) == (EventTypes.CLOSE_AVAILABILITY, symbol, "long")
+    assert transition.data == {"status": "close_unavailable", "entries_suppressed": True, "degraded_threshold_only": False}
+    assert preservation.event_type == EventTypes.RESTING_CLOSE_PRESERVED
+    assert preservation.data == {
+        "order_count": 1, "position_qty": 0.6, "remaining_qty": 0.6,
+        "orders": [{"id": "partial-1", "qty": 0.6, "price": 103.0}],
+    }
+    assert "suppressing entries" in format_console_event(transition)
+    assert "preserving 1 resting" in format_console_event(preservation)

@@ -13,6 +13,8 @@ import pytest
 import tools.run_fake_live as run_fake_live_module
 from fill_events_manager import FillEvent, FillEventCache
 from config_utils import load_config
+from config.schema import get_template_config, get_expanded_config_prototype
+from hsl_fixture import FAKE_HSL_CONFIG_PATH, mutable_runtime_fixture
 from exchanges.fake import FakeCCXTClient
 from live.event_bus import EventTypes, LiveEvent
 from passivbot import setup_bot
@@ -30,6 +32,12 @@ from tools.run_fake_live import (
     _run_fake_bot,
     _summarize_remote_calls,
 )
+
+
+def _isolated_fake_user(prefix, tmp_path):
+    # Python-version runs share repository caches but have distinct temp roots.
+    suffix = hashlib.sha256(str(tmp_path.resolve()).encode("utf-8")).hexdigest()[:16]
+    return f"{prefix}_{suffix}"
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -101,8 +109,12 @@ def _scenario() -> dict:
 class _StubBot:
     def __init__(self) -> None:
         self.loop_calls = 0
-        self.config = {"live": {"hsl_signal_mode": "coin"}}
-        self._hsl_live = SimpleNamespace(cycle=self.cycle)
+        self.config = {"bot": {"portfolio": {"risk": {"hsl": {"scope": "coin"}}}}}
+        self._hsl_live = SimpleNamespace(
+            cycle=self.cycle, _ordinary=None,
+            _quote_tasks={}, _discard_quote_tasks=set(),
+            required_fill_facts=lambda: None,
+        )
 
     async def cycle(self):
         self.loop_calls += 1
@@ -173,7 +185,7 @@ async def test_fake_live_persists_events_when_console_pipeline_is_disabled(
         pytest.skip("requires real passivbot_rust extension")
 
     monkeypatch.setenv("PASSIVBOT_LIVE_EVENT_CONSOLE", "0")
-    user = f"fake_capture_only_{tmp_path.name}"
+    user = _isolated_fake_user("fake_capture_only", tmp_path)
     _cleanup_fake_user_state(user)
     scenario = hjson.loads(
         (
@@ -187,7 +199,7 @@ async def test_fake_live_persists_events_when_console_pipeline_is_disabled(
 
     try:
         args = argparse.Namespace(
-            config=str(REPO_ROOT / "configs" / "examples" / "fake_live_hsl.json"),
+            config=str(FAKE_HSL_CONFIG_PATH),
             scenario=str(scenario_path),
             user=user,
             max_steps=0,
@@ -238,7 +250,7 @@ def test_apply_assertions_validates_positions():
 def test_apply_assertions_supports_path_assertions_and_logs():
     client = FakeCCXTClient(_scenario(), quote="USDT")
     bot = _StubBot()
-    bot.config = {"live": {"hsl_signal_mode": "coin"}}
+    bot.config = {"bot": {"portfolio": {"risk": {"hsl": {"scope": "coin"}}}}}
     bot.get_exchange_time = lambda: 0
     step_summaries = [{"step_index": 0, "fills": 0, "positions": []}]
     scenario = {
@@ -307,13 +319,14 @@ def test_apply_assertions_supports_remote_call_paths():
 async def test_fake_client_request_log_counts_order_writes(monkeypatch):
     from live.hsl_live import Owner
 
-    monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+    monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
     from exchanges.ccxt_bot import CCXTBot
 
     client = FakeCCXTClient(_scenario(), quote="USDT")
     emitted = []
     bot = CCXTBot.__new__(CCXTBot)
     bot.exchange = "fake"
+    bot.config = get_expanded_config_prototype()
     bot.user = "fake_01"
     bot.bot_id = "fake_bot"
     bot.cca = client
@@ -362,7 +375,7 @@ def test_install_fake_user_override_restores_original_loader():
     import passivbot as passivbot_mod
 
     original = passivbot_mod.load_user_info
-    config = {"live": {"user": "demo"}}
+    config = {"live": {"account": {"user": "demo"}}}
     fake_user, restore = _install_fake_user_override(config, "scenario.hjson", None)
     try:
         payload = passivbot_mod.load_user_info(fake_user)
@@ -380,6 +393,27 @@ def test_extract_hsl_trace_returns_serializable_state():
     assert trace["hsl"]["observation_status"] == "not_evaluated"
     assert trace["hsl"]["scopes"] == []
     json.dumps(trace)
+
+
+@pytest.mark.fake_live
+@pytest.mark.parametrize("gate_fraction,horizon_ms", [(0.0, 900_000), (0.5, 900_000), (1.0, 300_000)])
+@pytest.mark.parametrize("now_ms", [60_000, 2_000_000])
+def test_fake_history_coverage_uses_enabled_memory_bootstrap_origin(gate_fraction, horizon_ms, now_ms):
+    config = get_expanded_config_prototype()
+    config["live"]["startup"]["risk_bootstrap_max_lookback_minutes"] = 15.0
+    realization = config["bot"]["portfolio"]["risk"]["loss_realization"]
+    realization["memory_ema_span_minutes"] = 3.0
+    realization["loss_gate"] = {"enabled": gate_fraction < 1.0}
+    if gate_fraction < 1.0:
+        realization["loss_gate"]["max_realized_drawdown_fraction"] = gate_fraction
+    for pside in ("long", "short"):
+        config["bot"][pside]["risk"]["hsl"]["enabled"] = False
+        config["bot"][pside]["risk"]["unstuck"]["enabled"] = False
+    assert "lookback_ema_span_minutes" not in config["live"]
+    bot = SimpleNamespace(config=config)
+    client = SimpleNamespace(now_ms=now_ms)
+    expected = (None, "all") if now_ms <= horizon_ms else (now_ms - horizon_ms, "window")
+    assert run_fake_live_module._fake_fill_cache_coverage(bot, client, []) == expected
 
 
 @pytest.mark.fake_live
@@ -439,62 +473,58 @@ def test_bot_params_to_rust_dict_includes_hsl_fields():
     class _Stub:
         def __init__(self):
             self.config = {
-                "live": {"hsl_signal_mode": "coin"},
                 "bot": {
-                    "long": {
-                        "hsl": {"enabled": True, "panic_close_order_type": "market"}
-                    }
+                    "portfolio": {"risk": {"hsl": {"scope": "coin"}}},
+                    "long": {"risk": {"hsl": {"enabled": True, "panic_close_order_type": "market"}}},
                 },
             }
             self.coin_overrides = {}
             self.values = {
-                "close_grid_qty_pct": 1.0,
-                "close_trailing_retracement_pct": 0.001,
-                "close_trailing_qty_pct": 0.0,
-                "close_trailing_threshold_pct": 0.001,
-                "close_weight_volatility_1h": 0.0,
-                "close_weight_volatility_1m": 0.0,
-                "entry_grid_double_down_factor": 1.0,
-                "entry_weight_volatility_1h": 0.0,
-                "entry_weight_volatility_1m": 0.0,
-                "entry_we_weight": 0.0,
-                "entry_grid_spacing_pct": 0.01,
-                "entry_volatility_ema_span_1h": 0.0,
-                "entry_volatility_ema_span_1m": 60.0,
-                "entry_initial_ema_dist": -0.001,
-                "entry_initial_qty_pct": 0.1,
-                "entry_trailing_double_down_factor": 1.0,
-                "entry_trailing_retracement_pct": 0.001,
-                "entry_trailing_threshold_pct": 0.001,
-                "filter_volatility_ema_span_1m": 0.0,
-                "filter_volume_ema_span_1m": 1.0,
-                "forager_volume_drop_pct": 0.0,
+                "close_grid_qty_fraction": 1.0,
+                "close_trailing_retracement_base": 0.001,
+                "close_trailing_qty_fraction": 0.0,
+                "close_trailing_threshold_base": 0.001,
+                "close_log_range_1h_slope": 0.0,
+                "close_log_range_1m_slope": 0.0,
+                "entry_grid_reentry_qty_multiplier": 1.0,
+                "entry_log_range_1h_slope": 0.0,
+                "entry_log_range_1m_slope": 0.0,
+                "entry_exposure_ratio_slope": 0.0,
+                "entry_grid_threshold_base": 0.01,
+                "entry_log_range_ema_span_1h_candles": 0.0,
+                "entry_log_range_ema_span_minutes": 60.0,
+                "entry_initial_ema_distance_fraction": -0.001,
+                "entry_initial_qty_fraction": 0.1,
+                "entry_trailing_reentry_qty_multiplier": 1.0,
+                "entry_trailing_retracement_base": 0.001,
+                "entry_trailing_threshold_base": 0.001,
+                "forager_log_range_ema_span_minutes": 0.0,
+                "forager_volume_ema_span_minutes": 1.0,
                 "forager_score_weights": {
-                    "unilateralness": 0.0,
+                    "rms_directionality": 0.0,
                     "volume": 1.0,
                     "ema_readiness": 0.0,
-                    "volatility": 0.0,
+                    "log_range": 0.0,
                 },
-                "ema_span_0": 2.0,
-                "ema_span_1": 4.0,
+                "ema_span_0_minutes": 2.0,
+                "ema_span_1_minutes": 4.0,
                 "hsl_enabled": True,
                 "hsl_panic_close_order_type": "market",
                 "n_positions": 1.0,
-                "total_wallet_exposure_limit": 5.0,
-                "wallet_exposure_limit": 5.0,
+                "total_wallet_exposure_limit_ratio": 5.0,
+                "wallet_exposure_limit_ratio": 5.0,
                 "risk_entry_cooldown_minutes": 0.0,
                 "entry_cooldown_min_duration_minutes": 0.0,
                 "entry_cooldown_max_duration_minutes": None,
                 "entry_cooldown_weights_minutes": {"exposure_ratio": 0.0, "adverse_directionality": 0.0},
-                "unilateralness_ema_span_1m": 60.0,
-                "risk_wel_enforcer_threshold": 1.0,
+                "rms_directionality_ema_span_minutes": 60.0,
+                "risk_wel_enforcer_threshold_ratio": 1.0,
                 "risk_twel_enforcer_policy": "REDUCE_PORTFOLIO",
-                "risk_twel_enforcer_threshold": 1.0,
-                "risk_we_excess_allowance_pct": 0.0,
-                "unstuck_close_pct": 0.01,
-                "unstuck_ema_dist": 0.0,
-                "unstuck_loss_allowance_pct": 0.1,
-                "unstuck_threshold": 1.0,
+                "risk_twel_enforcer_threshold_ratio": 1.0,
+                "risk_we_excess_allowance_fraction": 0.0,
+                "unstuck_ema_distance_fraction": 0.0,
+                "unstuck_loss_allowance_fraction": 0.1,
+                "unstuck_exposure_trigger_ratio": 1.0,
             }
 
         def bot_value(self, _pside, key):
@@ -504,21 +534,22 @@ def test_bot_params_to_rust_dict_includes_hsl_fields():
             return self.values.get(key, 0.0)
 
     out = Passivbot._bot_params_to_rust_dict(_Stub(), "long", None)
+    assert "entry_initial_qty_fraction" not in out
     assert out["hsl_enabled"] is True
     assert out["hsl_panic_close_order_type"] == "market"
     assert out["risk_twel_enforcer_policy"] == "reduce_portfolio"
     assert "risk_we_excess_allowance_mode" not in out
     assert "entry_grid_inflation_enabled" not in out
     assert out["forager_score_weights"] == {
-        "unilateralness": pytest.approx(0.0),
+        "rms_directionality": pytest.approx(0.0),
         "volume": pytest.approx(1.0),
         "ema_readiness": pytest.approx(0.0),
-        "volatility": pytest.approx(0.0),
+        "log_range": pytest.approx(0.0),
     }
 
     stub = _Stub()
     stub.values["risk_twel_enforcer_policy"] = "invalid_policy"
-    with pytest.raises(ValueError, match="total_exposure_enforcer_policy"):
+    with pytest.raises(ValueError, match=r"risk\.total_exposure_enforcer\.policy"):
         Passivbot._bot_params_to_rust_dict(stub, "long", None)
 
 
@@ -530,75 +561,72 @@ def test_bot_params_to_rust_dict_ignores_removed_entry_grid_inflation_flag():
             self.config = {
                 "bot": {
                     "long": {
-                        "close_grid_qty_pct": 1.0,
-                        "close_trailing_retracement_pct": 0.001,
-                        "close_trailing_qty_pct": 0.0,
-                        "close_trailing_threshold_pct": 0.001,
-                        "close_weight_volatility_1h": 0.0,
-                        "close_weight_volatility_1m": 0.0,
-                        "entry_grid_double_down_factor": 1.0,
-                        "entry_weight_volatility_1h": 0.0,
-                        "entry_weight_volatility_1m": 0.0,
-                        "entry_we_weight": 0.0,
-                        "entry_grid_spacing_pct": 0.01,
-                        "entry_volatility_ema_span_1h": 0.0,
-                        "entry_volatility_ema_span_1m": 60.0,
-                        "entry_initial_ema_dist": -0.001,
-                        "entry_initial_qty_pct": 0.1,
-                        "entry_trailing_double_down_factor": 1.0,
-                        "entry_trailing_retracement_pct": 0.001,
-                        "entry_trailing_threshold_pct": 0.001,
-                        "forager_volatility_ema_span_1m": 0.0,
-                        "forager_volume_ema_span_1m": 1.0,
-                        "forager_volume_drop_pct": 0.0,
+                        "close_grid_qty_fraction": 1.0,
+                        "close_trailing_retracement_base": 0.001,
+                        "close_trailing_qty_fraction": 0.0,
+                        "close_trailing_threshold_base": 0.001,
+                        "close_log_range_1h_slope": 0.0,
+                        "close_log_range_1m_slope": 0.0,
+                        "entry_grid_reentry_qty_multiplier": 1.0,
+                        "entry_log_range_1h_slope": 0.0,
+                        "entry_log_range_1m_slope": 0.0,
+                        "entry_exposure_ratio_slope": 0.0,
+                        "entry_grid_threshold_base": 0.01,
+                        "entry_log_range_ema_span_1h_candles": 0.0,
+                        "entry_log_range_ema_span_minutes": 60.0,
+                        "entry_initial_ema_distance_fraction": -0.001,
+                        "entry_initial_qty_fraction": 0.1,
+                        "entry_trailing_reentry_qty_multiplier": 1.0,
+                        "entry_trailing_retracement_base": 0.001,
+                        "entry_trailing_threshold_base": 0.001,
+                        "forager_log_range_ema_span_minutes": 0.0,
+                        "forager_volume_ema_span_minutes": 1.0,
                         "forager_score_weights": {
-                            "unilateralness": 0.0,
+                            "rms_directionality": 0.0,
                             "volume": 1.0,
                             "ema_readiness": 0.0,
-                            "volatility": 0.0,
+                            "log_range": 0.0,
                         },
-                        "ema_span_0": 2.0,
-                        "ema_span_1": 4.0,
+                        "ema_span_0_minutes": 2.0,
+                        "ema_span_1_minutes": 4.0,
                         "hsl_enabled": True,
                         "hsl_panic_close_order_type": "market",
                         "n_positions": 1.0,
-                        "total_wallet_exposure_limit": 5.0,
-                        "wallet_exposure_limit": 5.0,
+                        "total_wallet_exposure_limit_ratio": 5.0,
+                        "wallet_exposure_limit_ratio": 5.0,
                         "risk_entry_cooldown_minutes": 0.0,
                         "entry_cooldown_min_duration_minutes": 0.0,
                         "entry_cooldown_max_duration_minutes": None,
                         "entry_cooldown_weights_minutes": {"exposure_ratio": 0.0, "adverse_directionality": 0.0},
-                        "unilateralness_ema_span_1m": 60.0,
+                        "rms_directionality_ema_span_minutes": 60.0,
                         "risk_wel_enforcer_enabled": True,
-                        "risk_wel_enforcer_threshold": 1.0,
+                        "risk_wel_enforcer_threshold_ratio": 1.0,
                         "risk_twel_enforcer_enabled": True,
                         "risk_twel_enforcer_policy": "reduce_overweight",
                         "risk_twel_entry_gate_enabled": True,
-                        "risk_twel_enforcer_threshold": 1.0,
-                        "risk_we_excess_allowance_pct": 0.0,
-                        "unstuck_close_pct": 0.01,
-                        "unstuck_ema_dist": 0.0,
-                        "unstuck_ema_span_0": 2.0,
-                        "unstuck_ema_span_1": 4.0,
+                        "risk_twel_enforcer_threshold_ratio": 1.0,
+                        "risk_we_excess_allowance_fraction": 0.0,
+                        "unstuck_ema_distance_fraction": 0.0,
+                        "unstuck_ema_span_0_minutes": 2.0,
+                        "unstuck_ema_span_1_minutes": 4.0,
                         "unstuck_enabled": True,
                         "unstuck_ema_gating_enabled": True,
-                        "unstuck_loss_allowance_pct": 0.1,
-                        "unstuck_threshold": 1.0,
+                        "unstuck_loss_allowance_fraction": 0.1,
+                        "unstuck_exposure_trigger_ratio": 1.0,
                     },
                     "short": {},
                 }
             }
-            self.config["live"] = {"hsl_signal_mode": "coin"}
-            self.config["bot"]["long"]["hsl"] = {
-                "enabled": True,
-                "panic_close_order_type": "market",
+            self.config["bot"]["portfolio"] = {"risk": {"hsl": {"scope": "coin"}}}
+            self.config["bot"]["long"]["risk"] = {
+                "hsl": {"enabled": True, "panic_close_order_type": "market"},
             }
             self.coin_overrides = {
                 "BTC/USDT:USDT": {
                     "bot": {
                         "long": {
                             "entry_grid_inflation_enabled": False,
-                            "unstuck_loss_allowance_pct": 0.025,
+                            "unstuck_loss_allowance_fraction": 0.025,
                         }
                     }
                 }
@@ -622,13 +650,19 @@ def test_bot_params_to_rust_dict_ignores_removed_entry_grid_inflation_flag():
     out = Passivbot._bot_params_to_rust_dict(_Stub(), "long", "BTC/USDT:USDT")
 
     assert "entry_grid_inflation_enabled" not in out
-    assert out["unstuck_loss_allowance_pct"] == pytest.approx(0.025)
+    assert out["unstuck_loss_allowance_fraction"] == pytest.approx(0.025)
 
 
 def test_install_runtime_overrides_keep_scenario_time_after_client_shutdown():
     client = FakeCCXTClient(_scenario(), quote="USDT")
     cm = type("CandlestickManager", (), {})()
-    bot = type("Bot", (), {"cca": client, "cm": cm})()
+
+    def record_surface(self, *args):
+        raise AssertionError("clock-only fixture must not acquire account snapshots")
+
+    bot = type(
+        "Bot", (), {"cca": client, "cm": cm, "_record_authoritative_surface": record_surface}
+    )()
     _install_runtime_overrides(bot, {})
     bot.cca = None
 
@@ -819,26 +853,30 @@ async def test_coin_overrides_resolve_in_offline_restart_harness(tmp_path, monke
     if getattr(pbr, "__is_stub__", False):
         pytest.skip("requires real passivbot_rust extension")
 
-    user = f"fake_coin_overrides_{tmp_path.name}"
+    user = _isolated_fake_user("fake_coin_overrides", tmp_path)
     _cleanup_fake_user_state(user)
     base_config = hjson.loads(
-        (REPO_ROOT / "configs" / "examples" / "fake_live_hsl.json").read_text(
+        FAKE_HSL_CONFIG_PATH.read_text(
             encoding="utf-8"
         )
     )
+    from config import prepare_config
+    base_config = mutable_runtime_fixture(prepare_config(base_config, verbose=False))
     global_threshold = base_config["bot"]["long"]["strategy"]["trailing_martingale"][
         "entry"
-    ]["threshold_base_pct"]
+    ]["threshold_base"]
     override_path = tmp_path / "btc_override.hjson"
     override_path.write_text(
         hjson.dumps(
             {
                 "bot": {
                     "long": {
-                        "risk": {"entry_cooldown_minutes": 3.0},
-                        "unstuck": {
-                            "ema_gating_enabled": False,
-                            "loss_allowance_pct": 0.1,
+                        "entry_cooldown": {"base_duration_minutes": 3.0},
+                        "risk": {
+                            "unstuck": {
+                                "ema_gating_enabled": False,
+                                "loss_allowance_fraction": 0.1,
+                            }
                         },
                     }
                 }
@@ -851,10 +889,10 @@ async def test_coin_overrides_resolve_in_offline_restart_harness(tmp_path, monke
             "override_config_path": override_path.name,
             "bot": {
                 "long": {
-                    "risk": {"entry_cooldown_minutes": 0.05},
+                    "entry_cooldown": {"base_duration_minutes": 0.05},
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_pct": global_threshold}
+                            "entry": {"threshold_base": global_threshold}
                         }
                     },
                 }
@@ -888,15 +926,16 @@ async def test_coin_overrides_resolve_in_offline_restart_harness(tmp_path, monke
         assert await _async_main(args) == 0
 
         bot = captured["bot"]
-        override = bot.coin_overrides["BTC/USDT:USDT"]
+        symbol = "BTC/USDT:USDT"
+        override = bot.coin_overrides[symbol]
         assert override["bot"]["long"]["entry_cooldown"]["base_duration_minutes"] == 0.05
-        assert override["bot"]["long"]["risk_entry_cooldown_minutes"] == 0.05
-        assert override["bot"]["long"]["unstuck"]["ema_gating_enabled"] is False
-        assert override["bot"]["long"]["unstuck_ema_gating_enabled"] is False
-        assert override["bot"]["long"]["unstuck"]["loss_allowance_pct"] == 0.1
+        assert bot.bp("long", "risk_entry_cooldown_minutes", symbol) == 0.05
+        assert override["bot"]["long"]["risk"]["unstuck"]["ema_gating_enabled"] is False
+        assert bot.bp("long", "unstuck_ema_gating_enabled", symbol) is False
+        assert override["bot"]["long"]["risk"]["unstuck"]["loss_allowance_fraction"] == 0.1
         assert (
             override["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-                "threshold_base_pct"
+                "threshold_base"
             ]
             == global_threshold
         )
@@ -910,7 +949,7 @@ async def test_coin_overrides_resolve_in_offline_restart_harness(tmp_path, monke
 
 @pytest.mark.asyncio
 @pytest.mark.fake_live
-async def test_fake_live_all_lookback_backfills_narrow_fill_cache_once(
+async def test_fake_live_gate_only_shared_memory_backfills_narrow_fill_cache_once(
     tmp_path, monkeypatch
 ):
     import passivbot_rust as pbr
@@ -918,19 +957,25 @@ async def test_fake_live_all_lookback_backfills_narrow_fill_cache_once(
     if getattr(pbr, "__is_stub__", False):
         pytest.skip("requires real passivbot_rust extension")
 
-    user = "fake_hsl_pnls_lookback_all_test"
-    user = f"{user}_{tmp_path.name}"
+    user = "fake_gate_only_memory_backfill_test"
+    user = _isolated_fake_user(user, tmp_path)
     scenario_path = REPO_ROOT / "scenarios" / "fake_live" / "hsl_long_red_restart.hjson"
     cache_dir = REPO_ROOT / "caches" / "fill_events" / "fake" / user
     _cleanup_fake_user_state(user)
 
     cfg = load_config(
-        str(REPO_ROOT / "configs" / "examples" / "fake_live_hsl.json"), verbose=False
+        str(FAKE_HSL_CONFIG_PATH), verbose=False
     )
-    cfg["bot"]["long"]["hsl"]["enabled"] = False
-    cfg["live"]["pnls_max_lookback_days"] = "all"
-    cfg["live"]["hsl_signal_mode"] = "pside"
-    config_path = tmp_path / "fake_live_hsl_btc_all_lookback.json"
+    cfg["bot"]["long"]["risk"]["hsl"]["enabled"] = False
+    # The gate alone owns strict shared-memory bootstrap coverage, even with
+    # both HSL and auto-unstuck disabled.
+    for pside in ("long", "short"):
+        cfg["bot"][pside]["risk"]["unstuck"]["enabled"] = False
+    cfg["bot"]["portfolio"]["risk"]["loss_realization"]["loss_gate"] = {
+        "enabled": True, "max_realized_drawdown_fraction": 0.5,
+    }
+    cfg["bot"]["portfolio"]["risk"]["hsl"]["scope"] = "position_side"
+    config_path = tmp_path / "fake_live_gate_only_memory.json"
     config_path.write_text(json.dumps(cfg), encoding="utf-8")
     scenario_copy_path = tmp_path / "hsl_long_red_restart_no_assertions.hjson"
     scenario_cfg = hjson.loads(scenario_path.read_text(encoding="utf-8"))
@@ -994,9 +1039,107 @@ async def test_fake_live_all_lookback_backfills_narrow_fill_cache_once(
 
         cache = FillEventCache(cache_dir)
         cached_ids = [str(event.id) for event in cache.load()]
-        assert cache.get_history_scope() == "all"
+        assert cache.get_history_scope() == "window"
+        assert cache.get_covered_start_ms() > 0
+        assert "approximate zero initializer" in log_text
         assert "10" in cached_ids
         assert {"10", "11", "12"}.issubset(set(cached_ids))
+    finally:
+        _cleanup_fake_user_state(user)
+
+
+@pytest.mark.asyncio
+@pytest.mark.fake_live
+@pytest.mark.parametrize("missing_offsets", [(18,), (18, 16)])
+async def test_fake_live_forager_enforces_rms_window_gap_budget(
+    tmp_path, monkeypatch, missing_offsets,
+):
+    import numpy as np
+    import passivbot_rust as pbr
+    from candlestick_manager import CandlestickManager
+
+    if getattr(pbr, "__is_stub__", False):
+        pytest.skip("requires real passivbot_rust extension")
+
+    scenario = _scenario()
+    scenario["name"] = "forager_partial_rms"
+    healthy = ("BTC/USDT:USDT", "ETH/USDT:USDT")
+    missing = "SOL/USDT:USDT"
+    symbols = (*healthy, missing)
+    symbol_spec = scenario["symbols"][healthy[0]]
+    scenario["symbols"] = {symbol: dict(symbol_spec) for symbol in symbols}
+    scenario["boot_index"] = 25
+    scenario["timeline"] = [
+        {"t": minute, "prices": {symbol: 100.0 for symbol in symbols}}
+        for minute in range(26)
+    ]
+    scenario_path = tmp_path / "forager.hjson"
+    scenario_path.write_text(json.dumps(scenario), encoding="utf-8")
+
+    get_candles = CandlestickManager.get_candles
+
+    async def get_candles_with_unverified_gaps(self, symbol, *args, **kwargs):
+        rows = await get_candles(self, symbol, *args, **kwargs)
+        # Simulate isolated missing minutes in the raw cache-only RMS read.
+        # The recent tail remains complete for ordinary strategy EMAs.
+        if symbol == missing and kwargs.get("standardize") is False and len(rows) >= 21:
+            return np.delete(rows, [-offset for offset in missing_offsets])
+        return rows
+
+    monkeypatch.setattr(CandlestickManager, "get_candles", get_candles_with_unverified_gaps)
+    cfg = load_config(str(FAKE_HSL_CONFIG_PATH), verbose=False)
+    long = cfg["bot"]["long"]
+    long["risk"]["hsl"]["enabled"] = False
+    cfg["bot"]["short"]["risk"]["hsl"]["enabled"] = False
+    long["risk"]["max_positions"] = 1
+    long["risk"]["total_wallet_exposure_limit_ratio"] = 1.0
+    cfg["bot"]["short"]["risk"]["max_positions"] = 0
+    cfg["bot"]["short"]["risk"]["total_wallet_exposure_limit_ratio"] = 0.0
+    long["universe"]["approved_coins"] = [symbol.split("/")[0] for symbol in symbols]
+    long["universe"]["ignored_coins"] = []
+    long["universe"]["minimum_coin_age_days"] = 0.0
+    long["forager"]["rms_directionality_ema_span_minutes"] = 1.0
+    long["forager"]["score_weights"] = {
+        "rms_directionality": 1.0, "volume": 0.0, "log_range": 0.0, "ema_readiness": 0.0,
+    }
+    cfg["live"]["candles"]["max_ohlcv_fetches_per_minute"] = 0
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    user = _isolated_fake_user("forager_partial_rms", tmp_path)
+    try:
+        run_dir = await run_fake_live_module._run_fake_case(
+            config_path=str(config_path),
+            scenario_path=str(scenario_path),
+            user=user,
+            max_steps=1,
+            output_dir=tmp_path / "run",
+            log_level=1,
+            snapshot_each_step=False,
+        )
+        artifacts = _load_run_artifacts(run_dir)
+        selections = [
+            event["data"] for event in artifacts["live_events"]
+            if event.get("event_type") == EventTypes.FORAGER_SELECTION
+            and event["data"].get("source") == "rust_orchestrator"
+        ]
+        assert selections
+        used_provisional_gaps = any(
+            event.get("event_type") == EventTypes.EMA_RMS_PROVISIONAL_GAPS_USED
+            for event in artifacts["live_events"]
+        )
+        bridged = len(missing_offsets) == 1
+        assert used_provisional_gaps == bridged
+        excluded = [] if bridged else [{
+            "symbol": missing, "feature": "rms_directionality", "reason": "missing_rms",
+        }]
+        assert selections[-1]["excluded_candidates"] == excluded
+        assert selections[-1]["candidate_count"] == 3
+        assert selections[-1]["eligible_count"] == 3 - len(excluded)
+        orders = json.loads((run_dir / "fake_exchange_state.json").read_text())["open_orders"]
+        assert orders
+        eligible = symbols if bridged else healthy
+        assert all(order["symbol"] in eligible for order in orders)
     finally:
         _cleanup_fake_user_state(user)
 
@@ -1040,25 +1183,24 @@ async def test_fake_live_min_effective_cost_blocks_zero_min_qty_integer_step_sym
     scenario_path.write_text(json.dumps(scenario), encoding="utf-8")
 
     cfg = load_config(
-        str(REPO_ROOT / "configs" / "examples" / "fake_live_hsl.json"), verbose=False
+        str(FAKE_HSL_CONFIG_PATH), verbose=False
     )
-    cfg["bot"]["long"]["hsl_enabled"] = False
-    cfg["bot"]["short"]["hsl_enabled"] = False
+    cfg["bot"]["long"]["risk"]["hsl"]["enabled"] = False
+    cfg["bot"]["short"]["risk"]["hsl"]["enabled"] = False
     cfg["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-        "initial_qty_pct"
+        "initial_qty_fraction"
     ] = 0.0276
-    cfg["bot"]["long"]["n_positions"] = 5.0
-    cfg["bot"]["long"]["total_wallet_exposure_limit"] = 1.8
-    cfg["bot"]["long"]["risk_we_excess_allowance_pct"] = 0.37
-    cfg["bot"]["short"]["n_positions"] = 0.0
-    cfg["bot"]["short"]["total_wallet_exposure_limit"] = 0.0
-    cfg["live"]["approved_coins"]["long"] = ["SOL"]
-    cfg["live"]["approved_coins"]["short"] = []
-    cfg["live"]["ignored_coins"]["long"] = []
-    cfg["live"]["ignored_coins"]["short"] = []
-    cfg["live"]["filter_by_min_effective_cost"] = True
-    cfg["live"]["market_orders_allowed"] = False
-    cfg["live"]["fake_scenario_path"] = str(scenario_path)
+    cfg["bot"]["long"]["risk"]["max_positions"] = 5
+    cfg["bot"]["long"]["risk"]["total_wallet_exposure_limit_ratio"] = 1.8
+    cfg["bot"]["long"]["risk"]["we_excess_allowance_fraction"] = 0.37
+    cfg["bot"]["short"]["risk"]["max_positions"] = 0
+    cfg["bot"]["short"]["risk"]["total_wallet_exposure_limit_ratio"] = 0.0
+    cfg['bot']["long"]['universe']['approved_coins'] = ["SOL"]
+    cfg['bot']["short"]['universe']['approved_coins'] = []
+    cfg['bot']["long"]['universe']['ignored_coins'] = []
+    cfg['bot']["short"]['universe']['ignored_coins'] = []
+    cfg['bot']['long']['universe']['filter_by_min_effective_cost'] = True
+    cfg['bot']["portfolio"]['execution']['market_orders_allowed'] = False
     config_path = tmp_path / "fake_live_min_effective_cost.json"
     config_path.write_text(json.dumps(cfg), encoding="utf-8")
 
@@ -1128,7 +1270,7 @@ async def test_fake_live_writes_remote_call_artifacts(tmp_path, monkeypatch):
     }
     scenario_path = tmp_path / "fake_remote_call_trace.hjson"
     scenario_path.write_text(json.dumps(scenario), encoding="utf-8")
-    config_path = REPO_ROOT / "configs" / "examples" / "fake_live_hsl.json"
+    config_path = FAKE_HSL_CONFIG_PATH
 
     args = argparse.Namespace(
         config=str(config_path),

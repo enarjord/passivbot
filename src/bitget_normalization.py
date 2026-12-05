@@ -2,7 +2,7 @@ import json
 import math
 
 from passivbot_exceptions import FillEventDataError
-from typing import Callable, Dict, List
+from typing import Callable
 
 from utils import ts_to_date
 
@@ -29,6 +29,8 @@ def require_uta_field(fill: dict, field: str) -> object:
 
 def require_uta_float(fill: dict, field: str, *, positive: bool = False) -> float:
     raw = require_uta_field(fill, field)
+    if isinstance(raw, bool):
+        raise FillEventDataError(f"bitget UTA fill field {field!r} is boolean")
     try:
         value = float(raw)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -46,6 +48,8 @@ def require_uta_timestamp(fill: dict) -> int:
         timestamp = int(raw)
     except (TypeError, ValueError, OverflowError) as exc:
         raise FillEventDataError("bitget UTA fill createdTime is not an integer millisecond timestamp") from exc
+    if isinstance(raw, bool) or (isinstance(raw, float) and raw != timestamp):
+        raise FillEventDataError("bitget UTA fill createdTime must be an integer")
     if timestamp <= 0:
         raise FillEventDataError("bitget UTA fill createdTime must be positive")
     return timestamp
@@ -70,19 +74,22 @@ def normalize_bitget_fee_detail(fee_detail: object) -> object:
         if isinstance(decoded, dict):
             entries = [decoded]
         elif isinstance(decoded, list):
-            entries = [entry for entry in decoded if isinstance(entry, dict)]
+            entries = decoded
         else:
             return fee_detail
     else:
         try:
-            entries = [entry for entry in list(fee_detail) if isinstance(entry, dict)]
+            entries = list(fee_detail)
         except Exception:
             return fee_detail
     if not entries:
         return fee_detail
 
-    normalized: List[Dict[str, object]] = []
+    normalized: list[object] = []
     for entry in entries:
+        if not isinstance(entry, dict):
+            normalized.append({"cost": None})
+            continue
         item = dict(entry)
         currency = (
             item.get("currency")

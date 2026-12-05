@@ -1,10 +1,2239 @@
 # Changelog
 
-Notable user-facing changes, grouped by tagged release. `Unreleased` means changes on `master`
-since the latest release tag; these features may already be available when installing from
-`master`. Merging a PR does not publish a release. See [release status](docs/releases.md).
+Notable user-facing changes, grouped by tagged release. `Unreleased` records changes on this branch since the latest release tag. A tagged release has
+its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
+
+## v9.0.0 - 2026-12-05
+
+- Derive close post-only policy from each exchange connector's actual submission semantics so KuCoin GTC limit closes reserve taker fees when crossing and cannot bypass realized-loss admission when `live.execution.time_in_force` is `post_only`.
+- Omit `postOnly` and `timeInForce` parameters on market orders for Bybit, Bitget (classic and UTA), OKX, and Hyperliquid so market closes and HSL panic market closes execute cleanly when `live.execution.time_in_force` is `post_only`, while preserving limit-order parameters and broker attribution.
+- Fix v2 OHLCV store resolution skipping unfetched trailing or uncovered invalid windows when another invalid window overlaps a confirmed `pre_inception` or cooldown persistent gap: online resolution now fetches only the uncovered sub-windows (without refetching confirmed `pre_inception` prefixes or cooldown gaps, continuing across window-local empty responses, failing loudly on malformed fetch results, and persisting confirmed short leftover internal/trailing gaps), and the `pre_inception` early-return path requires a contiguous valid suffix reaching the requested end timestamp. In combined-exchange selection, partial candidates are ranked by tail health (covering `end_ts` > clean `>24h` delisting tail > unclosed `<=24h` trailing hole) ahead of coverage count, candidate summaries derive `first_ts`/`last_ts` from observed `valid` rows, and `HLCV_PREPARATION_ALGORITHM_VERSION` is bumped to `14` so automatic prepared caches rebuild cleanly. Also add GPU optimization startup preflight rejecting tradable exposure-eligible symbols with unclosed `<=24h` trailing gaps before replay starts, and align raw HLCV forced-delist endpoint validation with the canonical 24-hour (`1440` minute) cutoff.
+- On Hyperliquid, reserve realized-close loss at the significant-figure price that will be submitted, and round the order only once, during exchange finalization. Unstuck and loss-gated closes stay admissible after that rounding. A reduce-only close trimmed to the open position reserves loss for the trimmed quantity. An order at any other price or size still fails closed.
+- Accept OKX's single instrument-scoped cross-margin leverage readback row (`posSide=""`) alongside explicit side-specific rows during `59107` / `MarginModeAlreadySet` confirmation while keeping strict side-specific validation for isolated margin, preventing resting cross orders from blocking entries when existing cross leverage already matches.
+- Include standalone Binance income and commission records in the account-wide realized-loss memory used by auto-unstuck and the realized-loss gate. Their realized PnL and signed fees count without attributing them to either position side.
+- Recognize a private WebSocket echo of the bot's own limit create that arrives before the create reply, or before the batch records the acknowledged create. A fill-free row exactly matching the submitted symbol, side, position side, price and quantity, without a conflicting client ID, no longer invalidates the account plan or requests fill confirmation. A rejected, failed or cancelled create stops matching at once. WEEX `pending` and `canceling` echoes of the bot's own fill-free creates and cancels now request only fresh open orders. Fill-bearing, inexact and unrecognized updates still request full account and fill confirmation.
+- Overlap Binance staged balance, position, open-order, and scheduled fill reads after the initial open-order sweep. Fetch orders for newly discovered positions in the bot's market scope and include newly discovered position or order symbols in the same fill-history window.
+- Confirm an acknowledged limit create or a clean cancel with no fill evidence through open orders only. These no longer mark fill history unconfirmed. The live owner waits at most one second before its next protective balance, position and open-order read. The first open-order read taken after the write must prove it by exact order identity, however long that read takes: a cancelled order must be gone, and a created order's row must report zero fill. A row without fill fields counts only for a create the connector submitted post-only. Otherwise a full account and fill confirmation is requested. These still require balance, positions, open orders and fills: unacknowledged, raised or fill-bearing replies (including remaining that differs from amount when no filled quantity is reported), and replies with an ID that report a failed, filled or contradictory state. So do market, panic and risk-critical creates, loss-spending or unstuck closes, every HSL protection batch write, and WebSocket order updates that report a fill. Unproven entry-cooldown history now pauses new entries in `tp_only` mode instead of cancelling resting entries. Unavailable HSL permission still cancels them. An ordinary cancellation wave withholds only creates in its cancelled symbol and position-side scopes, unless a cancellation spends realized-loss headroom.
+- Decouple hot-path live EMA bundle loading from flat forager candidate remote fetching: held positions and symbols with open orders are now fetched in a dedicated first phase ahead of flat targets (for both standard EMAs and RMS directionality, across serial and concurrent exchanges), while unselected flat forager candidates (including at startup before `PB_modes` is populated) are served cache-only (`allow_remote_fetch=False`), fail closed per candidate when unavailable, and trigger asynchronous background candle refresh instead of exhausting the 10-second hot-path `remote_fetch_budget`. Also stop `_urgent_active_candle_symbols()` from claiming flat forager candidates as urgent at startup so flat bots immediately populate candidates via background refresh.
+- Keep live RMS directionality available across bounded internal 1m candle gaps using the shared EMA gap limits and flat closes, while rejecting unverified internal gaps at the leading edge of live RMS EMA windows. Unresolved gaps remain eligible for repair, and ranking and cooldown enforce their existing completed-candle freshness limits.
+- Accept ordinary live quotes through the 10s market-snapshot safety limit. The 5s fetch limit remains only the proactive refresh used while acquiring quotes. Quotes still inside the safety limit are no longer rejected as unavailable, and benign pre-plan input deferrals no longer clear order-replacement churn history. Churn history still resets on exchange or order divergence, a planning failure, or restart.
+- Match Rust in Organillo GPU replay: symbols rotated out of the schedule run in graceful stop but still count toward the Forager active-set cap and the dynamic-WEL TWEL `reduce_overweight` target, so a newly allowed symbol can open while a disallowed one is still held.
+- Fail closed on incomplete Bybit open-order pagination instead of returning a truncated snapshot when a cursor is dropped, repeated, conflicting, or stalled, including a short page that still has another page.
+- Repair benign OHLC envelope drift (`open`/`close` within 5% outside `[low, high]`, e.g., exchanges setting `open[t] = close[t-1]` while computing `high`/`low` from intra-minute trades) via a shared `sanitize_ohlc_envelope` helper across REST and Bitunix WebSocket candle ingress instead of dropping valid candles into repeated `fetch_failed` gaps and WS fallback storms, while still hard-dropping genuinely corrupt rows (`<= 0`, `low > high`, `> 5%` distortion, negative volume, or non-finite values). Decouple `allow_provisional_internal_gaps` from `allow_remote_fetch` so cache-only 1m EMA reads share the same bounded internal-gap tolerance (per-gap cap plus a 5% window missing-minute cap), and skip unverified internal gap rows in `volume`/`qv`/`log_range`/`forager_log_range` EMAs instead of injecting synthetic zeros.
+- Size automatic NVIDIA CUDA `max`-mode search cohorts (`optimize.gpu.search_cohort_size: null`) from the eight-thread packed-block threshold (`max(128, 2 * SM) * 8`, capped at 8,192) instead of multiplying by `MaxBlocksPerMultiprocessor`, avoiding 8,192-candidate startup cohorts on GPUs that already select eight-thread packed blocks at 1,024–2,720 candidates. Also bound automatic `max`-mode producer cohort widths and per-dataset tuner ceilings across CUDA, ROCm, and Metal suites by the lowest physical dispatch ceiling (`history_dispatch_ceiling`) discovered across prepared datasets, restarting wider sibling controllers when that ceiling drops.
+- Refuse `history_scope=all` for Binance, Bitget, Bybit, Gate.io, Hyperliquid, KuCoin, OKX, and WEEX fill caches. An omitted time range on those venues covers only a default window or a non-exhaustive recent page, so that scope cannot certify full account history. Case and surrounding whitespace are refused the same way and do not change the cached scope. A persisted `history_scope=all` on those bounded-window venues is treated as unproven on read and does not certify coverage. Binance still paginates a full omitted income or trade page by re-reading the last seven days through now plus one hour. A short omitted-range page still returns in one request. Stalled pagination, a full page that cannot prove its boundary millisecond, a saturated millisecond, a missing timestamp, a row outside that window, a truncated unbounded fetch, a shutdown during trade history, or a symbol-provider failure stay unproven and do not mark full history. Ordinary advancing multi-page fetches still certify their window.
+- Make GPU replay honor `global_warmup_bars == 0` as Rust's automatic warmup instead of trading after one bar. It resolves that warmup from the submitted payload, including unstuck spans unless every coin and side already stores the matching price spans. A candidate that changes a warmup input, or that would activate the first adverse-RMS cooldown consumer or deactivate the last one and restore the automatic sentinel, fails closed. Span aggregates saturate the way Rust casts to `usize`, and a warmup that leaves no evaluated interval is reported that way instead of overflowing int32 shader arguments. Missing, negative, or non-integer `global_warmup_bars` still fails closed.
+- Fix `python3 run_with_logging.py <command>` failing to import `logging_setup`; the wrapper now also logs undecodable child output as backslash escapes and exits `128+N` when the child is killed by signal `N`.
+- Keep profitable ordinary closes eligible when fill history is unconfirmed or realized PnL is unavailable. Restrict cooldown entries, disable auto-unstuck and apply a zero loss budget to an enabled realized-loss gate. Unavailable HSL scopes plan in take-profit-only mode with active entry cancellation. A missing flat-symbol quote no longer blocks minimum-cost and ordinary quote preparation for held symbols. Both paths report new quote outages immediately and repeat unchanged warnings at most once per minute. A missing pre-create quote skips orders for its symbol.
+- Keep eligible reduce-only closes moving through routine balance and HSL receipt churn. After sustained planning deferrals, allow unchanged position scopes to submit independently and emit a starvation warning.
+- Admit provably profitable post-only strategy closes without a realized-loss allocation. Expire unresolved close reservations and Bitunix create holds after their waiting windows and three clean authoritative refresh pairs. Bitunix holds preserve duplicate protection for the affected position while independent reduce-only closes can proceed.
+- Report per-side close availability independently of symbol tradability and raise an alarm when a held position has unavailable closes, or lacks a confirmed resting close while continuously deferred, for more than ten minutes.
+- Certify fill-history `covered_start_ms` (promoting `history_scope` from `unknown` to `window` while preserving `all`) after clean open-ended `since_ms` refreshes in `Passivbot.update_pnls()`, respecting Bitget UTA retention/observation semantics, known-gap repair, and fail-closed error handling. Skip redundant full-window backfills during periodic HSL history refreshes once canonical fill-history coverage already proves the HSL horizon with no overlapping gaps, while still triggering window repair whenever coverage is unproven or gaps exist.
+- When trailing extrema are unavailable, place a passive take-profit close if the current threshold is positive. If required close inputs or a positive fallback threshold are unavailable, suppress new entries on the affected position side and preserve valid resting reduce-only closes up to the held size. Panic flattening retains priority.
+- Bound live trailing anchor confirmation to 15 seconds and keep trailing available across historical entry-price discrepancies and gaps in finalized candles.
+- Remove the unused legacy interactive HTML plotting module and its `pyecharts` requirement from
+  the full and development install profiles and the CLI dependency checks.
+- Compile GPU optimizer replay on AMD ROCm with compatible PyTorch and CuPy builds,
+  defaulting to conservative tuning, and enable bounded opt-in AMD ROCm `max` replay
+  with vendor-specific candidate limits, scratch-pressure narrowing and streaming, and
+  guarded four-lane gfx1030 single-side Trailing Martingale replay, while preserving
+  conservative ROCm and NVIDIA shared-state code generation. Use `-O1` for HIP whole-range
+  native replay shaders to prevent hipRTC illegal-address faults, and treat missing PyTorch
+  or accelerator availability probes as unavailable so CPU-only installations and
+  lightweight runtimes do not fail during runner construction.
+- Make the legacy `src/pareto_store.py` inspector reject invalid `-l` expressions with exit 2 (including empty metric names and non-finite thresholds) instead of skipping them, and exit 1 when any entry file fails to load (naming the file) or no Pareto points remain, including for an empty directory or a fully filtered front.
+- Preserve coin-aligned `inception_timestamps_ms` when subsetting or reordering backtest payloads via `subset_backtest_payload()`, rejecting misaligned or non-sequence inception vectors so subset and permuted backtests apply each coin's actual minimum-age eligibility.
+- Keep Gate.io reducing close fills from storing missing finished-order PnL as authoritative zero. A reducing close is a nonzero `close_size` (long closes are negative; short closes are positive) or reduce-only. An incomplete closed-order scan is unavailable, and a matched order without an explicit finite PnL stays pending. Explicit zero remains authoritative. A reduce-only order still resting with a partial fill no longer blocks fill refreshes: a per-order lookup that proves it open and partially filled keeps its fills pending until it finishes, while a reducing order that is neither finished nor proven open, or whose lookup fails, still makes the refresh unavailable. Finished-order PnL is now split by the order's total filled quantity, so a refresh holding only some of its fills cannot over-attribute PnL.
+- Replace multiplicative volatility-distance scaling with one additive formula (`distance = base + max(0, s1h * L1h + s1m * L1m + sWE * w)`) across Trailing Martingale entries, Trailing Martingale close retracements, and EMA Anchor offsets (CPU, Metal, and generated CUDA). The four TM entry and close bases become `threshold_base` and `retracement_base`, EMA Anchor `offset_fraction` becomes `offset_base`, and the affected `*_coefficient` fields become `*_slope`. Normal loading and optimizer resume reject pre-change names with migration instructions, including configs that set only an old base. `passivbot tool migrate-config-v9` converts released v8 and pre-change v9 configs using inherited per-coin values and product-envelope optimizer bounds. EMA Anchor 1h log-range span seed bounds are `[1, 3600]`. The 1h and 1m strategy log-range EMAs accumulate bias-corrected `(num, den)` values, changing warmup behavior. Trailing activation, EMA Anchor readiness, and one-way arbitration use effective distances. A volatility-dependent zero distance on a flat series defers the affected intent with `StrategyInputUnavailable`.
+- Support verified intermediate v8 config schemas (`v8.2.0`, `v8.3.0`, `v8.4.0`, and `v8.5.0`)
+  directly in `passivbot tool migrate-config-v9`, including `--best-effort` conversions.
+- Target 50 ms GPU replay slices for desktop use on Metal and CUDA and one-second
+  slices in max mode. Reuse slice calibration within each compiled kernel variant and
+  cap the predicted rate for narrower batches at the measured rate. Pack wide CUDA
+  desktop batches, admit Metal max scratch from live memory headroom, and try at most
+  one Metal max midpoint after a failed growth trial.
+- Let Metal `max` retain larger GPU inputs while leaving room for upload staging,
+  preparation, and scratch when choosing resident transport. Size parallel preparation using
+  performance cores and shared metadata, narrowing the startup window only when no parallel
+  pool fits and guarding growth beyond that window when the pool cannot fit at the ceiling.
+  Batch Metal dataset upload waits into staging windows of up to 64 MiB.
+- Improve GPU backtest executor throughput with bounded active-dataset locality that gives ready
+  full batches precedence over partial resident batches within a cross-switch bypass cap,
+  active-stream coalescing that absorbs brief host jitter while preserving the ordinary
+  arrival-gap tail for fresh single requests, and fast flat-scalar
+  snapshots that preserve aliases and cycles when copying nested request or result data.
+- Reduce Metal and CUDA replay memory for EMA Anchor and Trailing Martingale with smaller
+  coin capacity buckets and compact state for aggregate or disabled equity hard stops.
+  Specialize single-side Metal replays and omit EMA Anchor coin override lookups when all
+  overrides are absent.
+- Reduce GPU optimizer replay overhead with compact chunk status transfers, core-only result
+  decoding, and native array-based decimal and metric processing.
+- Reduce Metal and CUDA replay work for coin-level equity hard stops, decimal rounding,
+  adaptive timing, recursive closes, and continuation chunks.
+- Preserve validated screening-stage rows across wide GPU screening cohorts until promotion
+  consumes them. Retain up to 32,768 rows and an estimated 64 MiB per cohort, prune to
+  survivors at promotion, and release retained rows after full-stage evaluation. Promotion
+  replays any missing rows. The two session caches each default to 1,024 entries.
+- Live console summaries show delayed fill refreshes, deferred close submissions and heartbeat anomalies. Routine order and startup diagnostics are quieter, and fill telemetry includes available exchange order IDs.
+- Reduce monitor probe, WebSocket replay, and archive maintenance overhead. Keep aggregate
+  WebSockets subscribed as bots come online, and bound completed-candle catch-up to 48 hours.
+  Record build-time Git identity in installed wheels and Rust source fingerprints in direct builds.
+
+- Protect Pareto inputs and existing market-cap lists during tool failures, keep
+  the requested number of valid Pareto members during pruning, and rank dashboard
+  results by their configured metric goals. Verify prepared HLCV manifests and
+  historical shard hashes, and rebuild candle index metadata during repair while
+  preserving valid shard paths and recalculating the final timestamp when repair
+  realigns and deletes its source shard. Route fill refresh and futures balance lookups to
+  the correct account APIs, cancel active fill refreshes on dashboard shutdown,
+  and fix direct and source-module tool launches. Legacy candle padding
+  now requires `--apply`, and legacy Pareto metrics require replay.
+- Back off repeated OHLCV transport failures and Bitunix candle WebSocket reconnects. Reject malformed
+  REST candles, honor native candle corrections and 1m RAM retention, preserve historical request
+  coverage through cache pruning, and scope synthetic gap tradeability to eligible Hyperliquid
+  stock perps.
+
+- Prioritize uncovered position closes during ordinary execution and preserve reduce-only orders when venue order caps bind. Keep postponed cancels behind account confirmation when a priority create may have placed or filled an order. Reuse prepared market inputs across compatible account updates.
+- Tighten fill-history coverage checks and preserve individual Bybit executions and their first-ingestion provenance for risk accounting.
+  Retry OKX rate limits per page and reject contradictory KuCoin reduce-only cache evidence.
+- Retry unfinished monitor rows after append, including split UTF-8 characters. Preserve row
+  boundaries on relay startup and resume rotated event and history files from the beginning even
+  when the filesystem reuses an inode. The publisher recreates current files before compression.
+
+- Ship the monitor dashboard and fills-report assets in wheel and Docker builds. Native wheels
+  declare the stable Python 3.12 ABI.
+
+- Align CUDA input budgeting with ancestor memory cgroup headroom independently of CPU quotas, use a zero resident-input allowance when memory limits cannot be read, retry preparation worker admission after transient pressure, and distinguish ROCm in saved GPU fitness.
+
+- Value BTC collateral at the last completed quote for backtest fills, index coin HSL scopes, and align live and GPU cooldown rounding with Rust. Recursive GPU closes retain proven venue ticks. GPU parity checks now compare liquidation outcomes and optimizer benchmarks apply singleton limit reducers.
+
+- Fix OKX hedge-close attribution and keep failed leverage or margin setup retryable on Binance,
+  Bitget, OKX, and KuCoin while allowing eligible reduce-only closes. Recognize the OKX
+  Portfolio Margin cross-leverage restriction. Validate Bitget and Hyperliquid positions,
+  use Bitget's realized wallet balance, and include flat-position unrealized PnL in the
+  Hyperliquid unified wallet calculation. Reject incomplete KuCoin order or CCXT candle
+  pages, invalid KuCoin balances, and missing Bitunix fill quantities. Use Binance book
+  midpoints and report Hyperliquid minimum-cost rejections after adjusting the next plan.
+
+- Report the time since the last accepted ordinary plan and distinguish slow preparation from a
+  stall. Record each discarded ordinary attempt in diagnostics while keeping staged readiness
+  reminders throttled.
+
+- Preserve Hyperliquid’s weighted entry price across fills when verified history connects them to a flat opening. Lookback and gap repairs also update affected later cache days. A verified partial close keeps that entry price for later additions (preserving proven `pprice` across tiny remainders), confirms reported zero native `closedPnl` only at breakeven, and falls back to explicit CCXT `pnl` when native `closedPnl` is empty. When the cache starts mid-position, the partial close's reported realized PnL can establish the entry price instead, so the bot no longer falls back to a drifted price. Split zero-crossing flips into separate close and opening legs with exact fee conservation (`open_fee = total - close_fee`), expand legacy coalesced flip rows from retained execution evidence, and automatically migrate exact legacy proportional split-leg cache fees on load.
+
+- When Hyperliquid candidates exceed the create batch cap, prioritize admitted limit
+  closes for confirmed uncovered positions after risk-critical orders. The realized-loss
+  gate preserves native allocation ordering. Capacity events explain deferred ordinary closes.
+
+- Reduce native GPU CPU-preparation overhead by sharing exact immutable declarations and bindings, avoiding discarded policy-origin projections, and reusing operation-scoped universe views. Preserve mutable/foreign copy isolation, including custom resolvers before inactive-strategy pruning, and source reconciliation.
+
+- Own canonical export declarations per native GPU run and prepare optional validated result sources on the existing CPU planners. Compact record transport retains parent-side authority, fallback/error behavior, ordered records, counters and checkpoints.
+
+- Recognize mounted legacy CPU/memory controls when a hybrid cgroup host exposes an unmounted unified hierarchy. Admit up to twelve CUDA preparation workers when CPU, memory and candidate demand allow, without shrinking previously qualified admission windows.
+
+- Ctrl-C now interrupts a running native backtest within about 1,024 simulated bars
+  instead of after the whole simulation.
+
+- Add the `fills` backtest report group (`--plots fills`). It writes
+  `reports/fills.html`, a self-contained interactive page showing candles, fills,
+  position prices, wallet exposure, position episodes, exit anatomy and a grouped fill
+  ledger. It adapts to dense, multi-coin and hedge-mode runs. Regenerate it for saved
+  results with `passivbot tool backtest-report RUN --plots fills`, and narrow it with
+  `--fills-coins`, `--fills-start` and `--fills-end`.
+
+- Keep HSL account-generation changes and concurrent input warnings visible in
+  the console and its fallback. Compact replaced observations only for pure expiry.
+
+- On Binance, Bitunix, and OKX, prioritize eligible limit closes for confirmed
+  uncovered positions ahead of ordinary entries even when the plan fits the
+  creation cap. Bitunix requires a sole close in the original plan. Serial
+  confirmation, risk-critical priority, and native loss allocation still apply.
+
+- Fix Bitget UTA fill-history traversal at the 90-day boundary and accept the
+  exchange's successful empty-page response with explicit null fills and cursor.
+
+- Seed a cold OKX hourly candle cache with one finalized tail request when its
+  first live history page is empty. Required hourly EMAs still need complete
+  coverage.
+
+- On Hyperliquid, round the derived account balance (equity minus uPnL) to the
+  exchange's 8-decimal USDC precision. Floating-point residue from the
+  subtraction previously made an unchanged balance differ between reads by about
+  1e-11, which discarded otherwise valid ordinary plans as `raw_balance_changed`.
+
+- Let monitor WebSocket writers drain between live poll batches so a ready client
+  can receive event and history bursts without a spurious resync.
+
+- Preserve `CloseAutoReduceWelLong` and `CloseAutoReduceWelShort` order types when
+  a Trailing Martingale grid close merges at the same price as a WEL auto-reduce
+  close (in both CPU Rust and GPU replay), so merged WEL reductions retain
+  protective reducer semantics.
+
+- Let live and replay foragers exclude individual candidates with unavailable RMS
+  history, so healthy candidates can fill open slots. Live ranking waits for the
+  initial candidate refresh pass and reports feature exclusions and sustained
+  free slots without entries.
+- Read RMS through the canonical one-minute candle cache. Verified no-trade minutes
+  can contribute zero returns, and deep repair uses venue-sized pages under the
+  forager request budget. The RMS window still spans 20 times the configured EMA span.
+  OKX one-minute requests use the CCXT adapter's 300-candle limit.
+
+- Refresh `configs/examples/ema_anchor_long.json` with updated EMA Anchor,
+  forager, entry-cooldown, risk (`max_positions: 3`, tighter
+  `we_excess_allowance_fraction: 0.185`), and portfolio loss-gate parameters
+  (`max_realized_drawdown_fraction: 0.002`), raise `minimum_coin_age_days` to
+  `180`, remove `BTW` from the universe and suite subsets, align backtest fill
+  buffer (`0.0005`), min-cost filtering, and cost-stress maker fee (`0.0008`),
+  and broaden optimizer bounds, limits, and search budget (`iters: 8192`,
+  `population_size: 256`).
+
+- Preserve explicit null values for nullable settings in cleaned configurations
+  and optimizer results so runs with automatic population sizing can resume.
+
+- On Hyperliquid with HSL enabled, schedule routine fill refreshes after prepared
+  ordinary order attempts when fill inputs are ready. This prevents the bot's own
+  refresh from repeatedly invalidating entry creates queued for submission.
+
+- Finalize v9 risk configuration under `bot.*.risk`. Unstuck and the optional
+  portfolio loss gate share one realized-loss memory. Enable the gate explicitly
+  and supply a cap in `[0, 1)`. Atomic overrides of the gate or an enclosing object also
+  require explicit enablement. The v8 converter emits the final layout directly.
+- Size close orders in Rust against available loss allowance and venue limits.
+  Unstuck targets the exposure threshold. Live admission reserves outstanding
+  close losses across symbols and sides, and reconciles conflicting replacements
+  before creating them. Bounded exchange lookups can recover closes canceled
+  before the open-order refresh. A warning identifies ambiguous or contradictory close
+  reservation evidence when it defers a write. Zero-loss limit closes retain order-match
+  tolerance when both projections agree. Metal, NVIDIA CUDA and AMD ROCm replay support
+  v9 close sizing for EMA Anchor and Trailing Martingale, including exposure-targeted
+  unstuck and the portfolio loss gate.
+  Close allocation uses the same rounded priority ranks and stable tie-breaks on CPU and GPU.
+
+- Update the Trailing Martingale starter universe and suite subsets. Add ETC and
+  TRX and remove ATOM, BTW, CC, KAS, and RENDER. Resolve verified TRX asset age
+  for Binance and Bybit perpetuals.
+
+- Recognize reviewed Hyperliquid crypto assets when CCXT returns numeric market
+  IDs. Validate the matching instrument metadata before resolving coin-age
+  evidence, including offline, so positive minimum-age filters can admit them.
+
+- Coalesce repeated live RMS candle-read warnings and staged account-refresh
+  progress messages while retaining detailed diagnostics. Use a compact warning
+  for HSL input expiry without an additional unavailable or RED condition.
+
+- Label pre-submit live order summaries as create candidates, including market orders.
+  Use execution outcomes to see which orders were acknowledged, skipped, or deferred.
+
+- Back off Bitget UTA entry submissions for 60 seconds after an insufficient-margin
+  rejection for that symbol and position side, while keeping the bot online to
+  manage existing positions. Deferred entries leave create-batch slots available
+  for other orders. Structured execution events report the retry interval and the
+  time remaining on skipped submissions.
+
+- Apply the same punctuation boundaries to Bearer and Basic authentication values
+  and other credential echoes. Drop diagnostic reasons when a payload delimiter
+  interrupts an unfinished quoted value.
+
+- Prevent credential values starting with punctuation or containing a payload delimiter
+  from appearing in live exchange diagnostics.
+
+- Redact ambiguously quoted credentials and credentials echoed before negative validity
+  messages in live exchange diagnostics.
+
+- Redact authorization and cookie values echoed without field separators in exchange errors.
+  Bound credential-label matching on long reasons and preserve common stock rejection messages.
+
+- Include sanitized Hyperliquid rejection reasons in live order events, including an
+  unrecognized API wallet. Preserve useful rejection wording and redact authentication
+  values and embedded request payloads.
+
+- Stop the live process after sustained order creation failure. Five or more failed creates
+  with a failed attempt at least one hour into the streak trigger a nonzero exit, with bounded
+  confirmation for ambiguous results. A confirmed Hyperliquid API-wallet rejection stops
+  immediately with an actionable event.
+
+- Use each suite scenario’s start for trading and scoring when reusing a
+  prepared OHLCV dataset.
+
+- Reduce CPU spent matching finalized live websocket candle candidates against
+  canonical history. Preserve strict disk verification and successor proof.
+
+- Keep live forager RMS ranking available from complete local candles or a
+  recent valid score when remote candle work times out. Repair missing RMS
+  candle history in the background even when the latest candle is fresh.
+
+- Let explicitly selected OHLCV directories define each coin's simulation window.
+  Warn and record the requested and available starts when history begins late.
+  BTC benchmarks still require coverage across the full prepared range.
+
+- Reject unreadable or empty external daily candle files unless a healthy
+  same-day alternative is available. Invalidate prepared caches when selected
+  external coin or BTC candle files change.
+
+- Warn when an individual coin lacks enough candles to trade after warmup.
+
+- Retry a KuCoin Futures private read once with a fresh signature when KuCoin
+  rejects its request timestamp. Persistent timestamp errors still surface to the bot.
+
+- Verify KuCoin Futures hedge mode with a read before changing it. Skip the
+  configuration write when hedge mode is already active and verify any switch.
+
+- Answer WebSocket heartbeats while monitor streams are idle and release subscriptions
+  when their clients disconnect.
+
+- Buffer live monitor messages during connection replay so events published while
+  initial data is being sent reach the connected client.
+
+- Keep hourly monitor candle history current from complete cached minute windows when
+  native hourly candles have not been published. Tag these observations as minute rollups
+  and keep late native hours available.
+
+- Select backtest plots with `--plots` and cap the optimizer seed shortlist with
+  `--compress-starting-configs`. Remove the duplicate flags.
+
+- Use `reducer` in CLI limit expressions and objects, and a JSON or HJSON list
+  with `--limits`. Use `passivbot tool pareto` and `passivbot tool pareto-analyze`
+  for Pareto selection and analysis. Developer exchange probes remain directly
+  callable and have their own section in the tools guide.
+
+- Include RMS directionality candle reads in the ordinary live planner's shared
+  ten-second remote acquisition budget. Complete cached inputs remain usable after expiry.
+
+- Show signed Entry Distance % in position logs and monitors, with positive values for favorable
+  price moves on either side. Position telemetry uses the new scale-one
+  `signed_entry_distance_fraction` field. Auto-unstuck preserves its order selection under the
+  new sign convention.
+
+- Include a wallet exposure plot in default backtest reports, with separate
+  long and short series and a time-weighted exposure summary.
+
+- Export compiled per-coin overrides in their authored form so the configuration
+  can be loaded again without runtime fields.
+
+- Use the maintained EMA when a CPU backtest or exact optimizer evaluation has
+  an unused volume or log-range EMA with the same span. Affected backtests can
+  produce different fills and metrics.
+
+- Show disabled sides explicitly in the live startup banner’s position and exposure limits.
+
+- Identify v9 development builds as `9.0.0.dev0` in package metadata, the CLI, and
+  runtime manifests.
+
+- Retain small Trailing Martingale entry EMA updates in native GPU replay to
+  reduce one-tick differences in entry prices.
+
+- Preserve completed planning, ordinary execution and protective work across the
+  internal passes of an offline fake-live replay step.
+
+- Recheck ordinary live order admission after connector queueing so a stale
+  create or cancel is deferred before it reaches the exchange.
+
+- Let Bitunix submit several planned cancellations from one fresh account read
+  when hard-stop-loss protection is disabled. Cancels run serially, stop on an
+  uncertain result or changed facts, and confirm account state before replanning.
+
+- Recover Bitunix creates by exact client order ID after an uncertain response or restart.
+  Defer further ordinary creates while a submitted attempt remains unresolved.
+
+- Allow two eligible Bitunix post-only closes on separate symbols to share one fresh
+  plan and one account confirmation. Journal each submission independently.
+
+- Record ordinary close replacement timing in structured live events, from cancel
+  acknowledgment through account confirmation, replanning, and create submission.
+
+- Distinguish confirmed full close coverage from partial and unconfirmed
+  coverage in close replacement diagnostics. Keep recording account
+  observations after a replacement is submitted.
+
+- Let Bitunix submit the sole planned reduce-only limit close in a confirmed
+  uncovered cancel-first scope when the order churn allowance is exhausted.
+  Preserve native loss-gate priority and count the attempt in rolling usage.
+
+- Recover Binance USDⓈ-M trailing resets from a complete trade query at the exact
+  position update millisecond when cached replay retains stale position residue.
+  Keep trailing confirmation pending when the boundary has multiple fills or
+  other conflicting evidence. The recovery leaves historical fills and PnL intact.
+
+- Reuse validated candle shards across overlapping EMA windows and reduce work when
+  merging contiguous candle rows into the live cache.
+
+- Reuse unchanged daily candle data across different disk windows to avoid
+  repeated decoding of overlapping shards.
+
+- Persist the Bitunix pending-create journal in the documented live container
+  setups so unresolved submissions survive container replacement.
+
+- Support opt-in `optimize.gpu.tuning_mode = "max"` on Apple Silicon Metal.
+  It evaluates wider seed and offspring cohorts, retains the configured parent
+  population size, and checks shared memory before allocating replay scratch.
+  It can prepare candidates in parallel when shared headroom permits.
+  Metal users can set an explicit search cohort limit independently of dispatch sizing.
+
+- Keep the second directional replay workspace thread-private on ROCm to avoid
+  corrupted fused GPU optimizer metrics.
+
+- Start automatic CUDA max with an admission window that preserves parallel
+  candidate preparation when host memory allows. Use 16-thread blocks
+  for intermediate single-sided EMA Anchor dispatches that can fill enough blocks.
+
+- Adapt GPU warmup chunk lengths separately from active trading during automatic
+  CUDA max optimization.
+
+- Use the earliest verified price history for the asset when applying minimum coin age in live
+  trading, backtests, and optimization. Recognize reviewed token migrations and exclude pre-launch
+  prices. Refresh old automatic age metadata while reusing cached candles.
+
+- Let CUDA max users cap generated search cohorts independently of GPU dispatch sizing.
+
+- Use more CUDA lanes for wide temporal replay batches in GPU optimizer max mode.
+
+- Add opt-in `optimize.gpu.tuning_mode = "max"` for unattended CUDA optimizations.
+  It uses wider GPU batches, larger seed and offspring cohorts, and more available
+  RAM and VRAM. It prepares candidates in parallel when host capacity allows.
+  The default is now `"conservative"`,
+  and existing `"auto"` configs still work.
+
+- Keep prepared suite membership in a stable order across optimizer restarts.
+
+- Let dedicated live HSL protection cancel resting entries and submit reduce-only
+  panic closes while fill history settles. A protective batch can share one fresh
+  account read, with current permission checked at each submission.
+
+- Preserve the original receipt time of Bitunix and Lighter market quotes for live
+  order planning and HSL. Targeted Bitunix refreshes can repair expired quotes with
+  bounded depth reads, and Lighter defers when the oldest quote input has expired.
+
+- Reduce copying when assembling candle history from cached shards.
+
+- Reuse saved optimizer results as base configs for `passivbot optimize` and
+  `passivbot download`. Saved metrics and runtime metadata are ignored, and
+  config validation still rejects unknown settings.
+
+- Require Boolean values for Boolean settings in v9 configs and overrides. Quoted
+  values such as `"false"` now fail validation instead of enabling monitoring,
+  raw fill payload retention, suite mode, or optimizer limits.
+
+- Reduce CPU use when verifying unchanged fill history during empty and duplicate-only refreshes.
+
+- Refresh the Trailing Martingale starter and inherited bot defaults for entry and close
+  sizing and trailing, forager ranking, adaptive entry cooldown, excess exposure allowance,
+  and unstuck. Reevaluate saved optimizer fitness against the updated native fingerprint.
+
+- Give Pareto scatter plots a near-square plotting area. Use `pareto-plot --open` to
+  recompute the CLI pick across checked scoring objectives after slider limits, export the
+  retained candidates as optimizer seeds, and copy the matching selection, backtest, and
+  optimization commands. For plotted metrics without a known direction, use the enabled
+  floor or ceiling to orient the axis and rank the visible points.
+
+- Restrict suite candle preparation to the configured coin universe when a source override
+  names an unapproved coin.
+
+- Show a bordered Pareto CLI comparison with exact metric keys, raw objective values, the
+  next-ranked alternative, and the observed best and worst values. The report includes utility
+  and normalized weights where applicable, plus copyable backtest and browser commands. Use
+  `--front` for objective ranges and leaders or `--list-metrics` to find metric keys and units.
+
+- Refit both 2D Pareto plot axes when filters change. Explore filtered candidates with metric
+  profiles, bot parameter correlations, and interactive selectors for the plotted axes. Download
+  the plotted-axis ranking and its settings as JSON.
+
+- Bind the fill-events dashboard to loopback by default. Use `--host` to opt into another address.
+
+- Omit short profit contribution from the terminal metrics table in long-only and short-only
+  backtests.
+
+- Distinguish HSL observation freshness from unavailable scopes in the console and suppress
+  obsolete freshness changes already replaced by an equivalent current observation.
+
+- Preserve live HSL marks through transient quote refresh failures until their original freshness limit.
+
+- Run `passivbot backtest` and `passivbot optimize` without a config path using the refreshed
+  long-only Trailing Martingale starter. The shipped example and in-code starter share a
+  40-coin universe, adaptive cooldowns, and explicit CPU search ranges. Suite mode remains
+  opt-in. Bare `passivbot live` uses the starter after the operator adds a local account
+  entry named `passivbot_default`. Explicit configs still require side activation and coin
+  approval for new entries. The changed native fingerprint requires reevaluation of saved optimizer
+  fitness.
+
+- Ship a long-only EMA Anchor example with an opt-in five-scenario suite and CPU optimizer bounds.
+
+- Measure the backtest and GPU replay delisting cutoff in elapsed time. Tails longer than 24
+  hours trigger the existing final-candle close policy across candle intervals.
+
+- Skip the canonical candle index lookup when a websocket update has no finalized candle to process.
+
+- Aggregate repeated Bitunix malformed candle warnings across websocket subscriptions.
+
+- Keep the first Bitunix malformed-candle fallback visible and use the connector's
+  periodic summary for repeats. Other receive failures retain their own warnings.
+
+- Stream EMA Anchor tick inputs on CUDA when needed to fit long optimizer histories
+  within the existing GPU memory limit.
+
+- Keep GPU replay running when an inactive realized-loss or auto-unstuck policy carries
+  an unused decay span.
+
+- Avoid copying unrelated configuration when calculating how much fill history live entry cooldowns require.
+
+- Omit raw open-order failures and full order payloads from live minimum-cost adjustment logs.
+
+- Move the manual TradFi provider probe to `src/tools/probe_tradfi_providers.py` and keep
+  historical depth and multi-symbol probes on the selected provider.
+
+- Skip constructing unused per-gap detail rows when reporting completed-candle health.
+
+- Reduce CPU work when finding missing minute candles and reading known-gap metadata.
+
+- Fail fast on candle index write contention so another cache writer cannot block the live loop.
+- Preserve candle index write contention errors during fetch-lock cleanup so callers can handle
+  the underlying persistence failure.
+
+- Batch one-minute REST candle index updates, keep unchanged shards, and reuse
+  the index during each candle health read.
+
+- Preserve candle fetch-lock file identity across releases and restarts so shared-cache writers
+  keep using the same lock.
+
+- Stage the final index checkpoint of an empty REST candle refresh off the event loop and reject
+  publication if the index changed while staging.
+
+- Skip an unused gap scan when preparing provisional candle continuity.
+
+- Summarize sustained ordinary planning delays and their recovery in the live console.
+
+- Let ordinary live planning briefly join an in-flight required fill
+  confirmation before deferring for missing fills.
+
+- Skip formatting and caller lookup for suppressed candle logs.
+
+- Move routine listing-age cache progress to debug logs and keep fetch failures visible.
+
+- Keep live HSL protection scheduled when an ordinary planning task encounters missing
+  quotes or a transient connection failure.
+
+- Let ordinary planning with HSL disabled rejoin an in-flight account refresh once if
+  it overlaps final input preparation, with the existing freshness and protection checks.
+
+- Show maximum strategy-equity recovery time in days alongside maximum drawdown in the equity report.
+
+- Make live health summaries easier to scan and log the first accepted plan separately from startup checks.
+
+- Avoid a duplicate shard index scan when checking deferred candle gaps in a read cohort.
+
+- Reduce repeated candle index checks within EMA preparation and candle reads.
+
+- Clarify partial order-wave outcomes and move routine order-plan and websocket refresh detail to debug logs.
+
+- Report the order-churn blocker when the live console warns about a delayed close replacement.
+
+- Preserve tagged v8.0 and v8.1 defaults and search domains during explicit v9 migration.
+  Require a verified source schema, an explicit unified HSL portfolio policy, and
+  acknowledgment before removing a permanent-stop policy. Require materialization or
+  explicit re-authoring for v8.0 coin file references and previously ignored coin controls.
+
+- Verify the installed wheel's Rust source fingerprint and binary against the package build
+  record. Offline backtests and optimization can record native provenance outside a checkout.
+
+- Let Pareto tools minimize saved peak recovery days when requested as an objective, even when
+  the optimizer did not score it. Honor any direction explicitly recorded in the saved scoring.
+
+- Preserve the original epoch, missing quote, or quote age in staged planning deferral diagnostics
+  when market data recovers before the execution loop handles the failure.
+
+- Let ordinary planning with HSL disabled join a pending account refresh before calculating
+  orders, so an in-flight raw balance update does not immediately invalidate the new plan.
+
+- Calculate ordinary live orders after the current account refresh and protective pass when
+  HSL is enabled. Prepare candle and EMA inputs in the background to reduce deferrals caused
+  by account updates and renewed input receipts.
+
+- Honor request-local HTTP `Retry-After` in live current-I/O recovery, including date values,
+  and keep inline transport retries from resubmitting the failed request early.
+
+- Move the direct `packaging` dependency from the full install profile to development.
+  Retiring the old dependency walker changes the evaluator source fingerprint, so saved optimizer
+  fitness needs reevaluation when adopting this revision.
+
+- Remove the unused Rust `memmap` crate from native builds. The changed native fingerprint
+  requires fresh evaluation when adopting the new build for an optimizer run.
+
+- Sign Lighter cancels and modifications with the exact order index. Indexes above the
+  binary64 integer range are no longer rounded before they reach the signer.
+
+- Fix the live Docker wheel build by copying the Rust lockfile, build script, and pinned toolchain
+  into the builder stage.
+
+- Handle SIGTERM in live runs and return a failure status for fatal errors and exhausted restart
+  budgets. The shipped Compose configurations allow 60 seconds for shutdown and leave stopped
+  containers for operator review.
+
+- Force live shutdown on a second SIGINT or SIGTERM even when the event loop is blocked.
+
+- Restrict Docker build inputs to application files. Mount credentials, configs, and runtime
+  data after building. The full image uses the locked Python package build and retains its
+  source-script entrypoints.
+
+- Remove unused `colorama`, `dictdiffer`, and `websockets` requirements from the full and
+  development install profiles and the CLI dependency checks.
+
+- Defer live decisions when a CCXT position snapshot lacks valid size, entry price, or position
+  side. Preserve unknown PnL in generic trade history and require explicit fill position sides.
+
+- Validate the CCXT version for installed wheels using Passivbot's package metadata.
+
+- Drop the unused Numba dependency from Python 3.12 installations.
+
+- Reduce repeated candle shard parsing in larger live cohorts by retaining more parsed
+  ranges within the existing 8 MiB row budget.
+
+- Keep monitor output valid strict JSON: report unavailable trailing diagnostic prices explicitly
+  instead of publishing infinity from uninitialized extrema or arithmetic overflow. Reject other
+  non-finite snapshot, event and history writes visibly while preserving the previous valid data
+  and allowing subsequent writes to recover. Preserve native trading inputs and order behavior.
+
+- Reduce live HSL CPU use for long retained histories. Replay reuses typed price, fill, and
+  risk-budget facts, avoids repeated JSON decoding, and keeps the encoded cache bounded.
+  The changed native fingerprint requires reevaluating saved optimizer fitness.
+
+- Select suite datasets using executable exchange identities and each combined
+  dataset's configured source pool. Preserve single-exchange history, combined
+  portfolios, and saved input fingerprints when scenarios add exchanges or use
+  market settings from another venue. Align preload dates, coins, and scenario
+  history demand with the selected portfolios.
+
+- Compute the live initial-entry minimum cost from the plan's current quote and exchange rules.
+
+- Defer ordinary planning when its captured quotes expire or required snapshot inputs are absent,
+  preserving the failed cohort's diagnostic details and retrying without restarting the bot.
+  Preserve failure propagation for unrelated errors and malformed native results, including in
+  protective planning.
+
+- Pause new entries only on a Bitunix market returning structured product-admission error `710003`,
+  using the existing configurable symbol cooldown. Preserve the failed write's error accounting
+  and reconciliation, other markets, and management of existing positions.
+
+- Preserve the ordinary planning quote cohort when a passive single-symbol HSL quote read finishes.
+
+- Service an ordinary plan that finishes during account refresh or protection before the
+  execution loop waits for its next cycle, with the same receipt and order-admission checks.
+
+- Recheck a ready ordinary plan blocked only by account receipt expiry after the scheduled
+  account refresh and protective pass, with the same exact facts and admission requirements.
+
+- Identify which account facts changed when live ordinary order planning defers.
+
+- Join an in-flight account refresh before choosing which HSL fill task ordinary preparation
+  can wait for. Give that task a bounded opportunity to finish before acquiring quotes.
+  Record the handoff route, account receipt freshness and confirmation status, and reconciled
+  create and cancel counts when a ready plan is rejected or aged.
+
+- Keep ordinary HSL planning live when unchanged fill observations renew during slow market-data
+  preparation. Derive trailing inputs from the current cohort after remote acquisition, preserve
+  strict receipt checks through execution, release retired plan history, and report discard reasons.
+
+- Correct Bitget Classic hedge closes and one-way forced closes so position sizes and
+  trailing confirmation follow the affected position. Reconstruct cached fills from retained
+  exchange executions on startup.
+
+- Require position-side evidence for break-even OKX net-mode fills before confirming fill
+  history. Recheck cached net-mode fill attribution from the original exchange rows.
+
+- Keep Bitget, Bybit, Hyperliquid, and OKX fill history retryable when the pagination limit
+  leaves the requested range unproven. Reject fills with unresolved position sides before
+  replay, while preserving Binance income-only accounting records.
+
+- Traverse Bitget Classic and UTA fills by cursor within each requested time window, including
+  executions sharing the same millisecond. Malformed pages defer fill-dependent actions. Existing
+  Bitget caches retain their rows and recheck their lookback coverage on the next request.
+  Use a bounded lookback for Bitget coverage. UTA can verify 90 days on a cold start and extend
+  previously certified history when its retained window still covers the intervening gap.
+
+- Reuse proven fill history when a refresh returns only exact duplicates, while still checking
+  disk state, coverage, and fresh exchange receipts.
+
+- Attribute Hyperliquid perpetual fills from the signed exchange position before execution.
+  Preserve both legs of a position flip with one allocation of reported PnL and fees, and
+  exclude spot fills from perpetual replay.
+
+- Skip the missing-PnL replay when all refreshed fills already have resolved realized PnL.
+
+- Reduce native HSL replay CPU on dense retained fill and account histories by indexing execution
+  clocks for causal replay. The changed native fingerprint requires reevaluation of saved optimizer
+  fitness.
+
+- Back off after live exchange transport errors and report prolonged outages without repeatedly
+  rebuilding the bot during a rate limit or maintenance window.
+
+- Report asynchronous background failures separately from the execution restart budget,
+  redact callback diagnostics, and label health cycle timestamps as observation ages.
+  Preserve immediate mode recovery messages with bounded grouped transitions and HSL
+  unavailability reasons, suppress empty forager selection chatter caused only by slot changes,
+  and label pre-acknowledgement order messages as submissions.
+- Cap allowance-scaled auto-unstuck closes at the remaining position size on both sides.
+
+- Show live unstuck diagnostics after startup, on meaningful state changes, and every
+  20 minutes: native loss allowance, eligibility and waiting reasons, selected closes,
+  and open-order state. Keep repeated observations quiet and label stale plans.
+
+- Distinguish unavailable monitor indicators from observed zero values, retain canonical fractional
+  spans and input capture ages, and show ordinary computation modes/permissions separately from
+  protective HSL observations. Include current confirmation epochs and dated cancel-first outcomes.
+  Reject unavailable snapshot indicators in the trailing diagnostic tool instead of using zeros,
+  including required 1m values omitted by older snapshots.
+  Keep unused log-range dimensions explicitly optional per branch and derive ordinary computation
+  expiry from its consumed account and complete quote receipts under their respective freshness limits.
+  Distinguish completed ordinary execution paths from skipped plans even when integer timing is zero.
+
+- Add optional `--disabled-sides` and `--bot-layout` refactoring to `migrate-config-v9`
+  and `clean-config`, allowing dormant profiles to be retained or omitted and directional
+  settings to use shared or side-owned layouts. Preserve existing output by default and
+  reject refactoring that conflicts with reachable scenarios or optimizer policy.
+
+- Compute explicitly requested Pareto limit reducers from saved scenario values, so
+  limits such as worst-scenario drawdown work even when only mean statistics were saved.
+  Reject incomplete scenario inputs instead of falling back to an aggregate.
+
+- Share the Pareto CLI ranking with the offline HTML viewer and distinguish it from the
+  closest point on the plotted axes. Add fixed raw scales, directional aspiration targets,
+  preference sensitivity, and a versioned ranking record with optional native CPU replay evidence.
+
+- Use 24-character hash prefixes for new Pareto result filenames, with longer names on collision.
+  Show the same names in the CLI and HTML viewer and abbreviate older names without renaming files.
+
+- Remove the empty `legacy_config_paths` and `mirror_from` fields from native
+  strategy parameter metadata and retire `filter_volatility_drop_pct` from the
+  native order-planning input.
+
+- Speed up `migrate-config-v9` validation of scenario-heavy configs with inline coin
+  strategy overrides and show progress during slow conversions.
+
+- Let `migrate-config-v9 --best-effort` report and remove redundant backtest coin
+  snapshots from plain v8 configs and discard known runtime metadata from saved results,
+  including referenced coin files.
+
+- Allow `compose-coin-overrides` to load saved optimizer and backtest results directly
+  as single-coin inputs or master configs, removing known result metadata before strict validation.
+
+- Reject Bybit and OKX position snapshots with missing held-position size, side,
+  or entry price so incomplete account data cannot reach live planning. Bybit
+  follows position cursors even when a page has no new held positions.
+
+- Use port 443 for official OKX production and demo WebSocket URLs, avoiding
+  retired-port notices that disrupt private authentication and candle streams.
+  Explicit custom endpoint overrides remain authoritative.
+- Cancel and await listing-history child tasks before closing their clients on
+  cancellation or timeout, and close clients whose market discovery failed. Reuse
+  loaded market snapshots and page Gate daily history forward to discover contracts
+  listed beyond the first bounded page.
+
+- Use elapsed monotonic time for live execution and retry waits so delayed event-loop
+  wakeups count toward the requested delay. Keep the existing shutdown checks.
+
+- Include bounded structural reasons when rejecting malformed Bitunix candle
+  updates, without exposing raw field contents or relaxing candle validation.
+- Fetch real KuCoin futures bid/ask quotes and last trades from the bulk ticker
+  endpoint instead of substituting contract statistics or last price for missing quotes.
+
+- Verify bounded source-leading candle unavailability with explicit public intervals and
+  a matching historical control, without treating missing candles as market inception
+  or changing coin-age facts. Unknown prefixes and incomplete offline proofs still fail closed.
+  Combined online preparation retains a usable approved source when another source has
+  unverified history; unexpected selection-source errors propagate instead of silently dropping coins.
+  Raw online verification respects catalog retry deadlines and forced refresh; offline/cache-only
+  proof reuse and verified prepared input snapshots remain available.
+  Prior proof provenance stays bounded, and genuine earlier-row repairs permit only bounded,
+  monotonic continuation of remaining source-history verification.
+
+- Stream large CUDA Trailing Martingale tick inputs in bounded time chunks and
+  compact one-minute hourly observations, allowing longer histories within the
+  existing memory guard while preserving continuous account state and replay values.
+
+- Verify an optional completed preparation manifest before optimizer evaluation and
+  record input preparation plus the actual search algorithm, population and seed facts
+  in new sessions, without changing fitness identity or backfilling legacy runs.
+
+- Give the automatic GPU optimizer room to queue the scenario requests for its bounded
+  candidate window, reducing fragmented replays in suites while keeping dispatch limits.
+
+- Bound archive discovery for unknown leading candle gaps, respect source-bound
+  history limits before archive scheduling, and support public REST-only simulation
+  acquisition without relaxing coverage checks or offline behavior. Simulation listing boundaries
+  now require independent venue/contract launch metadata rather than a first observed candle;
+  versioned preparation and offline proofs prevent reuse of older weak boundary attestations.
+
+- Leave unrecorded internal candle outages unavailable instead of interpreting
+  missing gap metadata as no-trade history. Keep bounded provisional continuity
+  explicit, and reject malformed KuCoin source rows as no-trade evidence.
+- Break periodic candle-cache health counts down by timeframe so hourly rollover
+  gaps remain distinguishable from missing one-minute history.
+- Reduce recent candle-gap query overhead by limiting metadata normalization to
+  overlapping history, preserving complete outage bounds, current retry epochs
+  and externally updated indexes.
+
+- Bound live EMA and warmup remote-candle acquisition passes so slow pagination,
+  retries, and lock contention leave missing inputs scoped to their consumers
+  instead of indefinitely delaying ordinary planning. Preserve completed pages
+  for retry and keep nonblocking fetch-lock ownership cancellation-safe.
+- Keep background candidate candle repair running when ordinary planning cannot
+  reach order admission, preserving fetch budgets, strict input readiness and the
+  complete ranking cohort.
+
+- Add offline portable data-cache snapshots with verified artifact transfer, catalog path relocation, conflict refusal, and rollback-protected imports.
+
+- Prepare optimizer suites and maximum searched warmup with `download --for-optimize`,
+  inspect requirements without fetching through `--plan`, and save preparation manifests.
+  Version candle-cache requests and normalize numeric gap tolerance so integer and float
+  spellings share one new cache identity; historical fitness and cache identities are not migrated.
+
+- Lock Rust dependency resolution for native extension, package and CI builds so
+  separate checkouts use the same declared dependencies and stale locks fail visibly.
+
+- Clean up Rust build warnings by updating age-admission PyO3 bindings, removing
+  obsolete helpers and keeping test utilities out of production builds.
+
+- Attribute executed HSL closes to their originating controller episode on CPU,
+  Metal and CUDA even when the signal recovers before fill accounting. Preserve
+  trading decisions, fills and equity while correcting execution counts and
+  fee-inclusive episode losses. Core metric definition version 2 requires fresh
+  evaluation of saved metrics and optimizer fitness.
+
+- Keep coins with no overlapping history inactive in backtest suite scenarios,
+  instead of treating a missing edge candle as valid and failing replay.
+
+- Save exact backtest equity and native HSL plot traces in lossless binary files,
+  with automatic HSL reports and phase timings. Default to a log-scale equity and
+  extrema-preserving drawdown overview; select linear scale, BTC views, fill plots
+  and CSV exports explicitly. Remove cumulative PnL from backtest reports. Regenerate
+  reports with `backtest-report` or inspect saved results with the local `backtest-dash`
+  tool. Existing CSV result readers remain supported.
+
+- Reduce candle-cache filesystem overhead by checking historical shard presence once per
+  directory, while still detecting external deletions on the next read.
+
+- Reduce repeated candle shard parsing by reusing bounded validated NPY headers,
+  while reading current payload bytes and preserving corruption checks.
+
+- Reduce CPU time spent synthesizing sparse one-minute candle windows. Preserve real rows,
+  excluded gaps, synthetic candle provenance, and the existing readiness policy.
+
+- Reduce standalone setup overhead with a conservative source and installed-runtime
+  identity manifest. The versioned identity deliberately invalidates prior evaluation
+  reuse when any Python source or installed distribution metadata changes.
+
+- Avoid redundant full-config copies when validating ordinary HSL override paths,
+  preserving selector changes, validation failures and foreign-input handling.
+
+- Reduce GPU optimizer CPU preparation by keeping static-identity shortcuts active with
+  recording metadata and avoiding redundant snapshot copies. Compare automatic batch widths
+  using the fullest observed batch shape, so small cohort tails do not dilute capacity
+  estimates, and require throughput preservation in either tuning direction.
+
+- Restore `fills_gap_time_weighted_mean_hours` as a core backtest/optimizer score and limit,
+  including evaluation boundaries, duplicate-timestamp neutrality, and native GPU support.
+
+- Admit GPU starting-config cohorts independently of the later evolutionary population
+  size, within the existing 1,024-candidate collection bound. Restore the population-based
+  admission window after seed selection, including on resumed runs.
+
+- Allow Metal replay batches of up to 1,024 candidates within existing scratch and work
+  budgets. Shorten temporal chunks before reducing parallel candidates, and distinguish
+  batch capacity from actual replay geometry in startup logs.
+
+- Reduce repeated JSON decoding in live HSL evaluation while preserving native
+  replay inputs, initializer retries, full output validation and decision payloads.
+
+- Confirm fresh, unchanged account facts after slow ordinary HSL preparation and
+  reacquire quotes for the confirmed cohort, preventing expired inputs from leaving
+  ordinary management in manual mode. Changed facts or failed confirmation still defer
+  the plan, while protective scheduling and write-admission checks remain independent.
+
+- Add `hsl_execution_episode_count` as a backtest metric and optimizer limit on CPU and GPU.
+  Require executed hard-stop episodes without requiring realized losses or counting unfilled triggers.
+
+- Best-effort v8 migration infers close growth, turnover, drawdown, holding-duration and
+  profit-contribution replacements, reporting unit, direction and reducer transformations.
+  Remove verified unsupported objectives, limits and stale reducer rules with full warnings;
+  preserve explicit replacements, strict conversion and errors for unknown or malformed policy.
+
+- Let best-effort v8 migration infer the portfolio recovery-day maximum's core replacement,
+  preserving limit thresholds and reducers while reporting changed peak-tie and flat-equity
+  semantics. Strict conversion and explicit metric choices retain priority.
+
+- Show standard backtest metrics in an aligned terminal table with five significant digits
+  and percentage fractions. Omit inactive side/HSL rows only when explicitly disabled with no
+  observed activity; retain full-precision values, statuses and metadata in saved results.
+
+- Submit already-prepared GPU optimizer requests before sealing a CPU preparation window,
+  avoiding unnecessary partial batches with automatic request coalescing. Preserve bounded
+  admission, first-candidate streaming and explicit fixed-delay scheduling.
+
+- Assess genuine infinite metric values against finite limits in GPU parity diagnostics.
+  Preserve undefined observations as unassessed and serialize infinite violations with explicit
+  mathematical status.
+
+- Replace broad backtest/optimizer analysis with 24 versioned core metric quantities and
+  requested-only bounded accumulation. Use a 365.25-day year, complete UTC daily returns for
+  volatility/Sharpe/Sortino/Omega, minute path risk, unsmoothed endpoint CAGR and a single CAGR EW
+  with a 180-day default half-life. No risk-free or benchmark subtraction is applied.
+  Include balance-normalized daily turnover, HSL execution-episode loss maximum/mean and RED
+  time, gross strategy exposure, fee-inclusive realized loss/profit and signed short profit
+  contribution. Retire redundant metric families/variants; preserve both penalty directions.
+  Raw statuses and definition versions guard scoring, limits and saved fitness; re-evaluate
+  prior objectives and thresholds. Keep unavailable selected metrics infeasible even without
+  numeric limits. Preserve factual full-precision equity exports and causal BTC quotes at
+  pre-fill and early-terminal boundaries, with plot downsampling separate from saved observations.
+
+- Remove `backtest.visible_metrics` and its console-only metric filtering. Backtests display
+  their emitted analysis directly; explicit released-v8 conversion drops the retired presentation
+  field, and current configs reject it.
+
+- The offline fake runner settles ordinary writes and typed create/cancel admission deferrals
+  through fresh current-account plans before advancing a market bar. It reports bounded exhaustion
+  explicitly; protective passes and live execution admission remain unchanged.
+
+- Preserve released-v8 flat strategy search bounds when unstuck EMA spans are omitted;
+  convert frozen optimizer IDs before inferring the missing spans.
+
+- Preserve released-v8 scenario-specific unstuck EMA inheritance after strategy path conversion,
+  including EMA Anchor and inactive zero-span fallbacks. Explicit unstuck overrides retain precedence.
+
+- Preserve named reducer rules when converting released-v8 `backtest.aggregate` and legacy
+  suite aggregation maps. Rename supported metric selectors without changing reducer methods,
+  retain custom rules, and require the existing consent for retired metric formulas.
+
+- Name the raw GPU initial-entry allocation `initial_entry_balance_fraction`, matching the
+  directional analysis metrics without changing scalar columns, values or allocation math.
+
+- Name benchmark GPU utilization samples `global_gpu_utilization_max_percent`, preserving
+  integer percentage values and the maximum across devices in each sample.
+
+- Best-effort released-v8 migration has explicit ordinary fallbacks for four retired weighted
+  metric families without EW counterparts. Report the changed recency formula and any resulting
+  duplicate-objective consolidation; strict conversion and explicit formula choices retain priority.
+
+- Hyperliquid diagnostic probes name price-distance inputs `--distance-fraction` and
+  `--close-order-distance-fraction`. Values remain scale-one fractions; probe execution and
+  its explicit live-mutation acknowledgement are unchanged.
+
+- Name the monitor snapshot's hourly entry log-range EMA `entry_log_range_ema_1h`,
+  matching the trailing inspector and snapshot validator. The underlying indicator is unchanged.
+
+- Give current HSL observations explicit units: raw and smoothed signal fractions, the selected
+  trigger fraction, USD drawdown memory, and signed threshold gaps. Current report percentages
+  use `_percent` names without rescaling. Update native reports, live diagnostics, previews,
+  plots and monitors together; trading formulas are unchanged and historical event tapes remain readable.
+
+- Make analysis metric units explicit and put curve, position side and exponential weighting
+  modifiers in a consistent order. Consolidate equivalent duration, long-PnL-share and maximum
+  strategy-recovery outputs; update scoring, limits, result tools and GPU consumers without
+  changing calculations or value scales. Explicit released-v8 migration emits the current names;
+  best-effort EW formula choices preserve supported outer aggregate statistics.
+
+- Align native BTC collateral inputs with `btc_collateral_target_ratio` and
+  `max_usd_debt_to_wallet_value_ratio`. Preserve leveraged targets, initial allocation, top-up limits,
+  uncapped debt sentinels and CPU replay values; reject retired native packet keys explicitly.
+  Both ratios use total marked wallet value (USD cash plus BTC market value), excluding unrealized
+  trading PnL. Released-v8 conversion emits the wallet-value name directly.
+
+- Name native maker and taker rates explicitly as fee fractions across CPU and GPU execution.
+  Preserve signed rebates, zero fees, exchange fallback and external market-cache formats;
+  reject retired native fee fields without changing monetary fee outputs.
+
+- Align native execution inputs with explicit equity-floor, near-touch, slippage and fill-buffer
+  fractions. Preserve execution math, native buffer layouts and omitted optional defaults;
+  reject retired raw backtest packet keys instead of silently using different defaults.
+
+- Give native price helpers explicit fraction names, distinguish absolute relative differences
+  from position-side adverse changes and order-side gaps, and use one canonical adverse-change
+  helper instead of three native aliases. Calculations and invalid-input behavior are unchanged.
+
+- Identify signed diagnostic price changes and target offsets as scale-one fractions,
+  preserving monitor/trailing values and percentage display.
+
+- Name native forager inputs by their quantities: volume and log-range EMAs, signed EMA entry
+  price gaps, and absolute score-hysteresis margins. Align native ranking weights, optimizer IDs,
+  replay spans and monitor fields without changing
+  ranking, normalization, limits or GPU slots.
+  Released-v8 native span and optimizer identifiers remain confined to explicit conversion.
+
+- Align native unstuck fields and optimizer IDs with explicit fractions, exposure ratios and
+  minute spans; name the native account loss gate `loss_gate_max_drawdown_fraction`.
+  Unstuck status fields use matching fraction names. Numeric behavior, signed fees and GPU
+  layouts are unchanged; explicit released-v8 migration retains its own frozen vocabulary.
+
+- Use canonical minute and one-hour-candle EMA horizons and `log_range` sensitivities throughout
+  the native strategies, optimizer coordinates and CPU/GPU packets. Remove the redundant runtime
+  strategy path translation; explicit released-v8 conversion retains its own frozen names.
+  Values, floating spans, initialization, formulas and parameter-column order are unchanged.
+  Trailing-inspector inputs now use `--log-range-ema-1m`, `--log-range-ema-1h` and
+  `--log-range-scenarios`; sensitivity flags use `--*-log-range-*-coefficient`, with the same
+  numeric values.
+
+- Align native strategy sizing, price fractions and exposure coefficients with the authored
+  configuration names, including optimizer IDs, calculator keywords and trailing diagnostics.
+  Trailing-inspector exposure sensitivities use `--*-exposure-ratio-coefficient` flags.
+  Numeric values, calculator argument positions and GPU parameter columns are unchanged.
+  Released-v8 conversion retains its frozen source vocabulary; earlier dev-v9 native names
+  are unsupported.
+
+- Align native exposure budgets, enforcer thresholds and optimizer IDs with explicit `_ratio`
+  names, and excess allowances with `_fraction`. Update replay packets, GPU parameter labels,
+  diagnostics and monitoring together without changing sizing, bounds or parameter slots.
+  Released-v8 conversion preserves values and reports final paths; retired native names have
+  no aliases.
+
+- Name benchmark account fractions, ratios, counts and log returns explicitly; advance the
+  account metric/discovery identities without changing economic calculations or converting old results.
+
+- Align native HSL policy fields, replay inputs, optimizer IDs and GPU fixture options with
+  explicit drawdown fractions and minute spans. Public configuration values and risk arithmetic
+  stay unchanged; retired native names are not accepted as aliases.
+
+- Align operational runtime IDs, balance hysteresis and fill-fee policy arguments with their
+  public `_fraction` names; preserve released-v8 conversion through explicit source-name metadata.
+
+- Make backtest quantity units explicit: BTC collateral target and USD-debt/wallet-value ratios,
+  signed fee override fractions, and the starting-balance equity floor fraction. Warmup
+  now uses `activation_span_fraction`; live acquisition still uses `span * (1 + r)` and
+  backtest/activation still uses `span * r`, with fractional-minute caps preserved.
+  Released-v8 migration emits the final names without rescaling values.
+
+- Make optimizer prefilter assumptions explicit with `exposure_probe_fractions`,
+  `adverse_directionality_score` and log-range EMA inputs. Geometry checks use `_fraction`
+  metric names; measurements, rule arithmetic and the native probe protocol are unchanged.
+
+- Spell pymoo crossover and mutation controls explicitly with `_probability`,
+  `_probability_per_variable`, and `_distribution_index`. Values, automatic defaults, and
+  external pymoo arguments are unchanged; released-v8 conversion reports the final paths.
+
+- Name public candle-range indicators `log_range` across strategy horizons, forager ranking,
+  and strategy distance sensitivities (using `_slope` under the additive volatility-distance
+  formula above). The indicator measures the bias-corrected EMA of `ln(high / low)`.
+  Released-v8 conversion emits the final public paths; earlier dev-v9 names are rejected.
+
+- Describe strategy sizing and exposure sensitivities explicitly: trailing-martingale uses
+  `reentry_qty_multiplier` and `_exposure_ratio_slope` leaves (under the additive distance
+  formula above); EMA-anchor uses `entry_qty_exposure_coefficient` and
+  `inventory_offset_exposure_coefficient`. Explicit v8 conversion emits the
+  final names; earlier development-v9 spellings are unsupported.
+
+- Make public risk units explicit: HSL uses `drawdown_threshold_fraction` and
+  `drawdown_fraction_ema_span_minutes`, the loss gate uses `max_drawdown_fraction`, and wallet
+  exposure limits use `_ratio` names. Defaults, numeric values, bounds, and native execution
+  remain unchanged. Released-v8 migration reports the final names; unpublished v9 spellings
+  are rejected instead of silently aliased.
+
+- Publish immutable analysis quantity metadata and a generated reference covering units,
+  denominators, observation populations, aggregation and weighting without changing formulas.
+
+- Rename optimizer polish to `--polish-bounds-fraction`: `0.25` still narrows bounds by a
+  relative half-width of 25%, without rescaling values. Perturbation helpers now distinguish
+  relative fractions from probabilities of retaining an unchanged parameter.
+
+- Use explicit `_fraction` names in backtest comparison JSON and plotting range arguments.
+  Comparison values and plot slicing stay unchanged; human summaries still display percentages.
+- Name crash-finder thresholds and event fields explicitly as log returns or log ratios;
+  report and CSV values retain natural-log units and existing directional ranking.
+- Spell scale-100 diagnostic and telemetry values with `_percent`; preserve values, rounding,
+  missing-value behavior and human percentage formatting across producers and report consumers.
+
+- Require complete config-override long-option spellings in the live, backtest and optimizer
+  command parsers. Explicit short aliases remain supported; an undeclared prefix cannot silently
+  select a renamed field.
+
+- Replace `strategy_eq_underwater_pct_mean` with `pain_index_fraction_strategy_equity`, the mean
+  drawdown across all recorded strategy-equity samples, and add `ulcer_index_fraction_strategy_equity`,
+  their root mean square. Both use minute-level samples with standard one-minute candles,
+  include zero drawdowns, and support backtest results, optimizer scoring and limits,
+  suites, and GPU screening. Remove `strategy_eq_underwater_pct_median` without aliases;
+  re-evaluate old thresholds and optimizer results under the new definitions.
+
+- Automatically stream local integer tick inputs for large Metal trailing-martingale histories.
+  Keep historical bars and exact bootstrap inputs available, compact one-minute hourly ranges
+  without changing their values, and admit the bounded device footprint against the safety budget.
+
+- Improve GPU width tuning for long replays using actual compilation evidence and
+  bounded shorter evidence windows. Metal starts within its prepared replay ceiling
+  and checks available system RAM before growing the batch.
+
+- Skip automatic GPU width reductions that would fit every observed warm batch.
+  Retain the prior width when trial batches lack evidence that the width changed dispatch size.
+
+- Let GPU request batching learn from the first completed replay and wait for declared
+  CPU preparation across cold starts, with finite accumulation deadlines and prompt sealing.
+
+- Fix optimizer coin-override validation when dataset metadata, result paths and other
+  runtime bookkeeping are present, while retaining strict rejection of unknown authored fields.
+
+- Classify optimizer candidates with no evaluated replay interval by a native exception type.
+  Unexpected native failures propagate without being mistaken for invalid candidates.
+
+- Reduce GPU optimizer host-memory peaks with read-only file-backed candle inputs and
+  bounded validation buffers. Check exact cached input sizes before decoding or packing,
+  and stop memory admission failures without retrying historical downloads.
+
+- Fix backtest and optimizer suite preparation when historical data lacks coins
+  requested by a scenario. Preserve declared approval and ignore sources while
+  restricting execution to available dataset columns.
+
+- Reject backtests and optimizer runs with no active trading universe before candle preparation,
+  with actionable configuration guidance instead of a traceback. Validate effective suite scenarios
+  after their overrides; schema defaults and live position management remain unchanged.
+
+- Add GPU optimizer cohort throughput diagnostics that separate candidate attempts from fresh
+  request rows, CPU preparation and collection, overlapping replay work, and tuner evidence.
+
+- Extend opt-in GPU phase profiles with host submission and synchronization-wait timing,
+  requested launch shapes and compiled pipeline limits. Existing phase timings remain
+  host-wall measurements rather than hardware kernel timings.
+
+- Reduce configuration preparation copying by reusing immutable internal policy payloads;
+  candidate values and exported configurations retain independent mutable state.
+
+- Validate each referenced coin override file once per default override parse while
+  preserving inline override precedence.
+
+- Keep GPU host ADG and dependent growth metrics stable across CPU float64 batch sizes by
+  evaluating each candidate's power with the same scalar arithmetic.
+
+- Allow automatic GPU batch tuning to try a wider batch when compatible request demand falls
+  between the current width and its doubled target. Physical limits, memory checks and trial
+  rollback still apply.
+
+- Accumulate GPU optimizer requests while CPU preparation is actively supplying compatible
+  work, using bounded warm replay cost and producer readiness. Release partial batches when
+  preparation finishes or needs results, while retaining queue pressure, cancellation and fixed-delay behavior.
+
+- Report explicit long/short activation in the live startup banner instead of inferring it from
+  exposure capacity. Both-disabled configurations report that entries are disabled while existing
+  position management follows configured modes.
+
+- Reduce repeated field-path scans during configuration validation and optimizer preparation
+  with immutable catalog indexes. Each candidate still resolves and validates its own policy values.
+
+- Resolve inheritable directional bot settings from common `bot.global` defaults and sparse
+  `bot.long`/`bot.short` leaf overrides. Explicit equal values, false, zero and empty lists
+  remain pins; ignored null clears while side approval null inherits. Both sides share the
+  deliberately retained long starter profile, with activation still disabled by default and
+  exposure budgets remaining per side. Authored exports retain inheritance and source bindings;
+  optimizer results additionally retain derived values needed for ordinary replay.
+  A global optimizer range owns one coordinate feeding its inheriting sides; explicit side
+  ranges are independent, and omitted ranges stay fixed. Resume and execution identities retain
+  this binding authority, including equal-valued side pin ownership. Prepared approvals retain
+  acquisition and routing facts before ignored-coin filtering; ignore-only patches recompute
+  eligibility within prepared venue and column limits without rereading source files during replay.
+  Forager hysteresis now honors each resolved side policy in live,
+  native backtests and supported GPU replay, with directional margins validated during config
+  loading. Preflight and config diffs resolve inherited side policy, validate directional HSL in
+  every scope and retain explicit declaration changes. Direct released-v8 migration materializes its
+  historical directional profiles and search ranges rather than adopting the common profile.
+
+- Require side-only activation: `bot.long.enabled` and `bot.short.enabled` each default false;
+  only explicit true enables a side. Reject `bot.global.enabled` with a corrective error instead
+  of inheriting activation. Other nested feature switches still inherit, and both-disabled configs
+  remain valid for held-position management. Disabled sides cannot open or increase
+  exposure; numeric capacities, operational modes and held-position close/protection policy remain
+  separate. Zero capacity no longer implies manual mode, and existing sizing/risk gates still apply.
+  Live, Rust backtests and supported GPU replay transport both strict booleans and include them in
+  evaluation/replay identity. Released-v8 conversion reports both sides enabled while retaining
+  frozen numeric defaults and search ranges; no unpublished-v9 migration is provided.
+
+- Group account-wide trading controls under `bot.portfolio`: strategy selection, hedge mode,
+  execution, warmup, HSL scope and explicit portfolio policy, realized-loss gate, and unstuck
+  realized-memory span. Shared approval sources and forager hysteresis remain under `bot.global`.
+  Optimizer bounds mirror the portfolio namespace; values, native optimizer IDs and execution
+  behavior are unchanged. Released-v8 conversion reports the final paths directly, and normal
+  loading rejects retired global portfolio paths.
+
+- Move minimum coin age to `bot.long.universe.minimum_coin_age_days` and the matching short
+  path. Both default to `60.0`; fractional days and zero bypass are preserved. Rust now gates
+  new initial entries consistently across live/backtest/optimizer selection modes, including
+  static and forced-normal selection, with exact threshold equality and unknown inception
+  failing positive gates while live lookups and automatic prepared caches retry unresolved facts,
+  including positive gates enabled by assigned suite scenarios after shared data preparation.
+  Fact acquisition covers only approved, non-ignored coins on reachable positive-age sides;
+  disjoint zero-age scenarios do not require unused listing facts. Scenario source memberships
+  resolve once and remain frozen through preload and execution. Live lookup runs as a tracked,
+  bounded background task so held-position planning does not wait for missing listing facts.
+  Verified known inception survives unrelated
+  candle-cache rebuilds, and rejected caches do not materialize large arrays first.
+  Held-position management remains available. Shared history retains
+  pre-eligibility warmup rather than adding age and warmup delays. Direct released-v8 migration
+  copies the old live age to both sides and reports the changed admission semantics.
+
+- Configure minimum-effective-cost filtering independently under each side's `bot.<side>.universe`.
+  Both flags default to true. A null backtest override inherits them independently; an explicit
+  boolean still overrides both. Live, Rust backtests and supported GPU replay use the corresponding
+  flag before flat-entry selection and one-way arbitration, while held-position management and
+  exchange minima are preserved. Released-v8 conversion copies and reports the shared flag to both sides.
+
+- Add shared approval sources under `bot.global.universe.approved_coins`. Side omission/null inherits; explicit side sources replace the shared selection and empty lists approve nothing. File refresh, scenario/fixed overrides and reloadable exports preserve source binding and explicit pins; released-v8 conversion reports the final shared or directional ownership.
+
+- Round positive fractional warmup caps upward to whole acquisition minutes in live mode,
+  matching backtests: `0.5` stays capped at one minute and `5.5` allows six. Null remains uncapped;
+  positive caps limit rather than extend a shorter candidate-refresh request. Live ranking
+  readers now use authored fractional EMA spans instead of rounding them; uncapped candidate
+  refresh retains its default minimum window.
+  Native hourly alignment and independently required RMS history are unchanged.
+
+- Preserve released-v8 example migration by discarding reported, unused backtest warmup caps
+  without changing the shared live cap.
+  Convert numeric fee strings to the same finite numeric values. Editor validation now accepts
+  the existing `visible_metrics: null` policy for derived metrics.
+
+- Name the live log and monitor event rotation limits `logging.max_bytes_mib`
+  and `monitor.event_rotation_mib`. Both still use 1,048,576 bytes per MiB.
+  The v8 migration tool converts the old field names without rescaling.
+
+- Give EMA horizon fields and inspection context explicit `_minutes` or `_1h_candles` units, spell
+  millisecond controls `_milliseconds`, and use HSL `cooldown_after_red_minutes`.
+  Preserve floating values, native identifiers and candle-interval behavior;
+  explicit released-v8 conversion reports the new paths.
+- Name scale-one configuration shares and price offsets with `_fraction`, including strategy
+  sizing, unstuck allowances, simulated fills and live fee/execution policy. Name the absolute
+  Forager score gap `score_hysteresis_margin`. Values, native optimizer IDs and trading packets
+  are unchanged; explicit released-v8 migration reports the new paths in every authored layer.
+
+- Use explicit control values: `null` leaves long/short modes unforced and warmup uncapped;
+  `live.startup.warmup_concurrency: "auto"` retains automatic scheduling. CLI, coin patches
+  and scenario/fixed overrides share the strict domains; released-v8 migration reports
+  replacement of the old empty-string and zero sentinels. Editor validation accepts the same
+  supported mode shorthand, case and surrounding whitespace as the loader.
+
+- Make public units explicit with exposure-enforcer `threshold_ratio`, warmup
+  `span_multiplier` and `market_order_near_touch_fraction`. Preserve numeric values,
+  native parameter identifiers and search authority; convert released v8 inputs directly.
+
+- Add compact authored configs, resolved local policy snapshots and offline `config-explain`
+  reports with declared field metadata, value sources and optimizer treatment. Preserve sparse
+  search/override authority and rebase relative coin override files when compact exports move.
+  Inline scoped local file sources in resolved exports and omit runtime source-path metadata
+  from migrated configuration files.
+- Name HSL's configured trigger `drawdown_ratio_threshold`, unstuck's EMA offset
+  `ema_distance_fraction`, and HSL's aggregate side scope `position_side`. Preserve
+  existing units, values and native engine identifiers through explicit adapters;
+  released-v8 migration converts fields, bounds, overrides and fixed selectors.
+- Group operational live configuration by account, API, candles, startup, fills, execution,
+  recovery and modes. Canonical consumers, CLI flags, coin patches and diagnostics use the
+  nested paths; the explicit released-v8 converter reports every relocation.
+
+- Declare configuration field types explicitly and publish a generated field reference.
+  Config exports use float spelling for balances and fractional durations independently
+  of template spelling, while preserving values, sparse overrides, and integer counts.
+- Add a generated v9 JSON Schema and VS Code completion for intentional config examples,
+  with closed objects, sparse overrides and canonical nested optimizer bounds. Field metadata
+  now documents shared optimizer bindings, coin permissions, units and validator domains;
+  `passivbot tool config-schema` prints/checks the schema or describes one field, including
+  from installed wheels. Fixed-runtime editor pins require dotted leaf keys, matching runtime.
+- Freeze independent optimizer genes omitted from authored v9 bounds at their configured values.
+  Add `tool optimizer-bounds` for explicit recommended ranges, preserve released-v8 inherited ranges
+  during migration, and reject partial normalized-weight searches that would move fixed weights.
+  Explicit optimizer relationships retain authority over their derived effective values.
+  Validate mirrored weight domains and pins, preserve fixed raw weights with existing native
+  normalization, and keep local override references valid when preset output files move.
+
+- Pin released-v8 migration defaults independently of the current schema, distinguish omitted
+  minimum-cost filtering from explicit inheritance, and preserve that inheritance in migrated exports.
+- Group each side's exposure-enforcer switch, threshold, and policy under
+  `risk.position_exposure_enforcer` and `risk.total_exposure_enforcer`, with matching
+  optimizer-bound paths and explicit released-v8 conversion, preserving inline coin-policy
+  precedence over referenced files. Native trading values are unchanged.
+- Move shared strategy, universe, execution, Forager selection and warmup policy into
+  `bot.portfolio`, `bot.global` and directional `bot.<side>` scopes. Keep side-specific coin-list sources
+  reloadable, add `forager.always_include`, and preserve nullable simulation minimum-cost
+  inheritance. Released-v8 conversion preserves forced selections through scenario and fixed
+  mode replacements. Update canonical CLI paths, cleanup/preflight tools and public examples.
+- Treat missing authored v9 coin-list paths as unavailable. Restrict historical
+  `approved_coins_topmcap` filename substitution to the released-v8 converter and report its choice.
+
+- Organize account-wide bot policy under `bot.portfolio`, with shared directional defaults under
+  `bot.global` alongside `bot.long` and `bot.short`,
+  and mirror bot parameter paths exactly in optimizer bounds, including nested forager
+  score weights. Released v8 migration emits this layout; obsolete development-v9
+  paths are rejected.
+
+- Rebuild Pareto selection fronts on the active objectives after limits, normalize on that
+  front, and report loaded, post-limit, and active-front counts separately. Exclude zero-weight
+  metrics from weighted selection and preserve closest-target reference selection on the full pool.
+
+- Reuse validated GPU optimizer execution identities when every registered
+  scenario/exchange variant replays exactly one selected coin and a bounded
+  planner-local guard proves that only finite request-owned numeric values
+  changed. Preserve full cleaning for other views, changed policies and external callers.
+
+- Generate optimizer benchmark default bounds for the selected HSL scope, so frozen
+  portfolio-HSL populations can reconstruct valid search bounds without inactive side parameters.
+
+- Preserve valid minimum-sized EMA Anchor close remainders in native GPU replay
+  by subtracting uniquely recoverable venue-step counts before checking dust.
+
+- Align prepared optimizer benchmarks with the current CPU backend interface and
+  prepare the recording evaluation contract once, matching production search setup.
+  Permit local Unix-domain multiprocessing IPC while retaining network rejection in
+  the benchmark and its fresh CPU search workers.
+
+- Load saved optimizer and backtest result files as backtest inputs by separating known result
+  metadata from authored settings before validation. Commands printed by Pareto can
+  load the selected candidate while unknown configuration fields remain errors.
+
+- Remove the deprecated Python exchange-name wrappers. Use `to_ccxt_exchange_id`
+  and `to_standard_exchange_name` for exchange-name conversion.
+
+- Add opt-in `migrate-config-v9 --best-effort` to infer supported `_ew` replacements,
+  EMA spans and changed migration policies, warning and reporting every guess while
+  preserving explicit choices and strict normal loading. Preserve metric options
+  when reporting a missing migration memory span.
+
+- Preserve canonical per-coin unstuck exposure triggers in native GPU replay, including
+  zero-valued overrides, while unpinned coins inherit the candidate policy.
+
+- Assess retained HSL exposure at a sparse account-only flattening boundary before
+  applying the flat account fact, so an older RED signal cannot create a cooldown
+  after carried-minute recovery. Preserve causal marks, budgets and existing deadlines.
+
+- Reduce requested GPU HSL EMA tails one scope at a time, retaining exact observed
+  samples while allowing larger replay batches within the existing scratch budget.
+
+- Speed up GPU market data preparation by reusing each coin's exact price-step conversion
+  across candles and avoiding decimal formatting for representable tick counts.
+
+- Prepare GPU market execution tick counts in Rust from original-precision candle prices
+  and slippage, preventing f32 packing from selecting an adjacent venue tick for ordinary,
+  HSL panic and delisting market fills. Reject unrepresentable active prices, invalidate
+  older prepared layouts, and keep replay stop limits fresh when a batch shape is reused.
+
+- Convert released v8 shared bot fields inside scenario and fixed overrides to canonical
+  grouped paths, preserving authored values and strategy selectors while rejecting
+  unknown fields and conflicting aliases.
+
+- Convert released v8 GPU optimizer controls with explicit retirement reports while preserving
+  current GPU settings and population precedence. Reject unknown fields and retired optimizer
+  selectors instead of discarding their authority.
+
+- Authorize routine, evidence-backed replies in existing PR review threads for assigned
+  implementation and review work without per-reply approval, preserving explicit user restrictions,
+  privacy boundaries and disputed-thread resolution requirements.
+
+- Distinguish runtime crashes from startup failures, report recovery only after ordinary execution resumes, and show the last bounded failure context when the restart budget is exhausted. Retry limits and terminal-stop behavior are unchanged.
+
+- Build one contiguous timestamp index per synchronous unknown-gap coverage check instead of repeatedly copying the retained candle history for each gap. Preserve full missing-span widths, synthetic-candle exclusion and exact candle/EMA results; never reuse the index across mutable reads.
+
+- Index owned historical candle-gap metadata by range and mutation revision, avoiding full-history normalization and candle copies on unrelated recent reads and warm EMA projection hits. Preserve overlapping coverage, retry clocks, legacy timestamp defaults and external-writer invalidation.
+
+- Reuse unchanged parsed candle shards with bounded memory and file-identity invalidation, and avoid sorting the full retained history when overlapping source rows are identical. Partial reads that lose either a legacy shard or its primary overlay remain retryable. Native Windows keeps ordinary disk reads because its file creation clock cannot safely invalidate in-place corrections. Corrections, strict audits, mutable consumer arrays and restart reconstruction retain their existing behavior.
+- Avoid a second HSL history reconstruction when a complete native minute grid lacks only the non-minute current endpoint. Preserve current-fact validation, decisions, lifecycle events and estimator diagnostics in live and simulator evaluation.
+
+- Version saved backtest, suite, and optimizer records with authored configuration kept
+  separately from metrics and provenance. Existing saved v9 candidates remain readable.
+
+- Reuse prepared GPU optimizer candidate configs when recording results, avoiding
+  repeated materialization while preserving exact candidate and checkpoint semantics.
+
+- Avoid a redundant full configuration copy when cleaning optimizer candidates and
+  exported configs, while preserving validation and independent output values.
+
+- Initialize every member of a fresh GPU optimizer population randomly, matching the CPU backends, instead of implicitly inserting the input bot as the first candidate. Explicit `--start` configs and checkpoint resume remain supported.
+
+- Preserve valid minimum-sized close remainders through EMA Anchor sizing and final
+  order trimming. Validate venue-step counts for each order before repairing
+  subtraction or close-wave sum noise; genuinely undersized remainders still close
+  in full.
+
+- HSL tracks equity drawdown per policy and separately smooths its drawdown ratio.
+  Unstuck and the portfolio loss gate consume each net-realized fill once through shared
+  account-wide memory, including when only one policy is enabled. The GPU parity and
+  cohort fixtures expose its span as `--realized-loss-memory-ema-span-minutes`.
+
+- Remove trailing-grid-v7 and its migration command, Defx/Paradex adapters, DEAP search,
+  legacy `_w` formulas and dependent aliases, obsolete GPU proxy/directional/layout interfaces,
+  volume-drop filtering and the optional entry exposure cap. Keep volume ranking, unconditional
+  entry exposure limits, ordinary/explicit `_ew` metrics and pymoo NSGA-II/NSGA-III on CPU/GPU.
+  Reject incompatible checkpoints; pymoo resume preserves generation and RNG progression.
+
+- Bootstrap ordinary price, volume and range EMAs with normalized weights over up to two spans
+  of available completed samples, then advance the scalar recurrence. Reuse valid live state
+  and consume appended samples once; invalidate corrections/span/source changes, keeping quote
+  previews separate. Preserve hourly observation cadence and reject required hourly inputs
+  without a measured basis. Preserve risk zero initialization and exposure RMS definitions.
+
+- Import legacy historical candles only through explicit `import-historical-data` dry-run/execute
+  commands with exclusive end bounds and established exchange-directory aliases. Validate source
+  order, cross-shard overlaps and destination chunks before writing; reject ambiguous historical
+  GateIO volume. Preserve source files and valid current-store rows, keep dry runs read-only,
+  and retain startup integrity checks.
+
+- Qualify a fixed finite HSL cooldown from the latest pre-final-fill RED or final
+  accounting RED. Later flat queries and balance changes cannot renew or cancel
+  its deadline. Remove permanent restart selectors; external operation policy
+  owns permanent shutdown.
+
+- Bound live HSL factual support while preserving compact forward drawdown, lifecycle and known
+  cooldown state across ordinary pruning. Refold supported corrections from the retained boundary;
+  expose approximate reconstruction when restart, policy changes or older corrections need a
+  discarded prefix. Approximation can shift timing in either direction. Current quotes preview
+  cloned state; current account/position/mark readiness remains mandatory. Bound dormant owners
+  and duplicate bootstrap storage as well as active ledgers, without a persistent panic latch.
+
+- Bind offline fake HSL input receipts to their scenario times so asynchronous
+  acquisition does not change repeated risk decisions. Refuse to advance a replay
+  bar while its input reads remain unsettled; keep UTC freshness checks separate.
+
+- Add explicit v8-to-v9 configuration migration with chosen memory spans,
+  acknowledgement of removed `never` policies and active-gate memory changes, explicit metric/search
+  formula choices, dry-run diffs and atomic in-place
+  replacement with backups. Materialize legacy coin flags and file references,
+  preserving scenario and file-then-inline precedence across legacy strategy EMA
+  and entry-cooldown paths, including effective-scenario policy audits. Resolve
+  disabled HSL policy inheritance in legacy suite scenarios and referenced files
+  before removing null restart selectors.
+  Require schema `v9.0.0` and fresh optimizer fitness/checkpoints;
+  old numeric configurations may seed newly evaluated runs after migration.
+  Remove hidden legacy strategy EMA/cooldown CLI flags and optimizer selectors;
+  retain canonical path matching and explicit conversion of released v8 fields.
+  Preserve numeric slow-span suggestions in imported seeds and fine-tuning anchors.
+  Validate file-backed scenario coin policies without false reference cycles, preserving
+  fixed cooldown settings, and keep optimizer finalization canonical through file resolution.
+  See the [migration guide](docs/v8_to_v9_migration.md).
+
+- Use the forward risk model in CPU and shared-account native Metal/CUDA replay.
+  Reject overflowing unstuck allowance intermediates instead of admitting an
+  infinite allowance, including on the final replay bar.
+  Retire directional single-coin GPU replay in favor of the native service.
+  Retire v8-only standalone HSL benchmark scripts; retain pinned historical sources
+  and use the current benchmark/parity tools for new measurements.
+
+- Preserve the dataset timestamp origin when restoring native GPU equity clocks, keeping fill-gap and time-dependent metrics on the same clock.
+
+- Allow frozen optimizer benchmarks to select existing RNG seeds for targeted reruns without resampling candidates.
+
+- Use the same elapsed-time origin for optimizer benchmark tuning windows and
+  cohort completions, reporting parameter preparation and service setup separately.
+
+- Bound whole-history multicoin Metal dispatch groups by the candidate batch and
+  pipeline execution width, preventing zeroed replay results on large coin-state layouts.
+
+- Exclude newly reconstructed historical HSL breaches from observed stop/restart
+  counts when the current permission is GREEN; retain same-time lifecycle events.
+
+- Observe native multicoin GPU HSL time-in-red at flat execution boundaries, avoiding
+  an extra RED minute when final accounting restores GREEN before the next bar close.
+
+- Preserve native GPU equity observation clocks as candle indices until float64
+  host decoding, avoiding long-history duration and annualized-metric drift.
+
+- Reduce GPU trailing-martingale entry quantities at strict exposure-cap boundaries
+  without losing an extra venue step to binary rounding. Above float32's exact unit-count
+  range, retain a representably smaller quantity so the reduction cannot round away.
+  Recheck the final strict-cap cost after clipping; a bounded search handles
+  cases where one quantity decrement still rounds onto the exposure cap.
+
+- Preserve venue-aligned trailing-martingale entry/close prices and reentry quantities
+  without snapping genuinely off-grid or below-half values. Use fused relative-price
+  expressions, checked decimal boundary arithmetic, unique unit-count recovery and
+  direct decimal count conversion. Keep threshold/retracement operands separate through
+  compound alignment proofs so their subtraction cannot lose a valid authored tick. GPU replay preserves original factors and static
+  distances through candidate and coin-override packing; price proofs require a known
+  passive initial-fill tick. Unsupported proofs retain physical arithmetic. Partial
+  initial top-ups preserve recoverable quantity steps, including power-of-two boundaries.
+
+- Preserve unfilled native GPU TM entries through forager hysteresis, reduce
+  Metal pipeline preparation cost, reuse immutable TM rung settings, and expose
+  opt-in replay phase and production-search host profiling in the repeatable
+  optimizer benchmark suite. Preserve continuous search bounds without null-step
+  warnings. Reuse config templates and immutable Rust metadata projections while
+  retaining owned return values and metadata reload behavior.
+
+- Standardize `clean-config` numeric output by field type, including sparse coin overrides and optimizer bounds, so equivalent values such as `0` and `0.0` produce the same cleaned text. Preserve fractional values and lossless `--mode format` output.
+
+- Add an offline optimizer benchmark suite with frozen random candidate populations,
+  feature and pairwise case coverage, bounded CPU/GPU measurements, production-search
+  timing, and correctness-aware comparisons between pinned checkouts.
+
+- Add opt-in optimizer config prefilters for entry/close span, trailing confirmation,
+  effective cooldown and normalized initial-to-last-reentry grid span. Rejected
+  candidates skip CPU/native GPU replay and return graded constraints to evolution.
+  Every check is disabled unless explicitly enabled.
+
+- Skip backtest orchestrator clock reads when optional profiling is disabled, while preserving profiling stages and replay output.
+
+- Simplify backtest unstuck debug traversal by avoiding temporary position-index vectors on each order refresh.
+
+- Size automatic native CUDA replay history and shared metric workspace from available VRAM after market tensors are loaded. Release completed scratch before changing allocation shape. Preserve device headroom, dispatch limits, fixed-width execution and Metal budgets.
+- Native fused trailing-martingale replay now excludes sides with zero exposure or zero position slots from entry generation and one-way arbitration, preventing inactive sides from delaying the active side.
+- GPU optimizer logs now show completed and screened candidates per second, plus recent and average estimated full-history backtests per second for each scenario replay. Batch ETA follows recent replay speed so an early fast prefix does not conceal a later slowdown.
+
+- Fix native GPU optimizer sizing overrides and EW scenario-subset screening.
+  Preserve analysis metadata when promoted candidates reuse screened simulations.
+  Reject unsupported EMA Anchor position-exposure enforcers and search spaces
+  that can disable both sides before GPU execution or evolution.
+
+- GPU Trailing Martingale replay skips repeated coin-override lookups when the prepared dataset contains only inherited values, without changing candidate parameters or HSL behavior.
+
+- Accelerate trailing-martingale GPU portfolio replay by skipping order construction for unselected flat coins after clearing pending orders and updating cooldowns. Preserve held-position handling, coin selection and HSL behavior.
+
+- Accelerate native temporal CUDA portfolio replay with bounded shared-memory side state. Keep independent candidate and directional ownership, and retain private storage for oversized states and other replay paths.
+
+- Compute native CUDA and Metal backtest completion from exact candle endpoints. Fully replayed candidates report exactly 1.0, while early liquidation and explicitly truncated replay remain incomplete.
+
+- Add optional Organillo daily eligibility CSVs for CPU backtests and optimization and native GPU optimization. Historical eligibility applies graceful stop, follows existing dynamic-WEL accounting, requires coverage for consumed candles without extending it to unused lookahead, includes initially ineligible days in equity and HSL observation periods, and leaves ordinary simulation paths unchanged when disabled.
+
+- Support experimental native GPU optimization on Apple Silicon through Metal/MPS,
+  including both strategies, suites, HSL, weighted and exponential equity metrics,
+  bounded dataset residency, interruption and device-specific checkpoint identity.
+
+- Add candle-level long/short portfolio and budget-weighted position utilization RMS
+  objectives, plus absolute long/short/gross exposure RMS diagnostics and optimizer
+  limits, on Rust CPU and native NVIDIA/CUDA backtests. Nominal budgets exclude
+  excess allowance; default objectives remain unchanged.
+
+- Spread CUDA temporal candidates across independent blocks and share weighted
+  equity reduction workspace across the replay batch, preserving metric formulas.
+
+- Add opt-in exponential recency weighting for ADG, Sharpe, Sortino and Omega on
+  strategy, USD and BTC equity, configured by `backtest.ew_half_life_days`.
+  Existing `_w` metrics and default scoring remain unchanged. CPU/CUDA optimization
+  skips legacy nested analysis when objectives and active limits do not request it;
+  CUDA also omits its full-history buffers and reduction workspace. EW results
+  include availability/sample metadata and half-life/version fitness compatibility.
+  Enabling EW requires a candle interval dividing a UTC day; invalid intervals
+  are rejected before replay.
+- Stop candle pagination when an exchange repeats or regresses its response tail, avoiding repeated sparse-page requests while holding the fetch lock. Keep already fetched rows and leave unresolved tails unavailable.
+
+- Preserve venue-aligned trailing-martingale entry/close prices and reentry quantities
+  without snapping genuinely off-grid or below-half values. Use fused relative-price
+  expressions, checked decimal boundary arithmetic, unique unit-count recovery and
+  direct decimal count conversion. Keep threshold/retracement operands separate through
+  compound alignment proofs so their subtraction cannot lose a valid authored tick. GPU replay preserves original factors and static
+  distances through candidate and coin-override packing; price proofs require a known
+  passive initial-fill tick. Unsupported proofs retain physical arithmetic. Partial
+  initial top-ups preserve recoverable quantity steps, including power-of-two boundaries.
+
+- Bound whole-history multicoin Metal dispatch groups by the candidate batch and
+  pipeline execution width, preventing zeroed replay results on large coin-state layouts.
+
+- Exclude newly reconstructed historical HSL breaches from observed stop/restart
+  counts when the current permission is GREEN; retain same-time lifecycle events.
+
+- Replay multicoin GPU trailing-martingale passive entry and close ladders when
+  market orders are disabled. Market permission governs execution promotion;
+  reachable passive recursive fills remain part of the strategy. Preserve an
+  unfilled gated entry until Forager applies incumbent score hysteresis.
+
+- Reduce GPU trailing-martingale entry quantities at strict exposure-cap boundaries
+  without losing an extra venue step to binary rounding. Above float32's exact unit-count
+  range, retain a representably smaller quantity so the reduction cannot round away.
+  Recheck the final strict-cap cost after clipping; a bounded search handles
+  cases where one quantity decrement still rounds onto the exposure cap.
+
+- Keep runtime config fingerprints stable across restarts with identical config content by excluding the timestamped loader transformation audit trail. Existing runtime manifests retain their original hashes.
+
+- Add opt-in Binance Portfolio Margin support for debt-free USDT collateral and USDT-settled UM perpetuals. Preserve wallet balance separately from unrealized PnL, validate unsupported collateral and COIN-M exposure, route native positions and income through PAPI, and retain Binance broker attribution with REST order polling. See [the PM guide](docs/exchanges/binance_portfolio_margin.md).
+
+- Fix historical candle-resolution seams when retained 1m history begins inside a higher-timeframe bucket. A straddling coarse bucket may now reconstruct the missing pre-boundary minutes when the overlapping exact 1m interval is complete, preserving extrema known to belong to the missing prefix and leaving exact rows unchanged. Genuine internal 1m gaps remain unavailable.
+
+- Reject individual GPU suite candidates with invalid aggregated metrics, matching the CPU optimizer, instead of terminating the entire optimization batch.
+
+- Fix live-only editable installs failing during config loading: cooldown and EMA
+  migrations no longer import backtest/optimizer runtimes. Declare the optimizer
+  fingerprinting dependency in full installs.
+
+- Replace GPU optimizer screening plus CPU validation with an authoritative asynchronous
+  CUDA/Metal backtest service and CPU-owned search, scenario screening, scoring and persistence.
+  Preserve CPU optimization and standalone backtests/plots. Remove obsolete validation,
+  drift and screened-seed controls; earlier GPU checkpoints require a fresh run.
+  GPU configs migrate explicit legacy `optimize.gpu.population_size` to the general
+  population setting when it is unset; concrete new settings win with a warning,
+  and invalid legacy values are rejected.
+  Retire successive-halving controls: disabled legacy settings migrate with a warning,
+  while enabled settings fail with explicit scenario-screening migration instructions.
+
+- Native GPU Trailing Martingale initial-entry interval metrics use exact
+  integer bar-gap counts and device percentile reduction instead of logarithmic
+  bin edges. Requested histories and reduction scratch are budgeted; only compact
+  metrics leave the replay. Histories exceeding the existing float32 bar-index
+  precision bound are rejected.
+
+- Requested native GPU HSL EMA drawdown tails use eligible per-bar device
+  observations instead of logarithmic cutoff-bin averages. Histories stay on
+  the device, scratch admission includes their reduction, and unrequested or
+  disabled HSL work does not allocate them. Native EMA maxima and tails share
+  the bar-reporting clock, including cooldown observations; controller refreshes
+  at fill boundaries do not add report samples, while mark-driven liquidation
+  retains its final bar signal. Portfolio HSL reports its EMA
+  maximum and tail only at portfolio scope, with zero long/short values.
+
+- EMA Anchor partial closes preserve valid minimum-size remainders when floating
+  subtraction differs only by representation noise, including at representable
+  power-of-two quantity boundaries. Genuinely undersized remainders still close in full.
+
+- Native CUDA EMA Anchor backtests retain complete replay state across temporal
+  dispatches, allowing interruption between history chunks. Native CUDA EMA/TM
+  adjust chunk lengths from completed dispatch durations within their work ceilings.
+  Shared admission includes the compiled state size alongside replay histories.
+
+- One-side CUDA multicoin backtests compile their prepared long or short direction
+  into the kernel, allowing the compiler to omit the unused directional path.
+
+- Multicoin GPU backtests compile away unstuck selection and exclusive close state
+  when every effective candidate, coin override and active side disables it;
+  shared realized-loss and HSL consumers remain independently enabled.
+
+- Compare automatic GPU batch widths using actual candidate counts and observed batch
+  frequencies, smoothing durations within each count to avoid misranking mixed partial
+  batches. Keep cold-shape exclusion, bounds, cooldowns and rollback.
+
+- Start automatic Metal GPU optimizer batches at 256 candidates within prepared work,
+  scratch and service admission limits, retaining CUDA's initial width of 64 and
+  existing explicit-width and tuning-off behavior.
+
+- Assess native GPU optimizer batch-width trials after six successful warm observations and
+  three seconds of completed work, retaining cold-shape exclusion, prepared work and scratch
+  limits, demand and memory checks, cooldowns and rollback.
+
+- Native GPU batch tuning retains compatible queued demand through each scenario
+  evidence window, so a cohort tail does not hide opportunities to test a larger width.
+
+- Align the offline GPU cohort benchmark's direct reference with the native
+  service and identify the replay policy in reports, so HSL comparisons use the
+  same simulation contract.
+
+- Add an offline native CUDA service benchmark for shared-data scenarios, result latency, resource use and completed default tuning windows.
+
+- Reduce native recovery histories to compact metrics before sub-batch results
+  are combined. Earlier native fitness checkpoints require a fresh run; saved
+  configurations remain usable as seeds after any required migration.
+
+- Trailing-martingale partial initial entries preserve aligned quantity differences instead of losing one step to floating-point subtraction; genuine fractional differences still round down.
+
+- GPU multicoin replay retains small fee/profit contributions with compensated f32 cash-balance accumulation, including across temporal dispatches.
+
+- GPU multicoin trailing-martingale recursive ladders update the initial sizing
+  price with the simulated order-book touch, avoiding oversized short reentries.
+
+- Native GPU batch tuning learns from warm partial request cohorts and can probe
+  smaller widths when queued demand or memory headroom prevents growth.
+
+- GPU EMA/TM portfolio replays compile out unstuck EMA state and updates when
+  no effective candidate or coin-side override uses EMA gating.
+
+- Long CUDA trailing-martingale multicoin replays retain both sides and shared
+  account state across bounded history chunks, allowing interruption between
+  dispatches without returning partial backtest metrics.
+
+- Offline GPU parity and cohort tools accept explicit synthetic HSL policies and
+  repeatable price shocks for reproducible risk and selection comparisons.
+
+- GPU long/short strategy-equity worst-1% drawdown metrics retain the actual worst
+  daily values instead of averaging a histogram cutoff. Optional tail state is
+  sized automatically from the prepared date range.
+
+- Native GPU strategy recovery distributions use factual realized and unrealized
+  trading PnL, retaining terminal losses below the account liquidation floor.
+  Recovery-only requests use the same strategy curve as weighted raw metrics.
+
+- Prepare native GPU requests and offline parity fixtures without importing GPU
+  runtime or legacy benchmark modules. Synthetic candle generation is shared by
+  the comparison tools without changing fixture values.
+
+- Native CUDA optimization can fill the first backtest dispatch with queued compatible
+  requests after worker-owned data preparation discovers its safe capacity, avoiding
+  a forced single-candidate simulation for every new dataset.
+
+- GPU shared-account backtests now reduce portfolio HSL EMA tails from simultaneous
+  bar signals, preserving stresses on different sides instead of taking the maximum
+  of separately reduced side tails.
+
+- Shared GPU raw strategy ADG, MDG, growth-quality and risk-adjusted growth
+  metrics use raw daily equity closes and minima, retaining terminal losses beyond
+  account liquidation clamping. Capture only requested daily summaries and preserve
+  ordinary account metrics and exposure normalization.
+
+- Reduce shared CUDA weighted equity ADG, MDG, Sharpe, Sortino, Omega, Calmar and
+  Sterling metrics from factual raw strategy and account histories, including
+  partial-day suffixes and liquidation. Keep histories on the GPU, return compact
+  results, and include requested capture/reduction memory in batch admission.
+
+- Shared GPU replay reports portfolio raw strategy drawdown, daily worst tail and
+  underwater mean independently of account liquidation clamping, preserving ordinary
+  USD account metrics and requested-feature ablation.
+
+- Sample shared GPU side strategy-equity metrics independently of HSL protection,
+  retaining each side's net PnL in portfolio mode and the recovery horizon of an
+  inactive side. Use the exact maximum when the worst drawdown tail contains
+  one daily observation.
+
+- Match CPU EMA Anchor entry sizing in shared GPU backtests: use per-coin allocation
+  to size clips while retaining portfolio exposure admission and HSL blocking.
+
+- Count GPU HSL lifecycle metrics from observed RED and restart transitions, including
+  GREEN recovery, retriggers and unfinished panic durations. Preserve portfolio
+  attribution and factual fill, mark and forced-delisting reporting endpoints.
+
+- Correct GPU optimizer HSL halt-to-restart loss metrics to use panic-close loss,
+  matching CPU reporting instead of returning a dormant scalar.
+
+- Calculate shared GPU HSL time-in-red from elapsed observations, including
+  dispatch resumption and liquidation/fill boundaries, instead of bar-sample counts.
+
+- Refresh shared GPU EMA flat-coin rankings every bar and derive hysteresis priority
+  from outstanding entry orders, removing deferred-selection caches.
+
+- Refresh scoped HSL before constructing the next orders in shared GPU backtests,
+  correcting delayed panic closes. Keep equity and HSL reporting after forced
+  delisting, preserve factual terminal times, and retain disabled-feature ablation.
+
+- Let offline GPU cohort comparisons use an explicit objective vector, with requested
+  metric collection, min/max directions, Pareto membership and per-objective CPU regret.
+  Preserve the default ADG/drawdown comparison and separate diagnostic limit checks.
+
+- Refine GPU fill-gap histograms from 128 to 512 bins so neighbouring short gaps
+  remain distinguishable in percentile objectives. Keep fixed per-candidate storage,
+  restored same-candle zeros and streamed time-weighted gaps; preserve the separate
+  initial-entry interval format.
+
+- Extend offline GPU cohort measurements with requested metrics, explicit comparison
+  policies and repeatable canonical diagnostic limits. Measure opt-in reductions;
+  keep undefined tolerances unassessed and request limit metrics from both simulators.
+  Report bounded float64 rounding separately in native/direct GPU checks and
+  diagnose larger discrepancies without changing CPU/GPU comparison policies.
+
+- Include zero-length gaps between fills in the same candle in GPU fill-gap
+  percentiles. Recover their multiplicity from compact counts without exporting
+  fill histories; preserve time-weighted gap calculations and logarithmic bins.
+
+- Match CPU traded-volume definitions in shared-account GPU backtests, including
+  native single-coin runs: normalize actual fill quantities without an additional
+  contract-multiplier factor, and include partial UTC days in weighted suffixes.
+  Reduce opt-in volume histories on the GPU and return only compact metrics.
+
+- Measure requested GPU strategy-equity recovery distributions at every simulation
+  step instead of hourly, preserving short recoveries and terminal timestamps.
+  Account for their history and reduction scratch in service dispatch limits and
+  keep mutable reduction buffers local to each dispatch.
+
+- Use the configured realized-loss allowance for shared-account Trailing Martingale
+  GPU backtests, including native single-coin runs. Reserve generated close losses
+  across coins and sides, honor finite fill-PnL history, and consume admitted orders
+  without repeating their loss checks at fill time.
+
+- Honor finite fill-PnL lookback in shared-account EMA Anchor GPU realized-loss
+  admission, including native single-coin and long/short runs. Reuse the existing
+  bounded history buffer and prepare it even when auto-unstuck is disabled.
+
+- Adapt native CUDA request accumulation to CPU submission bursts and successful
+  warm replay cost, with bounded idle and total waiting. Honor explicit service
+  delays and tuning-off mode; keep search and simulation semantics unchanged.
+
+- Reduce optimizer CPU preparation overhead by reusing strategy path metadata
+  within each bounds/execution projection and constructing fallback templates only
+  when needed. Preserve current-config path resolution and validation.
+
+- Add an offline `gpu-cohort-benchmark` tool for serial CPU, direct GPU and native
+  CUDA service measurements, with completion latency, strict metric comparisons,
+  Pareto/feasibility diagnostics and observed batch/tuning evidence.
+
+- Allow native GPU optimization to vary coupled unstuck EMA spans with fixed coin
+  patches. Preserve strategy coin pins and prepare optimizer-free backtest views
+  on the CPU before registering them with the GPU service. Compare coupled suite
+  resume recipes against saved candidate spans so generated overrides do not
+  prevent resuming an unchanged run.
+
+- Include terminal cooldown in GPU hard-stop time-in-red reporting, while keeping
+  the panic signal and simulation behavior separate from reporting state.
+
+- Prepare finite side-enable and fine-tune anchor variants for native GPU optimization
+  over shared market data. Restore checkpoint-owned anchors on resume without the
+  original seed files; retain explicit errors for unprepared continuous coin patches.
+
+- Add `gpu-parity --gpu-engine native` to compare CPU backtests with the actual
+  native CUDA service, including its shared-account single-coin replay. Label
+  engine/replay identity and keep unavailable native preparation timings and
+  worker diagnostics explicit.
+
+- Support scenario screening in native GPU optimization using the existing
+  screening settings. Fully evaluate seeds and initial parents, then promote a
+  feasibility/Pareto-diverse subset of offspring to full-suite GPU evaluation.
+  Only full-suite results enter evolutionary fitness, result storage and Pareto.
+  Resume partial screening safely; start a fresh run for older experimental
+  native checkpoints, or reuse their saved result configs as seeds.
+
+- Reuse validated native GPU scenario results when a screened candidate advances
+  to its full suite. Keep partial scores separate, require every full-suite slot,
+  and reject results bound to another submitted request before caching them.
+
+- Start native GPU work after the first prepared candidate and interleave bounded
+  CPU preparation with result scoring/storage. Adapt completion grouping to CPU
+  processing cost while keeping suite fan-in and evolutionary cohorts independent.
+
+- Tune native GPU optimizer batch widths from successful production work when the
+  batch setting is automatic. Keep tuning inside the service and honor prepared
+  work/scratch limits so oversized serial replays do not delay returned completions.
+
+- Keep GPU multicoin global strategy defaults separate from coin-specific overrides,
+  preventing the first coin's patch from changing unpatched coins' simulations.
+
+- Expand GPU multicoin Trailing Martingale recursive entry and close ladders for
+  passive execution as well as market execution. Keep market promotion separate from
+  ladder generation, preserving cooldown, exposure-gate and shared-account behavior.
+
+- Use current simulated cash and candle-price exchange minima for GPU multicoin
+  minimum-effective-cost filtering. Remove permanent screening-only flat-slot rejection,
+  while preserving per-coin overrides and held-position management.
+
+- Add `passivbot tool gpu-parity` for offline CPU/GPU backtest comparisons with
+  explicit per-metric tolerances, canonical limit-feasibility checks, reproducible
+  synthetic fixtures and prepared dataset inputs. Reject noncanonical coin-column order
+  and inconsistent prepared exchange/source metadata before comparison. GPU optimizer
+  behavior is unchanged.
+- Name optimizer, backtest, suite and iterative sessions with UTC dates, readable coin
+  labels, deterministic setup fingerprints and unique run IDs. Record generated optimizer
+  seeds for comparison and resume, and freeze selected starting configs before execution.
+  Suite scenarios now write artifacts directly under their scenario directory, keeping
+  exchange subdirectories only for multiple results. Suite summaries expose layout version,
+  relative artifact paths and actual scenario timing. This changes generated output paths;
+  existing results are preserved and optimizer resume retains its original directory.
+
+- Add `passivbot tool clean-config` for full canonical cleanup, lean live/backtest/optimizer
+  exports and formatting-only JSON. Support explicit source/destination paths, opt-in atomic
+  in-place replacement, bounded directory scans, dry-run/check modes and overwrite protection.
+
+- Make excess allowance always bounded by side TWEL, removing its policy selector.
+  Older explicit bounded selectors are removed with a warning; explicit raw policies
+  stop configuration loading with a field path and revalidation instructions, including
+  overrides and scenarios. Add global per-side `hsl.scale_budget_with_excess_allowance`
+  (default `false`) for coin HSL: optionally scale current and terminal balance budgets
+  by each coin's bounded headroom across live, CPU backtests and GPU optimization.
+
+- Add optimizer `-ltwel` and `-stwel` aliases for wallet exposure bounds, accepting fixed
+  values or ranges. GPU setup now uses the bounds-clamped seed, allowing bounds to enable
+  or disable a side relative to the input config and preparing reachable side-enable
+  views before the search.
+
+- Expose HSL candle-source failure types and fetch/cache stages in bounded status diagnostics,
+  with a compact console cause and transitions when failures change or recover.
+
+- Resume incomplete native candle history from missing spans with a small overlap, so bounded
+  reads retain progress across deadlines and restarts instead of repeating a cached prefix.
+
+- Keep offline configuration migration available on live-only installations,
+  with static validation independent of optional optimizer and GPU runtime imports.
+
+- Format generated configs, dashboard config exports and crash-suite configs more compactly,
+  keeping short objects and lists on one line while retaining indentation for larger sections.
+  Preserve serialization policies, including strict JSON validation in
+  configuration migration; internal analysis, metadata and diagnostic reports retain
+  ordinary JSON formatting.
+- Reduce CUDA optimizer suite preparation memory by streaming packed market inputs and coin subsets to run-local files instead of allocating full copies in host RAM.
+
+- Observe terminal completed marks before GPU liquidation, and assess depleted
+  fills at their causal execution boundary. Keep malformed valuation inputs fatal
+  rather than replacing them with neutral risk.
+
+- Name the Forager score weight `rms_directionality` and its one-minute EMA span
+  `rms_directionality_ema_span_minutes`. Optimizer fields, native inputs and
+  diagnostics use the same terminology. The score and trading behavior are unchanged.
+
+- Hydrate missing Forager RMS directionality weight/span and adaptive entry cooldown
+  weight/minimum-duration optimizer bounds as fixed ranges at each side's configured
+  value. Also expose a fixed maximum-duration bound when a finite ceiling is configured;
+  a null ceiling remains unbounded. Parsed and cleaned configs expose these parameters
+  without opening new search ranges; explicit bounds are preserved.
+
+- Bound CUDA multicoin suite memory by keeping only the active market dataset resident on the
+  GPU and spilling inactive immutable packing to temporary files. Release inactive proxies'
+  replay buffers even when they share that dataset. Preserve scenario grouping,
+  screening, and complete candidate scoring. Apply the 45% invariant-memory cap to initial free VRAM and
+  check current availability on every activation, avoiding failures from accumulating datasets
+  or repeatedly shrinking the budget after CUDA workspace allocation. Keep the original error
+  or interrupt when secondary cleanup fails.
+
+- Make HSL balance reporting passive and retryable: show one initial snapshot even when equity
+  inputs are unavailable, retain failed publications for retry, and keep unchanged/raw-only
+  updates off the console without adding fetches or affecting trading decisions.
+
+- Show each Pareto objective's full range at INFO in ascending `[min,max]` order, with `*` on
+  an improved goal-directed best endpoint. Keep new tradeoffs visible when no best improves,
+  and derive both endpoints from the same feasible or explicitly labelled infeasible front.
+
+- Validate public examples through effective optimizer policies. The BTC example
+  uses BTC equity peak-recovery hours for its 28-day recovery limit and the
+  currency-independent realized loss/profit ratio metric.
+
+- Keep HSL protection and reporting scoped to current factual inputs. Enforce
+  aggregate balance-override restrictions before credential lookup; include resting
+  orders so flat, unselected scopes can retire stale panic orders without ordinary
+  planning or unnecessary flat-symbol quotes. Skip protective quotes when HSL is
+  disabled, and restore account-change reporting without blocking protection.
+  Preflight uses the explicit portfolio policy. Smoke/dashboard views and offline
+  previews expose scoped observations, stale captures and omitted evidence.
+  Keep panic-loss reporting separate from trading state, including completed,
+  recovered and unfinished panic segments.
+
+- Report when a held position waits over a minute for a planned close replacement after
+  cancellation, and when the wait clears.
+
+- Live console health now distinguishes active trailing input waits, fill freshness, recent cycle/write activity, and pending HSL preparation. Recovery records show observed blocker phases; candle cache notices identify their warmup scope. HSL reasons remain readable, shared candle receive failures are coalesced with durable per-symbol details, and routine KuCoin history re-fetches stay at DEBUG.
+- Command log archives use unique run suffixes so simultaneous starts and long shared command prefixes cannot select the same file. Live log prefixes include the configured user.
+- Structured cycle timings retain numeric authoritative refresh durations and report finite HSL protective passes separately from overlapping ordinary preparation.
+- Fix slow GPU automatic batch calibration on long histories: preserve the existing bounded
+  dispatch width when memory headroom permits it and gather rolling evidence from completed
+  temporal chunks, applying trials between successful full candidate replays rather than waiting
+  for dozens of full-history batches.
+  Consume at most one tuning/cooldown window per replay to bound repeated unproductive trials.
+
+- Add opt-in adaptive entry cooldown and Forager RMS directionality scoring for
+  sustained one-way price action. Cooldown uses additive exposure-ratio and adverse-directionality
+  weights with a floor/ceiling; RMS shares a floating-point EMA span across both consumers and
+  decays during flat prices. Keep the base duration under `bot.<side>.entry_cooldown`,
+  preserving numeric defaults and disabled-feature behavior in the canonical v9 layout.
+  New weights and optimizer dimensions remain opt-in. Metal/CUDA GPU replay supports both
+  features for EMA Anchor and Trailing Martingale, including per-coin cooldown overrides;
+  start a fresh GPU search because the parameter layout changed.
+  Replay completed-candle windows consistently in live/CPU, wait for all compared scores before
+  ranking, and scope unavailable inputs to their consumers so closes remain independent.
+  Constant clamps, including effective GPU coin overrides, need no modifier inputs. Validate optimizer bounds, coin overrides and candle
+  intervals against reachable consumers while keeping RMS history separate from shared activation.
+  Size history from eligible coin-side consumers and finalized optimizer pins; omit unused global
+  cooldown horizons for explicit resolved or empty universes while retaining held graceful-stop
+  policies. Skip dormant RMS scoring and history when each side's eligible universe fits
+  fixed slots without dynamic WEL, including aggregated GPU candles. Retry GPU EMA Anchor
+  ranking after newly eligible coins finish warming up. Keep omitted adaptive optimizer
+  bounds fixed at their configured values.
+  Defer cooldown inputs
+  that become stale during loading. Reuse live RMS replay within a completed minute, invalidating
+  results on candle repairs or gap evidence; cache-only ranking uses the latest complete
+  contiguous window within its original source-age allowance, including before an internal gap.
+  Report enabled RMS directionality ranking totals from Rust diagnostics in the monitor.
+  Document all four scoring weights, configuration, benchmarks, effective cooldown inspection,
+  and unchanged partial-fill semantics.
+
+- Report every accepted Pareto member with all configured objective bests, respecting max/min
+  goals and marking new bests while retaining tradeoffs that improve no extremes. GPU logs now
+  identify generations, phases, candidate batches and bounded history/kernel progress.
+
+- Reduce optimizer console noise with minute-spaced GPU replay summaries,
+  replay percentage, throughput and ETA. Aggregate
+  seed-clamp warnings and retain per-candidate metrics and clamp details at DEBUG. Resumed
+  Pareto updates exclude historical reconstruction and use restored evaluation counts.
+
+- Improve GPU optimizer parity with exact Rust: apply the same forager-weight
+  normalization and bound quantization, refresh Trailing Martingale flat-coin rankings
+  each candle, grant selection hysteresis only to existing entry orders, and size
+  raw-touch entries before executable-price finalization.
+  Start a fresh GPU run after this update; older GPU checkpoints contain incompatible
+  fitness contracts. Existing result configs remain usable as starting configs.
+
+- Use configured BTC price sources for multi-exchange backtests and optimizations in both online and offline modes, retaining Binance priority when configured and Binance as the final fallback otherwise. This can change BTC-denominated results; offline runs no longer require unrelated Binance candles. Prepared caches are rebuilt for the new policy, and candidates lacking the full requested BTC history are skipped.
+
+- Reduce repeated fill-history reconstruction after successful empty refreshes once full replay
+  proves the history unchanged; keep fetches, coverage, checkpoints and enrichment processing intact.
+
+- Reduce repeated strategy resolution during live warmup and market diagnostics, keeping reuse
+  local to each synchronous calculation so subsequent calculations observe current settings.
+
+- Reduce live candle ingestion CPU use for ordered appends and open-candle replacements, and
+  avoid searching historical gaps outside incoming rows while preserving overwrite and retry rules.
+
+- Fix forager WebSocket candle ingestion at UTC day rollover when the new day's shard
+  does not exist yet. Reject unavailable existing shards, preserve finality and verified
+  persistence, and distinguish receive
+  failures from local ingestion failures in fallback warnings.
+
+- Remove redundant per-symbol sleeps during live EMA preparation while preserving remote candle
+  request pacing. Add bounded per-symbol and stage timings to structured EMA completion events.
+
+- Orient 2D Pareto plot axes so the ideal point is always toward the lower-left,
+  reversing maximization axes while preserving metric values and 3D orientation.
+
+- Let `pareto-plot` use the latest populated optimizer front when PATH is omitted, and save
+  default plots under `pareto_plots/` with names derived from the input run or file.
+
+- Highlight the Pareto member closest to the normalized ideal with a star in the plot
+  explorer, while retaining the theoretical ideal as an open diamond. Both update with limits.
+
+- Expand the Pareto plot HTML into an offline explorer with all saved metrics, 2D/3D
+  axis selectors, persistent floor/ceiling sliders, and a highlighted theoretical ideal
+  that updates from the filtered candidates.
+
+- Add `passivbot tool pareto-plot` for offline interactive 2D and rotatable 3D objective
+  scatter plots, with candidate hover details, metric discovery, and PNG export.
+
+- Make `merge-paretos` output reusable v9 optimizer seeds. Each selected side retains its
+  inherited settings and explicit activation, and merge provenance stays outside the config.
+
+- Make live console health easier to interpret: report trailing-input recovery, current close
+  coverage and account age, label summary delay and reconnect totals explicitly, and keep routine
+  timing and order-refresh mechanics in DEBUG. Summarize replaced HSL observations without hiding
+  current outages or RED transitions; retain detailed structured events and concise warnings.
+
+- Reduce repeated HSL console summaries with bounded transition-aware admission,
+  retaining immediate scope/risk/availability changes and full structured events. Console summaries
+  identify estimated inputs explicitly and aggregate equivalent updates at most every five minutes;
+  estimate-free recovery events now use a valid registered status.
+
+- Batch compatible GPU optimization suite scenarios even when scenario screening is disabled,
+  preserving complete scenario scoring and existing dispatch limits.
+
+- Reduce live monitor CPU use by resolving strategy settings once per symbol and side within each snapshot.
+
+- Reduce live candle-gap scan CPU use by reusing indexed metadata within each read cohort while preserving retry and shared-cache freshness behavior.
+
+- Avoid repeated sorting of already ordered live candle arrays while preserving duplicate ordering and detached read results.
+
+- Add Lighter USDC perpetual trading through CCXT, including existing API-key authentication,
+  one-way and reduce-only orders, cross/isolated margin, leverage, live and historical market data, and
+  paginated fill/PnL history with restart reconstruction. See the Lighter setup guide.
+
+- Retain immutable native candle source rows for HSL fact projection, avoiding
+  per-minute temporary allocations while preserving source and coverage diagnostics.
+
+- Add `backtest.limit_order_fill_buffer_pct` (default `0.0`) to require a strict additional price
+  crossing before limit fills. The buffer uses a fraction of the order price, leaves market
+  execution unchanged, and is supported by CPU backtests and CPU/GPU optimization, including
+  suite overrides. GPU fill boundaries are prepared once without changing kernels; caches and
+  checkpoints distinguish fill assumptions.
+
+- Default Bitunix live quote refreshes to the requested symbols so unrelated quiet markets cannot
+  delay protective or ordinary order planning. Explicit bulk overrides remain supported.
+
+- Reconcile incomplete HSL fill history locally, preserving completed episodes when a
+  new position arrives before its entry fill and retaining losses from partial-close histories.
+- Share a coin-side position/fill settling gate across trading actions: start qualifying fill
+  reads at least five seconds after a noticed position change, with a 15-second hard cap per
+  unresolved burst so failed requests or repeated changes cannot indefinitely block this gate.
+
+- Make HSL per-minute backtest diagnostics opt-in with `backtest.hsl_detailed_report=true`. Default backtests retain summaries and RED/flat/restart events with lower runtime and memory use; enable the option for full traces and HSL drawdown plots. Trading results and analysis metrics are unchanged.
+
+- Speed up HSL backtests by converting diagnostic samples directly to Python, without an intermediate JSON tree; preserve complete reports and skip unused sample construction during optimizer evaluations. Compute worst-percentile statistics by selecting and sorting only the required tail, and avoid unused EMA suffix statistics.
+
+- Make offline HSL replay comparisons insensitive to async scheduler pass counts,
+  while retaining raw diagnostics and strict trading/readiness comparisons. Settle pending
+  history reads within the existing bounded fake-cycle loop before advancing scenario time.
+
+- Size Trailing Martingale Metal private arrays to the prepared coin count,
+  preserving full-capacity results and temporal replay.
+
+- Support HSL in shared-account Metal/CUDA optimization for both strategy
+  families, `coin`, `pside` and `portfolio` modes, one or both position sides,
+  static coin-policy overrides and compatible checkpoint resume. Independent Rust
+  parity comparisons remain separate from optimization.
+
+- Report bounded optimizer population and starting-config progress every five minutes while CPU
+  evaluations are still pending, including completed, pending, elapsed, rate and estimated time.
+
+- HSL services completed ordinary plans before the next account refresh can invalidate
+  them. Slow preparation tolerates raw-balance drift while preserving its strategy inputs;
+  final Rust calculation and connector admission still require the same raw balance, so
+  realized-loss, exposure and HSL risk checks remain authoritative. Empty plans retain their
+  account/fill receipt, and shutdown prevents further protective or ordinary submissions.
+  Ordinary preparation also retains immutable HSL candle-source and fill acquisitions;
+  replacement receipts invalidate completed plans, including empty plans. The offline fake
+  runner settles required account confirmations before advancing its bounded market clock.
+
+- HSL now uses one best-effort fill reconciliation path for drawdown and cooldown.
+  Known fill quantities are preserved with minimum feasible opening inventory and explicit
+  current-position adjustments. Missing or ambiguous history and read ordering produce
+  diagnostics instead of a second veto on estimated flats. Fresh flat positions complete
+  missing closes at an estimated last-fill time; delayed history rebuilds the result.
+
+- Keep shared quote requests alive when one reader times out, so HSL quote deadlines
+  cannot cancel ordinary planning and repeatedly restart the bot. Shutdown still cancels shared
+  requests and awaits their cleanup before closing clients through every close path. Late non-transient
+  failures, including malformed result shapes, reach
+  the next reader even after all original readers time out; freshness requirements remain unchanged.
+  Outer shutdown deadlines include quote cleanup time before the client-close allowance.
+  Replacing maintainers leaves shared quote requests alive; client and event cleanup is still
+  attempted when an earlier client close fails. Cleanup preserves the first failure and completes
+  its bounded quote wait even when the close caller is cancelled. Teardown prevents new quote
+  requests, and connector failures during cleanup remain visible and propagate from direct close.
+  Completed failures are delivered before cache reads or replacement requests even if their callback
+  has not run. Concurrent abandoned failures are retained separately and delivered together, so
+  one failed request cannot hide another. Active waiters retain ownership of their own errors;
+  unrelated reads receive only abandoned outcomes. Restart and graceful shutdown also report retained failures; independent client
+  cleanup stays bounded when a client suppresses cancellation. Abandoned readers do not leak
+  connector exception text through Python 3.14 shield diagnostics.
+
+- Report HSL account and health equity from current balances, positions and cached
+  quotes instead of retaining the startup placeholder. Missing or stale inputs show unavailable
+  equity; reporting does not fetch data or affect trading.
+
+- Let fresh exchange-flat positions complete HSL protection when closing fills are
+  missing or ambiguous. If the final boundary cannot be reconstructed, use the latest retained
+  fill in that scope as a disclosed cooldown timestamp estimate; repeated reads and restarts
+  do not renew it. Delayed history can correct the anchor.
+
+- Reduce HSL write-admission cost by reevaluating the order's authorizing scope: one
+  coin-side, one whole position side or the whole portfolio. Complete current-account
+  confirmation and freshness checks remain required.
+
+- Reduce HSL live snapshot overhead by retaining immutable projected minute prices in
+  Rust across capture and evaluation, preserving factual freshness requirements.
+
+- Reduce HSL historical price-projection overhead while preserving source selection,
+  conflict handling, gap filling and diagnostics.
+
+- Preserve explicit HSL portfolio policies and optimizer bounds when cleaning or
+  exporting configs and recording fitness contracts. Reject retired policy fields
+  and require an explicit portfolio policy. Preserve prepared coin membership in
+  single-run CPU optimizer results so unchanged runs can resume.
+
+- Reject HSL optimizer objectives and limits that refer to nonexistent portfolio-mode side
+  controllers or disabled policies, including portfolio metrics when every controller is disabled.
+  Coin mode resolves overrides for actual dataset
+  members, including combined-dataset market identities; scenario selection remains respected.
+  General side-performance metrics remain available.
+
+- Add HSL lifecycle diagnostics and separate simulator reports, including
+  instantaneous zero-cooldown stops, replay deduplication and one portfolio counter
+  in portfolio mode. Reports do not supply trading state.
+
+- Preserve Bitget UTA linear fill quantities when reported quote values are rounded.
+  Repair previously inferred contract multipliers on cache reload so fully closed positions
+  leave no phantom dust that can block trailing fill confirmation after a new entry.
+
+- Identify GPU temporal replays with suite scenario labels, suite-pass position, history
+  fraction, and a replay ID. Explicit start and completion messages distinguish new
+  scenario or candidate-batch passes from a stalled or restarting evaluation.
+
+- Increase NVIDIA Trailing Martingale multi-coin temporal replay batches to at most
+  1,024 candidates, with shorter history chunks preserving per-dispatch work limits.
+  Apple GPU batches and strategy calculations retain their existing behavior.
+
+- Reduce GPU optimizer memory use by sharing full coin selections across suite
+  scenarios and losslessly packing CUDA minimum-quantity relations into signed bytes.
+  Apple GPU input packing and GPU memory safety limits are unchanged.
+
+- Add `backtest.offline` / `--offline y` for backtests and optimization: reuse cached
+  metadata regardless of age, prohibit remote data fetching, verify local coverage,
+  and retain data snapshot fingerprints. Live behavior is unchanged.
+- Repair KuCoin sparse candle gaps across adjacent retry records, and retry failed
+  boundary verification after five minutes so trailing inputs can recover. Avoid
+  refetching already cached history when adjacent records jointly defer a gap. Bound
+  coverage scanning and skip proof requests whose boundaries exceed one page.
+
+- Preserve missing Bitunix fill fees as unavailable so the configured fee fallback
+  applies; explicit zero fees and rebates retain their reported values.
+
+- Apply the shared 30-second request timeout to KuCoin clients and honor explicit
+  timeout overrides and native CCXT credential names while preserving broker signing.
+
+- Improve NVIDIA Trailing Martingale multi-coin screening throughput with smaller CUDA
+  thread blocks for unchunked replays. Apple GPU dispatch and strategy arithmetic are unchanged.
+
+- Quantize single trailing-martingale close prices before backtest fill peeks, matching
+  expanded close bundles and preventing off-tick simulated fills.
+
+- Reduce CPU usage during long NVIDIA GPU optimizer screening waits,
+  preserving GPU calculations and Apple GPU synchronization behavior.
+
+- Reduce NVIDIA multi-coin GPU optimizer memory and screening overhead by compiling
+  per-candidate coin storage to a capacity matched to the dataset. Apple GPU compilation is unchanged.
+
+- Reduce GPU optimizer candidate-packing overhead by assembling parameter columns directly,
+  preserving side-specific values, fixed coin overrides, and EMA coupling.
+
+- Add experimental NVIDIA CUDA GPU optimization on Linux and Windows WSL2 with the
+  `gpu-cuda` install extra and the native GPU backtest service.
+
+- Keep the Trailing Martingale template as the sole shipped trading configuration.
+  Move the offline fake-live HSL input into test fixtures and update quickstarts
+  and operational guides for the v9 configuration and risk contracts.
+
+Changes since [v8.1.0](https://github.com/enarjord/passivbot/releases/tag/v8.1.0).
+The earlier incremental entries are preserved in the
+[detailed development history](https://github.com/enarjord/passivbot/blob/0acfeaae6d70dc5527dc1e6ff56cb6e2ace06655/docs/development_history_since_v8.1.0.md).
+
+### Upgrade notes
+
+- Current configs use schema `v9.0.0`; package/release versions and config-schema
+  versions are separate. V8 configurations require explicit
+  `passivbot tool migrate-config-v9` migration with a chosen slow memory span,
+  followed by retuning and fresh backtests. `migrate-hsl` is retired. Do not relabel
+  old configurations to bypass migration; see the [v9 guide](docs/v8_to_v9_migration.md).
+- Auto-unstuck owns independent `bot.<side>.unstuck.ema_span_0_minutes` and
+  `ema_span_1_minutes` horizons. Migration derives missing values from the effective strategy
+  where possible. Trailing Martingale entry spans use the same minute-qualified names under
+  `bot.<side>.strategy.trailing_martingale.entry`. Use the explicit converter for released-v8 selectors.
+- Start a fresh optimizer run when upgrading from results/checkpoints without the current
+  evaluation identity or GPU parameter layout. Resume now verifies policy, resolved overrides,
+  prepared data, dependencies, and Rust source/binary identity before reusing fitness. Existing
+  configs can still seed a fresh run; see [optimizer compatibility](docs/optimizing.md).
+- Stop older backtest/optimizer workers before sharing caches with the new concurrent-writer
+  lock protocol. Ambiguous legacy locks require explicit cleanup after those workers stop.
+- Bitget fill caches missing external fills require a history refresh covering the omitted fills.
+  KuCoin caches with trade-derived PnL mislabeled as authoritative are backed up and reconstructed
+  on load. Legacy Hyperliquid aggregates with unknown component fees require cache repair.
+
+### Optimization and analysis
+
+- Added an experimental Apple Silicon MPS optimizer for EMA Anchor and Trailing Martingale,
+  including long/short, shared-account multi-coin, compatible suites, and modeled coin overrides.
+  Complete native GPU evaluations directly supply fitness, accepted results and the Pareto
+  store; independent Rust parity tools assess the documented numerical contract.
+- GPU replay covers modeled HSL, auto-unstuck, supported exposure repair, realized-loss gates, ordinary
+  market execution, aggregated candles, and supported incomplete-history windows. Unsupported
+  settings fail explicitly. CPU optimization remains available without PyTorch. Current limits
+  include 64 coins per prepared scenario, zero BTC collateral, supported metrics/override paths,
+  and no `trailing_grid_v7`; see the [GPU guide](docs/optimizing.md#apple-mps-gpu-backend-experimental).
+- Bounded GPU dispatches and temporal replay improve long-history throughput and interruption
+  handling. Shared market tensors, strategy-specific kernels and reuse of completed screened
+  scenario rows reduce repeated work. Optional profiling, service/cohort benchmarks and
+  independent parity tools support performance and numerical investigation.
+- GPU seed bootstrap fully evaluates every deduplicated seed on the GPU before population
+  trimming. CPU optimizers evaluate every deduplicated starting config with Rust CPU backtests.
+  GPU bootstrap work is additional to `optimize.iters`.
+- Added `couple_unstuck_ema_spans` for joint strategy and unstuck horizon searches. Independent
+  search remains the default. Pymoo exposes separate per-candidate `mutation_probability`
+  and `mutation_probability_per_variable` settings.
+- The versioned core metric catalog includes duration-weighted fill-gap and position-holding
+  objectives. Result payloads include effective UTC analysis dates and support for each metric.
+  See the [metrics reference](docs/metrics.md).
+- Corrected balance/equity sample alignment after warmup, side-specific approved-coin eligibility,
+  per-coin zero-exposure entry disabling, suite exchange routing, and nested scenario overrides.
+  Suite configuration requires `reducer`; released-v8 aliases use the explicit converter.
+
+### Live trading, risk, and exchanges
+
+- KuCoin partial closes contribute realized PnL before the whole position closes. KuCoin and
+  Gate.io reject incomplete fill-history pagination; OKX reads every pending-order page before
+  reconciliation. Bitget retains fills without client order IDs. KuCoin also refreshes expired
+  private WebSocket tokens and uses millisecond ranges for market-age discovery.
+- Bitunix balance handling distinguishes realized wallet funds, unrealized PnL, and locked funds;
+  inconsistent account snapshots defer exchange actions. Live balance overrides must be positive
+  finite numbers.
+- Fee accounting preserves explicit zero fees and resolved zero-sum fee lists, retries stale or
+  temporarily unavailable conversion quotes, and retains observability of fallback accounting.
+- Live startup skips unavailable coin overrides with a bounded notice and retries on market
+  refresh while preserving inactive-market and held-position protection. Forager ranking inputs
+  are required only when selection needs ranking; bounded continuity remains explicit.
+- Resolve plain underlying coin names across recognized venue denomination conventions such as
+  `1000SHIB`, `SHIB1000`, and `kSHIB`, while preserving exact contract identifiers and compatible
+  candle/market-setting denominations. This change landed after the v8.1.0 tag and was previously
+  listed under that release in error.
+
+### Tools, data, and operations
+
+- Added `compose-coin-overrides` with external master selection, lean/verbose output, selected
+  parameter pinning, and optional backtest/optimizer settings. Expanded `trailing-inspect` with a
+  config-first overview of both sides, price examples, and exposure/volatility scenarios. Pareto
+  selection can save the selected member or filtered set. See [tools](docs/tools.md).
+- Restored `-ltwel`/`-stwel` and `-lnp`/`-snp` CLI shortcuts for grouped risk settings.
+- Strengthened concurrent OHLCV publication and scratch-cache locks; bounded validation scans
+  and hashing during cache writes reduce data-preparation work. Normal backtests reject
+  non-finite prices inside declared valid windows and require held-position valuation candles.
+- External NumPy candle loading rejects pickle objects, and archive extraction filters unsafe
+  paths and links. The monitor relay rejects foreign or malformed browser WebSocket origins.
+- Windows live logging uses a pointer file when symlinks are unavailable. Aborted runs report
+  bounded traceback context and the failing phase, with suppression for repeated startup errors.
+  Wrapped configs preserve CLI overrides.
+- Clarified tagged releases versus `master`, corrected current schema and installation guidance,
+  and consolidated the changelog's superseded implementation entries.
+
+- Reuse available position-log prices for passive balance equity diagnostics, including
+  the existing 60-second candle fallback. Label older/candle valuations as estimates and
+  explain unavailable equity without changing trading or risk freshness requirements.
 
 ## v8.2.1 - 2026-12-05
 
@@ -28,11 +2257,11 @@ conversion required for older configs with HSL enabled. Config loading rejects
 reevaluate saved HSL optimizer fitness. See the
 [v8.2.0 release notes](docs/release_notes_v8.2.0.md) for the upgrade checklist.
 Earlier post-v8.1.0 changes are recorded in the
-[development history](docs/development_history_since_v8.1.0.md).
+[development history](https://github.com/enarjord/passivbot/blob/v8.2.0/docs/development_history_since_v8.1.0.md).
 
 This release adds a shared Rust HSL controller, Lighter and Binance Portfolio Margin support,
 stricter live execution safeguards, and experimental
-[Apple Silicon and NVIDIA GPU screening](docs/optimizing.md#gpu-backend-experimental).
+[Apple Silicon and NVIDIA GPU screening](https://github.com/enarjord/passivbot/blob/v8.2.0/docs/optimizing.md#gpu-backend-experimental).
 External NumPy candle loading rejects pickle objects, archive extraction filters unsafe paths
 and links, and the monitor relay rejects foreign or malformed browser WebSocket origins.
 
@@ -1725,6 +3954,10 @@ and links, and the monitor relay rejects foreign or malformed browser WebSocket 
   already-fetched balance response. The bounded rows add no exchange calls,
   valuation inference, scalar-balance changes, planning, order, or risk
   behavior; raw connector payloads remain excluded.
+
+- Calculate the OKX wallet balance in USD by converting each currency's cross and
+  isolated unrealized PnL using its equity values from the same account snapshot.
+  Incomplete snapshots make the trading balance unavailable.
 
 - `balance.changed` now carries a bounded optional asset-composition diagnostic
   from the same authoritative balance response. The first connector parser is

@@ -11,19 +11,38 @@ from ..strategy_spec import (
     get_strategy_optimize_bounds,
     normalize_strategy_kind,
 )
-from ..shared_bot import canonicalize_shared_bot_side
+from .released_v8_unstuck import RELEASED_V8_UNSTUCK_FLAT_PATHS
+from .final_v9 import canonicalize_released_shared_bot_side as canonicalize_shared_bot_side
 from ..optimize_bounds import flatten_optimize_bounds, set_flat_optimize_bound
 
 
 def _price_spans(strategy, kind):
-    return strategy.get("entry", {}) if kind == "trailing_martingale" else strategy
+    # This released-only migration also reads referenced documents already
+    # converted to final public paths. Keep its old source vocabulary separate
+    # from the current native strategy schema and do not mutate either layer.
+    spans = deepcopy(strategy.get("entry", {}) if kind == "trailing_martingale" else strategy)
+    for old, public in (("ema_span_0", "ema_span_0_minutes"),
+                        ("ema_span_1", "ema_span_1_minutes")):
+        if public in spans:
+            if old in spans:
+                raise ValueError(f"conflicting strategy path {old}")
+            spans[old] = spans.pop(public)
+    return spans
+
+
+def _has_unstuck_span(mapping, legacy_key):
+    # Flat released aliases may already have been grouped through the public
+    # field map. They remain explicit inputs, never missing values to infer.
+    public_key = RELEASED_V8_UNSTUCK_FLAT_PATHS[f"unstuck_{legacy_key}"][-1]
+    return legacy_key in mapping or public_key in mapping
 
 
 def _migrate_inactive_zero_span(value, bot, default, path):
     unstuck = bot.get("unstuck", {})
+    risk = bot.get("risk", {})
     if value == 0 and (
-        bot.get("risk", {}).get("total_wallet_exposure_limit") == 0
-        or bot.get("wallet_exposure_limit") == 0
+        risk.get("total_wallet_exposure_limit_ratio", risk.get("total_wallet_exposure_limit")) == 0
+        or bot.get("wallet_exposure_limit_ratio", bot.get("wallet_exposure_limit")) == 0
         or unstuck.get("enabled") is False
         or unstuck.get("ema_gating_enabled") is False
     ):
@@ -45,11 +64,18 @@ def migrate_unstuck_ema_spans(
     verbose: bool = True,
     tracker=None,
     explicit_bounds=None,
+    strategy_defaults=None,
+    strategy_bound_defaults=None,
+    scenario_strategy_paths=None,
 ) -> None:
-    kind = normalize_strategy_kind(config.get("live", {}).get("strategy_kind"))
+    kind = normalize_strategy_kind(config.get("bot", {}).get("portfolio", {}).get("strategy_kind"))
+    # Explicit released conversion supplies its frozen positive fallbacks;
+    # ordinary callers retain the existing current-strategy behavior.
+    if strategy_defaults is None:
+        strategy_defaults = get_strategy_defaults(kind)
     defaults = {
         side: _price_spans(value, kind)
-        for side, value in get_strategy_defaults(kind).items()
+        for side, value in strategy_defaults.items()
     }
     migrated = {}
     for side, bot in config.get("bot", {}).items():
@@ -59,7 +85,7 @@ def migrate_unstuck_ema_spans(
         unstuck = bot.setdefault("unstuck", {})
         strategy = _price_spans(bot.get("strategy", {}).get(kind, {}), kind)
         for key in ("ema_span_0", "ema_span_1"):
-            if key in unstuck:
+            if _has_unstuck_span(unstuck, key):
                 continue
             # Missing strategy leaves have always been populated from strategy defaults.
             value = deepcopy(strategy.get(key, defaults[side][key]))
@@ -78,13 +104,22 @@ def migrate_unstuck_ema_spans(
             str(key).startswith(("long_", "short_")) for key in bounds
         ):
             return bounds
-        grouped = {}
-        for key, value in flatten_optimize_bounds(bounds, strategy_kind=kind).items():
+        grouped = deepcopy(bounds)
+        nested = flatten_optimize_bounds(bounds, strategy_kind=kind)
+        for key, value in bounds.items():
+            if not str(key).startswith(("long_", "short_")):
+                continue
+            if key in nested and nested[key] != value:
+                raise ValueError(f"optimize.bounds.{key} conflicts with its grouped bound")
+            grouped.pop(key)
             set_flat_optimize_bound(grouped, kind, key, value)
         return grouped
 
-    if isinstance(config.get("optimize", {}).get("bounds"), dict):
-        config["optimize"]["bounds"] = grouped_bounds(config["optimize"]["bounds"])
+    # Even an omitted search policy must record fixed new dimensions before
+    # canonical defaults can hydrate independent tunable unstuck ranges.
+    bounds = config.setdefault("optimize", {}).setdefault("bounds", {})
+    if isinstance(bounds, dict):
+        config["optimize"]["bounds"] = grouped_bounds(bounds)
     if explicit_bounds is not None:
         explicit_bounds = grouped_bounds(explicit_bounds)
 
@@ -94,11 +129,11 @@ def migrate_unstuck_ema_spans(
         load_override_config,
         _unwrap_override_document,
         nested_update,
-        parse_old_coin_flags,
     )
+    from .released_v8_coin_flags import parse_released_v8_coin_flags
 
     if not config.get("coin_overrides") and config.get("live", {}).get("coin_flags"):
-        config["coin_overrides"] = parse_old_coin_flags(config)
+        config["coin_overrides"] = parse_released_v8_coin_flags(config)
         if tracker is not None and config["coin_overrides"]:
             tracker.add(["coin_overrides"], deepcopy(config["coin_overrides"]))
 
@@ -125,7 +160,7 @@ def migrate_unstuck_ema_spans(
             patch_unstuck = patch_side.get("unstuck", {})
             strategy = _price_spans(patch_side.get("strategy", {}).get(kind, {}), kind)
             for key in keys:
-                if key in patch_unstuck or key not in strategy:
+                if _has_unstuck_span(patch_unstuck, key) or key not in strategy:
                     continue
                 target = (
                     override.setdefault("bot", {})
@@ -153,9 +188,11 @@ def migrate_unstuck_ema_spans(
     bounds = config.get("optimize", {}).get("bounds")
     coupled_search = []
     if isinstance(bounds, dict):
+        if strategy_bound_defaults is None:
+            strategy_bound_defaults = get_strategy_optimize_bounds(kind)
         default_strategy_bounds = {
             side: _price_spans(value, kind)
-            for side, value in get_strategy_optimize_bounds(kind).items()
+            for side, value in strategy_bound_defaults.items()
         }
         for side, keys in migrated.items():
             side_bounds = bounds.setdefault(side, {})
@@ -170,7 +207,7 @@ def migrate_unstuck_ema_spans(
                 )
                 supplied_bounds = bounds if explicit_bounds is None else explicit_bounds
                 supplied_unstuck = supplied_bounds.get(side, {}).get("unstuck", {})
-                if key not in supplied_unstuck:
+                if not _has_unstuck_span(supplied_unstuck, key):
                     value = config["bot"][side]["unstuck"][key]
                     if old_bound.low == old_bound.high:
                         value = _migrate_inactive_zero_span(
@@ -191,7 +228,7 @@ def migrate_unstuck_ema_spans(
             "[config] Unstuck EMA migration preserves this config's trading spans, but a 1-to-1 "
             "optimizer-search migration is impossible: strategy spans previously also controlled "
             "unstucking (%s). New unstuck span bounds are fixed at migrated values unless explicitly "
-            "provided. Set optimize.bounds.<side>.unstuck.ema_span_0/1 to tune them independently; "
+            "provided. Set optimize.bounds.<side>.risk.unstuck.ema_span_0_minutes/ema_span_1_minutes to tune them independently; "
             "or add couple_unstuck_ema_spans to optimize.enable_overrides to restore coupled search. "
             "Previous optimizer checkpoints must start a new search.",
             ", ".join(coupled_search),
@@ -199,13 +236,13 @@ def migrate_unstuck_ema_spans(
     if pinned:
         logging.info(
             "[config] Preserved %d coin-specific unstuck EMA span overrides. To optimize a shared "
-            "portfolio pair, deliberately remove coin_overrides.<coin>.bot.<side>.unstuck.ema_span_0/1 "
+            "portfolio pair, deliberately remove coin_overrides.<coin>.bot.<side>.risk.unstuck.ema_span_0_minutes/ema_span_1_minutes "
             "and set the global unstuck bounds.",
             pinned,
         )
     if verbose:
         logging.info(
-            "[config] Migrated unstuck EMA spans from each side's effective %s strategy; saved trading behavior is preserved.",
+            "[config] Migrated unstuck EMA spans from each side's effective %s strategy.",
             kind,
         )
 
@@ -239,26 +276,36 @@ def migrate_unstuck_ema_spans(
                 target[parts[-1]] = deepcopy(value)
             canonicalize_shared_bot_side(effective_side)
             for key in keys:
-                for old_path in (
+                old_paths = [
                     f"bot.{side}.strategy.{kind}."
                     + ("entry." if kind == "trailing_martingale" else "")
                     + key,
                     f"bot.{side}.{key}",
-                ):
+                ]
+                if scenario_strategy_paths is not None:
+                    # Only explicit released conversion supplies projected paths;
+                    # ordinary callers keep their existing source vocabulary.
+                    old_paths.append(
+                        f"bot.{side}.strategy.{kind}."
+                        + ".".join(scenario_strategy_paths[key])
+                    )
+                for old_path in old_paths:
                     new_path = f"bot.{side}.unstuck.{key}"
-                    if old_path in leaves and new_path not in leaves:
+                    public_key = RELEASED_V8_UNSTUCK_FLAT_PATHS[f"unstuck_{key}"][-1]
+                    public_path = f"bot.{side}.unstuck.{public_key}"
+                    if old_path in leaves and new_path not in leaves and public_path not in leaves:
                         overrides[new_path] = _migrate_inactive_zero_span(
                             deepcopy(leaves[old_path]),
                             effective_side,
                             defaults[side][key],
                             f"scenario {scenario.get('label', '<unnamed>')!r} overrides.{new_path}",
                         )
-        if "live.strategy_kind" in leaves or any(
+        if "bot.portfolio.strategy_kind" in leaves or any(
             isinstance(v, dict) and "strategy" in str(k) for k, v in overrides.items()
         ):
             logging.warning(
                 "[config] Unstuck EMA migration cannot guarantee 1-to-1 behavior for scenario %r "
-                "which replaces strategy settings. Set explicit bot.<side>.unstuck.ema_span_0/1 "
+                "which replaces strategy settings. Set explicit bot.<side>.risk.unstuck.ema_span_0_minutes/ema_span_1_minutes "
                 "scenario overrides to match its intended horizons.",
                 scenario.get("label", "<unnamed>"),
             )

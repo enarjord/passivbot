@@ -86,12 +86,12 @@ def _raw_rust_input(
     long_pos_size=1.0,
     short_pos_size=0.0,
     tradable=True,
-    long_wallet_exposure_limit=1.0,
-    short_wallet_exposure_limit=1.0,
+    long_wallet_exposure_limit_ratio=1.0,
+    short_wallet_exposure_limit_ratio=1.0,
     long_n_positions=1,
     short_n_positions=1,
-    long_total_wallet_exposure_limit=1.0,
-    short_total_wallet_exposure_limit=1.0,
+    long_total_wallet_exposure_limit_ratio=1.0,
+    short_total_wallet_exposure_limit_ratio=1.0,
     bid=100.0,
     ask=100.0,
     qty_step=0.001,
@@ -104,10 +104,10 @@ def _raw_rust_input(
     short_last_increase_fill_timestamp_ms=None,
     long_entry_cooldown_minutes=0.0,
     short_entry_cooldown_minutes=0.0,
-    long_entry_retracement_base_pct=0.0,
-    short_entry_retracement_base_pct=0.0,
-    long_close_retracement_base_pct=0.0,
-    short_close_retracement_base_pct=0.0,
+    long_entry_retracement_base=0.0,
+    short_entry_retracement_base=0.0,
+    long_close_retracement_base=0.0,
+    short_close_retracement_base=0.0,
     long_hsl_enabled=False,
     short_hsl_enabled=False,
     long_hsl_panic_close_order_type="market",
@@ -115,27 +115,32 @@ def _raw_rust_input(
     **global_overrides,
 ) -> dict:
     global_input = {
+        "side_activation": {"long": True, "short": True},
+        "forager_score_hysteresis": {"long": 0.0, "short": 0.0},
         "hedge_mode": True,
         "strategy_kind": "trailing_martingale",
         "auto_unstuck_allowed": True,
         "market_orders_allowed": False,
-        "market_order_near_touch_threshold": 0.001,
+        "market_order_near_touch_fraction": 0.001,
         "panic_close_market": False,
-        "max_realized_loss_pct": 0.1,
+        "loss_gate_enabled": False,
+        "loss_gate_max_drawdown_fraction": 0.1,
+        "realized_pnl_drawdown": 0.0,
+        "limit_orders_post_only": False,
         "global_bot_params": {
             "long": {
                 "n_positions": long_n_positions,
-                "total_wallet_exposure_limit": long_total_wallet_exposure_limit,
+                "total_wallet_exposure_limit_ratio": long_total_wallet_exposure_limit_ratio,
                 "risk_twel_enforcer_enabled": True,
-                "risk_twel_enforcer_threshold": 1.0,
+                "risk_twel_enforcer_threshold_ratio": 1.0,
                 "hsl_enabled": False,
                 "hsl_panic_close_order_type": "market",
             },
             "short": {
                 "n_positions": short_n_positions,
-                "total_wallet_exposure_limit": short_total_wallet_exposure_limit,
+                "total_wallet_exposure_limit_ratio": short_total_wallet_exposure_limit_ratio,
                 "risk_twel_enforcer_enabled": True,
-                "risk_twel_enforcer_threshold": 1.0,
+                "risk_twel_enforcer_threshold_ratio": 1.0,
                 "hsl_enabled": False,
                 "hsl_panic_close_order_type": "market",
             },
@@ -150,10 +155,12 @@ def _raw_rust_input(
             )
     return {
         "timestamp_ms": timestamp_ms,
+        "balance_raw": 1000.0,
         "global": global_input,
         "symbols": [
             {
                 "symbol_idx": 0,
+                "symbol": SYMBOL,
                 "order_book": {"bid": bid, "ask": ask},
                 "exchange": {
                     "qty_step": qty_step,
@@ -161,6 +168,8 @@ def _raw_rust_input(
                     "min_qty": min_qty,
                     "min_cost": min_cost,
                     "c_mult": c_mult,
+                    "maker_fee_fraction": 0.0,
+                    "taker_fee_fraction": 0.0,
                 },
                 "tradable": tradable,
                 "long": {
@@ -171,23 +180,22 @@ def _raw_rust_input(
                     "position": {"size": long_pos_size, "price": 100.0},
                     "strategy_params": {
                         "entry": {
-                            "retracement_base_pct": long_entry_retracement_base_pct
+                            "retracement_base": long_entry_retracement_base
                         },
                         "close": {
-                            "retracement_base_pct": long_close_retracement_base_pct
+                            "retracement_base": long_close_retracement_base
                         }
                     },
                     "bot_params": {
                         "hsl_enabled": long_hsl_enabled,
                         "hsl_panic_close_order_type": long_hsl_panic_close_order_type,
-                        "wallet_exposure_limit": long_wallet_exposure_limit,
+                        "wallet_exposure_limit_ratio": long_wallet_exposure_limit_ratio,
                         "risk_entry_cooldown_minutes": long_entry_cooldown_minutes,
                         "risk_wel_enforcer_enabled": True,
-                        "risk_wel_enforcer_threshold": 1.0,
+                        "risk_wel_enforcer_threshold_ratio": 1.0,
                         "unstuck_enabled": True,
-                        "unstuck_close_pct": 0.1,
-                        "unstuck_loss_allowance_pct": 0.1,
-                        "unstuck_threshold": 0.1,
+                        "unstuck_loss_allowance_fraction": 0.1,
+                        "unstuck_exposure_trigger_ratio": 0.1,
                     },
                 },
                 "short": {
@@ -198,23 +206,22 @@ def _raw_rust_input(
                     "position": {"size": short_pos_size, "price": 100.0},
                     "strategy_params": {
                         "entry": {
-                            "retracement_base_pct": short_entry_retracement_base_pct
+                            "retracement_base": short_entry_retracement_base
                         },
                         "close": {
-                            "retracement_base_pct": short_close_retracement_base_pct
+                            "retracement_base": short_close_retracement_base
                         }
                     },
                     "bot_params": {
                         "hsl_enabled": short_hsl_enabled,
                         "hsl_panic_close_order_type": short_hsl_panic_close_order_type,
-                        "wallet_exposure_limit": short_wallet_exposure_limit,
+                        "wallet_exposure_limit_ratio": short_wallet_exposure_limit_ratio,
                         "risk_entry_cooldown_minutes": short_entry_cooldown_minutes,
                         "risk_wel_enforcer_enabled": True,
-                        "risk_wel_enforcer_threshold": 1.0,
+                        "risk_wel_enforcer_threshold_ratio": 1.0,
                         "unstuck_enabled": True,
-                        "unstuck_close_pct": 0.1,
-                        "unstuck_loss_allowance_pct": 0.1,
-                        "unstuck_threshold": 0.1,
+                        "unstuck_loss_allowance_fraction": 0.1,
+                        "unstuck_exposure_trigger_ratio": 0.1,
                     },
                 },
             }
@@ -222,7 +229,31 @@ def _raw_rust_input(
     }
 
 
-def _raw_rust_output(orders=None, *, symbol_states=None) -> dict:
+def _raw_admitted_unstuck_allocation(order: dict) -> dict:
+    """Accepted break-even or profitable unstuck close in the zero-fee fixture."""
+    return {
+        "symbol_idx": order["symbol_idx"],
+        "pside": order["pside"],
+        "order_type": order["order_type"],
+        "execution_type": order["execution_type"],
+        "execution_price": order["price"],
+        "proposed_qty": order["qty"],
+        "final_qty": order["qty"],
+        "price": order["price"],
+        "estimated_loss": 0.0,
+        "proposed_loss": 0.0,
+        "headroom_before": 100.0,
+        "headroom_after": 100.0,
+        "overshoot": 0.0,
+        "binding_cap": "unstuck",
+        "reason": "admitted",
+        "outcome": "admitted",
+        "loss_gate_enabled": False,
+        "loss_gate_max_drawdown_fraction": 0.1,
+    }
+
+
+def _raw_rust_output(orders=None, *, symbol_states=None, close_allocations=()) -> dict:
     if orders is None:
         orders = []
     if symbol_states is None:
@@ -249,6 +280,7 @@ def _raw_rust_output(orders=None, *, symbol_states=None) -> dict:
             "warnings": [],
             "symbol_states": symbol_states,
             "loss_gate_blocks": [],
+            "close_allocations": list(close_allocations),
             "min_effective_cost_blocks": [],
             "forager_selections": [],
         },
@@ -281,7 +313,7 @@ def test_passivbot_rust_stub_emits_required_diagnostic_collections():
     with pytest.raises(ValueError, match="unknown order type"):
         pbr.order_type_snake_to_id("entry_bogus_long")
 
-    stub_input = _raw_rust_input(long_pos_size=0.0, long_wallet_exposure_limit=0.0)
+    stub_input = _raw_rust_input(long_pos_size=0.0, long_wallet_exposure_limit_ratio=0.0)
     stub_out = json.loads(pbr.compute_ideal_orders_json(json.dumps(stub_input)))
     assert stub_out["diagnostics"]["symbol_states"][0]["long"]["active"] is False
 
@@ -294,11 +326,12 @@ def _raw_loss_gate_block(**overrides) -> dict:
         "qty": -1.0,
         "price": 100.0,
         "projected_pnl": -110.0,
-        "balance_before": 1_000.0,
-        "projected_balance_after": 890.0,
+        "balance_before": 900.0,
+        "projected_balance_after": 790.0,
         "balance_peak": 1_000.0,
         "balance_floor": 900.0,
-        "max_realized_loss_pct": 0.1,
+        "loss_gate_enabled": True,
+        "loss_gate_max_drawdown_fraction": 0.1,
     }
     block.update(overrides)
     return block
@@ -310,7 +343,7 @@ def _raw_min_effective_cost_block(**overrides) -> dict:
         "pside": "long",
         "balance": 1_000.0,
         "effective_limit": 10.0,
-        "entry_initial_qty_pct": 0.01,
+        "entry_initial_qty_fraction": 0.01,
         "projected_initial_cost": 5.0,
         "effective_min_cost": 10.0,
     }
@@ -323,7 +356,11 @@ def _raw_forager_selection(**overrides) -> dict:
         "pside": "long",
         "slots_to_fill": 1,
         "ranking_required": True,
-        "score_hysteresis_pct": 0.1,
+        "candidate_count": 2,
+        "eligible_count": 2,
+        "excluded_candidates": [],
+        "deferral_reason": None,
+        "score_hysteresis_margin": 0.1,
         "selected_symbol_indices": [0],
         "incumbent_symbol_indices": [0],
         "top_scores": [
@@ -333,8 +370,8 @@ def _raw_forager_selection(**overrides) -> dict:
                 "score": 1.0,
                 "volume_component": 1.0,
                 "ema_readiness_component": 1.0,
-                "volatility_component": 1.0,
-                "unilateralness_component": 0.0,
+                "log_range_component": 1.0,
+                "rms_directionality_component": 0.0,
                 "selected": True,
                 "incumbent": True,
             }
@@ -736,7 +773,7 @@ def test_raw_rust_output_rejects_unknown_order_type_when_lookup_is_permissive(
         )
 
 
-@pytest.mark.parametrize("strategy_kind", ["trailing_martingale", "trailing_grid_v7"])
+@pytest.mark.parametrize("strategy_kind", ["trailing_martingale"])
 @pytest.mark.parametrize("pside", ["long", "short"])
 def test_raw_rust_output_rejects_legacy_inflated_entry_order_types(
     strategy_kind,
@@ -788,7 +825,8 @@ def test_raw_rust_output_rejects_legacy_inflated_entry_order_types(
             _raw_rust_order(
                 qty=-0.5,
                 price=101.0,
-                order_type="close_trailing_long",
+                order_type="close_unstuck_long",
+                execution_priority="risk_critical",
             ),
         ],
     ],
@@ -800,7 +838,7 @@ def test_raw_rust_output_rejects_close_wave_exceeding_submitted_position(orders)
             {0: SYMBOL},
             _raw_rust_input(
                 long_pos_size=1.0,
-                strategy_kind="trailing_grid_v7",
+                strategy_kind="trailing_martingale",
             ),
         )
 
@@ -811,16 +849,17 @@ def test_raw_rust_output_accepts_close_wave_equal_to_submitted_position():
         _raw_rust_order(
             qty=-0.4,
             price=101.0,
-            order_type="close_trailing_long",
+            order_type="close_unstuck_long",
+                execution_priority="risk_critical",
         ),
     ]
 
     assert reconciler.validate_rust_orchestrator_output(
-        _raw_rust_output(orders),
+        _raw_rust_output(orders, close_allocations=[_raw_admitted_unstuck_allocation(orders[1])]),
         {0: SYMBOL},
         _raw_rust_input(
             long_pos_size=1.0,
-            strategy_kind="trailing_grid_v7",
+            strategy_kind="trailing_martingale",
         ),
     ) == orders
 
@@ -946,7 +985,7 @@ def test_raw_rust_output_accepts_risk_critical_priority_for_protective_order():
     )
 
     assert reconciler.validate_rust_orchestrator_output(
-        _raw_rust_output([order]),
+        _raw_rust_output([order], close_allocations=[_raw_admitted_unstuck_allocation(order)]),
         {0: SYMBOL},
         _raw_rust_input(),
     ) == [order]
@@ -971,9 +1010,8 @@ def test_raw_rust_output_rejects_unstuck_when_submitted_gate_is_false():
     ("order_type", "scope", "field", "value"),
     [
         ("close_unstuck_long", "symbol", "unstuck_enabled", False),
-        ("close_unstuck_long", "symbol", "unstuck_loss_allowance_pct", 0.0),
-        ("close_unstuck_long", "symbol", "unstuck_close_pct", 0.0),
-        ("close_unstuck_long", "symbol", "unstuck_threshold", 0.0),
+        ("close_unstuck_long", "symbol", "unstuck_loss_allowance_fraction", 0.0),
+        ("close_unstuck_long", "symbol", "unstuck_exposure_trigger_ratio", 0.0),
         (
             "close_auto_reduce_wel_long",
             "symbol",
@@ -983,7 +1021,7 @@ def test_raw_rust_output_rejects_unstuck_when_submitted_gate_is_false():
         (
             "close_auto_reduce_wel_long",
             "symbol",
-            "risk_wel_enforcer_threshold",
+            "risk_wel_enforcer_threshold_ratio",
             0.0,
         ),
         (
@@ -995,7 +1033,7 @@ def test_raw_rust_output_rejects_unstuck_when_submitted_gate_is_false():
         (
             "close_auto_reduce_twel_long",
             "global",
-            "risk_twel_enforcer_threshold",
+            "risk_twel_enforcer_threshold_ratio",
             0.0,
         ),
     ],
@@ -1268,37 +1306,33 @@ def test_raw_rust_output_rejects_missing_panic_close_for_held_side(
 
 
 @pytest.mark.parametrize(
-    ("position_size", "global_overrides", "expected_effective_mode"),
+    ("position_size", "global_overrides", "close_required"),
     [
-        (1e-12, {}, "panic"),
+        (1e-12, {}, False),
         (
             1.0,
             {
                 "long_n_positions": 0,
-                "long_total_wallet_exposure_limit": 0.0,
+                "long_total_wallet_exposure_limit_ratio": 0.0,
             },
-            "manual",
+            True,
         ),
     ],
     ids=["rust-dust", "globally-disabled"],
 )
-def test_raw_rust_output_allows_empty_panic_batch_when_rust_cannot_emit_close(
-    position_size, global_overrides, expected_effective_mode
+def test_raw_rust_output_panic_requirement_is_independent_of_entry_capacity(
+    position_size, global_overrides, close_required
 ):
     out = _raw_rust_output_for_long_mode([], "panic")
-    out["diagnostics"]["symbol_states"][0]["long"]["effective_mode"] = (
-        expected_effective_mode
+    orchestrator_input = _raw_rust_input(
+        long_mode="panic", long_pos_size=position_size, **global_overrides,
     )
-
-    assert reconciler.validate_rust_orchestrator_output(
-        out,
-        {0: SYMBOL},
-        _raw_rust_input(
-            long_mode="panic",
-            long_pos_size=position_size,
-            **global_overrides,
-        ),
-    ) == []
+    if close_required:
+        out["diagnostics"]["symbol_states"][0]["long"]["allow_initial"] = False
+        with pytest.raises(FatalBotException, match="missing required full-position panic close"):
+            reconciler.validate_rust_orchestrator_output(out, {0: SYMBOL}, orchestrator_input)
+    else:
+        assert reconciler.validate_rust_orchestrator_output(out, {0: SYMBOL}, orchestrator_input) == []
 
 
 def _panic_limit_case(
@@ -1534,7 +1568,7 @@ def test_raw_rust_output_rejects_unhashable_symbol_state_modes(field, value):
     "input_overrides",
     [
         {"tradable": False},
-        {"long_wallet_exposure_limit": 0.0},
+        {"long_wallet_exposure_limit_ratio": 0.0},
     ],
     ids=["non-tradable", "zero-wallet-exposure-limit"],
 )
@@ -1553,7 +1587,7 @@ def test_raw_rust_output_rejects_active_state_for_submitted_ineligible_side(
     "input_overrides",
     [
         {"long_n_positions": 0},
-        {"long_total_wallet_exposure_limit": 0.0},
+        {"long_total_wallet_exposure_limit_ratio": 0.0},
     ],
     ids=["zero-global-position-cap", "zero-global-wallet-exposure-limit"],
 )
@@ -1561,7 +1595,7 @@ def test_raw_rust_output_rejects_active_state_for_flat_globally_disabled_side(
     input_overrides,
 ):
     out = _raw_rust_output()
-    out["diagnostics"]["symbol_states"][0]["long"]["effective_mode"] = "manual"
+    out["diagnostics"]["symbol_states"][0]["long"]["allow_initial"] = False
     with pytest.raises(FatalBotException, match="inconsistent with submitted eligibility"):
         reconciler.validate_rust_orchestrator_output(
             out,
@@ -1586,7 +1620,7 @@ def test_raw_rust_output_accepts_inactive_state_for_submitted_ineligible_side():
     "input_overrides",
     [
         {"tradable": False},
-        {"long_wallet_exposure_limit": 0.0},
+        {"long_wallet_exposure_limit_ratio": 0.0},
     ],
     ids=["non-tradable", "zero-wallet-exposure-limit"],
 )
@@ -1609,7 +1643,7 @@ def test_raw_rust_output_rejects_flat_entry_for_submitted_ineligible_side(
     "input_overrides",
     [
         {"long_n_positions": 0},
-        {"long_total_wallet_exposure_limit": 0.0},
+        {"long_total_wallet_exposure_limit_ratio": 0.0},
     ],
     ids=["zero-global-position-cap", "zero-global-wallet-exposure-limit"],
 )
@@ -1639,18 +1673,15 @@ def test_raw_rust_output_rejects_flat_entry_for_globally_disabled_side(
     ],
     ids=["entry", "close"],
 )
-def test_raw_rust_output_rejects_orders_for_globally_disabled_held_side(order):
+def test_raw_rust_output_zero_capacity_held_side_blocks_entries_but_keeps_closes(order):
     out = _raw_rust_output([order])
-    out["diagnostics"]["symbol_states"][0]["long"]["effective_mode"] = "manual"
-    with pytest.raises(FatalBotException, match="globally disabled long"):
-        reconciler.validate_rust_orchestrator_output(
-            out,
-            {0: SYMBOL},
-            _raw_rust_input(
-                long_pos_size=1.0,
-                long_total_wallet_exposure_limit=0.0,
-            ),
-        )
+    out["diagnostics"]["symbol_states"][0]["long"]["allow_initial"] = False
+    submitted = _raw_rust_input(long_pos_size=1.0, long_total_wallet_exposure_limit_ratio=0.0)
+    if order["order_type"].startswith("entry_"):
+        with pytest.raises(FatalBotException, match="globally disabled long"):
+            reconciler.validate_rust_orchestrator_output(out, {0: SYMBOL}, submitted)
+    else:
+        assert reconciler.validate_rust_orchestrator_output(out, {0: SYMBOL}, submitted) == [order]
 
 
 def test_raw_rust_output_rejects_flat_entry_contradicted_by_symbol_state():
@@ -1685,14 +1716,14 @@ def test_raw_rust_output_rejects_impossible_flat_entry_batch(order_type):
             {0: SYMBOL},
             _raw_rust_input(
                 long_pos_size=0.0,
-                long_entry_retracement_base_pct=(
+                long_entry_retracement_base=(
                     0.01 if order_type.startswith("entry_trailing_") else 0.0
                 ),
             ),
         )
 
 
-@pytest.mark.parametrize("strategy_kind", ["trailing_martingale", "trailing_grid_v7"])
+@pytest.mark.parametrize("strategy_kind", ["trailing_martingale"])
 def test_raw_rust_output_accepts_recursive_flat_grid_entry_batch(strategy_kind):
     orders = [
         _raw_rust_order(order_type="entry_initial_normal_long"),
@@ -1730,8 +1761,6 @@ def test_raw_rust_output_accepts_flat_ema_anchor_entry_batch():
     [
         ("trailing_martingale", "long"),
         ("trailing_martingale", "short"),
-        ("trailing_grid_v7", "long"),
-        ("trailing_grid_v7", "short"),
     ],
 )
 def test_raw_rust_output_rejects_initial_normal_entry_for_held_side(
@@ -1777,8 +1806,6 @@ def test_raw_rust_output_rejects_initial_normal_entry_for_held_side(
     [
         ("trailing_martingale", "long"),
         ("trailing_martingale", "short"),
-        ("trailing_grid_v7", "long"),
-        ("trailing_grid_v7", "short"),
     ],
 )
 def test_raw_rust_output_rejects_multiple_initial_partial_entries(
@@ -2091,7 +2118,7 @@ def test_raw_rust_output_rejects_two_one_way_initial_sides():
     ("strategy_kind", "order_type"),
     [
         ("trailing_martingale", "entry_ema_anchor_long"),
-        ("trailing_grid_v7", "close_ema_anchor_long"),
+        ("trailing_martingale", "close_ema_anchor_long"),
         ("ema_anchor", "entry_initial_normal_long"),
         ("ema_anchor", "close_grid_long"),
     ],
@@ -2170,14 +2197,14 @@ def test_raw_rust_output_accepts_step_aligned_entry_at_effective_minimum():
 
 
 @pytest.mark.parametrize(
-    ("pside", "qty", "price", "near_touch_threshold"),
+    ("pside", "qty", "price", "near_touch_fraction"),
     [
         ("long", 0.001, 10_000.0, 0.001),
         ("short", -0.001, 10_000.0, 100.0),
     ],
 )
 def test_raw_rust_output_rejects_market_entry_below_minimum_at_submitted_touch(
-    pside, qty, price, near_touch_threshold
+    pside, qty, price, near_touch_fraction
 ):
     order = _raw_rust_order(
         pside=pside,
@@ -2199,7 +2226,7 @@ def test_raw_rust_output_rejects_market_entry_below_minimum_at_submitted_touch(
                 ask=100.0,
                 min_cost=10.0,
                 market_orders_allowed=True,
-                market_order_near_touch_threshold=near_touch_threshold,
+                market_order_near_touch_fraction=near_touch_fraction,
             ),
         )
 
@@ -2314,8 +2341,8 @@ def test_raw_rust_output_rejects_multiple_entries_with_positive_retracement(psid
                 short_mode=None if pside == "short" else "manual",
                 long_pos_size=1.0 if pside == "long" else 0.0,
                 short_pos_size=-1.0 if pside == "short" else 0.0,
-                long_entry_retracement_base_pct=0.01 if pside == "long" else 0.0,
-                short_entry_retracement_base_pct=0.01 if pside == "short" else 0.0,
+                long_entry_retracement_base=0.01 if pside == "long" else 0.0,
+                short_entry_retracement_base=0.01 if pside == "short" else 0.0,
                 qty_step=0.1,
                 min_qty=0.1,
                 min_cost=0.0,
@@ -2345,8 +2372,8 @@ def test_raw_rust_output_rejects_multiple_trailing_martingale_closes(pside):
                 short_mode=None if pside == "short" else "manual",
                 long_pos_size=1.0 if pside == "long" else 0.0,
                 short_pos_size=-1.0 if pside == "short" else 0.0,
-                long_close_retracement_base_pct=0.01 if pside == "long" else 0.0,
-                short_close_retracement_base_pct=0.01 if pside == "short" else 0.0,
+                long_close_retracement_base=0.01 if pside == "long" else 0.0,
+                short_close_retracement_base=0.01 if pside == "short" else 0.0,
                 qty_step=0.1,
                 min_qty=0.1,
                 min_cost=0.0,
@@ -2355,7 +2382,7 @@ def test_raw_rust_output_rejects_multiple_trailing_martingale_closes(pside):
 
 
 @pytest.mark.parametrize(
-    ("pside", "retracement_base_pct", "order_family"),
+    ("pside", "retracement_base", "order_family"),
     [
         ("long", 0.0, "entry_trailing_normal"),
         ("short", 0.0, "entry_trailing_cropped"),
@@ -2364,7 +2391,7 @@ def test_raw_rust_output_rejects_multiple_trailing_martingale_closes(pside):
     ],
 )
 def test_raw_rust_output_rejects_martingale_entry_family_for_retracement_mode(
-    pside, retracement_base_pct, order_family
+    pside, retracement_base, order_family
 ):
     qty = 0.1 if pside == "long" else -0.1
     order = _raw_rust_order(
@@ -2382,11 +2409,11 @@ def test_raw_rust_output_rejects_martingale_entry_family_for_retracement_mode(
                 short_mode=None if pside == "short" else "manual",
                 long_pos_size=1.0 if pside == "long" else 0.0,
                 short_pos_size=-1.0 if pside == "short" else 0.0,
-                long_entry_retracement_base_pct=(
-                    retracement_base_pct if pside == "long" else 0.0
+                long_entry_retracement_base=(
+                    retracement_base if pside == "long" else 0.0
                 ),
-                short_entry_retracement_base_pct=(
-                    retracement_base_pct if pside == "short" else 0.0
+                short_entry_retracement_base=(
+                    retracement_base if pside == "short" else 0.0
                 ),
                 qty_step=0.1,
                 min_qty=0.1,
@@ -2396,7 +2423,7 @@ def test_raw_rust_output_rejects_martingale_entry_family_for_retracement_mode(
 
 
 @pytest.mark.parametrize(
-    ("pside", "retracement_base_pct", "order_family"),
+    ("pside", "retracement_base", "order_family"),
     [
         ("long", 0.0, "close_trailing"),
         ("short", 0.0, "close_trailing"),
@@ -2405,7 +2432,7 @@ def test_raw_rust_output_rejects_martingale_entry_family_for_retracement_mode(
     ],
 )
 def test_raw_rust_output_rejects_martingale_close_family_for_retracement_mode(
-    pside, retracement_base_pct, order_family
+    pside, retracement_base, order_family
 ):
     qty = -0.1 if pside == "long" else 0.1
     order = _raw_rust_order(
@@ -2423,11 +2450,11 @@ def test_raw_rust_output_rejects_martingale_close_family_for_retracement_mode(
                 short_mode=None if pside == "short" else "manual",
                 long_pos_size=1.0 if pside == "long" else 0.0,
                 short_pos_size=-1.0 if pside == "short" else 0.0,
-                long_close_retracement_base_pct=(
-                    retracement_base_pct if pside == "long" else 0.0
+                long_close_retracement_base=(
+                    retracement_base if pside == "long" else 0.0
                 ),
-                short_close_retracement_base_pct=(
-                    retracement_base_pct if pside == "short" else 0.0
+                short_close_retracement_base=(
+                    retracement_base if pside == "short" else 0.0
                 ),
                 qty_step=0.1,
                 min_qty=0.1,
@@ -2857,14 +2884,14 @@ def test_raw_rust_output_keeps_held_entry_for_submitted_nontradable_side():
 
 def test_raw_rust_output_keeps_active_held_side_when_globally_disabled():
     out = _raw_rust_output()
-    out["diagnostics"]["symbol_states"][0]["long"]["effective_mode"] = "manual"
+    out["diagnostics"]["symbol_states"][0]["long"]["allow_initial"] = False
     assert reconciler.validate_rust_orchestrator_output(
         out,
         {0: SYMBOL},
         _raw_rust_input(
             long_pos_size=1.0,
             long_n_positions=0,
-            long_total_wallet_exposure_limit=0.0,
+            long_total_wallet_exposure_limit_ratio=0.0,
         ),
     ) == []
 
@@ -2961,7 +2988,7 @@ def test_raw_rust_output_rejects_malformed_loss_gate_diagnostics(
 
     with pytest.raises(FatalBotException, match=error):
         reconciler.validate_rust_orchestrator_output(
-            out, {0: SYMBOL}, _raw_rust_input()
+            out, {0: SYMBOL}, _raw_rust_input(loss_gate_enabled=True)
         )
 
 
@@ -2977,7 +3004,7 @@ def test_raw_rust_output_rejects_incomplete_loss_gate_block():
 
     with pytest.raises(FatalBotException, match="invalid qty"):
         reconciler.validate_rust_orchestrator_output(
-            out, {0: SYMBOL}, _raw_rust_input()
+            out, {0: SYMBOL}, _raw_rust_input(loss_gate_enabled=True)
         )
 
 
@@ -2986,7 +3013,7 @@ def test_raw_rust_output_accepts_consistent_loss_gate_block():
     out["diagnostics"]["loss_gate_blocks"] = [_raw_loss_gate_block()]
 
     assert reconciler.validate_rust_orchestrator_output(
-        out, {0: SYMBOL}, _raw_rust_input()
+        out, {0: SYMBOL}, _raw_rust_input(loss_gate_enabled=True)
     ) == []
 
 
@@ -3031,7 +3058,7 @@ def test_raw_rust_output_checks_loss_gate_block_minimum_at_execution_price(
         reconciler.validate_rust_orchestrator_output(
             out,
             {0: SYMBOL},
-            _raw_rust_input(long_pos_size=10.0, **input_overrides),
+            _raw_rust_input(loss_gate_enabled=True, long_pos_size=10.0, **input_overrides),
         )
 
 
@@ -3045,7 +3072,7 @@ def test_raw_rust_output_rejects_loss_gate_block_with_off_step_price():
         reconciler.validate_rust_orchestrator_output(
             out,
             {0: SYMBOL},
-            _raw_rust_input(price_step=0.01),
+            _raw_rust_input(loss_gate_enabled=True, price_step=0.01),
         )
 
 
@@ -3065,7 +3092,7 @@ def test_raw_rust_output_rejects_loss_gate_block_with_invalid_close_quantity(
 
     with pytest.raises(FatalBotException, match=error):
         reconciler.validate_rust_orchestrator_output(
-            out, {0: SYMBOL}, _raw_rust_input()
+            out, {0: SYMBOL}, _raw_rust_input(loss_gate_enabled=True)
         )
 
 
@@ -3091,7 +3118,7 @@ def test_raw_rust_output_rejects_loss_gate_block_for_disabled_reducer(
     disabled_gate,
     error,
 ):
-    orchestrator_input = _raw_rust_input()
+    orchestrator_input = _raw_rust_input(loss_gate_enabled=True)
     if disabled_gate == "unstuck_family":
         orchestrator_input["symbols"][0]["long"]["bot_params"][
             "unstuck_enabled"
@@ -3125,7 +3152,7 @@ def test_raw_rust_output_rejects_loss_gate_block_for_flat_side():
 
     with pytest.raises(FatalBotException, match="requires a submitted position"):
         reconciler.validate_rust_orchestrator_output(
-            out, {0: SYMBOL}, _raw_rust_input(long_pos_size=0.0)
+            out, {0: SYMBOL}, _raw_rust_input(loss_gate_enabled=True, long_pos_size=0.0)
         )
 
 
@@ -3141,21 +3168,18 @@ def test_raw_rust_output_rejects_loss_gate_block_for_non_gateable_mode(long_mode
         reconciler.validate_rust_orchestrator_output(
             out,
             {0: SYMBOL},
-            _raw_rust_input(long_mode=long_mode),
+            _raw_rust_input(loss_gate_enabled=True, long_mode=long_mode),
         )
 
 
-def test_raw_rust_output_rejects_loss_gate_block_for_globally_disabled_side():
+def test_raw_rust_output_keeps_reducer_loss_gate_block_at_zero_entry_capacity():
     out = _raw_rust_output()
-    out["diagnostics"]["symbol_states"][0]["long"]["effective_mode"] = "manual"
+    out["diagnostics"]["symbol_states"][0]["long"]["allow_initial"] = False
     out["diagnostics"]["loss_gate_blocks"] = [_raw_loss_gate_block()]
 
-    with pytest.raises(FatalBotException, match="globally disabled long"):
-        reconciler.validate_rust_orchestrator_output(
-            out,
-            {0: SYMBOL},
-            _raw_rust_input(long_total_wallet_exposure_limit=0.0),
-        )
+    assert reconciler.validate_rust_orchestrator_output(
+        out, {0: SYMBOL}, _raw_rust_input(loss_gate_enabled=True, long_total_wallet_exposure_limit_ratio=0.0),
+    ) == []
 
 
 def test_raw_rust_output_rejects_loss_gate_block_from_another_strategy():
@@ -3168,32 +3192,30 @@ def test_raw_rust_output_rejects_loss_gate_block_from_another_strategy():
         reconciler.validate_rust_orchestrator_output(
             out,
             {0: SYMBOL},
-            _raw_rust_input(strategy_kind="trailing_martingale"),
+            _raw_rust_input(loss_gate_enabled=True, strategy_kind="trailing_martingale"),
         )
 
 
 @pytest.mark.parametrize(
-    ("submitted_max_realized_loss_pct", "block_max_realized_loss_pct", "error"),
+    ("enabled", "cap", "error"),
     [
-        (1.0, 0.1, "submitted realized-loss gate is disabled"),
-        (0.2, 0.1, "inconsistent with submitted policy"),
+        (False, 0.1, "gate is disabled"),
+        (True, 0.2, "inconsistent with submitted policy"),
     ],
 )
 def test_raw_rust_output_rejects_loss_gate_block_inconsistent_with_submitted_policy(
-    submitted_max_realized_loss_pct, block_max_realized_loss_pct, error
+    enabled, cap, error
 ):
     out = _raw_rust_output()
     out["diagnostics"]["loss_gate_blocks"] = [
-        _raw_loss_gate_block(max_realized_loss_pct=block_max_realized_loss_pct)
+        _raw_loss_gate_block()
     ]
 
     with pytest.raises(FatalBotException, match=error):
         reconciler.validate_rust_orchestrator_output(
             out,
             {0: SYMBOL},
-            _raw_rust_input(
-                max_realized_loss_pct=submitted_max_realized_loss_pct
-            ),
+            _raw_rust_input(loss_gate_enabled=enabled, loss_gate_max_drawdown_fraction=cap),
         )
 
 
@@ -3207,12 +3229,9 @@ def test_raw_rust_output_rejects_loss_gate_block_inconsistent_with_submitted_pol
         ),
         ({"qty": 1.0}, "qty sign disagrees"),
         ({"projected_pnl": 0.0}, "negative projected_pnl"),
-        ({"projected_balance_after": 891.0}, "inconsistent projected balance"),
+        ({"projected_balance_after": 791.0}, "inconsistent projected balance"),
         ({"balance_floor": 899.0}, "inconsistent balance floor"),
-        (
-            {"projected_pnl": -100.0, "projected_balance_after": 900.0},
-            "does not cross balance floor",
-        ),
+        ({"balance_before": 899.0}, "invalid balance state"),
     ],
 )
 def test_raw_rust_output_rejects_impossible_loss_gate_block(overrides, error):
@@ -3223,7 +3242,7 @@ def test_raw_rust_output_rejects_impossible_loss_gate_block(overrides, error):
 
     with pytest.raises(FatalBotException, match=error):
         reconciler.validate_rust_orchestrator_output(
-            out, {0: SYMBOL}, _raw_rust_input()
+            out, {0: SYMBOL}, _raw_rust_input(loss_gate_enabled=True)
         )
 
 
@@ -3352,7 +3371,7 @@ def test_raw_rust_output_rejects_malformed_consumed_diagnostics(diagnostics, err
 
     with pytest.raises(FatalBotException, match=error):
         reconciler.validate_rust_orchestrator_output(
-            out, {0: SYMBOL}, _raw_rust_input(long_pos_size=0.0)
+            out, {0: SYMBOL}, _raw_rust_input(loss_gate_enabled=True, long_pos_size=0.0)
         )
 
 
@@ -3657,7 +3676,7 @@ def test_departed_symbol_clears_history_instead_of_refreshing_empty_snapshots(
                 "order_replacement_churn_gate_activation_count": 10,
                 "order_replacement_churn_gate_window_minutes": 10.0,
                 "order_replacement_churn_gate_stability_minutes": 2.0,
-                "order_match_tolerance_pct": 0.0002,
+                "order_match_tolerance_fraction": 0.0002,
                 "execution_delay_seconds": 2.0,
             }[key]
 
@@ -3701,7 +3720,7 @@ def test_nonzero_position_keeps_churn_history_after_symbol_rotation(monkeypatch)
                 "order_replacement_churn_gate_activation_count": 10,
                 "order_replacement_churn_gate_window_minutes": 10.0,
                 "order_replacement_churn_gate_stability_minutes": 2.0,
-                "order_match_tolerance_pct": 0.0002,
+                "order_match_tolerance_fraction": 0.0002,
                 "execution_delay_seconds": 2.0,
             }[key]
 
@@ -3746,7 +3765,7 @@ def test_stable_switching_boundary_is_emitted_as_history_reset(monkeypatch):
                 "order_replacement_churn_gate_activation_count": 10,
                 "order_replacement_churn_gate_window_minutes": 10.0,
                 "order_replacement_churn_gate_stability_minutes": 2.0,
-                "order_match_tolerance_pct": 0.0002,
+                "order_match_tolerance_fraction": 0.0002,
                 "execution_delay_seconds": 2.0,
             }[key]
 
@@ -3784,7 +3803,7 @@ def test_active_rust_risk_pair_bypasses_observed_churn(monkeypatch):
                 "order_replacement_churn_gate_activation_count": 10,
                 "order_replacement_churn_gate_window_minutes": 10.0,
                 "order_replacement_churn_gate_stability_minutes": 2.0,
-                "order_match_tolerance_pct": 0.0002,
+                "order_match_tolerance_fraction": 0.0002,
                 "execution_delay_seconds": 2.0,
             }[key]
 
@@ -3826,3 +3845,11 @@ def test_console_projection_throttle():
 def test_invalid_matching_tolerance_rejected():
     with pytest.raises(ValueError, match="non-negative"):
         deterministic_one_to_one_matches([], [], -1.0)
+
+
+def test_raw_rust_output_rejects_retired_v7_strategy_before_using_orders():
+    with pytest.raises(FatalBotException, match="invalid strategy_kind"):
+        reconciler.validate_rust_orchestrator_output(
+            _raw_rust_output([_raw_rust_order()]), {0: SYMBOL},
+            _raw_rust_input(strategy_kind="trailing_grid_v7"),
+        )

@@ -1,6 +1,11 @@
+import time
+
+_BACKTEST_IMPORT_STARTED = time.perf_counter()
+
 from simulation_data import (
     OfflineDataError,
     is_offline,
+    has_current_offline_proof,
     simulation_data_scope,
     data_manifest,
 )
@@ -43,7 +48,9 @@ sys.argv = [sys.argv[0]] + _rust_remaining
 import numpy as np
 import math
 import pandas as pd
+import portalocker
 import json
+from passivbot_exceptions import SimulationConfigError
 import asyncio
 import numbers
 import time
@@ -69,9 +76,15 @@ from config.access import (
     require_config_value,
     require_live_value,
 )
-from config.pnl_lookback import parse_pnls_max_lookback_days
-from metrics_schema import attach_result_metrics, build_standalone_metrics
-from config.metrics import ANALYSIS_SHARED_KEYS
+from config.age_policy import minimum_coin_age_days, inception_timestamp_ms
+from asset_inception import (
+    ASSET_INCEPTION_POLICY_VERSION,
+    market_inception_identity,
+    resolve_asset_inception,
+)
+from config.risk_memory import require_loss_realization_policy
+from metrics_schema import build_standalone_metrics
+from config.result_records import build_result_record
 from config.coerce import normalize_hsl_signal_mode
 from config.overrides import parse_overrides
 from config.shared_bot import flatten_shared_bot_side
@@ -88,16 +101,15 @@ from config_utils import (
     update_config_with_args,
     recursive_config_update,
     format_config,
-    strip_config_metadata,
     sanitize_prepared_config_for_dump,
 )
 from backtest_dataset import dump_backtest_dataset_metadata
-from analysis_visibility import filter_analysis_for_visibility
 from utils import (
     MarketIdentifierResolutionError,
     MarketIdentifierExchangeMismatch,
     UnknownMarketIdentifier,
     coin_to_symbol,
+    create_coin_symbol_map_cache,
     heuristic_symbol_to_coin,
     looks_like_exact_market_identifier,
     utc_ms,
@@ -111,14 +123,15 @@ from utils import (
 )
 from pure_funcs import (
     ts_to_date,
-    sort_dict_keys,
     calc_hash,
     str2bool,
 )
-import pprint
+from backtest_display import format_backtest_metrics
 from copy import deepcopy
 from hlcv_preparation import (
     HLCV_PREPARATION_ALGORITHM_VERSION,
+    _filter_forced_sources_for_coins,
+    _forced_hyperliquid_stock_perp_alias,
     _load_and_reconcile_combined_sources,
     prepare_hlcvs,
     prepare_hlcvs_combined,
@@ -127,14 +140,17 @@ from hlcv_preparation import (
 from hlcvs_manifest import (
     HlcvsManifestError,
     build_hlcvs_manifest,
+    hash_json_value,
     load_hlcvs_manifest,
     manifest_has_required_schema,
     save_numpy_artifact_with_hash,
     verify_hlcvs_manifest,
+    verify_hlcvs_manifest_metadata,
     write_hlcvs_manifest,
 )
 from hlcvs_override import load_hlcvs_data_override
 from ohlcv_utils import aggregate_hlcvs, align_and_aggregate_hlcvs
+from external_ohlcv_source import ExternalSourceChangedError, external_source_revision
 from warmup_utils import (
     compute_backtest_warmup_minutes,
     compute_per_coin_warmup_minutes,
@@ -144,17 +160,11 @@ from backtest_universe import (
     effective_backtest_approved_coins_by_side,
     effective_backtest_data_coins,
     normalize_backtest_coin,
+    backtest_side_enabled,
+    reconcile_backtest_coin_identifiers,
 )
 from pathlib import Path
 import re
-from plotting import (
-    create_forager_balance_figures,
-    create_forager_coin_figures,
-    create_forager_hard_stop_drawdown_figure,
-    create_forager_pnl_figure,
-    create_forager_twe_figure,
-    save_figures,
-)
 from collections import defaultdict
 import logging
 import gzip
@@ -177,12 +187,6 @@ from tools.event_loop_policy import set_windows_event_loop_policy
 
 PLOT_GROUP_SUMMARY = {"balance", "twe", "pnl", "hard_stop"}
 PLOT_GROUP_ALL = PLOT_GROUP_SUMMARY | {"coin_fills"}
-DISABLE_PLOTTING_HELP = (
-    "Disable selected plot groups. Use without a value to disable all plotting. "
-    "Allowed values: all, summary, balance, twe, pnl, hard_stop, coin_fills, "
-    "or a comma-separated combination. summary disables balance, twe, pnl, "
-    "and hard_stop; coin_fills disables per-coin fill plots only."
-)
 HLCVS_CACHE_ROOT = Path("caches") / "hlcvs_data"
 HLCVS_CACHE_HASH_LEN = 16
 HLCVS_CACHE_DIR_SEP = "__"
@@ -193,6 +197,7 @@ class BacktestPlotContext:
     hlcvs: np.ndarray | None = None
     timestamps: np.ndarray | None = None
     hard_stop_plot_data: Any = None
+    native_profile: Any = None
 
     @classmethod
     def from_payload(cls, payload) -> "BacktestPlotContext":
@@ -200,6 +205,7 @@ class BacktestPlotContext:
             hlcvs=np.asarray(payload.bundle.hlcvs),
             timestamps=np.asarray(payload.bundle.timestamps),
             hard_stop_plot_data=payload.hard_stop_plot_data,
+            native_profile=getattr(payload, "rust_profile", None),
         )
 
 
@@ -233,8 +239,6 @@ def parse_disabled_plot_groups(value) -> set[str]:
     return disabled
 
 
-ANALYSIS_SHARED_PREFIXES = ("hard_stop_",)
-
 # Fallback stubs for test environments without full extension symbols
 if not hasattr(pbr, "HlcvsBundle"):  # pragma: no cover
 
@@ -259,21 +263,25 @@ def _looks_like_bool_token(value: str) -> bool:
 
 
 def _resolve_backtest_hsl(config, coin_policies):
-    """Transport canonical policies, preserving explicit disabled null choices."""
+    """Transport canonical v9 HSL policies without retired restart choices."""
+    from config.hsl import native_hsl_policy
+
     mode = _resolve_backtest_hsl_signal_mode(config)
     return {
         "engine": "hsl",
         "mode": mode,
-        "sides": [deepcopy(config["bot"][side]["hsl"]) for side in POSITION_SIDES],
-        "portfolio": deepcopy(config["bot"]["hsl"]) if mode == "unified" else None,
-        "coins": coin_policies if mode == "coin" else {},
+        "sides": [native_hsl_policy(config["bot"][side]["risk"]["hsl"]) for side in POSITION_SIDES],
+        "portfolio": native_hsl_policy({key: deepcopy(value) for key, value in config["bot"]["portfolio"]["risk"]["hsl"].items()
+                      if key != "scope"}) if mode == "portfolio" else None,
+        "coins": {coin: [native_hsl_policy(policy) for policy in policies]
+                  for coin, policies in coin_policies.items()} if mode == "coin" else {},
     }
 
 
 def _resolve_backtest_hsl_signal_mode(config: dict) -> str:
-    return normalize_hsl_signal_mode(
-        require_config_value(config, "live.hsl_signal_mode")
-    )
+    from config.hsl import native_hsl_mode
+
+    return native_hsl_mode(require_config_value(config, "bot.portfolio.risk.hsl.scope"))
 
 
 def _normalize_optional_bool_flag(argv: list[str], flag: str) -> list[str]:
@@ -527,12 +535,12 @@ def _build_coin_metadata_entries(
         base_from_symbol, quote_from_symbol = _split_symbol_parts(symbol)
         coin_shorthand = entry.get("coin") or entry.get("base") or base_from_symbol
         entry_exchange = entry.get("exchange") or exchange
-        maker_fee = entry.get("maker_fee")
-        if maker_fee is None:
-            maker_fee = entry.get("maker")
-        taker_fee = entry.get("taker_fee")
-        if taker_fee is None:
-            taker_fee = entry.get("taker")
+        maker_fee_fraction = entry.get("maker_fee")
+        if maker_fee_fraction is None:
+            maker_fee_fraction = entry.get("maker")
+        taker_fee_fraction = entry.get("taker_fee")
+        if taker_fee_fraction is None:
+            taker_fee_fraction = entry.get("taker")
         entries.append(
             {
                 "index": (
@@ -550,8 +558,8 @@ def _build_coin_metadata_entries(
                 "min_qty": _float_or(entry.get("min_qty")),
                 "min_cost": _float_or(entry.get("min_cost")),
                 "c_mult": _float_or(entry.get("c_mult"), 1.0),
-                "maker_fee": _float_or(maker_fee),
-                "taker_fee": _float_or(taker_fee),
+                "maker_fee_fraction": _float_or(maker_fee_fraction),
+                "taker_fee_fraction": _float_or(taker_fee_fraction),
                 "first_valid_index": _int_or(first_valid_indices[idx]),
                 "last_valid_index": _int_or(last_valid_indices[idx]),
                 "warmup_minutes": _int_or(warmup_minutes[idx]),
@@ -561,7 +569,8 @@ def _build_coin_metadata_entries(
     return entries
 
 
-def _market_fee_for_backtest(mss: dict, coin: str, fee_kind: str) -> float:
+def _market_fee_fraction_for_backtest(mss: dict, coin: str, fee_kind: str) -> float:
+    """Adapt existing exchange/cache fee keys without changing their precedence."""
     entry = mss.get(coin, {}) if isinstance(mss, dict) else {}
     if fee_kind == "maker":
         raw_fee = entry.get("maker_fee", entry.get("maker"))
@@ -579,7 +588,7 @@ def _market_fee_for_backtest(mss: dict, coin: str, fee_kind: str) -> float:
     return fee
 
 
-def _resolve_backtest_fees(
+def _resolve_backtest_fee_fractions(
     *,
     coins: Sequence[str],
     mss: dict,
@@ -590,10 +599,10 @@ def _resolve_backtest_fees(
         fee = float(override_value)
         if not math.isfinite(fee):
             raise ValueError(
-                f"backtest.{fee_kind}_fee_override must be finite, got {override_value}"
+                f"backtest.{fee_kind}_fee_override_fraction must be finite, got {override_value}"
             )
         return fee, {coin: fee for coin in coins}
-    fees = {coin: _market_fee_for_backtest(mss, coin, fee_kind) for coin in coins}
+    fees = {coin: _market_fee_fraction_for_backtest(mss, coin, fee_kind) for coin in coins}
     if not fees:
         raise ValueError(f"cannot resolve {fee_kind} fee without backtest coins")
     return max(fees.values()), fees
@@ -621,6 +630,7 @@ def _build_hlcvs_bundle(
     bundle_meta_base: dict,
     *,
     coin_indices: list[int] | None = None,
+    selection=None,
 ) -> pbr.HlcvsBundle:
     active_coin_indices = None
     if coin_indices is not None:
@@ -689,10 +699,49 @@ def _build_hlcvs_bundle(
             os.getpid(),
             f"{rss_after:.1f}" if rss_after is not None else "na",
         )
+    if selection is not None:
+        values = selection.values
+        if active_coin_indices is not None:
+            values = np.zeros((len(values), hlcvs_arr.shape[1]), dtype=np.uint8)
+            values[:, active_coin_indices] = selection.values
+        return pbr.HlcvsBundle(hlcvs_arr, btc_arr, timestamps_arr, bundle_meta,
+                               values, selection.rows)
     return pbr.HlcvsBundle(hlcvs_arr, btc_arr, timestamps_arr, bundle_meta)
 
 
 _HLCVS_VALIDATION_TARGET_CHUNK_BYTES = 64 * 1024 * 1024
+
+
+def _aligned_interval_tail_geometry(
+    end: int,
+    n_rows: int,
+    *,
+    prepared_interval: int = 1,
+    data_interval: int = 1,
+    first_ts_ms: int | None = None,
+) -> tuple[int, int, int]:
+    """Return ``(offset_bars, total_bars, last_bar)`` matching ``align_and_aggregate_hlcvs``."""
+    interval = max(1, int(prepared_interval))
+    if int(data_interval) == interval or interval <= 1:
+        total_bars = int(n_rows)
+        last_bar = min(int(end), total_bars - 1) if total_bars > 0 else -1
+        return 0, total_bars, last_bar
+    offset_bars = 0
+    if first_ts_ms is not None:
+        interval_ms = interval * 60_000
+        remainder = int(first_ts_ms) % interval_ms
+        if remainder != 0:
+            offset_bars = int((interval_ms - remainder) // 60_000)
+    aligned_rows = max(0, int(n_rows) - offset_bars)
+    total_bars = aligned_rows // interval
+    if total_bars <= 0:
+        return offset_bars, 0, -1
+    last_idx_1m = int(end) - offset_bars
+    if last_idx_1m < 0:
+        return offset_bars, total_bars, -1
+    last_idx_1m = min(last_idx_1m, aligned_rows - 1)
+    last_bar = min(((last_idx_1m + 1) // interval) - 1, total_bars - 1)
+    return offset_bars, total_bars, last_bar
 
 
 def _validate_hlcvs_valid_windows(
@@ -754,6 +803,16 @@ def _validate_hlcvs_valid_windows(
                 f"GPU gap validation, got {candle_interval_minutes!r}"
             )
         prepared_interval = int(prepared_interval_float)
+        data_interval = 1
+        first_ts_ms = (
+            int(timestamps_arr[0])
+            if timestamps_arr is not None and len(timestamps_arr) > 0
+            else None
+        )
+        if timestamps_arr is not None and len(timestamps_arr) >= 2:
+            if int(timestamps_arr[1]) - int(timestamps_arr[0]) == prepared_interval * 60_000:
+                data_interval = prepared_interval
+        one_day_bars = (24 * 60) // max(1, prepared_interval)
         for payload_idx, (col, start, end) in enumerate(valid_windows):
             if start <= end and bool(np.isnan(hlcvs_arr[start, col, :3]).all()):
                 raise ValueError(
@@ -761,17 +820,38 @@ def _validate_hlcvs_valid_windows(
                     f"coin={coins_order[payload_idx]} payload_index={payload_idx} "
                     f"source_column={col} first_valid_index={start} rows={n_rows}"
                 )
-            if (
-                start <= end
-                and end + 1400 * prepared_interval < n_rows
-                and bool(np.isnan(hlcvs_arr[end, col, :3]).all())
-            ):
-                raise ValueError(
-                    "all-NaN H/L/C is not allowed at a forced-delist endpoint: "
-                    f"coin={coins_order[payload_idx]} payload_index={payload_idx} "
-                    f"source_column={col} last_valid_index={end} rows={n_rows} "
-                    f"candle_interval_minutes={prepared_interval}"
+            if start <= end:
+                offset_bars, total_bars, last_bar = _aligned_interval_tail_geometry(
+                    end,
+                    n_rows,
+                    prepared_interval=prepared_interval,
+                    data_interval=data_interval,
+                    first_ts_ms=first_ts_ms,
                 )
+                if last_bar >= 0 and (total_bars - 1 - last_bar) > one_day_bars:
+                    if data_interval == prepared_interval or prepared_interval <= 1:
+                        endpoint_invalid = bool(np.isnan(hlcvs_arr[end, col, :3]).all())
+                    else:
+                        bar_start = offset_bars + last_bar * prepared_interval
+                        bucket_hlc = hlcvs_arr[bar_start : min(n_rows, bar_start + prepared_interval), col, :3]
+                        gap_rows = np.isnan(bucket_hlc).all(axis=1)
+                        float32_max = float(np.finfo(np.float32).max)
+                        zero_floor = (
+                            float(np.nextafter(np.float32(0.0), np.float32(1.0), dtype=np.float32)) / 2.0
+                        )
+                        malformed_rows = (
+                            ~np.isfinite(bucket_hlc)
+                            | (bucket_hlc <= zero_floor)
+                            | (bucket_hlc > float32_max)
+                        ).any(axis=1) & ~gap_rows
+                        endpoint_invalid = bool(gap_rows.all() or malformed_rows.any())
+                    if endpoint_invalid:
+                        raise ValueError(
+                            "all-NaN H/L/C is not allowed at a forced-delist endpoint: "
+                            f"coin={coins_order[payload_idx]} payload_index={payload_idx} "
+                            f"source_column={col} last_valid_index={end} rows={n_rows} "
+                            f"candle_interval_minutes={prepared_interval}"
+                        )
 
     column_events: dict[int, dict[int, int]] = {}
     for col, start, end in valid_windows:
@@ -931,11 +1011,12 @@ def _validate_hlcvs_valid_windows_from_mss(
 @dataclass
 class BacktestExecutionSettings:
     market_orders_allowed: bool
-    market_order_near_touch_threshold: float
-    market_order_slippage_pct: float
-    limit_order_fill_buffer_pct: float
-    pnls_max_lookback_days: str | float
-    pnls_max_lookback_days_backtest_value: float
+    market_order_near_touch_fraction: float
+    market_order_slippage_fraction: float
+    limit_order_fill_buffer_fraction: float
+    realized_loss_memory_ema_span_minutes: float
+    loss_gate_enabled: bool
+    loss_gate_max_drawdown_fraction: float | None
 
 
 @dataclass
@@ -962,9 +1043,10 @@ def build_backtest_payload(
     *,
     coin_indices: list[int] | None = None,
     metrics_only: bool = False,
-    skip_btc_analysis: bool = False,
+    metric_requests: Sequence[str] | None = None,
     runtime_config: dict | None = None,
     execution_settings: BacktestExecutionSettings | None = None,
+    selection=None,
 ) -> BacktestPayload:
     """
     Assemble the bundle, bot params, and metadata needed to execute a backtest.
@@ -972,10 +1054,10 @@ def build_backtest_payload(
 
     from config.hsl import require_runtime_support
 
-    require_runtime_support(config, supported_modes=("coin", "pside", "unified"))
+    require_runtime_support(config, supported_modes=("coin", "position_side", "portfolio"))
     if runtime_config is not None:
         require_runtime_support(
-            runtime_config, supported_modes=("coin", "pside", "unified")
+            runtime_config, supported_modes=("coin", "position_side", "portfolio")
         )
     if runtime_config is None:
         runtime_config = compile_runtime_config(
@@ -999,7 +1081,17 @@ def build_backtest_payload(
         metrics_only=metrics_only,
     )
     backtest_params = dict(backtest_params)
-    backtest_params["skip_btc_analysis"] = bool(skip_btc_analysis)
+    if metric_requests is None and metrics_only:
+        from config.scoring import extract_objective_specs
+        from config.limits import normalize_limit_entries
+        metric_requests = [spec.metric for spec in extract_objective_specs(config)]
+        metric_requests.extend(entry["metric"] for entry in normalize_limit_entries(
+            config.get("optimize", {}).get("limits", [])) if entry.get("enabled", True))
+    if metric_requests is not None:
+        from config.metrics import metric_base_name, validate_core_metric_requests
+        requests = sorted({metric_base_name(name) for name in metric_requests})
+        validate_core_metric_requests(config, requests)
+        backtest_params["metric_requests"] = requests
     coins_order = backtest_params.get("coins", [])
     effective_mss = _effective_backtest_market_settings(
         runtime_config,
@@ -1118,6 +1210,26 @@ def build_backtest_payload(
     )
     # RMS readiness belongs to each consuming Rust side/order branch; it must
     # not delay other sides or coins through shared activation metadata.
+    partial_initial_universe = False
+    if selection is not None and config["backtest"].get("organillo_csv") is None:
+        raise ValueError("Organillo prepared eligibility requires backtest.organillo_csv")
+    if config["backtest"].get("organillo_csv") is not None:
+        if selection is None:
+            from organillo import prepare_selection
+            selection = prepare_selection(config, coins_order, timestamps)
+        from organillo import validate_buffers
+        validate_buffers(selection.values, selection.rows, len(timestamps), len(coins_order))
+        expected_hash = config["backtest"].get("organillo_sha256")
+        if expected_hash is not None and selection.sha256 != expected_hash:
+            raise ValueError("Organillo prepared eligibility SHA-256 differs from the configured input; prepare again")
+        first_operational = min(requested_start_idx, len(timestamps) - 1)
+        initial_members = selection.values[selection.rows[first_operational]]
+        # Keep the established all-ones path exact. Only a partial historical
+        # universe needs its future-only warmup contributions removed.
+        partial_initial_universe = not np.all(initial_members)
+        if partial_initial_universe:
+            global_warmup_minutes = max((int(warmup_map.get(coin, default_warm))
+                for i, coin in enumerate(coins_order) if initial_members[i]), default=1)
     first_valid_indices = []
     last_valid_indices = []
     warmup_minutes = []
@@ -1155,11 +1267,14 @@ def build_backtest_payload(
         # Only producer-tagged history budgets may be replaced with a local
         # activation budget. Optimizer activation stamps and untyped external
         # metadata remain authoritative, independent of candidate RMS settings.
-        activation_warm = max(int(warmup_map.get(coin, default_warm)), global_warmup_minutes)
+        coin_global_warm = global_warmup_minutes
+        if partial_initial_universe:
+            coin_global_warm = int(warmup_map.get(coin, default_warm))
+        activation_warm = max(int(warmup_map.get(coin, default_warm)), coin_global_warm)
         metadata_warm = int(coin_meta.get("warmup_minutes", warmup_map.get(coin, default_warm)))
         if coin_meta.get("warmup_minutes_source") == "history":
             metadata_warm = activation_warm
-        warm = max(metadata_warm, int(global_warmup_minutes))
+        warm = max(metadata_warm, int(coin_global_warm))
         warmup_minutes.append(warm)
         # trade_start_idx is in candle units, adjust warm from minutes to candle periods
         warm_bars = (
@@ -1180,17 +1295,26 @@ def build_backtest_payload(
         global_warmup_bars = int(math.ceil(global_warmup_minutes / candle_interval))
     else:
         global_warmup_bars = int(global_warmup_minutes)
+    # Set only for the zero-budget adverse-RMS adjustment. A positive budget
+    # that itself equals one bar does not set the marker.
+    from config.entry_cooldown import ADVERSE_RMS_WARMUP_FLOOR_KEY
+
+    adverse_rms_warmup_floor = False
     if global_warmup_bars == 0:
         from config.entry_cooldown import uses_adverse_rms
         if any(
             p["entry_eligible"] and p["n_positions"] > 0
-            and p["total_wallet_exposure_limit"] > 0 and uses_adverse_rms(p)
+            and p["total_wallet_exposure_limit_ratio"] > 0 and uses_adverse_rms(p)
             for pair in bot_params_list for p in pair.values()
         ):
             # Python has explicitly calculated a zero non-RMS activation budget.
             # Send Rust's minimum active budget rather than its automatic sentinel.
             global_warmup_bars = 1
+            adverse_rms_warmup_floor = True
     backtest_params["global_warmup_bars"] = global_warmup_bars
+    backtest_params.pop(ADVERSE_RMS_WARMUP_FLOOR_KEY, None)
+    if adverse_rms_warmup_floor:
+        backtest_params[ADVERSE_RMS_WARMUP_FLOOR_KEY] = True
 
     warmup_requested = int(
         bundle_meta.get(
@@ -1229,6 +1353,7 @@ def build_backtest_payload(
         trade_start_indices,
         bundle_meta_base,
         coin_indices=coin_indices,
+        selection=selection,
     )
 
     if coin_indices is not None:
@@ -1249,28 +1374,22 @@ def execute_backtest(payload: BacktestPayload, config: dict):
     Execute a prepared backtest payload and expand the resulting analysis.
     """
 
+    from config.entry_cooldown import ADVERSE_RMS_WARMUP_FLOOR_KEY
+
+    execution_params = dict(payload.backtest_params)
+    execution_params.pop(ADVERSE_RMS_WARMUP_FLOOR_KEY, None)
+    execution_params["profile"] = not execution_params.get("metrics_only", False)
     backtest_result = pbr.run_backtest_bundle(
         payload.bundle,
         payload.bot_params_list,
         payload.strategy_params_list,
         payload.exchange_params,
-        payload.backtest_params,
+        execution_params,
     )
-    if len(backtest_result) == 5:
-        (
-            fills,
-            equities_array,
-            analysis_usd,
-            analysis_btc,
-            hard_stop_plot_data,
-        ) = backtest_result
-    elif len(backtest_result) == 4:
-        fills, equities_array, analysis_usd, analysis_btc = backtest_result
-        hard_stop_plot_data = {}
-    else:
-        raise ValueError(
-            f"run_backtest_bundle returned {len(backtest_result)} values; expected 4 or 5"
-        )
+    if len(backtest_result) != 4:
+        raise ValueError("run_backtest_bundle must return the versioned four-value core result")
+    fills, equities_array, analysis_core, hard_stop_plot_data = backtest_result
+    analysis = decode_core_analysis(analysis_core)
 
     rust_profile = {}
     if isinstance(hard_stop_plot_data, dict):
@@ -1282,62 +1401,25 @@ def execute_backtest(payload: BacktestPayload, config: dict):
     payload.hard_stop_plot_data = dict(hard_stop_plot_data or {})
     payload.hard_stop_plot_data.pop("_rust_profile", None)
     if payload.backtest_params.get("metrics_only", False):
-        payload.hard_stop_plot_data = {
-            key: value
-            for key, value in payload.hard_stop_plot_data.items()
-            if key == "hsl"
-        }
-        analysis = expand_analysis(
-            analysis_usd, analysis_btc, None, equities_array, config
-        )
+        payload.hard_stop_plot_data = {}
         return None, None, analysis
 
     equities_array = np.asarray(equities_array)
-    analysis = expand_analysis(
-        analysis_usd, analysis_btc, fills, equities_array, config
-    )
     if bool(analysis.get("liquidated", False)):
         final_equity_usd = (
             float(equities_array[-1, 1]) if equities_array.size else float("nan")
         )
         logging.debug(
-            "Backtest liquidated early | final_equity_usd=%.6f | liquidation_threshold=%.6f",
+            "Backtest liquidated early | final_equity_usd=%.6f | equity_floor_fraction=%.6f",
             final_equity_usd,
             float(
                 get_optional_config_value(
-                    config, "backtest.liquidation_threshold", 0.05
+                    config, "backtest.equity_floor_fraction", 0.05
                 )
                 or 0.0
             ),
         )
     return fills, equities_array, analysis
-
-
-def calc_backtest_completion_ratio(equities_array, config: dict) -> float | None:
-    backtest_cfg = config.get("backtest", {}) if isinstance(config, dict) else {}
-    if not isinstance(backtest_cfg, dict):
-        return None
-    start_date = backtest_cfg.get("start_date")
-    end_date = backtest_cfg.get("end_date")
-    if start_date is None or end_date is None:
-        return None
-    equities = np.asarray(equities_array)
-    if equities.ndim != 2 or equities.shape[0] == 0 or equities.shape[1] == 0:
-        return None
-    requested_start_ts = int(date_to_ts(str(start_date)))
-    requested_end_ts = int(date_to_ts(format_end_date(str(end_date))))
-    requested_span = requested_end_ts - requested_start_ts
-    if requested_span <= 0:
-        return 1.0
-    first_equity_ts = int(equities[0, 0])
-    last_equity_ts = int(equities[-1, 0])
-    if last_equity_ts < first_equity_ts:
-        return 0.0
-    candle_interval_minutes = int(backtest_cfg.get("candle_interval_minutes", 1) or 1)
-    final_covered_ts = last_equity_ts + max(1, candle_interval_minutes) * 60_000
-    covered_end_ts = min(requested_end_ts, final_covered_ts)
-    covered_span = max(0, covered_end_ts - requested_start_ts)
-    return float(np.clip(covered_span / requested_span, 0.0, 1.0))
 
 
 def subset_backtest_payload(
@@ -1397,7 +1479,12 @@ def subset_backtest_payload(
         coin_entry["index"] = new_idx
         new_meta["coins"].append(coin_entry)
 
-    new_bundle = pbr.HlcvsBundle(subset_hlcvs, btc_np, ts_np, new_meta)
+    if getattr(payload.bundle, "eligibility", None) is not None:
+        values = np.ascontiguousarray(np.asarray(payload.bundle.eligibility)[:, source_columns])
+        new_bundle = pbr.HlcvsBundle(subset_hlcvs, btc_np, ts_np, new_meta,
+                                   values, payload.bundle.eligibility_rows)
+    else:
+        new_bundle = pbr.HlcvsBundle(subset_hlcvs, btc_np, ts_np, new_meta)
 
     def _select(seq):
         return [seq[pos] for pos in selected_positions]
@@ -1415,6 +1502,41 @@ def subset_backtest_payload(
     ]:
         if key in new_backtest_params and isinstance(new_backtest_params[key], list):
             new_backtest_params[key] = _select(new_backtest_params[key])
+    # Absent, None and empty sequences mean that no inception facts are supplied.
+    if "inception_timestamps_ms" in new_backtest_params:
+        inception_facts = new_backtest_params["inception_timestamps_ms"]
+        if inception_facts is not None:
+            if isinstance(inception_facts, np.ndarray):
+                if inception_facts.ndim != 1:
+                    raise ValueError(
+                        "inception_timestamps_ms numpy array must be 1D, "
+                        f"got ndim={inception_facts.ndim}"
+                    )
+                if inception_facts.dtype.kind in ("i", "u"):
+                    inception_seq = inception_facts.tolist()
+                elif inception_facts.dtype.kind == "O":
+                    inception_seq = list(inception_facts)
+                else:
+                    raise TypeError(
+                        "inception_timestamps_ms numpy array has unsupported dtype "
+                        f"{inception_facts.dtype}"
+                    )
+            elif isinstance(inception_facts, Sequence) and not isinstance(
+                inception_facts, (str, bytes, bytearray)
+            ):
+                inception_seq = list(inception_facts)
+            else:
+                raise TypeError(
+                    "inception_timestamps_ms must be a sequence or 1D numpy array, "
+                    f"got {type(inception_facts).__name__}"
+                )
+            if len(inception_seq) > 0:
+                if len(inception_seq) != len(coins_meta):
+                    raise ValueError(
+                        f"inception_timestamps_ms length ({len(inception_seq)}) does not match "
+                        f"payload coin count ({len(coins_meta)})"
+                    )
+                new_backtest_params["inception_timestamps_ms"] = _select(inception_seq)
     new_backtest_params.pop("active_coin_indices", None)
     hsl = new_backtest_params.get("equity_hard_stop_loss")
     if hsl is not None and hsl.get("engine") == "hsl" and hsl["mode"] == "coin":
@@ -1435,202 +1557,44 @@ def subset_backtest_payload(
     )
 
 
-def process_forager_fills(
-    fills,
-    coins,
-    hlcvs,
-    equities_array,
-    balance_sample_divider: int = 60,
-):
-    fdf = pd.DataFrame(
-        fills,
-        columns=[
-            "index",
-            "timestamp",
-            "coin",
-            "pnl",
-            "fee_paid",
-            "usd_total_balance",
-            "btc_cash_wallet",
-            "usd_cash_wallet",
-            "btc_price",
-            "qty",
-            "price",
-            "psize",
-            "pprice",
-            "type",
-            "liquidity",
-            "wallet_exposure",
-            "twe_long",
-            "twe_short",
-            "twe_net",
-        ],
+def build_backtest_frames(fills, equities_array):
+    """Build factual exports; display downsampling never changes saved equity."""
+    columns = [
+        "index", "timestamp", "coin", "pnl", "fee_paid", "usd_total_balance",
+        "btc_cash_wallet", "usd_cash_wallet", "btc_price", "qty", "price",
+        "psize", "pprice", "type", "liquidity", "wallet_exposure",
+        "twe_long", "twe_short", "twe_net",
+    ]
+    fdf = pd.DataFrame(fills, columns=columns)
+    fdf["timestamp"] = pd.to_datetime(fdf["timestamp"].astype(np.int64), unit="ms")
+    fdf["index"] = fdf["index"].astype(int)
+    fdf["minute"] = fdf["index"]
+    numeric = [name for name in columns if name not in {"index", "timestamp", "coin", "type", "liquidity"}]
+    fdf[numeric] = fdf[numeric].apply(pd.to_numeric, errors="raise")
+    fdf["btc_total_balance"] = np.where(
+        fdf["btc_price"] > 0.0, fdf["usd_total_balance"] / fdf["btc_price"], np.nan
     )
-    if not fdf.empty:
-        fdf["timestamp"] = pd.to_datetime(fdf["timestamp"].astype(np.int64), unit="ms")
-        fdf["index"] = fdf["index"].astype(int)
-        fdf["minute"] = fdf["index"].astype(int)
-        numeric_cols = [
-            "pnl",
-            "fee_paid",
-            "usd_total_balance",
-            "btc_cash_wallet",
-            "usd_cash_wallet",
-            "btc_price",
-            "qty",
-            "price",
-            "psize",
-            "pprice",
-            "wallet_exposure",
-            "twe_long",
-            "twe_short",
-            "twe_net",
-        ]
-        fdf[numeric_cols] = fdf[numeric_cols].apply(pd.to_numeric, errors="coerce")
-        fdf["btc_total_balance"] = np.where(
-            fdf["btc_price"] > 0.0,
-            fdf["usd_total_balance"] / fdf["btc_price"],
-            np.nan,
-        )
+    equities = np.asarray(equities_array, dtype=np.float64)
+    if equities.ndim != 2 or equities.shape[1] != 4:
+        raise ValueError("Native equity export must contain timestamp, USD, BTC and strategy equity")
+    index = pd.to_datetime(equities[:, 0].astype(np.int64), unit="ms")
+    if not index.is_unique or not index.is_monotonic_increasing:
+        raise ValueError("Native equity clocks must be unique and increasing")
+    frame = pd.DataFrame(
+        equities[:, 1:], index=index,
+        columns=["usd_total_equity", "btc_total_equity", "strategy_equity"],
+    )
+    cash_columns = ["usd_cash_wallet", "usd_total_balance", "btc_cash_wallet", "btc_total_balance"]
+    if fdf.empty:
+        for name in cash_columns:
+            frame[name] = np.nan
     else:
-        fdf["minute"] = pd.Series(dtype=int)
-        fdf["btc_total_balance"] = pd.Series(dtype=float)
-    analysis_appendix = {}
-
-    pnls = {}
-    for pside in ["long", "short"]:
-        fdfc = fdf[fdf.type.str.contains(pside)]
-        profit = fdfc[fdfc.pnl > 0.0].pnl.sum()
-        loss = fdfc[fdfc.pnl < 0.0].pnl.sum()
-        if len(fdfc) == 0:
-            pnls[pside] = 0.0
-            analysis_appendix[f"loss_profit_ratio_{pside}"] = 1.0
-            continue
-        pnls[pside] = profit + loss
-        analysis_appendix[f"loss_profit_ratio_{pside}"] = (
-            abs(loss / profit) if profit != 0.0 else 1.0
-        )
-    pnl_sum = pnls["long"] + pnls["short"]
-    analysis_appendix["pnl_ratio_long_short"] = (
-        pnls["long"] / pnl_sum if pnl_sum != 0.0 else 0.5
-    )
-    sample_divider = max(1, int(balance_sample_divider))
-    if not fdf.empty:
-        timestamps_ns = fdf["timestamp"].astype("int64")
-        bucket = (timestamps_ns // (sample_divider * 60_000 * 1_000_000)) * (
-            sample_divider * 60_000 * 1_000_000
-        )
-        usd_cash_series = (
-            fdf.groupby(bucket)["usd_cash_wallet"].last().rename("usd_cash_wallet")
-        )
-        usd_total_balance_series = (
-            fdf.groupby(bucket)["usd_total_balance"].last().rename("usd_total_balance")
-        )
-        btc_cash_series = (
-            fdf.groupby(bucket)["btc_cash_wallet"].last().rename("btc_cash_wallet")
-        )
-        btc_total_balance_series = (
-            fdf.groupby(bucket)["btc_total_balance"].last().rename("btc_total_balance")
-        )
-        # convert to datetime index for easier alignment
-        usd_cash_series.index = pd.to_datetime(usd_cash_series.index, unit="ns")
-        usd_total_balance_series.index = pd.to_datetime(
-            usd_total_balance_series.index, unit="ns"
-        )
-        btc_cash_series.index = pd.to_datetime(btc_cash_series.index, unit="ns")
-        btc_total_balance_series.index = pd.to_datetime(
-            btc_total_balance_series.index, unit="ns"
-        )
-    else:
-        empty_dtidx = pd.DatetimeIndex([])
-        usd_cash_series = pd.Series(
-            dtype=float, name="usd_cash_wallet", index=empty_dtidx
-        )
-        usd_total_balance_series = pd.Series(
-            dtype=float, name="usd_total_balance", index=empty_dtidx
-        )
-        btc_cash_series = pd.Series(
-            dtype=float, name="btc_cash_wallet", index=empty_dtidx
-        )
-        btc_total_balance_series = pd.Series(
-            dtype=float, name="btc_total_balance", index=empty_dtidx
-        )
-    equities_array = np.asarray(equities_array)
-    equities_index = pd.to_datetime(equities_array[:, 0].astype(np.int64), unit="ms")
-    edf = pd.Series(
-        equities_array[:, 1],
-        index=equities_index,
-        name="usd_total_equity",
-    )
-    ebdf = pd.Series(
-        equities_array[:, 2],
-        index=equities_index,
-        name="btc_total_equity",
-    )
-    if equities_array.shape[1] > 3:
-        strategy_eq_series = pd.Series(
-            equities_array[:, 3],
-            index=equities_index,
-            name="strategy_equity",
-        )
-    else:
-        strategy_eq_series = pd.Series(
-            dtype=float, name="strategy_equity", index=equities_index
-        )
-    bal_eq = pd.concat(
-        [
-            usd_cash_series,
-            usd_total_balance_series,
-            edf,
-            strategy_eq_series,
-            btc_cash_series,
-            btc_total_balance_series,
-            ebdf,
-        ],
-        axis=1,
-        join="outer",
-    )
-    if bal_eq.empty:
-        bal_eq = pd.DataFrame(
-            columns=[
-                "usd_cash_wallet",
-                "usd_total_balance",
-                "usd_total_equity",
-                "strategy_equity",
-                "btc_cash_wallet",
-                "btc_total_balance",
-                "btc_total_equity",
-            ]
-        )
-    else:
-        bal_eq = bal_eq.sort_index()
-        bal_eq = bal_eq[~bal_eq.index.duplicated(keep="first")]
-        bal_eq = (
-            bal_eq.reindex(
-                columns=[
-                    "usd_cash_wallet",
-                    "usd_total_balance",
-                    "usd_total_equity",
-                    "strategy_equity",
-                    "btc_cash_wallet",
-                    "btc_total_balance",
-                    "btc_total_equity",
-                ]
-            )
-            .ffill()
-            .bfill()
-        )
-        if sample_divider > 1 and not bal_eq.empty:
-            if isinstance(bal_eq.index, pd.DatetimeIndex):
-                try:
-                    bal_eq = bal_eq.resample(f"{sample_divider}min").last()
-                except ValueError:
-                    bal_eq = bal_eq.iloc[::sample_divider]
-            else:
-                bal_eq = bal_eq.iloc[::sample_divider]
-            bal_eq = bal_eq.dropna(how="all").ffill().bfill()
-    bal_eq = bal_eq.round(4).astype(np.float32)
-    return fdf, sort_dict_keys(analysis_appendix), bal_eq
+        # Carry only observed fill balances forward, never a future fill backwards.
+        cash = fdf.set_index("timestamp")[cash_columns]
+        cash = cash.loc[~cash.index.duplicated(keep="last")].sort_index()
+        cash = cash.reindex(cash.index.union(index)).ffill().reindex(index)
+        frame = frame.join(cash)
+    return fdf, frame
 
 
 def compare_dicts(dict1, dict2, path=""):
@@ -1677,18 +1641,33 @@ def check_keys(dict0, dict1):
     return check_nested(dict0, dict1)
 
 
-def get_cache_hash(config, exchange):
+def _prime_external_source_symbol_maps(venues):
+    """Derive missing symbol maps from local metadata before fingerprinting candles."""
+    for venue in sorted(venues):
+        cache_dir = Path("caches") / venue
+        if (cache_dir / "coin_to_symbol_map.json").is_file():
+            continue
+        markets_path = cache_dir / "markets.json"
+        try:
+            with markets_path.open(encoding="utf-8") as stream:
+                markets = json.load(stream)
+        except FileNotFoundError:
+            continue  # In particular, an unused Binance fallback need not have metadata.
+        except (OSError, ValueError) as exc:
+            logging.debug("Cannot initialize external source symbol map for %s: %s", venue, type(exc).__name__)
+            continue  # The normal loader owns validation when the venue is actually needed.
+        if isinstance(markets, dict) and markets and all(
+            isinstance(market, dict) and market.get("symbol") for market in markets.values()
+        ):
+            create_coin_symbol_map_cache(venue, markets, verbose=False)
+
+
+def _cache_market_identities(config, exchange, coins=None):
+    """Resolve the same source identities for cache keys and source revision checks."""
     exchanges_cfg = require_config_value(config, "backtest.exchanges")
-    data_coins = effective_backtest_data_coins(config)
-    minimum_coin_age = require_live_value(config, "minimum_coin_age_days")
+    data_coins = effective_backtest_data_coins(config) if coins is None else coins
     coin_sources = config.get("backtest", {}).get("coin_sources") or {}
-    coin_sources_sorted = sorted((str(k), str(v)) for k, v in coin_sources.items())
-    market_settings_sources = (
-        config.get("backtest", {}).get("market_settings_sources") or {}
-    )
-    market_settings_sources_sorted = sorted(
-        (str(k), str(v)) for k, v in market_settings_sources.items()
-    )
+    market_settings_sources = config.get("backtest", {}).get("market_settings_sources") or {}
     identity_exchanges = (
         [
             *exchanges_cfg,
@@ -1705,29 +1684,96 @@ def get_cache_hash(config, exchange):
             if str(venue).strip()
         }
     )
+    has_external_source = bool(config.get("backtest", {}).get("ohlcv_source_dir"))
+    if has_external_source:
+        _prime_external_source_symbol_maps(set(identity_exchanges) | {"binance"})
+    forced_stock_perp_aliases = set()
+    stock_perp_candidate_venues = {"hyperliquid"}
+    if has_external_source and exchange == "combined" and "hyperliquid" in identity_exchanges:
+        forced_sources = _filter_forced_sources_for_coins(
+            coin_sources, data_coins, defer_unavailable=True
+        )
+        forced_stock_perp_aliases = {
+            alias for coin in data_coins
+            if (alias := _forced_hyperliquid_stock_perp_alias(coin, forced_sources))
+        }
+        if config["backtest"].get("volume_normalization", True):
+            # Combined preparation also reads overlap candidates on other venues.
+            stock_perp_candidate_venues.update(
+                to_standard_exchange_name(venue)
+                for venue in [*exchanges_cfg, *forced_sources.values()]
+            )
     resolved_market_identities = []
     for venue in identity_exchanges:
-        for coin in data_coins:
+        venue_coins = (
+            sorted(set(data_coins) | forced_stock_perp_aliases)
+            if venue in stock_perp_candidate_venues and forced_stock_perp_aliases else data_coins
+        )
+        for coin in venue_coins:
             try:
                 symbol = coin_to_symbol(coin, venue, verbose=False)
             except MarketIdentifierResolutionError:
                 symbol = None
             resolved_market_identities.append((venue, str(coin), symbol))
+    return resolved_market_identities
+
+
+def _external_source_revision(config, exchange, identities=None):
+    """Include selected coin directories and every eligible external BTC source."""
+    source = config.get("backtest", {}).get("ohlcv_source_dir")
+    if not source:
+        return None
+    identities = list(_cache_market_identities(config, exchange) if identities is None else identities)
+    venues = {venue for venue, _coin, _symbol in identities} | {"binance"}
+    for venue in sorted(venues):
+        try:
+            symbol = coin_to_symbol("BTC", venue, verbose=False)
+        except MarketIdentifierResolutionError:
+            symbol = None
+        identities.append((venue, "BTC", symbol))
+    return external_source_revision(source, identities)
+
+
+def _assert_external_source_unchanged(config, exchange, expected):
+    """Never publish or return prepared arrays under a newer raw-source identity."""
+    if expected is not None and _external_source_revision(config, exchange) != expected:
+        raise ExternalSourceChangedError("External OHLCV source changed during preparation; retry")
+
+
+def get_cache_hash(config, exchange, *, source_revision=None):
+    from preparation_identity import CACHE_REQUEST_SCHEMA_VERSION, gap_tolerance_minutes
+
+    exchanges_cfg = require_config_value(config, "backtest.exchanges")
+    data_coins = effective_backtest_data_coins(config)
+    minimum_coin_age = {side: minimum_coin_age_days(config, side) for side in POSITION_SIDES}
+    coin_sources = config.get("backtest", {}).get("coin_sources") or {}
+    coin_sources_sorted = sorted((str(k), str(v)) for k, v in coin_sources.items())
+    market_settings_sources = (
+        config.get("backtest", {}).get("market_settings_sources") or {}
+    )
+    market_settings_sources_sorted = sorted(
+        (str(k), str(v)) for k, v in market_settings_sources.items()
+    )
+    resolved_market_identities = _cache_market_identities(config, exchange, data_coins)
     to_hash = {
+        "cache_request_schema_version": CACHE_REQUEST_SCHEMA_VERSION,
         "coins": data_coins,
         "end_date": format_end_date(require_config_value(config, "backtest.end_date")),
         "start_date": require_config_value(config, "backtest.start_date"),
         "exchange": exchanges_cfg if exchange == "combined" else exchange,
         "minimum_coin_age_days": minimum_coin_age,
-        "gap_tolerance_ohlcvs_minutes": require_config_value(
-            config, "backtest.gap_tolerance_ohlcvs_minutes"
-        ),
+        "age_admission_contract": 1,
+        "gap_tolerance_ohlcvs_minutes": gap_tolerance_minutes(config),
         "ohlcv_source_dir": config.get("backtest", {}).get("ohlcv_source_dir"),
         "coin_sources": coin_sources_sorted,
         "market_settings_sources": market_settings_sources_sorted,
         "resolved_market_identities": resolved_market_identities,
         "hlcv_preparation_algorithm_version": HLCV_PREPARATION_ALGORITHM_VERSION,
     }
+    if source_revision is None:
+        source_revision = _external_source_revision(config, exchange, resolved_market_identities)
+    if source_revision is not None:
+        to_hash["external_source_revision"] = source_revision
     if exchange == "combined":
         to_hash["volume_normalization"] = bool(
             config.get("backtest", {}).get("volume_normalization", True)
@@ -1840,8 +1886,178 @@ def _get_hlcvs_cache_dir_for_save(config, exchange, coins, cache_hash, timestamp
     return HLCVS_CACHE_ROOT / dir_name
 
 
-def load_coins_hlcvs_from_cache(config, exchange, warmup_minutes=0):
-    cache_hash = get_cache_hash(config, exchange)
+def _required_inception_coins(config, coins, mss, *, inception_fact_coins=None):
+    """Find enabled positive-age prepared memberships.
+
+    Optimizer acquisition supplies its reachable-side sizing view, so sides that
+    candidates can activate are included without querying permanently disabled
+    sides. Suite acquisition supplies the exact assigned-context coin union.
+    This transient requirement changes neither age policy nor cache identity.
+    Explicit dataset overrides are immutable inputs and do not use this retry gate.
+    """
+    exchanges = require_config_value(config, "backtest.exchanges")
+    # A combined cache can contain different venues. A qualified permission must
+    # resolve against each column's factual venue, not any configured exchange.
+    venues = {coin: mss[coin]["exchange"] for coin in coins if mss[coin].get("exchange")}
+    def reconcile(identifiers):
+        return reconcile_backtest_coin_identifiers(
+            identifiers, set(coins), exchanges, coin_exchanges=venues,
+        )
+    if inception_fact_coins is None:
+        from config.universe import require_side_universe_sources
+        required = set()
+        for side in POSITION_SIDES:
+            if minimum_coin_age_days(config, side) <= 0 or not backtest_side_enabled(config, side):
+                continue
+            approved = require_side_universe_sources(config, "approved_coins")[side]
+            ignored = require_side_universe_sources(config, "ignored_coins")[side]
+            if not isinstance(approved, list) or not isinstance(ignored, list):
+                raise TypeError("inception acquisition requires prepared side coin memberships")
+            allowed = reconcile(approved)
+            excluded = reconcile(ignored)
+            required.update(set(allowed) - set(excluded))
+    else:
+        if not isinstance(inception_fact_coins, frozenset) or any(not isinstance(c, str) for c in inception_fact_coins):
+            raise TypeError("inception_fact_coins must be a frozenset of coin identifiers or None")
+        required = set(reconcile(inception_fact_coins))
+    return [coin for coin in coins if coin in required]
+
+
+def _has_current_inception_policy(settings):
+    version = settings.get("asset_inception_policy_version")
+    return type(version) is int and version == ASSET_INCEPTION_POLICY_VERSION
+
+
+def _current_inception_timestamp(settings):
+    if _has_current_inception_policy(settings):
+        return inception_timestamp_ms(settings.get("inception_timestamp_ms"))
+    return None
+
+
+def _automatic_cache_unresolved_inception_coins(config, coins, mss, *, inception_fact_coins=None):
+    required = _required_inception_coins(config, coins, mss, inception_fact_coins=inception_fact_coins)
+    return [coin for coin in required if _current_inception_timestamp(mss[coin]) is None]
+
+
+def _discard_legacy_inception(mss, coins):
+    """Strip old age facts from a runtime view without changing the input dataset."""
+    legacy = [
+        coin for coin in coins
+        if not _has_current_inception_policy(mss[coin])
+        and mss[coin].get("inception_timestamp_ms") is not None
+    ]
+    if not legacy:
+        return mss
+    updated = dict(mss)
+    for coin in legacy:
+        updated[coin] = {**mss[coin], "inception_timestamp_ms": None}
+    return updated
+
+
+async def _resolve_prepared_inception(config, exchange, coins, mss, *, inception_fact_coins=None):
+    required = _required_inception_coins(config, coins, mss, inception_fact_coins=inception_fact_coins)
+    updated = _discard_legacy_inception(mss, coins)
+    pending = [
+        coin for coin in required
+        if _current_inception_timestamp(mss[coin]) is None
+        or mss[coin].get("asset_inception_provisional")
+    ]
+    if not pending:
+        return updated
+    markets = {
+        coin: [(mss[coin].get("exchange") or exchange, mss[coin])]
+        for coin in pending
+        if mss[coin].get("symbol") and (mss[coin].get("exchange") or exchange != "combined")
+    }
+    facts = await resolve_asset_inception(markets, allow_remote=not is_offline()) if markets else {}
+    updated = dict(updated)
+    for coin in pending:
+        settings = updated[coin]
+        evidence = facts.get(coin)
+        if evidence is None and _has_current_inception_policy(settings):
+            continue
+        previous = _current_inception_timestamp(settings)
+        if (
+            evidence is not None and previous is not None
+            and evidence.asset_id == settings.get("asset_inception_asset_id")
+            and evidence.timestamp_ms > previous
+        ):
+            continue  # The verified earlier observation is still evidence.
+        updated[coin] = {
+            **settings,
+            "asset_inception_policy_version": ASSET_INCEPTION_POLICY_VERSION,
+            "inception_timestamp_ms": evidence.timestamp_ms if evidence else None,
+            "asset_inception_source": evidence.source if evidence else None,
+            "asset_inception_asset_id": evidence.asset_id if evidence else None,
+            "asset_inception_provisional": evidence.is_provisional if evidence else False,
+        }
+    unresolved = sum(_current_inception_timestamp(updated[coin]) is None for coin in pending)
+    if unresolved:
+        logging.warning("[age] asset inception remains unknown | symbols=%d action=gate_initial_entries", unresolved)
+    return updated
+
+
+def _inception_market_identity_matches(previous, current):
+    return (
+        bool(current.get("exchange"))
+        and previous.get("exchange") == current.get("exchange")
+        and previous.get("ohlcv_source") == current.get("ohlcv_source")
+        and market_inception_identity(previous) == market_inception_identity(current)
+    )
+
+
+def _preserve_cached_inception_facts(config, exchange, mss, *, cache_hash=None, source_revision=None):
+    """Carry matching, verified facts through independent candle-cache rebuilds.
+
+    A transient lookup cannot erase a known fact. New positive facts win; only
+    unknown values on the same coin, venue and source identity may be repaired.
+    Read JSON independently of candle warmup/array validity and never mutate the
+    acquisition result or a caller-owned metadata dictionary.
+    """
+    unresolved = [coin for coin, settings in mss.items() if not coin.startswith("__")
+                  and _current_inception_timestamp(settings) is None]
+    if not unresolved:
+        return mss
+    if cache_hash is None:
+        cache_hash = get_cache_hash(config, exchange, source_revision=source_revision)
+    cache_dir = _resolve_hlcvs_cache_dir(cache_hash)
+    if cache_dir is None:
+        return mss
+    try:
+        cached = verify_hlcvs_manifest_metadata(
+            cache_dir, expected_cache_hash=cache_hash, expected_exchange=exchange,
+        )
+        old_mss = cached["market_specific_settings"]
+        old_coins = set(cached["coins"])
+        retained = {}
+        for coin in unresolved:
+            old = old_mss.get(coin, {})
+            new = mss[coin]
+            if coin not in old_coins or not _inception_market_identity_matches(old, new):
+                continue
+            if _current_inception_timestamp(old) is not None:
+                retained[coin] = {
+                    key: value for key, value in old.items()
+                    if key.startswith("asset_inception_") or key == "inception_timestamp_ms"
+                }
+    except (HlcvsManifestError, OSError, TypeError, ValueError) as exc:
+        logging.info("[hlcvs] cannot retain unverified inception facts from %s: %s", cache_dir, exc)
+        return mss
+    if not retained:
+        return mss
+    preserved = deepcopy(mss)
+    for coin, fact in retained.items():
+        preserved[coin].update(fact)
+    return preserved
+
+
+def load_coins_hlcvs_from_cache(
+    config, exchange, warmup_minutes=0, *, inception_fact_coins=None, allow_unresolved_inception=False,
+    source_revision=None,
+):
+    if source_revision is None:
+        source_revision = _external_source_revision(config, exchange)
+    cache_hash = get_cache_hash(config, exchange, source_revision=source_revision)
     cache_dir = _resolve_hlcvs_cache_dir(cache_hash)
     if cache_dir and os.path.exists(cache_dir):
         manifest = load_hlcvs_manifest(cache_dir)
@@ -1857,11 +2073,9 @@ def load_coins_hlcvs_from_cache(config, exchange, warmup_minutes=0):
                 cache_dir,
             )
             return None
-        else:
-            # Collect the arrays the verifier already decompressed so we don't
-            # pay a second multi-GB decompression below.
-            verified_arrays: dict = {}
-            verify_hlcvs_manifest(cache_dir, manifest, out_arrays=verified_arrays)
+        metadata = verify_hlcvs_manifest_metadata(
+            cache_dir, manifest, expected_cache_hash=cache_hash, expected_exchange=exchange,
+        )
         # Check warmup sufficiency: cached data must cover at least the needed warmup
         meta_path = cache_dir / "cache_meta.json"
         if meta_path.exists():
@@ -1878,14 +2092,36 @@ def load_coins_hlcvs_from_cache(config, exchange, warmup_minutes=0):
                 f"needed={warmup_minutes} min. Will re-fetch."
             )
             return None
-        coins = json.load(open(cache_dir / "coins.json"))
-        mss = json.load(open(cache_dir / "market_specific_settings.json"))
+        coins = metadata["coins"]
+        mss = metadata["market_specific_settings"]
+        if not allow_unresolved_inception:
+            unresolved = _automatic_cache_unresolved_inception_coins(
+                config, coins, mss, inception_fact_coins=inception_fact_coins,
+            )
+            if unresolved:
+                logging.info("[hlcvs] cache has unresolved inception for %s", unresolved)
+                return None
+        # Only reusable caches materialize arrays. Full integrity validation is
+        # still required, and its arrays are reused instead of decompressed twice.
+        verified_arrays: dict = {}
+        verify_hlcvs_manifest(cache_dir, manifest, out_arrays=verified_arrays)
         # verify_hlcvs_manifest hard-fails unless all three array artifacts
         # exist and match their recorded hashes, so the verified arrays are
         # authoritative here — no re-read needed.
         hlcvs = verified_arrays["hlcvs"]
         timestamps = verified_arrays["timestamps"]
         btc_usd_prices = verified_arrays["btc_usd_prices"]
+        try:
+            if (
+                source_revision is not None
+                and _external_source_revision(config, exchange) != source_revision
+            ):
+                raise ExternalSourceChangedError(
+                    "External OHLCV source changed while loading cache; retry"
+                )
+        except BaseException:
+            release_materialized_payload(hlcvs)
+            raise
         logging.info(f"{exchange} Loaded hlcvs data from cache {cache_dir}")
         results_path = oj(
             require_config_value(config, "backtest.base_dir"), exchange, ""
@@ -1904,8 +2140,16 @@ def save_coins_hlcvs_to_cache(
     timestamps=None,
     warmup_minutes=0,
     force_overwrite=False,
+    *,
+    inception_fact_coins=None,
+    source_revision=None,
 ):
-    cache_hash = get_cache_hash(config, exchange)
+    if source_revision is None:
+        source_revision = _external_source_revision(config, exchange)
+    else:
+        _assert_external_source_unchanged(config, exchange, source_revision)
+    cache_hash = get_cache_hash(config, exchange, source_revision=source_revision)
+    mss = _preserve_cached_inception_facts(config, exchange, mss, cache_hash=cache_hash)
     cache_dir = _get_hlcvs_cache_dir_for_save(
         config,
         exchange,
@@ -1925,8 +2169,32 @@ def save_coins_hlcvs_to_cache(
             if existing_warmup >= warmup_minutes and manifest_has_required_schema(
                 existing_manifest
             ):
-                verify_hlcvs_manifest(cache_dir, existing_manifest)
-                return cache_dir
+                metadata = verify_hlcvs_manifest_metadata(
+                    cache_dir, existing_manifest, expected_cache_hash=cache_hash,
+                    expected_exchange=exchange,
+                )
+                existing_coins = metadata["coins"]
+                existing_mss = metadata["market_specific_settings"]
+                unresolved = _automatic_cache_unresolved_inception_coins(
+                    config, existing_coins, existing_mss,
+                    inception_fact_coins=inception_fact_coins,
+                )
+                corrected = []
+                for coin in existing_coins:
+                    old, new = existing_mss[coin], mss.get(coin)
+                    if new is None or not _inception_market_identity_matches(old, new):
+                        continue
+                    previous = _current_inception_timestamp(old)
+                    incoming = _current_inception_timestamp(new)
+                    if previous is not None and incoming is not None and previous != incoming:
+                        corrected.append(coin)
+                if not unresolved and not corrected:
+                    verify_hlcvs_manifest(cache_dir, existing_manifest)
+                    _assert_external_source_unchanged(config, exchange, source_revision)
+                    return cache_dir
+                logging.info(
+                    "[hlcvs] refreshing cache inception: unresolved=%s corrected=%s", unresolved, corrected,
+                )
         except (HlcvsManifestError, OSError, TypeError, ValueError) as exc:
             logging.warning(
                 "[hlcvs] existing cache %s failed validation; overwriting: %s",
@@ -1965,21 +2233,72 @@ def save_coins_hlcvs_to_cache(
             is_compressed=is_compressed,
         )
         raise_if_backtest_cancel_requested("cache publish")
-        if cache_dir.exists():
-            os.replace(cache_dir, backup_cache_dir)
-        try:
-            os.replace(tmp_cache_dir, cache_dir)
-        except BaseException:
-            if backup_cache_dir.exists() and not cache_dir.exists():
-                os.replace(backup_cache_dir, cache_dir)
-            raise
+        with _hlcvs_cache_publish_lock(cache_dir):
+            _assert_external_source_unchanged(config, exchange, source_revision)
+            _replace_hlcvs_cache_directory(cache_dir, tmp_cache_dir, backup_cache_dir)
         published = True
     finally:
         if not published and tmp_cache_dir.exists():
             shutil.rmtree(tmp_cache_dir, ignore_errors=True)
-        if backup_cache_dir.exists():
+        if backup_cache_dir.exists() and cache_dir.exists():
             shutil.rmtree(backup_cache_dir, ignore_errors=True)
     return cache_dir
+
+
+def _hlcvs_cache_publish_lock(cache_dir):
+    return portalocker.Lock(cache_dir.with_name(f".{cache_dir.name}.publish.lock"), timeout=10)
+
+
+def _replace_hlcvs_cache_directory(cache_dir, tmp_cache_dir, backup_cache_dir):
+    if cache_dir.exists():
+        os.replace(cache_dir, backup_cache_dir)
+    try:
+        os.replace(tmp_cache_dir, cache_dir)
+    except BaseException:
+        if backup_cache_dir.exists() and not cache_dir.exists():
+            os.replace(backup_cache_dir, cache_dir)
+        raise
+
+
+def _publish_refreshed_inception(cache_dir, previous, updated):
+    """Publish a verified metadata refresh alongside the existing array artifacts."""
+    previous_hash = hash_json_value(previous)
+    updated_hash = hash_json_value(updated)
+    if previous_hash == updated_hash:
+        return
+    with _hlcvs_cache_publish_lock(cache_dir):
+        manifest = load_hlcvs_manifest(cache_dir)
+        if manifest is None:
+            return
+        entry = manifest["files"]["market_specific_settings"]
+        if entry["sha256"] != previous_hash:
+            return
+        verify_hlcvs_manifest_metadata(cache_dir, manifest)
+
+        generation = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        tmp_cache_dir = cache_dir.with_name(f".{cache_dir.name}.tmp-age-{generation}")
+        backup_cache_dir = cache_dir.with_name(f".{cache_dir.name}.backup-age-{generation}")
+        settings_file = Path(entry["path"])
+        if settings_file.is_absolute() or ".." in settings_file.parts or settings_file == Path("manifest.json"):
+            raise HlcvsManifestError("inception refresh requires a relative settings artifact path")
+        try:
+            # The staged directory shares immutable arrays with the verified input cache.
+            shutil.copytree(
+                cache_dir, tmp_cache_dir, ignore=shutil.ignore_patterns("manifest.json"),
+                copy_function=lambda src, dst: os.link(Path(src).resolve(), dst),
+            )
+            settings_path = tmp_cache_dir / settings_file
+            settings_path.unlink()
+            with settings_path.open("w") as f:
+                json.dump(updated, f)
+            entry["sha256"] = updated_hash
+            write_hlcvs_manifest(tmp_cache_dir, manifest)
+            raise_if_backtest_cancel_requested("inception metadata publish")
+            _replace_hlcvs_cache_directory(cache_dir, tmp_cache_dir, backup_cache_dir)
+        finally:
+            shutil.rmtree(tmp_cache_dir, ignore_errors=True)
+            if cache_dir.exists():
+                shutil.rmtree(backup_cache_dir, ignore_errors=True)
 
 
 def _save_coins_hlcvs_artifacts_to_cache_dir(
@@ -2182,6 +2501,12 @@ def warn_hlcv_valid_range_coverage(config, coins, mss, timestamps):
                 missing_minutes,
             )
         tradable_rows = last_idx - first_idx + 1
+        warm_minutes = int(meta.get("warmup_minutes", 0))
+        if first_idx + warm_minutes > last_idx:
+            logging.warning(
+                "[hlcvs] %s has only %d valid candles for %d warmup minutes; no post-warmup trading",
+                coin, tradable_rows, warm_minutes,
+            )
         synthetic_count = int(meta.get("synthetic_gap_fill_count", 0) or 0)
         if meta.get("synthetic_gap_fill_tradable"):
             if synthetic_count:
@@ -2235,7 +2560,11 @@ async def prepare_hlcvs_mss(
     *,
     force_refetch_gaps: bool = False,
     allow_internal_nan_gaps: bool = False,
+    inception_fact_coins: frozenset[str] | None = None,
 ):
+    if config["backtest"].get("organillo_csv") is not None:
+        from organillo import freeze_config
+        freeze_config(config)
     if is_offline() and force_refetch_gaps:
         raise ValueError("backtest.offline cannot be combined with force_refetch_gaps")
     base_dir = require_config_value(config, "backtest.base_dir")
@@ -2281,12 +2610,19 @@ async def prepare_hlcvs_mss(
         cache_dir, coins, hlcvs, mss, results_path, btc_usd_prices, timestamps = (
             override_result
         )
-        if is_offline() and not mss.get("__meta__", {}).get("offline_snapshot"):
+        if is_offline() and not has_current_offline_proof(
+            mss.get("__meta__", {}).get("offline_snapshot")
+        ):
             release_materialized_payload(hlcvs)
             raise OfflineDataError(
-                "Offline dataset override lacks verified offline coverage provenance. "
+                "Offline dataset override lacks verified offline coverage provenance "
+                "(boundary proof version 3 required). "
                 "Prepare it once from raw caches using --offline y without --hlcvs-data-dir."
             )
+        legacy = _discard_legacy_inception(mss, coins)
+        if legacy is not mss:
+            logging.warning("[age] dataset override uses legacy inception metadata; age is unknown for affected assets")
+            mss = legacy
         ensure_valid_index_metadata(mss, hlcvs, coins, warmup_map)
         _validate_hlcvs_valid_windows_from_mss(
             hlcvs,
@@ -2307,23 +2643,43 @@ async def prepare_hlcvs_mss(
             btc_usd_prices,
             timestamps,
         )
+    source_revision = _external_source_revision(config, exchange)
+    cache_requirements = (
+        {} if inception_fact_coins is None
+        else {"inception_fact_coins": inception_fact_coins}
+    )
     try:
         sts = utc_ms()
         result = (
             None
             if force_refetch_gaps
-            else load_coins_hlcvs_from_cache(config, exchange, backtest_warmup_minutes)
+            else load_coins_hlcvs_from_cache(
+                config, exchange, backtest_warmup_minutes, allow_unresolved_inception=True,
+                source_revision=source_revision, **cache_requirements,
+            )
         )
         if result:
             logging.info(f"Seconds to load cache: {(utc_ms() - sts) / 1000:.4f}")
             cache_dir, coins, hlcvs, mss, results_path, btc_usd_prices, timestamps = (
                 result
             )
-            if is_offline() and not mss.get("__meta__", {}).get("offline_snapshot"):
+            if is_offline() and not has_current_offline_proof(
+                mss.get("__meta__", {}).get("offline_snapshot")
+            ):
                 release_materialized_payload(hlcvs)
                 raise OfflineDataError(
-                    "Prepared cache lacks offline coverage provenance; verifying raw caches"
+                    "Prepared cache lacks current offline boundary provenance; verifying raw caches"
                 )
+            refreshed = await _resolve_prepared_inception(config, exchange, coins, mss, **cache_requirements)
+            if refreshed is not mss:
+                try:
+                    _publish_refreshed_inception(cache_dir, mss, refreshed)
+                except (OSError, HlcvsManifestError, portalocker.exceptions.LockException) as exc:
+                    logging.warning(
+                        "[age] unable to publish prepared inception metadata | error_type=%s",
+                        type(exc).__name__,
+                    )
+                mss = refreshed
             logging.info(f"Successfully loaded hlcvs data from cache")
             ensure_valid_index_metadata(mss, hlcvs, coins, warmup_map)
             _validate_hlcvs_valid_windows_from_mss(
@@ -2336,6 +2692,11 @@ async def prepare_hlcvs_mss(
             )
             warn_hlcv_valid_range_coverage(config, coins, mss, timestamps)
             assert_hlcv_has_tradable_coverage(coins, mss)
+            try:
+                _assert_external_source_unchanged(config, exchange, source_revision)
+            except BaseException:
+                release_materialized_payload(hlcvs)
+                raise
             # Pass through cached timestamps if they were stored; fall back to None otherwise
             return (
                 coins,
@@ -2346,6 +2707,10 @@ async def prepare_hlcvs_mss(
                 btc_usd_prices,
                 timestamps,
             )
+    except ExternalSourceChangedError:
+        raise  # Retry a changed external snapshot rather than silently mixing inputs.
+    except MemoryError:
+        raise  # Resource admission cannot be repaired by refetching the same history.
     except Exception as e:
         logging.info(f"Unable to load hlcvs data from cache: {e}. Fetching...")
     local_v2 = None
@@ -2389,6 +2754,8 @@ async def prepare_hlcvs_mss(
             "for the requested range"
         )
     coins = sorted([coin for coin in mss.keys() if not coin.startswith("__")])
+    mss = _preserve_cached_inception_facts(config, exchange, mss, source_revision=source_revision)
+    mss = await _resolve_prepared_inception(config, exchange, coins, mss, **cache_requirements)
     ensure_valid_index_metadata(mss, hlcvs, coins, warmup_map)
     _validate_hlcvs_valid_windows_from_mss(
         hlcvs,
@@ -2403,6 +2770,8 @@ async def prepare_hlcvs_mss(
     if is_offline():
         mss.setdefault("__meta__", {})["offline_snapshot"] = data_manifest()
     logging.info(f"Finished preparing hlcvs data for {exchange}. Shape: {hlcvs.shape}")
+    if source_revision is not None:
+        cache_requirements["source_revision"] = source_revision
     try:
         cache_dir = save_coins_hlcvs_to_cache(
             config,
@@ -2414,6 +2783,7 @@ async def prepare_hlcvs_mss(
             timestamps,
             warmup_minutes=backtest_warmup_minutes,
             force_overwrite=force_refetch_gaps or is_offline(),
+            **cache_requirements,
         )
     except Exception as e:
         release_materialized_payload(hlcvs)
@@ -2442,43 +2812,37 @@ def get_backtest_execution_settings(
 ) -> BacktestExecutionSettings:
     if not is_runtime_compiled:
         config = compile_runtime_config(config, runtime="backtest", record_step=False)
-    from config.validate import validate_limit_order_fill_buffer_pct
+    from config.validate import validate_limit_order_fill_buffer_fraction
 
-    limit_order_fill_buffer_pct = validate_limit_order_fill_buffer_pct(
-        require_config_value(config, "backtest.limit_order_fill_buffer_pct")
+    limit_order_fill_buffer_fraction = validate_limit_order_fill_buffer_fraction(
+        require_config_value(config, "backtest.limit_order_fill_buffer_fraction")
     )
-    market_order_slippage_pct = float(
-        get_optional_config_value(config, "backtest.market_order_slippage_pct", 0.0005)
+    market_order_slippage_fraction = float(
+        get_optional_config_value(config, "backtest.market_order_slippage_fraction", 0.0005)
         or 0.0
     )
-    if market_order_slippage_pct < 0.0:
-        raise ValueError("backtest.market_order_slippage_pct must be >= 0.0")
-    market_orders_allowed_raw = get_optional_live_value(
-        config, "market_orders_allowed", False
-    )
+    if market_order_slippage_fraction < 0.0:
+        raise ValueError("backtest.market_order_slippage_fraction must be >= 0.0")
+    market_orders_allowed_raw = get_optional_config_value(config, 'bot.portfolio.execution.market_orders_allowed', False)
     market_orders_allowed = _coerce_config_bool(
         market_orders_allowed_raw,
-        field_name="live.market_orders_allowed",
+        field_name='bot.portfolio.execution.market_orders_allowed',
     )
-    market_order_near_touch_threshold_raw = get_optional_live_value(
-        config, "market_order_near_touch_threshold", 0.001
+    market_order_near_touch_fraction_raw = get_optional_config_value(config, 'bot.portfolio.execution.market_order_near_touch_fraction', 0.001)
+    market_order_near_touch_fraction = float(
+        market_order_near_touch_fraction_raw or 0.0
     )
-    market_order_near_touch_threshold = float(
-        market_order_near_touch_threshold_raw or 0.0
-    )
-    if market_order_near_touch_threshold < 0.0:
-        raise ValueError("live.market_order_near_touch_threshold must be >= 0.0")
-    pnls_max_lookback = parse_pnls_max_lookback_days(
-        get_optional_live_value(config, "pnls_max_lookback_days", 30.0),
-        field_name="live.pnls_max_lookback_days",
-    )
+    if market_order_near_touch_fraction < 0.0:
+        raise ValueError("bot.portfolio.execution.market_order_near_touch_fraction must be >= 0.0")
+    memory_span, loss_gate_enabled, loss_gate_cap = require_loss_realization_policy(config)
     return BacktestExecutionSettings(
         market_orders_allowed=market_orders_allowed,
-        market_order_near_touch_threshold=market_order_near_touch_threshold,
-        market_order_slippage_pct=market_order_slippage_pct,
-        limit_order_fill_buffer_pct=limit_order_fill_buffer_pct,
-        pnls_max_lookback_days=pnls_max_lookback.display_value,
-        pnls_max_lookback_days_backtest_value=pnls_max_lookback.to_backtest_days_value(),
+        market_order_near_touch_fraction=market_order_near_touch_fraction,
+        market_order_slippage_fraction=market_order_slippage_fraction,
+        limit_order_fill_buffer_fraction=limit_order_fill_buffer_fraction,
+        realized_loss_memory_ema_span_minutes=memory_span,
+        loss_gate_enabled=loss_gate_enabled,
+        loss_gate_max_drawdown_fraction=loss_gate_cap,
     )
 
 
@@ -2489,24 +2853,26 @@ def log_backtest_execution_settings(
         return
     logging.info("[backtest] effective execution settings:")
     logging.info(
-        "[backtest]   market_orders_allowed = %s (live)",
+        "[backtest]   market_orders_allowed = %s (bot.portfolio.execution)",
         execution_settings.market_orders_allowed,
     )
     logging.info(
-        "[backtest]   market_order_near_touch_threshold = %s (live)",
-        execution_settings.market_order_near_touch_threshold,
+        "[backtest]   market_order_near_touch_fraction = %s (bot.portfolio.execution)",
+        execution_settings.market_order_near_touch_fraction,
     )
     logging.info(
-        "[backtest]   market_order_slippage_pct = %s (backtest)",
-        execution_settings.market_order_slippage_pct,
+        "[backtest]   market_order_slippage_fraction = %s (backtest)",
+        execution_settings.market_order_slippage_fraction,
     )
     logging.info(
-        "[backtest]   limit_order_fill_buffer_pct = %s (backtest)",
-        execution_settings.limit_order_fill_buffer_pct,
+        "[backtest]   limit_order_fill_buffer_fraction = %s (backtest)",
+        execution_settings.limit_order_fill_buffer_fraction,
     )
     logging.info(
-        "[backtest]   pnls_max_lookback_days = %s (live)",
-        execution_settings.pnls_max_lookback_days,
+        "[backtest]   realized_loss_memory_ema_span_minutes = %s | gate_enabled=%s gate_cap=%s",
+        execution_settings.realized_loss_memory_ema_span_minutes,
+        execution_settings.loss_gate_enabled,
+        execution_settings.loss_gate_max_drawdown_fraction,
     )
 
 
@@ -2561,7 +2927,13 @@ def prep_backtest_args(
     metrics_only: bool = False,
 ):
     from config.hsl import engine
+    from config.ew import validate_ew_half_life_days
+    from config.policy import effective_minimum_cost_filters
+    from config.universe import always_include_matches, approval_allows_coin, require_side_universe_sources
 
+    ew_half_life_days = validate_ew_half_life_days(
+        config.get("backtest", {}).get("ew_half_life_days")
+    )
     engine(config)
 
     if not is_runtime_compiled:
@@ -2570,12 +2942,13 @@ def prep_backtest_args(
         execution_settings = get_backtest_execution_settings(
             config, is_runtime_compiled=True
         )
-    strategy_kind = normalize_strategy_kind(config.get("live", {}).get("strategy_kind"))
+    strategy_kind = normalize_strategy_kind(get_optional_config_value(config, 'bot.portfolio.strategy_kind'))
     coins = sorted(set(require_config_value(config, f"backtest.coins.{exchange}")))
+    prepared_approvals = require_side_universe_sources(config, "approved_coins")
     approved_by_side = {
         pside: set(side_coins)
         for pside, side_coins in effective_backtest_approved_coins_by_side(
-            config
+            config, prepared_approvals=prepared_approvals
         ).items()
     }
     candle_interval = int(
@@ -2584,7 +2957,7 @@ def prep_backtest_args(
     bot_params_list = []
     hsl_coin_policies = {}
     strategy_params_list = []
-    bot_params_template = deepcopy(require_config_value(config, "bot"))
+    bot_params_template = require_config_value(config, "bot")
     strategy_template = get_active_strategy_config(config, strategy_kind=strategy_kind)
     for coin in coins:
         coin_specific_bot_params = {}
@@ -2606,52 +2979,54 @@ def prep_backtest_args(
                 pside=pside,
                 override_side=override_side,
             )
-            coin_specific_bot_params[pside]["is_forced_active"] = (
-                coin_override.get("live", {}).get(f"forced_mode_{pside}", "")
-                == "normal"
+            coin_specific_bot_params[pside]["is_forced_active"] = coin_override.get(
+                "live", {}
+            ).get("modes", {}).get(pside, "") == "normal" or always_include_matches(
+                config,
+                pside,
+                coin,
+                exchange=mss.get(coin, {}).get("exchange") or exchange,
+                market_symbol=mss.get(coin, {}).get("symbol"),
             )
         coin_key = normalize_backtest_coin(coin)
-        coin_canonical = heuristic_symbol_to_coin(coin_key)
         for pside in POSITION_SIDES:
             approved_exact = approved_by_side[pside]
-            approved_by_alias = any(
-                not looks_like_exact_market_identifier(identifier)
-                and heuristic_symbol_to_coin(identifier) == coin_canonical
-                for identifier in approved_exact
-            )
-            if coin_key not in approved_exact and not approved_by_alias:
-                coin_specific_bot_params[pside]["wallet_exposure_limit"] = 0.0
-            elif "wallet_exposure_limit" not in coin_override_bot.get(pside, {}):
-                coin_specific_bot_params[pside]["wallet_exposure_limit"] = -1.0
+            approved = approval_allows_coin(prepared_approvals[pside], coin_key,
+                exchange=mss.get(coin, {}).get("exchange") or exchange,
+                market_symbol=mss.get(coin, {}).get("symbol"), members=approved_exact)
+            if not approved:
+                coin_specific_bot_params[pside]["wallet_exposure_limit_ratio"] = 0.0
+            elif "wallet_exposure_limit_ratio" not in coin_override_bot.get(pside, {}):
+                coin_specific_bot_params[pside]["wallet_exposure_limit_ratio"] = -1.0
             coin_specific_bot_params[pside]["entry_eligible"] = (
-                coin_specific_bot_params[pside]["wallet_exposure_limit"] != 0.0
+                coin_specific_bot_params[pside]["wallet_exposure_limit_ratio"] != 0.0
             )
         hsl_coin_policies[coin] = [
             {
-                **deepcopy(bot_params_template[side]["hsl"]),
-                **deepcopy(coin_override_bot.get(side, {}).get("hsl", {})),
+                **deepcopy(bot_params_template[side]["risk"]["hsl"]),
+                **deepcopy(coin_override_bot.get(side, {}).get("risk", {}).get("hsl", {})),
             }
             for side in POSITION_SIDES
         ]
         bot_params_list.append(coin_specific_bot_params)
         strategy_params_list.append(coin_specific_strategy_params)
-    maker_fee_override = get_optional_config_value(
-        config, "backtest.maker_fee_override", None
+    maker_fee_override_fraction = get_optional_config_value(
+        config, "backtest.maker_fee_override_fraction", None
     )
-    taker_fee_override = get_optional_config_value(
-        config, "backtest.taker_fee_override", None
+    taker_fee_override_fraction = get_optional_config_value(
+        config, "backtest.taker_fee_override_fraction", None
     )
-    maker_fee, maker_fees_by_coin = _resolve_backtest_fees(
+    maker_fee_fraction, maker_fee_fractions_by_coin = _resolve_backtest_fee_fractions(
         coins=coins,
         mss=mss,
         fee_kind="maker",
-        override_value=maker_fee_override,
+        override_value=maker_fee_override_fraction,
     )
-    taker_fee, taker_fees_by_coin = _resolve_backtest_fees(
+    taker_fee_fraction, taker_fee_fractions_by_coin = _resolve_backtest_fee_fractions(
         coins=coins,
         mss=mss,
         fee_kind="taker",
-        override_value=taker_fee_override,
+        override_value=taker_fee_override_fraction,
     )
     effective_mss = _effective_backtest_market_settings(config, mss, exchange, coins)
     missing_c_mult_warnings: set[tuple[str, str, str]] = set()
@@ -2681,43 +3056,57 @@ def prep_backtest_args(
                     market_settings=effective_mss[coin],
                     warned=missing_c_mult_warnings,
                 ),
-                "maker_fee": float(maker_fees_by_coin[coin]),
-                "taker_fee": float(taker_fees_by_coin[coin]),
+                "maker_fee_fraction": float(maker_fee_fractions_by_coin[coin]),
+                "taker_fee_fraction": float(taker_fee_fractions_by_coin[coin]),
             }
             for coin in coins
         ]
+    from config.forager_hysteresis import forager_score_hysteresis, validate_forager_score_hysteresis
+    from config.activation import side_activation, validate_side_activation
+    activation = side_activation(config)
+    hysteresis = forager_score_hysteresis(config)
+    age_days = [minimum_coin_age_days(config, side) for side in POSITION_SIDES]
+    inception_facts = [inception_timestamp_ms(mss[coin].get("inception_timestamp_ms")) for coin in coins]
     if backtest_params is not None:
+        if validate_side_activation(backtest_params.get("side_activation")) != activation:
+            raise ValueError("cached side activation differs from the effective config")
+        if validate_forager_score_hysteresis(backtest_params.get("forager_score_hysteresis")) != hysteresis:
+            raise ValueError("cached Forager hysteresis differs from the effective config")
+        if backtest_params.get("minimum_coin_age_days") != age_days or backtest_params.get("inception_timestamps_ms") != inception_facts:
+            raise ValueError("cached age admission inputs differ from the effective config or market facts")
+        if backtest_params.get("ew_half_life_days") != ew_half_life_days:
+            raise ValueError("cached EW half-life differs from the effective config")
         supplied_hsl = backtest_params["equity_hard_stop_loss"]
         if supplied_hsl != _resolve_backtest_hsl(config, hsl_coin_policies):
             raise ValueError("cached HSL policies differ from the effective config")
     if backtest_params is None:
         hard_stop_cfg_long = _resolve_backtest_hsl(config, hsl_coin_policies)
-        liquidation_threshold = float(
-            get_optional_config_value(config, "backtest.liquidation_threshold", 0.05)
+        equity_floor_fraction = float(
+            get_optional_config_value(config, "backtest.equity_floor_fraction", 0.05)
             or 0.0
         )
-        if not (0.0 <= liquidation_threshold < 1.0):
+        if not (0.0 <= equity_floor_fraction < 1.0):
             raise ValueError(
-                "backtest.liquidation_threshold must satisfy 0.0 <= x < 1.0"
+                "backtest.equity_floor_fraction must satisfy 0.0 <= x < 1.0"
             )
-        btc_collateral_cap = float(
-            require_config_value(config, "backtest.btc_collateral_cap")
+        btc_collateral_target_ratio = float(
+            require_config_value(config, "backtest.btc_collateral_target_ratio")
         )
-        btc_collateral_ltv_cap = require_config_value(
-            config, "backtest.btc_collateral_ltv_cap"
+        max_usd_debt_to_wallet_value_ratio = require_config_value(
+            config, "backtest.max_usd_debt_to_wallet_value_ratio"
         )
-        if btc_collateral_ltv_cap is not None:
-            btc_collateral_ltv_cap = float(btc_collateral_ltv_cap)
+        if max_usd_debt_to_wallet_value_ratio is not None:
+            max_usd_debt_to_wallet_value_ratio = float(max_usd_debt_to_wallet_value_ratio)
         backtest_params = {
             "starting_balance": require_config_value(
                 config, "backtest.starting_balance"
             ),
             "strategy_kind": strategy_kind,
-            "maker_fee": maker_fee,
-            "taker_fee": taker_fee,
+            "maker_fee_fraction": maker_fee_fraction,
+            "taker_fee_fraction": taker_fee_fraction,
             "coins": coins,
-            "btc_collateral_cap": btc_collateral_cap,
-            "btc_collateral_ltv_cap": btc_collateral_ltv_cap,
+            "btc_collateral_target_ratio": btc_collateral_target_ratio,
+            "max_usd_debt_to_wallet_value_ratio": max_usd_debt_to_wallet_value_ratio,
             "requested_start_timestamp_ms": 0,
             "first_valid_indices": [],
             "last_valid_indices": [],
@@ -2725,31 +3114,28 @@ def prep_backtest_args(
             "trade_start_indices": [],
             "global_warmup_bars": 0,
             "metrics_only": bool(metrics_only),
+            "ew_half_life_days": ew_half_life_days,
             "hsl_detailed_report": require_config_value(
                 config, "backtest.hsl_detailed_report"
             ),
-            "skip_btc_analysis": False,
-            "filter_by_min_effective_cost": bool(
-                require_config_value(config, "backtest.filter_by_min_effective_cost")
-            ),
+            "side_activation": activation,
+            "minimum_coin_age_days": age_days,
+            "inception_timestamps_ms": inception_facts,
+            "filter_by_min_effective_cost": effective_minimum_cost_filters(config),
             "dynamic_wel_by_tradability": bool(
                 require_config_value(config, "backtest.dynamic_wel_by_tradability")
             ),
-            "hedge_mode": bool(require_config_value(config, "live.hedge_mode")),
-            "max_realized_loss_pct": float(
-                require_config_value(config, "live.max_realized_loss_pct")
-            ),
-            "pnls_max_lookback_days": execution_settings.pnls_max_lookback_days_backtest_value,
+            "hedge_mode": bool(require_config_value(config, 'bot.portfolio.hedge_mode')),
+            "loss_gate_enabled": execution_settings.loss_gate_enabled,
+            "loss_gate_max_drawdown_fraction": execution_settings.loss_gate_max_drawdown_fraction,
+            "realized_loss_memory_ema_span_minutes": execution_settings.realized_loss_memory_ema_span_minutes,
             "equity_hard_stop_loss": hard_stop_cfg_long,
-            "market_order_slippage_pct": execution_settings.market_order_slippage_pct,
-            "limit_order_fill_buffer_pct": execution_settings.limit_order_fill_buffer_pct,
+            "market_order_slippage_fraction": execution_settings.market_order_slippage_fraction,
+            "limit_order_fill_buffer_fraction": execution_settings.limit_order_fill_buffer_fraction,
             "market_orders_allowed": execution_settings.market_orders_allowed,
-            "market_order_near_touch_threshold": execution_settings.market_order_near_touch_threshold,
-            "forager_score_hysteresis_pct": float(
-                get_optional_live_value(config, "forager_score_hysteresis_pct", 0.02)
-                or 0.0
-            ),
-            "liquidation_threshold": liquidation_threshold,
+            "market_order_near_touch_fraction": execution_settings.market_order_near_touch_fraction,
+            "forager_score_hysteresis": hysteresis,
+            "equity_floor_fraction": equity_floor_fraction,
         }
     if backtest_params["equity_hard_stop_loss"].get("engine") == "hsl":
         # One authority for HSL policies: the explicit scope config above.
@@ -2761,114 +3147,51 @@ def prep_backtest_args(
     return bot_params_list, strategy_params_list, exchange_params, backtest_params
 
 
-def expand_analysis(analysis_usd, analysis_btc, fills, equities_array, config):
-    analysis_usd = dict(analysis_usd)
-    analysis_btc = dict(analysis_btc)
-    keys = ["adg", "adg_w", "mdg", "mdg_w", "gain"]
-    for pside in ["long", "short"]:
-        twel = float(
-            flatten_shared_bot_side(config.get("bot", {}).get(pside, {})).get(
-                "total_wallet_exposure_limit", 0.0
-            )
-            or 0.0
-        )
-        for key in keys:
-            if key in analysis_usd:
-                analysis_usd[f"{key}_per_exposure_{pside}"] = (
-                    (analysis_usd[key] / twel if twel > 0.0 else 0.0)
-                    if analysis_usd[key] is not None
-                    else None
-                )
-            if key in analysis_btc:
-                analysis_btc[f"{key}_per_exposure_{pside}"] = (
-                    (analysis_btc[key] / twel if twel > 0.0 else 0.0)
-                    if analysis_btc[key] is not None
-                    else None
-                )
+def decode_core_analysis(analysis):
+    """Validate native transport and attach display dates from its actual clocks."""
+    from collections.abc import Mapping
+    from config.metrics import CORE_METRIC_DEFINITION_VERSION, KNOWN_METRICS
 
-    result = {}
-
-    def _scalar_values_match(usd_val, btc_val) -> bool:
-        if usd_val is None or btc_val is None:
-            return False
-        if isinstance(usd_val, numbers.Integral) and isinstance(
-            btc_val, numbers.Integral
-        ):
-            return usd_val == btc_val
-        if isinstance(usd_val, bool) and isinstance(btc_val, bool):
-            return usd_val == btc_val
-        try:
-            return bool(np.isclose(usd_val, btc_val, equal_nan=True))
-        except Exception:
-            return usd_val == btc_val
-
-    def _is_shared_key(key: str, usd_val, btc_val) -> bool:
-        if key in ANALYSIS_SHARED_KEYS:
-            return True
-        if key.startswith(ANALYSIS_SHARED_PREFIXES):
-            return True
-        if isinstance(usd_val, (bool, numbers.Integral)) and isinstance(
-            btc_val, (bool, numbers.Integral)
-        ):
-            return usd_val == btc_val
-        return False
-
-    for key in sorted(set(analysis_usd) | set(analysis_btc)):
-        usd_val = analysis_usd.get(key)
-        btc_val = analysis_btc.get(key)
-        if not _is_shared_key(key, usd_val, btc_val):
-            continue
-        if usd_val is not None:
-            result[key] = usd_val
-            if btc_val is not None and not _scalar_values_match(usd_val, btc_val):
-                logging.debug(
-                    "shared metric %s differs across denominations: usd=%s btc=%s",
-                    key,
-                    usd_val,
-                    btc_val,
-                )
-        elif btc_val is not None:
-            result[key] = btc_val
-        analysis_usd.pop(key, None)
-        analysis_btc.pop(key, None)
-
-    def _add_metrics(metrics: dict, suffix: str):
-        for key, value in metrics.items():
-            suffix_lower = suffix.lower()
-            key_lower = key.lower()
-            if f"_{suffix_lower}" in key_lower:
-                normalized_key = key
-            else:
-                normalized_key = f"{key}_{suffix}"
-            result[normalized_key] = value
-
-    _add_metrics(analysis_usd, "usd")
-    _add_metrics(analysis_btc, "btc")
-    completion_ratio = calc_backtest_completion_ratio(equities_array, config)
-    if completion_ratio is not None:
-        result["backtest_completion_ratio"] = completion_ratio
-
-    # Rust returns the actual equity timestamps even in metrics-only mode.
-    # Keep dates out of numeric aggregation and preserve the released duration key.
-    if "fills_analysis_duration_days" in result:
-        result["n_days"] = result["fills_analysis_duration_days"]
-    timestamps = (
-        np.asarray(equities_array) if equities_array is not None else np.empty((0, 1))
-    )
-    result["effective_start_date"] = (
-        datetime.fromtimestamp(int(timestamps[0, 0]) / 1000, timezone.utc)
-        .isoformat()
-        .replace("+00:00", "Z")
-        if len(timestamps)
-        else None
-    )
-    result["effective_end_date"] = (
-        datetime.fromtimestamp(int(timestamps[-1, 0]) / 1000, timezone.utc)
-        .isoformat()
-        .replace("+00:00", "Z")
-        if len(timestamps)
-        else None
-    )
+    if not isinstance(analysis, Mapping):
+        raise ValueError("Rust core analysis must be a mapping")
+    result = dict(analysis)
+    metadata = result.get("metric_metadata")
+    if (not isinstance(metadata, Mapping)
+            or isinstance(metadata.get("definition_version"), bool)
+            or metadata.get("definition_version") != CORE_METRIC_DEFINITION_VERSION):
+        raise ValueError("Rust core metric definition mismatch; rebuild and re-evaluate")
+    tail_censored = metadata.get("peak_recovery_tail_censored")
+    if tail_censored is not None and not isinstance(tail_censored, bool):
+        raise ValueError("Rust recovery-tail censoring metadata must be boolean or null")
+    statuses = result.get("metric_status", {})
+    if not isinstance(statuses, Mapping):
+        raise ValueError("Rust metric_status must be a mapping")
+    support_keys = {"metric_metadata", "metric_status", "liquidated"}
+    unknown = set(result) - KNOWN_METRICS - support_keys
+    if unknown:
+        raise ValueError(f"Unknown native core analysis fields: {sorted(unknown)}")
+    if set(statuses) - (set(result) & KNOWN_METRICS):
+        raise ValueError("Rust metric statuses refer to absent or unknown quantities")
+    for name in set(result) & KNOWN_METRICS:
+        value = result[name]
+        if value is None:
+            status = statuses.get(name)
+            if not isinstance(status, Mapping) or status.get("status") not in {
+                "positive_infinity", "negative_infinity", "undefined", "invalid"
+            }:
+                raise ValueError(f"Rust core metric {name!r} has no explicit unavailable/infinite status")
+        elif isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f"Rust core metric {name!r} has an invalid finite value")
+        elif name in statuses:
+            raise ValueError(f"Rust core metric {name!r} has conflicting value and status")
+    if not isinstance(result.get("liquidated"), bool):
+        raise ValueError("Rust core analysis must declare liquidation status")
+    for clock, field in (("start_timestamp_ms", "effective_start_date"),
+                         ("actual_end_timestamp_ms", "effective_end_date")):
+        timestamp = metadata.get(clock)
+        if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp < 0:
+            raise ValueError(f"Rust core metadata has an invalid {clock}")
+        result[field] = datetime.fromtimestamp(timestamp / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
     return result
 
 
@@ -2967,6 +3290,8 @@ def post_process(
     plot_context: BacktestPlotContext | None = None,
     *,
     output_directory: Path | None = None,
+    report_options=None,
+    timing_context=None,
 ):
     from config.hsl import engine
 
@@ -2974,136 +3299,135 @@ def post_process(
     from hsl_reporting import hsl_report
 
     hsl_report = hsl_report(plot_context.hard_stop_plot_data if plot_context else None)
-    if hsl_report is None:
-        raise ValueError("hsl backtest results require their native HSL report")
-    sts = utc_ms()
+    from backtest_reports import ReportOptions, render_reports
+    from backtest_results import ResultStore, write_equity, write_hsl, write_json
+
+    report_options = report_options or ReportOptions()
+    post_started = time.perf_counter()
+    context = timing_context or {"started": post_started, "stages_seconds": {}}
+    stages = dict(context["stages_seconds"])
     disabled_plot_groups = parse_disabled_plot_groups(config.get("disable_plotting"))
     equities_array = np.asarray(equities_array)
-    balance_sample_divider = get_optional_config_value(
-        config, "backtest.balance_sample_divider", 60
-    )
-    try:
-        balance_sample_divider = int(round(float(balance_sample_divider)))
-    except (TypeError, ValueError):
-        balance_sample_divider = 60
-    balance_sample_divider = max(1, balance_sample_divider)
-    fdf, analysis_py, bal_eq = process_forager_fills(
-        fills,
-        require_config_value(config, f"backtest.coins.{exchange}"),
-        hlcvs,
-        equities_array,
-        balance_sample_divider=balance_sample_divider,
-    )
-    for k in analysis_py:
-        if k not in analysis:
-            analysis[k] = analysis_py[k]
-    logging.info(f"seconds elapsed for analysis: {(utc_ms() - sts) / 1000:.4f}")
+    fdf, bal_eq = build_backtest_frames(fills, equities_array)
+    stages["frames"] = time.perf_counter() - post_started
+    logging.info("[backtest] reporting frames ready in %.3fs", stages["frames"])
     label_prefix = f"[{label}] " if label else ""
-    visible_analysis = filter_analysis_for_visibility(analysis, config)
-    if visible_analysis.shown_count < visible_analysis.total_count:
-        logging.info(
-            "%sShowing %d of %d metrics (set backtest.visible_metrics=[] to show all).",
-            label_prefix,
-            visible_analysis.shown_count,
-            visible_analysis.total_count,
-        )
-    logging.info("%s%s", label_prefix, pprint.pformat(visible_analysis.analysis))
+    logging.info(
+        "%sBacktest metrics\n%s",
+        label_prefix,
+        format_backtest_metrics(
+            analysis,
+            config,
+            fill_types=fdf["type"].unique() if "type" in fdf else (),
+        ),
+    )
     results_path = make_get_filepath(
         str(output_directory) + "/"
         if output_directory is not None
         else oj(results_path, f"{ts_to_date(utc_ms())[:19].replace(':', '_')}", "")
     )
+    export_started = time.perf_counter()
     json.dump(
-        analysis, open(f"{results_path}analysis.json", "w"), indent=4, sort_keys=True
+        analysis,
+        open(f"{results_path}analysis.json", "w"),
+        indent=4,
+        sort_keys=True,
+        allow_nan=False,
     )
-    if hsl_report is not None:
-        with open(f"{results_path}hsl_report.json", "w", encoding="utf-8") as output:
-            json.dump(hsl_report, output, indent=2, sort_keys=True, allow_nan=False)
     original_config = config.get("_original_backtest_config")
     if original_config is not None:
         dump_config(
-            strip_config_metadata(original_config),
+            sanitize_prepared_config_for_dump(original_config),
             f"{results_path}config.original.json",
         )
-    if get_optional_config_value(config, "backtest.hlcvs_data_dir"):
-        sanitized_config = strip_config_metadata(
-            config,
-            keys=(
-                "_raw",
-                "_raw_effective",
-                "_transform_log",
-                "_coins_sources",
-                "_original_backtest_config",
-                "analysis",
-            ),
-        )
-    else:
-        sanitized_config = sanitize_prepared_config_for_dump(config)
-    attach_result_metrics(
-        sanitized_config, metrics=build_standalone_metrics(analysis, exchange)
+    record = build_result_record(
+        sanitize_prepared_config_for_dump(config),
+        provenance={"dataset": "dataset.json"},
+        metrics=build_standalone_metrics(analysis, exchange),
     )
-    dump_config(sanitized_config, f"{results_path}config.json")
+    dump_config(record, f"{results_path}config.json")
     dump_backtest_dataset_metadata(config, exchange, results_path)
+    stages["metadata_export"] = time.perf_counter() - export_started
+    export_started = time.perf_counter()
     fdf.to_csv(f"{results_path}fills.csv")
-    bal_eq.to_csv(oj(results_path, "balance_and_equity.csv.gz"), compression="gzip")
-    if "balance" not in disabled_plot_groups:
-        balance_figs = create_forager_balance_figures(
-            bal_eq,
-            include_logy=True,
-            autoplot=False,
-            return_figures=True,
-        )
-        save_figures(balance_figs, results_path)
-    if "twe" not in disabled_plot_groups:
-        twe_figs = create_forager_twe_figure(fdf, autoplot=False, return_figures=True)
-        save_figures(twe_figs, results_path)
-    if "pnl" not in disabled_plot_groups:
-        pnl_figs = create_forager_pnl_figure(
-            fdf,
-            bal_eq,
-            balance_sample_divider=balance_sample_divider,
-            autoplot=False,
-            return_figures=True,
-        )
-        save_figures(pnl_figs, results_path)
-    if "hard_stop" not in disabled_plot_groups:
-        hard_stop_figs = create_forager_hard_stop_drawdown_figure(
-            bal_eq,
-            config,
-            hard_stop_plot_data=(
-                plot_context.hard_stop_plot_data if plot_context else None
+    stages["fills_export"] = time.perf_counter() - export_started
+    logging.info("[backtest] exporting exact equity and native HSL trace")
+    export_started = time.perf_counter()
+    equity_metadata = write_equity(Path(results_path), bal_eq)
+    stages["equity_export"] = time.perf_counter() - export_started
+    export_started = time.perf_counter()
+    hsl_metadata = write_hsl(
+        Path(results_path),
+        hsl_report,
+        trace=(
+            plot_context.hard_stop_plot_data.get("hsl_trace")
+            if plot_context and plot_context.hard_stop_plot_data
+            else None
+        ),
+    )
+    stages["hsl_export"] = time.perf_counter() - export_started
+    write_json(
+        Path(results_path) / "result.json",
+        {
+            "schema_version": 1,
+            "equity": equity_metadata,
+            "hsl": (
+                None
+                if hsl_metadata is None
+                else {"metadata": "hsl_report.json", "trace": hsl_metadata.get("trace")}
             ),
-            autoplot=False,
-            return_figures=True,
+            "fills": "fills.csv",
+            "analysis": "analysis.json",
+        },
+    )
+    logging.info("[backtest] facts saved; generating requested reports")
+    report_started = time.perf_counter()
+    report_status = "failed"
+    try:
+        rendered = render_reports(
+            ResultStore(results_path),
+            options=report_options,
+            disabled=disabled_plot_groups,
         )
-        if hard_stop_figs:
-            save_figures(hard_stop_figs, results_path)
-    if "coin_fills" not in disabled_plot_groups:
-        try:
-            coins = require_config_value(config, f"backtest.coins.{exchange}")
-            fills_plot_dir = oj(results_path, "fills_plots")
-            hlcvs_for_plot = (
-                plot_context.hlcvs
-                if plot_context is not None and plot_context.hlcvs is not None
-                else hlcvs
-            )
-
-            def _save_coin_figure(name, fig):
-                save_figures({name: fig}, fills_plot_dir, close=True)
-
-            create_forager_coin_figures(
-                coins,
-                fdf,
-                hlcvs_for_plot,
-                timestamps=plot_context.timestamps if plot_context else None,
-                on_figure=_save_coin_figure,
-                close_after_callback=False,
-            )
-        except Exception as e:
-            logging.info(f"Error creating fill plots: {e}")
+        report_status = rendered["status"]
+    finally:
+        stages["reports"] = time.perf_counter() - report_started
+        total = time.perf_counter() - context["started"]
+        write_json(
+            Path(results_path) / "timings.json",
+            {
+                "schema_version": 1,
+                "scope": "standalone" if timing_context else "post_process",
+                "total_seconds": total,
+                "stages_seconds": stages,
+                "native_milliseconds": (
+                    plot_context.native_profile if plot_context else None
+                )
+                or {},
+                "report_status": report_status,
+            },
+        )
+    logging.info(
+        "[backtest] complete in %.3fs | equity export %.3fs | HSL export %.3fs | reports %.3fs | %s",
+        total,
+        stages["equity_export"],
+        stages["hsl_export"],
+        stages["reports"],
+        results_path,
+    )
 
 
 async def main():
+    main_started = time.perf_counter()
+    from backtest_reports import add_report_arguments, options_from_args
+
+    import_seconds = _BACKTEST_IMPORT_FINISHED - _BACKTEST_IMPORT_STARTED
+    timing_context = {
+        "started": main_started - import_seconds,
+        "stages_seconds": {
+            "startup": import_seconds,
+        },
+    }
     raw_argv = sys.argv[1:]
     help_all = help_all_requested(raw_argv)
     parser = build_command_parser(
@@ -3113,7 +3437,7 @@ async def main():
         epilog=(
             "Examples:\n"
             "  passivbot backtest configs/examples/default_trailing_martingale_long.json -s XMR -sd 2025 --suite n\n"
-            "  passivbot backtest -e bybit -s BTC,ETH -sd 2024-01 -ed 2024-06\n"
+            "  passivbot backtest --bot.long.enabled y -e bybit -s BTC,ETH -sd 2024-01 -ed 2024-06\n"
             "\n"
             "Use --help-all to show every config override flag."
         ),
@@ -3123,7 +3447,7 @@ async def main():
         type=str,
         default=None,
         nargs="?",
-        help="path to json/hjson passivbot config (defaults to in-code schema defaults if omitted)",
+        help="path to JSON/HJSON config (uses the in-code starter if omitted)",
     )
     add_help_all_argument(
         parser,
@@ -3165,15 +3489,7 @@ async def main():
     )
 
     runtime_group = parser.add_argument_group("Backtest Runtime")
-    runtime_group.add_argument(
-        "--disable_plotting",
-        "-dp",
-        dest="disable_plotting",
-        nargs="?",
-        const="all",
-        default=None,
-        help=DISABLE_PLOTTING_HELP,
-    )
+    add_report_arguments(runtime_group)
     runtime_group.add_argument(
         "--cm-debug",
         nargs="?",
@@ -3248,7 +3564,9 @@ async def main():
     cli_log_level = args.log_level
     initial_log_level = resolve_log_level(cli_log_level, None, fallback=1)
     configure_logging(debug=initial_log_level)
-    source_config, base_config_path, raw_snapshot = load_input_config(args.config_path)
+    source_config, base_config_path, raw_snapshot = load_input_config(
+        args.config_path, allow_result_records=True, use_starter=True,
+    )
     update_config_with_args(
         source_config, args, verbose=True, allowed_keys=allowed_config_keys
     )
@@ -3269,9 +3587,10 @@ async def main():
         log_config_transforms=True,
         raw_snapshot=raw_snapshot,
     )
+    report_options = options_from_args(args)
     from config.hsl import require_runtime_support
 
-    require_runtime_support(config, supported_modes=("coin", "pside", "unified"))
+    require_runtime_support(config, supported_modes=("coin", "position_side", "portfolio"))
     config_logging_value = get_optional_config_value(config, "logging.level", None)
     effective_log_level = resolve_log_level(
         cli_log_level, config_logging_value, fallback=1
@@ -3317,10 +3636,6 @@ async def main():
         )
         suite_cfg["enabled"] = bool(args.suite)
 
-    # Log disable_plotting if set (not a config key, just a runtime flag)
-    if args.disable_plotting is not None:
-        logging.info("changed disable_plotting False -> %s", args.disable_plotting)
-
     if suite_cfg.get("enabled"):
         logging.info(
             "Running backtest suite (%d scenarios)...",
@@ -3329,7 +3644,7 @@ async def main():
         summary = await run_backtest_suite_async(
             config,
             suite_cfg,
-            disable_plotting=args.disable_plotting,
+            report_options=report_options,
         )
         logging.info(
             "Suite %s completed | scenarios=%d | output=%s",
@@ -3339,14 +3654,19 @@ async def main():
         )
         return
 
+    from simulation_validation import validate_simulation_config
+
+    validate_simulation_config(config)
+    preparation_started = time.perf_counter()
+    timing_context["stages_seconds"]["configuration"] = (
+        preparation_started - main_started
+    )
     for ex in backtest_exchanges:
         await load_markets(ex, offline=config["backtest"].get("offline", False))
     await format_approved_ignored_coins(
         config, backtest_exchanges, prefer_backtest_coin_source_keys=True
     )
-    config["disable_plotting"] = (
-        args.disable_plotting if args.disable_plotting is not None else False
-    )
+    validate_simulation_config(config, resolved=True)
     config["backtest"]["cache_dir"] = {}
     config["backtest"]["coins"] = {}
     if get_optional_config_value(config, "backtest.hlcvs_data_dir"):
@@ -3375,6 +3695,8 @@ async def main():
             config["backtest"]["cache_dir"][exchange] = str(cache_dir)
             raise_if_backtest_cancel_requested("backtest execution")
 
+            timing_context["stages_seconds"]["preparation"] = time.perf_counter() - preparation_started
+            stage_started = time.perf_counter()
             output_directory, output_metadata = _create_backtest_output(
                 config,
                 exchange,
@@ -3384,6 +3706,8 @@ async def main():
                 mss,
                 results_path,
             )
+            timing_context["stages_seconds"]["identity"] = time.perf_counter() - stage_started
+            stage_started = time.perf_counter()
             fills, equities_array, analysis, payload = run_backtest(
                 hlcvs,
                 mss,
@@ -3393,6 +3717,7 @@ async def main():
                 timestamps,
                 return_payload=True,
             )
+            timing_context["stages_seconds"]["backtest"] = time.perf_counter() - stage_started
             post_process(
                 config,
                 hlcvs,
@@ -3404,6 +3729,8 @@ async def main():
                 exchange,
                 plot_context=BacktestPlotContext.from_payload(payload),
                 output_directory=output_directory,
+                report_options=report_options,
+                timing_context=timing_context,
             )
             _finish_backtest_output(output_directory, output_metadata)
         finally:
@@ -3426,6 +3753,8 @@ async def main():
                 configs[exchange]["backtest"]["coins"][exchange] = coins
                 configs[exchange]["backtest"]["cache_dir"][exchange] = str(cache_dir)
                 raise_if_backtest_cancel_requested("backtest execution")
+                timing_context["stages_seconds"]["preparation"] = time.perf_counter() - preparation_started
+                stage_started = time.perf_counter()
                 output_directory, output_metadata = _create_backtest_output(
                     configs[exchange],
                     exchange,
@@ -3435,6 +3764,10 @@ async def main():
                     mss,
                     results_path,
                 )
+                timing_context["stages_seconds"]["identity"] = (
+                    time.perf_counter() - stage_started
+                )
+                stage_started = time.perf_counter()
                 fills, equities_array, analysis, payload = run_backtest(
                     hlcvs,
                     mss,
@@ -3443,6 +3776,9 @@ async def main():
                     btc_usd_prices,
                     timestamps,
                     return_payload=True,
+                )
+                timing_context["stages_seconds"]["backtest"] = (
+                    time.perf_counter() - stage_started
                 )
                 post_process(
                     configs[exchange],
@@ -3455,15 +3791,28 @@ async def main():
                     exchange,
                     plot_context=BacktestPlotContext.from_payload(payload),
                     output_directory=output_directory,
+                    report_options=report_options,
+                    timing_context=timing_context,
                 )
                 _finish_backtest_output(output_directory, output_metadata)
             finally:
                 release_materialized_payload(hlcvs)
 
 
+_BACKTEST_IMPORT_FINISHED = time.perf_counter()
+
+
 if __name__ == "__main__":
     try:
         asyncio.run(main())
+    except SimulationConfigError as exc:
+        from simulation_validation import simulation_config_error_message
+
+        print(
+            simulation_config_error_message(exc, get_cli_prog("backtest")),
+            file=sys.stderr,
+        )
+        sys.exit(2)
     except ValueError as exc:
         logging.error("Backtest failed: %s", exc, exc_info=True)
         sys.exit(1)

@@ -130,7 +130,7 @@ async def test_early_startup_failure_is_bounded_and_exits_unsuccessfully(
     from unittest.mock import AsyncMock, Mock
 
     config = pb.get_template_config()
-    config["live"]["user"] = "offline_test"
+    config["live"]["account"]["user"] = "offline_test"
     failure = RuntimeError("api_key=EARLY_SECRET https://private.invalid?signature=SIG")
     monkeypatch.setattr(pb.sys, "argv", ["passivbot"])
     monkeypatch.setattr(pb, "configure_logging", lambda **kwargs: None)
@@ -200,7 +200,6 @@ async def test_lifecycle_failure_preserves_phase_and_does_not_report_recovery(
 
     bot = pb.Passivbot.__new__(pb.Passivbot)
     bot.config = pb.get_template_config()
-    bot.config["live"]["boot_stagger_seconds"] = 0
     bot.runtime_identity = SimpleNamespace(to_dict=lambda: {})
     bot._runtime_manifest_written = True
     bot.exchange, bot.user, bot.quote = "fake", "offline_test", "USDT"
@@ -330,10 +329,12 @@ def test_process_recovery_is_once_and_isolates_sink_failure(caplog, monkeypatch)
 )
 async def test_recovery_waits_for_admitted_ordinary_execution(outcome, caplog):
     import asyncio
-    from unittest.mock import AsyncMock
-    from live.hsl_live import Owner
+    from unittest.mock import AsyncMock, Mock
+    from live.freshness import FreshnessLedger
+    from live.hsl_live import Owner, Wave
 
     state = {"signature": "prior-failure"}
+    ledger = FreshnessLedger(now_ms=0)
     bot = SimpleNamespace(
         _process_failure_state=state,
         stop_signal_received=False,
@@ -341,6 +342,8 @@ async def test_recovery_waits_for_admitted_ordinary_execution(outcome, caplog):
         refresh_protective_authoritative_state=AsyncMock(return_value=False),
         execute_order_plan_to_exchange=AsyncMock(),
         _handle_staged_execution_precondition_error=lambda exc: (False, {}),
+        _ensure_freshness_ledger=lambda: ledger,
+        _log_staged_execution_defer=Mock(),
     )
     if outcome == "write_failed":
         bot.execute_order_plan_to_exchange.side_effect = RuntimeError("ordinary failure")
@@ -352,7 +355,7 @@ async def test_recovery_waits_for_admitted_ordinary_execution(outcome, caplog):
     instance = Owner(bot)
     instance.protect = AsyncMock(return_value=False)
     instance._account_mismatch_reason = lambda *args: (
-        "positions_changed" if outcome == "rejected" else None
+        "account_facts_changed" if outcome == "rejected" else None
     )
     if outcome != "pending":
         instance._ordinary = asyncio.get_running_loop().create_future()
@@ -360,7 +363,8 @@ async def test_recovery_waits_for_admitted_ordinary_execution(outcome, caplog):
             instance._ordinary.set_exception(RuntimeError("ordinary failure"))
         else:
             creates = [] if outcome == "noop" else [{"symbol": "TEST/USDT:USDT"}]
-            instance._ordinary.set_result(([], creates, object(), object()))
+            wave = Wave(0, 0, (), (), (), "", (), 0.0, 0)
+            instance._ordinary.set_result(([], creates, object(), wave))
     with caplog.at_level(logging.INFO):
         if outcome in {"failed", "write_failed"}:
             with pytest.raises(RuntimeError, match="ordinary failure"):
@@ -370,45 +374,40 @@ async def test_recovery_waits_for_admitted_ordinary_execution(outcome, caplog):
     recovered = outcome in {"admitted", "noop"}
     assert bool(state) == (not recovered)
     assert ("ordinary execution resumed" in caplog.text) is recovered
+    assert bot._log_staged_execution_defer.call_count == int(outcome == "rejected")
     assert bot.execute_order_plan_to_exchange.await_count == int(
         recovered or outcome in {"write_failed", "shutdown", "shutdown_in_progress"}
     )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fatal_write_stop", [False, True])
-async def test_restart_budget_and_fatal_write_stop(caplog, monkeypatch, fatal_write_stop):
+@pytest.mark.parametrize(
+    "failure",
+    ["fatal", "fatal_write_stop", "restart_budget", "sigterm_startup",
+     "sigterm_active", "sigterm_cooldown"],
+)
+async def test_live_lifecycle_terminal_outcomes(caplog, monkeypatch, failure):
     from unittest.mock import AsyncMock, Mock
 
     config = pb.get_template_config()
-    config["live"].update(user="offline_test", max_n_restarts_per_day=1)
-    instances = []
-
-    def setup(_config):
-        instance = SimpleNamespace(
-            config=config, stop_signal_received=False,
-            cleanup_for_restart=AsyncMock(),
-            _log_silence_watchdog_stage="execution_loop",
-        )
-
-        async def start():
-            from ccxt.base.errors import InvalidOrder
-
-            order = {"symbol": "BTC/USDC:USDC"}
-            guard = instance._create_failure_guard
-            guard.submitted(order)
-            guard.completed(instance, order, error=InvalidOrder())
-            if fatal_write_stop and len(instances) == 2:
-                raise FatalOrderWriteError("sustained create failure")
-            raise RuntimeError("password=RESTART_SECRET")
-
-        instance.start_bot = start
-        instances.append(instance)
-        return instance
-
+    config["live"].update(
+        {
+            "account": {**config["live"].get("account", {}), "user": "offline_test"},
+            "recovery": {
+                **config["live"].get("recovery", {}),
+                "max_n_restarts_per_day": 1,
+            },
+        }
+    )
+    bot = SimpleNamespace(
+        config=config, stop_signal_received=False,
+        start_bot=AsyncMock(side_effect=RuntimeError("password=RESTART_SECRET")),
+        cleanup_for_restart=AsyncMock(),
+        _log_silence_watchdog_stage="execution_loop",
+    )
     monkeypatch.setattr(pb.sys, "argv", ["passivbot"])
     monkeypatch.setattr(pb, "configure_logging", lambda **kw: None)
-    monkeypatch.setattr(pb, "load_input_config", lambda *a: (config, None, None))
+    monkeypatch.setattr(pb, "load_input_config", lambda *a, **kw: (config, None, None))
     monkeypatch.setattr(pb, "prepare_config", lambda *a, **kw: config)
     monkeypatch.setattr(
         pb, "resolve_live_log_file_settings", lambda *a, **kw: {"log_file": None}
@@ -418,28 +417,139 @@ async def test_restart_budget_and_fatal_write_stop(caplog, monkeypatch, fatal_wr
     monkeypatch.setattr(pb, "load_markets", AsyncMock())
     monkeypatch.setattr(pb, "parse_overrides", lambda config, **kw: config)
     monkeypatch.setattr(pb, "compile_runtime_config", lambda config, **kw: config)
+    write_bots = []
+
+    def setup(_config):
+        if failure != "fatal_write_stop":
+            return bot
+        from ccxt.base.errors import InvalidOrder
+
+        instance = SimpleNamespace(
+            config=config,
+            stop_signal_received=False,
+            cleanup_for_restart=AsyncMock(),
+            _log_silence_watchdog_stage="execution_loop",
+        )
+
+        async def start():
+            guard = instance._create_failure_guard
+            order = {"symbol": "BTC/USDC:USDC"}
+            guard.submitted(order)
+            guard.completed(instance, order, error=InvalidOrder())
+            if len(write_bots) == 2:
+                raise FatalOrderWriteError("sustained create failure")
+            raise RuntimeError("password=RESTART_SECRET")
+
+        instance.start_bot = start
+        write_bots.append(instance)
+        return instance
+
     monkeypatch.setattr(pb, "setup_bot", Mock(side_effect=setup))
     monkeypatch.setattr(pb, "bot", None, raising=False)
-    sleep = AsyncMock()
+    handlers = {}
+
+    def register_handler(sig, handler):
+        previous = handlers.get(sig, pb.signal.SIG_DFL)
+        handlers[sig] = handler
+        return previous
+
+    monkeypatch.setattr(pb.signal, "signal", register_handler)
+    real_sleep = pb.asyncio.sleep
+
+    async def send_sigterm(*args, **kwargs):
+        handlers[pb.signal.SIGTERM](pb.signal.SIGTERM, None)
+        await real_sleep(0)
+        await real_sleep(0)
+
+    async def cooldown(seconds):
+        if failure == "sigterm_cooldown":
+            await send_sigterm()
+
+    sleep = AsyncMock(side_effect=cooldown)
     monkeypatch.setattr(pb.asyncio, "sleep", sleep)
-    with caplog.at_level(logging.ERROR):
-        if fatal_write_stop:
-            with pytest.raises(SystemExit) as raised:
-                await pb._run_live({})
-            assert raised.value.code == 1
-            assert sleep.await_count == 61
-            assert "action=stop" in caplog.text
+    if failure == "fatal":
+        bot.start_bot.side_effect = pb.FatalBotException("password=RESTART_SECRET")
+
+    if failure == "sigterm_startup":
+        pb.load_markets.side_effect = send_sigterm
+    if failure == "sigterm_active":
+        bot.start_bot.side_effect = send_sigterm
+        bot.shutdown_gracefully = AsyncMock()
+
+    with caplog.at_level(logging.INFO):
+        if failure.startswith("sigterm"):
+            await pb.main()
         else:
-            await pb._run_live({})
-            assert sleep.await_count == 2 * 61  # Original inclusive 60..0 cooldown.
-            assert "restarts=2 limit=1 window=24h" in caplog.text
-    first, second = instances
-    assert first._create_failure_guard is second._create_failure_guard
-    assert second._create_failure_guard.failures == 2
-    first.cleanup_for_restart.assert_awaited_once()
-    second.cleanup_for_restart.assert_awaited_once()
+            with pytest.raises(SystemExit) as exc:
+                await pb.main()
+            assert exc.value.code == 1
+
+    expected_starts = {
+        "fatal_write_stop": 2,
+        "restart_budget": 2,
+        "sigterm_startup": 0,
+    }.get(failure, 1)
+    assert pb.setup_bot.call_count == expected_starts
+    if failure == "fatal_write_stop":
+        first, second = write_bots
+        assert first._create_failure_guard is second._create_failure_guard
+        assert second._create_failure_guard.failures == 2
+        first.cleanup_for_restart.assert_awaited_once()
+        second.cleanup_for_restart.assert_awaited_once()
+        assert "action=stop" in caplog.text
+    else:
+        assert bot.cleanup_for_restart.await_count == expected_starts - (failure == "sigterm_active")
+    if failure == "sigterm_active":
+        bot.shutdown_gracefully.assert_awaited_once()
+    if failure == "fatal":
+        assert "passivbot fatal error" in caplog.text
+    if failure in {"sigterm_cooldown", "restart_budget", "fatal_write_stop"}:
+        sleep.assert_awaited_once_with(60)
+    else:
+        sleep.assert_not_awaited()
+    if failure == "restart_budget":
+        assert "restarts=2 limit=1 window=24h" in caplog.text
+    if failure == "sigterm_cooldown":
+        assert "stopped during restart_cooldown" in caplog.text
+    assert handlers[pb.signal.SIGTERM] == pb.signal.SIG_DFL
     assert "RESTART_SECRET" not in caplog.text
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_signal", [pb.signal.SIGINT, pb.signal.SIGTERM])
+async def test_second_shutdown_signal_exits_before_the_event_loop_runs(monkeypatch, second_signal):
+    class ImmediateExit(BaseException):
+        pass
+
+    handlers = {}
+    queued = []
+
+    def register_handler(sig, handler):
+        previous = handlers.get(sig, pb.signal.SIG_DFL)
+        handlers[sig] = handler
+        return previous
+
+    def exit_process(status):
+        raise ImmediateExit(status)
+
+    async def blocked_live(_context):
+        handlers[pb.signal.SIGINT](pb.signal.SIGINT, None)
+        assert len(queued) == 1
+        handlers[second_signal](second_signal, None)
+        pytest.fail("Repeated signal returned while the shutdown callback was queued")
+
+    monkeypatch.setattr(pb.signal, "signal", register_handler)
+    monkeypatch.setattr(
+        pb.asyncio.get_running_loop(), "call_soon_threadsafe", lambda *args: queued.append(args)
+    )
+    monkeypatch.setattr(pb.os, "_exit", exit_process)
+    monkeypatch.setattr(pb, "_run_live", blocked_live)
+    monkeypatch.setattr(pb, "bot", None)
+
+    with pytest.raises(ImmediateExit) as exc:
+        await pb.main()
+    assert exc.value.args == (128 + int(second_signal),)
+    assert len(queued) == 1
 
 
 def test_last_failure_span_restarts_when_signature_changes(caplog, monkeypatch):

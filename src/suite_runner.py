@@ -8,6 +8,8 @@ backtester and the optimizer import this module when operating in suite mode.
 
 from __future__ import annotations
 from simulation_data import simulation_data_scope
+from simulation_validation import validate_simulation_config
+from passivbot_exceptions import SimulationConfigError
 
 import asyncio
 import json
@@ -23,10 +25,10 @@ from config.load import load_input_config, prepare_config
 from config.hsl import require_current_hsl_schema
 from config_utils import effective_config_payload
 from config.access import require_config_value, require_live_value
-from config.metrics import canonicalize_metric_name
 from config.overrides import parse_overrides
 from config.param_paths import require_existing_config_path
 from config.parse import load_raw_config
+from config.result_records import build_result_record
 from config.scenario_overrides import (
     normalize_scenario_overrides as _normalize_scenario_overrides,
 )
@@ -35,7 +37,10 @@ from config.reducers import canonicalize_reducer_mapping, reducer_mapping_from_a
 from config_transform import ConfigTransformTracker, record_transform
 from logging_setup import configure_logging
 from materialized_cache import release_materialized_payload
-from backtest_universe import normalize_backtest_coin
+from backtest_universe import (
+    normalize_backtest_coin,
+    reconcile_backtest_coin_identifiers as _reconcile_suite_identifiers_to_available,
+)
 from utils import (
     MarketIdentifierExchangeMismatch,
     UnknownMarketIdentifier,
@@ -57,7 +62,6 @@ from warmup_utils import (
 from ohlcv_utils import align_and_aggregate_hlcvs
 from shared_arrays import SharedArraySpec
 from metrics_schema import (
-    attach_result_metrics,
     flatten_metric_stats,
     merge_suite_payload,
 )
@@ -94,6 +98,10 @@ _SCENARIO_KEYS = frozenset(
 # --------------------------------------------------------------------------- #
 
 
+from config.universe import require_side_universe_sources
+from config.universe import set_side_universe_sources
+from config.universe import PreparedUniverseSnapshot, ResolvedCoinList
+
 @dataclass(frozen=True)
 class SuiteScenario:
     label: str
@@ -104,6 +112,134 @@ class SuiteScenario:
     exchanges: Optional[List[str]] = None
     coin_sources: Optional[Dict[str, str]] = None
     overrides: Optional[Dict[str, Any]] = None
+
+
+@dataclass(frozen=True)
+class _PreparedScenarioUniverse:
+    """Internal, immutable source bindings and memberships for one parsed recipe."""
+    label: str
+    recipe: str
+    shared_source: str | tuple[str, ...] | None
+    sources: tuple
+    membership: PreparedUniverseSnapshot
+    inception_coins: frozenset[str]
+
+
+def _freeze_coin_source(source):
+    if isinstance(source, list):
+        return tuple(source)
+    if source is None or isinstance(source, str):
+        return source
+    raise TypeError("prepared coin source must be a string, list or null")
+
+
+def _thaw_coin_source(source):
+    return list(source) if isinstance(source, tuple) else source
+
+
+def _scenario_universe_recipe(base_config, scenario):
+    from config.universe import raw_side_universe_sources, universe_source_view
+    from config.age_policy import minimum_coin_age_days
+    from backtest_universe import backtest_side_enabled
+    base_membership = [
+        (field, side, list(value), value.acquired_members,
+         None if value.market_aliases is None else value.market_aliases.fingerprint,
+         value.available_members) for field in ("approved_coins", "ignored_coins")
+        for side, value in require_side_universe_sources(base_config, field).items()
+        if type(value) is ResolvedCoinList
+    ]
+    source = universe_source_view(base_config)
+    base_sources = {
+        "shared": source.get("bot", {}).get("global", {}).get("universe", {}).get("approved_coins", []),
+        **{field: raw_side_universe_sources(source, field) for field in ("approved_coins", "ignored_coins")},
+    }
+    for field, value in (("approved_coins", scenario.coins), ("ignored_coins", scenario.ignored_coins)):
+        if value is not None:
+            set_side_universe_sources(source, field, value)
+    from config.bot_inheritance import resolve_bot_policy, get_side_field_catalog, install_bot_policy
+    install_bot_policy(source, resolve_bot_policy(source["bot"], get_side_field_catalog()))
+    apply_scenario_overrides(source, scenario.overrides)
+    paths = [("bot", side, "universe", field) for side in ("long", "short")
+             for field in ("approved_coins", "ignored_coins")]
+    paths.extend(("bot", "global", "universe", field) for field in ("approved_coins", "ignored_coins"))
+    declared = set()
+    for selector in scenario.overrides or ():
+        selected = tuple(selector.split("."))
+        declared.update(path for path in paths if selected[:len(path)] == path or path[:len(selected)] == selected)
+    return json.dumps({
+        "base": {**base_sources, "shared_ignored": universe_source_view(base_config).get("bot", {}).get("global", {}).get("universe", {}).get("ignored_coins", [])},
+        "effective": {"shared": source["bot"].get("global", {}).get("universe", {}).get("approved_coins", []),
+                      "shared_ignored": universe_source_view(source).get("bot", {}).get("global", {}).get("universe", {}).get("ignored_coins", []),
+                      **{field: raw_side_universe_sources(source, field) for field in ("approved_coins", "ignored_coins")}},
+        "label": scenario.label, "coins": scenario.coins, "ignored": scenario.ignored_coins,
+        "exchanges": scenario.exchanges, "coin_sources": scenario.coin_sources,
+        "base_exchanges": base_config["backtest"]["exchanges"],
+        "base_coin_sources": base_config["backtest"].get("coin_sources", {}),
+        "declared": sorted(declared), "base_path": base_config.get("live", {}).get("base_config_path", ""),
+        "base_membership": base_membership,
+        "demand_sides": [minimum_coin_age_days(source, side) > 0 and backtest_side_enabled(source, side)
+                         for side in ("long", "short")],
+    }, sort_keys=True)
+
+
+def _prepare_scenario_universes(
+    base_config, scenarios, *, master_coins, master_ignored, available_exchanges,
+    base_coin_sources=None, base_coins=None, base_ignored=None, require_runnable=False,
+):
+    """Resolve each scenario once; execution callers additionally require trading eligibility."""
+    from config.age_policy import minimum_coin_age_days
+    from backtest_universe import backtest_side_enabled
+    from config.universe import raw_side_universe_sources, runtime_universe_snapshot
+    prepared = {}
+    for scenario in scenarios:
+        if scenario.label in prepared:
+            raise ValueError(f"duplicate scenario label: {scenario.label}")
+        effective, columns = apply_scenario(
+            base_config, scenario, master_coins, master_ignored, available_exchanges,
+            set(master_coins), base_coin_sources, base_coins=base_coins, base_ignored=base_ignored, quiet=True,
+        )
+        if require_runnable:
+            validate_simulation_config(effective, resolved=True, context=scenario.label)
+        approved = require_side_universe_sources(effective, "approved_coins")
+        required = frozenset(
+            coin for side in ("long", "short")
+            if minimum_coin_age_days(effective, side) > 0 and backtest_side_enabled(effective, side)
+            for coin in approved[side] if coin in columns
+        )
+        prepared[scenario.label] = _PreparedScenarioUniverse(
+            scenario.label,
+            _scenario_universe_recipe(base_config, scenario),
+            _freeze_coin_source(effective["bot"].get("global", {}).get("universe", {}).get("approved_coins", [])),
+            tuple((field, side, _freeze_coin_source(source))
+                  for field in ("approved_coins", "ignored_coins")
+                  for side, source in raw_side_universe_sources(effective, field).items()),
+            runtime_universe_snapshot(effective, available_coins=columns), required,
+        )
+    return prepared
+
+
+def _install_prepared_scenario_universe(config, prepared, *, available_coins, columns, exchanges):
+    from config.universe import materialize_side_universe_sources, restrict_prepared_columns
+    config["bot"].setdefault("global", {}).setdefault("universe", {})["approved_coins"] = _thaw_coin_source(prepared.shared_source)
+    for field in ("approved_coins", "ignored_coins"):
+        sources = {side: _thaw_coin_source(source) for name, side, source in prepared.sources if name == field}
+        values, acquired, aliases, ceilings = {}, {}, {}, {}
+        for entry in prepared.membership:
+            if entry.field != field:
+                continue
+            routing = entry.market_aliases or next((item.market_aliases for item in prepared.membership
+                if item.field == "approved_coins" and item.side == entry.side), None)
+            members = ((list(entry.members) if field == "ignored_coins" else
+                        routing.within_columns(entry.members, available_coins)) if routing is not None else
+                       _reconcile_suite_identifiers_to_available(entry.members, available_coins, exchanges))
+            values[entry.side] = (routing.within_columns(members, columns) if field == "approved_coins" and routing is not None
+                                  else [coin for coin in members if field != "approved_coins" or coin in columns])
+            acquired[entry.side] = entry.acquired_members
+            aliases[entry.side] = entry.market_aliases
+            ceilings[entry.side] = (restrict_prepared_columns(entry.available_members, columns, entry.market_aliases)
+                                    if field == "approved_coins" else None)
+        materialize_side_universe_sources(config, field, values, sources=sources, acquired_members=acquired,
+                                         market_aliases=aliases, available_members=ceilings)
 
 
 @dataclass
@@ -199,18 +335,6 @@ def _suite_override_from_section(
 ) -> Dict[str, Any]:
     if not isinstance(section, dict):
         raise ValueError(f"Suite config {source_label} must be a mapping.")
-    if "suite" in section:
-        suite = section["suite"]
-        if not isinstance(suite, dict):
-            raise ValueError(
-                f"Suite config {source_label} field 'suite' must be a mapping."
-            )
-        suite_override = deepcopy(suite)
-        canonicalize_reducer_mapping(
-            suite_override,
-            path=f"suite config {source_label}.suite",
-        )
-        return suite_override
     if "scenarios" not in section:
         raise ValueError(f"Suite config {source_label} must define scenarios.")
     scenarios = section["scenarios"]
@@ -239,34 +363,34 @@ def load_suite_override_config(
     """
     Load a suite override file without normalizing it as a full bot config.
 
-    External suite files are intentionally partial: they may contain only
-    backtest.scenarios/backtest.reducer or a legacy backtest.suite wrapper.
-    Full config flavor detection is therefore the wrong boundary here. File
-    entry points pass their still-raw base as source_config so old HSL policies
-    are gated before schema hydration; parsing-only callers may omit it.
+    Accept canonical full configs, partial backtest sections, or an external
+    section containing scenarios with optional reducer/exchanges/volume policy.
+    Validate the entire authored document before selecting suite fields. File
+    entry points provide the execution base for strategy/scope policy and
+    referenced patches; parsing-only callers use canonical default policy.
     """
 
     raw = load_raw_config(str(suite_config_path), log_errors=True)
     if not isinstance(raw, dict):
         raise ValueError(f"Suite config {suite_config_path} must be a mapping.")
+    from config.authored import validate_authored_config
+    from config.migrations.v9 import require_v9_runtime_config
+    from config.schema import CONFIG_SCHEMA_VERSION, get_template_config
+
+    versioned = deepcopy(raw)
+    versioned.setdefault("config_version", CONFIG_SCHEMA_VERSION)
+    source = (effective_config_payload(source_config) if source_config is not None
+              else versioned)
+    require_v9_runtime_config(source)
+    require_v9_runtime_config(versioned)
+    authored = raw if "backtest" in raw else {"backtest": raw}
+    validate_authored_config(authored, get_template_config(), policy_context=source)
+    require_current_hsl_schema(
+        source, base_config_path=base_config_path, additional_inputs=(raw,),
+    )
     source_label = str(suite_config_path)
-    backtest = raw.get("backtest")
-    if isinstance(backtest, dict) and ("scenarios" in backtest or "suite" in backtest):
-        override = _suite_override_from_section(backtest, source_label=source_label)
-    elif "scenarios" in raw or "suite" in raw:
-        override = _suite_override_from_section(raw, source_label=source_label)
-    else:
-        raise ValueError(
-            f"Suite config {suite_config_path} must define backtest.scenarios "
-            "or legacy backtest.suite."
-        )
-    if source_config is not None:
-        require_current_hsl_schema(
-            effective_config_payload(source_config),
-            base_config_path=base_config_path,
-            additional_inputs=(override,),
-        )
-    return override
+    section = raw["backtest"] if "backtest" in raw else raw
+    return _suite_override_from_section(section, source_label=source_label)
 
 
 def _normalize_scenario_label(raw_label: Any, index: int) -> str:
@@ -327,7 +451,7 @@ def _flatten_coin_list(value: Any) -> List[str]:
     return []
 
 
-def _normalized_coin_set(value: Any, exchanges: Sequence[str] = ()) -> set[str]:
+def _normalized_coin_set(value: Any, exchanges: Sequence[str] = (), *, prepared_aliases=None) -> set[str]:
     out: set[str] = set()
     if isinstance(value, str):
         value = [value]
@@ -339,7 +463,8 @@ def _normalized_coin_set(value: Any, exchanges: Sequence[str] = ()) -> set[str]:
         resolved_symbols = set()
         for exchange in exchanges:
             try:
-                symbol = coin_to_symbol(coin, exchange, verbose=False)
+                symbol = (prepared_aliases.resolve_identifier(coin, exchange) if prepared_aliases is not None
+                          else coin_to_symbol(coin, exchange, verbose=False))
                 resolved_symbols.add(
                     f"{qualified_exchange}::{symbol}"
                     if qualified_exchange is not None
@@ -349,42 +474,6 @@ def _normalized_coin_set(value: Any, exchanges: Sequence[str] = ()) -> set[str]:
                 continue
         out.update(resolved_symbols or {coin})
     return out
-
-
-def _reconcile_suite_identifiers_to_available(
-    identifiers: Sequence[str],
-    available_coins: set[str],
-    exchanges: Sequence[str],
-) -> list[str]:
-    """Match exact/alias scenario identifiers to prepared dataset coin keys."""
-    reconciled = []
-    for identifier in identifiers:
-        raw = str(identifier)
-        if raw in available_coins:
-            reconciled.append(raw)
-            continue
-        matches = set()
-        for exchange in exchanges:
-            try:
-                target_symbol = coin_to_symbol(raw, exchange, verbose=False)
-            except (MarketIdentifierExchangeMismatch, UnknownMarketIdentifier):
-                continue
-            for available_coin in available_coins:
-                try:
-                    if (
-                        coin_to_symbol(available_coin, exchange, verbose=False)
-                        == target_symbol
-                    ):
-                        matches.add(available_coin)
-                except (MarketIdentifierExchangeMismatch, UnknownMarketIdentifier):
-                    continue
-        if len(matches) > 1:
-            raise ValueError(
-                f"suite identifier {raw!r} matches multiple prepared coins: "
-                f"{sorted(matches)}"
-            )
-        reconciled.append(next(iter(matches)) if matches else raw)
-    return list(dict.fromkeys(reconciled))
 
 
 def _reconcile_suite_coin_sources(
@@ -410,7 +499,7 @@ def _reconcile_suite_coin_sources(
 def _coalesce_master_coins(
     coins: Sequence[str], sources: Dict[str, str], exchanges: Sequence[str]
 ) -> list[str]:
-    """Use one dataset identity per resolved market, preferring forced-source keys."""
+    """Coalesce approved markets, using forced-source keys for matching identities."""
     source_assignments = {}
     for source_coin, exchange in sorted(sources.items()):
         exchange = to_standard_exchange_name(str(exchange))
@@ -435,7 +524,6 @@ def _coalesce_master_coins(
         try:
             source_symbol = coin_to_symbol(source_coin, exchange, verbose=False)
         except UnknownMarketIdentifier:
-            coalesced.add(source_coin)
             continue
         equivalent = set()
         for coin in coalesced:
@@ -444,8 +532,9 @@ def _coalesce_master_coins(
                     equivalent.add(coin)
             except (MarketIdentifierExchangeMismatch, UnknownMarketIdentifier):
                 continue
-        coalesced.difference_update(equivalent)
-        coalesced.add(source_coin)
+        if equivalent:
+            coalesced.difference_update(equivalent)
+            coalesced.add(source_coin)
 
     representatives = {}
     for coin in sorted(coalesced):
@@ -465,23 +554,22 @@ def _coalesce_master_coins(
 def validate_suite_side_coin_lists(
     config: Dict[str, Any], exchanges: Sequence[str] = ()
 ) -> None:
-    live = config.get("live", {}) if isinstance(config, dict) else {}
-    if not isinstance(live, dict):
-        return
+    approvals = require_side_universe_sources(config, "approved_coins")
     for field in ("approved_coins", "ignored_coins"):
-        value = live.get(field)
-        if not isinstance(value, dict):
-            continue
-        long_coins = _normalized_coin_set(value.get("long", []), exchanges)
-        short_coins = _normalized_coin_set(value.get("short", []), exchanges)
+        value = require_side_universe_sources(config, field)
+        resolved = {}
+        for side in ("long", "short"):
+            routing = approvals[side].market_aliases if type(approvals[side]) is ResolvedCoinList else None
+            resolved[side] = _normalized_coin_set(value[side], exchanges, prepared_aliases=routing)
+        long_coins, short_coins = resolved["long"], resolved["short"]
         if long_coins == short_coins:
             continue
         long_only = sorted(long_coins - short_coins)
         short_only = sorted(short_coins - long_coins)
         raise ValueError(
-            f"suite mode does not support asymmetric live.{field}; "
+            f"suite mode does not support asymmetric bot.<side>.universe.{field}; "
             f"long_only={long_only} short_only={short_only}. "
-            f"Make live.{field}.long and live.{field}.short identical for suite runs."
+            f"Make bot.long.universe.{field} and bot.short.universe.{field} identical for suite runs."
         )
 
 
@@ -686,12 +774,7 @@ def _config_for_dataset_coins(
     if not required_coins:
         return base_config
     cfg = deepcopy(base_config)
-    approved_coins = cfg.setdefault("live", {}).get("approved_coins")
-    if isinstance(approved_coins, dict):
-        cfg["live"]["approved_coins"]["long"] = list(required_coins)
-        cfg["live"]["approved_coins"]["short"] = list(required_coins)
-    else:
-        cfg["live"]["approved_coins"] = list(required_coins)
+    set_side_universe_sources(cfg, 'approved_coins', list(required_coins))
     return cfg
 
 
@@ -950,14 +1033,42 @@ async def prepare_master_datasets(
     needed_individual_exchanges: Optional[Set[str]] = None,
     candle_interval_minutes: int = 1,
     scenarios: Optional[Sequence[SuiteScenario]] = None,
+    prepared_universes: Optional[Dict[str, _PreparedScenarioUniverse]] = None,
+    scenario_policy_config: Optional[Dict[str, Any]] = None,
     allow_internal_nan_gaps: bool = False,
+    force_refetch_gaps: bool = False,
 ) -> Dict[str, ExchangeDataset]:
     from backtest import prepare_hlcvs_mss
 
     datasets: Dict[str, ExchangeDataset] = {}
+    policy_config = base_config if scenario_policy_config is None else scenario_policy_config
+    if scenarios is not None and prepared_universes is None:
+        prepared_universes = _prepare_scenario_universes(
+            policy_config, scenarios,
+            master_coins=_collect_union((s.coins for s in scenarios), _flatten_coin_list(require_side_universe_sources(base_config, "approved_coins"))),
+            master_ignored=_collect_union((s.ignored_coins for s in scenarios), _flatten_coin_list(require_side_universe_sources(base_config, "ignored_coins"))),
+            available_exchanges=exchanges,
+        )
+    for scenario in scenarios or ():
+        context = prepared_universes.get(scenario.label)
+        if (type(context) is not _PreparedScenarioUniverse or context.label != scenario.label
+                or context.recipe != _scenario_universe_recipe(policy_config, scenario)):
+            raise ValueError(f"Scenario {scenario.label} requires its typed prepared universe")
 
-    async def _prepare_dataset(config, exchange):
+    async def _prepare_dataset(config, exchange, assigned_scenarios):
         kwargs = {"allow_internal_nan_gaps": True} if allow_internal_nan_gaps else {}
+        if force_refetch_gaps:
+            kwargs["force_refetch_gaps"] = True
+        if assigned_scenarios is not None:
+            kwargs["inception_fact_coins"] = frozenset().union(
+                *(prepared_universes[scenario.label].inception_coins for scenario in assigned_scenarios)
+            )
+        if config["backtest"].get("organillo_csv") is not None:
+            # Masters serve scenarios with different schedules and date windows.
+            # Apply each schedule after slicing, rather than pruning a shared master.
+            config = deepcopy(config)
+            config["backtest"]["organillo_csv"] = None
+            config["backtest"]["organillo_sha256"] = None
         return await prepare_hlcvs_mss(config, exchange, **kwargs)
 
     dataset_windows = _derive_dataset_windows(
@@ -1051,9 +1162,9 @@ async def prepare_master_datasets(
         combined_window = dataset_windows["combined"]
         _log_dataset_window("combined", combined_window)
         combined_config = _config_for_dataset_window(base_config, combined_window)
+        assigned_combined = None if scenarios is None else combined_scenarios
         combined_config = _config_for_dataset_coins(
-            combined_config,
-            combined_scenarios or list(scenarios or []),
+            combined_config, combined_scenarios or list(scenarios or []),
         )
         (
             coins,
@@ -1063,7 +1174,7 @@ async def prepare_master_datasets(
             cache_dir,
             btc_usd_prices,
             timestamps,
-        ) = await _prepare_dataset(combined_config, "combined")
+        ) = await _prepare_dataset(combined_config, "combined", assigned_combined)
         prepared_hlcvs = hlcvs
         if candle_interval_minutes > 1:
             hlcvs, timestamps, btc_usd_prices = _apply_candle_aggregation(
@@ -1123,7 +1234,10 @@ async def prepare_master_datasets(
                     ex_cache_dir,
                     ex_btc_usd_prices,
                     ex_timestamps,
-                ) = await _prepare_dataset(exchange_config, exchange)
+                ) = await _prepare_dataset(
+                    exchange_config, exchange,
+                    None if scenarios is None else individual_scenarios.get(str(exchange), []),
+                )
                 prepared_ex_hlcvs = ex_hlcvs
                 if candle_interval_minutes > 1:
                     ex_hlcvs, ex_timestamps, ex_btc_usd_prices = (
@@ -1177,7 +1291,9 @@ async def prepare_master_datasets(
                 cache_dir,
                 btc_usd_prices,
                 timestamps,
-            ) = await _prepare_dataset(exchange_config, exchange)
+            ) = await _prepare_dataset(
+                exchange_config, exchange, None if scenarios is None else exchange_scenarios,
+            )
             prepared_hlcvs = hlcvs
             if candle_interval_minutes > 1:
                 hlcvs, timestamps, btc_usd_prices = _apply_candle_aggregation(
@@ -1214,21 +1330,162 @@ def apply_scenario_overrides(config, overrides, tracker=None):
 
     Mutates config, matching apply_scenario's existing configuration stage.
     """
+    from config.universe import restore_universe_sources, universe_sources_affected
+    from config.bot_inheritance import get_bot_policy, reconciled_bot_policy
+    from config.risk_memory import validate_loss_gate_replacements
+
+    if overrides:
+        validate_loss_gate_replacements(overrides)
+    policy_source = reconciled_bot_policy(config)
+    bounds_source = config.get("optimize", {}).get("bounds")
+    if universe_sources_affected(overrides) and policy_source is None:
+        restore_universe_sources(config)
     if tracker is None:
         tracker = ConfigTransformTracker()
     if overrides:
+        from config.ew import reject_ew_scenario_overrides
         from config.hsl import validate_override_paths
 
+        reject_ew_scenario_overrides(overrides)
+
         validate_override_paths(config, overrides)
+        canonical = {}
         for dotted_path, value in overrides.items():
             if not isinstance(dotted_path, str):
                 raise ValueError("Scenario override keys must be dotted strings")
-            _apply_override(config, dotted_path, deepcopy(value), tracker)
+            from config.param_paths import resolve_dotted_config_path
+            path = resolve_dotted_config_path(config, dotted_path)
+            if policy_source is not None and path and path[0] == "bot":
+                if path[:2] == ("bot", "portfolio"):
+                    require_existing_config_path(config, dotted_path)
+                # Registered inactive strategy declarations remain valid source
+                # pins even though execution intentionally omits their runtime
+                # subtree. The typed source owner validates these selectors and
+                # atomic objects; untyped/non-bot paths keep strict existence.
+                canonical[".".join(path)] = deepcopy(value)
+                previous = config
+                for part in path:
+                    previous = previous.get(part) if isinstance(previous, dict) else None
+                if previous != value:
+                    tracker.update(list(path), deepcopy(previous), deepcopy(value))
+            else:
+                _apply_override(config, dotted_path, deepcopy(value), tracker)
+                canonical[dotted_path] = deepcopy(value)
+        from config.activation import apply_activation_patch
+        apply_activation_patch(config, canonical, policy_source=policy_source, bounds_source=bounds_source)
 
     from config.hsl import normalize_hsl
-    from config.schema import get_template_config
+    from config.schema import get_expanded_config_prototype
 
-    normalize_hsl(config, get_template_config(), verbose=False)
+    if get_bot_policy(config) is not None:
+        from config.bot import format_bot_config
+        from config.bot_inheritance import install_bot_policy, with_normalized_bot_values
+        effective_bot = format_bot_config(config["bot"], live_cfg=config.get("live"), verbose=False)
+        policy = with_normalized_bot_values(get_bot_policy(config), effective_bot)
+        install_bot_policy(config, policy, effective_bot=effective_bot)
+    normalize_hsl(config, get_expanded_config_prototype(), verbose=False)
+
+
+def validate_simulation_scenarios(config, scenarios):
+    """Check each effective scenario before market lookup, allowing scenario activation."""
+    for scenario in scenarios:
+        effective = deepcopy(config)
+        patches = {}
+        for field, value in (("approved_coins", scenario.coins), ("ignored_coins", scenario.ignored_coins)):
+            if value is not None:
+                patches.update({f"bot.{side}.universe.{field}": value for side in ("long", "short")})
+        patches.update(scenario.overrides or {})
+        apply_scenario_overrides(effective, patches)
+        validate_simulation_config(effective, context=scenario.label)
+
+
+def _materialize_scenario_universe(
+    config, prepared_base, *, available_coins, exchanges, columns=None, replacement_paths=()
+):
+    """Keep unchanged prepared memberships; resolve only replacement sources."""
+    from config.universe import (
+        ResolvedCoinList,
+        bind_universe_source,
+        materialize_side_universe_sources,
+        raw_side_universe_sources,
+        resolve_universe_sources,
+        shared_universe_source,
+        source_inherits_shared,
+        filter_prepared_approvals,
+        restrict_prepared_columns,
+    )
+
+    def replaced(path):
+        return any(
+            selected[:len(path)] == path or path[:len(selected)] == selected
+            for selected in replacement_paths
+        )
+
+    for field in ("approved_coins", "ignored_coins"):
+        shared = shared_universe_source(config, field)
+        base_shared = shared_universe_source(prepared_base, field)
+        bound_shared = bind_universe_source(shared, field=field,
+            base_config_path=config.get("live", {}).get("base_config_path", ""))
+        if bound_shared != shared:
+            from config.bot_inheritance import apply_bot_config_patch
+            patch = {f"bot.global.universe.{field}": bound_shared}
+            if not apply_bot_config_patch(config, patch):
+                config["bot"].setdefault("global", {}).setdefault("universe", {})[field] = bound_shared
+            shared = bound_shared
+        sources = raw_side_universe_sources(config, field)
+        old_sources = raw_side_universe_sources(prepared_base, field)
+        base_values = require_side_universe_sources(prepared_base, field)
+        values, unresolved, acquired, aliases, ceilings = {}, [], {}, {}, {}
+        for side in ("long", "short"):
+            source = sources.get(side)
+            same = ((side in sources) == (side in old_sources)
+                    and source == old_sources.get(side)) and not replaced(
+                ("bot", side, "universe", field)
+            )
+            if source_inherits_shared(field, sources, side):
+                same = same and shared == base_shared and not replaced(
+                    ("bot", "global", "universe", field)
+                )
+            previous = base_values.get(side)
+            if same and type(previous) is ResolvedCoinList:
+                values[side] = list(previous)
+                acquired[side] = previous.acquired_members
+                aliases[side] = previous.market_aliases
+                ceilings[side] = (restrict_prepared_columns(previous.available_members, columns, previous.market_aliases)
+                                  if field == "approved_coins" else None)
+            else:
+                if side in sources:
+                    bound = bind_universe_source(source, field=field,
+                        base_config_path=config.get("live", {}).get("base_config_path", ""))
+                    if bound != source:
+                        from config.bot_inheritance import apply_bot_config_patch
+                        patch = {f"bot.{side}.universe.{field}": bound}
+                        if not apply_bot_config_patch(config, patch):
+                            config["bot"][side]["universe"][field] = bound
+                unresolved.append(side)
+        if unresolved:
+            resolved, _ = resolve_universe_sources(config, field, position_sides=unresolved)
+            values.update(resolved)
+        for side, members in values.items():
+            if field == "approved_coins" and members == ["all"]:
+                members = sorted(available_coins)
+            routing = aliases.get(side)
+            if field == "ignored_coins":
+                approval = require_side_universe_sources(prepared_base, "approved_coins")[side]
+                routing = approval.market_aliases if type(approval) is ResolvedCoinList else None
+            members = (list(members) if field == "ignored_coins" and routing is not None else
+                       _reconcile_suite_identifiers_to_available(members, available_coins, exchanges,
+                       prepared_aliases=routing) if routing is not None else
+                       _reconcile_suite_identifiers_to_available(members, available_coins, exchanges))
+            acquired.setdefault(side, tuple(members))
+            if field == "approved_coins" and columns is not None:
+                members = [coin for coin in members if coin in columns]
+            values[side] = members
+            aliases.setdefault(side, None)
+            ceilings.setdefault(side, tuple(columns) if field == "approved_coins" and columns is not None else None)
+        materialize_side_universe_sources(config, field, values, acquired_members=acquired,
+                                         market_aliases=aliases, available_members=ceilings)
+    filter_prepared_approvals(config)
 
 
 def apply_scenario(
@@ -1243,7 +1500,13 @@ def apply_scenario(
     base_coins: Optional[List[str]] = None,
     base_ignored: Optional[List[str]] = None,
     quiet: bool = False,
+    prepared_universe: Optional[_PreparedScenarioUniverse] = None,
 ) -> Tuple[Dict[str, Any], List[str]]:
+    if prepared_universe is not None and (
+        type(prepared_universe) is not _PreparedScenarioUniverse
+        or prepared_universe.recipe != _scenario_universe_recipe(base_config, scenario)
+    ):
+        raise ValueError(f"Scenario {scenario.label} prepared universe does not match its source recipe")
     cfg = deepcopy(base_config)
     tracker = ConfigTransformTracker()
     bot_section = cfg.setdefault("bot", {})
@@ -1257,8 +1520,12 @@ def apply_scenario(
             seed_missing_groups=False,
         )
     backtest_section = cfg.setdefault("backtest", {})
-    live_section = cfg.setdefault("live", {})
+    _materialize_scenario_universe(
+        cfg, base_config, available_coins=available_coins,
+        exchanges=backtest_section.get("exchanges", []),
+    )
     validate_suite_side_coin_lists(cfg, backtest_section.get("exchanges", []))
+    prepared_base = deepcopy(cfg)
 
     new_start = scenario.start_date or backtest_section.get("start_date")
     if new_start != backtest_section.get("start_date"):
@@ -1275,25 +1542,17 @@ def apply_scenario(
         backtest_section["end_date"] = new_end
 
     default_coins = base_coins if base_coins is not None else master_coins
-    default_ignored = base_ignored if base_ignored is not None else master_ignored
     scenario_coins = (
         list(scenario.coins) if scenario.coins is not None else list(default_coins)
-    )
-    scenario_ignored = (
-        list(scenario.ignored_coins)
-        if scenario.ignored_coins is not None
-        else list(default_ignored)
     )
     available_exchange_list = list(available_exchanges)
     scenario_exchanges = (
         list(scenario.exchanges) if scenario.exchanges else available_exchange_list
     )
+    approvals = require_side_universe_sources(prepared_base, "approved_coins")
+    routing = approvals["long"].market_aliases if type(approvals["long"]) is ResolvedCoinList else None
     scenario_coins = _reconcile_suite_identifiers_to_available(
-        scenario_coins, available_coins, scenario_exchanges
-    )
-    scenario_ignored = _reconcile_suite_identifiers_to_available(
-        scenario_ignored, available_coins, scenario_exchanges
-    )
+        scenario_coins, available_coins, scenario_exchanges, prepared_aliases=routing)
 
     filtered_coins = [coin for coin in scenario_coins if coin in available_coins]
     missing = sorted(set(scenario_coins) - set(filtered_coins))
@@ -1305,11 +1564,8 @@ def apply_scenario(
             ",".join(missing),
         )
     if not filtered_coins:
-        raise ValueError(f"Scenario {scenario.label} has no usable coins.")
+        raise SimulationConfigError("No coins remain after scenario selection and market matching.", context=scenario.label)
     filtered_coins = sorted(dict.fromkeys(filtered_coins))
-
-    filtered_ignored = [coin for coin in scenario_ignored if coin in available_coins]
-    filtered_ignored = sorted(dict.fromkeys(filtered_ignored))
 
     if scenario_exchanges != backtest_section.get("exchanges"):
         tracker.update(
@@ -1320,8 +1576,6 @@ def apply_scenario(
         backtest_section["exchanges"] = scenario_exchanges
     backtest_section.setdefault("coins", {})
     backtest_section.setdefault("cache_dir", {})
-    live_section.setdefault("approved_coins", {})
-    live_section.setdefault("ignored_coins", {})
 
     for exchange in scenario_exchanges:
         current = backtest_section["coins"].get(exchange)
@@ -1333,41 +1587,19 @@ def apply_scenario(
             )
         backtest_section["coins"][exchange] = list(filtered_coins)
 
-    if isinstance(live_section["approved_coins"], dict):
+    # Scenario declarations remain source policy even when historical data has
+    # fewer columns. Restrict execution membership during materialization below.
+    for field, values in (("approved_coins", scenario.coins), ("ignored_coins", scenario.ignored_coins)):
+        if values is None:
+            continue
         for side in ("long", "short"):
-            current = live_section["approved_coins"].get(side, [])
-            if current != filtered_coins:
-                tracker.update(
-                    ["live", "approved_coins", side],
-                    deepcopy(current),
-                    list(filtered_coins),
-                )
-            live_section["approved_coins"][side] = list(filtered_coins)
-    else:
-        current = live_section.get("approved_coins")
-        if current != filtered_coins:
-            tracker.update(
-                ["live", "approved_coins"], deepcopy(current), list(filtered_coins)
-            )
-        live_section["approved_coins"] = list(filtered_coins)
-
-    if isinstance(live_section["ignored_coins"], dict):
-        for side in ("long", "short"):
-            current = live_section["ignored_coins"].get(side, [])
-            if current != filtered_ignored:
-                tracker.update(
-                    ["live", "ignored_coins", side],
-                    deepcopy(current),
-                    list(filtered_ignored),
-                )
-            live_section["ignored_coins"][side] = list(filtered_ignored)
-    else:
-        current = live_section.get("ignored_coins")
-        if current != filtered_ignored:
-            tracker.update(
-                ["live", "ignored_coins"], deepcopy(current), list(filtered_ignored)
-            )
-        live_section["ignored_coins"] = list(filtered_ignored)
+            universe = cfg["bot"][side].setdefault("universe", {})
+            current = universe.get(field, [])
+            if current != values:
+                tracker.update(["bot", side, "universe", field], deepcopy(current), list(values))
+            from config.bot_inheritance import apply_bot_config_patch
+            if not apply_bot_config_patch(cfg, {f"bot.{side}.universe.{field}": list(values)}):
+                universe[field] = list(values)
 
     resolved_sources = resolve_coin_sources(
         base_coin_sources or {},
@@ -1383,6 +1615,34 @@ def apply_scenario(
         backtest_section["coin_sources"] = resolved_sources
 
     apply_scenario_overrides(cfg, scenario.overrides, tracker)
+    replacement_paths = [tuple(path.split(".")) for path in scenario.overrides or ()]
+    for field, value in (("approved_coins", scenario.coins), ("ignored_coins", scenario.ignored_coins)):
+        if value is not None:
+            replacement_paths.extend(("bot", side, "universe", field) for side in ("long", "short"))
+    # These columns define the available-members ceiling persisted in optimizer
+    # checkpoints. Keep their order stable across fresh Python processes.
+    columns = tuple(filtered_coins)
+    if prepared_universe is None:
+        _materialize_scenario_universe(
+            cfg, prepared_base, available_coins=available_coins,
+            exchanges=scenario_exchanges, columns=columns, replacement_paths=replacement_paths,
+        )
+    else:
+        _install_prepared_scenario_universe(
+            cfg, prepared_universe, available_coins=available_coins,
+            exchanges=scenario_exchanges, columns=columns,
+        )
+    validate_suite_side_coin_lists(cfg, scenario_exchanges)
+
+    if cfg["backtest"].get("organillo_csv") is not None:
+        from organillo import freeze_config, period_coins
+        freeze_config(cfg)
+        candidates = period_coins(cfg, master_coins)
+        filtered_coins = [coin for coin in filtered_coins if coin in candidates]
+        if not filtered_coins:
+            raise SimulationConfigError("Organillo eligibility leaves no usable coin identities.", context=scenario.label)
+        for exchange in scenario_exchanges:
+            cfg["backtest"]["coins"][exchange] = list(filtered_coins)
 
     if tracker.summary() and not quiet:
         details = tracker.merge_details({"scenario": scenario.label})
@@ -1531,6 +1791,8 @@ async def run_backtest_scenario(
     base_coin_sources: Optional[Dict[str, str]] = None,
     base_coins: Optional[List[str]] = None,
     base_ignored: Optional[List[str]] = None,
+    prepared_universe: Optional[_PreparedScenarioUniverse] = None,
+    report_options=None,
 ) -> ScenarioResult:
     from backtest import (
         BacktestPlotContext,
@@ -1538,6 +1800,9 @@ async def run_backtest_scenario(
         execute_backtest,
         post_process,
     )
+    if report_options is not None:
+        from functools import partial
+        post_process = partial(post_process, report_options=report_options)
 
     scenario_config, scenario_coins = apply_scenario(
         base_config,
@@ -1549,6 +1814,7 @@ async def run_backtest_scenario(
         base_coin_sources=base_coin_sources,
         base_coins=base_coins,
         base_ignored=base_ignored,
+        prepared_universe=prepared_universe,
     )
     scenario_config["disable_plotting"] = disable_plotting
 
@@ -1863,6 +2129,28 @@ def _compute_slice_indices(
     return start_idx, end_idx, coin_indices
 
 
+def _scenario_window_metadata(master_meta, start_ts, end_ts, timestamps, warmup_minutes):
+    """Scope the master dataset metadata to the scenario's own boundaries."""
+    meta = deepcopy(master_meta)
+    # This override belongs to the master window. The payload prefers it to requested_start_ts.
+    meta.pop("effective_requested_start_ts", None)
+    meta["requested_start_ts"] = int(start_ts)
+    meta["requested_start_date"] = ts_to_date(int(start_ts))
+    meta["requested_end_ts"] = int(end_ts)
+    meta["requested_end_date"] = ts_to_date(int(end_ts))
+    if timestamps is not None and len(timestamps):
+        meta["effective_start_ts"] = int(timestamps[0])
+        meta["effective_start_date"] = ts_to_date(int(timestamps[0]))
+        meta["effective_end_ts"] = int(timestamps[-1])
+        meta["effective_end_date"] = ts_to_date(int(timestamps[-1]))
+        warmup_provided = max(0, int(max(0, start_ts - int(timestamps[0])) // 60_000))
+    else:
+        warmup_provided = warmup_minutes
+    meta["warmup_minutes_requested"] = warmup_minutes
+    meta["warmup_minutes_provided"] = warmup_provided
+    return meta
+
+
 def _prepare_dataset_subset(
     dataset: ExchangeDataset,
     scenario_config: Dict[str, Any],
@@ -1913,22 +2201,9 @@ def _prepare_dataset_subset(
     mss_slice: Dict[str, Any] = {
         coin: deepcopy(dataset.mss.get(coin, {})) for coin in selected_coins
     }
-    meta = deepcopy(dataset.mss.get("__meta__", {}))
-    minute_ms = 60_000
-    meta["requested_start_ts"] = int(start_ts)
-    meta["requested_start_date"] = ts_to_date(int(start_ts))
-    meta["requested_end_ts"] = int(end_ts)
-    meta["requested_end_date"] = ts_to_date(int(end_ts))
-    if ts_window is not None and len(ts_window):
-        meta["effective_start_ts"] = int(ts_window[0])
-        meta["effective_start_date"] = ts_to_date(int(ts_window[0]))
-        meta["effective_end_ts"] = int(ts_window[-1])
-        meta["effective_end_date"] = ts_to_date(int(ts_window[-1]))
-        warmup_provided = max(0, int(max(0, start_ts - int(ts_window[0])) // minute_ms))
-    else:
-        warmup_provided = warmup_minutes
-    meta["warmup_minutes_requested"] = warmup_minutes
-    meta["warmup_minutes_provided"] = warmup_provided
+    meta = _scenario_window_metadata(
+        dataset.mss.get("__meta__", {}), start_ts, end_ts, ts_window, warmup_minutes
+    )
     mss_slice["__meta__"] = meta
 
     interval = int(meta.get("data_interval_minutes", 1) or 1)
@@ -1944,8 +2219,10 @@ def _prepare_dataset_subset(
                     0, int(coin_meta.get("first_valid_index", 0)) - adjustment_1m
                 )
             if "last_valid_index" in coin_meta:
-                coin_meta["last_valid_index"] = max(
-                    0, int(coin_meta.get("last_valid_index", 0)) - adjustment_1m
+                # A negative end means history ended before this scenario.
+                # Preserve it until intersecting with the sliced window below.
+                coin_meta["last_valid_index"] = (
+                    int(coin_meta["last_valid_index"]) - adjustment_1m
                 )
         if offset_bars > 0:
             meta["candle_interval_offset_bars"] = 0
@@ -1970,12 +2247,6 @@ def _recompute_index_metadata(
         meta = mss.setdefault(coin, {})
         first_idx = int(meta.get("first_valid_index", 0))
         last_idx = int(meta.get("last_valid_index", total_steps_1m - 1))
-        first_idx = max(0, min(first_idx, total_steps_1m))
-        last_idx = max(0, min(last_idx, total_steps_1m - 1))
-        if first_idx >= total_steps_1m:
-            first_idx = total_steps_1m - 1
-        if last_idx < first_idx:
-            last_idx = first_idx
         if "first_valid_index" not in meta or "last_valid_index" not in meta:
             close_series = hlcvs[:, idx, 2]
             finite = np.isfinite(close_series)
@@ -1983,6 +2254,15 @@ def _recompute_index_metadata(
                 valid_indices = np.where(finite)[0]
                 first_idx = int(valid_indices[0]) * interval
                 last_idx = int(valid_indices[-1]) * interval + (interval - 1)
+            else:
+                first_idx, last_idx = total_steps_1m, total_steps_1m - 1
+        # Intersect inclusive source bounds with the scenario. Empty ranges must
+        # stay empty: clamping both ends to an edge invents a valid NaN candle
+        # for symbols listed later, delisted earlier, or absent altogether.
+        first_idx = max(0, first_idx)
+        last_idx = min(last_idx, total_steps_1m - 1)
+        if first_idx > last_idx:
+            first_idx, last_idx = total_steps_1m, total_steps_1m - 1
         meta["first_valid_index"] = first_idx
         meta["last_valid_index"] = last_idx
         if warmup_map:
@@ -2006,55 +2286,31 @@ def _recompute_index_metadata(
 # --------------------------------------------------------------------------- #
 
 
-def reduce_metrics(
-    results: Sequence[ScenarioResult], reducer_cfg: Dict[str, Any]
-) -> Dict[str, Any]:
+def reduce_metrics(results, reducer_cfg, *, requested_reducers=None, required_metrics=None):
+    from config.metrics import KNOWN_METRICS, CORE_METRIC_DEFINITION_VERSION
+    from config.limits import resolve_reducer_mode
+    from metrics_schema import raw_reduce, decode_metric_value, encode_metric_values, MetricAggregationError
     if not results:
-        return {"aggregated": {}, "stats": {}}
-    metrics_values: Dict[str, List[float]] = {}
-    for result in results:
-        stats = result.metrics.get("stats", {})
-        for metric, metric_stats in stats.items():
-            value = metric_stats.get("mean")
-            if value is None or not np.isfinite(value):
-                continue
-            metrics_values.setdefault(metric, []).append(float(value))
-
-    stats: Dict[str, Dict[str, float]] = {}
-    reduced: Dict[str, float] = {}
-    reducer_cfg = {canonicalize_metric_name(str(k)): v for k, v in reducer_cfg.items()}
-    default_mode = str(reducer_cfg.get("default", "mean")).lower()
-
-    for metric, values in metrics_values.items():
-        if not values:
-            continue
-        arr = np.asarray(values, dtype=float)
-        stats[metric] = {
-            "mean": float(np.mean(arr)),
-            "min": float(np.min(arr)),
-            "max": float(np.max(arr)),
-            "std": float(np.std(arr)),
-            "median": float(np.median(arr)),
-        }
-        canonical_metric = canonicalize_metric_name(metric)
-        mode = reducer_cfg.get(canonical_metric)
-        if mode is None and "_" in canonical_metric:
-            base = canonical_metric.rsplit("_", 1)[0]
-            mode = reducer_cfg.get(base)
-        mode = str(mode or default_mode).lower()
-        if mode == "mean":
-            reduced[metric] = stats[metric]["mean"]
-        elif mode == "max":
-            reduced[metric] = stats[metric]["max"]
-        elif mode == "min":
-            reduced[metric] = stats[metric]["min"]
-        elif mode == "std":
-            reduced[metric] = stats[metric]["std"]
-        elif mode == "median":
-            reduced[metric] = float(np.median(arr))
-        else:
-            raise ValueError(f"Unsupported reducer '{mode}' for metric '{metric}'.")
-    return {"aggregated": reduced, "stats": stats}
+        raise MetricAggregationError("no scenario results available")
+    required = set(required_metrics or ())
+    names = required or set().union(*(set(row.metrics.get("stats", {})) & KNOWN_METRICS for row in results))
+    stats, aggregate = {}, {}
+    for name in sorted(names):
+        mode = resolve_reducer_mode(name, reducer_cfg)
+        modes = set((requested_reducers or {}).get(name, {mode}))
+        try:
+            values = [decode_metric_value(row.metrics.get("stats", {}).get(name, {}), "mean") for row in results]
+            reduced = {field: raw_reduce(values, field) for field in sorted(modes)}
+            stats[name] = encode_metric_values(reduced)
+            # Report aggregates use the configured reducer only when requested.
+            if mode in reduced:
+                aggregate[name] = reduced[mode]
+        except MetricAggregationError as error:
+            if name in required:
+                raise
+            stats[name] = {field: None for field in modes}
+            stats[name]["metric_status"] = {field: {"status": error.status, "reason": str(error)} for field in modes}
+    return {"definition_version": CORE_METRIC_DEFINITION_VERSION, "aggregated": encode_metric_values(aggregate), "stats": stats}
 
 
 def build_suite_metrics_payload(
@@ -2073,31 +2329,6 @@ def build_suite_metrics_payload(
     )
 
 
-def summarize_scenario_metrics(metrics: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Convert a metrics dict containing only stats into a flat metric -> value map,
-    preferring the mean when available.
-    """
-
-    if not isinstance(metrics, dict):
-        return {}
-    stats = metrics.get("stats")
-    if not isinstance(stats, dict):
-        return deepcopy(metrics)
-    simplified: Dict[str, Any] = {}
-    for name, payload in stats.items():
-        if isinstance(payload, dict):
-            value = payload.get("mean")
-            if value is None:
-                for key in ("value", "max", "min"):
-                    if key in payload:
-                        value = payload[key]
-                        break
-            simplified[name] = value
-        else:
-            simplified[name] = payload
-    return simplified
-
 
 # --------------------------------------------------------------------------- #
 # Public API
@@ -2115,6 +2346,7 @@ def _suite_session_inputs(
     suite_coin_sources,
     base_coins,
     base_ignored,
+    prepared_universes=None,
 ):
     """Describe actual scenario slices without retaining copied market arrays."""
     inputs, run_configs, coins, sources = [], [], set(), set()
@@ -2131,6 +2363,7 @@ def _suite_session_inputs(
             base_coins=base_coins,
             base_ignored=base_ignored,
             quiet=True,
+            prepared_universe=(prepared_universes or {}).get(scenario.label),
         )
         allowed = (set(scenario.exchanges) & actual) if scenario.exchanges else actual
         allowed = allowed or actual
@@ -2184,15 +2417,14 @@ async def run_backtest_suite_async(
     config: Dict[str, Any],
     suite_cfg: Dict[str, Any],
     *,
-    disable_plotting: bool,
+    disable_plotting: bool = False,
     suite_output_root: Optional[Path] = None,
+    report_options=None,
 ) -> SuiteSummary:
     base_exchanges = require_config_value(config, "backtest.exchanges")
 
-    base_coins = _flatten_coin_list(require_live_value(config, "approved_coins"))
-    base_ignored = _flatten_coin_list(require_live_value(config, "ignored_coins"))
-
     scenarios, reducer_cfg = build_scenarios(suite_cfg, base_exchanges=base_exchanges)
+    validate_simulation_scenarios(config, scenarios)
 
     # Determine which individual exchange datasets are needed for single-exchange scenarios
     needed_individual = _determine_needed_individual_exchanges(
@@ -2222,6 +2454,9 @@ async def run_backtest_suite_async(
     )
     validate_suite_side_coin_lists(config, exchanges_list)
 
+    base_coins = _flatten_coin_list(require_side_universe_sources(config, 'approved_coins'))
+    base_ignored = _flatten_coin_list(require_side_universe_sources(config, 'ignored_coins'))
+
     master_coins = _collect_union((s.coins for s in scenarios), base_coins)
     master_coins = _coalesce_master_coins(
         master_coins, suite_coin_sources, identity_exchanges
@@ -2236,26 +2471,33 @@ async def run_backtest_suite_async(
     base_config = deepcopy(config)
     base_config.setdefault("backtest", {})
     base_config["backtest"]["coin_sources"] = suite_coin_sources
-    if isinstance(base_config["live"]["approved_coins"], dict):
-        base_config["live"]["approved_coins"]["long"] = list(master_coins)
-        base_config["live"]["approved_coins"]["short"] = list(master_coins)
+    prepared_universes = _prepare_scenario_universes(
+        base_config, scenarios, master_coins=master_coins, master_ignored=master_ignored,
+        available_exchanges=exchanges_list, base_coin_sources=suite_coin_sources,
+        base_coins=base_coins, base_ignored=base_ignored, require_runnable=True,
+    )
+    master_config = deepcopy(base_config)
+    if isinstance(require_side_universe_sources(master_config, 'approved_coins'), dict):
+        from config.universe import materialize_side_universe_sources
+        materialize_side_universe_sources(master_config, "approved_coins", {side: list(master_coins) for side in ("long", "short")})
     else:
-        base_config["live"]["approved_coins"] = list(master_coins)
-    if isinstance(base_config["live"]["ignored_coins"], dict):
-        base_config["live"]["ignored_coins"]["long"] = list(master_ignored)
-        base_config["live"]["ignored_coins"]["short"] = list(master_ignored)
+        set_side_universe_sources(master_config, 'approved_coins', list(master_coins))
+    if isinstance(require_side_universe_sources(master_config, 'ignored_coins'), dict):
+        materialize_side_universe_sources(master_config, "ignored_coins", {side: list(master_ignored) for side in ("long", "short")})
     else:
-        base_config["live"]["ignored_coins"] = list(master_ignored)
+        set_side_universe_sources(master_config, 'ignored_coins', list(master_ignored))
 
     candle_interval = int(
         base_config.get("backtest", {}).get("candle_interval_minutes", 1) or 1
     )
     datasets = await prepare_master_datasets(
-        base_config,
+        master_config,
         exchanges_list,
         needed_individual_exchanges=needed_individual,
         candle_interval_minutes=candle_interval,
         scenarios=scenarios,
+        prepared_universes=prepared_universes,
+        scenario_policy_config=base_config,
     )
     available_coins: set[str] = set()
     for dataset in datasets.values():
@@ -2280,6 +2522,7 @@ async def run_backtest_suite_async(
             base_coins=base_coins,
             base_ignored=base_ignored,
             quiet=True,
+            prepared_universe=prepared_universes[scenario.label],
         )
         coin_exchange = _compute_effective_coin_exchange(
             scenario, scenario_coins, datasets, dataset_available_exchanges
@@ -2309,6 +2552,7 @@ async def run_backtest_suite_async(
         suite_coin_sources,
         base_coins,
         base_ignored,
+        prepared_universes,
     )
     span, span_metadata = date_span(run_configs)
     source = "combined" if len(run_sources) > 1 else run_sources[0]
@@ -2372,6 +2616,8 @@ async def run_backtest_suite_async(
             base_coin_sources=suite_coin_sources,
             base_coins=base_coins,
             base_ignored=base_ignored,
+            prepared_universe=prepared_universes[scenario.label],
+            **({"report_options": report_options} if report_options is not None else {}),
         )
         results.append(result)
         logging.info(
@@ -2415,16 +2661,21 @@ async def run_backtest_suite_async(
         },
     }
     (suite_dir / "suite_summary.json").write_text(json.dumps(summary_payload, indent=2))
-    saved_config = attach_result_metrics(
-        sanitize_prepared_config_for_dump(config), suite_metrics=suite_metrics
-    )
+    saved_config = sanitize_prepared_config_for_dump(config)
     saved_config["backtest"].update(
         suite_enabled=True,
         exchanges=deepcopy(suite_cfg.get("exchanges") or base_exchanges),
         scenarios=deepcopy(suite_cfg["scenarios"]),
         reducer=deepcopy(reducer_cfg),
     )
-    dump_config(saved_config, str(suite_dir / "config.json"))
+    dump_config(
+        build_result_record(
+            saved_config,
+            provenance={"suite_summary": "suite_summary.json"},
+            suite_metrics=suite_metrics,
+        ),
+        str(suite_dir / "config.json"),
+    )
 
     return SuiteSummary(
         suite_id=suite_dir.name,
@@ -2445,7 +2696,7 @@ def run_backtest_suite_sync(
     config_path_str = str(config_path)
     if config_path_str in {"", "."}:
         config_path_str = None
-    source, base_path, raw = load_input_config(config_path_str)
+    source, base_path, raw = load_input_config(config_path_str, allow_result_records=True)
     suite_override = None
     if suite_config_path:
         suite_override = load_suite_override_config(

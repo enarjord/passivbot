@@ -1,9 +1,14 @@
+use crate::close_risk::{
+    active_gate_cap, close_fill_priority, compare_close_fill_priority, project_close,
+    size_to_loss_budget, CloseProjection, UnstuckExposure,
+};
+use crate::orchestrator::{ExecutionType, PositionSide};
 use crate::constants::{LONG, SHORT};
 use crate::entries::calc_min_entry_qty;
-use crate::types::{ExchangeParams, Order, OrderType, TwelEnforcerPolicy};
+use crate::types::{ExchangeParams, Order, OrderBook, OrderType, Position, TwelEnforcerPolicy};
 use crate::utils::{
-    calc_auto_unstuck_allowance, calc_new_psize_pprice, calc_pnl_long, calc_pnl_short,
-    calc_pprice_diff_int, calc_pside_price_diff_int, calc_wallet_exposure, cost_to_qty,
+    calc_ask_order_price_gap_fraction, calc_bid_order_price_gap_fraction, calc_new_psize_pprice,
+    calc_pnl_long, calc_pnl_short, calc_wallet_exposure,
     quantize_price, quantize_qty, round_dn, round_up, tolerant_round_dn_preserve_step,
     tolerant_round_up_preserve_step, RoundingMode,
 };
@@ -15,36 +20,6 @@ fn exposure_to_psize(exposure: f64, balance: f64, price: f64, c_mult: f64) -> f6
     } else {
         exposure * balance / (price * c_mult)
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct LeastStuckCandidate {
-    collection_idx: usize,
-    symbol_idx: usize,
-    price_diff: f64,
-}
-
-fn compare_least_stuck(a: LeastStuckCandidate, b: LeastStuckCandidate) -> std::cmp::Ordering {
-    match a
-        .price_diff
-        .partial_cmp(&b.price_diff)
-        .unwrap_or(std::cmp::Ordering::Equal)
-    {
-        std::cmp::Ordering::Equal => a.symbol_idx.cmp(&b.symbol_idx),
-        other => other,
-    }
-}
-
-fn least_stuck_order(candidates: Vec<LeastStuckCandidate>) -> Vec<usize> {
-    let mut candidates: Vec<LeastStuckCandidate> = candidates
-        .into_iter()
-        .filter(|candidate| candidate.price_diff.is_finite())
-        .collect();
-    candidates.sort_by(|a, b| compare_least_stuck(*a, *b));
-    candidates
-        .into_iter()
-        .map(|candidate| candidate.collection_idx)
-        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -80,7 +55,7 @@ pub struct GateEntriesDecision {
 pub fn gate_entries_by_twel(
     pside: usize,
     balance: f64,
-    total_wallet_exposure_limit: f64,
+    total_wallet_exposure_limit_ratio: f64,
     positions: &[GateEntriesPosition],
     entries: &[GateEntriesCandidate],
 ) -> Vec<GateEntriesDecision> {
@@ -89,7 +64,7 @@ pub fn gate_entries_by_twel(
     const EXPOSURE_EPS: f64 = 1e-12;
     const QTY_EPS: f64 = 1e-12;
 
-    if balance <= 0.0 || total_wallet_exposure_limit <= 0.0 {
+    if balance <= 0.0 || total_wallet_exposure_limit_ratio <= 0.0 {
         return Vec::new();
     }
 
@@ -121,7 +96,7 @@ pub fn gate_entries_by_twel(
         current_twe += exposure;
         current_positions.insert(pos.idx, (abs_psize, pos.position_price, pos.c_mult));
     }
-    if current_twe >= total_wallet_exposure_limit - EXPOSURE_EPS {
+    if current_twe >= total_wallet_exposure_limit_ratio - EXPOSURE_EPS {
         return Vec::new();
     }
 
@@ -141,7 +116,11 @@ pub fn gate_entries_by_twel(
         } else {
             continue;
         };
-        let distance = calc_pside_price_diff_int(pside, entry.market_price, entry.price);
+        let distance = match pside {
+            LONG => calc_bid_order_price_gap_fraction(entry.price, entry.market_price),
+            SHORT => calc_ask_order_price_gap_fraction(entry.price, entry.market_price),
+            _ => panic!("unknown pside {}", pside),
+        };
         candidates.push(CandidateInternal {
             data: GateEntriesCandidate {
                 qty: entry.qty.abs(),
@@ -199,7 +178,7 @@ pub fn gate_entries_by_twel(
     };
 
     let mut twe_if_filled = compute_twe_if_filled(&included);
-    if twe_if_filled < total_wallet_exposure_limit - EXPOSURE_EPS {
+    if twe_if_filled < total_wallet_exposure_limit_ratio - EXPOSURE_EPS {
         let mut decisions: Vec<(usize, GateEntriesDecision)> = included
             .into_iter()
             .map(|(cand_idx, qty)| {
@@ -233,7 +212,7 @@ pub fn gate_entries_by_twel(
 
     let mut removed_stack: Vec<(usize, f64)> = Vec::new();
     for cand_idx in removal_order {
-        if twe_if_filled < total_wallet_exposure_limit - EXPOSURE_EPS {
+        if twe_if_filled < total_wallet_exposure_limit_ratio - EXPOSURE_EPS {
             break;
         }
         if let Some(pos) = included.iter().position(|(idx, _)| *idx == cand_idx) {
@@ -243,7 +222,7 @@ pub fn gate_entries_by_twel(
         }
     }
 
-    if twe_if_filled >= total_wallet_exposure_limit - EXPOSURE_EPS {
+    if twe_if_filled >= total_wallet_exposure_limit_ratio - EXPOSURE_EPS {
         return Vec::new();
     }
 
@@ -263,7 +242,7 @@ pub fn gate_entries_by_twel(
             let mut trial = included.clone();
             trial.push((cand_idx, mid_rd));
             let twe_trial = compute_twe_if_filled(&trial);
-            if twe_trial < total_wallet_exposure_limit - EXPOSURE_EPS {
+            if twe_trial < total_wallet_exposure_limit_ratio - EXPOSURE_EPS {
                 best_qty = mid_rd;
                 lo = mid;
             } else {
@@ -280,7 +259,7 @@ pub fn gate_entries_by_twel(
         if best_qty > QTY_EPS && meets_min_qty && meets_min_cost {
             included.push((cand_idx, best_qty));
             twe_if_filled = compute_twe_if_filled(&included);
-            if twe_if_filled >= total_wallet_exposure_limit - EXPOSURE_EPS {
+            if twe_if_filled >= total_wallet_exposure_limit_ratio - EXPOSURE_EPS {
                 included.pop();
             }
         }
@@ -309,115 +288,171 @@ pub fn gate_entries_by_twel(
         .collect()
 }
 
-#[derive(Clone, Debug)]
+/// One native observation of a held position's unstuck gates. It never grants execution authority.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnstuckDiagnostic {
+    pub symbol_idx: usize,
+    pub pside: String,
+    pub reason: String,
+    pub proposed: bool,
+    pub allowance: Option<f64>,
+    pub exposure_ratio: Option<f64>,
+    pub exposure_trigger_ratio: Option<f64>,
+    pub current_price: Option<f64>,
+    pub ema_trigger_price: Option<f64>,
+    pub qty: Option<f64>,
+    pub price: Option<f64>,
+    pub estimated_pnl: Option<f64>,
+    pub projected_exposure_ratio: Option<f64>,
+    pub selected: bool,
+}
+
+impl UnstuckDiagnostic {
+    pub fn new(symbol_idx: usize, side: usize, reason: &str) -> Self {
+        Self {
+            symbol_idx,
+            pside: if side == LONG { "long" } else { "short" }.to_string(),
+            reason: reason.to_string(),
+            ..Self::default()
+        }
+    }
+}
+
+fn observe_unstuck(
+    diagnostics: &mut Option<&mut Vec<UnstuckDiagnostic>>,
+    observation: Option<UnstuckDiagnostic>,
+    reason: &str,
+) {
+    if let (Some(rows), Some(mut row)) = (diagnostics.as_deref_mut(), observation) {
+        row.reason = reason.to_string();
+        rows.push(row);
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnstuckPositionInput {
     pub idx: usize,
     pub side: usize,
     pub position_size: f64,
     pub position_price: f64,
-    pub wallet_exposure_limit: f64,
-    pub effective_we_excess_allowance_pct: f64,
-    pub unstuck_threshold: f64,
-    pub unstuck_close_pct: f64,
+    pub wallet_exposure_limit_ratio: f64,
+    pub effective_we_excess_allowance_fraction: f64,
+    pub unstuck_exposure_trigger_ratio: f64,
     pub unstuck_ema_gating_enabled: bool,
-    pub unstuck_ema_dist: f64,
-    pub unstuck_loss_allowance_pct: f64,
-    pub total_wallet_exposure_limit: f64,
+    pub unstuck_ema_distance_fraction: f64,
+    pub unstuck_loss_allowance_fraction: f64,
+    pub total_wallet_exposure_limit_ratio: f64,
     pub ema_band_upper: f64,
     pub ema_band_lower: f64,
     pub current_price: f64,
     pub price_step: f64,
-    pub qty_step: f64,
-    pub min_qty: f64,
-    pub min_cost: f64,
     pub c_mult: f64,
 }
 
-pub fn calc_unstucking_action(
-    balance: f64,
-    allowance_long: f64,
-    allowance_short: f64,
-    positions: &[UnstuckPositionInput],
-) -> Option<(usize, usize, Order)> {
-    calc_unstucking_action_with_allowance(balance, positions, |input| match input.side {
-        LONG => allowance_long,
-        SHORT => allowance_short,
-        _ => 0.0,
-    })
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UnstuckProposal {
+    pub idx: usize,
+    pub side: usize,
+    pub order: Order,
+    pub allowance: f64,
+    pub exposure: UnstuckExposure,
 }
 
-pub fn calc_unstucking_action_with_position_allowances(
-    balance: f64,
-    pnl_cumsum_max: f64,
-    pnl_cumsum_last: f64,
-    positions: &[UnstuckPositionInput],
-) -> Option<(usize, usize, Order)> {
-    calc_unstucking_action_with_allowance(balance, positions, |input| {
-        if input.unstuck_loss_allowance_pct <= 0.0
-            || input.total_wallet_exposure_limit <= 0.0
-            || !input.unstuck_loss_allowance_pct.is_finite()
-            || !input.total_wallet_exposure_limit.is_finite()
-        {
-            return 0.0;
-        }
-        calc_auto_unstuck_allowance(
-            balance,
-            input.unstuck_loss_allowance_pct * input.total_wallet_exposure_limit,
-            pnl_cumsum_max,
-            pnl_cumsum_last,
-        )
-    })
+impl UnstuckProposal {
+    pub(crate) fn size(
+        self,
+        proposed: f64,
+        step: f64,
+        projection: CloseProjection,
+        headroom: Option<f64>,
+    ) -> Option<f64> {
+        let budget = headroom.map_or(self.allowance, |headroom| self.allowance.min(headroom));
+        let qty = size_to_loss_budget(
+            proposed,
+            self.exposure.quantity,
+            step,
+            projection,
+            Some(budget),
+            false,
+        )?;
+        let after = self.exposure.ratio(qty, projection.pnl(qty))?;
+        (after >= self.exposure.trigger && after < self.exposure.ratio(0.0, 0.0)?)
+            .then_some(qty)
+    }
 }
 
-fn calc_unstucking_action_with_allowance<F>(
+pub(crate) fn unstuck_proposals(
     balance: f64,
+    realized_drawdown: f64,
     positions: &[UnstuckPositionInput],
-    mut allowance_for: F,
-) -> Option<(usize, usize, Order)>
-where
-    F: FnMut(&UnstuckPositionInput) -> f64,
-{
-    if balance <= 0.0 || positions.is_empty() {
-        return None;
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    struct Candidate<'a> {
-        input: &'a UnstuckPositionInput,
-        pprice_diff: f64,
-    }
-
-    let mut stuck_positions: Vec<Candidate> = Vec::new();
-
+    mut diagnostics: Option<&mut Vec<UnstuckDiagnostic>>,
+) -> Result<Vec<UnstuckProposal>, String> {
+    let mut proposals = Vec::new();
     for input in positions {
-        let allowance = allowance_for(input);
+        let mut observation = diagnostics.as_ref().map(|_| {
+            let mut row = UnstuckDiagnostic::new(input.idx, input.side, "inputs_unavailable");
+            row.exposure_trigger_ratio = Some(input.unstuck_exposure_trigger_ratio);
+            row.current_price = input
+                .current_price
+                .is_finite()
+                .then_some(input.current_price);
+            row
+        });
+        macro_rules! skip_observed {
+            ($reason:expr) => {{
+                observe_unstuck(&mut diagnostics, observation, $reason);
+                continue;
+            }};
+        }
+        let allowance = if input.unstuck_loss_allowance_fraction > 0.0
+            && input.total_wallet_exposure_limit_ratio > 0.0
+        {
+            crate::hsl_decay::allowance_for(
+                balance, input.unstuck_loss_allowance_fraction,
+                input.total_wallet_exposure_limit_ratio, realized_drawdown,
+            )?
+        } else {
+            0.0
+        };
+        if let Some(row) = observation.as_mut() {
+            row.allowance = Some(allowance);
+        }
         if allowance <= 0.0 {
-            continue;
+            skip_observed!("allowance_exhausted");
         }
 
-        if !input.position_price.is_finite() || input.position_price <= 0.0 {
-            continue;
+        let size = match input.side {
+            LONG => input.position_size,
+            SHORT => -input.position_size,
+            _ => 0.0,
+        };
+        let exposure = UnstuckExposure {
+            quantity: size,
+            entry_cost_per_unit: input.position_price * input.c_mult,
+            balance,
+            effective_wel: input.wallet_exposure_limit_ratio
+                * (1.0 + input.effective_we_excess_allowance_fraction.max(0.0)),
+            trigger: input.unstuck_exposure_trigger_ratio,
+        };
+        if !(size > 0.0 && exposure.entry_cost_per_unit > 0.0
+            && exposure.effective_wel > 0.0 && exposure.trigger > 0.0)
+        {
+            skip_observed!("inputs_unavailable");
         }
-        let size_abs = input.position_size.abs();
-        if size_abs <= f64::EPSILON {
-            continue;
+        let Some(exposure_before) = exposure.ratio(0.0, 0.0) else {
+            skip_observed!("inputs_unavailable");
+        };
+        if let Some(row) = observation.as_mut() {
+            row.exposure_ratio = Some(exposure_before);
         }
-
-        let wallet_exposure =
-            calc_wallet_exposure(input.c_mult, balance, size_abs, input.position_price);
-        let allowance_multiplier = 1.0 + input.effective_we_excess_allowance_pct.max(0.0);
-        let effective_wel = input.wallet_exposure_limit * allowance_multiplier;
-
-        let unstuck_threshold = input.unstuck_threshold;
-        if unstuck_threshold < 0.0 {
-            continue;
-        }
-        if effective_wel > 0.0 && wallet_exposure / effective_wel <= unstuck_threshold {
-            continue;
+        if exposure_before <= exposure.trigger {
+            skip_observed!("below_exposure_trigger");
         }
 
         if !input.current_price.is_finite() || input.current_price <= 0.0 {
-            continue;
+            skip_observed!("inputs_unavailable");
         }
 
         let price_step = if input.price_step > 0.0 {
@@ -430,31 +465,31 @@ where
             let ema_price = match input.side {
                 LONG => {
                     if !input.ema_band_upper.is_finite() || input.ema_band_upper <= 0.0 {
-                        continue;
+                        skip_observed!("inputs_unavailable");
                     }
-                    let target = input.ema_band_upper * (1.0 + input.unstuck_ema_dist);
+                    let target = input.ema_band_upper * (1.0 + input.unstuck_ema_distance_fraction);
                     let rounded = if price_step > 0.0 {
                         round_up(target, price_step)
                     } else {
                         target
                     };
                     if !rounded.is_finite() || rounded <= 0.0 {
-                        continue;
+                        skip_observed!("inputs_unavailable");
                     }
                     rounded
                 }
                 SHORT => {
                     if !input.ema_band_lower.is_finite() || input.ema_band_lower <= 0.0 {
-                        continue;
+                        skip_observed!("inputs_unavailable");
                     }
-                    let target = input.ema_band_lower * (1.0 - input.unstuck_ema_dist);
+                    let target = input.ema_band_lower * (1.0 - input.unstuck_ema_distance_fraction);
                     let rounded = if price_step > 0.0 {
                         round_dn(target, price_step)
                     } else {
                         target
                     };
                     if !rounded.is_finite() || rounded <= 0.0 {
-                        continue;
+                        skip_observed!("inputs_unavailable");
                     }
                     rounded
                 }
@@ -466,149 +501,112 @@ where
                 SHORT => input.current_price <= ema_price,
                 _ => false,
             };
+            if let Some(row) = observation.as_mut() {
+                row.ema_trigger_price = Some(ema_price);
+            }
             if !meets_trigger {
-                continue;
+                skip_observed!("waiting_ema");
             }
         } else if input.side != LONG && input.side != SHORT {
-            continue;
+            skip_observed!("inputs_unavailable");
         }
 
-        let pprice_diff =
-            calc_pprice_diff_int(input.side, input.position_price, input.current_price);
-        if !pprice_diff.is_finite() {
-            continue;
-        }
-
-        stuck_positions.push(Candidate { input, pprice_diff });
-    }
-
-    if stuck_positions.is_empty() {
-        return None;
-    }
-
-    let candidate_order = least_stuck_order(
-        stuck_positions
-            .iter()
-            .enumerate()
-            .map(|(collection_idx, candidate)| LeastStuckCandidate {
-                collection_idx,
-                symbol_idx: candidate.input.idx,
-                price_diff: candidate.pprice_diff,
-            })
-            .collect(),
-    );
-
-    for candidate_idx in candidate_order {
-        let input = stuck_positions[candidate_idx].input;
-        let allowance = allowance_for(input);
-        if allowance <= 0.0 {
-            continue;
-        }
-
-        let exchange_params = ExchangeParams {
-            qty_step: input.qty_step,
-            price_step: input.price_step,
-            min_qty: input.min_qty,
-            min_cost: input.min_cost,
-            c_mult: input.c_mult,
-            ..Default::default()
-        };
-        let close_price = if input.price_step > 0.0 {
-            match input.side {
-                LONG => tolerant_round_up_preserve_step(input.current_price, input.price_step),
-                SHORT => tolerant_round_dn_preserve_step(input.current_price, input.price_step),
-                _ => continue,
-            }
+        let (qty, price, order_type) = if input.side == LONG {
+            (
+                -size,
+                tolerant_round_up_preserve_step(input.current_price, input.price_step),
+                OrderType::CloseUnstuckLong,
+            )
         } else {
-            input.current_price
+            (
+                size,
+                tolerant_round_dn_preserve_step(input.current_price, input.price_step),
+                OrderType::CloseUnstuckShort,
+            )
         };
-        if !close_price.is_finite() || close_price <= 0.0 {
-            continue;
+        if !(price.is_finite() && price > 0.0) {
+            skip_observed!("inputs_unavailable");
         }
-        let min_entry_qty = calc_min_entry_qty(close_price, &exchange_params);
-        let allowance_multiplier = 1.0 + input.effective_we_excess_allowance_pct.max(0.0);
-        let effective_wel = input.wallet_exposure_limit * allowance_multiplier;
-
-        match input.side {
-            LONG => {
-                let size_abs = input.position_size.max(0.0);
-                if size_abs <= f64::EPSILON {
-                    continue;
-                }
-                let target_qty = cost_to_qty(
-                    balance * effective_wel * input.unstuck_close_pct,
-                    close_price,
-                    input.c_mult,
-                );
-                let target_qty = round_dn(target_qty, input.qty_step).max(0.0);
-                let mut close_qty = -f64::min(size_abs, f64::max(min_entry_qty, target_qty));
-                if close_qty == 0.0 {
-                    continue;
-                }
-                let pnl_if_closed =
-                    calc_pnl_long(input.position_price, close_price, close_qty, input.c_mult);
-                let pnl_abs = pnl_if_closed.abs();
-                if pnl_if_closed < 0.0 && pnl_abs > allowance {
-                    let scaled_qty = close_qty.abs() * (allowance / pnl_abs);
-                    let scaled_qty = f64::min(size_abs, scaled_qty);
-                    let scaled_qty = f64::max(min_entry_qty, round_dn(scaled_qty, input.qty_step));
-                    close_qty = -scaled_qty;
-                }
-                if close_qty == 0.0 {
-                    continue;
-                }
-                return Some((
-                    input.idx,
-                    LONG,
-                    Order {
-                        qty: close_qty,
-                        price: close_price,
-                        order_type: OrderType::CloseUnstuckLong,
-                    },
-                ));
-            }
-            SHORT => {
-                let size_abs = input.position_size.abs();
-                if size_abs <= f64::EPSILON {
-                    continue;
-                }
-                let target_qty = cost_to_qty(
-                    balance * effective_wel * input.unstuck_close_pct,
-                    close_price,
-                    input.c_mult,
-                );
-                let target_qty = round_dn(target_qty, input.qty_step).max(0.0);
-                let mut close_qty = f64::min(size_abs, f64::max(min_entry_qty, target_qty));
-                if close_qty == 0.0 {
-                    continue;
-                }
-                let pnl_if_closed =
-                    calc_pnl_short(input.position_price, close_price, close_qty, input.c_mult);
-                let pnl_abs = pnl_if_closed.abs();
-                if pnl_if_closed < 0.0 && pnl_abs > allowance {
-                    let scaled_qty = close_qty * (allowance / pnl_abs);
-                    let scaled_qty = f64::min(size_abs, scaled_qty);
-                    let scaled_qty = f64::max(min_entry_qty, round_dn(scaled_qty, input.qty_step));
-                    close_qty = scaled_qty;
-                }
-                if close_qty == 0.0 {
-                    continue;
-                }
-                return Some((
-                    input.idx,
-                    SHORT,
-                    Order {
-                        qty: close_qty,
-                        price: close_price,
-                        order_type: OrderType::CloseUnstuckShort,
-                    },
-                ));
-            }
-            _ => continue,
-        }
+        observe_unstuck(&mut diagnostics, observation, "eligible");
+        proposals.push(UnstuckProposal {
+            idx: input.idx,
+            side: input.side,
+            order: Order { qty, price, order_type },
+            allowance,
+            exposure,
+        });
     }
+    Ok(proposals)
+}
 
-    None
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StandaloneUnstuckInput {
+    balance: f64,
+    realized_pnl_drawdown: f64,
+    loss_gate_enabled: bool,
+    #[serde(deserialize_with = "crate::close_risk::required_optional")]
+    loss_gate_max_drawdown_fraction: Option<f64>,
+    positions: Vec<StandaloneUnstuckPosition>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandaloneUnstuckPosition {
+    policy: UnstuckPositionInput,
+    symbol: String,
+    order_book: OrderBook,
+    exchange: ExchangeParams,
+    execution_type: ExecutionType,
+    post_only: bool,
+    market_order_slippage_fraction: f64,
+}
+
+impl StandaloneUnstuckInput {
+    pub(crate) fn evaluate(self) -> Result<Option<(usize, usize, Order)>, String> {
+        let headroom = active_gate_cap(self.loss_gate_enabled, self.loss_gate_max_drawdown_fraction)?
+            .map(|cap| crate::hsl_decay::allowance(self.balance, cap, self.realized_pnl_drawdown))
+            .transpose()?;
+        let mut admissible = Vec::new();
+        for position in self.positions {
+            position.exchange.validate_required()?;
+            let policy = &position.policy;
+            if policy.price_step != position.exchange.price_step || policy.c_mult != position.exchange.c_mult {
+                return Err("unstuck policy and exchange market parameters differ".into());
+            }
+            let Some(candidate) = unstuck_proposals(
+                self.balance, self.realized_pnl_drawdown, std::slice::from_ref(policy), None,
+            )?.pop() else {
+                continue;
+            };
+            let pside = if candidate.side == LONG { PositionSide::Long } else { PositionSide::Short };
+            let mut order = candidate.order;
+            let filled_position = Position { size: policy.position_size, price: policy.position_price };
+            let projection = project_close(
+                pside, order.qty, order.price, position.execution_type, position.post_only,
+                &filled_position, &position.order_book, &position.exchange,
+                position.market_order_slippage_fraction,
+            ).ok_or("invalid standalone unstuck projection")?;
+            let step = position.exchange.qty_step;
+            let Some(upper) = candidate.exposure.upper_qty(step, projection) else {
+                continue;
+            };
+            let Some(qty) = candidate.size(upper, step, projection, headroom) else {
+                continue;
+            };
+            order.qty = qty.copysign(order.qty);
+            let priority = close_fill_priority(pside, order.price, policy.position_price,
+                &position.order_book, projection.immediately_executable);
+            admissible.push((priority, position.symbol, candidate.idx, candidate.side, order));
+        }
+
+        Ok(admissible.into_iter().min_by(|a, b| {
+            compare_close_fill_priority(a.0, b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.2.cmp(&b.2))
+        }).map(|(_, _, idx, side, order)| (idx, side, order)))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -628,7 +626,7 @@ pub struct TwelEnforcerInputPosition {
 pub fn calc_twel_enforcer_actions(
     pside: usize,
     threshold: f64,
-    total_wallet_exposure_limit: f64,
+    total_wallet_exposure_limit_ratio: f64,
     effective_n_positions: usize,
     balance: f64,
     positions: &[TwelEnforcerInputPosition],
@@ -636,16 +634,16 @@ pub fn calc_twel_enforcer_actions(
     skip_idx: Option<usize>,
 ) -> Vec<(usize, Order)> {
     if threshold <= 0.0
-        || total_wallet_exposure_limit <= 0.0
+        || total_wallet_exposure_limit_ratio <= 0.0
         || balance <= 0.0
         || effective_n_positions == 0
         || !threshold.is_finite()
-        || !total_wallet_exposure_limit.is_finite()
+        || !total_wallet_exposure_limit_ratio.is_finite()
         || !balance.is_finite()
     {
         return Vec::new();
     }
-    let limit = total_wallet_exposure_limit * threshold;
+    let limit = total_wallet_exposure_limit_ratio * threshold;
     if !limit.is_finite() || limit <= 0.0 {
         return Vec::new();
     }
@@ -918,7 +916,6 @@ pub fn calc_twel_enforcer_actions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::calc_pprice_diff_int;
 
     fn pos(
         idx: usize,
@@ -979,40 +976,45 @@ mod tests {
         }
     }
 
-    #[test]
-    fn auto_unstuck_directionally_quantizes_off_tick_close_prices() {
-        for (side, position_size, position_price, expected_price, expected_order_type) in [
-            (LONG, 10.0, 130.0, 120.01, OrderType::CloseUnstuckLong),
-            (SHORT, -10.0, 110.0, 120.0, OrderType::CloseUnstuckShort),
-        ] {
-            let input = UnstuckPositionInput {
-                idx: 0,
-                side,
-                position_size,
-                position_price,
-                wallet_exposure_limit: 1.0,
-                effective_we_excess_allowance_pct: 0.0,
-                unstuck_threshold: 0.5,
-                unstuck_close_pct: 0.1,
-                unstuck_ema_gating_enabled: false,
-                unstuck_ema_dist: 0.0,
-                unstuck_loss_allowance_pct: 0.01,
-                total_wallet_exposure_limit: 1.0,
-                ema_band_upper: 0.0,
-                ema_band_lower: 0.0,
-                current_price: 120.003,
-                price_step: 0.01,
-                qty_step: 0.01,
-                min_qty: 0.01,
-                min_cost: 0.0,
-                c_mult: 1.0,
-            };
-
-            let (_, _, order) = calc_unstucking_action(1_000.0, 1e9, 1e9, &[input])
-                .expect("off-tick candidate should emit a quantized auto-unstuck close");
-            assert_eq!(order.order_type, expected_order_type);
-            assert!((order.price - expected_price).abs() < 1e-12);
+    fn unstuck_input(side: usize) -> UnstuckPositionInput {
+        UnstuckPositionInput {
+            idx: side,
+            side,
+            position_size: if side == LONG { 10.0 } else { -10.0 },
+            position_price: 100.0,
+            wallet_exposure_limit_ratio: 1.0,
+            effective_we_excess_allowance_fraction: 0.0,
+            unstuck_exposure_trigger_ratio: 0.5,
+            unstuck_ema_gating_enabled: false,
+            unstuck_ema_distance_fraction: 0.0,
+            unstuck_loss_allowance_fraction: 0.1,
+            total_wallet_exposure_limit_ratio: 1.0,
+            ema_band_upper: 100.0,
+            ema_band_lower: 100.0,
+            current_price: 91.25,
+            price_step: 0.1,
+            c_mult: 1.0,
         }
+    }
+
+    #[test]
+    fn unstuck_keeps_eligible_alternatives_with_checked_raw_balance_allowance() {
+        let long = unstuck_input(LONG);
+        let short = unstuck_input(SHORT);
+        let mut diagnostics = Vec::new();
+        let proposals = unstuck_proposals(1000.0, 20.0, &[long.clone(), short], Some(&mut diagnostics))
+            .unwrap();
+        assert_eq!(proposals.len(), 2);
+        assert_eq!(proposals[0].order.price, 91.3);
+        assert_eq!(proposals[1].order.price, 91.2);
+        assert_eq!(proposals[0].allowance, proposals[1].allowance);
+        assert!(diagnostics.iter().all(|row| row.reason == "eligible" && row.exposure_ratio == Some(1.0)));
+
+        let mut long = long;
+        long.unstuck_exposure_trigger_ratio = 1.0;
+        diagnostics.clear();
+        assert!(unstuck_proposals(1000.0, 20.0, &[long], Some(&mut diagnostics)).unwrap().is_empty());
+        assert_eq!(diagnostics[0].reason, "below_exposure_trigger");
     }
 
     #[test]
@@ -1170,8 +1172,8 @@ mod tests {
     }
 
     #[test]
-    fn test_twel_reducer_selects_lowest_price_diff() {
-        // One pos deep underwater (higher price_diff), one near breakeven; near breakeven should be reduced first (lowest diff)
+    fn test_twel_reducer_selects_lowest_adverse_loss_per_exposure() {
+        // Reduce the near-breakeven position before the one deep underwater.
         let balance = 1000.0;
         let wel_base = 0.4;
         let twel = 1.2;
@@ -1191,22 +1193,7 @@ mod tests {
             TwelEnforcerPolicy::ReduceOverweight,
             None,
         );
-        assert!(!actions.is_empty());
-        // The action with the smallest price diff should target idx 1
-        let price_diff = |idx: usize| -> f64 {
-            let pos = positions.iter().find(|p| p.idx == idx).unwrap();
-            calc_pprice_diff_int(LONG, pos.position_price, pos.market_price)
-        };
-        let best_idx = actions
-            .iter()
-            .min_by(|(a_idx, _), (b_idx, _)| {
-                price_diff(*a_idx)
-                    .partial_cmp(&price_diff(*b_idx))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|(idx, _)| *idx)
-            .unwrap();
-        assert_eq!(best_idx, 1);
+        assert_eq!(actions.first().map(|(idx, _)| *idx), Some(1));
     }
 
     #[test]

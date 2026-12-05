@@ -84,7 +84,6 @@ def test_due_persistent_gap_remains_visible_to_planner(tmp_path):
     )
     plan = plan_local_symbol_range(
         catalog=catalog,
-        legacy_root=None,
         exchange="binance",
         timeframe="1m",
         symbol="ETH/USDT:USDT",
@@ -524,7 +523,7 @@ def test_materialize_frames_does_not_make_internal_synthetic_gap_tradable(tmp_pa
     assert handle.mss["ETH"]["synthetic_gap_fill_count"] == 9
 
 
-def test_materialize_frames_can_mark_synthetic_gaps_tradable_for_stock_source(tmp_path):
+def test_materialize_frames_limits_synthetic_gap_tradeability_to_stock_perps(tmp_path):
     start = month_start_ts(2026, 4)
     timestamps = np.array([start + idx * 60_000 for idx in range(11)], dtype=np.int64)
     aligned = np.full((11, 4), np.nan, dtype=np.float64)
@@ -534,13 +533,13 @@ def test_materialize_frames_can_mark_synthetic_gaps_tradable_for_stock_source(tm
     handle = materialize_frames(
         output_root=tmp_path / "materialized",
         exchange="hyperliquid",
-        coins=["xyz:AAPL"],
+        coins=["xyz:AAPL", "BTC"],
         timestamps=timestamps,
-        aligned_values_by_coin={"xyz:AAPL": aligned},
+        aligned_values_by_coin={"xyz:AAPL": aligned, "BTC": aligned},
         btc_usd_prices=np.linspace(30_000.0, 30_100.0, len(timestamps)),
-        mss={"xyz:AAPL": {}},
+        mss={"xyz:AAPL": {}, "BTC": {}},
         run_id="frame_stock_internal_gap",
-        synthetic_gaps_tradable=True,
+        synthetic_gap_tradable_coins={"xyz:AAPL"},
     )
 
     hlcvs = handle.open_hlcvs()
@@ -552,6 +551,9 @@ def test_materialize_frames_can_mark_synthetic_gaps_tradable_for_stock_source(tm
     assert handle.mss["xyz:AAPL"]["source_last_valid_index"] == 10
     assert handle.mss["xyz:AAPL"]["synthetic_gap_fill_count"] == 9
     assert handle.mss["xyz:AAPL"]["synthetic_gap_fill_tradable"] is True
+    assert handle.mss["BTC"]["coverage_internal_gap_count"] == 1
+    assert handle.mss["BTC"]["last_valid_index"] == 0
+    assert "synthetic_gap_fill_tradable" not in handle.mss["BTC"]
 
 
 def test_materializer_can_fill_accepted_edge_sparse_gaps(tmp_path):
@@ -591,7 +593,7 @@ def test_materializer_can_fill_accepted_edge_sparse_gaps(tmp_path):
     assert handle.mss["ETH/USDT"]["synthetic_gap_fill_source"] == "previous_or_edge_close"
 
 
-def test_materializer_can_mark_synthetic_edge_gaps_tradable_for_stock_source(tmp_path):
+def test_materializer_limits_synthetic_edge_tradeability_to_stock_perps(tmp_path):
     catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
     store = OhlcvStore(tmp_path / "caches" / "ohlcvs", catalog)
 
@@ -599,20 +601,21 @@ def test_materializer_can_mark_synthetic_edge_gaps_tradable_for_stock_source(tmp
     end = start + 2 * 60_000
     ts = np.array([start + 60_000], dtype=np.int64)
     vals = np.array([[101.0, 99.0, 100.0, 10.0]], dtype=np.float32)
-    store.write_rows("hyperliquid", "1m", "xyz:AAPL", ts, vals)
+    for coin in ("xyz:AAPL", "BTC"):
+        store.write_rows("hyperliquid", "1m", coin, ts, vals)
 
     handle = BacktestDatasetMaterializer(
         store, tmp_path / "caches" / "ohlcvs" / "materialized"
     ).materialize(
         exchange="hyperliquid",
-        coins=["xyz:AAPL"],
+        coins=["xyz:AAPL", "BTC"],
         start_ts=int(start),
         end_ts=int(end),
         btc_usd_prices=np.array([30_000.0, 30_100.0, 30_200.0]),
-        mss={"xyz:AAPL": {}},
+        mss={"xyz:AAPL": {}, "BTC": {}},
         run_id="stock_edge_sparse_fill",
         fill_edge_gaps=True,
-        synthetic_gaps_tradable=True,
+        synthetic_gap_tradable_coins={"xyz:AAPL"},
     )
 
     hlcvs = handle.open_hlcvs()
@@ -626,6 +629,9 @@ def test_materializer_can_mark_synthetic_edge_gaps_tradable_for_stock_source(tmp
     assert handle.mss["xyz:AAPL"]["source_last_valid_index"] == 1
     assert handle.mss["xyz:AAPL"]["synthetic_gap_fill_count"] == 2
     assert handle.mss["xyz:AAPL"]["synthetic_gap_fill_tradable"] is True
+    assert handle.mss["BTC"]["first_valid_index"] == 1
+    assert handle.mss["BTC"]["last_valid_index"] == 1
+    assert "synthetic_gap_fill_tradable" not in handle.mss["BTC"]
 
 
 def test_materializer_records_trailing_unavailable_coverage(tmp_path):

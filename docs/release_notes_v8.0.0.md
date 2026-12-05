@@ -45,7 +45,7 @@ work; it is not an assertion that the result is ready for live trading.
 Migration preserves v7 strategy semantics, not complete v7 runtime identity.
 Risk, forager, unstuck, HSL, execution, and backtest-runtime changes may produce
 different fills and performance. Follow [Migrating v7 trailing-grid configs to
-v8](v7_to_v8_migration.md) to preserve a v7 benchmark, interpret the report,
+v8](https://github.com/enarjord/passivbot/blob/v8.1.0/docs/v7_to_v8_migration.md) to preserve a v7 benchmark, interpret the report,
 and compare completed v7 and v8 backtest artifacts.
 
 For new configs, copy:
@@ -132,4 +132,4 @@ before enabling or changing HSL settings.
 6. Start live trading only through the normal operational process, with logs
    and monitor output observed closely during the first cycles.
 
-The complete detailed change ledger is in [CHANGELOG.md](../CHANGELOG.md).
+The complete detailed change ledger is in [CHANGELOG.md](https://github.com/enarjord/passivbot/blob/v8.0.0/CHANGELOG.md).

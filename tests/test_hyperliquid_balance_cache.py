@@ -14,7 +14,7 @@ def stubbed_modules(monkeypatch):
     pr_module = types.ModuleType("passivbot_rust")
     pr_module.qty_to_cost = lambda *args, **kwargs: 0.0
     pr_module.round_dynamic = lambda x, y=None: x
-    pr_module.calc_order_price_diff = lambda *args, **kwargs: 0.0
+    pr_module.calc_order_price_gap_fraction = lambda *args, **kwargs: 0.0
     pr_module.hysteresis = lambda x, y, z: x
     pr_module.trailing_bundle_default_py = lambda: (0, 0, 0, 0)
     pr_module.update_trailing_bundle_py = lambda *args, **kwargs: (0, 0, 0, 0)
@@ -1036,7 +1036,7 @@ async def test_hyperliquid_already_gone_cancel_requests_full_confirmation(
 ):
     from live.hsl_live import Owner
 
-    monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+    monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
     HyperliquidBot = importlib.import_module("exchanges.hyperliquid").HyperliquidBot
     markers = []
 
@@ -1054,6 +1054,7 @@ async def test_hyperliquid_already_gone_cancel_requests_full_confirmation(
     bot = HyperliquidBot.__new__(HyperliquidBot)
     bot.user_info = {"is_vault": False}
     bot.cca = _AlreadyGoneCancelCCA()
+    bot._orchestrator_uses_realized_pnl = lambda: False
     bot.recent_order_cancellations = []
     bot.log_order_action = lambda *args, **kwargs: None
     bot._log_order_action_summary = lambda *args, **kwargs: None
@@ -1636,6 +1637,8 @@ async def test_hyperliquid_staged_balance_capture_reuses_unified_response(
 
 
 def test_hyperliquid_position_unrealized_pnl_fails_loud(stubbed_modules):
+    from live.state_refresh import AuthoritativeSurfaceUnavailable
+
     HyperliquidBot = importlib.import_module("exchanges.hyperliquid").HyperliquidBot
     bot = HyperliquidBot.__new__(HyperliquidBot)
 
@@ -1654,12 +1657,12 @@ def test_hyperliquid_position_unrealized_pnl_fails_loud(stubbed_modules):
         == -3.5
     )
     # missing uPNL must hard-fail, never silently default to 0.0 (balance is trading-critical)
-    with pytest.raises(KeyError):
+    with pytest.raises(AuthoritativeSurfaceUnavailable, match="invalid_unrealized_pnl"):
         bot._hl_position_unrealized_pnl(
             {"symbol": "BTC/USDC:USDC", "info": {"position": {}}}
         )
     # non-finite uPNL must hard-fail
-    with pytest.raises(ValueError):
+    with pytest.raises(AuthoritativeSurfaceUnavailable, match="invalid_unrealized_pnl"):
         bot._hl_position_unrealized_pnl(
             {"symbol": "BTC/USDC:USDC", "unrealizedPnl": float("inf")}
         )
@@ -1733,7 +1736,7 @@ async def test_hyperliquid_fetch_positions_balance_handles_missing_asset_positio
     bot._hl_unified_enabled = True
     bot._get_hl_dex_for_symbol = lambda _symbol: None
     bot._fetch_hip3_positions = lambda include_raw=False: _return_async(
-        ([], []), include_raw
+        ([], [], False), include_raw
     )
     bot._record_hl_live_margin_mode = lambda *args, **kwargs: None
     bot._hl_last_dex_scope_summary = (
@@ -1790,7 +1793,7 @@ async def test_hyperliquid_unchanged_decimal_balance_is_exact_across_upnl_moves(
     bot._hl_unified_enabled = unified
     bot._get_hl_dex_for_symbol = lambda _symbol: None
     bot._fetch_hip3_positions = lambda include_raw=False: _return_async(
-        ([], []), include_raw
+        ([], [], False), include_raw
     )
     bot._record_hl_live_margin_mode = lambda *args, **kwargs: None
     bot._hl_last_dex_scope_summary = (
@@ -1903,7 +1906,7 @@ def _make_probe_bot(HyperliquidBot):
     bot.quote = "USDC"
     bot.coin_overrides = {}
     bot.balance_override = None
-    bot.balance_hysteresis_snap_pct = 0.02
+    bot.balance_hysteresis_snap_fraction = 0.02
     bot.previous_hysteresis_balance = 51.194323
     bot.balance_raw = 51.194323
     bot.balance = 51.194323

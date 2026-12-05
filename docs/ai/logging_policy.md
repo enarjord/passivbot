@@ -4,6 +4,26 @@ This document owns stable logging, redaction, and sink behavior. Event values ar
 `generated/live_event_registry.md`; event-family payload contracts live in
 `features/live_events.md`. Migration progress belongs under `docs/plans/`.
 
+## Event Stream First
+
+The centralized event stream is the source of truth for runtime telemetry. The console and
+human-readable text logs show a selected projection of that stream.
+
+Record every new or changed diagnostic fact as bounded, queryable event data before exposing it
+to a sink. Reuse the event that owns the observation when one exists. Make display-only changes
+in the sink using the event's fields and visibility signals. Direct logging from a producer must
+never be the only source for a diagnostic fact, even in code that still uses legacy logging.
+Console suppression must not suppress the event.
+
+Pure presentation such as a decorative startup banner may be console-only. Startup phases,
+configuration failures, decisions, observed state, and retry context are telemetry. A documented
+fallback may display the same facts when the structured console or event pipeline is unavailable.
+It must not add information missing from the event or run alongside a healthy console projection.
+
+Telemetry changes require a regression check that asserts the diagnostic fields in the event
+stream independently of console output. When the console changes, also check the sink's
+projection. Reject a change if any new diagnostic fact can only be found in console or text logs.
+
 ## Audiences And Levels
 
 | Level | Audience | Content |
@@ -15,6 +35,10 @@ This document owns stable logging, redaction, and sink behavior. Event values ar
 INFO includes order actions, fills, material position/balance/mode changes, startup readiness,
 degraded health, and unexpected failures. Keep unchanged polling, cache maintenance chatter, and
 full API payloads out of INFO.
+
+Ordinary planning starvation and expiration of unresolved write reservations project at
+WARNING. Held-position close liveness projects at ERROR once the stall exceeds ten minutes,
+with repeat alarms spaced by ten minutes and scope state cleared on recovery.
 
 Use stable text tags such as `[order]`, `[fill]`, `[pos]`, `[balance]`, `[health]`, `[candle]`,
 `[ws]`, `[risk]`, and `[ema]`. Structured producers use code-owned `EventTypes`, `EventTags`, and
@@ -85,9 +109,7 @@ Routine flat-universe diagnostics, high-frequency progress, and debug payload sh
 structured or debug sinks. Account magnitudes can appear on the local console; do not forward
 stdout to shared aggregation without a deliberate redaction policy.
 
-Legacy stdlib lines may temporarily serve as fallback when structured console projection is
-disabled or unavailable. New work should not duplicate an event in both paths without an explicit
-migration reason.
+Legacy console fallbacks follow [Event Stream First](#event-stream-first).
 
 ### Admission Rules
 
@@ -109,7 +131,9 @@ Default INFO console admission is based on operator value, not merely on the pro
 - Emit one periodic healthy summary per bot at most every 15 minutes. Degradation and recovery are
   immediate and do not wait for that cadence.
 - Emit held-position trailing, unstuck, HSL, WEL, and TWEL state on transition or material threshold
-  movement, not on every planning cycle.
+  movement, not on every planning cycle. Unstuck additionally prints an initial observation and a
+  20-minute unchanged reminder; candidate/numeric churn is coalesced over five minutes. Its detailed
+  materiality and plan-age rules are in `features/live_events.md`.
 
 The structured event remains durable even when its console projection is suppressed. Suppression
 must not alter event production, trading decisions, counters, or monitor history.
@@ -118,14 +142,13 @@ test values on both sides; the console sink must not invent a generic threshold 
 
 HSL console state includes every scope's identity, action/tier, availability and unavailable
 reason, plus whether estimates are in use. Estimation-reason churn and ordinary numeric/timestamp
-movement remain structured detail. Account availability, severity and material scope changes print
-immediately. When only the previous observation's deadline elapsed and there is no recorded RED,
-scope, account, or candle-source failure, show the first expiry and summarize equivalent repeats
-at most every five minutes across intervening current observations. A visible expiry still makes
-the next current observation visible. Other equivalent degraded observations get an event-driven
-repeat summary at most every five minutes. No reminder is generated without a new observation.
-Presentation state is bounded, resets on restart, and advances its delivery checkpoint only
-after a successful sink write.
+movement remain structured detail. Current-observation freshness, account availability and severity changes print
+immediately. Pure expiry can stay off the console when a fresh replacement represents the same
+scope state. Account-generation changes and concurrent input or scope warnings keep their warning
+severity, including in the console fallback. Both observations remain durable. Equivalent degraded
+observations get an event-driven repeat summary at most every five minutes. No reminder is generated
+without a new observation. Presentation state is bounded,
+resets on restart, and advances its delivery checkpoint only after a successful sink write.
 
 ### Incident Projection
 
@@ -188,35 +211,37 @@ Explicit flushes emit no additional updates.
 Seed clamps print one warning per collected context with counts and at most three key samples;
 original values, bounds, adjusted values and source details are DEBUG.
 
-GPU logs identify generation and work phase: seed proxy screening, seed exact validation, evolution
-proxy screening/full evaluation, exact-worker waits, generation completion, and completion. An
-event-driven minute snapshot separates evolution proxy candidates completed in finished evaluations
-in this invocation, proxy-screened and exact seeds, evolution exact budget/completions/pending,
-current Pareto size/feasibility, accepted
-members in this invocation, time since its last Pareto change (unknown after resume until a new
-change), and run elapsed time. Phase transitions are immediate. Full optimizer options are DEBUG.
+GPU optimizer summaries identify the current cohort phase, generation, complete candidate
+count, screened count, pending requests and elapsed time. Phase changes are immediate;
+unchanged summaries are at most once per minute. `completed/s` and `screened/s` divide the
+additional complete suite or screening candidates since the first summary by elapsed run
+time; restored checkpoint counts are excluded. These observed rates include waiting and
+other orchestration time. These are completed attempts, including prefilter/cache/alias work,
+and are not unique vectors or physical GPU rows. Completed candidates and Pareto members
+remain independently durable; log cadence never controls persistence.
 
-Temporal replay prints scenario-group/stage context at start and correlates compact updates and
-completion with a replay ID. A replay evaluates one candidate batch across its historical bars
-(candle time steps); these bars and bars/second are batch-wide time steps, not candidate evaluations.
-History chunks bound the bars handled by each GPU kernel dispatch. Start logs show chunk size and
-updates/completion show actual kernel dispatch counts. Scenario-group progress separately reports
-completed candidate batches and candidate-scenario evaluations; with adaptive batching it does not
-invent a total batch count. Group context identifies scenarios sharing a compatible evaluation pass.
-Replay and group INFO progress are at most once per minute; intermediate replay updates are DEBUG.
-Use readable durations and explicitly scoped estimates: `eta_batch`, `eta_group`, and `eta_seed`;
-none is a whole-run estimate. `eta_generation` estimates the current ask/tell generation
-from the median of up to five completed generations in this invocation. It is unknown for the first
-generation, outside an active generation, and after an overrun; it does not predict CPU admission
-waits or the whole optimization. Include the currently applied exact-worker count. Exact seed validation reports minute-spaced completed/in-flight/queued counts
-while waiting, and immediate start/completion. Its ETA uses only completions in the current run;
-without such evidence it is unknown. Auto-tune logs distinguish requested/effective batch limits,
-starting batch/source, trial/retained/accepted width, throughput evidence and reason. Proxy drift
-warnings show condition, action, sample evidence and thresholds on transition and at most once per
-minute for unchanged conditions; numeric churn does not create new warning signatures. Recovery
-and safety halts are immediate, with full diagnostic detail at DEBUG and unchanged halt decisions.
-Presentation state is transient and never affects selection,
-result persistence, checkpoints, interruption, or worker failure policy.
+One compact cohort summary at each evaluation-stage exit distinguishes completed attempts and
+fresh collector-validated GPU request rows per stage wall second, with phase and complete/failed/
+interrupted status. Screening attempts remain explicitly partial. DEBUG detail supplies bounded
+transport counts, disjoint main-thread wall/CPU spans, serial search boundaries, overlapping owner
+timing, and fixed-size completed tuner context. It retains no candidate history and adds no device
+queries or synchronization. Stage wall excludes startup and ask/tell; owner replay time includes
+host reduction/validation and overlaps CPU wall, so neither is a kernel-only or whole-command rate.
+Disabled diagnostics and optional snapshot/console failures do not change authoritative outcomes.
+
+Temporal replay start/update/completion records carry a replay ID, historical-bar progress,
+actual command count and a scoped `eta_batch`. Bar counts are batch-wide time steps, not
+candidate evaluations. `est_backtests/s` is the current scenario batch width times
+the bar rate since the preceding delivered INFO update divided by the total history bars.
+`avg_backtests/s` uses the average rate since replay start. ETA uses the recent rate so an
+early fast prefix does not conceal a later slowdown. Both estimates exclude compilation,
+host metric reduction and other scenarios; it never counts completed optimizer candidates. Replay INFO updates are at most once per minute; intermediate
+updates are DEBUG. Scenario/group context appears when supplied by a direct replay caller.
+The async service's worker progress must not pretend to know CPU search policy or generation.
+Auto-tune logs distinguish trial, accepted and retained widths with completed-work evidence
+and reasons. Command-duration targets are observational, not preemption guarantees.
+Presentation state is transient and never affects selection, persistence, checkpoints,
+interruption or worker failure policy.
 
 ## Fallback Visibility
 
@@ -226,12 +251,14 @@ visibly rather than being ignored.
 
 ## Review Questions
 
-1. Can operators tail INFO for long periods without noise overload?
-2. Can they distinguish waiting, degraded operation, and failure?
-3. Can developers correlate a decision without exposing secrets or unbounded payloads?
-4. Does sink failure remain isolated from trading behavior?
-5. Is each INFO record a new operator fact, transition, action, or bounded summary?
-6. Do steady-state logical-record and displayed-row measurements satisfy the console budget?
+1. Does every new diagnostic fact originate in the event stream and reach the console only
+   through its projection or documented fallback?
+2. Can operators tail INFO for long periods without noise overload?
+3. Can they distinguish waiting, degraded operation, and failure?
+4. Can developers correlate a decision without exposing secrets or unbounded payloads?
+5. Does sink failure remain isolated from trading behavior?
+6. Is each INFO record a new operator fact, transition, action, or bounded summary?
+7. Do steady-state logical-record and displayed-row measurements satisfy the console budget?
 
 Numbered failures that advance the finite risk-input recovery budget each emit one warning (the
 final attempt emits an error), even within five minutes. Readiness polls during backoff do not
@@ -240,35 +267,53 @@ tracebacks. See `features/equity_hard_stop_loss.md` for the episode and terminal
 
 ## Console Health And Refresh Boundaries
 
+Fill refreshes lasting at least 10 seconds and close submissions deferred by realized-close admission each warn at most once per 15 minutes. Order-wave summaries include bounded filter counts and symbol samples.
+
 The periodic heartbeat reports current open orders, last-loop duration, account observation age,
 and held close coverage (resting, waiting on a proven native trailing diagnostic, blocked, or
 unknown). A zero order count never implies either waiting or failure. Account age is unknown while
-required observations or confirmations are missing. Summary scheduling lateness is labelled
-`summary_late`; reconnect/rate-limit counts are process totals. Balance and cumulative trading
-activity remain in the durable health event and dedicated action/position records. Long health
+required observations or confirmations are missing. Summary scheduling lateness of at least one second is labelled
+`summary_late`; reconnect/rate-limit counts are process totals. `execution_errors_1h`
+counts only failures charged to the execution restart budget; `async_errors_total` separately
+counts asyncio background failures without changing that budget. Asyncio diagnostics use the
+same bounded frame projection as process failures, never the default raw context formatter.
+`cycle_completed_age` is time since the last completed cycle, not cycle execution duration.
+Balance and cumulative trading activity remain in the durable health event and dedicated action/position records. Long health
 summaries split into bounded, individually timestamped records. Diagnostic projection failure must
 leave the base heartbeat visible with readiness unavailable.
 
-In cycle events, `execution_owner="hsl"` identifies the shared live execution loop, including
-when HSL is disabled. `ordinary_executed=true` records that an admitted ordinary plan returned
-from the executor. Empty plans, pre-create skips and connector deferrals can all produce this
-outcome without an exchange write. Use order submission and acknowledgement events to trace writes.
+Ordinary-plan observations remain separate from fast protective HSL status and point market/input
+tradability. Periodic health labels the last validated ordinary plan's freshness/age and held
+restriction count, with one bounded effective-mode/cause example. Strategy close-wait conditions
+do not imply ordinary order permission. Pending confirmation epochs describe current waits;
+historical cancel-first outcomes retain their own age and cannot be displayed as active gates.
 
-The heartbeat reports the age of the last accepted ordinary plan. After five minutes of
-continuing cycles without acceptance, a pending preparation with no observed deferral produces
-one warning with its age. An observed stall reports the most recent deferral when available and
-logs recovery on the next acceptance. Every ordinary-plan discard emits a structured deferral.
-Other staged waits and repeated console messages retain their 15-second same-key throttle.
+The heartbeat also reports `ordinary_accepted_age`. After five minutes of continuing outer cycles
+without an accepted ordinary plan, a pending preparation with no observed defer gets one slow
+preparation warning with its pending age. A stall reports the last observed ordinary deferral when
+available. A later discard can trigger that warning while a replacement preparation is pending.
+Acceptance clears the episode, with one recovery line if a stall was reported. Before a stall is
+declared, a gap of at least five minutes between completions restarts the observation window.
+
+An [explicit ordinary discard](features/live_events/lifecycle_and_health.md#planning-snapshot-readiness)
+always submits its bounded structured deferral. Recurring staged readiness diagnostics keep the
+15-second same-key throttle. Ordinary delay notices, reminders, and console throttles retain
+their existing cadence.
 
 A prior GREEN/inactive HSL observation may expire immediately before an unchanged fresh observation
 replaces it. The producer marks only this proven replacement case; both events retain their durable
-severity and freshness. Its console projection uses DEBUG and a bounded five-minute aggregate of
-replacement count and maximum prior-sample age. This age is not an outage duration. Current stale
+severity and freshness. Its console projection uses DEBUG for replaced samples and retains a bounded count and maximum sample age until the next visible transition. This age is not an outage duration. Current stale
 observations, RED, unavailable scopes and changed semantic state remain immediate. Estimation
 provenance is labelled separately from freshness reasons. No trading authority uses these fields.
 
+Mode changes into and out of protective or unavailable-input states remain immediate;
+identical transitions across symbols may share a bounded count/sample record. A reminder
+throttle must not suppress recovery behind an earlier transition on the same symbol.
+
 Trailing-input warnings get an immediate recovery/clear notice without waiting for the periodic
 trailing diagnostic. Recovery means the input blocker cleared, not that a close order must exist.
+Order `submit` messages describe connector submission attempts, not exchange acknowledgement;
+execution outcomes own the accepted, deferred, skipped and failed counts.
 Routine refresh statistics and cancel-first mechanics stay in DEBUG; action outcomes and abnormal
 slow refreshes remain visible. A recognized self-generated websocket hint can use DEBUG only for
 presentation: required account refresh and fill-progress visibility remain unchanged.

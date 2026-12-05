@@ -10,8 +10,9 @@ from live.diagnostic_safety import bounded_exception_type
 from live.event_bus import (
     EventTags,
     EventTypes,
-    _hsl_input_console,
-    _hsl_observation_only_expired,
+    format_hsl_status_console,
+    hsl_observation_can_be_superseded,
+    split_health_console,
 )
 from live.event_emitters import _safe_emit, _console_sink_error_count
 
@@ -91,10 +92,10 @@ def _row(scope, *, action=None, reason=None, decision=None):
         estimated=bool(estimates),
         estimates=estimates[:32],
         omitted_estimates=max(0, len(estimates) - 32),
-        raw=None if native is None else native["raw"],
-        ema=None if native is None else native["ema"],
-        score=None if native is None else min(native["raw"], native["ema"]),
-        threshold=None if decision is None else decision.threshold,
+        signal_raw_fraction=None if native is None else native["signal_raw_fraction"],
+        signal_ema_fraction=None if native is None else native["signal_ema_fraction"],
+        trigger_signal_fraction=None if native is None else min(native["signal_raw_fraction"], native["signal_ema_fraction"]),
+        drawdown_threshold_fraction=None if decision is None else decision.drawdown_threshold_fraction,
         red_at=None if native is None else native["red_at"],
         flat_at=None if native is None else native["flat_at"],
     )
@@ -103,9 +104,9 @@ def _row(scope, *, action=None, reason=None, decision=None):
 def _raw_pending(row):
     return (
         row["action"] == "normal"
-        and row["raw"] is not None
-        and row["raw"] > row["threshold"]
-        and row["score"] <= row["threshold"]
+        and row["signal_raw_fraction"] is not None
+        and row["signal_raw_fraction"] > row["drawdown_threshold_fraction"]
+        and row["trigger_signal_fraction"] <= row["drawdown_threshold_fraction"]
     )
 
 
@@ -147,7 +148,7 @@ def record(bot, wave):
         observation = dict(
             engine="hsl",
             schema_version=1,
-            signal_mode=bot.config["live"]["hsl_signal_mode"],
+            signal_mode=bot.config["bot"]["portfolio"]["risk"]["hsl"]["scope"],
             captured_at_ms=wave.captured_ms,
             input_expires_at_ms=min(stamps)
             + int(bot._live_market_snapshot_max_age_ms()),
@@ -240,25 +241,26 @@ def record(bot, wave):
         # Preserve the transition in durable history, retaining its compact
         # all-scope signature; this diagnostic state is never execution authority.
         previous = getattr(bot, "_hsl_diagnostic_event", None)
-        prior = snapshot(bot, now_ms=int(utc_ms())) if previous is not None else None
+        pending = getattr(bot, "_hsl_pending_diagnostic_samples", None)
+        prior_signature = previous[0][0] if previous else None
+        if pending:
+            prior_signature = pending[-1][1]
+        prior = snapshot(bot, now_ms=int(utc_ms())) if prior_signature is not None else None
         bot._hsl_diagnostic_observation = observation
         bot._hsl_diagnostic_failed = False
         replacement = snapshot(bot, now_ms=int(utc_ms()))
         if prior is not None and "captured_at_ms" in prior:
-            # Only classify expiry of an already replaced, unchanged GREEN/inactive
-            # observation. Actual current-input outages, RED and scope changes stay
-            # immediate. Both events remain durable with their original severity.
+            # Only compact pure expiry after an equivalent current observation
+            # exists. Both events retain their original durable severity.
             if (
-                prior["observation_status"] == "stale"
+                hsl_observation_can_be_superseded(prior)
                 and replacement["observation_status"] == "current"
-                and prior.get("console_state") == replacement.get("console_state")
-                and not prior["counts"]["red"]
-                and not prior["counts"]["unavailable"]
+                and prior["console_state"] == replacement["console_state"]
             ):
                 prior["console_replaced_observation"] = True
-            _emit_status(bot, prior, previous[0][0])
+            _report_sample(bot, prior, prior_signature)
         # Recheck after the prior sink write: a slow sink must not fabricate freshness.
-        _emit_status(bot, snapshot(bot, now_ms=int(utc_ms())), scope_signature)
+        _report_sample(bot, snapshot(bot, now_ms=int(utc_ms())), scope_signature, latest=True)
     except Exception as exc:
         # Optional diagnostics must never inhibit or fabricate a trading decision.
         bot._hsl_diagnostic_failed = True
@@ -268,11 +270,40 @@ def record(bot, wave):
         )
 
 
+def flush_pending_samples(bot, replacement=None):
+    samples = getattr(bot, "_hsl_pending_diagnostic_samples", None)
+    if samples is None:
+        return
+    if replacement is None:
+        del bot._hsl_pending_diagnostic_samples
+    for data, signature in samples:
+        if (replacement is not None and replacement["observation_status"] == "current"
+                and replacement["console_state"] == data["console_state"]):
+            data["console_replaced_observation"] = True
+        _emit_status(bot, data, signature)
+    samples.clear()
+
+
+def _report_sample(bot, data, signature, *, latest=False):
+    samples = getattr(bot, "_hsl_pending_diagnostic_samples", None)
+    if samples is not None:
+        if hsl_observation_can_be_superseded(data):
+            samples.append((data, signature))
+            return
+        flush_pending_samples(bot, data)
+        # Earlier sink writes may have aged the current observation.
+        if latest and data["observation_status"] == "current":
+            from utils import utc_ms
+            data = snapshot(bot, now_ms=int(utc_ms()))
+    _emit_status(bot, data, signature)
+
+
 def _emit_status(bot, data, scope_signature):
     signature = (
         scope_signature,
         data["observation_status"],
         tuple(data["account_unavailable"]),
+        data.get("console_replaced_observation") is True,
     )
     previous = getattr(bot, "_hsl_diagnostic_event", None)
     if previous is not None and previous[0] == signature:
@@ -282,20 +313,19 @@ def _emit_status(bot, data, scope_signature):
     unavailable = bool(counts["unavailable"] or data["observation_status"] != "current")
     data["scopes"] = data["scopes"][:SAMPLE_LIMIT]
     data["omitted_scopes"] = max(0, data["scope_count"] - SAMPLE_LIMIT)
-    level = "warning" if unavailable else "info"
-    status = (
-        "degraded"
-        if unavailable or counts["estimated"] or data["candle_sources"]["failure_count"]
-        else "succeeded"
-    )
     console_errors_before = _console_sink_error_count(bot)
     emitted = _safe_emit(
         bot,
         EventTypes.HSL_STATUS,
         component="risk.hsl",
         tags=(EventTags.RISK, EventTags.SUMMARY),
-        level=level,
-        status=status,
+        level="warning" if unavailable else "info",
+        status=(
+            "degraded"
+            if unavailable or data["candle_sources"]["failure_count"]
+            or (counts["estimated"] and (counts["red"] or data.get("raw_pending_scope_count")))
+            else "succeeded"
+        ),
         cycle_id=getattr(bot, "_live_event_current_cycle_id", None),
         data=data,
     )
@@ -306,26 +336,16 @@ def _emit_status(bot, data, scope_signature):
         and console_errors_after > console_errors_before
     )
     if emitted is None or console_failed:
-        _, input_cause = _hsl_input_console(data)
-        replaced_expiry = data.get("console_replaced_observation") is True and (
-            _hsl_observation_only_expired(data, level=level, status=status)
+        level = (
+            logging.DEBUG
+            if (
+                data.get("console_replaced_observation") is True
+                and hsl_observation_can_be_superseded(data)
+            )
+            else logging.WARNING if unavailable else logging.INFO
         )
-        logging.log(
-            (
-                logging.DEBUG
-                if replaced_expiry
-                else logging.WARNING if unavailable else logging.INFO
-            ),
-            "[risk] HSL | mode=%s observation=%s green=%d red=%d inactive=%d unavailable=%d estimated=%d%s",
-            data["signal_mode"],
-            data["observation_status"],
-            counts["green"],
-            counts["red"],
-            counts["inactive"],
-            counts["unavailable"],
-            counts["estimated"],
-            " " + input_cause if input_cause else "",
-        )
+        for line in split_health_console(format_hsl_status_console(data), "[risk]"):
+            logging.log(level, "%s", line)
 
 
 def snapshot(bot, *, now_ms):
@@ -336,7 +356,7 @@ def snapshot(bot, *, now_ms):
             return dict(
                 engine="hsl",
                 schema_version=1,
-                signal_mode=bot.config["live"]["hsl_signal_mode"],
+                signal_mode=bot.config["bot"]["portfolio"]["risk"]["hsl"]["scope"],
                 observation_status=(
                     "diagnostic_unavailable"
                     if getattr(bot, "_hsl_diagnostic_failed", False)

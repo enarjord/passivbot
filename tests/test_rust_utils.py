@@ -1,9 +1,8 @@
 import sys
-import tempfile
 import time
 import types
 from types import SimpleNamespace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -11,7 +10,6 @@ import rust_utils
 from rust_utils import (
     _installed_extension_candidates,
     acquire_lock,
-    compiled_extension_paths,
     is_stale,
     latest_compiled_mtime,
     latest_source_mtime,
@@ -370,6 +368,37 @@ def test_source_fingerprint_tracks_rust_owned_metal_assets(tmp_path: Path):
     assert first != second
 
 
+def test_dependency_lock_changes_source_fingerprint_and_invalidates_stamp(tmp_path: Path):
+    root = tmp_path / "passivbot-rust"
+    root.mkdir()
+    (root / "Cargo.toml").write_text("[package]\nname='test'\n")
+    lock = root / "Cargo.lock"
+    lock.write_text("version = 4\n# dependency set one\n")
+    first = source_fingerprint(root)
+    compiled = tmp_path / "passivbot_rust.abi3.so"
+    compiled.write_bytes(b"compiled artifact")
+    write_source_stamp(compiled, first)
+
+    lock.write_text("version = 4\n# dependency set two\n")
+    second = source_fingerprint(root)
+
+    assert first != second
+    assert extension_needs_rebuild(compiled, latest_source_mtime(root), second)
+
+
+@pytest.mark.parametrize("provider", ["module", "venv", "path"])
+def test_all_maturin_build_routes_require_locked_dependencies(tmp_path: Path, monkeypatch, provider):
+    interpreter = tmp_path / "python"
+    monkeypatch.setattr(rust_utils.sys, "executable", str(interpreter))
+    monkeypatch.setattr(rust_utils.importlib.util, "find_spec", lambda name: object() if provider == "module" else None)
+    if provider == "venv":
+        (tmp_path / ("maturin.exe" if rust_utils.os.name == "nt" else "maturin")).touch()
+
+    command = rust_utils.maturin_develop_command()
+
+    assert command[-3:] == ["develop", "--release", "--locked"]
+
+
 def test_extension_needs_rebuild_when_source_stamp_missing_or_mismatched(tmp_path: Path):
     compiled = tmp_path / "passivbot_rust.cpython-312-darwin.so"
     compiled.write_text("binary")
@@ -493,6 +522,11 @@ def test_verify_loaded_runtime_extension_uses_loaded_package_layout(
     module = types.ModuleType("passivbot_rust")
     module.__file__ = str(init_py)
     module.__path__ = [str(package_dir)]
+    native = types.ModuleType("passivbot_rust.passivbot_rust")
+    native.__file__ = str(installed)
+    module.passivbot_rust = native
+    # A second artifact in the package is not evidence that Python loaded it.
+    (package_dir / "passivbot_rust_newer.cpython-312-darwin.so").write_text("other binary")
 
     monkeypatch.setitem(sys.modules, "passivbot_rust", module)
     monkeypatch.setattr("rust_utils._extension_suffixes", lambda: ["cpython-312-darwin.so"])
@@ -509,3 +543,78 @@ def test_verify_loaded_runtime_extension_skips_stub_modules(monkeypatch: pytest.
     info = verify_loaded_runtime_extension(fingerprint="abc123")
 
     assert info["skipped"] == "stub_module"
+
+
+@pytest.mark.parametrize("changed", [None, "artifact", "source_stamp", "embedded_stamp"])
+def test_installed_wheel_binds_source_to_artifact_record(tmp_path, monkeypatch, changed):
+    from base64 import urlsafe_b64encode
+    from hashlib import sha256
+    from importlib.metadata import PathDistribution
+    from rust_utils import WHEEL_SOURCE_STAMP
+
+    installed = tmp_path / "site-packages"
+    dist_info = installed / "passivbot-9.0.0.dist-info"
+    dist_info.mkdir(parents=True)
+    module_path = installed / "rust_utils.py"
+    module_path.write_text("")
+    native = installed / "passivbot_rust.abi3.so"
+    native.write_bytes(b"installed native artifact")
+    source = "1" * 64
+    stamp = installed / WHEEL_SOURCE_STAMP
+    stamp.parent.mkdir()
+    stamp.write_text(source)
+    rows = []
+    for path in (module_path, native, stamp):
+        payload = path.read_bytes()
+        digest = urlsafe_b64encode(sha256(payload).digest()).decode().rstrip("=")
+        rows.append(f"{path.relative_to(installed).as_posix()},sha256={digest},{len(payload)}\n")
+    (dist_info / "RECORD").write_text("".join(rows))
+    monkeypatch.setattr("rust_utils.__file__", str(module_path))
+    monkeypatch.setattr("rust_utils.metadata.distribution", lambda _: PathDistribution(dist_info))
+    module = types.ModuleType("passivbot_rust")
+    module.__file__ = str(native)
+    module.runtime_build_info = lambda: {
+        "source_fingerprint": "2" * 64 if changed == "embedded_stamp" else source
+    }
+    monkeypatch.setitem(sys.modules, "passivbot_rust", module)
+
+    decoy = tmp_path / "passivbot-rust"
+    decoy.mkdir()
+    (decoy / "Cargo.toml").write_text("unrelated sources")
+    monkeypatch.chdir(tmp_path)
+    write_source_stamp(native, "unrelated sidecar")
+
+    if changed == "artifact":
+        native.write_bytes(b"replacement artifact")
+    if changed == "source_stamp":
+        stamp.write_text("3" * 64)
+
+    if changed is None:
+        info = verify_loaded_runtime_extension()
+        assert info["expected_source_fingerprint"] == info["runtime_compiled_source_stamp"] == source
+        assert info["runtime_compiled_sha256"] == sha256(native.read_bytes()).hexdigest()
+    else:
+        message = "source fingerprint" if changed == "embedded_stamp" else "wheel RECORD"
+        with pytest.raises(RuntimeError, match=message):
+            verify_loaded_runtime_extension()
+
+
+def test_tracked_source_files_use_case_sensitive_posix_order_on_windows():
+    class SourcePath(PureWindowsPath):
+        def is_file(self):
+            return True
+
+        def exists(self):
+            return True
+
+        def glob(self, pattern):
+            return [self / "build.rs"]
+
+        def rglob(self, pattern):
+            return [self / "gpu" / "screen.metal"] if pattern == "*.metal" else [self / "lib.rs"]
+
+    root = SourcePath(r"C:\checkout\passivbot-rust")
+    paths = rust_utils._tracked_source_files(root)
+    assert [path.relative_to(root).as_posix() for path in paths] == [
+        "Cargo.lock", "Cargo.toml", "build.rs", "src/gpu/screen.metal", "src/lib.rs"
+    ]

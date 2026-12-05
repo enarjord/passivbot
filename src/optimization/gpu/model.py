@@ -1,26 +1,54 @@
 from __future__ import annotations
 
 import math
+import operator
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from config.validate import validate_limit_order_fill_buffer_pct
-from optimization.gpu.runtime import gpu_device
+from config.validate import validate_limit_order_fill_buffer_fraction
 
-GAP_BINS = 128
+GAP_BINS = 512
 GAP_MAX_MINUTES = 4_000_000.0
 MPS_MULTICOIN_MAX_COINS = 64
+MARKET_EXECUTION_TICKS_ABI = 1
+FORAGER_HYSTERESIS_ABI = 1
 # Bound both temporal launch duration and per-candidate replay-state allocation.
-MPS_TM_SINGLE_COIN_CHUNK_BARS = 96_000
-MPS_TM_SINGLE_COIN_CHUNK_CANDIDATES = 1024
 MPS_TM_MULTICOIN_CHUNK_BARS = 8192
-MPS_TM_MULTICOIN_CHUNK_CANDIDATES = 512
+MPS_TM_MULTICOIN_CHUNK_CANDIDATES = 1024
+MPS_MAX_BATCH_CANDIDATES = 4096
+MPS_MAX_INITIAL_BATCH_CANDIDATES = 3072
 CUDA_TM_MULTICOIN_CHUNK_CANDIDATES = 1024
+CUDA_MAX_BATCH_CANDIDATES = 8192
+CUDA_MAX_PACKED_REPLAY_THREADS = 8
+CUDA_PACKED_REPLAY_MIN_BLOCKS = 128
+CUDA_PACKED_REPLAY_BLOCKS_PER_SM = 2
+CUDA_MAX_INITIAL_BATCH_CANDIDATES = 256
+MAX_INITIAL_REPLAY_BARS = 128
+ROCM_MAX_BATCH_CANDIDATES = 2048
+ROCM_MAX_INITIAL_CHUNK_BARS = 8192
+ROCM_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS = 8_388_608
+ROCM_MAX_INITIAL_BATCH_CANDIDATES = 512
+CUDA_FACTUAL_HSL_REPLAY_CHUNK_BARS = 128
 MPS_TM_MULTICOIN_CHUNK_CANDIDATE_STEPS = 2_097_152
-HSL_SIGNAL_MODES = {"unified", "pside", "coin"}
+HSL_SIGNAL_MODES = {"portfolio", "pside", "coin"}
 
+
+def cuda_packed_replay_min_blocks(sm_count: int) -> int:
+    """Minimum packed CUDA blocks needed to cover the device with two waves."""
+    if isinstance(sm_count, bool):
+        raise ValueError("CUDA MultiProcessorCount must be a positive integer")
+    try:
+        count = operator.index(sm_count)
+    except TypeError as exc:
+        raise ValueError("CUDA MultiProcessorCount must be a positive integer") from exc
+    if count < 1:
+        raise ValueError("CUDA MultiProcessorCount must be a positive integer")
+    return max(CUDA_PACKED_REPLAY_MIN_BLOCKS, CUDA_PACKED_REPLAY_BLOCKS_PER_SM * count)
+
+
+from config.universe import get_side_universe_sources
 
 def validate_hsl_signal_topology(
     signal_mode: str,
@@ -33,8 +61,8 @@ def validate_hsl_signal_topology(
 
     if signal_mode not in HSL_SIGNAL_MODES:
         raise ValueError(
-            "GPU HSL requires live.hsl_signal_mode to be coin, pside, or "
-            f"unified; got {signal_mode!r}"
+            "GPU HSL requires bot.portfolio.risk.hsl.scope to be coin, position_side, or "
+            f"portfolio; got {signal_mode!r}"
         )
     if coin_count > 1:
         if (
@@ -43,37 +71,15 @@ def validate_hsl_signal_topology(
             and not shared_account_controller
         ):
             raise ValueError(
-                "GPU dual-side multi-coin HSL currently supports only pside "
+                "GPU dual-side multi-coin HSL currently supports only position_side "
                 "signal mode; coin requires a shared-balance denominator and "
-                "unified requires one cross-side episode controller"
+                "portfolio requires one cross-side episode controller"
             )
         return
 
 
-def validate_single_coin_hsl_signal_topology(
-    signal_mode: str, *, enabled_side_count: int
-) -> None:
-    validate_hsl_signal_topology(
-        signal_mode, coin_count=1, enabled_side_count=enabled_side_count
-    )
 
 
-def single_coin_shader_topology(
-    *,
-    long_enabled: bool,
-    short_enabled: bool,
-    hsl_enabled: bool,
-    hsl_one_side_enabled: bool = False,
-) -> str:
-    """Select a one-side variant only when compile-time assumptions are exact."""
-
-    if hsl_enabled and not hsl_one_side_enabled:
-        return "generic"
-    if long_enabled and not short_enabled:
-        return "long_hsl" if hsl_enabled else "long_no_hsl"
-    if short_enabled and not long_enabled:
-        return "short_hsl" if hsl_enabled else "short_no_hsl"
-    return "generic"
 
 
 # Appended to the existing ABI so legacy parameter offsets stay stable.
@@ -82,19 +88,19 @@ ADAPTIVE_PARAM_KEYS = (
     "entry_cooldown_max_duration_minutes",
     "entry_cooldown_exposure_weight",
     "entry_cooldown_adverse_weight",
-    "unilateralness_ema_span_1m",
-    "forager_score_weights_unilateralness",
-    "unilateralness_window",
+    "rms_directionality_ema_span_minutes",
+    "forager_score_weights_rms_directionality",
+    "rms_directionality_window",
 )
 ADAPTIVE_OVERRIDE_KEYS = ADAPTIVE_PARAM_KEYS[:4]
 
 
 def adaptive_params(bot: dict) -> dict:
     """Encode canonical Rust payload leaves; -1 represents an absent ceiling."""
-    from math import ceil
+    from passivbot_rust import RMS_WARMUP_SPAN_MULTIPLIER
 
     weights = bot.get("entry_cooldown_weights_minutes", {})
-    span = float(bot.get("unilateralness_ema_span_1m", 60.0))
+    span = float(bot.get("rms_directionality_ema_span_minutes", 60.0))
     maximum = bot.get("entry_cooldown_max_duration_minutes")
     return dict(
         zip(
@@ -105,38 +111,38 @@ def adaptive_params(bot: dict) -> dict:
                 float(weights.get("exposure_ratio", 0.0)),
                 float(weights.get("adverse_directionality", 0.0)),
                 span,
-                float(bot.get("forager_score_weights", {}).get("unilateralness", 0.0)),
-                float(ceil(20.0 * span)),
+                float(bot.get("forager_score_weights", {}).get("rms_directionality", 0.0)),
+                float(math.ceil(RMS_WARMUP_SPAN_MULTIPLIER * span)),
             ),
         )
     )
 
 
 EMA_ANCHOR_PARAM_KEYS = (
-    "base_qty_pct",
-    "ema_span_0",
-    "ema_span_1",
-    "entry_double_down_factor",
-    "offset",
-    "offset_psize_weight",
-    "offset_volatility_1h_weight",
-    "offset_volatility_1m_weight",
-    "offset_volatility_ema_span_1h",
-    "offset_volatility_ema_span_1m",
+    "base_qty_fraction",
+    "ema_span_0_minutes",
+    "ema_span_1_minutes",
+    "entry_qty_exposure_coefficient",
+    "offset_base",
+    "inventory_offset_exposure_coefficient",
+    "offset_log_range_1h_slope",
+    "offset_log_range_1m_slope",
+    "offset_log_range_ema_span_1h_candles",
+    "offset_log_range_ema_span_minutes",
     "entry_cooldown_minutes",
-    "total_wallet_exposure_limit",
+    "total_wallet_exposure_limit_ratio",
 )
 
 EXPOSURE_PARAM_KEYS = (
-    "we_excess_allowance_pct",
+    "we_excess_allowance_fraction",
     "hsl_scale_budget_with_excess_allowance",
     "twel_entry_gate_enabled",
-    "twel_enforcer_threshold",
+    "twel_enforcer_threshold_ratio",
 )
 
 POSITION_EXPOSURE_ENFORCER_PARAM_KEYS = (
     "wel_enforcer_enabled",
-    "wel_enforcer_threshold",
+    "wel_enforcer_threshold_ratio",
 )
 
 TOTAL_EXPOSURE_ENFORCER_PARAM_KEYS = ("twel_enforcer_enabled",)
@@ -144,39 +150,59 @@ TOTAL_EXPOSURE_ENFORCER_PARAM_KEYS = ("twel_enforcer_enabled",)
 UNSTUCK_PARAM_KEYS = (
     "unstuck_enabled",
     "unstuck_ema_gating_enabled",
-    "unstuck_close_pct",
-    "unstuck_ema_dist",
-    "unstuck_loss_allowance_pct",
-    "unstuck_threshold",
+    "reserved_unstuck_sizing_slot",
+    "unstuck_ema_distance_fraction",
+    "unstuck_loss_allowance_fraction",
+    "unstuck_exposure_trigger_ratio",
 )
 
-UNSTUCK_EMA_PARAM_KEYS = ("unstuck_ema_span_0", "unstuck_ema_span_1")
+UNSTUCK_EMA_PARAM_KEYS = ("unstuck_ema_span_0_minutes", "unstuck_ema_span_1_minutes")
+# Coupling binds each destination to the active strategy's canonical source ID.
+COUPLED_UNSTUCK_EMA_SOURCE_KEYS = {
+    "trailing_martingale": {
+        "unstuck_ema_span_0_minutes": "entry_ema_span_0_minutes",
+        "unstuck_ema_span_1_minutes": "entry_ema_span_1_minutes",
+    },
+    "ema_anchor": {
+        "unstuck_ema_span_0_minutes": "ema_span_0_minutes",
+        "unstuck_ema_span_1_minutes": "ema_span_1_minutes",
+    },
+}
+
+
+GLOBAL_RISK_PARAM_KEYS = (
+    "realized_loss_memory_ema_span_minutes",
+    "loss_gate_max_drawdown_fraction",
+)
+RESERVED_RISK_PARAM_KEYS = ("reserved_unstuck_sizing_slot",)
 
 HSL_PARAM_KEYS = (
     "hsl_enabled",
-    "hsl_red_threshold",
-    "hsl_ema_span_minutes",
-    "hsl_cooldown_minutes_after_red",
-    "hsl_restart_policy",
+    "hsl_drawdown_threshold_fraction",
+    "hsl_drawdown_fraction_ema_span_minutes",
+    "hsl_cooldown_ms_lo",
+    "hsl_memory_ema_span_minutes",
     "hsl_signal_mode",
-    "hsl_slot_count",
+    "hsl_cooldown_ms_hi",
 )
 
 HSL_COIN_OVERRIDE_PATHS = (
     ("hsl_enabled", ("enabled",)),
-    ("hsl_red_threshold", ("red_threshold",)),
-    ("hsl_ema_span_minutes", ("ema_span_minutes",)),
-    ("hsl_cooldown_minutes_after_red", ("cooldown_minutes_after_red",)),
-    ("hsl_restart_policy", ("restart_after_red_policy",)),
+    ("hsl_drawdown_threshold_fraction", ("drawdown_threshold_fraction",)),
+    ("hsl_drawdown_fraction_ema_span_minutes", ("drawdown_fraction_ema_span_minutes",)),
+    ("hsl_cooldown_ms_lo", ("cooldown_after_red_minutes",)),
+    ("hsl_cooldown_ms_hi", ("cooldown_after_red_minutes",)),
     ("hsl_panic_market", ("panic_close_order_type",)),
+    ("hsl_memory_ema_span_minutes", ("memory_ema_span_minutes",)),
+    ("hsl_scale_budget_with_excess_allowance", ("scale_budget_with_excess_allowance",)),
 )
 
 EMA_ANCHOR_COIN_OVERRIDE_STRATEGY_KEYS = tuple(EMA_ANCHOR_PARAM_KEYS[:-2])
 EMA_ANCHOR_COIN_OVERRIDE_COOLDOWN_COLUMN = len(EMA_ANCHOR_COIN_OVERRIDE_STRATEGY_KEYS)
-EMA_ANCHOR_COIN_OVERRIDE_WALLET_EXPOSURE_COLUMN = (
+EMA_ANCHOR_COIN_OVERRIDE_WALLET_EXPOSURE_LIMIT_RATIO_COLUMN = (
     EMA_ANCHOR_COIN_OVERRIDE_COOLDOWN_COLUMN + 1
 )
-EMA_ANCHOR_COIN_OVERRIDE_ALLOWANCE_PCT_COLUMN = (
+EMA_ANCHOR_COIN_OVERRIDE_ALLOWANCE_FRACTION_COLUMN = (
     EMA_ANCHOR_COIN_OVERRIDE_COOLDOWN_COLUMN + 2
 )
 EMA_ANCHOR_COIN_OVERRIDE_UNSTUCK_START_COLUMN = (
@@ -214,28 +240,15 @@ MULTICOIN_TOTAL_EXPOSURE_ENFORCER_PARAM_KEYS = (
     "twel_enforcer_reduce_portfolio",
 )
 
-# Compatibility name retained for imports from the first exposure-policy slice.
-SINGLE_COIN_EXPOSURE_PARAM_KEYS = EXPOSURE_PARAM_KEYS
 
-EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS = (
-    *EMA_ANCHOR_PARAM_KEYS,
-    *SINGLE_COIN_EXPOSURE_PARAM_KEYS,
-    *TOTAL_EXPOSURE_ENFORCER_PARAM_KEYS,
-    *UNSTUCK_PARAM_KEYS,
-    *HSL_PARAM_KEYS,
-    "wallet_exposure_limit",
-    *UNSTUCK_EMA_PARAM_KEYS,
-    *ADAPTIVE_PARAM_KEYS,
-)
 
 EMA_ANCHOR_MULTICOIN_PARAM_KEYS = (
     *EMA_ANCHOR_PARAM_KEYS,
-    "forager_volume_ema_span_1m",
-    "forager_volatility_ema_span_1m",
-    "forager_volume_drop_pct",
+    "forager_volume_ema_span_minutes",
+    "forager_log_range_ema_span_minutes",
     "forager_score_weights_volume",
     "forager_score_weights_ema_readiness",
-    "forager_score_weights_volatility",
+    "forager_score_weights_log_range",
     "n_positions",
     *EXPOSURE_PARAM_KEYS,
     *MULTICOIN_TOTAL_EXPOSURE_ENFORCER_PARAM_KEYS,
@@ -243,58 +256,47 @@ EMA_ANCHOR_MULTICOIN_PARAM_KEYS = (
     *HSL_PARAM_KEYS,
     *UNSTUCK_EMA_PARAM_KEYS,
     *ADAPTIVE_PARAM_KEYS,
+    *GLOBAL_RISK_PARAM_KEYS,
 )
 
 TRAILING_MARTINGALE_PARAM_KEYS = (
-    "ema_span_0",
-    "ema_span_1",
-    "volatility_ema_span_1h",
-    "volatility_ema_span_1m",
-    "entry_double_down_factor",
-    "entry_initial_ema_dist",
-    "entry_initial_qty_pct",
-    "entry_threshold_base_pct",
-    "entry_threshold_we_weight",
-    "entry_threshold_volatility_1h_weight",
-    "entry_threshold_volatility_1m_weight",
-    "entry_retracement_base_pct",
-    "entry_retracement_we_weight",
-    "entry_retracement_volatility_1h_weight",
-    "entry_retracement_volatility_1m_weight",
-    "close_qty_pct",
-    "close_threshold_base_pct",
-    "close_threshold_we_weight",
-    "close_threshold_volatility_1h_weight",
-    "close_threshold_volatility_1m_weight",
-    "close_retracement_base_pct",
-    "close_retracement_volatility_1h_weight",
-    "close_retracement_volatility_1m_weight",
+    "entry_ema_span_0_minutes",
+    "entry_ema_span_1_minutes",
+    "log_range_ema_span_1h_candles",
+    "log_range_ema_span_minutes",
+    "entry_reentry_qty_multiplier",
+    "entry_initial_ema_distance_fraction",
+    "entry_initial_qty_fraction",
+    "entry_threshold_base",
+    "entry_threshold_exposure_ratio_slope",
+    "entry_threshold_log_range_1h_slope",
+    "entry_threshold_log_range_1m_slope",
+    "entry_retracement_base",
+    "entry_retracement_exposure_ratio_slope",
+    "entry_retracement_log_range_1h_slope",
+    "entry_retracement_log_range_1m_slope",
+    "close_qty_fraction",
+    "close_threshold_base",
+    "close_threshold_exposure_ratio_slope",
+    "close_threshold_log_range_1h_slope",
+    "close_threshold_log_range_1m_slope",
+    "close_retracement_base",
+    "close_retracement_log_range_1h_slope",
+    "close_retracement_log_range_1m_slope",
     "entry_cooldown_minutes",
-    "total_wallet_exposure_limit",
+    "total_wallet_exposure_limit_ratio",
     "gate_initial",
     "gate_reentry",
 )
 
-TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS = (
-    *TRAILING_MARTINGALE_PARAM_KEYS,
-    *SINGLE_COIN_EXPOSURE_PARAM_KEYS,
-    *POSITION_EXPOSURE_ENFORCER_PARAM_KEYS,
-    *TOTAL_EXPOSURE_ENFORCER_PARAM_KEYS,
-    *UNSTUCK_PARAM_KEYS,
-    *HSL_PARAM_KEYS,
-    "wallet_exposure_limit",
-    *UNSTUCK_EMA_PARAM_KEYS,
-    *ADAPTIVE_PARAM_KEYS,
-)
 
 TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS = (
     *TRAILING_MARTINGALE_PARAM_KEYS,
-    "forager_volume_ema_span_1m",
-    "forager_volatility_ema_span_1m",
-    "forager_volume_drop_pct",
+    "forager_volume_ema_span_minutes",
+    "forager_log_range_ema_span_minutes",
     "forager_score_weights_volume",
     "forager_score_weights_ema_readiness",
-    "forager_score_weights_volatility",
+    "forager_score_weights_log_range",
     "n_positions",
     *EXPOSURE_PARAM_KEYS,
     *POSITION_EXPOSURE_ENFORCER_PARAM_KEYS,
@@ -303,55 +305,56 @@ TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS = (
     *HSL_PARAM_KEYS,
     *UNSTUCK_EMA_PARAM_KEYS,
     *ADAPTIVE_PARAM_KEYS,
+    *GLOBAL_RISK_PARAM_KEYS,
 )
 
 TRAILING_MARTINGALE_COIN_OVERRIDE_PATHS = (
-    ("ema_span_0", ("entry", "ema_span_0")),
-    ("ema_span_1", ("entry", "ema_span_1")),
-    ("volatility_ema_span_1h", ("volatility_ema_span_1h",)),
-    ("volatility_ema_span_1m", ("volatility_ema_span_1m",)),
-    ("entry_double_down_factor", ("entry", "double_down_factor")),
-    ("entry_initial_ema_dist", ("entry", "initial_ema_dist")),
-    ("entry_initial_qty_pct", ("entry", "initial_qty_pct")),
-    ("entry_threshold_base_pct", ("entry", "threshold_base_pct")),
-    ("entry_threshold_we_weight", ("entry", "threshold_we_weight")),
+    ("entry_ema_span_0_minutes", ("entry", "ema_span_0_minutes")),
+    ("entry_ema_span_1_minutes", ("entry", "ema_span_1_minutes")),
+    ("log_range_ema_span_1h_candles", ("log_range_ema_span_1h_candles",)),
+    ("log_range_ema_span_minutes", ("log_range_ema_span_minutes",)),
+    ("entry_reentry_qty_multiplier", ("entry", "reentry_qty_multiplier")),
+    ("entry_initial_ema_distance_fraction", ("entry", "initial_ema_distance_fraction")),
+    ("entry_initial_qty_fraction", ("entry", "initial_qty_fraction")),
+    ("entry_threshold_base", ("entry", "threshold_base")),
+    ("entry_threshold_exposure_ratio_slope", ("entry", "threshold_exposure_ratio_slope")),
     (
-        "entry_threshold_volatility_1h_weight",
-        ("entry", "threshold_volatility_1h_weight"),
+        "entry_threshold_log_range_1h_slope",
+        ("entry", "threshold_log_range_1h_slope"),
     ),
     (
-        "entry_threshold_volatility_1m_weight",
-        ("entry", "threshold_volatility_1m_weight"),
+        "entry_threshold_log_range_1m_slope",
+        ("entry", "threshold_log_range_1m_slope"),
     ),
-    ("entry_retracement_base_pct", ("entry", "retracement_base_pct")),
-    ("entry_retracement_we_weight", ("entry", "retracement_we_weight")),
+    ("entry_retracement_base", ("entry", "retracement_base")),
+    ("entry_retracement_exposure_ratio_slope", ("entry", "retracement_exposure_ratio_slope")),
     (
-        "entry_retracement_volatility_1h_weight",
-        ("entry", "retracement_volatility_1h_weight"),
-    ),
-    (
-        "entry_retracement_volatility_1m_weight",
-        ("entry", "retracement_volatility_1m_weight"),
-    ),
-    ("close_qty_pct", ("close", "qty_pct")),
-    ("close_threshold_base_pct", ("close", "threshold_base_pct")),
-    ("close_threshold_we_weight", ("close", "threshold_we_weight")),
-    (
-        "close_threshold_volatility_1h_weight",
-        ("close", "threshold_volatility_1h_weight"),
+        "entry_retracement_log_range_1h_slope",
+        ("entry", "retracement_log_range_1h_slope"),
     ),
     (
-        "close_threshold_volatility_1m_weight",
-        ("close", "threshold_volatility_1m_weight"),
+        "entry_retracement_log_range_1m_slope",
+        ("entry", "retracement_log_range_1m_slope"),
     ),
-    ("close_retracement_base_pct", ("close", "retracement_base_pct")),
+    ("close_qty_fraction", ("close", "qty_fraction")),
+    ("close_threshold_base", ("close", "threshold_base")),
+    ("close_threshold_exposure_ratio_slope", ("close", "threshold_exposure_ratio_slope")),
     (
-        "close_retracement_volatility_1h_weight",
-        ("close", "retracement_volatility_1h_weight"),
+        "close_threshold_log_range_1h_slope",
+        ("close", "threshold_log_range_1h_slope"),
     ),
     (
-        "close_retracement_volatility_1m_weight",
-        ("close", "retracement_volatility_1m_weight"),
+        "close_threshold_log_range_1m_slope",
+        ("close", "threshold_log_range_1m_slope"),
+    ),
+    ("close_retracement_base", ("close", "retracement_base")),
+    (
+        "close_retracement_log_range_1h_slope",
+        ("close", "retracement_log_range_1h_slope"),
+    ),
+    (
+        "close_retracement_log_range_1m_slope",
+        ("close", "retracement_log_range_1m_slope"),
     ),
 )
 
@@ -359,20 +362,20 @@ TRAILING_MARTINGALE_GATE_MODE_OVERRIDE_PATH = ("entry", "ema_gate_mode")
 TRAILING_MARTINGALE_COIN_OVERRIDE_COOLDOWN_COLUMN = len(
     TRAILING_MARTINGALE_COIN_OVERRIDE_PATHS
 )
-TRAILING_MARTINGALE_COIN_OVERRIDE_WALLET_EXPOSURE_COLUMN = (
+TRAILING_MARTINGALE_COIN_OVERRIDE_WALLET_EXPOSURE_LIMIT_RATIO_COLUMN = (
     TRAILING_MARTINGALE_COIN_OVERRIDE_COOLDOWN_COLUMN + 1
 )
-TRAILING_MARTINGALE_COIN_OVERRIDE_ALLOWANCE_PCT_COLUMN = (
-    TRAILING_MARTINGALE_COIN_OVERRIDE_WALLET_EXPOSURE_COLUMN + 1
+TRAILING_MARTINGALE_COIN_OVERRIDE_ALLOWANCE_FRACTION_COLUMN = (
+    TRAILING_MARTINGALE_COIN_OVERRIDE_WALLET_EXPOSURE_LIMIT_RATIO_COLUMN + 1
 )
 TRAILING_MARTINGALE_COIN_OVERRIDE_WEL_ENFORCER_ENABLED_COLUMN = (
-    TRAILING_MARTINGALE_COIN_OVERRIDE_ALLOWANCE_PCT_COLUMN + 1
+    TRAILING_MARTINGALE_COIN_OVERRIDE_ALLOWANCE_FRACTION_COLUMN + 1
 )
-TRAILING_MARTINGALE_COIN_OVERRIDE_WEL_ENFORCER_THRESHOLD_COLUMN = (
+TRAILING_MARTINGALE_COIN_OVERRIDE_WEL_ENFORCER_THRESHOLD_RATIO_COLUMN = (
     TRAILING_MARTINGALE_COIN_OVERRIDE_WEL_ENFORCER_ENABLED_COLUMN + 1
 )
 TRAILING_MARTINGALE_COIN_OVERRIDE_UNSTUCK_START_COLUMN = (
-    TRAILING_MARTINGALE_COIN_OVERRIDE_WEL_ENFORCER_THRESHOLD_COLUMN + 1
+    TRAILING_MARTINGALE_COIN_OVERRIDE_WEL_ENFORCER_THRESHOLD_RATIO_COLUMN + 1
 )
 TRAILING_MARTINGALE_COIN_OVERRIDE_HSL_START_COLUMN = (
     TRAILING_MARTINGALE_COIN_OVERRIDE_UNSTUCK_START_COLUMN + 6
@@ -398,13 +401,13 @@ TRAILING_MARTINGALE_COIN_OVERRIDE_COLS = (
 )
 
 
-def encode_tm_retracement_base_pct(value) -> np.float32:
+def encode_tm_retracement_base(value) -> np.float32:
     """Pack a TM retracement base without losing its recursive/trailing mode."""
 
     value = float(value)
     if not math.isfinite(value) or abs(value) > float(np.finfo(np.float32).max):
         raise ValueError(
-            "Trailing Martingale retracement_base_pct must be finite and "
+            "Trailing Martingale retracement_base must be finite and "
             "representable as float32"
         )
     encoded = np.float32(value)
@@ -417,10 +420,6 @@ def encode_tm_retracement_base_pct(value) -> np.float32:
     return encoded
 
 
-GPU_STRATEGY_PARAM_KEYS = {
-    "ema_anchor": EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS,
-    "trailing_martingale": TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS,
-}
 
 
 def flatten_trailing_martingale_params(strategy: dict, risk: dict) -> dict:
@@ -434,10 +433,10 @@ def flatten_trailing_martingale_params(strategy: dict, risk: dict) -> dict:
             f"unsupported trailing_martingale entry.ema_gate_mode={mode!r}"
         )
     flattened = {
-        "ema_span_0": entry.get("ema_span_0"),
-        "ema_span_1": entry.get("ema_span_1"),
-        "volatility_ema_span_1h": strategy.get("volatility_ema_span_1h"),
-        "volatility_ema_span_1m": strategy.get("volatility_ema_span_1m"),
+        "entry_ema_span_0_minutes": entry.get("ema_span_0_minutes"),
+        "entry_ema_span_1_minutes": entry.get("ema_span_1_minutes"),
+        "log_range_ema_span_1h_candles": strategy.get("log_range_ema_span_1h_candles"),
+        "log_range_ema_span_minutes": strategy.get("log_range_ema_span_minutes"),
         "entry_cooldown_minutes": float(
             risk.get(
                 "risk_entry_cooldown_minutes",
@@ -445,7 +444,7 @@ def flatten_trailing_martingale_params(strategy: dict, risk: dict) -> dict:
             )
             or 0.0
         ),
-        "total_wallet_exposure_limit": float(risk["total_wallet_exposure_limit"]),
+        "total_wallet_exposure_limit_ratio": float(risk["total_wallet_exposure_limit_ratio"]),
         "gate_initial": float(mode in {"all", "initial"}),
         "gate_reentry": float(mode in {"all", "reentry"}),
     }
@@ -454,31 +453,31 @@ def flatten_trailing_martingale_params(strategy: dict, risk: dict) -> dict:
             "entry",
             entry,
             (
-                "double_down_factor",
-                "initial_ema_dist",
-                "initial_qty_pct",
-                "threshold_base_pct",
-                "threshold_we_weight",
-                "threshold_volatility_1h_weight",
-                "threshold_volatility_1m_weight",
-                "retracement_base_pct",
-                "retracement_we_weight",
-                "retracement_volatility_1h_weight",
-                "retracement_volatility_1m_weight",
+                "reentry_qty_multiplier",
+                "initial_ema_distance_fraction",
+                "initial_qty_fraction",
+                "threshold_base",
+                "threshold_exposure_ratio_slope",
+                "threshold_log_range_1h_slope",
+                "threshold_log_range_1m_slope",
+                "retracement_base",
+                "retracement_exposure_ratio_slope",
+                "retracement_log_range_1h_slope",
+                "retracement_log_range_1m_slope",
             ),
         ),
         (
             "close",
             close,
             (
-                "qty_pct",
-                "threshold_base_pct",
-                "threshold_we_weight",
-                "threshold_volatility_1h_weight",
-                "threshold_volatility_1m_weight",
-                "retracement_base_pct",
-                "retracement_volatility_1h_weight",
-                "retracement_volatility_1m_weight",
+                "qty_fraction",
+                "threshold_base",
+                "threshold_exposure_ratio_slope",
+                "threshold_log_range_1h_slope",
+                "threshold_log_range_1m_slope",
+                "retracement_base",
+                "retracement_log_range_1h_slope",
+                "retracement_log_range_1m_slope",
             ),
         ),
     ):
@@ -490,9 +489,12 @@ def flatten_trailing_martingale_params(strategy: dict, risk: dict) -> dict:
 def gpu_side_enabled(config: dict, side: str) -> bool:
     """Match Rust/backtest global side eligibility, including approved coins."""
 
+    from config.activation import side_enabled
+    if not side_enabled(config, side):
+        return False
     risk = config.get("bot", {}).get(side, {}).get("risk", {})
-    total_exposure = float(risk.get("total_wallet_exposure_limit", 0.0) or 0.0)
-    n_positions_raw = float(risk.get("n_positions", 0) or 0)
+    total_exposure = float(risk.get("total_wallet_exposure_limit_ratio", 0.0) or 0.0)
+    n_positions_raw = float(risk.get("max_positions", 0) or 0)
     if (
         not math.isfinite(total_exposure)
         or not math.isfinite(n_positions_raw)
@@ -500,7 +502,7 @@ def gpu_side_enabled(config: dict, side: str) -> bool:
         or int(round(n_positions_raw)) <= 0
     ):
         return False
-    approved = config.get("live", {}).get("approved_coins", {})
+    approved = get_side_universe_sources(config, 'approved_coins', {})
     if isinstance(approved, dict):
         return bool(approved.get(side, []))
     return True
@@ -513,8 +515,8 @@ class ProxyMarket:
     min_qty: float
     min_cost: float
     c_mult: float
-    maker_fee: float
-    taker_fee: float = 0.0
+    maker_fee_fraction: float
+    taker_fee_fraction: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -526,9 +528,45 @@ class ProxyRun:
     guard_ts_ms: int
     first_ts_ms: int
     interval_ms: int
-    liquidation_threshold: float
+    equity_floor_fraction: float
     first_valid_idx: int
     last_valid_idx: int
+    requested_end_ts_ms: int | None = None
+    age_eligible_indices: tuple[int, int] = (0, 0)
+
+
+def validate_age_eligible_indices(indices, candle_count):
+    """GPU settings carry exact decision-bar indices, including an ineligible end sentinel."""
+    if not isinstance(indices, (tuple, list)) or len(indices) != 2:
+        raise ValueError("GPU age admission requires long/short indices")
+    for index in indices:
+        if (isinstance(index, bool) or not isinstance(index, (int, np.integer))
+                or not 0 <= index <= min(candle_count, 2**31 - 1)
+                or int(np.float32(index)) != index):
+            raise ValueError("GPU age admission index must be an exact float32 integer within the replay")
+
+
+def native_age_admission_indices(timestamps, backtest_params, coin_count):
+    """Compile fixed per-side policy with the same Rust predicate as CPU/live."""
+    import passivbot_rust as pbr
+    from config.age_policy import inception_timestamp_ms
+
+    ages = backtest_params["minimum_coin_age_days"]
+    if len(ages) != 2:
+        raise ValueError("GPU age policy requires long/short minimum days")
+    inceptions = backtest_params.get("inception_timestamps_ms", [None] * coin_count)
+    if len(inceptions) != coin_count:
+        raise ValueError("GPU inception facts must match the prepared coin count")
+    interval_ms = int(backtest_params["candle_interval_minutes"]) * 60_000
+    decision_times = int(backtest_params["first_timestamp_ms"]) + np.arange(len(timestamps), dtype=np.int64) * interval_ms
+    if not np.array_equal(timestamps, decision_times):
+        raise ValueError("GPU candle timestamps must match the native decision clock")
+    times = decision_times.tolist()
+    result = [tuple(pbr.coin_age_first_eligible_index(times, inception_timestamp_ms(inception), age) for age in ages)
+              for inception in inceptions]
+    for pair in result:
+        validate_age_eligible_indices(pair, len(times))
+    return result
 
 
 def _build_hourly_log_range(high, low, timestamps, run: ProxyRun):
@@ -572,7 +610,7 @@ def _build_hourly_log_range(high, low, timestamps, run: ProxyRun):
 
 
 def _strict_fill_tick_boundaries(
-    high, low, price_step: float, limit_order_fill_buffer_pct: float = 0.0
+    high, low, price_step: float, limit_order_fill_buffer_fraction: float = 0.0
 ) -> tuple[np.ndarray, np.ndarray]:
     """Encode Rust's strict candle/order comparisons as integer tick boundaries."""
 
@@ -585,7 +623,7 @@ def _strict_fill_tick_boundaries(
     finite = np.isfinite(high) & np.isfinite(low)
     safe_high = np.where(finite, high, 0.0)
     safe_low = np.where(finite, low, 0.0)
-    buffer = validate_limit_order_fill_buffer_pct(limit_order_fill_buffer_pct)
+    buffer = validate_limit_order_fill_buffer_fraction(limit_order_fill_buffer_fraction)
     sell_factor, buy_factor = 1.0 + buffer, 1.0 - buffer
     # Solve the strict Rust price comparisons once, before uploading immutable
     # ticks. Kernels, raw candles, and market-order touch prices stay unchanged.
@@ -816,119 +854,39 @@ def _require_contiguous_mps_hlc(high, low, close, run: ProxyRun, *, coin: int = 
         )
 
 
-def build_mps_data(
-    high,
-    low,
-    close,
-    timestamps_ms,
-    run: ProxyRun,
-    market: ProxyMarket,
-    *,
-    limit_order_fill_buffer_pct: float = 0.0,
-):
-    """Prepare immutable minute data and keep it resident on Apple MPS.
-
-    Torch is imported here, rather than at module import time, so normal CPU
-    bot, backtest, and optimizer startup never depends on the optional GPU
-    runtime.
-    """
-
-    try:
-        import torch
-    except (
-        ModuleNotFoundError
-    ) as exc:  # pragma: no cover - exercised without the optional extra
-        raise ModuleNotFoundError(
-            "GPU optimization requires the optional GPU dependencies; "
-            "install Passivbot with `pip install -e '.[full,gpu-mps]'` (Apple) "
-            "or `pip install -e '.[full,gpu-cuda]'` (NVIDIA)"
-        ) from exc
-
-    high = np.asarray(high, dtype=np.float64)
-    low = np.asarray(low, dtype=np.float64)
-    close = np.asarray(close, dtype=np.float64)
-    timestamps = np.asarray(timestamps_ms, dtype=np.int64)
-    if not (len(high) == len(low) == len(close) == len(timestamps)):
-        raise ValueError("MPS price and timestamp arrays must have matching lengths")
-    if len(close) < 3:
-        raise ValueError("MPS proxy requires at least three candles")
-    _require_contiguous_mps_hlc(high, low, close, run)
-
-    n = len(close)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        log_range = np.log(high / low)
-    log_range = np.where(np.isfinite(log_range), log_range, 0.0).astype(np.float32)
-
-    first_valid = max(0, run.first_valid_idx)
-    hour_log_range, hour_valid = _build_hourly_log_range(high, low, timestamps, run)
-
-    day_idx = ((timestamps // 86_400_000) - (timestamps[0] // 86_400_000)).astype(
-        np.int32
-    )
-    valid = np.zeros(n, dtype=bool)
-    last_valid = min(run.last_valid_idx, n - 1)
-    valid[first_valid : last_valid + 1] = (
-        np.isfinite(close[first_valid : last_valid + 1])
-        & (close[first_valid : last_valid + 1] > 0.0)
-        & np.isfinite(high[first_valid : last_valid + 1])
-        & (high[first_valid : last_valid + 1] > 0.0)
-        & np.isfinite(low[first_valid : last_valid + 1])
-        & (low[first_valid : last_valid + 1] > 0.0)
-    )
-    indices = np.arange(n, dtype=np.int64)
-    can_generate = (
-        (indices > max(1, run.warmup_bars))
-        & (timestamps[0] + indices * run.interval_ms >= run.guard_ts_ms)
-        & (indices >= run.trade_start_idx)
-        & valid
-    )
-    high_fill_max_tick, low_nonfill_max_tick = _strict_fill_tick_boundaries(
-        high, low, market.price_step, limit_order_fill_buffer_pct
-    )
-    touch_down_tick, touch_up_tick, touch_nearest_tick = _directional_touch_ticks(
-        close, market.price_step
-    )
-    touch_min_qty_bits, touch_min_qty_relation = _minimum_entry_qty_encoding(
-        close, market
-    )
-    max_effective_min_cost = _maximum_effective_min_cost(close, market)
-
-    def tensor(values, *, dtype=None):
-        return torch.as_tensor(values, dtype=dtype, device=gpu_device())
-
-    return {
-        "high_f": tensor(np.where(np.isfinite(high), high, 0.0).astype(np.float32)),
-        "low_f": tensor(np.where(np.isfinite(low), low, 0.0).astype(np.float32)),
-        "close_f": tensor(np.where(np.isfinite(close), close, 0.0).astype(np.float32)),
-        "log_range": tensor(log_range),
-        "hour_log_range": tensor(hour_log_range),
-        "hour_valid": tensor(hour_valid),
-        "valid": tensor(valid),
-        "can_gen": tensor(can_generate),
-        "day_idx": tensor(day_idx),
-        "high_fill_max_tick": tensor(high_fill_max_tick),
-        "low_nonfill_max_tick": tensor(low_nonfill_max_tick),
-        "touch_down_tick": tensor(touch_down_tick),
-        "touch_up_tick": tensor(touch_up_tick),
-        "touch_nearest_tick": tensor(touch_nearest_tick),
-        "touch_min_qty_bits": tensor(touch_min_qty_bits),
-        "touch_min_qty_relation": tensor(touch_min_qty_relation),
-        "max_effective_min_cost": max_effective_min_cost,
-        "n_days": int(day_idx[-1]) + 1,
-        "ts0": int(timestamps[0]),
-        "times_relative": True,
-        "n": n,
-    }
 
 
-def _pack_multicoin_price_arrays(values, markets, relation_dtype, fill_buffer):
+def validate_market_order_slippage_fraction(value):
+    value = float(value)
+    if not np.isfinite(value) or value < 0.0:
+        raise ValueError("market_order_slippage_fraction must be finite and non-negative")
+    return value
+
+
+def _pack_multicoin_price_arrays(values, markets, relation_dtype, fill_buffer,
+                                 runs, market_order_slippage_fraction, row_offset=0):
+    from passivbot_rust import prepare_gpu_market_execution_ticks
+
     candle_count, coin_count = values.shape[:2]
+    market_execution_ticks = prepare_gpu_market_execution_ticks(
+        np.asarray(values[:, :, 2], dtype=np.float64),
+        [float(market.price_step) for market in markets],
+        market_order_slippage_fraction,
+        [int(run.first_valid_idx) for run in runs],
+        [int(run.last_valid_idx) for run in runs],
+        row_offset,
+    )
+    if (market_execution_ticks.shape != (candle_count, coin_count, 2)
+            or market_execution_ticks.dtype != np.int32
+            or not market_execution_ticks.flags.c_contiguous):
+        raise ValueError("Native market execution ticks violated their preparation ABI")
     bars = np.array(values[:, :, :4], dtype=np.float32, order="C", copy=True)
     for field in (0, 1, 3):
         field_values = bars[:, :, field]
         field_values[~np.isfinite(field_values)] = 0.0
     arrays = {
         "bars": bars,
+        "market_execution_ticks": market_execution_ticks,
         "fill_ticks": np.empty((candle_count, coin_count, 2), dtype=np.int32),
         "touch_ticks": np.empty((candle_count, coin_count, 2), dtype=np.int32),
         "touch_nearest_ticks": np.empty((candle_count, coin_count), dtype=np.int32),
@@ -955,16 +913,30 @@ def _pack_multicoin_price_arrays(values, markets, relation_dtype, fill_buffer):
 
 
 def _spill_multicoin_arrays(values, timestamps, runs, markets, relation_dtype,
-                          fill_buffer, include_hourly_ranges, directory):
+                          fill_buffer, market_order_slippage_fraction,
+                          include_hourly_ranges, directory, *, compact_hourly_ranges=False):
     from contextlib import ExitStack
     from tempfile import TemporaryDirectory
-    from optimization.gpu.residency import PREPARATION_CHUNK_BYTES, spill_array_file
+    from optimization.gpu.residency import (
+        PREPARATION_CHUNK_BYTES, compact_hourly_rows, spill_array_file,
+    )
 
     n, coins = values.shape[:2]
     # Packed output plus per-coin float64 scratch stays independent of history length.
-    chunk_rows = max(1, PREPARATION_CHUNK_BYTES // (coins * 45 + 256))
+    # Include the new int32 pair and a possible f64 close conversion. The
+    # native helper reads strided f64 input and allocates only its tick output.
+    row_bytes = coins * (
+        16 + 8 + 8 + 4 + 4 + np.dtype(relation_dtype).itemsize + 8 + 8
+        + (4 if include_hourly_ranges else 0)
+    ) + 256
+    chunk_rows = max(1, PREPARATION_CHUNK_BYTES // row_bytes)
     paths = {}
+    first_hour_observed = np.full(coins, n, dtype=np.int64)
     max_costs = np.zeros(coins, dtype=np.float64)
+    if compact_hourly_ranges:
+        start_minute = int((timestamps[0] // 60_000) % 60)
+        boundary_rows = np.arange(60 - start_minute, n, 60, dtype=np.int64)
+        hourly_rows = compact_hourly_rows(n, start_minute_of_hour=start_minute)
     with TemporaryDirectory(prefix="hourly-", dir=directory) as hourly_directory, ExitStack() as stack:
         hourly_paths = []
         if include_hourly_ranges:
@@ -976,18 +948,30 @@ def _spill_multicoin_arrays(values, timestamps, runs, markets, relation_dtype,
                     np.asarray(values[:, coin, 0], dtype=np.float64),
                     np.asarray(values[:, coin, 1], dtype=np.float64), timestamps, run
                 )
+                if valid.any():
+                    first_hour_observed[coin] = int(np.flatnonzero(valid)[0])
                 path = Path(hourly_directory) / f"{coin}.npy"
-                np.save(path, np.where(valid, ranges, np.float32(-1.0)), allow_pickle=False)
+                if compact_hourly_ranges:
+                    if np.count_nonzero(valid) != np.count_nonzero(valid[boundary_rows]):
+                        raise ValueError("Compact GPU hourly ranges require boundary-only observations")
+                    packed_hourly = np.full(hourly_rows, -1.0, dtype=np.float32)
+                    packed_hourly[:len(boundary_rows)] = np.where(
+                        valid[boundary_rows], ranges[boundary_rows], np.float32(-1.0),
+                    )
+                else:
+                    packed_hourly = np.where(valid, ranges, np.float32(-1.0))
+                np.save(path, packed_hourly, allow_pickle=False)
                 hourly_paths.append(path)
-                del ranges, valid
+                del ranges, valid, packed_hourly
         handles = {}
         for start in range(0, n, chunk_rows):
             end = min(start + chunk_rows, n)
             arrays, costs = _pack_multicoin_price_arrays(
-                values[start:end], markets, relation_dtype, fill_buffer
+                values[start:end], markets, relation_dtype, fill_buffer,
+                runs, market_order_slippage_fraction, row_offset=start,
             )
             max_costs = np.maximum(max_costs, costs)
-            if include_hourly_ranges:
+            if include_hourly_ranges and not compact_hourly_ranges:
                 hourly = np.empty((end - start, coins), dtype=np.float32)
                 for coin, path in enumerate(hourly_paths):
                     mapped = np.load(path, mmap_mode="r", allow_pickle=False)
@@ -1004,7 +988,22 @@ def _spill_multicoin_arrays(values, timestamps, runs, markets, relation_dtype,
                     ))
                 handles[name].write(memoryview(array).cast("B"))
             del arrays
-    return paths, max_costs
+        if compact_hourly_ranges:
+            paths["hour_log_ranges"] = directory / "hour_log_ranges.npy"
+            hour_chunk_rows = max(1, PREPARATION_CHUNK_BYTES // (coins * 4))
+            with spill_array_file(paths["hour_log_ranges"], (hourly_rows, coins), np.float32) as output:
+                for start in range(0, hourly_rows, hour_chunk_rows):
+                    end = min(start + hour_chunk_rows, hourly_rows)
+                    hourly = np.empty((end - start, coins), dtype=np.float32)
+                    for coin, path in enumerate(hourly_paths):
+                        mapped = np.load(path, mmap_mode="r", allow_pickle=False)
+                        try:
+                            hourly[:, coin] = mapped[start:end]
+                        finally:
+                            mapped._mmap.close()
+                    output.write(memoryview(hourly).cast("B"))
+                    del hourly
+    return paths, max_costs, first_hour_observed
 
 
 def build_mps_multicoin_data(
@@ -1014,8 +1013,11 @@ def build_mps_multicoin_data(
     markets: list[ProxyMarket],
     *,
     include_hourly_ranges: bool = True,
-    limit_order_fill_buffer_pct: float = 0.0,
+    limit_order_fill_buffer_fraction: float = 0.0,
+    market_order_slippage_fraction: float = 0.0,
     spill_dir=None,
+    stream_tick_inputs=False,
+    compact_hourly_ranges=False,
 ):
     """Pack compact multicoin inputs for the shared MPS/CUDA kernel.
 
@@ -1023,6 +1025,8 @@ def build_mps_multicoin_data(
     order-book touch comparisons are encoded from the original float64 data as
     integer ticks, avoiding the most consequential float32 boundary collapse.
     """
+
+    from optimization.gpu.runtime import gpu_device
 
     try:
         import torch
@@ -1034,15 +1038,16 @@ def build_mps_multicoin_data(
         ) from exc
 
     values = np.asarray(hlcvs)
+    market_order_slippage_fraction = validate_market_order_slippage_fraction(market_order_slippage_fraction)
     if values.ndim != 3 or values.shape[2] < 4:
         raise ValueError(
             "MPS multicoin proxy expects HLCVs shaped (candles, coins, >=4); "
             f"got {values.shape}"
         )
     candle_count, coin_count, _channels = values.shape
-    if not 2 <= coin_count <= MPS_MULTICOIN_MAX_COINS:
+    if not 1 <= coin_count <= MPS_MULTICOIN_MAX_COINS:
         raise ValueError(
-            "MPS multicoin proxy supports 2.."
+            "MPS multicoin proxy supports 1.."
             f"{MPS_MULTICOIN_MAX_COINS} coins; got {coin_count}"
         )
     if len(runs) != coin_count or len(markets) != coin_count:
@@ -1070,14 +1075,56 @@ def build_mps_multicoin_data(
             values[:, coin, 0], values[:, coin, 1], values[:, coin, 2], run, coin=coin
         )
     relation_dtype = np.int8 if gpu_device(torch) == "cuda" else np.int32
+    from optimization.gpu.residency import (
+        check_cuda_invariant_memory, check_mps_invariant_memory, multicoin_invariant_bytes,
+        multicoin_resident_bytes, compact_hourly_rows,
+        current_gpu_residency, MetalSuiteResidency, CudaSuiteResidency,
+    )
+    compact_hourly_ranges = bool(
+        compact_hourly_ranges and stream_tick_inputs and include_hourly_ranges
+        and interval_ms == 60_000
+    )
+    start_minute_of_hour = int((timestamps[0] // 60_000) % 60)
+    invariant_bytes = multicoin_invariant_bytes(
+        candle_count, coin_count, device=gpu_device(torch),
+        include_hourly_ranges=include_hourly_ranges,
+        compact_hourly_ranges=compact_hourly_ranges,
+        start_minute_of_hour=start_minute_of_hour,
+    )
+    if stream_tick_inputs and (spill_dir is None or gpu_device(torch) not in {"mps", "cuda"}):
+        raise ValueError("Streamed tick inputs require disk-backed Metal or CUDA preparation")
+    resident_bytes = multicoin_resident_bytes(
+        candle_count, coin_count, device=gpu_device(torch),
+        include_hourly_ranges=include_hourly_ranges, stream_tick_inputs=stream_tick_inputs,
+        compact_hourly_ranges=compact_hourly_ranges,
+        start_minute_of_hour=start_minute_of_hour,
+    )
+    # Admission must precede the history-sized packing work, including spill mode.
+    if gpu_device(torch) == "mps":
+        residency = current_gpu_residency()
+        if spill_dir is not None and isinstance(residency, MetalSuiteResidency):
+            residency.check_preparation_memory(torch, resident_bytes)
+        else:
+            # A direct spill has no residency owner yet. Check the nominal
+            # budget now; activation owns release and live availability checks.
+            check_mps_invariant_memory(torch, resident_bytes, require_free=spill_dir is None)
+    elif gpu_device(torch) == "cuda":
+        residency = current_gpu_residency()
+        if spill_dir is not None and isinstance(residency, CudaSuiteResidency):
+            residency.check_preparation_memory(torch, resident_bytes)
+        else:
+            check_cuda_invariant_memory(torch, resident_bytes)
+    first_hour_observed = np.full(coin_count, candle_count, dtype=np.int64)
     if spill_dir is not None:
-        arrays, max_costs = _spill_multicoin_arrays(
+        arrays, max_costs, first_hour_observed = _spill_multicoin_arrays(
             values, timestamps, runs, markets, relation_dtype,
-            limit_order_fill_buffer_pct, include_hourly_ranges, spill_dir,
+            limit_order_fill_buffer_fraction, market_order_slippage_fraction,
+            include_hourly_ranges, spill_dir, compact_hourly_ranges=compact_hourly_ranges,
         )
     else:
         arrays, max_costs = _pack_multicoin_price_arrays(
-            values, markets, relation_dtype, limit_order_fill_buffer_pct,
+            values, markets, relation_dtype, limit_order_fill_buffer_fraction,
+            runs, market_order_slippage_fraction,
         )
         if include_hourly_ranges:
             hourly = np.full((candle_count, coin_count), -1.0, dtype=np.float32)
@@ -1086,9 +1133,11 @@ def build_mps_multicoin_data(
                     np.asarray(values[:, coin, 0], dtype=np.float64),
                     np.asarray(values[:, coin, 1], dtype=np.float64), timestamps, run
                 )
+                if valid.any():
+                    first_hour_observed[coin] = int(np.flatnonzero(valid)[0])
                 hourly[valid, coin] = ranges[valid]
             arrays["hour_log_ranges"] = hourly
-    coin_settings = np.empty((coin_count, 13), dtype=np.float32)
+    coin_settings = np.empty((coin_count, 15), dtype=np.float32)
     for coin, (run, market) in enumerate(zip(runs, markets)):
         if run.interval_ms != interval_ms:
             raise ValueError("MPS multicoin runs must use one shared candle interval")
@@ -1104,39 +1153,22 @@ def build_mps_multicoin_data(
             if high_seed > 0.0 and low_seed > 0.0 and seed_close > 0.0
             else max(seed_close, 1.0)
         )
+        validate_age_eligible_indices(run.age_eligible_indices, candle_count)
         coin_settings[coin] = (
             market.qty_step,
             market.price_step,
             market.min_qty,
             market.min_cost,
             market.c_mult,
-            market.maker_fee,
+            market.maker_fee_fraction,
             run.first_valid_idx,
             run.last_valid_idx,
             run.trade_start_idx,
             seed_close if np.isfinite(seed_close) and seed_close > 0.0 else 0.0,
             volume_seed * typical_seed,
-            market.taker_fee,
+            market.taker_fee_fraction,
             max_effective_min_cost,
-        )
-
-    invariant_bytes = candle_count * coin_count * (
-        16 + 8 + 8 + 4 + 4 + np.dtype(relation_dtype).itemsize
-        + (4 if include_hourly_ranges else 0)
-    )
-    recommended = None
-    if gpu_device(torch) == "cuda" and spill_dir is None:
-        from optimization.gpu.residency import check_cuda_invariant_memory
-        check_cuda_invariant_memory(torch, invariant_bytes)
-    elif gpu_device(torch) != "cuda":
-        recommended_fn = getattr(torch.mps, "recommended_max_memory", None)
-        if callable(recommended_fn):
-            recommended = int(recommended_fn())
-    if recommended and invariant_bytes > int(recommended * 0.45):
-        raise MemoryError(
-            f"{gpu_device(torch).upper()} multicoin invariant tensors would consume "
-            f"{invariant_bytes / 2**30:.2f} GiB, above the 45% safety limit of "
-            f"the device's {recommended / 2**30:.2f} GiB recommended working set"
+            *run.age_eligible_indices,
         )
 
     def tensor(array, *, dtype=None, name):
@@ -1159,7 +1191,21 @@ def build_mps_multicoin_data(
         "n_days": last_day - first_day + 1,
         "ts0": int(timestamps[0]),
         "start_minute_of_day": int((timestamps[0] // 60_000) % 1440),
-        "start_minute_of_hour": int((timestamps[0] // 60_000) % 60),
+        "start_minute_of_hour": start_minute_of_hour,
         "invariant_bytes": invariant_bytes,
+        "resident_bytes": resident_bytes,
+        "stream_tick_inputs": bool(stream_tick_inputs),
+        "compact_hourly_ranges": compact_hourly_ranges,
+        "hourly_range_rows": (compact_hourly_rows(candle_count, start_minute_of_hour=start_minute_of_hour)
+                              if compact_hourly_ranges else candle_count),
+        "market_execution_ticks_abi": MARKET_EXECUTION_TICKS_ABI,
+        "market_order_slippage_fraction": market_order_slippage_fraction,
+        # Compact factual admission metadata, retained on the host even when
+        # invariant tensors are spilled or moved between GPU datasets.
+        "hourly_first_observed": tuple(map(int, first_hour_observed)),
+        "hourly_coin_ranges": tuple(
+            (int(run.first_valid_idx), int(run.last_valid_idx), int(run.trade_start_idx))
+            for run in runs
+        ),
     })
     return packed

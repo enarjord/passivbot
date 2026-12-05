@@ -1,4 +1,4 @@
-"""Bounded, evidence-driven batch sizing using completed proxy work only.
+"""Bounded execution tuning from completed GPU work only.
 
 This is execution policy, never evolutionary or drift policy. Cache loss changes
 performance only; exceptions from evaluation are deliberately not intercepted.
@@ -6,25 +6,104 @@ performance only; exceptions from evaluation are deliberately not intercepted.
 
 from __future__ import annotations
 
-from collections import OrderedDict, deque
+from collections import deque
+from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import lru_cache
-import hashlib
-import json
-import logging
+from dataclasses import dataclass
 import math
-import os
-from pathlib import Path
-import platform
 import statistics
-import tempfile
-import time
 from optimization.progress import log_tokens
 
 WINDOW = 24
 MIN_SECONDS = 30.0
-CACHE_VERSION = 2
 _REPLAY_SAMPLES = ContextVar("gpu_tuning_replay_samples", default=None)
+_COMPILATION_EVIDENCE = ContextVar("gpu_compilation_evidence", default=None)
+DESKTOP_REPLAY_TARGET_SECONDS = 0.05
+MAX_REPLAY_TARGET_SECONDS = 1.0
+DESKTOP_INITIAL_REPLAY_BARS = 8
+
+
+@dataclass
+class CompilationEvidence:
+    observed: bool = False
+    cold: bool = False
+
+
+@contextmanager
+def collect_compilation():
+    """Collect actual library cache misses without enabling replay profiling."""
+    evidence = CompilationEvidence()
+    parent = _COMPILATION_EVIDENCE.get()
+    token = _COMPILATION_EVIDENCE.set(evidence)
+    try:
+        yield evidence
+    finally:
+        _COMPILATION_EVIDENCE.reset(token)
+        if parent is not None:
+            parent.observed |= evidence.observed
+            parent.cold |= evidence.cold
+
+
+def record_compilation(cold):
+    evidence = _COMPILATION_EVIDENCE.get()
+    if evidence is not None:
+        evidence.observed = True
+        evidence.cold |= bool(cold)
+
+
+def compilation_cold():
+    """Return None when a caller does not supply compilation evidence."""
+    evidence = _COMPILATION_EVIDENCE.get()
+    return None if evidence is None or not evidence.observed else evidence.cold
+
+
+class ReplayDurationController:
+    """Adjust history chunks from completed work, inside a fixed safety ceiling.
+
+    Duration is an execution target, not a preemption guarantee. Tails and
+    invalid timing samples do not train the controller. No extra replay is run.
+    """
+
+    def __init__(self, ceiling, *, target_seconds=MAX_REPLAY_TARGET_SECONDS,
+                 initial_bars=None, desktop_responsive=False):
+        if type(ceiling) is not int or ceiling < 1:
+            raise ValueError("replay chunk ceiling must be a positive integer")
+        if not math.isfinite(target_seconds) or target_seconds <= 0:
+            raise ValueError("replay duration target must be positive and finite")
+        if initial_bars is not None and (type(initial_bars) is not int or not 1 <= initial_bars <= ceiling):
+            raise ValueError("initial replay chunk must be within its safety ceiling")
+        self.ceiling = ceiling
+        self.bars = ceiling if initial_bars is None else initial_bars
+        self.target_seconds = target_seconds
+        self.shrink_above = target_seconds * (1.5 if desktop_responsive else 1.25)
+        self.grow_below = target_seconds * (0.6 if desktop_responsive else 0.5)
+        self.fast_chunks = 0
+        self.rate_samples = 0
+        self.bars_per_second = 0.0
+
+    def observe(self, bars, seconds, *, allow_growth=True):
+        if bars != self.bars or not math.isfinite(seconds) or seconds <= 0:
+            return
+        rate = bars / seconds
+        if math.isfinite(rate):
+            self.bars_per_second = (0.5 * self.bars_per_second + 0.5 * rate
+                                    if self.rate_samples else rate)
+            self.rate_samples += 1
+        if seconds > self.shrink_above:
+            self.bars = max(1, int(bars * self.target_seconds * 0.9 / seconds))
+            self.fast_chunks = 0
+        elif allow_growth and seconds < self.grow_below:
+            self.fast_chunks += 1
+            if self.fast_chunks >= 3:
+                self.bars = min(self.ceiling, self.bars * 2)
+                self.fast_chunks = 0
+        else:
+            self.fast_chunks = 0
+
+
+def initial_replay_chunk_bars(ceiling, startup_bars, width, *, reference_width):
+    """Keep the first launch's candidate-bar work within the caller's reference."""
+    return min(ceiling, startup_bars, max(1, startup_bars * reference_width // width))
 
 
 class ReplayEvidence(deque):
@@ -49,80 +128,17 @@ def is_auto(value):
     return value is None or (isinstance(value, str) and value.strip().lower() == "auto")
 
 
-def _digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
-
-
-@lru_cache(maxsize=1)
-def _implementation_identity():
-    # Include the actual compiled Rust artifact and Python/kernel source contract.
-    import passivbot_rust
-
-    files = [Path(passivbot_rust.__file__)]
-    if files[0].name == "__init__.py":
-        files.extend(sorted(files[0].parent.glob("*.so")))
-        files.extend(sorted(files[0].parent.glob("*.pyd")))
-    files.extend(sorted(Path(__file__).parent.glob("*.py")))
-    digest = hashlib.sha256()
-    for path in files:
-        digest.update(path.name.encode())
-        with path.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-    return digest.hexdigest()
-
-
-def hardware_identity(torch):
-    from optimization.gpu.runtime import gpu_device
-
-    device = gpu_device(torch)
-    identity = dict(
-        device=device,
-        torch=str(torch.__version__),
-        system=platform.platform(),
-        cpu=platform.processor(),
-        cpus=os.cpu_count(),
-        implementation=_implementation_identity(),
-    )
-    if device == "cuda":
-        if getattr(torch.version, "hip", None):
-            raise RuntimeError("GPU auto-tuning requires the supported NVIDIA CUDA backend")
-        import cupy
-
-        props = torch.cuda.get_device_properties(torch.cuda.current_device())
-        identity.update(
-            name=props.name,
-            memory=props.total_memory,
-            processors=props.multi_processor_count,
-            capability=[props.major, props.minor],
-            cuda=torch.version.cuda,
-            cupy=str(cupy.__version__),
-        )
-    else:
-        identity.update(
-            name=torch.backends.mps.get_name(), memory=torch.mps.recommended_max_memory()
-        )
-    return identity
-
-
-def workload_contract(contract):
-    # Candle values and absolute dates do not define an execution shape. Preserve
-    # history length, validity/warmup indices, fixed parameters and feature flags.
-    result = dict(contract)
-    result["hlcvs"] = {k: v for k, v in contract.get("hlcvs", {}).items() if k != "sha256"}
-    result.pop("timestamps", None)
-    result["backtest"] = {
-        k: v
-        for k, v in contract.get("backtest", {}).items()
-        if k not in {"requested_start_timestamp_ms", "first_timestamp_ms"}
-    }
-    if "btc_analysis" in result:
-        result["btc_analysis"] = {k: v for k, v in result["btc_analysis"].items() if k != "sha256"}
-    return result
-
-
 class BatchController:
-    """Bounded hill climbing over completed work, with median smoothing."""
+    """Bounded hill climbing over completed work, with median smoothing.
+
+    An optional ``growth_limit`` callback caps the next doubled trial. It does
+    not replace the physical ceiling or the no-argument ``can_grow`` guard.
+    A long window can finish with fewer sustained, expensive observations;
+    callers that omit it retain the normal sample and duration requirements.
+    Largest-count comparisons require a measured change in dispatch capacity
+    before accepting a new width. Repeatable-width trials require at least two
+    warm observations at their proposed width.
+    """
 
     def __init__(
         self,
@@ -131,46 +147,190 @@ class BatchController:
         *,
         save=lambda *args: None,
         can_grow=lambda: True,
+        growth_limit=None,
         can_trial=lambda: True,
+        allow_partial_batches=False,
+        window_samples=None,
+        min_seconds=None,
+        rate_aggregation="median",
+        long_window_samples=None,
+        long_window_seconds=None,
+        shrink_min_rate_ratio=0.98,
+        growth_min_rate_ratio=1.05,
+        require_repeatable_width=False,
+        probe_inner_growth=False,
     ):
+        window_samples = WINDOW if window_samples is None else window_samples
+        min_seconds = MIN_SECONDS if min_seconds is None else min_seconds
+        if type(window_samples) is not int or window_samples < 1:
+            raise ValueError("batch evidence samples must be a positive integer")
+        if (isinstance(min_seconds, bool) or not isinstance(min_seconds, (int, float))
+                or not math.isfinite(min_seconds) or min_seconds < 0):
+            raise ValueError("batch evidence duration must be finite and non-negative")
+        if not isinstance(rate_aggregation, str) or rate_aggregation not in {"median", "per_count", "largest_count"}:
+            raise ValueError("batch rate aggregation must be median, per_count or largest_count")
+        if require_repeatable_width and rate_aggregation != "per_count":
+            raise ValueError("repeatable batch widths require per-count rate aggregation")
+        for ratio in (shrink_min_rate_ratio, growth_min_rate_ratio):
+            if (isinstance(ratio, bool) or not isinstance(ratio, (int, float))
+                    or not math.isfinite(ratio) or ratio <= 0):
+                raise ValueError("batch acceptance rate ratios must be positive and finite")
+        if growth_limit is not None and not callable(growth_limit):
+            raise TypeError("batch growth limit must be callable")
+        if (long_window_samples is None) != (long_window_seconds is None):
+            raise ValueError("long batch evidence requires both samples and duration")
+        if long_window_samples is not None:
+            if (type(long_window_samples) is not int
+                    or not 1 <= long_window_samples <= window_samples):
+                raise ValueError("long batch evidence samples must fit the evidence window")
+            if (isinstance(long_window_seconds, bool)
+                    or not isinstance(long_window_seconds, (int, float))
+                    or not math.isfinite(long_window_seconds)
+                    or long_window_seconds < min_seconds):
+                raise ValueError("long batch evidence duration must be finite and at least the minimum")
         self.ceiling = max(1, int(ceiling))
         self.width = max(1, min(int(initial), self.ceiling))
         self.save = save
         self.can_grow = can_grow
+        self.growth_limit = growth_limit
         self.can_trial = can_trial
-        self.samples = deque(maxlen=WINDOW)
+        self.allow_partial_batches = allow_partial_batches
+        self.window_samples = window_samples
+        self.min_seconds = min_seconds
+        self.rate_aggregation = rate_aggregation
+        self.require_repeatable_width = require_repeatable_width
+        self.probe_inner_growth = probe_inner_growth
+        self.shrink_min_rate_ratio = float(shrink_min_rate_ratio)
+        self.growth_min_rate_ratio = float(growth_min_rate_ratio)
+        self.long_window_samples = long_window_samples
+        self.long_window_seconds = long_window_seconds
+        self.last_window_rate = None
+        self.last_window_actual_rate = None
+        self.last_comparison_count = None
+        self.last_comparison_samples = None
+        self.last_comparison_frequency = None
+        self.last_comparison_shape_rate = None
+        self.samples = deque(maxlen=window_samples)
+        self._replay_durations = deque(maxlen=window_samples)
+        # Only execution tuning groups actual integer batch sizes. Frequencies
+        # cover the complete window; retained durations stay bounded per count.
+        self._durations_by_count = {}
+        self._count_frequencies = {}
         self.seconds = 0.0
         self.seen = set()
         self.baseline = None
+        self._retry_growth_width = None
+        self._trial_is_growth_retry = False
         self.direction = -1 if self.width == self.ceiling else 1
         self.cooldown = 0
 
-    def observe(self, count, seconds, *, evidence_seconds=None):
+    def _comparison_tokens(self, prefix=""):
+        if self.rate_aggregation != "largest_count" and not self.require_repeatable_width:
+            return []
+        return [
+            f"rate_aggregation={self.rate_aggregation}",
+            f"{prefix}comparison_count={self.last_comparison_count}",
+            f"{prefix}comparison_samples={self.last_comparison_samples}",
+            f"{prefix}comparison_frequency={self.last_comparison_frequency}",
+        ]
+
+    def observe(self, count, seconds, *, evidence_seconds=None, cold=None):
         """Return true when a complete evidence window has been consumed."""
-        # Remainders and cold first use of each allocation shape are not evidence.
-        if count != self.width or not math.isfinite(seconds) or seconds <= 0:
+        # Callers can require full batches. The async service learns actual
+        # dispatch shapes, including warm partial request cohorts.
+        if (not 1 <= count <= self.width
+                or (not self.allow_partial_batches and count != self.width)
+                or not math.isfinite(seconds) or seconds <= 0):
             return
-        if self.width not in self.seen:
-            self.seen.add(self.width)
+        if cold is not None and type(cold) is not bool:
+            raise TypeError("batch compilation evidence must be a boolean or None")
+        new_count = count not in self.seen
+        self.seen.add(count)
+        # Explicit evidence identifies actual compiled feature variants. Legacy
+        # callers without that evidence retain first-use rejection per count.
+        if cold is True or (cold is None and new_count):
             return
         self.samples.append(count / seconds)
+        self._replay_durations.append(seconds)
+        if self.rate_aggregation in {"per_count", "largest_count"}:
+            durations = self._durations_by_count.get(count)
+            if durations is None:
+                durations = self._durations_by_count[count] = deque(maxlen=self.window_samples)
+            durations.append(seconds)
+            self._count_frequencies[count] = self._count_frequencies.get(count, 0) + 1
         self.seconds += seconds if evidence_seconds is None else evidence_seconds
-        if len(self.samples) < WINDOW or self.seconds < MIN_SECONDS:
+        complete = len(self.samples) >= self.window_samples and self.seconds >= self.min_seconds
+        long_complete = (self.long_window_samples is not None
+                         and len(self.samples) >= self.long_window_samples
+                         and self.seconds >= self.long_window_seconds
+                         # A lone scheduling stall cannot make an otherwise
+                         # fast workload consume its smoothing window early.
+                         and statistics.median(self._replay_durations)
+                         >= self.long_window_seconds / self.long_window_samples)
+        if not (complete or long_complete):
             return
-        rate = statistics.median(self.samples)
+        if self.rate_aggregation in {"per_count", "largest_count"}:
+            candidates = sum(count * frequency for count, frequency in self._count_frequencies.items())
+            duration = math.fsum(statistics.median(self._durations_by_count[count]) * frequency
+                                 for count, frequency in self._count_frequencies.items())
+            actual_rate = candidates / duration
+            rate = actual_rate
+            if self.rate_aggregation == "largest_count" or self.require_repeatable_width:
+                # Keep the fullest actual shape visible even when the decision
+                # rate combines the measured counts across the window.
+                count = max(self._durations_by_count)
+                durations = self._durations_by_count[count]
+                self.last_comparison_shape_rate = count / statistics.median(durations)
+                if self.rate_aggregation == "largest_count":
+                    rate = self.last_comparison_shape_rate
+                self.last_comparison_count = count
+                self.last_comparison_samples = len(durations)
+                self.last_comparison_frequency = self._count_frequencies[count]
+        else:
+            rate = actual_rate = statistics.median(self.samples)
+        self.last_window_rate = rate
+        self.last_window_actual_rate = actual_rate
         evidence_seconds = self.seconds
+        count_frequencies = self._count_frequencies
         self.samples.clear()
+        self._replay_durations.clear()
+        self._durations_by_count.clear()
+        self._count_frequencies = {}
         self.seconds = 0.0
         if self.baseline is not None:
             old_width, old_rate = self.baseline
             self.baseline = None
-            # Prefer a smaller allocation on a plateau; larger ones must pay off.
-            accepted = rate >= old_rate * (0.98 if self.width < old_width else 1.05)
+            shrinking = self.width < old_width
+            # Callers may require throughput preservation in both directions;
+            # generic tuning retains its legacy plateau/growth thresholds.
+            ratio = self.shrink_min_rate_ratio if shrinking else self.growth_min_rate_ratio
+            effective = True
+            # Metal's intermediate probe gets one evidence window before
+            # reversing on failure, even if it did not fill its width.
+            final_growth_probe = self.probe_inner_growth and self._trial_is_growth_retry
+            if self.require_repeatable_width:
+                effective = count_frequencies.get(self.width, 0) >= 2
+                if not effective and not shrinking and not final_growth_probe:
+                    # An underfilled trial can identify a feasible intermediate
+                    # probe. Accept it only after it has its own warm window.
+                    self._retry_growth_width = max(
+                        (count for count, frequency in count_frequencies.items()
+                         if old_width < count < self.width and frequency >= 2),
+                        default=None,
+                    )
+            elif self.rate_aggregation == "largest_count":
+                # A narrower trial must actually reach its new cap. A wider
+                # trial must dispatch more rows than the old cap allowed.
+                effective = (self.last_comparison_count == self.width if shrinking
+                             else self.last_comparison_count > old_width)
+            accepted = effective and rate >= old_rate * ratio
             if accepted:
                 log_tokens("GPU auto-tune accepted |", [
                     f"batch={self.width}", f"candidates/s={rate:.3f}",
                     f"previous_candidates/s={old_rate:.3f}",
-                    "reason=smaller_plateau" if self.width < old_width else "reason=throughput_gain",
+                    ("reason=smaller_plateau" if self.width < old_width and ratio < 1.0 else
+                     "reason=throughput_preserved" if rate == old_rate else "reason=throughput_gain"),
+                    *self._comparison_tokens(),
                 ])
                 self.save(self.width, rate, evidence_seconds)
                 self.cooldown = 1
@@ -178,10 +338,16 @@ class BatchController:
                 log_tokens("GPU auto-tune retained |", [
                     f"batch={old_width}", f"trial_batch={self.width}",
                     f"candidates/s={old_rate:.3f}", f"trial_candidates/s={rate:.3f}",
-                    "reason=insufficient_gain",
+                    "reason=insufficient_gain" if effective else "reason=width_effect_unobserved",
+                    *self._comparison_tokens("trial_"),
                 ])
+                midpoint = (old_width + self.width) // 2
+                if (self.probe_inner_growth and not final_growth_probe and effective and midpoint > old_width
+                        and self.last_comparison_count == self.width):
+                    self._retry_growth_width = midpoint
+                elif effective or final_growth_probe:
+                    self.direction *= -1
                 self.width = old_width
-                self.direction *= -1
                 self.cooldown = 3
             return True
         self.save(self.width, rate, evidence_seconds)
@@ -193,386 +359,120 @@ class BatchController:
         trial = (
             min(self.ceiling, self.width * 2) if self.direction > 0 else max(1, self.width // 2)
         )
+        if trial > self.width and self._retry_growth_width is not None:
+            trial = min(trial, self._retry_growth_width)
         if trial == self.width:
             self.direction *= -1
             self.cooldown = 1
             return True
-        if trial > self.width and not self.can_grow():
-            self.cooldown = 1
+        if trial > self.width and self.growth_limit is not None:
+            # A producer may have useful demand between the current width and
+            # its doubled target. Bound that trial without changing the physical
+            # ceiling or requiring a full doubled cohort to become available.
+            growth_limit = self.growth_limit()
+            if type(growth_limit) is not int or growth_limit < 1:
+                raise ValueError("batch growth limit must be a positive integer")
+            trial = max(self.width, min(trial, growth_limit))
+        if self.direction > 0 and (trial == self.width or not self.can_grow()):
+            if not self.allow_partial_batches or self.width == 1:
+                self.cooldown = 1
+                return True
+            # A bounded producer may never queue enough work for growth. Try a
+            # smaller allocation using subsequent real requests instead.
+            trial = max(1, self.width // 2)
+        if ((self.rate_aggregation == "largest_count" or self.require_repeatable_width)
+                and self.last_comparison_count <= trial < self.width):
+            # Wait for a warm batch that the narrower width would split.
+            # Below the ceiling, give returning demand a chance to grow.
+            self.direction = 1 if self.width < self.ceiling else -1
             return True
+        self.direction = -1 if trial < self.width else 1
         self.baseline = (self.width, rate)
+        self._trial_is_growth_retry = trial > self.width and self._retry_growth_width is not None
         self.width = trial
+        self._retry_growth_width = None
         log_tokens("GPU auto-tune trial |", [
             f"batch={trial}", f"previous={self.baseline[0]}",
             f"rolling_candidates/s={rate:.3f}", "reason=throughput_probe",
+            *self._comparison_tokens("baseline_"),
         ])
         return True
 
 
-class CalibrationCache:
-    """Bounded advisory measurements; no market data, configs or search state."""
+class ReplayScratchLimit(MemoryError):
+    """An admitted shape can be narrowed before candidate allocation or replay."""
 
-    def __init__(self, cache_dir=None):
-        self.cache_dir = Path(cache_dir or "caches/gpu_autotune")
-        self.cache_warning = False
-        self.cache_write_disabled = False
-
-    def _warn(self, error):
-        if not self.cache_warning:
-            logging.warning(
-                "GPU auto-tune cache unavailable; continuing with in-memory tuning: %s", error
-            )
-            self.cache_warning = True
-
-    def read(self, key, field, floor, ceiling):
-        try:
-            record = json.loads((self.cache_dir / (key + ".json")).read_text())
-            width = record[field]
-            if (
-                record["version"] != CACHE_VERSION
-                or type(width) is not int
-                or not floor <= width <= ceiling
-                or not math.isfinite(record["candidates_per_second"])
-                or record["candidates_per_second"] <= 0
-            ):
-                raise ValueError("invalid calibration")
-            return width
-        except FileNotFoundError:
-            return None
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            self._warn(error)
-            return None
-
-    def write(self, key, field, width, rate, seconds):
-        if self.cache_write_disabled:
-            return
-        path = self.cache_dir / (key + ".json")
-        temporary = None
-        try:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
-                mode="w", dir=self.cache_dir, suffix=".tmp", delete=False
-            ) as stream:
-                temporary = Path(stream.name)
-                json.dump(
-                    dict(
-                        version=CACHE_VERSION,
-                        **{field: width},
-                        candidates_per_second=rate,
-                        evidence_seconds=seconds,
-                        window=WINDOW,
-                    ),
-                    stream,
-                )
-            os.replace(temporary, path)
-            # Bound the local advisory cache; never touch unrelated files.
-            entries = sorted(
-                self.cache_dir.glob("[0-9a-f]" * 64 + ".json"),
-                key=lambda item: item.stat().st_mtime,
-                reverse=True,
-            )
-            for stale in entries[128:]:
-                stale.unlink(missing_ok=True)
-        except OSError as error:
-            self.cache_write_disabled = True
-            self._warn(error)
-        finally:
-            if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError as error:
-                    self._warn(error)
-
-
-class ProxyBatchTuner(CalibrationCache):
-    """Per-proxy workload classes; cache contains no configs or market data."""
-
-    def __init__(self, proxy, *, mode, hardware, context, cache_dir=None):
-        self.proxy = proxy
-        self.mode = mode
-        self.hardware = hardware
-        self.worker_count = context.get("workers")
-        self.identity = _digest(
-            dict(
-                hardware=hardware,
-                context={k: v for k, v in context.items() if k != "workers"},
-                execution=workload_contract(proxy.checkpoint_contract),
-                overrides=getattr(proxy, "coin_override_contract", {}),
-                metrics=sorted(proxy.needed_metrics),
-            )
+    def __init__(self, attempted, limit, *, device):
+        self.limit = limit
+        super().__init__(
+            f"{device} replay scratch admits {limit} of {attempted} candidates after compilation"
         )
-        super().__init__(cache_dir)
-        self.controllers = OrderedDict()
-        self.allow_trial = lambda: True
-        self.revision = 0
-
-    def set_worker_count(self, workers):
-        if self.worker_count == workers:
-            return
-        self.retire_trials()
-        self.controllers.clear()
-        self.worker_count = workers
-        self.revision += 1
-
-    def _headroom(self):
-        torch = self.proxy._torch
-        if self.hardware["device"] == "cuda":
-            free, total = torch.cuda.mem_get_info()
-            return free >= max(256 * 1024**2, total * 0.2)
-        return torch.mps.driver_allocated_memory() < torch.mps.recommended_max_memory() * 0.7
-
-    def retire_trials(self, *, except_key=None):
-        """Return inactive workload trials to measured widths without caching them."""
-        for key, controller in self.controllers.items():
-            if key == except_key or controller.baseline is None:
-                continue
-            controller.width = controller.baseline[0]
-            controller.baseline = None
-            controller.samples.clear()
-            controller.seconds = 0.0
-            controller.cooldown = max(controller.cooldown, 1)
-            self.revision += 1
-            log_tokens("GPU auto-tune retained |", [
-                f"batch={controller.width}", "reason=workload_phase_end",
-            ])
-
-    def controller(self, ceiling, demand, end_step):
-        ceiling = min(ceiling, demand)
-        key = _digest(
-            [
-                CACHE_VERSION,
-                self.identity,
-                self.worker_count,
-                ceiling,
-                demand,
-                end_step,
-                self.proxy.max_dispatch_candidate_bars,
-            ]
-        )
-        # Trials can span repeated calls of the same class, but a different
-        # demand/history class cannot inherit a gate from an inactive workload.
-        self.retire_trials(except_key=key)
-        if key in self.controllers:
-            self.controllers.move_to_end(key)
-            return self.controllers[key]
-        # Bound the initial allocation. The existing dispatch plan is always the cap.
-        # The work envelope does not bound batch-scaled replay/output buffers.
-        # Retain the established smaller start when device headroom is low.
-        initial = ceiling if self._headroom() else min(128, ceiling)
-        source = "dispatch_plan" if initial == ceiling else "memory_headroom"
-        if self.mode != "refresh":
-            width = self.read(key, "batch_size", 1, ceiling)
-            if width is not None and width <= initial:
-                initial = width
-                source = "cache"
-
-        def save(width, rate, seconds):
-            self.write(key, "batch_size", width, rate, seconds)
-
-        logging.info(
-            "GPU auto-tune starting | batch=%d ceiling=%d source=%s", initial, ceiling, source
-        )
-        controller = BatchController(
-            ceiling,
-            initial,
-            save=save,
-            can_grow=self._headroom,
-            can_trial=lambda: self.allow_trial(),
-        )
-        self.controllers[key] = controller
-        while len(self.controllers) > 8:
-            self.controllers.popitem(last=False)
-        return controller
 
 
-def proxy_batches(proxy, candidates, ceiling, *, end_step=None, clock=time.perf_counter):
-    """Measure through the caller's completed host results, without extra GPU sync.
+class CudaReplayScratchLimit(ReplayScratchLimit):
+    def __init__(self, attempted, limit):
+        super().__init__(attempted, limit, device="CUDA")
 
-    A failed/interrupted yield never produces a sample. Shape changes happen only
-    after the entire previous candidate replay, reductions and host copy finish.
+
+def history_dispatch_ceiling(proxy, ceiling):
+    """Bound replay plus reduction history before claiming an outer request batch."""
+    single = getattr(proxy, "runner", None)
+    fused = getattr(proxy, "fused_runner", None)
+    runners = ([single] if single is not None else [fused] if fused is not None
+               else list(getattr(proxy, "runners", {}).values()))
+    for runner in runners:
+        if getattr(runner, "mps_max_scratch_policy", False):
+            # Metal admits the exact compiled shape against live headroom.
+            # A prior replay's allowance cannot cap a new admission request.
+            continue
+        batch_limit = getattr(runner, "_history_batch_limit", None)
+        if batch_limit is not None:
+            ceiling = min(ceiling, max(1, batch_limit()))
+            continue
+        history_size = getattr(runner, "_history_bytes_per_candidate", None)
+        history_bytes = history_size() if history_size is not None else 0
+        if history_bytes:
+            ceiling = min(ceiling, max(1, runner.hsl_scratch_budget_bytes // history_bytes))
+    return ceiling
+
+
+def cuda_history_budget(runner, free, total, *, owners=1, max_throughput=False):
+    """Bound one new replay owner's histories and shared reduction workspace.
+
+    Immutable market tensors are already resident when free VRAM is sampled.
+    Directional owners share the allowance because both can retain scratch.
     """
-    tuner = getattr(proxy, "batch_tuner", None)
-    controller = (
-        tuner.controller(ceiling, len(candidates), end_step) if tuner and candidates else None
-    )
-    start = 0
-    while start < len(candidates):
-        width = controller.width if controller is not None else ceiling
-        chunk = candidates[start : start + width]
-        started = clock() if controller is not None else 0.0
-        # Keep bounded timing evidence local until the entire replay, host copy,
-        # and metric reductions succeed. Failed/abandoned evaluations cannot tune.
-        samples = ReplayEvidence()
-        token = _REPLAY_SAMPLES.set(samples if controller is not None else None)
-        try:
-            yield start, chunk
-        finally:
-            _REPLAY_SAMPLES.reset(token)
-        if controller is not None:
-            previous = controller.width
-            previous_trial = getattr(controller, "baseline", None) is not None
-            if samples and isinstance(controller, BatchController):
-                # Charge packing, allocations, reductions and host-copy overhead
-                # to each kernel sample so trials optimize end-to-end throughput.
-                overhead = max(1.0, (clock() - started) / samples.kernel_seconds)
-                for count, seconds, evidence_seconds in samples:
-                    # Scratch-limited runners may split one outer batch. Convert
-                    # their per-candidate rate to the outer controller's width.
-                    consumed = controller.observe(
-                        len(chunk), seconds * overhead * len(chunk) / count,
-                        evidence_seconds=evidence_seconds,
-                    )
-                    if consumed:
-                        # At most one decision/cooldown window per successful
-                        # candidate batch. Correlated temporal samples must not
-                        # exhaust the retry cooldown within a single replay.
-                        break
-            else:
-                controller.observe(len(chunk), clock() - started)
-            if (
-                controller.width != previous
-                or previous_trial != (getattr(controller, "baseline", None) is not None)
-            ):
-                tuner.revision = getattr(tuner, "revision", 0) + 1
+    if max_throughput:
+        from optimization.gpu.residency import CudaReplayMemoryPressure, cuda_max_vram_reserve_bytes
 
-        start += len(chunk)
+        reserve = cuda_max_vram_reserve_bytes(total)
+    else:
+        reserve = max(1024**3, int(total * 0.2))
+    minimum = runner._history_batch_bytes(1)
+    if minimum == 0:
+        return runner.hsl_scratch_budget_bytes
+    if max_throughput:
+        allowance = (free - reserve) // owners
+        if minimum > allowance:
+            raise CudaReplayMemoryPressure(
+                "CUDA replay history and workspace exceed available VRAM above the max-mode reserve"
+            )
+        return allowance
+    if minimum > free // owners:
+        raise MemoryError("CUDA replay history and workspace exceed available VRAM")
+    allowance = (free - reserve if free - reserve >= minimum * owners
+                 else int(free * 0.35)) // owners
+    # This is an allowance, not an allocation. Keep room for factual-history
+    # growth within this owner; dispatch demand bounds actual lazy allocation.
+    return max(minimum, allowance)
 
 
-class SingleCoinScratchPolicy:
-    """Keep one completed single-coin replay's scratch resident per suite.
+def proxy_batches(proxy, candidates, ceiling, *, end_step=None, clock=None):
+    """Bound physical replay histories; service scheduling owns adaptive width.
 
-    Extra history capacity comes from current free memory, with room retained
-    for CPU validators and GPU output/workspace allocations. It never changes
-    candles, history capacity, candidate parameters, or the dispatch work cap.
+    Direct replay callers share the same history budget. No hidden tuner,
+    calibration replay, hardware cache or search state lives in this iterator.
     """
-
-    def __init__(self, hardware):
-        self.hardware = hardware
-        self.active = None
-        self.torch = None
-        self.warned = False
-
-    def release(self):
-        if self.active is None:
-            return
-        self.active.release_replay_scratch()
-        self.active = None
-        if self.hardware["device"] == "cuda":
-            self.torch.cuda.empty_cache()
-        else:
-            self.torch.mps.empty_cache()
-
-    def activate(self, proxy):
-        if self.active is proxy.runner:
-            return
-        torch = proxy._torch
-        if self.active is not None:
-            # Host metrics from the previous group are complete before another
-            # proxy can enter this method; no returned GPU views remain live.
-            self.release()
-        self.torch = torch
-        runner = proxy.runner
-        if self.hardware["device"] == "cuda":
-            available = int(torch.cuda.mem_get_info()[0])
-        else:
-            from optimization.gpu.exact_autotune import resource_snapshot, psutil
-
-            device_available = max(
-                0,
-                torch.mps.recommended_max_memory() * 0.7
-                - torch.mps.driver_allocated_memory(),
-            )
-            try:
-                host_available = resource_snapshot()["available"]
-            except (OSError, psutil.Error) as error:
-                if not self.warned:
-                    logging.warning(
-                        "GPU auto-tune host memory hint unavailable: %s", error
-                    )
-                    self.warned = True
-                host_available = runner.hsl_scratch_budget_bytes / 0.35
-            available = min(host_available, device_available)
-        budget = max(
-            runner._hsl_bytes_per_candidate(), min(2 * 1024**3, int(available * 0.35))
-        )
-        # Never shrink an allocation still owned by an active replay.
-        runner.hsl_scratch_budget_bytes = budget
-        ceiling = min(
-            proxy.auto_dispatch_ceiling,
-            max(1, budget // runner._hsl_bytes_per_candidate()),
-        )
-        if ceiling < proxy.auto_dispatch_ceiling:
-            # Stable memory classes keep ordinary RAM noise from resetting
-            # rolling evidence/cache identity on each suite pass.
-            ceiling = 1 << (ceiling.bit_length() - 1)
-        previous_ceiling = getattr(proxy, "dispatch_batch_size", None)
-        proxy.dispatch_batch_size = ceiling
-        tuner = getattr(proxy, "batch_tuner", None)
-        if tuner is not None and previous_ceiling != ceiling:
-            tuner.revision += 1
-        self.active = runner
-        memory_class = (ceiling, budget.bit_length())
-        changed = getattr(proxy, "_scratch_memory_class", None) != memory_class
-        proxy._scratch_memory_class = memory_class
-        (logging.info if changed else logging.debug)(
-            "GPU auto-tune memory | scratch_mib=%d batch_ceiling=%d",
-            budget // 1024**2,
-            proxy.dispatch_batch_size,
-        )
-
-
-def configure_batch_tuning(proxies, config, options):
-    requested = (config.get("optimize", {}).get("gpu") or {}).get("batch_size")
-    if options["tuning_mode"] == "off" or not is_auto(requested):
-        return
-    hardware = hardware_identity(proxies[0]._torch)
-    opt = config.get("optimize", {})
-    backtest = config.get("backtest", {})
-    context = dict(
-        bounds=opt.get("bounds"),
-        workers=options["exact_workers"] or opt.get("n_cpus"),
-        screening=options["screening"],
-        suite=backtest.get("suite_enabled", False),
-        scenarios=backtest.get("scenarios", []),
-    )
-    logging.info(
-        "GPU auto-tune enabled | device=%s name=%s window=%d min_seconds=%.0f mode=%s",
-        hardware["device"],
-        hardware["name"],
-        WINDOW,
-        MIN_SECONDS,
-        options["tuning_mode"],
-    )
-    scratch_proxies = [
-        p
-        for p in proxies
-        if getattr(getattr(p, "runner", None), "hsl_capacity", 0)
-        and hasattr(p.runner, "release_replay_scratch")
-    ]
-    scratch_policy = SingleCoinScratchPolicy(hardware)
-    for proxy in proxies:
-        runner = getattr(proxy, "runner", None)
-        if proxy in scratch_proxies:
-            proxy.auto_dispatch_ceiling = proxy.dispatch_batch_size
-            proxy.scratch_policy = scratch_policy
-        if runner is not None and hasattr(runner, "tuning_chunk_bars"):
-            # Hidden scratch splits otherwise leave long full-history kernels
-            # without temporal evidence. Use the actual allocation ceiling and
-            # gather a bounded window from production replay, including one cold
-            # dispatch and its final remainder. No calibration replay is added.
-            runner.tuning_chunk_bars = (
-                min(32768, max(1, runner.n // (WINDOW + 3)))
-                if runner.n > 65536
-                else None
-            )
-            if runner.hsl_capacity:
-                scratch_limit = (
-                    runner.hsl_scratch_budget_bytes // runner._hsl_bytes_per_candidate()
-                )
-                proxy.dispatch_batch_size = min(
-                    proxy.dispatch_batch_size, max(1, scratch_limit)
-                )
-            runner.interrupt_check = getattr(proxy, "interrupt_check", lambda: None)
-        proxy.batch_tuner = ProxyBatchTuner(
-            proxy, mode=options["tuning_mode"], hardware=hardware, context=context
-        )
+    width = history_dispatch_ceiling(proxy, ceiling)
+    for start in range(0, len(candidates), width):
+        yield start, candidates[start:start + width]

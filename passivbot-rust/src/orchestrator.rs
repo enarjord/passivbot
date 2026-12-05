@@ -22,33 +22,35 @@ pub struct EntryPeekHints {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForagerHysteresisState {
-    pub score_hysteresis_pct: f64,
     pub incumbent_long: HashSet<usize>,
     pub incumbent_short: HashSet<usize>,
 }
 
 mod core {
-    use crate::closes::{calc_wel_auto_reduce_long, calc_wel_auto_reduce_short};
+    use crate::close_risk::{active_gate_cap, close_fill_priority, compare_close_fill_priority, project_close, size_to_loss_budget, CloseProjection};
+    use crate::closes::{
+        calc_close_threshold_fraction, calc_wel_auto_reduce_long, calc_wel_auto_reduce_short,
+    };
     use crate::coin_selection::{
-        forager_scoring_positions, select_forager_candidates_with_diagnostics, ForagerCandidate, ForagerPositionSide,
-        ForagerSelectionConfig, ForagerSelectionError, ForagerSelectionResult,
+        select_eligible_forager_candidates, ForagerCandidate,
+        ForagerPositionSide, ForagerSelectionConfig, ForagerSelectionError, ForagerSelectionResult,
     };
     use crate::constants::{LONG, SHORT};
     use crate::entries::{
-        calc_initial_entry_qty, calc_min_entry_qty, effective_we_excess_allowance_pct,
-        wallet_exposure_limit_with_allowance_from_base,
+        calc_initial_entry_qty, calc_min_entry_qty, effective_we_excess_allowance_fraction,
+        wallet_exposure_limit_ratio_with_allowance_from_base,
     };
     use crate::risk::{
-        calc_twel_enforcer_actions, calc_unstucking_action_with_position_allowances,
-        GateEntriesPosition, TwelEnforcerInputPosition, UnstuckPositionInput,
+        calc_twel_enforcer_actions, unstuck_proposals, GateEntriesPosition, TwelEnforcerInputPosition,
+        UnstuckDiagnostic, UnstuckPositionInput, UnstuckProposal,
     };
     use crate::strategies::{
-        generate_orders as generate_strategy_orders, parse_strategy_params, strategy_ema_spans,
-        strategy_entry_volatility_span_hours, strategy_initial_entry_offset,
-        strategy_initial_qty_pct, strategy_needs_log_range_1h,
+        generate_orders as generate_strategy_orders, parse_strategy_params, strategy_price_ema_spans_minutes,
+        strategy_log_range_ema_span_1h_candles, strategy_initial_entry_offset_fraction,
+        strategy_initial_qty_fraction, strategy_needs_log_range_1h,
         strategy_needs_log_range_1h_for_request, strategy_needs_log_range_1m,
         strategy_needs_log_range_1m_for_request, strategy_needs_trailing_for_request,
-        strategy_offset_volatility_span_minutes, strategy_requires_sequential_entry_staging,
+        strategy_log_range_ema_span_minutes, strategy_requires_sequential_entry_staging,
         EmaGateMode, NextStepHint, PeekBehavior, StrategyKind, StrategyParams, StrategyRequest,
         StrategySide,
     };
@@ -58,15 +60,15 @@ mod core {
         TwelEnforcerPolicy,
     };
     use crate::utils::{
-        calc_new_psize_pprice, calc_order_price_diff_ask, calc_order_price_diff_bid, calc_pnl_long,
-        calc_pnl_short, calc_pside_price_diff_int, calc_wallet_exposure,
-        classify_close_wave_remainder, close_qty_absorbing_proven_remainder, CloseWaveRemainder,
-        qty_to_cost, round_,
-        round_dn, round_up, tolerant_round_dn_preserve_step, tolerant_round_up_preserve_step,
+        calc_ask_order_price_gap_fraction, calc_bid_order_price_gap_fraction, calc_new_psize_pprice,
+        calc_wallet_exposure,
+        classify_close_wave_remainder, close_qty_absorbing_proven_remainder, round_,
+        round_dn, tolerant_round_dn_preserve_step, tolerant_round_up_preserve_step,
+        CloseWaveRemainder,
     };
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
@@ -121,6 +123,8 @@ mod core {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct IdealOrder {
+        #[serde(skip)]
+        passive_only: bool,
         pub symbol_idx: usize,
         pub pside: PositionSide,
         /// Signed: buy qty > 0, sell qty < 0
@@ -168,6 +172,29 @@ mod core {
         },
     }
 
+    /// Outcome of one held position side's ordinary strategy close branch.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum CloseAvailabilityStatus {
+        EvaluatedWithOrders,
+        EvaluatedNone,
+        CloseUnavailable,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct CloseAvailabilityDiagnostic {
+        pub symbol_idx: usize,
+        pub pside: PositionSide,
+        pub status: CloseAvailabilityStatus,
+        /// Trailing extrema were unavailable, so the close branch used the
+        /// passive threshold-only fallback anchored to the authoritative entry price.
+        pub degraded_threshold_only: bool,
+        /// Entry intent was requested but suppressed because the close branch
+        /// is unavailable.
+        pub entries_suppressed: bool,
+    }
+
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct LossGateBlock {
@@ -181,7 +208,31 @@ mod core {
         pub projected_balance_after: f64,
         pub balance_peak: f64,
         pub balance_floor: f64,
-        pub max_realized_loss_pct: f64,
+        pub loss_gate_enabled: bool,
+        pub loss_gate_max_drawdown_fraction: f64,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct CloseAllocationDiagnostic {
+        pub symbol_idx: usize,
+        pub pside: PositionSide,
+        pub order_type: OrderType,
+        pub execution_type: ExecutionType,
+        pub execution_price: f64,
+        pub proposed_qty: f64,
+        pub final_qty: f64,
+        pub price: f64,
+        pub estimated_loss: f64,
+        pub proposed_loss: f64,
+        pub headroom_before: Option<f64>,
+        pub headroom_after: Option<f64>,
+        pub overshoot: f64,
+        pub binding_cap: Option<String>,
+        pub reason: String,
+        pub outcome: String,
+        pub loss_gate_enabled: bool,
+        pub loss_gate_max_drawdown_fraction: Option<f64>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,7 +242,7 @@ mod core {
         pub pside: PositionSide,
         pub balance: f64,
         pub effective_limit: f64,
-        pub entry_initial_qty_pct: f64,
+        pub entry_initial_qty_fraction: f64,
         pub projected_initial_cost: f64,
         pub effective_min_cost: f64,
     }
@@ -204,8 +255,8 @@ mod core {
         pub score: f64,
         pub volume_component: f64,
         pub ema_readiness_component: f64,
-        pub volatility_component: f64,
-        pub unilateralness_component: f64,
+        pub log_range_component: f64,
+        pub rms_directionality_component: f64,
         pub selected: bool,
         pub incumbent: bool,
     }
@@ -221,13 +272,65 @@ mod core {
         pub kept_incumbent: bool,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ForagerRankingFeature {
+        Volume,
+        LogRange,
+        EmaBands,
+        RmsDirectionality,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ForagerExclusionReason {
+        MissingVolume,
+        MissingLogRange,
+        MissingEmaBands,
+        InvalidEmaBands,
+        InvalidEntryOffset,
+        MissingRms,
+        RmsWarmup,
+    }
+
+    impl ForagerExclusionReason {
+        fn feature(self) -> ForagerRankingFeature {
+            match self {
+                Self::MissingVolume => ForagerRankingFeature::Volume,
+                Self::MissingLogRange => ForagerRankingFeature::LogRange,
+                Self::MissingEmaBands | Self::InvalidEmaBands | Self::InvalidEntryOffset => {
+                    ForagerRankingFeature::EmaBands
+                }
+                Self::MissingRms | Self::RmsWarmup => ForagerRankingFeature::RmsDirectionality,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct ForagerExclusionDiagnostic {
+        pub symbol_idx: usize,
+        pub feature: ForagerRankingFeature,
+        pub reason: ForagerExclusionReason,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ForagerRankingDeferralReason {
+        StartupRefreshPending,
+    }
+
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct ForagerSelectionDiagnostic {
         pub pside: PositionSide,
         pub slots_to_fill: usize,
         pub ranking_required: bool,
-        pub score_hysteresis_pct: f64,
+        pub candidate_count: usize,
+        pub eligible_count: usize,
+        pub excluded_candidates: Vec<ForagerExclusionDiagnostic>,
+        pub deferral_reason: Option<ForagerRankingDeferralReason>,
+        pub score_hysteresis_margin: f64,
         pub selected_symbol_indices: Vec<usize>,
         pub incumbent_symbol_indices: Vec<usize>,
         pub top_scores: Vec<ForagerScoredCandidateDiagnostic>,
@@ -261,8 +364,12 @@ mod core {
             symbol_idx: usize,
             details: String,
         },
-        UnilateralnessUnavailable {
+        RmsDirectionalityUnavailable {
             symbol_idx: usize,
+        },
+        ZeroVolatilityDistance {
+            symbol_idx: usize,
+            field: &'static str,
         },
         MissingEma {
             symbol_idx: usize,
@@ -279,11 +386,18 @@ mod core {
         #[serde(default)]
         pub loss_gate_blocks: Vec<LossGateBlock>,
         #[serde(default)]
+        pub close_allocations: Vec<CloseAllocationDiagnostic>,
+        #[serde(default)]
         pub symbol_states: Vec<SymbolStateDiagnostic>,
         #[serde(default)]
         pub min_effective_cost_blocks: Vec<MinEffectiveCostBlock>,
         #[serde(default)]
         pub forager_selections: Vec<ForagerSelectionDiagnostic>,
+        #[serde(default)]
+        pub unstuck: Vec<UnstuckDiagnostic>,
+        /// Live-only per held position side close-branch availability.
+        #[serde(default)]
+        pub close_availability: Vec<CloseAvailabilityDiagnostic>,
     }
 
     #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -322,7 +436,7 @@ mod core {
         pub log_range: EmaBySpan,
         pub volume: EmaBySpan,
         #[serde(default)]
-        pub signed_unilateralness: EmaBySpan,
+        pub signed_rms_directionality: EmaBySpan,
     }
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -335,37 +449,38 @@ mod core {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct OrchestratorGlobal {
-        pub filter_by_min_effective_cost: bool,
+        pub side_activation: crate::types::SideActivation,
+        pub forager_score_hysteresis: crate::types::ForagerScoreHysteresis,
+        pub filter_by_min_effective_cost: crate::types::MinimumCostFilter,
         #[serde(default)]
         pub market_orders_allowed: bool,
-        #[serde(default = "default_market_order_near_touch_threshold")]
-        pub market_order_near_touch_threshold: f64,
+        #[serde(default = "default_market_order_near_touch_fraction")]
+        pub market_order_near_touch_fraction: f64,
         /// Synthetic backtest-only market fill slippage used for projected close PnL.
         /// Live callers intentionally omit this field and use the serde default of 0.0;
         /// live execution uses current bid/ask plus exchange-side market order behavior.
         #[serde(default)]
-        pub market_order_slippage_pct: f64,
+        pub market_order_slippage_fraction: f64,
         #[serde(default)]
         pub panic_close_market: bool,
         #[serde(default)]
         pub auto_unstuck_allowed: Option<bool>,
         /// Legacy/diagnostic only: the unstuck decision derives its allowance
-        /// internally from realized_pnl_cumsum_max/last (risk.rs). These values
+        /// internally from realized_pnl_drawdown. These values
         /// are consumed solely as the fallback for `auto_unstuck_allowed` when
         /// that flag is absent; explicit-flag callers may omit them.
         #[serde(default)]
         pub unstuck_allowance_long: f64,
         #[serde(default)]
         pub unstuck_allowance_short: f64,
-        /// Fraction of peak balance that may be realized as drawdown before lossy closes are blocked.
-        /// <=0 blocks all lossy closes; >=1 disables gating.
-        pub max_realized_loss_pct: f64,
-        /// Net realized pnl cumsum peak from fill history (statelessly reconstructed).
+        pub loss_gate_enabled: bool,
+        #[serde(deserialize_with = "crate::close_risk::required_optional")]
+        pub loss_gate_max_drawdown_fraction: Option<f64>,
+        /// Account-wide realized drawdown shared by the gate and unstuck.
+        pub realized_pnl_drawdown: f64,
+        /// CPU replay models resting limit orders with maker fills.
         #[serde(default)]
-        pub realized_pnl_cumsum_max: f64,
-        /// Net realized pnl cumsum current value from fill history.
-        #[serde(default)]
-        pub realized_pnl_cumsum_last: f64,
+        pub limit_orders_post_only: bool,
         /// If true, output orders are globally sorted by the canonical (live-bot) distance metric.
         /// Backtest does not require this global ordering and may disable it for performance.
         pub sort_global: bool,
@@ -387,13 +502,14 @@ mod core {
         true
     }
 
-    fn default_market_order_near_touch_threshold() -> f64 {
+    fn default_market_order_near_touch_fraction() -> f64 {
         0.001
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct SymbolSideInput {
+        pub minimum_coin_age_days: f64,
         /// `None` means “forager-eligible default”.
         /// `Some(Normal)` means “forced Normal” (always selected).
         pub mode: Option<TradingMode>,
@@ -421,7 +537,7 @@ mod core {
     pub struct NextCandle {
         /// Simulation-only distance beyond the limit required for a fill.
         #[serde(default)]
-        pub limit_order_fill_buffer_pct: f64,
+        pub limit_order_fill_buffer_fraction: f64,
         pub low: f64,
         pub high: f64,
         pub tradable: bool,
@@ -430,7 +546,7 @@ mod core {
     /// Explicit live transport unavailability, scoped to the span and consumer.
     #[derive(Debug, Default, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
-    pub struct UnilateralnessUnavailable {
+    pub struct RmsDirectionalityUnavailable {
         #[serde(default)]
         pub current: Vec<f64>,
         #[serde(default)]
@@ -440,7 +556,13 @@ mod core {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct SymbolInput {
+        /// Authoritative market inception; absent/zero never proves a positive age.
+        #[serde(default)]
+        pub inception_timestamp_ms: Option<u64>,
         pub symbol_idx: usize,
+        /// Canonical market identity for ties that must survive index permutations.
+        #[serde(default)]
+        pub symbol: String,
         pub order_book: OrderBook, // must have bid>0 and ask>0
         pub exchange: ExchangeParams,
         pub tradable: bool,
@@ -453,9 +575,9 @@ mod core {
         /// history. Only missing RMS inputs at these spans may be deferred;
         /// unrelated inputs and non-finite scores remain strict.
         #[serde(default)]
-        pub unilateralness_warmup_spans: Vec<f64>,
+        pub rms_directionality_warmup_spans: Vec<f64>,
         #[serde(default)]
-        pub unilateralness_unavailable: UnilateralnessUnavailable,
+        pub rms_directionality_unavailable: RmsDirectionalityUnavailable,
         /// Backtest-only hint: next candle range for "peek fill" decisions.
         /// `None` => unknown (live mode), default to full-grid expansion.
         pub next_candle: Option<NextCandle>,
@@ -470,6 +592,22 @@ mod core {
         pub short: SymbolSideInput,
     }
 
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct ForagerRankingReadiness {
+        pub long: bool,
+        pub short: bool,
+    }
+
+    impl Default for ForagerRankingReadiness {
+        fn default() -> Self {
+            Self {
+                long: true,
+                short: true,
+            }
+        }
+    }
+
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct OrchestratorInput {
@@ -477,8 +615,8 @@ mod core {
         pub timestamp_ms: u64,
         /// Hysteresis-snapped balance used for sizing/order-shaping logic.
         pub balance: f64,
-        /// True/raw balance used for risk/accounting gates.
-        #[serde(default = "default_balance_raw")]
+        /// True/raw balance used for risk/accounting gates. This required
+        /// account fact cannot be replaced by the snapped sizing balance.
         pub balance_raw: f64,
         pub global: OrchestratorGlobal,
         pub symbols: Vec<SymbolInput>,
@@ -488,21 +626,33 @@ mod core {
         /// Optional forager hysteresis input reconstructed from current open entry orders.
         #[serde(default)]
         pub forager_hysteresis: Option<super::ForagerHysteresisState>,
-    }
-
-    fn default_balance_raw() -> f64 {
-        f64::NAN
+        /// Live startup defers ranking while the first candidate sweep is incomplete.
+        #[serde(default)]
+        pub forager_ranking_ready: ForagerRankingReadiness,
     }
 
     fn input_balance_raw(input: &OrchestratorInput) -> f64 {
-        if input.balance_raw.is_finite() {
-            input.balance_raw
-        } else {
-            input.balance
-        }
+        input.balance_raw
     }
 
     fn validate_account_risk_inputs(input: &OrchestratorInput) -> Result<(), OrchestratorError> {
+        for (margin, field) in [
+            (
+                input.global.forager_score_hysteresis.long,
+                "global.forager_score_hysteresis.long",
+            ),
+            (
+                input.global.forager_score_hysteresis.short,
+                "global.forager_score_hysteresis.short",
+            ),
+        ] {
+            if !margin.is_finite() || margin < 0.0 {
+                return Err(OrchestratorError::NonFiniteInput {
+                    field,
+                    symbol_idx: None,
+                });
+            }
+        }
         if !(input.balance.is_finite() && input.balance > 0.0) {
             return Err(OrchestratorError::NonFiniteInput {
                 field: "balance",
@@ -516,29 +666,18 @@ mod core {
                 symbol_idx: None,
             });
         }
-        if !(input.global.max_realized_loss_pct.is_finite()
-            && input.global.max_realized_loss_pct >= 0.0)
+        if active_gate_cap(input.global.loss_gate_enabled, input.global.loss_gate_max_drawdown_fraction)
+            .is_err()
         {
             return Err(OrchestratorError::NonFiniteInput {
-                field: "global.max_realized_loss_pct",
+                field: "global.loss_gate_max_drawdown_fraction",
                 symbol_idx: None,
             });
         }
-        if !input.global.realized_pnl_cumsum_max.is_finite() {
+        let drawdown = input.global.realized_pnl_drawdown;
+        if !drawdown.is_finite() || drawdown < 0.0 || !(drawdown as f32).is_finite() {
             return Err(OrchestratorError::NonFiniteInput {
-                field: "global.realized_pnl_cumsum_max",
-                symbol_idx: None,
-            });
-        }
-        if !input.global.realized_pnl_cumsum_last.is_finite() {
-            return Err(OrchestratorError::NonFiniteInput {
-                field: "global.realized_pnl_cumsum_last",
-                symbol_idx: None,
-            });
-        }
-        if input.global.realized_pnl_cumsum_max < input.global.realized_pnl_cumsum_last {
-            return Err(OrchestratorError::NonFiniteInput {
-                field: "global.realized_pnl_cumsum_max_lt_last",
+                field: "global.realized_pnl_drawdown",
                 symbol_idx: None,
             });
         }
@@ -712,26 +851,10 @@ mod core {
 
     #[derive(Clone, Copy)]
     struct RealizedLossGateState {
-        pct: f64,
+        max_drawdown_fraction: f64,
         balance_peak: f64,
         balance_floor: f64,
-        simulated_balance: f64,
-    }
-
-    #[derive(Clone)]
-    struct FinalizedReducerCandidate {
-        reducer: IdealOrder,
-        closes: Vec<IdealOrder>,
-    }
-
-    struct ReducerPositionCandidates {
-        pside: PositionSide,
-        slot_idx: usize,
-        position: Position,
-        candidates: Vec<FinalizedReducerCandidate>,
-        next_candidate_idx: usize,
-        selected_closes: Option<Vec<IdealOrder>>,
-        closes_without_reducer: Vec<IdealOrder>,
+        remaining: f64,
     }
 
     fn current_market_price(order_book: &OrderBook) -> f64 {
@@ -760,7 +883,7 @@ mod core {
             let pside_market = params.hsl_enabled && params.hsl_panic_close_order_type == "market";
             return pside_market || global.panic_close_market;
         }
-        if !global.market_orders_allowed {
+        if order.passive_only || !global.market_orders_allowed {
             return false;
         }
         let market_price = current_market_price(order_book);
@@ -774,11 +897,11 @@ mod core {
             return true;
         }
         let diff = if order.qty > 0.0 {
-            calc_order_price_diff_bid(order.price, market_price).abs()
+            calc_bid_order_price_gap_fraction(order.price, market_price).abs()
         } else {
-            calc_order_price_diff_ask(order.price, market_price).abs()
+            calc_ask_order_price_gap_fraction(order.price, market_price).abs()
         };
-        diff <= global.market_order_near_touch_threshold.max(0.0)
+        diff <= global.market_order_near_touch_fraction.max(0.0)
     }
 
     fn size_market_close_at_executable_touch(
@@ -905,7 +1028,7 @@ mod core {
             PositionSide::Long => &global.long,
             PositionSide::Short => &global.short,
         };
-        bp.total_wallet_exposure_limit > 0.0 && bp.n_positions > 0
+        bp.total_wallet_exposure_limit_ratio > 0.0 && bp.n_positions > 0
     }
 
     fn symbol_side_input(s: &SymbolInput, pside: PositionSide) -> &SymbolSideInput {
@@ -915,15 +1038,30 @@ mod core {
         }
     }
 
-    fn symbol_side_eligible(s: &SymbolInput, pside: PositionSide) -> bool {
-        s.tradable && symbol_side_input(s, pside).bot_params.wallet_exposure_limit != 0.0
+    fn symbol_side_eligible(s: &SymbolInput, pside: PositionSide, now_ms: u64) -> bool {
+        let side = symbol_side_input(s, pside);
+        s.tradable
+            && side.bot_params.wallet_exposure_limit_ratio != 0.0
+            && (side.position.size != 0.0
+                || crate::age_admission::eligible(
+                    now_ms,
+                    s.inception_timestamp_ms,
+                    side.minimum_coin_age_days,
+                ))
     }
 
     fn ema_lookup(map: &EmaBySpan, span: f64) -> Option<f64> {
+        ema_lookup_iter(map.iter(), span)
+    }
+
+    fn ema_lookup_iter<'a>(
+        samples: impl Iterator<Item = &'a (f64, f64)>,
+        span: f64,
+    ) -> Option<f64> {
         if !span.is_finite() {
             return None;
         }
-        for (k, v) in map.iter().copied() {
+        for &(k, v) in samples {
             let diff = (k - span).abs();
             let allowed = 1e-9_f64.max(span.abs() * 1e-12);
             if diff <= allowed {
@@ -938,31 +1076,31 @@ mod core {
         emas: &EmaBundle,
         strategy_params: &crate::strategies::StrategyParams,
     ) -> Result<EMABands, OrchestratorError> {
-        let (ema_span_0, ema_span_1) = strategy_ema_spans(strategy_params);
-        derive_ema_bands_for_spans(symbol_idx, emas, ema_span_0, ema_span_1)
+        let (ema_span_0_minutes, ema_span_1_minutes) = strategy_price_ema_spans_minutes(strategy_params);
+        derive_ema_bands_for_spans(symbol_idx, emas, ema_span_0_minutes, ema_span_1_minutes)
     }
 
     fn derive_ema_bands_for_spans(
         symbol_idx: usize,
         emas: &EmaBundle,
-        ema_span_0: f64,
-        ema_span_1: f64,
+        ema_span_0_minutes: f64,
+        ema_span_1_minutes: f64,
     ) -> Result<EMABands, OrchestratorError> {
-        if !ema_span_0.is_finite()
-            || ema_span_0 <= 0.0
-            || !ema_span_1.is_finite()
-            || ema_span_1 <= 0.0
+        if !ema_span_0_minutes.is_finite()
+            || ema_span_0_minutes <= 0.0
+            || !ema_span_1_minutes.is_finite()
+            || ema_span_1_minutes <= 0.0
         {
             return Err(OrchestratorError::NonFiniteInput {
                 field: "ema_spans",
                 symbol_idx: Some(symbol_idx),
             });
         }
-        let ema0 = ema_lookup(&emas.m1.close, ema_span_0)
+        let ema0 = ema_lookup(&emas.m1.close, ema_span_0_minutes)
             .ok_or(OrchestratorError::MissingEma { symbol_idx })?;
-        let ema1 = ema_lookup(&emas.m1.close, ema_span_1)
+        let ema1 = ema_lookup(&emas.m1.close, ema_span_1_minutes)
             .ok_or(OrchestratorError::MissingEma { symbol_idx })?;
-        let ema2_span = (ema_span_0 * ema_span_1).sqrt();
+        let ema2_span = (ema_span_0_minutes * ema_span_1_minutes).sqrt();
         let ema2 = ema_lookup(&emas.m1.close, ema2_span)
             .ok_or(OrchestratorError::MissingEma { symbol_idx })?;
         let lower = ema0.min(ema1).min(ema2);
@@ -976,7 +1114,7 @@ mod core {
         Ok(EMABands { upper, lower })
     }
 
-    fn derive_volatility_ema_1h(
+    fn derive_log_range_ema_1h(
         symbol_idx: usize,
         emas: &EmaBundle,
         strategy_params: &crate::strategies::StrategyParams,
@@ -984,7 +1122,7 @@ mod core {
         if !strategy_needs_log_range_1h(strategy_params) {
             return Ok(0.0);
         }
-        let Some(span) = strategy_entry_volatility_span_hours(strategy_params) else {
+        let Some(span) = strategy_log_range_ema_span_1h_candles(strategy_params) else {
             return Ok(0.0);
         };
         if span <= 0.0 {
@@ -994,14 +1132,14 @@ mod core {
             .ok_or(OrchestratorError::MissingEma { symbol_idx })?;
         if !(v.is_finite() && v >= 0.0) {
             return Err(OrchestratorError::NonFiniteInput {
-                field: "volatility_ema_1h",
+                field: "log_range_ema_1h",
                 symbol_idx: Some(symbol_idx),
             });
         }
         Ok(v)
     }
 
-    fn derive_volatility_ema_1m(
+    fn derive_log_range_ema_1m(
         symbol_idx: usize,
         emas: &EmaBundle,
         strategy_params: &crate::strategies::StrategyParams,
@@ -1009,17 +1147,18 @@ mod core {
         if !strategy_needs_log_range_1m(strategy_params) {
             return Ok(0.0);
         }
-        let Some(span) = strategy_offset_volatility_span_minutes(strategy_params) else {
+        let Some(span) = strategy_log_range_ema_span_minutes(strategy_params) else {
             return Ok(0.0);
         };
         if span <= 0.0 {
             return Ok(0.0);
         }
-        let v = ema_lookup(&emas.m1.log_range, span)
+        // Backtests append strategy ranges after forager ranges, which have different seed state.
+        let v = ema_lookup_iter(emas.m1.log_range.iter().rev(), span)
             .ok_or(OrchestratorError::MissingEma { symbol_idx })?;
         if !(v.is_finite() && v >= 0.0) {
             return Err(OrchestratorError::NonFiniteInput {
-                field: "volatility_ema_1m",
+                field: "log_range_ema_1m",
                 symbol_idx: Some(symbol_idx),
             });
         }
@@ -1052,6 +1191,10 @@ mod core {
         pside: PositionSide,
         cfg: &ForagerSelectionConfig,
         result: &ForagerSelectionResult,
+        candidate_count: usize,
+        eligible_count: usize,
+        excluded_candidates: Vec<ForagerExclusionDiagnostic>,
+        deferral_reason: Option<ForagerRankingDeferralReason>,
     ) {
         const TOP_SCORE_LIMIT: usize = 12;
         let mut incumbent_symbol_indices: Vec<usize> =
@@ -1063,7 +1206,11 @@ mod core {
                 pside,
                 slots_to_fill: cfg.slots_to_fill,
                 ranking_required: cfg.require_forager,
-                score_hysteresis_pct: cfg.score_hysteresis_pct,
+                candidate_count,
+                eligible_count,
+                excluded_candidates,
+                deferral_reason,
+                score_hysteresis_margin: cfg.score_hysteresis_margin,
                 selected_symbol_indices: result.selected_indices.clone(),
                 incumbent_symbol_indices,
                 top_scores: result
@@ -1076,8 +1223,8 @@ mod core {
                         score: item.score,
                         volume_component: item.volume_component,
                         ema_readiness_component: item.ema_readiness_component,
-                        volatility_component: item.volatility_component,
-                        unilateralness_component: item.unilateralness_component,
+                        log_range_component: item.log_range_component,
+                        rms_directionality_component: item.rms_directionality_component,
                         selected: item.selected,
                         incumbent: item.incumbent,
                     })
@@ -1111,11 +1258,11 @@ mod core {
         Ok(value)
     }
 
-    fn fallback_configured_wallet_exposure_limit(bot: &BotParams) -> f64 {
-        if bot.wallet_exposure_limit > 0.0 {
-            bot.wallet_exposure_limit
+    fn fallback_configured_wallet_exposure_limit_ratio(bot: &BotParams) -> f64 {
+        if bot.wallet_exposure_limit_ratio > 0.0 {
+            bot.wallet_exposure_limit_ratio
         } else if bot.n_positions > 0 {
-            bot.total_wallet_exposure_limit / bot.n_positions as f64
+            bot.total_wallet_exposure_limit_ratio / bot.n_positions as f64
         } else {
             0.0
         }
@@ -1128,11 +1275,11 @@ mod core {
         if let Some(runtime_budget) = side.runtime_budget {
             return runtime_budget;
         }
-        let configured_wallet_exposure_limit =
-            fallback_configured_wallet_exposure_limit(&side.bot_params);
+        let configured_wallet_exposure_limit_ratio =
+            fallback_configured_wallet_exposure_limit_ratio(&side.bot_params);
         RuntimeBudgetState {
-            configured_wallet_exposure_limit,
-            effective_wallet_exposure_limit: configured_wallet_exposure_limit,
+            configured_wallet_exposure_limit_ratio,
+            effective_wallet_exposure_limit_ratio: configured_wallet_exposure_limit_ratio,
             configured_n_positions: side.bot_params.n_positions,
             effective_n_positions,
         }
@@ -1197,31 +1344,57 @@ mod core {
         Ok(ema_bands)
     }
 
-    fn cached_volatility_ema_1h(
+    fn cached_initial_entry_basis(
+        cache: &mut [CachedSideDerived],
+        symbol_idx: usize,
+        emas: &EmaBundle,
+        params: &StrategyParams,
+    ) -> Result<(EMABands, f64), OrchestratorError> {
+        let bands = cached_ema_bands(cache, symbol_idx, emas, params)?;
+        let (hour, minute) = if matches!(params, StrategyParams::EmaAnchor(_)) {
+            (
+                cached_log_range_ema_1h(cache, symbol_idx, emas, params)?,
+                cached_log_range_ema_1m(cache, symbol_idx, emas, params)?,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let offset = strategy_initial_entry_offset_fraction(params, hour, minute);
+        if matches!(params, StrategyParams::EmaAnchor(ea) if ea.offset_deferred(offset, hour, minute))
+        {
+            return Err(OrchestratorError::ZeroVolatilityDistance {
+                symbol_idx,
+                field: "offset",
+            });
+        }
+        Ok((bands, offset))
+    }
+
+    fn cached_log_range_ema_1h(
         cache: &mut [CachedSideDerived],
         symbol_idx: usize,
         emas: &EmaBundle,
         strategy_params: &crate::strategies::StrategyParams,
     ) -> Result<f64, OrchestratorError> {
-        if let Some(v) = cache[symbol_idx].volatility_ema_1h {
+        if let Some(v) = cache[symbol_idx].log_range_ema_1h {
             return Ok(v);
         }
-        let v = derive_volatility_ema_1h(symbol_idx, emas, strategy_params)?;
-        cache[symbol_idx].volatility_ema_1h = Some(v);
+        let v = derive_log_range_ema_1h(symbol_idx, emas, strategy_params)?;
+        cache[symbol_idx].log_range_ema_1h = Some(v);
         Ok(v)
     }
 
-    fn cached_volatility_ema_1m(
+    fn cached_log_range_ema_1m(
         cache: &mut [CachedSideDerived],
         symbol_idx: usize,
         emas: &EmaBundle,
         strategy_params: &crate::strategies::StrategyParams,
     ) -> Result<f64, OrchestratorError> {
-        if let Some(v) = cache[symbol_idx].volatility_ema_1m {
+        if let Some(v) = cache[symbol_idx].log_range_ema_1m {
             return Ok(v);
         }
-        let v = derive_volatility_ema_1m(symbol_idx, emas, strategy_params)?;
-        cache[symbol_idx].volatility_ema_1m = Some(v);
+        let v = derive_log_range_ema_1m(symbol_idx, emas, strategy_params)?;
+        cache[symbol_idx].log_range_ema_1m = Some(v);
         Ok(v)
     }
 
@@ -1231,7 +1404,7 @@ mod core {
         effective_min_cost: f64,
         bot: &BotParams,
         runtime_budget: &RuntimeBudgetState,
-        entry_initial_qty_pct: f64,
+        entry_initial_qty_fraction: f64,
     ) -> bool {
         if !filter_enabled {
             return true;
@@ -1242,7 +1415,7 @@ mod core {
             effective_min_cost,
             bot,
             runtime_budget,
-            entry_initial_qty_pct,
+            entry_initial_qty_fraction,
         ) {
             req >= effective_min_cost
         } else {
@@ -1256,7 +1429,7 @@ mod core {
         effective_min_cost: f64,
         bot: &BotParams,
         runtime_budget: &RuntimeBudgetState,
-        entry_initial_qty_pct: f64,
+        entry_initial_qty_fraction: f64,
     ) -> Option<(f64, f64)> {
         if !filter_enabled {
             return None;
@@ -1268,12 +1441,12 @@ mod core {
         {
             return None;
         }
-        let base_limit = runtime_budget.effective_wallet_exposure_limit;
-        let effective_limit = wallet_exposure_limit_with_allowance_from_base(bot, base_limit);
+        let base_limit = runtime_budget.effective_wallet_exposure_limit_ratio;
+        let effective_limit = wallet_exposure_limit_ratio_with_allowance_from_base(bot, base_limit);
         if !(effective_limit.is_finite() && effective_limit > 0.0) {
             return None;
         }
-        let req = balance * effective_limit * entry_initial_qty_pct;
+        let req = balance * effective_limit * entry_initial_qty_fraction;
         if !(req.is_finite() && req > 0.0) {
             return None;
         }
@@ -1289,7 +1462,7 @@ mod core {
         filter_enabled: bool,
         bot: &BotParams,
         runtime_budget: &RuntimeBudgetState,
-        entry_initial_qty_pct: f64,
+        entry_initial_qty_fraction: f64,
     ) {
         if let Some((effective_limit, projected_initial_cost)) = min_effective_cost_projection(
             balance,
@@ -1297,7 +1470,7 @@ mod core {
             effective_min_cost,
             bot,
             runtime_budget,
-            entry_initial_qty_pct,
+            entry_initial_qty_fraction,
         ) {
             if projected_initial_cost + 1e-12 < effective_min_cost {
                 diagnostics
@@ -1307,7 +1480,7 @@ mod core {
                         pside,
                         balance,
                         effective_limit,
-                        entry_initial_qty_pct,
+                        entry_initial_qty_fraction,
                         projected_initial_cost,
                         effective_min_cost,
                     });
@@ -1334,9 +1507,9 @@ mod core {
     fn order_price_diff_strict(order: &IdealOrder, ob: &OrderBook) -> f64 {
         let market_price = market_price_for_order_side(ob, order.qty);
         if order.qty >= 0.0 {
-            calc_order_price_diff_bid(order.price, market_price)
+            calc_bid_order_price_gap_fraction(order.price, market_price)
         } else {
-            calc_order_price_diff_ask(order.price, market_price)
+            calc_ask_order_price_gap_fraction(order.price, market_price)
         }
     }
 
@@ -1365,6 +1538,7 @@ mod core {
         )
     }
 
+    #[cfg(test)]
     fn trim_closes_to_position(
         pside: PositionSide,
         closes: &mut Vec<IdealOrder>,
@@ -1373,6 +1547,19 @@ mod core {
         exchange: &ExchangeParams,
         global: Option<&OrchestratorGlobal>,
         bot_params: Option<&BotParams>,
+    ) {
+        trim_closes_to_position_reserving(pside, closes, pos_size, ob, exchange, global, bot_params, false);
+    }
+
+    fn trim_closes_to_position_reserving(
+        pside: PositionSide,
+        closes: &mut Vec<IdealOrder>,
+        pos_size: f64,
+        ob: &OrderBook,
+        exchange: &ExchangeParams,
+        global: Option<&OrchestratorGlobal>,
+        bot_params: Option<&BotParams>,
+        preserve_reducer_qty: bool,
     ) {
         const EPS: f64 = 1e-12;
         if closes.is_empty() {
@@ -1404,7 +1591,7 @@ mod core {
 
         // If the position itself is below effective min qty, collapse to a single close which
         // closes the entire position.
-        if allow_below_min {
+        if allow_below_min && !preserve_reducer_qty {
             // Preserve a protective reducer when one is present. Otherwise pick the
             // closest-to-fill ordinary close.
             closes.sort_by(|a, b| {
@@ -1427,13 +1614,17 @@ mod core {
         closes.retain(|order| {
             let minimum_qty = calc_min_entry_qty(minimum_price(order), exchange);
             order.qty.abs() + EPS >= minimum_qty
+                || (preserve_reducer_qty && allow_below_min
+                    && is_protective_close_reducer(order.order_type, pside)
+                    && order.qty.abs() == pos_abs)
         });
         if closes.is_empty() {
             return;
         }
 
         let enforce_no_dust_remainder = |closes: &mut Vec<IdealOrder>| {
-            if closes.is_empty() {
+            if closes.is_empty() || (preserve_reducer_qty && closes.len() == 1
+                && is_protective_close_reducer(closes[0].order_type, pside)) {
                 return;
             }
             // Compute remainder after all closes; if remainder is non-zero but smaller than the
@@ -1493,7 +1684,9 @@ mod core {
             let needed_q = proven_remaining_steps
                 .and_then(|steps| {
                     close_qty_absorbing_proven_remainder(
-                        closes[i].qty.abs(), steps, exchange.qty_step,
+                        closes[i].qty.abs(),
+                        steps,
+                        exchange.qty_step,
                     )
                 })
                 .unwrap_or_else(|| {
@@ -1603,180 +1796,59 @@ mod core {
         enforce_no_dust_remainder(closes);
     }
 
-    fn projected_close_pnl(
+    fn close_projection(
         order: &IdealOrder,
         pos: &Position,
-        exchange: &ExchangeParams,
-        global: &OrchestratorGlobal,
-        order_book: &OrderBook,
-        bot_params: &BotParams,
-    ) -> Option<f64> {
-        const EPS: f64 = 1e-12;
-        let market_execution =
-            should_use_market_execution(order, global, order_book, Some(bot_params));
-        let execution_price = if market_execution {
-            projected_market_fill_price(order, global, order_book, exchange)?
-        } else {
-            order.price
-        };
-        if !execution_price.is_finite() || execution_price <= 0.0 {
-            return None;
-        }
-        if !pos.price.is_finite() || pos.price <= 0.0 {
-            return None;
-        }
-        if !exchange.c_mult.is_finite() || exchange.c_mult <= 0.0 {
-            return None;
-        }
-        let (gross_pnl, close_qty) = match order.pside {
-            PositionSide::Long => {
-                let size_abs = pos.size.max(0.0);
-                if size_abs <= EPS || order.qty >= 0.0 {
-                    return None;
-                }
-                let close_qty = order.qty.abs().min(size_abs);
-                if close_qty <= EPS {
-                    return None;
-                }
-                (
-                    calc_pnl_long(pos.price, execution_price, close_qty, exchange.c_mult),
-                    close_qty,
-                )
-            }
-            PositionSide::Short => {
-                let size_abs = pos.size.abs();
-                if size_abs <= EPS || order.qty <= 0.0 {
-                    return None;
-                }
-                let close_qty = order.qty.min(size_abs);
-                if close_qty <= EPS {
-                    return None;
-                }
-                (
-                    calc_pnl_short(pos.price, execution_price, close_qty, exchange.c_mult),
-                    close_qty,
-                )
-            }
-        };
-        let fee_rate = if market_execution {
-            exchange.taker_fee
-        } else {
-            exchange.maker_fee
-        };
-        if !fee_rate.is_finite() {
-            return None;
-        }
-        let fee_abs = qty_to_cost(close_qty, execution_price, exchange.c_mult) * fee_rate.abs();
-        let fee_paid = if fee_rate < 0.0 { fee_abs } else { -fee_abs };
-        Some(gross_pnl + fee_paid)
-    }
-
-    fn projected_market_fill_price(
-        order: &IdealOrder,
-        global: &OrchestratorGlobal,
-        order_book: &OrderBook,
-        exchange: &ExchangeParams,
-    ) -> Option<f64> {
-        let touch_price = if order.qty > 0.0 {
-            if order_book.ask.is_finite() && order_book.ask > 0.0 {
-                order_book.ask
-            } else {
-                current_market_price(order_book)
-            }
-        } else if order.qty < 0.0 {
-            if order_book.bid.is_finite() && order_book.bid > 0.0 {
-                order_book.bid
-            } else {
-                current_market_price(order_book)
-            }
-        } else {
-            return None;
-        };
-        if !touch_price.is_finite() || touch_price <= 0.0 {
-            return None;
-        }
-        let slippage_pct = global.market_order_slippage_pct.max(0.0);
-        let price_step = exchange.price_step.max(f64::EPSILON);
-        if order.qty > 0.0 {
-            let slipped = touch_price * (1.0 + slippage_pct);
-            Some(round_up(slipped, price_step).max(price_step))
-        } else {
-            let slipped = touch_price * (1.0 - slippage_pct);
-            Some(round_dn(slipped, price_step).max(price_step))
-        }
-    }
-
-    fn realized_loss_gate_state(input: &OrchestratorInput) -> Option<RealizedLossGateState> {
-        let max_loss_pct = input.global.max_realized_loss_pct;
-        if !max_loss_pct.is_finite() || max_loss_pct >= 1.0 {
-            return None;
-        }
-        let pct = max_loss_pct.max(0.0);
-        let balance_raw = input_balance_raw(input);
-        if !balance_raw.is_finite() || balance_raw <= 0.0 {
-            return None;
-        }
-        let pnl_max = input.global.realized_pnl_cumsum_max;
-        let pnl_last = input.global.realized_pnl_cumsum_last;
-        if !pnl_max.is_finite() || !pnl_last.is_finite() {
-            return None;
-        }
-        let balance_peak = balance_raw + (pnl_max - pnl_last);
-        if !balance_peak.is_finite() || balance_peak <= 0.0 {
-            return None;
-        }
-        let balance_floor = balance_peak * (1.0 - pct);
-        if !balance_floor.is_finite() {
-            return None;
-        }
-        Some(RealizedLossGateState {
-            pct,
-            balance_peak,
-            balance_floor,
-            simulated_balance: balance_raw,
-        })
-    }
-
-    fn close_passes_realized_loss_gate(
-        input: &OrchestratorInput,
-        order: &IdealOrder,
-        position: &Position,
         symbol: &SymbolInput,
-        state: &mut RealizedLossGateState,
-        diagnostics: &mut OrchestratorDiagnostics,
-    ) -> bool {
-        let Some(projected_pnl) = projected_close_pnl(
-            order,
-            position,
-            &symbol.exchange,
-            &input.global,
-            &symbol.order_book,
-            &symbol_side_input(symbol, order.pside).bot_params,
-        ) else {
-            return true;
+        global: &OrchestratorGlobal,
+    ) -> Result<(ExecutionType, CloseProjection), OrchestratorError> {
+        let bot = &symbol_side_input(symbol, order.pside).bot_params;
+        let execution_type = if should_use_market_execution(order, global, &symbol.order_book, Some(bot)) {
+            ExecutionType::Market
+        } else {
+            ExecutionType::Limit
         };
-        let balance_before = state.simulated_balance;
-        let projected_balance_after = balance_before + projected_pnl;
-        if projected_pnl < 0.0 && projected_balance_after < state.balance_floor - 1e-12 {
-            diagnostics.loss_gate_blocks.push(LossGateBlock {
-                symbol_idx: order.symbol_idx,
-                pside: order.pside,
-                order_type: order.order_type,
-                qty: order.qty,
-                price: order.price,
-                projected_pnl,
-                balance_before,
-                projected_balance_after,
-                balance_peak: state.balance_peak,
-                balance_floor: state.balance_floor,
-                max_realized_loss_pct: state.pct,
-            });
-            return false;
-        }
-        if projected_pnl < 0.0 {
-            state.simulated_balance = projected_balance_after;
-        }
-        true
+        let projection = project_close(
+            order.pside,
+            order.qty,
+            order.price,
+            execution_type,
+            global.limit_orders_post_only,
+            pos,
+            &symbol.order_book,
+            &symbol.exchange,
+            global.market_order_slippage_fraction,
+        )
+        .ok_or(OrchestratorError::NonFiniteInput {
+            field: "close_loss_projection",
+            symbol_idx: Some(order.symbol_idx),
+        })?;
+        Ok((execution_type, projection))
+    }
+
+    fn realized_loss_gate_state(
+        input: &OrchestratorInput,
+    ) -> Result<Option<RealizedLossGateState>, OrchestratorError> {
+        let field = |field| OrchestratorError::NonFiniteInput { field, symbol_idx: None };
+        let active_cap = active_gate_cap(
+            input.global.loss_gate_enabled,
+            input.global.loss_gate_max_drawdown_fraction,
+        )
+        .map_err(|_| field("global.loss_gate_max_drawdown_fraction"))?;
+        let Some(max_drawdown_fraction) = active_cap else {
+            return Ok(None);
+        };
+        let balance_raw = input_balance_raw(input);
+        let drawdown = input.global.realized_pnl_drawdown;
+        let allowance = crate::hsl_decay::allowance(balance_raw, max_drawdown_fraction, drawdown)
+            .map_err(|_| field("global.realized_loss_allowance"))?;
+        let balance_peak = ((balance_raw as f32) + (drawdown as f32)) as f64;
+        Ok(Some(RealizedLossGateState {
+            max_drawdown_fraction,
+            balance_peak,
+            balance_floor: balance_raw - allowance,
+            remaining: allowance,
+        }))
     }
 
     fn finalized_closes_with_reducer(
@@ -1786,8 +1858,9 @@ mod core {
         position: &Position,
         symbol: &SymbolInput,
         global: &OrchestratorGlobal,
+        preserve_reducer_qty: bool,
     ) -> Vec<IdealOrder> {
-        let mut finalized = if reducer
+        let mut finalized: Vec<_> = if reducer
             .as_ref()
             .is_some_and(|order| is_panic_close_order_type(order.order_type))
         {
@@ -1802,7 +1875,7 @@ mod core {
         if let Some(order) = reducer {
             finalized.push(order);
         }
-        trim_closes_to_position(
+        trim_closes_to_position_reserving(
             pside,
             &mut finalized,
             position.size,
@@ -1810,258 +1883,374 @@ mod core {
             &symbol.exchange,
             Some(global),
             Some(&symbol_side_input(symbol, pside).bot_params),
+            preserve_reducer_qty,
         );
         finalized
     }
 
-    fn finalized_reducer_candidates(
-        closes: &[IdealOrder],
-        pside: PositionSide,
-        position: &Position,
-        symbol: &SymbolInput,
-        global: &OrchestratorGlobal,
-    ) -> Vec<FinalizedReducerCandidate> {
-        let mut candidates: Vec<FinalizedReducerCandidate> = closes
-            .iter()
-            .filter(|order| is_protective_close_reducer(order.order_type, pside))
-            .cloned()
-            .filter_map(|requested| {
-                let closes = finalized_closes_with_reducer(
-                    closes,
-                    Some(requested),
-                    pside,
-                    position,
-                    symbol,
-                    global,
-                );
-                let reducer = closes
-                    .iter()
-                    .find(|order| is_protective_close_reducer(order.order_type, pside))
-                    .cloned()?;
-                Some(FinalizedReducerCandidate { reducer, closes })
-            })
-            .collect();
-        candidates.sort_by(|a, b| {
-            close_reducer_preference_cmp(&a.reducer, &b.reducer, &symbol.order_book)
-        });
-        candidates
+    struct CloseCandidate {
+        order: IdealOrder,
+        execution_type: ExecutionType,
+        projection: CloseProjection,
+        unstuck: Option<UnstuckProposal>,
     }
 
-    fn select_finalized_reducers_without_loss_gate(
-        input: &OrchestratorInput,
-        per_side: &mut [Option<PerSymbolOrders>],
-        pside: PositionSide,
-    ) {
-        for s in per_side.iter_mut().filter_map(|value| value.as_mut()) {
-            let Some(symbol) = input.symbols.get(s.symbol_idx) else {
-                continue;
-            };
-            let closes_without_reducer = finalized_closes_with_reducer(
-                &s.closes,
-                None,
-                pside,
-                &s.pos,
-                symbol,
-                &input.global,
-            );
-            s.closes =
-                finalized_reducer_candidates(&s.closes, pside, &s.pos, symbol, &input.global)
-                    .into_iter()
-                    .next()
-                    .map(|candidate| candidate.closes)
-                    .unwrap_or(closes_without_reducer);
+    impl CloseCandidate {
+        fn new(
+            order: IdealOrder,
+            position: &Position,
+            input: &OrchestratorInput,
+            unstuck: Option<UnstuckProposal>,
+        ) -> Result<Self, OrchestratorError> {
+            let symbol = &input.symbols[order.symbol_idx];
+            let (execution_type, projection) = close_projection(&order, position, symbol, &input.global)?;
+            Ok(Self { order, execution_type, projection, unstuck })
         }
-    }
 
-    fn collect_reducer_candidates_for_side(
-        input: &OrchestratorInput,
-        per_side: &mut [Option<PerSymbolOrders>],
-        pside: PositionSide,
-        positions: &mut Vec<ReducerPositionCandidates>,
-    ) {
-        for (slot_idx, s) in per_side
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(idx, value)| value.as_mut().map(|orders| (idx, orders)))
-        {
-            let Some(symbol) = input.symbols.get(s.symbol_idx) else {
-                continue;
+        fn cmp_priority(&self, other: &Self, input: &OrchestratorInput) -> std::cmp::Ordering {
+            let key = |candidate: &Self| {
+                let order = &candidate.order;
+                let symbol = &input.symbols[order.symbol_idx];
+                close_fill_priority(
+                    order.pside, order.price, symbol_side_input(symbol, order.pside).position.price,
+                    &symbol.order_book, candidate.projection.immediately_executable,
+                )
             };
-            let closes_without_reducer = finalized_closes_with_reducer(
-                &s.closes,
-                None,
-                pside,
-                &s.pos,
-                symbol,
-                &input.global,
-            );
-            let candidates =
-                finalized_reducer_candidates(&s.closes, pside, &s.pos, symbol, &input.global);
-            s.closes = closes_without_reducer.clone();
-            if !candidates.is_empty() {
-                positions.push(ReducerPositionCandidates {
-                    pside,
-                    slot_idx,
-                    position: s.pos,
-                    candidates,
-                    next_candidate_idx: 0,
-                    selected_closes: None,
-                    closes_without_reducer,
+            let a = &self.order;
+            let b = &other.order;
+            compare_close_fill_priority(key(self), key(other))
+                .then_with(|| input.symbols[a.symbol_idx].symbol.cmp(&input.symbols[b.symbol_idx].symbol))
+                .then_with(|| a.pside.to_pside_int().cmp(&b.pside.to_pside_int()))
+                .then_with(|| a.order_type.id().cmp(&b.order_type.id()))
+                .then_with(|| a.price.total_cmp(&b.price))
+                .then_with(|| a.qty.total_cmp(&b.qty))
+                .then_with(|| a.symbol_idx.cmp(&b.symbol_idx))
+        }
+
+        fn size(&self, input: &OrchestratorInput, gate: Option<&RealizedLossGateState>) -> Option<f64> {
+            let symbol = &input.symbols[self.order.symbol_idx];
+            let step = symbol.exchange.qty_step;
+            let qty = self.order.qty.abs();
+            let headroom = gate.map(|state| state.remaining);
+            if let Some(unstuck) = self.unstuck {
+                unstuck.size(qty, step, self.projection, headroom)
+            } else {
+                size_to_loss_budget(
+                    qty, symbol_side_input(symbol, self.order.pside).position.size.abs(),
+                    step, self.projection, headroom, true,
+                )
+            }
+        }
+
+        fn commit(
+            &self,
+            input: &OrchestratorInput,
+            gate: &mut Option<RealizedLossGateState>,
+            qty: f64,
+            diagnostics: &mut OrchestratorDiagnostics,
+        ) -> IdealOrder {
+            let mut order = self.order.clone();
+            order.qty = qty.copysign(order.qty);
+            let loss = self.projection.loss(qty);
+            let reason = if qty < self.order.qty.abs() { "sized_to_allowance" } else { "within_bounds" };
+            self.observe(input, gate.as_ref(), qty, reason, true, diagnostics);
+            if let Some(state) = gate {
+                state.remaining = (state.remaining - loss).max(0.0);
+            }
+            order
+        }
+
+        fn observe(
+            &self,
+            input: &OrchestratorInput,
+            gate: Option<&RealizedLossGateState>,
+            qty: f64,
+            reason: &'static str,
+            selected: bool,
+            diagnostics: &mut OrchestratorDiagnostics,
+        ) {
+            let order = &self.order;
+            let binding = match (gate, self.unstuck) {
+                (Some(state), Some(unstuck)) if unstuck.allowance < state.remaining =>
+                    Some(("unstuck", unstuck.allowance)),
+                (Some(state), _) => Some(("loss_gate", state.remaining)),
+                (None, Some(unstuck)) => Some(("unstuck", unstuck.allowance)),
+                _ => None,
+            };
+            let before = binding.map(|(_, remaining)| remaining);
+            let loss = if selected { self.projection.loss(qty) } else { 0.0 };
+            let outcome = if !selected { "blocked" } else if qty < order.qty.abs() { "trimmed" } else { "admitted" };
+            let projected_pnl = self.projection.pnl(order.qty);
+            if let Some(state) = gate.filter(|_| reason == "loss_gate_exhausted") {
+                let balance_before = state.balance_floor + state.remaining;
+                diagnostics.loss_gate_blocks.push(LossGateBlock {
+                    symbol_idx: order.symbol_idx,
+                    pside: order.pside,
+                    order_type: order.order_type,
+                    qty: order.qty,
+                    price: order.price,
+                    projected_pnl,
+                    balance_before,
+                    projected_balance_after: balance_before + projected_pnl,
+                    balance_peak: state.balance_peak,
+                    balance_floor: state.balance_floor,
+                    loss_gate_enabled: true,
+                    loss_gate_max_drawdown_fraction: state.max_drawdown_fraction,
+                });
+            }
+            if let Some(row) = self.unstuck.and_then(|_| diagnostics.unstuck.iter_mut().find(|row| {
+                row.symbol_idx == order.symbol_idx && row.pside == match order.pside {
+                    PositionSide::Long => "long", PositionSide::Short => "short",
+                }
+            })) {
+                row.reason = if selected { "selected" } else if reason == "loss_gate_exhausted" {
+                    "loss_gate_blocked"
+                } else { reason }.to_string();
+                row.proposed = true;
+                row.selected = selected;
+                row.qty = Some(qty.copysign(order.qty));
+                row.price = Some(order.price);
+                row.estimated_pnl = Some(if selected { self.projection.pnl(qty) } else { projected_pnl });
+                row.projected_exposure_ratio = self.unstuck.and_then(|unstuck| {
+                    selected.then(|| unstuck.exposure.ratio(qty, self.projection.pnl(qty))).flatten()
+                });
+            }
+            if input.global.sort_global || !diagnostics.unstuck.is_empty()
+                || (is_twel_close_order_type(order.order_type, order.pside)
+                    && gate.is_some() && outcome == "trimmed")
+            {
+                diagnostics.close_allocations.push(CloseAllocationDiagnostic {
+                    symbol_idx: order.symbol_idx,
+                    pside: order.pside,
+                    order_type: order.order_type,
+                    execution_type: self.execution_type,
+                    execution_price: self.projection.execution_price,
+                    proposed_qty: order.qty,
+                    final_qty: qty.copysign(order.qty),
+                    price: order.price,
+                    estimated_loss: loss,
+                    proposed_loss: (-projected_pnl).max(0.0),
+                    headroom_before: before,
+                    headroom_after: before.map(|remaining| (remaining - loss).max(0.0)),
+                    overshoot: before.map_or(0.0, |remaining| (loss - remaining).max(0.0)),
+                    binding_cap: binding.map(|(bind, _)| bind.to_string()),
+                    reason: reason.to_string(),
+                    outcome: outcome.to_string(),
+                    loss_gate_enabled: input.global.loss_gate_enabled,
+                    loss_gate_max_drawdown_fraction: input.global.loss_gate_max_drawdown_fraction,
                 });
             }
         }
-    }
 
-    fn batch_reducer_preference_cmp(
-        a: &ReducerPositionCandidates,
-        b: &ReducerPositionCandidates,
-    ) -> std::cmp::Ordering {
-        let a_order = &a.candidates[a.next_candidate_idx].reducer;
-        let b_order = &b.candidates[b.next_candidate_idx].reducer;
-        let a_pside_rank = match a.pside {
-            PositionSide::Long => 0u8,
-            PositionSide::Short => 1u8,
-        };
-        let b_pside_rank = match b.pside {
-            PositionSide::Long => 0u8,
-            PositionSide::Short => 1u8,
-        };
-        b_order
-            .qty
-            .abs()
-            .total_cmp(&a_order.qty.abs())
-            .then_with(|| {
-                is_panic_close_order_type(b_order.order_type)
-                    .cmp(&is_panic_close_order_type(a_order.order_type))
-            })
-            .then_with(|| a_order.symbol_idx.cmp(&b_order.symbol_idx))
-            .then_with(|| a_pside_rank.cmp(&b_pside_rank))
-            .then_with(|| a_order.order_type.id().cmp(&b_order.order_type.id()))
-            .then_with(|| a_order.price.total_cmp(&b_order.price))
-            .then_with(|| a_order.qty.total_cmp(&b_order.qty))
-    }
-
-    fn apply_selected_reducers_for_side(
-        per_side: &mut [Option<PerSymbolOrders>],
-        pside: PositionSide,
-        positions: Vec<ReducerPositionCandidates>,
-    ) {
-        for position in positions
-            .into_iter()
-            .filter(|position| position.pside == pside)
-        {
-            if let Some(s) = per_side
-                .get_mut(position.slot_idx)
-                .and_then(|value| value.as_mut())
+        fn blocked_reason(
+            &self,
+            input: &OrchestratorInput,
+            gate: Option<&RealizedLossGateState>,
+        ) -> &'static str {
+            // A gate block describes a close that would be executable without
+            // the portfolio gate, including venue minimums and the unstuck floor.
+            if gate.is_some_and(|state| state.remaining <= 0.0)
+                && self.size(input, None).is_some()
             {
-                s.closes = position
-                    .selected_closes
-                    .unwrap_or(position.closes_without_reducer);
+                "loss_gate_exhausted"
+            } else {
+                "no_valid_lot"
             }
         }
     }
 
-    fn gate_ordinary_closes_for_side(
+    struct ClosePosition {
+        pside: PositionSide,
+        slot: usize,
+        reducers: Vec<CloseCandidate>,
+    }
+
+    fn collect_close_positions(
         input: &OrchestratorInput,
         per_side: &mut [Option<PerSymbolOrders>],
         pside: PositionSide,
-        state: &mut RealizedLossGateState,
+        unstuck: &HashMap<(usize, PositionSide), UnstuckProposal>,
+        positions: &mut Vec<ClosePosition>,
         diagnostics: &mut OrchestratorDiagnostics,
-    ) {
-        for s in per_side.iter_mut().filter_map(|v| v.as_mut()) {
-            let Some(symbol) = input.symbols.get(s.symbol_idx) else {
+    ) -> Result<(), OrchestratorError> {
+        for (slot, s) in per_side.iter_mut().enumerate().filter_map(|(idx, value)| value.as_mut().map(|s| (idx, s))) {
+            let symbol = &input.symbols[s.symbol_idx];
+            let finalize = |candidate, preserve| finalized_closes_with_reducer(
+                &s.closes, candidate, pside, &s.pos, symbol, &input.global, preserve,
+            );
+            let mut candidates = s.closes.iter().filter(|order| {
+                is_protective_close_reducer(order.order_type, pside)
+            });
+            if let Some(panic) = candidates.clone().filter(|order| is_panic_close_order_type(order.order_type))
+                .min_by(|a, b| close_reducer_preference_cmp(a, b, &symbol.order_book))
+            {
+                s.closes = finalize(Some(panic.clone()), false);
                 continue;
-            };
-            let mut kept = Vec::with_capacity(s.closes.len());
-            for order in s.closes.drain(..) {
-                let gateable = is_close_order_type(order.order_type)
-                    && !is_panic_close_order_type(order.order_type)
-                    && !is_protective_close_reducer(order.order_type, pside);
-                if !gateable
-                    || close_passes_realized_loss_gate(
-                        input,
-                        &order,
-                        &s.pos,
-                        symbol,
-                        state,
-                        diagnostics,
-                    )
+            }
+
+            let mut reducers = Vec::new();
+            for proposal in candidates.by_ref() {
+                if let Some(order) = finalize(Some(proposal.clone()), false)
+                    .into_iter()
+                    .find(|order| is_protective_close_reducer(order.order_type, pside))
                 {
-                    kept.push(order);
+                    reducers.push(CloseCandidate::new(order, &s.pos, input, None)?);
                 }
             }
-            s.closes = kept;
+            if let Some(unstuck) = unstuck.get(&(s.symbol_idx, pside)).copied() {
+                let order = IdealOrder {
+                    passive_only: false,
+                    symbol_idx: s.symbol_idx, pside, qty: unstuck.order.qty,
+                    price: unstuck.order.price, order_type: unstuck.order.order_type,
+                };
+                let mut candidate = CloseCandidate::new(order, &s.pos, input, Some(unstuck))?;
+                let step = symbol.exchange.qty_step;
+                if let Some(cap) = unstuck.exposure.upper_qty(step, candidate.projection) {
+                    candidate.order.qty = cap.copysign(candidate.order.qty);
+                    reducers.push(candidate);
+                } else {
+                    candidate.observe(input, None, 0.0, "no_valid_lot", false, diagnostics);
+                }
+            }
+            if reducers.is_empty() {
+                s.closes = finalize(None, false);
+            } else {
+                positions.push(ClosePosition { pside, slot, reducers });
+            }
         }
+        Ok(())
     }
 
+    #[cfg(test)]
     fn gate_lossy_closes_by_peak_balance(
         input: &OrchestratorInput,
         per_long: &mut [Option<PerSymbolOrders>],
         per_short: &mut [Option<PerSymbolOrders>],
         diagnostics: &mut OrchestratorDiagnostics,
-    ) {
-        let mut loss_gate = realized_loss_gate_state(input);
+    ) -> Result<(), OrchestratorError> {
+        allocate_close_budget(input, per_long, per_short, &HashMap::new(), diagnostics)
+    }
 
-        let Some(state) = loss_gate.as_mut() else {
-            select_finalized_reducers_without_loss_gate(input, per_long, PositionSide::Long);
-            select_finalized_reducers_without_loss_gate(input, per_short, PositionSide::Short);
-            return;
-        };
-
-        // Finalize each candidate's executable close sizing before evaluating its loss. The
-        // simulated balance is shared by the whole batch, so consider each position's current
-        // largest candidate globally rather than spending the allowance in symbol iteration order.
+    fn allocate_close_budget(
+        input: &OrchestratorInput,
+        per_long: &mut [Option<PerSymbolOrders>],
+        per_short: &mut [Option<PerSymbolOrders>],
+        unstuck: &HashMap<(usize, PositionSide), UnstuckProposal>,
+        diagnostics: &mut OrchestratorDiagnostics,
+    ) -> Result<(), OrchestratorError> {
+        let mut gate = realized_loss_gate_state(input)?;
         let mut positions = Vec::new();
-        collect_reducer_candidates_for_side(input, per_long, PositionSide::Long, &mut positions);
-        collect_reducer_candidates_for_side(input, per_short, PositionSide::Short, &mut positions);
+        collect_close_positions(input, per_long, PositionSide::Long, unstuck, &mut positions, diagnostics)?;
+        collect_close_positions(input, per_short, PositionSide::Short, unstuck, &mut positions, diagnostics)?;
+        let mut picked_unstuck = false;
+        while !positions.is_empty() {
+            // Preview each position's admissible alternatives against the same
+            // remaining headroom. Only the global winner commits a reservation.
+            let mut nominees = Vec::with_capacity(positions.len());
+            for (i, position) in positions.iter_mut().enumerate() {
+                position.reducers.retain(|candidate| {
+                    let reason = if picked_unstuck && candidate.unstuck.is_some() {
+                        "unstuck_already_selected"
+                    } else if candidate.size(input, gate.as_ref()).is_none() {
+                        candidate.blocked_reason(input, gate.as_ref())
+                    } else {
+                        return true;
+                    };
+                    candidate.observe(input, gate.as_ref(), 0.0, reason, false, diagnostics);
+                    false
+                });
+                let selected = position.reducers.iter().enumerate().filter_map(|(j, candidate)| {
+                    candidate.size(input, gate.as_ref()).map(|qty| (j, qty))
+                }).min_by(|&(a, a_qty), &(b, b_qty)| {
+                    b_qty.total_cmp(&a_qty)
+                        .then_with(|| position.reducers[a].cmp_priority(&position.reducers[b], input))
+                });
+                if let Some((j, qty)) = selected {
+                    position.reducers.swap(0, j);
+                    nominees.push((i, 0, qty));
+                }
+            }
+            let best = nominees.into_iter().min_by(|&(i, j, _), &(k, l, _)| {
+                positions[i].reducers[j].cmp_priority(&positions[k].reducers[l], input)
+            });
 
-        while let Some(position_idx) = positions
-            .iter()
-            .enumerate()
-            .filter(|(_, position)| {
-                position.selected_closes.is_none()
-                    && position.next_candidate_idx < position.candidates.len()
-            })
-            .min_by(|(_, a), (_, b)| batch_reducer_preference_cmp(a, b))
-            .map(|(idx, _)| idx)
-        {
-            let candidate_idx = positions[position_idx].next_candidate_idx;
-            let candidate = positions[position_idx].candidates[candidate_idx].clone();
-            let symbol = &input.symbols[candidate.reducer.symbol_idx];
-            let allowed = is_panic_close_order_type(candidate.reducer.order_type)
-                || close_passes_realized_loss_gate(
-                    input,
-                    &candidate.reducer,
-                    &positions[position_idx].position,
-                    symbol,
-                    state,
-                    diagnostics,
-                );
-            if allowed {
-                positions[position_idx].selected_closes = Some(candidate.closes);
+            let (idx, selected) = match best {
+                Some((idx, j, qty)) => (idx, Some((j, qty))),
+                None => (positions.len() - 1, None),
+            };
+            let position = positions.swap_remove(idx);
+            let per_side = if position.pside == PositionSide::Long { &mut *per_long } else { &mut *per_short };
+            let s = per_side[position.slot].as_mut().expect("close position remains allocated");
+            let symbol = &input.symbols[s.symbol_idx];
+            let selected_order = selected.map(|(j, qty)| {
+                let mut order = position.reducers[j].order.clone();
+                order.qty = qty.copysign(order.qty);
+                order
+            });
+            let finalized = finalized_closes_with_reducer(
+                &s.closes, selected_order.clone(), position.pside, &s.pos, symbol,
+                &input.global, selected.is_some(),
+            );
+            if let (Some((j, qty)), Some(selected_order)) = (selected, selected_order) {
+                // Dust and aggregate capacity may reshape ordinary closes. A
+                // resized reducer is only valid if normalization preserved its
+                // exact reservation quantity and execution route.
+                if !finalized.iter().any(|order| {
+                    order.order_type == selected_order.order_type
+                        && order.price == selected_order.price
+                        && order.qty == selected_order.qty
+                }) {
+                    return Err(OrchestratorError::NonFiniteInput {
+                        field: "finalized_reducer_quantity",
+                        symbol_idx: Some(s.symbol_idx),
+                    });
+                }
+                let candidate = &position.reducers[j];
+                for other in position.reducers.iter().skip(1) {
+                    other.observe(input, gate.as_ref(), 0.0, "superseded", false, diagnostics);
+                }
+                picked_unstuck |= candidate.unstuck.is_some();
+                candidate.commit(input, &mut gate, qty, diagnostics);
+            }
+            s.closes = finalized;
+        }
+
+        if gate.is_none() {
+            return Ok(());
+        }
+        let mut ordinary = Vec::new();
+        for (pside, per_side) in [(PositionSide::Long, &mut *per_long), (PositionSide::Short, &mut *per_short)] {
+            for (slot, s) in per_side.iter_mut().enumerate().filter_map(|(slot, state)| {
+                state.as_mut().map(|state| (slot, state))
+            }) {
+                let mut reducers = Vec::new();
+                for order in s.closes.drain(..) {
+                    if is_protective_close_reducer(order.order_type, pside) {
+                        reducers.push(order);
+                    } else {
+                        ordinary.push((slot, CloseCandidate::new(order, &s.pos, input, None)?));
+                    }
+                }
+                s.closes = reducers;
+            }
+        }
+        ordinary.sort_by(|(_, a), (_, b)| a.cmp_priority(b, input));
+        for (slot, candidate) in ordinary {
+            if let Some(qty) = candidate.size(input, gate.as_ref()) {
+                let order = candidate.commit(input, &mut gate, qty, diagnostics);
+                let per_side = if order.pside == PositionSide::Long { &mut *per_long } else { &mut *per_short };
+                per_side[slot].as_mut().expect("close position remains allocated").closes.push(order);
             } else {
-                positions[position_idx].next_candidate_idx += 1;
+                let reason = candidate.blocked_reason(input, gate.as_ref());
+                candidate.observe(input, gate.as_ref(), 0.0, reason, false, diagnostics);
             }
         }
-
-        let mut short_positions = Vec::new();
-        let mut long_positions = Vec::new();
-        for position in positions {
-            match position.pside {
-                PositionSide::Long => long_positions.push(position),
-                PositionSide::Short => short_positions.push(position),
-            }
-        }
-        apply_selected_reducers_for_side(per_long, PositionSide::Long, long_positions);
-        apply_selected_reducers_for_side(per_short, PositionSide::Short, short_positions);
-
-        gate_ordinary_closes_for_side(input, per_long, PositionSide::Long, state, diagnostics);
-        gate_ordinary_closes_for_side(input, per_short, PositionSide::Short, state, diagnostics);
+        Ok(())
     }
 
     fn twel_repair_target(bot: &BotParams) -> Option<f64> {
-        let raw_twel = bot.total_wallet_exposure_limit;
-        let threshold = bot.risk_twel_enforcer_threshold;
+        let raw_twel = bot.total_wallet_exposure_limit_ratio;
+        let threshold = bot.risk_twel_enforcer_threshold_ratio;
         let target = raw_twel * threshold;
         if raw_twel > 0.0 && threshold > 0.0 && target.is_finite() {
             Some(target)
@@ -2117,11 +2306,14 @@ mod core {
         if candidate_count == 0 {
             return;
         }
-        let blocked_order_count = diagnostics
-            .loss_gate_blocks
-            .iter()
+        let blocked_order_count = diagnostics.loss_gate_blocks.iter()
             .filter(|b| is_twel_close_order_type(b.order_type, pside))
-            .count();
+            .count()
+            + diagnostics.close_allocations.iter()
+                .filter(|row| row.outcome == "trimmed"
+                    && row.binding_cap.as_deref() == Some("loss_gate")
+                    && is_twel_close_order_type(row.order_type, pside))
+                .count();
         if blocked_order_count == 0 {
             return;
         }
@@ -2210,11 +2402,12 @@ mod core {
     fn fill_forced_normal_indices(
         symbols: &[SymbolInput],
         pside: PositionSide,
+        now_ms: u64,
         out: &mut Vec<usize>,
     ) {
         out.clear();
         for s in symbols {
-            if symbol_side_eligible(s, pside)
+            if symbol_side_eligible(s, pside, now_ms)
                 && symbol_side_input(s, pside).mode == Some(TradingMode::Normal)
             {
                 out.push(s.symbol_idx);
@@ -2238,24 +2431,36 @@ mod core {
         }
     }
 
-    fn unavailable_forager_candidate(index: usize) -> ForagerCandidate {
+    fn unavailable_forager_candidate(
+        index: usize,
+        reason: ForagerExclusionReason,
+        exclusions: &mut Option<&mut Vec<ForagerExclusionDiagnostic>>,
+    ) -> ForagerCandidate {
+        if let Some(exclusions) = exclusions {
+            exclusions.push(ForagerExclusionDiagnostic {
+                symbol_idx: index,
+                feature: reason.feature(),
+                reason,
+            });
+        }
         ForagerCandidate {
             index,
             enabled: false,
-            volume_score: 0.0,
-            volatility_score: 0.0,
-            unilateralness_score: 0.0,
+            volume_ema: 0.0,
+            log_range_ema: 0.0,
+            rms_directionality_score: 0.0,
             bid: 0.0,
             ask: 0.0,
             ema_lower: 0.0,
             ema_upper: 0.0,
-            entry_initial_ema_dist: 0.0,
+            entry_initial_ema_distance_fraction: 0.0,
         }
     }
 
     fn collect_enabled_forager_candidate_indices_into(
         symbols: &[SymbolInput],
         pside: PositionSide,
+        now_ms: u64,
         strategy_kind: StrategyKind,
         hedge_mode: bool,
         filter_enabled: bool,
@@ -2295,9 +2500,9 @@ mod core {
                 s.effective_min_cost,
                 &side.bot_params,
                 &runtime_budgets[s.symbol_idx],
-                strategy_initial_qty_pct(&strategy_params),
+                strategy_initial_qty_fraction(&strategy_params),
             );
-            let eligible_without_min_cost = symbol_side_eligible(s, pside)
+            let eligible_without_min_cost = symbol_side_eligible(s, pside, now_ms)
                 && !already_active
                 && one_way_allows_initial_slot(symbols, s.symbol_idx, pside, hedge_mode)
                 && can_open_initial;
@@ -2313,7 +2518,7 @@ mod core {
                     filter_enabled,
                     &side.bot_params,
                     &runtime_budgets[s.symbol_idx],
-                    strategy_initial_qty_pct(&strategy_params),
+                    strategy_initial_qty_fraction(&strategy_params),
                 );
             }
         }
@@ -2329,6 +2534,7 @@ mod core {
         derived_cache: &mut [CachedSideDerived],
         out: &mut Vec<ForagerCandidate>,
         diagnostics: &mut OrchestratorDiagnostics,
+        mut exclusions: Option<&mut Vec<ForagerExclusionDiagnostic>>,
     ) -> Result<(), OrchestratorError> {
         let normalized_weights =
             cfg.weights
@@ -2337,9 +2543,8 @@ mod core {
                     field: "forager_score_weights",
                     symbol_idx: None,
                 })?;
-        let volume_required =
-            cfg.require_forager && (cfg.volume_drop_pct > 0.0 || normalized_weights.volume != 0.0);
-        let volatility_required = cfg.require_forager && normalized_weights.volatility != 0.0;
+        let volume_required = cfg.require_forager && normalized_weights.volume != 0.0;
+        let log_range_required = cfg.require_forager && normalized_weights.log_range != 0.0;
         let ema_readiness_required = cfg.require_forager && normalized_weights.ema_readiness != 0.0;
         out.clear();
         out.reserve(candidate_indices.len());
@@ -2360,10 +2565,10 @@ mod core {
                 },
                 side,
             )?;
-            let volume_score = if volume_required {
+            let volume_ema = if volume_required {
                 let value = match ema_lookup(
                     &forager_m1.volume,
-                    side.bot_params.filter_volume_ema_span_1m,
+                    side.bot_params.forager_volume_ema_span_minutes,
                 ) {
                     Some(value) => value,
                     None => {
@@ -2376,18 +2581,22 @@ mod core {
                             StrategyInputScope::ForagerSelection,
                             diagnostics,
                         )?;
-                        out.push(unavailable_forager_candidate(s.symbol_idx));
+                        out.push(unavailable_forager_candidate(
+                            s.symbol_idx,
+                            ForagerExclusionReason::MissingVolume,
+                            &mut exclusions,
+                        ));
                         continue;
                     }
                 };
-                require_forager_input(s.symbol_idx, "forager_volume_score", value)?
+                require_forager_input(s.symbol_idx, "forager_volume_ema", value)?
             } else {
                 0.0
             };
-            let volatility_score = if volatility_required {
+            let log_range_ema = if log_range_required {
                 let value = match ema_lookup(
                     &forager_m1.log_range,
-                    side.bot_params.filter_volatility_ema_span_1m,
+                    side.bot_params.forager_log_range_ema_span_minutes,
                 ) {
                     Some(value) => value,
                     None => {
@@ -2400,92 +2609,219 @@ mod core {
                             StrategyInputScope::ForagerSelection,
                             diagnostics,
                         )?;
-                        out.push(unavailable_forager_candidate(s.symbol_idx));
+                        out.push(unavailable_forager_candidate(
+                            s.symbol_idx,
+                            ForagerExclusionReason::MissingLogRange,
+                            &mut exclusions,
+                        ));
                         continue;
                     }
                 };
-                require_forager_input(s.symbol_idx, "forager_volatility_score", value)?
+                require_forager_input(s.symbol_idx, "forager_log_range_ema", value)?
             } else {
                 0.0
             };
-            let (bid, ask, ema_lower, ema_upper, entry_initial_ema_dist) = if ema_readiness_required
-            {
-                let ema_bands = match cached_ema_bands(
-                    derived_cache,
-                    s.symbol_idx,
-                    &s.emas,
-                    &strategy_params,
-                ) {
-                    Ok(v) => v,
-                    Err(OrchestratorError::MissingEma { .. })
-                    | Err(OrchestratorError::NonFiniteInput {
-                        field: "ema_bands", ..
-                    }) => {
-                        out.push(unavailable_forager_candidate(s.symbol_idx));
-                        continue;
-                    }
-                    Err(err) => return Err(err),
+            let (bid, ask, ema_lower, ema_upper, entry_initial_ema_distance_fraction) =
+                if ema_readiness_required {
+                    let (ema_bands, entry_initial_ema_distance_fraction) =
+                        match cached_initial_entry_basis(
+                            derived_cache,
+                            s.symbol_idx,
+                            &s.emas,
+                            &strategy_params,
+                        ) {
+                            Ok(v) => v,
+                            Err(err @ OrchestratorError::ZeroVolatilityDistance { .. }) => {
+                                handle_strategy_input_error(
+                                    err,
+                                    s,
+                                    pside,
+                                    StrategyInputScope::ForagerSelection,
+                                    diagnostics,
+                                )?;
+                                out.push(unavailable_forager_candidate(
+                                    s.symbol_idx,
+                                    ForagerExclusionReason::InvalidEntryOffset,
+                                    &mut exclusions,
+                                ));
+                                continue;
+                            }
+                            Err(OrchestratorError::MissingEma { .. }) => {
+                                out.push(unavailable_forager_candidate(
+                                    s.symbol_idx,
+                                    ForagerExclusionReason::MissingEmaBands,
+                                    &mut exclusions,
+                                ));
+                                continue;
+                            }
+                            Err(OrchestratorError::NonFiniteInput {
+                                field: "ema_bands",
+                                ..
+                            }) => {
+                                out.push(unavailable_forager_candidate(
+                                    s.symbol_idx,
+                                    ForagerExclusionReason::InvalidEmaBands,
+                                    &mut exclusions,
+                                ));
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        };
+                    let entry_initial_ema_distance_fraction = match require_forager_input(
+                        s.symbol_idx,
+                        "entry_initial_ema_distance_fraction",
+                        entry_initial_ema_distance_fraction,
+                    ) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            out.push(unavailable_forager_candidate(
+                                s.symbol_idx,
+                                ForagerExclusionReason::InvalidEntryOffset,
+                                &mut exclusions,
+                            ));
+                            continue;
+                        }
+                    };
+                    (
+                        require_forager_input(
+                            s.symbol_idx,
+                            "forager_market_bid",
+                            s.order_book.bid,
+                        )?,
+                        require_forager_input(
+                            s.symbol_idx,
+                            "forager_market_ask",
+                            s.order_book.ask,
+                        )?,
+                        ema_bands.lower,
+                        ema_bands.upper,
+                        entry_initial_ema_distance_fraction,
+                    )
+                } else {
+                    (0.0, 0.0, 0.0, 0.0, 0.0)
                 };
-                let entry_initial_ema_dist = strategy_initial_entry_offset(&strategy_params);
-                let entry_initial_ema_dist = match require_forager_input(
-                    s.symbol_idx,
-                    "entry_initial_ema_dist",
-                    entry_initial_ema_dist,
-                ) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        out.push(unavailable_forager_candidate(s.symbol_idx));
-                        continue;
-                    }
-                };
-                (
-                    require_forager_input(s.symbol_idx, "forager_market_bid", s.order_book.bid)?,
-                    require_forager_input(s.symbol_idx, "forager_market_ask", s.order_book.ask)?,
-                    ema_bands.lower,
-                    ema_bands.upper,
-                    entry_initial_ema_dist,
-                )
-            } else {
-                (0.0, 0.0, 0.0, 0.0, 0.0)
-            };
             out.push(ForagerCandidate {
                 index: s.symbol_idx,
                 enabled: true,
-                volume_score,
-                volatility_score,
-                // Filled below only if this candidate survives volume pruning.
-                unilateralness_score: 0.0,
+                volume_ema,
+                log_range_ema,
+                // Filled below for every candidate with the other required features.
+                rms_directionality_score: 0.0,
                 bid,
                 ask,
                 ema_lower,
                 ema_upper,
-                entry_initial_ema_dist,
+                entry_initial_ema_distance_fraction,
             });
         }
-        if cfg.require_forager && normalized_weights.unilateralness > 0.0 {
-            let scoring_positions = forager_scoring_positions(out, cfg)
-                .map_err(map_forager_selection_error)?;
-            let mut ranking_unavailable = false;
-            for pos in scoring_positions {
-                let s = &symbols[out[pos].index];
+        if cfg.require_forager && normalized_weights.rms_directionality > 0.0 {
+            for candidate in out.iter_mut().filter(|candidate| candidate.enabled) {
+                let s = &symbols[candidate.index];
                 let side = symbol_side_input(s, pside);
-                match signed_unilateralness(s, &side.bot_params, true) {
-                    Ok(value) => out[pos].unilateralness_score = value.abs(),
-                    Err(err) => {
+                match signed_rms_directionality(s, &side.bot_params, true) {
+                    Ok(value) => candidate.rms_directionality_score = value.abs(),
+                    Err(err @ OrchestratorError::RmsDirectionalityUnavailable { .. }) => {
                         handle_strategy_input_error(
-                            err, s, pside, StrategyInputScope::ForagerSelection, diagnostics,
+                            err,
+                            s,
+                            pside,
+                            StrategyInputScope::ForagerSelection,
+                            diagnostics,
                         )?;
-                        ranking_unavailable = true;
+                        let reason = if s
+                            .rms_directionality_warmup_spans
+                            .contains(&side.bot_params.rms_directionality_ema_span_minutes)
+                        {
+                            ForagerExclusionReason::RmsWarmup
+                        } else {
+                            ForagerExclusionReason::MissingRms
+                        };
+                        *candidate =
+                            unavailable_forager_candidate(s.symbol_idx, reason, &mut exclusions);
                     }
+                    Err(err) => return Err(err),
                 }
-            }
-            if ranking_unavailable {
-                // Never rank a ready subset of the retained scoring set.
-                // Keep scanning above so malformed supplied scores stay fatal.
-                out.clear();
             }
         }
         Ok(())
+    }
+
+    fn select_forager_for_side(
+        input: &OrchestratorInput,
+        candidate_indices: &[usize],
+        pside: PositionSide,
+        slots_to_fill: usize,
+        derived_cache: &mut [CachedSideDerived],
+        features: &mut Vec<ForagerCandidate>,
+        diagnostics: &mut OrchestratorDiagnostics,
+        collect_live_diagnostics: bool,
+    ) -> Result<Vec<usize>, OrchestratorError> {
+        let global = &input.global;
+        let (weights, position_side, score_hysteresis_margin, ranking_ready, incumbents) =
+            match pside {
+                PositionSide::Long => (
+                    &global.global_bot_params.long.forager_score_weights,
+                    ForagerPositionSide::Long,
+                    global.forager_score_hysteresis.long,
+                    input.forager_ranking_ready.long,
+                    input.forager_hysteresis.as_ref().map(|h| &h.incumbent_long),
+                ),
+                PositionSide::Short => (
+                    &global.global_bot_params.short.forager_score_weights,
+                    ForagerPositionSide::Short,
+                    global.forager_score_hysteresis.short,
+                    input.forager_ranking_ready.short,
+                    input.forager_hysteresis.as_ref().map(|h| &h.incumbent_short),
+                ),
+            };
+        let candidate_count = candidate_indices.len();
+        let cfg = ForagerSelectionConfig {
+            slots_to_fill,
+            weights: weights.clone(),
+            require_forager: candidate_count > slots_to_fill,
+            position_side,
+            score_hysteresis_margin,
+            incumbent_indices: incumbents.cloned().unwrap_or_default(),
+        };
+        let deferred = !ranking_ready && candidate_count != 0;
+        let mut exclusions = Vec::new();
+        // Even when the startup gate defers admission, validate submitted inputs
+        // that would be required for ranking this cohort.
+        build_forager_candidates_into(
+            &input.symbols,
+            candidate_indices,
+            pside,
+            global.strategy_kind,
+            &cfg,
+            derived_cache,
+            features,
+            diagnostics,
+            (collect_live_diagnostics && !deferred).then_some(&mut exclusions),
+        )?;
+        let (selection, eligible_count, deferral_reason) = if deferred {
+            (
+                ForagerSelectionResult::default(),
+                0,
+                Some(ForagerRankingDeferralReason::StartupRefreshPending),
+            )
+        } else {
+            let selection = select_eligible_forager_candidates(features, &cfg)
+                .map_err(map_forager_selection_error)?;
+            (selection, candidate_count - exclusions.len(), None)
+        };
+        if collect_live_diagnostics {
+            record_forager_selection_diagnostic(
+                diagnostics,
+                pside,
+                &cfg,
+                &selection,
+                candidate_count,
+                eligible_count,
+                exclusions,
+                deferral_reason,
+            );
+        }
+        Ok(selection.selected_indices)
     }
 
     /// Minimal contract for a committed full-position protective exit. No account
@@ -2513,21 +2849,32 @@ mod core {
             if !input.position_size.is_finite()
                 || (input.pside == PositionSide::Long && input.position_size < 0.0)
                 || (input.pside == PositionSide::Short && input.position_size > 0.0)
-                || !input.price_step.is_finite() || input.price_step <= 0.0
-                || !input.order_book.bid.is_finite() || input.order_book.bid <= 0.0
-                || !input.order_book.ask.is_finite() || input.order_book.ask < input.order_book.bid
+                || !input.price_step.is_finite()
+                || input.price_step <= 0.0
+                || !input.order_book.bid.is_finite()
+                || input.order_book.bid <= 0.0
+                || !input.order_book.ask.is_finite()
+                || input.order_book.ask < input.order_book.bid
             {
                 return Err("invalid protective close input");
             }
             if input.position_size == 0.0 {
                 continue;
             }
-            let order = panic_close_order(input.symbol_idx, input.pside,
-                input.position_size, &input.order_book, input.price_step)
-                .ok_or("invalid protective close result")?;
+            let order = panic_close_order(
+                input.symbol_idx,
+                input.pside,
+                input.position_size,
+                &input.order_book,
+                input.price_step,
+            )
+            .ok_or("invalid protective close result")?;
             orders.push(ExecutableOrder {
-                symbol_idx: order.symbol_idx, pside: order.pside,
-                qty: order.qty, price: order.price, order_type: order.order_type,
+                symbol_idx: order.symbol_idx,
+                pside: order.pside,
+                qty: order.qty,
+                price: order.price,
+                order_type: order.order_type,
                 execution_type: input.execution_type,
                 execution_priority: ExecutionPriority::RiskCritical,
             });
@@ -2536,8 +2883,11 @@ mod core {
     }
 
     fn calc_panic_close(
-        symbol_idx: usize, pside: PositionSide, pos: &Position,
-        ob: &OrderBook, exchange: &ExchangeParams,
+        symbol_idx: usize,
+        pside: PositionSide,
+        pos: &Position,
+        ob: &OrderBook,
+        exchange: &ExchangeParams,
     ) -> Option<IdealOrder> {
         panic_close_order(symbol_idx, pside, pos.size, ob, exchange.price_step)
     }
@@ -2556,21 +2906,12 @@ mod core {
             PositionSide::Long => -position_size.abs(),
             PositionSide::Short => position_size.abs(),
         };
-        let price = match pside {
-            PositionSide::Long => {
-                let touch = tolerant_round_dn_preserve_step(ob.ask, price_step);
-                tolerant_round_dn_preserve_step(touch - price_step, price_step)
-                    .max(price_step)
-            }
-            PositionSide::Short => {
-                let touch = tolerant_round_up_preserve_step(ob.bid, price_step);
-                tolerant_round_up_preserve_step(touch + price_step, price_step)
-            }
-        };
+        let price = panic_limit_price(pside, ob, price_step);
         if !(price.is_finite() && price > 0.0 && qty.is_finite() && qty != 0.0) {
             return None;
         }
         Some(IdealOrder {
+            passive_only: false,
             symbol_idx,
             pside,
             qty,
@@ -2580,6 +2921,19 @@ mod core {
                 PositionSide::Short => OrderType::ClosePanicShort,
             },
         })
+    }
+
+    pub(crate) fn panic_limit_price(pside: PositionSide, ob: &OrderBook, price_step: f64) -> f64 {
+        match pside {
+            PositionSide::Long => {
+                let touch = tolerant_round_dn_preserve_step(ob.ask, price_step);
+                tolerant_round_dn_preserve_step(touch - price_step, price_step).max(price_step)
+            }
+            PositionSide::Short => {
+                let touch = tolerant_round_up_preserve_step(ob.bid, price_step);
+                tolerant_round_up_preserve_step(touch + price_step, price_step)
+            }
+        }
     }
 
     fn should_generate_entries(mode: TradingMode, has_pos: bool, allow_initial: bool) -> bool {
@@ -2611,7 +2965,8 @@ mod core {
     ) -> Result<(), OrchestratorError> {
         let explicitly_unavailable = match &err {
             OrchestratorError::MissingEma { .. } => symbol.allow_missing_strategy_inputs,
-            OrchestratorError::UnilateralnessUnavailable { .. } => true,
+            OrchestratorError::RmsDirectionalityUnavailable { .. }
+            | OrchestratorError::ZeroVolatilityDistance { .. } => true,
             OrchestratorError::MissingTrailing { .. } => {
                 !symbol_side_input(symbol, pside).trailing_available
             }
@@ -2665,8 +3020,8 @@ mod core {
                             return false;
                         }
                         let runtime_context = RuntimeOrderContext {
-                            effective_wallet_exposure_limit: runtime_budget
-                                .effective_wallet_exposure_limit,
+                            effective_wallet_exposure_limit_ratio: runtime_budget
+                                .effective_wallet_exposure_limit_ratio,
                         };
                         let initial_qty = calc_initial_entry_qty(
                             exchange,
@@ -2684,7 +3039,6 @@ mod core {
                 }
             }
             StrategyParams::EmaAnchor(_) => wants_entries || wants_closes,
-            StrategyParams::TrailingGridV7(_) => wants_entries,
         }
     }
 
@@ -2708,6 +3062,7 @@ mod core {
     ) {
         for order in orders {
             target.push(IdealOrder {
+                passive_only: false,
                 symbol_idx,
                 pside,
                 qty: order.qty,
@@ -2723,10 +3078,7 @@ mod core {
         pside: PositionSide,
         runtime_budget: RuntimeBudgetState,
     ) -> Option<IdealOrder> {
-        if !matches!(
-            input.global.strategy_kind,
-            StrategyKind::TrailingMartingale | StrategyKind::TrailingGridV7
-        ) {
+        if !matches!(input.global.strategy_kind, StrategyKind::TrailingMartingale) {
             return None;
         }
         let side = match pside {
@@ -2742,7 +3094,7 @@ mod core {
             ..Default::default()
         };
         let runtime_context = RuntimeOrderContext {
-            effective_wallet_exposure_limit: runtime_budget.effective_wallet_exposure_limit,
+            effective_wallet_exposure_limit_ratio: runtime_budget.effective_wallet_exposure_limit_ratio,
         };
         let wallet_exposure = calc_wallet_exposure(
             symbol.exchange.c_mult,
@@ -2769,6 +3121,7 @@ mod core {
             ),
         }?;
         Some(IdealOrder {
+            passive_only: false,
             symbol_idx: symbol.symbol_idx,
             pside,
             qty: order.qty,
@@ -2777,7 +3130,7 @@ mod core {
         })
     }
 
-    fn signed_unilateralness(
+    fn signed_rms_directionality(
         symbol: &SymbolInput,
         bp: &BotParams,
         forager: bool,
@@ -2787,25 +3140,31 @@ mod core {
         } else {
             &symbol.emas.m1
         };
-        let value = ema_lookup(&bundle.signed_unilateralness, bp.unilateralness_ema_span_1m)
+        let value = ema_lookup(&bundle.signed_rms_directionality, bp.rms_directionality_ema_span_minutes)
             .ok_or_else(|| {
                 let unavailable = if forager {
-                    &symbol.unilateralness_unavailable.forager
+                    &symbol.rms_directionality_unavailable.forager
                 } else {
-                    &symbol.unilateralness_unavailable.current
+                    &symbol.rms_directionality_unavailable.current
                 };
-                if symbol.unilateralness_warmup_spans.contains(&bp.unilateralness_ema_span_1m)
-                    || unavailable.contains(&bp.unilateralness_ema_span_1m)
+                if symbol
+                    .rms_directionality_warmup_spans
+                    .contains(&bp.rms_directionality_ema_span_minutes)
+                    || unavailable.contains(&bp.rms_directionality_ema_span_minutes)
                 {
-                    OrchestratorError::UnilateralnessUnavailable { symbol_idx: symbol.symbol_idx }
+                    OrchestratorError::RmsDirectionalityUnavailable {
+                        symbol_idx: symbol.symbol_idx,
+                    }
                 } else {
-                    OrchestratorError::MissingEma { symbol_idx: symbol.symbol_idx }
+                    OrchestratorError::MissingEma {
+                        symbol_idx: symbol.symbol_idx,
+                    }
                 }
             })?;
         if !value.is_finite() || value.abs() > 1.0 {
             return Err(OrchestratorError::NonFiniteInput {
                 symbol_idx: Some(symbol.symbol_idx),
-                field: "signed_unilateralness",
+                field: "signed_rms_directionality",
             });
         }
         Ok(value)
@@ -2830,14 +3189,14 @@ mod core {
         // Saturate the bounded duration without dividing by zero.
         if bp.entry_cooldown_weights_minutes.exposure_ratio > 0.0
             && side.position.size != 0.0
-            && runtime_budget.effective_wallet_exposure_limit == 0.0
+            && runtime_budget.effective_wallet_exposure_limit_ratio == 0.0
         {
             return Ok(bp
                 .entry_cooldown_max_duration_minutes
                 .expect("validated modifier ceiling"));
         }
         let exposure = if bp.entry_cooldown_weights_minutes.exposure_ratio > 0.0 {
-            let limit = runtime_budget.effective_wallet_exposure_limit;
+            let limit = runtime_budget.effective_wallet_exposure_limit_ratio;
             Some(if side.position.size == 0.0 {
                 0.0
             } else if limit > 0.0 {
@@ -2857,7 +3216,7 @@ mod core {
             None
         };
         let adverse = if bp.entry_cooldown_weights_minutes.adverse_directionality > 0.0 {
-            let signed = signed_unilateralness(symbol, bp, false)?;
+            let signed = signed_rms_directionality(symbol, bp, false)?;
             Some(
                 (if pside == PositionSide::Long {
                     -signed
@@ -2890,8 +3249,10 @@ mod core {
                     resolve_runtime_budget(side, side.bot_params.n_positions),
                 ) {
                     Ok(value) => Some(value),
-                    Err(OrchestratorError::MissingEma { .. }
-                        | OrchestratorError::UnilateralnessUnavailable { .. }) => None,
+                    Err(
+                        OrchestratorError::MissingEma { .. }
+                        | OrchestratorError::RmsDirectionalityUnavailable { .. },
+                    ) => None,
                     Err(err) => return Err(format!("{err:?}")),
                 };
                 result.insert(format!("{}:{name}", symbol.symbol_idx), value);
@@ -2943,21 +3304,21 @@ mod core {
         } else {
             EMABands::default()
         };
-        let volatility_ema_1h = if strategy_needs_log_range_1h_for_request(
+        let log_range_ema_1h = if strategy_needs_log_range_1h_for_request(
             &strategy_params,
             wants_entries,
             wants_closes,
         ) {
-            cached_volatility_ema_1h(cache, symbol.symbol_idx, &symbol.emas, &strategy_params)?
+            cached_log_range_ema_1h(cache, symbol.symbol_idx, &symbol.emas, &strategy_params)?
         } else {
             0.0
         };
-        let volatility_ema_1m = if strategy_needs_log_range_1m_for_request(
+        let log_range_ema_1m = if strategy_needs_log_range_1m_for_request(
             &strategy_params,
             wants_entries,
             wants_closes,
         ) {
-            cached_volatility_ema_1m(cache, symbol.symbol_idx, &symbol.emas, &strategy_params)?
+            cached_log_range_ema_1m(cache, symbol.symbol_idx, &symbol.emas, &strategy_params)?
         } else {
             0.0
         };
@@ -2965,9 +3326,60 @@ mod core {
             balance: input.balance,
             order_book: symbol.order_book,
             ema_bands,
-            volatility_ema_1m,
-            volatility_ema_1h,
+            log_range_ema_1m,
+            log_range_ema_1h,
         };
+        let deferred = match &strategy_params {
+            StrategyParams::TrailingMartingale(tm)
+                if side.position.size != 0.0 && tm.can_defer_volatility_distance() =>
+            {
+                let close = tm.close_params();
+                if wants_closes
+                    && crate::closes::close_retracement_deferred(
+                        &state,
+                        &close,
+                        crate::closes::calc_close_retracement_fraction(&state, &close),
+                    )
+                {
+                    Some("close.retracement")
+                } else if wants_entries {
+                    let limit = wallet_exposure_limit_ratio_with_allowance_from_base(
+                        &side.bot_params,
+                        runtime_budget.effective_wallet_exposure_limit_ratio,
+                    );
+                    crate::entries::entry_branch_distances(
+                        &symbol.exchange,
+                        &state,
+                        &tm.entry_params(),
+                        &side.position,
+                        limit,
+                    )
+                    .1
+                } else {
+                    None
+                }
+            }
+            StrategyParams::EmaAnchor(ea)
+                if ea.offset_deferred(
+                    strategy_initial_entry_offset_fraction(
+                        &strategy_params,
+                        log_range_ema_1h,
+                        log_range_ema_1m,
+                    ),
+                    log_range_ema_1h,
+                    log_range_ema_1m,
+                ) =>
+            {
+                Some("offset")
+            }
+            _ => None,
+        };
+        if let Some(field) = deferred {
+            return Err(OrchestratorError::ZeroVolatilityDistance {
+                symbol_idx: symbol.symbol_idx,
+                field,
+            });
+        }
         let cooldown_minutes = if wants_entries {
             effective_cooldown(symbol, pside, input.balance, runtime_budget)?
         } else {
@@ -2986,8 +3398,11 @@ mod core {
                 runtime_budget,
                 position: &side.position,
                 trailing: &side.trailing,
+                close_grid_from_current_snapshot: input.global.loss_gate_enabled
+                    || (input.global.auto_unstuck_allowed == Some(true)
+                        && side.bot_params.unstuck_enabled),
                 next_candle: symbol.next_candle.as_ref().map(|candle| NextStepHint {
-                    limit_order_fill_buffer_pct: candle.limit_order_fill_buffer_pct,
+                    limit_order_fill_buffer_fraction: candle.limit_order_fill_buffer_fraction,
                     low: candle.low,
                     high: candle.high,
                     tradable: candle.tradable,
@@ -3021,6 +3436,125 @@ mod core {
         Ok((entries, closes))
     }
 
+    /// Live degraded close fallback for a held side whose trailing extrema are
+    /// explicitly unavailable. Returns `Ok(None)` when no safe close can be
+    /// evaluated: the strategy has no threshold-only form, or the effective
+    /// close threshold is not strictly positive at the current exposure.
+    fn generate_degraded_threshold_closes(
+        input: &OrchestratorInput,
+        symbol: &SymbolInput,
+        pside: PositionSide,
+        cache: &mut [CachedSideDerived],
+        runtime_budget: RuntimeBudgetState,
+    ) -> Result<Option<Vec<IdealOrder>>, OrchestratorError> {
+        let (strategy_side, side) = match pside {
+            PositionSide::Long => (StrategySide::Long, &symbol.long),
+            PositionSide::Short => (StrategySide::Short, &symbol.short),
+        };
+        if side.position.size == 0.0 {
+            return Ok(None);
+        }
+        let degraded = match cached_strategy_params_for_symbol_side(
+            cache,
+            symbol.symbol_idx,
+            input.global.strategy_kind,
+            strategy_side,
+            side,
+        )? {
+            StrategyParams::TrailingMartingale(tm) => tm.without_close_retracement(),
+            StrategyParams::EmaAnchor(_) => return Ok(None),
+        };
+        let degraded_params = StrategyParams::TrailingMartingale(degraded);
+        let log_range_ema_1h =
+            if strategy_needs_log_range_1h_for_request(&degraded_params, false, true) {
+                cached_log_range_ema_1h(cache, symbol.symbol_idx, &symbol.emas, &degraded_params)?
+            } else {
+                0.0
+            };
+        let log_range_ema_1m =
+            if strategy_needs_log_range_1m_for_request(&degraded_params, false, true) {
+                cached_log_range_ema_1m(cache, symbol.symbol_idx, &symbol.emas, &degraded_params)?
+            } else {
+                0.0
+            };
+        let state = StateParams {
+            balance: input.balance,
+            order_book: symbol.order_book,
+            ema_bands: EMABands::default(),
+            log_range_ema_1m,
+            log_range_ema_1h,
+        };
+        let runtime_context = RuntimeOrderContext {
+            effective_wallet_exposure_limit_ratio: runtime_budget
+                .effective_wallet_exposure_limit_ratio,
+        };
+        let close = degraded.close_params();
+        let threshold = calc_close_threshold_fraction(
+            &symbol.exchange,
+            &state,
+            &side.bot_params,
+            &runtime_context,
+            &close,
+            &side.position,
+        );
+        if !threshold.is_finite() || threshold <= 0.0 {
+            return Ok(None);
+        }
+        // Stage only the next close. Later exposure-dependent thresholds must
+        // be evaluated against the actual remaining exchange position.
+        let grid_close = match pside {
+            PositionSide::Long => crate::closes::calc_grid_close_long,
+            PositionSide::Short => crate::closes::calc_grid_close_short,
+        };
+        let mut order = grid_close(
+            &symbol.exchange,
+            &state,
+            &side.bot_params,
+            &runtime_context,
+            &close,
+            &side.position,
+        );
+        let mut closes = Vec::new();
+        if order.qty != 0.0 {
+            order.price = match pside {
+                PositionSide::Long => order.price.max(tolerant_round_up_preserve_step(
+                    symbol.order_book.ask, symbol.exchange.price_step,
+                )),
+                PositionSide::Short => order.price.min(tolerant_round_dn_preserve_step(
+                    symbol.order_book.bid, symbol.exchange.price_step,
+                )),
+            };
+            if !order.price.is_finite() || order.price <= 0.0 {
+                return Ok(None);
+            }
+            closes.push(IdealOrder {
+                passive_only: true,
+                symbol_idx: symbol.symbol_idx,
+                pside,
+                qty: order.qty,
+                price: order.price,
+                order_type: order.order_type,
+            });
+        }
+        Ok(Some(closes))
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CloseBranchOutcome {
+        NotRequested,
+        Evaluated,
+        DegradedThresholdOnly,
+        Deferred,
+        Unavailable,
+    }
+
+    impl CloseBranchOutcome {
+        /// Only normal strategy generation checks WEL while calculating its close.
+        fn needs_independent_wel(self) -> bool {
+            matches!(self, Self::DegradedThresholdOnly | Self::Deferred | Self::Unavailable)
+        }
+    }
+
     fn generate_available_strategy_ideal_orders(
         input: &OrchestratorInput,
         symbol: &SymbolInput,
@@ -3030,12 +3564,38 @@ mod core {
         wants_entries: bool,
         wants_closes: bool,
         diagnostics: &mut OrchestratorDiagnostics,
-    ) -> Result<(Vec<IdealOrder>, Vec<IdealOrder>, bool), OrchestratorError> {
+    ) -> Result<(Vec<IdealOrder>, Vec<IdealOrder>, CloseBranchOutcome), OrchestratorError> {
         let side = symbol_side_input(symbol, pside);
         let rms_warming = crate::entry_cooldown::uses_adverse_rms(&side.bot_params)
-            && (symbol.unilateralness_warmup_spans.contains(&side.bot_params.unilateralness_ema_span_1m)
-                || symbol.unilateralness_unavailable.current.contains(&side.bot_params.unilateralness_ema_span_1m));
-        let requests = if (symbol.allow_missing_strategy_inputs || !side.trailing_available || rms_warming)
+            && (symbol
+                .rms_directionality_warmup_spans
+                .contains(&side.bot_params.rms_directionality_ema_span_minutes)
+                || symbol
+                    .rms_directionality_unavailable
+                    .current
+                    .contains(&side.bot_params.rms_directionality_ema_span_minutes));
+        let flat_range_can_defer = if wants_entries && wants_closes {
+            let strategy_side = match pside {
+                PositionSide::Long => StrategySide::Long,
+                PositionSide::Short => StrategySide::Short,
+            };
+            match cached_strategy_params_for_symbol_side(
+                cache,
+                symbol.symbol_idx,
+                input.global.strategy_kind,
+                strategy_side,
+                side,
+            )? {
+                StrategyParams::TrailingMartingale(tm) => tm.can_defer_volatility_distance(),
+                StrategyParams::EmaAnchor(ea) => ea.volatility_dependent_offset(),
+            }
+        } else {
+            false
+        };
+        let requests = if (symbol.allow_missing_strategy_inputs
+            || !side.trailing_available
+            || rms_warming
+            || flat_range_can_defer)
             && wants_entries
             && wants_closes
         {
@@ -3045,7 +3605,11 @@ mod core {
         };
         let mut entries = Vec::new();
         let mut closes = Vec::new();
-        let mut close_inputs_unavailable = false;
+        let mut close_outcome = if wants_closes {
+            CloseBranchOutcome::Evaluated
+        } else {
+            CloseBranchOutcome::NotRequested
+        };
         for (request_entries, request_closes) in requests {
             if !request_entries && !request_closes {
                 continue;
@@ -3064,6 +3628,9 @@ mod core {
                     closes.extend(generated_closes);
                 }
                 Err(err) => {
+                    let missing_trailing = matches!(err, OrchestratorError::MissingTrailing { .. });
+                    let missing_input = missing_trailing
+                        || matches!(err, OrchestratorError::MissingEma { .. });
                     handle_strategy_input_error(
                         err,
                         symbol,
@@ -3071,11 +3638,87 @@ mod core {
                         StrategyInputScope::StrategyOrders,
                         diagnostics,
                     )?;
-                    close_inputs_unavailable |= request_closes;
+                    if !request_closes {
+                        continue;
+                    }
+                    close_outcome = if !missing_input {
+                        CloseBranchOutcome::Deferred
+                    } else if !missing_trailing {
+                        CloseBranchOutcome::Unavailable
+                    } else {
+                        let degraded = match generate_degraded_threshold_closes(
+                            input,
+                            symbol,
+                            pside,
+                            cache,
+                            runtime_budget,
+                        ) {
+                            Ok(value) => value,
+                            // The fallback is optional: a missing threshold
+                            // EMA fails closed to `Unavailable` rather than
+                            // escalating the already-scoped trailing absence.
+                            Err(OrchestratorError::MissingEma { .. }) => None,
+                            Err(err) => return Err(err),
+                        };
+                        match degraded {
+                            Some(degraded_closes) => {
+                                closes.extend(degraded_closes);
+                                CloseBranchOutcome::DegradedThresholdOnly
+                            }
+                            None => CloseBranchOutcome::Unavailable,
+                        }
+                    };
                 }
             }
         }
-        Ok((entries, closes, close_inputs_unavailable))
+        Ok((entries, closes, close_outcome))
+    }
+
+    /// Apply the close-branch availability contract to one held side's
+    /// ordinary strategy intent: an unavailable close branch suppresses new
+    /// entries/DCA on that side only, and the independent WEL reducer covers
+    /// an absent close branch.
+    fn finish_close_branch(
+        input: &OrchestratorInput,
+        symbol: &SymbolInput,
+        pside: PositionSide,
+        runtime_budget: RuntimeBudgetState,
+        outcome: CloseBranchOutcome,
+        wants_entries: bool,
+        entries: &mut Vec<IdealOrder>,
+        closes: &mut Vec<IdealOrder>,
+        collect_live_diagnostics: bool,
+        diagnostics: &mut OrchestratorDiagnostics,
+    ) {
+        let unavailable = outcome == CloseBranchOutcome::Unavailable;
+        if unavailable {
+            entries.clear();
+        }
+        if outcome.needs_independent_wel() {
+            if let Some(order) =
+                calc_independent_wel_ideal_order(input, symbol, pside, runtime_budget)
+            {
+                closes.push(order);
+            }
+        }
+        if !collect_live_diagnostics || outcome == CloseBranchOutcome::NotRequested {
+            return;
+        }
+        let status = match outcome {
+            CloseBranchOutcome::Unavailable => CloseAvailabilityStatus::CloseUnavailable,
+            CloseBranchOutcome::Deferred => CloseAvailabilityStatus::EvaluatedNone,
+            _ if closes.is_empty() => CloseAvailabilityStatus::EvaluatedNone,
+            _ => CloseAvailabilityStatus::EvaluatedWithOrders,
+        };
+        diagnostics
+            .close_availability
+            .push(CloseAvailabilityDiagnostic {
+                symbol_idx: symbol.symbol_idx,
+                pside,
+                status,
+                degraded_threshold_only: outcome == CloseBranchOutcome::DegradedThresholdOnly,
+                entries_suppressed: unavailable && wants_entries,
+            });
     }
 
     #[derive(Clone)]
@@ -3091,8 +3734,8 @@ mod core {
     struct CachedSideDerived {
         strategy_params: Option<crate::strategies::StrategyParams>,
         ema_bands: Option<EMABands>,
-        volatility_ema_1h: Option<f64>,
-        volatility_ema_1m: Option<f64>,
+        log_range_ema_1h: Option<f64>,
+        log_range_ema_1m: Option<f64>,
     }
 
     /// Reusable buffers for performance-critical backtest loops.
@@ -3131,7 +3774,7 @@ mod core {
     fn gate_entries_by_twel_deterministic(
         pside: PositionSide,
         balance: f64,
-        total_wallet_exposure_limit: f64,
+        total_wallet_exposure_limit_ratio: f64,
         global: &OrchestratorGlobal,
         positions: &[GateEntriesPosition],
         entries: &mut Vec<IdealOrder>,
@@ -3144,7 +3787,7 @@ mod core {
     ) {
         const QTY_EPS: f64 = 1e-12;
         const EXP_EPS: f64 = 1e-12;
-        if balance <= 0.0 || total_wallet_exposure_limit <= 0.0 || entries.is_empty() {
+        if balance <= 0.0 || total_wallet_exposure_limit_ratio <= 0.0 || entries.is_empty() {
             entries.clear();
             return;
         }
@@ -3182,12 +3825,11 @@ mod core {
                 current_positions[pos.idx] = Some((abs_psize, pos.position_price, pos.c_mult));
             }
         }
-        if current_twe >= total_wallet_exposure_limit - EXP_EPS {
+        if current_twe >= total_wallet_exposure_limit_ratio - EXP_EPS {
             entries.clear();
             return;
         }
 
-        let pside_int = pside.to_pside_int();
         let mut candidates: Vec<Candidate> = Vec::with_capacity(entries.len());
         for (order_idx, o) in entries.iter().enumerate() {
             if !o.price.is_finite() || o.price <= 0.0 || !o.qty.is_finite() {
@@ -3228,7 +3870,10 @@ mod core {
             if !(market_price.is_finite() && market_price > 0.0) {
                 continue;
             }
-            let distance = calc_pside_price_diff_int(pside_int, market_price, o.price);
+            let distance = match pside {
+                PositionSide::Long => calc_bid_order_price_gap_fraction(o.price, market_price),
+                PositionSide::Short => calc_ask_order_price_gap_fraction(o.price, market_price),
+            };
             candidates.push(Candidate {
                 order_idx,
                 symbol_idx: o.symbol_idx,
@@ -3309,7 +3954,7 @@ mod core {
             .map(|(i, c)| (i, c.qty))
             .collect();
         let mut twe_if_filled = compute_twe_if_filled(&included);
-        if twe_if_filled < total_wallet_exposure_limit - EXP_EPS {
+        if twe_if_filled < total_wallet_exposure_limit_ratio - EXP_EPS {
             // keep all
             return;
         }
@@ -3338,7 +3983,7 @@ mod core {
 
         let mut removed_stack: Vec<(usize, f64)> = Vec::new();
         for cand_idx in removal_order {
-            if twe_if_filled < total_wallet_exposure_limit - EXP_EPS {
+            if twe_if_filled < total_wallet_exposure_limit_ratio - EXP_EPS {
                 break;
             }
             // `cand_idx` exists at most once in `included`; avoid the O(n) search by tracking it
@@ -3350,7 +3995,7 @@ mod core {
             }
         }
 
-        if twe_if_filled >= total_wallet_exposure_limit - EXP_EPS {
+        if twe_if_filled >= total_wallet_exposure_limit_ratio - EXP_EPS {
             entries.clear();
             return;
         }
@@ -3366,7 +4011,7 @@ mod core {
                 included.push((cand_idx, mid));
                 let twe = compute_twe_if_filled(&included);
                 included.pop();
-                if twe >= total_wallet_exposure_limit - EXP_EPS {
+                if twe >= total_wallet_exposure_limit_ratio - EXP_EPS {
                     hi = mid;
                 } else {
                     lo = mid;
@@ -3434,12 +4079,21 @@ mod core {
         input: &OrchestratorInput,
     ) -> Result<OrchestratorOutput, OrchestratorError> {
         let mut workspace = OrchestratorWorkspace::default();
-        compute_ideal_orders_with_workspace(input, &mut workspace)
+        compute_ideal_orders_observed(input, &mut workspace, true)
     }
 
+    /// Repeated replay path: omit live-only observations and their allocations.
     pub fn compute_ideal_orders_with_workspace(
         input: &OrchestratorInput,
         workspace: &mut OrchestratorWorkspace,
+    ) -> Result<OrchestratorOutput, OrchestratorError> {
+        compute_ideal_orders_observed(input, workspace, false)
+    }
+
+    fn compute_ideal_orders_observed(
+        input: &OrchestratorInput,
+        workspace: &mut OrchestratorWorkspace,
+        collect_live_diagnostics: bool,
     ) -> Result<OrchestratorOutput, OrchestratorError> {
         validate_account_risk_inputs(input)?;
         let mut diagnostics = OrchestratorDiagnostics::default();
@@ -3449,8 +4103,16 @@ mod core {
         // - symbols must be indexed by `symbol_idx` for O(1) access in hot loops
         let n_symbols = input.symbols.len();
         for (pos, s) in input.symbols.iter().enumerate() {
+            for side in [&s.long, &s.short] {
+                crate::age_admission::validate_minimum_days(side.minimum_coin_age_days).map_err(
+                    |_| OrchestratorError::NonFiniteInput {
+                        field: "minimum_coin_age_days",
+                        symbol_idx: Some(s.symbol_idx),
+                    },
+                )?;
+            }
             if let Some(candle) = &s.next_candle {
-                crate::limit_fills::validate_buffer(candle.limit_order_fill_buffer_pct).map_err(
+                crate::limit_fills::validate_buffer(candle.limit_order_fill_buffer_fraction).map_err(
                     |details| OrchestratorError::InvalidNextCandle {
                         symbol_idx: s.symbol_idx,
                         details: details.to_string(),
@@ -3481,29 +4143,33 @@ mod core {
         }
 
         // Compute selection sets and effective n_positions per pside.
-        let enabled_long = is_pside_enabled(&input.global.global_bot_params, PositionSide::Long);
-        let enabled_short = is_pside_enabled(&input.global.global_bot_params, PositionSide::Short);
+        let enabled_long = input.global.side_activation.long
+            && is_pside_enabled(&input.global.global_bot_params, PositionSide::Long);
+        let enabled_short = input.global.side_activation.short
+            && is_pside_enabled(&input.global.global_bot_params, PositionSide::Short);
 
         fill_forced_normal_indices(
             &input.symbols,
             PositionSide::Long,
+            input.timestamp_ms,
             &mut workspace.forced_long,
         );
         fill_forced_normal_indices(
             &input.symbols,
             PositionSide::Short,
+            input.timestamp_ms,
             &mut workspace.forced_short,
         );
 
         let eligible_long = input
             .symbols
             .iter()
-            .filter(|s| symbol_side_eligible(s, PositionSide::Long))
+            .filter(|s| symbol_side_eligible(s, PositionSide::Long, input.timestamp_ms))
             .count();
         let eligible_short = input
             .symbols
             .iter()
-            .filter(|s| symbol_side_eligible(s, PositionSide::Short))
+            .filter(|s| symbol_side_eligible(s, PositionSide::Short, input.timestamp_ms))
             .count();
 
         let enp_long = compute_effective_n_positions(
@@ -3590,9 +4256,10 @@ mod core {
                 collect_enabled_forager_candidate_indices_into(
                     &input.symbols,
                     PositionSide::Long,
+                    input.timestamp_ms,
                     input.global.strategy_kind,
                     input.global.hedge_mode,
-                    input.global.filter_by_min_effective_cost,
+                    input.global.filter_by_min_effective_cost.long,
                     input.balance,
                     &workspace.runtime_budget_long,
                     Some(actives_long),
@@ -3600,49 +4267,17 @@ mod core {
                     &mut workspace.eligible_forager_indices,
                     &mut diagnostics,
                 )?;
-                let remaining_candidate_count = workspace.eligible_forager_indices.len();
-                let cfg = ForagerSelectionConfig {
-                    slots_to_fill,
-                    volume_drop_pct: input.global.global_bot_params.long.forager_volume_drop_pct,
-                    weights: input
-                        .global
-                        .global_bot_params
-                        .long
-                        .forager_score_weights
-                        .clone(),
-                    require_forager: remaining_candidate_count > slots_to_fill,
-                    position_side: ForagerPositionSide::Long,
-                    score_hysteresis_pct: input
-                        .forager_hysteresis
-                        .as_ref()
-                        .map(|h| h.score_hysteresis_pct)
-                        .unwrap_or(0.0),
-                    incumbent_indices: input
-                        .forager_hysteresis
-                        .as_ref()
-                        .map(|h| h.incumbent_long.clone())
-                        .unwrap_or_default(),
-                };
-                build_forager_candidates_into(
-                    &input.symbols,
+                let selected_indices = select_forager_for_side(
+                    input,
                     &workspace.eligible_forager_indices,
                     PositionSide::Long,
-                    input.global.strategy_kind,
-                    &cfg,
+                    slots_to_fill,
                     &mut workspace.derived_long,
                     &mut workspace.features,
                     &mut diagnostics,
+                    collect_live_diagnostics,
                 )?;
-                let selection =
-                    select_forager_candidates_with_diagnostics(&workspace.features, &cfg)
-                        .map_err(map_forager_selection_error)?;
-                record_forager_selection_diagnostic(
-                    &mut diagnostics,
-                    PositionSide::Long,
-                    &cfg,
-                    &selection,
-                );
-                for idx in selection.selected_indices {
+                for idx in selected_indices {
                     if actives_long_count >= enp_long {
                         break;
                     }
@@ -3687,9 +4322,10 @@ mod core {
                 collect_enabled_forager_candidate_indices_into(
                     &input.symbols,
                     PositionSide::Short,
+                    input.timestamp_ms,
                     input.global.strategy_kind,
                     input.global.hedge_mode,
-                    input.global.filter_by_min_effective_cost,
+                    input.global.filter_by_min_effective_cost.short,
                     input.balance,
                     &workspace.runtime_budget_short,
                     Some(actives_short),
@@ -3697,49 +4333,17 @@ mod core {
                     &mut workspace.eligible_forager_indices,
                     &mut diagnostics,
                 )?;
-                let remaining_candidate_count = workspace.eligible_forager_indices.len();
-                let cfg = ForagerSelectionConfig {
-                    slots_to_fill,
-                    volume_drop_pct: input.global.global_bot_params.short.forager_volume_drop_pct,
-                    weights: input
-                        .global
-                        .global_bot_params
-                        .short
-                        .forager_score_weights
-                        .clone(),
-                    require_forager: remaining_candidate_count > slots_to_fill,
-                    position_side: ForagerPositionSide::Short,
-                    score_hysteresis_pct: input
-                        .forager_hysteresis
-                        .as_ref()
-                        .map(|h| h.score_hysteresis_pct)
-                        .unwrap_or(0.0),
-                    incumbent_indices: input
-                        .forager_hysteresis
-                        .as_ref()
-                        .map(|h| h.incumbent_short.clone())
-                        .unwrap_or_default(),
-                };
-                build_forager_candidates_into(
-                    &input.symbols,
+                let selected_indices = select_forager_for_side(
+                    input,
                     &workspace.eligible_forager_indices,
                     PositionSide::Short,
-                    input.global.strategy_kind,
-                    &cfg,
+                    slots_to_fill,
                     &mut workspace.derived_short,
                     &mut workspace.features,
                     &mut diagnostics,
+                    collect_live_diagnostics,
                 )?;
-                let selection =
-                    select_forager_candidates_with_diagnostics(&workspace.features, &cfg)
-                        .map_err(map_forager_selection_error)?;
-                record_forager_selection_diagnostic(
-                    &mut diagnostics,
-                    PositionSide::Short,
-                    &cfg,
-                    &selection,
-                );
-                for idx in selection.selected_indices {
+                for idx in selected_indices {
                     if actives_short_count >= enp_short {
                         break;
                     }
@@ -3783,16 +4387,48 @@ mod core {
                 } else {
                     // No position on either side - decide based on eligibility and EMA band distance
                     let long_enabled = enabled_long
-                        && symbol_side_eligible(s, PositionSide::Long)
+                        && symbol_side_eligible(s, PositionSide::Long, input.timestamp_ms)
                         && should_generate_entries(effective_mode(s.long.mode, false), false, true);
                     let short_enabled = enabled_short
-                        && symbol_side_eligible(s, PositionSide::Short)
+                        && symbol_side_eligible(s, PositionSide::Short, input.timestamp_ms)
                         && should_generate_entries(
                             effective_mode(s.short.mode, false),
                             false,
                             true,
                         );
 
+                    // Admission must precede one-way arbitration: an ineligible side
+                    // must not win the EMA tie and suppress the eligible opposite side.
+                    let long_enabled = long_enabled
+                        && effective_min_cost_is_low_enough(
+                            input.balance,
+                            input.global.filter_by_min_effective_cost.long,
+                            s.effective_min_cost,
+                            &s.long.bot_params,
+                            &workspace.runtime_budget_long[idx],
+                            strategy_initial_qty_fraction(&cached_strategy_params_for_symbol_side(
+                                &mut workspace.derived_long,
+                                idx,
+                                input.global.strategy_kind,
+                                StrategySide::Long,
+                                &s.long,
+                            )?),
+                        );
+                    let short_enabled = short_enabled
+                        && effective_min_cost_is_low_enough(
+                            input.balance,
+                            input.global.filter_by_min_effective_cost.short,
+                            s.effective_min_cost,
+                            &s.short.bot_params,
+                            &workspace.runtime_budget_short[idx],
+                            strategy_initial_qty_fraction(&cached_strategy_params_for_symbol_side(
+                                &mut workspace.derived_short,
+                                idx,
+                                input.global.strategy_kind,
+                                StrategySide::Short,
+                                &s.short,
+                            )?),
+                        );
                     if long_enabled && !short_enabled {
                         workspace.one_way_block_initial_short[idx] = true;
                         continue;
@@ -3824,7 +4460,7 @@ mod core {
                     );
                     let params_long = strategy_params_long?;
                     let params_short = strategy_params_short?;
-                    let bands_long = match cached_ema_bands(
+                    let (bands_long, offset_long) = match cached_initial_entry_basis(
                         &mut workspace.derived_long,
                         idx,
                         &s.emas,
@@ -3832,6 +4468,8 @@ mod core {
                     ) {
                         Ok(value) => value,
                         Err(err) => {
+                            let zero_distance =
+                                matches!(err, OrchestratorError::ZeroVolatilityDistance { .. });
                             handle_strategy_input_error(
                                 err,
                                 s,
@@ -3840,11 +4478,11 @@ mod core {
                                 &mut diagnostics,
                             )?;
                             workspace.one_way_block_initial_long[idx] = true;
-                            workspace.one_way_block_initial_short[idx] = true;
+                            workspace.one_way_block_initial_short[idx] = !zero_distance;
                             continue;
                         }
                     };
-                    let bands_short = match cached_ema_bands(
+                    let (bands_short, offset_short) = match cached_initial_entry_basis(
                         &mut workspace.derived_short,
                         idx,
                         &s.emas,
@@ -3852,6 +4490,8 @@ mod core {
                     ) {
                         Ok(value) => value,
                         Err(err) => {
+                            let zero_distance =
+                                matches!(err, OrchestratorError::ZeroVolatilityDistance { .. });
                             handle_strategy_input_error(
                                 err,
                                 s,
@@ -3859,16 +4499,14 @@ mod core {
                                 StrategyInputScope::OneWayArbitration,
                                 &mut diagnostics,
                             )?;
-                            workspace.one_way_block_initial_long[idx] = true;
+                            workspace.one_way_block_initial_long[idx] = !zero_distance;
                             workspace.one_way_block_initial_short[idx] = true;
                             continue;
                         }
                     };
 
-                    let entry_threshold_long =
-                        bands_long.lower * (1.0 - strategy_initial_entry_offset(&params_long));
-                    let entry_threshold_short =
-                        bands_short.upper * (1.0 + strategy_initial_entry_offset(&params_short));
+                    let entry_threshold_long = bands_long.lower * (1.0 - offset_long);
+                    let entry_threshold_short = bands_short.upper * (1.0 + offset_short);
 
                     let dist_long = entry_threshold_long / s.order_book.bid - 1.0;
                     let dist_short = 1.0 - entry_threshold_short / s.order_book.ask;
@@ -3917,11 +4555,6 @@ mod core {
                         });
                 }
                 let mode = effective_mode(s.long.mode, has_pos);
-                let mode = if !enabled_long {
-                    TradingMode::Manual
-                } else {
-                    mode
-                };
                 let strategy_params_for_min_cost = cached_strategy_params_for_symbol_side(
                     &mut workspace.derived_long,
                     s.symbol_idx,
@@ -3930,16 +4563,17 @@ mod core {
                     &s.long,
                 )?;
 
-                let allow_initial = symbol_side_eligible(s, PositionSide::Long)
+                let allow_initial = enabled_long
+                    && symbol_side_eligible(s, PositionSide::Long, input.timestamp_ms)
                     && actives_long[s.symbol_idx]
                     && !workspace.one_way_block_initial_long[s.symbol_idx]
                     && effective_min_cost_is_low_enough(
                         input.balance,
-                        input.global.filter_by_min_effective_cost,
+                        input.global.filter_by_min_effective_cost.long,
                         s.effective_min_cost,
                         &s.long.bot_params,
                         &workspace.runtime_budget_long[s.symbol_idx],
-                        strategy_initial_qty_pct(&strategy_params_for_min_cost),
+                        strategy_initial_qty_fraction(&strategy_params_for_min_cost),
                     );
 
                 let mut entries: Vec<IdealOrder> = Vec::new();
@@ -3956,10 +4590,11 @@ mod core {
                         closes.push(p);
                     }
                 } else {
-                    let wants_entries = should_generate_entries(mode, has_pos, allow_initial);
+                    let wants_entries =
+                        enabled_long && should_generate_entries(mode, has_pos, allow_initial);
                     let wants_closes = should_generate_closes(mode, has_pos);
                     if wants_entries || wants_closes {
-                        let (generated_entries, generated_closes, close_inputs_unavailable) =
+                        let (generated_entries, generated_closes, close_outcome) =
                             generate_available_strategy_ideal_orders(
                                 input,
                                 s,
@@ -3971,16 +4606,18 @@ mod core {
                                 &mut diagnostics,
                             )?;
                         (entries, closes) = (generated_entries, generated_closes);
-                        if close_inputs_unavailable {
-                            if let Some(order) = calc_independent_wel_ideal_order(
-                                input,
-                                s,
-                                PositionSide::Long,
-                                workspace.runtime_budget_long[s.symbol_idx],
-                            ) {
-                                closes.push(order);
-                            }
-                        }
+                        finish_close_branch(
+                            input,
+                            s,
+                            PositionSide::Long,
+                            workspace.runtime_budget_long[s.symbol_idx],
+                            close_outcome,
+                            wants_entries,
+                            &mut entries,
+                            &mut closes,
+                            collect_live_diagnostics,
+                            &mut diagnostics,
+                        );
                     }
                 }
 
@@ -4013,11 +4650,6 @@ mod core {
                         });
                 }
                 let mode = effective_mode(s.short.mode, has_pos);
-                let mode = if !enabled_short {
-                    TradingMode::Manual
-                } else {
-                    mode
-                };
                 let strategy_params_for_min_cost = cached_strategy_params_for_symbol_side(
                     &mut workspace.derived_short,
                     s.symbol_idx,
@@ -4026,16 +4658,17 @@ mod core {
                     &s.short,
                 )?;
 
-                let allow_initial = symbol_side_eligible(s, PositionSide::Short)
+                let allow_initial = enabled_short
+                    && symbol_side_eligible(s, PositionSide::Short, input.timestamp_ms)
                     && actives_short[s.symbol_idx]
                     && !workspace.one_way_block_initial_short[s.symbol_idx]
                     && effective_min_cost_is_low_enough(
                         input.balance,
-                        input.global.filter_by_min_effective_cost,
+                        input.global.filter_by_min_effective_cost.short,
                         s.effective_min_cost,
                         &s.short.bot_params,
                         &workspace.runtime_budget_short[s.symbol_idx],
-                        strategy_initial_qty_pct(&strategy_params_for_min_cost),
+                        strategy_initial_qty_fraction(&strategy_params_for_min_cost),
                     );
 
                 let mut entries: Vec<IdealOrder> = Vec::new();
@@ -4052,10 +4685,11 @@ mod core {
                         closes.push(p);
                     }
                 } else {
-                    let wants_entries = should_generate_entries(mode, has_pos, allow_initial);
+                    let wants_entries =
+                        enabled_short && should_generate_entries(mode, has_pos, allow_initial);
                     let wants_closes = should_generate_closes(mode, has_pos);
                     if wants_entries || wants_closes {
-                        let (generated_entries, generated_closes, close_inputs_unavailable) =
+                        let (generated_entries, generated_closes, close_outcome) =
                             generate_available_strategy_ideal_orders(
                                 input,
                                 s,
@@ -4067,16 +4701,18 @@ mod core {
                                 &mut diagnostics,
                             )?;
                         (entries, closes) = (generated_entries, generated_closes);
-                        if close_inputs_unavailable {
-                            if let Some(order) = calc_independent_wel_ideal_order(
-                                input,
-                                s,
-                                PositionSide::Short,
-                                workspace.runtime_budget_short[s.symbol_idx],
-                            ) {
-                                closes.push(order);
-                            }
-                        }
+                        finish_close_branch(
+                            input,
+                            s,
+                            PositionSide::Short,
+                            workspace.runtime_budget_short[s.symbol_idx],
+                            close_outcome,
+                            wants_entries,
+                            &mut entries,
+                            &mut closes,
+                            collect_live_diagnostics,
+                            &mut diagnostics,
+                        );
                     }
                 }
 
@@ -4090,29 +4726,48 @@ mod core {
             }
         }
 
+        let auto_unstuck_allowed = input.global.auto_unstuck_allowed.unwrap_or(
+            input.global.unstuck_allowance_long > 0.0 || input.global.unstuck_allowance_short > 0.0,
+        );
         // Unstuck: select one global unstuck close and add it (do not replace).
         workspace.unstuck_inputs.clear();
         for s in per_long.iter().filter_map(|v| v.as_ref()) {
-            if matches!(s.mode, TradingMode::Manual | TradingMode::Panic) || s.pos.size == 0.0 {
+            if s.pos.size == 0.0 {
+                continue;
+            }
+            if matches!(s.mode, TradingMode::Manual | TradingMode::Panic) {
+                if collect_live_diagnostics {
+                    diagnostics.unstuck.push(UnstuckDiagnostic::new(
+                        s.symbol_idx,
+                        LONG,
+                        "mode_blocked",
+                    ));
+                }
                 continue;
             }
             let sym = &input.symbols[s.symbol_idx];
             let bot = &sym.long.bot_params;
             let runtime_budget = workspace.runtime_budget_long[s.symbol_idx];
             let enabled = bot.unstuck_enabled
-                && bot.unstuck_loss_allowance_pct > 0.0
-                && bot.unstuck_close_pct > 0.0
-                && bot.unstuck_threshold > 0.0
-                && bot.total_wallet_exposure_limit > 0.0;
+                && bot.unstuck_loss_allowance_fraction > 0.0
+                && bot.unstuck_exposure_trigger_ratio > 0.0
+                && bot.total_wallet_exposure_limit_ratio > 0.0;
             if !enabled {
+                if collect_live_diagnostics {
+                    diagnostics.unstuck.push(UnstuckDiagnostic::new(
+                        s.symbol_idx,
+                        LONG,
+                        "disabled",
+                    ));
+                }
                 continue;
             }
             let ema_bands = if bot.unstuck_ema_gating_enabled {
                 match derive_ema_bands_for_spans(
                     s.symbol_idx,
                     &sym.emas,
-                    bot.unstuck_ema_span_0,
-                    bot.unstuck_ema_span_1,
+                    bot.unstuck_ema_span_0_minutes,
+                    bot.unstuck_ema_span_1_minutes,
                 ) {
                     Ok(value) => value,
                     Err(err) => {
@@ -4123,6 +4778,22 @@ mod core {
                             StrategyInputScope::Unstuck,
                             &mut diagnostics,
                         )?;
+                        if collect_live_diagnostics {
+                            let mut row =
+                                UnstuckDiagnostic::new(s.symbol_idx, LONG, "inputs_unavailable");
+                            if auto_unstuck_allowed {
+                                // Budget availability is independent of the missing EMA. Diagnostic
+                                // failure stays absent and never changes the original scoped defer.
+                                row.allowance = crate::hsl_decay::allowance_for(
+                                    input_balance_raw(input),
+                                    bot.unstuck_loss_allowance_fraction,
+                                    bot.total_wallet_exposure_limit_ratio,
+                                    input.global.realized_pnl_drawdown,
+                                )
+                                .ok();
+                            }
+                            diagnostics.unstuck.push(row);
+                        }
                         continue;
                     }
                 }
@@ -4134,48 +4805,60 @@ mod core {
                 side: LONG,
                 position_size: s.pos.size,
                 position_price: s.pos.price,
-                wallet_exposure_limit: runtime_budget.effective_wallet_exposure_limit,
-                effective_we_excess_allowance_pct: effective_we_excess_allowance_pct(
+                wallet_exposure_limit_ratio: runtime_budget.effective_wallet_exposure_limit_ratio,
+                effective_we_excess_allowance_fraction: effective_we_excess_allowance_fraction(
                     bot,
-                    runtime_budget.effective_wallet_exposure_limit,
+                    runtime_budget.effective_wallet_exposure_limit_ratio,
                 ),
-                unstuck_threshold: bot.unstuck_threshold,
-                unstuck_close_pct: bot.unstuck_close_pct,
+                unstuck_exposure_trigger_ratio: bot.unstuck_exposure_trigger_ratio,
                 unstuck_ema_gating_enabled: bot.unstuck_ema_gating_enabled,
-                unstuck_ema_dist: bot.unstuck_ema_dist,
-                unstuck_loss_allowance_pct: bot.unstuck_loss_allowance_pct,
-                total_wallet_exposure_limit: bot.total_wallet_exposure_limit,
+                unstuck_ema_distance_fraction: bot.unstuck_ema_distance_fraction,
+                unstuck_loss_allowance_fraction: bot.unstuck_loss_allowance_fraction,
+                total_wallet_exposure_limit_ratio: bot.total_wallet_exposure_limit_ratio,
                 ema_band_upper: ema_bands.upper,
                 ema_band_lower: ema_bands.lower,
                 current_price: sym.order_book.ask,
                 price_step: sym.exchange.price_step,
-                qty_step: sym.exchange.qty_step,
-                min_qty: sym.exchange.min_qty,
-                min_cost: sym.exchange.min_cost,
                 c_mult: sym.exchange.c_mult,
             });
         }
         for s in per_short.iter().filter_map(|v| v.as_ref()) {
-            if matches!(s.mode, TradingMode::Manual | TradingMode::Panic) || s.pos.size == 0.0 {
+            if s.pos.size == 0.0 {
+                continue;
+            }
+            if matches!(s.mode, TradingMode::Manual | TradingMode::Panic) {
+                if collect_live_diagnostics {
+                    diagnostics.unstuck.push(UnstuckDiagnostic::new(
+                        s.symbol_idx,
+                        SHORT,
+                        "mode_blocked",
+                    ));
+                }
                 continue;
             }
             let sym = &input.symbols[s.symbol_idx];
             let bot = &sym.short.bot_params;
             let runtime_budget = workspace.runtime_budget_short[s.symbol_idx];
             let enabled = bot.unstuck_enabled
-                && bot.unstuck_loss_allowance_pct > 0.0
-                && bot.unstuck_close_pct > 0.0
-                && bot.unstuck_threshold > 0.0
-                && bot.total_wallet_exposure_limit > 0.0;
+                && bot.unstuck_loss_allowance_fraction > 0.0
+                && bot.unstuck_exposure_trigger_ratio > 0.0
+                && bot.total_wallet_exposure_limit_ratio > 0.0;
             if !enabled {
+                if collect_live_diagnostics {
+                    diagnostics.unstuck.push(UnstuckDiagnostic::new(
+                        s.symbol_idx,
+                        SHORT,
+                        "disabled",
+                    ));
+                }
                 continue;
             }
             let ema_bands = if bot.unstuck_ema_gating_enabled {
                 match derive_ema_bands_for_spans(
                     s.symbol_idx,
                     &sym.emas,
-                    bot.unstuck_ema_span_0,
-                    bot.unstuck_ema_span_1,
+                    bot.unstuck_ema_span_0_minutes,
+                    bot.unstuck_ema_span_1_minutes,
                 ) {
                     Ok(value) => value,
                     Err(err) => {
@@ -4186,6 +4869,22 @@ mod core {
                             StrategyInputScope::Unstuck,
                             &mut diagnostics,
                         )?;
+                        if collect_live_diagnostics {
+                            let mut row =
+                                UnstuckDiagnostic::new(s.symbol_idx, SHORT, "inputs_unavailable");
+                            if auto_unstuck_allowed {
+                                // Budget availability is independent of the missing EMA. Diagnostic
+                                // failure stays absent and never changes the original scoped defer.
+                                row.allowance = crate::hsl_decay::allowance_for(
+                                    input_balance_raw(input),
+                                    bot.unstuck_loss_allowance_fraction,
+                                    bot.total_wallet_exposure_limit_ratio,
+                                    input.global.realized_pnl_drawdown,
+                                )
+                                .ok();
+                            }
+                            diagnostics.unstuck.push(row);
+                        }
                         continue;
                     }
                 }
@@ -4197,72 +4896,56 @@ mod core {
                 side: SHORT,
                 position_size: s.pos.size,
                 position_price: s.pos.price,
-                wallet_exposure_limit: runtime_budget.effective_wallet_exposure_limit,
-                effective_we_excess_allowance_pct: effective_we_excess_allowance_pct(
+                wallet_exposure_limit_ratio: runtime_budget.effective_wallet_exposure_limit_ratio,
+                effective_we_excess_allowance_fraction: effective_we_excess_allowance_fraction(
                     bot,
-                    runtime_budget.effective_wallet_exposure_limit,
+                    runtime_budget.effective_wallet_exposure_limit_ratio,
                 ),
-                unstuck_threshold: bot.unstuck_threshold,
-                unstuck_close_pct: bot.unstuck_close_pct,
+                unstuck_exposure_trigger_ratio: bot.unstuck_exposure_trigger_ratio,
                 unstuck_ema_gating_enabled: bot.unstuck_ema_gating_enabled,
-                unstuck_ema_dist: bot.unstuck_ema_dist,
-                unstuck_loss_allowance_pct: bot.unstuck_loss_allowance_pct,
-                total_wallet_exposure_limit: bot.total_wallet_exposure_limit,
+                unstuck_ema_distance_fraction: bot.unstuck_ema_distance_fraction,
+                unstuck_loss_allowance_fraction: bot.unstuck_loss_allowance_fraction,
+                total_wallet_exposure_limit_ratio: bot.total_wallet_exposure_limit_ratio,
                 ema_band_upper: ema_bands.upper,
                 ema_band_lower: ema_bands.lower,
                 current_price: sym.order_book.bid,
                 price_step: sym.exchange.price_step,
-                qty_step: sym.exchange.qty_step,
-                min_qty: sym.exchange.min_qty,
-                min_cost: sym.exchange.min_cost,
                 c_mult: sym.exchange.c_mult,
             });
         }
-        let auto_unstuck_allowed = input.global.auto_unstuck_allowed.unwrap_or(
-            input.global.unstuck_allowance_long > 0.0 || input.global.unstuck_allowance_short > 0.0,
-        );
+        let mut unstuck = HashMap::new();
         if auto_unstuck_allowed {
-            if let Some((idx, side, order)) = calc_unstucking_action_with_position_allowances(
+            for proposal in unstuck_proposals(
                 input_balance_raw(input),
-                input.global.realized_pnl_cumsum_max,
-                input.global.realized_pnl_cumsum_last,
+                input.global.realized_pnl_drawdown,
                 &workspace.unstuck_inputs,
-            ) {
-                let ideal = IdealOrder {
-                    symbol_idx: idx,
-                    pside: if side == LONG {
-                        PositionSide::Long
-                    } else {
-                        PositionSide::Short
-                    },
-                    qty: order.qty,
-                    price: order.price,
-                    order_type: order.order_type,
-                };
-                match ideal.pside {
-                    PositionSide::Long => {
-                        if let Some(s) = per_long.get_mut(idx).and_then(|v| v.as_mut()) {
-                            s.closes.push(ideal);
-                        }
-                    }
-                    PositionSide::Short => {
-                        if let Some(s) = per_short.get_mut(idx).and_then(|v| v.as_mut()) {
-                            s.closes.push(ideal);
-                        }
-                    }
-                }
+                collect_live_diagnostics.then_some(&mut diagnostics.unstuck),
+            ).map_err(|_| OrchestratorError::NonFiniteInput {
+                field: "global.realized_pnl_drawdown_or_allowance",
+                symbol_idx: None,
+            })? {
+                let pside = if proposal.side == LONG { PositionSide::Long } else { PositionSide::Short };
+                unstuck.insert((proposal.idx, pside), proposal);
+            }
+        }
+        if collect_live_diagnostics && !auto_unstuck_allowed {
+            for candidate in &workspace.unstuck_inputs {
+                diagnostics.unstuck.push(UnstuckDiagnostic::new(
+                    candidate.idx,
+                    candidate.side,
+                    "planning_disabled",
+                ));
             }
         }
 
         // TWEL enforcer: add auto-reduce closes in addition to normal closes.
         let mut twel_selected_long: HashSet<usize> = HashSet::new();
         let mut twel_selected_short: HashSet<usize> = HashSet::new();
-        if enabled_long
-            && input
-                .global
-                .global_bot_params
-                .long
-                .risk_twel_enforcer_enabled
+        if input
+            .global
+            .global_bot_params
+            .long
+            .risk_twel_enforcer_enabled
         {
             workspace.twel_positions.clear();
             for s in per_long.iter().filter_map(|v| v.as_ref()) {
@@ -4294,12 +4977,12 @@ mod core {
                     .global
                     .global_bot_params
                     .long
-                    .risk_twel_enforcer_threshold,
+                    .risk_twel_enforcer_threshold_ratio,
                 input
                     .global
                     .global_bot_params
                     .long
-                    .total_wallet_exposure_limit,
+                    .total_wallet_exposure_limit_ratio,
                 twel_effective_n_positions,
                 input_balance_raw(input),
                 &workspace.twel_positions,
@@ -4313,6 +4996,7 @@ mod core {
             for (idx, order) in actions {
                 if let Some(s) = per_long.get_mut(idx).and_then(|v| v.as_mut()) {
                     s.closes.push(IdealOrder {
+                        passive_only: false,
                         symbol_idx: idx,
                         pside: PositionSide::Long,
                         qty: order.qty,
@@ -4323,12 +5007,11 @@ mod core {
                 }
             }
         }
-        if enabled_short
-            && input
-                .global
-                .global_bot_params
-                .short
-                .risk_twel_enforcer_enabled
+        if input
+            .global
+            .global_bot_params
+            .short
+            .risk_twel_enforcer_enabled
         {
             workspace.twel_positions.clear();
             for s in per_short.iter().filter_map(|v| v.as_ref()) {
@@ -4360,12 +5043,12 @@ mod core {
                     .global
                     .global_bot_params
                     .short
-                    .risk_twel_enforcer_threshold,
+                    .risk_twel_enforcer_threshold_ratio,
                 input
                     .global
                     .global_bot_params
                     .short
-                    .total_wallet_exposure_limit,
+                    .total_wallet_exposure_limit_ratio,
                 twel_effective_n_positions,
                 input_balance_raw(input),
                 &workspace.twel_positions,
@@ -4379,6 +5062,7 @@ mod core {
             for (idx, order) in actions {
                 if let Some(s) = per_short.get_mut(idx).and_then(|v| v.as_mut()) {
                     s.closes.push(IdealOrder {
+                        passive_only: false,
                         symbol_idx: idx,
                         pside: PositionSide::Short,
                         qty: order.qty,
@@ -4432,9 +5116,9 @@ mod core {
             }
         }
 
-        // Select one loss-admissible protective reducer per symbol, cap aggregate close quantity,
-        // and apply the global realized-loss gate (all close types except panic).
-        gate_lossy_closes_by_peak_balance(input, per_long, per_short, &mut diagnostics);
+        // Reducers reserve position capacity and realized-loss headroom before
+        // ordinary closes are allocated. All symbols and both sides share it.
+        allocate_close_budget(input, per_long, per_short, &unstuck, &mut diagnostics)?;
         push_twel_loss_gate_warnings(
             input,
             per_long,
@@ -4470,13 +5154,7 @@ mod core {
             }
         }
 
-        if enabled_long
-            && input
-                .global
-                .global_bot_params
-                .long
-                .risk_twel_entry_gate_enabled
-        {
+        if enabled_long {
             workspace.all_entries.clear();
             for s in per_long.iter_mut().filter_map(|v| v.as_mut()) {
                 workspace.all_entries.append(&mut s.entries);
@@ -4485,13 +5163,13 @@ mod core {
                 .global
                 .global_bot_params
                 .long
-                .total_wallet_exposure_limit
+                .total_wallet_exposure_limit_ratio
                 .max(0.0);
             let threshold = input
                 .global
                 .global_bot_params
                 .long
-                .risk_twel_enforcer_threshold;
+                .risk_twel_enforcer_threshold_ratio;
             let twel_entry_cap = if threshold.is_finite() && threshold > 0.0 {
                 raw_twel.min(raw_twel * threshold)
             } else {
@@ -4522,13 +5200,7 @@ mod core {
             }
         }
 
-        if enabled_short
-            && input
-                .global
-                .global_bot_params
-                .short
-                .risk_twel_entry_gate_enabled
-        {
+        if enabled_short {
             workspace.all_entries.clear();
             for s in per_short.iter_mut().filter_map(|v| v.as_mut()) {
                 workspace.all_entries.append(&mut s.entries);
@@ -4537,13 +5209,13 @@ mod core {
                 .global
                 .global_bot_params
                 .short
-                .total_wallet_exposure_limit
+                .total_wallet_exposure_limit_ratio
                 .max(0.0);
             let threshold = input
                 .global
                 .global_bot_params
                 .short
-                .risk_twel_enforcer_threshold;
+                .risk_twel_enforcer_threshold_ratio;
             let twel_entry_cap = if threshold.is_finite() && threshold > 0.0 {
                 raw_twel.min(raw_twel * threshold)
             } else {
@@ -4661,7 +5333,7 @@ mod core {
             });
         }
 
-        let orders = orders
+        let orders: Vec<ExecutableOrder> = orders
             .into_iter()
             .map(|order| {
                 let symbol = &input.symbols[order.symbol_idx];
@@ -4681,6 +5353,29 @@ mod core {
             })
             .collect();
 
+        // A held position omitted from ordinary generation still has an explicit unavailable observation.
+        if collect_live_diagnostics {
+            for symbol in &input.symbols {
+                for (side, pside, position) in [
+                    (LONG, "long", symbol.long.position),
+                    (SHORT, "short", symbol.short.position),
+                ] {
+                    if position.size != 0.0
+                        && !diagnostics
+                            .unstuck
+                            .iter()
+                            .any(|row| row.symbol_idx == symbol.symbol_idx && row.pside == pside)
+                    {
+                        diagnostics.unstuck.push(UnstuckDiagnostic::new(
+                            symbol.symbol_idx,
+                            side,
+                            "inputs_unavailable",
+                        ));
+                    }
+                }
+            }
+        }
+
         diagnostics.symbol_states = input
             .symbols
             .iter()
@@ -4693,21 +5388,22 @@ mod core {
                     .as_ref()
                     .map(|state| state.mode)
                     .unwrap_or_else(|| effective_mode(s.short.mode, s.short.position.size != 0.0));
-                let long_allow_initial = symbol_side_eligible(s, PositionSide::Long)
+                let long_allow_initial = enabled_long
+                    && symbol_side_eligible(s, PositionSide::Long, input.timestamp_ms)
                     && workspace.actives_long[s.symbol_idx]
                     && !workspace.one_way_block_initial_long[s.symbol_idx]
                     && effective_min_cost_is_low_enough(
                         input.balance,
-                        input.global.filter_by_min_effective_cost,
+                        input.global.filter_by_min_effective_cost.long,
                         s.effective_min_cost,
                         &s.long.bot_params,
                         &workspace.runtime_budget_long[s.symbol_idx],
                         workspace.derived_long[s.symbol_idx]
                             .strategy_params
-                            .map(|params| strategy_initial_qty_pct(&params))
-                            .unwrap_or(s.long.bot_params.entry_initial_qty_pct),
+                            .map(|params| strategy_initial_qty_fraction(&params))
+                            .unwrap_or(s.long.bot_params.entry_initial_qty_fraction),
                     );
-                if symbol_side_eligible(s, PositionSide::Long)
+                if symbol_side_eligible(s, PositionSide::Long, input.timestamp_ms)
                     && workspace.actives_long[s.symbol_idx]
                     && !workspace.one_way_block_initial_long[s.symbol_idx]
                     && s.long.position.size == 0.0
@@ -4719,30 +5415,31 @@ mod core {
                         PositionSide::Long,
                         input.balance,
                         s.effective_min_cost,
-                        input.global.filter_by_min_effective_cost,
+                        input.global.filter_by_min_effective_cost.long,
                         &s.long.bot_params,
                         &workspace.runtime_budget_long[s.symbol_idx],
                         workspace.derived_long[s.symbol_idx]
                             .strategy_params
-                            .map(|params| strategy_initial_qty_pct(&params))
-                            .unwrap_or(s.long.bot_params.entry_initial_qty_pct),
+                            .map(|params| strategy_initial_qty_fraction(&params))
+                            .unwrap_or(s.long.bot_params.entry_initial_qty_fraction),
                     );
                 }
-                let short_allow_initial = symbol_side_eligible(s, PositionSide::Short)
+                let short_allow_initial = enabled_short
+                    && symbol_side_eligible(s, PositionSide::Short, input.timestamp_ms)
                     && workspace.actives_short[s.symbol_idx]
                     && !workspace.one_way_block_initial_short[s.symbol_idx]
                     && effective_min_cost_is_low_enough(
                         input.balance,
-                        input.global.filter_by_min_effective_cost,
+                        input.global.filter_by_min_effective_cost.short,
                         s.effective_min_cost,
                         &s.short.bot_params,
                         &workspace.runtime_budget_short[s.symbol_idx],
                         workspace.derived_short[s.symbol_idx]
                             .strategy_params
-                            .map(|params| strategy_initial_qty_pct(&params))
-                            .unwrap_or(s.short.bot_params.entry_initial_qty_pct),
+                            .map(|params| strategy_initial_qty_fraction(&params))
+                            .unwrap_or(s.short.bot_params.entry_initial_qty_fraction),
                     );
-                if symbol_side_eligible(s, PositionSide::Short)
+                if symbol_side_eligible(s, PositionSide::Short, input.timestamp_ms)
                     && workspace.actives_short[s.symbol_idx]
                     && !workspace.one_way_block_initial_short[s.symbol_idx]
                     && s.short.position.size == 0.0
@@ -4754,13 +5451,13 @@ mod core {
                         PositionSide::Short,
                         input.balance,
                         s.effective_min_cost,
-                        input.global.filter_by_min_effective_cost,
+                        input.global.filter_by_min_effective_cost.short,
                         &s.short.bot_params,
                         &workspace.runtime_budget_short[s.symbol_idx],
                         workspace.derived_short[s.symbol_idx]
                             .strategy_params
-                            .map(|params| strategy_initial_qty_pct(&params))
-                            .unwrap_or(s.short.bot_params.entry_initial_qty_pct),
+                            .map(|params| strategy_initial_qty_fraction(&params))
+                            .unwrap_or(s.short.bot_params.entry_initial_qty_fraction),
                     );
                 }
                 SymbolStateDiagnostic {
@@ -4768,14 +5465,14 @@ mod core {
                     long: SymbolSideStateDiagnostic {
                         input_mode: s.long.mode,
                         effective_mode: long_mode,
-                        active: symbol_side_eligible(s, PositionSide::Long)
+                        active: symbol_side_eligible(s, PositionSide::Long, input.timestamp_ms)
                             && workspace.actives_long[s.symbol_idx],
                         allow_initial: long_allow_initial,
                     },
                     short: SymbolSideStateDiagnostic {
                         input_mode: s.short.mode,
                         effective_mode: short_mode,
-                        active: symbol_side_eligible(s, PositionSide::Short)
+                        active: symbol_side_eligible(s, PositionSide::Short, input.timestamp_ms)
                             && workspace.actives_short[s.symbol_idx],
                         allow_initial: short_allow_initial,
                     },
@@ -4794,37 +5491,40 @@ mod core {
         use super::*;
         use crate::orchestrator::EntryPeekHints;
         use std::collections::HashSet;
+        use crate::utils::{calc_pnl_long, qty_to_cost};
+
+        include!("orchestrator_activation_tests.rs");
 
         fn tm_params_for_test(
             bot_params: &BotParams,
         ) -> crate::strategies::TrailingMartingaleParams {
             crate::strategies::TrailingMartingaleParams {
-                volatility_ema_span_1h: bot_params.entry_volatility_ema_span_1h,
-                volatility_ema_span_1m: bot_params.entry_volatility_ema_span_1m,
+                log_range_ema_span_1h_candles: bot_params.entry_log_range_ema_span_1h_candles,
+                log_range_ema_span_minutes: bot_params.entry_log_range_ema_span_minutes,
                 entry: crate::strategies::TrailingMartingaleEntryParams {
-                    ema_span_0: bot_params.ema_span_0,
-                    ema_span_1: bot_params.ema_span_1,
-                    double_down_factor: bot_params.entry_grid_double_down_factor,
+                    ema_span_0_minutes: bot_params.ema_span_0_minutes,
+                    ema_span_1_minutes: bot_params.ema_span_1_minutes,
+                    reentry_qty_multiplier: bot_params.entry_grid_reentry_qty_multiplier,
                     ema_gate_mode: crate::strategies::EmaGateMode::Initial,
-                    initial_ema_dist: bot_params.entry_initial_ema_dist,
-                    initial_qty_pct: bot_params.entry_initial_qty_pct,
-                    threshold_base_pct: bot_params.entry_grid_spacing_pct,
-                    threshold_we_weight: bot_params.entry_we_weight,
-                    threshold_volatility_1h_weight: bot_params.entry_weight_volatility_1h,
-                    threshold_volatility_1m_weight: bot_params.entry_weight_volatility_1m,
-                    retracement_base_pct: bot_params.entry_trailing_retracement_pct,
-                    retracement_we_weight: bot_params.entry_we_weight,
-                    retracement_volatility_1h_weight: bot_params.entry_weight_volatility_1h,
-                    retracement_volatility_1m_weight: bot_params.entry_weight_volatility_1m,
+                    initial_ema_distance_fraction: bot_params.entry_initial_ema_distance_fraction,
+                    initial_qty_fraction: bot_params.entry_initial_qty_fraction,
+                    threshold_base: bot_params.entry_grid_threshold_base,
+                    threshold_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
+                    threshold_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
+                    threshold_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
+                    retracement_base: bot_params.entry_trailing_retracement_base,
+                    retracement_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
+                    retracement_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
+                    retracement_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
                 },
                 close: crate::strategies::TrailingMartingaleCloseParams {
-                    qty_pct: bot_params.close_grid_qty_pct,
-                    threshold_base_pct: bot_params.close_trailing_threshold_pct,
-                    threshold_volatility_1h_weight: bot_params.close_weight_volatility_1h,
-                    threshold_volatility_1m_weight: bot_params.close_weight_volatility_1m,
-                    retracement_base_pct: bot_params.close_trailing_retracement_pct,
-                    retracement_volatility_1h_weight: bot_params.close_weight_volatility_1h,
-                    retracement_volatility_1m_weight: bot_params.close_weight_volatility_1m,
+                    qty_fraction: bot_params.close_grid_qty_fraction,
+                    threshold_base: bot_params.close_trailing_threshold_base,
+                    threshold_log_range_1h_slope: bot_params.close_log_range_1h_slope,
+                    threshold_log_range_1m_slope: bot_params.close_log_range_1m_slope,
+                    retracement_base: bot_params.close_trailing_retracement_base,
+                    retracement_log_range_1h_slope: bot_params.close_log_range_1h_slope,
+                    retracement_log_range_1m_slope: bot_params.close_log_range_1m_slope,
                     ..Default::default()
                 },
             }
@@ -4842,18 +5542,20 @@ mod core {
             emas.h1.log_range.push((1.0_f64, 1.0));
 
             let mut bp = BotParams::default();
-            bp.ema_span_0 = 10.0;
-            bp.ema_span_1 = 20.0;
-            bp.entry_volatility_ema_span_1h = 1.0;
-            bp.filter_volume_ema_span_1m = 10.0;
-            bp.filter_volatility_ema_span_1m = 10.0;
-            bp.total_wallet_exposure_limit = 1.0;
+            bp.ema_span_0_minutes = 10.0;
+            bp.ema_span_1_minutes = 20.0;
+            bp.entry_log_range_ema_span_1h_candles = 1.0;
+            bp.forager_volume_ema_span_minutes = 10.0;
+            bp.forager_log_range_ema_span_minutes = 10.0;
+            bp.total_wallet_exposure_limit_ratio = 1.0;
             bp.n_positions = 1;
-            bp.wallet_exposure_limit = 1.0;
-            bp.entry_initial_qty_pct = 1.0;
+            bp.wallet_exposure_limit_ratio = 1.0;
+            bp.entry_initial_qty_fraction = 1.0;
 
             SymbolInput {
+                inception_timestamp_ms: None,
                 symbol_idx: idx,
+                symbol: format!("symbol_{idx}"),
                 order_book: OrderBook {
                     bid: 100.0,
                     ask: 100.0,
@@ -4868,13 +5570,14 @@ mod core {
                 },
                 tradable: true,
                 allow_missing_strategy_inputs: false,
-                unilateralness_warmup_spans: Vec::new(),
-                unilateralness_unavailable: Default::default(),
+                rms_directionality_warmup_spans: Vec::new(),
+                rms_directionality_unavailable: Default::default(),
                 next_candle: None,
                 effective_min_cost: 0.0,
                 emas,
                 forager_m1: None,
                 long: SymbolSideInput {
+                    minimum_coin_age_days: 0.0,
                     mode: None,
                     position: Position::default(),
                     trailing: TrailingPriceBundle::default(),
@@ -4886,6 +5589,7 @@ mod core {
                     runtime_budget: None,
                 },
                 short: SymbolSideInput {
+                    minimum_coin_age_days: 0.0,
                     mode: None,
                     position: Position::default(),
                     trailing: TrailingPriceBundle::default(),
@@ -4940,7 +5644,7 @@ mod core {
         fn production_twel_gate_for_test(
             pside: PositionSide,
             balance: f64,
-            total_wallet_exposure_limit: f64,
+            total_wallet_exposure_limit_ratio: f64,
             positions: &[GateEntriesPosition],
             entries: &[IdealOrder],
             symbols: &[SymbolInput],
@@ -4954,7 +5658,7 @@ mod core {
             gate_entries_by_twel_deterministic(
                 pside,
                 balance,
-                total_wallet_exposure_limit,
+                total_wallet_exposure_limit_ratio,
                 &make_basic_global(),
                 positions,
                 &mut entries,
@@ -4971,7 +5675,7 @@ mod core {
         fn reference_twel_gate_for_test(
             pside: PositionSide,
             balance: f64,
-            total_wallet_exposure_limit: f64,
+            total_wallet_exposure_limit_ratio: f64,
             positions: &[GateEntriesPosition],
             entries: &[IdealOrder],
             symbols: &[SymbolInput],
@@ -4999,12 +5703,13 @@ mod core {
             let signed_orders: Vec<IdealOrder> = crate::risk::gate_entries_by_twel(
                 pside.to_pside_int(),
                 balance,
-                total_wallet_exposure_limit,
+                total_wallet_exposure_limit_ratio,
                 positions,
                 &candidates,
             )
             .into_iter()
             .map(|decision| IdealOrder {
+                passive_only: false,
                 symbol_idx: decision.idx,
                 pside,
                 qty: match pside {
@@ -5021,7 +5726,7 @@ mod core {
         fn assert_twel_gate_matches_reference(
             pside: PositionSide,
             balance: f64,
-            total_wallet_exposure_limit: f64,
+            total_wallet_exposure_limit_ratio: f64,
             positions: &[GateEntriesPosition],
             entries: &[IdealOrder],
             symbols: &[SymbolInput],
@@ -5029,7 +5734,7 @@ mod core {
             let production = production_twel_gate_for_test(
                 pside,
                 balance,
-                total_wallet_exposure_limit,
+                total_wallet_exposure_limit_ratio,
                 positions,
                 entries,
                 symbols,
@@ -5037,7 +5742,7 @@ mod core {
             let reference = reference_twel_gate_for_test(
                 pside,
                 balance,
-                total_wallet_exposure_limit,
+                total_wallet_exposure_limit_ratio,
                 positions,
                 entries,
                 symbols,
@@ -5050,17 +5755,20 @@ mod core {
 
         fn make_basic_global() -> OrchestratorGlobal {
             OrchestratorGlobal {
-                filter_by_min_effective_cost: false,
+                side_activation: crate::types::SideActivation::uniform(true),
+                forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                 market_orders_allowed: false,
-                market_order_near_touch_threshold: 0.001,
-                market_order_slippage_pct: 0.0,
+                market_order_near_touch_fraction: 0.001,
+                market_order_slippage_fraction: 0.0,
                 panic_close_market: false,
                 auto_unstuck_allowed: Some(true),
                 unstuck_allowance_long: 0.0,
                 unstuck_allowance_short: 0.0,
-                max_realized_loss_pct: 1.0,
-                realized_pnl_cumsum_max: 0.0,
-                realized_pnl_cumsum_last: 0.0,
+                loss_gate_enabled: false,
+                loss_gate_max_drawdown_fraction: None,
+                realized_pnl_drawdown: 0.0,
+                limit_orders_post_only: false,
                 sort_global: true,
                 global_bot_params: BotParamsPair::default(),
                 hedge_mode: true,
@@ -5068,16 +5776,416 @@ mod core {
             }
         }
 
+        fn unstuck_diagnostic_test_input() -> OrchestratorInput {
+            let mut global = make_basic_global();
+            global
+                .global_bot_params
+                .long
+                .total_wallet_exposure_limit_ratio = 1.0;
+            global.global_bot_params.long.n_positions = 1;
+            let mut symbol = make_basic_symbol(0);
+            symbol.long.position = Position {
+                size: 10.0,
+                price: 110.0,
+            };
+            symbol.long.bot_params.unstuck_enabled = true;
+            symbol.long.bot_params.unstuck_loss_allowance_fraction = 0.1;
+            symbol.long.bot_params.unstuck_exposure_trigger_ratio = 0.5;
+            symbol.long.bot_params.unstuck_ema_gating_enabled = false;
+            symbol.long.bot_params.risk_wel_enforcer_threshold_ratio = 0.0;
+            symbol.long.bot_params.risk_twel_enforcer_threshold_ratio = 0.0;
+            OrchestratorInput {
+                balance: 1_000.0,
+                balance_raw: 1_000.0,
+                timestamp_ms: 0,
+                global,
+                symbols: vec![symbol],
+                peek_hints: None,
+                forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
+            }
+        }
+
         #[test]
-        fn market_execution_uses_near_touch_threshold() {
+        fn flat_volatility_defers_only_dependent_intents_and_recovers() {
+            let mut input = unstuck_diagnostic_test_input();
+            input.global.side_activation.short = false;
+            let symbol = &mut input.symbols[0];
+            symbol.long.position.size = 2.0;
+            symbol.long.bot_params.entry_initial_qty_fraction = 0.01;
+            symbol.long.bot_params.entry_grid_reentry_qty_multiplier = 1.0;
+            symbol
+                .long
+                .bot_params
+                .close_trailing_threshold_base = 0.01;
+            sync_trailing_martingale_strategy_params(symbol);
+            let mut tm = tm_params_for_test(&symbol.long.bot_params);
+            tm.entry.threshold_log_range_1h_slope = 1.0;
+            tm.entry.threshold_base = 0.0;
+            symbol.long.parsed_strategy_params = Some(StrategyParams::TrailingMartingale(tm));
+            symbol.emas.h1.log_range = vec![(1.0, 0.0)];
+            let warning = OrchestratorWarning::StrategyInputUnavailable {
+                symbol_idx: 0,
+                pside: PositionSide::Long,
+                scope: StrategyInputScope::StrategyOrders,
+            };
+            let flat = compute_ideal_orders(&input).unwrap();
+            assert!(flat.diagnostics.warnings.contains(&warning));
+            assert!(flat
+                .orders
+                .iter()
+                .all(|o| is_close_order_type(o.order_type)));
+            assert!(flat
+                .orders
+                .iter()
+                .any(|o| o.order_type == OrderType::CloseGridLong));
+            input.symbols[0].emas.h1.log_range[0].1 = 0.02;
+            let ready = compute_ideal_orders(&input).unwrap();
+            assert!(!ready.diagnostics.warnings.contains(&warning));
+            assert!(ready
+                .orders
+                .iter()
+                .any(|o| !is_close_order_type(o.order_type)));
+
+            tm.entry.threshold_log_range_1h_slope = 0.0;
+            tm.entry.threshold_base = 0.01;
+            tm.log_range_ema_span_minutes = 10.0;
+            tm.close.retracement_log_range_1m_slope = 1.0;
+            input.symbols[0].long.parsed_strategy_params =
+                Some(StrategyParams::TrailingMartingale(tm));
+            input.symbols[0].emas.m1.log_range = vec![(10.0, 0.0)];
+            let close_deferred = compute_ideal_orders(&input).unwrap();
+            assert!(close_deferred.diagnostics.warnings.contains(&warning));
+            assert!(close_deferred
+                .orders
+                .iter()
+                .any(|o| !is_close_order_type(o.order_type)));
+            assert!(!close_deferred
+                .orders
+                .iter()
+                .any(|o| o.order_type == OrderType::CloseGridLong));
+
+            input.symbols[0].long.position.size = 10.0;
+            let unstuck = compute_ideal_orders(&input).unwrap();
+            assert!(unstuck
+                .orders
+                .iter()
+                .any(|o| o.order_type == OrderType::CloseUnstuckLong));
+            input.symbols[0].long.bot_params.wallet_exposure_limit_ratio = 0.5;
+            input.symbols[0].long.bot_params.unstuck_enabled = false;
+            input.symbols[0]
+                .long
+                .bot_params
+                .risk_wel_enforcer_threshold_ratio = 1.0;
+            let wel = compute_ideal_orders(&input).unwrap();
+            assert!(wel
+                .orders
+                .iter()
+                .any(|o| o.order_type == OrderType::CloseAutoReduceWelLong));
+
+            // Signed slopes that cancel a positive log-range EMA on a moving market
+            // must NOT trigger flat-series deferral; TM retracement takes the grid branch.
+            tm.entry.threshold_base = 0.01;
+            tm.entry.threshold_log_range_1h_slope = 0.0;
+            tm.entry.threshold_log_range_1m_slope = 0.0;
+            tm.entry.retracement_base = 0.0;
+            tm.entry.retracement_log_range_1h_slope = 1.0;
+            tm.entry.retracement_log_range_1m_slope = -2.0;
+            tm.close.retracement_log_range_1m_slope = 0.0;
+            tm.log_range_ema_span_1h_candles = 1.0;
+            tm.log_range_ema_span_minutes = 10.0;
+            input.symbols[0].long.position.size = 2.0;
+            input.symbols[0].long.bot_params.wallet_exposure_limit_ratio = 1.0;
+            input.symbols[0].long.bot_params.risk_wel_enforcer_threshold_ratio = 0.0;
+            input.symbols[0].long.parsed_strategy_params =
+                Some(StrategyParams::TrailingMartingale(tm));
+            input.symbols[0].emas.h1.log_range = vec![(1.0, 0.01)];
+            input.symbols[0].emas.m1.log_range = vec![(10.0, 0.01)];
+            let cancelled = compute_ideal_orders(&input).unwrap();
+            assert!(!cancelled.diagnostics.warnings.contains(&warning));
+            assert!(cancelled
+                .orders
+                .iter()
+                .any(|o| o.order_type == OrderType::EntryGridNormalLong));
+        }
+
+        #[test]
+        fn ema_anchor_volatility_offset_selects_forager_symbol_and_one_way_side() {
+            let mut input = forager_rms_input(&[0.0, 0.0]);
+            input.global.strategy_kind = StrategyKind::EmaAnchor;
+            let weights = &mut input.global.global_bot_params.long.forager_score_weights;
+            weights.rms_directionality = 0.0;
+            weights.ema_readiness = 1.0;
+            let ea = crate::strategies::EmaAnchorParams {
+                ema_span_0_minutes: 10.0,
+                ema_span_1_minutes: 20.0,
+                offset_base: 0.001,
+                offset_log_range_ema_span_minutes: 10.0,
+                offset_log_range_1m_slope: 1.0,
+                base_qty_fraction: 0.1,
+                ..Default::default()
+            };
+            for symbol in &mut input.symbols {
+                symbol.long.parsed_strategy_params = Some(StrategyParams::EmaAnchor(ea));
+                symbol.short.parsed_strategy_params = Some(StrategyParams::EmaAnchor(ea));
+                symbol.emas.m1.log_range =
+                    vec![(10.0, if symbol.symbol_idx == 0 { 0.1 } else { 0.01 })];
+            }
+            let ranked = compute_ideal_orders(&input).unwrap();
+            assert!(ranked
+                .orders
+                .iter()
+                .any(|o| o.symbol_idx == 1 && o.order_type == OrderType::EntryEmaAnchorLong));
+            input.symbols.truncate(1);
+            input.global.hedge_mode = false;
+            input.global.side_activation.short = true;
+            input.global.global_bot_params.short = input.global.global_bot_params.long.clone();
+            input.symbols[0].short.parsed_strategy_params = Some(StrategyParams::EmaAnchor(
+                crate::strategies::EmaAnchorParams {
+                    offset_log_range_1m_slope: 0.0,
+                    ..ea
+                },
+            ));
+            let one_way = compute_ideal_orders(&input).unwrap();
+            assert!(one_way
+                .orders
+                .iter()
+                .any(|o| o.order_type == OrderType::EntryEmaAnchorShort));
+
+            // Negative or non-finite strategy log-range EMA must fail loudly in Forager EA
+            // readiness rather than being masked as InvalidEmaBands.
+            let mut invalid_forager = forager_rms_input(&[0.0, 0.0]);
+            invalid_forager.global.strategy_kind = StrategyKind::EmaAnchor;
+            let fw = &mut invalid_forager.global.global_bot_params.long.forager_score_weights;
+            fw.rms_directionality = 0.0;
+            fw.ema_readiness = 1.0;
+            for symbol in &mut invalid_forager.symbols {
+                symbol.long.parsed_strategy_params = Some(StrategyParams::EmaAnchor(ea));
+                symbol.short.parsed_strategy_params = Some(StrategyParams::EmaAnchor(ea));
+                symbol.emas.m1.log_range =
+                    vec![(10.0, if symbol.symbol_idx == 0 { -0.01 } else { 0.01 })];
+            }
+            let err = compute_ideal_orders(&invalid_forager).unwrap_err();
+            assert!(matches!(
+                err,
+                OrchestratorError::NonFiniteInput {
+                    field: "log_range_ema_1m",
+                    ..
+                }
+            ));
+            assert!(!one_way
+                .orders
+                .iter()
+                .any(|o| o.order_type == OrderType::EntryEmaAnchorLong));
+        }
+
+        #[test]
+        fn ema_anchor_flat_offset_defers_and_recovers() {
+            let mut input = forager_rms_input(&[0.0]);
+            input.global.strategy_kind = StrategyKind::EmaAnchor;
+            let ea = crate::strategies::EmaAnchorParams {
+                ema_span_0_minutes: 10.0,
+                ema_span_1_minutes: 20.0,
+                offset_base: 0.0,
+                offset_log_range_ema_span_minutes: 10.0,
+                offset_log_range_1m_slope: 1.0,
+                base_qty_fraction: 0.1,
+                ..Default::default()
+            };
+            input.symbols[0].long.parsed_strategy_params = Some(StrategyParams::EmaAnchor(ea));
+            input.symbols[0].short.parsed_strategy_params = Some(StrategyParams::EmaAnchor(ea));
+            input.symbols[0].emas.m1.log_range = vec![(10.0, 0.0)];
+            let flat = compute_ideal_orders(&input).unwrap();
+            assert!(flat.orders.is_empty());
+            assert!(flat.diagnostics.warnings.contains(
+                &OrchestratorWarning::StrategyInputUnavailable {
+                    symbol_idx: 0,
+                    pside: PositionSide::Long,
+                    scope: StrategyInputScope::StrategyOrders,
+                }
+            ));
+            input.symbols[0].emas.m1.log_range = vec![(10.0, 0.001), (10.0, 0.02)];
+            let recovered = compute_ideal_orders(&input).unwrap();
+            let entry = recovered
+                .orders
+                .iter()
+                .find(|o| o.order_type == OrderType::EntryEmaAnchorLong)
+                .unwrap();
+            // The first tuple holds the independently seeded forager EMA.
+            assert_eq!(entry.price, 98.0);
+        }
+
+        #[test]
+        fn unstuck_diagnostics_report_disabled_mode_and_planning_gates() {
+            for expected in [
+                "disabled",
+                "mode_blocked",
+                "planning_disabled",
+                "inputs_unavailable",
+            ] {
+                let mut input = unstuck_diagnostic_test_input();
+                match expected {
+                    "disabled" => input.symbols[0].long.bot_params.unstuck_enabled = false,
+                    "mode_blocked" => input.symbols[0].long.mode = Some(TradingMode::Manual),
+                    "planning_disabled" => input.global.auto_unstuck_allowed = Some(false),
+                    _ => {
+                        input.symbols[0].allow_missing_strategy_inputs = true;
+                        input.symbols[0].long.bot_params.unstuck_ema_gating_enabled = true;
+                        input.symbols[0].long.bot_params.unstuck_ema_span_0_minutes = 100.0;
+                        input.symbols[0].long.bot_params.unstuck_ema_span_1_minutes = 200.0;
+                    }
+                }
+                let output = compute_ideal_orders_for_test(&input).unwrap();
+                assert_eq!(output.diagnostics.unstuck.len(), 1);
+                assert_eq!(output.diagnostics.unstuck[0].reason, expected);
+                assert!(!output.diagnostics.unstuck[0].proposed);
+                if expected == "inputs_unavailable" {
+                    assert_eq!(output.diagnostics.unstuck[0].allowance, Some(100.0));
+                }
+            }
+        }
+
+        #[test]
+        fn exhausted_gate_blocks_unstuck_only_if_a_valid_lot_exists() {
+            for (minimum, reason) in [(0.1, "loss_gate_blocked"), (0.5, "no_valid_lot")] {
+                let mut input = unstuck_diagnostic_test_input();
+                input.global.loss_gate_enabled = true;
+                input.global.loss_gate_max_drawdown_fraction = Some(0.0);
+                let symbol = &mut input.symbols[0];
+                symbol.long.position.price = 100.0;
+                symbol.long.bot_params.unstuck_exposure_trigger_ratio = 0.99;
+                symbol.order_book = OrderBook { bid: 99.0, ask: 99.0 };
+                symbol.exchange.min_qty = minimum;
+
+                let output = compute_ideal_orders_for_test(&input).unwrap();
+                let allocation = output
+                    .diagnostics
+                    .close_allocations
+                    .iter()
+                    .find(|row| row.order_type == OrderType::CloseUnstuckLong)
+                    .unwrap();
+                assert_eq!(allocation.proposed_qty, -0.1);
+                assert_eq!(allocation.outcome, "blocked");
+                assert_eq!(output.diagnostics.unstuck[0].reason, reason);
+                assert_eq!(
+                    output.diagnostics.loss_gate_blocks.iter().any(|block| {
+                        block.order_type == OrderType::CloseUnstuckLong
+                    }),
+                    minimum == 0.1,
+                );
+            }
+        }
+
+        #[test]
+        fn unstuck_diagnostics_distinguish_selected_blocked_and_superseded_intents() {
+            for expected in ["selected", "loss_gate_blocked", "superseded"] {
+                let mut input = unstuck_diagnostic_test_input();
+                match expected {
+                    "loss_gate_blocked" => {
+                        input.global.loss_gate_enabled = true;
+                        input.global.loss_gate_max_drawdown_fraction = Some(0.0);
+                    }
+                    "superseded" => {
+                        input.symbols[0].long.bot_params.wallet_exposure_limit_ratio = 0.5;
+                        input.symbols[0].long.bot_params.unstuck_exposure_trigger_ratio = 2.0;
+                        input.symbols[0]
+                            .long
+                            .bot_params
+                            .risk_wel_enforcer_threshold_ratio = 1.0;
+                    }
+                    _ => {}
+                }
+                let output = compute_ideal_orders_for_test(&input).unwrap();
+                assert_eq!(output.diagnostics.unstuck.len(), 1);
+                let row = &output.diagnostics.unstuck[0];
+                assert!(row.proposed);
+                assert_eq!(row.reason, expected);
+                let selected = output
+                    .orders
+                    .iter()
+                    .find(|order| order.order_type == OrderType::CloseUnstuckLong);
+                assert_eq!(selected.is_some(), expected == "selected");
+                if let Some(order) = selected {
+                    assert_eq!(row.qty, Some(order.qty));
+                    assert_eq!(row.price, Some(order.price));
+                    let fee = qty_to_cost(order.qty.abs(), order.price, 1.0)
+                        * input.symbols[0].exchange.taker_fee_fraction;
+                    assert_eq!(
+                        row.estimated_pnl,
+                        Some(calc_pnl_long(110.0, order.price, order.qty, 1.0) - fee)
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn observed_and_replay_paths_have_identical_orders() {
+            for case in 0..6 {
+                let mut input = unstuck_diagnostic_test_input();
+                match case {
+                    0 => input.global.market_orders_allowed = true,
+                    1 => input.global.realized_pnl_drawdown = 1_000.0,
+                    2 => { input.global.loss_gate_enabled = true; input.global.loss_gate_max_drawdown_fraction = Some(0.001); }
+                    3 => input.symbols[0].long.mode = Some(TradingMode::Manual),
+                    4 => input.global.auto_unstuck_allowed = Some(false),
+                    _ => input.symbols[0].long.bot_params.unstuck_enabled = false,
+                }
+                for symbol in &mut input.symbols {
+                    sync_trailing_martingale_strategy_params(symbol);
+                }
+                let mut observed = super::compute_ideal_orders(&input).unwrap();
+                let mut workspace = OrchestratorWorkspace::default();
+                let replay =
+                    super::compute_ideal_orders_with_workspace(&input, &mut workspace).unwrap();
+                assert!(replay.diagnostics.unstuck.is_empty());
+                assert!(replay.diagnostics.forager_selections.is_empty());
+                assert!(replay.diagnostics.close_availability.is_empty());
+                assert_eq!(observed.diagnostics.unstuck.len(), 1);
+                observed.diagnostics.unstuck.clear();
+                observed.diagnostics.forager_selections.clear();
+                observed.diagnostics.close_availability.clear();
+                assert_eq!(
+                    serde_json::to_value(observed).unwrap(),
+                    serde_json::to_value(replay).unwrap()
+                );
+            }
+        }
+
+        #[test]
+        fn unstuck_diagnostics_project_market_slippage_and_net_fees() {
+            let mut input = unstuck_diagnostic_test_input();
+            input.global.market_orders_allowed = true;
+            input.global.market_order_slippage_fraction = 0.01;
+            input.symbols[0].exchange.taker_fee_fraction = 0.001;
+            let output = compute_ideal_orders_for_test(&input).unwrap();
+            let row = &output.diagnostics.unstuck[0];
+            assert_eq!(row.reason, "selected");
+            let order = output
+                .orders
+                .iter()
+                .find(|order| order.order_type == OrderType::CloseUnstuckLong)
+                .unwrap();
+            assert_eq!(order.execution_type, ExecutionType::Market);
+            assert_eq!(
+                row.estimated_pnl,
+                Some(
+                    calc_pnl_long(110.0, 99.0, order.qty, 1.0)
+                        - qty_to_cost(order.qty.abs(), 99.0, 1.0) * 0.001
+                )
+            );
+        }
+
+        #[test]
+        fn market_execution_uses_near_touch_fraction() {
             let mut global = make_basic_global();
             global.market_orders_allowed = true;
-            global.market_order_near_touch_threshold = 0.001;
+            global.market_order_near_touch_fraction = 0.001;
             let order_book = OrderBook {
                 bid: 100.0,
                 ask: 100.0,
             };
             let order = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: -1.0,
@@ -5104,7 +6212,7 @@ mod core {
         fn promoted_market_closes_use_executable_touch_minimum() {
             let mut global = make_basic_global();
             global.market_orders_allowed = true;
-            global.market_order_near_touch_threshold = 0.001;
+            global.market_order_near_touch_fraction = 0.001;
             let order_book = OrderBook {
                 bid: 99.95,
                 ask: 100.05,
@@ -5130,6 +6238,7 @@ mod core {
                 OrderType::CloseEmaAnchorLong,
             ] {
                 let mut order = IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1.0,
@@ -5154,7 +6263,7 @@ mod core {
         fn short_market_entry_uses_executable_touch_minimum() {
             let mut global = make_basic_global();
             global.market_orders_allowed = true;
-            global.market_order_near_touch_threshold = 0.001;
+            global.market_order_near_touch_fraction = 0.001;
             let order_book = OrderBook {
                 bid: 99.95,
                 ask: 100.05,
@@ -5168,6 +6277,7 @@ mod core {
                 ..Default::default()
             };
             let mut order = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
                 qty: -1.0,
@@ -5191,24 +6301,50 @@ mod core {
             for pside in [PositionSide::Long, PositionSide::Short] {
                 for size in [0.0, 0.000003, 1.0] {
                     for execution_type in [ExecutionType::Limit, ExecutionType::Market] {
-                        let signed_size = if pside == PositionSide::Long { size } else { -size };
+                        let signed_size = if pside == PositionSide::Long {
+                            size
+                        } else {
+                            -size
+                        };
                         let input = ProtectiveCloseInput {
-                            symbol_idx: 7, pside, position_size: signed_size,
-                            order_book: OrderBook { bid: 99.97, ask: 100.03 },
-                            price_step: 0.1, execution_type,
+                            symbol_idx: 7,
+                            pside,
+                            position_size: signed_size,
+                            order_book: OrderBook {
+                                bid: 99.97,
+                                ask: 100.03,
+                            },
+                            price_step: 0.1,
+                            execution_type,
                         };
                         let orders = compute_protective_closes(&[input.clone()]).unwrap();
-                        if size == 0.0 { assert!(orders.is_empty()); continue; }
-                        let old = calc_panic_close(7, pside,
-                            &Position { size: signed_size, price: 123.0 },
+                        if size == 0.0 {
+                            assert!(orders.is_empty());
+                            continue;
+                        }
+                        let old = calc_panic_close(
+                            7,
+                            pside,
+                            &Position {
+                                size: signed_size,
+                                price: 123.0,
+                            },
                             &input.order_book,
-                            &ExchangeParams { price_step: 0.1, ..Default::default() }).unwrap();
+                            &ExchangeParams {
+                                price_step: 0.1,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
                         assert_eq!(orders.len(), 1);
                         assert_eq!(orders[0].qty, old.qty);
                         assert_eq!(orders[0].price, old.price);
                         assert_eq!(orders[0].order_type, old.order_type);
                         assert_eq!(orders[0].execution_type, execution_type);
-                        assert_eq!(orders[0].execution_priority, ExecutionPriority::RiskCritical);
+                        assert_eq!(
+                            orders[0].execution_priority,
+                            ExecutionPriority::RiskCritical
+                        );
                     }
                 }
             }
@@ -5217,9 +6353,15 @@ mod core {
         #[test]
         fn minimal_protective_close_rejects_whole_invalid_batch() {
             let good = ProtectiveCloseInput {
-                symbol_idx: 0, pside: PositionSide::Long, position_size: 1.0,
-                order_book: OrderBook { bid: 99.0, ask: 100.0 },
-                price_step: 0.1, execution_type: ExecutionType::Market,
+                symbol_idx: 0,
+                pside: PositionSide::Long,
+                position_size: 1.0,
+                order_book: OrderBook {
+                    bid: 99.0,
+                    ask: 100.0,
+                },
+                price_step: 0.1,
+                execution_type: ExecutionType::Market,
             };
             assert!(compute_protective_closes(&[good.clone(), good.clone()]).is_err());
             for bad in [f64::NAN, f64::INFINITY, -1.0] {
@@ -5427,6 +6569,7 @@ mod core {
                 ask: 101.0,
             };
             let make = |order_type, qty| IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty,
@@ -5485,30 +6628,33 @@ mod core {
         fn min_effective_cost_block_diagnostic_emitted_for_forager_candidates() {
             let mut sym = make_basic_symbol(0);
             sym.effective_min_cost = 10.1;
-            sym.long.bot_params.wallet_exposure_limit = 1.5;
-            sym.long.bot_params.entry_initial_qty_pct = 0.0192;
+            sym.long.bot_params.wallet_exposure_limit_ratio = 1.5;
+            sym.long.bot_params.entry_initial_qty_fraction = 0.0192;
 
             let input = OrchestratorInput {
                 timestamp_ms: 0,
                 balance: 51.154957,
                 balance_raw: 51.154957,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: true,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(true),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: {
                         let mut pair = BotParamsPair::default();
                         pair.long.n_positions = 1;
-                        pair.long.total_wallet_exposure_limit = 1.5;
+                        pair.long.total_wallet_exposure_limit_ratio = 1.5;
                         pair
                     },
                     hedge_mode: true,
@@ -5517,6 +6663,7 @@ mod core {
                 symbols: vec![sym],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
 
             let out = compute_ideal_orders_for_test(&input).unwrap();
@@ -5537,17 +6684,16 @@ mod core {
 
             let mut global = make_basic_global();
             global.global_bot_params.long.n_positions = 1;
-            global.global_bot_params.long.total_wallet_exposure_limit = 1.0;
-            global.global_bot_params.long.forager_volume_drop_pct = 0.5;
+            global.global_bot_params.long.total_wallet_exposure_limit_ratio = 1.0;
             global.global_bot_params.long.forager_score_weights =
                 crate::types::ForagerScoreWeights {
-                    unilateralness: 0.0,
+                    rms_directionality: 0.0,
                     volume: 1.0,
                     ema_readiness: 1.0,
-                    volatility: 1.0,
+                    log_range: 1.0,
                 };
             global.global_bot_params.short.n_positions = 0;
-            global.global_bot_params.short.total_wallet_exposure_limit = 0.0;
+            global.global_bot_params.short.total_wallet_exposure_limit_ratio = 0.0;
 
             let input = OrchestratorInput {
                 timestamp_ms: 0,
@@ -5557,6 +6703,7 @@ mod core {
                 symbols: vec![symbol],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
 
             let out = compute_ideal_orders_for_test(&input).unwrap();
@@ -5574,16 +6721,161 @@ mod core {
             assert!(selection.top_scores.is_empty());
         }
 
+        fn forager_rms_input(scores: &[f64]) -> OrchestratorInput {
+            let mut global = make_basic_global();
+            global.global_bot_params.long.n_positions = 1;
+            global.global_bot_params.long.total_wallet_exposure_limit_ratio = 1.0;
+            global.global_bot_params.long.forager_score_weights = crate::types::ForagerScoreWeights {
+                volume: 0.0,
+                ema_readiness: 0.0,
+                log_range: 0.0,
+                rms_directionality: 1.0,
+            };
+            global.side_activation.short = false;
+            let symbols = scores
+                .iter()
+                .enumerate()
+                .map(|(i, &score)| {
+                    let mut symbol = make_basic_symbol(i);
+                    symbol.long.bot_params.rms_directionality_ema_span_minutes = 1.0;
+                    symbol.emas.m1.signed_rms_directionality = vec![(1.0, score)];
+                    sync_trailing_martingale_strategy_params(&mut symbol);
+                    symbol
+                })
+                .collect();
+            OrchestratorInput {
+                timestamp_ms: 60_000,
+                balance: 1_000.0,
+                balance_raw: 1_000.0,
+                global,
+                symbols,
+                peek_hints: None,
+                forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
+            }
+        }
+
+        #[test]
+        fn forager_rms_exclusions_are_individual_and_recomputed_at_each_cutoff() {
+            let mut input = forager_rms_input(&[0.2, 0.1, 0.5, -0.4]);
+            let mut workspace = OrchestratorWorkspace::default();
+            let before = compute_ideal_orders_observed(&input, &mut workspace, true).unwrap();
+            assert_eq!(before.diagnostics.forager_selections[0].selected_symbol_indices, [1]);
+
+            input.symbols[0].emas.m1.signed_rms_directionality.clear();
+            input.symbols[0].rms_directionality_warmup_spans.push(1.0);
+            input.symbols[1].emas.m1.signed_rms_directionality.clear();
+            input.symbols[1].rms_directionality_unavailable.forager.push(1.0);
+
+            let ongoing = compute_ideal_orders_observed(&input, &mut workspace, true).unwrap();
+            let restarted = super::compute_ideal_orders(&input).unwrap();
+            let selection = &ongoing.diagnostics.forager_selections[0];
+            assert_eq!(selection.selected_symbol_indices, [3]);
+            assert_eq!(selection.candidate_count, 4);
+            assert_eq!(selection.eligible_count, 2);
+            assert!(selection.ranking_required);
+            assert_eq!(selection.top_scores.len(), 2);
+            assert_eq!(
+                selection.excluded_candidates.iter().map(|x| (x.symbol_idx, x.reason))
+                    .collect::<Vec<_>>(),
+                [(0, ForagerExclusionReason::RmsWarmup), (1, ForagerExclusionReason::MissingRms)],
+            );
+            assert_eq!(
+                serde_json::to_value(selection).unwrap(),
+                serde_json::to_value(&restarted.diagnostics.forager_selections[0]).unwrap(),
+            );
+            assert!(ongoing.orders.iter().any(|order| order.symbol_idx == 3 && order.qty > 0.0));
+
+            input.symbols[1].rms_directionality_unavailable.forager.clear();
+            input.symbols[1].emas.m1.signed_rms_directionality = vec![(1.0, 0.05)];
+            let after = compute_ideal_orders_observed(&input, &mut workspace, true).unwrap();
+            assert_eq!(after.diagnostics.forager_selections[0].selected_symbol_indices, [1]);
+        }
+
+        #[test]
+        fn forager_rms_exclusion_with_survivors_fitting_slots_still_validates_inputs() {
+            let mut input = forager_rms_input(&[0.1, 0.2, 0.3]);
+            input.global.global_bot_params.long.n_positions = 2;
+            input.symbols[0].emas.m1.signed_rms_directionality.clear();
+            input.symbols[0].rms_directionality_unavailable.forager.push(1.0);
+
+            let output = super::compute_ideal_orders(&input).unwrap();
+            let selection = &output.diagnostics.forager_selections[0];
+            assert_eq!(selection.selected_symbol_indices, [1, 2]);
+            assert!(selection.ranking_required);
+            assert!(selection.top_scores.is_empty());
+
+            // A short survivor list or pending startup still requires valid ranking inputs.
+            for ranking_ready in [true, false] {
+                input.forager_ranking_ready.long = ranking_ready;
+                for score in [f64::NAN, 1.5] {
+                    input.symbols[2].emas.m1.signed_rms_directionality = vec![(1.0, score)];
+                    assert_eq!(
+                        super::compute_ideal_orders(&input).unwrap_err(),
+                        OrchestratorError::NonFiniteInput {
+                            field: "signed_rms_directionality",
+                            symbol_idx: Some(2),
+                        },
+                    );
+                }
+                input.symbols[2].emas.m1.signed_rms_directionality.clear();
+                input.symbols[2].allow_missing_strategy_inputs = true;
+                assert_eq!(
+                    super::compute_ideal_orders(&input).unwrap_err(),
+                    OrchestratorError::MissingEma { symbol_idx: 2 },
+                );
+            }
+        }
+
+        #[test]
+        fn forager_startup_defers_ranking_while_held_and_forced_orders_continue() {
+            let mut input = forager_rms_input(&[0.1, 0.2, 0.3, 0.4]);
+            input.global.global_bot_params.long.n_positions = 3;
+            input.global.global_bot_params.long.total_wallet_exposure_limit_ratio = 3.0;
+            input.symbols[0].long.position = Position { size: 1.0, price: 100.0 };
+            input.symbols[0].long.mode = Some(TradingMode::Panic);
+            input.symbols[1].long.mode = Some(TradingMode::Normal);
+            input.forager_ranking_ready.long = false;
+
+            let output = super::compute_ideal_orders(&input).unwrap();
+            let selection = &output.diagnostics.forager_selections[0];
+            assert_eq!(selection.candidate_count, 2);
+            assert_eq!(selection.eligible_count, 0);
+            assert_eq!(
+                selection.deferral_reason,
+                Some(ForagerRankingDeferralReason::StartupRefreshPending),
+            );
+            assert!(selection.selected_symbol_indices.is_empty());
+            assert!(output.orders.iter().all(|order| order.symbol_idx < 2));
+            assert!(output.orders.iter().any(|order| order.symbol_idx == 0 && order.qty < 0.0));
+            assert!(output.orders.iter().any(|order| order.symbol_idx == 1 && order.qty > 0.0));
+
+            // Startup must not let the first available subset take the slot.
+            input.symbols.pop();
+            let output = super::compute_ideal_orders(&input).unwrap();
+            let selection = &output.diagnostics.forager_selections[0];
+            assert!(!selection.ranking_required);
+            assert!(selection.deferral_reason.is_some());
+            assert!(selection.selected_symbol_indices.is_empty());
+
+            input.forager_ranking_ready.long = true;
+            let output = super::compute_ideal_orders(&input).unwrap();
+            let selection = &output.diagnostics.forager_selections[0];
+            assert_eq!(selection.deferral_reason, None);
+            assert_eq!(selection.selected_symbol_indices, [2]);
+        }
+
         #[test]
         fn market_execution_uses_crossing_rules_for_buys_and_sells() {
             let mut global = make_basic_global();
             global.market_orders_allowed = true;
-            global.market_order_near_touch_threshold = 0.0;
+            global.market_order_near_touch_fraction = 0.0;
             let order_book = OrderBook {
                 bid: 100.0,
                 ask: 100.0,
             };
             let buy = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: 1.0,
@@ -5591,6 +6883,7 @@ mod core {
                 order_type: OrderType::EntryGridNormalLong,
             };
             let sell = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: -1.0,
@@ -5641,6 +6934,7 @@ mod core {
                 ask: 100.0,
             };
             let order = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: -1.0,
@@ -5674,6 +6968,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -0.01,
@@ -5681,6 +6976,7 @@ mod core {
                     order_type: OrderType::CloseAutoReduceWelLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -0.81,
@@ -5688,6 +6984,7 @@ mod core {
                     order_type: OrderType::CloseUnstuckLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -0.2,
@@ -5715,6 +7012,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -0.3,
@@ -5722,6 +7020,7 @@ mod core {
                     order_type: OrderType::CloseAutoReduceTwelLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -0.3,
@@ -5745,6 +7044,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Short,
                     qty: 0.3,
@@ -5752,6 +7052,7 @@ mod core {
                     order_type: OrderType::CloseAutoReduceTwelShort,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Short,
                     qty: 0.3,
@@ -5775,6 +7076,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -0.3,
@@ -5782,6 +7084,7 @@ mod core {
                     order_type: OrderType::CloseGridLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -0.3,
@@ -5789,6 +7092,7 @@ mod core {
                     order_type: OrderType::CloseGridLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -0.3,
@@ -5810,6 +7114,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1.95,
@@ -5817,6 +7122,7 @@ mod core {
                     order_type: OrderType::CloseUnstuckLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -26.24,
@@ -5844,6 +7150,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -10.0,
@@ -5851,6 +7158,7 @@ mod core {
                     order_type: OrderType::ClosePanicLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1.0,
@@ -5858,6 +7166,7 @@ mod core {
                     order_type: OrderType::CloseUnstuckLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -2.0,
@@ -5889,6 +7198,7 @@ mod core {
                 ask: 100.0,
             };
             let long_order = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: -1.0,
@@ -5896,6 +7206,7 @@ mod core {
                 order_type: OrderType::ClosePanicLong,
             };
             let short_order = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
                 qty: 1.0,
@@ -5941,16 +7252,16 @@ mod core {
         #[test]
         fn next_candle_peek_expands_only_when_next_would_fill() {
             let mut sym = make_basic_symbol(0);
-            sym.long.bot_params.entry_grid_spacing_pct = 0.01;
-            sym.long.bot_params.entry_grid_double_down_factor = 1.2;
-            sym.long.bot_params.entry_initial_qty_pct = 0.01;
-            sym.long.bot_params.wallet_exposure_limit = 100.0;
+            sym.long.bot_params.entry_grid_threshold_base = 0.01;
+            sym.long.bot_params.entry_grid_reentry_qty_multiplier = 1.2;
+            sym.long.bot_params.entry_initial_qty_fraction = 0.01;
+            sym.long.bot_params.wallet_exposure_limit_ratio = 100.0;
             sym.long.position = Position {
                 size: 100.0,
                 price: 100.0,
             };
             sym.next_candle = Some(NextCandle {
-                limit_order_fill_buffer_pct: 0.0,
+                limit_order_fill_buffer_fraction: 0.0,
                 low: 1e9,
                 high: 1e9,
                 tradable: true,
@@ -5961,21 +7272,24 @@ mod core {
                 balance_raw: 1000.0,
                 timestamp_ms: 0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: {
                         let mut pair = BotParamsPair::default();
-                        pair.long.total_wallet_exposure_limit = 1000.0;
+                        pair.long.total_wallet_exposure_limit_ratio = 1000.0;
                         pair.long.n_positions = 1;
                         pair
                     },
@@ -5985,13 +7299,18 @@ mod core {
                 symbols: vec![sym.clone()],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
 
             // Typed Rust callers must reject invalid hints too, including non-finite
             // values that JSON cannot represent.
             for buffer in [-0.001, 1.0, 2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
                 let mut invalid = input.clone();
-                invalid.symbols[0].next_candle.as_mut().unwrap().limit_order_fill_buffer_pct = buffer;
+                invalid.symbols[0]
+                    .next_candle
+                    .as_mut()
+                    .unwrap()
+                    .limit_order_fill_buffer_fraction = buffer;
                 assert!(matches!(
                     compute_ideal_orders_for_test(&invalid),
                     Err(OrchestratorError::InvalidNextCandle { symbol_idx: 0, .. })
@@ -6008,7 +7327,7 @@ mod core {
 
             let mut sym_fill = sym;
             sym_fill.next_candle = Some(NextCandle {
-                limit_order_fill_buffer_pct: 0.0,
+                limit_order_fill_buffer_fraction: 0.0,
                 low: 0.0,
                 high: 0.0,
                 tradable: true,
@@ -6029,17 +7348,17 @@ mod core {
         #[test]
         fn adaptive_grid_long_entry_output_regression() {
             let mut sym = make_basic_symbol(0);
-            sym.long.bot_params.entry_initial_ema_dist = -0.01;
-            sym.long.bot_params.entry_initial_qty_pct = 0.1;
-            sym.long.bot_params.entry_grid_spacing_pct = 0.02;
-            sym.long.bot_params.entry_grid_double_down_factor = 1.0;
-            sym.short.bot_params.total_wallet_exposure_limit = 0.0;
+            sym.long.bot_params.entry_initial_ema_distance_fraction = -0.01;
+            sym.long.bot_params.entry_initial_qty_fraction = 0.1;
+            sym.long.bot_params.entry_grid_threshold_base = 0.02;
+            sym.long.bot_params.entry_grid_reentry_qty_multiplier = 1.0;
+            sym.short.bot_params.total_wallet_exposure_limit_ratio = 0.0;
             sym.short.bot_params.n_positions = 0;
 
             let mut global = make_basic_global();
-            global.global_bot_params.long.total_wallet_exposure_limit = 1.0;
+            global.global_bot_params.long.total_wallet_exposure_limit_ratio = 1.0;
             global.global_bot_params.long.n_positions = 1;
-            global.global_bot_params.short.total_wallet_exposure_limit = 0.0;
+            global.global_bot_params.short.total_wallet_exposure_limit_ratio = 0.0;
             global.global_bot_params.short.n_positions = 0;
 
             let input = OrchestratorInput {
@@ -6050,6 +7369,7 @@ mod core {
                 symbols: vec![sym],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
 
             let out = compute_ideal_orders_for_test(&input).unwrap();
@@ -6096,19 +7416,19 @@ mod core {
         #[test]
         fn adaptive_grid_short_entry_output_regression() {
             let mut sym = make_basic_symbol(0);
-            sym.long.bot_params.total_wallet_exposure_limit = 0.0;
+            sym.long.bot_params.total_wallet_exposure_limit_ratio = 0.0;
             sym.long.bot_params.n_positions = 0;
-            sym.short.bot_params.total_wallet_exposure_limit = 1.0;
+            sym.short.bot_params.total_wallet_exposure_limit_ratio = 1.0;
             sym.short.bot_params.n_positions = 1;
-            sym.short.bot_params.entry_initial_ema_dist = 0.01;
-            sym.short.bot_params.entry_initial_qty_pct = 0.1;
-            sym.short.bot_params.entry_grid_spacing_pct = 0.02;
-            sym.short.bot_params.entry_grid_double_down_factor = 1.0;
+            sym.short.bot_params.entry_initial_ema_distance_fraction = 0.01;
+            sym.short.bot_params.entry_initial_qty_fraction = 0.1;
+            sym.short.bot_params.entry_grid_threshold_base = 0.02;
+            sym.short.bot_params.entry_grid_reentry_qty_multiplier = 1.0;
 
             let mut global = make_basic_global();
-            global.global_bot_params.long.total_wallet_exposure_limit = 0.0;
+            global.global_bot_params.long.total_wallet_exposure_limit_ratio = 0.0;
             global.global_bot_params.long.n_positions = 0;
-            global.global_bot_params.short.total_wallet_exposure_limit = 1.0;
+            global.global_bot_params.short.total_wallet_exposure_limit_ratio = 1.0;
             global.global_bot_params.short.n_positions = 1;
 
             let input = OrchestratorInput {
@@ -6119,6 +7439,7 @@ mod core {
                 symbols: vec![sym],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
 
             let out = compute_ideal_orders_for_test(&input).unwrap();
@@ -6165,13 +7486,13 @@ mod core {
         #[test]
         fn live_peek_hints_keep_flat_entries_next_only_until_position_exists() {
             let mut sym = make_basic_symbol(0);
-            sym.long.bot_params.entry_grid_spacing_pct = 0.01;
-            sym.long.bot_params.entry_grid_double_down_factor = 1.2;
-            sym.long.bot_params.entry_initial_qty_pct = 0.01;
-            sym.long.bot_params.wallet_exposure_limit = 100.0;
+            sym.long.bot_params.entry_grid_threshold_base = 0.01;
+            sym.long.bot_params.entry_grid_reentry_qty_multiplier = 1.2;
+            sym.long.bot_params.entry_initial_qty_fraction = 0.01;
+            sym.long.bot_params.wallet_exposure_limit_ratio = 100.0;
 
             let mut global = make_basic_global();
-            global.global_bot_params.long.total_wallet_exposure_limit = 1000.0;
+            global.global_bot_params.long.total_wallet_exposure_limit_ratio = 1000.0;
             global.global_bot_params.long.n_positions = 1;
 
             let input_flat = OrchestratorInput {
@@ -6181,6 +7502,7 @@ mod core {
                 symbols: vec![sym.clone()],
                 peek_hints: Some(EntryPeekHints::default()),
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
                 timestamp_ms: 0,
             };
             let out_flat = compute_ideal_orders_for_test(&input_flat).unwrap();
@@ -6221,13 +7543,13 @@ mod core {
             sym.long.mode = Some(TradingMode::Normal);
             sym.long.position = Position::default();
             sym.long.bot_params.n_positions = 1;
-            sym.long.bot_params.total_wallet_exposure_limit = 1.0;
-            sym.long.bot_params.wallet_exposure_limit = 1.0;
-            sym.long.bot_params.entry_initial_qty_pct = 1.0;
+            sym.long.bot_params.total_wallet_exposure_limit_ratio = 1.0;
+            sym.long.bot_params.wallet_exposure_limit_ratio = 1.0;
+            sym.long.bot_params.entry_initial_qty_fraction = 1.0;
 
             let mut global = make_basic_global();
             global.global_bot_params.long.n_positions = 1;
-            global.global_bot_params.long.total_wallet_exposure_limit = 1.0;
+            global.global_bot_params.long.total_wallet_exposure_limit_ratio = 1.0;
 
             let input = OrchestratorInput {
                 balance: 1000.0,
@@ -6236,6 +7558,7 @@ mod core {
                 symbols: vec![sym],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
                 timestamp_ms: 0,
             };
 
@@ -6253,6 +7576,7 @@ mod core {
                 ask: 100.0,
             };
             let close = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: -1.0,
@@ -6260,6 +7584,7 @@ mod core {
                 order_type: OrderType::CloseGridLong,
             };
             let entry = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: 1.0,
@@ -6281,26 +7606,28 @@ mod core {
             };
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 1.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 1.0;
             global_bp.long.n_positions = 1;
-            global_bp.long.forager_volume_drop_pct = 0.0;
 
             let input = OrchestratorInput {
                 balance: 1000.0,
                 balance_raw: 1000.0,
                 timestamp_ms: 0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: true,
@@ -6309,6 +7636,7 @@ mod core {
                 symbols: vec![sym],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
             let out = compute_ideal_orders_for_test(&input).unwrap();
             // With no position and GracefulStop, we should not emit any entries.
@@ -6316,13 +7644,106 @@ mod core {
         }
 
         #[test]
+        fn age_admission_is_directional_before_one_way_and_forced_selection() {
+            const DAY: u64 = 86_400_000;
+            for hedge_mode in [false, true] {
+                for forced in [false, true] {
+                    for young_side in [PositionSide::Long, PositionSide::Short] {
+                        let mut sym = make_basic_symbol(0);
+                        sym.inception_timestamp_ms = Some(DAY);
+                        sym.long.minimum_coin_age_days = if young_side == PositionSide::Long {
+                            7.0
+                        } else {
+                            60.0
+                        };
+                        sym.short.minimum_coin_age_days = if young_side == PositionSide::Short {
+                            7.0
+                        } else {
+                            60.0
+                        };
+                        if forced {
+                            sym.long.mode = Some(TradingMode::Normal);
+                            sym.short.mode = Some(TradingMode::Normal);
+                        }
+                        let mut pair = BotParamsPair::default();
+                        pair.long = sym.long.bot_params.clone();
+                        pair.short = sym.short.bot_params.clone();
+                        let input = OrchestratorInput {
+                            balance: 1000.0,
+                            balance_raw: 1000.0,
+                            timestamp_ms: 11 * DAY,
+                            global: OrchestratorGlobal {
+                                side_activation: crate::types::SideActivation::uniform(true),
+                                forager_score_hysteresis:
+                                    crate::types::ForagerScoreHysteresis::uniform(0.0),
+                                filter_by_min_effective_cost:
+                                    crate::types::MinimumCostFilter::uniform(false),
+                                market_orders_allowed: false,
+                                market_order_near_touch_fraction: 0.001,
+                                market_order_slippage_fraction: 0.0,
+                                panic_close_market: false,
+                                auto_unstuck_allowed: Some(true),
+                                unstuck_allowance_long: 0.0,
+                                unstuck_allowance_short: 0.0,
+                                loss_gate_enabled: false,
+                                loss_gate_max_drawdown_fraction: None,
+                                realized_pnl_drawdown: 0.0,
+                                limit_orders_post_only: false,
+                                sort_global: true,
+                                global_bot_params: pair,
+                                hedge_mode,
+                                strategy_kind: StrategyKind::TrailingMartingale,
+                            },
+                            symbols: vec![sym],
+                            peek_hints: None,
+                            forager_hysteresis: None,
+                            forager_ranking_ready: Default::default(),
+                        };
+                        let out = compute_ideal_orders_for_test(&input).unwrap();
+                        let entries: Vec<_> = out
+                            .orders
+                            .iter()
+                            .filter(|o| !is_close_order_type(o.order_type))
+                            .collect();
+                        assert!(
+                            !entries.is_empty(),
+                            "eligible side must receive initial orders"
+                        );
+                        assert!(entries.iter().all(|o| o.pside == young_side));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn unknown_age_never_blocks_held_side_dca_or_closes() {
+            let mut sym = make_basic_symbol(0);
+            sym.long.minimum_coin_age_days = 60.0;
+            sym.short.minimum_coin_age_days = 60.0;
+            sym.long.position = Position {
+                size: 1.0,
+                price: 100.0,
+            };
+            // Age is not a mode transition; normal held DCA and protective close construction remain available.
+            assert!(symbol_side_eligible(&sym, PositionSide::Long, 123_000));
+            assert!(!symbol_side_eligible(&sym, PositionSide::Short, 123_000));
+            sym.long.mode = Some(TradingMode::GracefulStop);
+            assert!(should_generate_entries(
+                effective_mode(sym.long.mode, true),
+                true,
+                false
+            ));
+            assert!(symbol_side_eligible(&sym, PositionSide::Long, 123_000));
+        }
+
+        #[test]
         fn one_way_blocks_disabled_long_allows_short_initials() {
             let sym = make_basic_symbol(0);
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 0.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 0.0;
             global_bp.long.n_positions = 1;
-            global_bp.short.total_wallet_exposure_limit = 1.0;
+            global_bp.short.total_wallet_exposure_limit_ratio = 1.0;
             global_bp.short.n_positions = 1;
 
             let input = OrchestratorInput {
@@ -6330,17 +7751,20 @@ mod core {
                 balance_raw: 1000.0,
                 timestamp_ms: 0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: false,
@@ -6349,6 +7773,7 @@ mod core {
                 symbols: vec![sym],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
 
             let out = compute_ideal_orders_for_test(&input).unwrap();
@@ -6369,9 +7794,9 @@ mod core {
             let sym = make_basic_symbol(0);
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 1.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 1.0;
             global_bp.long.n_positions = 1;
-            global_bp.short.total_wallet_exposure_limit = 0.0;
+            global_bp.short.total_wallet_exposure_limit_ratio = 0.0;
             global_bp.short.n_positions = 1;
 
             let input = OrchestratorInput {
@@ -6379,17 +7804,20 @@ mod core {
                 balance_raw: 1000.0,
                 timestamp_ms: 0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: false,
@@ -6398,6 +7826,7 @@ mod core {
                 symbols: vec![sym],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
 
             let out = compute_ideal_orders_for_test(&input).unwrap();
@@ -6428,29 +7857,30 @@ mod core {
             sym1.emas.m1.log_range = vec![(10.0, 5.0)];
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 0.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 0.0;
             global_bp.long.n_positions = 1;
-            global_bp.short.total_wallet_exposure_limit = 1.0;
+            global_bp.short.total_wallet_exposure_limit_ratio = 1.0;
             global_bp.short.n_positions = 1;
-            global_bp.long.forager_volume_drop_pct = 0.0;
-            global_bp.short.forager_volume_drop_pct = 0.0;
 
             let input = OrchestratorInput {
                 balance: 1000.0,
                 balance_raw: 1000.0,
                 timestamp_ms: 0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: false,
@@ -6459,6 +7889,7 @@ mod core {
                 symbols: vec![sym0, sym1],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
 
             let out = compute_ideal_orders_for_test(&input).unwrap();
@@ -6486,29 +7917,30 @@ mod core {
             sym1.emas.m1.log_range = vec![(10.0, 5.0)];
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 1.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 1.0;
             global_bp.long.n_positions = 1;
-            global_bp.short.total_wallet_exposure_limit = 1.0;
+            global_bp.short.total_wallet_exposure_limit_ratio = 1.0;
             global_bp.short.n_positions = 1;
-            global_bp.long.forager_volume_drop_pct = 0.0;
-            global_bp.short.forager_volume_drop_pct = 0.0;
 
             let input = OrchestratorInput {
                 balance: 1000.0,
                 balance_raw: 1000.0,
                 timestamp_ms: 0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: false,
@@ -6517,6 +7949,7 @@ mod core {
                 symbols: vec![sym0, sym1],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
 
             let out = compute_ideal_orders_for_test(&input).unwrap();
@@ -6543,29 +7976,31 @@ mod core {
             sym1.emas.m1.log_range = vec![(10.0, 1.0)];
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 1.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 1.0;
             global_bp.long.n_positions = 1;
-            global_bp.long.forager_volume_drop_pct = 0.0;
             global_bp.long.forager_score_weights.ema_readiness = 1.0;
             global_bp.long.forager_score_weights.volume = 0.0;
-            global_bp.long.forager_score_weights.volatility = 0.0;
+            global_bp.long.forager_score_weights.log_range = 0.0;
 
             let input = OrchestratorInput {
                 balance: 1000.0,
                 balance_raw: 1000.0,
                 timestamp_ms: 0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: true,
@@ -6574,6 +8009,7 @@ mod core {
                 symbols: vec![sym0, sym1],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
 
             let out = compute_ideal_orders_for_test(&input).unwrap();
@@ -6594,29 +8030,31 @@ mod core {
             sym1.emas.m1.close = vec![(10.0, 90.0), (14.142135623730951, 90.0), (20.0, 90.0)];
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 1.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 1.0;
             global_bp.long.n_positions = 1;
-            global_bp.long.forager_volume_drop_pct = 0.0;
             global_bp.long.forager_score_weights.volume = 0.0;
             global_bp.long.forager_score_weights.ema_readiness = 0.0;
-            global_bp.long.forager_score_weights.volatility = 0.0;
+            global_bp.long.forager_score_weights.log_range = 0.0;
 
             let input = OrchestratorInput {
                 timestamp_ms: 0,
                 balance: 1000.0,
                 balance_raw: 1000.0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: true,
@@ -6625,6 +8063,7 @@ mod core {
                 symbols: vec![sym0, sym1],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
 
             let out = compute_ideal_orders_for_test(&input).unwrap();
@@ -6647,9 +8086,9 @@ mod core {
             };
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 1.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 1.0;
             global_bp.long.n_positions = 1;
-            global_bp.short.total_wallet_exposure_limit = 1.0;
+            global_bp.short.total_wallet_exposure_limit_ratio = 1.0;
             global_bp.short.n_positions = 1;
 
             let input = OrchestratorInput {
@@ -6657,17 +8096,20 @@ mod core {
                 balance_raw: 1000.0,
                 timestamp_ms: 0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: true,
@@ -6676,6 +8118,7 @@ mod core {
                 symbols: vec![sym0, sym1],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
 
             let err = compute_ideal_orders_for_test(&input).unwrap_err();
@@ -6704,6 +8147,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1.0,
@@ -6711,6 +8155,7 @@ mod core {
                     order_type: OrderType::CloseGridLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1.0,
@@ -6758,6 +8203,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1e-12,
@@ -6765,6 +8211,7 @@ mod core {
                     order_type: OrderType::CloseGridLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1e-12,
@@ -6804,6 +8251,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1.0,
@@ -6811,6 +8259,7 @@ mod core {
                     order_type: OrderType::CloseTrailingLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -1.0,
@@ -6862,13 +8311,12 @@ mod core {
             });
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 1000.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 1000.0;
             global_bp.long.n_positions = 1;
-            global_bp.long.forager_volume_drop_pct = 0.0;
             global_bp.long.forager_score_weights.volume = 0.0;
             global_bp.long.forager_score_weights.ema_readiness = 0.0;
-            global_bp.long.forager_score_weights.volatility = 1.0;
-            global_bp.short.total_wallet_exposure_limit = 0.0;
+            global_bp.long.forager_score_weights.log_range = 1.0;
+            global_bp.short.total_wallet_exposure_limit_ratio = 0.0;
             global_bp.short.n_positions = 0;
 
             let input = OrchestratorInput {
@@ -6876,17 +8324,20 @@ mod core {
                 balance_raw: 1_000_000.0,
                 timestamp_ms: 0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: true,
@@ -6895,6 +8346,7 @@ mod core {
                 symbols: vec![sym0, sym1],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
 
             let out = compute_ideal_orders_for_test(&input).unwrap();
@@ -6932,13 +8384,12 @@ mod core {
             }
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 1000.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 1000.0;
             global_bp.long.n_positions = 4;
-            global_bp.long.forager_volume_drop_pct = 0.0;
-            global_bp.long.filter_volume_ema_span_1m = 10.0;
-            global_bp.long.filter_volatility_ema_span_1m = 10.0;
+            global_bp.long.forager_volume_ema_span_minutes = 10.0;
+            global_bp.long.forager_log_range_ema_span_minutes = 10.0;
             // disable short for this test
-            global_bp.short.total_wallet_exposure_limit = 0.0;
+            global_bp.short.total_wallet_exposure_limit_ratio = 0.0;
             global_bp.short.n_positions = 0;
 
             let input = OrchestratorInput {
@@ -6946,17 +8397,20 @@ mod core {
                 balance_raw: 1_000_000.0,
                 timestamp_ms: 0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: true,
@@ -6965,6 +8419,7 @@ mod core {
                 symbols: syms,
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
 
             let out = compute_ideal_orders_for_test(&input).unwrap();
@@ -6982,34 +8437,37 @@ mod core {
         #[test]
         fn side_zero_wel_excludes_only_that_side_from_active_slots() {
             let mut syms: Vec<SymbolInput> = (0..4).map(make_basic_symbol).collect();
-            syms[3].long.bot_params.wallet_exposure_limit = 0.0;
+            syms[3].long.bot_params.wallet_exposure_limit_ratio = 0.0;
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 1000.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 1000.0;
             global_bp.long.n_positions = 4;
-            global_bp.long.filter_volume_ema_span_1m = 10.0;
-            global_bp.long.filter_volatility_ema_span_1m = 10.0;
-            global_bp.short.total_wallet_exposure_limit = 1000.0;
+            global_bp.long.forager_volume_ema_span_minutes = 10.0;
+            global_bp.long.forager_log_range_ema_span_minutes = 10.0;
+            global_bp.short.total_wallet_exposure_limit_ratio = 1000.0;
             global_bp.short.n_positions = 4;
-            global_bp.short.filter_volume_ema_span_1m = 10.0;
-            global_bp.short.filter_volatility_ema_span_1m = 10.0;
+            global_bp.short.forager_volume_ema_span_minutes = 10.0;
+            global_bp.short.forager_log_range_ema_span_minutes = 10.0;
 
             let input = OrchestratorInput {
                 timestamp_ms: 0,
                 balance: 1_000_000.0,
                 balance_raw: 1_000_000.0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: true,
@@ -7018,6 +8476,7 @@ mod core {
                 symbols: syms,
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
 
             let out = compute_ideal_orders_for_test(&input).unwrap();
@@ -7064,6 +8523,7 @@ mod core {
             let positions: Vec<GateEntriesPosition> = Vec::new();
             let mut entries = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: 1.0,
@@ -7071,6 +8531,7 @@ mod core {
                     order_type: OrderType::EntryGridNormalLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: 1.0,
@@ -7135,6 +8596,7 @@ mod core {
             let positions: Vec<GateEntriesPosition> = Vec::new();
             let mut entries = (0..2)
                 .map(|symbol_idx| IdealOrder {
+                    passive_only: false,
                     symbol_idx,
                     pside: PositionSide::Long,
                     qty: 1.0,
@@ -7188,6 +8650,7 @@ mod core {
             let symbols = vec![sym];
             let positions: Vec<GateEntriesPosition> = Vec::new();
             let mut entries = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: 0.99,
@@ -7196,7 +8659,7 @@ mod core {
             }];
             let mut global = make_basic_global();
             global.market_orders_allowed = true;
-            global.market_order_near_touch_threshold = 0.01;
+            global.market_order_near_touch_fraction = 0.01;
             let mut current_positions = Vec::new();
             let mut scratch = Vec::new();
             let mut keep = Vec::new();
@@ -7243,6 +8706,7 @@ mod core {
             let symbols = vec![sym];
             let positions: Vec<GateEntriesPosition> = Vec::new();
             let mut entries = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: 2.0,
@@ -7251,7 +8715,7 @@ mod core {
             }];
             let mut global = make_basic_global();
             global.market_orders_allowed = true;
-            global.market_order_near_touch_threshold = 0.001;
+            global.market_order_near_touch_fraction = 0.001;
             let mut current_positions = Vec::new();
             let mut scratch = Vec::new();
             let mut keep = Vec::new();
@@ -7304,6 +8768,7 @@ mod core {
                 c_mult: 1.0,
             }];
             let entries = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: 150.0,
@@ -7335,6 +8800,7 @@ mod core {
             let far_first_symbols = vec![far_first_sym];
             let far_first_entries = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: 1.0,
@@ -7342,6 +8808,7 @@ mod core {
                     order_type: OrderType::EntryGridNormalLong,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: 1.0,
@@ -7365,6 +8832,7 @@ mod core {
                 c_mult: 1.0,
             }];
             let short_entries = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
                 qty: -150.0,
@@ -7408,6 +8876,7 @@ mod core {
 
             let positions: Vec<GateEntriesPosition> = Vec::new();
             let mut entries = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx,
                 pside: PositionSide::Long,
                 qty: 100.0,
@@ -7454,17 +8923,20 @@ mod core {
                 ..Default::default()
             };
             let global = OrchestratorGlobal {
-                filter_by_min_effective_cost: false,
+                side_activation: crate::types::SideActivation::uniform(true),
+                forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                 market_orders_allowed: true,
-                market_order_near_touch_threshold: 0.001,
-                market_order_slippage_pct: 0.0,
+                market_order_near_touch_fraction: 0.001,
+                market_order_slippage_fraction: 0.0,
                 panic_close_market: false,
                 auto_unstuck_allowed: Some(true),
                 unstuck_allowance_long: 0.0,
                 unstuck_allowance_short: 0.0,
-                max_realized_loss_pct: 1.0,
-                realized_pnl_cumsum_max: 0.0,
-                realized_pnl_cumsum_last: 0.0,
+                loss_gate_enabled: false,
+                loss_gate_max_drawdown_fraction: None,
+                realized_pnl_drawdown: 0.0,
+                limit_orders_post_only: false,
                 sort_global: true,
                 global_bot_params: BotParamsPair::default(),
                 hedge_mode: true,
@@ -7472,6 +8944,7 @@ mod core {
             };
             let symbols = vec![symbol];
             let make_entry = |qty| IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
                 qty,
@@ -7509,6 +8982,7 @@ mod core {
 
             // pos larger than effective min => drop dust close
             let mut closes = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: -1.0,
@@ -7528,6 +9002,7 @@ mod core {
 
             // pos smaller than effective min => allow full close of tiny pos
             let mut closes = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: -1.0,
@@ -7562,6 +9037,7 @@ mod core {
                 ..Default::default()
             };
             let mut closes = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
                 qty: 0.99,
@@ -7607,6 +9083,7 @@ mod core {
                     let mut closes: Vec<IdealOrder> = [16000.0, 16767.991]
                         .iter()
                         .map(|qty| IdealOrder {
+                            passive_only: false,
                             symbol_idx: 0,
                             pside,
                             qty: sign * qty,
@@ -7655,6 +9132,7 @@ mod core {
                         ..Default::default()
                     };
                     let mut closes = vec![IdealOrder {
+                        passive_only: false,
                         symbol_idx: 0,
                         pside,
                         qty: sign * clip,
@@ -7729,6 +9207,7 @@ mod core {
                             let mut closes: Vec<IdealOrder> = quantities
                                 .iter()
                                 .map(|qty| IdealOrder {
+                                    passive_only: false,
                                     symbol_idx: 0,
                                     pside,
                                     qty: sign * qty,
@@ -7741,7 +9220,8 @@ mod core {
                                 })
                                 .collect();
                             if case_index == 1 && remainder_steps == 1 {
-                                let raw_total = closes.iter().fold(0.0, |sum, order| sum + order.qty.abs());
+                                let raw_total =
+                                    closes.iter().fold(0.0, |sum, order| sum + order.qty.abs());
                                 assert_eq!(raw_total, position);
                             }
                             let original: Vec<f64> = closes.iter().map(|order| order.qty).collect();
@@ -7812,6 +9292,7 @@ mod core {
                     let mut closes: Vec<IdealOrder> = quantities
                         .iter()
                         .map(|qty| IdealOrder {
+                            passive_only: false,
                             symbol_idx: 0,
                             pside,
                             qty: sign * qty,
@@ -7878,6 +9359,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Short,
                     qty: 4.0,
@@ -7885,6 +9367,7 @@ mod core {
                     order_type: OrderType::CloseGridShort,
                 },
                 IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Short,
                     qty: 1.0,
@@ -7924,8 +9407,9 @@ mod core {
             };
             let mut global = make_basic_global();
             global.market_orders_allowed = true;
-            global.market_order_near_touch_threshold = 0.001;
+            global.market_order_near_touch_fraction = 0.001;
             let mut closes = vec![IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
                 qty: 1.0,
@@ -7948,7 +9432,97 @@ mod core {
         }
 
         #[test]
-        fn realized_loss_gate_blocks_auto_reduce_orders() {
+        fn realized_loss_gate_uses_shared_drawdown_without_twel_scaling() {
+            let mut input = OrchestratorInput {
+                balance: 1000.0,
+                balance_raw: 1000.0,
+                timestamp_ms: 0,
+                global: make_basic_global(),
+                symbols: vec![],
+                peek_hints: None,
+                forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
+            };
+            input.global.loss_gate_enabled = true;
+            input.global.loss_gate_max_drawdown_fraction = Some(0.05);
+            input.global.realized_pnl_drawdown = 40.0;
+            let expected = 0.05_f32.mul_add(1040.0, -40.0) as f64;
+            for twel in [0.0, 0.5, 2.0, 100.0] {
+                input
+                    .global
+                    .global_bot_params
+                    .long
+                    .total_wallet_exposure_limit_ratio = twel;
+                input
+                    .global
+                    .global_bot_params
+                    .short
+                    .total_wallet_exposure_limit_ratio = twel;
+                let gate = realized_loss_gate_state(&input).unwrap().unwrap();
+                assert_eq!(gate.balance_peak, 1040.0);
+                assert_eq!(gate.balance_floor, 1000.0 - expected);
+                assert_eq!(gate.remaining, expected);
+            }
+            // Enablement must not be rounded to f32 alongside the percentage.
+            input.global.loss_gate_enabled = true;
+            input.global.loss_gate_max_drawdown_fraction = Some(1.0 - f64::EPSILON);
+            assert!(realized_loss_gate_state(&input).unwrap().is_some());
+            input.global.loss_gate_enabled = true;
+            input.global.loss_gate_max_drawdown_fraction = Some(0.0);
+            let zero = realized_loss_gate_state(&input).unwrap().unwrap();
+            assert_eq!(zero.balance_floor, 1000.0);
+        }
+
+        #[test]
+        fn realized_loss_gate_active_overflow_is_fatal_and_disabled_bypasses() {
+            let mut input = OrchestratorInput {
+                balance: 1000.0,
+                balance_raw: 2e38,
+                timestamp_ms: 0,
+                global: make_basic_global(),
+                symbols: vec![],
+                peek_hints: None,
+                forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
+            };
+            input.global.loss_gate_enabled = true;
+            input.global.loss_gate_max_drawdown_fraction = Some(0.5);
+            input.global.realized_pnl_drawdown = 2e38;
+            assert_eq!(
+                compute_ideal_orders_for_test(&input).unwrap_err(),
+                OrchestratorError::NonFiniteInput {
+                    field: "global.realized_loss_allowance",
+                    symbol_idx: None,
+                }
+            );
+            for cap in [None, Some(0.5)] {
+                input.global.loss_gate_enabled = false;
+                input.global.loss_gate_max_drawdown_fraction = cap;
+                assert!(realized_loss_gate_state(&input).unwrap().is_none());
+            }
+        }
+
+        #[test]
+        fn realized_loss_gate_schema_rejects_retired_cumsum_authority() {
+            let input = OrchestratorInput {
+                balance: 1000.0,
+                balance_raw: 1000.0,
+                timestamp_ms: 0,
+                global: make_basic_global(),
+                symbols: vec![],
+                peek_hints: None,
+                forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
+            };
+            for retired in ["realized_pnl_cumsum_max", "realized_pnl_cumsum_last"] {
+                let mut payload = serde_json::to_value(&input).unwrap();
+                payload["global"][retired] = serde_json::json!(0.0);
+                assert!(serde_json::from_value::<OrchestratorInput>(payload).is_err());
+            }
+        }
+
+        #[test]
+        fn realized_loss_gate_sizes_auto_reduce_orders() {
             let mut sym = make_basic_symbol(0);
             sym.long.position = Position {
                 size: 10.0,
@@ -7958,13 +9532,13 @@ mod core {
                 bid: 80.0,
                 ask: 80.0,
             };
-            sym.long.bot_params.wallet_exposure_limit = 0.5;
-            sym.long.bot_params.risk_wel_enforcer_threshold = 1.0;
-            sym.long.bot_params.total_wallet_exposure_limit = 1.0;
+            sym.long.bot_params.wallet_exposure_limit_ratio = 0.5;
+            sym.long.bot_params.risk_wel_enforcer_threshold_ratio = 1.0;
+            sym.long.bot_params.total_wallet_exposure_limit_ratio = 1.0;
             sym.long.bot_params.n_positions = 1;
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 1.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 1.0;
             global_bp.long.n_positions = 1;
 
             let input_open = OrchestratorInput {
@@ -7972,17 +9546,20 @@ mod core {
                 balance_raw: 1000.0,
                 timestamp_ms: 0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp.clone(),
                     hedge_mode: true,
@@ -7991,6 +9568,7 @@ mod core {
                 symbols: vec![sym.clone()],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
             let out_open = compute_ideal_orders_for_test(&input_open).unwrap();
             assert!(
@@ -8001,24 +9579,37 @@ mod core {
                 "expected WEL auto-reduce order when gate is disabled"
             );
 
-            let mut input_blocked = input_open.clone();
-            input_blocked.global.max_realized_loss_pct = 0.01;
-            let out_blocked = compute_ideal_orders_for_test(&input_blocked).unwrap();
-            assert!(
-                out_blocked
-                    .orders
-                    .iter()
-                    .all(|o| o.order_type != OrderType::CloseAutoReduceWelLong),
-                "expected WEL auto-reduce order to be blocked by realized-loss gate"
-            );
-            assert!(
-                out_blocked
-                    .diagnostics
-                    .loss_gate_blocks
-                    .iter()
-                    .any(|b| b.order_type == OrderType::CloseAutoReduceWelLong),
-                "expected loss-gate diagnostic for blocked auto-reduce order"
-            );
+            let mut input_sized = input_open.clone();
+            input_sized.global.loss_gate_enabled = true;
+            input_sized.global.loss_gate_max_drawdown_fraction = Some(0.01);
+            let sized = compute_ideal_orders_for_test(&input_sized).unwrap();
+            let reduction = sized.orders.iter()
+                .find(|order| order.order_type == OrderType::CloseAutoReduceWelLong)
+                .unwrap();
+            assert_eq!(reduction.qty, -0.5);
+            let allocation = sized.diagnostics.close_allocations.iter()
+                .find(|row| row.order_type == OrderType::CloseAutoReduceWelLong)
+                .unwrap();
+            assert_eq!(allocation.outcome, "trimmed");
+            assert_eq!(allocation.headroom_after, Some(0.0));
+            assert!(allocation.overshoot > 0.0);
+
+            // Identical intent and gate percentage: only the common realized D
+            // changes whether the final reducer fits the batch loss budget.
+            let mut with_memory = input_open.clone();
+            with_memory.global.loss_gate_enabled = true;
+            with_memory.global.loss_gate_max_drawdown_fraction = Some(0.15);
+            let before_loss = compute_ideal_orders_for_test(&with_memory).unwrap();
+            assert!(before_loss
+                .orders
+                .iter()
+                .any(|o| { o.order_type == OrderType::CloseAutoReduceWelLong }));
+            with_memory.global.realized_pnl_drawdown = 200.0;
+            let after_loss = compute_ideal_orders_for_test(&with_memory).unwrap();
+            assert!(after_loss
+                .orders
+                .iter()
+                .all(|o| { o.order_type != OrderType::CloseAutoReduceWelLong }));
         }
 
         #[test]
@@ -8032,15 +9623,15 @@ mod core {
                 bid: 100.0,
                 ask: 100.0,
             };
-            sym.exchange.maker_fee = 0.0002;
-            sym.exchange.taker_fee = 0.00055;
-            sym.long.bot_params.wallet_exposure_limit = 0.5;
-            sym.long.bot_params.risk_wel_enforcer_threshold = 1.0;
-            sym.long.bot_params.total_wallet_exposure_limit = 1.0;
+            sym.exchange.maker_fee_fraction = 0.0002;
+            sym.exchange.taker_fee_fraction = 0.00055;
+            sym.long.bot_params.wallet_exposure_limit_ratio = 0.5;
+            sym.long.bot_params.risk_wel_enforcer_threshold_ratio = 1.0;
+            sym.long.bot_params.total_wallet_exposure_limit_ratio = 1.0;
             sym.long.bot_params.n_positions = 1;
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 1.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 1.0;
             global_bp.long.n_positions = 1;
 
             let input = OrchestratorInput {
@@ -8048,17 +9639,20 @@ mod core {
                 balance: 1000.0,
                 balance_raw: 1000.0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 0.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: true,
+                    loss_gate_max_drawdown_fraction: Some(0.0),
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: true,
@@ -8067,6 +9661,7 @@ mod core {
                 symbols: vec![sym],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
 
             let out = compute_ideal_orders_for_test(&input).unwrap();
@@ -8080,10 +9675,7 @@ mod core {
                 .diagnostics
                 .loss_gate_blocks
                 .iter()
-                .find(|b| {
-                    b.order_type == OrderType::CloseGridLong
-                        || b.order_type == OrderType::CloseAutoReduceWelLong
-                })
+                .find(|b| b.order_type == OrderType::CloseAutoReduceWelLong)
                 .expect("expected loss-gate diagnostic for fee-inclusive close");
             assert!(block.projected_pnl < 0.0);
             assert!(block.projected_balance_after < block.balance_floor);
@@ -8096,7 +9688,8 @@ mod core {
                 bid: 94.0,
                 ask: 94.0,
             };
-            sym0.exchange.maker_fee = 0.0;
+            sym0.exchange.maker_fee_fraction = 0.0;
+            sym0.exchange.taker_fee_fraction = 0.0;
             sym0.long.position = Position {
                 size: 10.0,
                 price: 100.0,
@@ -8104,7 +9697,8 @@ mod core {
 
             let mut sym1 = make_basic_symbol(1);
             sym1.order_book = sym0.order_book.clone();
-            sym1.exchange.maker_fee = 0.0;
+            sym1.exchange.maker_fee_fraction = 0.0;
+            sym1.exchange.taker_fee_fraction = 0.0;
             sym1.long.position = sym0.long.position;
 
             let input = OrchestratorInput {
@@ -8112,17 +9706,20 @@ mod core {
                 balance: 1000.0,
                 balance_raw: 1000.0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 0.1,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: true,
+                    loss_gate_max_drawdown_fraction: Some(0.1),
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: BotParamsPair::default(),
                     hedge_mode: true,
@@ -8131,12 +9728,14 @@ mod core {
                 symbols: vec![sym0.clone(), sym1.clone()],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
             let mut per_long = vec![
                 Some(PerSymbolOrders {
                     symbol_idx: 0,
                     entries: vec![],
                     closes: vec![IdealOrder {
+                        passive_only: false,
                         symbol_idx: 0,
                         pside: PositionSide::Long,
                         qty: -10.0,
@@ -8150,6 +9749,7 @@ mod core {
                     symbol_idx: 1,
                     entries: vec![],
                     closes: vec![IdealOrder {
+                        passive_only: false,
                         symbol_idx: 1,
                         pside: PositionSide::Long,
                         qty: -10.0,
@@ -8168,16 +9768,15 @@ mod core {
                 &mut per_long,
                 &mut per_short,
                 &mut diagnostics,
-            );
+            )
+            .unwrap();
 
-            assert_eq!(per_long[0].as_ref().unwrap().closes.len(), 1);
-            assert_eq!(per_long[1].as_ref().unwrap().closes.len(), 0);
-            assert_eq!(diagnostics.loss_gate_blocks.len(), 1);
-            let block = &diagnostics.loss_gate_blocks[0];
-            assert_eq!(block.symbol_idx, 1);
-            assert!((block.balance_before - 940.0).abs() < 1e-12);
-            assert!((block.projected_balance_after - 880.0).abs() < 1e-12);
-            assert!((block.balance_floor - 900.0).abs() < 1e-12);
+            assert_eq!(per_long[0].as_ref().unwrap().closes[0].qty, -10.0);
+            assert_eq!(per_long[1].as_ref().unwrap().closes[0].qty, -6.7);
+            assert!(diagnostics.loss_gate_blocks.is_empty());
+            assert_eq!(diagnostics.close_allocations[0].headroom_after, Some(40.0));
+            assert_eq!(diagnostics.close_allocations[1].headroom_after, Some(0.0));
+            assert!((diagnostics.close_allocations[1].overshoot - 0.2).abs() < 1e-12);
         }
 
         #[test]
@@ -8187,7 +9786,8 @@ mod core {
                 bid: 94.0,
                 ask: 94.0,
             };
-            sym0.exchange.maker_fee = 0.0;
+            sym0.exchange.maker_fee_fraction = 0.0;
+            sym0.exchange.taker_fee_fraction = 0.0;
             sym0.long.position = Position {
                 size: 10.0,
                 price: 100.0,
@@ -8195,7 +9795,8 @@ mod core {
 
             let mut sym1 = make_basic_symbol(1);
             sym1.order_book = sym0.order_book.clone();
-            sym1.exchange.maker_fee = 0.0;
+            sym1.exchange.maker_fee_fraction = 0.0;
+            sym1.exchange.taker_fee_fraction = 0.0;
             sym1.long.position = sym0.long.position;
 
             let input = OrchestratorInput {
@@ -8203,17 +9804,20 @@ mod core {
                 balance: 1000.0,
                 balance_raw: 1000.0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 0.1,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: true,
+                    loss_gate_max_drawdown_fraction: Some(0.1),
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: BotParamsPair::default(),
                     hedge_mode: true,
@@ -8222,12 +9826,14 @@ mod core {
                 symbols: vec![sym0.clone(), sym1.clone()],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
             let mut per_long = vec![
                 Some(PerSymbolOrders {
                     symbol_idx: 0,
                     entries: vec![],
                     closes: vec![IdealOrder {
+                        passive_only: false,
                         symbol_idx: 0,
                         pside: PositionSide::Long,
                         qty: -10.0,
@@ -8241,11 +9847,12 @@ mod core {
                     symbol_idx: 1,
                     entries: vec![],
                     closes: vec![IdealOrder {
+                        passive_only: false,
                         symbol_idx: 1,
                         pside: PositionSide::Long,
                         qty: -10.0,
                         price: 94.0,
-                        order_type: OrderType::CloseUnstuckLong,
+                        order_type: OrderType::CloseAutoReduceWelLong,
                     }],
                     pos: sym1.long.position,
                     mode: TradingMode::Normal,
@@ -8259,31 +9866,24 @@ mod core {
                 &mut per_long,
                 &mut per_short,
                 &mut diagnostics,
-            );
+            )
+            .unwrap();
 
-            assert!(per_long[0].as_ref().unwrap().closes.is_empty());
-            assert_eq!(per_long[1].as_ref().unwrap().closes.len(), 1);
-            assert_eq!(
-                per_long[1].as_ref().unwrap().closes[0].order_type,
-                OrderType::CloseUnstuckLong
-            );
-            assert_eq!(diagnostics.loss_gate_blocks.len(), 1);
-            let block = &diagnostics.loss_gate_blocks[0];
-            assert_eq!(block.symbol_idx, 0);
-            assert_eq!(block.order_type, OrderType::CloseGridLong);
-            assert!((block.balance_before - 940.0).abs() < 1e-12);
-            assert!((block.projected_balance_after - 880.0).abs() < 1e-12);
-            assert!((block.balance_floor - 900.0).abs() < 1e-12);
+            assert_eq!(per_long[1].as_ref().unwrap().closes[0].qty, -10.0);
+            assert_eq!(per_long[0].as_ref().unwrap().closes[0].qty, -6.7);
+            assert_eq!(diagnostics.close_allocations[0].order_type, OrderType::CloseAutoReduceWelLong);
+            assert_eq!(diagnostics.close_allocations[1].order_type, OrderType::CloseGridLong);
         }
 
         #[test]
-        fn realized_loss_gate_falls_back_to_smaller_protective_reducer() {
+        fn nominally_smaller_reducer_can_be_larger_after_budget_sizing() {
             let mut sym = make_basic_symbol(0);
             sym.order_book = OrderBook {
                 bid: 90.0,
                 ask: 90.0,
             };
-            sym.exchange.maker_fee = 0.0;
+            sym.exchange.maker_fee_fraction = 0.0;
+            sym.exchange.taker_fee_fraction = 0.0;
             sym.long.position = Position {
                 size: 10.0,
                 price: 100.0,
@@ -8294,18 +9894,21 @@ mod core {
                 balance: 1000.0,
                 balance_raw: 1000.0,
                 global: OrchestratorGlobal {
-                    max_realized_loss_pct: 0.05,
+                    loss_gate_enabled: true,
+                    loss_gate_max_drawdown_fraction: Some(0.03),
                     ..make_basic_global()
                 },
                 symbols: vec![sym.clone()],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
             let mut per_long = vec![Some(PerSymbolOrders {
                 symbol_idx: 0,
                 entries: vec![],
                 closes: vec![
                     IdealOrder {
+                        passive_only: false,
                         symbol_idx: 0,
                         pside: PositionSide::Long,
                         qty: -6.0,
@@ -8313,11 +9916,12 @@ mod core {
                         order_type: OrderType::CloseAutoReduceWelLong,
                     },
                     IdealOrder {
+                        passive_only: false,
                         symbol_idx: 0,
                         pside: PositionSide::Long,
                         qty: -4.0,
-                        price: 90.0,
-                        order_type: OrderType::CloseUnstuckLong,
+                        price: 95.0,
+                        order_type: OrderType::CloseAutoReduceTwelLong,
                     },
                 ],
                 pos: sym.long.position,
@@ -8331,17 +9935,15 @@ mod core {
                 &mut per_long,
                 &mut per_short,
                 &mut diagnostics,
-            );
+            )
+            .unwrap();
 
             let closes = &per_long[0].as_ref().unwrap().closes;
             assert_eq!(closes.len(), 1);
-            assert_eq!(closes[0].order_type, OrderType::CloseUnstuckLong);
-            assert!((closes[0].qty + 4.0).abs() < 1e-12);
-            assert_eq!(diagnostics.loss_gate_blocks.len(), 1);
-            let block = &diagnostics.loss_gate_blocks[0];
-            assert_eq!(block.order_type, OrderType::CloseAutoReduceWelLong);
-            assert!((block.projected_balance_after - 940.0).abs() < 1e-12);
-            assert!((block.balance_floor - 950.0).abs() < 1e-12);
+            assert_eq!(closes[0].order_type, OrderType::CloseAutoReduceTwelLong);
+            assert_eq!(closes[0].qty, -4.0);
+            assert_eq!(diagnostics.close_allocations[0].reason, "superseded");
+            assert_eq!(diagnostics.close_allocations[1].headroom_after, Some(10.0));
         }
 
         #[test]
@@ -8354,7 +9956,8 @@ mod core {
             sym.exchange.qty_step = 1.0;
             sym.exchange.min_qty = 10.0;
             sym.exchange.min_cost = 0.0;
-            sym.exchange.maker_fee = 0.0;
+            sym.exchange.maker_fee_fraction = 0.0;
+            sym.exchange.taker_fee_fraction = 0.0;
             sym.long.position = Position {
                 size: 11.0,
                 price: 100.0,
@@ -8365,17 +9968,20 @@ mod core {
                 balance: 1000.0,
                 balance_raw: 1000.0,
                 global: OrchestratorGlobal {
-                    max_realized_loss_pct: 0.105,
+                    loss_gate_enabled: true,
+                    loss_gate_max_drawdown_fraction: Some(0.105),
                     ..make_basic_global()
                 },
                 symbols: vec![sym.clone()],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
             let mut per_long = vec![Some(PerSymbolOrders {
                 symbol_idx: 0,
                 entries: vec![],
                 closes: vec![IdealOrder {
+                    passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
                     qty: -10.0,
@@ -8393,20 +9999,21 @@ mod core {
                 &mut per_long,
                 &mut per_short,
                 &mut diagnostics,
-            );
+            )
+            .unwrap();
 
-            assert!(per_long[0].as_ref().unwrap().closes.is_empty());
-            assert_eq!(diagnostics.loss_gate_blocks.len(), 1);
-            let block = &diagnostics.loss_gate_blocks[0];
-            assert_eq!(block.order_type, OrderType::CloseAutoReduceWelLong);
-            assert!((block.qty + 11.0).abs() < 1e-12);
-            assert!((block.projected_balance_after - 890.0).abs() < 1e-12);
-            assert!((block.balance_floor - 895.0).abs() < 1e-12);
+            assert_eq!(per_long[0].as_ref().unwrap().closes[0].qty, -11.0);
+            assert!(diagnostics.loss_gate_blocks.is_empty());
+            let row = &diagnostics.close_allocations[0];
+            assert_eq!(row.proposed_qty, -11.0);
+            assert_eq!(row.final_qty, -11.0);
+            assert_eq!(row.estimated_loss, 110.0);
+            assert!((row.overshoot - 5.0).abs() < 1e-5);
         }
 
         #[test]
         fn reducer_selection_uses_reachability_after_final_sizing() {
-            for max_realized_loss_pct in [0.5, 1.0] {
+            for (loss_gate_enabled, loss_gate_max_drawdown_fraction) in [(true, Some(0.5)), (false, None), (false, Some(0.5))] {
                 let mut sym = make_basic_symbol(0);
                 sym.order_book = OrderBook {
                     bid: 100.0,
@@ -8415,7 +10022,7 @@ mod core {
                 sym.exchange.qty_step = 0.5;
                 sym.exchange.min_qty = 9.0;
                 sym.exchange.min_cost = 0.0;
-                sym.exchange.maker_fee = 0.0;
+                sym.exchange.maker_fee_fraction = 0.0;
                 sym.long.position = Position {
                     size: 10.5,
                     price: 100.0,
@@ -8426,18 +10033,21 @@ mod core {
                     balance: 1000.0,
                     balance_raw: 1000.0,
                     global: OrchestratorGlobal {
-                        max_realized_loss_pct,
+                        loss_gate_enabled,
+                        loss_gate_max_drawdown_fraction,
                         ..make_basic_global()
                     },
                     symbols: vec![sym.clone()],
                     peek_hints: None,
                     forager_hysteresis: None,
+                    forager_ranking_ready: Default::default(),
                 };
                 let mut per_long = vec![Some(PerSymbolOrders {
                     symbol_idx: 0,
                     entries: vec![],
                     closes: vec![
                         IdealOrder {
+                            passive_only: false,
                             symbol_idx: 0,
                             pside: PositionSide::Long,
                             qty: -10.0,
@@ -8445,6 +10055,7 @@ mod core {
                             order_type: OrderType::CloseAutoReduceWelLong,
                         },
                         IdealOrder {
+                            passive_only: false,
                             symbol_idx: 0,
                             pside: PositionSide::Long,
                             qty: -9.5,
@@ -8463,7 +10074,8 @@ mod core {
                     &mut per_long,
                     &mut per_short,
                     &mut diagnostics,
-                );
+                )
+                .unwrap();
 
                 let closes = &per_long[0].as_ref().unwrap().closes;
                 assert_eq!(closes.len(), 1);
@@ -8475,88 +10087,77 @@ mod core {
         }
 
         #[test]
-        fn realized_loss_gate_prioritizes_larger_reducers_across_symbols() {
-            let mut sym0 = make_basic_symbol(0);
-            sym0.order_book = OrderBook {
-                bid: 90.0,
-                ask: 90.0,
-            };
-            sym0.exchange.maker_fee = 0.0;
-            sym0.long.position = Position {
-                size: 4.0,
-                price: 100.0,
-            };
-
-            let mut sym1 = make_basic_symbol(1);
-            sym1.order_book = sym0.order_book.clone();
-            sym1.exchange.maker_fee = 0.0;
-            sym1.long.position = Position {
-                size: 6.0,
-                price: 100.0,
-            };
-
-            let input = OrchestratorInput {
-                timestamp_ms: 0,
-                balance: 1000.0,
-                balance_raw: 1000.0,
-                global: OrchestratorGlobal {
-                    max_realized_loss_pct: 0.07,
-                    ..make_basic_global()
-                },
-                symbols: vec![sym0.clone(), sym1.clone()],
-                peek_hints: None,
-                forager_hysteresis: None,
-            };
-            let mut per_long = vec![
-                Some(PerSymbolOrders {
-                    symbol_idx: 0,
-                    entries: vec![],
-                    closes: vec![IdealOrder {
-                        symbol_idx: 0,
-                        pside: PositionSide::Long,
-                        qty: -4.0,
-                        price: 90.0,
-                        order_type: OrderType::CloseUnstuckLong,
-                    }],
-                    pos: sym0.long.position,
-                    mode: TradingMode::Normal,
-                }),
-                Some(PerSymbolOrders {
-                    symbol_idx: 1,
-                    entries: vec![],
-                    closes: vec![IdealOrder {
-                        symbol_idx: 1,
-                        pside: PositionSide::Long,
-                        qty: -6.0,
-                        price: 90.0,
-                        order_type: OrderType::CloseAutoReduceWelLong,
-                    }],
-                    pos: sym1.long.position,
-                    mode: TradingMode::Normal,
-                }),
+        fn account_priority_uses_fillability_and_survives_symbol_permutations() {
+            let cases = [
+                // Both executable, so -7% wins.
+                (false, [(93.0, 94.0, 93.0), (89.0, 90.0, 90.0)], "a"),
+                // Only -10% can cross the touch.
+                (false, [(92.0, 93.0, 93.0), (89.0, 90.0, 90.0)], "b"),
+                // The post-only crossing quote cannot take. B sits at its own touch.
+                (true, [(93.0, 94.0, 93.0), (90.0, 91.0, 90.0)], "b"),
+                // Equal signed distances and normalized resting gaps use name.
+                (true, [(87.5, 87.5, 87.5), (90.0, 90.0, 90.0)], "a"),
+                // Both are down 15%. A binary rounding artifact must not favor the short.
+                (true, [(85.0, 85.0, 85.0), (92.0, 92.0, 92.0)], "a"),
+                (false, [(85.0, 85.0, 85.0), (92.0, 92.0, 92.0)], "a"),
             ];
-            let mut per_short = vec![None, None];
-            let mut diagnostics = OrchestratorDiagnostics::default();
-
-            gate_lossy_closes_by_peak_balance(
-                &input,
-                &mut per_long,
-                &mut per_short,
-                &mut diagnostics,
-            );
-
-            assert!(per_long[0].as_ref().unwrap().closes.is_empty());
-            let accepted = &per_long[1].as_ref().unwrap().closes;
-            assert_eq!(accepted.len(), 1);
-            assert_eq!(accepted[0].order_type, OrderType::CloseAutoReduceWelLong);
-            assert!((accepted[0].qty + 6.0).abs() < 1e-12);
-            assert_eq!(diagnostics.loss_gate_blocks.len(), 1);
-            let block = &diagnostics.loss_gate_blocks[0];
-            assert_eq!(block.symbol_idx, 0);
-            assert_eq!(block.order_type, OrderType::CloseUnstuckLong);
-            assert!((block.balance_before - 940.0).abs() < 1e-12);
-            assert!((block.projected_balance_after - 900.0).abs() < 1e-12);
-            assert!((block.balance_floor - 930.0).abs() < 1e-12);
+            for (post_only, quotes, winner) in cases {
+                for permutation in [[0, 1], [1, 0]] {
+                    for protective in [true, false] {
+                        let mut symbols = Vec::new();
+                        let mut long = vec![None, None];
+                        let mut short = vec![None, None];
+                        for (idx, original) in permutation.into_iter().enumerate() {
+                            let (bid, ask, price) = quotes[original];
+                            let mut s = make_basic_symbol(idx);
+                            s.symbol = ["a", "b"][original].into();
+                            s.exchange.qty_step = 1.0;
+                            s.exchange.min_qty = 1.0;
+                            s.exchange.maker_fee_fraction = 0.0;
+                            s.exchange.taker_fee_fraction = 0.0;
+                            s.order_book = OrderBook { bid, ask };
+                            let (pside, pos, order_type, slots) = if original == 0 {
+                                s.long.position = Position { size: 10.0, price: 100.0 };
+                                let kind = if protective { OrderType::CloseAutoReduceWelLong } else { OrderType::CloseGridLong };
+                                (PositionSide::Long, s.long.position, kind, &mut long)
+                            } else {
+                                s.short.position = Position { size: -10.0, price: 80.0 };
+                                let kind = if protective { OrderType::CloseAutoReduceWelShort } else { OrderType::CloseGridShort };
+                                (PositionSide::Short, s.short.position, kind, &mut short)
+                            };
+                            slots[idx] = Some(PerSymbolOrders {
+                                symbol_idx: idx, entries: vec![],
+                                closes: vec![IdealOrder {
+                                    passive_only: false,
+                                    symbol_idx: idx, pside, qty: -pos.size, price, order_type,
+                                }],
+                                pos, mode: TradingMode::Normal,
+                            });
+                            symbols.push(s);
+                        }
+                        // Both sides have a positive single-lot loss above $1.
+                        let input = OrchestratorInput {
+                            timestamp_ms: 0, balance: 1000.0, balance_raw: 1000.0,
+                            global: OrchestratorGlobal {
+                                loss_gate_enabled: true,
+                                loss_gate_max_drawdown_fraction: Some(0.001),
+                                limit_orders_post_only: post_only,
+                                ..make_basic_global()
+                            },
+                            symbols, peek_hints: None, forager_hysteresis: None,
+                            forager_ranking_ready: Default::default(),
+                        };
+                        let mut diagnostics = OrchestratorDiagnostics::default();
+                        gate_lossy_closes_by_peak_balance(&input, &mut long, &mut short, &mut diagnostics).unwrap();
+                        let accepted: Vec<_> = long.iter().chain(&short)
+                            .filter_map(|slot| slot.as_ref()).flat_map(|s| &s.closes).collect();
+                        assert_eq!(accepted.len(), 1);
+                        assert_eq!(input.symbols[accepted[0].symbol_idx].symbol, winner);
+                        assert_eq!(accepted[0].qty.abs(), 1.0);
+                        assert_eq!(diagnostics.loss_gate_blocks.len(), 1);
+                    }
+                }
+            }
         }
 
         #[test]
@@ -8571,16 +10172,17 @@ mod core {
                 min_qty: 0.0,
                 min_cost: 0.0,
                 c_mult: 1.0,
-                maker_fee: 0.0,
-                taker_fee: 0.0,
+                maker_fee_fraction: 0.0,
+                taker_fee_fraction: 0.0,
                 ..Default::default()
             };
             exchange.price_step = 0.1;
             let mut global = make_basic_global();
             global.market_orders_allowed = true;
-            global.market_order_near_touch_threshold = 0.0;
-            global.market_order_slippage_pct = 0.01;
+            global.market_order_near_touch_fraction = 0.0;
+            global.market_order_slippage_fraction = 0.01;
             let order = IdealOrder {
+                passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
                 qty: -1.0,
@@ -8592,80 +10194,41 @@ mod core {
                 price: 101.0,
             };
 
-            let projected = projected_close_pnl(
-                &order,
-                &pos,
-                &exchange,
-                &global,
-                &order_book,
-                &global.global_bot_params.long,
-            )
-            .unwrap();
-
-            assert!((projected - -2.0).abs() < 1e-12);
+            let projected = project_close(
+                order.pside, order.qty, order.price, ExecutionType::Market, false,
+                &pos, &order_book, &exchange, global.market_order_slippage_fraction,
+            ).unwrap();
+            assert_eq!(projected.pnl(order.qty), -2.0);
         }
 
         #[test]
-        fn realized_loss_gate_missing_balance_raw_falls_back_to_balance() {
-            let mut sym = make_basic_symbol(0);
-            sym.long.position = Position {
-                size: 10.0,
-                price: 100.0,
-            };
-            sym.order_book = OrderBook {
-                bid: 80.0,
-                ask: 80.0,
-            };
-            sym.long.bot_params.wallet_exposure_limit = 0.5;
-            sym.long.bot_params.risk_wel_enforcer_threshold = 1.0;
-            sym.long.bot_params.total_wallet_exposure_limit = 1.0;
-            sym.long.bot_params.n_positions = 1;
-
-            let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 1.0;
-            global_bp.long.n_positions = 1;
-
-            let input = OrchestratorInput {
+        fn full_orchestrator_requires_raw_balance_even_when_sizing_balance_is_valid() {
+            let mut input = OrchestratorInput {
                 balance: 1000.0,
-                // Missing from JSON deserialization path defaults to NaN.
-                balance_raw: f64::NAN,
+                balance_raw: 900.0,
                 timestamp_ms: 0,
-                global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
-                    market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
-                    panic_close_market: false,
-                    auto_unstuck_allowed: Some(true),
-                    unstuck_allowance_long: 0.0,
-                    unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 0.01,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
-                    sort_global: true,
-                    global_bot_params: global_bp,
-                    hedge_mode: true,
-                    strategy_kind: StrategyKind::TrailingMartingale,
-                },
-                symbols: vec![sym],
+                global: make_basic_global(),
+                symbols: vec![make_basic_symbol(0)],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
-            let out = compute_ideal_orders_for_test(&input).unwrap();
-            assert!(
-                out.orders
-                    .iter()
-                    .all(|o| o.order_type != OrderType::CloseAutoReduceWelLong),
-                "expected missing balance_raw to fall back to snapped balance and gate closes"
-            );
-            assert!(
-                out.diagnostics
-                    .loss_gate_blocks
-                    .iter()
-                    .any(|b| b.order_type == OrderType::CloseAutoReduceWelLong
-                        && (b.balance_before - 1000.0).abs() < 1e-9),
-                "expected diagnostics to reflect snapped-balance fallback as balance_before"
-            );
+            validate_account_risk_inputs(&input).unwrap();
+            assert_eq!(input_balance_raw(&input), 900.0);
+            let mut payload = serde_json::to_value(&input).unwrap();
+            payload.as_object_mut().unwrap().remove("balance_raw");
+            let error = serde_json::from_value::<OrchestratorInput>(payload).unwrap_err();
+            assert!(error.to_string().contains("missing field `balance_raw`"));
+            for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                input.balance_raw = invalid;
+                assert_eq!(
+                    compute_ideal_orders_for_test(&input).unwrap_err(),
+                    OrchestratorError::NonFiniteInput {
+                        field: "balance_raw",
+                        symbol_idx: None
+                    },
+                );
+            }
         }
 
         #[test]
@@ -8680,13 +10243,13 @@ mod core {
                     bid: 80.0,
                     ask: 80.0,
                 };
-                sym.long.bot_params.wallet_exposure_limit = 0.5;
-                sym.long.bot_params.risk_wel_enforcer_threshold = 1.0;
-                sym.long.bot_params.total_wallet_exposure_limit = 1.0;
+                sym.long.bot_params.wallet_exposure_limit_ratio = 0.5;
+                sym.long.bot_params.risk_wel_enforcer_threshold_ratio = 1.0;
+                sym.long.bot_params.total_wallet_exposure_limit_ratio = 1.0;
                 sym.long.bot_params.n_positions = 1;
 
                 let mut global_bp = BotParamsPair::default();
-                global_bp.long.total_wallet_exposure_limit = 1.0;
+                global_bp.long.total_wallet_exposure_limit_ratio = 1.0;
                 global_bp.long.n_positions = 1;
 
                 let input = OrchestratorInput {
@@ -8694,17 +10257,24 @@ mod core {
                     balance_raw: raw_balance,
                     timestamp_ms: 0,
                     global: OrchestratorGlobal {
-                        filter_by_min_effective_cost: false,
+                        side_activation: crate::types::SideActivation::uniform(true),
+                        forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(
+                            0.0,
+                        ),
+                        filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(
+                            false,
+                        ),
                         market_orders_allowed: false,
-                        market_order_near_touch_threshold: 0.001,
-                        market_order_slippage_pct: 0.0,
+                        market_order_near_touch_fraction: 0.001,
+                        market_order_slippage_fraction: 0.0,
                         panic_close_market: false,
                         auto_unstuck_allowed: Some(true),
                         unstuck_allowance_long: 0.0,
                         unstuck_allowance_short: 0.0,
-                        max_realized_loss_pct: 0.01,
-                        realized_pnl_cumsum_max: 0.0,
-                        realized_pnl_cumsum_last: 0.0,
+                        loss_gate_enabled: true,
+                        loss_gate_max_drawdown_fraction: Some(0.01),
+                        realized_pnl_drawdown: 0.0,
+                        limit_orders_post_only: false,
                         sort_global: true,
                         global_bot_params: global_bp,
                         hedge_mode: true,
@@ -8713,6 +10283,7 @@ mod core {
                     symbols: vec![sym],
                     peek_hints: None,
                     forager_hysteresis: None,
+                    forager_ranking_ready: Default::default(),
                 };
                 assert_eq!(
                     compute_ideal_orders_for_test(&input).unwrap_err(),
@@ -8725,26 +10296,35 @@ mod core {
         }
 
         #[test]
-        fn account_risk_validation_rejects_pnl_peak_below_current() {
-            let mut input = OrchestratorInput {
-                balance: 1000.0,
-                balance_raw: 1000.0,
-                timestamp_ms: 0,
-                global: make_basic_global(),
-                symbols: vec![make_basic_symbol(0)],
-                peek_hints: None,
-                forager_hysteresis: None,
-            };
-            input.global.realized_pnl_cumsum_max = 5.0;
-            input.global.realized_pnl_cumsum_last = 10.0;
-
-            assert_eq!(
-                compute_ideal_orders_for_test(&input).unwrap_err(),
-                OrchestratorError::NonFiniteInput {
-                    field: "global.realized_pnl_cumsum_max_lt_last",
-                    symbol_idx: None,
+        fn account_risk_validation_rejects_invalid_independent_realized_drawdowns() {
+            for drawdown in [-1.0, f64::NAN, f64::INFINITY, f64::MAX] {
+                for unstuck in [false, true] {
+                    let mut input = OrchestratorInput {
+                        balance: 1000.0,
+                        balance_raw: 1000.0,
+                        timestamp_ms: 0,
+                        global: make_basic_global(),
+                        symbols: vec![make_basic_symbol(0)],
+                        peek_hints: None,
+                        forager_hysteresis: None,
+                        forager_ranking_ready: Default::default(),
+                    };
+                    let field = if unstuck {
+                        input.global.realized_pnl_drawdown = drawdown;
+                        "global.realized_pnl_drawdown"
+                    } else {
+                        input.global.realized_pnl_drawdown = drawdown;
+                        "global.realized_pnl_drawdown"
+                    };
+                    assert_eq!(
+                        compute_ideal_orders_for_test(&input).unwrap_err(),
+                        OrchestratorError::NonFiniteInput {
+                            field,
+                            symbol_idx: None
+                        },
+                    );
                 }
-            );
+            }
         }
 
         #[test]
@@ -8763,14 +10343,14 @@ mod core {
                 ask: 100.0,
             };
             // Keep WEL reducer inactive while leaving enough reducible size for TWEL reducer.
-            sym.long.bot_params.wallet_exposure_limit = 0.4;
-            sym.long.bot_params.risk_wel_enforcer_threshold = 2.0;
-            sym.long.bot_params.total_wallet_exposure_limit = 0.6;
+            sym.long.bot_params.wallet_exposure_limit_ratio = 0.4;
+            sym.long.bot_params.risk_wel_enforcer_threshold_ratio = 2.0;
+            sym.long.bot_params.total_wallet_exposure_limit_ratio = 0.6;
             sym.long.bot_params.n_positions = 1;
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 0.6;
-            global_bp.long.risk_twel_enforcer_threshold = 1.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 0.6;
+            global_bp.long.risk_twel_enforcer_threshold_ratio = 1.0;
             global_bp.long.n_positions = 1;
 
             let input = OrchestratorInput {
@@ -8778,17 +10358,20 @@ mod core {
                 balance_raw: 800.0, // raw: WE = 500/800 = 0.625 (over limit)
                 timestamp_ms: 0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: true,
@@ -8797,6 +10380,7 @@ mod core {
                 symbols: vec![sym],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
             let out = compute_ideal_orders_for_test(&input).unwrap();
             assert!(
@@ -8824,8 +10408,8 @@ mod core {
                 bid: 100.0,
                 ask: 100.0,
             };
-            sym0.long.bot_params.wallet_exposure_limit = 0.4;
-            sym0.long.bot_params.risk_wel_enforcer_threshold = 2.0;
+            sym0.long.bot_params.wallet_exposure_limit_ratio = 0.4;
+            sym0.long.bot_params.risk_wel_enforcer_threshold_ratio = 2.0;
 
             let mut sym1 = make_basic_symbol(1);
             sym1.long.position = Position {
@@ -8836,12 +10420,12 @@ mod core {
                 bid: 95.0,
                 ask: 95.0,
             };
-            sym1.long.bot_params.wallet_exposure_limit = 0.4;
-            sym1.long.bot_params.risk_wel_enforcer_threshold = 2.0;
+            sym1.long.bot_params.wallet_exposure_limit_ratio = 0.4;
+            sym1.long.bot_params.risk_wel_enforcer_threshold_ratio = 2.0;
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 0.5;
-            global_bp.long.risk_twel_enforcer_threshold = 1.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 0.5;
+            global_bp.long.risk_twel_enforcer_threshold_ratio = 1.0;
             global_bp.long.risk_twel_enforcer_policy = TwelEnforcerPolicy::ReduceOverweight;
             global_bp.long.n_positions = 4;
 
@@ -8850,17 +10434,20 @@ mod core {
                 balance_raw: 1000.0,
                 timestamp_ms: 0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: true,
@@ -8869,6 +10456,7 @@ mod core {
                 symbols: vec![sym0, sym1],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
             let out = compute_ideal_orders_for_test(&input).unwrap();
             let twel_closes = out
@@ -8902,8 +10490,8 @@ mod core {
                 bid: 100.0,
                 ask: 100.0,
             };
-            sym0.long.bot_params.wallet_exposure_limit = 0.4;
-            sym0.long.bot_params.risk_wel_enforcer_threshold = 2.0;
+            sym0.long.bot_params.wallet_exposure_limit_ratio = 0.4;
+            sym0.long.bot_params.risk_wel_enforcer_threshold_ratio = 2.0;
 
             let mut sym1 = make_basic_symbol(1);
             sym1.tradable = false;
@@ -8915,12 +10503,12 @@ mod core {
                 bid: 95.0,
                 ask: 95.0,
             };
-            sym1.long.bot_params.wallet_exposure_limit = 0.4;
-            sym1.long.bot_params.risk_wel_enforcer_threshold = 2.0;
+            sym1.long.bot_params.wallet_exposure_limit_ratio = 0.4;
+            sym1.long.bot_params.risk_wel_enforcer_threshold_ratio = 2.0;
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 0.5;
-            global_bp.long.risk_twel_enforcer_threshold = 1.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 0.5;
+            global_bp.long.risk_twel_enforcer_threshold_ratio = 1.0;
             global_bp.long.risk_twel_enforcer_policy = TwelEnforcerPolicy::ReduceOverweight;
             global_bp.long.n_positions = 4;
 
@@ -8929,17 +10517,20 @@ mod core {
                 balance_raw: 1000.0,
                 timestamp_ms: 0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: true,
@@ -8948,6 +10539,7 @@ mod core {
                 symbols: vec![sym0, sym1],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
             let out = compute_ideal_orders_for_test(&input).unwrap();
             let twel_closes = out
@@ -8972,15 +10564,15 @@ mod core {
                 bid: 100.0,
                 ask: 100.0,
             };
-            sym.long.bot_params.wallet_exposure_limit = 1.0;
-            sym.long.bot_params.total_wallet_exposure_limit = 0.01;
+            sym.long.bot_params.wallet_exposure_limit_ratio = 1.0;
+            sym.long.bot_params.total_wallet_exposure_limit_ratio = 0.01;
             sym.long.bot_params.n_positions = 1;
-            sym.long.bot_params.entry_initial_qty_pct = 1.0;
+            sym.long.bot_params.entry_initial_qty_fraction = 1.0;
             sym.exchange.qty_step = 0.001;
             sym.exchange.min_qty = 0.001;
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 0.01;
+            global_bp.long.total_wallet_exposure_limit_ratio = 0.01;
             global_bp.long.n_positions = 1;
 
             // With raw balance 500: TWEL budget = 500*0.01 = $5, so max qty = 5/100 = 0.05
@@ -8990,17 +10582,20 @@ mod core {
                 balance_raw: 500.0,
                 timestamp_ms: 0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: true,
@@ -9009,6 +10604,7 @@ mod core {
                 symbols: vec![sym],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
             let out = compute_ideal_orders_for_test(&input).unwrap();
             let entry_orders: Vec<_> = out
@@ -9054,7 +10650,7 @@ mod core {
             };
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 1.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 1.0;
             global_bp.long.n_positions = 1;
 
             let input = OrchestratorInput {
@@ -9062,17 +10658,20 @@ mod core {
                 balance_raw: 1000.0,
                 timestamp_ms: 0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 0.0,
                     unstuck_allowance_short: 0.0,
-                    max_realized_loss_pct: 0.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: true,
+                    loss_gate_max_drawdown_fraction: Some(0.0),
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: true,
@@ -9081,6 +10680,7 @@ mod core {
                 symbols: vec![sym],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
             let out = compute_ideal_orders_for_test(&input).unwrap();
             assert_eq!(out.orders.len(), 1);
@@ -9105,7 +10705,7 @@ mod core {
             };
 
             let mut global_bp = BotParamsPair::default();
-            global_bp.long.total_wallet_exposure_limit = 1.0;
+            global_bp.long.total_wallet_exposure_limit_ratio = 1.0;
             global_bp.long.n_positions = 1;
 
             let input = OrchestratorInput {
@@ -9113,17 +10713,20 @@ mod core {
                 balance_raw: 1000.0,
                 timestamp_ms: 0,
                 global: OrchestratorGlobal {
-                    filter_by_min_effective_cost: false,
+                    side_activation: crate::types::SideActivation::uniform(true),
+                    forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+                    filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                     market_orders_allowed: false,
-                    market_order_near_touch_threshold: 0.001,
-                    market_order_slippage_pct: 0.0,
+                    market_order_near_touch_fraction: 0.001,
+                    market_order_slippage_fraction: 0.0,
                     panic_close_market: false,
                     auto_unstuck_allowed: Some(true),
                     unstuck_allowance_long: 1000.0,
                     unstuck_allowance_short: 1000.0,
-                    max_realized_loss_pct: 1.0,
-                    realized_pnl_cumsum_max: 0.0,
-                    realized_pnl_cumsum_last: 0.0,
+                    loss_gate_enabled: false,
+                    loss_gate_max_drawdown_fraction: None,
+                    realized_pnl_drawdown: 0.0,
+                    limit_orders_post_only: false,
                     sort_global: true,
                     global_bot_params: global_bp,
                     hedge_mode: true,
@@ -9132,10 +10735,340 @@ mod core {
                 symbols: vec![sym],
                 peek_hints: None,
                 forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
             };
             let out = compute_ideal_orders_for_test(&input).unwrap();
             assert_eq!(out.orders.len(), 1);
             assert_eq!(out.orders[0].order_type, OrderType::ClosePanicLong);
+        }
+
+        // ---- Degraded threshold-only close fallback and close availability ----
+
+        fn degraded_close_symbol(
+            idx: usize,
+            configure: impl Fn(&mut crate::strategies::TrailingMartingaleParams),
+        ) -> SymbolInput {
+            let mut symbol = make_basic_symbol(idx);
+            for side in [&mut symbol.long, &mut symbol.short] {
+                side.bot_params.risk_wel_enforcer_threshold_ratio = 0.0;
+                side.bot_params.risk_twel_enforcer_threshold_ratio = 0.0;
+                side.bot_params.unstuck_enabled = false;
+                let mut params = tm_params_for_test(&side.bot_params);
+                params.entry.retracement_base = 0.0;
+                params.entry.retracement_exposure_ratio_slope = 0.0;
+                params.entry.retracement_log_range_1h_slope = 0.0;
+                params.entry.retracement_log_range_1m_slope = 0.0;
+                params.entry.threshold_base = 0.01;
+                params.entry.reentry_qty_multiplier = 1.0;
+                params.close.qty_fraction = 1.0;
+                params.close.threshold_base = 0.02;
+                params.close.retracement_base = 0.01;
+                configure(&mut params);
+                side.strategy_params = Some(params.to_value());
+                side.parsed_strategy_params =
+                    Some(crate::strategies::StrategyParams::TrailingMartingale(params));
+            }
+            symbol.long.position = Position {
+                size: 1.0,
+                price: 100.0,
+            };
+            symbol.short.position = Position {
+                size: -1.0,
+                price: 100.0,
+            };
+            symbol
+        }
+
+        fn degraded_close_input(symbols: Vec<SymbolInput>) -> OrchestratorInput {
+            let mut global = make_basic_global();
+            for side in [&mut global.global_bot_params.long, &mut global.global_bot_params.short] {
+                side.total_wallet_exposure_limit_ratio = 2.0;
+                side.n_positions = symbols.len();
+                side.risk_twel_enforcer_threshold_ratio = 0.0;
+            }
+            OrchestratorInput {
+                balance: 1000.0,
+                balance_raw: 1000.0,
+                timestamp_ms: 0,
+                global,
+                symbols,
+                peek_hints: None,
+                forager_hysteresis: None,
+                forager_ranking_ready: Default::default(),
+            }
+        }
+
+        fn side_orders(
+            out: &OrchestratorOutput,
+            symbol_idx: usize,
+            pside: PositionSide,
+        ) -> (Vec<ExecutableOrder>, Vec<ExecutableOrder>) {
+            let (closes, entries) = out
+                .orders
+                .iter()
+                .filter(|o| o.symbol_idx == symbol_idx && o.pside == pside)
+                .cloned()
+                .partition(|o| is_close_order_type(o.order_type));
+            (closes, entries)
+        }
+
+        fn close_row(
+            out: &OrchestratorOutput,
+            symbol_idx: usize,
+            pside: PositionSide,
+        ) -> CloseAvailabilityDiagnostic {
+            let rows: Vec<_> = out
+                .diagnostics
+                .close_availability
+                .iter()
+                .filter(|row| row.symbol_idx == symbol_idx && row.pside == pside)
+                .cloned()
+                .collect();
+            assert_eq!(rows.len(), 1, "expected one close_availability row: {rows:?}");
+            rows[0].clone()
+        }
+
+        #[test]
+        fn degraded_close_floors_long_and_short_at_threshold_when_trailing_unavailable() {
+            let mut symbol = degraded_close_symbol(0, |_| {});
+            symbol.long.trailing_available = false;
+            symbol.short.trailing_available = false;
+            let out = super::compute_ideal_orders(&degraded_close_input(vec![symbol])).unwrap();
+
+            for (pside, order_type, price, qty) in [
+                (PositionSide::Long, OrderType::CloseGridLong, 102.0, -1.0),
+                (PositionSide::Short, OrderType::CloseGridShort, 98.0, 1.0),
+            ] {
+                let (closes, entries) = side_orders(&out, 0, pside);
+                assert_eq!(closes.len(), 1, "{pside:?} closes: {closes:?}");
+                assert_eq!(closes[0].order_type, order_type);
+                assert!((closes[0].price - price).abs() < 1e-9, "{closes:?}");
+                assert!((closes[0].qty - qty).abs() < 1e-9, "{closes:?}");
+                assert!(!entries.is_empty(), "degraded closes keep {pside:?} entries");
+                let row = close_row(&out, 0, pside);
+                assert_eq!(row.status, CloseAvailabilityStatus::EvaluatedWithOrders);
+                assert!(row.degraded_threshold_only);
+                assert!(!row.entries_suppressed);
+            }
+            assert!(out.diagnostics.warnings.contains(
+                &OrchestratorWarning::StrategyInputUnavailable {
+                    symbol_idx: 0,
+                    pside: PositionSide::Long,
+                    scope: StrategyInputScope::StrategyOrders,
+                }
+            ));
+        }
+
+        #[test]
+        fn underwater_wel_reduction_is_separate_from_degraded_take_profit() {
+            let mut symbol = degraded_close_symbol(0, |_| {});
+            symbol.long.trailing_available = false;
+            symbol.long.position.size = 6.0;
+            symbol.long.bot_params.wallet_exposure_limit_ratio = 0.4;
+            symbol.long.bot_params.risk_wel_enforcer_threshold_ratio = 1.0;
+            symbol.order_book = OrderBook { bid: 94.0, ask: 95.0 };
+            let output = super::compute_ideal_orders(&degraded_close_input(vec![symbol])).unwrap();
+            let (closes, _) = side_orders(&output, 0, PositionSide::Long);
+            assert!(close_row(&output, 0, PositionSide::Long).degraded_threshold_only);
+            assert!(closes.iter().any(|o| o.order_type == OrderType::CloseGridLong
+                && o.price == 102.0 && o.execution_type == ExecutionType::Limit), "{closes:?}");
+            assert!(closes.iter().any(|o| o.order_type == OrderType::CloseAutoReduceWelLong
+                && o.price < 100.0), "{closes:?}");
+            assert!(closes.iter().map(|o| o.qty.abs()).sum::<f64>() <= 6.0);
+        }
+
+        #[test]
+        fn degraded_close_never_crosses_the_touch() {
+            let mut symbol = degraded_close_symbol(0, |_| {});
+            symbol.long.trailing_available = false;
+            symbol.order_book = OrderBook {
+                bid: 104.9,
+                ask: 105.0,
+            };
+            let mut input = degraded_close_input(vec![symbol]);
+            input.global.market_orders_allowed = true;
+            input.global.market_order_near_touch_fraction = 0.5;
+            let out = super::compute_ideal_orders(&input).unwrap();
+            let (closes, _) = side_orders(&out, 0, PositionSide::Long);
+            assert_eq!(closes.len(), 1, "{closes:?}");
+            assert_eq!(closes[0].execution_type, ExecutionType::Limit);
+            assert_eq!(closes[0].order_type, OrderType::CloseGridLong);
+            assert!((closes[0].price - 105.0).abs() < 1e-9, "{closes:?}");
+
+            let mut symbol = degraded_close_symbol(0, |_| {});
+            symbol.short.trailing_available = false;
+            symbol.order_book = OrderBook {
+                bid: 95.0,
+                ask: 95.1,
+            };
+            let mut input = degraded_close_input(vec![symbol]);
+            input.global.market_orders_allowed = true;
+            input.global.market_order_near_touch_fraction = 0.5;
+            let out = super::compute_ideal_orders(&input).unwrap();
+            let (closes, _) = side_orders(&out, 0, PositionSide::Short);
+            assert_eq!(closes.len(), 1, "{closes:?}");
+            assert_eq!(closes[0].execution_type, ExecutionType::Limit);
+            assert_eq!(closes[0].order_type, OrderType::CloseGridShort);
+            assert!((closes[0].price - 95.0).abs() < 1e-9, "{closes:?}");
+        }
+
+        #[test]
+        fn nonpositive_threshold_marks_close_unavailable_and_suppresses_only_that_side() {
+            for threshold_base in [0.0, -0.01] {
+                let mut target = degraded_close_symbol(0, |params| {
+                    params.close.threshold_base = threshold_base;
+                });
+                target.long.trailing_available = false;
+                let control = degraded_close_symbol(1, |params| {
+                    params.close.threshold_base = threshold_base;
+                });
+                let out = super::compute_ideal_orders(&degraded_close_input(vec![target, control]))
+                    .unwrap();
+
+                let (closes, entries) = side_orders(&out, 0, PositionSide::Long);
+                assert!(closes.is_empty(), "{closes:?}");
+                assert!(entries.is_empty(), "entries must be suppressed: {entries:?}");
+                let row = close_row(&out, 0, PositionSide::Long);
+                assert_eq!(row.status, CloseAvailabilityStatus::CloseUnavailable);
+                assert!(!row.degraded_threshold_only);
+                assert!(row.entries_suppressed);
+
+                // Opposite side and the other symbol keep their ordinary intent.
+                for (symbol_idx, pside) in [
+                    (0, PositionSide::Short),
+                    (1, PositionSide::Long),
+                    (1, PositionSide::Short),
+                ] {
+                    let (_, entries) = side_orders(&out, symbol_idx, pside);
+                    assert!(!entries.is_empty(), "{symbol_idx} {pside:?} lost entries");
+                    let row = close_row(&out, symbol_idx, pside);
+                    assert_ne!(row.status, CloseAvailabilityStatus::CloseUnavailable);
+                    assert!(!row.entries_suppressed);
+                }
+            }
+        }
+
+        #[test]
+        fn degraded_close_uses_the_current_held_exposure() {
+            // A nonpositive base can still yield a positive current threshold.
+            let mut symbol = degraded_close_symbol(0, |params| {
+                params.close.threshold_base = -0.01;
+                params.close.threshold_exposure_ratio_slope = 1.0;
+            });
+            symbol.long.trailing_available = false;
+            symbol.long.position.size = 5.0;
+            let out = super::compute_ideal_orders(&degraded_close_input(vec![symbol])).unwrap();
+            let (closes, _) = side_orders(&out, 0, PositionSide::Long);
+            assert_eq!(closes.len(), 1);
+            assert!(closes[0].price > 100.0);
+            assert!(close_row(&out, 0, PositionSide::Long).degraded_threshold_only);
+        }
+
+        #[test]
+        fn missing_close_ema_marks_close_unavailable_and_suppresses_entries() {
+            // Close threshold consumes a 1m log-range EMA span the bundle lacks.
+            let mut symbol = degraded_close_symbol(0, |params| {
+                params.log_range_ema_span_minutes = 30.0;
+                params.close.retracement_base = 0.0;
+                params.close.threshold_log_range_1m_slope = 0.5;
+            });
+            symbol.allow_missing_strategy_inputs = true;
+            let out = super::compute_ideal_orders(&degraded_close_input(vec![symbol])).unwrap();
+            for pside in [PositionSide::Long, PositionSide::Short] {
+                let (closes, entries) = side_orders(&out, 0, pside);
+                assert!(closes.is_empty(), "{pside:?}: {closes:?}");
+                assert!(entries.is_empty(), "{pside:?}: {entries:?}");
+                let row = close_row(&out, 0, pside);
+                assert_eq!(row.status, CloseAvailabilityStatus::CloseUnavailable);
+                assert!(row.entries_suppressed);
+            }
+
+            // The degraded fallback also fails closed when its threshold EMA is missing.
+            let mut symbol = degraded_close_symbol(0, |params| {
+                params.log_range_ema_span_minutes = 30.0;
+                params.close.threshold_log_range_1m_slope = 0.5;
+            });
+            symbol.allow_missing_strategy_inputs = true;
+            symbol.long.trailing_available = false;
+            let out = super::compute_ideal_orders(&degraded_close_input(vec![symbol])).unwrap();
+            let (closes, entries) = side_orders(&out, 0, PositionSide::Long);
+            assert!(closes.is_empty() && entries.is_empty(), "{:?}", out.orders);
+            assert_eq!(
+                close_row(&out, 0, PositionSide::Long).status,
+                CloseAvailabilityStatus::CloseUnavailable
+            );
+        }
+
+        #[test]
+        fn missing_ema_anchor_close_ema_marks_close_unavailable() {
+            let mut symbol = make_basic_symbol(0);
+            let ea = crate::strategies::EmaAnchorParams {
+                ema_span_0_minutes: 10.0,
+                ema_span_1_minutes: 20.0,
+                offset_base: 0.001,
+                base_qty_fraction: 0.1,
+                ..Default::default()
+            };
+            symbol.long.parsed_strategy_params = Some(StrategyParams::EmaAnchor(ea));
+            symbol.short.parsed_strategy_params = Some(StrategyParams::EmaAnchor(ea));
+            symbol.emas.m1.close.clear();
+            symbol.allow_missing_strategy_inputs = true;
+            symbol.long.position = Position {
+                size: 1.0,
+                price: 100.0,
+            };
+            let mut input = degraded_close_input(vec![symbol]);
+            input.global.strategy_kind = StrategyKind::EmaAnchor;
+            let out = super::compute_ideal_orders(&input).unwrap();
+            let (closes, entries) = side_orders(&out, 0, PositionSide::Long);
+            assert!(entries.is_empty(), "{entries:?}");
+            assert!(
+                closes.iter().all(|o| o.order_type != OrderType::CloseEmaAnchorLong),
+                "{closes:?}"
+            );
+            let row = close_row(&out, 0, PositionSide::Long);
+            assert_eq!(row.status, CloseAvailabilityStatus::CloseUnavailable);
+        }
+
+        #[test]
+        fn available_trailing_output_is_unchanged_by_the_degraded_contract() {
+            let mut symbol = degraded_close_symbol(0, |_| {});
+            symbol.long.trailing = TrailingPriceBundle {
+                min_since_open: 100.0,
+                max_since_min: 104.0,
+                max_since_open: 104.0,
+                min_since_max: 101.0,
+            };
+            let input = degraded_close_input(vec![symbol.clone()]);
+            let out = super::compute_ideal_orders(&input).unwrap();
+            let (closes, entries) = side_orders(&out, 0, PositionSide::Long);
+            assert_eq!(closes.len(), 1, "{closes:?}");
+            assert_eq!(closes[0].order_type, OrderType::CloseTrailingLong);
+            assert!(!entries.is_empty());
+            let row = close_row(&out, 0, PositionSide::Long);
+            assert_eq!(row.status, CloseAvailabilityStatus::EvaluatedWithOrders);
+            assert!(!row.degraded_threshold_only && !row.entries_suppressed);
+
+            // The replay path emits identical orders and no live-only rows.
+            let mut workspace = OrchestratorWorkspace::default();
+            let replay =
+                super::compute_ideal_orders_with_workspace(&input, &mut workspace).unwrap();
+            assert!(replay.diagnostics.close_availability.is_empty());
+            assert_eq!(
+                serde_json::to_value(&replay.orders).unwrap(),
+                serde_json::to_value(&out.orders).unwrap()
+            );
+
+            // Unmet trailing retracement: no close, but the branch was evaluated.
+            symbol.long.trailing.min_since_max = 104.0;
+            let out = super::compute_ideal_orders(&degraded_close_input(vec![symbol])).unwrap();
+            let (closes, entries) = side_orders(&out, 0, PositionSide::Long);
+            assert!(closes.is_empty(), "{closes:?}");
+            assert!(!entries.is_empty());
+            assert_eq!(
+                close_row(&out, 0, PositionSide::Long).status,
+                CloseAvailabilityStatus::EvaluatedNone
+            );
         }
     }
 }

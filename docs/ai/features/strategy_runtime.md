@@ -1,28 +1,124 @@
 # Strategy Runtime Contracts
 
+Public scale-one shares and relative price offsets use `_fraction`; these names do not rescale
+values. Native and authored strategy trees use one canonical spelling, without runtime path
+translation. Strategy metadata and runtime trees are independent copies; duplicate metadata
+paths are rejected. Optimizer IDs flatten the canonical field owner, including TM
+`entry_ema_span_0_minutes` and EMA-anchor `ema_span_0_minutes`. Explicit released-v8 conversion
+owns its frozen source vocabulary independently of current Rust names and reports path changes
+across all authored layers. Normal loading accepts one public spelling.
+
+Candle-range inputs use `log_range`: the indicator is the true bias-corrected EMA (`num / den` from
+`0 / 0`) of `ln(high / low)`, not a return standard deviation. Additive distance sensitivities use
+`_slope` (while EMA Anchor `entry_qty_exposure_coefficient` and
+`inventory_offset_exposure_coefficient` keep `_coefficient`); forager `score_weights.log_range`
+remains a relative ranking weight.
+
+Fraction denominators are declared in the generated configuration reference. In particular,
+Trailing Martingale `close.qty_fraction` uses a budget-derived full-position quantity at the
+position entry price, plus any over-budget remainder, rounded and capped by the actual position.
+Unstuck sizes toward the configured exposure trigger while respecting loss allowances and venue
+limits. Forager `score_hysteresis_margin` is an absolute normalized-score gap.
+
+## Native Forager Quantities
+
+Raw selector inputs are `volume_ema`, `log_range_ema` (the EMA of `ln(high / low)`), and
+`ema_entry_price_gap_fraction`. The price gap is long `bid / threshold - 1` or short
+`1 - ask / threshold`; positive means the initial-entry threshold has not been reached.
+Cross-candidate normalization produces the existing score components. `weights.log_range`
+is a relative ranking weight, while `score_hysteresis_margin` is an absolute gap in normalized
+score units. Neither raw EMAs nor the margin acquire a `[0, 1]` bound through naming changes;
+the RMS directionality score retains its existing unit-interval validation.
+
+Native forager volume and log-range durations use `_ema_span_minutes`. GPU parameter packing
+divides these floating durations by the replay interval exactly once. Decoded shader fields use
+`_ema_span_candles` for the resulting floating candle counts; column positions and EMA arithmetic
+remain unchanged. Native `rms_directionality_ema_span_minutes` retains the floating one-minute
+exponential RMS span and its existing 20-span observation window; enabled consumers still require
+completed one-minute candles. Released-v8 conversion owns the old span and weight vocabulary
+independently of current native bindings.
+
+## Inherited Directional Defaults
+
+The paired directional field registry defines inheritability; side activation is excluded. Resolve
+schema fallback, authored `bot.global`, explicit side leaf pins and permitted coin patches before
+runtime hydration.
+False, zero, empty lists and equal values retain explicit side authority; approval null inherits
+and ignored null clears. Whole-side omission equals an empty side object. One portfolio strategy
+kind selects the engine. Directional numerical fallbacks share the starter profile.
+Budgets remain per side, not an implicitly divided portfolio allocation.
+
+`bot.portfolio` owns account-wide settings/state, including the shared realized-loss memory. Typed source,
+normalized execution values, explicit optimizer derivations and frozen source memberships remain
+separate. JSON metadata and hydration cannot create source pins. Reusable exports retain common
+defaults and declared pins; expanded effective inspection is a separate view. Candidate results
+materialize necessary derived leaves for ordinary replay, while resume retains validated source
+and binding authority separately.
+
+Offline migration and cleanup may explicitly refactor directional source policy through
+`--disabled-sides` and `--bot-layout`; both default to `preserve`. Ordinary exports retain pins.
+Opt-in refactoring reports discarded policy, rejects conflicting reachable fixed/scenario/search
+contexts, and never merges independent optimizer coordinates merely because values are equal.
+Dormant-side omission may change held-position management and must report that consequence.
+
+## Explicit Side Activation
+
+`bot.long.enabled` and `bot.short.enabled` are strict booleans, each defaulting to false.
+Activation never inherits: only an explicit true enables the corresponding side, and omitted or
+empty side objects stay disabled. Reject `bot.global.enabled` with an actionable error; do not
+ignore or migrate it. Other nested feature switches remain inheritable. Both-disabled policy is
+valid for held-position management. Activation is fixed policy, separate from capacity, selection
+and operational modes. The no-path CLI starter explicitly declares long activation and shared
+approval, as does the shipped example. Explicit config omissions keep their schema semantics.
+
+Simulation entry points require a runnable effective universe: at least one explicitly enabled
+side with positive exposure/position capacity and approved coins remaining after resolution.
+Apply CLI, fixed optimizer policy, reachable optimizer capacity, and scenario overrides before
+checking their respective execution views. Reject known empty runs before candle acquisition with
+an actionable configuration error and a nonzero exit; this does not invalidate both-disabled live
+position management or change schema defaults.
+
+The native `side_activation` packet requires exactly long/short booleans. Disabled sides cannot
+generate or fill initial entries or DCA, including forced-normal selection and one-way arbitration.
+Held closes, reducers, trailing state, fills and HSL continue under their existing inputs, sizing
+and risk gates. Do not infer Manual from zero capacity or fabricate a positive sizing budget.
+Explicit Manual and ordinary TpOnly retain their standing-order ownership at reconciliation.
+
+Prepared activation declarations share the immutable typed bot-policy authority on the exact
+prepared mapping. JSON metadata cannot grant that authority. Actual fixed/scenario/CLI patch owners
+record equal-value declarations and parent replacement; changed direct effective values survive
+reprepare. Authored projection retains omission; full effective JSON is a resolved policy snapshot.
+Optimizer boolean reachability follows fixed/scenario declarations while numeric ranges remain
+unable to grant activation. Released-v8 conversion by default explicitly enables both sides and
+retains the frozen released numeric defaults and ranges; optional offline refactoring is separate
+from that conversion policy.
+
+GPU activation uses appended directional slot 15 and fused long/short slots 18/19; existing
+minimum-cost, factual-HSL and age slots remain unchanged. Replay/evaluation identities include
+activation and reject incompatible cached policy.
+
+## Side-Specific Minimum-Cost Admission
+
+`bot.long.universe.filter_by_min_effective_cost` and its short counterpart are independent booleans,
+both defaulting to true. Live uses the authored side flag. A null scalar
+`backtest.filter_by_min_effective_cost` inherits each respective flag; an explicit boolean overrides
+both. Native packets require the complete `{long: bool, short: bool}` pair. CPU and supported GPU
+selection, flat initial-entry checks and one-way arbitration apply the corresponding flag, without
+combining sides. Held positions retain ordinary management; disabling the filter never relaxes
+exchange minimum quantity/notional rules. Evaluation and replay identities include both flags.
+Explicit released-v8 conversion copies a shared policy to both sides and reports the change;
+a global default now inherits through the same registered field contract as other directional leaves.
+
 ## Canonical And Legacy Strategy Schemas
 
 The canonical strategy kind is `trailing_martingale`. The released v7 `trailing_grid` schema is not
 aliased to it. Do not add compatibility migrations, duplicate strategy names, or silent shims for
 removed fields unless the user explicitly asks for released-version compatibility.
 
-`trailing_grid_v7` is the explicit compatibility exception. It is a normal Rust strategy kind,
-deprecated from introduction, and exists only for configs converted by
-`passivbot tool migrate-config-v7`. Keep its v7-only fields under
-`bot.<side>.strategy.trailing_grid_v7`; do not add them to `trailing_martingale` or shared
-`BotParams` unless a shared runtime function truly requires it.
-
-The legacy pre-V8 `pb_multi` root shape (`TWE_long`, `TWE_short`,
-`universal_live_config`, and related top-level fields) is not a supported V8 config input or
-migration contract. Residual flavor detection, formatter code, and narrow unit fixtures are stale
-internal compatibility surfaces: ignore them when adding current config fields, and do not infer
-production or live support from their presence. The only supported pre-V8 strategy migration path
-is the explicit `passivbot tool migrate-config-v7` workflow for normalized V7 trailing-grid input.
-
-With an effective entry cooldown of zero, `trailing_grid_v7` preserves v7's simultaneous grid-entry
-ladder even when a later trailing leg uses retracement. Its recursive generator stops expansion
-before stacking retracement-dependent trailing orders. Positive entry cooldowns still stage at
-most one position-adding order and apply their configured post-fill delay.
+Only `trailing_martingale` and `ema_anchor` are supported. The v7 strategy, dedicated migration
+command and `pb_multi` compatibility path are removed. Normal loading accepts the final v9
+schema only. Released v8 conversion is explicit and reported; conflicting aliases and unknown
+fields fail before hydration. Do not infer runtime compatibility from historical release notes.
 
 Removed v7 trailing-grid concepts:
 
@@ -39,7 +135,7 @@ Canonical config path:
 bot.<side>.strategy.trailing_martingale
 ```
 
-Deprecated v7 compatibility config path:
+Removed v7 config path (rejected by normal loading):
 
 ```text
 bot.<side>.strategy.trailing_grid_v7
@@ -52,39 +148,86 @@ Optimizer selector contract:
 - Selectors match path segments by prefix or suffix, not partial substring. Use `long.strategy`
   to match the whole active strategy subtree, `long.strategy.close` to match only
   `bot.long.strategy.<active_strategy>.close.*`, or a leaf selector such as
-  `we_excess_allowance_pct` to match every bound ending with that parameter name.
+  `we_excess_allowance_fraction` to match every bound ending with that parameter name.
 - `*` is allowed as a one-segment wildcard, for example `*.strategy.close`.
+- Authored `fixed_runtime_overrides` and scenario patches use literal full canonical paths;
+  optimizer selector shorthand does not authorize alternate configuration spellings.
 - Do not use flattened underscore selector names such as `long_entry_*` in current user-facing docs
   or agent instructions.
 - When `--fine_tune_params` is combined with `--start`, the starting configs are anchor configs:
   non-tuned optimizer-bound bot params are fixed from the selected anchor, while the fine-tune
   selectors remain tunable. Base-config policy fields, including boolean toggles such as
-  `bot.<side>.hsl.enabled`, still win over anchors. Anchor and seed values outside
+  `bot.<side>.risk.hsl.enabled`, still win over anchors. Anchor and seed values outside
   `optimize.bounds` are clamped into bounds with aggregated source/key logging. Without
   `--fine_tune_params`, `--start` remains seed-only.
 
+Approval source authority:
+
+- `bot.global.universe.approved_coins` is the common source. Side omission/null inherits;
+  an explicit side source replaces it, and `[]` approves nothing. Ignored sources also inherit
+  from global on omission; null explicitly clears them. Global approval null is invalid.
+- Source restoration precedes scenario/fixed edits and reloadable export. Explicit equal lists
+  remain pins. Provenance metadata never grants membership; live refresh rereads actual sources.
+- Prepared datasets retain source policy for identity/results and a separate immutable per-side
+  membership snapshot for execution. Both participate in matching; candidate replay does not
+  reread mutable files or weaken explicit-pin equality.
+
 Seed evaluation contract:
 
-- Shared ingestion normalizes, clamps, quantizes, and deduplicates starting configs before each
-  backend applies its seed policy. GPU preparation and proxy setup use the bounds-clamped
-  input seed after fixed runtime and optimizer overrides. Bounds may change its enabled
-  sides relative to the input bot values; enabledness must remain fixed across the search.
-- CPU optimization exact-Rust evaluates every deduplicated seed before population trimming.
-- GPU `seed_bootstrap.mode=auto` exact-evaluates small pools and full-history proxy-screens pools
-  larger than `max_exact`. Screened pools exact-Rust validate a capped, constraint-aware diverse
-  proxy set; only that subset enters the authoritative exact archive.
-- Seed-bootstrap exact evaluations are recorded separately from the GPU evolutionary
-  `optimize.iters` budget. Exact fitness seeds the archive and vector-only initial sampling; exact
-  and proxy fitness must never share an NSGA objective matrix.
-- An incomplete bootstrap checkpoint owns its normalized seed plan. Resume does not depend on the
-  original seed files, including for anchored fine-tuning, and must recover any exact seed result
-  already flushed to durable history.
+- Shared ingestion normalizes, clamps, quantizes and deduplicates starting configs.
+  Canonical CPU preparation resolves bounds, anchors, fixed/runtime/scenario overrides and
+  effective side-enable views before compact GPU request encoding.
+- CPU optimizers evaluate every deduplicated seed with Rust CPU backtests. GPU optimization
+  evaluates every deduplicated seed and initial parent with its authoritative CUDA service.
+  Seed work is additional to the evolutionary `optimize.iters` budget.
+- Explicitly enabled `optimize.prefilter` checks may instead complete a seed or offspring with
+  a graded constraint and signed numerical penalty defaults, without replay. Such records carry
+  `backtest_performed=false`; they are terminal optimizer evaluations, not simulator evidence.
+  Disabled checks perform no strategy probing. Rust owns hypothetical geometry and grid sizing;
+  Python owns normalized policy violations and ordinary evolutionary F/G transport.
+- Partial scenario-screening observations may select later offspring for full-suite evaluation;
+  they must never supply complete fitness, result records or Pareto membership.
+- Incomplete GPU checkpoints own normalized CPU search/cohort state and anchors, without
+  device handles or borrowed-memory names. Resume does not require original seed files.
 
-Timeframe-specific EMA spans use explicit horizon suffixes in canonical config names. Use `_1m`
-for 1-minute candle inputs and `_1h` for 1-hour candle inputs, for example
-`volatility_ema_span_1m`, `volatility_ema_span_1h`, `forager_volume_ema_span_1m`, and
-`forager_volatility_ema_span_1m`. Generic strategy EMA spans such as `ema_span_0` and `ema_span_1`
-remain unsuffixed because their timeframe comes from the strategy's base candle stream.
+Public price, unstuck and base-stream log-range/volume EMA horizons use `_minutes`, including
+`ema_span_0_minutes`, `ema_span_1_minutes` and `forager.volume_ema_span_minutes`. Backtests divide
+these floating minute horizons by `candle_interval_minutes` to obtain sample spans; longer base
+candles do not reinterpret the configured horizon as a larger number of minutes. RMS directionality
+also uses minutes and requires completed one-minute candles. Hourly log-range indicators use
+`log_range_ema_span_1h_candles` or `offset_log_range_ema_span_1h_candles`: these are floating
+counts of calendar-hour candle samples, independent of the base candle interval. Renaming does
+not rescale values or round derived spans; native strategy IDs use the same explicit units.
+
+## Side Age Admission
+
+`bot.<side>.universe.minimum_coin_age_days` is fixed, finite nonnegative policy, with float
+values preserved. Rust owns the initial-entry predicate: zero bypasses it; otherwise inception
+must be known, positive, not in the future, and elapsed factual time must be at least the
+configured days. Apply admission before static/Forager/forced-normal selection and one-way
+side arbitration. It must not mark a whole symbol nontradable or disapprove an existing
+position; held DCA, closes and risk protection retain their existing gates. Pre-eligibility
+history may warm indicators. Backtest and GPU preparation transport inception separately from
+shared candle validity and warmup. GPU side admission indices are derived by the same Rust
+predicate on the native decision clock and must have an exact integer representation.
+
+All modes use the best available first observed price for the same asset across venues. Resolve
+the venue instrument to a reviewed asset identity before joining price sources. A ticker alone
+cannot link instruments, and only verified migrations inherit predecessor history. Pre-launch
+trading, IOUs, genesis dates, and dates earlier than a verified trading boundary cannot establish
+asset inception. The resolver uses reviewed public price evidence, validated local observations,
+and verified regular trading on the selected venue as a conservative fallback. A candle's
+bucket-open timestamp may precede the actual first trade. Keep asset inception separate from
+venue candle coverage and warmup. Extend the reviewed asset catalog with public evidence for
+exact venue market IDs, asset identity, and any predecessor history. Bump the age policy version
+when earlier decisions become invalid. Unmapped instruments can use a local or venue observation
+only where the venue establishes the regular-trading boundary for that exact instrument.
+
+Live inception acquisition is an owned, bounded background maintainer and must not await network
+lookup on the protective planning path. Automatic cache fact demand is the enabled positive-age
+side's prepared approved-minus-ignored membership; optimizer preparation supplies reachable-side
+sizing. Suite acquisition unions only assigned contexts, preserving their once-resolved source
+memberships through execution. This volatile acquisition context grants no trading permission.
 
 ## Forager Readiness Stages
 
@@ -115,30 +258,69 @@ shared span cannot leak a projected strategy value into coin ranking.
 
 ## Trailing Martingale Semantics
 
-Trailing-martingale price spans belong to `entry.ema_span_0/1`. Schema v8.4.0 migrates
-old strategy-root leaves before hydration and before file/inline override merges; explicit
-new leaves win with warnings on conflicting values. Public optimizer bounds share the nested
-paths; internal optimizer keys and Metal columns retain `ema_span_0/1`. Entry subtree selectors
-include the horizons. EMA-anchor and trailing-grid-v7 paths are unchanged. Volatility horizons
-remain shared by entries and closes.
+Trailing-martingale price spans belong to `entry.ema_span_0_minutes` and `entry.ema_span_1_minutes`.
+Final v9 loading rejects the old
+strategy-root leaves. The explicit released-v8 converter moves them before independently
+authored file/inline patches merge and rejects conflicting values within one authored layer.
+Public optimizer bounds share the nested paths. Native optimizer IDs use `entry_ema_span_0_minutes` / `entry_ema_span_1_minutes` for Trailing Martingale and
+`ema_span_0_minutes` / `ema_span_1_minutes` for EMA Anchor. Entry subtree selectors include
+the Trailing Martingale horizons. EMA Anchor price spans retain their strategy-root paths.
+Log-range horizons remain shared by entries and closes. GPU preparation scales minute-valued
+horizons to candle counts for kernels that consume them; decoded Metal fields use
+`entry_ema_span_0_candles` / `entry_ema_span_1_candles` or `ema_span_0_candles` /
+`ema_span_1_candles` accordingly, preserving the parameter-column positions.
 
-Entries and closes use threshold/retracement fields.
+Entries and closes use threshold/retracement fields with one additive volatility-scaling formula:
+`distance = base + max(0, s1h * L1h + s1m * L1m + sWE * w)` for TM entry threshold, TM entry
+retracement, TM close retracement (no exposure term), and EMA Anchor offset (no exposure term).
+TM close threshold remains additive, signed, and unclamped (`base + sWE * w + s1m * L1m + s1h * L1h`).
 
-- `retracement_base_pct <= 0.0`: trailing disabled, use passive recursive limit-order behavior.
-- `retracement_base_pct > 0.0`: threshold is the required excursion, retracement is the confirmation move.
+- Effective retracement `<= 0.0`: trailing disabled, use passive recursive limit-order behavior.
+- Effective retracement `> 0.0` (including `retracement_base == 0.0` with a positive slope):
+  threshold is the required excursion, retracement is the confirmation move.
+- When a volatility-dependent distance (`base <= 0.0` with an active positive log-range slope)
+  collapses to `<= 0.0` on a genuinely flat series, defer only the affected ordinary order intent
+  with `StrategyInputUnavailable` (protective and risk paths continue unchanged, backtests record
+  the deferral without aborting, and orders resume on the next positive range).
 - Trailing extrema reset after any fill for the same coin+pside.
 - Passivbot tracks trailing state itself from candle inputs; exchange-native trailing order types are not part of the core contract.
 
-Live trailing availability is a Rust planning input, not a Python reconciliation policy. Python
-sets `trailing_available=false` only for the affected coin+position-side while retaining a
-structurally valid but inert bundle. Rust omits only an entry or close branch whose active strategy
-configuration actually consumes trailing extrema. The other branch, the other position side,
-panic, and independent risk reducers continue when their own inputs are complete. The resulting
-Rust ideal set remains authoritative: reconciliation cancels resting orders absent from that set
-and never preserves them merely because trailing reconstruction is pending.
+Live trailing availability is a Rust planning input. Python sets `trailing_available=false` only
+for the affected coin+position-side while retaining a structurally valid but inert bundle. Rust
+omits a trailing-dependent entry and evaluates the close branch separately. Panic and independent
+risk reducers continue when their own inputs are complete.
 
-Entry thresholds and retracements are multiplicative distances. Positive volatility or wallet
-exposure weights widen them.
+A held side's close branch has a three-way live outcome, reported per side in the live-only
+`diagnostics.close_availability` rows (`evaluated_with_orders`, `evaluated_none`,
+`close_unavailable`):
+
+- Trailing close unavailable: Rust evaluates a degraded passive threshold-only close with every
+  close retracement term removed: long `max(ask, round_up(pprice * (1 + thr)))`, short
+  `min(bid, round_dn(pprice * (1 - thr)))`, with `pprice` the exchange position price. It is
+  emitted as `close_grid` and flagged `degraded_threshold_only` only when the effective threshold
+  is strictly positive at the current held exposure. Only the next close is staged. An independent WEL
+  reduction may coexist with that passive close. Both consume the same position quantity budget.
+- `close_unavailable`: the threshold is not strictly positive, or a required close input (a
+  trailing bundle with no safe fallback, or a required close or threshold EMA) is explicitly
+  unavailable. Rust emits no strategy close and suppresses entries on that side only
+  (`entries_suppressed`); the opposite side, other symbols, panic, and independent risk reducers
+  continue.
+- `evaluated_none`: the branch requested no ordinary close, including a known flat-volatility
+  deferral. Normal reconciliation applies.
+
+Reconciliation treats `close_unavailable` as "not evaluated", not "no close desired": it preserves
+valid resting reduce-only closes for that side instead of cancelling them. Preservation requires
+that the side is not in panic or manual mode and that Rust planned no panic close for it. The
+matching position must be held with the expected sign, and each order must be reduce-only on the
+closing side. The cumulative preserved quantity must also fit within the held size after resting
+closes Rust kept and reduce-only creates it planned. Entries and excess or conflicting closes are
+still cancelled. Every other outcome keeps the Rust ideal set authoritative. Backtests never mark
+trailing unavailable or tolerate missing EMAs, so their orders are unchanged.
+
+Entry thresholds and retracements are additive distances (`base + max(0, ...)`). Positive log-range
+or wallet exposure slopes widen them independently of the base fraction. EMA Anchor Forager
+readiness and one-way arbitration use the effective additive offset rather than `offset_base`
+alone.
 
 `bot.<side>.strategy.trailing_martingale.entry.ema_gate_mode` controls which entry orders are
 capped/floored by the EMA entry band:
@@ -157,7 +339,7 @@ band distance even when `ema_gate_mode = "disabled"`. Candles and EMA bands are 
 for that tie-break, and missing EMA inputs must fail loudly.
 
 Close thresholds are additive so they can intentionally cross through break-even or negative markup
-as wallet exposure rises. Close retracement is volatility-weighted and intentionally has no
+as wallet exposure rises. Close retracement is scaled additively by log-range slopes and intentionally has no
 wallet-exposure modifier.
 
 TM grid and trailing re-entry/close distance targets use a fused base-plus-distance expression.
@@ -193,42 +375,61 @@ operand/FMA/tick-conversion envelope, where Rust's fused rounding may cross the 
 Exact aligned proofs and authored offsets outside that envelope retain their existing decision.
 These bounded proofs do not establish general GPU numerical acceptance or native migration readiness.
 
-Auto-unstuck has its own EMA trigger toggle:
-`bot.<side>.unstuck.ema_gating_enabled`. It defaults to `true`. When false, auto-unstuck skips the
-EMA trigger/readiness check but still requires `unstuck.enabled`, loss allowance, exposure
-threshold, close sizing, and valid market/exchange inputs.
+Auto-unstuck uses `bot.<side>.risk.unstuck.ema_gating_enabled`, which defaults to `true`.
+Disabling EMA gating removes the price-band readiness dependency. The order still requires an
+enabled unstuck policy, positive allowance, exposure above its trigger, and valid execution inputs.
 
-`bot.<side>.unstuck.ema_span_0` and `ema_span_1` independently define the unstuck price EMA
-band, using the same base candle stream and unrounded geometric-mean third span as the strategy
-band. Long eligibility uses the upper band; short eligibility uses the lower band. Strategy EMA
-changes must not change the unstuck band. Missing required unstuck EMAs follow the existing scoped
-input-unavailable contract; disabled gating does not require them or extend warmup. Live loading
-requests unstuck-only spans for held sides separately, preserving usable strategy spans when an
-unstuck horizon is unavailable. Live warmup uses that same held/static eligibility and does not
-expand flat forager candidates to an unused unstuck horizon. Monitor bands are independently
-available for each consumer.
+The account-wide state uses `bot.portfolio.risk.loss_realization.memory_ema_span_minutes`.
+It accumulates canonical net-realized fills once in economic order, including fees, rebates,
+ordinary closes, and panic fills. HSL has separate equity memory. The gate's required native
+`loss_gate_enabled` boolean controls activation. Its `loss_gate_max_drawdown_fraction` is
+required when enabled and may be null when disabled. Rust computes the unstuck and gate allowances from the same
+raw balance and drawdown using the checked binary32 arithmetic in the
+[risk model](../../v9_risk_model.md). The unstuck fraction retains its TWEL multiplier.
+The gate fraction applies directly at account scale.
 
-Schema v8.3.0 materializes missing unstuck spans from the effective active strategy before default
-hydration, including coin overrides and external-file/inline precedence. Explicit unstuck spans
-win. New optimizer bounds copy fixed legacy bounds, or freeze at the migrated starting values for
+Rust bounds unstuck size at the largest legal partial close that lowers the exposure ratio
+while preserving its trigger floor. The projection holds effective WEL fixed and applies
+estimated net close PnL to raw balance. Allowance may reduce quantity further. One eligible
+unstuck proposal can survive per account allocation. Diagnostic rows report eligibility,
+pre- and projected post-fill exposure, quantity, estimated PnL, and whether the order
+survived selection.
+
+The two unstuck price spans under `bot.<side>.risk.unstuck` share the strategy HLCV time base
+and use their own unrounded geometric-mean third span. Long eligibility uses the upper band
+and short eligibility uses the lower band. Live acquisition loads the unstuck-only spans
+for held sides when their policy consumes them. Missing required spans follow scoped
+input unavailability and leave available strategy inputs intact. Monitor bands retain
+each consumer's effective spans.
+
+Explicit released-v8 conversion materializes missing unstuck price spans from the effective active
+strategy before default hydration, including coin overrides and external-file/inline precedence.
+Explicit unstuck spans win. Converted optimizer bounds copy fixed legacy bounds, or freeze at the migrated starting values for
 varying legacy ranges unless supplied; a warning explains that independent genes cannot preserve
 the old coupled search. New defaults expose tunable spans.
-Apple MPS models a separate price EMA band for unstuck in all directional and multicoin kernels.
-It uses the same seeded recurrence, floating horizons and candle-interval scaling as exact Rust.
-Coin overrides win over candidate globals, and temporal replay persists the independent band.
+Metal, NVIDIA CUDA and AMD ROCm replay support exposure-targeted unstuck and the
+portfolio realized-loss gate for EMA Anchor and Trailing Martingale. The GPU optimizer
+validates effective scenario and coin policies against its selected backend.
 
 The opt-in optimizer override `couple_unstuck_ema_spans` derives each side/coin's unstuck pair
 from its effective strategy, after mirroring and fixed/scenario overrides. It removes redundant
 unstuck span genes and materializes explicit runtime spans in saved candidates and scenarios.
-GPU packing preserves the dependency on candidate strategy genes while retaining strategy coin
-pins. This is optimizer configuration finalization, not a live/backtest coupling mode.
+Candidate finalization retains strategy coin pins and materializes the resulting spans
+before replay.
 
 ## Backtest Limit Fill Buffer
 
-`backtest.limit_order_fill_buffer_pct` is a simulation-only ratio, defaulting to `0.0`.
+`backtest.limit_order_fill_buffer_fraction` is a simulation-only fraction with a canonical config
+default of `0.0005` (raw native payloads omitting the field still fall back to `0.0` below).
 Limit buys require `low < price * (1 - buffer)` and limit sells require
 `high > price * (1 + buffer)`. Equality never fills. The buffer changes eligibility only:
 filled limit orders retain the original order price and maker fees. Market execution bypasses it.
+Native exchange, backtest and coin-metadata fee rates use `maker_fee_fraction` and
+`taker_fee_fraction`: signed scale-one fractions of the existing fill-notional basis. Negative
+values remain rebates and zero remains an explicit zero fee. Exchange/cache source keys retain
+their existing spellings and precedence at the Python adapters; monetary fill fees retain their
+existing fields and sign convention. Retired native fee keys are rejected, including beside the
+current keys; required native fee inputs remain required.
 The actual fill and next-candle ladder-expansion hint share the same Rust predicate; raw candles
 used for indicators, trailing extrema, equity, and risk remain unchanged. Live inputs do not
 forward this setting. CPU and GPU optimization treat it as fixed evaluation policy. GPU screening
@@ -245,76 +446,89 @@ values or ratios outside `[0, 1)` before order construction.
 
 ## Live/Backtest Market Slippage Boundary
 
-`backtest.market_order_slippage_pct` is a backtest simulation knob only. Live orchestrator input
-must not read or forward it; live callers intentionally omit `market_order_slippage_pct` and rely
+`backtest.market_order_slippage_fraction` is a backtest simulation knob only. Live orchestrator input
+must not read or forward it; live callers intentionally omit `market_order_slippage_fraction` and rely
 on Rust's `0.0` serde default for live loss projections. Live market-order execution uses the
-current bid/ask snapshot plus exchange-side behavior, controlled by `live.market_orders_allowed`
-and `live.market_order_near_touch_threshold`.
+current bid/ask snapshot plus exchange-side behavior, controlled by `bot.portfolio.execution.market_orders_allowed`
+and `bot.portfolio.execution.market_order_near_touch_fraction`.
+
+Native execution inputs use `equity_floor_fraction`, `market_order_near_touch_fraction`,
+`market_order_slippage_fraction` and `limit_order_fill_buffer_fraction`. Values and buffer
+positions are unchanged. The raw backtest boundary rejects retired execution keys and
+`max_realized_loss_pct`, even when the corresponding current key is also supplied; an old
+policy must not silently disappear into an optional default. Omitted current optional fields
+retain their existing defaults. Released-v8 config conversion remains a separate explicit step.
+
+## BTC Collateral Ratios
+
+Native and configured backtest inputs share `btc_collateral_target_ratio` and
+`max_usd_debt_to_wallet_value_ratio`. Their common denominator is current total wallet value in USD:
+BTC holdings marked at the current BTC price plus USD cash, excluding unrealized trading PnL.
+The target numerator is BTC market value; the debt numerator is `max(-USD cash, 0)`.
+Targets above one remain leveraged allocations. Initial allocation uses the target directly;
+the separate debt ceiling limits subsequent top-ups. Null, zero and negative debt ceilings remain
+uncapped. Omitting the native debt ceiling retains null, while the native target remains required.
+The raw boundary rejects retired collateral keys, including the unpublished equity-denominator
+spelling, even if the current key is also supplied. These rejections do not add migration aliases.
+GPU backtests continue to require a zero collateral target; nonzero collateral uses the CPU.
 
 ## Close Recursion Contract
 
 Close orders are computed recursively when the close threshold depends on wallet exposure:
 
 1. Compute the next close from current position exposure.
-2. Size it up to `close.qty_pct`.
+2. Size it up to `close.qty_fraction`.
 3. Simulate that close as filled.
 4. Recompute wallet-exposure ratio.
 5. Repeat until the position is exhausted or the ladder is complete.
 
-If `close.retracement_base_pct <= 0.0` and `close.threshold_we_weight == 0.0`, recursive closes all
-have the same price. Rust intentionally emits one full-position close in that case; `close.qty_pct`
+If effective `close` retracement `<= 0.0` and `close.threshold_exposure_ratio_slope == 0.0`, recursive closes all
+have the same price. Rust intentionally emits one full-position close in that case; `close.qty_fraction`
 is effectively moot because multiple same-price slices would be redundant.
+
+## GPU Market Execution Price Preparation
+
+Native GPU preparation asks Rust to choose market SELL and BUY tick counts from the original
+f64 candle closes, f64 slippage and venue price steps before packing replay inputs as f32.
+The helper uses the CPU market-price rounding and minimum-price rules. Every active result
+must prove a unique positive int32 tick count at the canonical decimal step; ambiguous or
+out-of-range results fail preparation. Zero is reserved for inactive candle/coin cells and
+must never become an active execution price.
+
+Shared Metal/CUDA replay consumes those immutable counts for ordinary market fills, HSL
+panic fills and delisting closes at their declared execution indices. Touch eligibility,
+quantity sizing, marking and fee policy retain their existing inputs. GPU state and decoded
+physical prices remain f32, so matching tick decisions do not establish exact financial
+trajectory equality for every configuration.
 
 ## Close Reducer Compatibility
 
-For each coin and position side, Rust selects at most one protective reducer per ideal-order batch.
-Active panic, TWEL/WEL exposure-repair, and auto-unstuck intents are consolidated by keeping the
-largest loss-admissible absolute reduction after final position/minimum sizing, not by summing
-their quantities. If the realized-loss gate blocks the largest non-panic intent, Rust tries the
-next-largest intent. This prevents a small auto-reduce from suppressing a materially larger unstuck
-close while retaining a smaller safety fallback when the larger close would exceed the loss
-budget. A full-position HSL panic is therefore largest and remains exclusive; equal-size ties keep
-panic first and otherwise prefer the closest-to-fill candidate.
+Rust reserves at most one protective reducer per coin and position side. Panic manages its
+position independently and bypasses the gate. For TWEL/WEL repair and auto-unstuck, Rust
+compares the admissible quantities and commits the winning quantity and reservation together.
+Remaining alternatives are re-evaluated against the shared headroom after each reservation.
 
-A selected non-panic reducer may coexist with ordinary grid, trailing, or EMA-anchor closes. Its
-quantity is reserved first; if aggregate close quantity would exceed the position, ordinary closes
-are trimmed furthest-from-fill first against the remaining quantity. Aggregate reduce-only quantity
-must never exceed the position after quantity-step and effective-minimum handling. The cumulative
-realized-loss gate participates in this allocation, checks the final reducer size, and spends the
-shared batch allowance on final reducer quantities largest-first rather than in symbol iteration
-order. It then evaluates ordinary closes after the selected reducers. Live reconciliation reapplies
-the same aggregate cap against current exchange position size, still trimming ordinary closes
-before the reducer if the position shrank after planning.
-This contract is shared by every strategy kind, including `trailing_grid_v7`.
+Within the reducer tier and the ordinary tier, immediately executable closes take priority,
+followed by favorable signed entry distance at executable touch. Passive closes are ranked
+by normalized distance to their resting touch, then signed entry distance. The rank keys
+round these binary32 fractions to the nearest multiple of `2^-20`, with halfway values
+rounded away from zero. Canonical order identity resolves equal keys across sides and
+symbols. CPU risk planning uses completed market observations. The projected route determines fees and loss, while subsequent candles
+determine simulated fills. Limit fills in the candle simulator use its resting-maker contract.
 
-## Source Of Truth
+Ordinary grid, trailing and EMA-anchor closes share the remaining position capacity. The
+allocator rechecks quantity and venue minimums after normalizing the close wave. Loss-sized
+closes keep their price and route. A positive allowance can fund a single upward quantity-step
+or minimum-order overrun, which exhausts that budget for the rest of the allocation. Final
+allocation diagnostics carry proposed and admitted quantities, route, loss and headroom.
+Live execution also reserves outstanding exchange orders and unresolved transport attempts
+using native loss projections. Conflicting replacements wait for confirmation and a fresh plan.
 
-Rust owns strategy dispatch and order behavior. If Python docs, adapters, or tests imply old
-`trailing_grid` behavior, update those surfaces to match Rust rather than adding Python-side
-behavior patches.
-
-## Validation
-
-- Rust unit tests cover strategy dispatch, entries, closes, recursion, risk, and unstuck behavior.
-- Python tests use the verified real extension when asserting Rust output.
-- Live/backtest parity tests compare optimized behavior with a simple reference contract.
-- Config migration/schema tests reject removed fields outside `trailing_grid_v7`.
-- Behaviorally relevant changes include a bounded real backtest smoke.
-
-## Key Code And Tests
-
-- `passivbot-rust/src/orchestrator.rs`
-- `passivbot-rust/src/entries.rs`
-- `passivbot-rust/src/closes.rs`
-- `tests/test_orchestrator_json_api.py`
-- `tests/test_orchestrator_integration.py`
-- `tests/test_auto_unstuck_allowance.py`
-
-## Adaptive entry timing and unilateralness
+## Adaptive entry timing and RMS directionality
 
 Rust owns signed RMS directionality, its use as a lower-is-better Forager component,
 and additive cooldown minutes. The shared side-level float span lives under
-`forager.unilateralness_ema_span_1m`. Both runtimes use the same last
+`forager.rms_directionality_ema_span_minutes`. Both runtimes use the same last
 `ceil(20 * span) + 1` completed one-minute closes with zero-seeded exponential weights.
 Live replays the window. CPU uses rolling aggregate stacks with amortized constant
 work per candle, agreeing with replay within floating-point roundoff; all-flat windows
@@ -325,18 +539,44 @@ not request RMS history, allocate CPU trackers, or restrict candle intervals. Op
 dataset preflight checks finalized per-coin eligibility and overrides across reachable
 boundary configs. Entry-ineligible sides do not restrict intervals or RMS activation.
 
-Canonical loading and cleaning expose missing unilateralness weight/span and
-adaptive cooldown weight/minimum-duration optimizer bounds as fixed ranges at
-the side's configured values (using normalized Forager weights). A missing maximum
-duration bound is hydrated only for a finite ceiling; null remains unbounded.
-Explicit bounds retain their authority. Visibility must not open a search range or
-change optimizer candidate normalization or warmup for unchanged configurations.
+Canonical runtime binding plans represent omitted numeric dimensions as fixed effective values;
+reusable exports retain authored domains. A side bound wins, else a side value is fixed, else a
+global bound owns one coordinate fanning out to inheriting targets, else the effective value is
+fixed. Portfolio domains own one coordinate. Source/binding identities distinguish equal-valued
+pins and canonically order prepared source entries. A selector matching an inheriting side fixes
+the shared coordinate; incompatible anchor target values require explicit side bounds. The lean
+starter has no ranges; maintained examples and the explicit recommended preset declare domains.
+A missing maximum-duration bound is hydrated only for a finite ceiling; null remains
+unbounded. Released-v8 conversion materializes its inherited mandatory domains from
+frozen released defaults while retaining previously optional adaptive freezing.
+
+Authored `enable_overrides` remain explicit derivation policy after gene assignment. Mirrored
+short parameters, coupled unstuck spans and the lossless-close threshold may therefore move with
+their source parameters despite omitted/fixed target genes. A fixed target domain or selector
+constrains the independent genome, not the result of an authored derivation. Preserve existing
+transformation and runtime/scenario precedence; describe derived targets separately from fixed genes.
+
+Forager normalization may not move an omitted, constant, selector-fixed, runtime-pinned, scenario-pinned,
+or anchor-fixed positive weight while siblings vary. Such partial searches fail before
+evaluation; require explicit authority for every participating positive coordinate or
+freeze the entire group. An omitted zero may remain zero only when the reachable all-zero
+fallback does not activate that coordinate while siblings vary. Full-group search retains shared normalization.
+Fixing every raw weight to zero preserves those independent genes; it does not disable ranking.
+Rust retains its existing all-zero fallback to EMA-readiness-only ranking. An active canonical
+reload can display `ema_readiness=1.0` while retaining the same authored bounds and pins and
+native economic behavior. Result cleaning preserves raw bot values; validate a detached,
+normalized effective view without rewriting candidate genes or optimizer authority in place.
+Validate root and active scenario pin authority in application order before market/data preparation,
+including scenarios supplied externally. A complete atomic weight-object pin freezes the group;
+an incomplete replacement fails rather than inheriting missing coordinates.
 
 Forager may carry a complete cached observation only within the existing candidate
-age budget, without feeding invented flat returns. Cooldown requires a current
-completed window. Their values remain separate in the input envelope. Missing
+age budget, including when a symbol moves from cache-only to remote-enabled planning.
+After a remote candle timeout, try the canonical local window. Candle corrections
+invalidate affected observations and all ages are rechecked at the decision cutoff.
+Cooldown requires a current completed window. Their values remain separate in the input envelope. Missing
 RMS is scoped to the consuming entry or ranking branch; closes remain independent.
-Live `unilateralness_unavailable` carries separate `current` and `forager` span
+Live `rms_directionality_unavailable` carries separate `current` and `forager` span
 lists. RMS transport failures must not set the generic missing-strategy-input
 permission. A valid cached ranking value does not satisfy current cooldown input.
 CPU history requests include RMS only for reachable consumers; scoring alone needs no
@@ -348,13 +588,24 @@ non-RMS activation budget; optimizer activation stamps and untyped external budg
 remain authoritative. Rust's zero global warmup retains its automatic non-RMS
 fallback. Python sends the minimum positive budget when it explicitly computes a
 zero activation budget for an adverse-RMS consumer.
-The backtest marks exact spans still warming from known listing history in
-`unilateralness_warmup_spans`. A missing score at a marked span defers only required
-ranking or the side/order branch consuming adverse cooldown. If any compared
-candidate lacks required RMS, defer the whole ranking decision, not just that
-candidate; never select from a history-ready subset. Closes and unrelated
-entries remain independent. Once enough closes exist the marker is removed.
-Unmarked missing inputs, unrelated required inputs and invalid scores remain fatal.
+When ranking is required, each candidate must have every weighted feature at the decision
+cutoff under its feature's readiness policy. Rust excludes candidates with explicitly
+unavailable inputs and selects from those that remain. If the remaining candidates fit the
+free slots, Rust can select them without scoring. Live defers a side's first ranking until
+the startup refresh has attempted each candidate or confirmed its local coverage. Once the
+sweep completes, ranking decisions use the candle evidence for each cutoff, and candidates
+rejoin as soon as their features are available.
+
+CPU backtests mark exact spans still warming from known listing history in
+`rms_directionality_warmup_spans`. Warmup excludes only the affected candidate when ranking
+is required. Adverse cooldown still defers the specific entry branch that needs the score.
+The marker clears once enough closes exist. Closes and protective reducers remain independent.
+Unmarked missing RMS and malformed scores remain fatal. Backtest preparation may accept gaps
+up to `gap_tolerance_ohlcvs_minutes`. Live RMS requires a continuous completed-minute window
+and uses flat closes for verified no-trade minutes with a known prior close and for internal gaps
+within the shared [live EMA gap limits](../error_contract.md).
+Ranking may use a complete window whose end is within the existing forager age allowance.
+Current-scope cooldown requires the latest completed minute and reads a scope-specific cache.
 The Python output validator evaluates the submitted cooldown inputs through the
 same pure Rust policy, rather than trusting a producer-echoed duration.
 
@@ -376,3 +627,27 @@ GPU RMS uses a finite exponential recurrence, reads the expiring return from imm
 candles, and periodically rebuilds to bound float32 subtraction error. Replay checkpoints
 preserve each candidate/coin/side accumulator; exact Rust validation remains authoritative.
 The GPU parameter-layout revision invalidates older optimizer checkpoints.
+
+## Source Of Truth
+
+Rust owns strategy dispatch and order behavior. If Python docs, adapters, or tests imply old
+`trailing_grid` behavior, update those surfaces to match Rust rather than adding Python-side
+behavior patches.
+
+## Validation
+
+- Rust unit tests cover strategy dispatch, entries, closes, recursion, risk, and unstuck behavior.
+- Python tests use the verified real extension when asserting Rust output.
+- Live/backtest parity tests compare optimized behavior with a simple reference contract.
+- Config schema tests reject removed fields and strategy kinds before hydration; released-v8
+  conversion tests cover explicit transformations, conflicts and file/inline precedence.
+- Behaviorally relevant changes include a bounded real backtest smoke.
+
+## Key Code And Tests
+
+- `passivbot-rust/src/orchestrator.rs`
+- `passivbot-rust/src/entries.rs`
+- `passivbot-rust/src/closes.rs`
+- `tests/test_orchestrator_json_api.py`
+- `tests/test_orchestrator_integration.py`
+- `tests/test_auto_unstuck_allowance.py`

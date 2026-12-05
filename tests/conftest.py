@@ -38,6 +38,14 @@ def _install_passivbot_rust_stub():
 
     stub = types.ModuleType("passivbot_rust")
     stub.__is_stub__ = True
+    stub.RMS_WARMUP_SPAN_MULTIPLIER = 20.0
+
+    def _rms_directionality_warmup_returns(span):
+        if not 1.0 <= span <= 100_000.0:
+            raise ValueError("RMS directionality span must be finite and between 1 and 100000")
+        return math.ceil(stub.RMS_WARMUP_SPAN_MULTIPLIER * span)
+
+    stub.rms_directionality_warmup_returns = _rms_directionality_warmup_returns
 
     def _identity(x, *_args, **_kwargs):
         return x
@@ -57,8 +65,8 @@ def _install_passivbot_rust_stub():
             return value
         return math.floor(value / step) * step
 
-    stub.calc_diff = lambda price, reference: price - reference
-    stub.calc_order_price_diff = lambda side, price, market: (
+    stub.calc_abs_relative_difference_fraction = lambda price, reference: price - reference
+    stub.calc_order_price_gap_fraction = lambda side, price, market: (
         (0.0 if not market else (1 - price / market))
         if str(side).lower() in ("buy", "long")
         else (0.0 if not market else (price / market - 1))
@@ -80,16 +88,16 @@ def _install_passivbot_rust_stub():
         lambda entry_price, close_price, qty, c_mult=1.0: (entry_price - close_price)
         * qty
     )
-    stub.calc_pprice_diff_int = lambda *args, **kwargs: 0
+    stub.calc_signed_entry_distance_fraction = lambda side, entry, observed: (
+        observed / entry - 1.0 if side == 0 else 1.0 - observed / entry
+    )
 
-    def _calc_auto_unstuck_allowance(
-        balance, loss_allowance_pct, pnl_cumsum_max, pnl_cumsum_last
-    ):
-        balance_peak = balance + (pnl_cumsum_max - pnl_cumsum_last)
-        drop_since_peak_pct = balance / balance_peak - 1.0
-        return max(0.0, balance_peak * (loss_allowance_pct + drop_since_peak_pct))
+    def _calc_auto_unstuck_allowance_v9(balance, loss_allowance_fraction, twel, drawdown):
+        from v9_risk_reference import allowance, f32, mul
 
-    stub.calc_auto_unstuck_allowance = _calc_auto_unstuck_allowance
+        return allowance(balance, mul(f32(loss_allowance_fraction), f32(twel)), f32(drawdown))
+
+    stub.calc_auto_unstuck_allowance_v9 = _calc_auto_unstuck_allowance_v9
     stub.calc_wallet_exposure = (
         lambda c_mult, balance, size, price: abs(size) * price / max(balance, 1e-12)
     )
@@ -157,6 +165,10 @@ def _install_passivbot_rust_stub():
     stub.order_type_id_to_snake = _order_type_id_to_snake
     stub.order_type_snake_to_id = _order_type_snake_to_id
 
+    class NoEvaluatedIntervalError(ValueError):
+        pass
+
+    stub.NoEvaluatedIntervalError = NoEvaluatedIntervalError
     stub.run_backtest = lambda *args, **kwargs: {}
     stub.gate_entries_by_twel_py = lambda *args, **kwargs: []
     stub.calc_twel_enforcer_orders_py = lambda *args, **kwargs: []
@@ -174,7 +186,7 @@ def _install_passivbot_rust_stub():
         for pside in ("long", "short"):
             side_params = global_bot_params.get(pside, {})
             global_side_enabled = (
-                float(side_params.get("total_wallet_exposure_limit", 0.0)) > 0.0
+                float(side_params.get("total_wallet_exposure_limit_ratio", 0.0)) > 0.0
                 and int(side_params.get("n_positions", 0)) > 0
             )
             eligible_indices = [
@@ -184,7 +196,7 @@ def _install_passivbot_rust_stub():
                 and float(
                     symbol[pside]
                     .get("bot_params", {})
-                    .get("wallet_exposure_limit", 0.0)
+                    .get("wallet_exposure_limit_ratio", 0.0)
                 )
                 != 0.0
             ]
@@ -239,18 +251,18 @@ def _install_passivbot_rust_stub():
                     or (input_mode == "graceful_stop" and has_position)
                     else input_mode
                 )
-                wallet_exposure_limit = float(
+                wallet_exposure_limit_ratio = float(
                     symbol[pside]
                     .get("bot_params", {})
-                    .get("wallet_exposure_limit", 0.0)
+                    .get("wallet_exposure_limit_ratio", 0.0)
                 )
                 side_params = global_bot_params.get(pside, {})
                 global_side_enabled = (
-                    float(side_params.get("total_wallet_exposure_limit", 0.0)) > 0.0
+                    float(side_params.get("total_wallet_exposure_limit_ratio", 0.0)) > 0.0
                     and int(side_params.get("n_positions", 0)) > 0
                 )
                 symbol_side_eligible = (
-                    bool(symbol.get("tradable", False)) and wallet_exposure_limit != 0.0
+                    bool(symbol.get("tradable", False)) and wallet_exposure_limit_ratio != 0.0
                 )
                 active = (
                     symbol_side_eligible

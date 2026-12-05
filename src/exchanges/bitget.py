@@ -2,23 +2,31 @@ from exchanges.ccxt_bot import CCXTBot, format_exchange_config_response
 from passivbot import logging, custom_id_to_snake, clip_by_timestamp
 import asyncio
 import json
+import math
 import os
 import re
-from copy import deepcopy
+from time import monotonic
 from typing import Dict, List, Tuple
+from bitget_fill_history import bitget_fill_pages
 from bitget_normalization import (
     bitget_payload_context as _bitget_payload_context,
     deduce_side_pside,
     normalize_uta_fill_payload,
 )
 from utils import symbol_to_coin, utc_ms, ts_to_date
+from ccxt.base.errors import ExchangeError, MarginModeAlreadySet
 from config.access import require_live_value
+from live.diagnostic_safety import bounded_exchange_error_context
+from live.event_bus import ReasonCodes
+from live.executor import DeferredOrderCreation
+from live.state_refresh import AuthoritativeSurfaceUnavailable
 from passivbot_exceptions import FatalBotException
-import passivbot_rust as pbr
+from live.order_cap import trim_to_order_cap
 
-calc_order_price_diff = pbr.calc_order_price_diff
 
 _CLASSIC_ACCOUNT_MODE_CODES = {"40084", "25245"}
+_UTA_INSUFFICIENT_MARGIN_CODE = "25203"
+_ENTRY_MARGIN_RETRY_SECONDS = 60.0
 
 
 def _bitget_error_code_from_exception(exc: Exception) -> str:
@@ -44,6 +52,8 @@ def _bitget_error_code_from_exception(exc: Exception) -> str:
 
 
 class BitgetBot(CCXTBot):
+    supports_close_lookup_by_client_id = True
+
     def __init__(self, config: dict):
         super().__init__(config)
         self.custom_id_max_length = 64
@@ -52,6 +62,62 @@ class BitgetBot(CCXTBot):
         # is_uta == False and every code path below behaves exactly as before.
         self.is_uta = False
         self._account_mode_detected = False
+        self._entry_margin_retry_after: dict[tuple[str, str], float] = {}
+
+    def _entry_margin_retry_scope(self, order: dict) -> tuple[str, str] | None:
+        direction = (order.get("side"), order.get("position_side"))
+        if (
+            self.is_uta
+            and order.get("reduce_only") is False
+            and direction in {("buy", "long"), ("sell", "short")}
+        ):
+            return order["symbol"], direction[1]
+        return None
+
+    def _entry_margin_deferral(
+        self, scope: tuple[str, str]
+    ) -> DeferredOrderCreation | None:
+        retry_after = self._entry_margin_retry_after.get(scope)
+        if retry_after is None:
+            return None
+        retry_remaining_seconds = retry_after - monotonic()
+        if retry_remaining_seconds > 0:
+            return DeferredOrderCreation(
+                ReasonCodes.EXCHANGE_MARGIN_RETRY,
+                retry_remaining_seconds=retry_remaining_seconds,
+            )
+        return None
+
+    def _create_order_deferral(self, order: dict) -> DeferredOrderCreation | None:
+        scope = self._entry_margin_retry_scope(order)
+        return self._entry_margin_deferral(scope) if scope is not None else None
+
+    async def execute_order(self, order: dict) -> dict | DeferredOrderCreation:
+        scope = self._entry_margin_retry_scope(order)
+        if scope is not None:
+            if deferred := self._entry_margin_deferral(scope):
+                return deferred
+            self._entry_margin_retry_after.pop(scope, None)
+        return await super().execute_order(order)
+
+    def _normalize_scoped_create_rejection(
+        self, order: dict, error: Exception
+    ) -> dict | None:
+        """Handle a definitive UTA entry rejection before bot-wide accounting."""
+        if not isinstance(error, ExchangeError):
+            return None
+        scope = self._entry_margin_retry_scope(order)
+        if scope is None:
+            return None
+        error_code = bounded_exchange_error_context(error).get("error_code")
+        if error_code != _UTA_INSUFFICIENT_MARGIN_CODE:
+            return None
+        self._entry_margin_retry_after[scope] = monotonic() + _ENTRY_MARGIN_RETRY_SECONDS
+        return {
+            "status": "rejected",
+            "info": {"code": _UTA_INSUFFICIENT_MARGIN_CODE, "msg": "Insufficient margin"},
+            "_retry_delay_seconds": _ENTRY_MARGIN_RETRY_SECONDS,
+        }
 
     def create_ccxt_sessions(self):
         """Bitget: set Passivbot channel code for broker rebate attribution."""
@@ -226,33 +292,10 @@ class BitgetBot(CCXTBot):
         fetched = await self._do_fetch_open_orders(symbol=symbol)
         return self._normalize_open_orders(fetched)
 
-    async def fetch_positions(self):
-        """Bitget: use CCXT unified fields (contracts, entryPrice, side)."""
-        fetched = await self.cca.fetch_positions()
-        for elm in fetched:
-            elm["position_side"] = elm["side"]
-            elm["size"] = elm["contracts"]
-            elm["price"] = elm["entryPrice"]
-            margin_mode = self._extract_live_margin_mode(elm)
-            if margin_mode is not None:
-                elm["margin_mode"] = margin_mode
-                self._record_live_margin_mode(elm["symbol"], margin_mode)
-        return fetched
-
-    async def capture_positions_snapshot(self) -> tuple[list, list]:
-        fetched = await self._do_fetch_positions()
-        return fetched, self.fetch_positions_from_fetched(deepcopy(fetched))
-
-    def fetch_positions_from_fetched(self, fetched: list) -> list:
-        for elm in fetched:
-            elm["position_side"] = elm["side"]
-            elm["size"] = elm["contracts"]
-            elm["price"] = elm["entryPrice"]
-            margin_mode = self._extract_live_margin_mode(elm)
-            if margin_mode is not None:
-                elm["margin_mode"] = margin_mode
-                self._record_live_margin_mode(elm["symbol"], margin_mode)
-        return fetched
+    def _normalize_position(self, row: dict) -> dict | None:
+        position = super()._normalize_position(row)
+        # Protective execution consumes CCXT's hedged flag from this cohort.
+        return row | position if position is not None else None
 
     async def _do_fetch_balance(self) -> dict:
         if getattr(self, "is_uta", False):
@@ -260,33 +303,40 @@ class BitgetBot(CCXTBot):
         return await super()._do_fetch_balance()
 
     def _get_balance(self, fetched: dict) -> float:
-        """Bitget override: handle union margin mode (classic) and UTA/elite."""
+        """Use realized wallet balance for Classic and UTA accounts."""
         if getattr(self, "is_uta", False):
-            data = fetched.get("data") if isinstance(fetched, dict) else None
-            if isinstance(data, dict):
-                # Passivbot balance is wallet balance: equity - upnl.
-                # Bitget UTA's effEquity is discounted effective margin value,
-                # not account balance.
-                if data.get("usdtEquity") not in (None, "") and data.get(
-                    "usdtUnrealisedPnl"
-                ) not in (None, ""):
-                    return float(data["usdtEquity"]) - float(data["usdtUnrealisedPnl"])
-                if data.get("accountEquity") not in (None, "") and data.get(
-                    "unrealisedPnl"
-                ) not in (None, ""):
-                    return float(data["accountEquity"]) - float(data["unrealisedPnl"])
-            raise ValueError(
-                "bitget: UTA balance response missing required account equity/upnl fields; "
-                f"context={_bitget_payload_context(fetched)}"
-            )
-        balance_info = [x for x in fetched["info"] if x["marginCoin"] == self.quote][0]
-        if (
-            "assetMode" in balance_info
-            and "unionTotalMargin" in balance_info
-            and balance_info["assetMode"] == "union"
-        ):
-            return float(balance_info["unionTotalMargin"]) - float(balance_info["unrealizedPL"])
-        return float(balance_info["available"])
+            row = fetched.get("data") if isinstance(fetched, dict) else None
+            if not isinstance(row, dict):
+                raise AuthoritativeSurfaceUnavailable("balance", "invalid_bitget_uta_account")
+            equity_key, upnl_key = "usdtEquity", "usdtUnrealisedPnl"
+            if row.get(equity_key) in (None, "") or row.get(upnl_key) in (None, ""):
+                equity_key, upnl_key = "accountEquity", "unrealisedPnl"
+        else:
+            rows = fetched.get("info") if isinstance(fetched, dict) else None
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise AuthoritativeSurfaceUnavailable("balance", "invalid_bitget_classic_accounts")
+            matches = [row for row in rows if row.get("marginCoin") == self.quote]
+            if len(matches) != 1:
+                raise AuthoritativeSurfaceUnavailable("balance", "invalid_bitget_quote_account")
+            row = matches[0]
+            asset_mode = row.get("assetMode")
+            if asset_mode not in (None, "", "single", "union"):
+                raise AuthoritativeSurfaceUnavailable("balance", "invalid_bitget_asset_mode")
+            equity_key = "unionTotalMargin" if asset_mode == "union" else "accountEquity"
+            upnl_key = "unrealizedPL"
+
+        equity, upnl = row.get(equity_key), row.get(upnl_key)
+        for value, field in ((equity, equity_key), (upnl, upnl_key)):
+            try:
+                valid = not isinstance(value, bool) and math.isfinite(float(value))
+            except (TypeError, ValueError, OverflowError):
+                valid = False
+            if not valid:
+                raise AuthoritativeSurfaceUnavailable("balance", f"invalid_bitget_{field}")
+        wallet = float(equity) - float(upnl)
+        if not math.isfinite(wallet):
+            raise AuthoritativeSurfaceUnavailable("balance", "invalid_bitget_wallet_balance")
+        return wallet
 
     # ═══════════════════ BITGET-SPECIFIC METHODS ═══════════════════
 
@@ -394,28 +444,8 @@ class BitgetBot(CCXTBot):
             timestamp = int(elm["cTime"])
             side, position_side = deduce_side_pside(elm)
             order_id = str(elm.get("orderId") or "")
-            fill_id = (
-                elm.get("tradeId")
-                or elm.get("fillId")
-                or elm.get("execId")
-                or elm.get("id")
-            )
-            if fill_id:
-                event_id = str(fill_id)
-            else:
-                event_id = json.dumps(
-                    [
-                        order_id,
-                        timestamp,
-                        side,
-                        position_side,
-                        elm.get("baseVolume"),
-                        elm.get("price"),
-                    ],
-                    separators=(",", ":"),
-                )
             return {
-                "id": event_id,
+                "id": elm["tradeId"],
                 "order_id": order_id,
                 "timestamp": timestamp,
                 "datetime": ts_to_date(timestamp),
@@ -435,39 +465,7 @@ class BitgetBot(CCXTBot):
 
         # max limit is 100
         limit = 100 if limit is None else min(limit, 100)
-        max_n_fetches = 200
-        buffer_step_ms = int(1000 * 60 * 60 * 24)
-        end_time = int(utc_ms() + 3600000 if end_time is None else end_time)
         events_map: Dict[str, dict] = {}
-        params = {
-            "productType": "USDT-FUTURES",
-            "endTime": end_time,
-            "limit": limit,
-        }
-        count = 0
-
-        async def _fetch_window() -> List[dict]:
-            nonlocal count
-            count += 1
-            if count >= max_n_fetches:
-                logging.warning(f"over {count} calls to fetch_fill_events. Breaking.")
-                return []
-            fetched = await self.cca.private_mix_get_v2_mix_order_fill_history(params)
-            fill_events = [
-                _extract_fill(x) for x in (fetched.get("data", {}).get("fillList", []) or [])
-            ]
-            fill_events.sort(key=lambda x: x["timestamp"])
-            if count > 1:
-                n_fe = len(fill_events)
-                if n_fe == 1:
-                    logging.info(f"fetched 1 fill at {fill_events[0]['datetime'][:19]}")
-                elif n_fe > 2:
-                    logging.info(
-                        f"fetched {n_fe} fills from {fill_events[0]['datetime'][:19]} to {fill_events[-1]['datetime'][:19]}"
-                    )
-            if not fill_events:
-                return []
-            return fill_events
 
         async def _enrich_events(fill_events: List[dict]) -> None:
             pending: List[Tuple[str, dict, asyncio.Task]] = []
@@ -504,40 +502,14 @@ class BitgetBot(CCXTBot):
                             event.get("pb_order_type"),
                         )
 
-        while True:
-            fill_events = await _fetch_window()
-            if not fill_events:
-                break
-            await _enrich_events(fill_events)
-            if len(fill_events) < limit:
-                if start_time is None or params["endTime"] - start_time < buffer_step_ms:
-                    logging.debug(
-                        f"broke loop private_mix_get_v2_mix_order_fill_history on n fill_events {len(fill_events)}"
-                    )
-                    break
-                else:
-                    new_end_time = int(
-                        fill_events[0]["timestamp"] + 1
-                        if fill_events
-                        else params["endTime"] - buffer_step_ms
-                    )
-                    if params["endTime"] == new_end_time:
-                        new_end_time -= buffer_step_ms
-                    params["endTime"] = new_end_time
-                    continue
-            if start_time is None or fill_events[0]["timestamp"] < start_time:
-                logging.debug(
-                    f"broke loop private_mix_get_v2_mix_order_fill_history on start time exceeded"
-                )
-                break
-            if params["endTime"] == fill_events[0]["timestamp"]:
-                logging.debug(
-                    f"broke loop private_mix_get_v2_mix_order_fill_history on two successive identical endTimes"
-                )
-                break
-            params["endTime"] = int(fill_events[0]["timestamp"])
-        final_result = sorted(events_map.values(), key=lambda x: x["timestamp"])
-        return final_result
+        observed_at_ms = int(self.get_exchange_time())
+        async for rows in bitget_fill_pages(
+            self.cca, uta=False, product_type="USDT-FUTURES", since_ms=start_time,
+            until_ms=observed_at_ms if end_time is None else int(end_time), observed_at_ms=observed_at_ms,
+            limit=limit, max_fetches=200,
+        ):
+            await _enrich_events([_extract_fill(row) for row in rows])
+        return sorted(events_map.values(), key=lambda event: event["timestamp"])
 
     async def _fetch_fill_events_uta(self, start_time=None, end_time=None, limit=None):
         """UTA/elite variant of fetch_fill_events using v3 trade fills.
@@ -551,73 +523,17 @@ class BitgetBot(CCXTBot):
             return event
 
         limit = 100 if limit is None else min(limit, 100)
-        max_n_fetches = 200
-        buffer_step_ms = int(1000 * 60 * 60 * 24)
-        max_window_ms = 30 * buffer_step_ms - 1
-        end_time = int(utc_ms() + 3600000 if end_time is None else end_time)
         events_map: Dict[str, dict] = {}
-        params = {"category": "USDT-FUTURES", "limit": str(limit)}
-        count = 0
-        cursor = None
-        while True:
-            count += 1
-            if count >= max_n_fetches:
-                logging.warning(f"over {count} calls to fetch_fill_events (uta). Breaking.")
-                break
-            request_params = dict(params)
-            request_params["endTime"] = end_time
-            window_start = None
-            if start_time is not None:
-                window_start = max(int(start_time), int(end_time) - max_window_ms)
-                request_params["startTime"] = window_start
-            if cursor:
-                request_params["cursor"] = cursor
-            fetched = await self.cca.private_uta_get_v3_trade_fills(request_params)
-            data = fetched.get("data") or {}
-            rows = data.get("list") or []
-            fill_events = [_extract(x) for x in rows]
-            fill_events.sort(key=lambda x: x["timestamp"])
-            if not fill_events:
-                if start_time is not None and window_start is not None and window_start > start_time:
-                    next_end = int(window_start) - 1
-                    if next_end <= start_time:
-                        break
-                    end_time = next_end
-                    cursor = None
-                    continue
-                break
-            added = False
-            for fe in fill_events:
-                key = fe["id"]
-                if key not in events_map:
-                    events_map[key] = fe
-                    added = True
-            if not added:
-                break
-            next_cursor = data.get("cursor")
-            if len(fill_events) >= limit and next_cursor:
-                cursor = str(next_cursor)
-                continue
-            cursor = None
-            if len(fill_events) < limit:
-                if start_time is None:
-                    break
-                if window_start is not None and window_start > start_time:
-                    next_end = int(window_start) - 1
-                    if next_end <= start_time:
-                        break
-                    end_time = next_end
-                    continue
-                if end_time - start_time < buffer_step_ms:
-                    break
-                end_time = int(fill_events[0]["timestamp"] + 1)
-                continue
-            if start_time is None or fill_events[0]["timestamp"] < start_time:
-                break
-            if end_time == fill_events[0]["timestamp"]:
-                break
-            end_time = int(fill_events[0]["timestamp"])
-        return sorted(events_map.values(), key=lambda x: x["timestamp"])
+        observed_at_ms = int(self.get_exchange_time())
+        async for rows in bitget_fill_pages(
+            self.cca, uta=True, product_type="USDT-FUTURES", since_ms=start_time,
+            until_ms=observed_at_ms if end_time is None else int(end_time), observed_at_ms=observed_at_ms,
+            limit=limit, max_fetches=200,
+        ):
+            for row in rows:
+                event = _extract(row)
+                events_map[event["id"]] = event
+        return sorted(events_map.values(), key=lambda event: event["timestamp"])
 
     async def fetch_closed_orders(self, start_time, end_time, limit=100):
         if getattr(self, "is_uta", False):
@@ -755,7 +671,7 @@ class BitgetBot(CCXTBot):
         return clip_by_timestamp(deduped, start_time, end_time)
 
     def _build_order_params(self, order: dict) -> dict:
-        use_post_only = require_live_value(self.config, "time_in_force") == "post_only"
+        is_limit = order.get("type", "limit") == "limit"
         if getattr(self, "is_uta", False):
             # UTA/elite hedge-mode orders use side + posSide for both entries and
             # closes. reduceOnly is one-way-only on Bitget UTA and is rejected
@@ -764,109 +680,71 @@ class BitgetBot(CCXTBot):
                 "posSide": order["position_side"],
                 "clientOid": order["custom_id"],
             }
-            if use_post_only:
-                params["postOnly"] = True
-            else:
-                params["timeInForce"] = "gtc"
+            if is_limit:
+                if require_live_value(self.config, "time_in_force") == "post_only":
+                    params["postOnly"] = True
+                else:
+                    params["timeInForce"] = "gtc"
             return params
-        tif = "PO" if use_post_only else "GTC"
-        return {
-            "timeInForce": tif,
-            "holdSide": order["position_side"],
-            "reduceOnly": order["reduce_only"],
-            "oneWayMode": False,
-            "clientOid": order["custom_id"],
-        }
+        params = {}
+        if is_limit:
+            params["timeInForce"] = (
+                "PO"
+                if require_live_value(self.config, "time_in_force") == "post_only"
+                else "GTC"
+            )
+        params["holdSide"] = order["position_side"]
+        params["reduceOnly"] = order["reduce_only"]
+        params["oneWayMode"] = False
+        params["clientOid"] = order["custom_id"]
+        return params
 
     async def update_exchange_config_by_symbols(self, symbols):
-        coros_to_call_lev, coros_to_call_margin_mode = {}, {}
         for symbol in symbols:
             margin_mode = self._get_margin_mode_for_symbol(symbol)
+            leverage = self._calc_leverage_for_symbol(symbol)
             log_symbol = symbol_to_coin(symbol, verbose=False) or symbol
-            # UTA/elite: ccxt has no v3 routing for set_margin_mode and the elite
-            # portfolio is cross-only, so skip it (avoids a failing v2 call).
+            margin_result = ""
+            # UTA is cross-only and CCXT has no UTA set_margin_mode route.
             if not getattr(self, "is_uta", False):
                 try:
-                    coros_to_call_margin_mode[symbol] = asyncio.create_task(
-                        self.cca.set_margin_mode(
-                            margin_mode,
-                            symbol=symbol,
-                        )
-                    )
+                    margin = await self.cca.set_margin_mode(margin_mode, symbol=symbol)
+                    margin_result = f" margin={format_exchange_config_response(margin)}"
+                except MarginModeAlreadySet:
+                    margin_result = " margin=ok (unchanged)"
                 except Exception as e:
                     logging.error(
-                        "[config] %s %s-margin task creation failed | %s",
+                        "[config] %s %s-margin update failed | %s",
                         log_symbol,
                         margin_mode,
                         self._format_exchange_config_error(e),
                     )
+                    raise
             try:
-                coros_to_call_lev[symbol] = asyncio.create_task(
-                    self.cca.set_leverage(self._calc_leverage_for_symbol(symbol), symbol=symbol)
-                )
-            except Exception as e:
-                logging.error(
-                    "[config] %s leverage task creation failed | %s",
-                    log_symbol,
-                    self._format_exchange_config_error(e),
-                )
-        for symbol in symbols:
-            log_symbol = symbol_to_coin(symbol, verbose=False) or symbol
-            res = None
-            to_print = ""
-            try:
-                res = await coros_to_call_lev[symbol]
-                to_print += f"leverage={format_exchange_config_response(res)} "
+                response = await self.cca.set_leverage(leverage, symbol=symbol)
             except Exception as e:
                 logging.error(
                     "[config] %s leverage update failed | %s",
                     log_symbol,
                     self._format_exchange_config_error(e),
                 )
-            res = None
-            if symbol in coros_to_call_margin_mode:
-                try:
-                    res = await coros_to_call_margin_mode[symbol]
-                    to_print += f"margin={format_exchange_config_response(res)}"
-                except Exception as e:
-                    logging.error(
-                        "[config] %s %s-margin update failed | %s",
-                        log_symbol,
-                        self._get_margin_mode_for_symbol(symbol),
-                        self._format_exchange_config_error(e),
-                    )
-            if to_print:
-                logging.info(f"{log_symbol}: {to_print}")
+                raise
+            logging.info(
+                "%s: leverage=%s%s",
+                log_symbol,
+                format_exchange_config_response(response),
+                margin_result,
+            )
 
-    async def calc_ideal_orders(self):
-        # Bitget returns max 100 open orders per fetch_open_orders.
-        # Only create 100 open orders.
-        # Drop orders whose pprice diff is greatest.
-        ideal_orders = await super().calc_ideal_orders()
-        market_prices = await self._get_live_last_prices(
-            ideal_orders.keys(),
-            max_age_ms=10_000,
-            context="bitget_order_cap_sort",
-            allow_completed_candle_fallback=True,
-        )
-        ideal_orders_tmp = []
-        for s in ideal_orders:
-            for x in ideal_orders[s]:
-                ideal_orders_tmp.append(
-                    (
-                        calc_order_price_diff(
-                            x["side"],
-                            x["price"],
-                            market_prices[s],
-                        ),
-                        {**x, **{"symbol": s}},
-                    )
-                )
-        ideal_orders_tmp = [x[1] for x in sorted(ideal_orders_tmp, key=lambda item: item[0])][:100]
-        ideal_orders = {symbol: [] for symbol in self.active_symbols}
-        for x in ideal_orders_tmp:
-            ideal_orders[x["symbol"]].append(x)
-        return ideal_orders
+    async def _finalize_exchange_ideal_orders(self, ideal_orders, *, market_prices=None):
+        if market_prices is None:
+            market_prices = await self._get_live_last_prices(
+                ideal_orders.keys(),
+                max_age_ms=10_000,
+                context="bitget_order_cap_sort",
+                allow_completed_candle_fallback=True,
+            )
+        return trim_to_order_cap(ideal_orders, market_prices, self.active_symbols, 100)
 
     async def _prepare_protective_account(self):
         # Account routing must precede even a balance-independent close cohort.

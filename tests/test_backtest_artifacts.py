@@ -72,7 +72,7 @@ def _write_artifact(tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     (artifact_dir / "config.json").write_text(json.dumps({"config_version": "test"}), encoding="utf-8")
-    (artifact_dir / "analysis.json").write_text(json.dumps({"adg_usd": 0.01}), encoding="utf-8")
+    (artifact_dir / "analysis.json").write_text(json.dumps({"adg_fraction_usd": 0.01}), encoding="utf-8")
     pd.DataFrame(
         {
             "timestamp": [
@@ -106,7 +106,7 @@ def test_load_backtest_artifact_loads_cache_arrays_and_tables(tmp_path):
     artifact = load_backtest_artifact(artifact_dir)
 
     assert artifact.config["config_version"] == "test"
-    assert artifact.analysis["adg_usd"] == pytest.approx(0.01)
+    assert artifact.analysis["adg_fraction_usd"] == pytest.approx(0.01)
     assert artifact.coins == ["BTC", "ETH"]
     assert artifact.hlcvs.shape == (5, 2, 4)
     assert artifact.timestamps.tolist() == [
@@ -201,7 +201,45 @@ def test_workspace_plot_fills_for_coin_uses_loaded_artifact(tmp_path):
         plt.close(fig)
 
 
-def test_forager_coin_fill_plot_uses_datetime_axis():
+def test_regenerated_suite_fill_plot_uses_execution_clocks_in_the_master_cache(tmp_path, monkeypatch):
+    from matplotlib.figure import Figure
+    from backtest_reports import ReportOptions, render_reports
+    from backtest_results import ResultStore
+
+    directory = _write_artifact(tmp_path)
+    fills = pd.read_csv(directory / "fills.csv").iloc[[0, 2]].copy()
+    fills["timestamp"] = ["2026-01-01 00:03:00", "2026-01-01 00:04:00"]
+    fills["minute"] = [0, 1]  # Native indices in a later scenario replay slice.
+    fills["price"] = [103.0, 104.0]
+    fills["pprice"] = [103.0, 0.0]
+    fills["psize"] = [1.0, 0.0]
+    fills.to_csv(directory / "fills.csv", index=False)
+    observed = {}
+    original = Figure.savefig
+
+    def capture(figure, *args, **kwargs):
+        ax = figure.axes[0]
+        line = next(line for line in ax.lines if line.get_label() == "close")
+        observed["clock"] = line.get_xdata().copy()
+        observed["close"] = line.get_ydata().copy()
+        observed["position"] = next(line for line in ax.lines if line.get_label() == "long pprice").get_xdata().copy()
+        return original(figure, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", capture)
+    status = render_reports(ResultStore(directory), options=ReportOptions(("coin_fills",)))
+    assert status["artifacts"] == ["BTC.png"]
+    np.testing.assert_equal(observed["close"], [102.0, 103.0, 104.0])
+    np.testing.assert_array_equal(pd.to_datetime(observed["clock"]), pd.date_range("2026-01-01 00:02:00", periods=3, freq="min"))
+    assert min(pd.to_datetime(observed["position"])) == pd.Timestamp("2026-01-01 00:03:00")
+
+
+@pytest.mark.parametrize(
+    ("start_fraction", "end_fraction", "expected_minutes"),
+    [(0.0, 1.0, [1, 2, 3]), (0.5, 0.5, [2])],
+)
+def test_forager_coin_fill_plot_uses_datetime_axis(
+    start_fraction, end_fraction, expected_minutes
+):
     timestamps = np.array(
         [
             int(ts.value // 1_000_000)
@@ -225,13 +263,19 @@ def test_forager_coin_fill_plot_uses_datetime_axis():
         }
     )
 
-    fig = create_forager_coin_figures(["BTC"], fills, hlcvs, timestamps=timestamps)["BTC"]
+    fig = create_forager_coin_figures(
+        ["BTC"], fills, hlcvs, timestamps=timestamps,
+        start_fraction=start_fraction, end_fraction=end_fraction,
+    )["BTC"]
 
     try:
         ax = fig.axes[0]
         assert ax.get_xlabel() == "datetime"
         assert np.issubdtype(ax.lines[0].get_xdata().dtype, np.datetime64)
-        assert str(ax.lines[0].get_xdata()[0]).startswith("2026-01-01")
+        np.testing.assert_array_equal(
+            ax.lines[0].get_xdata(),
+            pd.to_datetime(timestamps[expected_minutes], unit="ms").to_numpy(),
+        )
     finally:
         from plotting import plt
 
@@ -247,3 +291,30 @@ def test_load_backtest_artifact_fails_loudly_on_missing_cache_file(tmp_path):
 
     with pytest.raises(FileNotFoundError, match="hlcvs_file"):
         load_backtest_artifact(artifact_dir)
+
+
+def test_notebook_fill_plot_keywords_match_the_current_plotting_api():
+    import ast
+    import inspect
+    import json
+    from pathlib import Path
+    from plotting import plot_fills_long
+
+    path = Path(__file__).resolve().parents[1] / "notebooks" / "notes_backtest.ipynb"
+    notebook = json.loads(path.read_text(encoding="utf-8"))
+    calls = []
+    for cell in notebook["cells"]:
+        if cell.get("cell_type") != "code":
+            continue
+        source = "".join(cell.get("source", []))
+        if "plot_fills_long(" not in source:
+            continue
+        calls.extend(node for node in ast.walk(ast.parse(source))
+                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                     and node.func.id == "plot_fills_long")
+    assert calls
+    for call in calls:
+        inspect.signature(plot_fills_long).bind(
+            *(object() for _ in call.args),
+            **{keyword.arg: object() for keyword in call.keywords},
+        )

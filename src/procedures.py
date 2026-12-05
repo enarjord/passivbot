@@ -5,6 +5,7 @@ import logging
 import os
 import asyncio
 from datetime import datetime, timezone
+from importlib import metadata
 from time import time
 import numpy as np
 import pprint
@@ -13,6 +14,7 @@ import argparse
 import re
 from collections import defaultdict
 from collections.abc import Sized
+from live.diagnostic_safety import bounded_exception_type
 from utils import (
     FIRST_OHLCV_TIMESTAMPS_CACHE_VERSION,
     MarketIdentifierResolutionError,
@@ -22,7 +24,6 @@ from utils import (
     symbol_to_coin,
     make_get_filepath,
     load_markets,
-    get_file_mod_ms,
     get_quote,
     date_to_ts,
     get_first_ohlcv_iteratively,
@@ -50,57 +51,12 @@ except:
 
 from pure_funcs import (
     numpyize,
-    ts_to_date,
     config_pretty_str,
     sort_dict_keys,
     flatten,
 )
 
 _EXCHANGE_ALIAS_MIGRATIONS_LOGGED: set[tuple[str, str, str]] = set()
-
-
-def get_all_eligible_symbols(exchange="binance"):
-    exchange_map = {
-        "bybit": "bybit",
-        "binance": "binanceusdm",
-        "gateio": "gateio",
-        # "bitget": "bitget", TODO
-        # "hyperliquid": "hyperliquid", TODO
-    }
-    quote_map = {k: "USDT" for k in exchange_map}
-    quote_map["hyperliquid"] = "USDC"
-    if exchange not in exchange_map:
-        raise Exception(f"only exchanges {list(exchange_map.values())} are supported for backtesting")
-    filepath = make_get_filepath(f"caches/{exchange}/eligible_symbols.json")
-    loaded_json = None
-    try:
-        loaded_json = json.load(open(filepath))
-        if utc_ms() - get_file_mod_ms(filepath) > 1000 * 60 * 60 * 24:
-            print(f"Eligible_symbols cache more than 24h old. Fetching new.")
-        else:
-            return loaded_json
-    except Exception as e:
-        print(f"failed to load {filepath}. Fetching from {exchange}")
-        pass
-    try:
-        quote = quote_map[exchange]
-        import ccxt
-
-        cc = getattr(ccxt, exchange_map[exchange])()
-        markets = cc.fetch_markets()
-        symbols = [
-            x["symbol"] for x in markets if "symbol" in x and x["symbol"].endswith(f":{quote}")
-        ]
-        eligible_symbols = sorted(set([x.replace(f"/{quote}:", "") for x in symbols]))
-        eligible_symbols = [x for x in eligible_symbols if x]
-        json.dump(eligible_symbols, open(filepath, "w"))
-        return eligible_symbols
-    except Exception as e:
-        print(f"error fetching eligible symbols {e}")
-        if loaded_json:
-            print(f"using cached data")
-            return loaded_json
-        raise Exception("unable to fetch or load from cache")
 
 
 def dump_pretty_json(data: dict, filepath: str):
@@ -279,40 +235,8 @@ def load_broker_code(exchange: str) -> Any:
     return code
 
 
-def print_(args, r=False, n=False):
-    line = ts_to_date(utc_ms())[:19] + "  "
-    # line = ts_to_date(local_time())[:19] + '  '
-    str_args = "{} " * len(args)
-    line += str_args.format(*args)
-    if n:
-        print("\n" + line, end=" ")
-    elif r:
-        print("\r" + line, end=" ")
-    else:
-        print(line)
-    return line
-
-
 def local_time() -> float:
     return datetime.now().astimezone().timestamp() * 1000
-
-
-def print_async_exception(coro):
-    if isinstance(coro, list):
-        for elm in coro:
-            print_async_exception(elm)
-    try:
-        print(f"result: {coro.result()}")
-    except:
-        pass
-    try:
-        print(f"exception: {coro.exception()}")
-    except:
-        pass
-    try:
-        print(f"returned: {coro}")
-    except:
-        pass
 
 
 async def get_first_timestamps_unified(
@@ -348,8 +272,24 @@ async def get_first_timestamps_unified(
             # Data starts practically 'forever' in this example
             return await cc.fetch_ohlcv(symbol, since=1, timeframe="1d")
 
-        elif exchange_name in ["bybit", "gateio"]:
-            # Data since 2018
+        elif exchange_name == "gateio":
+            # CCXT bounds Gate's daily request to 1,999 rows. A fixed 2018
+            # request ends in 2023 and can never discover newer contracts.
+            # Walk disjoint bounded pages until the first exchange candle.
+            day_ms = 86_400_000
+            page_days = 1999
+            cursor = int(date_to_ts("2018-01-01"))
+            end_ms = int(cc.milliseconds())
+            while cursor <= end_ms:
+                rows = await cc.fetch_ohlcv(
+                    symbol, since=cursor, timeframe="1d", limit=page_days
+                )
+                if rows:
+                    return rows
+                cursor += page_days * day_ms
+            return []
+
+        elif exchange_name == "bybit":
             return await cc.fetch_ohlcv(symbol, since=int(date_to_ts("2018-01-01")), timeframe="1d")
 
         elif exchange_name == "okx":
@@ -572,7 +512,7 @@ async def get_first_timestamps_unified(
         f"listing timestamps for {sorted(missing_coins)} on {exchange or 'unified exchanges'}; "
         f"cache={cache_fpath_exchange_specific}, resolver version={FIRST_OHLCV_TIMESTAMPS_CACHE_VERSION}"
     )
-    print("Missing coins:", sorted(missing_coins))
+    logging.debug("[age] listing timestamps missing | symbols=%d", len(missing_coins))
 
     # Map of exchange -> quote currency
     exchange_map = {
@@ -606,6 +546,8 @@ async def get_first_timestamps_unified(
 
     # Initialize ccxt clients for each exchange
     ccxt_clients = {}
+    owned_clients = []
+    owned_tasks = set()
     for ex_name in sorted(exchange_map):
         try:
             if ex_name == "bitunix":
@@ -623,19 +565,22 @@ async def get_first_timestamps_unified(
                 ccxt_clients[ex_name] = BitunixClient(client_config)
             else:
                 ccxt_clients[ex_name] = load_ccxt_instance(to_ccxt_exchange_id(ex_name))
+            owned_clients.append(ccxt_clients[ex_name])
         except Exception as e:
-            print(f"Error loading {ex_name} from ccxt. Skipping. {e}")
+            logging.warning("[age] listing client setup failed | exchange=%s error_type=%s",
+                            ex_name, bounded_exception_type(e))
             del exchange_map[ex_name]
             if ex_name in ccxt_clients:
                 del ccxt_clients[ex_name]
     try:
-        print("Loading markets for each exchange...")
         load_tasks = {}
         for ex_name in sorted(ccxt_clients):
             try:
-                load_tasks[ex_name] = load_markets(ex_name)
+                load_tasks[ex_name] = asyncio.create_task(load_markets(ex_name))
+                owned_tasks.add(load_tasks[ex_name])
             except Exception as e:
-                print(f"Error creating task for {ex_name}: {e}")
+                logging.warning("[age] listing market task failed | exchange=%s error_type=%s",
+                                ex_name, bounded_exception_type(e))
                 del ccxt_clients[ex_name]
                 if ex_name in exchange_map:
                     del exchange_map[ex_name]
@@ -644,8 +589,15 @@ async def get_first_timestamps_unified(
             try:
                 res = await task
                 all_markets[ex_name] = res
+                # The discovery snapshot is already CCXT-compatible. Install
+                # it on this owned fetch client instead of repeating public
+                # market discovery on the first candle request.
+                install_markets = getattr(ccxt_clients[ex_name], "set_markets", None)
+                if res and callable(install_markets):
+                    install_markets(res)
             except Exception as e:
-                print(f"Warning: failed to load markets for {ex_name}: {e}")
+                logging.warning("[age] listing market load failed | exchange=%s error_type=%s",
+                                ex_name, bounded_exception_type(e))
                 del ccxt_clients[ex_name]
                 if ex_name in exchange_map:
                     del exchange_map[ex_name]
@@ -655,7 +607,6 @@ async def get_first_timestamps_unified(
 
         for i in range(0, len(missing_coins), BATCH_SIZE):
             batch = missing_coins[i : i + BATCH_SIZE]
-            print(f"\nProcessing batch: {batch}")
 
             # Create tasks for every coin/exchange pair in this batch
             tasks = {}
@@ -690,6 +641,7 @@ async def get_first_timestamps_unified(
                     tasks[coin][ex_name] = asyncio.create_task(
                         fetch_ohlcv_with_start(ex_name, symbol, ccxt_clients[ex_name])
                     )
+                    owned_tasks.add(tasks[coin][ex_name])
 
             # Gather all results for this batch
             batch_results = {}
@@ -702,11 +654,15 @@ async def get_first_timestamps_unified(
                             data = await tasks[coin][ex_name]
                             if data:
                                 batch_results[coin][ex_name] = data
-                                print(
-                                    f"Fetched {ex_name} {coin} => first candle: {data[0] if data else 'no data'}"
-                                )
                         except Exception as e:
-                            print(f"Warning: failed to fetch OHLCV for {coin} on {ex_name}: {e}")
+                            logging.warning("[age] listing candle fetch failed | exchange=%s error_type=%s",
+                                            ex_name, bounded_exception_type(e))
+
+            # Every fast child was awaited above; release completed candle rows
+            # between batches while retaining ownership of in-flight work.
+            owned_tasks.difference_update(
+                task for exchange_tasks in tasks.values() for task in exchange_tasks.values()
+            )
 
             # Second pass: issue expensive Bitget fetch only for unresolved coins.
             for coin in batch:
@@ -726,11 +682,9 @@ async def get_first_timestamps_unified(
                     data = await fetch_ohlcv_with_start("bitget", symbol, ccxt_clients["bitget"])
                     if data:
                         batch_results[coin]["bitget"] = data
-                        print(
-                            f"Fetched bitget {coin} => first candle: {data[0] if data else 'no data'}"
-                        )
                 except Exception as e:
-                    print(f"Warning: failed to fetch OHLCV for {coin} on bitget: {e}")
+                    logging.warning("[age] listing candle fetch failed | exchange=bitget error_type=%s",
+                                    bounded_exception_type(e))
 
             # Process results for each coin in this batch
             for coin in batch:
@@ -786,7 +740,6 @@ async def get_first_timestamps_unified(
                 if earliest_candidates:
                     ftss[coin] = min(earliest_candidates)
                 else:
-                    print(f"No valid first timestamp for coin {coin}")
                     ftss[coin] = 0.0
 
                 # Update the exchange-specific dictionary
@@ -806,7 +759,7 @@ async def get_first_timestamps_unified(
             with open(cache_version_fpath, "w", encoding="utf-8") as f:
                 f.write(str(FIRST_OHLCV_TIMESTAMPS_CACHE_VERSION))
 
-            print(f"Finished batch {batch}. Caches updated.")
+            logging.debug("[age] listing batch cached | symbols=%d", len(batch))
 
         # Close all ccxt client sessions
 
@@ -817,8 +770,23 @@ async def get_first_timestamps_unified(
         # Otherwise, return earliest cross-exchange timestamps
         return {coin: ftss.get(coin, 0.0) for coin in coins}
     finally:
+        # A caller timeout cancels only the child currently being awaited. Drain
+        # every sibling before closing its transport, including already-failed
+        # children whose exception the cancelled batch never reached.
+        for task in owned_tasks:
+            if not task.done():
+                task.cancel()
+        cleanup_results = await asyncio.gather(*owned_tasks, return_exceptions=True)
+        for result in cleanup_results:
+            if isinstance(result, Exception):
+                logging.warning(
+                    "[age] listing child failed during cleanup | error_type=%s",
+                    type(result).__name__,
+                )
+        # Failed market discovery removes a venue from the query, not from
+        # transport ownership: its client must still be closed.
         await asyncio.gather(
-            *(ccxt_clients[e].close() for e in ccxt_clients if hasattr(ccxt_clients[e], "close"))
+            *(client.close() for client in owned_clients if hasattr(client, "close"))
         )
 
 
@@ -830,28 +798,46 @@ def assert_correct_ccxt_version(version=None, ccxt=None):
     if ccxt is None:
         import ccxt
 
-    assert (
-        ccxt.__version__ == version
-    ), f"Currently ccxt {ccxt.__version__} is installed. Please pip reinstall requirements.txt or install ccxt v{version} manually"
+    if ccxt.__version__ != version:
+        raise AssertionError(
+            f"Currently ccxt {ccxt.__version__} is installed. "
+            f"Please pip reinstall requirements.txt or install ccxt v{version} manually"
+        )
 
 
 def load_ccxt_version():
+    module_path = Path(__file__).resolve()
     try:
-        # Get the directory of the current script
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        # Construct the path to the requirements.txt file
-        requirements_path = os.path.join(script_dir, "..", "requirements-live.txt")
+        package = metadata.distribution("passivbot")
+    except metadata.PackageNotFoundError:
+        package = None
 
-        # Open and read the requirements.txt file
-        with open(requirements_path, "r") as f:
-            lines = f.readlines()
+    # Editable installs and source runs read the checkout's own pin.
+    if (
+        package is not None
+        and package.read_text("WHEEL") is not None
+        and Path(package.locate_file("procedures.py")).resolve() == module_path
+    ):
+        source = "Passivbot package metadata"
+        requirements = package.requires or []
+    else:
+        source = "requirements-live.txt"
+        requirements_path = module_path.parents[1] / source
+        manifest = requirements_path.read_text(encoding="utf-8")
+        requirements = [line.split("#", 1)[0].strip() for line in manifest.splitlines()]
 
-        # Find the line with 'ccxt' and extract the version number
-        ccxt_line = [line for line in lines if "ccxt" in line][0].strip()
-        return ccxt_line[ccxt_line.find("==") + 2 :]
-    except Exception as e:
-        print(f"failed to load ccxt version {e}")
-        return None
+    ccxt_requirements = [
+        requirement
+        for requirement in requirements
+        if re.match(r"ccxt(?![a-z0-9_.-])", requirement, re.IGNORECASE)
+    ]
+    if len(ccxt_requirements) == 1:
+        pin = re.fullmatch(
+            r"ccxt\s*==\s*([0-9]+(?:\.[0-9]+)+)", ccxt_requirements[0], re.IGNORECASE
+        )
+        if pin:
+            return pin.group(1)
+    raise RuntimeError(f"Expected exactly one unconditional numeric CCXT version pin in {source}")
 
 
 def get_size(obj: Any, seen: Set = None) -> int:

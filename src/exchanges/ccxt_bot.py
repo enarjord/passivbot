@@ -46,6 +46,7 @@ import ccxt.pro as ccxt_pro
 import ccxt.async_support as ccxt_async
 from procedures import assert_correct_ccxt_version
 from config.access import get_optional_live_value, require_live_value
+from live.state_refresh import AuthoritativeSurfaceUnavailable
 
 assert_correct_ccxt_version(ccxt=ccxt_async)
 
@@ -106,6 +107,8 @@ class CCXTBot(Passivbot):
 
     See module docstring for hook taxonomy and extension patterns.
     """
+
+    supports_close_lookup_by_client_id = False
 
     def __init__(self, config: dict):
         super().__init__(config)
@@ -260,9 +263,10 @@ class CCXTBot(Passivbot):
             return normalized
 
         # 1. Exchange provides positionSide directly
-        pos_side = str(info.get("positionSide") or "").lower()
-        if pos_side in {"long", "short"}:
-            return pos_side
+        for key in ("positionSide", "posSide"):
+            pos_side = str(info.get(key) or "").lower()
+            if pos_side in {"long", "short"}:
+                return pos_side
 
         # 2. Derive from CCXT unified clientOrderId
         custom_id = (
@@ -339,35 +343,25 @@ class CCXTBot(Passivbot):
 
     # ═══════════════════ PNL FETCHING HOOKS ═══════════════════
 
-    def _get_pnl_from_trade(self, trade: dict) -> float:
-        """Hook: Extract realized PnL from trade.
-
-        Default: Look for common CCXT info fields
-        Override: Exchange-specific field names
-        """
-        info = trade.get("info", {})
-        for field in ["realized_pnl", "realizedPnl", "pnl", "profit"]:
-            if field in info:
-                return float(info[field])
-        return 0.0
+    def _get_pnl_from_trade(self, trade: dict) -> float | None:
+        """Extract explicit realized PnL, preserving unknown PnL as unavailable."""
+        info = trade.get("info") or {}
+        for field in ("realized_pnl", "realizedPnl", "pnl", "profit"):
+            value = info.get(field)
+            if value is not None:
+                pnl = float(value)
+                if isinstance(value, bool) or not math.isfinite(pnl):
+                    raise ValueError("trade has invalid realized PnL")
+                return pnl
+        return None
 
     def _get_position_side_from_trade(self, trade: dict) -> str:
-        """Hook: Determine position side from trade.
-
-        Default: Infer from side + PnL (entry vs exit)
-        Override: Exchange-specific logic
-
-        Logic: PnL=0 means entry, PnL!=0 means exit
-        - buy + entry = long
-        - buy + exit = short (closing short)
-        - sell + entry = short
-        - sell + exit = long (closing long)
-        """
-        pnl = self._get_pnl_from_trade(trade)
-        if trade["side"] == "buy":
-            return "long" if pnl == 0.0 else "short"
-        else:
-            return "short" if pnl == 0.0 else "long"
+        """Require explicit position side. Realized PnL does not encode fill intent."""
+        info = trade.get("info") or {}
+        side = str(trade.get("position_side") or info.get("positionSide") or "").lower()
+        if side not in {"long", "short"}:
+            raise ValueError("trade lacks an explicit LONG/SHORT position side")
+        return side
 
     def _build_ccxt_config(self) -> dict:
         """Build CCXT config by passing through all user_info fields.
@@ -549,6 +543,8 @@ class CCXTBot(Passivbot):
         logging.debug(f"{self.exchange}: fetching positions via CCXT fetch_positions()")
         t0 = time.time()
         result = await self.cca.fetch_positions()
+        if not isinstance(result, list):
+            raise AuthoritativeSurfaceUnavailable("positions", "invalid_payload")
         elapsed_ms = (time.time() - t0) * 1000
         logging.debug(
             f"{self.exchange}: fetch_positions completed in {elapsed_ms:.1f}ms, {len(result)} raw positions"
@@ -561,23 +557,55 @@ class CCXTBot(Passivbot):
         Default: Use CCXT unified fields (contracts, entryPrice, side)
         Override: Exchange-specific field mappings
         """
+        if not isinstance(fetched, list):
+            raise AuthoritativeSurfaceUnavailable("positions", "invalid_payload")
         positions = []
-        for elm in fetched:
-            contracts = float(elm.get("contracts", 0))
-            if contracts != 0:
-                normalized = {
-                    "symbol": elm["symbol"],
-                    "position_side": self._get_position_side(elm),
-                    "size": contracts,
-                    "price": float(elm.get("entryPrice", 0)),
-                }
-                self._preserve_position_timing(elm, normalized)
-                margin_mode = self._extract_live_margin_mode(elm)
-                if margin_mode is not None:
-                    normalized["margin_mode"] = margin_mode
-                    self._record_live_margin_mode(normalized["symbol"], margin_mode)
-                positions.append(normalized)
+        for row in fetched:
+            position = self._normalize_position(row)
+            if position is not None:
+                positions.append(position)
+        for position in positions:
+            if "margin_mode" in position:
+                self._record_live_margin_mode(position["symbol"], position["margin_mode"])
         return positions
+
+    def _normalize_position(self, row: dict) -> dict | None:
+        """Validate a single CCXT position without changing the margin-mode cache."""
+        if not isinstance(row, dict):
+            raise AuthoritativeSurfaceUnavailable("positions", "invalid_row")
+        contracts = self._authoritative_position_number(row.get("contracts"), "contracts")
+        if contracts == 0.0:
+            return None
+        entry_price = self._authoritative_position_number(row.get("entryPrice"), "entry_price")
+        if entry_price <= 0.0:
+            raise AuthoritativeSurfaceUnavailable("positions", "invalid_entry_price")
+        symbol = row.get("symbol")
+        if not isinstance(symbol, str) or not symbol:
+            raise AuthoritativeSurfaceUnavailable("positions", "invalid_symbol")
+        side = self._get_position_side(row)
+        if side not in {"long", "short"}:
+            raise AuthoritativeSurfaceUnavailable("positions", "invalid_position_side")
+        normalized = {
+            "symbol": symbol,
+            "position_side": side,
+            "size": contracts,
+            "price": entry_price,
+        }
+        self._preserve_position_timing(row, normalized)
+        margin_mode = self._extract_live_margin_mode(row)
+        if margin_mode is not None:
+            normalized["margin_mode"] = margin_mode
+        return normalized
+
+    @staticmethod
+    def _authoritative_position_number(value, field: str) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise AuthoritativeSurfaceUnavailable("positions", f"invalid_{field}") from None
+        if isinstance(value, bool) or not math.isfinite(number):
+            raise AuthoritativeSurfaceUnavailable("positions", f"invalid_{field}")
+        return number
 
     @staticmethod
     def _preserve_position_timing(source: dict, normalized: dict) -> None:
@@ -613,7 +641,30 @@ class CCXTBot(Passivbot):
         Default: CCXT unified 'side' field
         Override: Exchange-specific logic (e.g., info.positionSide)
         """
-        return elm.get("side", "long").lower()
+        side = elm.get("side")
+        return side.lower() if isinstance(side, str) else ""
+
+    def _realized_close_exact_lookup_routes(self, symbol, exchange_order_id, client_order_id):
+        """Yield connector-supported exact order lookups before history lookups."""
+        if getattr(self.cca, "has", {}).get("fetchOrder") is not True:
+            return
+        if exchange_order_id:
+            yield self.cca.fetch_order, (exchange_order_id, symbol), False
+        elif self.supports_close_lookup_by_client_id:
+            yield self.cca.fetch_order, (None, symbol, {"clientOrderId": client_order_id}), False
+
+    def realized_close_lookup_routes(self, symbol, exchange_order_id, client_order_id, *, since_ms, limit):
+        """Yield (async method, arguments, returns_many) without making requests."""
+        yield from self._realized_close_exact_lookup_routes(
+            symbol, exchange_order_id, client_order_id
+        )
+        for capability, method in (
+            ("fetchOrders", "fetch_orders"),
+            ("fetchCanceledOrders", "fetch_canceled_orders"),
+            ("fetchClosedOrders", "fetch_closed_orders"),
+        ):
+            if getattr(self.cca, "has", {}).get(capability) is True:
+                yield getattr(self.cca, method), (symbol, since_ms, limit), True
 
     async def _do_fetch_open_orders(self, symbol: str = None) -> list:
         """Hook: Call exchange API for open orders."""
@@ -770,7 +821,7 @@ class CCXTBot(Passivbot):
         return self.cca.has.get("setMarginMode", False)
 
     def _get_margin_mode_preference(self) -> str:
-        """Return normalized live.margin_mode_preference.
+        """Return normalized live.account.margin_mode_preference.
 
         Isolated-margin entry support is intentionally disabled for now. Existing live
         isolated positions/orders are still preserved and manageable after restart.
@@ -794,7 +845,7 @@ class CCXTBot(Passivbot):
         if normalized == "isolated_disabled":
             if not getattr(self, "_margin_mode_preference_warned", False):
                 logging.warning(
-                    "live.margin_mode_preference=%r requested isolated margin, but isolated entry support is currently disabled; using cross-only behavior",
+                    "live.account.margin_mode_preference=%r requested isolated margin, but isolated entry support is currently disabled; using cross-only behavior",
                     raw,
                 )
                 self._margin_mode_preference_warned = True
@@ -803,7 +854,7 @@ class CCXTBot(Passivbot):
             return "cross"
         if not getattr(self, "_margin_mode_preference_warned", False):
             logging.warning(
-                "Invalid live.margin_mode_preference=%r; using cross-only behavior",
+                "Invalid live.account.margin_mode_preference=%r; using cross-only behavior",
                 raw,
             )
             self._margin_mode_preference_warned = True
@@ -978,8 +1029,8 @@ class CCXTBot(Passivbot):
         Returns:
             Minimum leverage (ceiling of max TWEL across both sides)
         """
-        long_twel = float(self.bot_value("long", "total_wallet_exposure_limit") or 0.0)
-        short_twel = float(self.bot_value("short", "total_wallet_exposure_limit") or 0.0)
+        long_twel = float(self.bot_value("long", "total_wallet_exposure_limit_ratio") or 0.0)
+        short_twel = float(self.bot_value("short", "total_wallet_exposure_limit_ratio") or 0.0)
         max_twel = max(long_twel, short_twel)
 
         if max_twel <= 0:
@@ -1000,7 +1051,9 @@ class CCXTBot(Passivbot):
         Returns:
             Leverage to use (capped by max_leverage for the symbol)
         """
-        configured = int(self.config_get(["live", "leverage"], symbol=symbol))
+        configured = int(
+            self.config_get(["live", "account", "leverage"], symbol=symbol)
+        )
         raw_max_lev = (getattr(self, "max_leverage", {}) or {}).get(symbol)
         if raw_max_lev is None:
             warned = getattr(self, "_missing_max_leverage_warned", set())
@@ -1259,7 +1312,7 @@ class CCXTBot(Passivbot):
         Args:
             symbol: Trading pair symbol.
             since: Start timestamp in milliseconds.
-            limit: Maximum number of candles.
+            limit: Maximum number of candles per request.
 
         Returns:
             list: Sorted OHLCV candles by timestamp.
@@ -1287,13 +1340,20 @@ class CCXTBot(Passivbot):
         for _ in range(5):  # Max 5 paginated requests
             fetched = await self.cca.fetch_ohlcv(symbol, timeframe="1m", since=since, limit=n_limit)
             page_count += 1
-            if not fetched:
-                break
-            for candle in fetched:
-                all_candles[candle[0]] = candle
+            if not isinstance(fetched, list):
+                raise AuthoritativeSurfaceUnavailable("ohlcv", "invalid_page")
+            if fetched:
+                newest = max(candle[0] for candle in fetched)
+                if newest < since:
+                    raise AuthoritativeSurfaceUnavailable("ohlcv", "pagination_did_not_advance")
+                for candle in fetched:
+                    if candle[0] >= since:
+                        all_candles[candle[0]] = candle
+                since = newest + 60_000
             if len(fetched) < n_limit:
                 break
-            since = fetched[-1][0]
+        else:
+            raise AuthoritativeSurfaceUnavailable("ohlcv", "pagination_limit_exceeded")
 
         elapsed_ms = (time.time() - t0) * 1000
         logging.debug(

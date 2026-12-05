@@ -1,5 +1,6 @@
 """Entry sizing must precede executable-price finalization in both engines."""
 
+from config.universe import set_side_universe_sources
 import numpy as np
 import pytest
 
@@ -11,56 +12,64 @@ pytestmark = pytest.mark.skipif(
 
 
 def _fixture(side, coin_count, entry_kind):
-    from config.schema import get_template_config
+    from config.schema import get_expanded_config_prototype
 
     coins = ["BTC", "ETH"][:coin_count]
-    config = get_template_config()
-    config["live"].update(
-        strategy_kind="trailing_martingale",
-        max_warmup_minutes=1,
-        market_orders_allowed=False,
-        approved_coins={"long": coins, "short": coins},
-    )
+    config = get_expanded_config_prototype()
+    config['bot']["portfolio"]['strategy_kind'] = 'trailing_martingale'
+    config['bot']["portfolio"]['warmup']['max_minutes'] = 1
+    config['bot']["portfolio"]['execution']['market_orders_allowed'] = False
+    set_side_universe_sources(config, 'approved_coins', {'long': coins, 'short': coins})
     config["backtest"].update(
-        coins={"bybit": coins}, exchanges=["bybit"], starting_balance=1000.0
+        coins={"bybit": coins}, exchanges=["bybit"], starting_balance=1000.0,
+        limit_order_fill_buffer_fraction=0.0,
     )
     for direction in ("long", "short"):
         bot = config["bot"][direction]
-        bot["entry_cooldown"]["base_duration_minutes"] = 0.0
-        bot["hsl"]["enabled"] = False
-        bot["unstuck"]["enabled"] = False
-        bot["risk"].update(
-            n_positions=coin_count if direction == side else 0,
-            total_wallet_exposure_limit=float(coin_count) if direction == side else 0.0,
-            we_excess_allowance_pct=0.0,
-            position_exposure_enforcer_enabled=False,
-            total_exposure_enforcer_enabled=False,
+        bot["enabled"] = direction == side
+        bot["universe"]["minimum_coin_age_days"] = 0.0
+        bot["universe"]["filter_by_min_effective_cost"] = False
+        bot["entry_cooldown"].update(
+            base_duration_minutes=0.0,
+            min_duration_minutes=0.0,
+            max_duration_minutes=None,
+            weights_minutes={"adverse_directionality": 0.0, "exposure_ratio": 0.0},
         )
+        bot["forager"]["score_weights"]["rms_directionality"] = 0.0
+        bot["risk"]["hsl"]["enabled"] = False
+        bot["risk"]["unstuck"]["enabled"] = False
+        # These short sizing fixtures have no completed hourly observation.
+        # Declare a strategy that does not consume an unavailable hourly EMA.
+        bot["strategy"]["ema_anchor"]["offset_log_range_1h_slope"] = 0.0
+        for section in ("entry", "close"):
+            bot["strategy"]["trailing_martingale"][section]["threshold_log_range_1h_slope"] = 0.0
+            bot["strategy"]["trailing_martingale"][section]["retracement_log_range_1h_slope"] = 0.0
+        bot['risk'].update({'max_positions': coin_count if direction == side else 0, 'total_wallet_exposure_limit_ratio': float(coin_count) if direction == side else 0.0, 'we_excess_allowance_fraction': 0.0, 'position_exposure_enforcer': {**bot['risk']['position_exposure_enforcer'], 'enabled': False}, 'total_exposure_enforcer': {**bot['risk']['total_exposure_enforcer'], 'enabled': False}})
         strategy = bot["strategy"]["trailing_martingale"]
         strategy["entry"].update(
-            ema_span_0=2.0,
-            ema_span_1=3.0,
+            ema_span_0_minutes=2.0,
+            ema_span_1_minutes=3.0,
             ema_gate_mode="disabled",
-            initial_qty_pct=0.1,
-            threshold_base_pct=0.5,
-            retracement_base_pct=0.1,
+            initial_qty_fraction=0.1,
+            threshold_base=0.5,
+            retracement_base=0.1,
         )
-        strategy["close"].update(threshold_base_pct=0.5, retracement_base_pct=0.1)
+        strategy["close"].update(threshold_base=0.5, retracement_base=0.1)
     if entry_kind == "reentry":
         config["bot"][side]["strategy"]["trailing_martingale"]["entry"].update(
-            threshold_base_pct=0.01,
-            retracement_base_pct=0.001,
-            double_down_factor=0.1,
-            threshold_we_weight=0.0,
-            threshold_volatility_1h_weight=0.0,
-            threshold_volatility_1m_weight=0.0,
-            retracement_volatility_1h_weight=0.0,
-            retracement_volatility_1m_weight=0.0,
-            retracement_we_weight=0.0,
+            threshold_base=0.01,
+            retracement_base=0.001,
+            reentry_qty_multiplier=0.1,
+            threshold_exposure_ratio_slope=0.0,
+            threshold_log_range_1h_slope=0.0,
+            threshold_log_range_1m_slope=0.0,
+            retracement_log_range_1h_slope=0.0,
+            retracement_log_range_1m_slope=0.0,
+            retracement_exposure_ratio_slope=0.0,
         )
     elif entry_kind == "minimum":
         entry = config["bot"][side]["strategy"]["trailing_martingale"]["entry"]
-        entry["initial_qty_pct"] = 0.001
+        entry["initial_qty_fraction"] = 0.001
     count = 7
     candles = np.full((count, coin_count, 4), 100.4, dtype=np.float64)
     candles[:, :, 3] = 1.0
@@ -95,11 +104,11 @@ def _fixture(side, coin_count, entry_kind):
 
 def _evaluate(side, inputs):
     from backtest import run_backtest
-    from optimization.gpu.service import MpsMulticoinProxy, MpsSingleCoinProxy
+    from optimization.gpu.service import SharedAccountReplay
 
     config, candles, mss, btc, timestamps = inputs
     coin_count = candles.shape[1]
-    cls = MpsSingleCoinProxy if coin_count == 1 else MpsMulticoinProxy
+    cls = SharedAccountReplay
     proxy = cls(
         config=config,
         hlcvs=candles,
@@ -108,14 +117,14 @@ def _evaluate(side, inputs):
         timestamps=timestamps,
         exchange="bybit",
         batch_size=1,
-        needed_metrics={"adg_strategy_eq"},
+        needed_metrics={"cagr_fraction_strategy_equity"},
     )
     outputs = []
-    runner = proxy.runner if coin_count == 1 else proxy.runners[side]
+    runner = proxy.runners[side]
     original = runner.run
 
     def capture(*args, **kwargs):
-        out = original(*args, **kwargs)
+        out = original(*args, **{**kwargs, "decode_outputs": True})
         outputs.append(out)
         return out
 
@@ -146,16 +155,15 @@ def test_flat_selection_tracks_readiness_without_fills(side):
     inputs = _fixture(side, 2, "initial")
     config, candles, _, _, _ = inputs
     bot = config["bot"][side]
-    bot["risk"].update(n_positions=1, total_wallet_exposure_limit=1.0)
+    bot["risk"].update(max_positions=1, total_wallet_exposure_limit_ratio=1.0)
     bot["forager"].update(
-        score_weights={"volume": 0.0, "volatility": 0.0, "ema_readiness": 1.0},
-        volume_drop_pct=0.0,
+        score_weights={"volume": 0.0, "log_range": 0.0, "ema_readiness": 1.0},
     )
     bot["strategy"]["trailing_martingale"]["entry"].update(
         ema_gate_mode="all",
-        initial_ema_dist=0.1,
-        ema_span_0=1000.0,
-        ema_span_1=1000.0,
+        initial_ema_distance_fraction=0.1,
+        ema_span_0_minutes=1000.0,
+        ema_span_1_minutes=1000.0,
     )
     # Both initial orders are away from the touch. ETH then becomes more ready
     # without a fill or eligibility change, and must replace the flat incumbent.
@@ -186,16 +194,19 @@ def test_flat_selection_tracks_readiness_without_fills(side):
 def test_partial_initial_top_up_preserves_venue_steps(side, coin_count, retracement, case):
     config, candles, mss, btc, timestamps = _fixture(side, coin_count, "initial")
     config["backtest"].update(starting_balance=case["balance"],
-                             maker_fee_override=0.0, taker_fee_override=0.0)
-    config["bot"][side]["risk"]["total_wallet_exposure_limit"] = case["wel"] * coin_count
+                             maker_fee_override_fraction=0.0, taker_fee_override_fraction=0.0)
+    config["bot"][side]["risk"]["total_wallet_exposure_limit_ratio"] = case["wel"] * coin_count
     strategy = config["bot"][side]["strategy"]["trailing_martingale"]
-    strategy["entry"].update(initial_qty_pct=case["initial_pct"], threshold_base_pct=0.5,
-                             retracement_base_pct=retracement)
+    strategy["entry"].update(initial_qty_fraction=case["initial_pct"], threshold_base=0.5,
+                             retracement_base=retracement,
+                             retracement_exposure_ratio_slope=0.0,
+                             retracement_log_range_1m_slope=0.0)
     # Exposure-dependent close prices retain separate ladder rungs. A zero
     # exposure weight would intentionally collapse to a full-position close.
-    strategy["close"].update(qty_pct=case["close_pct"], threshold_base_pct=case["threshold"],
-        retracement_base_pct=0.0, threshold_we_weight=-0.1,
-        threshold_volatility_1h_weight=0.0, threshold_volatility_1m_weight=0.0)
+    strategy["close"].update(qty_fraction=case["close_pct"], threshold_base=case["threshold"],
+        retracement_base=0.0, retracement_log_range_1m_slope=0.0,
+        threshold_exposure_ratio_slope=-0.1,
+        threshold_log_range_1h_slope=0.0, threshold_log_range_1m_slope=0.0)
     candles = np.tile(candles[:1], (12, 1, 1))
     price = case["price"]
     candles[:, :, :3] = price
@@ -222,7 +233,6 @@ def test_partial_initial_top_up_preserves_venue_steps(side, coin_count, retracem
     assert out[size_key].item() == pytest.approx(case["initial_qty"] * coin_count, abs=1e-6)
 
 @pytest.mark.parametrize("source_name", [
-    "mps_trailing_martingale_source_py",
     "mps_trailing_martingale_multicoin_source_py",
 ])
 def test_partial_top_up_recovers_counts_without_snapping_off_grid(source_name):
@@ -233,13 +243,13 @@ def test_partial_top_up_recovers_counts_without_snapping_off_grid(source_name):
     verify_loaded_runtime_extension()
     source = getattr(passivbot_rust, source_name)()
 
-    def function(name):
-        start = source.index("inline float " + name + "(")
+    def function(name, return_type="float"):
+        start = source.index("inline " + return_type + " " + name + "(")
         return source[start:source.index("\n}", start) + 2]
 
     probe = """#include <metal_stdlib>
 using namespace metal;
-""" + function("floor_step") + "\n" + function("aligned_qty_difference") + """
+""" + function("floor_step") + "\n" + function("try_aligned_qty_difference_steps", "bool") + "\n" + function("aligned_qty_difference") + """
 kernel void partial_top_up_probe(
     constant float* cases, device float* output,
     uint b [[thread_position_in_grid]]
@@ -280,20 +290,21 @@ def test_passive_recursive_ladders_do_not_require_market_permission(
     close_on_tick = ladder == "close_on_tick"
     is_close = ladder != "entry"
     config, candles, markets, btc, timestamps = _fixture(side, coin_count, "initial")
-    config["live"].update(market_orders_allowed=market_allowed,
-                          market_order_near_touch_threshold=near_touch)
-    config["backtest"].update(starting_balance=1000.0, maker_fee_override=0.0,
-                             taker_fee_override=0.0, market_order_slippage_pct=0.0)
+    config['bot']["portfolio"]['execution']['market_orders_allowed'] = market_allowed
+    config['bot']["portfolio"]['execution']['market_order_near_touch_fraction'] = near_touch
+    config["backtest"].update(starting_balance=1000.0, maker_fee_override_fraction=0.0,
+                             taker_fee_override_fraction=0.0, market_order_slippage_fraction=0.0)
     strategy = config["bot"][side]["strategy"]["trailing_martingale"]
-    strategy["entry"].update(initial_qty_pct=0.1, threshold_base_pct=0.01 if ladder == "entry" else 0.5,
-                             retracement_base_pct=0.0, double_down_factor=1.0,
-                             threshold_we_weight=0.0, threshold_volatility_1h_weight=0.0,
-                             threshold_volatility_1m_weight=0.0)
-    strategy["close"].update(threshold_base_pct=(0.02 if close_on_tick else 0.02005) if is_close else 0.5,
-                             retracement_base_pct=0.0, qty_pct=0.01,
-                             threshold_we_weight=-0.1 if is_close else 0.0,
-                             threshold_volatility_1h_weight=0.0,
-                             threshold_volatility_1m_weight=0.0)
+    strategy["entry"].update(initial_qty_fraction=0.1, threshold_base=0.01 if ladder == "entry" else 0.5,
+                             retracement_base=0.0, retracement_exposure_ratio_slope=0.0,
+                             retracement_log_range_1m_slope=0.0, reentry_qty_multiplier=1.0,
+                             threshold_exposure_ratio_slope=0.0, threshold_log_range_1h_slope=0.0,
+                             threshold_log_range_1m_slope=0.0)
+    strategy["close"].update(threshold_base=(0.02 if close_on_tick else 0.02005) if is_close else 0.5,
+                             retracement_base=0.0, retracement_log_range_1m_slope=0.0, qty_fraction=0.01,
+                             threshold_exposure_ratio_slope=-0.1 if is_close else 0.0,
+                             threshold_log_range_1h_slope=0.0,
+                             threshold_log_range_1m_slope=0.0)
     # Keep both events away from warmup and the final trading bar.
     candles = np.tile(candles[:1], (12, 1, 1))
     candles[:, :, :3] = 100.0
@@ -334,24 +345,23 @@ def test_passive_recursive_ladders_do_not_require_market_permission(
 
 
 @pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("entry_gate", [False, True])
 @pytest.mark.parametrize("hysteresis", [0.0, 0.02])
-def test_unfilled_forager_incumbent_survives_entry_gate(side, entry_gate, hysteresis):
+def test_unfilled_forager_incumbent_survives_entry_gate(side, hysteresis):
     config, candles, markets, _, timestamps = _fixture(side, 2, "initial")
-    config["live"].update(market_orders_allowed=False, forager_score_hysteresis_pct=hysteresis)
-    config["backtest"].update(starting_balance=1000.0, maker_fee_override=0.0,
-                             taker_fee_override=0.0, market_order_slippage_pct=0.0)
+    config['bot']["portfolio"]['execution']['market_orders_allowed'] = False
+    config['bot'][side]['forager']["score_hysteresis_margin"] = hysteresis
+    config["backtest"].update(starting_balance=1000.0, maker_fee_override_fraction=0.0,
+                             taker_fee_override_fraction=0.0, market_order_slippage_fraction=0.0)
     bot = config["bot"][side]
-    bot["risk"].update(n_positions=1, total_wallet_exposure_limit=1.0,
-                       total_exposure_entry_gate_enabled=entry_gate)
-    bot["forager"].update(score_weights={"volume": 0.01, "volatility": 0.99, "ema_readiness": 0.0},
-                          volume_ema_span_1m=1.0, volatility_ema_span_1m=1.0,
-                          volume_drop_pct=0.0)
+    bot["risk"].update(max_positions=1, total_wallet_exposure_limit_ratio=1.0)
+    bot["forager"].update(score_weights={"volume": 0.01, "log_range": 0.99, "ema_readiness": 0.0,
+                                        "rms_directionality": 0.0},
+                          volume_ema_span_minutes=1.0, log_range_ema_span_minutes=1.0)
     bot["strategy"]["trailing_martingale"]["entry"].update(
-        initial_qty_pct=0.1, initial_ema_dist=0.25, ema_gate_mode="initial",
-        threshold_base_pct=0.5, retracement_base_pct=0.0,
-        threshold_we_weight=0.0, threshold_volatility_1h_weight=0.0,
-        threshold_volatility_1m_weight=0.0)
+        initial_qty_fraction=0.1, initial_ema_distance_fraction=0.25, ema_gate_mode="initial",
+        threshold_base=0.5, retracement_base=0.0,
+        threshold_exposure_ratio_slope=0.0, threshold_log_range_1h_slope=0.0,
+        threshold_log_range_1m_slope=0.0)
     candles = np.tile(candles[:1], (12, 1, 1))
     candles[:, :, :3] = 100.0
     # BTC owns the resting entry before ETH becomes slightly more attractive.
@@ -379,7 +389,6 @@ def test_unfilled_forager_incumbent_survives_entry_gate(side, entry_gate, hyster
 
 
 @pytest.mark.parametrize("source_name", [
-    "mps_trailing_martingale_source_py",
     "mps_trailing_martingale_multicoin_source_py",
 ])
 def test_partial_top_up_at_power_of_two_checks_inward_spacing(source_name):
@@ -389,11 +398,12 @@ def test_partial_top_up_at_power_of_two_checks_inward_spacing(source_name):
 
     verify_loaded_runtime_extension()
     source = getattr(passivbot_rust, source_name)()
-    def function(name):
-        start = source.index("inline float " + name + "(")
+    def function(name, return_type="float"):
+        start = source.index("inline " + return_type + " " + name + "(")
         return source[start:source.index("\n}", start) + 2]
     probe = "#include <metal_stdlib>\nusing namespace metal;\n"
-    probe += function("floor_step") + "\n" + function("aligned_qty_difference")
+    probe += function("floor_step") + "\n" + function("try_aligned_qty_difference_steps", "bool")
+    probe += "\n" + function("aligned_qty_difference")
     probe += """
 kernel void inward_spacing_probe(constant float* values, device float* output,
                                  uint b [[thread_position_in_grid]]) {
@@ -410,7 +420,6 @@ kernel void inward_spacing_probe(constant float* values, device float* output,
 
 
 @pytest.mark.parametrize("source_name", [
-    "mps_trailing_martingale_source_py",
     "mps_trailing_martingale_multicoin_source_py",
 ])
 @pytest.mark.parametrize("short", [False, True])
@@ -421,16 +430,10 @@ def test_positive_retracement_close_forms_one_relative_distance(source_name, sho
 
     verify_loaded_runtime_extension()
     source = getattr(passivbot_rust, source_name)()
-    if source_name == "mps_trailing_martingale_source_py":
-        branch = source.index("} else if (cr > 0.0f)", source.index("float close_target ="))
-        first = source.index("close_target =", branch)
-        last = source.index(";", first) + 1
-        expression = source[first:last].replace("s.pprice", "price").replace("is_long", "!short_side")
-    else:
-        branch = source.index("} else if (close_retracement > 0.0f)", source.index("float close_target ="))
-        first = source.index("close_target =", branch)
-        last = source.index(";", first) + 1
-        expression = source[first:last].replace("pprice[c]", "price").replace("close_threshold", "ct").replace("close_retracement", "cr")
+    branch = source.index("} else if (close_retracement > 0.0f)", source.index("float close_target ="))
+    first = source.index("close_target =", branch)
+    last = source.index(";", first) + 1
+    expression = source[first:last].replace("pprice[c]", "price").replace("close_threshold", "ct").replace("close_retracement", "cr")
     probe = """#include <metal_stdlib>
 using namespace metal;
 kernel void retracement_close_probe(constant float* values, device float* output,
@@ -462,15 +465,18 @@ kernel void retracement_close_probe(constant float* values, device float* output
 def _decimal_boundary_inputs(side, coin_count, *, price, balance, initial_pct, qty_step,
                              factor, threshold, low, high):
     config, candles, markets, _, timestamps = _fixture(side, coin_count, "initial")
-    config["backtest"].update(starting_balance=balance, maker_fee_override=0.0,
-                             taker_fee_override=0.0, market_order_slippage_pct=0.0)
+    config["backtest"].update(starting_balance=balance, maker_fee_override_fraction=0.0,
+                             taker_fee_override_fraction=0.0, market_order_slippage_fraction=0.0)
     strategy = config["bot"][side]["strategy"]["trailing_martingale"]
-    strategy["entry"].update(initial_qty_pct=initial_pct, threshold_base_pct=threshold,
-        retracement_base_pct=0.0, double_down_factor=factor, threshold_we_weight=0.0,
-        threshold_volatility_1h_weight=0.0, threshold_volatility_1m_weight=0.0)
-    strategy["close"].update(threshold_base_pct=0.5, retracement_base_pct=0.0,
-        threshold_we_weight=0.0, threshold_volatility_1h_weight=0.0,
-        threshold_volatility_1m_weight=0.0)
+    strategy["entry"].update(initial_qty_fraction=initial_pct, threshold_base=threshold,
+        retracement_base=0.0, retracement_exposure_ratio_slope=0.0,
+        retracement_log_range_1m_slope=0.0, reentry_qty_multiplier=factor,
+        threshold_exposure_ratio_slope=0.0,
+        threshold_log_range_1h_slope=0.0, threshold_log_range_1m_slope=0.0)
+    strategy["close"].update(threshold_base=0.5, retracement_base=0.0,
+        retracement_log_range_1m_slope=0.0,
+        threshold_exposure_ratio_slope=0.0, threshold_log_range_1h_slope=0.0,
+        threshold_log_range_1m_slope=0.0)
     candles = np.tile(candles[:1], (12, 1, 1))
     candles[:, :, :3] = price
     short = side == "short"
@@ -488,19 +494,19 @@ def _compound_boundary_inputs(side, coin_count, kind, offset, coin_pin):
     inputs = _decimal_boundary_inputs(side, coin_count, price=43.2, balance=1000.0,
         initial_pct=.1, qty_step=.001, factor=1., threshold=.9, low=43.19, high=43.21)
     config, candles, markets, _, _ = inputs
-    values = dict(threshold_base_pct=.1 + offset, retracement_base_pct=.09375,
-        retracement_volatility_1h_weight=0., retracement_volatility_1m_weight=0.)
+    values = dict(threshold_base=.1 + offset, retracement_base=.09375,
+        retracement_log_range_1h_slope=0., retracement_log_range_1m_slope=0.)
     target = config["bot"][side]["strategy"]["trailing_martingale"][kind]
     target.update(values)
     if kind == "entry":
-        target["retracement_we_weight"] = 0.
+        target["retracement_exposure_ratio_slope"] = 0.
     else:
-        target["qty_pct"] = 1.
+        target["qty_fraction"] = 1.
     if coin_pin != "none":
-        fields = ("threshold_base_pct", "retracement_base_pct") if coin_pin == "both" else (coin_pin + "_base_pct",)
+        fields = ("threshold_base", "retracement_base") if coin_pin == "both" else (coin_pin + "_base",)
         patch = {key: values[key] for key in fields}
         for key in fields:
-            target[key] = .2 if key == "threshold_base_pct" else .01
+            target[key] = .2 if key == "threshold_base" else .01
         config["coin_overrides"] = {
             coin: {"bot": {side: {"strategy": {"trailing_martingale": {kind: patch.copy()}}}}}
             for coin in markets if coin != "__meta__"
@@ -543,10 +549,10 @@ def test_decimal_reentry_half_steps_match_rust_without_snapping(
         low=98.9, high=101.1)
     if coin_pin:
         config, _, markets, _, _ = inputs
-        config["bot"][side]["strategy"]["trailing_martingale"]["entry"]["double_down_factor"] = 0.25
+        config["bot"][side]["strategy"]["trailing_martingale"]["entry"]["reentry_qty_multiplier"] = 0.25
         config["coin_overrides"] = {
             coin: {"bot": {side: {"strategy": {"trailing_martingale": {
-                "entry": {"double_down_factor": factor}}}}}}
+                "entry": {"reentry_qty_multiplier": factor}}}}}}
             for coin in markets if coin != "__meta__"
         }
     out, fills = _evaluate(side, inputs)
@@ -566,18 +572,18 @@ def test_canonical_entry_ticks_keep_authored_off_grid_distances(side, coin_count
         low=2.385, high=2.615)
     if coin_pin:
         config, _, markets, _, _ = inputs
-        config["bot"][side]["strategy"]["trailing_martingale"]["entry"]["threshold_base_pct"] = 0.5
+        config["bot"][side]["strategy"]["trailing_martingale"]["entry"]["threshold_base"] = 0.5
         config["coin_overrides"] = {
             coin: {"bot": {side: {"strategy": {"trailing_martingale": {
-                "entry": {"threshold_base_pct": .044 + offset}}}}}}
+                "entry": {"threshold_base": .044 + offset}}}}}}
             for coin in markets if coin != "__meta__"
         }
         if coin_pin == "zeroed_modifiers":
             entry = config["bot"][side]["strategy"]["trailing_martingale"]["entry"]
-            entry.update(threshold_we_weight=0.25, threshold_volatility_1h_weight=1e-100)
+            entry.update(threshold_exposure_ratio_slope=0.25, threshold_log_range_1h_slope=1e-100)
             for override in config["coin_overrides"].values():
                 override["bot"][side]["strategy"]["trailing_martingale"]["entry"].update(
-                    threshold_we_weight=0.0, threshold_volatility_1h_weight=0.0)
+                    threshold_exposure_ratio_slope=0.0, threshold_log_range_1h_slope=0.0)
     out, fills = _evaluate(side, inputs)
     expected_count = (1 if offset > 0 else 2) * coin_count
     assert len(fills) == expected_count
@@ -596,10 +602,10 @@ def test_decimal_price_proof_declines_nonzero_sub_ulp_remainders(side, coin_coun
         threshold=threshold, low=6365.175, high=6700.005)
     if coin_pin:
         config, _, markets, _, _ = inputs
-        config["bot"][side]["strategy"]["trailing_martingale"]["entry"]["threshold_base_pct"] = .5
+        config["bot"][side]["strategy"]["trailing_martingale"]["entry"]["threshold_base"] = .5
         config["coin_overrides"] = {
             coin: {"bot": {side: {"strategy": {"trailing_martingale": {
-                "entry": {"threshold_base_pct": threshold}}}}}}
+                "entry": {"threshold_base": threshold}}}}}}
             for coin in markets if coin != "__meta__"
         }
     out, fills = _evaluate(side, inputs)
@@ -620,7 +626,7 @@ def test_decimal_metadata_device_proofs_preserve_large_and_near_half_products():
     from rust_utils import verify_loaded_runtime_extension
 
     verify_loaded_runtime_extension()
-    source = passivbot_rust.mps_trailing_martingale_source_py()
+    source = passivbot_rust.mps_trailing_martingale_multicoin_source_py()
     first = source.index("struct GpuDecimal {")
     last = source.index("// PASSIVBOT_DECIMAL_ROUNDING_END", first)
     probe = "#include <metal_stdlib>\nusing namespace metal;\n" + source[first:last] + """
@@ -646,20 +652,20 @@ kernel void decimal_proof_probe(constant float* cases, constant float* metadata,
 
 def test_tm_decimal_packing_declines_original_nonzero_modifiers():
     from optimization.gpu.mps_kernel import _pack_tm_parameter_matrix, _TM_DECIMAL_WORDS
-    from optimization.gpu.model import TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS as keys
-    from test_gpu_mps import _tm_single_row
+    from optimization.gpu.model import TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS as keys
+    from test_gpu_mps import _tm_parameter_row
 
-    params = np.asarray([_tm_single_row() * 2], dtype=np.float64)
+    params = np.asarray([_tm_parameter_row() * 2], dtype=np.float64)
     for side in range(2):
         for column, key in enumerate(keys):
             if key.endswith("_weight"):
                 params[:, side * len(keys) + column] = 0.0
     # Underflow in the public float32 column does not license a static proof.
-    params[0, keys.index("entry_threshold_we_weight")] = 1e-100
-    params[0, len(keys) + keys.index("close_retracement_volatility_1m_weight")] = 1e-100
+    params[0, keys.index("entry_threshold_exposure_ratio_slope")] = 1e-100
+    params[0, len(keys) + keys.index("close_retracement_log_range_1m_slope")] = 1e-100
     packed = _pack_tm_parameter_matrix(params, keys, sides=2)
     width = len(keys) + _TM_DECIMAL_WORDS
-    assert packed[0, keys.index("entry_threshold_we_weight")] == 0.0
+    assert packed[0, keys.index("entry_threshold_exposure_ratio_slope")] == 0.0
     assert packed[0, len(keys) + 20:len(keys) + 24].tolist() == [1, 0, 0, 0]
     assert packed[0, width + len(keys) + 20:width + len(keys) + 24].tolist() == [0, 0, 0, 2]
 
@@ -668,13 +674,13 @@ def test_decimal_device_masks_apply_zero_pins_before_static_price_proof():
     import passivbot_rust
     from optimization.gpu.runtime import compile_shader, gpu_device, synchronize
 
-    directional = passivbot_rust.mps_trailing_martingale_source_py()
+    directional = passivbot_rust.mps_trailing_martingale_multicoin_source_py()
     first = directional.index("struct GpuDecimal {")
     last = directional.index("// PASSIVBOT_DECIMAL_ROUNDING_END", first)
     multicoin = passivbot_rust.mps_trailing_martingale_multicoin_source_py()
     start = multicoin.index("inline bool tm_static_decimal_distance(")
     end = multicoin.index("inline GpuDecimal tm_decimal_override(", start)
-    probe = ("#include <metal_stdlib>\nusing namespace metal;\nconstant int OVERRIDE_COLS = 73;\n"
+    probe = ("#include <metal_stdlib>\nusing namespace metal;\nconstant int OVERRIDE_COLS = 75;\n"
              + directional[first:last] + multicoin[start:end] + """
 kernel void zero_pin_probe(constant float* overrides, constant float* metadata,
     device float* output, uint b [[thread_position_in_grid]]) {
@@ -684,8 +690,8 @@ kernel void zero_pin_probe(constant float* overrides, constant float* metadata,
 }
 """)
     device = gpu_device()
-    overrides = np.zeros((3, 73), dtype=np.float32)
-    overrides[:, 69] = [0, 3, 39]  # Inherited, pinned zero, pinned tiny nonzero.
+    overrides = np.zeros((3, 75), dtype=np.float32)
+    overrides[:, 71] = [0, 3, 39]  # Inherited, pinned zero, pinned tiny nonzero.
     packed = torch.tensor(overrides, device=device)
     metadata = torch.tensor(passivbot_rust.gpu_decimal_metadata_py([.044]),
                             dtype=torch.float32, device=device)
@@ -699,7 +705,7 @@ def test_compound_cancellation_declines_unproven_decimal_corrections():
     import passivbot_rust
     from optimization.gpu.runtime import compile_shader, gpu_device, synchronize
 
-    source = passivbot_rust.mps_trailing_martingale_source_py()
+    source = passivbot_rust.mps_trailing_martingale_multicoin_source_py()
     first = source.index("struct GpuDecimal {")
     last = source.index("// PASSIVBOT_DECIMAL_ROUNDING_END", first)
     probe = ("#include <metal_stdlib>\nusing namespace metal;\n" + source[first:last] + """
@@ -734,3 +740,22 @@ kernel void compound_fallback_probe(constant float* values, constant float* meta
     # Neither proves a correction; physical float32 fallback remains approximate
     # (4347/1113/4536 ticks), not the Rust f64 result 4348/1112/4537.
     assert output.cpu().tolist() == [-1, 4347, -1, 1113, -1, 4536]
+
+
+@pytest.mark.parametrize("high,expected_fills", [(97.595, 1), (97.61, 2)])
+def test_recursive_close_grid_keeps_proven_decimal_tick(high, expected_fills):
+    inputs = _decimal_boundary_inputs("long", 1, price=97.33, balance=1000.0,
+                                      initial_pct=.1, qty_step=.001, factor=1.,
+                                      threshold=.5, low=97.33, high=97.33)
+    config, candles, _, _, _ = inputs
+    config["bot"]["long"]["strategy"]["trailing_martingale"]["close"].update(
+        threshold_base=.002671348, retracement_base=0.)
+    candles[5, 0, 0] = high
+    # 97.59000230084 rounds up to 97.60 on the venue grid. The first
+    # high only crosses the adjacent f32 tick, the second crosses both.
+    out, fills = _evaluate("long", inputs)
+    assert len(fills) == expected_fills
+    assert out["fill_count"].item() == expected_fills
+    if expected_fills == 2:
+        assert fills[-1][10] == 97.60
+        assert out["balance"].item() == pytest.approx(fills[-1][5], abs=.0001, rel=0)

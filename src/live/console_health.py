@@ -4,6 +4,8 @@ import re
 
 
 _ORDINARY_STALL_MS = 300_000
+_ORDINARY_DEFER_NOTICE_MS = 30_000
+_ORDINARY_DEFER_REMINDER_MS = 300_000
 _ORDINARY_DEFER_PHASES = {
     "ordinary preparation": "preparation",
     "ordinary consumption": "consumption",
@@ -13,15 +15,19 @@ _ORDINARY_DEFER_PHASES = {
 }
 _ORDINARY_DEFER_REASONS = {
     "account_facts_changed",
-    "account_surface_expired",
-    "account_generation_changed",
-    "positions_changed",
-    "open_orders_changed",
+    "account_facts_changed_during_preparation",
     "account_refresh_in_progress",
     "captured_planning_snapshot_unavailable",
     "current_account_inputs_unavailable",
     "current_account_refresh_unavailable",
+    "current_inputs_changed",
+    "hsl_candle_receipt_replaced",
+    "hsl_fill_receipt_replaced",
     "market_inputs_unavailable",
+    "ordinary_plan_retired",
+    "ordinary_transport_unavailable",
+    "prepared_market_inputs_unavailable",
+    "prepared_strategy_inputs_expired",
     "raw_balance_changed",
     "required_fill_facts_changed",
     "shutdown",
@@ -30,11 +36,11 @@ _ORDINARY_DEFER_REASONS = {
 }
 
 
-def observe_ordinary_defer(bot, details):
+def observe_ordinary_defer(bot, details, now_ms):
     """Retain only code-owned classifications from an ordinary planner defer."""
     phase = _ORDINARY_DEFER_PHASES.get(details.get("context", "").partition(": ")[0])
     if phase is None:
-        return
+        return False
     reason = details.get("defer_reason")
     missing = details.get("missing") or ()
     bot._console_ordinary_last_defer = dict(
@@ -42,17 +48,40 @@ def observe_ordinary_defer(bot, details):
         reason=reason if reason in _ORDINARY_DEFER_REASONS else "unknown",
         missing_surfaces=[
             surface
-            for surface in (
-                "balance",
-                "positions",
-                "open_orders",
-                "fills",
-                "candles",
-                "market_snapshot",
-            )
+            for surface in ("balance", "positions", "open_orders", "fills", "candles", "market_snapshot")
             if surface in missing
         ],
     )
+
+    started, last_notice = getattr(bot, "_console_ordinary_defer_episode", None) or (now_ms, None)
+    if now_ms < started or (last_notice is not None and now_ms < last_notice):
+        started, last_notice = now_ms, None
+    elapsed = now_ms - started
+    if elapsed >= _ORDINARY_DEFER_NOTICE_MS and (
+        last_notice is None or now_ms - last_notice >= _ORDINARY_DEFER_REMINDER_MS
+    ):
+        defer = bot._console_ordinary_last_defer
+        descriptions = {
+            "account_facts_changed": "account state changed",
+            "account_facts_changed_during_preparation": "account state changed during preparation",
+            "account_refresh_in_progress": "account refresh in progress",
+            "current_account_inputs_unavailable": "account data not ready",
+            "prepared_market_inputs_unavailable": "quotes unavailable for calculation",
+            "prepared_strategy_inputs_expired": "prepared strategy inputs expired",
+        }
+        missing = defer["missing_surfaces"]
+        cause = (
+            "waiting for " + ", ".join(
+                {"fills": "fill data", "market_snapshot": "quotes", "open_orders": "open orders"}.get(name, name)
+                for name in missing
+            )
+            if missing
+            else descriptions.get(defer["reason"], defer["reason"].replace("_", " "))
+        )
+        logging.info("[state] ordinary planning delayed | %s | wait=%.1fs", cause, elapsed / 1000.0)
+        last_notice = now_ms
+    bot._console_ordinary_defer_episode = (started, last_notice)
+    return True
 
 
 def _ordinary_pending_age_ms(bot, now_ms):
@@ -66,15 +95,24 @@ def _ordinary_pending_age_ms(bot, now_ms):
 
 def observe_ordinary_acceptance(bot, now_ms):
     """An accepted ordinary plan returned from reconciliation, possibly as a no-op."""
-    bot._console_ordinary_slow_reported = False
+    first_plan = getattr(bot, "_console_ordinary_accepted_ms", None) is None
     bot._console_ordinary_accepted_ms = now_ms
     bot._console_ordinary_wait_started_ms = None
     bot._console_ordinary_last_defer = None
+    bot._console_ordinary_slow_reported = False
+    episode = getattr(bot, "_console_ordinary_defer_episode", None)
+    bot._console_ordinary_defer_episode = None
     if getattr(bot, "_console_ordinary_stalled", False):
         bot._console_ordinary_stalled = False
+        logging.info("[health] ordinary planning recovered | accepted_plan_returned=yes")
+    elif episode is not None and episode[1] is not None:
         logging.info(
-            "[health] ordinary planning recovered | accepted_plan_returned=yes"
+            "[state] ordinary plan accepted after %.1fs",
+            max(0, now_ms - episode[0]) / 1000.0,
         )
+
+    if first_plan and getattr(bot, "_bot_ready", False):
+        logging.info("[boot] first ordinary plan accepted")
 
 
 def observe_ordinary_outer_cycle(bot, now_ms, *, accepted):
@@ -84,11 +122,7 @@ def observe_ordinary_outer_cycle(bot, now_ms, *, accepted):
     if accepted or getattr(bot, "_console_ordinary_stalled", False):
         return
     started = getattr(bot, "_console_ordinary_wait_started_ms", None)
-    if (
-        started is None
-        or previous is None
-        or not 0 <= now_ms - previous < _ORDINARY_STALL_MS
-    ):
+    if started is None or previous is None or not 0 <= now_ms - previous < _ORDINARY_STALL_MS:
         bot._console_ordinary_wait_started_ms = now_ms
         return
     if now_ms - started < _ORDINARY_STALL_MS:
@@ -123,14 +157,10 @@ def ordinary_progress_payload(bot, now_ms):
     return {
         "ordinary_progress": dict(
             last_accepted_age_ms=(
-                now_ms - accepted
-                if accepted is not None and accepted <= now_ms
-                else None
+                now_ms - accepted if accepted is not None and accepted <= now_ms else None
             ),
             last_outer_cycle_age_ms=(
-                now_ms - completed
-                if completed is not None and completed <= now_ms
-                else None
+                now_ms - completed if completed is not None and completed <= now_ms else None
             ),
             without_acceptance_ms=(
                 max(0, completed - started)
@@ -195,17 +225,31 @@ def readiness_payload(bot, now_ms):
     latest_write = getattr(bot, '_console_last_write_ms', None)
     if not isinstance(latest_write, (int, float)) or not 0 < latest_write <= now_ms:
         latest_write = None
+    last_ack = getattr(bot, "_console_last_order_ack_ms", None)
     completed = getattr(bot, '_console_last_cycle_completed_ms', None)
+    from live.ordinary_diagnostics import snapshot
+    ordinary_observation = snapshot(bot, now_ms=now_ms)
+    restricted = [row for row in ordinary_observation.get('scopes', [])
+                  if row['held'] and row['effective_mode'] != 'normal']
     return dict(trailing_wait_count=len({symbol for symbol, _ in active} | {symbol for symbol, _ in blocked}),
                 trailing_wait_overflow_count=len({symbol for symbol, _ in blocked} - set(waits)),
                 trailing_wait_samples=details,
                 trailing_wait_max_ms=max((row['age_ms'] for row in details), default=None),
                 ordinary_pending_age_ms=_ordinary_pending_age_ms(bot, now_ms),
+                ordinary_plan_status=ordinary_observation['observation_status'],
+                ordinary_plan_age_ms=ordinary_observation.get('age_ms'),
+                ordinary_restricted_held_count=ordinary_observation.get('restricted_held_count'),
+                ordinary_restricted_sample=[dict(symbol=token(row['symbol'], 32), pside=row['pside'],
+                    effective_mode=row['effective_mode'], hsl_unavailable_reason=row['hsl_unavailable_reason'])
+                    for row in restricted[:1]],
                 account_surface_ages_ms=surface_ages,
                 fills_pending=bool(pending.get('fills', 0) > getattr(ledger.get('fills'), 'epoch', 0)),
                 last_cycle_completed_age_ms=(now_ms - completed if completed is not None
                                               and 0 < completed <= now_ms else None),
                 last_write_age_ms=(now_ms - latest_write if latest_write is not None else None),
+                last_order_ack_age_ms=(
+                    now_ms - last_ack if type(last_ack) is int and 0 < last_ack <= now_ms else None
+                ),
                 bot_label=token(getattr(bot, 'user', None)), open_order_count=len(orders),
                 close_coverage=counts, account_pending=missing,
                 account_age_ms=max(ages) if len(ages) == 3 else None)
@@ -290,7 +334,13 @@ def ws_presentation_self_echo(bot, orders):
             if remaining is not None and (amount is None or float(remaining) < abs(float(amount))):
                 return False
             status = str(order.get('status', '')).lower()
+            if getattr(bot, 'exchange', None) == 'weex':
+                status = {'pending': 'open', 'canceling': 'canceled'}.get(status, status)
             if status == 'open':
+                from live import reconciler
+                # The create reply carrying the venue ID may still be in flight.
+                if reconciler.order_matches_inflight_create(bot, order, prune=False):
+                    continue
                 recent = getattr(bot, 'recent_order_executions', ())
             elif status in ('canceled', 'cancelled'):
                 recent = getattr(bot, 'recent_order_cancellations', ())

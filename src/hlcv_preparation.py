@@ -1,9 +1,14 @@
-from simulation_data import OfflineDataError, is_offline, require_online, simulation_data_scope, record_range, snapshot_file
+from simulation_data import (
+    OfflineDataError, acquisition_mode, is_offline, record_range, require_online,
+    simulation_data_scope, snapshot_file,
+)
 import asyncio
+import hashlib
 from types import SimpleNamespace
 import json
 import logging
 import os
+import inspect
 import sys
 import time
 import traceback
@@ -11,7 +16,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 from uuid import uuid4
 
 import numpy as np
@@ -31,13 +36,16 @@ from binance_ohlcv_archive import (
 )
 from backtest_dataset_materializer import BacktestDatasetMaterializer, materialize_frames
 from ohlcv_catalog import KNOWN_GAP_RETRY_MS, OhlcvCatalog
-from ohlcv_legacy_import import import_legacy_range_into_store
 from ohlcv_planner import plan_local_symbol_range
 from ohlcv_store import OhlcvStore, timeframe_to_interval_ms
 
 
 class HlcvsDataIntegrityError(ValueError):
     pass
+
+
+class SourceHistoryUnavailable(ValueError):
+    """A source's required candle coverage remains unverified after repair."""
 
 
 def _pct_log(level: str, pct: int, msg: str, *args, **kwargs) -> None:
@@ -89,6 +97,7 @@ class ProgressTracker:
 
 from config.access import require_config_value, require_live_value
 from ohlcv_utils import get_days_in_between, load_ohlcv_data
+from external_ohlcv_source import source_directory_candidates
 from procedures import get_first_timestamps_unified
 from utils import (
     MarketIdentifierExchangeMismatch,
@@ -114,7 +123,7 @@ from warmup_utils import compute_backtest_warmup_minutes, compute_per_coin_warmu
 from backtest_universe import effective_backtest_data_coins
 
 
-HLCV_PREPARATION_ALGORITHM_VERSION = 8
+HLCV_PREPARATION_ALGORITHM_VERSION = 14
 VOLUME_NORMALIZATION_LOOKBACK_DAYS = 60
 VOLUME_NORMALIZATION_MIN_COMMON_FRACTION = 0.95
 VOLUME_NORMALIZATION_MIN_ELIGIBLE_DAYS_FRACTION = 0.80
@@ -375,6 +384,7 @@ class CombinedExchangeCandidate:
     total_volume: float
     full_range: bool = True
     summary: Optional[CombinedCandidateSummary] = None
+    trailing_gap_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -423,6 +433,7 @@ class HLCVManager:
         ohlcv_source_dir: Optional[str] = None,
     ):
         self.exchange = to_ccxt_exchange_id(exchange)
+        self.acquisition_mode = acquisition_mode()
         self.quote = get_quote(self.exchange)
         self.start_date = "2020-01-01" if start_date is None else format_end_date(start_date)
         self.end_date = format_end_date("now" if end_date is None else end_date)
@@ -493,6 +504,7 @@ class HLCVManager:
                 # Backtest HLCV preparation may share the same cache directory as live trading.
                 # Force-disable disk retention here to avoid deleting shards created/needed by other processes.
                 max_disk_candles_per_symbol_per_tf=0,
+                archive_enabled=self.acquisition_mode == "auto",
             )
 
     async def aclose(self) -> None:
@@ -512,9 +524,25 @@ class HLCVManager:
 
     def get_binance_archive_client(self) -> BinanceOhlcvArchiveClient:
         require_online("Binance archive download")
+        if self.acquisition_mode != "auto" or acquisition_mode() != "auto":
+            raise ValueError("Binance archives are disabled by backtest.acquisition_mode='rest'")
         if self.binance_archive_client is None:
             self.binance_archive_client = BinanceOhlcvArchiveClient()
         return self.binance_archive_client
+
+    async def fetch_leading_history_page(self, symbol, query):
+        """Fetch one explicit public source-history interval without pagination guesses."""
+        require_online(f"bounded leading candle history {self.exchange}/{symbol}")
+        self.load_cc()
+        assert self.cm is not None
+        venue = to_standard_exchange_name(self.exchange)
+        expected = {"binance": "fapiPublicGetKlines", "bybit": "publicGetV5MarketKline"}.get(venue)
+        if expected is None or query.get("method") != expected or self.get_symbol(symbol.split("/", 1)[0]) != symbol:
+            raise ValueError("Leading history probe source does not match the market owner")
+        async with self.cm._acquire_fetch_lock(symbol, "1m"):
+            await self.cm._apply_rate_limit_backoff()
+            await self.cm._apply_remote_fetch_spacing(symbol=symbol, tf="1m")
+            return await getattr(self.cc, expected)(query["params"])
 
     def close(self) -> None:
         """Best-effort sync close for CandlestickManager resources."""
@@ -833,28 +861,10 @@ class HLCVManager:
         days = get_days_in_between(start_day, end_day)
 
         frames = []
-        candidates: list[str] = []
-
-        # Mirror CandlestickManager's symbol sanitization for Windows compatibility
-        windows_compat = os.name == "nt" or os.getenv("WINDOWS_COMPATIBILITY") == "1"
-
-        for name in (coin, symbol):
-            if not name:
-                continue
-            # Original name
-            candidates.append(name)
-            # Variant with "/" replaced by "_"
-            if "/" in name:
-                candidates.append(name.replace("/", "_"))
-            # In Windows compatibility mode, also mirror CandlestickManager's ":" -> "_"
-            if windows_compat and ("/" in name or ":" in name):
-                candidates.append(name.replace("/", "_").replace(":", "_"))
-
-        # De-duplicate while preserving order
-        seen = set()
-        candidates = [c for c in candidates if not (c in seen or seen.add(c))]
+        candidates = source_directory_candidates(coin, symbol)
         for day in days:
             loaded = False
+            present = False
             for name in candidates:
                 base_dir = exchange_root / name
                 if not base_dir.exists():
@@ -863,8 +873,9 @@ class HLCVManager:
                     filepath = base_dir / f"{day}{ext}"
                     if not filepath.exists():
                         continue
+                    present = True
                     try:
-                        df = load_ohlcv_data(str(filepath))
+                        df = load_ohlcv_data(str(filepath), repair_duplicates_on_disk=False)
                     except Exception as exc:
                         logging.warning(
                             "[%s] source dir load failed for %s %s: %s",
@@ -880,6 +891,11 @@ class HLCVManager:
                         break
                 if loaded:
                     break
+            if present and not loaded:
+                raise HlcvsDataIntegrityError(
+                    f"Invalid external OHLCV day: {self.exchange}/{coin} {day}; "
+                    "no readable, nonempty candle file"
+                )
 
         if not frames:
             return None
@@ -940,22 +956,24 @@ class HLCVManager:
             df = self._try_load_ohlcvs_from_source_dir(coin, symbol, start_ts, end_ts)
             if df is not None and not df.empty:
                 requested_start_ts = start_ts
+                first_row_ts = int(df.timestamp.iloc[0])
+                if first_row_ts > start_ts:
+                    # An explicitly selected directory defines the caller's data
+                    # window. Its first row is not evidence of market inception.
+                    # Keep the original request in offline snapshots and do not invent
+                    # prices before the first real candle for this coin/source.
+                    logging.warning(
+                        "[%s] %s external OHLCV starts at %s after requested %s; "
+                        "missing leading candles are excluded",
+                        self.exchange, coin, ts_to_date(first_row_ts), ts_to_date(start_ts),
+                    )
+                    start_ts = first_row_ts
+                last_row_ts = int(df.timestamp.iloc[-1])
                 if is_offline():
-                    first_row_ts = int(df.timestamp.iloc[0])
-                    if first_row_ts > start_ts:
-                        inception = await get_first_timestamps_unified([coin], exchange=self.exchange)
-                        first_listing_ts = int(inception[coin])
-                        if abs(first_row_ts - first_listing_ts) > 60_000:
-                            raise OfflineDataError(
-                                f"Unverified source directory prefix: {self.exchange}/{coin} "
-                                f"{start_ts}..{first_row_ts}; {self.ohlcv_source_dir}"
-                            )
-                        # Start at the confirmed listing; do not synthesize pre-listing prices.
-                        start_ts = first_row_ts
-                    if int(df.timestamp.iloc[-1]) < end_ts:
+                    if last_row_ts < end_ts:
                         raise OfflineDataError(
                             f"Incomplete source directory candles: {self.exchange}/{coin} "
-                            f"{start_ts}..{end_ts}; {self.ohlcv_source_dir}"
+                            f"{requested_start_ts}..{end_ts}; {self.ohlcv_source_dir}"
                         )
                 self.load_cc()
                 assert self.cm is not None
@@ -997,6 +1015,12 @@ class HLCVManager:
                         "valid": np.isin(filled_ts, real_ts),
                     }
                 )
+                df.attrs["external_source_window"] = {
+                    "requested_start_ms": requested_start_ts,
+                    "requested_end_ms": end_ts,
+                    "actual_start_ms": first_row_ts,
+                    "actual_end_ms": last_row_ts,
+                }
                 logging.info(
                     "[%s] get_ohlcvs: using source dir for %s",
                     self.exchange,
@@ -1047,6 +1071,15 @@ class HLCVManager:
             return empty_df
 
         ts = real["ts"].astype(np.int64, copy=False)
+        if int(ts[0]) > start_ts:
+            listing = await _corroborated_source_listing_boundary(self, self.exchange, coin, symbol)
+            if listing is None or int(ts[0]) != listing // 60_000 * 60_000:
+                logging.warning(
+                    "[%s] unverified leading source history for %s (%s -> %s); unavailable",
+                    self.exchange, symbol, ts_to_date(start_ts), ts_to_date(int(ts[0])),
+                )
+                return empty_df
+            start_ts = int(ts[0])
         if ts.size > 1:
             is_tradfi_stock_perp = coin.startswith("xyz:") and self.tradfi_for_stock_perps
             gap_tolerance_ms = int(self.gap_tolerance_ohlcvs_minutes * 60_000)
@@ -1212,12 +1245,53 @@ class HLCVManager:
         ).reset_index(drop=True)
 
 
-async def _try_direct_btc_candidate(om):
+def _btc_candidate_covers_range(frame, exchange, start_ts, end_ts):
+    if frame.empty:
+        return False
+    timestamps = frame["timestamp"].to_numpy(copy=False)
+    if "valid" in frame:
+        observed = frame["valid"].eq(True).to_numpy(dtype=bool, copy=False)
+        if observed.any():
+            first_ts = timestamps[int(observed.argmax())]
+            last_ts = timestamps[-1 - int(observed[::-1].argmax())]
+        else:
+            first_ts, last_ts = None, None
+    else:
+        first_ts, last_ts = timestamps[0], timestamps[-1]
+    if first_ts is not None and first_ts <= start_ts and last_ts >= end_ts:
+        return True
+    logging.warning(
+        "BTC/USD candidate %s does not cover requested range %s to %s; trying next source",
+        exchange, ts_to_date(start_ts), ts_to_date(end_ts),
+    )
+    return False
+
+
+def _external_stock_perp_gap_coins(config: dict, exchange: str, coins: Iterable[str]) -> set[str]:
+    if exchange == "hyperliquid" and config.get("backtest", {}).get("ohlcv_source_dir"):
+        return {coin for coin in coins if coin.startswith("xyz:")}
+    return set()
+
+
+async def _try_direct_btc_candidate(om, start_ts, end_ts):
+    om.update_timestamp_range(start_ts, end_ts)
     try:
-        return await om.get_ohlcvs("BTC")
+        frame = await om.get_ohlcvs("BTC")
     except OfflineDataError as exc:
         logging.info("[offline] BTC candidate unavailable on %s: %s", om.exchange, exc)
         return pd.DataFrame()
+    return frame if _btc_candidate_covers_range(frame, om.exchange, start_ts, end_ts) else pd.DataFrame()
+
+
+def _align_btc_prices(frame, timestamps):
+    prices = (
+        frame.set_index("timestamp")["close"]
+        .reindex(timestamps, method="ffill")
+        .to_numpy(dtype=np.float64)
+    )
+    if not np.isfinite(prices).all() or np.any(prices <= 0.0):
+        raise HlcvsDataIntegrityError("Invalid BTC/USD prices within the prepared range")
+    return prices
 
 
 @simulation_data_scope
@@ -1288,13 +1362,13 @@ async def prepare_hlcvs(
             om,
         )
 
-        om.update_date_range(int(timestamps[0]), int(timestamps[-1]))
-        btc_df = await _try_direct_btc_candidate(om)
+        btc_start_ts, btc_end_ts = int(timestamps[0]), int(timestamps[-1])
+        btc_df = await _try_direct_btc_candidate(om, btc_start_ts, btc_end_ts)
         btc_source_exchange = exchange
 
         if btc_df.empty and exchange != "binanceusdm":
             logging.warning(
-                "BTC/USD fetch returned empty on %s, retrying with binanceusdm",
+                "BTC/USD coverage unavailable on %s, retrying with binanceusdm",
                 exchange,
             )
             btc_fallback_om = HLCVManager(
@@ -1308,8 +1382,7 @@ async def prepare_hlcvs(
             if is_offline():
                 btc_fallback_om.ohlcv_source_dir = config.get("backtest", {}).get("ohlcv_source_dir")
             try:
-                btc_fallback_om.update_date_range(int(timestamps[0]), int(timestamps[-1]))
-                btc_df = await _try_direct_btc_candidate(btc_fallback_om)
+                btc_df = await _try_direct_btc_candidate(btc_fallback_om, btc_start_ts, btc_end_ts)
                 if not btc_df.empty:
                     btc_source_exchange = "binanceusdm"
             finally:
@@ -1328,14 +1401,7 @@ async def prepare_hlcvs(
 
         logging.info("using BTC/USD benchmark source: %s", btc_source_exchange)
 
-        btc_df = (
-            btc_df.set_index("timestamp")
-            .reindex(timestamps, method="ffill")
-            .ffill()
-            .bfill()
-            .reset_index()
-        )
-        btc_usd_prices = btc_df["close"].values
+        btc_usd_prices = _align_btc_prices(btc_df, timestamps)
 
         warmup_provided = max(0, int(max(0, requested_start_ts - int(timestamps[0])) // minute_ms))
         candidate_report = mss.pop("__candidate_report__", [])
@@ -1352,10 +1418,8 @@ async def prepare_hlcvs(
 
         if isinstance(prepared_hlcvs, dict):
             coins_sorted = sorted([coin for coin in mss.keys() if not coin.startswith("__")])
-            synthetic_gaps_tradable = (
-                bool(config.get("backtest", {}).get("ohlcv_source_dir"))
-                and to_standard_exchange_name(exchange) == "hyperliquid"
-                and any(coin.startswith("xyz:") for coin in coins_sorted)
+            synthetic_gap_tradable_coins = _external_stock_perp_gap_coins(
+                config, to_standard_exchange_name(exchange), coins_sorted
             )
             handle = materialize_frames(
                 output_root=Path("caches") / "ohlcvs" / "materialized",
@@ -1366,7 +1430,7 @@ async def prepare_hlcvs(
                 btc_usd_prices=btc_usd_prices,
                 mss={coin: mss[coin] for coin in coins_sorted},
                 run_id=f"{to_standard_exchange_name(exchange)}_{uuid4().hex[:12]}",
-                synthetic_gaps_tradable=synthetic_gaps_tradable,
+                synthetic_gap_tradable_coins=synthetic_gap_tradable_coins,
             )
             enriched_mss = handle.mss
             enriched_mss["__meta__"] = mss["__meta__"]
@@ -1391,10 +1455,6 @@ async def try_prepare_hlcvs_v2_local(
     if exchange == "combined":
         return None
 
-    legacy_root_cfg = Path(
-        config.get("backtest", {}).get("ohlcv_source_dir") or Path("caches") / "ohlcv"
-    )
-    legacy_root = legacy_root_cfg if legacy_root_cfg.exists() else None
 
     coins = effective_backtest_data_coins(config)
     if any(coin.startswith("xyz:") for coin in coins):
@@ -1412,8 +1472,6 @@ async def try_prepare_hlcvs_v2_local(
     effective_start_ts = max(0, requested_start_ts - warmup_ms)
     effective_start_ts = (effective_start_ts // minute_ms) * minute_ms
     effective_start_date = ts_to_date(effective_start_ts)
-    minimum_coin_age_days = float(require_live_value(config, "minimum_coin_age_days"))
-    min_coin_age_ms = 1000 * 60 * 60 * 24 * minimum_coin_age_days
     logging.info(
         "[%s] starting local v2 HLCV preparation for %d candidate coins (%s -> %s)",
         exchange,
@@ -1439,9 +1497,6 @@ async def try_prepare_hlcvs_v2_local(
 
     try:
         await om.load_markets()
-        first_timestamps_unified = await get_first_timestamps_unified(
-            coins, exchange=exchange
-        )
         catalog = OhlcvCatalog(Path("caches") / "ohlcvs" / "catalog.sqlite")
         store = OhlcvStore(Path("caches") / "ohlcvs", catalog)
         mss = {}
@@ -1453,35 +1508,15 @@ async def try_prepare_hlcvs_v2_local(
             if not om.has_coin(coin):
                 logging.info("[%s] v2 local skip missing coin %s", exchange, coin)
                 continue
-            if coin not in first_timestamps_unified:
-                logging.info("[%s] v2 local skip missing unified inception %s", exchange, coin)
-                continue
-            if minimum_coin_age_days > 0.0 and not _coerce_positive_ts(
-                first_timestamps_unified.get(coin)
-            ):
-                logging.info("[%s] v2 local skip unknown inception %s", exchange, coin)
-                continue
-
-            first_ts_guess = om.load_first_timestamp(coin)
-            if not first_ts_guess:
-                first_ts_guess = float(first_timestamps_unified[coin])
-            if first_ts_guess > end_ts:
-                continue
-
-            adjusted_start_ts = max(
-                int(effective_start_ts),
-                int(first_timestamps_unified[coin] + min_coin_age_ms),
-                int(first_ts_guess),
-            )
-            if adjusted_start_ts > end_ts:
-                continue
+            # Cached first observations may reflect retention, not inception.
+            # Preserve the authored request until source-bound range validation.
+            adjusted_start_ts = int(effective_start_ts)
 
             symbol = om.get_symbol(coin)
             rng = await _resolve_v2_store_range(
                 om=om,
                 catalog=catalog,
                 store=store,
-                legacy_root=legacy_root,
                 exchange=store_exchange,
                 coin=coin,
                 symbol=symbol,
@@ -1530,7 +1565,6 @@ async def try_prepare_hlcvs_v2_local(
                     om=btc_om,
                     catalog=catalog,
                     store=store,
-                    legacy_root=legacy_root,
                     exchange=btc_exchange,
                     coin="BTC",
                     symbol=btc_symbol,
@@ -1562,10 +1596,8 @@ async def try_prepare_hlcvs_v2_local(
             return None
 
         run_id = f"{store_exchange}_{uuid4().hex[:12]}"
-        synthetic_gaps_tradable = (
-            bool(config.get("backtest", {}).get("ohlcv_source_dir"))
-            and store_exchange == "hyperliquid"
-            and any(coin.startswith("xyz:") for coin in coin_symbols)
+        synthetic_gap_tradable_coins = _external_stock_perp_gap_coins(
+            config, store_exchange, coin_symbols
         )
         handle = BacktestDatasetMaterializer(
             store, Path("caches") / "ohlcvs" / "materialized"
@@ -1582,7 +1614,7 @@ async def try_prepare_hlcvs_v2_local(
             mss={coin: mss[coin] for coin in sorted(coin_symbols)},
             run_id=run_id,
             fill_edge_gaps=True,
-            synthetic_gaps_tradable=synthetic_gaps_tradable,
+            synthetic_gap_tradable_coins=synthetic_gap_tradable_coins,
         )
         enriched_mss = handle.mss
         warmup_provided = max(0, int(max(0, requested_start_ts - int(global_start_ts)) // minute_ms))
@@ -1614,10 +1646,55 @@ async def _resolve_v2_store_range(**kwargs):
         kwargs["allow_remote_fetch"] = False
         kwargs["allow_partial_window"] = False
     rng = await _resolve_v2_store_range_impl(**kwargs)
-    if not is_offline():
-        return rng
     exchange, symbol = kwargs["exchange"], kwargs["symbol"]
     start, end = kwargs["start_ts"], kwargs["end_ts"]
+    if not is_offline():
+        if rng is None or not rng.valid.any():
+            return None
+        first_valid = int(rng.timestamps[int(np.flatnonzero(rng.valid)[0])])
+        if first_valid > start:
+            # Validate the original source prefix, not a later window selected
+            # by the existing internal-gap coverage policy.
+            source_first = first_valid
+            source_control = rng.values[int(np.flatnonzero(rng.valid)[0])]
+            if int(rng.timestamps[0]) > start:
+                earlier = kwargs["store"].read_range(exchange, "1m", symbol, start, first_valid - 60_000)
+                earlier_valid = np.flatnonzero(earlier.valid)
+                if earlier_valid.size:
+                    source_first = int(earlier.timestamps[int(earlier_valid[0])])
+                    source_control = earlier.values[int(earlier_valid[0])]
+            if source_first == start:
+                return rng
+            proven_end = _confirmed_catalog_prefix_end(
+                kwargs["catalog"], exchange, symbol, start, source_first - 60_000,
+                om=kwargs["om"], coin=kwargs["coin"], control_values=source_control,
+                allow_remote_fetch=kwargs["allow_remote_fetch"],
+            )
+            if proven_end != source_first:
+                evidence = await _collect_first_timestamp_evidence(
+                    om=kwargs["om"], exchange=exchange, coin=kwargs["coin"], symbol=symbol,
+                )
+                listing = _source_history_boundary(evidence)
+                if listing is None or source_first != listing // 60_000 * 60_000:
+                    verified = kwargs["allow_remote_fetch"] and await _verify_source_leading_unavailable(
+                        om=kwargs["om"], catalog=kwargs["catalog"], store=kwargs["store"],
+                        exchange=exchange, coin=kwargs["coin"], symbol=symbol,
+                        start_ts=start, first_valid_ts=source_first,
+                        control_values=source_control,
+                    )
+                    if verified == "repaired":
+                        return await _resolve_v2_store_range(**kwargs)
+                    if verified == "verified":
+                        return rng
+                    logging.warning("[%s] unverified leading history for %s; unavailable",
+                                    exchange, symbol)
+                    return None
+                kwargs["catalog"].mark_gap(
+                    exchange=exchange, timeframe="1m", symbol=symbol, start_ts=start,
+                    end_ts=source_first - 60_000, reason="pre_inception", persistent=True,
+                    retry_count=0, note="verified_source_history_boundary_v2",
+                )
+        return rng
     if rng is None:
         raise OfflineDataError(
             f"Offline candles unavailable: {exchange}/{kwargs['coin']} ({symbol}) "
@@ -1633,12 +1710,19 @@ async def _resolve_v2_store_range(**kwargs):
     if last_valid < end:
         omitted_edges.append((last_valid + 60_000, end, "trailing_unavailable"))
     for left, right, reason in omitted_edges:
+        if reason == "pre_inception" and _confirmed_catalog_prefix_end(
+            kwargs["catalog"], exchange, symbol, left, right,
+            om=kwargs["om"], coin=kwargs["coin"], control_values=rng.values[int(valid_indices[0])],
+            allow_remote_fetch=False,
+        ) == right + 60_000:
+            continue
         cursor = left
         gaps = kwargs["catalog"].get_persistent_gaps(exchange, "1m", symbol, left, right)
         for gap in sorted(gaps, key=lambda g: g.start_ts):
-            if gap.reason == reason and int(gap.start_ts) <= cursor:
+            proven = reason != "pre_inception" or _pre_inception_gap_confirms_discovered_boundary(gap)
+            if gap.reason == reason and proven and int(gap.start_ts) <= cursor:
                 cursor = max(cursor, int(gap.end_ts) + 60_000)
-        if cursor <= right:
+        if cursor <= right or (reason == "pre_inception" and cursor != right + 60_000):
             raise OfflineDataError(
                 f"Unverified offline candle boundary: {exchange}/{kwargs['coin']} "
                 f"{ts_to_date(left)}..{ts_to_date(right)}; cache=caches/ohlcvs. "
@@ -1653,7 +1737,6 @@ async def _resolve_v2_store_range_impl(
     om: HLCVManager,
     catalog: OhlcvCatalog,
     store: OhlcvStore,
-    legacy_root: Path | None,
     exchange: str,
     coin: str,
     symbol: str,
@@ -1666,52 +1749,12 @@ async def _resolve_v2_store_range_impl(
 ):
     plan = plan_local_symbol_range(
         catalog=catalog,
-        legacy_root=legacy_root,
         exchange=exchange,
         timeframe="1m",
         symbol=symbol,
         start_ts=start_ts,
         end_ts=end_ts,
     )
-    if plan.should_try_legacy_import:
-        imported_rows = import_legacy_range_into_store(
-            store=store,
-            legacy_root=legacy_root,
-            exchange=exchange,
-            timeframe="1m",
-            symbol=symbol,
-            start_ts=start_ts,
-            end_ts=end_ts,
-        )
-        logging.info(
-            "[%s] imported %d legacy 1m rows into v2 store for %s (%s -> %s)",
-            exchange,
-            imported_rows,
-            coin,
-            ts_to_date(start_ts),
-            ts_to_date(end_ts),
-        )
-    elif plan.blocked_by_persistent_gap and plan.legacy_inspection is not None:
-        # Even when legacy data doesn't fully cover the persistent gap,
-        # import whatever is available so the valid window starts earlier.
-        imported_rows = import_legacy_range_into_store(
-            store=store,
-            legacy_root=legacy_root,
-            exchange=exchange,
-            timeframe="1m",
-            symbol=symbol,
-            start_ts=start_ts,
-            end_ts=end_ts,
-        )
-        if imported_rows > 0:
-            logging.info(
-                "[%s] imported %d partial-coverage legacy 1m rows into v2 store for %s (%s -> %s)",
-                exchange,
-                imported_rows,
-                coin,
-                ts_to_date(start_ts),
-                ts_to_date(end_ts),
-            )
     rng = await _read_v2_range_repairing_corrupt_chunk(
         om=om,
         catalog=catalog,
@@ -1725,42 +1768,6 @@ async def _resolve_v2_store_range_impl(
     )
     if rng is None:
         return None
-    if (
-        not rng.valid.all()
-        and rng.valid.any()
-        and legacy_root is not None
-    ):
-        imported_rows = _import_legacy_invalid_windows(
-            store=store,
-            legacy_root=legacy_root,
-            exchange=exchange,
-            timeframe="1m",
-            symbol=symbol,
-            timestamps=rng.timestamps,
-            valid=rng.valid,
-        )
-        if imported_rows > 0:
-            logging.info(
-                "[%s] imported %d legacy 1m rows for invalid v2 windows for %s (%s -> %s)",
-                exchange,
-                imported_rows,
-                coin,
-                ts_to_date(start_ts),
-                ts_to_date(end_ts),
-            )
-            rng = await _read_v2_range_repairing_corrupt_chunk(
-                om=om,
-                catalog=catalog,
-                store=store,
-                exchange=exchange,
-                coin=coin,
-                symbol=symbol,
-                start_ts=start_ts,
-                end_ts=end_ts,
-                allow_remote_fetch=allow_remote_fetch,
-            )
-            if rng is None:
-                return None
     if rng.valid.all():
         logging.info(
             "[%s] %s for %s (%s -> %s)",
@@ -1777,27 +1784,31 @@ async def _resolve_v2_store_range_impl(
         else [(int(start_ts), int(end_ts))]
     )
 
-    async def refresh_after_unconfirmed_tail_retry(current_rng, current_plan):
+    async def refresh_after_unconfirmed_tail_retry(
+        current_rng, current_plan, *, retry_results_out=None, raise_on_malformed: bool = True
+    ):
         current_invalid_windows = (
             _iter_invalid_windows(current_rng.timestamps, current_rng.valid)
             if current_rng.valid.any()
             else [(int(start_ts), int(end_ts))]
         )
-        return await _retry_unconfirmed_short_tail_range(
-            om=om,
-            catalog=catalog,
-            store=store,
-            legacy_root=legacy_root,
-            exchange=exchange,
-            coin=coin,
-            symbol=symbol,
-            start_ts=start_ts,
-            end_ts=end_ts,
-            allow_remote_fetch=allow_remote_fetch,
-            rng=current_rng,
-            plan=current_plan,
-            invalid_windows=current_invalid_windows,
+        local_results: list[V2FetchResult] = []
+        next_rng, next_plan, next_invalid_windows, blocked = (
+            await _retry_unconfirmed_short_tail_range(
+                om=om, catalog=catalog, store=store, exchange=exchange, coin=coin, symbol=symbol,
+                start_ts=start_ts, end_ts=end_ts, allow_remote_fetch=allow_remote_fetch,
+                rng=current_rng, plan=current_plan, invalid_windows=current_invalid_windows,
+                retry_results_out=local_results,
+            )
         )
+        if retry_results_out is not None:
+            retry_results_out.extend(local_results)
+        if raise_on_malformed and blocked:
+            _raise_if_malformed_v2_fetch_results(
+                local_results, exchange=exchange, coin=coin, symbol=symbol,
+                start_ts=start_ts, end_ts=end_ts, context="v2 trailing tail confirmation",
+            )
+        return next_rng, next_plan, next_invalid_windows, blocked
 
     rng, plan, invalid_windows, blocked_by_unconfirmed_tail = (
         await refresh_after_unconfirmed_tail_retry(rng, plan)
@@ -1806,12 +1817,29 @@ async def _resolve_v2_store_range_impl(
         return None
     if rng.valid.all():
         return rng
-    if _has_single_leading_invalid_prefix(rng):
+
+    async def resolve_single_leading_prefix(current_rng):
+        if not _has_single_leading_invalid_prefix(current_rng):
+            return False, None
+        first_valid_ts = int(current_rng.timestamps[int(np.flatnonzero(current_rng.valid)[0])])
+        proven_end = _confirmed_catalog_prefix_end(
+            catalog, exchange, symbol, int(start_ts), first_valid_ts - 60_000,
+            om=om, coin=coin, control_values=current_rng.values[int(np.flatnonzero(current_rng.valid)[0])],
+            allow_remote_fetch=allow_remote_fetch,
+        )
+        if proven_end == first_valid_ts:
+            # Current proof already binds this exact source/range. Reusing it
+            # does not require a new metadata request or a new birthdate guess.
+            return True, _extract_single_valid_window(current_rng)
+        if is_offline():
+            # Preserve legacy evidence bytes. Offline reuse consumes a prior
+            # versioned verification; it does not upgrade observation-only notes.
+            return True, None
         first_ts_evidence = await _collect_first_timestamp_evidence(
             om=om, exchange=exchange, coin=coin, symbol=symbol
         )
         authoritative_rng = _extract_authoritative_pre_inception_window(
-            rng, first_ts_evidence
+            current_rng, first_ts_evidence
         )
         if authoritative_rng is not None:
             prefix_end_ts = int(authoritative_rng.timestamps[0]) - 60_000
@@ -1833,7 +1861,7 @@ async def _resolve_v2_store_range_impl(
                     reason="pre_inception",
                     persistent=True,
                     retry_count=0,
-                    note="authoritative_first_candle_boundary",
+                    note="verified_source_history_boundary_v2",
                 )
             logging.info(
                 "[%s] using authoritative pre-inception boundary for %s (%s -> %s)",
@@ -1842,7 +1870,26 @@ async def _resolve_v2_store_range_impl(
                 ts_to_date(int(authoritative_rng.timestamps[0])),
                 ts_to_date(int(authoritative_rng.timestamps[-1])),
             )
-            return authoritative_rng
+            return True, authoritative_rng
+        leading_result = allow_remote_fetch and await _verify_source_leading_unavailable(
+            om=om, catalog=catalog, store=store, exchange=exchange, coin=coin, symbol=symbol,
+            start_ts=start_ts, first_valid_ts=first_valid_ts,
+            control_values=current_rng.values[int(np.flatnonzero(current_rng.valid)[0])],
+        )
+        if leading_result == "repaired":
+            return True, await _resolve_v2_store_range_impl(
+                om=om, catalog=catalog, store=store, exchange=exchange, coin=coin, symbol=symbol,
+                start_ts=start_ts, end_ts=end_ts, allow_remote_fetch=allow_remote_fetch,
+                allow_partial_window=allow_partial_window, local_hit_log_label=local_hit_log_label,
+                remote_fetch_log_label=remote_fetch_log_label,
+            )
+        if leading_result == "verified":
+            return True, _extract_single_valid_window(current_rng)
+        return False, None
+
+    handled_leading_prefix, leading_prefix_rng = await resolve_single_leading_prefix(rng)
+    if handled_leading_prefix:
+        return leading_prefix_rng
     if _range_has_tolerable_internal_sparse_gaps(
         rng, getattr(om, "gap_tolerance_ohlcvs_minutes", 120.0)
     ) and not _persistent_gaps_overlap_windows(plan.persistent_gaps, invalid_windows):
@@ -1858,21 +1905,123 @@ async def _resolve_v2_store_range_impl(
     overlapping_persistent_gaps = _persistent_gaps_overlapping_windows(
         plan.persistent_gaps, invalid_windows
     )
+    uncovered_windows = (
+        _uncovered_invalid_windows(overlapping_persistent_gaps, invalid_windows)
+        if overlapping_persistent_gaps
+        else invalid_windows
+    )
+    defer_to_pre_inception_branch = (
+        bool(overlapping_persistent_gaps)
+        and all(str(gap.reason) == "pre_inception" for gap in overlapping_persistent_gaps)
+        and not _pre_inception_gaps_confirm_discovered_boundary(overlapping_persistent_gaps)
+        and any(_gap_retry_due(gap, om) for gap in overlapping_persistent_gaps)
+        and (not rng.valid.any() or not uncovered_windows)
+    )
+    targeted_fetch_windows = (
+        _build_targeted_fetch_windows(overlapping_persistent_gaps, invalid_windows, om)
+        if overlapping_persistent_gaps and not defer_to_pre_inception_branch
+        else []
+    )
+    retried_persistent_gaps = False
+    if (
+        overlapping_persistent_gaps
+        and allow_remote_fetch
+        and targeted_fetch_windows
+        and not defer_to_pre_inception_branch
+    ):
+        attempted_windows = list(targeted_fetch_windows)
+        retried_persistent_gaps = any(
+            str(gap.reason) != "pre_inception" and _gap_retry_due(gap, om)
+            for gap in overlapping_persistent_gaps
+        )
+        logging.info(
+            "[%s] %s for %s: %d targeted invalid local window(s) within %s -> %s",
+            exchange, remote_fetch_log_label, coin, len(attempted_windows),
+            ts_to_date(start_ts), ts_to_date(end_ts),
+        )
+        pre_targeted_valid = np.asarray(rng.valid, dtype=np.bool_).copy()
+        targeted_window_results: list[tuple[tuple[int, int], V2FetchResult]] = []
+        targeted_results = await _fetch_invalid_windows_results_or_legacy(
+            om=om, catalog=catalog, store=store, exchange=exchange, coin=coin, symbol=symbol,
+            timestamps=rng.timestamps, valid=rng.valid,
+            target_windows=attempted_windows, window_results_out=targeted_window_results,
+        )
+        plan = plan_local_symbol_range(
+            catalog=catalog, exchange=exchange, timeframe="1m", symbol=symbol,
+            start_ts=start_ts, end_ts=end_ts,
+        )
+        rng = await _read_v2_range_repairing_corrupt_chunk(
+            om=om, catalog=catalog, store=store, exchange=exchange, coin=coin, symbol=symbol,
+            start_ts=start_ts, end_ts=end_ts, allow_remote_fetch=allow_remote_fetch,
+        )
+        if rng is None:
+            return None
+        if rng.valid.all():
+            logging.info(
+                "[%s] %s for %s after targeted fetch (%s -> %s)",
+                exchange, local_hit_log_label, coin, ts_to_date(start_ts), ts_to_date(end_ts),
+            )
+            return rng
+        tail_confirm_results: list[V2FetchResult] = []
+        rng, plan, invalid_windows, blocked_by_unconfirmed_tail = (
+            await refresh_after_unconfirmed_tail_retry(
+                rng, plan, retry_results_out=tail_confirm_results, raise_on_malformed=False
+            )
+        )
+        _raise_if_malformed_v2_fetch_results(
+            list(targeted_results) + list(tail_confirm_results),
+            exchange=exchange, coin=coin, symbol=symbol,
+            start_ts=start_ts, end_ts=end_ts, context="targeted v2 fetch",
+        )
+        if blocked_by_unconfirmed_tail:
+            return None
+        if rng.valid.all():
+            return rng
+        if not np.array_equal(rng.valid, pre_targeted_valid):
+            handled_leading_prefix, leading_prefix_rng = await resolve_single_leading_prefix(rng)
+            if handled_leading_prefix:
+                return leading_prefix_rng
+        if _range_has_tolerable_internal_sparse_gaps(
+            rng, getattr(om, "gap_tolerance_ohlcvs_minutes", 120.0)
+        ) and not _persistent_gaps_overlap_windows(plan.persistent_gaps, invalid_windows):
+            logging.info(
+                "[%s] %s sparse-valid for %s after targeted fetch (%s -> %s)",
+                exchange, local_hit_log_label, coin, ts_to_date(start_ts), ts_to_date(end_ts),
+            )
+            return rng
+        overlapping_persistent_gaps = _persistent_gaps_overlapping_windows(
+            plan.persistent_gaps, invalid_windows
+        )
+        if _persist_confirmed_short_gaps(
+            catalog=catalog, exchange=exchange, symbol=symbol, om=om,
+            start_ts=start_ts, end_ts=end_ts, rng=rng, invalid_windows=invalid_windows,
+            overlapping_persistent_gaps=overlapping_persistent_gaps,
+            attempted_windows=attempted_windows, targeted_results=targeted_results,
+            targeted_window_results=targeted_window_results,
+        ):
+            plan = plan_local_symbol_range(
+                catalog=catalog, exchange=exchange, timeframe="1m", symbol=symbol,
+                start_ts=start_ts, end_ts=end_ts,
+            )
+            overlapping_persistent_gaps = _persistent_gaps_overlapping_windows(
+                plan.persistent_gaps, invalid_windows
+            )
+        uncovered_windows = (
+            _uncovered_invalid_windows(overlapping_persistent_gaps, invalid_windows)
+            if overlapping_persistent_gaps
+            else invalid_windows
+        )
     if overlapping_persistent_gaps:
         if all(str(gap.reason) == "pre_inception" for gap in overlapping_persistent_gaps):
-            partial_rng = _extract_single_valid_window(rng) if allow_partial_window else None
-            if partial_rng is not None:
-                logging.info(
-                    "[%s] using partial v2 local window for %s after pre-inception gap (%s -> %s)",
-                    exchange,
-                    coin,
-                    ts_to_date(int(partial_rng.timestamps[0])),
-                    ts_to_date(int(partial_rng.timestamps[-1])),
-                )
-                return partial_rng
             partial_rng = (
                 _extract_single_valid_window(rng)
-                if _pre_inception_gaps_confirm_discovered_boundary(overlapping_persistent_gaps)
+                if not uncovered_windows
+                and _has_single_leading_invalid_prefix(rng)
+                and _pre_inception_gaps_confirm_discovered_boundary(overlapping_persistent_gaps)
+                and _confirmed_catalog_prefix_end(
+                    catalog, exchange, symbol, int(start_ts), int(end_ts), om=om, coin=coin,
+                    allow_remote_fetch=allow_remote_fetch,
+                ) == int(rng.timestamps[int(np.flatnonzero(rng.valid)[0])])
                 else None
             )
             if partial_rng is not None:
@@ -1887,30 +2036,15 @@ async def _resolve_v2_store_range_impl(
             first_ts_evidence = await _collect_first_timestamp_evidence(
                 om=om, exchange=exchange, coin=coin, symbol=symbol
             )
-            partial_rng = (
-                _extract_single_valid_window(rng)
-                if _pre_inception_gaps_confirm_legacy_mirrored_boundary(
-                    rng, overlapping_persistent_gaps
-                )
-                else None
-            )
-            if partial_rng is not None:
-                logging.info(
-                    "[%s] using legacy mirrored v2 pre-inception boundary for %s (%s -> %s); keeping gap(s) eligible for scheduled retry",
-                    exchange,
-                    coin,
-                    ts_to_date(int(partial_rng.timestamps[0])),
-                    ts_to_date(int(partial_rng.timestamps[-1])),
-                )
-                return partial_rng
             retryable_pre_inception_gaps = [
                 gap for gap in overlapping_persistent_gaps if _gap_retry_due(gap, om)
             ]
             if (
                 allow_remote_fetch
                 and retryable_pre_inception_gaps
-                and _pre_inception_gaps_are_stale(
-                    overlapping_persistent_gaps, first_ts_evidence
+                and (
+                    _pre_inception_gaps_are_stale(overlapping_persistent_gaps, first_ts_evidence)
+                    or _source_history_boundary(first_ts_evidence) is not None
                 )
             ):
                 logging.info(
@@ -1959,7 +2093,7 @@ async def _resolve_v2_store_range_impl(
                                 reason="pre_inception",
                                 persistent=True,
                                 retry_count=0,
-                                note="discovered_first_candle_during_stale_repair",
+                                note="corroborated_source_history_boundary_v2",
                             )
                     rng = await _read_v2_range_repairing_corrupt_chunk(
                         om=om,
@@ -2026,7 +2160,16 @@ async def _resolve_v2_store_range_impl(
                             )
                             return partial_rng
                     overlapping_persistent_gaps = remaining_persistent_gaps
-                raise ValueError(
+                # A successful empty repair says only this source's required
+                # history is unavailable. Malformed result classifications keep
+                # their fatal error path and must not become source fallback.
+                failure_type = (
+                    SourceHistoryUnavailable
+                    if fetch_results and all(result.ok or result.reason == "empty"
+                                             for result in fetch_results)
+                    else ValueError
+                )
+                raise failure_type(
                     _format_stale_pre_inception_failure(
                         catalog=catalog,
                         exchange=exchange,
@@ -2041,9 +2184,11 @@ async def _resolve_v2_store_range_impl(
                 )
             return None
         retryable_persistent_gaps = [
-            gap for gap in overlapping_persistent_gaps if _gap_retry_due(gap, om)
+            gap
+            for gap in overlapping_persistent_gaps
+            if str(gap.reason) != "pre_inception" and _gap_retry_due(gap, om)
         ]
-        if allow_remote_fetch and retryable_persistent_gaps:
+        if allow_remote_fetch and retryable_persistent_gaps and not retried_persistent_gaps:
             logging.info(
                 "[%s] retrying %d persistent v2 gap window(s) for %s (%s -> %s)",
                 exchange,
@@ -2052,7 +2197,7 @@ async def _resolve_v2_store_range_impl(
                 ts_to_date(start_ts),
                 ts_to_date(end_ts),
             )
-            await _fetch_invalid_windows_into_v2_store(
+            retry_results = await _fetch_invalid_windows_results_or_legacy(
                 om=om,
                 catalog=catalog,
                 store=store,
@@ -2061,6 +2206,23 @@ async def _resolve_v2_store_range_impl(
                 symbol=symbol,
                 timestamps=rng.timestamps,
                 valid=rng.valid,
+            )
+            _raise_if_malformed_v2_fetch_results(
+                retry_results,
+                exchange=exchange,
+                coin=coin,
+                symbol=symbol,
+                start_ts=start_ts,
+                end_ts=end_ts,
+                context="persistent-gap v2 retry",
+            )
+            plan = plan_local_symbol_range(
+                catalog=catalog,
+                exchange=exchange,
+                timeframe="1m",
+                symbol=symbol,
+                start_ts=start_ts,
+                end_ts=end_ts,
             )
             rng = await _read_v2_range_repairing_corrupt_chunk(
                 om=om,
@@ -2139,7 +2301,7 @@ async def _resolve_v2_store_range_impl(
             ts_to_date(start_ts),
             ts_to_date(end_ts),
         )
-        await _fetch_invalid_windows_into_v2_store(
+        ordinary_fetch_results = await _fetch_invalid_windows_results_or_legacy(
             om=om,
             catalog=catalog,
             store=store,
@@ -2148,6 +2310,15 @@ async def _resolve_v2_store_range_impl(
             symbol=symbol,
             timestamps=rng.timestamps,
             valid=rng.valid,
+        )
+        _raise_if_malformed_v2_fetch_results(
+            ordinary_fetch_results,
+            exchange=exchange,
+            coin=coin,
+            symbol=symbol,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            context="v2 fetch",
         )
         rng = await _read_v2_range_repairing_corrupt_chunk(
             om=om,
@@ -2236,104 +2407,6 @@ async def _resolve_v2_store_range_impl(
         start_ts=start_ts,
         end_ts=end_ts,
     ):
-        # The legacy candlestick manager may populate daily legacy shards during
-        # the failed fetch path. Re-check once so those newly written shards can
-        # still repair the v2 store without waiting for a later run.
-        post_fetch_plan = plan_local_symbol_range(
-            catalog=catalog,
-            legacy_root=legacy_root,
-            exchange=exchange,
-            timeframe="1m",
-            symbol=symbol,
-            start_ts=start_ts,
-            end_ts=end_ts,
-        )
-        if post_fetch_plan.should_try_legacy_import:
-            imported_rows = import_legacy_range_into_store(
-                store=store,
-                legacy_root=legacy_root,
-                exchange=exchange,
-                timeframe="1m",
-                symbol=symbol,
-                start_ts=start_ts,
-                end_ts=end_ts,
-            )
-            logging.info(
-                "[%s] imported %d post-fetch legacy 1m rows into v2 store for %s (%s -> %s)",
-                exchange,
-                imported_rows,
-                coin,
-                ts_to_date(start_ts),
-                ts_to_date(end_ts),
-            )
-            rng = await _read_v2_range_repairing_corrupt_chunk(
-                om=om,
-                catalog=catalog,
-                store=store,
-                exchange=exchange,
-                coin=coin,
-                symbol=symbol,
-                start_ts=start_ts,
-                end_ts=end_ts,
-                allow_remote_fetch=allow_remote_fetch,
-            )
-            if rng is None:
-                return None
-            if rng.valid.all():
-                logging.info(
-                    "[%s] %s for %s after post-fetch legacy import (%s -> %s)",
-                    exchange,
-                    local_hit_log_label,
-                    coin,
-                    ts_to_date(start_ts),
-                    ts_to_date(end_ts),
-                )
-                return rng
-            rng, plan, invalid_windows, blocked_by_unconfirmed_tail = (
-                await refresh_after_unconfirmed_tail_retry(rng, post_fetch_plan)
-            )
-            if blocked_by_unconfirmed_tail:
-                return None
-            if rng.valid.all():
-                return rng
-            if _range_has_tolerable_internal_sparse_gaps(
-                rng, getattr(om, "gap_tolerance_ohlcvs_minutes", 120.0)
-            ):
-                logging.info(
-                    "[%s] %s sparse-valid for %s after post-fetch legacy import (%s -> %s)",
-                    exchange,
-                    local_hit_log_label,
-                    coin,
-                    ts_to_date(start_ts),
-                    ts_to_date(end_ts),
-                )
-                return rng
-            partial_rng = _usable_partial_coverage_window(
-                rng, getattr(om, "gap_tolerance_ohlcvs_minutes", 120.0)
-            )
-            if partial_rng is not None:
-                valid_idx = np.flatnonzero(partial_rng.valid)
-                logging.info(
-                    "[%s] %s partial coverage for %s after post-fetch legacy import (%s -> %s)",
-                    exchange,
-                    local_hit_log_label,
-                    coin,
-                    ts_to_date(int(partial_rng.timestamps[int(valid_idx[0])])),
-                    ts_to_date(int(partial_rng.timestamps[int(valid_idx[-1])])),
-                )
-                return partial_rng
-            if allow_partial_window:
-                partial_rng = _extract_single_valid_window(rng)
-                if partial_rng is not None:
-                    logging.info(
-                        "[%s] using partial v2 local window for %s after post-fetch legacy "
-                        "import (%s -> %s)",
-                        exchange,
-                        coin,
-                        ts_to_date(int(partial_rng.timestamps[0])),
-                        ts_to_date(int(partial_rng.timestamps[-1])),
-                    )
-                    return partial_rng
         return None
     rng = await _read_v2_range_repairing_corrupt_chunk(
         om=om,
@@ -2509,18 +2582,8 @@ def _extract_authoritative_pre_inception_window(rng, first_ts_evidence: dict[str
     if not rng.valid[first_valid_idx:].all():
         return None
     first_valid_ts = int(rng.timestamps[first_valid_idx])
-    authoritative_keys = (
-        "cm_authoritative_start_ts",
-        "local_first_timestamp",
-        "unified_exchange_first_timestamp",
-    )
-    matching_authoritative_ts = [
-        int(first_ts_evidence[key])
-        for key in authoritative_keys
-        if key in first_ts_evidence
-        and abs(first_valid_ts - int(first_ts_evidence[key])) <= 60_000
-    ]
-    if not matching_authoritative_ts:
+    boundary = _source_history_boundary(first_ts_evidence)
+    if boundary is None or first_valid_ts != boundary // 60_000 * 60_000:
         return None
     return _extract_single_valid_window(rng)
 
@@ -2671,6 +2734,9 @@ async def _collect_first_timestamp_evidence(
     symbol: str,
 ) -> dict[str, int]:
     evidence: dict[str, int] = {}
+    listing = _venue_listing_boundary(om, exchange, coin, symbol)
+    if listing is not None:
+        evidence["venue_listing_timestamp"] = listing
     loader = getattr(om, "load_first_timestamp", None)
     if callable(loader):
         try:
@@ -2695,9 +2761,11 @@ async def _collect_first_timestamp_evidence(
                 exc,
             )
 
+    # Without independent launch metadata, another first-OHLCV query cannot
+    # resolve inception. Avoid turning unknown provenance into unbounded probes.
     for key, exchange_arg in (
-        ("unified_exchange_first_timestamp", to_ccxt_exchange_id(exchange)),
-        ("unified_global_first_timestamp", None),
+        [("unified_exchange_first_timestamp", to_ccxt_exchange_id(exchange))]
+        if listing is not None else []
     ):
         try:
             first_timestamps = await get_first_timestamps_unified([coin], exchange=exchange_arg)
@@ -2737,13 +2805,64 @@ def _pre_inception_gaps_are_stale(gaps, first_ts_evidence: dict[str, int]) -> bo
 
 
 _CONFIRMED_PRE_INCEPTION_BOUNDARY_NOTES = {
-    "authoritative_first_candle_boundary",
-    "discovered_first_candle_during_stale_repair",
+    "verified_source_history_boundary_v2",
+    "corroborated_source_history_boundary_v2",
 }
 
-_LEGACY_MIRRORED_PRE_INCEPTION_BOUNDARY_NOTES = {
-    "mirrored_from_candlestick_manager",
-}
+
+def _venue_listing_boundary(om, exchange, coin, symbol):
+    """Return independently published contract launch metadata, never an OHLCV observation.
+
+    Only the two explicitly supported venue fields are interpreted. Market metadata
+    must already have been loaded by its owner; this helper performs no I/O.
+    """
+    venue = to_standard_exchange_name(str(exchange))
+    if to_standard_exchange_name(str(getattr(om, "exchange", ""))) != venue:
+        return None
+    resolver = getattr(om, "get_symbol", None)
+    if not callable(resolver) or resolver(coin) != symbol:
+        return None
+    markets = getattr(om, "markets", None)
+    market = markets.get(symbol) if isinstance(markets, dict) else None
+    if not isinstance(market, dict) or market.get("symbol") != symbol:
+        return None
+    info = market.get("info")
+    if not isinstance(info, dict) or info.get("symbol") != market.get("id"):
+        return None
+    field = {"binance": "onboardDate", "bybit": "launchTime"}.get(venue)
+    value = info.get(field) if field else None
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    try:
+        timestamp = int(value)
+    except (TypeError, ValueError):
+        return None
+    return timestamp if timestamp > 0 else None
+
+
+async def _corroborated_source_listing_boundary(om, exchange, coin, symbol):
+    if _venue_listing_boundary(om, exchange, coin, symbol) is None:
+        return None
+    evidence = await _collect_first_timestamp_evidence(
+        om=om, exchange=exchange, coin=coin, symbol=symbol,
+    )
+    return _source_history_boundary(evidence)
+
+
+def _source_history_boundary(evidence):
+    # A retained OHLCV response, even when cached under the correct symbol,
+    # proves only observed availability. It cannot establish market inception.
+    listing = evidence.get("venue_listing_timestamp")
+    if listing is None:
+        return None
+    # A daily first-candle observation may be rounded to the launch day's start.
+    # An earlier day is contradictory evidence and must not be hidden.
+    listing_day = int(listing) // 86_400_000 * 86_400_000
+    if any(int(evidence[key]) < listing_day for key in (
+        "cm_authoritative_start_ts", "unified_exchange_first_timestamp",
+    ) if key in evidence):
+        return None
+    return int(listing)
 
 
 def _pre_inception_gap_confirms_discovered_boundary(gap) -> bool:
@@ -2752,16 +2871,6 @@ def _pre_inception_gap_confirms_discovered_boundary(gap) -> bool:
 
 def _pre_inception_gaps_confirm_discovered_boundary(gaps) -> bool:
     return bool(gaps) and all(_pre_inception_gap_confirms_discovered_boundary(gap) for gap in gaps)
-
-
-def _pre_inception_gaps_confirm_legacy_mirrored_boundary(rng, gaps) -> bool:
-    if not bool(gaps) or not _has_single_leading_invalid_prefix(rng):
-        return False
-    accepted_notes = (
-        _CONFIRMED_PRE_INCEPTION_BOUNDARY_NOTES
-        | _LEGACY_MIRRORED_PRE_INCEPTION_BOUNDARY_NOTES
-    )
-    return all(str(getattr(gap, "note", "") or "") in accepted_notes for gap in gaps)
 
 
 def _gap_retry_due(gap, om=None) -> bool:
@@ -2855,52 +2964,214 @@ def _is_repairable_chunk_integrity_error(exc: ValueError) -> bool:
     )
 
 
-def _import_legacy_invalid_windows(
-    *,
-    store: OhlcvStore,
-    legacy_root: Path,
-    exchange: str,
-    timeframe: str,
-    symbol: str,
+
+
+def _mask_valid_to_target_windows(
     timestamps: np.ndarray,
     valid: np.ndarray,
-) -> int:
-    imported_rows = 0
-    for window_start_ts, window_end_ts in _iter_invalid_windows(timestamps, valid):
-        imported_rows += import_legacy_range_into_store(
-            store=store,
-            legacy_root=legacy_root,
-            exchange=exchange,
-            timeframe=timeframe,
-            symbol=symbol,
-            start_ts=window_start_ts,
-            end_ts=window_end_ts,
-        )
-    return imported_rows
+    target_windows: Sequence[tuple[int, int]],
+) -> np.ndarray:
+    masked = np.ones(len(timestamps), dtype=np.bool_)
+    if len(timestamps) == 0 or not target_windows:
+        return masked
+    actual_valid = np.asarray(valid, dtype=np.bool_)
+    for w_start, w_end in target_windows:
+        lo = int(np.searchsorted(timestamps, int(w_start), side="left"))
+        hi = int(np.searchsorted(timestamps, int(w_end), side="right"))
+        if lo < hi:
+            masked[lo:hi] = actual_valid[lo:hi]
+    return masked
 
 
-async def _fetch_invalid_windows_into_v2_store(
+def _uncovered_invalid_windows(
+    gaps,
+    windows: list[tuple[int, int]],
     *,
-    om: HLCVManager,
-    catalog: OhlcvCatalog,
-    store: OhlcvStore,
+    step_ms: int = 60_000,
+) -> list[tuple[int, int]]:
+    persistent_intervals = sorted(
+        (int(gap.start_ts), int(gap.end_ts))
+        for gap in gaps
+        if bool(gap.persistent)
+    )
+    if not persistent_intervals:
+        return [(int(w_start), int(w_end)) for w_start, w_end in windows]
+    uncovered: list[tuple[int, int]] = []
+    for raw_start, raw_end in windows:
+        w_start = int(raw_start)
+        w_end = int(raw_end)
+        cursor = w_start
+        for gap_start, gap_end in persistent_intervals:
+            if gap_end < cursor:
+                continue
+            if gap_start > w_end:
+                break
+            if gap_start > cursor:
+                left_end = ((gap_start - 1) // step_ms) * step_ms
+                if left_end >= cursor:
+                    uncovered.append((cursor, min(left_end, w_end)))
+            next_cursor = ((gap_end // step_ms) + 1) * step_ms
+            if next_cursor > cursor:
+                cursor = next_cursor
+            if cursor > w_end:
+                break
+        if cursor <= w_end:
+            uncovered.append((cursor, w_end))
+    return uncovered
+
+
+def _build_targeted_fetch_windows(
+    overlapping_persistent_gaps,
+    invalid_windows: list[tuple[int, int]],
+    om,
+) -> list[tuple[int, int]]:
+    skipped_persistent_gaps = [
+        gap
+        for gap in overlapping_persistent_gaps
+        if str(gap.reason) == "pre_inception" or not _gap_retry_due(gap, om)
+    ]
+    if skipped_persistent_gaps:
+        return _uncovered_invalid_windows(skipped_persistent_gaps, invalid_windows)
+    return list(invalid_windows)
+
+
+_NON_MALFORMED_V2_FETCH_FAILURE_REASONS = {
+    "empty",
+    "trailing_unavailable_unconfirmed",
+    "terminal_empty_unconfirmed",
+    "failed",
+}
+
+
+def _raise_if_malformed_v2_fetch_results(
+    results: Sequence[V2FetchResult],
+    *,
     exchange: str,
     coin: str,
     symbol: str,
-    timestamps: np.ndarray,
-    valid: np.ndarray,
+    start_ts: int,
+    end_ts: int,
+    context: str = "v2 fetch",
+) -> None:
+    malformed = [
+        result
+        for result in results
+        if not result.ok and result.reason not in _NON_MALFORMED_V2_FETCH_FAILURE_REASONS
+    ]
+    if malformed:
+        reasons = ",".join(str(result.reason) for result in malformed)
+        raise ValueError(
+            f"{exchange} {context} returned malformed response "
+            f"for coin={coin} symbol={symbol} "
+            f"range={ts_to_date(start_ts)}->{ts_to_date(end_ts)} reasons={reasons}"
+        )
+
+
+def _persist_confirmed_short_gaps(
+    *, catalog: OhlcvCatalog, exchange: str, symbol: str, om, start_ts: int, end_ts: int,
+    rng, invalid_windows: list[tuple[int, int]], overlapping_persistent_gaps,
+    attempted_windows: Sequence[tuple[int, int]], targeted_results: Sequence[V2FetchResult],
+    targeted_window_results: Sequence[tuple[tuple[int, int], V2FetchResult]],
+) -> bool:
+    if not rng.valid.any():
+        return False
+    fresh_gaps = [
+        gap for gap in overlapping_persistent_gaps
+        if str(gap.reason) == "pre_inception" or not _gap_retry_due(gap, om)
+    ]
+    unrearmed = _uncovered_invalid_windows(fresh_gaps, invalid_windows) if fresh_gaps else list(invalid_windows)
+    confirmed_attempted = (
+        [win for win, res in targeted_window_results if res.ok or res.reason == "empty"]
+        if targeted_window_results
+        else (list(attempted_windows) if targeted_results and all(r.ok or r.reason == "empty" for r in targeted_results) else [])
+    )
+    ok_attempted = (
+        [win for win, res in targeted_window_results if res.ok]
+        if targeted_window_results
+        else (list(attempted_windows) if targeted_results and all(r.ok for r in targeted_results) else [])
+    )
+    if not unrearmed or not confirmed_attempted:
+        return False
+    valid_idx = np.flatnonzero(rng.valid)
+    first_valid_ts, last_valid_ts = int(rng.timestamps[int(valid_idx[0])]), int(rng.timestamps[int(valid_idx[-1])])
+    gap_tol = max(0, int(float(getattr(om, "gap_tolerance_ohlcvs_minutes", 120.0))))
+    now_ms = int(utc_ms())
+    marked_any = False
+    for sub_start, sub_end in unrearmed:
+        sub_bars = int((int(sub_end) - int(sub_start)) // 60_000) + 1
+        if int(sub_start) > first_valid_ts and int(sub_end) < last_valid_ts:
+            if not any(int(a) <= int(sub_start) and int(sub_end) <= int(b) for a, b in confirmed_attempted):
+                continue
+            reason = "internal_gap"
+        elif int(sub_start) > last_valid_ts and int(sub_end) == int(end_ts) and sub_bars <= gap_tol:
+            # Only certify a trailing gap after a fetch that returned valid rows in the padded window
+            # (never from a zero-row empty response that failed to return even known-good control candles).
+            if not any(int(a) <= int(sub_start) and int(sub_end) <= int(b) for a, b in ok_attempted):
+                continue
+            reason = "trailing_unavailable"
+        else:
+            continue
+        existing_retries = max(
+            (int(g.retry_count or 0) for g in overlapping_persistent_gaps
+             if str(g.reason) == reason and int(g.start_ts) <= int(sub_end) and int(g.end_ts) >= int(sub_start)),
+            default=0,
+        )
+        corroborated = _gap_observation_corroborated(
+            catalog, exchange=exchange, timeframe="1m", symbol=symbol,
+            start_ts=int(sub_start), end_ts=int(sub_end), reason=reason, now_ms=now_ms,
+        )
+        retry_ms = KNOWN_GAP_RETRY_MS if corroborated else GAP_FIRST_OBSERVATION_RETRY_MS
+        catalog.mark_gap(
+            exchange=exchange, timeframe="1m", symbol=symbol,
+            start_ts=int(sub_start), end_ts=int(sub_end), reason=reason,
+            persistent=True, retry_count=existing_retries + 1,
+            next_retry_at=now_ms + retry_ms, note="confirmed_by_v2_fetch",
+        )
+        marked_any = True
+    return marked_any
+
+
+async def _fetch_invalid_windows_into_v2_store(
+    *, om: HLCVManager, catalog: OhlcvCatalog, store: OhlcvStore, exchange: str, coin: str,
+    symbol: str, timestamps: np.ndarray, valid: np.ndarray,
+    target_windows: Sequence[tuple[int, int]] | None = None,
 ) -> bool:
     results = await _fetch_invalid_windows_into_v2_store_results(
-        om=om,
-        catalog=catalog,
-        store=store,
-        exchange=exchange,
-        coin=coin,
-        symbol=symbol,
-        timestamps=timestamps,
-        valid=valid,
+        om=om, catalog=catalog, store=store, exchange=exchange, coin=coin, symbol=symbol,
+        timestamps=timestamps, valid=valid, target_windows=target_windows,
     )
     return any(result.ok for result in results)
+
+
+_DEFAULT_FETCH_INVALID_WINDOWS_INTO_V2_STORE = _fetch_invalid_windows_into_v2_store
+
+
+async def _fetch_invalid_windows_results_or_legacy(
+    *, om: HLCVManager, catalog: OhlcvCatalog, store: OhlcvStore, exchange: str, coin: str,
+    symbol: str, timestamps: np.ndarray, valid: np.ndarray,
+    allow_pre_inception_prefix: bool = False,
+    target_windows: Sequence[tuple[int, int]] | None = None,
+    window_results_out: Optional[list[tuple[tuple[int, int], V2FetchResult]]] = None,
+) -> list[V2FetchResult]:
+    if allow_pre_inception_prefix or _fetch_invalid_windows_into_v2_store is _DEFAULT_FETCH_INVALID_WINDOWS_INTO_V2_STORE:
+        return await _fetch_invalid_windows_into_v2_store_results(
+            om=om, catalog=catalog, store=store, exchange=exchange, coin=coin, symbol=symbol,
+            timestamps=timestamps, valid=valid, allow_pre_inception_prefix=allow_pre_inception_prefix,
+            target_windows=target_windows, window_results_out=window_results_out,
+        )
+    params = inspect.signature(_fetch_invalid_windows_into_v2_store).parameters
+    kwargs = dict(om=om, catalog=catalog, store=store, exchange=exchange, coin=coin,
+                  symbol=symbol, timestamps=timestamps, valid=valid)
+    if target_windows is not None and (
+        "target_windows" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    ):
+        kwargs["target_windows"] = target_windows
+    raw = await _fetch_invalid_windows_into_v2_store(**kwargs)
+    if isinstance(raw, V2FetchResult):
+        return [raw]
+    if isinstance(raw, (list, tuple)) and all(isinstance(item, V2FetchResult) for item in raw):
+        return list(raw)
+    return [V2FetchResult(True, "ok")] if raw else []
 
 
 async def _fetch_invalid_windows_into_v2_store_results(
@@ -2914,9 +3185,12 @@ async def _fetch_invalid_windows_into_v2_store_results(
     timestamps: np.ndarray,
     valid: np.ndarray,
     allow_pre_inception_prefix: bool = False,
+    target_windows: Sequence[tuple[int, int]] | None = None,
+    window_results_out: Optional[list[tuple[tuple[int, int], V2FetchResult]]] = None,
 ) -> list[V2FetchResult]:
     results: list[V2FetchResult] = []
-    archive_capable = to_standard_exchange_name(exchange) == "binance" and callable(
+    raw_valid = np.asarray(valid, dtype=np.bool_)
+    archive_capable = _binance_archives_enabled(om, exchange) and callable(
         getattr(om, "get_binance_archive_client", None)
     )
     archive_rows = (
@@ -2928,7 +3202,8 @@ async def _fetch_invalid_windows_into_v2_store_results(
             coin=coin,
             symbol=symbol,
             timestamps=timestamps,
-            valid=valid,
+            valid=raw_valid,
+            target_windows=target_windows,
         )
         if archive_capable
         else 0
@@ -2942,26 +3217,42 @@ async def _fetch_invalid_windows_into_v2_store_results(
             int(timestamps[-1]),
         )
         timestamps = refreshed.timestamps
-        valid = refreshed.valid
-        if valid.all():
-            return [
-                V2FetchResult(
-                    True,
-                    "binance_archive_ok",
-                    wrote_rows=int(archive_rows),
-                    first_ts=int(timestamps[0]),
-                    last_ts=int(timestamps[-1]),
-                )
-            ]
+        raw_valid = np.asarray(refreshed.valid, dtype=np.bool_)
+    effective_valid = (
+        _mask_valid_to_target_windows(timestamps, raw_valid, target_windows)
+        if target_windows is not None
+        else raw_valid
+    )
+    if archive_rows and effective_valid.all():
+        return [
+            V2FetchResult(
+                True,
+                "binance_archive_ok",
+                wrote_rows=int(archive_rows),
+                first_ts=int(timestamps[0]),
+                last_ts=int(timestamps[-1]),
+            )
+        ]
     full_start_ts = int(timestamps[0])
     full_end_ts = int(timestamps[-1])
     context_ms = max(
         60_000,
         int(float(getattr(om, "gap_tolerance_ohlcvs_minutes", 120.0)) * 60_000),
     )
-    for window_start_ts, window_end_ts in _iter_invalid_windows(timestamps, valid):
+    for window_start_ts, window_end_ts in _iter_invalid_windows(timestamps, effective_valid):
         fetch_start_ts = max(full_start_ts, int(window_start_ts) - context_ms)
         fetch_end_ts = min(full_end_ts, int(window_end_ts) + context_ms)
+        if target_windows is not None:
+            lo_idx = int(np.searchsorted(timestamps, int(window_start_ts), side="left"))
+            hi_idx = int(np.searchsorted(timestamps, int(window_end_ts), side="right")) - 1
+            prev_invalid = np.flatnonzero(~raw_valid[:lo_idx])
+            if prev_invalid.size:
+                min_context_start_ts = int(timestamps[int(prev_invalid[-1]) + 1])
+                fetch_start_ts = max(fetch_start_ts, min_context_start_ts)
+            next_invalid = np.flatnonzero(~raw_valid[hi_idx + 1 :])
+            if next_invalid.size:
+                max_context_end_ts = int(timestamps[hi_idx + int(next_invalid[0])])
+                fetch_end_ts = min(fetch_end_ts, max_context_end_ts)
         fetch_range = (
             _fetch_coin_range_via_ccxt_into_v2_store
             if archive_capable
@@ -2984,7 +3275,15 @@ async def _fetch_invalid_windows_into_v2_store_results(
             else V2FetchResult(bool(raw_result), "ok" if raw_result else "failed")
         )
         results.append(result)
+        if window_results_out is not None:
+            window_results_out.append(((int(window_start_ts), int(window_end_ts)), result))
         if not result:
+            if target_windows is not None and result.reason in {
+                "empty",
+                "trailing_unavailable_unconfirmed",
+                "terminal_empty_unconfirmed",
+            }:
+                continue
             break
     return results
 
@@ -3114,6 +3413,188 @@ def _write_binance_archive_results(
     return rows_written
 
 
+def _binance_archives_enabled(om, exchange):
+    return (
+        to_standard_exchange_name(exchange) == "binance"
+        and acquisition_mode() == "auto"
+        and getattr(om, "acquisition_mode", "auto") == "auto"
+    )
+
+
+# Discovery limits transport work only. It never turns an unverified prefix
+# into confirmed pre-inception coverage or changes a candle validity bitmap.
+_BINANCE_UNKNOWN_PREFIX_ARCHIVE_PROBES = 4
+
+
+async def _verify_source_leading_unavailable(
+    *, om, catalog, store, exchange, coin, symbol, start_ts, first_valid_ts, control_values,
+):
+    """Observe a bounded source gap without promoting it to inception or no trading."""
+    from source_leading_history import collect, plan, note, prior_gap_provenance, MAX_PROBE_ATTEMPTS
+
+    listing = _venue_listing_boundary(om, exchange, coin, symbol)
+    fetch = getattr(om, "fetch_leading_history_page", None)
+    if listing is None or not callable(fetch) or control_values is None:
+        return False
+    evidence = await _collect_first_timestamp_evidence(
+        om=om, exchange=exchange, coin=coin, symbol=symbol,
+    )
+    if _source_history_boundary(evidence) != listing:
+        return False
+    market = om.markets[symbol]
+    try:
+        plan(exchange, market["id"], int(listing), int(first_valid_ts))
+    except ValueError:
+        return False  # This transport budget does not waive longer unknown history.
+    key = (exchange, symbol, int(start_ts))
+    attempted = getattr(om, "_leading_history_probes", None)
+    if attempted is None:
+        attempted = om._leading_history_probes = {}
+    source_boundaries = [boundary for source, boundaries in attempted.items()
+                         if source[:2] == key[:2] for boundary in boundaries]
+    if (len(source_boundaries) >= MAX_PROBE_ATTEMPTS
+            or (source_boundaries and int(first_valid_ts) >= min(source_boundaries))):
+        return False
+    # Genuine earlier rows may move the first-valid boundary. Permit a bounded
+    # monotonic continuation, but never loop at the same or a later boundary.
+    attempted.setdefault(key, []).append(int(first_valid_ts))
+
+    async def public_page(query):
+        return await fetch(symbol, query)
+
+    try:
+        proof, earlier = await collect(
+            exchange=exchange, symbol=symbol, market_id=market["id"],
+            listing_timestamp=int(listing), first_valid=int(first_valid_ts),
+            control_values=control_values, observed_at_ms=int(time.time() * 1000),
+            fetch=public_page,
+        )
+    except Exception as exc:
+        logging.warning("[%s] bounded leading history proof unavailable for %s: %s",
+                        exchange, symbol, type(exc).__name__)
+        return False  # A failed proof supplies neither candles nor boundary facts.
+    if earlier:
+        store.write_rows(
+            exchange, "1m", symbol, np.asarray([row[0] for row in earlier], dtype=np.int64),
+            np.asarray([row[1] for row in earlier], dtype=np.float32),
+        )
+        # Actual rows repair ordinary coverage. An incomplete observation never
+        # creates an absence certificate or expands a first-candle boundary.
+        for timestamp, _values in earlier:
+            catalog.clear_gap_range(exchange=exchange, timeframe="1m", symbol=symbol,
+                                    start_ts=timestamp, end_ts=timestamp,
+                                    reason="leading_unavailable")
+        return "repaired"
+    if proof is None:
+        return False
+    fact_start = min(int(start_ts), int(listing) // 60_000 * 60_000)
+    old = catalog.get_persistent_gaps(exchange, "1m", symbol, fact_start, int(first_valid_ts) - 60_000)
+    proof["previous_gap_provenance"] = prior_gap_provenance(old)
+    proof_note = note(proof)
+    catalog.mark_gap(
+        exchange=exchange, timeframe="1m", symbol=symbol, start_ts=fact_start,
+        end_ts=int(first_valid_ts) - 60_000, reason="leading_unavailable", persistent=True,
+        retry_count=0, note=proof_note,
+    )
+    verified = getattr(om, "_leading_history_verified_notes", None)
+    if verified is None:
+        verified = om._leading_history_verified_notes = set()
+    verified.add((exchange, symbol, hashlib.sha256(proof_note.encode()).hexdigest()))
+    logging.info("[%s] verified bounded source-leading unavailability for %s (%s -> %s); not inception",
+                 exchange, symbol, ts_to_date(int(listing)), ts_to_date(int(first_valid_ts)))
+    return "verified"
+
+
+def _confirmed_catalog_prefix_end(catalog, exchange, symbol, start_ts, end_ts, *,
+                                  om=None, coin=None, control_values=None,
+                                  allow_remote_fetch=False):
+    cursor = int(start_ts)
+    gaps = catalog.get_persistent_gaps(exchange, "1m", symbol, cursor, int(end_ts))
+    for gap in sorted(gaps, key=lambda item: item.start_ts):
+        if gap.reason == "leading_unavailable" and int(gap.start_ts) <= cursor <= int(gap.end_ts):
+            from source_leading_history import from_note, validates
+            boundary = int(gap.end_ts) + 60_000
+            proof = from_note(gap.note)
+            if (validates(proof, exchange=exchange, symbol=symbol, first_valid=boundary,
+                          control_values=control_values)
+                    and int(gap.start_ts) <= proof["published_listing_timestamp_ms"] // 60_000 * 60_000
+                    and (om is None or _venue_listing_boundary(om, exchange, coin, symbol)
+                         == proof["published_listing_timestamp_ms"])
+                    and boundary == int(end_ts) + 60_000):
+                if allow_remote_fetch and not is_offline() and _gap_retry_due(gap, om):
+                    key = (exchange, symbol, hashlib.sha256(gap.note.encode()).hexdigest())
+                    # Force refresh applies to preexisting facts, not the exact
+                    # proof just collected in this preparation. Real expiry is
+                    # still due even if the owner happens to remain alive.
+                    if (_gap_retry_due(gap)
+                            or key not in getattr(om, "_leading_history_verified_notes", ())):
+                        continue
+                cursor = boundary
+        if (gap.reason == "pre_inception"
+                and _pre_inception_gap_confirms_discovered_boundary(gap)
+                and int(gap.start_ts) <= cursor <= int(gap.end_ts)):
+            cursor = int(gap.end_ts) + 60_000
+    return cursor if cursor > int(start_ts) else None
+
+
+def _binance_archive_source_boundary(om, catalog, exchange, coin, symbol, timestamps, valid):
+    """Read existing source-specific proof; never refresh metadata here."""
+    candidates = []
+    listing = _venue_listing_boundary(om, exchange, coin, symbol)
+    if listing is not None:
+        candidates.append(listing)
+    proven_end = _confirmed_catalog_prefix_end(
+        catalog, exchange, symbol, int(timestamps[0]), int(timestamps[-1]),
+        om=om, coin=coin, allow_remote_fetch=not is_offline(),
+    )
+    if proven_end is not None:
+        candidates.append(proven_end)
+    if not candidates:
+        return None
+    # Older genuine candles contradict a later listing/proof. Leave this edge
+    # unknown rather than promoting the earliest local observation to inception.
+    boundary = min(candidates)
+    actual = np.flatnonzero(valid)
+    if actual.size and int(timestamps[int(actual[0])]) < boundary:
+        return None
+    return boundary
+
+
+def _bound_unknown_prefix_archive_requests(om, exchange, symbol, timestamps, valid, requests,
+                                          *, boundary, coin):
+    if boundary is not None:
+        return requests
+    actual = np.flatnonzero(valid)
+    if not actual.size or int(actual[0]) == 0:
+        # An entirely absent dataset is ordinary bulk acquisition; a leading
+        # edge is identified only when an existing suffix anchors it.
+        return requests
+    prefix_end = int(timestamps[int(actual[0])]) - 60_000
+    key = (exchange, symbol, int(timestamps[0]), prefix_end)
+    used_by_prefix = getattr(om, "_archive_prefix_probes", None)
+    if used_by_prefix is None:
+        used_by_prefix = {}
+        om._archive_prefix_probes = used_by_prefix
+    used = int(used_by_prefix.get(key, 0))
+    selected = []
+    skipped = 0
+    for request in requests:
+        if int(request.end_ts) <= prefix_end:
+            if used >= _BINANCE_UNKNOWN_PREFIX_ARCHIVE_PROBES:
+                skipped += 1
+                continue
+            used += 1
+        selected.append(request)
+    used_by_prefix[key] = used
+    if skipped:
+        logging.info(
+            "[%s] bounded archive discovery for %s: skipped=%d prefix_probes=%d; "
+            "unverified leading history still requires REST validation",
+            exchange, coin, skipped, used,
+        )
+    return selected
+
+
 async def _fetch_binance_archives_into_v2_store(
     *,
     om: HLCVManager,
@@ -3124,22 +3605,39 @@ async def _fetch_binance_archives_into_v2_store(
     symbol: str,
     timestamps: np.ndarray,
     valid: np.ndarray,
+    target_windows: Sequence[tuple[int, int]] | None = None,
 ) -> int:
-    if to_standard_exchange_name(exchange) != "binance":
+    if not _binance_archives_enabled(om, exchange):
         return 0
     get_client = getattr(om, "get_binance_archive_client", None)
     if not callable(get_client):
         return 0
-    if len(timestamps) == 0 or bool(np.asarray(valid, dtype=np.bool_).all()):
+    plan_valid = (
+        _mask_valid_to_target_windows(timestamps, valid, target_windows)
+        if target_windows is not None
+        else valid
+    )
+    if len(timestamps) == 0 or bool(np.asarray(plan_valid, dtype=np.bool_).all()):
         return 0
 
+    require_online("Binance archive acquisition")
+    boundary = _binance_archive_source_boundary(
+        om, catalog, exchange, coin, symbol, timestamps, valid,
+    )
+    plan_start = 0 if boundary is None else int(np.searchsorted(timestamps, boundary, side="left"))
+    if plan_start >= len(timestamps):
+        return 0
     now_ms = utc_ms()
     symbol_code = symbol_to_archive_code(symbol)
     monthly_requests, _ = plan_binance_archive_requests(
-        timestamps,
-        valid,
+        timestamps[plan_start:],
+        plan_valid[plan_start:],
         symbol_code=symbol_code,
         now_ms=now_ms,
+    )
+    monthly_requests = _bound_unknown_prefix_archive_requests(
+        om, exchange, symbol, timestamps, valid, monthly_requests,
+        boundary=boundary, coin=coin,
     )
     client = get_client()
     total_rows_written = 0
@@ -3183,9 +3681,15 @@ async def _fetch_binance_archives_into_v2_store(
         int(timestamps[0]),
         int(timestamps[-1]),
     )
+    refreshed_plan_valid = (
+        _mask_valid_to_target_windows(refreshed.timestamps, refreshed.valid, target_windows)
+        if target_windows is not None
+        else refreshed.valid
+    )
+    daily_start = 0 if boundary is None else int(np.searchsorted(refreshed.timestamps, boundary, side="left"))
     _, daily_requests = plan_binance_archive_requests(
-        refreshed.timestamps,
-        refreshed.valid,
+        refreshed.timestamps[daily_start:],
+        refreshed_plan_valid[daily_start:],
         symbol_code=symbol_code,
         now_ms=now_ms,
         monthly_min_missing_candles=sys.maxsize,
@@ -3196,6 +3700,10 @@ async def _fetch_binance_archives_into_v2_store(
             for request in daily_requests
             if request.period_key[:7] not in successful_months
         ]
+    daily_requests = _bound_unknown_prefix_archive_requests(
+        om, exchange, symbol, timestamps, valid, daily_requests,
+        boundary=boundary, coin=coin,
+    )
 
     if daily_requests:
         started = time.perf_counter()
@@ -3410,7 +3918,6 @@ async def _retry_unconfirmed_short_tail_range(
     om,
     catalog: OhlcvCatalog,
     store: OhlcvStore,
-    legacy_root: Path | None,
     exchange: str,
     coin: str,
     symbol: str,
@@ -3420,6 +3927,7 @@ async def _retry_unconfirmed_short_tail_range(
     rng,
     plan,
     invalid_windows: list[tuple[int, int]],
+    retry_results_out: Optional[list[V2FetchResult]] = None,
 ):
     unconfirmed_tail_attempt = _latest_unconfirmed_short_tail_attempt(
         catalog=catalog,
@@ -3450,7 +3958,7 @@ async def _retry_unconfirmed_short_tail_range(
         ts_to_date(fetch_start_ts),
         ts_to_date(fetch_end_ts),
     )
-    if not await _fetch_coin_range_into_v2_store(
+    raw_result = await _fetch_coin_range_into_v2_store(
         om=om,
         catalog=catalog,
         store=store,
@@ -3459,11 +3967,18 @@ async def _retry_unconfirmed_short_tail_range(
         symbol=symbol,
         start_ts=fetch_start_ts,
         end_ts=fetch_end_ts,
-    ):
+    )
+    result = (
+        raw_result
+        if isinstance(raw_result, V2FetchResult)
+        else V2FetchResult(bool(raw_result), "ok" if raw_result else "failed")
+    )
+    if retry_results_out is not None:
+        retry_results_out.append(result)
+    if not result:
         return rng, plan, invalid_windows, True
     plan = plan_local_symbol_range(
         catalog=catalog,
-        legacy_root=legacy_root,
         exchange=exchange,
         timeframe="1m",
         symbol=symbol,
@@ -3523,7 +4038,7 @@ async def _fetch_coin_range_into_v2_store(
     allow_pre_inception_prefix: bool = False,
     clear_valid_range_ms: tuple[int, int] | None = None,
 ) -> V2FetchResult:
-    if to_standard_exchange_name(exchange) != "binance" or not callable(
+    if not _binance_archives_enabled(om, exchange) or not callable(
         getattr(om, "get_binance_archive_client", None)
     ):
         return await _fetch_coin_range_via_ccxt_into_v2_store(
@@ -3641,6 +4156,12 @@ async def _fetch_coin_range_via_ccxt_into_v2_store(
         om.update_timestamp_range(start_ts, end_ts)
     else:
         om.update_date_range(start_ts, end_ts)
+    boundary_before_fetch = None
+    if allow_pre_inception_prefix:
+        evidence = await _collect_first_timestamp_evidence(
+            om=om, exchange=exchange, coin=coin, symbol=symbol,
+        )
+        boundary_before_fetch = _source_history_boundary(evidence)
     fetch_started = time.perf_counter()
     previous_attempts = catalog.list_fetch_attempts(exchange, "1m", symbol, start_ts, end_ts)
     attempt = len(previous_attempts) + 1
@@ -3994,6 +4515,8 @@ async def _fetch_coin_range_via_ccxt_into_v2_store(
         allow_pre_inception_prefix
         and leading_missing_bars > gap_tolerance_bars
         and trailing_missing_bars == 0
+        and boundary_before_fetch is not None
+        and int(ts[0]) == boundary_before_fetch // interval_ms * interval_ms
     )
     leading_unavailable = leading_missing_bars > gap_tolerance_bars and not pre_inception_prefix_boundary
     if leading_unavailable:
@@ -4278,20 +4801,16 @@ async def prepare_hlcvs_internal(
     end_ts,
     om: HLCVManager,
 ):
-    minimum_coin_age_days = float(require_live_value(config, "minimum_coin_age_days"))
     interval_ms = 60_000
 
-    first_timestamps_unified = await get_first_timestamps_unified(
-        coins, exchange=exchange
-    )
     per_coin_warmups = compute_per_coin_warmup_minutes(config)
     default_warm = int(per_coin_warmups.get("__default__", 0))
 
     valid_coin_data = {}
+    external_source_windows = {}
     global_start_time = float("inf")
     global_end_time = float("-inf")
     await om.load_markets()
-    min_coin_age_ms = 1000 * 60 * 60 * 24 * minimum_coin_age_days
     tradfi_for_stock_perps = _has_stock_perp_calendar_context(
         config.get("backtest", {}).get("ohlcv_source_dir")
     )
@@ -4301,7 +4820,7 @@ async def prepare_hlcvs_internal(
 
     # Async helper to fetch a single coin's data with all validation
     async def fetch_coin_data(coin: str, sem: asyncio.Semaphore):
-        """Fetch and validate data for a single coin. Returns (coin, data, data_bounds) or None."""
+        """Fetch validated rows, time bounds and optional external provenance for a coin."""
         async with sem:  # Rate limiting
             fetch_stage = "validation"
             try:
@@ -4312,65 +4831,6 @@ async def prepare_hlcvs_internal(
                 if not om.has_coin(coin):
                     _pct_log("info", progress.pct(), f"{exchange} coin {coin} missing, skipping")
                     return None
-
-                if coin not in first_timestamps_unified and not (
-                    is_stock_perp_coin and tradfi_for_stock_perps
-                ):
-                    _pct_log(
-                        "info",
-                        progress.pct(),
-                        f"coin {coin} missing from first_timestamps_unified, skipping",
-                    )
-                    return None
-
-                # Minimum coin age validation
-                if minimum_coin_age_days > 0.0 and not (
-                    is_stock_perp_coin and tradfi_for_stock_perps
-                ):
-                    unified_first_ts = _coerce_positive_ts(
-                        first_timestamps_unified.get(coin)
-                    )
-                    if unified_first_ts is None:
-                        _pct_log(
-                            "info",
-                            progress.pct(),
-                            f"{exchange} coin {coin} has no authoritative inception; skipping",
-                        )
-                        return None
-                    fetch_stage = "get_first_timestamp"
-                    first_ts = await om.get_first_timestamp(coin)
-
-                    if first_ts >= end_ts:
-                        _pct_log(
-                            "info",
-                            progress.pct(),
-                            f"{exchange} Coin {coin} too young, start date {ts_to_date(first_ts)}. Skipping",
-                        )
-                        return None
-
-                    coin_age_days = int(
-                        round(utc_ms() - unified_first_ts) / (1000 * 60 * 60 * 24)
-                    )
-                    if coin_age_days < minimum_coin_age_days:
-                        _pct_log(
-                            "info",
-                            progress.pct(),
-                            f"{exchange} Coin {coin}: Not traded due to min_coin_age {int(minimum_coin_age_days)} days. "
-                            f"{coin} is {coin_age_days} days old. Skipping",
-                        )
-                        return None
-
-                    new_adjusted_start_ts = max(
-                        unified_first_ts + min_coin_age_ms, first_ts
-                    )
-                    if new_adjusted_start_ts > adjusted_start_ts:
-                        _pct_log(
-                            "info",
-                            progress.pct(),
-                            f"{exchange} Coin {coin}: Adjusting start date from {ts_to_date(adjusted_start_ts)} "
-                            f"to {ts_to_date(new_adjusted_start_ts)}",
-                        )
-                        adjusted_start_ts = int(new_adjusted_start_ts)
 
                 # Fetch OHLCV data
                 fetch_stage = "get_ohlcvs"
@@ -4410,7 +4870,7 @@ async def prepare_hlcvs_internal(
                 data[~valid_mask, 1:] = np.nan
                 data_bounds = (data[0, 0], data[-1, 0])
 
-                return (coin, data, data_bounds)
+                return coin, data, data_bounds, df.attrs.get("external_source_window")
 
             except HlcvsDataIntegrityError:
                 raise
@@ -4438,7 +4898,9 @@ async def prepare_hlcvs_internal(
             progress.update()
             continue
 
-        coin, data, data_bounds = result
+        coin, data, data_bounds, external_window = result
+        if external_window is not None:
+            external_source_windows[coin] = external_window
         valid_coin_data[coin] = data
         global_start_time = min(global_start_time, data_bounds[0])
         global_end_time = max(global_end_time, data_bounds[1])
@@ -4491,6 +4953,8 @@ async def prepare_hlcvs_internal(
         )
         meta["first_valid_index"] = first_idx
         meta["last_valid_index"] = last_idx
+        if coin in external_source_windows:
+            meta["external_source_window"] = external_source_windows[coin]
         warm_minutes = int(per_coin_warmups.get(coin, default_warm))
         meta["warmup_minutes"] = warm_minutes
         meta["warmup_minutes_source"] = "history"
@@ -4610,10 +5074,6 @@ async def prepare_hlcvs_combined(
             ohlcv_source_dir=config.get("backtest", {}).get("ohlcv_source_dir"),
         )
     btc_om: Optional[HLCVManager] = None
-    legacy_root_cfg = Path(
-        config.get("backtest", {}).get("ohlcv_source_dir") or Path("caches") / "ohlcv"
-    )
-    legacy_root = legacy_root_cfg if legacy_root_cfg.exists() else None
     catalog = OhlcvCatalog(Path("caches") / "ohlcvs" / "catalog.sqlite")
     store = OhlcvStore(Path("caches") / "ohlcvs", catalog)
 
@@ -4631,7 +5091,6 @@ async def prepare_hlcvs_combined(
             normalization_candidate_exchanges=normalization_candidate_exchanges,
             catalog=catalog,
             store=store,
-            legacy_root=legacy_root,
             use_v2_local=use_v2_local,
         )
 
@@ -4648,7 +5107,6 @@ async def prepare_hlcvs_combined(
             force_refetch_gaps=force_refetch_gaps,
             catalog=catalog,
             store=store,
-            legacy_root=legacy_root,
         )
         btc_om = None
 
@@ -4658,14 +5116,7 @@ async def prepare_hlcvs_combined(
 
         logging.info("using BTC/USD benchmark source: %s", btc_source_exchange)
 
-        btc_df = (
-            btc_df.set_index("timestamp")
-            .reindex(timestamps, method="ffill")
-            .ffill()
-            .bfill()
-            .reset_index()
-        )
-        btc_usd_prices = btc_df["close"].values
+        btc_usd_prices = _align_btc_prices(btc_df, timestamps)
 
         warmup_provided = max(0, int(max(0, requested_start_ts - int(timestamps[0])) // minute_ms))
         candidate_report = mss.pop("__candidate_report__", [])
@@ -4726,7 +5177,6 @@ async def _prepare_hlcvs_combined_impl(
     normalization_candidate_exchanges: Optional[Sequence[str]] = None,
     catalog: OhlcvCatalog,
     store: OhlcvStore,
-    legacy_root: Path | None,
     use_v2_local: bool = True,
 ):
     market_settings_sources = market_settings_sources or {}
@@ -4737,17 +5187,9 @@ async def _prepare_hlcvs_combined_impl(
     else:
         exchanges_to_consider = sorted(list(om_dict.keys()))
     normalization_candidate_exchanges = list(normalization_candidate_exchanges or ())
-    minimum_coin_age_days = float(require_live_value(config, "minimum_coin_age_days"))
     interval_ms = 60_000
-    min_coin_age_ms = 1000 * 60 * 60 * 24 * minimum_coin_age_days
     tradfi_for_stock_perps = _has_stock_perp_calendar_context(
         config.get("backtest", {}).get("ohlcv_source_dir")
-    )
-    timestamp_exchanges = list(
-        dict.fromkeys([*exchanges_to_consider, *forced_sources.values()])
-    )
-    first_timestamps_unified = await get_first_timestamps_unified(
-        coins, exchanges=timestamp_exchanges
     )
 
     per_coin_warmups = compute_per_coin_warmup_minutes(config)
@@ -4765,7 +5207,7 @@ async def _prepare_hlcvs_combined_impl(
     market_settings_sources = _filter_market_settings_sources_for_coins(
         market_settings_sources, coins
     )
-    coins = _normalize_combined_coins(coins, forced_sources, om_dict, first_timestamps_unified)
+    coins = _normalize_combined_coins(coins, forced_sources, om_dict)
 
     progress = ProgressTracker(len(coins), "combined fetching candles")
     progress.maybe_log(force=True)
@@ -4781,9 +5223,6 @@ async def _prepare_hlcvs_combined_impl(
             sem=sem,
             base_start_ts=base_start_ts,
             end_ts=end_ts,
-            first_timestamps_unified=first_timestamps_unified,
-            minimum_coin_age_days=minimum_coin_age_days,
-            min_coin_age_ms=min_coin_age_ms,
             tradfi_for_stock_perps=tradfi_for_stock_perps,
             forced_sources=forced_sources,
             market_settings_sources=market_settings_sources,
@@ -4795,7 +5234,6 @@ async def _prepare_hlcvs_combined_impl(
             force_refetch_gaps=force_refetch_gaps,
             catalog=catalog,
             store=store,
-            legacy_root=legacy_root,
             use_v2_local=use_v2_local,
             candidate_report=candidate_report,
         )
@@ -4815,6 +5253,9 @@ async def _prepare_hlcvs_combined_impl(
 
         chosen_data_per_coin[result.coin] = result.best_df
         chosen_mss_per_coin[result.coin] = result.market_settings
+        external_window = result.best_df.attrs.get("external_source_window")
+        if external_window is not None:
+            chosen_mss_per_coin[result.coin]["external_source_window"] = external_window
         chosen_candidates_per_coin[result.coin] = result.candidates
         selected_candidate = next(
             candidate
@@ -5043,37 +5484,32 @@ async def _prepare_hlcvs_combined_impl(
     return chosen_mss_per_coin, timestamps, aligned_values_by_coin
 
 
+def _forced_hyperliquid_stock_perp_alias(coin: str, forced_sources: Dict[str, str]) -> str | None:
+    """Return the possible reader alias for a bare coin forced to Hyperliquid."""
+    if coin.startswith("xyz:"):
+        return None
+    alias = f"xyz:{coin}"
+    forced_exchange = forced_sources.get(coin)
+    if forced_exchange is None:
+        forced_exchange = forced_sources.get(alias)
+    return alias if to_standard_exchange_name(forced_exchange) == "hyperliquid" else None
+
+
 def _normalize_combined_coins(
     coins: Sequence[str],
     forced_sources: Dict[str, str],
     om_dict: Dict[str, HLCVManager],
-    first_timestamps_unified: dict,
 ) -> list[str]:
-    def normalize_stock_perp_coin(coin: str, forced_exchange: Optional[str]) -> str:
-        if forced_exchange != "hyperliquid":
-            return coin
-        if coin.startswith("xyz:"):
-            return coin
-        hl_om = om_dict.get("hyperliquid")
-        if hl_om and hl_om.markets:
-            xyz_coin = f"xyz:{coin}"
-            xyz_symbol = coin_to_symbol(xyz_coin, "hyperliquid")
-            if xyz_symbol and xyz_symbol in hl_om.markets:
-                logging.info(f"Normalizing stock perp coin: {coin} -> {xyz_coin}")
-                return xyz_coin
-        return coin
-
+    hl_om = om_dict.get("hyperliquid")
     normalized_coins = []
     for coin in coins:
-        forced_ex = forced_sources.get(coin)
-        if forced_ex is None and coin.startswith("xyz:"):
-            forced_ex = forced_sources.get(coin[4:])
-        elif forced_ex is None and not coin.startswith("xyz:"):
-            forced_ex = forced_sources.get(f"xyz:{coin}")
-        normalized_coin = normalize_stock_perp_coin(coin, forced_ex)
-        normalized_coins.append(normalized_coin)
-        if normalized_coin != coin and coin in first_timestamps_unified:
-            first_timestamps_unified.setdefault(normalized_coin, first_timestamps_unified[coin])
+        alias = _forced_hyperliquid_stock_perp_alias(coin, forced_sources)
+        if alias and hl_om and hl_om.markets:
+            symbol = coin_to_symbol(alias, "hyperliquid")
+            if symbol and symbol in hl_om.markets:
+                logging.info("Normalizing stock perp coin: %s -> %s", coin, alias)
+                coin = alias
+        normalized_coins.append(coin)
     return sorted(set(normalized_coins))
 
 
@@ -5082,51 +5518,16 @@ def _plan_combined_coin(
     coin: str,
     base_start_ts: int,
     end_ts: int,
-    first_timestamps_unified: dict,
-    minimum_coin_age_days: float,
-    min_coin_age_ms: int,
     tradfi_for_stock_perps: bool,
     forced_sources: Dict[str, str],
     exchanges_to_consider: Sequence[str],
     normalization_candidate_exchanges: Sequence[str] = (),
 ) -> Optional[CombinedCoinPlan]:
-    is_stock_perp_coin = coin.startswith("xyz:")
-    if coin not in first_timestamps_unified and not (is_stock_perp_coin and tradfi_for_stock_perps):
-        return None
-
-    if is_stock_perp_coin and tradfi_for_stock_perps:
-        effective_start_ts = int(base_start_ts)
-        coin_fts = None
-    else:
-        coin_fts = _coerce_positive_ts(first_timestamps_unified[coin])
-        if minimum_coin_age_days > 0.0 and coin_fts is None:
-            logging.info(
-                "%s: skipping - no authoritative inception for min_age=%d days",
-                coin,
-                int(minimum_coin_age_days),
-            )
-            return None
-        coin_fts = int(coin_fts or 0)
-        effective_start_ts = max(int(base_start_ts), coin_fts + int(min_coin_age_ms))
+    # Listing/source availability still bounds actual rows; admission age is
+    # applied independently by Rust and must not crop either side's history.
+    effective_start_ts = int(base_start_ts)
     if effective_start_ts > end_ts:
-        logging.info(
-            "%s: skipping - effective start %s > end %s (coin first available: %s, min_age=%d days)",
-            coin,
-            ts_to_date(effective_start_ts),
-            ts_to_date(end_ts),
-            ts_to_date(coin_fts) if coin_fts is not None else "tradfi",
-            int(minimum_coin_age_days),
-        )
         return None
-    if effective_start_ts > base_start_ts:
-        logging.info(
-            "%s: adjusting start from %s to %s (coin first available: %s, min_age=%d days)",
-            coin,
-            ts_to_date(base_start_ts),
-            ts_to_date(effective_start_ts),
-            ts_to_date(coin_fts) if coin_fts is not None else "tradfi",
-            int(minimum_coin_age_days),
-        )
 
     forced_exchange = forced_sources.get(coin)
     if forced_exchange is None and coin.startswith("xyz:"):
@@ -5144,6 +5545,29 @@ def _plan_combined_coin(
         selection_exchanges=tuple(selection_exchanges),
         candidate_exchanges=tuple(candidate_exchanges),
     )
+
+
+def _candidate_trailing_gap_count(candidate: CombinedExchangeCandidate) -> int:
+    if int(candidate.trailing_gap_count) > 0:
+        return int(candidate.trailing_gap_count)
+    summary = candidate.summary
+    if summary is not None and summary.last_ts is not None and summary.remaining_gaps:
+        last_ts = int(summary.last_ts)
+        for gap in summary.remaining_gaps:
+            start_ts = int(gap["start_ts"])
+            end_ts = int(gap["end_ts"])
+            if start_ts == last_ts + 60_000 and end_ts >= start_ts:
+                return int((end_ts - last_ts) // 60_000)
+    return 0
+
+
+def _combined_candidate_tail_rank(candidate: CombinedExchangeCandidate) -> int:
+    trailing = _candidate_trailing_gap_count(candidate)
+    if trailing <= 0:
+        return 0
+    if trailing > 24 * 60:
+        return 1
+    return 2
 
 
 def _pick_best_combined_candidate(
@@ -5178,11 +5602,14 @@ def _pick_best_combined_candidate(
             ),
         )
 
-    # Partial candidates still compete on data integrity. Configuration order only
-    # breaks exact coverage/gap ties; volume must never choose the candle source.
+    # Partial candidates still compete on data integrity: prefer candidates that
+    # cover through requested end over trailing gaps, and prefer clean >24h
+    # delisting tails over unclosed short trailing holes. Configuration order
+    # only breaks exact quality ties; volume must never choose the candle source.
     return min(
         candidates,
         key=lambda candidate: (
+            _combined_candidate_tail_rank(candidate),
             -int(candidate.coverage_count),
             int(candidate.gap_count),
             priority_rank.get(to_standard_exchange_name(candidate.exchange), len(priority_rank)),
@@ -5201,9 +5628,21 @@ def _combined_candidate_selection_reason(
         return "only_usable_candidate"
     if chosen.full_range:
         return "configured_priority_among_full_range_candidates"
-    best_coverage = max(int(candidate.coverage_count) for candidate in candidates)
+    best_tail_rank = min(_combined_candidate_tail_rank(candidate) for candidate in candidates)
+    tail_peers = [
+        candidate
+        for candidate in candidates
+        if _combined_candidate_tail_rank(candidate) == best_tail_rank
+    ]
+    if len(tail_peers) < len(candidates) and len(tail_peers) == 1:
+        return (
+            "covers_requested_end_over_trailing_gap"
+            if best_tail_rank == 0
+            else "delisting_tail_over_unclosed_trailing_gap"
+        )
+    best_coverage = max(int(candidate.coverage_count) for candidate in tail_peers)
     coverage_peers = [
-        candidate for candidate in candidates if int(candidate.coverage_count) == best_coverage
+        candidate for candidate in tail_peers if int(candidate.coverage_count) == best_coverage
     ]
     if len(coverage_peers) == 1:
         return "highest_partial_coverage"
@@ -5224,10 +5663,28 @@ def _combined_summary_from_result(
     source_layer: str,
 ) -> tuple[CombinedExchangeCandidate, CombinedCandidateSummary]:
     ex, df, coverage_count, gap_count, total_volume = result
-    first_ts = int(df["timestamp"].iloc[0]) if not df.empty else None
-    last_ts = int(df["timestamp"].iloc[-1]) if not df.empty else None
+    if not df.empty:
+        timestamps = df["timestamp"].to_numpy(copy=False)
+        if "valid" in df:
+            observed = df["valid"].eq(True).to_numpy(dtype=bool, copy=False)
+            if observed.any():
+                first_ts = int(timestamps[int(observed.argmax())])
+                last_ts = int(timestamps[-1 - int(observed[::-1].argmax())])
+            else:
+                first_ts, last_ts = None, None
+        else:
+            first_ts = int(timestamps[0])
+            last_ts = int(timestamps[-1])
+    else:
+        first_ts, last_ts = None, None
     requested_rows = int((int(end_ts) - int(effective_start_ts)) // 60_000) + 1
     remaining_gap_count = max(0, requested_rows - int(coverage_count))
+    if last_ts is None:
+        trailing_gap_count = requested_rows
+    elif last_ts < int(end_ts):
+        trailing_gap_count = int((int(end_ts) - int(last_ts)) // 60_000)
+    else:
+        trailing_gap_count = 0
     full_range = (
         first_ts == int(effective_start_ts)
         and last_ts == int(end_ts)
@@ -5268,6 +5725,7 @@ def _combined_summary_from_result(
         total_volume=float(total_volume),
         full_range=full_range,
         summary=summary,
+        trailing_gap_count=trailing_gap_count,
     )
     return candidate, summary
 
@@ -5369,9 +5827,6 @@ async def _resolve_combined_coin(
     sem: asyncio.Semaphore,
     base_start_ts: int,
     end_ts: int,
-    first_timestamps_unified: dict,
-    minimum_coin_age_days: float,
-    min_coin_age_ms: int,
     tradfi_for_stock_perps: bool,
     forced_sources: Dict[str, str],
     market_settings_sources: Dict[str, str],
@@ -5383,7 +5838,6 @@ async def _resolve_combined_coin(
     force_refetch_gaps: bool,
     catalog: OhlcvCatalog,
     store: OhlcvStore,
-    legacy_root: Path | None,
     use_v2_local: bool = True,
     candidate_report: list[dict] | None = None,
 ) -> Optional[CombinedCoinResolution]:
@@ -5392,9 +5846,6 @@ async def _resolve_combined_coin(
             coin=coin,
             base_start_ts=base_start_ts,
             end_ts=end_ts,
-            first_timestamps_unified=first_timestamps_unified,
-            minimum_coin_age_days=minimum_coin_age_days,
-            min_coin_age_ms=min_coin_age_ms,
             tradfi_for_stock_perps=tradfi_for_stock_perps,
             forced_sources=forced_sources,
             exchanges_to_consider=exchanges_to_consider,
@@ -5414,7 +5865,6 @@ async def _resolve_combined_coin(
                 force_refetch_gaps=force_refetch_gaps,
                 catalog=catalog,
                 store=store,
-                legacy_root=legacy_root,
                 exchanges_to_consider=exchanges_to_consider,
                 use_v2_local=use_v2_local,
                 candidate_report=candidate_report,
@@ -5470,9 +5920,7 @@ async def _resolve_combined_coin(
         except Exception as e:
             logging.error(f"Error processing coin {coin}: {e}")
             traceback.print_exc()
-            if plan.forced_exchange or is_offline():
-                raise
-            return None
+            raise
 
 
 async def _load_combined_coin_candidates(
@@ -5483,7 +5931,6 @@ async def _load_combined_coin_candidates(
     force_refetch_gaps: bool,
     catalog: OhlcvCatalog,
     store: OhlcvStore,
-    legacy_root: Path | None,
     exchanges_to_consider: Sequence[str],
     use_v2_local: bool = True,
     candidate_report: list[dict] | None = None,
@@ -5515,7 +5962,6 @@ async def _load_combined_coin_candidates(
                     progress_position=position_map.get(ex, 1),
                     catalog=catalog,
                     store=store,
-                    legacy_root=legacy_root,
                     use_v2_local=use_v2_local,
                 )
             )
@@ -5531,6 +5977,7 @@ async def _load_combined_coin_candidates(
 
     candidates: list[CombinedExchangeCandidate] = []
     for ex, result in zip(plan.candidate_exchanges, results):
+        source_unavailable = isinstance(result, SourceHistoryUnavailable)
         symbol = None
         try:
             symbol = om_dict[ex].get_symbol(plan.coin) if om_dict[ex].has_coin(plan.coin) else None
@@ -5539,32 +5986,37 @@ async def _load_combined_coin_candidates(
         if isinstance(result, Exception):
             if is_offline():
                 raise result
-            if ex in selection_exchange_set:
+            if source_unavailable:
+                logging.warning("%s: candle source %s has unverified history; unavailable",
+                                plan.coin, ex)
+                result = None
+            elif ex in selection_exchange_set:
                 raise RuntimeError(f"Exchange {ex} failed for coin {plan.coin}") from result
-            summary = _ineligible_combined_summary(
-                coin=plan.coin,
-                exchange=ex,
-                symbol=symbol,
-                reason=f"normalization_candidate_fetch_failed:{type(result).__name__}",
-                gap_class="unknown",
-                effective_start_ts=start_ts_by_exchange[ex],
-                end_ts=end_ts,
-            )
-            if candidate_report is not None:
-                candidate_report.append(summary.to_dict())
-            logging.warning(
-                "%s: optional normalization candidate %s failed (%s)",
-                plan.coin,
-                ex,
-                type(result).__name__,
-            )
-            continue
+            else:
+                summary = _ineligible_combined_summary(
+                    coin=plan.coin,
+                    exchange=ex,
+                    symbol=symbol,
+                    reason=f"normalization_candidate_fetch_failed:{type(result).__name__}",
+                    gap_class="unknown",
+                    effective_start_ts=start_ts_by_exchange[ex],
+                    end_ts=end_ts,
+                )
+                if candidate_report is not None:
+                    candidate_report.append(summary.to_dict())
+                logging.warning(
+                    "%s: optional normalization candidate %s failed (%s)",
+                    plan.coin,
+                    ex,
+                    type(result).__name__,
+                )
+                continue
         if result is None:
             summary = _ineligible_combined_summary(
                 coin=plan.coin,
                 exchange=ex,
                 symbol=symbol,
-                reason="unavailable",
+                reason="unverified_source_history" if source_unavailable else "unavailable",
                 gap_class="unknown",
                 effective_start_ts=start_ts_by_exchange[ex],
                 end_ts=end_ts,
@@ -5598,7 +6050,6 @@ async def _load_combined_btc_prices(
     force_refetch_gaps: bool,
     catalog: OhlcvCatalog,
     store: OhlcvStore,
-    legacy_root: Path | None,
     ohlcv_source_dir: str | None = None,
     use_v2_local: bool = True,
 ) -> tuple[pd.DataFrame, Optional[str]]:
@@ -5621,7 +6072,7 @@ async def _load_combined_btc_prices(
             ohlcv_source_dir=ohlcv_source_dir if not use_v2_local else None,
         )
         try:
-            btc_om.update_date_range(int(timestamps[0]), int(timestamps[-1]))
+            btc_om.update_timestamp_range(int(timestamps[0]), int(timestamps[-1]))
             logging.info(
                 "loading BTC/USD prices from %s for range %s to %s",
                 btc_exchange,
@@ -5641,7 +6092,6 @@ async def _load_combined_btc_prices(
                     om=btc_om,
                     catalog=catalog,
                     store=store,
-                    legacy_root=legacy_root,
                     exchange=to_standard_exchange_name(btc_exchange),
                     coin="BTC",
                     symbol=btc_symbol,
@@ -5662,17 +6112,9 @@ async def _load_combined_btc_prices(
                     else pd.DataFrame()
                 )
             if not btc_df.empty:
-                if (
-                    int(btc_df["timestamp"].iloc[0]) > int(timestamps[0])
-                    or int(btc_df["timestamp"].iloc[-1]) < int(timestamps[-1])
+                if not _btc_candidate_covers_range(
+                    btc_df, btc_exchange, int(timestamps[0]), int(timestamps[-1])
                 ):
-                    logging.warning(
-                        "BTC/USD candidate %s does not cover requested range %s to %s; "
-                        "trying next source",
-                        btc_exchange,
-                        ts_to_date(int(timestamps[0])),
-                        ts_to_date(int(timestamps[-1])),
-                    )
                     continue
                 btc_source_exchange = btc_exchange
                 return btc_df.loc[:, ["timestamp", "close"]], btc_source_exchange
@@ -5705,7 +6147,6 @@ async def fetch_data_for_coin_and_exchange(
     progress_position: int = 1,
     catalog: OhlcvCatalog | None = None,
     store: OhlcvStore | None = None,
-    legacy_root: Path | None = None,
     use_v2_local: bool = False,
 ):
     t0 = time.monotonic()
@@ -5744,7 +6185,6 @@ async def fetch_data_for_coin_and_exchange(
             om=om,
             catalog=catalog,
             store=store,
-            legacy_root=legacy_root,
             exchange=to_standard_exchange_name(ex),
             coin=coin,
             symbol=symbol,

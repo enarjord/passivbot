@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 import live.event_emitters as live_event_emitters
+from config.schema import get_expanded_config_prototype
 from live.event_bus import (
     ConsoleSummarySink,
     EventTypes,
@@ -103,6 +104,9 @@ class RecorderPublisher:
         }
         self.completed_candles.append(entry)
         return entry["candles"]
+
+    def completed_hour_rollup_due(self, symbol, ts):
+        return False
 
     def close(self):
         self.closed = True
@@ -453,10 +457,12 @@ def test_startup_timing_event_carries_configured_diagnostic_budgets(monkeypatch)
             self.bot_id = "bot_1"
             self.config = {
                 "live": {
-                    "startup_phase_budgets": {
-                        "account": {
-                            "elapsed_ms": 10_000,
-                            "since_previous_ms": 5_000,
+                    "startup": {
+                        "startup_phase_budgets": {
+                            "account": {
+                                "elapsed_milliseconds": 10_000,
+                                "since_previous_milliseconds": 5_000,
+                            }
                         }
                     }
                 }
@@ -1415,10 +1421,7 @@ def test_state_debug_profile_adds_bounded_refresh_shape():
 
 def test_build_health_summary_payload_includes_resource_pressure(monkeypatch):
     import passivbot as pb_mod
-    from live.console_health import (
-        observe_ordinary_acceptance,
-        observe_ordinary_outer_cycle,
-    )
+    from live.console_health import observe_ordinary_acceptance, observe_ordinary_outer_cycle
 
     class FakePipeline:
         def __init__(self):
@@ -1530,10 +1533,10 @@ def test_build_health_summary_payload_includes_resource_pressure(monkeypatch):
     )
 
     bot = FakeBot()
+    bot._health_asyncio_errors = 4
     observe_ordinary_acceptance(bot, 159_100)
     observe_ordinary_outer_cycle(bot, 159_700, accepted=True)
     payload = bot._build_health_summary_payload(now_ms=160_000)
-    assert payload["ordinary_progress"]["last_accepted_age_ms"] == 900
 
     assert payload["uptime_ms"] == 60_000
     assert payload["health_summary_lag_ms"] == 2345
@@ -1541,6 +1544,11 @@ def test_build_health_summary_payload_includes_resource_pressure(monkeypatch):
     assert payload["positions_short"] == 1
     assert payload["quote"] == "USDT"
     assert payload["error_budget_max"] == 10
+    assert payload["async_errors_total"] == 4
+    assert payload["ordinary_progress"] == dict(
+        last_accepted_age_ms=900, last_outer_cycle_age_ms=300,
+        without_acceptance_ms=None, stalled=False, last_defer=None,
+    )
     assert "slow_phases" not in payload
     assert payload["rss_bytes"] == 123456
     assert payload["memory_percent"] == 12.5
@@ -1779,8 +1787,9 @@ def test_log_health_summary_structured_console_owns_periodic_line(caplog, monkey
         "passivbot.live_event_console"
     }
     combined = " ".join(record.message for record in health_records)
-    assert "last_loop=2.5s" in combined and "open_orders=0" in combined
-    assert "ws_reconnects_total=4" in combined and "errors_1h=1/10" in combined
+    assert "last_accepted_plan=? last_order_ack=?" in combined
+    assert "close=resting:0/waiting:0/blocked:0/unknown:1" in combined
+    assert "execution_errors_1h=1/10" in combined
     assert bot.candle_health_called is True
     assert bot.payload_now_ms == 200000
     assert bot.payload_reset_event_pipeline_timing is True
@@ -1788,6 +1797,8 @@ def test_log_health_summary_structured_console_owns_periodic_line(caplog, monkey
     assert event.event_type == EventTypes.HEALTH_SUMMARY
     assert event.cycle_id == "cy_health"
     assert event.data["rss_bytes"] == 987654
+    assert event.data["last_loop_duration_ms"] == 2500
+    assert event.data["ws_reconnects"] == 4
     assert event.data["errors_last_hour"] == 1
     assert confirmed == [17]
     assert restored == []
@@ -1870,9 +1881,10 @@ def test_log_health_summary_uses_legacy_fallback_without_console_sink(
     ]
     assert health_records
     combined = " ".join(record.message for record in health_records)
-    assert "last_loop=39.5s" in combined and "rss=83.6MiB" in combined
-    assert "account_age=?" in combined
+    assert "last_accepted_plan=? last_order_ack=?" in combined
+    assert "account_pending=balance,positions,open_orders" in combined
     assert sink.events[0].event_type == EventTypes.HEALTH_SUMMARY
+    assert sink.events[0].data["rss_bytes"] == 87_658_496
     assert bot._live_event_pipeline.close(timeout=2.0) is True
 
 
@@ -1921,8 +1933,8 @@ def test_log_health_summary_uses_fallback_when_emitter_missing(caplog, monkeypat
     lines = [record.message for record in caplog.records if "[health]" in record.message]
     assert lines
     assert all(len(line) <= 170 for line in lines)
-    assert "last_cycle=?" in " ".join(lines)
-    assert "last_loop=n/a" in lines[0] and "account_age=?" in lines[0]
+    assert "last_accepted_plan=? last_order_ack=?" in lines[0]
+    assert "account_pending=balance,positions,open_orders" in " ".join(lines)
     assert bot._live_event_pipeline.close(timeout=2.0) is True
 
 
@@ -2043,7 +2055,6 @@ def test_forager_and_ema_summary_emitters_emit_structured_events():
         selected_symbols=["BTC/USDT:USDT"],
         slots_open=True,
         max_n_positions=3,
-        clip_pct=0.1,
         volatility_drop_pct=0.25,
         max_age_ms=300_000,
         fetch_budget=1,
@@ -2406,13 +2417,12 @@ def test_forager_debug_profile_adds_bounded_selection_shape():
         selected_symbols=["BTC/USDT:USDT"],
         slots_open=True,
         max_n_positions=4,
-        clip_pct=0.1,
         volatility_drop_pct=0.25,
         max_age_ms=300_000,
         fetch_budget=2,
         incumbent_symbols=["ETH/USDT:USDT"],
         slots_to_fill=1,
-        score_hysteresis_pct=0.03,
+        score_hysteresis_margin=0.03,
         top_scores=[
             {
                 "symbol": "BTC/USDT:USDT",
@@ -3034,7 +3044,7 @@ async def test_candle_disk_coverage_audit_emits_structured_events(monkeypatch):
     bot.user = "okx_01"
     bot.bot_id = "bot_1"
     bot.cm = FakeCandleManager()
-    bot.config = {"live": {}}
+    bot.config = {"live": {}, "bot": {"portfolio": {"warmup": {"max_minutes": None}}}}
     bot.active_symbols = ["BTC/USDT:USDT"]
     bot.open_orders = {}
     bot.positions = {}
@@ -3212,6 +3222,7 @@ def test_candle_persist_handler_preserves_monitor_and_emits_flush_summary():
 
         def __init__(self):
             self.monitor_publisher = RecorderPublisher()
+            self.cm = SimpleNamespace(_now_ms=lambda: 120_000)
             self._bot_ready = True
             self._cache_flush_event_throttle_seconds = 60.0
             self.flush_events = []
@@ -3357,7 +3368,6 @@ def test_forager_and_ema_summary_emitters_are_best_effort_on_malformed_inputs(ca
             selected_symbols=["BTC/USDT:USDT"],
             slots_open=True,
             max_n_positions=1,
-            clip_pct=0.0,
             volatility_drop_pct=0.0,
             max_age_ms=60_000,
             fetch_budget=1,
@@ -4283,9 +4293,9 @@ def test_unstuck_status_event_emits_structured_summary():
                 "status": "ok",
                 "allowance": -12.3,
                 "peak": 1000.0,
-                "pct_from_peak": -1.2,
-                "loss_allowance_pct": 0.01,
-                "override_loss_allowance_pcts": {
+                "change_from_peak_percent": -1.2,
+                "loss_allowance_fraction": 0.01,
+                "override_loss_allowance_fractions": {
                     "ETH/USDT:USDT": 0.004,
                     "BTC/USDT:USDT": 0.005,
                 },
@@ -4295,8 +4305,8 @@ def test_unstuck_status_event_emits_structured_summary():
                 },
                 "next_symbol": "BTC/USDT:USDT",
                 "next_target_price": 101_000.0,
-                "next_target_distance_ratio": 0.005,
-                "next_unstuck_trigger_distance_ratio": 0.0125,
+                "next_target_price_offset_fraction": 0.005,
+                "next_unstuck_trigger_price_offset_fraction": 0.0125,
             },
             "short": {"status": "disabled"},
         },
@@ -4318,8 +4328,8 @@ def test_unstuck_status_event_emits_structured_summary():
     long = event.data["sides"]["long"]
     assert long["allowance"] == pytest.approx(-12.3)
     assert long["over_budget"] is True
-    assert long["override_loss_allowance_pct_count"] == 2
-    assert long["override_loss_allowance_pcts"] == {
+    assert long["override_loss_allowance_fraction_count"] == 2
+    assert long["override_loss_allowance_fractions"] == {
         "BTC/USDT:USDT": pytest.approx(0.005),
         "ETH/USDT:USDT": pytest.approx(0.004),
     }
@@ -4330,8 +4340,8 @@ def test_unstuck_status_event_emits_structured_summary():
     }
     assert long["next_symbol"] == "BTC/USDT:USDT"
     assert long["next_target_price"] == pytest.approx(101_000.0)
-    assert long["next_target_distance_ratio"] == pytest.approx(0.005)
-    assert long["next_unstuck_trigger_distance_ratio"] == pytest.approx(0.0125)
+    assert long["next_target_price_offset_fraction"] == pytest.approx(0.005)
+    assert long["next_unstuck_trigger_price_offset_fraction"] == pytest.approx(0.0125)
     assert bot._live_event_pipeline.close(timeout=2.0) is True
 
 
@@ -4371,9 +4381,9 @@ def test_trailing_status_event_emits_structured_summary():
             "triggered": False,
             "threshold_met": True,
             "retracement_met": False,
-            "threshold_pct": 0.01,
+            "threshold_fraction": 0.01,
             "threshold_price": 101_000.0,
-            "retracement_pct": 0.004,
+            "retracement_fraction": 0.004,
             "retracement_price": 100_596.0,
             "current_price": 100_700.0,
             "position_price": 100_000.0,
@@ -4398,9 +4408,9 @@ def test_trailing_status_event_emits_structured_summary():
     assert event.data["selected_mode"] == "trailing"
     assert event.data["threshold_met"] is True
     assert event.data["retracement_met"] is False
-    assert event.data["threshold_pct"] == pytest.approx(0.01)
+    assert event.data["threshold_fraction"] == pytest.approx(0.01)
     assert event.data["threshold_price"] == pytest.approx(101_000.0)
-    assert event.data["retracement_pct"] == pytest.approx(0.004)
+    assert event.data["retracement_fraction"] == pytest.approx(0.004)
     assert event.data["retracement_price"] == pytest.approx(100_596.0)
     assert event.data["threshold_projection_retracement_price"] == pytest.approx(
         100_596.0
@@ -4408,7 +4418,8 @@ def test_trailing_status_event_emits_structured_summary():
     assert bot._live_event_pipeline.close(timeout=2.0) is True
 
 
-def test_unstuck_selection_event_emits_structured_summary():
+@pytest.mark.parametrize(("pside", "distance"), [("long", -0.02), ("short", 0.02)])
+def test_unstuck_selection_event_emits_structured_summary(pside, distance):
     import passivbot as pb_mod
 
     sink = ListEventSink()
@@ -4432,9 +4443,9 @@ def test_unstuck_selection_event_emits_structured_summary():
 
     bot._emit_unstuck_selection_event(
         symbol="SUI/USDT:USDT",
-        pside="long",
-        entry_price=1.0,
-        current_price=1.1,
+        pside=pside,
+        entry_price=100.0,
+        current_price=98.0,
         allowance=-12.3,
         changed=True,
     )
@@ -4444,14 +4455,14 @@ def test_unstuck_selection_event_emits_structured_summary():
     assert event.event_type == EventTypes.UNSTUCK_SELECTION
     assert event.cycle_id == "cy_unstuck_selection"
     assert event.symbol == "SUI/USDT:USDT"
-    assert event.pside == "long"
+    assert event.pside == pside
     assert event.reason_code == "unstuck_selection"
     assert event.component == "risk.unstuck.selection"
     assert event.tags == ("risk", "unstuck", "selection")
     assert event.data["changed"] is True
-    assert event.data["entry_price"] == pytest.approx(1.0)
-    assert event.data["current_price"] == pytest.approx(1.1)
-    assert event.data["price_diff_pct"] == pytest.approx(10.0)
+    assert event.data["entry_price"] == pytest.approx(100.0)
+    assert event.data["current_price"] == pytest.approx(98.0)
+    assert event.data["signed_entry_distance_fraction"] == pytest.approx(distance)
     assert event.data["allowance"] == pytest.approx(-12.3)
     assert bot._live_event_pipeline.close(timeout=2.0) is True
 
@@ -4493,6 +4504,7 @@ def test_log_new_fill_events_emits_fill_ingested_event():
     source_derived_fill_id = "+".join(source_ids)
     event = SimpleNamespace(
         id=source_derived_fill_id,
+        raw=[{"data": {"order": "order-a"}}],
         timestamp=1_782_271_234_000,
         symbol="ETH/USDT:USDT",
         side="sell",
@@ -4517,6 +4529,7 @@ def test_log_new_fill_events_emits_fill_ingested_event():
     assert bot._live_event_pipeline.flush(timeout=2.0) is True
     live_event = sink.events[-1]
     assert live_event.event_type == EventTypes.FILL_INGESTED
+    assert live_event.order_id == "order-a"
     assert live_event.cycle_id == "cy_21"
     assert live_event.symbol == "ETH/USDT:USDT"
     assert live_event.pside == "long"
@@ -5114,7 +5127,7 @@ def test_fills_refresh_debug_profile_adds_bounded_coverage_shape():
 async def test_execute_orders_parent_records_order_opened_event(monkeypatch):
     from live.hsl_live import Owner
 
-    monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+    monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
     import passivbot as pb_mod
 
     sink = ListEventSink()
@@ -5132,6 +5145,9 @@ async def test_execute_orders_parent_records_order_opened_event(monkeypatch):
         )
         _log_market_execution_notice = pb_mod.Passivbot._log_market_execution_notice
         _ensure_freshness_ledger = pb_mod.Passivbot._ensure_freshness_ledger
+        _cancel_result_requires_full_authoritative_confirmation = (
+            pb_mod.Passivbot._cancel_result_requires_full_authoritative_confirmation
+        )
 
         def __init__(self):
             self.monitor_publisher = RecorderPublisher()
@@ -5149,6 +5165,9 @@ async def test_execute_orders_parent_records_order_opened_event(monkeypatch):
                 monitor_sinks=[],
             )
 
+        def _orchestrator_uses_realized_pnl(self):
+            return False
+
         def live_value(self, key):
             assert key == "max_n_creations_per_batch"
             return 5
@@ -5159,8 +5178,8 @@ async def test_execute_orders_parent_records_order_opened_event(monkeypatch):
         def log_order_action(self, *args, **kwargs):
             return None
 
-        def _log_order_action_summary(self, *args, **kwargs):
-            return None
+        def _log_order_action_summary(self, grouped_orders, action):
+            self.candidate_summary = (grouped_orders, action)
 
         def _build_order_params(self, _order):
             return {}
@@ -5169,6 +5188,8 @@ async def test_execute_orders_parent_records_order_opened_event(monkeypatch):
             return None
 
         async def execute_orders(self, orders):
+            assert not hasattr(self, "candidate_summary")
+            assert self._health_orders_placed == 0  # no acknowledgement yet
             context = self._execution_connector_call_context
             assert context["action"] == "create"
             assert context["orders"][0] is orders[0]
@@ -5206,6 +5227,7 @@ async def test_execute_orders_parent_records_order_opened_event(monkeypatch):
 
     assert len(res) == 1
     assert bot._execution_connector_call_context is None
+    assert bot.candidate_summary == ({order["symbol"]: [order]}, "create candidate")
     assert bot._health_orders_placed == 1
     assert bot.monitor_publisher.events[-1]["kind"] == "order.opened"
     assert bot.monitor_publisher.events[-1]["symbol"] == "BTC/USDT:USDT"
@@ -5262,7 +5284,7 @@ def test_execution_debug_profile_adds_bounded_order_write_shape():
         "reduce_only": False,
         "custom_id": "raw-client-order-id-123",
         "id": "raw-exchange-order-id-456",
-        "_delta": {"price_pct_diff": 0.001, "qty_pct_diff": 0.002},
+        "_delta": {"price_difference_percent": 0.001, "qty_difference_percent": 0.002},
     }
     result = {
         "id": "raw-result-order-id-789",
@@ -5573,7 +5595,7 @@ def test_connector_call_event_is_bounded_and_correlated_to_batch_action():
         "raw_payload": "RAW_CONNECTOR_SECRET",
         "_context": "/private/operator/path",
         "_reason": "RAW_CONNECTOR_REASON_SECRET",
-        "_delta": {"price_pct_diff": float("inf"), "qty_pct_diff": 0.002},
+        "_delta": {"price_difference_percent": float("inf"), "qty_difference_percent": 0.002},
     }
     bot._execution_connector_call_context = {
         "action": "create",
@@ -5602,7 +5624,7 @@ def test_connector_call_event_is_bounded_and_correlated_to_batch_action():
     assert event.data["connector_route"] == "base"
     assert len(event.data["order_type"]) == 64
     assert len(event.data["pb_order_type"]) == 64
-    assert event.data["delta"] == {"qty_pct_diff": 0.002}
+    assert event.data["delta"] == {"qty_difference_percent": 0.002}
     rendered = json.dumps(event.to_dict(), sort_keys=True)
     assert "RAW_CONNECTOR_SECRET" not in rendered
     assert "RAW_CONNECTOR_REASON_SECRET" not in rendered
@@ -6098,6 +6120,69 @@ def test_monitor_record_price_ticks_delegates_valid_prices_only():
     assert all(entry["source"] == "test" for entry in bot.monitor_publisher.price_ticks)
 
 
+@pytest.mark.parametrize("gap_kind", ["missing", "synthetic"])
+def test_minute_monitor_publishes_only_the_complete_closed_hour(
+    tmp_path, monkeypatch, gap_kind
+):
+    from candlestick_manager import CANDLE_DTYPE, ONE_MIN_MS, CandlestickManager
+    from config import get_template_config
+    from monitor_publisher import MonitorPublisher
+    from passivbot_monitor import _monitor_handle_candlestick_persist
+
+    symbol = "BTC/USDT:USDT"
+    hour_ms = 60 * ONE_MIN_MS
+    start_ts = hour_ms
+    close_ts = start_ts + hour_ms
+    clock = [close_ts - 1]
+    cm = CandlestickManager(exchange_name="bybit", cache_dir=str(tmp_path / "cache"))
+    monkeypatch.setattr(cm, "_now_ms", lambda: clock[0])
+    publisher = MonitorPublisher.from_config(
+        exchange="bybit",
+        user="test",
+        config={**get_template_config()["monitor"], "root_dir": str(tmp_path / "monitor")},
+    )
+    bot = SimpleNamespace(cm=cm, monitor_publisher=publisher, _bot_ready=True)
+    history_path = publisher.history_dir / "candles_1h.current.ndjson"
+    rows = np.array(
+        [
+            (start_ts + i * ONE_MIN_MS, 10 + i, 12 + i, 9 + i, 11 + i, 2)
+            for i in range(60)
+        ],
+        dtype=CANDLE_DTYPE,
+    )
+    cm._cache[symbol] = rows
+    _monitor_handle_candlestick_persist(bot, symbol, "1m", rows[-2:-1])
+    assert not history_path.exists()
+
+    clock[0] = close_ts
+    if gap_kind == "missing":
+        cm._cache[symbol] = np.delete(rows, 13)
+    else:
+        cm._synthetic_timestamps[symbol] = {int(rows[13]["ts"])}
+    _monitor_handle_candlestick_persist(bot, symbol, "1m", rows[-1:])
+    assert not history_path.exists()
+
+    cm.set_persist_batch_observer(
+        lambda sym, tf, batch: _monitor_handle_candlestick_persist(bot, sym, tf, batch)
+    )
+    cm._persist_batch(symbol, rows[13:14])
+    _monitor_handle_candlestick_persist(bot, symbol, "1m", rows[-1:])
+
+    history = [json.loads(line) for line in history_path.read_text().splitlines()]
+    assert len(history) == 1
+    assert history[0]["symbol"] == symbol
+    assert history[0]["timeframe"] == "1h"
+    assert history[0]["payload"] == {
+        "ts": start_ts,
+        "o": 10.0,
+        "h": 71.0,
+        "l": 9.0,
+        "c": 70.0,
+        "bv": 120.0,
+        "source": "minute_rollup",
+    }
+
+
 def test_monitor_handle_candlestick_persist_requires_ready_bot():
     import passivbot as pb_mod
 
@@ -6108,6 +6193,7 @@ def test_monitor_handle_candlestick_persist_requires_ready_bot():
 
         def __init__(self):
             self.monitor_publisher = RecorderPublisher()
+            self.cm = SimpleNamespace(_now_ms=lambda: 120_000)
             self._bot_ready = False
 
     bot = FakeBot()
@@ -6410,6 +6496,7 @@ def test_monitor_unstuck_section_skips_pnl_math_when_unstuck_disabled():
     import passivbot as pb_mod
 
     bot = pb_mod.Passivbot.__new__(pb_mod.Passivbot)
+    bot.config = get_expanded_config_prototype()
     bot.open_orders = {}
     bot.has_open_unstuck_order = lambda: False
     bot._unstuck_uses_realized_pnl = lambda: False
@@ -6417,9 +6504,8 @@ def test_monitor_unstuck_section_skips_pnl_math_when_unstuck_disabled():
         side_effect=AssertionError("must not read nonauthoritative PnL")
     )
     bot.bot_value = lambda pside, key: {
-        "unstuck_loss_allowance_pct": 0.01,
-        "unstuck_close_pct": 0.0,
-        "unstuck_threshold": 0.9,
+        "unstuck_loss_allowance_fraction": 0.01,
+        "unstuck_exposure_trigger_ratio": 0.9,
     }[key]
 
     section = bot._build_monitor_unstuck_section()
@@ -6435,6 +6521,7 @@ def test_monitor_unstuck_section_derives_live_allowance_from_raw_diagnostic():
     import passivbot as pb_mod
 
     bot = pb_mod.Passivbot.__new__(pb_mod.Passivbot)
+    bot.config = get_expanded_config_prototype()
     bot.open_orders = {}
     bot.has_open_unstuck_order = lambda: False
     bot._unstuck_uses_realized_pnl = lambda: True
@@ -6445,9 +6532,8 @@ def test_monitor_unstuck_section_derives_live_allowance_from_raw_diagnostic():
         ]
     )
     bot.bot_value = lambda pside, key: {
-        "unstuck_loss_allowance_pct": 0.01,
-        "unstuck_close_pct": 0.0,
-        "unstuck_threshold": 0.9,
+        "unstuck_loss_allowance_fraction": 0.01,
+        "unstuck_exposure_trigger_ratio": 0.9,
     }[key]
 
     section = bot._build_monitor_unstuck_section()
@@ -6458,6 +6544,41 @@ def test_monitor_unstuck_section_derives_live_allowance_from_raw_diagnostic():
     ]
     assert section["sides"]["long"]["allowance_live"] == pytest.approx(12.5)
     assert section["sides"]["short"]["allowance_live"] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(
+    ("pside", "size", "entry", "last", "expected"),
+    [
+        ("long", 1.0, 100.0, 98.0, -0.02),
+        ("short", -1.0, 50.0, 49.0, 0.02),
+        ("short", -1.0, 50.0, 50.0, 0.0),
+        ("short", 0.0, 50.0, 49.0, None),
+        ("short", -1.0, 0.0, 49.0, None),
+        ("short", -1.0, 50.0, None, None),
+        ("short", -1.0, 50.0, 0.0, None),
+    ],
+)
+def test_monitor_position_entry_distance(pside, size, entry, last, expected):
+    from passivbot_monitor import _build_monitor_position_side_payload
+
+    bot = SimpleNamespace(
+        c_mults={"BTC/USDT:USDT": 1.0},
+        bp=lambda *_args: 0.0,
+        bot_value=lambda *_args: 0.0,
+    )
+    payload = _build_monitor_position_side_payload(
+        bot,
+        "BTC/USDT:USDT",
+        pside,
+        {"size": size, "price": entry},
+        balance_raw=1000.0,
+        last_price=last,
+        total_we_by_pside={},
+    )
+    if expected is None:
+        assert "signed_entry_distance_fraction" not in payload
+    else:
+        assert payload["signed_entry_distance_fraction"] == pytest.approx(expected)
 
 
 @pytest.mark.asyncio
@@ -6502,6 +6623,8 @@ async def test_build_monitor_snapshot_includes_market_forager_unstuck_and_recent
         _resolve_pb_order_type = pb_mod.Passivbot._resolve_pb_order_type
 
         def __init__(self):
+            portfolio_risk = get_expanded_config_prototype()["bot"]["portfolio"]["risk"]
+            self.config = {"bot": {"portfolio": {"risk": portfolio_risk}}}
             self.exchange = "bitget"
             self.user = "bitget_01"
             self.quote = "USDT"
@@ -6644,83 +6767,84 @@ async def test_build_monitor_snapshot_includes_market_forager_unstuck_and_recent
             )
             self.inverse = False
             self.c_mults = {"BTC/USDT:USDT": 1.0}
-            self.pside_int_map = {"long": 0, "short": 1}
             self._coin_bot_values = {
                 ("long", "forager_score_weights"): {
                     "volume": 1.0,
-                    "volatility": 0.5,
+                    "log_range": 0.5,
                     "ema_readiness": 0.25,
                 },
                 ("short", "forager_score_weights"): {
                     "volume": 1.0,
-                    "volatility": 0.5,
+                    "log_range": 0.5,
                     "ema_readiness": 0.25,
                 },
-                ("long", "forager_volume_drop_pct"): 0.1,
-                ("short", "forager_volume_drop_pct"): 0.1,
-                ("long", "wallet_exposure_limit"): 0.2,
-                ("short", "wallet_exposure_limit"): 0.2,
-                ("long", "risk_we_excess_allowance_pct"): 0.5,
-                ("short", "risk_we_excess_allowance_pct"): 0.5,
+                ("long", "wallet_exposure_limit_ratio"): 0.2,
+                ("short", "wallet_exposure_limit_ratio"): 0.2,
+                ("long", "risk_we_excess_allowance_fraction"): 0.5,
+                ("short", "risk_we_excess_allowance_fraction"): 0.5,
                 ("long", "risk_we_excess_allowance_mode"): "bounded",
                 ("short", "risk_we_excess_allowance_mode"): "bounded",
-                ("long", "total_wallet_exposure_limit"): 0.24,
-                ("short", "total_wallet_exposure_limit"): 0.0,
-                ("long", "ema_span_0"): 10.0,
-                ("long", "ema_span_1"): 20.0,
-                ("short", "ema_span_0"): 10.0,
-                ("short", "ema_span_1"): 20.0,
-                ("long", "entry_initial_ema_dist"): 0.01,
-                ("short", "entry_initial_ema_dist"): 0.01,
-                ("long", "entry_volatility_ema_span_1h"): 24.0,
-                ("short", "entry_volatility_ema_span_1h"): 24.0,
+                ("long", "total_wallet_exposure_limit_ratio"): 0.24,
+                ("short", "total_wallet_exposure_limit_ratio"): 0.0,
+                ("long", "entry_ema_span_0_minutes"): 10.0,
+                ("long", "entry_ema_span_1_minutes"): 20.0,
+                ("short", "entry_ema_span_0_minutes"): 10.0,
+                ("short", "entry_ema_span_1_minutes"): 20.0,
+                ("long", "entry_initial_ema_distance_fraction"): 0.01,
+                ("short", "entry_initial_ema_distance_fraction"): 0.01,
+                ("long", "entry_log_range_ema_span_1h_candles"): 24.0,
+                ("short", "entry_log_range_ema_span_1h_candles"): 24.0,
                 ("long", "unstuck_enabled"): True,
                 ("short", "unstuck_enabled"): False,
                 ("long", "unstuck_ema_gating_enabled"): True,
-                ("long", "unstuck_ema_span_0"): 10.0,
-                ("long", "unstuck_ema_span_1"): 20.0,
-                ("long", "unstuck_ema_dist"): 0.02,
-                ("short", "unstuck_ema_dist"): 0.02,
-                ("long", "unstuck_loss_allowance_pct"): 0.02,
-                ("short", "unstuck_loss_allowance_pct"): 0.0,
-                ("long", "unstuck_close_pct"): 0.5,
-                ("short", "unstuck_close_pct"): 0.5,
-                ("long", "unstuck_threshold"): 0.8,
-                ("short", "unstuck_threshold"): 0.8,
-                ("long", "entry_grid_double_down_factor"): 1.0,
-                ("short", "entry_grid_double_down_factor"): 1.0,
-                ("long", "entry_grid_spacing_pct"): 0.01,
-                ("short", "entry_grid_spacing_pct"): 0.01,
-                ("long", "entry_volatility_ema_span_1m"): 60.0,
-                ("short", "entry_volatility_ema_span_1m"): 60.0,
-                ("long", "entry_weight_volatility_1h"): 0.0,
-                ("short", "entry_weight_volatility_1h"): 0.0,
-                ("long", "entry_weight_volatility_1m"): 0.0,
-                ("short", "entry_weight_volatility_1m"): 0.0,
-                ("long", "entry_we_weight"): 0.0,
-                ("short", "entry_we_weight"): 0.0,
-                ("long", "entry_initial_qty_pct"): 0.1,
-                ("short", "entry_initial_qty_pct"): 0.1,
-                ("long", "entry_trailing_double_down_factor"): 1.0,
-                ("short", "entry_trailing_double_down_factor"): 1.0,
-                ("long", "entry_trailing_retracement_pct"): 0.01,
-                ("short", "entry_trailing_retracement_pct"): 0.01,
-                ("long", "entry_trailing_threshold_pct"): 0.01,
-                ("short", "entry_trailing_threshold_pct"): 0.01,
-                ("long", "close_grid_qty_pct"): 1.0,
-                ("short", "close_grid_qty_pct"): 1.0,
-                ("long", "close_trailing_qty_pct"): 1.0,
-                ("short", "close_trailing_qty_pct"): 1.0,
-                ("long", "close_trailing_retracement_pct"): 0.01,
-                ("short", "close_trailing_retracement_pct"): 0.01,
-                ("long", "close_trailing_threshold_pct"): 0.01,
-                ("short", "close_trailing_threshold_pct"): 0.01,
-                ("long", "close_weight_volatility_1h"): 0.0,
-                ("short", "close_weight_volatility_1h"): 0.0,
-                ("long", "close_weight_volatility_1m"): 0.0,
-                ("short", "close_weight_volatility_1m"): 0.0,
-                ("long", "risk_wel_enforcer_threshold"): 0.0,
-                ("short", "risk_wel_enforcer_threshold"): 0.0,
+                ("long", "unstuck_ema_span_0_minutes"): 10.0,
+                ("long", "unstuck_ema_span_1_minutes"): 20.0,
+                ("long", "unstuck_ema_distance_fraction"): 0.02,
+                ("short", "unstuck_ema_distance_fraction"): 0.02,
+                ("long", "unstuck_loss_allowance_fraction"): 0.02,
+                ("short", "unstuck_loss_allowance_fraction"): 0.0,
+                ("long", "unstuck_exposure_trigger_ratio"): 0.8,
+                ("short", "unstuck_exposure_trigger_ratio"): 0.8,
+                ("long", "entry_grid_reentry_qty_multiplier"): 1.0,
+                ("short", "entry_grid_reentry_qty_multiplier"): 1.0,
+                ("long", "entry_grid_threshold_base"): 0.01,
+                ("short", "entry_grid_threshold_base"): 0.01,
+                ("long", "entry_log_range_ema_span_minutes"): 60.0,
+                ("short", "entry_log_range_ema_span_minutes"): 60.0,
+                ("long", "entry_retracement_log_range_1h_slope"): 0.0,
+                ("short", "entry_retracement_log_range_1h_slope"): 0.0,
+                ("long", "entry_retracement_log_range_1m_slope"): 0.0,
+                ("short", "entry_retracement_log_range_1m_slope"): 0.0,
+                ("long", "entry_retracement_exposure_ratio_slope"): 0.0,
+                ("short", "entry_retracement_exposure_ratio_slope"): 0.0,
+                ("long", "entry_log_range_1h_slope"): 0.0,
+                ("short", "entry_log_range_1h_slope"): 0.0,
+                ("long", "entry_log_range_1m_slope"): 0.0,
+                ("short", "entry_log_range_1m_slope"): 0.0,
+                ("long", "entry_exposure_ratio_slope"): 0.0,
+                ("short", "entry_exposure_ratio_slope"): 0.0,
+                ("long", "entry_initial_qty_fraction"): 0.1,
+                ("short", "entry_initial_qty_fraction"): 0.1,
+                ("long", "entry_trailing_reentry_qty_multiplier"): 1.0,
+                ("short", "entry_trailing_reentry_qty_multiplier"): 1.0,
+                ("long", "entry_trailing_retracement_base"): 0.01,
+                ("short", "entry_trailing_retracement_base"): 0.01,
+                ("long", "entry_trailing_threshold_base"): 0.01,
+                ("short", "entry_trailing_threshold_base"): 0.01,
+                ("long", "close_grid_qty_fraction"): 1.0,
+                ("short", "close_grid_qty_fraction"): 1.0,
+                ("long", "close_trailing_qty_fraction"): 1.0,
+                ("short", "close_trailing_qty_fraction"): 1.0,
+                ("long", "close_trailing_retracement_base"): 0.01,
+                ("short", "close_trailing_retracement_base"): 0.01,
+                ("long", "close_trailing_threshold_base"): 0.01,
+                ("short", "close_trailing_threshold_base"): 0.01,
+                ("long", "close_log_range_1h_slope"): 0.0,
+                ("short", "close_log_range_1h_slope"): 0.0,
+                ("long", "close_log_range_1m_slope"): 0.0,
+                ("short", "close_log_range_1m_slope"): 0.0,
+                ("long", "risk_wel_enforcer_threshold_ratio"): 0.0,
+                ("short", "risk_wel_enforcer_threshold_ratio"): 0.0,
             }
             span2 = float((10.0 * 20.0) ** 0.5)
             self._monitor_runtime_market_hints = {}
@@ -6814,6 +6938,12 @@ async def test_build_monitor_snapshot_includes_market_forager_unstuck_and_recent
         def bot_value(self, pside, key):
             return self._coin_bot_values[(pside, key)]
 
+        def _strategy_params_to_rust_dict(self, pside, symbol):
+            return {
+                "log_range_ema_span_minutes": self._coin_bot_values[(pside, "entry_log_range_ema_span_minutes")],
+                "log_range_ema_span_1h_candles": self._coin_bot_values[(pside, "entry_log_range_ema_span_1h_candles")],
+            }
+
         def bp(self, pside, key, symbol=None):
             return self._coin_bot_values[(pside, key)]
 
@@ -6829,9 +6959,9 @@ async def test_build_monitor_snapshot_includes_market_forager_unstuck_and_recent
                     "status": "ok",
                     "allowance": -20.0,
                     "peak": 1100.0,
-                    "pct_from_peak": -9.1,
-                    "loss_allowance_pct": 0.02,
-                    "override_loss_allowance_pcts": {"BTC/USDT:USDT": 0.005},
+                    "change_from_peak_percent": -9.1,
+                    "loss_allowance_fraction": 0.02,
+                    "override_loss_allowance_fractions": {"BTC/USDT:USDT": 0.005},
                     "override_allowances": {"BTC/USDT:USDT": -44.75},
                 }
             return {"status": "disabled"}
@@ -6854,26 +6984,26 @@ async def test_build_monitor_snapshot_includes_market_forager_unstuck_and_recent
                     payloads.append(
                         {
                             "enabled": min_cost_flags[symbol],
-                            "volume_score": 100.0,
-                            "volatility_score": 0.03,
+                            "volume_ema": 100.0,
+                            "log_range_ema": 0.03,
                             "bid": 100500.0,
                             "ask": 100500.0,
                             "ema_lower": 100200.0,
                             "ema_upper": 100600.0,
-                            "entry_initial_ema_dist": 0.01,
+                            "entry_initial_ema_distance_fraction": 0.01,
                         }
                     )
                 else:
                     payloads.append(
                         {
                             "enabled": min_cost_flags[symbol],
-                            "volume_score": 120.0,
-                            "volatility_score": 0.05,
+                            "volume_ema": 120.0,
+                            "log_range_ema": 0.05,
                             "bid": 2500.0,
                             "ask": 2500.0,
                             "ema_lower": 2550.0,
                             "ema_upper": 2600.0,
-                            "entry_initial_ema_dist": 0.01,
+                            "entry_initial_ema_distance_fraction": 0.01,
                         }
                     )
             return payloads
@@ -6885,7 +7015,7 @@ async def test_build_monitor_snapshot_includes_market_forager_unstuck_and_recent
     assert "market" in snapshot
     assert "forager" in snapshot
     assert "trailing" in snapshot
-    assert "unstuck" in snapshot
+    assert snapshot["unstuck"]["close_allocation"] == {"count": 0, "sample": []}
     assert "recent" in snapshot
     assert snapshot["positions"]["BTC/USDT:USDT"]["long"][
         "last_price"
@@ -6903,14 +7033,12 @@ async def test_build_monitor_snapshot_includes_market_forager_unstuck_and_recent
         "twel_ratio"
     ] == pytest.approx(0.1 / 0.24)
     assert snapshot["positions"]["BTC/USDT:USDT"]["long"][
-        "price_action_distance"
-    ] == pytest.approx(-0.005)
+        "signed_entry_distance_fraction"
+    ] == pytest.approx(0.005)
     assert snapshot["positions"]["BTC/USDT:USDT"]["long"]["upnl"] == pytest.approx(0.5)
     assert snapshot["market"]["BTC/USDT:USDT"]["last_price"] == pytest.approx(100500.0)
-    assert snapshot["market"]["BTC/USDT:USDT"]["tradable"] is False
-    assert snapshot["market"]["BTC/USDT:USDT"]["tradability_reasons"] == [
-        "position_fill_confirmation_pending"
-    ]
+    assert snapshot["market"]["BTC/USDT:USDT"]["tradable"] is True
+    assert snapshot["market"]["BTC/USDT:USDT"]["tradability_reasons"] == []
     assert snapshot["market"]["BTC/USDT:USDT"]["trailing_unavailable_psides"] == [
         "long"
     ]
@@ -6940,7 +7068,7 @@ async def test_build_monitor_snapshot_includes_market_forager_unstuck_and_recent
         "ema_unavailable_reasons": [],
     }
     assert snapshot["market"]["BTC/USDT:USDT"]["c_mult"] == pytest.approx(1.0)
-    assert snapshot["market"]["BTC/USDT:USDT"]["entry_volatility_logrange_ema"][
+    assert snapshot["market"]["BTC/USDT:USDT"]["entry_log_range_ema_1h"][
         "long"
     ] == pytest.approx(0.0)
     assert snapshot["market"]["BTC/USDT:USDT"]["ema_bands"]["long"][
@@ -6982,7 +7110,7 @@ async def test_build_monitor_snapshot_includes_market_forager_unstuck_and_recent
     assert snapshot["forager"]["long"]["next_entry_trigger_price"] == pytest.approx(
         2550.0 * 0.99
     )
-    assert snapshot["forager"]["long"]["next_entry_distance_ratio"] == pytest.approx(
+    assert snapshot["forager"]["long"]["next_entry_price_gap_fraction"] == pytest.approx(
         2500.0 / (2550.0 * 0.99) - 1.0
     )
     assert (
@@ -6990,7 +7118,7 @@ async def test_build_monitor_snapshot_includes_market_forager_unstuck_and_recent
         == "ETH/USDT:USDT"
     )
     assert (
-        snapshot["forager"]["long"]["ranking"]["top_volatility"]["symbol"]
+        snapshot["forager"]["long"]["ranking"]["top_log_range"]["symbol"]
         == "ETH/USDT:USDT"
     )
     assert (
@@ -7001,7 +7129,7 @@ async def test_build_monitor_snapshot_includes_market_forager_unstuck_and_recent
     assert snapshot["unstuck"]["sides"]["long"]["allowance"] == pytest.approx(-20.0)
     assert snapshot["unstuck"]["sides"]["long"]["allowance_live"] == pytest.approx(0.0)
     assert snapshot["unstuck"]["sides"]["short"]["allowance_live"] == pytest.approx(0.0)
-    assert snapshot["unstuck"]["sides"]["long"]["override_loss_allowance_pcts"] == {
+    assert snapshot["unstuck"]["sides"]["long"]["override_loss_allowance_fractions"] == {
         "BTC/USDT:USDT": pytest.approx(0.005)
     }
     assert snapshot["unstuck"]["sides"]["long"]["override_allowances"] == {
@@ -7012,10 +7140,10 @@ async def test_build_monitor_snapshot_includes_market_forager_unstuck_and_recent
         101000.0
     )
     assert snapshot["unstuck"]["sides"]["long"][
-        "next_target_distance_ratio"
+        "next_target_price_offset_fraction"
     ] == pytest.approx(101000.0 / 100500.0 - 1.0)
     assert snapshot["unstuck"]["sides"]["long"][
-        "next_unstuck_trigger_distance_ratio"
+        "next_unstuck_trigger_price_offset_fraction"
     ] == pytest.approx((100600.0 * 1.02) / 100500.0 - 1.0)
     assert snapshot["recent"]["order_executions"][0]["execution_timestamp"] == 123456
     assert (
@@ -7256,7 +7384,7 @@ def test_monitor_trailing_section_marks_ema_anchor_diagnostics_not_applicable():
         )
 
         def __init__(self):
-            self.config = {"live": {"strategy_kind": "ema_anchor"}}
+            self.config = {"live": {}, "bot": {"portfolio": {"strategy_kind": "ema_anchor"}}}
             self.positions = {
                 "BTC/USDT:USDT": {
                     "long": {"size": 0.1, "price": 100.0},
@@ -7309,7 +7437,7 @@ async def test_ema_anchor_monitor_snapshot_flush_skips_legacy_trailing_params():
         def __init__(self):
             self.snapshot = None
 
-        def write_snapshot(self, snapshot, *, ts=None, force=False):
+        def write_snapshot(self, snapshot, *, ts=None, force=False, cancelled=None):
             self.snapshot = snapshot
             return True
 
@@ -7321,7 +7449,7 @@ async def test_ema_anchor_monitor_snapshot_flush_skips_legacy_trailing_params():
         _monitor_flush_snapshot = pb_mod.Passivbot._monitor_flush_snapshot
 
         def __init__(self):
-            self.config = {"live": {"strategy_kind": "ema_anchor"}}
+            self.config = {"live": {}, "bot": {"portfolio": {"strategy_kind": "ema_anchor"}}}
             self.exchange = "fake"
             self.user = "ema_anchor_monitor_test"
             self.quote = "USDT"
@@ -7398,7 +7526,7 @@ async def test_monitor_snapshot_flushes_are_serialized():
     import passivbot as pb_mod
 
     class FakePublisher:
-        def write_snapshot(self, snapshot, *, ts=None, force=False):
+        def write_snapshot(self, snapshot, *, ts=None, force=False, cancelled=None):
             return True
 
     class FakeBot:
@@ -7459,6 +7587,7 @@ async def test_monitor_snapshot_maintainer_is_registered_when_enabled():
     import passivbot as pb_mod
 
     bot = pb_mod.Passivbot.__new__(pb_mod.Passivbot)
+    bot._schedule_first_timestamp_refresh = lambda: None
     bot.ws_enabled = False
     bot.monitor_publisher = SimpleNamespace(snapshot_interval_ms=1_000)
     blocker = asyncio.Event()
@@ -7480,114 +7609,20 @@ async def test_monitor_snapshot_maintainer_is_registered_when_enabled():
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def test_monitor_trailing_section_includes_trailing_grid_v7_diagnostics():
+def test_monitor_trailing_section_marks_retired_strategy_unsupported():
     import passivbot as pb_mod
 
-    class FakeBot:
-        _build_monitor_trailing_section = (
-            pb_mod.Passivbot._build_monitor_trailing_section
-        )
-
-        def __init__(self):
-            self.config = {"live": {"strategy_kind": "trailing_grid_v7"}}
-            self.positions = {
-                "BTC/USDT:USDT": {
-                    "long": {"size": 0.1, "price": 100.0},
-                    "short": {"size": 0.0, "price": 0.0},
-                }
-            }
-            self.qty_steps = {"BTC/USDT:USDT": 0.001}
-            self.price_steps = {"BTC/USDT:USDT": 0.1}
-            self.min_qtys = {"BTC/USDT:USDT": 0.001}
-            self.min_costs = {"BTC/USDT:USDT": 1.0}
-            self.effective_min_cost = {"BTC/USDT:USDT": 1.0}
-            self.c_mults = {"BTC/USDT:USDT": 1.0}
-            self._monitor_runtime_h1_log_range_emas = {"BTC/USDT:USDT": {24.0: 0.0}}
-
-        def _strategy_params_to_rust_dict(self, pside, symbol=None):
-            assert pside in {"long", "short"}
-            return {
-                "ema_span_0": 10.0,
-                "ema_span_1": 20.0,
-                "entry": {
-                    "grid_double_down_factor": 1.0,
-                    "grid_spacing_pct": 0.01,
-                    "grid_spacing_we_weight": 0.0,
-                    "grid_spacing_volatility_weight": 0.0,
-                    "initial_ema_dist": 0.0,
-                    "initial_qty_pct": 0.01,
-                    "trailing_double_down_factor": 1.0,
-                    "trailing_grid_ratio": 1.0,
-                    "trailing_retracement_pct": 0.005,
-                    "trailing_retracement_we_weight": 0.0,
-                    "trailing_retracement_volatility_weight": 0.0,
-                    "trailing_threshold_pct": 0.01,
-                    "trailing_threshold_we_weight": 0.0,
-                    "trailing_threshold_volatility_weight": 0.0,
-                    "volatility_ema_span_hours": 24.0,
-                },
-                "close": {
-                    "grid_markup_start": 0.01,
-                    "grid_markup_end": 0.02,
-                    "grid_qty_pct": 0.1,
-                    "trailing_grid_ratio": 1.0,
-                    "trailing_qty_pct": 0.1,
-                    "trailing_retracement_pct": 0.01,
-                    "trailing_threshold_pct": 0.02,
-                },
-            }
-
-        def bp(self, pside, key, symbol=None):
-            values = {
-                "n_positions": 1,
-                "wallet_exposure_limit": 0.2,
-                "risk_we_excess_allowance_pct": 0.0,
-                "risk_wel_enforcer_threshold": 0.0,
-            }
-            return values[key]
-
-        def bot_value(self, pside, key):
-            if key == "total_wallet_exposure_limit":
-                return 0.2
-            raise KeyError(key)
-
-        def get_max_n_positions(self, pside):
-            return 1
-
-    bot = FakeBot()
-
-    payload = bot._build_monitor_trailing_section(
-        balance_raw=1000.0,
-        market={
-            "BTC/USDT:USDT": {
-                "last_price": 100.0,
-                "ema_bands": {"long": {"lower": 100.0, "upper": 100.0}},
-                "trailing": {
-                    "long": {
-                        "min_since_open": 98.5,
-                        "max_since_min": 98.7,
-                        "max_since_open": 101.0,
-                        "min_since_max": 100.0,
-                    }
-                },
-            }
-        },
+    # A passive monitor must not fabricate trailing diagnostics for an
+    # unsupported strategy name found in an older snapshot.
+    bot = SimpleNamespace(config={"live": {}, "bot": {"portfolio": {"strategy_kind": "trailing_grid_v7"}}})
+    payload = pb_mod.Passivbot._build_monitor_trailing_section(
+        bot, balance_raw=1000.0, market={"BTC/USDT:USDT": {"last_price": 100.0}}
     )
-
-    entry = payload["BTC/USDT:USDT"]["long"]["entry"]
-    assert entry["selected_mode"] == "trailing"
-    assert entry["status"] == "waiting_retracement"
-    assert entry["threshold_pct"] == pytest.approx(0.01)
-    assert entry["threshold_price"] == pytest.approx(99.0)
-    assert entry["threshold_met"] is True
-    assert entry["retracement_pct"] == pytest.approx(0.005)
-    assert entry["retracement_price"] == pytest.approx(98.5 * 1.005)
-    assert entry["projected_retracement_price"] == pytest.approx(99.0 * 1.005)
-    close = payload["BTC/USDT:USDT"]["long"]["close"]
-    assert close["selected_mode"] == "trailing"
-    assert close["status"] == "waiting_threshold"
-    assert close["threshold_price"] == pytest.approx(102.0)
-    assert close["projected_retracement_price"] == pytest.approx(102.0 * 0.99)
+    assert payload == {"_meta": {
+        "diagnostics_supported": False,
+        "strategy_kind": "trailing_grid_v7",
+        "reason": "strategy_not_supported_by_trailing_monitor",
+    }}
 
 
 def test_monitor_trailing_martingale_close_uses_exact_runtime_ema_spans(
@@ -7598,7 +7633,7 @@ def test_monitor_trailing_martingale_close_uses_exact_runtime_ema_spans(
     symbol = "HYPE/USDT:USDT"
 
     class FakeBot:
-        config = {"live": {"strategy_kind": "trailing_martingale"}}
+        config = {"live": {}, "bot": {"portfolio": {"strategy_kind": "trailing_martingale"}}}
         _monitor_runtime_m1_log_range_emas = {
             symbol: {374.0: 0.99, 1323.0: 0.0014553489538740175}
         }
@@ -7610,17 +7645,17 @@ def test_monitor_trailing_martingale_close_uses_exact_runtime_ema_spans(
             assert pside == "long"
             assert requested_symbol == symbol
             return {
-                "volatility_ema_span_1m": 1323.0,
-                "volatility_ema_span_1h": 668.0,
+                "log_range_ema_span_minutes": 1323.0,
+                "log_range_ema_span_1h_candles": 668.0,
                 "close": {
-                    "qty_pct": 0.23,
-                    "threshold_base_pct": -0.0143,
-                    "threshold_we_weight": -0.0278,
-                    "threshold_volatility_1h_weight": 0.19,
-                    "threshold_volatility_1m_weight": 7.93,
-                    "retracement_base_pct": 0.0001,
-                    "retracement_volatility_1h_weight": 12.11,
-                    "retracement_volatility_1m_weight": 4.49,
+                    "qty_fraction": 0.23,
+                    "threshold_base": -0.0143,
+                    "threshold_exposure_ratio_slope": -0.0278,
+                    "threshold_log_range_1h_slope": 0.19,
+                    "threshold_log_range_1m_slope": 7.93,
+                    "retracement_base": 0.0001,
+                    "retracement_log_range_1h_slope": 0.001211,
+                    "retracement_log_range_1m_slope": 0.000449,
                 },
             }
 
@@ -7632,26 +7667,26 @@ def test_monitor_trailing_martingale_close_uses_exact_runtime_ema_spans(
                 "min_qty": 0.1,
                 "min_cost": 1.0,
                 "c_mult": 1.0,
-                "maker_fee": 0.0002,
-                "taker_fee": 0.00055,
+                "maker_fee_fraction": 0.0002,
+                "taker_fee_fraction": 0.00055,
             }
 
         def _bot_params_to_rust_dict(self, pside, requested_symbol):
             assert pside == "long"
             assert requested_symbol == symbol
             return {
-                "wallet_exposure_limit": 0.5,
-                "total_wallet_exposure_limit": 1.5,
+                "wallet_exposure_limit_ratio": 0.5,
+                "total_wallet_exposure_limit_ratio": 1.5,
                 "n_positions": 3,
-                "risk_we_excess_allowance_pct": 0.66,
+                "risk_we_excess_allowance_fraction": 0.66,
                 "risk_wel_enforcer_enabled": False,
-                "risk_wel_enforcer_threshold": 1.0,
+                "risk_wel_enforcer_threshold_ratio": 1.0,
             }
 
         def bp(self, pside, key, requested_symbol):
             assert pside == "long"
             assert requested_symbol == symbol
-            assert key == "wallet_exposure_limit"
+            assert key == "wallet_exposure_limit_ratio"
             return 0.5
 
     payload = monitor_mod._build_monitor_trailing_close_payload(
@@ -7672,10 +7707,10 @@ def test_monitor_trailing_martingale_close_uses_exact_runtime_ema_spans(
     )
 
     assert payload is not None
-    assert payload["volatility_ema_1m"] == pytest.approx(0.0014553489538740175)
-    assert payload["volatility_ema_1h"] == pytest.approx(0.013108943219306139)
-    assert payload["volatility_ema_1m"] != pytest.approx(0.99)
-    assert payload["volatility_ema_1h"] != pytest.approx(0.99)
+    assert payload["log_range_ema_1m"] == pytest.approx(0.0014553489538740175)
+    assert payload["log_range_ema_1h"] == pytest.approx(0.013108943219306139)
+    assert payload["log_range_ema_1m"] != pytest.approx(0.99)
+    assert payload["log_range_ema_1h"] != pytest.approx(0.99)
     assert payload["qty"] == pytest.approx(0.0)
 
 
@@ -7735,7 +7770,7 @@ async def test_update_pos_oos_pnls_ohlcvs_propagates_open_order_failure():
 
 
 @pytest.mark.asyncio
-async def test_update_open_orders_propagates_unexpected_fetch_errors():
+async def test_update_open_orders_propagates_unexpected_fetch_errors(caplog, capsys):
     import passivbot as pb_mod
 
     bot = pb_mod.Passivbot.__new__(pb_mod.Passivbot)
@@ -7749,6 +7784,8 @@ async def test_update_open_orders_propagates_unexpected_fetch_errors():
 
     with pytest.raises(RuntimeError, match="exchange fetch broke"):
         await bot.update_open_orders()
+    assert "exchange fetch broke" not in caplog.text
+    assert "exchange fetch broke" not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("missing_family", ["strategy", "unstuck"])
@@ -7757,14 +7794,14 @@ def test_monitor_ema_families_are_independent(missing_family):
     from passivbot_monitor import _build_monitor_runtime_market_hints
 
     values = {
-        "ema_span_0": 10.0,
-        "ema_span_1": 40.0,
-        "unstuck_ema_span_0": 100.0,
-        "unstuck_ema_span_1": 400.0,
+        "entry_ema_span_0_minutes": 10.0,
+        "entry_ema_span_1_minutes": 40.0,
+        "unstuck_ema_span_0_minutes": 100.0,
+        "unstuck_ema_span_1_minutes": 400.0,
         "unstuck_enabled": True,
         "unstuck_ema_gating_enabled": True,
-        "entry_initial_ema_dist": 0.01,
-        "unstuck_ema_dist": 0.02,
+        "entry_initial_ema_distance_fraction": 0.01,
+        "unstuck_ema_distance_fraction": 0.02,
     }
     bot = SimpleNamespace(bp=lambda side, key, symbol: values[key])
     emas = {
@@ -7818,8 +7855,7 @@ def test_unstuck_monitor_renderer_uses_independent_bounds(pside, strategy_availa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side", ["long", "short"])
 @pytest.mark.parametrize("volume_weight", [0.0, 0.2])
-@pytest.mark.parametrize("drop_pct", [0.0, 0.34])
-async def test_monitor_unilateralness_total_uses_rust_ranking(side, volume_weight, drop_pct):
+async def test_monitor_rms_directionality_total_uses_rust_ranking(side, volume_weight):
     from types import SimpleNamespace
     import passivbot_rust as pbr
     import passivbot_monitor as monitor
@@ -7828,20 +7864,19 @@ async def test_monitor_unilateralness_total_uses_rust_ranking(side, volume_weigh
     names = ["AAA/USDT:USDT", "BBB/USDT:USDT", "ZZZ/USDT:USDT"]
     weights = {
         "volume": volume_weight,
-        "volatility": 0.0,
+        "log_range": 0.0,
         "ema_readiness": 0.0,
-        "unilateralness": 1.0 - volume_weight,
+        "rms_directionality": 1.0 - volume_weight,
     }
     params = {
         "n_positions": 1,
-        "total_wallet_exposure_limit": 1.0,
+        "total_wallet_exposure_limit_ratio": 1.0,
         "forager_score_weights": weights,
-        "filter_volume_drop_pct": drop_pct,
-        "unilateralness_ema_span_1m": 60.0,
+        "rms_directionality_ema_span_minutes": 60.0,
     }
     symbols = [make_symbol(i, bid=100.0, ask=100.0, **{f"{side}_bp": params}) for i in range(3)]
     for symbol, score, volume in zip(symbols, [0.9, -0.1, 0.6], [900.0, 100.0, 600.0]):
-        symbol["emas"]["m1"]["signed_unilateralness"] = [[60.0, score]]
+        symbol["emas"]["m1"]["signed_rms_directionality"] = [[60.0, score]]
         symbol["emas"]["m1"]["volume"] = [[10.0, volume]]
     result = compute(
         pbr,
@@ -7867,7 +7902,7 @@ async def test_monitor_unilateralness_total_uses_rust_ranking(side, volume_weigh
                 "ask": 100.0,
                 "ema_lower": 100.0,
                 "ema_upper": 100.0,
-                "entry_initial_ema_dist": 0.0,
+                "entry_initial_ema_distance_fraction": 0.0,
             }
             for v in [900.0, 100.0, 600.0]
         ]
@@ -7888,7 +7923,7 @@ async def test_monitor_unilateralness_total_uses_rust_ranking(side, volume_weigh
         bot_value=lambda s, key: (
             weights
             if key == "forager_score_weights"
-            else (60.0 if key == "unilateralness_ema_span_1m" else drop_pct)
+            else (60.0 if key == "rms_directionality_ema_span_minutes" else 0.0)
         ),
         effective_min_cost_is_low_enough=lambda *args: True,
         build_forager_candidate_payload=legacy_payload,
@@ -7909,15 +7944,71 @@ async def test_monitor_unilateralness_total_uses_rust_ranking(side, volume_weigh
     total = section["ranking"]["top_total"]
     assert total["symbol"] == names[top["symbol_idx"]]
     assert total["total_score"] == pytest.approx(top["score"])
-    assert total["unilateralness_component"] == pytest.approx(top["unilateralness_component"])
+    assert total["rms_directionality_component"] == pytest.approx(top["rms_directionality_component"])
     assert section["ranking"]["source"] == "rust_orchestrator"
     assert calls == []  # Rendering diagnostics performs no feature fetch/recalculation.
     # A config change cannot relabel the previous selection with a new span.
     original = bot.bot_value
-    bot.bot_value = lambda s, key: 61.0 if key == "unilateralness_ema_span_1m" else original(s, key)
+    bot.bot_value = lambda s, key: 61.0 if key == "rms_directionality_ema_span_minutes" else original(s, key)
     assert "ranking" not in (await monitor._build_monitor_forager_section(bot))[side]
     bot.bot_value = original
     # No scoring diagnostic means no fabricated or retained legacy total.
     monitor._update_monitor_runtime_hints(bot, **kwargs, diagnostics={})
     assert "ranking" not in (await monitor._build_monitor_forager_section(bot))[side]
     assert calls == []
+
+
+@pytest.mark.parametrize("unavailable", [True, False])
+def test_held_close_watchdog_reports_one_alarm_and_clears_on_recovery(unavailable):
+    from types import SimpleNamespace
+    from live.event_bus import EventTypes, LiveEvent, format_console_event
+    from live.reconciler import extract_order_reduce_only
+    from passivbot_monitor import _close_availability, observe_held_close_liveness
+
+    scope = ("BTC/USDT:USDT", "long")
+    symbol, pside = scope
+    events = []
+    bot = SimpleNamespace(
+        positions={symbol: {pside: {"size": 2}}},
+        fetched_open_orders=[],
+        _held_close_deferrals=(
+            {} if unavailable else {scope: (10, "write_confirmation_pending")}
+        ),
+        _monitor_close_availability={
+            scope: "close_unavailable" if unavailable else "evaluated_with_orders"
+        },
+        _canonical_open_order_reduce_only=extract_order_reduce_only,
+        _emit_live_event=lambda name, **fields: events.append((name, fields)),
+    )
+    assert _close_availability(bot, *scope)["close_available"] is not unavailable
+    for now in (10, 610, 610.1, 620):
+        observe_held_close_liveness(bot, now=now)
+    [alarm] = events
+    name, fields = alarm
+    assert name == EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED
+    assert fields["level"] == "error"
+    assert (fields["symbol"], fields["pside"]) == scope
+    assert "held position close stalled" in format_console_event(
+        LiveEvent(name, **fields)
+    )
+    assert fields["data"] == {
+        "stalled_seconds": pytest.approx(600.1),
+        "blocking_reason": (
+            "close_unavailable" if unavailable else "write_confirmation_pending"
+        ),
+        "resting_close_qty": 0.0,
+        "close_available": not unavailable,
+    }
+    bot._monitor_close_availability[scope] = "evaluated_with_orders"
+    bot.fetched_open_orders = [
+        dict(
+            symbol=symbol,
+            position_side=pside,
+            side="sell",
+            reduceOnly=True,
+            remaining=2,
+        ),
+    ]
+    observe_held_close_liveness(bot, now=621)
+    assert not bot._held_close_stalls
+    assert len(events) == 1

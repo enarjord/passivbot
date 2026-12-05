@@ -1,6 +1,6 @@
 use crate::constants::{LONG, SHORT};
 use crate::types::ExchangeParams;
-use numpy::PyReadonlyArray1;
+use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -184,27 +184,47 @@ impl DecimalParts {
 /// Lossless finite-limb transport for the canonical decimal operands used by
 /// GPU venue proofs. The sentinel declines a proof; physical arithmetic remains
 /// available for coefficients/exponents outside the checked GPU integer domain.
+fn gpu_decimal_metadata(value: f64) -> (u32, u32, u32, i32) {
+    let Some(parts) = DecimalParts::from_float(value) else {
+        return (0, 0, 0, 2048);
+    };
+    let coefficient = parts.coefficient.unsigned_abs();
+    if coefficient >= 1_u128 << 60 || !(-18..=18).contains(&parts.exponent) {
+        return (0, 0, 0, 2048);
+    }
+    let mask = (1_u128 << 20) - 1;
+    (
+        (coefficient & mask) as u32,
+        ((coefficient >> 20) & mask) as u32,
+        ((coefficient >> 40) & mask) as u32,
+        parts.exponent + if parts.coefficient < 0 { 1024 } else { 0 },
+    )
+}
+
 #[pyfunction]
 pub fn gpu_decimal_metadata_py(values: Vec<f64>) -> Vec<(u32, u32, u32, i32)> {
-    values
-        .into_iter()
-        .map(|value| {
-            let Some(parts) = DecimalParts::from_float(value) else {
-                return (0, 0, 0, 2048);
-            };
-            let coefficient = parts.coefficient.unsigned_abs();
-            if coefficient >= 1_u128 << 60 || !(-18..=18).contains(&parts.exponent) {
-                return (0, 0, 0, 2048);
-            }
-            let mask = (1_u128 << 20) - 1;
-            (
-                (coefficient & mask) as u32,
-                ((coefficient >> 20) & mask) as u32,
-                ((coefficient >> 40) & mask) as u32,
-                parts.exponent + if parts.coefficient < 0 { 1024 } else { 0 },
-            )
-        })
-        .collect()
+    values.into_iter().map(gpu_decimal_metadata).collect()
+}
+
+/// The caller keeps the input immutable until packing completes.
+#[pyfunction]
+pub fn gpu_decimal_metadata_array_py<'py>(
+    py: Python<'py>,
+    values: PyReadonlyArray1<'py, f64>,
+) -> Bound<'py, PyArray2<f32>> {
+    let values = values.as_array();
+    let metadata = py.allow_threads(|| {
+        let encoded = values
+            .iter()
+            .flat_map(|&value| {
+                let (lo, mid, hi, exponent) = gpu_decimal_metadata(value);
+                [lo as f32, mid as f32, hi as f32, exponent as f32]
+            })
+            .collect();
+        numpy::ndarray::Array2::from_shape_vec((values.len(), 4), encoded)
+            .expect("four metadata words per value")
+    });
+    metadata.into_pyarray_bound(py)
 }
 
 // The smallest exact decimal scale keeps ordinary venue steps on a cheap
@@ -266,8 +286,16 @@ fn venue_value(count: f64, step: f64, scale: Option<(f64, f64)>) -> f64 {
 }
 
 fn round_at_venue_step(value: f64, step: f64, mode: RoundingMode) -> f64 {
+    round_at_venue_step_with_scale(value, step, mode, exact_step_scale(step))
+}
+
+fn round_at_venue_step_with_scale(
+    value: f64,
+    step: f64,
+    mode: RoundingMode,
+    scale: Option<(f64, f64)>,
+) -> f64 {
     let units = value / step;
-    let scale = exact_step_scale(step);
     let mut count = match mode {
         RoundingMode::Nearest => units.round(),
         RoundingMode::Floor => units.floor(),
@@ -506,6 +534,116 @@ fn canonical_step_value(count: f64, step: f64) -> Option<f64> {
     let coefficient = trimmed.parse::<u128>().ok()?.checked_mul(count as u128)?;
     let exponent = exponent - places + (digits.len() - trimmed.len()) as i32;
     format!("{}e{}", coefficient, exponent).parse::<f64>().ok()
+}
+
+pub const GPU_MARKET_EXECUTION_SELL_LANE: usize = 0;
+pub const GPU_MARKET_EXECUTION_BUY_LANE: usize = 1;
+
+/// One prepared price step per coin, reused for both sides of every active close.
+pub(crate) struct GpuMarketPriceStep {
+    step: f64,
+    rounding_scale: Option<(f64, f64)>,
+    decimal: Option<DecimalParts>,
+    proof_scale: Option<(f64, f64)>,
+}
+
+impl GpuMarketPriceStep {
+    pub(crate) fn new(price_step: f64) -> Option<Self> {
+        if !price_step.is_finite() || price_step < 0.0 {
+            return None;
+        }
+        let step = price_step.max(f64::EPSILON);
+        let decimal = DecimalParts::from_float(step);
+        let proof_scale = decimal.and_then(|parts| {
+            if !(-15..=15).contains(&parts.exponent) {
+                return None;
+            }
+            let numerator = parts
+                .coefficient
+                .checked_mul(10_i128.pow(parts.exponent.max(0) as u32))?;
+            let denominator = 10_u64.pow((-parts.exponent).max(0) as u32);
+            (numerator < 1_i128 << 53).then_some((numerator as f64, denominator as f64))
+        });
+        Some(Self {
+            step,
+            rounding_scale: exact_step_scale(step),
+            decimal,
+            proof_scale,
+        })
+    }
+
+    // Only nonnegative integral counts through i32::MAX + 1 reach this method.
+    fn canonical_value(&self, count: f64) -> Option<f64> {
+        if let Some((coefficient, denominator)) = self.proof_scale {
+            let numerator = count * coefficient;
+            // Below 2^53 the product is exact. Division by the exact power of
+            // ten rounds the rational value once, like the decimal parser.
+            if numerator < (1_u64 << 53) as f64 {
+                return Some(numerator / denominator);
+            }
+        }
+        self.decimal?
+            .multiply(DecimalParts {
+                coefficient: count as i128,
+                exponent: 0,
+            })?
+            .to_float()
+    }
+
+    /// Recover only an exact, unique positive int32 venue count. The quotient
+    /// selects candidates; canonical decimal equality is the acceptance proof.
+    fn tick_count(&self, price: f64) -> Result<i32, &'static str> {
+        if !price.is_finite() || price <= 0.0 {
+            return Err("GPU market price and effective step must be finite and positive");
+        }
+        let nearest = (price / self.step).round();
+        if !nearest.is_finite() || nearest < 0.0 || nearest > i32::MAX as f64 + 1.0 {
+            return Err("GPU market price count exceeds the positive int32 domain");
+        }
+        let mut proven = None;
+        for count in [nearest - 1.0, nearest, nearest + 1.0] {
+            if count < 1.0 || count > i32::MAX as f64 {
+                continue;
+            }
+            if self.canonical_value(count) != Some(price) {
+                continue;
+            }
+            if proven.is_some()
+                || self.canonical_value(count - 1.0) == Some(price)
+                || self.canonical_value(count + 1.0) == Some(price)
+            {
+                return Err("GPU market price does not have a unique venue count");
+            }
+            proven = Some(count as i32);
+        }
+        proven.ok_or("GPU market price does not exactly round-trip through its venue count")
+    }
+
+    /// Prepare SELL then BUY counts using the existing CPU market-fill rounding.
+    /// Invalid active data or an unprovable count is an error, never a sentinel.
+    pub(crate) fn execution_ticks(
+        &self,
+        close: f64,
+        slippage: f64,
+    ) -> Result<[i32; 2], &'static str> {
+        if !close.is_finite() || close <= 0.0 {
+            return Err("Active GPU market closes must be finite and positive");
+        }
+        if !slippage.is_finite() || slippage < 0.0 {
+            return Err("GPU market slippage must be finite and nonnegative");
+        }
+        let close = close.max(f64::EPSILON);
+        let round = |value, mode| {
+            round_at_venue_step_with_scale(value, self.step, mode, self.rounding_scale)
+                .max(self.step)
+        };
+        let sell = round(close * (1.0 - slippage), RoundingMode::Floor);
+        let buy = round(close * (1.0 + slippage), RoundingMode::Ceil);
+        let mut counts = [0; 2];
+        counts[GPU_MARKET_EXECUTION_SELL_LANE] = self.tick_count(sell)?;
+        counts[GPU_MARKET_EXECUTION_BUY_LANE] = self.tick_count(buy)?;
+        Ok(counts)
+    }
 }
 
 /// Recover a venue count only when the quantity uniquely round-trips in the
@@ -827,30 +965,74 @@ pub fn hysteresis(val: f64, prev_val: f64, pct: f64) -> f64 {
     }
 }
 
-pub fn ema_last_f64(values: &[f64], span: f64) -> f64 {
-    let alpha = 2.0 / (span + 1.0);
-    let one_minus = 1.0 - alpha;
-    let mut num: Option<f64> = None;
-    let mut den = 1.0;
-    for &value in values {
-        if !value.is_finite() {
-            continue;
-        }
-        match num {
-            None => num = Some(value),
-            Some(previous) => {
-                let next = alpha * value + one_minus * previous;
-                den = alpha + one_minus * den;
-                if den <= f64::MIN_POSITIVE {
-                    num = Some(alpha * value);
-                    den = alpha;
-                } else {
-                    num = Some(next);
-                }
-            }
+pub fn update_bias_corrected_ema(
+    value: f64,
+    alpha: f64,
+    numerator: &mut f64,
+    denominator: &mut f64,
+) -> f64 {
+    if !value.is_finite() || !(alpha.is_finite() && alpha > 0.0) {
+        return if *denominator > 0.0 {
+            *numerator / *denominator
+        } else {
+            f64::NAN
+        };
+    }
+    let decay = 1.0 - alpha;
+    let new_den = alpha + decay * *denominator;
+    if !new_den.is_finite() || new_den <= f64::MIN_POSITIVE {
+        *numerator = alpha * value;
+        *denominator = alpha;
+        return value;
+    }
+    *numerator = alpha * value + decay * *numerator;
+    *denominator = new_den;
+    *numerator / new_den
+}
+
+pub fn ema_bootstrap_bias_corrected_f64(
+    values: impl IntoIterator<Item = f64>,
+    alpha: f64,
+) -> (f64, f64, f64) {
+    let (mut value, mut numerator, mut denominator) = (f64::NAN, 0.0, 0.0);
+    for sample in values.into_iter().filter(|v| v.is_finite()) {
+        value = update_bias_corrected_ema(sample, alpha, &mut numerator, &mut denominator);
+    }
+    (value, numerator, denominator)
+}
+
+/// Normalize the available completed-sample bootstrap, then discard its weights.
+/// The caller bounds the historical prefix and owns subsequent scalar advances.
+pub fn ema_bootstrap_f64(values: impl IntoIterator<Item = f64>, alpha: f64) -> f64 {
+    let decay = 1.0 - alpha.clamp(0.0, 1.0);
+    let mut numerator = 0.0;
+    let mut denominator = 0.0;
+    for value in values {
+        if value.is_finite() {
+            numerator = value + decay * numerator;
+            denominator = 1.0 + decay * denominator;
         }
     }
-    num.map(|value| value / den).unwrap_or(f64::NAN)
+    if denominator > 0.0 {
+        numerator / denominator
+    } else {
+        f64::NAN
+    }
+}
+
+/// Bootstrap from at most two spans of the available completed suffix.
+pub fn ema_bootstrap_count(span_samples: f64, available: u64) -> u64 {
+    // Float-to-integer saturation also bounds overflow of two very large spans.
+    ((2.0 * span_samples).ceil().max(1.0) as u64).min(available)
+}
+
+pub fn ema_last_f64(values: &[f64], span: f64) -> f64 {
+    let count = ema_bootstrap_count(span, values.len() as u64) as usize;
+    let start = values.len().saturating_sub(count);
+    ema_bootstrap_f64(
+        values[start..].iter().copied(),
+        (2.0 / (span + 1.0)).min(1.0),
+    )
 }
 
 #[pyfunction(name = "ema_last")]
@@ -864,16 +1046,18 @@ pub fn ema_last_py(values: PyReadonlyArray1<'_, f64>, span: f64) -> PyResult<f64
     Ok(ema_last_f64(values, span))
 }
 
+/// Absolute difference divided by the absolute reference, on scale one.
+/// A zero reference retains the existing zero/positive-infinity convention.
 #[pyfunction]
-pub fn calc_diff(x: f64, y: f64) -> f64 {
-    if y == 0.0 {
-        if x == 0.0 {
+pub fn calc_abs_relative_difference_fraction(value: f64, reference: f64) -> f64 {
+    if reference == 0.0 {
+        if value == 0.0 {
             0.0
         } else {
             f64::INFINITY
         }
     } else {
-        (x - y).abs() / y.abs()
+        (value - reference).abs() / reference.abs()
     }
 }
 
@@ -980,19 +1164,26 @@ pub fn calc_pnl_short(entry_price: f64, close_price: f64, qty: f64, c_mult: f64)
     qty.abs() * c_mult * (entry_price - close_price)
 }
 
+/// Signed price move from the average entry price, positive when favorable to the position.
+/// Long: observed/entry - 1; short: 1 - observed/entry.
+/// A nonpositive or NaN entry price returns zero; an unknown pside panics.
 #[pyfunction]
-pub fn calc_pprice_diff_int(pside: usize, pprice: f64, price: f64) -> f64 {
+pub fn calc_signed_entry_distance_fraction(
+    pside: usize,
+    average_entry_price: f64,
+    observed_price: f64,
+) -> f64 {
     match pside {
         LONG => {
-            if pprice > 0.0 {
-                1.0 - price / pprice
+            if average_entry_price > 0.0 {
+                observed_price / average_entry_price - 1.0
             } else {
                 0.0
             }
         }
         SHORT => {
-            if pprice > 0.0 {
-                price / pprice - 1.0
+            if average_entry_price > 0.0 {
+                1.0 - observed_price / average_entry_price
             } else {
                 0.0
             }
@@ -1001,19 +1192,8 @@ pub fn calc_pprice_diff_int(pside: usize, pprice: f64, price: f64) -> f64 {
     }
 }
 
-/// Pside-aware signed price difference helper. Alias of calc_pprice_diff_int with clearer name.
-#[pyfunction]
-pub fn calc_pside_price_diff_int(pside: usize, pprice: f64, price: f64) -> f64 {
-    calc_pprice_diff_int(pside, pprice, price)
-}
-
-/// Backwards-compatible alias; prefer calc_pside_price_diff_int.
-#[pyfunction]
-pub fn calc_price_diff_pside_int(pside: usize, pprice: f64, price: f64) -> f64 {
-    calc_pside_price_diff_int(pside, pprice, price)
-}
-
-pub fn calc_order_price_diff_bid(order_price: f64, market_price: f64) -> f64 {
+/// Signed gap (market - order)/market: positive for a passive bid.
+pub fn calc_bid_order_price_gap_fraction(order_price: f64, market_price: f64) -> f64 {
     if market_price <= 0.0 {
         0.0
     } else {
@@ -1021,7 +1201,8 @@ pub fn calc_order_price_diff_bid(order_price: f64, market_price: f64) -> f64 {
     }
 }
 
-pub fn calc_order_price_diff_ask(order_price: f64, market_price: f64) -> f64 {
+/// Signed gap (order - market)/market: positive for a passive ask.
+pub fn calc_ask_order_price_gap_fraction(order_price: f64, market_price: f64) -> f64 {
     if market_price <= 0.0 {
         0.0
     } else {
@@ -1029,8 +1210,10 @@ pub fn calc_order_price_diff_ask(order_price: f64, market_price: f64) -> f64 {
     }
 }
 
+/// Signed passive-side gap relative to market price, using buy/sell order side.
+/// Invalid prices retain zero; an invalid order side with valid prices is an error.
 #[pyfunction]
-pub fn calc_order_price_diff(side: &str, order_price: f64, market_price: f64) -> PyResult<f64> {
+pub fn calc_order_price_gap_fraction(side: &str, order_price: f64, market_price: f64) -> PyResult<f64> {
     if !order_price.is_finite() || !market_price.is_finite() || market_price <= 0.0 {
         return Ok(0.0);
     }
@@ -1046,20 +1229,6 @@ pub fn calc_order_price_diff(side: &str, order_price: f64, market_price: f64) ->
         }
     };
     Ok(diff)
-}
-
-#[pyfunction]
-pub fn calc_auto_unstuck_allowance(
-    balance: f64,
-    loss_allowance_pct: f64,
-    pnl_cumsum_max: f64,
-    pnl_cumsum_last: f64,
-) -> f64 {
-    // allow up to x% drop from balance peak for auto unstuck
-
-    let balance_peak = balance + (pnl_cumsum_max - pnl_cumsum_last);
-    let drop_since_peak_pct = balance / balance_peak - 1.0;
-    (balance_peak * (loss_allowance_pct + drop_since_peak_pct)).max(0.0)
 }
 
 pub fn calc_ema_price_bid(
@@ -1089,11 +1258,51 @@ pub fn calc_ema_price_ask(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn strategy_ema_matches_normalized_zero_seed_and_skips_invalid_observations() {
+        use super::{ema_bootstrap_bias_corrected_f64, update_bias_corrected_ema};
+        let alpha = 0.125_f64;
+        let (mut num, mut den, mut reference) = (0.0, 0.0, 0.0);
+        for (i, sample) in [0.0, 0.4, 0.1].into_iter().enumerate() {
+            reference = alpha * sample + (1.0 - alpha) * reference;
+            let value = update_bias_corrected_ema(sample, alpha, &mut num, &mut den);
+            assert!((value - reference / (1.0 - (1.0 - alpha).powi(i as i32 + 1))).abs() < 1e-14);
+            if i == 1 {
+                assert_ne!(value, alpha * sample);
+            }
+            let state = (num, den);
+            for (bad_value, bad_alpha) in [
+                (f64::NAN, alpha),
+                (f64::INFINITY, alpha),
+                (sample, 0.0),
+                (sample, f64::NAN),
+            ] {
+                assert_eq!(
+                    update_bias_corrected_ema(bad_value, bad_alpha, &mut num, &mut den),
+                    value
+                );
+                assert_eq!((num, den), state);
+            }
+        }
+        let boot = ema_bootstrap_bias_corrected_f64([0.0, f64::NAN, 0.4, 0.1], alpha);
+        assert_eq!(boot, (num / den, num, den));
+        let empty = ema_bootstrap_bias_corrected_f64([f64::NAN], alpha);
+        assert!(empty.0.is_nan());
+        assert_eq!((empty.1, empty.2), (0.0, 0.0));
+        let (mut z_num, mut z_den) = (0.0, 0.0);
+        assert!(update_bias_corrected_ema(f64::NAN, alpha, &mut z_num, &mut z_den).is_nan());
+        assert_eq!((z_num, z_den), (0.0, 0.0));
+    }
+
+    #[test]
     fn zero_close_minimum_needs_no_operand_grid_proof() {
         use super::{classify_close_wave_remainder, CloseWaveRemainder};
         for (position, clips, step) in [
             (8192.0, vec![8191.999999999999], 1e-12),
-            (f64::from_bits(32768.0_f64.to_bits() - 1), vec![32767.99999999999], 1e-12),
+            (
+                f64::from_bits(32768.0_f64.to_bits() - 1),
+                vec![32767.99999999999],
+                1e-12,
+            ),
             (8192.0, vec![4096.0, 4095.999999999999], 1e-12),
         ] {
             assert_eq!(
@@ -1159,6 +1368,141 @@ mod tests {
         ema_last_f64, round_, round_dn, round_up, tolerant_round_dn_preserve_step,
         tolerant_round_up_preserve_step,
     };
+
+    fn gpu_market_execution_tick_counts(
+        close: f64,
+        step: f64,
+        slippage: f64,
+    ) -> Result<[i32; 2], &'static str> {
+        super::GpuMarketPriceStep::new(step)
+            .ok_or("GPU market price steps must be finite and nonnegative")?
+            .execution_ticks(close, slippage)
+    }
+
+    #[test]
+    fn gpu_market_tick_values_match_decimal_proof_across_fast_and_fallback_ranges() {
+        for authored in [
+            0.0,
+            1e-300,
+            1e-15,
+            3e-12,
+            0.01,
+            0.1,
+            0.1234567890123456,
+            2.5,
+            100.0,
+            5_000_001.0,
+            1e200,
+            1e300,
+        ] {
+            let step = super::GpuMarketPriceStep::new(authored).unwrap();
+            for count in [
+                0.0,
+                1.0,
+                3.0,
+                10_000.0,
+                1_801_439_490.0,
+                i32::MAX as f64,
+                i32::MAX as f64 + 1.0,
+            ] {
+                assert_eq!(
+                    step.canonical_value(count),
+                    super::canonical_step_value(count, step.step).filter(|value| value.is_finite()),
+                    "authored step {authored}, count {count}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_market_ticks_preserve_the_native_f64_market_boundary() {
+        let close = 167.84391568013112_f64;
+        let step = 0.01_f64;
+        let slippage = 0.0005_f64;
+        let ticks = gpu_market_execution_tick_counts(close, step, slippage).unwrap();
+        assert_eq!(ticks, [16775, 16793]);
+        let old_sell = ((close as f32 * (1.0_f32 - slippage as f32)) / step as f32).floor() as i32;
+        assert_eq!(old_sell, 16776);
+        assert_eq!(
+            super::canonical_step_value(ticks[0] as f64, step),
+            Some(round_dn(close * (1.0 - slippage), step).max(step))
+        );
+        assert_eq!(
+            super::canonical_step_value(ticks[1] as f64, step),
+            Some(round_up(close * (1.0 + slippage), step).max(step))
+        );
+    }
+
+    #[test]
+    fn gpu_market_ticks_match_existing_rounding_at_neighboring_boundaries() {
+        for (close, expected) in [
+            (0.3_f64.next_down(), [2, 3]),
+            (0.3, [3, 3]),
+            (0.3_f64.next_up(), [3, 4]),
+        ] {
+            assert_eq!(
+                gpu_market_execution_tick_counts(close, 0.1, 0.0).unwrap(),
+                expected
+            );
+        }
+        for (close, authored_step, slippage) in [
+            (1e-30_f64, 0.0_f64, 0.0_f64),
+            (1e-30, 1e-300, 0.0),
+            (1e-10, 3e-12, 0.0),
+            (3e200, 1e200, 0.0),
+            (1e300, 1e300, 0.0),
+            (0.1, 0.01, 1.0),
+            (0.1, 0.01, 2.0),
+        ] {
+            let step = authored_step.max(f64::EPSILON);
+            let close = close.max(f64::EPSILON);
+            let actual = gpu_market_execution_tick_counts(close, authored_step, slippage).unwrap();
+            assert_eq!(
+                super::canonical_step_value(actual[0] as f64, step),
+                Some(round_dn(close * (1.0 - slippage), step).max(step))
+            );
+            assert_eq!(
+                super::canonical_step_value(actual[1] as f64, step),
+                Some(round_up(close * (1.0 + slippage), step).max(step))
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_market_tick_proof_rejects_off_grid_values_and_int32_overflow() {
+        let step = super::GpuMarketPriceStep::new(0.01).unwrap();
+        assert_eq!(step.tick_count(0.01), Ok(1));
+        let maximum = super::canonical_step_value(i32::MAX as f64, 0.01).unwrap();
+        assert_eq!(step.tick_count(maximum), Ok(i32::MAX));
+        let overflow = super::canonical_step_value(i32::MAX as f64 + 1.0, 0.01).unwrap();
+        for price in [
+            0.0,
+            -0.01,
+            f64::NAN,
+            f64::INFINITY,
+            0.3_f64.next_up(),
+            overflow,
+        ] {
+            assert!(step.tick_count(price).is_err());
+        }
+        let tenth = super::GpuMarketPriceStep::new(0.1).unwrap();
+        assert!(tenth.tick_count(0.3_f64.next_up()).is_err());
+        assert!(gpu_market_execution_tick_counts(overflow, 0.01, 0.0).is_err());
+        assert!(gpu_market_execution_tick_counts(f64::MAX, 1.0, 1.0).is_err());
+    }
+
+    #[test]
+    fn gpu_market_ticks_reject_invalid_active_operands() {
+        for close in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(gpu_market_execution_tick_counts(close, 0.01, 0.0).is_err());
+        }
+        for step in [-0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(gpu_market_execution_tick_counts(1.0, step, 0.0).is_err());
+        }
+        for slippage in [-0.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(gpu_market_execution_tick_counts(1.0, 0.01, slippage).is_err());
+        }
+    }
 
     #[test]
     fn public_rounding_cleans_float_noise_without_truncating_tiny_steps() {
@@ -1386,15 +1730,23 @@ mod tests {
     }
 
     #[test]
-    fn ema_last_matches_sequential_reference_and_skips_nonfinite_values() {
-        let values = [f64::NAN, 1.0, 2.0, f64::INFINITY, -3.0, 8.0, 13.0];
-        let span = 10.0;
-        let alpha = 2.0 / (span + 1.0);
-        let mut expected = 1.0;
-        for value in [2.0, -3.0, 8.0, 13.0] {
-            expected = alpha * value + (1.0 - alpha) * expected;
-        }
-        assert_eq!(ema_last_f64(&values, span), expected);
-        assert!(ema_last_f64(&[f64::NAN, f64::INFINITY], span).is_nan());
+    fn ema_bootstrap_normalizes_then_uses_scalar_forward_recurrence() {
+        let seed = ema_last_f64(&[2.0, 4.0], 3.0);
+        assert!((seed - 10.0 / 3.0).abs() < 1e-12);
+        let advanced = 0.5 * seed + 0.5 * 8.0;
+        assert!((advanced - 17.0 / 3.0).abs() < 1e-12);
+        assert!((advanced - ema_last_f64(&[2.0, 4.0, 8.0], 3.0)).abs() > 0.1);
+        assert_eq!(ema_last_f64(&[2.0], 3.25), 2.0);
+        assert_eq!(
+            ema_last_f64(&[f64::NAN, 2.0, f64::INFINITY, 4.0], 3.0),
+            seed
+        );
+        assert!(ema_last_f64(&[f64::NAN, f64::INFINITY], 3.0).is_nan());
+        let values = [99.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        assert_eq!(
+            ema_last_f64(&values, 2.25),
+            ema_last_f64(&values[1..], 2.25)
+        );
+        assert_eq!(ema_last_f64(&[2.0, 4.0], 0.5), 4.0);
     }
 }

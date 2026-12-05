@@ -5,23 +5,28 @@ import logging
 import math
 import os
 import sys
+from threading import Event
 from copy import deepcopy
 from typing import Any, Iterable, Optional
 
 import numpy as np
 import passivbot_rust as pbr
 
-from live.console_health import ordinary_progress_payload
+from candlestick_manager import ONE_MIN_MS
+from live.diagnostic_safety import bounded_exception_type
+from live.diagnostic_valuation import observe_signed_entry_distance_fraction
 from live.event_bus import EventTypes, ReasonCodes
+from live.console_health import ordinary_progress_payload
+from live import ordinary_diagnostics
 from trailing_diagnostics import (
-    build_trailing_grid_v7_diagnostic,
     build_trailing_close_diagnostic,
     build_trailing_entry_diagnostic,
     build_trailing_martingale_close_diagnostic,
     normalize_trailing_extrema,
+    log_range_input_required,
 )
 from risk_limits import (
-    effective_we_excess_allowance_pct,
+    effective_we_excess_allowance_fraction,
 )
 from utils import utc_ms
 
@@ -440,6 +445,29 @@ def _monitor_handle_candlestick_persist(
         for row in batch
     ]
     publisher.record_completed_candles(symbol, timeframe, candles)
+    if timeframe == "1m":
+        _monitor_record_hour_from_minutes(self, publisher, symbol)
+
+
+def _monitor_record_hour_from_minutes(self, publisher, symbol: str) -> None:
+    """Publish the latest fully observed UTC hour from the live minute cache."""
+    cm = self.cm
+    hour_ms = 60 * ONE_MIN_MS
+    start_ts = (int(cm._now_ms()) // hour_ms - 1) * hour_ms
+    if not publisher.completed_hour_rollup_due(symbol, start_ts):
+        return
+    minutes = cm.peek_complete_minute_window(symbol, start_ts, start_ts + hour_ms - ONE_MIN_MS)
+    if minutes is None:
+        return
+    candle = {
+        "ts": start_ts,
+        "o": float(minutes[0]["o"]),
+        "h": float(minutes["h"].max()),
+        "l": float(minutes["l"].min()),
+        "c": float(minutes[-1]["c"]),
+        "bv": float(minutes["bv"].sum(dtype=np.float64)),
+    }
+    publisher.record_completed_hour_rollup(symbol, candle)
 
 
 def _monitor_equity(self, *, balance_raw: float, now_ms: int) -> Optional[float]:
@@ -531,6 +559,7 @@ def _build_health_summary_payload(
         "fills": int(self._health_fills),
         "pnl": float(self._health_pnl),
         "errors_last_hour": recent_errors,
+        "async_errors_total": int(getattr(self, "_health_asyncio_errors", 0)),
         "error_budget_max": 10,
         "ws_reconnects": int(self._health_ws_reconnects),
         "rate_limits": int(self._health_rate_limits),
@@ -559,12 +588,12 @@ def _build_health_summary_payload(
     rss = _get_process_rss_bytes()
     if rss is not None:
         payload["rss_bytes"] = int(rss)
-    mem_pct = _get_process_memory_percent()
-    if mem_pct is not None and math.isfinite(mem_pct):
-        payload["memory_percent"] = float(mem_pct)
-    cpu_pct = _get_process_cpu_percent()
-    if cpu_pct is not None and math.isfinite(cpu_pct):
-        payload["cpu_percent"] = max(0.0, float(cpu_pct))
+    memory_percent = _get_process_memory_percent()
+    if memory_percent is not None and math.isfinite(memory_percent):
+        payload["memory_percent"] = float(memory_percent)
+    cpu_percent = _get_process_cpu_percent()
+    if cpu_percent is not None and math.isfinite(cpu_percent):
+        payload["cpu_percent"] = max(0.0, float(cpu_percent))
     open_fds = _get_open_fd_count()
     if open_fds is not None:
         payload["open_fds"] = int(open_fds)
@@ -622,6 +651,140 @@ def _monitor_recent_orders_payload(
     return payloads
 
 
+CLOSE_STALL_SECONDS = 600
+
+
+def _close_availability(bot, symbol, pside):
+    pair = symbol, pside
+    status = getattr(bot, "_monitor_close_availability", {}).get(pair)
+    # The transition cache is populated by the validated Rust output
+    # even when the event pipeline is disabled.
+    transition = getattr(bot, "_close_availability_log_state", {}).get(pair)
+    if status is None:
+        status = transition[0] if transition is not None else "not_reported"
+    unavailable = status == "close_unavailable"
+    trailing_sides = getattr(bot, "_orchestrator_trailing_unavailable_psides", {})
+    reasons = (
+        getattr(bot, "_orchestrator_trailing_unavailable_reasons", {}).get(symbol, ())
+        if unavailable and pside in trailing_sides.get(symbol, ())
+        else ()
+    )
+    if isinstance(reasons, str):
+        reasons = (reasons,)
+    return {
+        "close_available": (
+            False if unavailable else True if status.startswith("evaluated_") else None
+        ),
+        "close_availability_status": status,
+        "close_availability_reason": (
+            (reasons[0] if reasons else "close_unavailable") if unavailable else None
+        ),
+        "close_availability_input_reasons": list(reasons)[:6],
+        "degraded_threshold_only": transition is not None and transition[1],
+    }
+
+
+def observe_close_deferral(bot, reason, orders=None):
+    """Retain the latest explicit defer for each affected held side."""
+    from time import monotonic
+
+    deferred = getattr(bot, "_held_close_deferrals", None)
+    if deferred is None:
+        deferred = bot._held_close_deferrals = {}
+    if orders is None:
+        scopes = {
+            (symbol, pside)
+            for symbol, sides in bot.positions.items()
+            for pside, pos in sides.items()
+            if pos["size"]
+        }
+    else:
+        scopes = {(order["symbol"], order["position_side"]) for order in orders}
+    now = monotonic()
+    for scope in scopes:
+        deferred[scope] = now, reason
+
+
+def clear_close_deferrals(bot, scopes, *, before):
+    deferred = getattr(bot, "_held_close_deferrals", {})
+    for scope in scopes:
+        if scope in deferred and deferred[scope][0] <= before:
+            del deferred[scope]
+
+
+def observe_held_close_liveness(bot, *, now=None):
+    from time import monotonic
+    from live import event_emitters, reconciler
+    from live.event_bus import EventTypes
+
+    now = monotonic() if now is None else now
+    held = {
+        (symbol, pside)
+        for symbol, sides in bot.positions.items()
+        for pside, pos in sides.items()
+        if abs(pos["size"]) > 0
+    }
+    resting_qty = dict.fromkeys(held, 0.0)
+    pending = getattr(bot, "_authoritative_pending_confirmations", {})
+    ledger = getattr(bot, "freshness_ledger", None)
+    resting_orders = bot.fetched_open_orders
+    if ledger is not None and ledger.surface_epoch("open_orders") < pending.get(
+        "open_orders", 0
+    ):
+        resting_orders = ()
+    for row in resting_orders:
+        pair = row.get("symbol"), row.get("position_side")
+        if pair not in held or row.get("side") != (
+            "sell" if pair[1] == "long" else "buy"
+        ):
+            continue
+        if bot._canonical_open_order_reduce_only(row) is True:
+            remaining = reconciler.extract_order_remaining_qty(row)
+            if remaining is not None:
+                resting_qty[pair] += float(remaining)
+
+    deferrals = {
+        pair: deferred
+        for pair, deferred in getattr(bot, "_held_close_deferrals", {}).items()
+        if pair in held and resting_qty[pair] == 0
+    }
+    prior = getattr(bot, "_held_close_stalls", {})
+    current = {}
+    for symbol, pside in sorted(held):
+        pair = symbol, pside
+        availability = _close_availability(bot, symbol, pside)
+        available = availability["close_available"]
+        if available is False:
+            reason = availability["close_availability_reason"]
+        elif resting_qty[pair] == 0 and pair in deferrals:
+            reason = deferrals[pair][1]
+        else:
+            continue
+        started, last_alarm = prior.get(pair, (now, None))
+        stalled = now - started
+        if stalled > CLOSE_STALL_SECONDS and (
+            last_alarm is None or now - last_alarm >= CLOSE_STALL_SECONDS
+        ):
+            event_emitters.emit_close_liveness_alarm(
+                bot,
+                EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED,
+                symbol=symbol,
+                pside=pside,
+                level="error",
+                reason_code=reason,
+                data={
+                    "stalled_seconds": stalled,
+                    "blocking_reason": reason,
+                    "resting_close_qty": resting_qty[pair],
+                    "close_available": available,
+                },
+            )
+            last_alarm = now
+        current[pair] = started, last_alarm
+    bot._held_close_stalls = current
+    bot._held_close_deferrals = deferrals
+
+
 def _build_monitor_market_section(self) -> dict[str, dict]:
     strategy_cache = {}
     symbols = (
@@ -671,9 +834,6 @@ def _build_monitor_market_section(self) -> dict[str, dict]:
     trailing_unavailable_symbols = set(
         getattr(self, "_orchestrator_trailing_unavailable_symbols", set()) or set()
     )
-    trailing_unavailable_reasons = (
-        getattr(self, "_orchestrator_trailing_unavailable_reasons", {}) or {}
-    )
     trailing_unavailable_psides = (
         getattr(self, "_orchestrator_trailing_unavailable_psides", {}) or {}
     )
@@ -705,12 +865,6 @@ def _build_monitor_market_section(self) -> dict[str, dict]:
                 if symbol in candidate_ema_unavailable_symbols
                 else "required_ema_unavailable"
             )
-        symbol_trailing_reasons = trailing_unavailable_reasons.get(symbol, [])
-        if isinstance(symbol_trailing_reasons, str):
-            symbol_trailing_reasons = [symbol_trailing_reasons]
-        tradability_reasons.extend(
-            str(reason) for reason in symbol_trailing_reasons if reason
-        )
         has_position = bool(self.has_position(symbol=symbol))
         exchange_cooldown_blocks_symbol = bool(
             symbol in exchange_symbol_cooldowns and not has_position
@@ -722,10 +876,14 @@ def _build_monitor_market_section(self) -> dict[str, dict]:
             "tradable": bool(
                 market_active
                 and symbol not in ema_unavailable_symbols
-                and symbol not in trailing_unavailable_symbols
                 and not exchange_cooldown_blocks_symbol
             ),
+            "tradable_basis": "market_and_prepared_inputs_only",
             "tradability_reasons": sorted(set(tradability_reasons)),
+            "close_availability": {
+                pside: _close_availability(self, symbol, pside)
+                for pside in ("long", "short")
+            },
             "approved": {
                 "long": symbol
                 in set(approved_minus_ignored.get("long", set()) or set()),
@@ -864,14 +1022,15 @@ def _build_monitor_market_section(self) -> dict[str, dict]:
             ema_bands = hint.get("ema_bands")
             if isinstance(ema_bands, dict):
                 entry["ema_bands"] = deepcopy(ema_bands)
-        entry_volatility_logrange_ema: dict[str, float] = {}
+        entry_log_range_ema_1h: dict[str, Optional[float]] = {}
+        indicator_inputs = {}
         for pside in ("long", "short"):
-            entry_volatility_logrange_ema[pside] = float(
-                _monitor_h1_entry_logrange(
-                    self, pside, symbol, strategy_cache=strategy_cache
-                )
+            indicator_inputs[pside] = _monitor_logrange_inputs(
+                self, pside, symbol, strategy_cache=strategy_cache, now_ms=now_ms
             )
-        entry["entry_volatility_logrange_ema"] = entry_volatility_logrange_ema
+            entry_log_range_ema_1h[pside] = indicator_inputs[pside]["h1_log_range"]["value"]
+        entry["entry_log_range_ema_1h"] = entry_log_range_ema_1h
+        entry["strategy_inputs"] = indicator_inputs
         out[symbol] = entry
     return out
 
@@ -938,11 +1097,14 @@ async def _build_monitor_forager_section(self) -> dict[str, dict]:
             "pending_symbols": pending_symbols,
             "next_symbol": pending_symbols[0] if pending_symbols else None,
             "score_weights": dict(self.bot_value(pside, "forager_score_weights") or {}),
-            "volume_drop_pct": float(
-                self.bot_value(pside, "forager_volume_drop_pct") or 0.0
-            ),
         }
-        if float(out[pside]["score_weights"].get("unilateralness", 0.0)) > 0.0:
+        health = getattr(self, "_forager_health_state", {}).get(pside, {})
+        if health.get("stall_warning"):
+            out[pside]["entry_stall"] = {
+                "reason": ReasonCodes.NO_ENTRIES_WITH_FREE_SLOTS,
+                "duration_ms": health["stall_ms"],
+            }
+        if float(out[pside]["score_weights"].get("rms_directionality", 0.0)) > 0.0:
             # Enabled RMS totals come from the same Rust selection that placed
             # orders, including pruning, normalization and tie ordering. Never
             # synthesize a three-component total while its fourth input is absent.
@@ -950,7 +1112,7 @@ async def _build_monitor_forager_section(self) -> dict[str, dict]:
             if (
                 hint
                 and hint["weights"] == out[pside]["score_weights"]
-                and hint["span"] == float(self.bot_value(pside, "unilateralness_ema_span_1m"))
+                and hint["span"] == float(self.bot_value(pside, "rms_directionality_ema_span_minutes"))
             ):
                 out[pside]["ranking"] = deepcopy(hint["ranking"])
             continue
@@ -983,25 +1145,25 @@ async def _build_monitor_forager_section(self) -> dict[str, dict]:
             if not isinstance(candidate, dict):
                 continue
             enabled = bool(candidate.get("enabled", False))
-            volume_score = float(candidate.get("volume_score", 0.0) or 0.0)
-            volatility_score = float(candidate.get("volatility_score", 0.0) or 0.0)
+            volume_ema = float(candidate.get("volume_ema", 0.0) or 0.0)
+            log_range_ema = float(candidate.get("log_range_ema", 0.0) or 0.0)
             ema_readiness_raw = None
             entry_trigger_price = None
             try:
-                entry_initial_ema_dist = float(
-                    candidate.get("entry_initial_ema_dist", 0.0) or 0.0
+                entry_initial_ema_distance_fraction = float(
+                    candidate.get("entry_initial_ema_distance_fraction", 0.0) or 0.0
                 )
                 if pside == "long":
                     ema_lower = float(candidate.get("ema_lower", 0.0) or 0.0)
                     bid = float(candidate.get("bid", 0.0) or 0.0)
                     if ema_lower > 0.0 and bid > 0.0:
-                        entry_trigger_price = ema_lower * (1.0 - entry_initial_ema_dist)
+                        entry_trigger_price = ema_lower * (1.0 - entry_initial_ema_distance_fraction)
                         ema_readiness_raw = bid / entry_trigger_price - 1.0
                 else:
                     ema_upper = float(candidate.get("ema_upper", 0.0) or 0.0)
                     ask = float(candidate.get("ask", 0.0) or 0.0)
                     if ema_upper > 0.0 and ask > 0.0:
-                        entry_trigger_price = ema_upper * (1.0 + entry_initial_ema_dist)
+                        entry_trigger_price = ema_upper * (1.0 + entry_initial_ema_distance_fraction)
                         ema_readiness_raw = 1.0 - ask / entry_trigger_price
             except Exception:
                 ema_readiness_raw = None
@@ -1009,9 +1171,9 @@ async def _build_monitor_forager_section(self) -> dict[str, dict]:
                 {
                     "symbol": symbol,
                     "enabled": enabled,
-                    "volume_score_raw": volume_score,
-                    "volatility_score_raw": volatility_score,
-                    "ema_readiness_score_raw": ema_readiness_raw,
+                    "volume_ema": volume_ema,
+                    "log_range_ema": log_range_ema,
+                    "ema_entry_price_gap_fraction": ema_readiness_raw,
                     "entry_trigger_price": entry_trigger_price,
                 }
             )
@@ -1019,30 +1181,30 @@ async def _build_monitor_forager_section(self) -> dict[str, dict]:
         if not enabled_features:
             continue
         volume_norm = _normalize_higher_is_better(
-            [float(feature["volume_score_raw"]) for feature in enabled_features]
+            [float(feature["volume_ema"]) for feature in enabled_features]
         )
-        volatility_norm = _normalize_higher_is_better(
-            [float(feature["volatility_score_raw"]) for feature in enabled_features]
+        log_range_scores = _normalize_higher_is_better(
+            [float(feature["log_range_ema"]) for feature in enabled_features]
         )
         ema_norm = _normalize_lower_is_better(
             [
                 (
-                    float(feature["ema_readiness_score_raw"])
-                    if feature["ema_readiness_score_raw"] is not None
+                    float(feature["ema_entry_price_gap_fraction"])
+                    if feature["ema_entry_price_gap_fraction"] is not None
                     else float("nan")
                 )
                 for feature in enabled_features
             ]
         )
         for feature, vol_norm, vola_norm, ema_score_norm in zip(
-            enabled_features, volume_norm, volatility_norm, ema_norm
+            enabled_features, volume_norm, log_range_scores, ema_norm
         ):
             feature["volume_score_normalized"] = vol_norm
-            feature["volatility_score_normalized"] = vola_norm
+            feature["log_range_score"] = vola_norm
             feature["ema_readiness_score_normalized"] = ema_score_norm
             feature["total_score"] = (
                 float(weights.get("volume", 0.0) or 0.0) * vol_norm
-                + float(weights.get("volatility", 0.0) or 0.0) * vola_norm
+                + float(weights.get("log_range", 0.0) or 0.0) * vola_norm
                 + float(weights.get("ema_readiness", 0.0) or 0.0) * ema_score_norm
             )
         top_total = max(
@@ -1051,24 +1213,24 @@ async def _build_monitor_forager_section(self) -> dict[str, dict]:
         )
         top_volume = max(
             enabled_features,
-            key=lambda feature: (feature["volume_score_raw"], feature["symbol"]),
+            key=lambda feature: (feature["volume_ema"], feature["symbol"]),
         )
-        top_volatility = max(
+        top_log_range = max(
             enabled_features,
-            key=lambda feature: (feature["volatility_score_raw"], feature["symbol"]),
+            key=lambda feature: (feature["log_range_ema"], feature["symbol"]),
         )
         top_ema = None
         ema_candidates = [
             feature
             for feature in enabled_features
-            if feature["ema_readiness_score_raw"] is not None
-            and math.isfinite(float(feature["ema_readiness_score_raw"]))
+            if feature["ema_entry_price_gap_fraction"] is not None
+            and math.isfinite(float(feature["ema_entry_price_gap_fraction"]))
         ]
         if ema_candidates:
             top_ema = min(
                 ema_candidates,
                 key=lambda feature: (
-                    feature["ema_readiness_score_raw"],
+                    feature["ema_entry_price_gap_fraction"],
                     feature["symbol"],
                 ),
             )
@@ -1098,13 +1260,13 @@ async def _build_monitor_forager_section(self) -> dict[str, dict]:
         out[pside]["ranking"] = {
             "top_total": _ranking_payload(top_total, "total_score", "total_score"),
             "top_volume": _ranking_payload(
-                top_volume, "volume_score_raw", "volume_score_normalized"
+                top_volume, "volume_ema", "volume_score_normalized"
             ),
-            "top_volatility": _ranking_payload(
-                top_volatility, "volatility_score_raw", "volatility_score_normalized"
+            "top_log_range": _ranking_payload(
+                top_log_range, "log_range_ema", "log_range_score"
             ),
             "top_ema_readiness": _ranking_payload(
-                top_ema, "ema_readiness_score_raw", "ema_readiness_score_normalized"
+                top_ema, "ema_entry_price_gap_fraction", "ema_readiness_score_normalized"
             ),
         }
         if out[pside]["next_symbol"] is not None:
@@ -1122,9 +1284,9 @@ async def _build_monitor_forager_section(self) -> dict[str, dict]:
                     out[pside]["next_entry_trigger_price"] = float(
                         next_feature["entry_trigger_price"]
                     )
-                if next_feature.get("ema_readiness_score_raw") is not None:
-                    out[pside]["next_entry_distance_ratio"] = float(
-                        next_feature["ema_readiness_score_raw"]
+                if next_feature.get("ema_entry_price_gap_fraction") is not None:
+                    out[pside]["next_entry_price_gap_fraction"] = float(
+                        next_feature["ema_entry_price_gap_fraction"]
                     )
     return out
 
@@ -1168,27 +1330,24 @@ def _build_monitor_unstuck_section(self) -> dict[str, Any]:
                 if allowance_raw is not None
                 else (0.0 if unstuck_uses_realized_pnl else None)
             ),
-            "configured_loss_allowance_pct": float(
-                self.bot_value(pside, "unstuck_loss_allowance_pct") or 0.0
+            "configured_loss_allowance_fraction": float(
+                self.bot_value(pside, "unstuck_loss_allowance_fraction") or 0.0
             ),
-            "configured_close_pct": float(
-                self.bot_value(pside, "unstuck_close_pct") or 0.0
-            ),
-            "configured_threshold": float(
-                self.bot_value(pside, "unstuck_threshold") or 0.0
+            "configured_exposure_trigger_ratio": float(
+                self.bot_value(pside, "unstuck_exposure_trigger_ratio") or 0.0
             ),
         }
-        for key in ("allowance", "peak", "pct_from_peak"):
+        for key in ("allowance", "peak", "change_from_peak_percent"):
             if key in info:
                 side_payload[key] = float(info[key])
-        if "loss_allowance_pct" in info:
-            side_payload["configured_loss_allowance_pct"] = float(
-                info["loss_allowance_pct"]
+        if "loss_allowance_fraction" in info:
+            side_payload["configured_loss_allowance_fraction"] = float(
+                info["loss_allowance_fraction"]
             )
-        override_pcts = info.get("override_loss_allowance_pcts")
-        if isinstance(override_pcts, dict) and override_pcts:
-            side_payload["override_loss_allowance_pcts"] = {
-                str(symbol): float(pct) for symbol, pct in override_pcts.items()
+        override_fractions = info.get("override_loss_allowance_fractions")
+        if isinstance(override_fractions, dict) and override_fractions:
+            side_payload["override_loss_allowance_fractions"] = {
+                str(symbol): float(fraction) for symbol, fraction in override_fractions.items()
             }
         override_allowances = info.get("override_allowances")
         if isinstance(override_allowances, dict) and override_allowances:
@@ -1201,8 +1360,8 @@ def _build_monitor_unstuck_section(self) -> dict[str, Any]:
             for key in (
                 "next_symbol",
                 "next_target_price",
-                "next_target_distance_ratio",
-                "next_unstuck_trigger_distance_ratio",
+                "next_target_price_offset_fraction",
+                "next_unstuck_trigger_price_offset_fraction",
             ):
                 if key in hint and hint[key] is not None:
                     side_payload[key] = hint[key]
@@ -1210,6 +1369,18 @@ def _build_monitor_unstuck_section(self) -> dict[str, Any]:
             if isinstance(ema_bands, dict):
                 side_payload["ema_bands"] = deepcopy(ema_bands)
         out["sides"][pside] = side_payload
+    from live.unstuck_diagnostics import snapshot
+    out["decision"] = snapshot(self, utc_ms())
+    from config.risk_memory import require_loss_realization_policy
+    span, enabled, cap = require_loss_realization_policy(self.config)
+    memory = getattr(self, "_realized_loss_memory_diagnostics", None)
+    out["loss_realization"] = {
+        "memory_ema_span_minutes": span,
+        "loss_gate_enabled": enabled,
+        "loss_gate_max_drawdown_fraction": cap,
+        "drawdown": memory["drawdown"] if memory is not None else None,
+    }
+    out["close_allocation"] = getattr(self, "_monitor_close_allocation", None)
     return out
 
 
@@ -1220,6 +1391,7 @@ def _build_monitor_runtime_market_hints(
     m1_close_emas: dict[str, dict[float, float]],
 ) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
+    strategy_cache = {}
     for symbol in symbols:
         hint: dict[str, Any] = {}
         per_side: dict[str, dict[str, float]] = {}
@@ -1235,12 +1407,26 @@ def _build_monitor_runtime_market_hints(
                             and self.bp(pside, "unstuck_ema_gating_enabled", symbol)
                         ):
                             continue
-                        prefix, distance_key = "unstuck_", "unstuck_ema_dist"
+                        distance_key = "unstuck_ema_distance_fraction"
                     else:
-                        prefix, distance_key = "", "entry_initial_ema_dist"
-                    span0 = float(self.bp(pside, f"{prefix}ema_span_0", symbol))
-                    span1 = float(self.bp(pside, f"{prefix}ema_span_1", symbol))
-                    distance = float(self.bp(pside, distance_key, symbol))
+                        distance_key = "entry_initial_ema_distance_fraction"
+                    span_keys = (
+                        ("unstuck_ema_span_0_minutes", "unstuck_ema_span_1_minutes")
+                        if family == "unstuck"
+                        else ("entry_ema_span_0_minutes", "entry_ema_span_1_minutes")
+                    )
+                    if family == "strategy":
+                        kind = getattr(self, "config", {}).get("bot", {}).get("portfolio", {}).get("strategy_kind")
+                        if kind == "ema_anchor":
+                            span_keys = ("ema_span_0_minutes", "ema_span_1_minutes")
+                        span0 = _monitor_strategy_value(self, pside, span_keys[0], symbol, strategy_cache=strategy_cache)
+                        span1 = _monitor_strategy_value(self, pside, span_keys[1], symbol, strategy_cache=strategy_cache)
+                        distance = (_monitor_strategy_value(self, pside, distance_key, symbol, strategy_cache=strategy_cache)
+                                    if kind != "ema_anchor" else 0.0)
+                    else:
+                        span0 = float(self.bp(pside, span_keys[0], symbol))
+                        span1 = float(self.bp(pside, span_keys[1], symbol))
+                        distance = float(self.bp(pside, distance_key, symbol))
                     if (
                         not all(math.isfinite(v) for v in (span0, span1, distance))
                         or min(span0, span1) <= 0.0
@@ -1254,20 +1440,18 @@ def _build_monitor_runtime_market_hints(
                         v is not None and math.isfinite(v) and v > 0.0 for v in values
                     ):
                         continue
-                except (KeyError, TypeError, ValueError):
+                except Exception:
                     # Monitor hints are optional; absence in one family does not hide the other.
                     continue
                 lower, upper = min(values), max(values)
                 if family == "strategy":
-                    side_hint.update(
-                        lower=lower,
-                        upper=upper,
-                        entry_trigger_price=(
+                    side_hint.update(lower=lower, upper=upper)
+                    if kind != "ema_anchor":
+                        side_hint["entry_trigger_price"] = (
                             lower * (1.0 - distance)
                             if pside == "long"
                             else upper * (1.0 + distance)
-                        ),
-                    )
+                        )
                 else:
                     side_hint.update(
                         unstuck_lower=lower,
@@ -1306,13 +1490,13 @@ def _build_monitor_runtime_unstuck_hints(
         pside = "long" if "long" in order_type_str else "short"
         target_price = float(order.get("price", 0.0) or 0.0)
         current_price = float(last_prices.get(symbol, 0.0) or 0.0)
-        distance_ratio = None
+        target_price_offset_fraction = None
         if current_price > 0.0 and target_price > 0.0:
-            distance_ratio = float(target_price / current_price - 1.0)
+            target_price_offset_fraction = float(target_price / current_price - 1.0)
         hint = {
             "next_symbol": symbol,
             "next_target_price": target_price,
-            "next_target_distance_ratio": distance_ratio,
+            "next_target_price_offset_fraction": target_price_offset_fraction,
         }
         market_hint = market_hints.get(symbol, {})
         if isinstance(market_hint, dict):
@@ -1333,7 +1517,7 @@ def _build_monitor_runtime_unstuck_hints(
                     side_ema_bands.get("unstuck_trigger_price", 0.0) or 0.0
                 )
                 if current_price > 0.0 and trigger_price > 0.0:
-                    hint["next_unstuck_trigger_distance_ratio"] = float(
+                    hint["next_unstuck_trigger_price_offset_fraction"] = float(
                         trigger_price / current_price - 1.0
                     )
         out[pside] = hint
@@ -1353,12 +1537,22 @@ def _update_monitor_runtime_hints(
     orders: list[dict[str, Any]],
     diagnostics: Optional[dict[str, Any]] = None,
 ) -> None:
+    captured_at_ms = int(utc_ms())
+    ordinary_diagnostics.observe_plan(self, diagnostics, idx_to_symbol, now_ms=captured_at_ms)
     market_hints = self._build_monitor_runtime_market_hints(
         symbols, last_prices, m1_close_emas
     )
     self._monitor_runtime_market_hints = market_hints
     self._monitor_runtime_m1_log_range_emas = deepcopy(m1_log_range_emas)
     self._monitor_runtime_h1_log_range_emas = deepcopy(h1_log_range_emas)
+    self._monitor_runtime_indicator_captured_at_ms = captured_at_ms
+    allocations = (diagnostics or {}).get("close_allocations", [])
+    self._monitor_close_allocation = {
+        "count": len(allocations),
+        "sample": [
+            {**row, "symbol": idx_to_symbol[row["symbol_idx"]]} for row in allocations[:12]
+        ],
+    }
     self._monitor_runtime_unstuck_hints = self._build_monitor_runtime_unstuck_hints(
         idx_to_symbol,
         orders,
@@ -1373,13 +1567,13 @@ def _update_monitor_runtime_hints(
         if not selection.get("ranking_required") or not top_scores:
             continue
         weights = dict(self.bot_value(pside, "forager_score_weights"))
-        if float(weights.get("unilateralness", 0.0)) <= 0.0:
+        if float(weights.get("rms_directionality", 0.0)) <= 0.0:
             continue
         top = top_scores[0]
         score = float(top["score"])
         self._monitor_runtime_forager_hints[pside] = {
             "weights": weights,
-            "span": float(self.bot_value(pside, "unilateralness_ema_span_1m")),
+            "span": float(self.bot_value(pside, "rms_directionality_ema_span_minutes")),
             "ranking": {
                 "source": "rust_orchestrator",
                 "observed_at_ms": int(utc_ms()),
@@ -1392,9 +1586,9 @@ def _update_monitor_runtime_hints(
                         key: float(top[key])
                         for key in (
                             "volume_component",
-                            "volatility_component",
+                            "log_range_component",
                             "ema_readiness_component",
-                            "unilateralness_component",
+                            "rms_directionality_component",
                         )
                     },
                 },
@@ -1413,20 +1607,6 @@ def _build_monitor_recent_section(self) -> dict[str, Any]:
     }
 
 
-def _monitor_wallet_exposure_limit_with_allowance(
-    self, pside: str, symbol: str
-) -> float:
-    wel = float(self.bp(pside, "wallet_exposure_limit", symbol))
-    allowance_pct = float(self.bp(pside, "risk_we_excess_allowance_pct", symbol))
-    twel = float(self.bot_value(pside, "total_wallet_exposure_limit") or 0.0)
-    effective_allowance_pct = effective_we_excess_allowance_pct(
-        wallet_exposure_limit=wel,
-        risk_we_excess_allowance_pct=allowance_pct,
-        total_wallet_exposure_limit=twel,
-    )
-    return wel * (1.0 + effective_allowance_pct)
-
-
 def _monitor_strategy_params(self, pside, symbol, strategy_cache=None):
     key = (pside, symbol)
     if strategy_cache is not None and key in strategy_cache:
@@ -1441,24 +1621,32 @@ def _monitor_strategy_value(
     self, pside: str, key: str, symbol: str, *, strategy_cache=None
 ) -> float:
     legacy_map = {
-        "entry_grid_double_down_factor": "entry.double_down_factor",
-        "entry_trailing_double_down_factor": "entry.double_down_factor",
-        "entry_grid_spacing_pct": "entry.threshold_base_pct",
-        "entry_trailing_threshold_pct": "entry.threshold_base_pct",
-        "entry_trailing_retracement_pct": "entry.retracement_base_pct",
-        "entry_initial_ema_dist": "entry.initial_ema_dist",
-        "entry_initial_qty_pct": "entry.initial_qty_pct",
-        "entry_weight_volatility_1h": "entry.threshold_volatility_1h_weight",
-        "entry_weight_volatility_1m": "entry.threshold_volatility_1m_weight",
-        "entry_we_weight": "entry.threshold_we_weight",
-        "entry_volatility_ema_span_1h": "volatility_ema_span_1h",
-        "entry_volatility_ema_span_1m": "volatility_ema_span_1m",
-        "close_grid_qty_pct": "close.qty_pct",
-        "close_trailing_qty_pct": "close.qty_pct",
-        "close_trailing_threshold_pct": "close.threshold_base_pct",
-        "close_trailing_retracement_pct": "close.retracement_base_pct",
-        "close_weight_volatility_1h": "close.threshold_volatility_1h_weight",
-        "close_weight_volatility_1m": "close.threshold_volatility_1m_weight",
+        "entry_grid_reentry_qty_multiplier": "entry.reentry_qty_multiplier",
+        "entry_trailing_reentry_qty_multiplier": "entry.reentry_qty_multiplier",
+        "entry_grid_threshold_base": "entry.threshold_base",
+        "entry_trailing_threshold_base": "entry.threshold_base",
+        "entry_trailing_retracement_base": "entry.retracement_base",
+        "entry_initial_ema_distance_fraction": "entry.initial_ema_distance_fraction",
+        "entry_ema_span_0_minutes": "entry.ema_span_0_minutes",
+        "entry_ema_span_1_minutes": "entry.ema_span_1_minutes",
+        "entry_initial_qty_fraction": "entry.initial_qty_fraction",
+        "entry_retracement_log_range_1h_slope": "entry.retracement_log_range_1h_slope",
+        "entry_retracement_log_range_1m_slope": "entry.retracement_log_range_1m_slope",
+        "entry_retracement_exposure_ratio_slope": "entry.retracement_exposure_ratio_slope",
+        "entry_log_range_1h_slope": "entry.threshold_log_range_1h_slope",
+        "entry_log_range_1m_slope": "entry.threshold_log_range_1m_slope",
+        "entry_exposure_ratio_slope": "entry.threshold_exposure_ratio_slope",
+        "entry_log_range_ema_span_1h_candles": "log_range_ema_span_1h_candles",
+        "entry_log_range_ema_span_minutes": "log_range_ema_span_minutes",
+        "close_grid_qty_fraction": "close.qty_fraction",
+        "close_trailing_qty_fraction": "close.qty_fraction",
+        "close_trailing_threshold_base": "close.threshold_base",
+        "close_trailing_retracement_base": "close.retracement_base",
+        "close_log_range_1h_slope": "close.threshold_log_range_1h_slope",
+        "close_log_range_1m_slope": "close.threshold_log_range_1m_slope",
+        "close_threshold_exposure_ratio_slope": "close.threshold_exposure_ratio_slope",
+        "close_retracement_log_range_1h_slope": "close.retracement_log_range_1h_slope",
+        "close_retracement_log_range_1m_slope": "close.retracement_log_range_1m_slope",
     }
     strategy_getter = getattr(self, "_strategy_params_to_rust_dict", None)
     if callable(strategy_getter):
@@ -1476,107 +1664,72 @@ def _monitor_strategy_value(
     return float(self.bp(pside, key, symbol))
 
 
-def _monitor_entry_trailing_limit_cap(
-    self,
-    pside: str,
-    symbol: str,
-    wallet_exposure: float,
-) -> tuple[Optional[float], Optional[str]]:
-    allowed_limit = _monitor_wallet_exposure_limit_with_allowance(self, pside, symbol)
-    if allowed_limit <= 0.0:
-        return None, None
-    retracement = _monitor_strategy_value(
-        self, pside, "entry.retracement_base_pct", symbol
-    )
-    if retracement > 0.0:
-        return allowed_limit, "trailing_only"
-    return None, "grid_only"
-
-
-def _monitor_h1_logrange_for_span(self, symbol: str, span: float) -> float:
-    h1_log_range_emas = getattr(self, "_monitor_runtime_h1_log_range_emas", {})
-    if not isinstance(h1_log_range_emas, dict):
-        return 0.0
-    symbol_entry = h1_log_range_emas.get(symbol, {})
-    if not isinstance(symbol_entry, dict):
-        return 0.0
+def _monitor_logrange_for_span(self, symbol: str, span: float, timeframe: str) -> Optional[float]:
+    cache = getattr(self, f"_monitor_runtime_{timeframe}_log_range_emas", {})
     try:
-        return float(symbol_entry.get(float(span), 0.0) or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
+        if not isinstance(cache, dict) or not isinstance(cache.get(symbol), dict):
+            return None
+        value = cache[symbol].get(float(span))
+        if value is None or isinstance(value, bool):
+            return None
+        value = float(value)
+        return value if math.isfinite(value) and value >= 0.0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
-def _monitor_m1_logrange_for_span(self, symbol: str, span: float) -> float:
-    m1_log_range_emas = getattr(self, "_monitor_runtime_m1_log_range_emas", {})
-    if not isinstance(m1_log_range_emas, dict):
-        return 0.0
-    symbol_entry = m1_log_range_emas.get(symbol, {})
-    if not isinstance(symbol_entry, dict):
-        return 0.0
-    try:
-        return float(symbol_entry.get(float(span), 0.0) or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def _monitor_h1_entry_logrange(
-    self, pside: str, symbol: str, *, strategy_cache=None
-) -> float:
-    try:
-        span = _monitor_strategy_value(
-            self,
-            pside,
-            "offset_volatility_ema_span_1h",
-            symbol,
-            strategy_cache=strategy_cache,
-        )
-    except Exception:
+def _monitor_logrange_inputs(self, pside, symbol, *, strategy_cache=None, now_ms=None, branch=None):
+    """Describe the actual canonical strategy spans and last prepared values."""
+    captured = getattr(self, "_monitor_runtime_indicator_captured_at_ms", None)
+    now_ms = int(utc_ms()) if now_ms is None else now_ms
+    age = now_ms - captured if type(captured) is int and 0 < captured <= now_ms else None
+    strategy_cache = {} if strategy_cache is None else strategy_cache
+    result = {}
+    for timeframe, keys, unit in (
+        ("m1", ("log_range_ema_span_minutes", "offset_log_range_ema_span_minutes"), "minutes"),
+        ("h1", ("log_range_ema_span_1h_candles", "offset_log_range_ema_span_1h_candles"), "hour_candles"),
+    ):
+        row = dict(value=None, status="unavailable", reason="strategy_span_unavailable", required=None,
+                   span=None, span_unit=unit, captured_at_ms=captured, age_ms=age)
         try:
-            span = _monitor_strategy_value(
-                self,
-                pside,
-                "entry_volatility_ema_span_1h",
-                symbol,
-                strategy_cache=strategy_cache,
-            )
+            params = _monitor_strategy_params(self, pside, symbol, strategy_cache)
+            required = log_range_input_required(params, timeframe, branch=branch)
+            row["required"] = required
+            if required is False:
+                row.update(status="not_required", reason="zero_strategy_slopes")
+            span = next(float(params[key]) for key in keys if key in params)
+            if not math.isfinite(span) or span <= 0:
+                raise ValueError("invalid diagnostic span")
+            row["span"] = span
+            value = _monitor_logrange_for_span(self, symbol, span, timeframe)
+            if value is not None:
+                row.update(value=value, status="available", reason=None)
+            elif required is not False:
+                row.update(reason="prepared_value_unavailable")
         except Exception:
-            return 0.0
-    return _monitor_h1_logrange_for_span(self, symbol, span)
+            # This optional projection cannot affect planning or hide another side's inputs.
+            pass
+        result[f"{timeframe}_log_range"] = row
+    return result
 
 
-def _monitor_m1_entry_logrange(
-    self, pside: str, symbol: str, *, strategy_cache=None
-) -> float:
-    try:
-        span = _monitor_strategy_value(
-            self,
-            pside,
-            "entry_volatility_ema_span_1m",
-            symbol,
-            strategy_cache=strategy_cache,
-        )
-    except Exception:
-        return 0.0
-    return _monitor_m1_logrange_for_span(self, symbol, span)
+def _monitor_diagnostic_logrange_values(inputs):
+    # Only proven unused dimensions receive inert native transport. They remain
+    # null/not_required in observed data; a required missing value never gets zero.
+    return tuple(0.0 if row["status"] == "not_required" and row["required"] is False
+                 else row["value"] for row in (inputs["h1_log_range"], inputs["m1_log_range"]))
 
 
 def _monitor_trailing_extrema(bundle: dict[str, Any]) -> dict[str, float]:
     return normalize_trailing_extrema(bundle)
 
 
-def _monitor_trailing_status(
-    *,
-    triggered: bool,
-    threshold_met: bool,
-    retracement_met: bool,
-) -> str:
-    if triggered:
-        return "triggered"
-    if not threshold_met:
-        return "waiting_threshold"
-    if not retracement_met:
-        return "waiting_retracement"
-    return "armed"
+def _monitor_optional_payload(builder, *args, **kwargs):
+    try:
+        return builder(*args, **kwargs)
+    except Exception:
+        # A native diagnostic or config projection failure cannot discard the rest of a snapshot.
+        return None
 
 
 def _build_monitor_trailing_entry_payload(
@@ -1596,7 +1749,15 @@ def _build_monitor_trailing_entry_payload(
         market_entry.get("ema_bands", {}) if isinstance(market_entry, dict) else {}
     )
     side_ema_bands = ema_bands.get(pside, {}) if isinstance(ema_bands, dict) else {}
-    if not isinstance(side_ema_bands, dict):
+    if not isinstance(side_ema_bands, dict) or not all(
+        isinstance(side_ema_bands.get(key), (int, float))
+        and math.isfinite(side_ema_bands[key]) and side_ema_bands[key] > 0
+        for key in ("lower", "upper")
+    ):
+        return None
+    logrange = _monitor_logrange_inputs(self, pside, symbol, strategy_cache=strategy_cache, branch="entry")
+    h1, m1 = _monitor_diagnostic_logrange_values(logrange)
+    if h1 is None or m1 is None:
         return None
     inputs = {
         "symbol": symbol,
@@ -1615,46 +1776,42 @@ def _build_monitor_trailing_entry_payload(
             )
         ),
         "c_mult": float(self.c_mults[symbol]),
-        "ema_lower": float(side_ema_bands.get("lower", 0.0) or 0.0),
-        "ema_upper": float(side_ema_bands.get("upper", 0.0) or 0.0),
-        "h1_log_range_ema": float(
-            _monitor_h1_entry_logrange(
-                self, pside, symbol, strategy_cache=strategy_cache
-            )
-        ),
-        "m1_log_range_ema": float(
-            _monitor_m1_entry_logrange(
-                self, pside, symbol, strategy_cache=strategy_cache
-            )
-        ),
+        "ema_lower": float(side_ema_bands["lower"]),
+        "ema_upper": float(side_ema_bands["upper"]),
+        "h1_log_range_ema": h1,
+        "m1_log_range_ema": m1,
         **dict(trailing_bundle),
     }
     for key in (
-        "entry_grid_double_down_factor",
-        "entry_grid_spacing_pct",
-        "entry_initial_ema_dist",
-        "entry_initial_qty_pct",
-        "entry_trailing_double_down_factor",
-        "entry_trailing_retracement_pct",
-        "entry_trailing_threshold_pct",
-        "entry_weight_volatility_1h",
-        "entry_weight_volatility_1m",
-        "entry_we_weight",
+        "entry_grid_reentry_qty_multiplier",
+        "entry_grid_threshold_base",
+        "entry_initial_ema_distance_fraction",
+        "entry_initial_qty_fraction",
+        "entry_trailing_reentry_qty_multiplier",
+        "entry_trailing_retracement_base",
+        "entry_trailing_threshold_base",
+        "entry_retracement_log_range_1h_slope",
+        "entry_retracement_log_range_1m_slope",
+        "entry_retracement_exposure_ratio_slope",
+        "entry_log_range_1h_slope",
+        "entry_log_range_1m_slope",
+        "entry_exposure_ratio_slope",
     ):
         inputs[key] = _monitor_strategy_value(
             self, pside, key, symbol, strategy_cache=strategy_cache
         )
     for key in (
-        "wallet_exposure_limit",
-        "risk_we_excess_allowance_pct",
+        "wallet_exposure_limit_ratio",
+        "risk_we_excess_allowance_fraction",
     ):
         inputs[key] = float(self.bp(pside, key, symbol))
-    inputs["total_wallet_exposure_limit"] = float(
-        self.bot_value(pside, "total_wallet_exposure_limit") or 0.0
+    inputs["total_wallet_exposure_limit_ratio"] = float(
+        self.bot_value(pside, "total_wallet_exposure_limit_ratio") or 0.0
     )
     payload = build_trailing_entry_diagnostic(inputs)
     if payload is None:
         return None
+    payload["strategy_inputs"] = logrange
     return payload
 
 
@@ -1671,9 +1828,13 @@ def _build_monitor_trailing_close_payload(
     trailing_bundle: dict[str, float],
     strategy_cache=None,
 ) -> Optional[dict[str, Any]]:
+    logrange = _monitor_logrange_inputs(self, pside, symbol, strategy_cache=strategy_cache, branch="close")
+    h1, m1 = _monitor_diagnostic_logrange_values(logrange)
+    if h1 is None or m1 is None:
+        return None
     strategy_kind = (
         str(
-            (getattr(self, "config", {}).get("live", {}) or {}).get("strategy_kind")
+            getattr(self, "config", {}).get("bot", {}).get("portfolio", {}).get("strategy_kind")
             or ""
         )
         .strip()
@@ -1681,8 +1842,6 @@ def _build_monitor_trailing_close_payload(
     )
     if strategy_kind == "trailing_martingale":
         strategy_params = _monitor_strategy_params(self, pside, symbol, strategy_cache)
-        volatility_ema_span_1m = float(strategy_params["volatility_ema_span_1m"])
-        volatility_ema_span_1h = float(strategy_params["volatility_ema_span_1h"])
         inputs = {
             "symbol": symbol,
             "pside": pside,
@@ -1695,17 +1854,13 @@ def _build_monitor_trailing_close_payload(
                     "ask": float(current_price),
                 },
                 "ema_bands": {"upper": 0.0, "lower": 0.0},
-                "volatility_ema_1m": float(
-                    _monitor_m1_logrange_for_span(self, symbol, volatility_ema_span_1m)
-                ),
-                "volatility_ema_1h": float(
-                    _monitor_h1_logrange_for_span(self, symbol, volatility_ema_span_1h)
-                ),
+                "log_range_ema_1m": m1,
+                "log_range_ema_1h": h1,
             },
             "bot_params": self._bot_params_to_rust_dict(pside, symbol),
             "runtime": {
-                "effective_wallet_exposure_limit": float(
-                    self.bp(pside, "wallet_exposure_limit", symbol)
+                "effective_wallet_exposure_limit_ratio": float(
+                    self.bp(pside, "wallet_exposure_limit_ratio", symbol)
                 )
             },
             "close_params": dict(strategy_params["close"]),
@@ -1715,7 +1870,10 @@ def _build_monitor_trailing_close_payload(
             },
             "trailing": dict(trailing_bundle),
         }
-        return build_trailing_martingale_close_diagnostic(inputs)
+        payload = build_trailing_martingale_close_diagnostic(inputs)
+        if payload is not None:
+            payload["strategy_inputs"] = logrange
+        return payload
 
     inputs = {
         "symbol": symbol,
@@ -1734,114 +1892,46 @@ def _build_monitor_trailing_close_payload(
             )
         ),
         "c_mult": float(self.c_mults[symbol]),
-        "h1_log_range_ema": float(
-            _monitor_h1_entry_logrange(
-                self, pside, symbol, strategy_cache=strategy_cache
-            )
-        ),
-        "m1_log_range_ema": float(
-            _monitor_m1_entry_logrange(
-                self, pside, symbol, strategy_cache=strategy_cache
-            )
-        ),
+        "h1_log_range_ema": h1,
+        "m1_log_range_ema": m1,
         **dict(trailing_bundle),
     }
     for key in (
-        "close_grid_qty_pct",
-        "close_trailing_qty_pct",
-        "close_trailing_retracement_pct",
-        "close_trailing_threshold_pct",
-        "close_weight_volatility_1h",
-        "close_weight_volatility_1m",
+        "close_grid_qty_fraction",
+        "close_trailing_qty_fraction",
+        "close_trailing_retracement_base",
+        "close_trailing_threshold_base",
+        "close_log_range_1h_slope",
+        "close_log_range_1m_slope",
     ):
         inputs[key] = _monitor_strategy_value(
             self, pside, key, symbol, strategy_cache=strategy_cache
         )
+    for key, fallback in (
+        ("close_threshold_exposure_ratio_slope", 0.0),
+        ("close_retracement_log_range_1h_slope", inputs["close_log_range_1h_slope"]),
+        ("close_retracement_log_range_1m_slope", inputs["close_log_range_1m_slope"]),
+    ):
+        try:
+            inputs[key] = _monitor_strategy_value(
+                self, pside, key, symbol, strategy_cache=strategy_cache
+            )
+        except KeyError:
+            inputs[key] = float(fallback)
     for key in (
-        "wallet_exposure_limit",
-        "risk_we_excess_allowance_pct",
-        "risk_wel_enforcer_threshold",
+        "wallet_exposure_limit_ratio",
+        "risk_we_excess_allowance_fraction",
+        "risk_wel_enforcer_threshold_ratio",
     ):
         inputs[key] = float(self.bp(pside, key, symbol))
-    inputs["total_wallet_exposure_limit"] = float(
-        self.bot_value(pside, "total_wallet_exposure_limit") or 0.0
+    inputs["total_wallet_exposure_limit_ratio"] = float(
+        self.bot_value(pside, "total_wallet_exposure_limit_ratio") or 0.0
     )
     payload = build_trailing_close_diagnostic(inputs)
     if payload is None:
         return None
+    payload["strategy_inputs"] = logrange
     return payload
-
-
-def _build_monitor_trailing_grid_v7_payload(
-    self,
-    symbol: str,
-    pside: str,
-    *,
-    balance_raw: float,
-    current_price: float,
-    position_size: float,
-    position_price: float,
-    trailing_bundle: dict[str, float],
-    market_entry: dict[str, Any],
-) -> Optional[dict[str, Any]]:
-    strategy_getter = getattr(self, "_strategy_params_to_rust_dict", None)
-    if not callable(strategy_getter):
-        return None
-    strategy_params = strategy_getter(pside, symbol)
-    if not isinstance(strategy_params, dict):
-        return None
-    entry_params = strategy_params.get("entry", {})
-    if not isinstance(entry_params, dict):
-        return None
-    ema_bands = (
-        market_entry.get("ema_bands", {}) if isinstance(market_entry, dict) else {}
-    )
-    side_ema_bands = ema_bands.get(pside, {}) if isinstance(ema_bands, dict) else {}
-    if not isinstance(side_ema_bands, dict):
-        return None
-    try:
-        h1_span = float(entry_params.get("volatility_ema_span_hours", 0.0) or 0.0)
-    except (TypeError, ValueError):
-        h1_span = 0.0
-    try:
-        n_positions = int(round(float(self.bp(pside, "n_positions", symbol) or 0.0)))
-    except (AttributeError, KeyError, TypeError, ValueError):
-        n_positions = int(self.get_max_n_positions(pside) or 1)
-    inputs = {
-        "symbol": symbol,
-        "pside": pside,
-        "balance_raw": float(balance_raw),
-        "current_price": float(current_price),
-        "position_size": float(position_size),
-        "position_price": float(position_price),
-        "qty_step": float(self.qty_steps[symbol]),
-        "price_step": float(self.price_steps[symbol]),
-        "min_qty": float(self.min_qtys[symbol]),
-        "min_cost": float(
-            max(
-                getattr(self, "effective_min_cost", {}).get(symbol, 0.0) or 0.0,
-                getattr(self, "min_costs", {}).get(symbol, 0.0) or 0.0,
-            )
-        ),
-        "c_mult": float(self.c_mults[symbol]),
-        "ema_lower": float(side_ema_bands.get("lower", 0.0) or 0.0),
-        "ema_upper": float(side_ema_bands.get("upper", 0.0) or 0.0),
-        "h1_log_range_ema": float(_monitor_h1_logrange_for_span(self, symbol, h1_span)),
-        "strategy_params": strategy_params,
-        "n_positions": n_positions,
-        "wallet_exposure_limit": float(self.bp(pside, "wallet_exposure_limit", symbol)),
-        "total_wallet_exposure_limit": float(
-            self.bot_value(pside, "total_wallet_exposure_limit") or 0.0
-        ),
-        "risk_we_excess_allowance_pct": float(
-            self.bp(pside, "risk_we_excess_allowance_pct", symbol)
-        ),
-        "risk_wel_enforcer_threshold": float(
-            self.bp(pside, "risk_wel_enforcer_threshold", symbol)
-        ),
-        **dict(trailing_bundle),
-    }
-    return build_trailing_grid_v7_diagnostic(inputs)
 
 
 def _build_monitor_trailing_section(
@@ -1854,11 +1944,11 @@ def _build_monitor_trailing_section(
     if balance_strategy is None:
         balance_strategy = balance_raw
     config = getattr(self, "config", {})
-    live_cfg = config.get("live", {}) if isinstance(config, dict) else {}
+    portfolio_cfg = config.get("bot", {}).get("portfolio", {}) if isinstance(config, dict) else {}
     strategy_kind = (
-        str(live_cfg.get("strategy_kind") or "trailing_martingale").strip().lower()
+        str(portfolio_cfg.get("strategy_kind") or "trailing_martingale").strip().lower()
     )
-    if strategy_kind not in {"trailing_martingale", "trailing_grid_v7"}:
+    if strategy_kind != "trailing_martingale":
         reason = (
             "strategy_has_no_trailing_diagnostics"
             if strategy_kind == "ema_anchor"
@@ -1910,52 +2000,43 @@ def _build_monitor_trailing_section(
             )
             position_size = float(pos.get("size", 0.0) or 0.0)
             position_price = float(pos.get("price", 0.0) or 0.0)
-            side_payload: dict[str, Any] = {"extrema": dict(trailing_bundle)}
-            if strategy_kind == "trailing_grid_v7":
-                v7_payload = _build_monitor_trailing_grid_v7_payload(
-                    self,
-                    symbol,
-                    pside,
-                    balance_raw=balance_raw,
-                    current_price=current_price,
-                    position_size=position_size,
-                    position_price=position_price,
-                    trailing_bundle=trailing_bundle,
-                    market_entry=market_entry,
-                )
-                if v7_payload is not None:
-                    side_payload.update(v7_payload)
-            else:
-                entry_payload = _build_monitor_trailing_entry_payload(
-                    self,
-                    symbol,
-                    pside,
-                    balance_raw=balance_raw,
-                    current_price=current_price,
-                    position_size=position_size,
-                    position_price=position_price,
-                    trailing_bundle=trailing_bundle,
-                    market_entry=market_entry,
-                    strategy_cache=strategy_cache,
-                )
-                if entry_payload is not None:
-                    side_payload["entry"] = entry_payload
-                close_payload = _build_monitor_trailing_close_payload(
-                    self,
-                    symbol,
-                    pside,
-                    balance_raw=balance_raw,
-                    balance_strategy=balance_strategy,
-                    current_price=current_price,
-                    position_size=position_size,
-                    position_price=position_price,
-                    trailing_bundle=trailing_bundle,
-                    strategy_cache=strategy_cache,
-                )
-                if close_payload is not None:
-                    side_payload["close"] = close_payload
-            if "entry" in side_payload or "close" in side_payload:
-                symbol_payload[pside] = side_payload
+            side_payload: dict[str, Any] = {
+                "extrema": dict(trailing_bundle),
+                "strategy_inputs": _monitor_logrange_inputs(self, pside, symbol, strategy_cache=strategy_cache),
+            }
+            entry_payload = _monitor_optional_payload(
+                _build_monitor_trailing_entry_payload,
+                self,
+                symbol,
+                pside,
+                balance_raw=balance_raw,
+                current_price=current_price,
+                position_size=position_size,
+                position_price=position_price,
+                trailing_bundle=trailing_bundle,
+                market_entry=market_entry,
+                strategy_cache=strategy_cache,
+            )
+            if entry_payload is not None:
+                side_payload["entry"] = entry_payload
+            close_payload = _monitor_optional_payload(
+                _build_monitor_trailing_close_payload,
+                self,
+                symbol,
+                pside,
+                balance_raw=balance_raw,
+                balance_strategy=balance_strategy,
+                current_price=current_price,
+                position_size=position_size,
+                position_price=position_price,
+                trailing_bundle=trailing_bundle,
+                strategy_cache=strategy_cache,
+            )
+            if close_payload is not None:
+                side_payload["close"] = close_payload
+            side_payload["entry_diagnostic_status"] = "available" if entry_payload is not None else "unavailable"
+            side_payload["close_diagnostic_status"] = "available" if close_payload is not None else "unavailable"
+            symbol_payload[pside] = side_payload
         if symbol_payload:
             out[symbol] = symbol_payload
     return out
@@ -1978,26 +2059,26 @@ def _build_monitor_position_side_payload(
         wallet_exposure = float(
             pbr.qty_to_cost(size, price, self.c_mults[symbol]) / balance_raw
         )
-    wel = float(self.bp(pside, "wallet_exposure_limit", symbol))
-    allowance_pct = float(self.bp(pside, "risk_we_excess_allowance_pct", symbol))
-    twel = float(self.bot_value(pside, "total_wallet_exposure_limit") or 0.0)
-    effective_allowance_pct = effective_we_excess_allowance_pct(
-        wallet_exposure_limit=wel,
-        risk_we_excess_allowance_pct=allowance_pct,
-        total_wallet_exposure_limit=twel,
+    wel = float(self.bp(pside, "wallet_exposure_limit_ratio", symbol))
+    allowance_fraction = float(self.bp(pside, "risk_we_excess_allowance_fraction", symbol))
+    twel = float(self.bot_value(pside, "total_wallet_exposure_limit_ratio") or 0.0)
+    effective_allowance_fraction = effective_we_excess_allowance_fraction(
+        wallet_exposure_limit_ratio=wel,
+        risk_we_excess_allowance_fraction=allowance_fraction,
+        total_wallet_exposure_limit_ratio=twel,
     )
-    effective_wel = wel * (1.0 + effective_allowance_pct)
+    effective_wel = wel * (1.0 + effective_allowance_fraction)
 
     payload: dict[str, Any] = {
         "size": size,
         "price": price,
         "wallet_exposure": wallet_exposure,
-        "wallet_exposure_limit": wel,
-        "effective_wallet_exposure_limit": effective_wel,
+        "wallet_exposure_limit_ratio": wel,
+        "effective_wallet_exposure_limit_ratio": effective_wel,
         "wel_ratio": wallet_exposure / wel if wel > 0.0 else 0.0,
         "wele_ratio": wallet_exposure / effective_wel if effective_wel > 0.0 else 0.0,
         "total_wallet_exposure": float(total_we_by_pside.get(pside, 0.0) or 0.0),
-        "total_wallet_exposure_limit": twel,
+        "total_wallet_exposure_limit_ratio": twel,
         "twel_ratio": (
             float(total_we_by_pside.get(pside, 0.0) or 0.0) / twel
             if twel > 0.0
@@ -2008,13 +2089,15 @@ def _build_monitor_position_side_payload(
         return payload
 
     payload["last_price"] = float(last_price)
+    if size != 0.0 and math.isfinite(size):
+        signed_entry_distance = observe_signed_entry_distance_fraction(
+            pside, price, last_price
+        )
+        if signed_entry_distance is not None:
+            payload["signed_entry_distance_fraction"] = signed_entry_distance
     if size == 0.0 or price == 0.0 or symbol not in self.c_mults:
-        payload["price_action_distance"] = 0.0
         payload["upnl"] = 0.0
         return payload
-    payload["price_action_distance"] = float(
-        pbr.calc_pprice_diff_int(self.pside_int_map[pside], price, last_price)
-    )
     payload["upnl"] = float(
         _calc_monitor_pnl(pside, price, last_price, size, self.c_mults[symbol])
     )
@@ -2141,6 +2224,8 @@ async def _build_monitor_snapshot(self, *, now_ms: Optional[int] = None) -> dict
         "positions": positions,
         "open_orders": open_orders,
         "modes": {
+            "source": "last_applied_rust_symbol_states",
+            "captured_at_ms": (getattr(self, "_monitor_ordinary_observation", None) or {}).get("captured_at_ms"),
             "effective": {
                 "long": dict(self.PB_modes.get("long", {})),
                 "short": dict(self.PB_modes.get("short", {})),
@@ -2151,6 +2236,7 @@ async def _build_monitor_snapshot(self, *, now_ms: Optional[int] = None) -> dict
             },
         },
         "hsl": _monitor_hsl_section(self, now_ms=now_ms),
+        "ordinary": ordinary_diagnostics.snapshot(self, now_ms=now_ms),
         "market": market,
         "trailing": self._build_monitor_trailing_section(
             balance_raw=balance_raw,
@@ -2175,8 +2261,19 @@ async def _monitor_flush_snapshot(
         self._monitor_snapshot_flush_lock = lock
     async with lock:
         try:
-            snapshot = await self._build_monitor_snapshot(now_ms=ts)
-            return publisher.write_snapshot(snapshot, ts=ts, force=force)
+            snapshot = deepcopy(await self._build_monitor_snapshot(now_ms=ts))
+            cancelled = Event()
+            write = asyncio.create_task(
+                asyncio.to_thread(
+                    publisher.write_snapshot, snapshot, ts=ts, force=force, cancelled=cancelled
+                )
+            )
+            try:
+                return await asyncio.shield(write)
+            except asyncio.CancelledError:
+                cancelled.set()
+                await write
+                raise
         except Exception as exc:
-            logging.error("[monitor] failed building monitor snapshot: %s", exc)
+            logging.error("[monitor] snapshot flush failed | error_type=%s", bounded_exception_type(exc))
             return False

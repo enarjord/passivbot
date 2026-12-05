@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from functools import wraps
 import logging
 import time
+from typing import Callable
 
 SETTLE_SECONDS = 5.0
 MAX_WAIT_SECONDS = 15.0
@@ -32,6 +33,8 @@ class WriteContext:
     bot: object
     order: dict
     guarded: bool
+    action: str | None
+    recheck: Callable[[dict], bool] | None
     submitted: bool = False
     callbacks: list = field(default_factory=list)
 
@@ -45,21 +48,40 @@ def defer_submission(callback):
     return True
 
 
-def check_transport_admission(*, is_write=True):
+def check_transport_admission(*, is_write=True, prepare_write=None):
+    """Check admission and finish any synchronous transport preparation."""
     context = _write_context.get()
     if context is None:
+        if prepare_write is not None:
+            prepare_write(None)
         return
-    if not permits(context.bot, context.order):
+    settling = not permits(context.bot, context.order, context.action)
+    if settling or (
+        is_write and context.recheck is not None and not context.recheck(context.order)
+    ):
         if context.submitted:
             # A prior attempt may already exist at the exchange. Preserve its
             # ambiguous submission provenance instead of reporting "never sent".
             from ccxt.base.errors import NetworkError
 
-            raise NetworkError(
-                "position/fill settling deferred a submitted request retry"
-            )
+            reason = "position/fill settling" if settling else "current write admission"
+            raise NetworkError(f"{reason} deferred a submitted request retry")
         raise WriteDeferred()
+    if is_write and context.submitted and prepare_write is not None:
+        from ccxt.base.errors import NetworkError
+
+        raise NetworkError("durably tracked request cannot be retried in place")
     if is_write and not context.submitted:
+        if prepare_write is not None:
+            undo = prepare_write(context)
+            # A durable write can spend time on disk after the initial check.
+            if (
+                undo is not None
+                and context.recheck is not None
+                and not context.recheck(context.order)
+            ):
+                undo()
+                raise WriteDeferred()
         context.submitted = True
         callbacks, context.callbacks = context.callbacks, []
         for callback in callbacks:
@@ -67,7 +89,7 @@ def check_transport_admission(*, is_write=True):
 
 
 @contextmanager
-def connector_context(bot, order):
+def connector_context(bot, order, action=None, *, recheck=None):
     client = getattr(bot, "cca", None)
     # CCXT fetch2 awaits its limiter before entering fetch. Install once; task
     # context keeps unrelated account reads and sibling writes independent.
@@ -82,13 +104,16 @@ def connector_context(bot, order):
 
         client.fetch = guarded_fetch
         client._position_fill_transport_guard = True
-    token = _write_context.set(
-        WriteContext(
-            bot, order, bool(getattr(client, "_position_fill_transport_guard", False))
-        )
+    context = WriteContext(
+        bot,
+        order,
+        bool(getattr(client, "_position_fill_transport_guard", False)),
+        action,
+        recheck,
     )
+    token = _write_context.set(context)
     try:
-        yield
+        yield context
     finally:
         _write_context.reset(token)
 
@@ -185,20 +210,25 @@ def fetch_ready(bot):
     return state(bot).fetch_ready()
 
 
-def permits(bot, order):
+def permits(bot, order, action=None):
+    # A current HSL protection plan does not need fill history to stop or
+    # reduce exposure. Recognition is by identity within the active dispatch.
+    batch = getattr(getattr(bot, "_hsl_live", None), "_protective_batch", None)
+    if batch is not None and batch.contains(order, action):
+        return True
     gate = getattr(bot, "_position_fill_sync", None)
     if gate is None:
         return True
     key = (order.get("symbol"), order.get("position_side", order.get("pside")))
-    # All actions are scoped, including cancels and protective market orders.
     # Aggregate HSL decisions consume every contributing position on that scope.
     keys = {key}
-    config = getattr(bot, "config", {})
-    mode = config.get("live", {}).get("hsl_signal_mode", "coin")
-    if mode == "unified" and config.get("bot", {}).get("hsl", {}).get("enabled", False):
+    config = bot.config
+    policy = config["bot"]["portfolio"]["risk"]["hsl"]
+    mode = policy["scope"]
+    if not isinstance(mode, str) or mode not in {"coin", "position_side", "portfolio"}:
+        raise ValueError("invalid HSL scope in bot.portfolio.risk.hsl.scope")
+    if mode == "portfolio" and policy["enabled"]:
         keys.update(gate.pending)
-    elif mode == "pside" and config.get("bot", {}).get(key[1], {}).get("hsl", {}).get(
-        "enabled", False
-    ):
+    elif mode == "position_side" and config["bot"][key[1]]["risk"]["hsl"]["enabled"]:
         keys.update(k for k in gate.pending if k[1] == key[1])
     return not any(gate.blocked(k) for k in keys)

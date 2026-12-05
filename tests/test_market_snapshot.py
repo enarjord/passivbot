@@ -5,6 +5,49 @@ import pytest
 
 from market_snapshot import MarketSnapshotProvider
 from live.market_snapshot import MarketSnapshotUnavailable
+from utils import utc_ms
+
+
+@pytest.mark.asyncio
+async def test_cached_snapshots_preserve_quote_identity_and_require_complete_fresh_cohort(
+    monkeypatch,
+):
+    from dataclasses import replace
+    from live import market_snapshot
+
+    now = [10_000]
+    calls = []
+    monkeypatch.setattr(market_snapshot, "utc_ms", lambda: now[0])
+
+    async def fetch():
+        calls.append(True)
+        return {
+            "A": {"bid": 99.0, "ask": 101.0, "last": 100.0, "timestamp": 9_900},
+            "B": {"bid": 199.0, "ask": 201.0, "last": 200.0},
+        }
+
+    provider = MarketSnapshotProvider(exchange_name="fake", fetch_tickers=fetch)
+    assert provider.get_cached_snapshots([], max_age_ms=5_000) == {}
+    first = await provider.get_snapshots(["A", "B"], max_age_ms=5_000)
+    now[0] += 5_000
+    cached = provider.get_cached_snapshots(["B", "A", "B", ""], max_age_ms=5_000)
+    assert list(cached) == ["B", "A"]
+    assert cached["A"] is first["A"] and cached["B"] is first["B"]
+    assert cached["A"].fetched_ms == 10_000 and cached["A"].exchange_timestamp_ms == 9_900
+    assert provider.get_cached_snapshots(["A", "missing"], max_age_ms=5_000) is None
+
+    for bad_quote in (
+        replace(first["B"], ask=198.0),
+        replace(first["B"], fetched_ms=0),
+        replace(first["B"], fetched_ms=-1),
+        replace(first["B"], fetched_ms=now[0] + 1),
+    ):
+        provider._cache["B"] = bad_quote
+        assert provider.get_cached_snapshots(["A", "B"], max_age_ms=5_000) is None
+    provider._cache["B"] = first["B"]
+    now[0] += 1
+    assert provider.get_cached_snapshots(["A", "B"], max_age_ms=5_000) is None
+    assert calls == [True]
 
 
 @pytest.mark.asyncio
@@ -79,9 +122,9 @@ async def test_abandoned_shared_quote_is_owned_until_completion_or_shutdown(
 
 @pytest.mark.asyncio
 async def test_hsl_quote_deadline_cannot_cancel_ordinary_shared_request():
-    from types import SimpleNamespace
     from time import monotonic
     from live.hsl_live import Owner
+    from passivbot import Passivbot
 
     started, release = asyncio.Event(), asyncio.Event()
 
@@ -91,9 +134,9 @@ async def test_hsl_quote_deadline_cannot_cancel_ordinary_shared_request():
         return {"A": {"bid": 99.0, "ask": 101.0, "last": 100.0}}
 
     provider = MarketSnapshotProvider(exchange_name="fake", fetch_tickers=fetch)
-    owner = Owner(
-        SimpleNamespace(_get_orchestrator_market_snapshots=provider.get_snapshots)
-    )
+    bot = Passivbot.__new__(Passivbot)
+    bot.market_snapshot_provider = provider
+    owner = Owner(bot)
     assert await owner.acquire_quotes({"A"}) == {}
     ordinary = asyncio.create_task(provider.get_snapshots(["A"]))
     await asyncio.sleep(0)
@@ -105,6 +148,73 @@ async def test_hsl_quote_deadline_cannot_cancel_ordinary_shared_request():
     assert (await ordinary)["A"].last == 100.0
     assert (await owner.acquire_quotes({"A"}))["A"].last == 100.0
     owner.cancel_inputs()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_hsl_quote_completion_preserves_ordinary_market_snapshot(monkeypatch, fallback):
+    from copy import copy
+    from types import SimpleNamespace
+
+    import passivbot as pb
+    from live.hsl_live import Owner
+    from live.market_snapshot import MarketSnapshot
+
+    clock = [1_800_000_000_000]
+    monkeypatch.setattr(pb, "utc_ms", lambda: clock[0])
+    started, release = asyncio.Event(), asyncio.Event()
+    held, flat = "BTC/USDT:USDT", "ETH/USDT:USDT"
+
+    def snapshots(symbols):
+        return {
+            symbol: MarketSnapshot(symbol, 99.0, 101.0, 100.0, clock[0], "fixture")
+            for symbol in symbols
+        }
+
+    async def get_snapshots(symbols, *, max_age_ms):
+        assert max_age_ms == 5_000
+        if symbols == [held]:
+            started.set()
+            await release.wait()
+            if fallback:
+                raise MarketSnapshotUnavailable("offline primary quote unavailable")
+        return snapshots(symbols)
+
+    async def explicit_fallback(symbols, **kwargs):
+        assert symbols == [held]
+        assert kwargs["allow_completed_candle_fallback"] is False
+        return snapshots(symbols)
+
+    bot = pb.Passivbot.__new__(pb.Passivbot)
+    bot.exchange = "hyperliquid" if fallback else "fake"
+    bot.market_snapshot_provider = SimpleNamespace(get_snapshots=get_snapshots)
+    bot._get_live_market_snapshots = explicit_fallback
+    owner = Owner(bot)
+
+    hsl_read = asyncio.create_task(owner.acquire_quotes({held}))
+    try:
+        await asyncio.wait_for(started.wait(), 1.0)
+        assert set(await bot._get_orchestrator_market_snapshots([held, flat])) == {held, flat}
+        ledger = bot._ensure_freshness_ledger()
+        before = copy(ledger.surfaces["market_snapshot"])
+        quote_task = owner._quote_tasks[held]
+        release.set()
+        assert set(await quote_task) == {held}
+        await hsl_read
+        assert ledger.surfaces["market_snapshot"] == before
+        assert bot._market_snapshot_signature_invalid([held, flat]) == []
+
+        clock[0] += 10_001
+        invalid = bot._market_snapshot_signature_invalid([held, flat])
+        assert {(row["symbol"], row["reason"]) for row in invalid} == {
+            (held, "stale"), (flat, "stale"),
+        }
+    finally:
+        release.set()
+        try:
+            await hsl_read
+        finally:
+            owner.cancel_inputs()
 
 
 @pytest.mark.asyncio
@@ -224,6 +334,97 @@ async def test_market_snapshot_provider_retries_missing_bulk_symbols_strictly():
     assert out["BTC/USDT:USDT"].source == "fetch_tickers"
     assert out["ETH/USDT:USDT"].source == "fetch_tickers_symbols"
     assert out["ETH/USDT:USDT"].last == 200.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True])
+async def test_provider_preserves_local_receipt_through_bulk_and_retry(monkeypatch, retry):
+    from unittest.mock import AsyncMock
+    import live.market_snapshot as snapshots
+
+    observed = 1_800_000_000_000
+    clock = [observed + 2_000]
+    monkeypatch.setattr(snapshots, "utc_ms", lambda: clock[0])
+    ticker = {
+        "bid": 99.0, "ask": 101.0, "last": 100.0,
+        "timestamp": observed + 60_000,
+        "snapshot_received_ms": observed,
+    }
+    provider = MarketSnapshotProvider(
+        exchange_name="fake",
+        fetch_tickers=AsyncMock(return_value={} if retry else {"A": ticker}),
+        fetch_tickers_for_symbols=AsyncMock(return_value={"A": ticker}) if retry else None,
+    )
+
+    quote = (await provider.get_snapshots(["A"], max_age_ms=5_000))["A"]
+    assert quote.fetched_ms == observed
+    assert quote.exchange_timestamp_ms == observed + 60_000
+    clock[0] = observed + 5_001
+    with pytest.raises(MarketSnapshotUnavailable):
+        await provider.get_snapshots(["A"], max_age_ms=5_000, refresh=True)
+
+
+@pytest.mark.asyncio
+async def test_provider_stricter_age_does_not_share_a_weaker_connector_request(monkeypatch):
+    import live.market_snapshot as snapshots
+
+    now = 1_800_000_000_000
+    monkeypatch.setattr(snapshots, "utc_ms", lambda: now)
+    first_started = asyncio.Event()
+    complete_first = asyncio.Event()
+    requests = []
+
+    async def fetch(symbols, *, max_age_ms):
+        requests.append((symbols, max_age_ms))
+        if max_age_ms == 5_000:
+            first_started.set()
+            await complete_first.wait()
+        return {
+            "A": {
+                "bid": 99.0, "ask": 101.0, "last": 100.0,
+                "snapshot_received_ms": now if max_age_ms == 1_000 else now - 2_000,
+            }
+        }
+
+    provider = MarketSnapshotProvider(
+        exchange_name="fake", fetch_tickers=None,
+        fetch_market_tickers_for_symbols=fetch, ticker_strategy="symbols",
+    )
+    first = asyncio.create_task(provider.get_snapshots(["A"], max_age_ms=5_000))
+    await first_started.wait()
+    try:
+        fresh = await asyncio.wait_for(
+            provider.get_snapshots(["A"], max_age_ms=1_000, refresh=True), timeout=1
+        )
+        assert fresh["A"].fetched_ms == now
+    finally:
+        complete_first.set()
+        await first
+    assert requests == [(["A"], 5_000), (["A"], 1_000)]
+    assert provider.get_cached_snapshots(["A"], max_age_ms=5_000) == fresh
+
+
+@pytest.mark.asyncio
+async def test_provider_targeted_refresh_requires_the_connector_to_return_each_quote(monkeypatch):
+    from unittest.mock import AsyncMock
+    import live.market_snapshot as snapshots
+
+    now = 1_800_000_000_000
+    monkeypatch.setattr(snapshots, "utc_ms", lambda: now)
+    ticker = {
+        "bid": 99.0, "ask": 101.0, "last": 100.0, "snapshot_received_ms": now
+    }
+    fetch = AsyncMock(side_effect=[{"A": ticker, "B": ticker}, {"A": ticker}])
+    provider = MarketSnapshotProvider(
+        exchange_name="fake", fetch_tickers=None,
+        fetch_market_tickers_for_symbols=fetch, ticker_strategy="symbols",
+    )
+    await provider.get_snapshots(["A", "B"], max_age_ms=5_000)
+    with pytest.raises(MarketSnapshotUnavailable, match="symbols=B"):
+        await provider.get_snapshots(["A", "B"], max_age_ms=5_000, refresh=True)
+    # The provider can still serve the valid earlier observation to a cache reader.
+    assert provider.get_cached_snapshots(["B"], max_age_ms=5_000)["B"].fetched_ms == now
+    assert fetch.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -825,6 +1026,7 @@ async def test_replacing_maintainers_preserves_shared_quote_readers(strategy):
     await started.wait()
     shared = provider.pending_tasks()[0]
     bot = Passivbot.__new__(Passivbot)
+    bot._schedule_first_timestamp_refresh = lambda: None
     bot.market_snapshot_provider = provider
     bot.ws_enabled = False
     bot.maintain_hourly_cycle = lambda: asyncio.Event().wait()
@@ -1054,10 +1256,12 @@ async def test_shutdown_blocks_cache_reads_and_retry_after_suppressed_cancellati
     await provider.wait_pending()
     assert not calls and provider.pending_tasks() == ()
     provider._cache["A"] = provider._snapshot_from_ticker(
-        "A", {"bid": 99.0, "ask": 101.0, "last": 100.0}, fetched_ms=10**15
+        "A", {"bid": 99.0, "ask": 101.0, "last": 100.0}, fetched_ms=int(utc_ms())
     )
     with pytest.raises(MarketSnapshotUnavailable, match="shutting down"):
         await provider.get_snapshots(["A"])
+    with pytest.raises(MarketSnapshotUnavailable, match="shutting down"):
+        provider.get_cached_snapshots(["A"], max_age_ms=5_000)
 
 
 @pytest.mark.asyncio
@@ -1161,8 +1365,9 @@ async def test_shutdown_reports_failure_after_bounded_abandonment(monkeypatch, c
 @pytest.mark.asyncio
 @pytest.mark.parametrize("strategy", ["bulk", "symbols"])
 @pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("cache_only", [False, True])
 async def test_completed_fatal_precedes_callback_cache_and_replacement(
-    strategy, cached
+    strategy, cached, cache_only
 ):
     started, release = asyncio.Event(), asyncio.Event()
     calls = 0
@@ -1191,13 +1396,15 @@ async def test_completed_fatal_precedes_callback_cache_and_replacement(
     owned = provider.pending_tasks()[0]
     if cached:
         provider._cache["A"] = provider._snapshot_from_ticker(
-            "A", {"bid": 99.0, "ask": 101.0, "last": 100.0}, fetched_ms=10**15
+            "A", {"bid": 99.0, "ask": 101.0, "last": 100.0}, fetched_ms=int(utc_ms())
         )
     # The failing fetch runs first; the new reader then runs before its callbacks.
     release.set()
 
     async def read_before_callback():
         assert owned.done() and not provider._pending_failures
+        if cache_only:
+            return provider.get_cached_snapshots(["A"], max_age_ms=5_000)
         return await provider.get_snapshots(["A"])
 
     reader = asyncio.create_task(read_before_callback())
@@ -1412,7 +1619,7 @@ async def test_all_abandoned_symbol_failures_reach_next_boundary(
     owned = provider.pending_tasks()
     if destination == "cached_reader":
         provider._cache["A"] = provider._snapshot_from_ticker(
-            "A", {"bid": 99.0, "ask": 101.0, "last": 100.0}, fetched_ms=10**15
+            "A", {"bid": 99.0, "ask": 101.0, "last": 100.0}, fetched_ms=int(utc_ms())
         )
     bot = Passivbot.__new__(Passivbot)
     bot.market_snapshot_provider = provider
@@ -1543,7 +1750,7 @@ async def test_unrelated_read_does_not_drain_failure_with_active_waiters(
     owned.add_done_callback(lambda _: callback_seen.set())
     if read_kind == "cached":
         provider._cache["B"] = provider._snapshot_from_ticker(
-            "B", {"bid": 99.0, "ask": 101.0, "last": 100.0}, fetched_ms=10**15
+            "B", {"bid": 99.0, "ask": 101.0, "last": 100.0}, fetched_ms=int(utc_ms())
         )
     release.set()
 

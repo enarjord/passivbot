@@ -4,6 +4,7 @@ import json
 import logging
 import time
 from copy import deepcopy
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,6 +12,7 @@ import aiohttp
 import pytest
 from ccxt.base.errors import (
     AuthenticationError,
+    ExchangeError,
     InsufficientFunds,
     InvalidOrder,
     NetworkError,
@@ -24,10 +26,22 @@ from custom_endpoint_overrides import (
     ResolvedEndpointOverride,
 )
 from exchanges.bitunix import BitunixBot, BitunixClient, BitunixOrderStream
+from live.bitunix_create_journal import (
+    BitunixCreateAttempt,
+    BitunixCreateJournal,
+    BitunixCreateJournalError,
+)
+from live.bitunix_create_recovery import BitunixCreateRecovery
+from live.bitunix_create_wave import OrdinaryCloseWaveMember
+from live import executor, hsl_live
+from live.event_bus import ReasonCodes
+from live.hsl_live import OrdinaryCreateWave, ProtectiveBatch
+from live.market_snapshot import MarketSnapshot
+from live.position_fill_sync import WriteDeferred, connector_context, defer_submission
 from live.state_refresh import AuthoritativeSurfaceUnavailable
 from fill_events_manager import (
     BitunixFetcher,
-    DEFAULT_FEE_PCT_FALLBACK,
+    DEFAULT_FALLBACK_FEE_FRACTION,
     FillEvent,
     _build_fetcher_for_bot,
     signed_fee_paid_from_payload,
@@ -74,6 +88,13 @@ def _prepared_client() -> BitunixClient:
     client.markets_by_id = {"BTCUSDT": client.markets["BTC/USDT:USDT"]}
     client.symbols = ["BTC/USDT:USDT"]
     return client
+
+
+def _snapshot_bot() -> BitunixBot:
+    bot = build_contract_bot("bitunix")
+    bot.ws_enabled = True
+    bot.config["live"]["api"] = {}
+    return bot
 
 
 def _kline_payload(
@@ -167,6 +188,41 @@ def _order_row(**overrides):
     }
     row.update(overrides)
     return row
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [True, False], ids=["pending", "order-detail"])
+@pytest.mark.parametrize(
+    ("fill_fields", "expected"),
+    [
+        ({}, None),
+        ({"tradeQty": 0}, 0),
+        ({"dealAmount": "0.0005"}, 0.0005),
+        ({"tradeQty": 0, "dealAmount": "0.0005"}, None),
+        ({"tradeQty": True}, None),
+    ],
+)
+async def test_bitunix_order_read_requires_explicit_cumulative_fill(pending, fill_fields, expected):
+    client = _prepared_client()
+    row = _order_row()
+    del row["tradeQty"]
+    row.update(fill_fields)
+    client._request = AsyncMock(return_value={"orderList": [row], "total": 1} if pending else row)
+
+    async def fetch():
+        if pending:
+            return (await client.fetch_open_orders())[0]
+        return await client.fetch_order("order-1")
+
+    try:
+        if expected is None:
+            with pytest.raises(ValueError, match="tradeQty|fill quantity"):
+                await fetch()
+        else:
+            order = await fetch()
+            assert order["filled"] == expected
+            assert order["remaining"] == pytest.approx(0.001 - expected)
+    finally:
+        await client.close()
 
 
 def _trade_row(**overrides):
@@ -1345,8 +1401,9 @@ def test_order_stream_advertises_native_ohlcv_and_normalizes_push_timestamp():
     [
         ({"b": None}, "base volume"),
         ({"b": "-1"}, "invalid price or volume"),
-        ({"h": "101"}, "inconsistent OHLC"),
-        ({"l": "103"}, "inconsistent OHLC"),
+        ({"h": "90"}, "inconsistent OHLC"),
+        ({"l": "104"}, "inconsistent OHLC"),
+        ({"o": "100", "h": "94", "l": "93", "c": "94"}, "inconsistent OHLC"),
     ],
 )
 def test_order_stream_rejects_malformed_kline_payload(overrides, match):
@@ -1355,6 +1412,26 @@ def test_order_stream_rejects_malformed_kline_payload(overrides, match):
 
     with pytest.raises(ValueError, match=match):
         stream._normalize_ohlcv_payload(_kline_payload(**overrides))
+
+
+def test_order_stream_repairs_benign_ohlc_envelope_drift_without_malformed_drop():
+    client = _prepared_client()
+    stream = BitunixOrderStream(client)
+    observed = []
+    stream.set_ohlc_repair_observer(observed.append)
+
+    symbol, rows = stream._normalize_ohlcv_payload(
+        _kline_payload("BTCUSDT", o="94.17", h="94.22", l="94.18", c="94.22", b="3.5")
+    )
+
+    assert symbol == "BTC/USDT:USDT"
+    assert rows == [[1_700_000_040_000, 94.17, 94.22, 94.17, 94.22, 3.5]]
+    assert stream._malformed_kline_drops == 0
+    assert len(observed) == 1
+    assert observed[0]["source"] == "bitunix_ws"
+    assert observed[0]["count"] == 1
+    assert observed[0]["sample_symbols"] == ["BTC/USDT:USDT"]
+    assert observed[0]["max_rel_diff"] == pytest.approx((94.18 - 94.17) / 94.18)
 
 
 @pytest.mark.asyncio
@@ -1402,7 +1479,7 @@ async def test_order_stream_multiplexes_public_klines_and_uses_json_ping(
     await socket.messages.put(
         SimpleNamespace(
             type=aiohttp.WSMsgType.TEXT,
-            data=json.dumps(_kline_payload("BTCUSDT", l="101")),
+            data=json.dumps(_kline_payload("BTCUSDT", l="104")),
         )
     )
     await socket.messages.put(
@@ -1421,7 +1498,8 @@ async def test_order_stream_multiplexes_public_klines_and_uses_json_ping(
     btc_rows, eth_rows = await asyncio.gather(btc_waiter, eth_waiter)
     assert btc_rows[0][4] == 102.0
     assert eth_rows[0][4] == 101.0
-    assert "malformed kline update dropped" in caplog.text
+    assert "malformed kline updates dropped" in caplog.text
+    assert "reason=inconsistent_ohlc" in caplog.text
 
     await stream.un_watch_ohlcv("BTC/USDT:USDT", "1m")
     await stream.un_watch_ohlcv(eth_symbol, "1m")
@@ -1429,8 +1507,27 @@ async def test_order_stream_multiplexes_public_klines_and_uses_json_ping(
     await stream.close()
 
 
+def test_malformed_kline_warning_counts_repeats_across_symbols(caplog, monkeypatch):
+    stream = BitunixOrderStream(_prepared_client())
+    now = 100.0
+    monkeypatch.setattr("exchanges.bitunix.time.monotonic", lambda: now)
+    stream._log_malformed_kline("BTC", "inconsistent_ohlc", fallback=False)
+    for symbol in ("ETH", "SOL", "XRP", "ADA"):
+        now += 1
+        stream._log_malformed_kline(symbol, "inconsistent_ohlc", fallback=True)
+    assert len(caplog.records) == 1
+
+    now = 400.0
+    stream._log_malformed_kline("DOGE", "inconsistent_ohlc", fallback=False)
+    assert len(caplog.records) == 2
+    assert "drops=5 fallback_requests=4" in caplog.records[-1].message
+    assert "sample=ETH,SOL,XRP" in caplog.records[-1].message
+
+
 @pytest.mark.asyncio
 async def test_order_stream_routes_persistent_malformed_klines_to_one_watcher():
+    from live.candle_ws_health import MalformedCandleFallback
+
     client = _prepared_client()
     socket = _PublicKlineSocket()
     client._get_session = AsyncMock(return_value=_PublicKlineSession(socket))
@@ -1447,7 +1544,7 @@ async def test_order_stream_routes_persistent_malformed_klines_to_one_watcher():
         await socket.messages.put(
             SimpleNamespace(
                 type=aiohttp.WSMsgType.TEXT,
-                data=json.dumps(_kline_payload("BTCUSDT", l="101")),
+                data=json.dumps(_kline_payload("BTCUSDT", l="104")),
             )
         )
     for _ in range(stream.KLINE_QUEUE_SIZE + 2):
@@ -1464,11 +1561,41 @@ async def test_order_stream_routes_persistent_malformed_klines_to_one_watcher():
 
     assert queue.qsize() == 1
     assert symbol in stream._ohlcv_fallback_pending
-    with pytest.raises(NetworkError, match="consecutive malformed updates"):
+    with pytest.raises(MalformedCandleFallback, match="consecutive malformed updates"):
         await stream.watch_ohlcv(symbol, "1m")
     assert symbol not in stream._ohlcv_fallback_pending
     assert stream._ohlcv_task is not None
     assert not stream._ohlcv_task.done()
+    await stream.close()
+
+
+@pytest.mark.asyncio
+async def test_order_stream_benign_ohlc_drift_does_not_pause_or_trigger_fallback():
+    client = _prepared_client()
+    socket = _PublicKlineSocket()
+    client._get_session = AsyncMock(return_value=_PublicKlineSession(socket))
+    stream = BitunixOrderStream(client)
+    symbol = "BTC/USDT:USDT"
+    waiter = asyncio.create_task(stream.watch_ohlcv(symbol, "1m"))
+    for _ in range(100):
+        if stream._ohlcv_ws is socket:
+            break
+        await asyncio.sleep(0.01)
+    # Send MAX_CONSECUTIVE_MALFORMED_KLINES + 2 benign envelope-drift updates
+    for _ in range(stream.MAX_CONSECUTIVE_MALFORMED_KLINES + 2):
+        await socket.messages.put(
+            SimpleNamespace(
+                type=aiohttp.WSMsgType.TEXT,
+                data=json.dumps(
+                    _kline_payload("BTCUSDT", o="94.17", h="94.22", l="94.18", c="94.22")
+                ),
+            )
+        )
+    rows = await waiter
+    assert rows == [[1_700_000_040_000, 94.17, 94.22, 94.17, 94.22, 4.5]]
+    assert symbol not in stream._ohlcv_fallback_pending
+    assert symbol not in stream._ohlcv_paused_symbols
+    assert stream._malformed_kline_drops == 0
     await stream.close()
 
 
@@ -1776,6 +1903,22 @@ async def test_order_stream_scopes_rejected_subscription_to_affected_watcher(
     assert "must not reach logs" not in caplog.text
     assert stream._ohlcv_task is not None
     assert not stream._ohlcv_task.done()
+
+    # Give the connected shard time to reconcile after delivery while the
+    # BTC watcher is in its backoff. ETH should keep receiving on that socket.
+    await socket.messages.put(
+        SimpleNamespace(
+            type=aiohttp.WSMsgType.TEXT,
+            data=json.dumps(_kline_payload("ETHUSDT", c="101")),
+        )
+    )
+    assert (await asyncio.wait_for(stream.watch_ohlcv(eth_symbol), timeout=1.0))[0][4] == 101.0
+    assert sum(
+        arg["symbol"] == "BTCUSDT"
+        for message in socket.sent
+        if message.get("op") == "subscribe"
+        for arg in message["args"]
+    ) == 1
 
     btc_recovery = asyncio.create_task(stream.watch_ohlcv("BTC/USDT:USDT", "1m"))
     # Subscription reconciliation polls at one-second intervals. Allow one
@@ -2131,6 +2274,7 @@ async def test_depth_ticker_uses_midpoint_as_synthetic_last():
 
     assert ticker["last"] == 100.0
     assert ticker["source"] == "bitunix_depth_mid"
+    assert ticker["snapshot_received_ms"] == 1_700_000_000_000
 
 
 @pytest.mark.asyncio
@@ -2146,6 +2290,7 @@ async def test_future_exchange_timestamp_does_not_extend_cache_freshness():
         "ask": 101.0,
         "last": 100.0,
         "timestamp": 10**15,
+        "snapshot_received_ms": 60_000,
     }
     client._ticker_received_monotonic[symbol] = 60.0
     fallback = {
@@ -2178,6 +2323,7 @@ async def test_bot_ticker_normalization_preserves_source_and_timestamp():
                     "ask": 101.0,
                     "last": 100.0,
                     "timestamp": 1_700_000_000_000,
+                    "snapshot_received_ms": 1_700_000_000_125,
                     "source": "bitunix_depth_mid",
                 }
             }
@@ -2191,8 +2337,80 @@ async def test_bot_ticker_normalization_preserves_source_and_timestamp():
         "ask": 101.0,
         "last": 100.0,
         "timestamp": 1_700_000_000_000,
+        "snapshot_received_ms": 1_700_000_000_125,
         "source": "bitunix_depth_mid",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("age_ms", "refresh", "strategy", "extra_markets", "expect_depth"),
+    [
+        (1_000, False, "symbols", 0, False),
+        (25_000, False, "symbols", 0, True),
+        (1_000, True, "symbols", 9, False),
+        (25_000, True, "symbols", 9, True),
+        (25_000, True, "bulk", 0, True),
+    ],
+)
+async def test_bitunix_snapshot_respects_receipt_age_and_targeted_refresh(
+    monkeypatch, age_ms, refresh, strategy, extra_markets, expect_depth
+):
+    import live.market_snapshot as snapshots
+
+    now = 1_800_000_000_000
+    monkeypatch.setattr(snapshots, "utc_ms", lambda: now)
+    client = _prepared_client()
+    client.milliseconds = lambda: now
+    client._ensure_ticker_tasks = lambda: None
+    client._ticker_ready.wait = AsyncMock(side_effect=AssertionError("unexpected WS wait"))
+    symbol = "BTC/USDT:USDT"
+    client._ticker_cache[symbol] = {
+        "symbol": symbol,
+        "bid": 89.0,
+        "ask": 91.0,
+        "last": 90.0,
+        "timestamp": now + 60_000,  # venue time is not the local observation stamp
+        "snapshot_received_ms": now - age_ms,
+    }
+    client._ticker_received_monotonic[symbol] = time.monotonic() - age_ms / 1_000
+    for i in range(extra_markets):
+        extra = f"COIN{i}/USDT:USDT"
+        client.markets[extra] = {**_market(), "id": f"COIN{i}USDT", "symbol": extra}
+        client._ticker_cache[extra] = {
+            **client._ticker_cache[symbol], "symbol": extra, "snapshot_received_ms": now - 100,
+        }
+        client._ticker_received_monotonic[extra] = time.monotonic() - 0.1
+    client._request = AsyncMock(return_value={"bids": [["99", "1"]], "asks": [["101", "1"]]})
+    bot = _snapshot_bot()
+    bot.cca = client
+    bot.markets_dict = client.markets
+    provider = snapshots.MarketSnapshotProvider(
+        exchange_name="bitunix",
+        fetch_tickers=bot.fetch_tickers,
+        fetch_tickers_for_symbols=bot.fetch_tickers_for_symbols,
+        fetch_market_tickers_for_symbols=bot.fetch_market_tickers_for_symbols,
+        ticker_strategy=strategy,
+    )
+    quotes = await provider.get_snapshots(
+        list(client.markets), max_age_ms=5_000, refresh=refresh
+    )
+    quote = quotes.pop(symbol)
+    assert len(quotes) == extra_markets
+    assert all(other.fetched_ms == now - 100 for other in quotes.values())
+    if expect_depth:
+        assert quote.last == 100.0
+        assert quote.source == "bitunix_depth_mid"
+        assert quote.fetched_ms == now
+        assert quote.exchange_timestamp_ms is None
+        client._request.assert_awaited_once_with(
+            "GET", "/api/v1/futures/market/depth", params={"symbol": "BTCUSDT", "limit": 1}
+        )
+    else:
+        assert quote.last == 90.0
+        assert quote.fetched_ms == now - age_ms
+        assert quote.exchange_timestamp_ms == now + 60_000
+        client._request.assert_not_awaited()
 
 
 def test_ticker_tasks_restart_when_active_market_ids_change():
@@ -2250,6 +2468,239 @@ class _RecordingSession:
     def request(self, *args, **kwargs):
         self.call = (args, kwargs)
         return _ResponseContext(self.response)
+
+
+def _tracked_create_fixture(tmp_path, response):
+    client = _prepared_client()
+    journal = BitunixCreateJournal(tmp_path / "account" / "create_attempts.sqlite3")
+    bot = SimpleNamespace(
+        cca=client, _ensure_freshness_ledger=lambda: SimpleNamespace(epoch=7)
+    )
+    client.ordinary_create_recovery = BitunixCreateRecovery(bot, journal)
+    response_text = (
+        AsyncMock(side_effect=response)
+        if isinstance(response, BaseException)
+        else AsyncMock(return_value=response)
+    )
+    session = _RecordingSession(
+        SimpleNamespace(status=200, headers={}, text=response_text)
+    )
+    client._get_session = AsyncMock(return_value=session)
+    client._throttle = AsyncMock()
+    return bot, journal, session
+
+
+def _tracked_create_order(*, panic=False):
+    return {
+        "symbol": "BTC/USDT:USDT",
+        "position_side": "long",
+        "_dedicated_protective_market_panic": panic,
+    }
+
+
+async def _send_tracked_create(
+    bot, order, *, market=False, client_id="test-close-long"
+):
+    return await bot.cca.create_order(
+        order["symbol"],
+        "market" if market else "limit",
+        "sell",
+        0.002,
+        None if market else 51_000.0,
+        {
+            "positionSide": "LONG",
+            "reduceOnly": True,
+            "positionId": "position-1",
+            "clientOrderId": client_id,
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_bitunix_persists_exact_attempt_before_signed_post_and_through_ack(
+    tmp_path, monkeypatch
+):
+    bot, journal, session = _tracked_create_fixture(
+        tmp_path, '{"code":0,"data":{"orderId":"venue-1","clientId":"test-close-long"}}'
+    )
+    order = _tracked_create_order()
+    request = session.request
+    observed = []
+
+    def observe_durable_attempt(*args, **kwargs):
+        assert args[0] == "POST" and args[1].endswith(BitunixClient.PLACE_ORDER_PATH)
+        assert kwargs["headers"]["sign"]
+        (attempt,) = BitunixCreateJournal(journal.path).load()
+        assert attempt == BitunixCreateAttempt.from_wire(
+            json.loads(kwargs["data"]), submitted_at_ms=attempt.submitted_at_ms
+        )
+        assert (attempt.position_side, attempt.side, attempt.position_id) == (
+            "long",
+            "sell",
+            "position-1",
+        )
+        observed.append(attempt)
+        return request(*args, **kwargs)
+
+    monkeypatch.setattr(session, "request", observe_durable_attempt)
+    submitted = []
+    with connector_context(bot, order, "create", recheck=lambda _: True):
+        assert defer_submission(lambda: submitted.append(True))
+        result = await _send_tracked_create(bot, order)
+
+    assert result["id"] == "venue-1"
+    assert submitted == [True]
+    assert len(observed) == 1
+    assert journal.load() == tuple(observed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response", "error"),
+    [
+        (asyncio.TimeoutError(), NetworkError),
+        (asyncio.CancelledError(), asyncio.CancelledError),
+        ("invalid JSON", NetworkError),
+        ('{"code":0,"data":{"clientId":"test-close-long"}}', ExchangeError),
+        ('{"code":30042,"msg":"duplicate client ID","data":null}', InvalidOrder),
+    ],
+)
+async def test_bitunix_ambiguous_place_result_retains_attempt(
+    tmp_path, response, error
+):
+    bot, journal, session = _tracked_create_fixture(tmp_path, response)
+    order = _tracked_create_order()
+
+    with connector_context(bot, order, "create", recheck=lambda _: True) as context:
+        with pytest.raises(error):
+            await _send_tracked_create(bot, order)
+        assert context.submitted
+
+    assert session.call is not None
+    (attempt,) = BitunixCreateJournal(journal.path).load()
+    assert attempt.client_id == "test-close-long"
+
+
+@pytest.mark.asyncio
+async def test_bitunix_known_business_rejection_releases_exact_attempt(tmp_path):
+    bot, journal, session = _tracked_create_fixture(
+        tmp_path, '{"code":20003,"msg":"insufficient balance","data":null}'
+    )
+    order = _tracked_create_order()
+    with connector_context(bot, order, "create", recheck=lambda _: True):
+        with pytest.raises(InsufficientFunds):
+            await _send_tracked_create(bot, order)
+    assert session.call is not None
+    assert journal.path.exists()
+    assert journal.load() == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denial", ["queue", "journal", "expired_after_fsync"])
+async def test_bitunix_no_post_or_submit_bookkeeping_after_admission_failure(
+    tmp_path, monkeypatch, denial
+):
+    bot, journal, session = _tracked_create_fixture(
+        tmp_path, '{"code":0,"data":{"orderId":"venue-1"}}'
+    )
+    order = _tracked_create_order()
+    authorized = True
+    submitted = []
+    record = journal.record
+
+    async def queued(*, cancel=False):
+        nonlocal authorized
+        if denial == "queue":
+            authorized = False
+
+    def record_attempt(attempt, **kwargs):
+        nonlocal authorized
+        if denial == "journal":
+            raise BitunixCreateJournalError("simulated failed durability")
+        record(attempt, **kwargs)
+        assert BitunixCreateJournal(journal.path).load() == (attempt,)
+        if denial == "expired_after_fsync":
+            authorized = False
+
+    monkeypatch.setattr(bot.cca, "_throttle", queued)
+    monkeypatch.setattr(journal, "record", record_attempt)
+    with connector_context(
+        bot, order, "create", recheck=lambda _: authorized
+    ) as context:
+        assert defer_submission(lambda: submitted.append(True))
+        with pytest.raises(WriteDeferred):
+            await _send_tracked_create(bot, order)
+        assert not context.submitted
+
+    assert session.call is None
+    assert submitted == []
+    assert journal.load() == ()
+    assert journal.path.exists() == (denial == "expired_after_fsync")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("market", [False, True])
+async def test_bitunix_pending_attempt_allows_protective_batch_and_cancel(
+    tmp_path, market
+):
+    ordinary_ack = (
+        '{"code":0,"data":{"orderId":"venue-1","clientId":"test-close-long"}}'
+    )
+    bot, journal, session = _tracked_create_fixture(tmp_path, ordinary_ack)
+    ordinary = _tracked_create_order()
+    with connector_context(bot, ordinary, "create", recheck=lambda _: True):
+        await _send_tracked_create(bot, ordinary)
+    pending = journal.load()
+    assert len(pending) == 1
+
+    protective = _tracked_create_order(panic=True)
+    batch = ProtectiveBatch(wave=None, cancels=(), creates=(protective,))
+    bot._hsl_live = SimpleNamespace(_protective_batch=batch)
+    session.call = None
+    impostor = dict(protective)
+    with connector_context(bot, impostor, "create", recheck=lambda _: True):
+        with pytest.raises(WriteDeferred):
+            await _send_tracked_create(bot, impostor, market=market)
+    assert session.call is None
+
+    session.response.text.return_value = '{"code":0,"data":{"orderId":"venue-2"}}'
+    with connector_context(bot, protective, "create", recheck=lambda _: True):
+        result = await _send_tracked_create(
+            bot, protective, market=market, client_id="test-protection-close-long"
+        )
+    assert result["id"] == "venue-2"
+    assert json.loads(session.call[1]["data"])["orderType"] == (
+        "MARKET" if market else "LIMIT"
+    )
+    assert journal.load() == pending
+
+    bot._hsl_live._protective_batch = None
+    session.response.text.return_value = (
+        '{"code":0,"data":{"successList":[{"orderId":"stale-order"}],"failureList":[]}}'
+    )
+    with connector_context(bot, ordinary, "cancel", recheck=lambda _: True):
+        result = await bot.cca.cancel_order("stale-order", ordinary["symbol"])
+    assert result["id"] == "stale-order"
+    assert session.call[0][1].endswith("/cancel_orders")
+    assert journal.load() == pending
+
+
+@pytest.mark.asyncio
+async def test_native_market_discovery_propagates_http_retry_after_without_early_retry():
+    client = BitunixClient({})
+    response = SimpleNamespace(
+        status=429,
+        headers={"retry-after": "45"},
+        text=AsyncMock(return_value="server backpressure"),
+    )
+    client._get_session = AsyncMock(return_value=_RecordingSession(response))
+    client._throttle = AsyncMock()
+
+    with pytest.raises(RateLimitExceeded, match="Bitunix HTTP 429") as error:
+        await client.load_markets()
+
+    assert error.value.retry_after_seconds == 45.0
+    response.text.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -2478,7 +2929,7 @@ async def test_bitunix_missing_fee_uses_shared_fallback_and_preserves_reported_f
     event = FillEvent.from_dict(events[0])
     if fee in ("missing", None, ""):
         assert event.fee_paid == pytest.approx(
-            -abs(event.qty * event.price) * DEFAULT_FEE_PCT_FALLBACK
+            -abs(event.qty * event.price) * DEFAULT_FALLBACK_FEE_FRACTION
         )
         assert event.fee_source == "fallback_pct"
         assert event.fee_quality == "fallback"
@@ -2539,7 +2990,7 @@ def test_build_fetcher_for_bitunix():
 def test_setup_bot_bitunix_uses_native_adapter():
     from passivbot import setup_bot
 
-    config = {"live": {"user": "bitunix_01"}}
+    config = {"live": {"account": {"user": "bitunix_01"}}}
     with patch("passivbot.load_user_info", return_value={"exchange": "bitunix"}):
         with patch("exchanges.bitunix.BitunixBot") as mock_cls:
             result = setup_bot(config)
@@ -2554,12 +3005,11 @@ def test_setup_bot_bitunix_uses_native_adapter():
 def test_bitunix_snapshot_default_is_scoped_but_preserves_override(
     configured, expected
 ):
-    bot = build_contract_bot("bitunix")
-    bot.ws_enabled = True
+    bot = _snapshot_bot()
     if configured is None:
-        bot.config["live"].pop("market_snapshot_ticker_strategy", None)
+        bot.config["live"].get("api", {}).pop("market_snapshot_ticker_strategy", None)
     else:
-        bot.config["live"]["market_snapshot_ticker_strategy"] = configured
+        bot.config["live"]["api"]["market_snapshot_ticker_strategy"] = configured
     assert bot._market_snapshot_ticker_strategy() == expected
 
 
@@ -2588,20 +3038,20 @@ async def test_hsl_quote_refresh_does_not_wait_for_unrelated_bitunix_market(
     )
     clock = [1_000_000]
     monkeypatch.setattr(snapshots, "utc_ms", lambda: clock[0])
-    bot = build_contract_bot("bitunix")
-    bot.ws_enabled = True
-    bot.config["live"]["market_snapshot_ticker_strategy"] = "auto"
+    bot = _snapshot_bot()
+    bot.config["live"]["api"]["market_snapshot_ticker_strategy"] = "auto"
     bot.cca = client
     bot.markets_dict = client.markets
     provider = MarketSnapshotProvider(
         exchange_name="bitunix",
         fetch_tickers=bot.fetch_tickers,
         fetch_tickers_for_symbols=bot.fetch_tickers_for_symbols,
+        fetch_market_tickers_for_symbols=bot.fetch_market_tickers_for_symbols,
         ticker_strategy=bot._market_snapshot_ticker_strategy(),
     )
-    owner = Owner(
-        SimpleNamespace(_get_orchestrator_market_snapshots=provider.get_snapshots)
-    )
+    bot.market_snapshot_provider = provider
+    client.milliseconds = lambda: clock[0]
+    owner = Owner(bot)
     try:
         # Every pass expires the provider cache, reproducing repeated refreshes.
         for price in (100.0, 90.0, 105.0):
@@ -2612,6 +3062,7 @@ async def test_hsl_quote_refresh_does_not_wait_for_unrelated_bitunix_market(
                 ask=price + 1,
                 last=price,
                 timestamp=clock[0],
+                snapshot_received_ms=clock[0],
             )
             client._ticker_received_monotonic[symbol] = time.monotonic()
             quotes = await owner.acquire_quotes({symbol})
@@ -2623,3 +3074,222 @@ async def test_hsl_quote_refresh_does_not_wait_for_unrelated_bitunix_market(
     finally:
         owner.cancel_inputs()
         provider.cancel_pending()
+
+
+def test_order_stream_kline_rejection_does_not_expose_raw_field():
+    client = _prepared_client()
+    stream = BitunixOrderStream(client)
+    with pytest.raises(ValueError, match="invalid high") as error:
+        stream._normalize_ohlcv_payload(_kline_payload(h="UNBOUNDED_SENSITIVE_VALUE"))
+    assert "UNBOUNDED_SENSITIVE_VALUE" not in str(error.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "sent_count", "ack_count", "pending_count"),
+    [
+        ("all_ack", 2, 2, 2),
+        ("wrong_client_id", 1, 0, 1),
+        ("missing_client_id", 1, 0, 1),
+        ("old_venue_id", 1, 0, 1),
+        ("boolean_success", 1, 0, 1),
+        ("unexpected_fill_payload", 1, 0, 1),
+        ("ack_storage_failure", 1, 0, 1),
+        ("timeout_first", 1, 0, 1),
+        ("timeout_second", 2, 1, 2),
+        ("duplicate_venue_id", 2, 1, 2),
+        ("rejected_second", 2, 1, 1),
+        ("changed_account", 1, 1, 1),
+        ("reconfirmed_account", 1, 1, 1),
+        ("changed_wire", 1, 1, 1),
+        ("market_moved", 1, 1, 1),
+        ("expired_after_fsync", 1, 1, 1),
+    ],
+)
+async def test_bitunix_ordinary_close_wave_transport_and_recovery(
+    tmp_path, monkeypatch, outcome, sent_count, ack_count, pending_count
+):
+    bot, journal, _ = _tracked_create_fixture(tmp_path, "")
+    client = bot.cca
+    eth_symbol = "ETH/USDT:USDT"
+    eth_market = _market_for("ETHUSDT", eth_symbol)
+    client.markets[eth_symbol] = eth_market
+    client.markets_by_id["ETHUSDT"] = eth_market
+    client.symbols.append(eth_symbol)
+    members = []
+    quotes = {}
+    clock = int(time.time() * 1000)
+    for i, symbol in enumerate(("BTC/USDT:USDT", eth_symbol), start=1):
+        order = dict(
+            symbol=symbol,
+            position_side="long",
+            side="sell",
+            type="limit",
+            reduce_only=True,
+            qty=0.002,
+            price=51_000.0,
+            custom_id=f"wave-member-{i}",
+        )
+        position_id = f"position-{i}"
+        client._position_ids[(symbol, "long")] = position_id
+        member = OrdinaryCloseWaveMember(
+            order,
+            symbol,
+            "long",
+            position_id,
+            order["custom_id"],
+            Decimal(str(order["qty"])),
+            Decimal(str(order["price"])),
+        )
+        members.append(member)
+        quotes[symbol] = MarketSnapshot(
+            symbol,
+            49_999.0,
+            50_001.0,
+            50_000.0,
+            clock,
+            "bitunix_depth_mid",
+            clock,
+        )
+    snapshot = SimpleNamespace(
+        symbols=tuple(quotes),
+        invalid_details=lambda **_: [],
+    )
+    wave = OrdinaryCreateWave(
+        tuple(members),
+        snapshot,
+        asyncio.get_running_loop().time() + 10,
+        account_cohort=(0,),
+        existing_order_ids=frozenset({"old-order"}),
+    )
+    bot._current_planning_snapshot = snapshot
+    changed_account = False
+    account_revision = 0
+    bot._hsl_live = SimpleNamespace(
+        _ordinary_create_wave=wave,
+        _write_lock=asyncio.Lock(),
+        admit=lambda order, action=None: not changed_account,
+        quotes=quotes,
+        _ordinary_account_cohort=lambda: (account_revision,),
+    )
+    bot._loss_gate_enabled = lambda: False
+    bot._live_market_snapshot_fetch_max_age_ms = lambda: 10_000
+    bot.live_value = lambda name: {"time_in_force": "post_only"}[name]
+    bot.config = {"live": {"execution": {"time_in_force": "post_only"}}}
+    bot.CLIENT_ORDER_ID_PATTERN = BitunixBot.CLIENT_ORDER_ID_PATTERN
+    confirmations = []
+    bot._request_authoritative_confirmation = lambda surfaces: confirmations.append(
+        set(surfaces)
+    )
+    bot.did_create_order = lambda result: isinstance(result, dict) and bool(
+        result.get("id")
+    )
+    bot._handle_order_write_failures = AsyncMock()
+    monkeypatch.setattr(hsl_live.runtime, "enabled", lambda _: False)
+
+    @hsl_live.connector_write("create")
+    async def send(bot, order):
+        params = BitunixBot._build_order_params(bot, order)
+        return await client.create_order(
+            order["symbol"],
+            order["type"],
+            order["side"],
+            order["qty"],
+            order["price"],
+            params,
+        )
+
+    bot.execute_order = lambda order: send(bot, order)
+    requests = []
+    place = journal.record
+
+    def persist(attempt, **kwargs):
+        place(attempt, **kwargs)
+        if (
+            outcome == "expired_after_fsync"
+            and attempt.client_id == members[1].client_id
+        ):
+            wave.deadline = asyncio.get_running_loop().time() - 1
+
+    monkeypatch.setattr(journal, "record", persist)
+    if outcome == "ack_storage_failure":
+
+        def failed_observation(*_args):
+            raise BitunixCreateJournalError("simulated write failure")
+
+        monkeypatch.setattr(journal, "observe", failed_observation)
+
+    def request(method, url, *, data, headers):
+        nonlocal changed_account
+        assert method == "POST" and url.endswith(BitunixClient.PLACE_ORDER_PATH)
+        assert headers["sign"]
+        index = len(requests)
+        body = json.loads(data)
+        requests.append(body)
+        assert body["positionId"] == members[index].position_id
+        assert body["effect"] == "POST_ONLY"
+        pending = BitunixCreateJournal(journal.path).load()
+        assert [attempt.client_id for attempt in pending] == [
+            member.client_id for member in members[: index + 1]
+        ]
+
+        async def response():
+            nonlocal changed_account, account_revision
+            if index == 0:
+                if outcome == "changed_account":
+                    changed_account = True
+                elif outcome == "reconfirmed_account":
+                    account_revision += 1
+                elif outcome == "changed_wire":
+                    members[1].order["price"] += 1
+                elif outcome == "market_moved":
+                    quotes[eth_symbol] = MarketSnapshot(
+                        eth_symbol,
+                        51_000.0,
+                        51_002.0,
+                        51_001.0,
+                        clock,
+                        "bitunix_depth_mid",
+                        clock,
+                    )
+            if (index, outcome) in {(0, "timeout_first"), (1, "timeout_second")}:
+                raise asyncio.TimeoutError()
+            if index == 1 and outcome == "rejected_second":
+                return '{"code":20003,"msg":"insufficient balance","data":null}'
+            ack = {"orderId": f"venue-{index}"}
+            if index == 0 and outcome == "old_venue_id":
+                ack["orderId"] = "old-order"
+            if index == 1 and outcome == "duplicate_venue_id":
+                ack["orderId"] = "venue-0"
+            if not (index == 0 and outcome == "missing_client_id"):
+                ack["clientId"] = (
+                    "other"
+                    if index == 0 and outcome == "wrong_client_id"
+                    else body["clientId"]
+                )
+            if outcome == "unexpected_fill_payload":
+                ack["tradeQty"] = "0.001"
+            return json.dumps(
+                {"code": False if outcome == "boolean_success" else 0, "data": ack}
+            )
+
+        return _ResponseContext(SimpleNamespace(status=200, headers={}, text=response))
+
+    client._get_session = AsyncMock(return_value=SimpleNamespace(request=request))
+    results = await executor._execute_ordinary_creates_serially(
+        bot,
+        [member.order for member in members],
+        wave,
+    )
+    assert len(results) == 2
+    assert len(requests) == sent_count == len(wave.submitted)
+    assert len(wave.acknowledged_ids) == ack_count
+    pending = BitunixCreateJournal(journal.path).load_pending_all()
+    assert len(pending) == pending_count
+    assert sum(observation is not None for _, observation in pending) == ack_count
+    if not ack_count:
+        assert results[1].reason_code == ReasonCodes.ORDINARY_CREATE_WAVE_STOPPED
+    assert not confirmations
+    wave.confirm(bot)
+    wave.confirm(bot)
+    assert confirmations == [{"balance", "positions", "open_orders", "fills"}]

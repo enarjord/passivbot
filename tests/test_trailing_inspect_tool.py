@@ -8,25 +8,31 @@ from tools import trailing_inspect
 def _params():
     return {
         "entry": {
-            "threshold_base_pct": 0.02,
-            "threshold_we_weight": 0.5,
-            "threshold_volatility_1h_weight": 2.0,
-            "threshold_volatility_1m_weight": 10.0,
-            "retracement_base_pct": 0.005,
-            "retracement_we_weight": 0.1,
-            "retracement_volatility_1h_weight": 1.0,
-            "retracement_volatility_1m_weight": 3.0,
+            "threshold_base": 0.02,
+            "threshold_exposure_ratio_slope": 0.5,
+            "threshold_log_range_1h_slope": 2.0,
+            "threshold_log_range_1m_slope": 10.0,
+            "retracement_base": 0.005,
+            "retracement_exposure_ratio_slope": 0.1,
+            "retracement_log_range_1h_slope": 1.0,
+            "retracement_log_range_1m_slope": 3.0,
         },
         "close": {
-            "threshold_base_pct": 0.01,
-            "threshold_we_weight": -0.02,
-            "threshold_volatility_1h_weight": 1.0,
-            "threshold_volatility_1m_weight": 2.0,
-            "retracement_base_pct": 0.004,
-            "retracement_volatility_1h_weight": 4.0,
-            "retracement_volatility_1m_weight": 5.0,
+            "threshold_base": 0.01,
+            "threshold_exposure_ratio_slope": -0.02,
+            "threshold_log_range_1h_slope": 1.0,
+            "threshold_log_range_1m_slope": 2.0,
+            "retracement_base": 0.004,
+            "retracement_log_range_1h_slope": 4.0,
+            "retracement_log_range_1m_slope": 5.0,
         },
     }
+
+
+def disable_retracement(params, leg):
+    for key in params[leg]:
+        if key.startswith("retracement_"):
+            params[leg][key] = 0.0
 
 
 def _inspect(pside="long"):
@@ -36,9 +42,9 @@ def _inspect(pside="long"):
         position_size=150.0,
         position_price=20.0,
         wallet_exposure=0.6,
-        effective_wallet_exposure_limit=0.9,
-        volatility_ema_1m=0.007,
-        volatility_ema_1h=0.0033,
+        effective_wallet_exposure_limit_ratio=0.9,
+        log_range_ema_1m=0.007,
+        log_range_ema_1h=0.0033,
         params=_params(),
         parameter_source="test",
     )
@@ -51,51 +57,49 @@ def _context(
     forced_mode="normal",
     enforcer_enabled=False,
     enforcer_threshold=0.8,
-    total_entry_gate=False,
     total_enforcer=False,
     total_enforcer_threshold=0.9,
     total_enforcer_policy="reduce_portfolio",
     unstuck_enabled=False,
-    unstuck_close_pct=0.0,
-    unstuck_loss_allowance_pct=0.0,
-    unstuck_threshold=0.0,
+    unstuck_loss_allowance_fraction=0.0,
+    unstuck_exposure_trigger_ratio=0.0,
     unstuck_ema_gating_enabled=False,
-    max_realized_loss_pct=1.0,
+    loss_gate_enabled=False,
+    loss_gate_max_drawdown_fraction=None,
     hsl_enabled=False,
     hedge_mode=False,
 ):
     return {
         "active": active,
-        "total_wallet_exposure_limit": 1.0 if active else 0.0,
-        "n_positions": 1,
+        "total_wallet_exposure_limit_ratio": 1.0 if active else 0.0,
+        "max_positions": 1,
         "forced_mode": forced_mode,
         "hsl_enabled": hsl_enabled,
         "hsl_enabled_global": hsl_enabled,
         "hsl_enabled_override_symbols": [],
-        "hsl_signal_mode": "coin",
+        "hsl_scope": "coin",
         "hedge_mode": hedge_mode,
         "coin_strategy_override_symbols": [],
         "coin_context_override_descriptions": [],
-        "max_realized_loss_pct": max_realized_loss_pct,
+        "loss_gate_enabled": loss_gate_enabled,
+        "loss_gate_max_drawdown_fraction": loss_gate_max_drawdown_fraction,
         "position_exposure_enforcer_enabled": enforcer_enabled,
-        "position_exposure_enforcer_threshold": enforcer_threshold,
-        "total_exposure_entry_gate_enabled": total_entry_gate,
+        "position_exposure_enforcer_threshold_ratio": enforcer_threshold,
         "total_exposure_enforcer_enabled": total_enforcer,
-        "total_exposure_enforcer_threshold": total_enforcer_threshold,
+        "total_exposure_enforcer_threshold_ratio": total_enforcer_threshold,
         "total_exposure_enforcer_policy": total_enforcer_policy,
         "unstuck_enabled": unstuck_enabled,
-        "unstuck_close_pct": unstuck_close_pct,
-        "unstuck_loss_allowance_pct": unstuck_loss_allowance_pct,
-        "unstuck_threshold": unstuck_threshold,
+        "unstuck_loss_allowance_fraction": unstuck_loss_allowance_fraction,
+        "unstuck_exposure_trigger_ratio": unstuck_exposure_trigger_ratio,
         "unstuck_ema_gating_enabled": unstuck_ema_gating_enabled,
         "entry_cooldown_minutes": cooldown,
         "entry_ema_gate_mode": "all",
-        "entry_initial_ema_dist": 0.01,
-        "entry_initial_qty_pct": 0.02,
-        "entry_double_down_factor": 1.5,
-        "close_qty_pct": 0.25,
-        "volatility_ema_span_1m": 100.0,
-        "volatility_ema_span_1h": 200.0,
+        "entry_initial_ema_distance_fraction": 0.01,
+        "entry_initial_qty_fraction": 0.02,
+        "entry_reentry_qty_multiplier": 1.5,
+        "close_qty_fraction": 0.25,
+        "log_range_ema_span_minutes": 100.0,
+        "log_range_ema_span_1h_candles": 200.0,
     }
 
 
@@ -103,32 +107,32 @@ def test_inspect_trailing_matches_current_entry_and_close_formulas():
     result = _inspect()
 
     we_ratio = 0.6 / 0.9
-    entry_threshold_multiplier = 1.0 + 0.0033 * 2.0 + 0.007 * 10.0 + we_ratio * 0.5
-    entry_retracement_multiplier = 1.0 + 0.0033 * 1.0 + 0.007 * 3.0 + we_ratio * 0.1
+    entry_threshold_adjustment = 0.0033 * 2.0 + 0.007 * 10.0 + we_ratio * 0.5
+    entry_retracement_adjustment = 0.0033 * 1.0 + 0.007 * 3.0 + we_ratio * 0.1
     close_threshold = 0.01 + we_ratio * -0.02 + 0.0033 * 1.0 + 0.007 * 2.0
-    close_retracement_multiplier = 1.0 + 0.0033 * 4.0 + 0.007 * 5.0
+    close_retracement_adjustment = 0.0033 * 4.0 + 0.007 * 5.0
 
     assert result["wallet_exposure_ratio"] == pytest.approx(we_ratio)
-    assert result["entry"]["threshold_multiplier"]["effective"] == pytest.approx(
-        entry_threshold_multiplier
+    assert result["entry"]["threshold_adjustment"]["effective"] == pytest.approx(
+        entry_threshold_adjustment
     )
-    assert result["entry"]["threshold_pct"] == pytest.approx(
-        0.02 * entry_threshold_multiplier
+    assert result["entry"]["threshold_fraction"] == pytest.approx(
+        0.02 + entry_threshold_adjustment
     )
-    assert result["entry"]["retracement_pct"] == pytest.approx(
-        0.005 * entry_retracement_multiplier
+    assert result["entry"]["retracement_fraction"] == pytest.approx(
+        0.005 + entry_retracement_adjustment
     )
-    assert result["close"]["threshold_pct"] == pytest.approx(close_threshold)
-    assert result["close"]["retracement_pct"] == pytest.approx(
-        0.004 * close_retracement_multiplier
+    assert result["close"]["threshold_fraction"] == pytest.approx(close_threshold)
+    assert result["close"]["retracement_fraction"] == pytest.approx(
+        0.004 + close_retracement_adjustment
     )
 
 
 def test_long_geometry_distinguishes_confirmation_from_order_reference():
     result = _inspect()
     entry = result["entry"]
-    threshold = entry["threshold_pct"]
-    retracement = entry["retracement_pct"]
+    threshold = entry["threshold_fraction"]
+    retracement = entry["retracement_fraction"]
     threshold_price = 20.0 * (1.0 - threshold)
 
     assert entry["geometry"]["threshold_direction"] == "below"
@@ -156,8 +160,8 @@ def test_short_reverses_entry_and_close_directions():
 
 def test_non_positive_retracement_reports_passive_mode():
     params = _params()
-    params["entry"]["retracement_base_pct"] = 0.0
-    params["close"]["retracement_base_pct"] = -0.01
+    disable_retracement(params, "entry")
+    disable_retracement(params, "close")
 
     result = trailing_inspect.inspect_trailing(
         symbol="COIN",
@@ -165,17 +169,17 @@ def test_non_positive_retracement_reports_passive_mode():
         position_size=None,
         position_price=20.0,
         wallet_exposure=0.6,
-        effective_wallet_exposure_limit=0.9,
-        volatility_ema_1m=0.007,
-        volatility_ema_1h=0.0033,
+        effective_wallet_exposure_limit_ratio=0.9,
+        log_range_ema_1m=0.007,
+        log_range_ema_1h=0.0033,
         params=params,
         parameter_source="test",
     )
 
     assert result["entry"]["trailing_enabled"] is False
-    assert result["entry"]["retracement_pct"] == 0.0
+    assert result["entry"]["retracement_fraction"] == 0.0
     assert result["close"]["trailing_enabled"] is False
-    assert result["close"]["retracement_pct"] == 0.0
+    assert result["close"]["retracement_fraction"] == 0.0
     report = trailing_inspect.render_report(result)
     assert report.count("trailing disabled") == 2
     assert report.count("Passive analytical reference") == 2
@@ -183,18 +187,15 @@ def test_non_positive_retracement_reports_passive_mode():
 
 def test_extract_strategy_params_requires_canonical_trailing_martingale():
     config = {
-        "live": {"strategy_kind": "trailing_martingale"},
+        "live": {},
         "bot": {
-            "long": {
-                "strategy": {
-                    "trailing_martingale": _params(),
-                }
-            }
+            "long": {"strategy": {"trailing_martingale": _params()}},
+            "portfolio": {"strategy_kind": "trailing_martingale"},
         },
     }
 
     assert trailing_inspect._extract_strategy_params(config, "long") == _params()
-    config["live"]["strategy_kind"] = "ema_anchor"
+    config['bot']["portfolio"]['strategy_kind'] = "ema_anchor"
     with pytest.raises(ValueError, match="supports only"):
         trailing_inspect._extract_strategy_params(config, "long")
 
@@ -213,9 +214,9 @@ def test_main_json_applies_parameter_override(monkeypatch, capsys):
                 "20",
                 "--wallet-exposure",
                 "0.6",
-                "--effective-wallet-exposure-limit",
+                "--effective-wallet-exposure-limit-ratio",
                 "0.9",
-                "--entry-threshold-base-pct",
+                "--entry-threshold-base",
                 "0.03",
                 "--json",
             ]
@@ -224,8 +225,8 @@ def test_main_json_applies_parameter_override(monkeypatch, capsys):
     )
 
     payload = json.loads(capsys.readouterr().out)
-    assert payload["entry"]["threshold_base_pct"] == pytest.approx(0.03)
-    assert payload["overridden_parameters"] == ["entry.threshold_base_pct"]
+    assert payload["entry"]["threshold_base"] == pytest.approx(0.03)
+    assert payload["overridden_parameters"] == ["entry.threshold_base"]
 
 
 def test_main_rejects_non_positive_effective_limit(monkeypatch, capsys):
@@ -242,7 +243,7 @@ def test_main_rejects_non_positive_effective_limit(monkeypatch, capsys):
                 "20",
                 "--wallet-exposure",
                 "0.6",
-                "--effective-wallet-exposure-limit",
+                "--effective-wallet-exposure-limit-ratio",
                 "0",
             ]
         )
@@ -255,14 +256,14 @@ def test_main_rejects_non_positive_effective_limit(monkeypatch, capsys):
     "state_args",
     (
         ("--wallet-exposure", "0.6"),
-        ("--effective-wallet-exposure-limit", "0.9"),
-        ("--volatility-ema-1m", "0.01"),
+        ("--effective-wallet-exposure-limit-ratio", "0.9"),
+        ("--log-range-ema-1m", "0.01"),
     ),
 )
 def test_detailed_mode_requires_both_exposure_inputs(state_args, capsys):
     assert trailing_inspect.main([*state_args, "--json"]) == 2
     assert (
-        "requires both --wallet-exposure and --effective-wallet-exposure-limit"
+        "requires both --wallet-exposure and --effective-wallet-exposure-limit-ratio"
         in capsys.readouterr().err
     )
 
@@ -273,7 +274,7 @@ def test_detailed_mode_requires_explicit_position_price(capsys):
             [
                 "--wallet-exposure",
                 "0.6",
-                "--effective-wallet-exposure-limit",
+                "--effective-wallet-exposure-limit-ratio",
                 "0.9",
                 "--json",
             ]
@@ -298,15 +299,15 @@ def test_overview_scenario_grid_uses_formulas_and_side_geometry():
     normal_half = next(
         row
         for row in result["sides"]["long"]["scenarios"]
-        if row["volatility_label"] == "normal" and row["exposure_ratio"] == 0.5
+        if row["log_range_label"] == "normal" and row["exposure_ratio"] == 0.5
     )
-    expected_entry_threshold = 0.02 * (1.0 + 0.0025 * 2.0 + 0.005 * 10.0 + 0.5 * 0.5)
+    expected_entry_threshold = 0.02 + (0.0025 * 2.0 + 0.005 * 10.0 + 0.5 * 0.5)
     expected_close_threshold = 0.01 + 0.5 * -0.02 + 0.0025 * 1.0 + 0.005 * 2.0
-    assert normal_half["entry"]["threshold_pct"] == pytest.approx(expected_entry_threshold)
+    assert normal_half["entry"]["threshold_fraction"] == pytest.approx(expected_entry_threshold)
     assert normal_half["entry"]["geometry"]["threshold_price"] == pytest.approx(
         100.0 * (1.0 - expected_entry_threshold)
     )
-    assert normal_half["close"]["threshold_pct"] == pytest.approx(expected_close_threshold)
+    assert normal_half["close"]["threshold_fraction"] == pytest.approx(expected_close_threshold)
 
     short_row = result["sides"]["short"]["scenarios"][0]
     assert short_row["entry"]["geometry"]["threshold_price"] > 100.0
@@ -318,100 +319,151 @@ def test_overview_scenario_grid_uses_formulas_and_side_geometry():
 
 def test_extract_side_context_includes_global_and_risk_paths():
     config = {
-        "live": {"forced_mode_long": "p", "max_realized_loss_pct": 0.05},
+        "live": {"modes": {"long": "p"}},
         "bot": {
+            "portfolio": {
+                "hedge_mode": False,
+                "risk": {
+                    "hsl": {"scope": "coin"},
+                    "loss_realization": {
+                        "memory_ema_span_minutes": 43200.0,
+                        "loss_gate": {"enabled": True, "max_realized_drawdown_fraction": 0.05},
+                    },
+                },
+            },
             "long": {
                 "entry_cooldown": {
-                    "base_duration_minutes": 2.0, "min_duration_minutes": 0.0,
+                    "base_duration_minutes": 2.0,
+                    "min_duration_minutes": 0.0,
                     "max_duration_minutes": None,
-                    "weights_minutes": {"exposure_ratio": 0.0, "adverse_directionality": 0.0},
+                    "weights_minutes": {
+                        "exposure_ratio": 0.0,
+                        "adverse_directionality": 0.0,
+                    },
                 },
                 "risk": {
-                    "total_wallet_exposure_limit": 1.0,
-                    "n_positions": 1,
-                    "position_exposure_enforcer_enabled": True,
-                    "position_exposure_enforcer_threshold": 0.8,
-                    "total_exposure_entry_gate_enabled": True,
-                    "total_exposure_enforcer_enabled": True,
-                    "total_exposure_enforcer_threshold": 0.9,
-                    "total_exposure_enforcer_policy": "reduce_portfolio",
-                },
-                "unstuck": {
-                    "enabled": True,
-                    "close_pct": 0.1,
-                    "loss_allowance_pct": 0.02,
-                    "threshold": 0.7,
+                    "total_wallet_exposure_limit_ratio": 1.0,
+                    "max_positions": 1,
+                    "position_exposure_enforcer": {
+                        "enabled": True,
+                        'threshold_ratio': 0.8,
+                    },
+                    "total_exposure_enforcer": {
+                        "enabled": True,
+                        'threshold_ratio': 0.9,
+                        "policy": "reduce_portfolio",
+                    },
+                    "hsl": {"enabled": False},
+                    "unstuck": {
+                        "enabled": True,
+                        "loss_allowance_fraction": 0.02,
+                        "exposure_trigger_ratio": 0.7,
+                    },
                 },
                 "strategy": {
                     "trailing_martingale": {
                         **_params(),
-                        "volatility_ema_span_1m": 100.0,
-                        "volatility_ema_span_1h": 200.0,
-                    }
+                        "log_range_ema_span_minutes": 100.0,
+                        "log_range_ema_span_1h_candles": 200.0,
+                    },
                 },
-            }
+            },
         },
     }
 
     context = trailing_inspect._extract_side_context(config, "long")
     assert context["forced_mode"] == "panic"
     assert context["position_exposure_enforcer_enabled"] is True
-    assert context["position_exposure_enforcer_threshold"] == pytest.approx(0.8)
-    assert context["total_exposure_entry_gate_enabled"] is True
+    assert context["position_exposure_enforcer_threshold_ratio"] == pytest.approx(0.8)
     assert context["total_exposure_enforcer_enabled"] is True
-    assert context["total_exposure_enforcer_threshold"] == pytest.approx(0.9)
+    assert context["total_exposure_enforcer_threshold_ratio"] == pytest.approx(0.9)
     assert context["total_exposure_enforcer_policy"] == "reduce_portfolio"
     assert context["unstuck_enabled"] is True
-    assert context["unstuck_close_pct"] == pytest.approx(0.1)
-    assert context["unstuck_loss_allowance_pct"] == pytest.approx(0.02)
-    assert context["unstuck_threshold"] == pytest.approx(0.7)
+    assert context["unstuck_loss_allowance_fraction"] == pytest.approx(0.02)
+    assert context["unstuck_exposure_trigger_ratio"] == pytest.approx(0.7)
     assert context["unstuck_ema_gating_enabled"] is False
-    assert context["max_realized_loss_pct"] == pytest.approx(0.05)
+    assert context["loss_gate_enabled"] is True
+    assert context["loss_gate_max_drawdown_fraction"] == pytest.approx(0.05)
+
+
+def test_extract_side_context_uses_global_portfolio_hsl_and_loss_gate():
+    from config.schema import get_expanded_config_prototype
+
+    config = get_expanded_config_prototype()
+    config["bot"]["portfolio"]["risk"]["hsl"].update(scope="portfolio", enabled=True)
+    config["bot"]["long"]["risk"]["hsl"]["enabled"] = False
+    config["bot"]["portfolio"]["risk"]["loss_realization"]["loss_gate"] = {
+        "enabled": True, "max_realized_drawdown_fraction": 0.125,
+    }
+    config["bot"]["long"]["risk"]["max_positions"] = 3.0
+    config["bot"]["long"]["risk"]["unstuck"]["exposure_trigger_ratio"] = 0.75
+
+    context = trailing_inspect._extract_side_context(config, "long")
+
+    assert context["hsl_scope"] == "portfolio"
+    assert context["hsl_enabled_global"] is True
+    assert context["loss_gate_enabled"] is True
+    assert context["loss_gate_max_drawdown_fraction"] == 0.125
+    assert context["max_positions"] == 3
+    assert context["unstuck_exposure_trigger_ratio"] == 0.75
+    assert "total_exposure_entry_gate_enabled" not in context
 
 
 def test_extract_side_context_reports_hsl_and_omitted_coin_strategy_overrides():
     config = {
-        "live": {
-            "forced_mode_long": "normal",
-            "hsl_signal_mode": "coin",
-        },
+        "live": {"modes": {"long": "normal"}},
         "bot": {
+            "portfolio": {
+                "hedge_mode": False,
+                "risk": {
+                    "hsl": {"scope": "coin"},
+                    "loss_realization": {
+                        "memory_ema_span_minutes": 43200.0,
+                        "loss_gate": {"enabled": False},
+                    },
+                },
+            },
             "long": {
-                "hsl": {"enabled": False},
                 "entry_cooldown": {
-                    "base_duration_minutes": 0.0, "min_duration_minutes": 0.0,
+                    "base_duration_minutes": 0.0,
+                    "min_duration_minutes": 0.0,
                     "max_duration_minutes": None,
-                    "weights_minutes": {"exposure_ratio": 0.0, "adverse_directionality": 0.0},
+                    "weights_minutes": {
+                        "exposure_ratio": 0.0,
+                        "adverse_directionality": 0.0,
+                    },
                 },
                 "risk": {
-                    "total_wallet_exposure_limit": 1.0,
-                    "n_positions": 1,
+                    "total_wallet_exposure_limit_ratio": 1.0,
+                    "max_positions": 1,
+                    "hsl": {"enabled": False},
+                    "unstuck": {"enabled": False},
                 },
                 "strategy": {
                     "trailing_martingale": {
                         **_params(),
-                        "volatility_ema_span_1m": 100.0,
-                        "volatility_ema_span_1h": 200.0,
-                    }
+                        "log_range_ema_span_minutes": 100.0,
+                        "log_range_ema_span_1h_candles": 200.0,
+                    },
                 },
-            }
+            },
         },
         "coin_overrides": {
             "XRP": {
-                "live": {"forced_mode_long": "manual"},
+                "live": {"modes": {"long": "manual"}},
                 "bot": {
                     "long": {
-                        "hsl": {"enabled": True},
+                        "risk": {"hsl": {"enabled": True}},
                         "entry_cooldown": {"base_duration_minutes": 9.0},
                         "strategy": {
                             "trailing_martingale": {
-                                "entry": {"threshold_base_pct": 0.2}
+                                "entry": {"threshold_base": 0.2}
                             }
                         },
                     }
-                }
+                },
             },
-            "DOGE": {"bot": {"long": {"hsl": {"enabled": False}}}},
+            "DOGE": {"bot": {"long": {"risk": {"hsl": {"enabled": False}}}}},
         },
     }
 
@@ -420,11 +472,11 @@ def test_extract_side_context_reports_hsl_and_omitted_coin_strategy_overrides():
     assert context["hsl_enabled"] is True
     assert context["hsl_enabled_global"] is False
     assert context["hsl_enabled_override_symbols"] == ["XRP"]
-    assert context["hsl_signal_mode"] == "coin"
+    assert context["hsl_scope"] == "coin"
     assert context["coin_strategy_override_symbols"] == ["XRP"]
     assert context["coin_context_override_descriptions"] == [
-        "DOGE (bot.long.hsl)",
-        "XRP (bot.long.entry_cooldown, bot.long.hsl, live.forced_mode_long)",
+        "DOGE (bot.long.risk)",
+        "XRP (bot.long.entry_cooldown, bot.long.risk, live.modes.long)",
     ]
 
 
@@ -432,13 +484,13 @@ def test_overview_marks_hsl_runtime_paths_and_coin_override_omission():
     context = _context(hsl_enabled=True)
     context["coin_strategy_override_symbols"] = ["XRP"]
     context["coin_context_override_descriptions"] = [
-        "XRP (bot.long.risk, live.forced_mode_long)"
+        "XRP (bot.long.risk, live.modes.long)"
     ]
     result = trailing_inspect.build_overview(
         sources={"long": {"params": _params(), "context": context}},
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("normal", 0.0, 0.0),),
+        log_range_scenarios=(("normal", 0.0, 0.0),),
         exposure_ratios=(0.5,),
     )
 
@@ -446,7 +498,7 @@ def test_overview_marks_hsl_runtime_paths_and_coin_override_omission():
     assert "HSL-dependent" in trailing_inspect._scenario_rows(side, "entry")[0][-1]
     assert "HSL-dependent" in trailing_inspect._scenario_rows(side, "close")[0][-1]
     comments = " ".join(side["classification"]["overall_comments"])
-    assert "offline config report cannot know the live HSL tier" in comments
+    assert "offline config report cannot know the current HSL permission or cooldown" in comments
     assert "explicitly omitted from these tables" in comments
     assert "non-strategy runtime overrides are also omitted" in comments
     assert "XRP" in comments
@@ -468,14 +520,14 @@ def test_hsl_runtime_precedes_static_forced_mode_labels(forced_mode):
         },
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("normal", 0.0, 0.0),),
+        log_range_scenarios=(("normal", 0.0, 0.0),),
         exposure_ratios=(0.5,),
     )
 
     side = result["sides"]["long"]
     entry_path = trailing_inspect._scenario_rows(side, "entry")[0][-1]
     close_path = trailing_inspect._scenario_rows(side, "close")[0][-1]
-    assert entry_path == f"HSL-dependent / {forced_mode} fallback blocks entry"
+    assert entry_path == f"HSL-dependent / {forced_mode} fallback blocks entry / portfolio-dependent"
     assert close_path == f"WEL-first / HSL-dependent / {forced_mode} fallback"
     comments = " ".join(side["classification"]["overall_comments"])
     assert "HSL runtime state has precedence" in comments
@@ -484,25 +536,37 @@ def test_hsl_runtime_precedes_static_forced_mode_labels(forced_mode):
 
 def test_extract_side_context_translates_invalid_forced_mode_to_value_error():
     config = {
-        "live": {"forced_mode_long": "not-a-mode"},
+        "live": {"modes": {"long": "not-a-mode"}},
         "bot": {
+            "portfolio": {
+                "hedge_mode": False,
+                "risk": {
+                    "hsl": {"scope": "coin"},
+                    "loss_realization": {
+                        "memory_ema_span_minutes": 43200.0,
+                        "loss_gate": {"enabled": False},
+                    },
+                },
+            },
             "long": {
                 "risk": {
-                    "total_wallet_exposure_limit": 1.0,
-                    "n_positions": 1,
+                    "total_wallet_exposure_limit_ratio": 1.0,
+                    "max_positions": 1,
+                    "hsl": {"enabled": False},
+                    "unstuck": {"enabled": False},
                 },
                 "strategy": {
                     "trailing_martingale": {
                         **_params(),
-                        "volatility_ema_span_1m": 100.0,
-                        "volatility_ema_span_1h": 200.0,
-                    }
+                        "log_range_ema_span_minutes": 100.0,
+                        "log_range_ema_span_1h_candles": 200.0,
+                    },
                 },
-            }
+            },
         },
     }
 
-    with pytest.raises(ValueError, match="invalid live.forced_mode_long"):
+    with pytest.raises(ValueError, match="invalid live.modes.long"):
         trailing_inspect._extract_side_context(config, "long")
 
 
@@ -543,7 +607,7 @@ def test_overview_marks_position_enforcer_before_close_geometry():
         },
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("normal", 0.005, 0.0025),),
+        log_range_scenarios=(("normal", 0.005, 0.0025),),
         exposure_ratios=(0.5, 0.8, 0.9),
     )
 
@@ -567,22 +631,22 @@ def test_overview_marks_position_enforcer_before_close_geometry():
     assert "post-reduction prices cannot be inferred" in report
 
 
-def test_overview_marks_entries_portfolio_dependent_when_total_gate_enabled():
+def test_overview_marks_entries_portfolio_dependent_under_unconditional_cap():
     result = trailing_inspect.build_overview(
         sources={
             "long": {
                 "params": _params(),
-                "context": _context(total_entry_gate=True),
+                "context": _context(),
             }
         },
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("normal", 0.005, 0.0025),),
+        log_range_scenarios=(("normal", 0.005, 0.0025),),
         exposure_ratios=(0.5, 1.0),
     )
 
     report = trailing_inspect.render_overview(result)
-    assert "account-wide total-exposure entry gate is enabled" in report
+    assert "side total-exposure entry cap applies unconditionally" in report
     assert "portfolio-dependent" in report
     assert "may crop or remove the order" in report
     assert "exposure-capped" in report
@@ -602,7 +666,7 @@ def test_overview_marks_closes_account_dependent_when_total_enforcer_enabled():
         },
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("normal", 0.005, 0.0025),),
+        log_range_scenarios=(("normal", 0.005, 0.0025),),
         exposure_ratios=(0.5,),
     )
 
@@ -621,26 +685,26 @@ def test_overview_marks_unstuck_and_realized_loss_close_dependencies():
                 "params": _params(),
                 "context": _context(
                     unstuck_enabled=True,
-                    unstuck_close_pct=0.1,
-                    unstuck_loss_allowance_pct=0.02,
-                    unstuck_threshold=0.7,
-                    max_realized_loss_pct=0.05,
+                    unstuck_loss_allowance_fraction=0.02,
+                    unstuck_exposure_trigger_ratio=0.7,
+                    loss_gate_enabled=True,
+                    loss_gate_max_drawdown_fraction=0.05,
                 ),
             }
         },
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("normal", 0.005, 0.0025),),
+        log_range_scenarios=(("normal", 0.005, 0.0025),),
         exposure_ratios=(0.8,),
     )
 
     report = trailing_inspect.render_overview(result)
-    assert "Auto-unstuck is active with close quantity 10%" in report
+    assert "Auto-unstuck sizes eligible closes toward the exposure trigger" in report
     assert "loss allowance 2%" in report
     assert "position threshold 70%" in report
     assert "unstuck-dependent" in report
     assert "EMA gating is disabled" in report
-    assert "realized-loss gate is active at 5% of peak balance" in report
+    assert "realized-loss gate is active at a maximum remembered drawdown ratio of 5%" in report
     assert "PnL-gated" in report
     assert "projected batch PnL" in report
 
@@ -648,15 +712,14 @@ def test_overview_marks_unstuck_and_realized_loss_close_dependencies():
 def test_unstuck_requires_positive_threshold():
     context = _context(
         unstuck_enabled=True,
-        unstuck_close_pct=0.1,
-        unstuck_loss_allowance_pct=0.02,
-        unstuck_threshold=0.0,
+        unstuck_loss_allowance_fraction=0.02,
+        unstuck_exposure_trigger_ratio=0.0,
     )
     result = trailing_inspect.build_overview(
         sources={"long": {"params": _params(), "context": context}},
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("normal", 0.0, 0.0),),
+        log_range_scenarios=(("normal", 0.0, 0.0),),
         exposure_ratios=(0.5,),
     )
 
@@ -673,15 +736,14 @@ def test_unstuck_runtime_label_requires_exposure_strictly_above_threshold():
                 "params": _params(),
                 "context": _context(
                     unstuck_enabled=True,
-                    unstuck_close_pct=0.1,
-                    unstuck_loss_allowance_pct=0.02,
-                    unstuck_threshold=0.7,
+                    unstuck_loss_allowance_fraction=0.02,
+                    unstuck_exposure_trigger_ratio=0.7,
                 ),
             }
         },
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("normal", 0.0, 0.0),),
+        log_range_scenarios=(("normal", 0.0, 0.0),),
         exposure_ratios=(0.5, 0.7, 0.7001),
     )
 
@@ -704,9 +766,8 @@ def test_unstuck_explanation_honors_ema_gating_toggle(ema_gating_enabled):
                 "params": _params(),
                 "context": _context(
                     unstuck_enabled=True,
-                    unstuck_close_pct=0.1,
-                    unstuck_loss_allowance_pct=0.02,
-                    unstuck_threshold=0.7,
+                    unstuck_loss_allowance_fraction=0.02,
+                    unstuck_exposure_trigger_ratio=0.7,
                     unstuck_ema_gating_enabled=ema_gating_enabled,
                 ),
             }
@@ -725,7 +786,7 @@ def test_overview_without_config_marks_runtime_context_unknown():
         sources={"long": {"params": _params(), "context": None}},
         parameter_source="Rust-owned defaults",
         price_anchor=100.0,
-        volatility_scenarios=(("normal", 0.005, 0.0025),),
+        log_range_scenarios=(("normal", 0.005, 0.0025),),
         exposure_ratios=(0.5,),
     )
 
@@ -758,7 +819,7 @@ def test_overview_marks_entry_exposure_cap_with_exact_rust_boundaries():
         sources={"long": {"params": _params(), "context": _context()}},
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("normal", 0.005, 0.0025),),
+        log_range_scenarios=(("normal", 0.005, 0.0025),),
         exposure_ratios=(0.999, 1.0),
     )
     trailing_rows = trailing["sides"]["long"]["scenarios"]
@@ -767,12 +828,12 @@ def test_overview_marks_entry_exposure_cap_with_exact_rust_boundaries():
     assert "exposure-capped" in trailing_inspect.render_overview(trailing)
 
     passive_params = _params()
-    passive_params["entry"]["retracement_base_pct"] = 0.0
+    disable_retracement(passive_params, "entry")
     passive = trailing_inspect.build_overview(
         sources={"long": {"params": passive_params, "context": _context()}},
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("normal", 0.005, 0.0025),),
+        log_range_scenarios=(("normal", 0.005, 0.0025),),
         exposure_ratios=(0.999,),
     )
     assert passive["sides"]["long"]["scenarios"][0]["entry"]["inactive_reason"] == "exposure_cap"
@@ -780,12 +841,12 @@ def test_overview_marks_entry_exposure_cap_with_exact_rust_boundaries():
 
 def test_overview_marks_long_threshold_at_100_percent_unreachable():
     params = _params()
-    params["entry"]["threshold_base_pct"] = 1.0
+    params["entry"]["threshold_base"] = 1.0
     result = trailing_inspect.build_overview(
-        sources={"long": {"params": params, "context": _context(total_entry_gate=True)}},
+        sources={"long": {"params": params, "context": _context()}},
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("normal", 0.0, 0.0),),
+        log_range_scenarios=(("normal", 0.0, 0.0),),
         exposure_ratios=(0.0,),
     )
 
@@ -799,15 +860,15 @@ def test_overview_marks_long_threshold_at_100_percent_unreachable():
 
 def test_overview_marks_short_close_threshold_at_100_percent_unreachable():
     params = _params()
-    params["close"]["threshold_base_pct"] = 1.0
-    params["close"]["threshold_we_weight"] = 0.0
-    params["close"]["threshold_volatility_1m_weight"] = 0.0
-    params["close"]["threshold_volatility_1h_weight"] = 0.0
+    params["close"]["threshold_base"] = 1.0
+    params["close"]["threshold_exposure_ratio_slope"] = 0.0
+    params["close"]["threshold_log_range_1m_slope"] = 0.0
+    params["close"]["threshold_log_range_1h_slope"] = 0.0
     result = trailing_inspect.build_overview(
         sources={"short": {"params": params, "context": _context()}},
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("normal", 0.0, 0.0),),
+        log_range_scenarios=(("normal", 0.0, 0.0),),
         exposure_ratios=(0.0,),
     )
 
@@ -823,10 +884,10 @@ def test_wel_reducer_precedes_unreachable_short_strategy_close():
     params = _params()
     params["close"].update(
         {
-            "threshold_base_pct": 1.0,
-            "threshold_we_weight": 0.0,
-            "threshold_volatility_1m_weight": 0.0,
-            "threshold_volatility_1h_weight": 0.0,
+            "threshold_base": 1.0,
+            "threshold_exposure_ratio_slope": 0.0,
+            "threshold_log_range_1m_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
         }
     )
     result = trailing_inspect.build_overview(
@@ -838,7 +899,7 @@ def test_wel_reducer_precedes_unreachable_short_strategy_close():
         },
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("normal", 0.0, 0.0),),
+        log_range_scenarios=(("normal", 0.0, 0.0),),
         exposure_ratios=(0.9,),
     )
 
@@ -863,16 +924,16 @@ def test_overview_marks_100_percent_retracement_unreachable(
     pside, kind, inactive_reason
 ):
     params = _params()
-    params[kind]["retracement_base_pct"] = 1.0
-    params[kind]["retracement_volatility_1m_weight"] = 0.0
-    params[kind]["retracement_volatility_1h_weight"] = 0.0
+    params[kind]["retracement_base"] = 1.0
+    params[kind]["retracement_log_range_1m_slope"] = 0.0
+    params[kind]["retracement_log_range_1h_slope"] = 0.0
     if kind == "entry":
-        params[kind]["retracement_we_weight"] = 0.0
+        params[kind]["retracement_exposure_ratio_slope"] = 0.0
     result = trailing_inspect.build_overview(
         sources={pside: {"params": params, "context": _context()}},
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("normal", 0.0, 0.0),),
+        log_range_scenarios=(("normal", 0.0, 0.0),),
         exposure_ratios=(0.0,),
     )
 
@@ -885,8 +946,8 @@ def test_overview_marks_100_percent_retracement_unreachable(
 
 def test_overview_qualifies_full_position_passive_close_sizing():
     params = _params()
-    params["close"]["retracement_base_pct"] = 0.0
-    params["close"]["threshold_we_weight"] = 0.0
+    disable_retracement(params, "close")
+    params["close"]["threshold_exposure_ratio_slope"] = 0.0
     result = trailing_inspect.build_overview(
         sources={"long": {"params": params, "context": _context()}},
         parameter_source="test config",
@@ -907,9 +968,9 @@ def test_inspect_rejects_non_finite_derived_geometry():
             position_size=None,
             position_price=100.0,
             wallet_exposure=0.5,
-            effective_wallet_exposure_limit=1.0,
-            volatility_ema_1m=1e308,
-            volatility_ema_1h=0.0,
+            effective_wallet_exposure_limit_ratio=1.0,
+            log_range_ema_1m=1e308,
+            log_range_ema_1h=0.0,
             params=_params(),
             parameter_source="test",
         )
@@ -931,7 +992,7 @@ def test_main_reports_derived_overflow_without_traceback(monkeypatch, capsys, js
             [
                 "--side",
                 "long",
-                "--volatility-scenarios",
+                "--log-range-scenarios",
                 "huge:1e308:0",
                 *json_args,
             ]
@@ -967,7 +1028,7 @@ def test_overview_qualifies_immediate_close_by_trailing_mode():
 )
 def test_overview_explains_passive_entry_ladder_and_cooldown(cooldown, expected):
     params = _params()
-    params["entry"]["retracement_base_pct"] = 0.0
+    disable_retracement(params, "entry")
     result = trailing_inspect.build_overview(
         sources={"long": {"params": params, "context": _context(cooldown=cooldown)}},
         parameter_source="test config",
@@ -980,8 +1041,9 @@ def test_overview_explains_passive_entry_ladder_and_cooldown(cooldown, expected)
 
 def test_overview_qualifies_negative_passive_threshold_touch_clamp():
     params = _params()
-    params["entry"]["retracement_base_pct"] = 0.0
-    params["entry"]["threshold_base_pct"] = -0.1
+    disable_retracement(params, "entry")
+    params["entry"].update(threshold_base=-0.1, threshold_exposure_ratio_slope=0.0,
+                           threshold_log_range_1m_slope=0.0, threshold_log_range_1h_slope=0.0)
     result = trailing_inspect.build_overview(
         sources={"long": {"params": params, "context": _context(cooldown=0.0)}},
         parameter_source="test config",
@@ -997,8 +1059,9 @@ def test_overview_qualifies_negative_passive_threshold_touch_clamp():
 
 def test_zero_passive_threshold_reports_touch_and_ema_clamp():
     params = _params()
-    params["entry"]["retracement_base_pct"] = 0.0
-    params["entry"]["threshold_base_pct"] = 0.0
+    disable_retracement(params, "entry")
+    params["entry"].update(threshold_base=0.0, threshold_exposure_ratio_slope=0.0,
+                           threshold_log_range_1m_slope=0.0, threshold_log_range_1h_slope=0.0)
     result = trailing_inspect.build_overview(
         sources={"long": {"params": params, "context": _context(cooldown=0.0)}},
         parameter_source="test config",
@@ -1047,7 +1110,7 @@ def test_render_overview_includes_formula_caveats_and_scenario_prices():
     )
 
     report = trailing_inspect.render_overview(result)
-    assert "Entry distance = base × max(1" in report
+    assert "Entry distance = base + max(0" in report
     assert "Close threshold = base +" in report
     assert "R confirm*" in report
     assert "Order ref*" in report
@@ -1059,13 +1122,13 @@ def test_overview_single_custom_scenario_does_not_invent_sensitivity_comparison(
         sources={"long": {"params": _params(), "context": _context()}},
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("stress", 0.02, 0.01),),
+        log_range_scenarios=(("stress", 0.02, 0.01),),
         exposure_ratios=(0.75,),
     )
 
     classification = result["sides"]["long"]["classification"]
-    assert classification["entry_headline"].startswith("one volatility scenario shown")
-    assert classification["basis"] == "Headlines use 'stress' volatility at 75% WE/WEL."
+    assert classification["entry_headline"].startswith("one log-range scenario shown")
+    assert classification["basis"] == "Headlines use 'stress' log-range at 75% WE/WEL."
     assert "Only one exposure ratio is shown" in " ".join(classification["entry_comments"])
 
 
@@ -1093,9 +1156,8 @@ def test_overview_explains_protective_reducer_consolidation():
                     enforcer_enabled=True,
                     total_enforcer=True,
                     unstuck_enabled=True,
-                    unstuck_close_pct=0.1,
-                    unstuck_loss_allowance_pct=0.02,
-                    unstuck_threshold=0.7,
+                    unstuck_loss_allowance_fraction=0.02,
+                    unstuck_exposure_trigger_ratio=0.7,
                 ),
             }
         },
@@ -1109,13 +1171,13 @@ def test_overview_explains_protective_reducer_consolidation():
     assert "largest loss-admissible candidate" in report
 
 
-def test_volatility_sensitivity_includes_retracement_changes():
+def test_log_range_sensitivity_includes_retracement_changes():
     params = _params()
     for kind in ("entry", "close"):
-        params[kind]["threshold_volatility_1m_weight"] = 0.0
-        params[kind]["threshold_volatility_1h_weight"] = 0.0
-        params[kind]["retracement_volatility_1m_weight"] = 100.0
-        params[kind]["retracement_volatility_1h_weight"] = 100.0
+        params[kind]["threshold_log_range_1m_slope"] = 0.0
+        params[kind]["threshold_log_range_1h_slope"] = 0.0
+        params[kind]["retracement_log_range_1m_slope"] = 100.0
+        params[kind]["retracement_log_range_1h_slope"] = 100.0
     result = trailing_inspect.build_overview(
         sources={"long": {"params": params, "context": _context()}},
         parameter_source="test config",
@@ -1123,21 +1185,21 @@ def test_volatility_sensitivity_includes_retracement_changes():
     )
 
     classification = result["sides"]["long"]["classification"]
-    assert classification["entry_headline"].startswith("very strong volatility sensitivity")
-    assert classification["close_headline"].startswith("very strong volatility sensitivity")
+    assert classification["entry_headline"].startswith("very strong log-range sensitivity")
+    assert classification["close_headline"].startswith("very strong log-range sensitivity")
 
 
-def test_volatility_sensitivity_selects_extremes_independent_of_input_order():
+def test_log_range_sensitivity_selects_extremes_independent_of_input_order():
     params = _params()
-    params["entry"]["threshold_volatility_1m_weight"] = 20.0
-    params["entry"]["threshold_volatility_1h_weight"] = 20.0
-    params["entry"]["retracement_volatility_1m_weight"] = 0.0
-    params["entry"]["retracement_volatility_1h_weight"] = 0.0
+    params["entry"]["threshold_log_range_1m_slope"] = 20.0
+    params["entry"]["threshold_log_range_1h_slope"] = 20.0
+    params["entry"]["retracement_log_range_1m_slope"] = 0.0
+    params["entry"]["retracement_log_range_1h_slope"] = 0.0
     result = trailing_inspect.build_overview(
         sources={"long": {"params": params, "context": _context()}},
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(
+        log_range_scenarios=(
             ("quiet", 0.001, 0.0005),
             ("extreme", 0.05, 0.025),
             ("normal", 0.005, 0.0025),
@@ -1145,35 +1207,35 @@ def test_volatility_sensitivity_selects_extremes_independent_of_input_order():
     )
 
     headline = result["sides"]["long"]["classification"]["entry_headline"]
-    assert headline.startswith("very strong volatility sensitivity")
+    assert headline.startswith("very strong log-range sensitivity")
     assert "sensitivity spans all 3 displayed scenarios" in result["sides"]["long"][
         "classification"
     ]["basis"]
 
 
-def test_volatility_sensitivity_includes_effective_middle_extreme():
+def test_log_range_sensitivity_includes_effective_middle_extreme():
     params = _params()
     params["entry"].update(
         {
-            "threshold_volatility_1m_weight": 20.0,
-            "threshold_volatility_1h_weight": 0.0,
-            "retracement_volatility_1m_weight": 0.0,
-            "retracement_volatility_1h_weight": 0.0,
+            "threshold_log_range_1m_slope": 20.0,
+            "threshold_log_range_1h_slope": 0.0,
+            "retracement_log_range_1m_slope": 0.0,
+            "retracement_log_range_1h_slope": 0.0,
         }
     )
     result = trailing_inspect.build_overview(
         sources={"long": {"params": params, "context": _context()}},
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(
+        log_range_scenarios=(
             ("quiet", 0.0, 0.0),
             ("large 1m effect", 0.05, 0.0),
-            ("larger summed volatility", 0.0, 0.06),
+            ("larger summed log-range", 0.0, 0.06),
         ),
     )
 
     headline = result["sides"]["long"]["classification"]["entry_headline"]
-    assert headline.startswith("very strong volatility sensitivity")
+    assert headline.startswith("very strong log-range sensitivity")
 
 
 @pytest.mark.parametrize(("pside", "expected_reference"), [("long", 98.0), ("short", 102.0)])
@@ -1181,20 +1243,20 @@ def test_passive_negative_close_threshold_keeps_rust_analytical_reference(
     pside, expected_reference
 ):
     params = _params()
+    disable_retracement(params, "close")
     params["close"].update(
         {
-            "retracement_base_pct": 0.0,
-            "threshold_base_pct": -0.02,
-            "threshold_we_weight": 0.0,
-            "threshold_volatility_1m_weight": 0.0,
-            "threshold_volatility_1h_weight": 0.0,
+            "threshold_base": -0.02,
+            "threshold_exposure_ratio_slope": 0.0,
+            "threshold_log_range_1m_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
         }
     )
     result = trailing_inspect.build_overview(
         sources={pside: {"params": params, "context": _context()}},
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("only", 0.0, 0.0),),
+        log_range_scenarios=(("only", 0.0, 0.0),),
         exposure_ratios=(0.0,),
     )
 
@@ -1211,20 +1273,20 @@ def test_passive_negative_close_threshold_keeps_rust_analytical_reference(
 
 def test_negative_threshold_exposure_change_uses_absolute_distance():
     params = _params()
+    disable_retracement(params, "close")
     params["close"].update(
         {
-            "retracement_base_pct": 0.0,
-            "threshold_base_pct": -0.02,
-            "threshold_we_weight": -0.1,
-            "threshold_volatility_1m_weight": 0.0,
-            "threshold_volatility_1h_weight": 0.0,
+            "threshold_base": -0.02,
+            "threshold_exposure_ratio_slope": -0.1,
+            "threshold_log_range_1m_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
         }
     )
     result = trailing_inspect.build_overview(
         sources={"long": {"params": params, "context": _context()}},
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("only", 0.0, 0.0),),
+        log_range_scenarios=(("only", 0.0, 0.0),),
         exposure_ratios=(0.0, 0.9),
     )
 
@@ -1240,25 +1302,25 @@ def test_passive_negative_entry_threshold_keeps_rust_analytical_reference(
     pside, expected_reference
 ):
     params = _params()
+    disable_retracement(params, "entry")
     params["entry"].update(
         {
-            "retracement_base_pct": 0.0,
-            "threshold_base_pct": -0.02,
-            "threshold_we_weight": 0.0,
-            "threshold_volatility_1m_weight": 0.0,
-            "threshold_volatility_1h_weight": 0.0,
+            "threshold_base": -0.02,
+            "threshold_exposure_ratio_slope": 0.0,
+            "threshold_log_range_1m_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
         }
     )
     result = trailing_inspect.build_overview(
         sources={pside: {"params": params, "context": _context()}},
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("only", 0.0, 0.0),),
+        log_range_scenarios=(("only", 0.0, 0.0),),
         exposure_ratios=(0.0,),
     )
 
     entry = result["sides"][pside]["scenarios"][0]["entry"]
-    assert entry["threshold_pct"] == pytest.approx(-0.02)
+    assert entry["threshold_fraction"] == pytest.approx(-0.02)
     assert entry["geometry"]["threshold_price"] is None
     assert entry["geometry"]["passive_reference_price"] == pytest.approx(expected_reference)
     table_row = trailing_inspect._scenario_rows(result["sides"][pside], "entry")[0]
@@ -1269,15 +1331,15 @@ def test_passive_negative_entry_threshold_keeps_rust_analytical_reference(
     assert "immediate" not in headline
 
 
-def test_trailing_negative_entry_threshold_is_clamped_like_rust():
+def test_trailing_negative_entry_threshold_skips_threshold_gate():
     params = _params()
     params["entry"].update(
         {
-            "retracement_base_pct": 0.01,
-            "threshold_base_pct": -0.02,
-            "threshold_we_weight": 0.0,
-            "threshold_volatility_1m_weight": 0.0,
-            "threshold_volatility_1h_weight": 0.0,
+            "retracement_base": 0.01,
+            "threshold_base": -0.02,
+            "threshold_exposure_ratio_slope": 0.0,
+            "threshold_log_range_1m_slope": 0.0,
+            "threshold_log_range_1h_slope": 0.0,
         }
     )
 
@@ -1285,14 +1347,15 @@ def test_trailing_negative_entry_threshold_is_clamped_like_rust():
         sources={"long": {"params": params, "context": _context()}},
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("only", 0.0, 0.0),),
+        log_range_scenarios=(("only", 0.0, 0.0),),
         exposure_ratios=(0.0,),
     )
 
     entry = result["sides"]["long"]["scenarios"][0]["entry"]
     assert entry["trailing_enabled"] is True
-    assert entry["threshold_base_pct"] == 0.0
-    assert entry["threshold_pct"] == 0.0
+    assert entry["threshold_base"] == -0.02
+    assert entry["threshold_fraction"] == -0.02
+    assert entry["geometry"]["threshold_price"] is None
 
 
 def test_scenario_prices_preserve_precision_for_small_anchor():
@@ -1300,7 +1363,7 @@ def test_scenario_prices_preserve_precision_for_small_anchor():
         sources={"long": {"params": _params(), "context": _context()}},
         parameter_source="test config",
         price_anchor=0.00001,
-        volatility_scenarios=(("only", 0.005, 0.0025),),
+        log_range_scenarios=(("only", 0.005, 0.0025),),
         exposure_ratios=(0.5,),
     )
 
@@ -1312,13 +1375,13 @@ def test_scenario_prices_preserve_precision_for_small_anchor():
 
 def test_scenario_inputs_preserve_small_custom_values():
     params = _params()
-    params["entry"]["threshold_volatility_1m_weight"] = 100_000.0
-    params["entry"]["threshold_we_weight"] = 100.0
+    params["entry"]["threshold_log_range_1m_slope"] = 100_000.0
+    params["entry"]["threshold_exposure_ratio_slope"] = 100.0
     result = trailing_inspect.build_overview(
         sources={"long": {"params": params, "context": _context()}},
         parameter_source="test config",
         price_anchor=100.0,
-        volatility_scenarios=(("zero", 0.0, 0.0), ("tiny", 0.00001, 0.0)),
+        log_range_scenarios=(("zero", 0.0, 0.0), ("tiny", 0.00001, 0.0)),
         exposure_ratios=(0.0, 0.004),
     )
 
@@ -1328,13 +1391,13 @@ def test_scenario_inputs_preserve_small_custom_values():
     assert len({row[3] for row in rows}) == 4
 
 
-def test_overview_rejects_duplicate_volatility_scenario_labels():
-    with pytest.raises(ValueError, match="duplicate volatility scenario label.*same"):
+def test_overview_rejects_duplicate_log_range_scenario_labels():
+    with pytest.raises(ValueError, match="duplicate log-range scenario label.*same"):
         trailing_inspect.build_overview(
             sources={"long": {"params": _params(), "context": _context()}},
             parameter_source="test config",
             price_anchor=100.0,
-            volatility_scenarios=(
+            log_range_scenarios=(
                 ("same", 0.001, 0.0005),
                 ("same", 0.02, 0.01),
             ),
@@ -1355,14 +1418,14 @@ def test_overview_describes_effective_cooldown(base, floor, ceiling, weight, exp
     from config import get_template_config, prepare_config
 
     cfg = get_template_config()
-    cfg["bot"]["long"]["entry_cooldown"].update(
+    cfg["bot"]["long"].setdefault("entry_cooldown", {}).update(
         base_duration_minutes=base, min_duration_minutes=floor, max_duration_minutes=ceiling,
         weights_minutes={"exposure_ratio": weight, "adverse_directionality": 0.0},
     )
     cfg = prepare_config(cfg, verbose=False)
     context = trailing_inspect._extract_side_context(cfg, "long")
     params = _params()
-    params["entry"]["retracement_base_pct"] = 0.0
+    disable_retracement(params, "entry")
     result = trailing_inspect.build_overview(
         sources={"long": {"params": params, "context": context}},
         parameter_source="test config", price_anchor=100.0,
@@ -1370,3 +1433,41 @@ def test_overview_describes_effective_cooldown(base, floor, ceiling, weight, exp
     comments = " ".join(result["sides"]["long"]["classification"]["entry_comments"])
     assert expected in comments
     assert absent not in comments
+
+
+def test_overview_exports_fractional_ema_horizons_with_explicit_units(tmp_path, capsys):
+    from config.schema import get_template_config
+
+    source = get_template_config()
+    strategy = source["bot"]["long"].setdefault("strategy", {}).setdefault("trailing_martingale", {})
+    strategy["log_range_ema_span_minutes"] = 31.5
+    strategy["log_range_ema_span_1h_candles"] = 4.25
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(source))
+    original = path.read_bytes()
+    assert trailing_inspect.main([str(path), "--side", "long", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    context = result["sides"]["long"]["context"]
+    assert context["log_range_ema_span_minutes"] == 31.5
+    assert context["log_range_ema_span_1h_candles"] == 4.25
+    assert not {"volatility_ema_span_1m", "volatility_ema_span_1h"} & context.keys()
+    report = trailing_inspect.render_overview(result)
+    assert "31.5 minutes" in report
+    assert "4.25 one-hour candles" in report
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("stem,section,leaf", [
+    ("entry-threshold", "entry", "threshold_exposure_ratio_slope"),
+    ("entry-retracement", "entry", "retracement_exposure_ratio_slope"),
+    ("close-threshold", "close", "threshold_exposure_ratio_slope"),
+])
+def test_exposure_slope_flags_reach_the_actual_parameter_override(stem, section, leaf):
+    parser = trailing_inspect.build_parser()
+    args = parser.parse_args([f"--{stem}-exposure-ratio-slope", "0.375"])
+    params, _ = trailing_inspect.load_parameter_source(None, "long")
+    changed = trailing_inspect.apply_parameter_overrides(params, args)
+    assert params[section][leaf] == 0.375
+    assert len(changed) == 1 and leaf in changed[0]
+    with pytest.raises(SystemExit):
+        parser.parse_args([f"--{stem}-we-weight", "0.375"])

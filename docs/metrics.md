@@ -1,168 +1,244 @@
 # Metrics reference
 
-This page documents the main backtest metrics exposed by `passivbot-rust`. Values may appear with
-`_usd`/`_btc` suffixes. `_usd` metrics are computed from USD-denominated balance/equity, while
-`_btc` metrics are computed from BTC-denominated balance/equity even when the backtest never holds
-BTC collateral. Metrics without a suffix are currency-agnostic (e.g., position counts) or already
-expressed as percentages/ratios.
+Passivbot uses **26 core quantities**, exposed through 27 exact selectors because position
+utilization has separate long and short scopes. The generated [quantity reference](ai/generated/metric_fields.md)
+lists the selectors and units; the [numerical contract](ai/features/backtest_metrics.md) owns
+their clocks, formulas and validity rules. There are no automatic USD/BTC, unit, rate or
+presentation copies of these quantities.
+
+An optimizer computes its selected objectives, enabled limits and necessary validity facts.
+A standalone backtest produces the core report. Every numeric metric supports penalties below
+and/or above a bound, independently or together. Score directions below are recommendations;
+an explicitly authored goal can override them. Risk-minimizing objectives need suitable growth
+or activity conditions.
+
+## Equity, units and sampling
+
+`E` is portfolio strategy equity: initial trading capital, net realized trading cashflows and
+marked trading UPNL. Trading fees and rebates enter once. Direct collateral appreciation and
+collateral-conversion operations/costs are excluded from strategy performance, while their
+effects on actual account balance, position sizing and subsequent trading remain. With USD-only
+collateral, published USD equity and strategy equity are identical by construction.
+
+Use exactly **365.25 calendar days per year**. With actual elapsed evaluation days `D`,
+`Y = D / 365.25`. Return and drawdown fractions use scale one: `0.05` means 5%. Ratios are
+dimensionless; duration units appear in their names. Human percentage formatting includes `%`.
+
+Volatility, Sharpe, Sortino and Omega use the same **complete UTC daily-close simple returns**:
+`r_i = E_close_i / E_close_(i-1) - 1`. Partial boundary days do not create returns, and the first
+equity level is a reference rather than an artificial zero return. Missing required interior
+observations make the selected statistic unavailable.
+
+**Passivbot does not subtract a risk-free rate or benchmark return.** Sortino and Omega have a
+fixed zero cutoff. There is no excess-return or configurable return-target machinery.
+
+Drawdown, Ulcer, Pain, peak recovery, CAGR EW and exposure use minute observations. The initial
+pre-trading baseline counts once; a factual terminal mark counts once, including an early
+partial minute. Flat periods and zero drawdowns remain included. Coarser replay remains usable
+for supported quantities, with its cadence recorded; minute-only metrics are unavailable and
+cannot be selected for optimization at that cadence. No interpolation creates supposed minute facts.
+
+## Complete core list
+
+Let `mu = mean(r)`, `s = sample_std(r, ddof=1)`, and
+`d_t = 1 - E_t / running_max(E)`. S denotes a useful score and L a primarily useful limit.
+Every S metric is also a limit.
+
+| Metric selector | Definition/formula | Usual role |
+|---|---|---|
+| `cagr_fraction_strategy_equity` | `(E_end / E_start)^(1/Y) - 1` | S maximize |
+| `volatility_annual_fraction_strategy_equity` | `s * sqrt(365.25)` | L |
+| `sharpe_ratio_strategy_equity` | `mu / s * sqrt(365.25)` | S maximize |
+| `sortino_ratio_strategy_equity` | `mu / sqrt(mean(min(r, 0)^2)) * sqrt(365.25)` | S maximize |
+| `omega_ratio_strategy_equity` | `sum(max(r, 0)) / sum(max(-r, 0))`; not annualized | S maximize |
+| `drawdown_max_fraction_strategy_equity` | `max(d)` | L |
+| `ulcer_index_fraction_strategy_equity` | `sqrt(mean(d^2))` | S minimize |
+| `pain_index_fraction_strategy_equity` | `mean(d)` | S minimize |
+| `cagr_fraction_strategy_equity_ew` | Annualized calendar-weighted log growth, below | S maximize |
+| `backtest_completion_fraction` | Covered duration / intended duration, clipped to `[0,1]` | L |
+| `fills_gap_time_weighted_mean_hours` | `sum(g_i^2) / sum(g_i)`, for portfolio no-fill gap hours `g_i` including evaluation boundaries | S minimize |
+| `fills_gap_max_days` | Longest gap between evaluation boundaries and consecutive portfolio fills, in days | L |
+| `peak_recovery_max_days_strategy_equity` | Longest underwater episode until regaining its previous high, in days | L |
+| `position_held_max_days` | Longest coin/position-side open-to-flat episode, including open tails | L |
+| `gross_turnover_ratio_per_day` | `sum(abs(fill_notional_i) / pre_fill_balance_i) / D` | S maximize when desired |
+| `position_held_time_weighted_mean_hours` | `sum(h_i^2) / sum(h_i)`, for holding episode hours `h_i` | S minimize |
+| `position_exposure_utilization_rms_ratio_long` / `_short` | Budget-relative position RMS, below | S minimize |
+| `hsl_panic_episode_loss_max_fraction` | Maximum HSL execution-episode loss / balance before its first HSL fill | L |
+| `hsl_panic_episode_loss_mean_fraction` | Arithmetic mean of those episode loss fractions | L |
+| `hsl_execution_episode_count` | Actual execution episodes with at least one HSL fill, including zero-loss episodes | L |
+| `hsl_triggers_per_year` | Observed trigger count / `Y` | L |
+| `gross_exposure_rms_ratio_strategy_equity` | `sqrt(mean(g_t^2))`, with gross marked exposure `g_t` below | S minimize |
+| `gross_exposure_max_ratio_strategy_equity` | `max(g_t)` | L |
+| `hsl_red_time_fraction` | Union reported RED seconds / observed HSL seconds | L |
+| `loss_profit_ratio` | Negative net realized cashflow magnitude / positive net realized cashflow | S minimize |
+| `short_net_profit_contribution_fraction` | Net short strategy profit / positive combined net strategy profit | L |
+
+Sortino includes **all daily returns** in its downside denominator: nonnegative days contribute
+zero, and division is by the total number of daily returns. It does not use clipped-return
+standard deviation or a negative-day-only average. Sharpe uses arithmetic mean returns, not CAGR.
+Volatility and Sharpe need at least two daily returns for sample dispersion.
+
+CAGR uses factual endpoints with no three-day or seven-day smoothing. Growth and daily return
+statistics require valid positive equity support; a later recovery does not repair an intermediate
+nonpositive equity observation. Drawdown, Pain and Ulcer are not annualized.
+
+Requested peak recovery includes `metric_metadata.peak_recovery_tail_censored`: true for an
+unfinished underwater tail, false when recovered or flat, and null when support is invalid.
+
+## Exponential recency weighting
+
+The single EW quantity is CAGR EW. An omitted `backtest.ew_half_life_days` defaults to
+**360 days**. Explicit `null` selects the native fallback of 180 days. An explicit finite
+positive value sets one common campaign half-life. Scenario overrides are rejected.
+
+For minute intervals, define `z_k = log(E_k / E_(k-1))`, interval days `delta_k`, and
+`w_k = 2^(-age_of_interval_endpoint_days / half_life_days)`:
+
+```text
+CAGR_EW = expm1(365.25 * sum(w_k * z_k) / sum(w_k * delta_k))
+```
+
+Flat intervals remain in the denominator. As half-life tends to infinity, the result approaches
+ordinary CAGR on the same window. This is a declared Passivbot definition of recency-weighted
+growth. There are no EW Sharpe/Sortino/Omega or currency variants.
 
 ## Effective backtest period
 
-- `n_days`: Elapsed days between the first and last actual equity-analysis timestamps,
-  including idle periods. This excludes pre-analysis warmup and reflects early termination.
-  It is not a count of days with fills or a per-coin coverage measure.
-  `fills_analysis_duration_days` remains available with the same value; both names default to
-  maximizing duration and work in exact/CPU scoring and metric lookup, including older result files.
-  Both remain excluded from GPU proxy scoring and proxy-side limits, while computed diagnostic
-  values stay available.
-- `effective_start_date` and `effective_end_date`: Those actual boundaries as UTC ISO timestamps.
-  Empty equity histories have null dates and zero duration; a single timestamp has equal dates
-  and zero duration. Dates are output metadata and are never averaged or used as scoring metrics.
+The declared post-warmup boundary starts evaluation even when there is no trading capacity or
+no fills. Actual observation clocks determine elapsed time and coverage. Completion keeps the
+intended denominator when replay terminates early. A nonpositive post-warmup window is an explicit
+error for a standalone backtest and an invalid candidate in optimization.
 
-Standalone result configs keep finite values in `metrics.stats` and encode undefined numeric
-diagnostics as strings (`"inf"`, `"-inf"`, or `"nan"`) in `metrics.nonfinite_diagnostics`. The raw
-`analysis.json` remains unchanged, and fills and plots still persist. Optimizer and suite scoring
-continue to reject non-finite metric values.
+`metric_metadata` records actual/intended clocks, observation cadence, definition version and
+relevant sample counts. Uncomputed group counts are omitted. `effective_start_date` and
+`effective_end_date` are actual UTC ISO boundaries, outside numeric aggregation.
+Liquidation is separate support metadata: final-minute liquidation can have completion `1`.
 
-Standalone backtests retain the flat `analysis.json` and also embed structured results in
-`config.json` under `metrics`, matching Pareto members: duration is at `metrics.stats.n_days`
-(`mean`, `min`, `max`, `std`, `median`), and dates are directly under `metrics` when all evaluation
-windows match. `metrics.exchanges.<exchange>` preserves each exchange's dates.
+Fill gaps include the leading and trailing evaluation intervals; no fills gives one gap equal
+to the full duration. `fills_gap_time_weighted_mean_hours` computes
+`sum(gap_hours^2) / sum(gap_hours)` over the same boundary-inclusive gaps. With no
+fills it equals the actual evaluated duration in hours, including early termination.
+Duplicate fill timestamps add no elapsed gap and do not change the weighted mean.
+Recovery starts at the last high before a decline and ends at its first recovery; a plateau at the high is recovered.
+Include unfinished recovery and holding episodes through evaluation end. Position additions
+and partial closes do not reset holding starts. With no positive-duration position episode,
+both holding metrics are zero.
 
-Suites use `suite_metrics.metrics.n_days` for duration statistics and per-scenario values.
-Dates are at `suite_metrics.scenarios.<label>` and its `exchanges.<exchange>` entries;
-shared dates appear directly under `suite_metrics` only when all windows match.
-Suite backtests also save a root `config.json` containing `suite_metrics` alongside
-`suite_summary.json`, preserving effective suite exchange defaults for repeat runs. Both duration
-spellings use the same configured suite reducer. Each output config contains fresh results,
-replacing prior `metrics` and `suite_metrics` blocks. `config.original.json`, when present, remains the input snapshot.
-Requested config dates and detailed dataset coverage in the manifest retain their existing roles.
+## Turnover and exposure
 
-## Core growth metrics
+Turnover counts every entry and exit at execution-price notional, including instrument
+multiplier. Its denominator is each fill's raw, unrounded USD-valued account balance immediately
+before execution, excluding UPNL. Include inactive and partial days, with no round-trip halving.
+At unchanged balance 1000, volume 500 in one day gives `0.5`; volume 1200 over two days gives
+`0.6`, including a day without trades.
 
-- `gain`: Terminal equity divided by starting equity, where terminal equity is the mean of the
-  last up to three daily equity values.
-- `adg`: Average daily gain derived from that same smoothed terminal equity
-  (`gain^(1/N) - 1`, where `N` is the number of daily equity values).
-- `adg_w`: Mean of `adg` computed on the trailing 10% slices (full run, last half, last third, …).
+Position utilization retains nominal runtime WEL/TWEL budgets, excluding excess allowance:
 
-For positive gain and equal numbers of daily equity values, gain and ADG give the same ranking.
-GPU screening currently accepts ADG and reserves gain for exact analysis; this is a preference for
-normalized growth, not a separate known GPU gain-calculation defect.
+```text
+e_p,t = abs(entry-price position notional_p,t) / raw_account_balance_t
+u_side_squared_t = sum_over_positions(e_p,t^2 / WEL_p,t) / TWEL_side,t
+utilization_side_rms = sqrt(mean(u_side_squared_t))
 
-- `adg_rolling_hmean_strategy_eq`: Path-sensitive growth on collateral-agnostic strategy equity.
-  For each automatic horizon `h`, it computes every complete rolling growth factor
-  `G(t,h) = equity(t) / equity(t-h)`, then calculates
-  `R(h) = harmonic_mean(G(t,h))^(1/h) - 1`. The final metric is the geometric mean of
-  `1 + R(h)`, minus one, so each horizon contributes equally in daily log-growth space. The automatic
-  horizons retain roughly 48, 16, and 8 non-overlapping-window equivalents and are capped at 30,
-  90, and 180 days; histories of about four years or more therefore use exactly 30/90/180 days.
-  The harmonic mean makes persistently weak windows matter more than isolated windfalls. Keep
-  terminal `adg_strategy_eq` as a separate objective because overlapping rolling windows give the
-  ends of the backtest less coverage than its middle.
-- `adg_time_integrated_strategy_eq`: Dailyized area under log strategy equity relative to its
-  starting value: `exp(2 * trapezoid_sum(log(equity/start)) / days^2) - 1`. It equals ordinary ADG
-  on a perfectly exponential curve, rewards gains that arrive earlier, and penalizes equity that
-  spends much of the run below its start. Use it together with terminal ADG: an early windfall
-  followed by deterioration can still have positive area.
-- `positive_gain_participation_strategy_eq`: Effective participation of positive daily log gains,
-  normalized to `[0, 1]`: `(sum(p)^2) / (N * sum(p^2))`, where
-  `p = max(log(equity(t) / equity(t-1)), 0)`. If positive gain is spread equally across `k` of `N`
-  daily intervals, the score is `k / N`; concentration in a few unusually large positive days
-  lowers it further. The metric deliberately ignores negative returns, leaving their magnitude and
-  duration to Sortino and drawdown objectives, and should be paired with a growth objective such as
-  `adg_strategy_eq` so tiny frequent gains cannot win on participation alone.
+g_t = sum_over_positions(abs(marked position notional_p,t)) / E_t
+```
 
-For example, over 240 daily intervals, equal positive gains on all 240 days score `1.0`; equal
-positive gains on 120, 24, or one day score `0.5`, `0.1`, or about `0.0042`. Unequal gains reduce
-the score further. Two curves can therefore finish at the same equity while participation strongly
-prefers the one whose gains were broadly shared. Rolling-harmonic ADG asks a different question:
-whether growth remains sound across many possible 30/90/180-day start and end points.
+Flat capacity remains in the minute population. Positive load with invalid balance/budget is
+unavailable. Scaling exposure and both budgets proportionally leaves utilization unchanged;
+gross exposure separately measures absolute strategy load. Long and short gross notionals add.
 
-- `adg_pnl`: Collateral-agnostic daily PnL ratio. For each day, sum all `pnl` and divide by that
-  day’s last recorded `usd_total_balance`, then average those daily ratios across the run.
-- `adg_pnl_w`: Weighted version of `adg_pnl` using the same 10-slice trailing averaging as `adg_w`.
-- `mdg`: Median of daily percentage equity changes.
-- `mdg_w`: Weighted version of `mdg` across the trailing slices.
-- `mdg_pnl`: Median of the collateral-agnostic daily PnL ratios (same daily ratios as `adg_pnl`,
-  aggregated via median instead of mean).
-- `mdg_pnl_w`: Weighted version of `mdg_pnl` across the trailing slices.
-- `sharpe_ratio_pnl`: Sharpe on the collateral-agnostic daily PnL ratios (`adg_pnl` divided by the
-  standard deviation of those daily ratios).
-- `sortino_ratio_pnl`: Sortino on the same daily PnL ratios (`adg_pnl` divided by downside
-  deviation of negative daily ratios).
+## HSL execution episodes
 
-Note: Sharpe/Sortino on equity (`sharpe_ratio`, `sortino_ratio`) use daily equity returns
-(mark-to-market, including unrealized swings), so their variance usually reflects BTC collateral and
-intra-day volatility. The PnL variants (`*_pnl`) use realized PnL ratios divided by end-of-day
-balance, which often yields lower variance (and fewer negative days), so the ratios can be higher
-and more stable across collateral caps.
+An execution episode belongs to one actual controller scope and contains at least one fill
+from an order generated by that HSL episode. The fill retains that attribution when the
+signal recovers to GREEN, including an execution during cancellation. GREEN still retires
+permission for further panic orders. Flattening or retirement ends an episode after its
+executed fills are accounted for; a new HSL episode is counted separately. RED cooldown after
+flattening does not create another loss episode. Include observed unfinished episode loss
+once at evaluation end.
 
-## Risk/return ratios
-- `sharpe_ratio`: `adg` divided by the standard deviation of daily min-equity returns.
-- `sortino_ratio`: `adg` divided by downside deviation (only negative daily min-equity returns).
-- `omega_ratio`: Sum of positive daily returns divided by the absolute sum of negative daily returns.
-- `sterling_ratio`: `adg` divided by the average of the worst 1% drawdowns.
-- `calmar_ratio`: `adg` divided by the worst drawdown observed over the full equity curve.
-- `paper_loss_ratio`: `adg` divided by the worst absolute negative equity-vs-balance gap.
-- `paper_loss_mean_ratio`: `adg` divided by the mean absolute negative equity-vs-balance gap.
-- `exposure_ratio`: `adg` divided by the maximum absolute recorded wallet exposure.
-- `exposure_mean_ratio`: `adg` divided by the mean absolute recorded wallet exposure.
+```text
+net_fill_pnl_i = realized_pnl_i + signed_fee_i
+episode_loss_e = sum(max(-net_fill_pnl_i, 0))
+episode_fraction_e = episode_loss_e / raw_balance_before_first_HSL_fill_e
+```
 
-Weighted `_w` variants use the same trailing-slice averaging as the rest of the `_w` metrics.
-Equity-based metrics include every nonempty trailing equity slice even when no new fills occur;
-equity-versus-balance calculations carry the last actual fill balance into each slice. Fill-only
-statistics remain zero for a slice without fills. Short runs average the available nonempty slices.
+Costs are negative signed fees and rebates positive. Profitable fills do not offset losses.
+Zero-loss executed episodes count as zero in the mean; triggers without executed HSL fills do
+not enter that mean. With no execution episodes, both loss aggregates are zero with count
+metadata. A nonpositive/invalid balance anchor makes the selected aggregate unavailable.
 
-## Drawdown and tail metrics
-- `drawdown_worst`: Maximum absolute drawdown over the equity curve.
-- `drawdown_worst_mean_1pct`: Mean of the worst 1% daily worst drawdowns, where drawdown is computed from the full-resolution equity curve before reducing each day to its worst underwater point.
-- `expected_shortfall_1pct`: Average loss of the worst 1% daily min-equity returns.
+Use an optimizer limit to require an executed stop during a selected evaluation window:
 
-## HSL metrics
-- `hard_stop_triggers`: Absolute count of RED trigger events during the run.
-- `hard_stop_restarts`: Absolute count of cooldown restarts after RED halts.
-- `hard_stop_total_loss_pct`: Total panic-close loss as a fraction of starting balance.
-- `hard_stop_triggers_per_year`: `hard_stop_triggers / n_days * 365.25`.
-- `hard_stop_restarts_per_year`: `hard_stop_restarts / n_days * 365.25`.
+```json
+{"metric": "hsl_execution_episode_count", "penalize_if": "less_than", "value": 1}
+```
 
-## Exposure, volume, and timing
-- `total_wallet_exposure_max/mean/median`: Stats over recorded wallet exposure values.
-- `volume_pct_per_day_avg`: Average daily traded notional as a percentage of balance at fill time.
-- `positions_held_per_day`: Average number of positions opened per day.
-- `position_held_hours_mean/median/max`: Holding-time stats for closed (or still-open) positions.
-- `position_held_time_weighted_mean_hours`: Duration-weighted mean holding time, computed as
-  `sum(held_hours^2) / sum(held_hours)` over the same per-coin, per-position-side episodes.
-  An episode starts on opening and ends on a full close; adds and partial closes do not reset it.
-  Still-open episodes run to the analysis end. Concurrent positions contribute independently,
-  without position-size or exposure weighting. No positive holding time returns `0`.
-  Minimize this metric for a distribution-sensitive penalty on long holds; retain the maximum
-  as a diagnostic or limit. As with the fill-gap metric, it is a duration-weighted average,
-  so shortening an episode already much shorter than the average need not lower the score.
-- `position_held_days_mean/median/max`: Same holding-time stats converted to days.
-- `position_unchanged_hours_max`: Longest span with no fills on an open position.
-- `position_unchanged_days_max`: Same unchanged-position span converted to days.
-- `fills_gap_time_weighted_mean_hours`: Time-weighted mean portfolio no-fill gap. Unique fill
-  timestamps split the full analysis window, including its leading and trailing boundaries, into
-  gaps `g`; the metric is `sum(g^2) / sum(g)`. A randomly selected moment is therefore weighted by
-  the length of the gap containing it, so long droughts contribute more strongly than clustered
-  fills. A zero-fill run equals the full analysis duration.
-- `peak_recovery_hours_equity`: Longest equity peak-to-recovery interval, including an unrecovered
-  tail from the last peak to the final equity sample.
-- `peak_recovery_days_equity`: Same equity recovery duration converted to days.
-- `peak_recovery_hours_pnl`: Same calculation on cumulative realized PnL.
-- `peak_recovery_days_pnl`: Same realized-PnL recovery duration converted to days.
-- `strategy_eq_recovery_days_*`: Distribution of per-sample strategy-equity recovery durations. For each strategy-equity sample, recovery is the time until a later sample strictly exceeds that equity; samples not exceeded by the end use the open tail to the final timestamp. Available summaries are `mean`, `median`, `p95`, `p99`, `mean_worst_5pct`, `mean_worst_1pct`, and `max`.
-- `peak_recovery_days_strategy_eq`: Legacy alias for `strategy_eq_recovery_days_max`.
+This counts execution episodes, including zero-loss and unfinished episodes with an HSL fill.
+Multiple fills in one episode count once. A trigger without an HSL fill does not satisfy it.
+An executed HSL order counts even after its controller retires panic intent. An unfilled
+cancelled order, manual panic close or forced delisting label does not establish an execution.
+The count is not annualized. For suites, select the intended base scenario explicitly if the
+requirement should not apply to every scenario through an aggregate reducer.
 
-## Trade-level metrics
-- `win_rate`: Fraction of completed trades with positive net realized PnL.
-- `win_rate_w`: Mean `win_rate` across the same trailing-slice weighted analysis used for other
-  `_w` metrics.
-- `trade_loss_max`: Worst completed-trade loss as a fraction of the account balance at trade open.
-- `trade_loss_mean`: Mean losing-trade loss fraction in that same unit.
-- `trade_loss_median`: Median losing-trade loss fraction in that same unit.
+Core definition version 2 includes these order-origin executions; version 1 excluded them
+after recovery. Re-evaluate saved metrics and optimizer fitness before applying current
+HSL limits or comparing current execution-episode losses.
 
-A completed trade is one full position lifecycle from open to flat for a single `coin + side`.
-Realized PnL is accumulated from `fill.pnl` over that lifecycle. Positions that remain open at the
-end of the backtest are excluded from these trade-level metrics.
+Reported RED includes enforced restart cooldown and can outlast immediate panic permission.
+RED time is the union across enabled controllers, excluding warmup. In coin/position-side mode
+it does not mean the whole bot was inactive. Missing coverage is not known GREEN time.
+Disabled HSL remains distinguishable from enabled HSL that was never triggered.
+
+## Profit accounting
+
+For realized loss/profit, split each actual fill's `x_i = realized_pnl_i + signed_fee_i`
+into positive and negative net cashflow. Include entry fees, HSL fills and other modeled trading
+cashflows once. Positive cashflow 100 and negative magnitude 70 give `0.7`, leaving net realized
+profit 30. Above one means net realized loss. UPNL is excluded. Actual event grouping is part of
+this definition; no inverse profit-factor or closed-trade variant is maintained.
+
+For short contribution:
+
+```text
+P_side = net_realized_trading_cashflows_side + UPNL_side_end - UPNL_side_start
+short_contribution = P_short / (P_long + P_short)
+```
+
+Use position side, not buy/sell direction. Include trading costs and rebates; exclude collateral
+appreciation. Require positive combined net profit. Long/short profits 100/0, 0/100 and 100/100
+give `0`, `1` and `0.5`. A losing short gives a negative share; a losing long gives a share above
+one. Do not clamp or take absolute profits. Bounds `0.1` and `0.9` require at least 10% of positive
+combined net profit from each side. Nonpositive combined profit is unavailable and cannot satisfy
+an enabled contribution limit.
+
+## Results, scores and limits
+
+Raw analysis uses finite values or `null`, with a sparse `metric_status` map distinguishing
+positive/negative infinity, undefined and invalid inputs. It uses standard JSON, without
+`NaN`/`Infinity` tokens, epsilon floors, arbitrary ratio caps or friendly `0/0` fallbacks.
+True nonzero/zero ratios can be infinite; zero/zero is undefined. A standard report can contain
+unavailable metrics. Only a selected objective or enabled limit requiring one rejects a candidate.
+
+Limits compare raw extended-real values. Positive infinity passes a finite lower bound and fails
+a finite upper bound, with the converse for negative infinity. Unavailable values cannot satisfy
+limits. Both penalty directions remain available together, with existing equality semantics.
+
+Authored selectors use exact base names; outer reductions use reducer fields/maps. Reduce raw
+values across every required source before scoring; missing scenarios/exchanges are never dropped.
+Compute only requested reductions. Mixed positive/negative infinities make a mean undefined;
+any infinite input makes standard deviation unavailable.
+
+For minimization engines, a reduced score uses `(2/pi) * atan(goal_sign * raw_value)`, with sign
+`+1` for minimization and `-1` for maximization. Genuine infinities map to finite endpoints.
+This preserves mathematical ordering/Pareto dominance but changes crowding geometry; it is
+versioned in the evaluation contract. Feasibility takes precedence. Raw values remain in results
+and limits; finite invalid-candidate transport placeholders are not real metric values.
+
+Standalone `analysis.json` and structured `config.json` results retain definition metadata and
+statuses. Saved fitness/checkpoints require the current definition and implementation identity.
+Historical results keep their original definitions; changed metrics and thresholds need explicit
+review/re-evaluation. See [released-v8 migration](v8_to_v9_migration.md).
+
+The normal equity CSV keeps factual native observations and float64 precision. The
+`balance_sample_divider` setting affects plots only. Fills remain exported; no dedicated
+post-backtest analysis tool or retired-metric compatibility subsystem is added.

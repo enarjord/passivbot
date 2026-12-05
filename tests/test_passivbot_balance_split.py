@@ -31,7 +31,7 @@ sys.modules.setdefault(
     types.SimpleNamespace(
         qty_to_cost=lambda *args, **kwargs: 0.0,
         round_dynamic=lambda x, y=None: x,
-        calc_order_price_diff=lambda *args, **kwargs: 0.0,
+        calc_order_price_gap_fraction=lambda *args, **kwargs: 0.0,
         hysteresis=lambda x, y, z: x,
     ),
 )
@@ -40,6 +40,7 @@ from passivbot import Passivbot, _parse_balance_override
 import passivbot as passivbot_module
 import fill_events_manager as fem
 from config import get_template_config, prepare_config
+from config.schema import get_expanded_config_prototype
 from freshness_ledger import ACCOUNT_SURFACES, FreshnessLedger
 from logging_setup import DEFAULT_DATEFMT, DEFAULT_FORMAT_WITH_PREFIX
 from market_snapshot import MarketSnapshot
@@ -59,7 +60,7 @@ from live.state_refresh import AuthoritativeSurfaceUnavailable
 
 
 def _unit_config(patch):
-    config = get_template_config()
+    config = get_expanded_config_prototype()
 
     def merge(target, values):
         for key, value in values.items():
@@ -69,10 +70,27 @@ def _unit_config(patch):
                 target[key] = deepcopy(value)
 
     merge(config, patch)
-    from config.bot import apply_forager_internal_aliases
+    from config.shared_bot import inject_flattened_shared_bot_side
 
-    apply_forager_internal_aliases(config)
+    for side in ("long", "short"):
+        inject_flattened_shared_bot_side(config["bot"][side])
     return config
+
+
+def _gate_history_config(patch, *, memory_span_minutes=None):
+    """Exercise the shared memory through the gate with auto-unstuck disabled."""
+    patch = deepcopy(patch)
+    bot = patch.setdefault("bot", {})
+    policy = bot.setdefault("portfolio", {}).setdefault("risk", {}).setdefault("loss_realization", {})
+    policy["loss_gate"] = {"enabled": True, "max_realized_drawdown_fraction": 0.5}
+    if memory_span_minutes is not None:
+        policy["memory_ema_span_minutes"] = memory_span_minutes
+    for side in ("long", "short"):
+        risk = bot.setdefault(side, {}).setdefault("risk", {})
+        risk.setdefault("unstuck", {})["enabled"] = False
+        if memory_span_minutes is not None:
+            risk.setdefault("hsl", {})["memory_ema_span_minutes"] = memory_span_minutes
+    return _unit_config(patch)
 
 
 def _unit_bot():
@@ -120,9 +138,9 @@ def test_parse_balance_override_accepts_disabled_and_positive_values(
 
 
 def test_passivbot_init_rejects_boolean_balance_override_before_coercion(monkeypatch):
-    config = get_template_config()
-    config["live"]["user"] = "test_user"
-    config["live"]["balance_override"] = True
+    config = get_expanded_config_prototype()
+    config["live"]["account"]["user"] = "test_user"
+    config["live"]["account"]["balance_override"] = True
     monkeypatch.setattr(
         passivbot_module,
         "load_user_info",
@@ -181,7 +199,7 @@ def _empty_orchestrator_output(payload: dict, diagnostics: dict | None = None) -
             )
             side_params = global_bot_params[pside]
             global_side_enabled = (
-                float(side_params["total_wallet_exposure_limit"]) > 0.0
+                float(side_params["total_wallet_exposure_limit_ratio"]) > 0.0
                 and int(side_params["n_positions"]) > 0
             )
             effective_mode = (
@@ -189,7 +207,7 @@ def _empty_orchestrator_output(payload: dict, diagnostics: dict | None = None) -
             )
             symbol_side_eligible = (
                 bool(symbol.get("tradable", False))
-                and float(symbol[pside]["bot_params"]["wallet_exposure_limit"]) != 0.0
+                and float(symbol[pside]["bot_params"]["wallet_exposure_limit_ratio"]) != 0.0
             )
             active = symbol_side_eligible and (
                 (has_position and selection_effective_mode != "manual")
@@ -210,6 +228,7 @@ def _empty_orchestrator_output(payload: dict, diagnostics: dict | None = None) -
     out_diagnostics.setdefault("warnings", [])
     out_diagnostics["symbol_states"] = symbol_states
     out_diagnostics.setdefault("loss_gate_blocks", [])
+    out_diagnostics.setdefault("close_allocations", [])
     out_diagnostics.setdefault("min_effective_cost_blocks", [])
     out_diagnostics.setdefault("forager_selections", [])
     return json.dumps({"orders": [], "diagnostics": out_diagnostics})
@@ -432,7 +451,9 @@ def test_market_snapshot_ticker_strategy_defaults_to_symbols_for_kucoin():
 def test_market_snapshot_ticker_strategy_respects_explicit_override():
     bot = _unit_bot()
     bot.exchange = "bitget"
-    bot.config = _unit_config({"live": {"market_snapshot_ticker_strategy": "bulk"}})
+    bot.config = _unit_config(
+        {"live": {"api": {"market_snapshot_ticker_strategy": "bulk"}}}
+    )
 
     assert bot._market_snapshot_ticker_strategy() == "bulk"
 
@@ -608,7 +629,7 @@ async def test_init_pnls_quarantines_and_rebuilds_unsupported_legacy_cache(monke
     bot.runtime_identity = TEST_RUNTIME_IDENTITY
     bot.exchange = "hyperliquid"
     bot.user = "vps_user"
-    bot.config = _unit_config({"live": {"pnls_max_lookback_days": 1.0}})
+    bot.config = _gate_history_config({"live": {"startup": {"risk_bootstrap_max_lookback_minutes": 1440.0}}}, memory_span_minutes=288.0)
     bot._pnls_initialized = False
     bot.get_exchange_time = lambda: 1_700_086_400_000
     sink = ListEventSink()
@@ -704,7 +725,7 @@ async def test_init_pnls_emits_quarantine_event_when_doctor_repairs_legacy_cache
     bot.runtime_identity = TEST_RUNTIME_IDENTITY
     bot.exchange = "hyperliquid"
     bot.user = "vps_user"
-    bot.config = _unit_config({"live": {"pnls_max_lookback_days": 1.0}})
+    bot.config = _gate_history_config({"live": {"startup": {"risk_bootstrap_max_lookback_minutes": 1440.0}}}, memory_span_minutes=288.0)
     bot._pnls_initialized = False
     bot.get_exchange_time = lambda: 1_700_086_400_000
     sink = ListEventSink()
@@ -763,16 +784,18 @@ async def test_init_pnls_emits_cache_ready_event(monkeypatch):
             return self.history_scope
 
     sink = ListEventSink()
+    console = ListEventSink()
     bot = _unit_bot()
     bot.runtime_identity = TEST_RUNTIME_IDENTITY
     bot.exchange = "binance"
     bot.user = "binance_01"
     bot.bot_id = "bot_1"
-    bot.config = _unit_config({"live": {"pnls_max_lookback_days": "all"}})
+    bot.config = _gate_history_config({"live": {}})
     bot._pnls_initialized = False
     bot._live_event_current_cycle_id = "cy_init_fills"
     bot._live_event_pipeline = LiveEventPipeline(
         structured_sinks=[sink],
+        console_sink=console,
         monitor_sinks=[],
     )
 
@@ -803,7 +826,8 @@ async def test_init_pnls_emits_cache_ready_event(monkeypatch):
     assert event.data["event_count_after"] == 3
     assert event.data["history_scope"] == "all"
     route = DEFAULT_ROUTES[EventTypes.FILLS_REFRESH_SUMMARY]
-    assert route.console is False
+    assert route.console is True
+    assert not any(row.event_type == event.event_type for row in console.events)
     assert route.text is False
 
     assert bot._live_event_pipeline.close(timeout=2.0) is True
@@ -833,7 +857,7 @@ async def test_init_pnls_failure_logs_bounded_classification_and_reraises(
     bot.runtime_identity = TEST_RUNTIME_IDENTITY
     bot.exchange = "binance"
     bot.user = "binance_01"
-    bot.config = _unit_config({"live": {"pnls_max_lookback_days": "all"}})
+    bot.config = _gate_history_config({"live": {}})
     bot._pnls_initialized = False
 
     monkeypatch.delenv("PASSIVBOT_FILL_EVENTS_DOCTOR", raising=False)
@@ -875,7 +899,7 @@ async def test_init_pnls_history_scope_failure_is_bounded_and_cache_remains_read
     bot.runtime_identity = TEST_RUNTIME_IDENTITY
     bot.exchange = "binance"
     bot.user = "binance_01"
-    bot.config = _unit_config({"live": {"pnls_max_lookback_days": "all"}})
+    bot.config = _gate_history_config({"live": {}})
     bot._pnls_initialized = False
 
     monkeypatch.delenv("PASSIVBOT_FILL_EVENTS_DOCTOR", raising=False)
@@ -907,7 +931,7 @@ def _counted_staged_account_refresh_bot(
     bot.balance_override = None
     bot._balance_override_logged = False
     bot.previous_hysteresis_balance = balance
-    bot.balance_hysteresis_snap_pct = 0.02
+    bot.balance_hysteresis_snap_fraction = 0.02
     bot.balance_raw = balance
     bot.balance = balance
     bot._exchange_reported_balance_raw = balance
@@ -1335,9 +1359,8 @@ async def test_log_position_changes_batches_market_snapshot_request(monkeypatch)
         "BTC/USDT:USDT": 1.0,
         "ETH/USDT:USDT": 1.0,
     }
-    bot.pside_int_map = {"long": 1, "short": -1}
     bot.get_raw_balance = lambda: 1_000.0
-    bot.bp = lambda pside, key, symbol: 1.0 if key == "wallet_exposure_limit" else 0.0
+    bot.bp = lambda pside, key, symbol: 1.0 if key == "wallet_exposure_limit_ratio" else 0.0
     bot.bot_value = lambda pside, key: 10.0
 
     calls = []
@@ -1355,9 +1378,6 @@ async def test_log_position_changes_batches_market_snapshot_request(monkeypatch)
         passivbot_module.pbr,
         "qty_to_cost",
         lambda qty, price, c_mult: abs(qty) * price * c_mult,
-    )
-    monkeypatch.setattr(
-        passivbot_module.pbr, "calc_pprice_diff_int", lambda *args: 0.0, raising=False
     )
 
     await bot.log_position_changes(
@@ -1412,9 +1432,8 @@ async def test_log_position_changes_classifies_signed_exposure_changes(
     bot = _unit_bot()
     bot.inverse = False
     bot.c_mults = {"XMR/USDT:USDT": 1.0}
-    bot.pside_int_map = {"long": 1, "short": -1}
     bot.get_raw_balance = lambda: 1_000.0
-    bot.bp = lambda pside, key, symbol: 1.0 if key == "wallet_exposure_limit" else 0.0
+    bot.bp = lambda pside, key, symbol: 1.0 if key == "wallet_exposure_limit_ratio" else 0.0
     bot.bot_value = lambda pside, key: 10.0
     sink = ListEventSink()
     bot.exchange = "binance"
@@ -1434,16 +1453,13 @@ async def test_log_position_changes_classifies_signed_exposure_changes(
     )
 
     async def _get_live_market_snapshots(symbols, **kwargs):
-        return {symbol: SimpleNamespace(last=0.0, fetched_ms=passivbot_module.utc_ms()) for symbol in symbols}
+        return {symbol: SimpleNamespace(last=98.0, fetched_ms=passivbot_module.utc_ms()) for symbol in symbols}
 
     bot._get_live_market_snapshots = _get_live_market_snapshots
     monkeypatch.setattr(
         passivbot_module.pbr,
         "qty_to_cost",
         lambda qty, price, c_mult: abs(qty) * price * c_mult,
-    )
-    monkeypatch.setattr(
-        passivbot_module.pbr, "calc_pprice_diff_int", lambda *args: 0.0, raising=False
     )
 
     with caplog.at_level(logging.INFO):
@@ -1483,6 +1499,9 @@ async def test_log_position_changes_classifies_signed_exposure_changes(
     assert event.data["old_size"] == pytest.approx(old_size)
     assert event.data["new_size"] == pytest.approx(new_size)
     assert event.data["size_delta"] == pytest.approx(new_size - old_size)
+    expected = -0.02 if pside == "long" else 0.02
+    assert event.data["signed_entry_distance_fraction"] == pytest.approx(expected)
+    assert f"{expected * 100:+.2f}%" in pos_logs[0]
     assert bot._live_event_pipeline.close(timeout=2.0) is True
 
 
@@ -1493,9 +1512,8 @@ async def test_log_position_changes_suppresses_legacy_table_when_event_console_a
     bot = _unit_bot()
     bot.inverse = False
     bot.c_mults = {"XMR/USDT:USDT": 1.0}
-    bot.pside_int_map = {"long": 1, "short": -1}
     bot.get_raw_balance = lambda: 1_000.0
-    bot.bp = lambda pside, key, symbol: 1.0 if key == "wallet_exposure_limit" else 0.0
+    bot.bp = lambda pside, key, symbol: 1.0 if key == "wallet_exposure_limit_ratio" else 0.0
     bot.bot_value = lambda pside, key: 10.0
     bot.live_event_console_enabled = True
     sink = ListEventSink()
@@ -1523,9 +1541,6 @@ async def test_log_position_changes_suppresses_legacy_table_when_event_console_a
         passivbot_module.pbr,
         "qty_to_cost",
         lambda qty, price, c_mult: abs(qty) * price * c_mult,
-    )
-    monkeypatch.setattr(
-        passivbot_module.pbr, "calc_pprice_diff_int", lambda *args: 0.0, raising=False
     )
 
     with caplog.at_level(logging.INFO):
@@ -1555,6 +1570,7 @@ async def test_log_position_changes_suppresses_legacy_table_when_event_console_a
     assert event.reason_code == "added"
     assert event.data["old_size"] == pytest.approx(0.1)
     assert event.data["new_size"] == pytest.approx(0.3)
+    assert "signed_entry_distance_fraction" not in event.data
     assert bot._live_event_pipeline.close(timeout=2.0) is True
 
 
@@ -2265,7 +2281,7 @@ def test_candle_fetch_concurrency_is_conservative_for_history_replay():
     bot.exchange = "gateio"
     assert bot._candle_fetch_concurrency(context="history_replay") == 1
 
-    bot.config = _unit_config({"live": {"warmup_concurrency": 7}})
+    bot.config = _unit_config({"live": {"startup": {"warmup_concurrency": 7}}})
     assert bot._candle_fetch_concurrency(context="history_replay") == 7
 
 
@@ -2380,7 +2396,11 @@ async def test_start_bot_reports_and_propagates_programmer_error(monkeypatch, ca
     bot.quote = "USDT"
     bot.start_time_ms = 1_000_000
     bot.config = _unit_config(
-        {"live": {"boot_stagger_seconds": 0, "execution_delay_seconds": 5.0}}
+        {
+            "live": {
+                "execution": {"execution_delay_seconds": 5.0},
+            }
+        }
     )
     bot.debug_mode = False
     bot.stop_signal_received = False
@@ -2791,13 +2811,6 @@ async def test_background_candle_warmup_bounds_failure_diagnostic(caplog):
     assert "Traceback" not in caplog.text
 
 
-def _set_pnl_lookback(bot, *, lookback_days: float, now_ms: int) -> None:
-    bot.config = _unit_config(
-        {"live": {"pnls_max_lookback_days": float(lookback_days)}}
-    )
-    bot.get_exchange_time = lambda: now_ms
-
-
 def test_handle_order_update_logs_summary_and_dedupes(caplog, monkeypatch):
     bot = _unit_bot()
     bot.execution_scheduled = False
@@ -2811,13 +2824,14 @@ def test_handle_order_update_logs_summary_and_dedupes(caplog, monkeypatch):
         {"symbol": "BTC/USDC:USDC", "status": "canceled"},
     ]
 
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.DEBUG):
         bot.handle_order_update(batch)
         bot.handle_order_update(batch)
         now[0] += 5.1
         bot.handle_order_update(batch)
 
     ws_logs = [record.message for record in caplog.records if "[ws]" in record.message]
+    assert all(record.levelno == logging.DEBUG for record in caplog.records if "[ws]" in record.message)
     assert ws_logs == [
         "[ws] account refresh requested cause=replace_hint events=2 symbols=BTC,SOL statuses=canceled,open",
         "[ws] account refresh requested cause=replace_hint events=2 symbols=BTC,SOL statuses=canceled,open",
@@ -3092,41 +3106,6 @@ def test_log_staged_refresh_timings_skips_structured_debug_sample():
     assert bot._live_event_pipeline.close(timeout=2.0) is True
 
 
-def test_order_plan_summary_is_interesting_only_for_large_or_clipped_waves():
-    bot = _unit_bot()
-
-    assert (
-        bot._order_plan_summary_is_interesting(
-            total_pre_cancel=1,
-            total_cancel=1,
-            total_pre_create=1,
-            total_create=1,
-            total_skipped=0,
-        )
-        is False
-    )
-    assert (
-        bot._order_plan_summary_is_interesting(
-            total_pre_cancel=6,
-            total_cancel=3,
-            total_pre_create=5,
-            total_create=2,
-            total_skipped=4,
-        )
-        is True
-    )
-    assert (
-        bot._order_plan_summary_is_interesting(
-            total_pre_cancel=10,
-            total_cancel=0,
-            total_pre_create=10,
-            total_create=0,
-            total_skipped=10,
-        )
-        is False
-    )
-
-
 def test_order_wave_summary_logs_elapsed_lifecycle(monkeypatch, caplog):
     bot = _unit_bot()
     bot._order_wave_seq = 0
@@ -3333,18 +3312,13 @@ async def test_update_pnls_routine_empty_refresh_timing_demoted_to_debug(
     times = iter([1_000_000, 1_030_000])
     monkeypatch.setattr(passivbot_module, "utc_ms", lambda: next(times, 1_030_000))
     bot.stop_signal_received = False
-    bot.config = _unit_config(
-        {
-            "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": "all",
-            }
-        }
+    bot.config = _gate_history_config(
+        {"live": {"fills": {"fills_recent_overlap_minutes": 10.0}}}
     )
     bot._authoritative_pending_confirmations = {}
     bot._pnls_manager = _with_fill_coverage_api(_Manager(cached_events))
     bot.init_pnls = AsyncMock()
-    bot.live_value = lambda key: "all" if key == "pnls_max_lookback_days" else None
+    bot.live_value = lambda key: bot.config["live"][key]
     bot.get_exchange_time = lambda: 1_700_000_060_000
     bot._log_new_fill_events = lambda new_events: None
     bot._monitor_record_event = lambda *args, **kwargs: None
@@ -3415,18 +3389,13 @@ async def test_update_pnls_completed_refresh_timing_trigger_cases_stay_debug(
     times = iter([1_000_000, 1_001_000])
     monkeypatch.setattr(passivbot_module, "utc_ms", lambda: next(times, 1_001_000))
     bot.stop_signal_received = False
-    bot.config = _unit_config(
-        {
-            "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": "all",
-            }
-        }
+    bot.config = _gate_history_config(
+        {"live": {"fills": {"fills_recent_overlap_minutes": 10.0}}}
     )
     bot._authoritative_pending_confirmations = {}
     bot._pnls_manager = _with_fill_coverage_api(_Manager())
     bot.init_pnls = AsyncMock()
-    bot.live_value = lambda key: "all" if key == "pnls_max_lookback_days" else None
+    bot.live_value = lambda key: bot.config["live"][key]
     bot.get_exchange_time = lambda: 1_700_000_060_000
     bot._log_new_fill_events = lambda new_events: None
     bot._request_authoritative_confirmation = MagicMock()
@@ -3550,13 +3519,8 @@ async def test_update_pnls_confirms_only_structural_enrichment(
             pass
 
     bot.stop_signal_received = False
-    bot.config = _unit_config(
-        {
-            "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": "all",
-            }
-        }
+    bot.config = _gate_history_config(
+        {"live": {"fills": {"fills_recent_overlap_minutes": 10.0}}}
     )
     bot._authoritative_pending_confirmations = {}
     bot._pnls_manager = _with_fill_coverage_api(_Manager())
@@ -3614,7 +3578,7 @@ def test_min_effective_cost_blocks_are_aggregated(caplog):
                     "pside": "long",
                     "balance": 1000.0,
                     "effective_limit": 0.1,
-                    "entry_initial_qty_pct": 0.01,
+                    "entry_initial_qty_fraction": 0.01,
                     "projected_initial_cost": 1.0,
                     "effective_min_cost": 10.0,
                 }
@@ -3646,7 +3610,7 @@ def test_forager_selection_summary_formatter_exact_format():
         slots_to_fill=1,
         selected_symbols=("DOGE", "SOL", "ETH"),
         incumbent_symbols=("DOGE",),
-        score_hysteresis_pct=0.005,
+        score_hysteresis_margin=0.005,
         reason="selection_changed",
         top_scores=[("SOL", 1, 0.625), ("DOGE", 2, 0.623)],
         hysteresis_events=[("DOGE", "SOL", 0.002, True)],
@@ -3666,7 +3630,7 @@ def test_forager_selection_summary_formatter_bounds_hostile_tokens_for_live_cons
         slots_to_fill=10**20,
         selected_symbols=tuple(hostile for _ in range(10)),
         incumbent_symbols=tuple(hostile for _ in range(10)),
-        score_hysteresis_pct=0.005,
+        score_hysteresis_margin=0.005,
         reason=hostile,
         top_scores=[(hostile, 10**20, 0.625) for _ in range(10)],
         hysteresis_events=[(hostile, hostile, 0.002, True) for _ in range(10)],
@@ -3707,7 +3671,12 @@ def test_forager_selection_diagnostics_preserves_transition_and_cadence(
                 {
                     "pside": "long",
                     "slots_to_fill": 1,
-                    "score_hysteresis_pct": 0.005,
+                    "ranking_required": True,
+                    "candidate_count": 2,
+                    "eligible_count": 2,
+                    "excluded_candidates": [],
+                    "deferral_reason": None,
+                    "score_hysteresis_margin": 0.005,
                     "selected_symbol_indices": [0],
                     "incumbent_symbol_indices": [0],
                     "top_scores": [
@@ -3783,7 +3752,12 @@ def test_forager_selection_compact_info_preserves_structured_and_debug_detail(ca
                 {
                     "pside": "long",
                     "slots_to_fill": 1,
-                    "score_hysteresis_pct": 0.005,
+                    "ranking_required": True,
+                    "candidate_count": 2,
+                    "eligible_count": 2,
+                    "excluded_candidates": [],
+                    "deferral_reason": None,
+                    "score_hysteresis_margin": 0.005,
                     "selected_symbol_indices": [0],
                     "incumbent_symbol_indices": [0],
                     "top_scores": [
@@ -3793,7 +3767,7 @@ def test_forager_selection_compact_info_preserves_structured_and_debug_detail(ca
                             "score": 0.625,
                             "volume_component": 0.4,
                             "ema_readiness_component": 0.5,
-                            "volatility_component": 1.0,
+                            "log_range_component": 1.0,
                             "selected": True,
                             "incumbent": True,
                         }
@@ -3846,7 +3820,7 @@ def test_forager_selection_compact_info_preserves_structured_and_debug_detail(ca
             "score": 0.625,
             "volume_component": 0.4,
             "ema_readiness_component": 0.5,
-            "volatility_component": 1.0,
+            "log_range_component": 1.0,
             "selected": True,
             "incumbent": True,
         }
@@ -3871,7 +3845,12 @@ def test_forager_selection_diagnostics_log_scores_and_hysteresis(caplog):
                 {
                     "pside": "long",
                     "slots_to_fill": 1,
-                    "score_hysteresis_pct": 0.005,
+                    "ranking_required": True,
+                    "candidate_count": 2,
+                    "eligible_count": 2,
+                    "excluded_candidates": [],
+                    "deferral_reason": None,
+                    "score_hysteresis_margin": 0.005,
                     "selected_symbol_indices": [1],
                     "incumbent_symbol_indices": [1],
                     "top_scores": [
@@ -3881,7 +3860,7 @@ def test_forager_selection_diagnostics_log_scores_and_hysteresis(caplog):
                             "score": 0.625,
                             "volume_component": 0.4,
                             "ema_readiness_component": 0.5,
-                            "volatility_component": 1.0,
+                            "log_range_component": 1.0,
                             "selected": False,
                             "incumbent": False,
                         },
@@ -3891,7 +3870,7 @@ def test_forager_selection_diagnostics_log_scores_and_hysteresis(caplog):
                             "score": 0.623,
                             "volume_component": 0.3,
                             "ema_readiness_component": 0.6,
-                            "volatility_component": 0.9,
+                            "log_range_component": 0.9,
                             "selected": True,
                             "incumbent": True,
                         },
@@ -3954,7 +3933,12 @@ def test_forager_selection_diagnostics_demotes_rank_only_changes(caplog):
                 {
                     "pside": "long",
                     "slots_to_fill": 2,
-                    "score_hysteresis_pct": 0.005,
+                    "ranking_required": True,
+                    "candidate_count": 2,
+                    "eligible_count": 2,
+                    "excluded_candidates": [],
+                    "deferral_reason": None,
+                    "score_hysteresis_margin": 0.005,
                     "selected_symbol_indices": [0, 1],
                     "incumbent_symbol_indices": [0, 1],
                     "top_scores": [
@@ -4005,7 +3989,12 @@ def test_forager_selection_diagnostics_demotes_no_incumbent_selection_churn(capl
                 {
                     "pside": "long",
                     "slots_to_fill": 1,
-                    "score_hysteresis_pct": 0.02,
+                    "ranking_required": True,
+                    "candidate_count": 2,
+                    "eligible_count": 2,
+                    "excluded_candidates": [],
+                    "deferral_reason": None,
+                    "score_hysteresis_margin": 0.02,
                     "selected_symbol_indices": [0],
                     "incumbent_symbol_indices": [],
                     "top_scores": [
@@ -4100,7 +4089,7 @@ def test_active_candle_incomplete_actionable_gap_still_warns(monkeypatch, caplog
 
 def test_candle_health_missing_trailing_1m_gap_is_not_actionable_during_grace():
     bot = _unit_bot()
-    bot.config = _unit_config({"live": {"candle_health_trailing_grace_ms": 60_000}})
+    bot.config = _unit_config({})
 
     assert (
         bot._candle_health_missing_is_actionable(
@@ -4156,7 +4145,7 @@ def test_candle_health_summary_formatter_exact_format():
 
     assert message == (
         "[candle] health: scope=warmup_cache symbols=3 unhealthy_surfaces=3 stale=2 synthetic=4 "
-        "worst_missing=6 | BTC 1m missing=2 tail=3; ETH 1h missing=1; SOL 15m missing=6"
+        "worst_missing=6 unhealthy_tf=15m:1,1h:1,+1tf | BTC 1m missing=2 tail=3; +2 more"
     )
 
 
@@ -4241,7 +4230,7 @@ def test_candle_health_summary_projection_preserves_debug_payload_and_transition
     assert calls == [{"BTC/USDT:USDT"}, {"BTC/USDT:USDT"}]
     assert info_messages == [
         "[candle] health: scope=warmup_cache symbols=1 unhealthy_surfaces=1 stale=0 synthetic=3 "
-        "worst_missing=2 | BTC 1m missing=2 tail=2"
+        "worst_missing=2 unhealthy_tf=1m:1 | BTC 1m missing=2 tail=2"
     ]
     assert len(debug_records) == 2
     assert debug_records[0].args[1] == {
@@ -4425,172 +4414,27 @@ def test_memory_snapshot_event_failure_isolated_from_snapshot_state(
     )
 
 
-def test_unstuck_status_logs_info_on_change_then_hourly(monkeypatch, caplog):
-    bot = _unit_bot()
-    bot._unstuck_last_log_ms = 0
-    bot._unstuck_log_interval_ms = 5 * 60 * 1000
-    bot._unstuck_unchanged_info_log_interval_ms = 60 * 60 * 1000
-    bot._unstuck_operator_visible_baseline_by_pside = {}
-    bot._unstuck_operator_visible_ms_by_pside = {}
-    bot._monitor_runtime_unstuck_hints = {
-        "long": {
-            "next_symbol": "BTC/USDT:USDT",
-            "next_target_price": 101_000.0,
-            "next_target_distance_ratio": 0.005,
-            "next_unstuck_trigger_distance_ratio": 0.0125,
-        }
-    }
-    captured_events = []
-    bot._emit_unstuck_status_event = lambda **kwargs: captured_events.append(kwargs)
-    now = [5 * 60 * 1000]
-    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: now[0])
-
-    state_by_pside = {
-        "long": {
-            "status": "ok",
-            "allowance": -41.01,
-            "peak": 16400.0,
-            "pct_from_peak": -0.3,
-        },
-        "short": {"status": "disabled"},
-    }
-
-    def _calc(pside):
-        return state_by_pside[pside]
-
-    bot._calc_unstuck_allowance_for_logging = _calc
-
-    with caplog.at_level(logging.INFO):
-        bot._maybe_log_unstuck_status()
-        state_by_pside["long"] = {
-            "status": "ok",
-            "allowance": -41.03,
-            "peak": 16550.0,
-            "pct_from_peak": -0.2,
-        }
-        bot._monitor_runtime_unstuck_hints["long"] = {
-            "next_symbol": "ETH/USDT:USDT",
-            "next_target_price": 2_500.0,
-            "next_target_distance_ratio": -0.01,
-            "next_unstuck_trigger_distance_ratio": 0.02,
-        }
-        now[0] += 5 * 60 * 1000
-        bot._maybe_log_unstuck_status()
-        state_by_pside["long"] = {
-            "status": "ok",
-            "allowance": -41.20,
-            "peak": 16580.0,
-            "pct_from_peak": -0.2,
-        }
-        now[0] += 5 * 60 * 1000
-        bot._maybe_log_unstuck_status()
-        now[0] += 60 * 60 * 1000
-        bot._maybe_log_unstuck_status()
-
-    unstuck_logs = [
-        record.message for record in caplog.records if "[unstuck]" in record.message
-    ]
-    assert len(unstuck_logs) == 3
-    assert len(captured_events) == 4
-    assert [event["changed"] for event in captured_events] == [True, True, False, False]
-    assert [event["operator_visible"] for event in captured_events] == [
-        True,
-        True,
-        False,
-        True,
-    ]
-    assert captured_events[0]["side_statuses"]["long"]["allowance"] == pytest.approx(
-        -41.01
-    )
-    assert captured_events[0]["side_statuses"]["long"]["next_symbol"] == "BTC/USDT:USDT"
-    assert captured_events[1]["side_statuses"]["long"]["next_symbol"] == "ETH/USDT:USDT"
-    assert captured_events[1]["side_statuses"]["long"][
-        "next_target_distance_ratio"
-    ] == pytest.approx(-0.01)
-    assert captured_events[0]["side_statuses"]["short"]["status"] == "disabled"
-
-
-def test_unstuck_status_suppresses_legacy_log_when_event_console_active(
-    monkeypatch, caplog
-):
-    bot = _unit_bot()
-    bot.live_event_console_enabled = True
-    bot._live_event_pipeline = object()
-    bot._unstuck_last_log_ms = 0
-    bot._unstuck_log_interval_ms = 5 * 60 * 1000
-    bot._unstuck_unchanged_info_log_interval_ms = 60 * 60 * 1000
-    bot._unstuck_operator_visible_baseline_by_pside = {}
-    bot._unstuck_operator_visible_ms_by_pside = {}
-    bot._monitor_runtime_unstuck_hints = {}
-    captured_events = []
-    bot._emit_unstuck_status_event = lambda **kwargs: captured_events.append(kwargs)
-    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: 5 * 60 * 1000)
-    bot._calc_unstuck_allowance_for_logging = lambda pside: (
-        {
-            "status": "ok",
-            "allowance": -41.01,
-            "peak": 16400.0,
-            "pct_from_peak": -0.3,
-        }
-        if pside == "long"
-        else {"status": "disabled"}
-    )
-
-    with caplog.at_level(logging.INFO):
-        bot._maybe_log_unstuck_status()
-
-    assert captured_events
-    assert not any("[unstuck]" in record.message for record in caplog.records)
-
-
-def test_unstuck_allowance_materiality_uses_five_percent_boundary():
-    baseline = -41.0
-
-    assert not Passivbot._unstuck_allowance_materially_changed(0.0, 0.0)
-    assert not Passivbot._unstuck_allowance_materially_changed(baseline, -43.049)
-    assert Passivbot._unstuck_allowance_materially_changed(baseline, -43.05)
-
-    bot = _unit_bot()
-    bot._unstuck_unchanged_info_log_interval_ms = 60 * 60 * 1000
-    bot._unstuck_operator_visible_baseline_by_pside = {}
-    bot._unstuck_operator_visible_ms_by_pside = {}
-    first = bot._unstuck_status_operator_decision(
-        {"long": {"status": "ok", "allowance": -100.0}}, now_ms=1
-    )
-    gradual = bot._unstuck_status_operator_decision(
-        {"long": {"status": "ok", "allowance": -103.0}}, now_ms=2
-    )
-    accumulated = bot._unstuck_status_operator_decision(
-        {"long": {"status": "ok", "allowance": -105.0}}, now_ms=3
-    )
-
-    assert first == (True, True)
-    assert gradual == (False, False)
-    assert accumulated == (True, True)
-
-
 def test_unstuck_status_reports_coin_override_loss_allowance_pct():
     bot = _unit_bot()
     bot._pnls_manager = object()
     bot.coin_overrides = {
-        "HYPE/USDT:USDT": {"bot": {"long": {"unstuck_loss_allowance_pct": 0.005}}},
+        "HYPE/USDT:USDT": {"bot": {"long": {"risk": {"unstuck": {"loss_allowance_fraction": 0.005}}}}},
         "BTC/USDT:USDT": {"bot": {"long": {}}},
     }
     bot.get_raw_balance = lambda: 2_000.0
-    bot._get_effective_pnl_events = lambda: [SimpleNamespace(pnl=0.0, fee_paid=0.0)]
-    bot._assert_no_pending_pnl_events = lambda events, context: None
+    bot._get_realized_loss_memory = lambda: {"drawdown": 0.0}
 
     def bot_value(pside, key):
-        if key == "total_wallet_exposure_limit":
+        if key == "total_wallet_exposure_limit_ratio":
             return 1.5 if pside == "long" else 0.0
-        if key == "unstuck_loss_allowance_pct":
+        if key == "unstuck_loss_allowance_fraction":
             return 0.02 if pside == "long" else 0.0
         return 0.0
 
     def bp(pside, key, symbol=None):
         if (
             pside == "long"
-            and key == "unstuck_loss_allowance_pct"
+            and key == "unstuck_loss_allowance_fraction"
             and symbol == "HYPE/USDT:USDT"
         ):
             return 0.005
@@ -4600,96 +4444,12 @@ def test_unstuck_status_reports_coin_override_loss_allowance_pct():
     bot.bp = bp
 
     info = bot._calc_unstuck_allowance_for_logging("long")
-    parts, signature = bot._get_unstuck_status_parts_and_signature()
 
     assert info["allowance"] == pytest.approx(60.0)
-    assert info["override_loss_allowance_pcts"] == {
+    assert info["override_loss_allowance_fractions"] == {
         "HYPE/USDT:USDT": pytest.approx(0.005)
     }
     assert info["override_allowances"]["HYPE/USDT:USDT"] == pytest.approx(15.0)
-    assert "HYPE/USDT:USDT=0.0050" in parts[0]
-    assert signature[0][3] == (("HYPE/USDT:USDT", pytest.approx(0.005)),)
-
-
-def test_unstuck_selection_logs_on_change_then_hourly(monkeypatch, caplog):
-    bot = _unit_bot()
-    bot._unstuck_unchanged_info_log_interval_ms = 60 * 60 * 1000
-    bot._unstuck_last_selection_signature = None
-    bot._unstuck_last_selection_info_ms = 0
-    captured_events = []
-    bot._emit_unstuck_selection_event = lambda **kwargs: captured_events.append(kwargs)
-    now = [0]
-    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: now[0])
-
-    with caplog.at_level(logging.INFO):
-        bot._maybe_log_unstuck_selection(
-            symbol="SUI/USDT:USDT",
-            pside="long",
-            entry_price=1.0,
-            current_price=1.1,
-            allowance=-41.0,
-        )
-        now[0] += 5 * 60 * 1000
-        bot._maybe_log_unstuck_selection(
-            symbol="SUI/USDT:USDT",
-            pside="long",
-            entry_price=1.0,
-            current_price=1.1,
-            allowance=-41.0,
-        )
-        now[0] += 60 * 60 * 1000
-        bot._maybe_log_unstuck_selection(
-            symbol="SUI/USDT:USDT",
-            pside="long",
-            entry_price=1.0,
-            current_price=1.1,
-            allowance=-41.0,
-        )
-        now[0] += 1
-        bot._maybe_log_unstuck_selection(
-            symbol="ADA/USDT:USDT",
-            pside="long",
-            entry_price=1.0,
-            current_price=1.05,
-            allowance=-41.0,
-        )
-
-    unstuck_logs = [
-        record.message
-        for record in caplog.records
-        if "[unstuck] selecting" in record.message
-    ]
-    assert len(unstuck_logs) == 3
-    assert len(captured_events) == 3
-    assert [event["changed"] for event in captured_events] == [True, False, True]
-    assert captured_events[0]["symbol"] == "SUI/USDT:USDT"
-    assert captured_events[2]["symbol"] == "ADA/USDT:USDT"
-
-
-def test_unstuck_selection_suppresses_legacy_log_when_event_console_active(
-    monkeypatch, caplog
-):
-    bot = _unit_bot()
-    bot.live_event_console_enabled = True
-    bot._live_event_pipeline = object()
-    bot._unstuck_unchanged_info_log_interval_ms = 60 * 60 * 1000
-    bot._unstuck_last_selection_signature = None
-    bot._unstuck_last_selection_info_ms = 0
-    captured_events = []
-    bot._emit_unstuck_selection_event = lambda **kwargs: captured_events.append(kwargs)
-    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: 0)
-
-    with caplog.at_level(logging.INFO):
-        bot._maybe_log_unstuck_selection(
-            symbol="SUI/USDT:USDT",
-            pside="long",
-            entry_price=1.0,
-            current_price=1.1,
-            allowance=-41.0,
-        )
-
-    assert captured_events
-    assert not any("[unstuck] selecting" in record.message for record in caplog.records)
 
 
 def test_trailing_status_emits_on_change_then_hourly(monkeypatch):
@@ -4713,8 +4473,8 @@ def test_trailing_status_emits_on_change_then_hourly(monkeypatch):
             "status": "waiting_threshold",
             "threshold_met": False,
             "retracement_met": False,
-            "threshold_pct": 0.01,
-            "retracement_pct": 0.004,
+            "threshold_fraction": 0.01,
+            "retracement_fraction": 0.004,
             "threshold_price": 99_000.0,
             "retracement_price": 99_396.0,
         },
@@ -4787,20 +4547,20 @@ def test_trailing_status_materiality_boundaries_and_per_item_visibility(monkeypa
             "symbol": "BTC/USDT:USDT",
             "pside": "long",
             "kind": "entry",
-            "payload": {"status": "waiting_threshold", "threshold_pct": 0.01},
+            "payload": {"status": "waiting_threshold", "threshold_fraction": 0.01},
         },
         {
             "symbol": "ETH/USDT:USDT",
             "pside": "long",
             "kind": "entry",
-            "payload": {"status": "waiting_threshold", "threshold_pct": 0.01},
+            "payload": {"status": "waiting_threshold", "threshold_fraction": 0.01},
         },
     ]
     bot._build_trailing_status_items = lambda: deepcopy(items)
 
     bot._maybe_log_trailing_status()
     now[0] += 5 * 60 * 1000
-    items[0]["payload"]["threshold_pct"] = 0.0105
+    items[0]["payload"]["threshold_fraction"] = 0.0105
     bot._maybe_log_trailing_status()
 
     assert [event["operator_visible"] for event in captured_events] == [
@@ -4827,7 +4587,7 @@ def test_trailing_status_reappearing_item_is_operator_visible(monkeypatch):
         "symbol": "BTC/USDT:USDT",
         "pside": "long",
         "kind": "entry",
-        "payload": {"status": "waiting_threshold", "threshold_pct": 0.01},
+        "payload": {"status": "waiting_threshold", "threshold_fraction": 0.01},
     }
     items = [deepcopy(item)]
     bot._build_trailing_status_items = lambda: deepcopy(items)
@@ -4845,16 +4605,33 @@ def test_trailing_status_reappearing_item_is_operator_visible(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_update_pnls_all_lookback_backfills_when_cache_scope_is_narrower():
+async def test_update_pnls_shared_memory_backfills_bounded_origin_when_coverage_is_unknown():
     bot = _unit_bot()
+    bot.config = _gate_history_config({"live": {}})
     bot._live_risk_uses_authoritative_pnl = lambda: True
     cached_events = [
         SimpleNamespace(timestamp=1_700_000_000_000, id="fill-1", source_ids=["fill-1"])
     ]
 
+    class _Cache:
+        covered_start_ms = 0
+
+        def get_known_gaps(self):
+            return []
+
+        def mark_covered_start(self, start_ms):
+            self.covered_start_ms = start_ms
+
+        def load_metadata(self):
+            return {"covered_start_ms": self.covered_start_ms,
+                    "oldest_event_ts": cached_events[0].timestamp,
+                    "newest_event_ts": cached_events[0].timestamp,
+                    "history_scope": "window", "known_gaps": []}
+
     class _Manager:
         def __init__(self, events, *, history_scope="unknown"):
             self._events = list(events)
+            self.cache = _Cache()
             self.refresh = AsyncMock()
             self.refresh_latest = AsyncMock()
             self.history_scope = history_scope
@@ -4873,7 +4650,7 @@ async def test_update_pnls_all_lookback_backfills_when_cache_scope_is_narrower()
         _Manager(cached_events, history_scope="window")
     )
     bot.init_pnls = AsyncMock()
-    bot.live_value = lambda key: "all" if key == "pnls_max_lookback_days" else None
+    bot.live_value = lambda key: bot.config["live"][key]
     bot.get_exchange_time = lambda: 1_700_000_060_000
     bot._log_new_fill_events = lambda new_events: None
     bot._monitor_record_event = lambda *args, **kwargs: None
@@ -4884,14 +4661,19 @@ async def test_update_pnls_all_lookback_backfills_when_cache_scope_is_narrower()
     result = await bot.update_pnls()
 
     assert result is True
-    bot._pnls_manager.refresh.assert_awaited_once_with(start_ms=None, end_ms=None)
+    bot._pnls_manager.refresh.assert_awaited_once_with(
+        start_ms=1_700_000_060_000 - 129600 * 60_000, end_ms=None
+    )
     bot._pnls_manager.refresh_latest.assert_not_awaited()
-    assert bot._pnls_manager.history_scope == "all"
+    assert bot._pnls_manager.history_scope == "window"
+    assert bot._pnls_manager.cache.covered_start_ms == (
+        1_700_000_060_000 - 129600 * 60_000
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("matches_unconfirmed_create", [False, True])
-async def test_update_pnls_all_lookback_uses_incremental_refresh_when_cache_is_full_history(
+async def test_update_pnls_shared_memory_uses_incremental_refresh_when_cache_is_full_history(
     matches_unconfirmed_create,
 ):
     from ccxt.base.errors import RequestTimeout
@@ -4930,19 +4712,14 @@ async def test_update_pnls_all_lookback_uses_incremental_refresh_when_cache_is_f
             self.history_scope = scope
 
     bot.stop_signal_received = False
-    bot.config = _unit_config(
-        {
-            "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": "all",
-            }
-        }
+    bot.config = _gate_history_config(
+        {"live": {"fills": {"fills_recent_overlap_minutes": 10.0}}}
     )
     bot._pnls_manager = _with_fill_coverage_api(
         _Manager(cached_events, history_scope="all")
     )
     bot.init_pnls = AsyncMock()
-    bot.live_value = lambda key: "all" if key == "pnls_max_lookback_days" else None
+    bot.live_value = lambda key: bot.config["live"][key]
     bot.get_exchange_time = lambda: 1_700_000_060_000
     bot._log_new_fill_events = lambda new_events: None
     bot._monitor_record_event = lambda *args, **kwargs: None
@@ -5002,13 +4779,8 @@ async def test_update_pnls_pending_enrichment_advances_only_trailing_fetch_gener
             pass
 
     bot.stop_signal_received = False
-    bot.config = _unit_config(
-        {
-            "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": "all",
-            }
-        }
+    bot.config = _gate_history_config(
+        {"live": {"fills": {"fills_recent_overlap_minutes": 10.0}}}
     )
     bot._pnls_manager = _with_fill_coverage_api(_Manager(cached_events))
     bot.init_pnls = AsyncMock()
@@ -5061,37 +4833,51 @@ async def test_update_pnls_pending_enrichment_advances_only_trailing_fetch_gener
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("pnl_required", "cooldown_minutes", "expected_lookback_minutes"),
+    ("pnl_required", "cooldown_minutes", "expected_lookback_minutes", "memory_minutes",
+     "old_pnl_status", "old_pnl_source"),
     [
-        (True, 0.0, 30 * 24 * 60),
-        (False, 2.5, 4),
+        (True, 0.0, 30 * 24 * 60, 30 * 24 * 60, "complete", "authoritative"),
+        (False, 2.5, 4, 30 * 24 * 60, "complete", "authoritative"),
+        (True, 720.0, 721, 15, "pending", "unknown"),
+        (True, 720.0, 721, 15, "complete", fem.PNL_SOURCE_SYNTHETIC_DEGRADED),
+        (True, 2.5, 15, 15, "complete", "authoritative"),
     ],
-    ids=["pnl_risk", "entry_cooldown"],
+    ids=["pnl_risk", "entry_cooldown", "long_cooldown_pending_old_pnl",
+         "long_cooldown_degraded_old_pnl", "pnl_horizon_longer"],
 )
 async def test_update_pnls_bootstraps_required_consumer_lookback(
-    pnl_required, cooldown_minutes, expected_lookback_minutes
+    pnl_required, cooldown_minutes, expected_lookback_minutes, memory_minutes,
+    old_pnl_status, old_pnl_source
 ):
     bot = _unit_bot()
     bot._live_risk_uses_authoritative_pnl = lambda: pnl_required
     bot._max_configured_entry_cooldown_minutes = lambda: cooldown_minutes
     now_ms = 1_800_000_000_000
-    lookback_days = 30.0
     start_ms = now_ms - int(expected_lookback_minutes * 60_000)
+    memory_start_ms = now_ms - int(memory_minutes * 60_000)
     cached_events = [
         SimpleNamespace(
-            timestamp=start_ms - 60_000,
+            timestamp=(start_ms + 60_000 if start_ms < memory_start_ms else start_ms - 60_000),
             id="old-fill",
             source_ids=["old-fill"],
             symbol="BTC/USDT:USDT",
             position_side="long",
             side="sell",
-            qty=0.1,
+            qty=-0.1,
             price=10.0,
             pnl=1.0,
             fee_paid=0.0,
-            pnl_status="complete",
+            pnl_status=old_pnl_status,
+            pnl_source=old_pnl_source,
         )
     ]
+    increase = SimpleNamespace(
+        timestamp=now_ms - int(cooldown_minutes * 60_000 / 2),
+        id="still-relevant-increase", source_ids=["still-relevant-increase"],
+        symbol="BTC/USDT:USDT", position_side="long", side="buy", qty=0.1,
+        price=10.0, pnl=0.0, fee_paid=0.0, pnl_status="complete",
+        pnl_source="authoritative",
+    )
 
     class _Cache:
         def __init__(self):
@@ -5126,6 +4912,8 @@ async def test_update_pnls_bootstraps_required_consumer_lookback(
             self.history_scope = "window"
 
         async def _refresh_for_lookback(self, *, start_ms):
+            if cooldown_minutes > 0 and start_ms <= increase.timestamp:
+                self._events.append(increase)
             self.cache.mark_covered_start(start_ms)
             return True
 
@@ -5141,13 +4929,17 @@ async def test_update_pnls_bootstraps_required_consumer_lookback(
             self.history_scope = scope
 
     bot.stop_signal_received = False
-    bot.config = _unit_config(
+    bot.config = _gate_history_config(
         {
             "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": lookback_days,
-            }
-        }
+                "fills": {"fills_recent_overlap_minutes": 10.0},
+                "startup": {"risk_bootstrap_max_lookback_minutes": memory_minutes},
+            },
+            "bot": {
+                "long": {"entry_cooldown": {"base_duration_minutes": cooldown_minutes}}
+            },
+        },
+        memory_span_minutes=memory_minutes / 5.0,
     )
     bot._authoritative_pending_confirmations = {}
     bot._pnls_manager = _with_fill_coverage_api(_Manager(cached_events))
@@ -5168,6 +4960,21 @@ async def test_update_pnls_bootstraps_required_consumer_lookback(
     bot._pnls_manager.refresh_latest.assert_not_awaited()
     assert bot._pnls_manager.cache.get_covered_start_ms() == start_ms
     assert bot._pnls_manager.history_scope == "window"
+    if cooldown_minutes > 0:
+        assert bot._get_last_increase_fill_timestamps(
+            [increase.symbol], now_ms=now_ms
+        )[increase.symbol]["long"] == increase.timestamp
+    if pnl_required:
+        assert bot._realized_memory_origin_ms == memory_start_ms
+        assert bot._required_pnl_history_start_ms(now_ms, pnl_start_ms=start_ms) == (
+            True, memory_start_ms
+        )
+        if start_ms < memory_start_ms:
+            # Older structural facts do not become realized-PnL quality blockers.
+            assert bot._required_pnl_events(
+                bot._pnls_manager.get_events(), now_ms, pnl_start_ms=start_ms,
+                required=True, required_start_ms=memory_start_ms,
+            ) == []
 
 
 @pytest.mark.asyncio
@@ -5202,13 +5009,8 @@ async def test_update_pnls_empty_cache_uses_bounded_recent_fetch_without_history
             self.history_scope = scope
 
     bot.stop_signal_received = False
-    bot.config = _unit_config(
-        {
-            "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": "all",
-            }
-        }
+    bot.config = _gate_history_config(
+        {"live": {"fills": {"fills_recent_overlap_minutes": 10.0}}}
     )
     bot._authoritative_pending_confirmations = {}
     bot._pnls_manager = _with_fill_coverage_api(_Manager())
@@ -5295,13 +5097,14 @@ async def test_update_pnls_rechecks_hsl_requirement_after_delayed_flat_fill():
 
     manager = _with_fill_coverage_api(_Manager())
     bot.stop_signal_received = False
-    bot.config = _unit_config(
+    bot.config = _gate_history_config(
         {
             "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": 30.0,
+                "fills": {"fills_recent_overlap_minutes": 10.0},
+                "startup": {"risk_bootstrap_max_lookback_minutes": 43200.0},
             }
-        }
+        },
+        memory_span_minutes=8640.0,
     )
     bot._authoritative_pending_confirmations = {}
     bot._pnls_manager = manager
@@ -5412,13 +5215,16 @@ async def test_update_pnls_window_lookback_stays_blocked_when_known_gap_persists
             self.history_scope = scope
 
     bot.stop_signal_received = False
-    bot.config = _unit_config(
+    bot.config = _gate_history_config(
         {
             "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": lookback_days,
+                "fills": {"fills_recent_overlap_minutes": 10.0},
+                "startup": {
+                    "risk_bootstrap_max_lookback_minutes": lookback_days * 1440.0
+                },
             }
-        }
+        },
+        memory_span_minutes=lookback_days * 1440.0 / 5.0,
     )
     bot._authoritative_pending_confirmations = {}
     bot._trailing_fill_fetch_generation = 7
@@ -5533,13 +5339,16 @@ async def test_update_pnls_window_lookback_records_fills_after_known_gap_repair(
             self.history_scope = scope
 
     bot.stop_signal_received = False
-    bot.config = _unit_config(
+    bot.config = _gate_history_config(
         {
             "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": lookback_days,
+                "fills": {"fills_recent_overlap_minutes": 10.0},
+                "startup": {
+                    "risk_bootstrap_max_lookback_minutes": lookback_days * 1440.0
+                },
             }
-        }
+        },
+        memory_span_minutes=lookback_days * 1440.0 / 5.0,
     )
     bot._authoritative_pending_confirmations = {}
     bot._pnls_manager = _with_fill_coverage_api(_Manager(cached_events))
@@ -5564,6 +5373,8 @@ async def test_update_pnls_window_lookback_records_fills_after_known_gap_repair(
 
 @pytest.mark.asyncio
 async def test_update_pnls_window_lookback_uses_incremental_when_coverage_proven():
+    from fill_events_manager import FillRefreshWork
+
     bot = _unit_bot()
     bot._live_risk_uses_authoritative_pnl = lambda: True
     now_ms = 1_800_000_000_000
@@ -5621,13 +5432,16 @@ async def test_update_pnls_window_lookback_uses_incremental_when_coverage_proven
             self.history_scope = scope
 
     bot.stop_signal_received = False
-    bot.config = _unit_config(
+    bot.config = _gate_history_config(
         {
             "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": lookback_days,
+                "fills": {"fills_recent_overlap_minutes": 10.0},
+                "startup": {
+                    "risk_bootstrap_max_lookback_minutes": lookback_days * 1440.0
+                },
             }
-        }
+        },
+        memory_span_minutes=lookback_days * 1440.0 / 5.0,
     )
     bot._authoritative_pending_confirmations = {}
     sink = ListEventSink()
@@ -5640,6 +5454,16 @@ async def test_update_pnls_window_lookback_uses_incremental_when_coverage_proven
         monitor_sinks=[],
     )
     bot._pnls_manager = _with_fill_coverage_api(_Manager(cached_events))
+    bot._pnls_manager.refresh_latest.return_value = FillRefreshWork(
+        received_rows=1,
+        duplicate_rows=1,
+        changed_overlap_rows=0,
+        ignored_overlap_rows=0,
+        pnl_observations=0,
+        duplicate_days_checked=1,
+        day_replacements=0,
+        replay_reused=True,
+    )
     bot.init_pnls = AsyncMock()
     bot.live_value = lambda key: bot.config["live"][key]
     bot.get_exchange_time = lambda: now_ms
@@ -5676,6 +5500,17 @@ async def test_update_pnls_window_lookback_uses_incremental_when_coverage_proven
     assert event.data["coverage_ready_after"] is True
     assert event.data["coverage_reason_after"] == "window_covered"
     assert event.data["pending_pnl_count"] == 0
+    assert event.data["refresh_work"] == {
+        "received_rows": 1,
+        "duplicate_rows": 1,
+        "changed_overlap_rows": 0,
+        "ignored_overlap_rows": 0,
+        "pnl_observations": 0,
+        "duplicate_days_checked": 1,
+        "day_replacements": 0,
+        "replay_reused": True,
+    }
+    assert bot.freshness_ledger.surface_signature("fills") is not None
     assert bot._live_event_pipeline.close(timeout=2.0) is True
 
 
@@ -5772,13 +5607,16 @@ async def test_update_pnls_repairs_old_degraded_pnl_before_marking_fills_authori
             pass
 
     bot.stop_signal_received = False
-    bot.config = _unit_config(
+    bot.config = _gate_history_config(
         {
             "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": lookback_days,
+                "fills": {"fills_recent_overlap_minutes": 10.0},
+                "startup": {
+                    "risk_bootstrap_max_lookback_minutes": lookback_days * 1440.0
+                },
             }
-        }
+        },
+        memory_span_minutes=lookback_days * 1440.0 / 5.0,
     )
     bot._authoritative_pending_confirmations = {}
     bot._pnls_manager = _with_fill_coverage_api(_Manager())
@@ -5912,13 +5750,16 @@ async def test_update_pnls_ignores_pnl_without_an_active_consumer(
             pass
 
     bot.stop_signal_received = False
-    bot.config = _unit_config(
+    bot.config = _gate_history_config(
         {
             "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": lookback_days,
+                "fills": {"fills_recent_overlap_minutes": 10.0},
+                "startup": {
+                    "risk_bootstrap_max_lookback_minutes": lookback_days * 1440.0
+                },
             }
-        }
+        },
+        memory_span_minutes=lookback_days * 1440.0 / 5.0,
     )
     bot._authoritative_pending_confirmations = {}
     bot._pnls_manager = _with_fill_coverage_api(_Manager())
@@ -5988,12 +5829,13 @@ async def test_update_pnls_uses_confirmation_overlap_when_fills_pending():
             self.history_scope = scope
 
     bot.stop_signal_received = False
-    bot.config = _unit_config(
+    bot.config = _gate_history_config(
         {
             "live": {
-                "fills_confirmation_overlap_minutes": 60.0,
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": "all",
+                "fills": {
+                    "fills_confirmation_overlap_minutes": 60.0,
+                    "fills_recent_overlap_minutes": 10.0,
+                }
             }
         }
     )
@@ -6002,7 +5844,7 @@ async def test_update_pnls_uses_confirmation_overlap_when_fills_pending():
         _Manager(cached_events, history_scope="all")
     )
     bot.init_pnls = AsyncMock()
-    bot.live_value = lambda key: "all" if key == "pnls_max_lookback_days" else None
+    bot.live_value = lambda key: bot.config["live"][key]
     bot.get_exchange_time = lambda: 1_700_000_060_000
     bot._log_new_fill_events = lambda new_events: None
     bot._monitor_record_event = lambda *args, **kwargs: None
@@ -6018,178 +5860,6 @@ async def test_update_pnls_uses_confirmation_overlap_when_fills_pending():
         overlap=20,
         last_refresh_overlap_ms=60 * 60 * 1000,
     )
-
-
-@pytest.mark.asyncio
-async def test_update_pnls_widens_refresh_for_mismatched_trailing_fill_anchor(
-    monkeypatch,
-):
-    bot = _unit_bot()
-    bot._live_risk_uses_authoritative_pnl = lambda: True
-    now_ms = 1_800_000_000_000
-    position_anchor_ms = now_ms - 2 * 60 * 60 * 1000
-    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: now_ms)
-    symbol = "WLD/USDT:USDT"
-    cached_events = [
-        SimpleNamespace(
-            timestamp=position_anchor_ms - 24 * 60 * 60 * 1000,
-            id="stale-close",
-            source_ids=["stale-close"],
-        )
-    ]
-
-    class _Manager:
-        def __init__(self):
-            self._events = list(cached_events)
-            self.refresh = AsyncMock()
-            self.refresh_latest = AsyncMock()
-
-        def get_events(self):
-            return list(self._events)
-
-        def get_history_scope(self):
-            return "all"
-
-        def set_history_scope(self, scope):
-            pass
-
-    bot.stop_signal_received = False
-    bot.config = _unit_config(
-        {
-            "live": {
-                "fills_confirmation_overlap_minutes": 60.0,
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": "all",
-            }
-        }
-    )
-    bot.positions = {
-        symbol: {
-            "long": {
-                "size": 165.0,
-                "price": 0.3896,
-                "timestamp": position_anchor_ms,
-            }
-        }
-    }
-    bot._trailing_fill_confirmation_diagnostics = {
-        (symbol, "long"): {
-            "failed_predicates": ["fill_after_state_mismatch"],
-            "fill_timestamp_ms": cached_events[0].timestamp,
-        }
-    }
-    bot._authoritative_pending_confirmations = {"fills": 2}
-    bot._pnls_manager = _with_fill_coverage_api(_Manager())
-    bot.init_pnls = AsyncMock()
-    bot.live_value = lambda key: bot.config["live"][key]
-    bot.get_exchange_time = lambda: now_ms
-    bot._log_new_fill_events = lambda new_events: None
-    bot._monitor_record_event = lambda *args, **kwargs: None
-    bot._monitor_record_error = lambda *args, **kwargs: None
-    bot.logging_level = 0
-    bot._health_rate_limits = 0
-
-    async def acquire_under_fill_lock(generation):
-        assert bot._pnls_refresh_lock.locked()
-        assert generation == bot._trailing_fill_refresh_started_generation
-
-    bot._refresh_trailing_reset_evidence = AsyncMock(
-        side_effect=acquire_under_fill_lock
-    )
-
-    result = await bot.update_pnls(source="routine_prefetch:trailing_recovery")
-
-    assert result is True
-    bot._refresh_trailing_reset_evidence.assert_awaited_once()
-    bot._pnls_manager.refresh.assert_awaited_once_with(
-        start_ms=position_anchor_ms - 5 * 60 * 1000,
-        end_ms=None,
-    )
-    bot._pnls_manager.refresh_latest.assert_not_awaited()
-    state = bot._trailing_fill_history_recovery_state
-    assert state["retry_count"] == 1
-    assert state["next_retry_ms"] == now_ms + 5 * 60 * 1000
-
-
-@pytest.mark.asyncio
-async def test_mandatory_fill_confirmation_does_not_widen_trailing_recovery(
-    monkeypatch,
-):
-    bot = _unit_bot()
-    bot._live_risk_uses_authoritative_pnl = lambda: True
-    now_ms = 1_800_000_000_000
-    position_anchor_ms = now_ms - 180 * 24 * 60 * 60 * 1000
-    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: now_ms)
-    symbol = "WLD/USDT:USDT"
-    cached_events = [
-        SimpleNamespace(
-            timestamp=position_anchor_ms,
-            id="stale-fill",
-            source_ids=["stale-fill"],
-        )
-    ]
-
-    class _Manager:
-        def __init__(self):
-            self._events = list(cached_events)
-            self.refresh = AsyncMock()
-            self.refresh_latest = AsyncMock()
-
-        def get_events(self):
-            return list(self._events)
-
-        def get_history_scope(self):
-            return "all"
-
-        def set_history_scope(self, scope):
-            pass
-
-    bot.stop_signal_received = False
-    bot.config = _unit_config(
-        {
-            "live": {
-                "fills_confirmation_overlap_minutes": 60.0,
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": "all",
-            }
-        }
-    )
-    bot.positions = {
-        symbol: {
-            "long": {
-                "size": 1.0,
-                "price": 100.0,
-                "timestamp": position_anchor_ms,
-            }
-        }
-    }
-    bot.exchange = "weex"
-    bot._trailing_fill_confirmation_diagnostics = {
-        (symbol, "long"): {
-            "failed_predicates": ["fill_after_state_mismatch"],
-            "fill_timestamp_ms": position_anchor_ms,
-        }
-    }
-    bot._authoritative_pending_confirmations = {"fills": 2}
-    bot._pnls_manager = _with_fill_coverage_api(_Manager())
-    bot.init_pnls = AsyncMock()
-    bot.live_value = lambda key: bot.config["live"][key]
-    bot.get_exchange_time = lambda: now_ms
-    bot._log_new_fill_events = lambda new_events: None
-    bot._monitor_record_event = lambda *args, **kwargs: None
-    bot._monitor_record_error = lambda *args, **kwargs: None
-    bot.logging_level = 0
-    bot._health_rate_limits = 0
-
-    result = await bot.update_pnls(source="staged_refresh:fills_confirmation")
-
-    assert result is True
-    bot._pnls_manager.refresh.assert_not_awaited()
-    bot._pnls_manager.refresh_latest.assert_awaited_once_with(
-        overlap=20,
-        last_refresh_overlap_ms=60 * 60 * 1000,
-    )
-    assert getattr(bot, "_trailing_fill_history_recovery_state", {}) == {}
 
 
 @pytest.mark.asyncio
@@ -6233,13 +5903,8 @@ async def test_update_pnls_propagates_unexpected_refresh_errors_without_retainin
             self.history_scope = scope
 
     bot.stop_signal_received = False
-    bot.config = _unit_config(
-        {
-            "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": "all",
-            }
-        }
+    bot.config = _gate_history_config(
+        {"live": {"fills": {"fills_recent_overlap_minutes": 10.0}}}
     )
     sink = ListEventSink()
     bot.exchange = "bybit"
@@ -6254,7 +5919,7 @@ async def test_update_pnls_propagates_unexpected_refresh_errors_without_retainin
         _Manager(cached_events, history_scope="all")
     )
     bot.init_pnls = AsyncMock()
-    bot.live_value = lambda key: "all" if key == "pnls_max_lookback_days" else None
+    bot.live_value = lambda key: bot.config["live"][key]
     bot.get_exchange_time = lambda: 1_700_000_060_000
     bot._log_new_fill_events = lambda new_events: None
     bot._monitor_record_event = lambda *args, **kwargs: None
@@ -6362,17 +6027,12 @@ async def test_update_pnls_failure_logs_only_bounded_status_and_code(caplog):
             self.history_scope = scope
 
     bot.stop_signal_received = False
-    bot.config = _unit_config(
-        {
-            "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": "all",
-            }
-        }
+    bot.config = _gate_history_config(
+        {"live": {"fills": {"fills_recent_overlap_minutes": 10.0}}}
     )
     bot._pnls_manager = _with_fill_coverage_api(_Manager())
     bot.init_pnls = AsyncMock()
-    bot.live_value = lambda key: "all" if key == "pnls_max_lookback_days" else None
+    bot.live_value = lambda key: bot.config["live"][key]
     bot.get_exchange_time = lambda: 1_700_000_060_000
     bot._log_new_fill_events = lambda new_events: None
     bot._monitor_record_event = lambda *args, **kwargs: None
@@ -6418,13 +6078,8 @@ async def test_update_pnls_rate_limit_does_not_advance_trailing_fetch_generation
             pass
 
     bot.stop_signal_received = False
-    bot.config = _unit_config(
-        {
-            "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": "all",
-            }
-        }
+    bot.config = _gate_history_config(
+        {"live": {"fills": {"fills_recent_overlap_minutes": 10.0}}}
     )
     bot._pnls_manager = _with_fill_coverage_api(_Manager(cached_events))
     bot.init_pnls = AsyncMock()
@@ -6476,13 +6131,8 @@ async def test_update_pnls_emits_summary_when_exchange_time_resync_handles_error
             self.history_scope = scope
 
     bot.stop_signal_received = False
-    bot.config = _unit_config(
-        {
-            "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": "all",
-            }
-        }
+    bot.config = _gate_history_config(
+        {"live": {"fills": {"fills_recent_overlap_minutes": 10.0}}}
     )
     sink = ListEventSink()
     bot.exchange = "binance"
@@ -6497,7 +6147,7 @@ async def test_update_pnls_emits_summary_when_exchange_time_resync_handles_error
         _Manager(cached_events, history_scope="all")
     )
     bot.init_pnls = AsyncMock()
-    bot.live_value = lambda key: "all" if key == "pnls_max_lookback_days" else None
+    bot.live_value = lambda key: bot.config["live"][key]
     bot.get_exchange_time = lambda: 1_700_000_060_000
     bot._log_new_fill_events = lambda new_events: None
     bot._monitor_record_event = lambda *args, **kwargs: None
@@ -6558,17 +6208,12 @@ async def test_update_pnls_suppresses_inflight_shutdown_refresh_error(caplog):
 
     bot.stop_signal_received = False
     bot._shutdown_in_progress = False
-    bot.config = _unit_config(
-        {
-            "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": "all",
-            }
-        }
+    bot.config = _gate_history_config(
+        {"live": {"fills": {"fills_recent_overlap_minutes": 10.0}}}
     )
     bot._pnls_manager = _with_fill_coverage_api(_Manager(cached_events))
     bot.init_pnls = AsyncMock()
-    bot.live_value = lambda key: "all" if key == "pnls_max_lookback_days" else None
+    bot.live_value = lambda key: bot.config["live"][key]
     bot.get_exchange_time = lambda: 1_700_000_060_000
     bot._log_new_fill_events = lambda new_events: None
     bot._monitor_record_event = lambda *args, **kwargs: None
@@ -6618,7 +6263,7 @@ async def test_refresh_authoritative_state_staged_applies_fake_snapshots():
     bot.balance_override = None
     bot._balance_override_logged = False
     bot.previous_hysteresis_balance = None
-    bot.balance_hysteresis_snap_pct = 0.02
+    bot.balance_hysteresis_snap_fraction = 0.02
     bot.balance_raw = 0.0
     bot.balance = 0.0
     bot._exchange_reported_balance_raw = 0.0
@@ -6818,7 +6463,7 @@ async def test_refresh_authoritative_state_staged_applies_bybit_snapshots():
     bot.balance_override = None
     bot._balance_override_logged = False
     bot.previous_hysteresis_balance = None
-    bot.balance_hysteresis_snap_pct = 0.02
+    bot.balance_hysteresis_snap_fraction = 0.02
     bot.balance_raw = 0.0
     bot.balance = 0.0
     bot._exchange_reported_balance_raw = 0.0
@@ -6965,7 +6610,7 @@ async def test_refresh_protective_authoritative_state_uses_account_critical_surf
     bot.balance_override = None
     bot._balance_override_logged = False
     bot.previous_hysteresis_balance = None
-    bot.balance_hysteresis_snap_pct = 0.02
+    bot.balance_hysteresis_snap_fraction = 0.02
     bot.balance_raw = 0.0
     bot.balance = 0.0
     bot._exchange_reported_balance_raw = 0.0
@@ -7327,7 +6972,7 @@ async def test_refresh_authoritative_state_staged_invalid_exchange_balance_raise
     bot.balance_raw = 50.0
     bot.balance_override = None
     bot.previous_hysteresis_balance = 50.0
-    bot.balance_hysteresis_snap_pct = 0.02
+    bot.balance_hysteresis_snap_fraction = 0.02
     bot._exchange_reported_balance_raw = 50.0
     bot._apply_open_orders_snapshot = AsyncMock()
     bot._apply_positions_snapshot = MagicMock()
@@ -7369,7 +7014,7 @@ async def test_refresh_authoritative_state_staged_does_not_partially_commit_on_i
     bot.balance = 50.0
     bot.balance_raw = 50.0
     bot.previous_hysteresis_balance = 50.0
-    bot.balance_hysteresis_snap_pct = 0.02
+    bot.balance_hysteresis_snap_fraction = 0.02
     bot.balance_override = "invalid"
     bot._balance_override_logged = False
     bot._exchange_reported_balance_raw = 50.0
@@ -7627,7 +7272,7 @@ async def test_update_balance_override_does_not_reset_hysteresis_anchor():
     bot.balance_override = 250.0
     bot._balance_override_logged = False
     bot.previous_hysteresis_balance = 133.0
-    bot.balance_hysteresis_snap_pct = 0.02
+    bot.balance_hysteresis_snap_fraction = 0.02
 
     ok = await bot.update_balance()
     assert ok is True
@@ -7646,7 +7291,7 @@ def test_apply_balance_snapshot_honors_override_and_retains_exchange_raw(caplog)
     bot.balance_override = 250.0
     bot._balance_override_logged = False
     bot.previous_hysteresis_balance = 133.0
-    bot.balance_hysteresis_snap_pct = 0.02
+    bot.balance_hysteresis_snap_fraction = 0.02
 
     with caplog.at_level(logging.INFO):
         ok = bot._apply_balance_snapshot(123.45)
@@ -7711,12 +7356,12 @@ def test_accessor_returns_raw_when_present():
     assert bot.get_hysteresis_snapped_balance() == pytest.approx(1000.0)
 
 
-def test_get_wallet_exposure_limit_uses_configured_n_positions_only():
+def test_get_wallet_exposure_limit_ratio_uses_configured_n_positions_only():
     bot = _unit_bot()
     bot.coin_overrides = {}
 
     def bot_value(pside, key):
-        if key == "total_wallet_exposure_limit":
+        if key == "total_wallet_exposure_limit_ratio":
             return 1.4
         if key == "n_positions":
             return 7
@@ -7726,70 +7371,41 @@ def test_get_wallet_exposure_limit_uses_configured_n_positions_only():
     bot.get_max_n_positions = lambda pside: 1
     bot.get_current_n_positions = lambda pside: 99
 
-    wel = bot.get_wallet_exposure_limit("long")
+    wel = bot.get_wallet_exposure_limit_ratio("long")
     assert wel == pytest.approx(0.2)
 
 
-def test_balance_peak_uses_raw_not_snapped():
-    """Core bug regression: balance_peak must be derived from raw balance, not snapped.
-
-    After a profit fill, raw balance advances (e.g. 1010) but snapped balance
-    may remain stale (e.g. 1000) due to hysteresis. The peak calculation must
-    use raw balance so that balance_peak is correct.
-
-    balance_peak = balance_raw + (pnls_cumsum_max - pnls_cumsum_last)
-
-    With raw=1010, cumsum_max=100, cumsum_last=100:
-        peak_from_raw = 1010 + (100 - 100) = 1010  ← correct
-        peak_from_snap = 1000 + (100 - 100) = 1000  ← WRONG (stale)
-    """
-    import types
-    from unittest.mock import MagicMock
-
-    import numpy as np
-
+def test_unstuck_allowance_uses_raw_not_snapped_balance():
+    """Hysteresis lag must not change the balance passed to v9 risk arithmetic."""
     bot = _unit_bot()
     bot.balance = 1000.0  # snapped (stale)
     bot.balance_raw = 1010.0  # raw (advanced after profit fill)
-    bot._pnls_manager = MagicMock()
-    bot._pnls_manager.get_events.return_value = [
-        types.SimpleNamespace(pnl=100.0, timestamp=1.0),
-    ]
-
-    # Simulate the calc_auto_unstuck_allowance_from_scratch peak calculation
-    events = bot._pnls_manager.get_events()
-    pnls_cumsum = np.array([ev.pnl for ev in events]).cumsum()
-    pnls_cumsum_max = float(pnls_cumsum.max())
-    pnls_cumsum_last = float(pnls_cumsum[-1])
-
-    # Using raw balance (correct)
-    balance_peak_raw = bot.get_raw_balance() + (pnls_cumsum_max - pnls_cumsum_last)
-    assert balance_peak_raw == pytest.approx(1010.0)
-
-    # Using snapped balance (would be wrong)
-    balance_peak_snapped = bot.get_hysteresis_snapped_balance() + (
-        pnls_cumsum_max - pnls_cumsum_last
+    drawdown = 10.0
+    raw_allowance = passivbot_module.pbr.calc_auto_unstuck_allowance_v9(
+        bot.get_raw_balance(), 0.125, 1.0, drawdown
     )
-    assert balance_peak_snapped == pytest.approx(1000.0)
-
-    # The raw-based peak is correct and higher
-    assert balance_peak_raw > balance_peak_snapped
+    snapped_allowance = passivbot_module.pbr.calc_auto_unstuck_allowance_v9(
+        bot.get_hysteresis_snapped_balance(), 0.125, 1.0, drawdown
+    )
+    assert raw_allowance == 117.5
+    assert snapped_allowance == 116.25
+    assert raw_allowance > snapped_allowance
 
 
 def test_effective_min_cost_filter_uses_snapped_balance():
     bot = _unit_bot()
-    bot.config["live"]["strategy_kind"] = "ema_anchor"
-    bot._strategy_params_to_rust_dict = lambda pside, symbol=None: {"base_qty_pct": 0.5}
+    bot.config['bot']["portfolio"]['strategy_kind'] = "ema_anchor"
+    bot._strategy_params_to_rust_dict = lambda pside, symbol=None: {"base_qty_fraction": 0.5}
     bot.balance = 100.0
     bot.balance_raw = 10.0
     bot.effective_min_cost = {"BTC/USDT:USDT": 40.0}
     bot.live_value = lambda key: key == "filter_by_min_effective_cost"
-    bot.get_wallet_exposure_limit = lambda pside, symbol=None: 1.0
+    bot.get_wallet_exposure_limit_ratio = lambda pside, symbol=None: 1.0
     bot.bot_value = lambda pside, key: (
-        1.0 if key == "total_wallet_exposure_limit" else 0.0
+        1.0 if key == "total_wallet_exposure_limit_ratio" else 0.0
     )
     bot.bp = lambda pside, key, symbol=None: (
-        0.5 if key == "entry_initial_qty_pct" else 0.0
+        0.5 if key == "entry_initial_qty_fraction" else 0.0
     )
 
     # Passes only when snapped balance is used:
@@ -7802,13 +7418,13 @@ def test_effective_min_cost_filter_uses_active_strategy_initial_sizing(monkeypat
     bot.balance = 100.0
     bot.effective_min_cost = {"BTC/USDT:USDT": 40.0}
     bot.config = _unit_config(
-        {"live": {"strategy_kind": "ema_anchor"}, "bot": {"long": {}}}
+        {"live": {}, "bot": {"long": {}, "portfolio": {"strategy_kind": "ema_anchor"}}}
     )
     bot.live_value = lambda key: key == "filter_by_min_effective_cost"
-    bot.get_wallet_exposure_limit = lambda pside, symbol=None: 1.0
+    bot.get_wallet_exposure_limit_ratio = lambda pside, symbol=None: 1.0
     bot.bp = lambda pside, key, symbol=None: (
         0.0
-        if key == "risk_we_excess_allowance_pct"
+        if key == "risk_we_excess_allowance_fraction"
         else (
             "bounded"
             if key == "risk_we_excess_allowance_mode"
@@ -7816,9 +7432,9 @@ def test_effective_min_cost_filter_uses_active_strategy_initial_sizing(monkeypat
         )
     )
     bot.bot_value = lambda pside, key: (
-        1.0 if key == "total_wallet_exposure_limit" else 0.0
+        1.0 if key == "total_wallet_exposure_limit_ratio" else 0.0
     )
-    bot._strategy_params_to_rust_dict = lambda pside, symbol=None: {"base_qty_pct": 0.5}
+    bot._strategy_params_to_rust_dict = lambda pside, symbol=None: {"base_qty_fraction": 0.5}
     monkeypatch.setattr(
         passivbot_module, "normalize_strategy_kind", lambda value: "ema_anchor"
     )
@@ -7847,8 +7463,23 @@ async def test_update_effective_min_cost_uses_executable_min_qty():
     assert bot.effective_min_cost[symbol] == pytest.approx(88.165)
 
 
+@pytest.mark.asyncio
+async def test_failed_legacy_minimum_cost_refresh_drops_previous_value():
+    symbol = "SOL/USDT:USDT"
+    bot = _unit_bot()
+    bot.effective_min_cost = {symbol: 1.0}
+
+    async def no_prices(symbols, **kwargs):
+        return {}
+
+    bot._get_live_last_prices = no_prices
+    await bot.update_effective_min_cost(symbol)
+
+    assert symbol not in bot.effective_min_cost
+
+
 def test_open_unstuck_order_does_not_gate_live_unstuck_configuration():
-    # Rust owns auto-unstuck emission from the realized-PnL cumsum facts. A
+    # Rust owns auto-unstuck emission from continuous realized-loss memory. A
     # resting unstuck order must not add a Python-only suppression path; any
     # duplicate-order risk rides normal order reconciliation.
     bot = _unit_bot()
@@ -7908,7 +7539,7 @@ async def test_protective_panic_orchestrator_payload_omits_ema_dependencies(
         active_symbols = []
         _config_hedge_mode = True
         hedge_mode = True
-        config = _unit_config({"live": {"strategy_kind": "trailing_martingale"}})
+        config = _unit_config({"live": {}, "bot": {"portfolio": {"strategy_kind": "trailing_martingale"}}})
         coin_overrides = {}
         markets_dict = {symbol: {"active": True, "maker": 0.0002, "taker": 0.0004}}
         qty_steps = {symbol: 0.001}
@@ -7917,17 +7548,17 @@ async def test_protective_panic_orchestrator_payload_omits_ema_dependencies(
         min_costs = {symbol: 5.0}
         c_mults = {symbol: 1.0}
         effective_min_cost = {symbol: 5.0}
-        _get_exchange_fee_rates = pb_mod.Passivbot._get_exchange_fee_rates
+        _get_exchange_fee_fractions = pb_mod.Passivbot._get_exchange_fee_fractions
 
         def config_get(self, keys):
             return None
 
         def live_value(self, key):
             values = {
-                "filter_by_min_effective_cost": False,
+                "side_activation": {"long": True, "short": True},
+                "filter_by_min_effective_cost": {"long": False, "short": False},
                 "market_orders_allowed": True,
-                "market_order_near_touch_threshold": 0.0,
-                "max_realized_loss_pct": 1.0,
+                "market_order_near_touch_fraction": 0.0,
             }
             return values.get(key, False)
 
@@ -8038,20 +7669,20 @@ async def test_protective_panic_orchestrator_payload_omits_ema_dependencies(
     }
 
 
-def test_live_max_realized_loss_pct_preserves_zero_and_defaults_none():
-    import passivbot as pb_mod
+def test_live_loss_gate_enablement_is_explicit_even_with_a_zero_cap():
+    from config.risk_memory import require_loss_realization_policy
 
-    class FakeBot:
-        def __init__(self, value):
-            self.value = value
-
-        def live_value(self, key):
-            assert key == "max_realized_loss_pct"
-            return self.value
-
-    helper = pb_mod.Passivbot._live_max_realized_loss_pct
-    assert helper(FakeBot(0.0)) == pytest.approx(0.0)
-    assert helper(FakeBot(None)) == pytest.approx(1.0)
+    bot = _unit_bot()
+    gate = bot.config["bot"]["portfolio"]["risk"]["loss_realization"]["loss_gate"]
+    assert bot._loss_gate_enabled() is False
+    gate["max_realized_drawdown_fraction"] = 0.0
+    assert bot._loss_gate_enabled() is False
+    gate["enabled"] = True
+    assert bot._loss_gate_enabled() is True
+    assert require_loss_realization_policy(bot.config)[1:] == (True, 0.0)
+    del gate["max_realized_drawdown_fraction"]
+    with pytest.raises(ValueError, match="max_realized_drawdown_fraction"):
+        bot._loss_gate_enabled()
 
 
 def test_orchestrator_exchange_params_require_live_fee_metadata():
@@ -8064,43 +7695,35 @@ def test_orchestrator_exchange_params_require_live_fee_metadata():
     bot.min_costs = {symbol: 5.0}
     bot.c_mults = {symbol: 1.0}
 
-    with pytest.raises(ValueError, match="missing taker_fee"):
+    with pytest.raises(ValueError, match="missing taker_fee_fraction"):
         Passivbot._orchestrator_exchange_params(bot, symbol)
 
 
-def test_unstuck_logging_peak_stays_stable_when_profit_updates_both_balance_and_pnl():
-    """Regression for peak drift: peak must not decay when profits increase pnl_last and balance_raw."""
+def test_unstuck_logging_peak_stays_stable_when_profit_repays_realized_drawdown():
+    """Profit changes actual balance and repays D without hysteresis peak drift."""
     bot = _unit_bot()
     bot.balance = 100.0  # stale snapped value to simulate hysteresis lag
 
     def bot_value(pside, key):
-        if key == "total_wallet_exposure_limit":
+        if key == "total_wallet_exposure_limit_ratio":
             return 1.0
-        if key == "unstuck_loss_allowance_pct":
+        if key == "unstuck_loss_allowance_fraction":
             return 0.1
         return 0.0
 
     bot.bot_value = bot_value
 
-    # State A: peak = 100 + (100 - 0) = 200
+    # State A: remembered loss is 100, so actual B + D is 200.
     bot.balance_raw = 100.0
-    bot._pnls_manager = types.SimpleNamespace(
-        get_events=lambda **kwargs: [
-            types.SimpleNamespace(pnl=100.0),
-            types.SimpleNamespace(pnl=-100.0),
-        ]
-    )
+    bot._pnls_manager = object()
+    memory = {"drawdown": 100.0}
+    bot._get_realized_loss_memory = lambda: dict(memory)
     info_a = bot._calc_unstuck_allowance_for_logging("long")
 
-    # State B (after net +50 realized since trough): peak should still be 200
-    # If snapped balance were incorrectly used here, peak would drift down to 150.
+    # State B: a +50 profit in the same minute repays half the remembered loss.
+    # Snapped balance remains 100; the factual B + D is still 200.
     bot.balance_raw = 150.0
-    bot._pnls_manager = types.SimpleNamespace(
-        get_events=lambda **kwargs: [
-            types.SimpleNamespace(pnl=100.0),
-            types.SimpleNamespace(pnl=-50.0),
-        ]
-    )
+    memory["drawdown"] = 50.0
     info_b = bot._calc_unstuck_allowance_for_logging("long")
 
     assert info_a["status"] == "ok"
@@ -8109,39 +7732,30 @@ def test_unstuck_logging_peak_stays_stable_when_profit_updates_both_balance_and_
     assert info_b["peak"] == pytest.approx(200.0)
 
 
-def test_unstuck_logging_uses_only_configured_pnl_lookback():
-    now_ms = 10 * 86_400_000
+def test_unstuck_logging_uses_shared_realized_memory():
+    from v9_risk_reference import allowance, f32, mul
+
     bot = _unit_bot()
     bot.balance = 1000.0
     bot.balance_raw = 1000.0
-    _set_pnl_lookback(bot, lookback_days=1.0, now_ms=now_ms)
 
     def bot_value(pside, key):
-        if key == "total_wallet_exposure_limit":
+        if key == "total_wallet_exposure_limit_ratio":
             return 1.0
-        if key == "unstuck_loss_allowance_pct":
+        if key == "unstuck_loss_allowance_fraction":
             return 0.01
         return 0.0
 
     bot.bot_value = bot_value
-    bot._pnls_manager = types.SimpleNamespace(
-        get_events=lambda start_ms=None, end_ms=None, symbol=None: [
-            ev
-            for ev in [
-                types.SimpleNamespace(pnl=100.0, timestamp=now_ms - 3 * 86_400_000),
-                types.SimpleNamespace(pnl=-80.0, timestamp=now_ms - 3 * 86_400_000 + 1),
-                types.SimpleNamespace(pnl=10.0, timestamp=now_ms - 60_000),
-            ]
-            if start_ms is None or ev.timestamp >= start_ms
-        ]
-    )
+    bot._pnls_manager = object()
+    bot._get_realized_loss_memory = lambda: {"drawdown": 5.0}
 
     info = bot._calc_unstuck_allowance_for_logging("long")
 
     assert info["status"] == "ok"
-    assert info["peak"] == pytest.approx(1000.0)
-    assert info["pct_from_peak"] == pytest.approx(0.0)
-    assert info["allowance"] == pytest.approx(10.0)
+    assert info["peak"] == 1005.0
+    assert info["change_from_peak_percent"] == pytest.approx((1000.0 / 1005.0 - 1.0) * 100.0)
+    assert info["allowance"] == allowance(1000.0, mul(f32(0.01), f32(1.0)), 5.0)
 
 
 @pytest.mark.asyncio
@@ -8296,19 +7910,26 @@ def test_authoritative_barrier_waits_for_next_epoch_confirmation():
 
 
 @pytest.mark.parametrize(
-    ("pnl_required", "cooldown_minutes", "pnl_start_ms", "expected"),
+    ("pnl_required", "cooldown_minutes", "pnl_start_ms", "span_minutes", "origin_ms", "expected"),
     [
-        (True, 720.0, None, (True, None)),
-        (True, 720.0, 1_000_000, (True, 1_000_000)),
-        (False, 2.5, 1_000_000, (True, 9_760_000)),
-        (False, 0.0, 1_000_000, (False, None)),
+        (True, 720.0, None, 43200.0, None, (True, 0)),
+        (True, 720.0, 1_000_000, 3.0, None, (True, 0)),
+        (True, 720.0, None, 3.0, 1_000_000, (True, 0)),
+        (True, 2.5, None, 3.0, 1_000_000, (True, 1_000_000)),
+        (True, 0.0, None, 3.0, None, (True, 9_100_000)),
+        (False, 2.5, 1_000_000, 3.0, None, (True, 9_760_000)),
+        (False, 0.0, 1_000_000, 3.0, None, (False, None)),
     ],
-    ids=["pnl_all", "pnl_window", "cooldown_only", "routine_only"],
+    ids=["shared_origin_zero", "cooldown_before_new_origin", "cooldown_before_retained_origin",
+         "shared_origin_before_cooldown", "shared_origin_only", "cooldown_only", "routine_only"],
 )
 def test_required_fill_history_start_follows_enabled_consumer(
-    pnl_required, cooldown_minutes, pnl_start_ms, expected
+    pnl_required, cooldown_minutes, pnl_start_ms, span_minutes, origin_ms, expected
 ):
     bot = _unit_bot()
+    bot.config = _gate_history_config({"live": {}}, memory_span_minutes=span_minutes)
+    if origin_ms is not None:
+        bot._realized_memory_origin_ms = origin_ms
     bot._orchestrator_uses_realized_pnl = lambda: pnl_required
     bot._equity_hard_stop_required_fill_history_start_ms = (
         lambda now_ms, *, pnl_start_ms: (False, None)
@@ -8332,7 +7953,7 @@ def test_hsl_estimation_does_not_add_a_strict_fill_history_requirement(
     enabled, cooldown_minutes, expected
 ):
     bot = _unit_bot()
-    bot.config["bot"]["long"]["hsl"].update(
+    bot.config["bot"]["long"]["risk"]["hsl"].update(
         enabled=enabled, restart_after_red_policy="always"
     )
     bot._orchestrator_uses_realized_pnl = lambda: False
@@ -8359,49 +7980,6 @@ def test_staged_refresh_plan_defers_fills_until_next_minute(monkeypatch):
     monkeypatch.setattr(passivbot_module, "utc_ms", lambda: 180_000)
     plan = bot._authoritative_staged_refresh_plan()
 
-    assert plan == {"balance", "positions", "open_orders", "fills"}
-
-
-def test_staged_refresh_plan_schedules_trailing_recovery_without_barrier(
-    monkeypatch,
-):
-    bot = _unit_bot()
-    bot.freshness_ledger = FreshnessLedger(now_ms=0)
-    bot._authoritative_pending_confirmations = {}
-    bot._fill_history_coverage_ready = lambda: True
-    bot._trailing_fill_recovery_prefetch_due = lambda: True
-    scheduled = []
-    bot._schedule_routine_fill_refresh_prefetch = (
-        lambda *, reason: scheduled.append(reason) or True
-    )
-    bot.freshness_ledger.stamp("fills", ("fills", "fresh"), now_ms=120_010, epoch=1)
-
-    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: 120_500)
-    plan = bot._authoritative_staged_refresh_plan()
-
-    assert scheduled == ["trailing_recovery"]
-    assert plan == {"balance", "positions", "open_orders"}
-    assert bot._authoritative_pending_confirmations == {}
-
-
-def test_staged_refresh_plan_keeps_stale_fills_during_trailing_recovery(
-    monkeypatch,
-):
-    bot = _unit_bot()
-    bot.freshness_ledger = FreshnessLedger(now_ms=0)
-    bot._authoritative_pending_confirmations = {}
-    bot._fill_history_coverage_ready = lambda: True
-    bot._trailing_fill_recovery_prefetch_due = lambda: True
-    scheduled = []
-    bot._schedule_routine_fill_refresh_prefetch = (
-        lambda *, reason: scheduled.append(reason) or True
-    )
-    bot.freshness_ledger.stamp("fills", ("fills", "stale"), now_ms=120_010, epoch=1)
-
-    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: 360_500)
-    plan = bot._authoritative_staged_refresh_plan()
-
-    assert scheduled == []
     assert plan == {"balance", "positions", "open_orders", "fills"}
 
 
@@ -8460,7 +8038,10 @@ def test_staged_refresh_plan_keeps_fills_when_known_gap_overlaps_lookback(monkey
             get_history_scope=lambda: "window",
         )
     )
-    bot.config = _unit_config({"live": {"pnls_max_lookback_days": 1.0}})
+    bot.config = _gate_history_config(
+        {"live": {"startup": {"risk_bootstrap_max_lookback_minutes": 1440.0}}},
+        memory_span_minutes=288.0,
+    )
     bot.live_value = lambda key: bot.config["live"][key]
     bot.get_exchange_time = lambda: now_ms
     bot.freshness_ledger.stamp("fills", ("fills", "fresh"), now_ms=120_010, epoch=1)
@@ -8512,6 +8093,7 @@ def test_positions_change_without_fills_requests_full_confirmation():
     bot = _unit_bot()
     bot.freshness_ledger = FreshnessLedger(now_ms=0)
     bot._authoritative_pending_confirmations = {}
+    bot.open_orders = {}
 
     bot._begin_authoritative_refresh_epoch()
     bot._record_authoritative_surface("balance", ("b", 1))
@@ -8539,9 +8121,9 @@ def test_staged_planner_preconditions_require_current_epoch_surfaces():
     bot._begin_authoritative_refresh_epoch()
     ok, details = bot._staged_planner_precondition_state(include_market_snapshot=False)
     assert ok is False
-    assert details["missing"] == sorted(ACCOUNT_SURFACES)
+    assert details["missing"] == sorted(ACCOUNT_SURFACES - {"fills"})
 
-    for surface in ACCOUNT_SURFACES:
+    for surface in ACCOUNT_SURFACES - {"fills"}:
         bot._record_authoritative_surface(surface, (surface, "fresh"))
     bot._record_authoritative_surface("completed_candles", tuple())
 
@@ -8556,7 +8138,7 @@ def test_staged_planner_preconditions_require_current_epoch_surfaces():
     bot._record_authoritative_surface("market_snapshot", ("market", "fresh"))
     ok, details = bot._staged_planner_precondition_state(include_market_snapshot=True)
     assert ok is True
-    assert set(details["required"]) == set(ACCOUNT_SURFACES) | {"market_snapshot"}
+    assert set(details["required"]) == (ACCOUNT_SURFACES - {"fills"}) | {"market_snapshot"}
 
 
 def test_staged_planner_preconditions_allow_open_orders_only_confirmation_epoch():
@@ -8639,7 +8221,7 @@ def test_staged_planner_preconditions_ignore_completed_candle_surface():
 
 def test_build_staged_planning_snapshot_captures_exact_surface_contract():
     bot = _unit_bot()
-    bot.config = _unit_config({"live": {"user": "tester"}})
+    bot.config = _unit_config({"live": {"account": {"user": "tester"}}})
     bot.exchange = "bybit"
     bot.coin_overrides = {}
     bot.freshness_ledger = FreshnessLedger(now_ms=0)
@@ -8691,7 +8273,7 @@ def test_build_staged_planning_snapshot_captures_exact_surface_contract():
     assert planning_snapshot.symbols == (symbol,)
     assert planning_snapshot.last_prices() == {symbol: 100.5}
     assert planning_snapshot.completed_candle_signature == candle_signature
-    assert set(planning_snapshot.required_surfaces) == set(ACCOUNT_SURFACES) | {
+    assert set(planning_snapshot.required_surfaces) == (ACCOUNT_SURFACES - {"fills"}) | {
         "market_snapshot"
     }
     assert planning_snapshot.invalid_details(now_ms=passivbot_module.utc_ms()) == []
@@ -8741,7 +8323,9 @@ def _planning_test_snapshot(
 
 def test_completed_candle_snapshot_summary_is_bounded_and_signature_only():
     bot = _unit_bot()
-    bot.config = _unit_config({"live": {"max_active_candle_tail_gap_minutes": 2}})
+    bot.config = _unit_config(
+        {"live": {"candles": {"max_active_candle_tail_gap_minutes": 2}}}
+    )
     bot.cm = SimpleNamespace(
         get_completed_candle_health=lambda *_args, **_kwargs: (_ for _ in ()).throw(
             AssertionError("snapshot summary must not read candles")
@@ -8882,7 +8466,7 @@ async def test_planning_snapshot_freezes_data_packet_revisions_through_cycle(
         positions=positions,
         open_orders=[],
     )
-    bot.config = _unit_config({"live": {"user": "tester"}})
+    bot.config = _unit_config({"live": {"account": {"user": "tester"}}})
     bot.exchange = "fake"
     bot.coin_overrides = {}
     _disable_entry_cooldown_delta_guard_for_staged_refresh_test(bot)
@@ -8998,7 +8582,7 @@ async def test_planning_snapshot_freezes_data_packet_revisions_through_cycle(
 
 def test_build_staged_planning_snapshot_rejects_stale_market_snapshot():
     bot = _unit_bot()
-    bot.config = _unit_config({"live": {"user": "tester"}})
+    bot.config = _unit_config({"live": {"account": {"user": "tester"}}})
     bot.exchange = "bybit"
     bot.coin_overrides = {}
     bot.freshness_ledger = FreshnessLedger(now_ms=0)
@@ -9027,7 +8611,7 @@ def test_build_staged_planning_snapshot_rejects_stale_market_snapshot():
 
 def test_build_staged_planning_snapshot_survives_diagnostic_failures():
     bot = _unit_bot()
-    bot.config = _unit_config({"live": {"user": "tester"}})
+    bot.config = _unit_config({"live": {"account": {"user": "tester"}}})
     bot.exchange = "bybit"
     bot.coin_overrides = {}
     bot.freshness_ledger = FreshnessLedger(now_ms=0)
@@ -9391,7 +8975,7 @@ def _make_pre_create_distance_guard_bot(
 ):
     bot = _unit_bot()
     bot.config = _unit_config(
-        {"live": {"limit_order_create_max_market_dist_pct": threshold}}
+        {"live": {"execution": {"limit_order_create_max_market_distance_fraction": threshold}}}
     )
     bot.exchange = "bybit"
     bot.freshness_ledger = FreshnessLedger(now_ms=0)
@@ -10250,7 +9834,6 @@ async def test_malformed_actual_open_order_blocks_account_wide_creates(caplog):
     bot._hsl_live = SimpleNamespace(bind=lambda *args, **kwargs: None)
     bot._current_planning_snapshot = None
     bot._last_plan_detail = {}
-    bot._order_plan_summary_is_interesting = lambda **kwargs: False
     bot.PB_modes = {"long": {}, "short": {}}
     bot.active_symbols = ["BTC/USDT:USDT", "ETH/USDT:USDT"]
 
@@ -10264,7 +9847,7 @@ async def test_malformed_actual_open_order_blocks_account_wide_creates(caplog):
         return {symbol: 100.0 for symbol in symbols}
 
     bot._get_live_last_prices = fake_get_live_last_prices
-    bot.live_value = lambda key: 0.0 if key == "order_match_tolerance_pct" else 0.0
+    bot.live_value = lambda key: 0.0 if key == "order_match_tolerance_fraction" else 0.0
 
     secret = "open-order-secret https://example.invalid/open-order"
     unsafe_order_id = "token=order-id-secret https://example.invalid/order-id"
@@ -11623,7 +11206,7 @@ async def test_refresh_authoritative_state_staged_uses_open_orders_only_confirma
     bot.balance_override = None
     bot._balance_override_logged = False
     bot.previous_hysteresis_balance = None
-    bot.balance_hysteresis_snap_pct = 0.02
+    bot.balance_hysteresis_snap_fraction = 0.02
     bot.balance_raw = 0.0
     bot.balance = 0.0
     bot._exchange_reported_balance_raw = 0.0
@@ -11639,6 +11222,7 @@ async def test_refresh_authoritative_state_staged_uses_open_orders_only_confirma
     bot.recent_order_cancellations = []
     bot.recent_order_executions = [
         {
+            "id": "1",
             "symbol": "BTC/USDT:USDT",
             "side": "buy",
             "position_side": "long",
@@ -11665,6 +11249,8 @@ async def test_refresh_authoritative_state_staged_uses_open_orders_only_confirma
                 "position_side": "long",
                 "qty": 0.01,
                 "amount": 0.01,
+                "filled": 0.0,
+                "remaining": 0.01,
                 "price": 99000.0,
                 "timestamp": 1,
                 "reduce_only": False,
@@ -11899,7 +11485,7 @@ def test_raw_only_balance_apply_replaces_stale_composition_with_unavailable():
     bot.balance_override = None
     bot._balance_override_logged = False
     bot.previous_hysteresis_balance = 100.0
-    bot.balance_hysteresis_snap_pct = 0.02
+    bot.balance_hysteresis_snap_fraction = 0.02
     bot._balance_composition = composition
 
     assert bot._apply_balance_snapshot(100.0) is True
@@ -12028,7 +11614,7 @@ async def test_hyperliquid_normal_partial_fill_self_echo_invalidates_account(
     )
 
 
-@pytest.mark.parametrize("mode", ["coin", "pside", "unified"])
+@pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])
 def test_missing_history_does_not_block_current_hsl_protection(mode):
     from test_hsl_runtime import bot as make_bot, run
 
@@ -12051,7 +11637,7 @@ def test_current_fact_outage_revokes_hsl_and_recovery_does_not_retain_panic(fail
     assert run(bot)[0][0].action == "panic"
     for _ in range(12):
         if failure == "current_balance":
-            bot.get_raw_balance = lambda: 0.0
+            bot.get_raw_balance = lambda: float("nan")
         else:
             surface = failure.removeprefix("stale_")
             bot._ensure_freshness_ledger().surfaces[surface].updated_ms = NOW - 10001
@@ -12064,6 +11650,21 @@ def test_current_fact_outage_revokes_hsl_and_recovery_does_not_retain_panic(fail
     decisions, unavailable = run(bot)
     assert not unavailable
     assert decisions[0].action == "normal"
+
+
+@pytest.mark.parametrize("balance", [0.0, -1.0])
+def test_finite_nonpositive_balance_is_valid_direct_red_not_current_fact_outage(balance):
+    from test_hsl_runtime import bot as make_bot, run
+
+    bot = make_bot()
+    bot.get_raw_balance = lambda: balance
+    bot.config["bot"]["long"]["risk"]["hsl"].update(ema_span_minutes=1_000_000.0, drawdown_threshold_fraction=0.99)
+    decisions, unavailable = run(bot)
+    assert not unavailable
+    assert decisions[0].action == "panic"
+    payload = json.loads(decisions[0].payload)
+    assert payload["decision"]["signal_raw_fraction"] == 1.0
+    assert payload["decision"]["signal_ema_fraction"] == 1.0
 
 
 @pytest.mark.asyncio
@@ -12138,16 +11739,11 @@ async def test_optional_fill_refresh_classifies_only_fetched_value_errors(
     bot = _unit_bot()
     bot.stop_signal_received = False
     bot._live_risk_uses_authoritative_pnl = lambda: True
-    bot.config = _unit_config(
-        {
-            "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": "all",
-            }
-        }
+    bot.config = _gate_history_config(
+        {"live": {"fills": {"fills_recent_overlap_minutes": 10.0}}}
     )
     if failure == "config_value":
-        bot.config["live"]["pnls_max_lookback_days"] = "invalid"
+        bot.config["bot"]["portfolio"]["risk"]["loss_realization"]["memory_ema_span_minutes"] = float("nan")
     bot._pnls_manager = _with_fill_coverage_api(manager)
     bot.init_pnls = AsyncMock()
     bot.live_value = lambda key: bot.config["live"][key]
@@ -12204,16 +11800,17 @@ async def test_fill_capture_interval_records_io_even_when_pnl_readiness_is_pendi
     )
     bot._pnls_manager = _with_fill_coverage_api(manager)
     bot.stop_signal_received = False
-    bot.config = _unit_config(
+    bot.config = _gate_history_config(
         {
             "live": {
-                "fills_recent_overlap_minutes": 10.0,
-                "pnls_max_lookback_days": 1.0,
                 "hsl_signal_mode": "coin",
+                "fills": {"fills_recent_overlap_minutes": 10.0},
+                "startup": {"risk_bootstrap_max_lookback_minutes": 129600.0},
             }
-        }
+        },
+        memory_span_minutes=288.0,
     )
-    bot.config["bot"]["long"]["hsl"].update(
+    bot.config["bot"]["long"]["risk"]["hsl"].update(
         enabled=True, restart_after_red_policy="always"
     )
     bot.c_mults = {event.symbol: event.c_mult}
@@ -12261,7 +11858,12 @@ def test_empty_forager_selection_is_not_repeated_periodically(monkeypatch, caplo
                 {
                     "pside": "short",
                     "slots_to_fill": 1,
-                    "score_hysteresis_pct": 0.02,
+                    "ranking_required": True,
+                    "candidate_count": 2,
+                    "eligible_count": 2,
+                    "excluded_candidates": [],
+                    "deferral_reason": None,
+                    "score_hysteresis_margin": 0.02,
                     "selected_symbol_indices": [],
                     "incumbent_symbol_indices": [],
                     "top_scores": [],
@@ -12324,6 +11926,11 @@ def test_forager_selection_becoming_empty_is_visible_once(monkeypatch, caplog):
     selection = dict(
         pside="long",
         slots_to_fill=1,
+        ranking_required=True,
+        candidate_count=2,
+        eligible_count=1,
+        excluded_candidates=[],
+        deferral_reason=None,
         selected_symbol_indices=[0],
         incumbent_symbol_indices=[],
         top_scores=[],
@@ -12342,3 +11949,140 @@ def test_forager_selection_becoming_empty_is_visible_once(monkeypatch, caplog):
     ]
     assert len(lines) == 2
     assert "selected=-" in lines[1] and "reason=selection_changed" in lines[1]
+
+
+@pytest.mark.asyncio
+async def test_asyncio_failure_diagnostics_count_without_restart_or_secret_text(monkeypatch, caplog):
+    bot = _unit_bot()
+    bot.error_counts = [123]
+    bot._shutdown_in_progress = False
+    bot.stop_signal_received = False
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    try:
+        bot._install_asyncio_runtime_exception_handler()
+        handler = loop.get_exception_handler()
+        with caplog.at_level(logging.ERROR):
+            handler(loop, {"message": "Task exception was never retrieved secret-url",
+                           "exception": RuntimeError("apiKey=SECRET"),
+                           "future": "RAW_PRIVATE_TASK"})
+            handler(loop, {"message": "Unclosed client session", "client_session": "SECRET"})
+        assert bot._health_asyncio_errors == 2
+        assert bot.error_counts == [123]
+        assert "RuntimeError" in caplog.text
+        assert "SECRET" not in caplog.text
+        assert "secret-url" not in caplog.text
+        assert "RAW_PRIVATE_TASK" not in caplog.text
+    finally:
+        loop.set_exception_handler(previous)
+
+
+def test_mode_outage_and_recovery_are_immediate_and_grouped(monkeypatch, caplog):
+    bot = _unit_bot()
+    bot.get_max_n_positions = lambda side: 1
+    bot.get_current_n_positions = lambda side: 1
+    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: 1_000_000)
+    bot._hsl_mode_override_reasons = {
+        ("long", symbol): "hsl_current_balance_unavailable"
+        for symbol in ("BTC/USDT:USDT", "ETH/USDT:USDT")
+    }
+    with caplog.at_level(logging.INFO):
+        bot._log_mode_changes({"changed": [
+            "long.BTC/USDT:USDT: normal -> manual",
+            "long.ETH/USDT:USDT: normal -> manual"]}, {})
+        bot._log_mode_changes({"changed": [
+            "long.BTC/USDT:USDT: manual -> normal",
+            "long.ETH/USDT:USDT: manual -> normal"]}, {})
+        bot._log_mode_changes({"changed": [
+            "long.BTC/USDT:USDT: normal -> manual"]}, {})
+    lines = [r.message for r in caplog.records if "[mode]" in r.message]
+    assert len(lines) == 3
+    assert "count=2" in lines[0] and "hsl_current_balance_unavailable" in lines[0]
+    assert "manual -> normal" in lines[1]
+    assert "normal -> manual" in lines[2]
+
+
+def test_empty_forager_slot_changes_remain_quiet(monkeypatch, caplog):
+    bot = _unit_bot()
+    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: 1_000_000)
+    selection = dict(
+        pside="long", slots_to_fill=1, selected_symbol_indices=[],
+        incumbent_symbol_indices=[], top_scores=[], hysteresis_events=[],
+        ranking_required=False, candidate_count=0, eligible_count=0,
+        excluded_candidates=[], deferral_reason=None,
+    )
+    result = {"diagnostics": {"forager_selections": [selection]}}
+    with caplog.at_level(logging.INFO):
+        for slots in (1, 0, 2, 0, 1):
+            selection["slots_to_fill"] = slots
+            bot._log_forager_selection_diagnostics(result, {})
+    assert len([r for r in caplog.records if "[forager] long selection" in r.message]) == 1
+
+
+def test_packet_envelope_records_emission_time_after_response(monkeypatch):
+    bot = _unit_bot()
+    _set_authoritative_epoch_state(bot, epoch=1)
+    bot._stage_live_data_packet_metadata(passivbot_module.build_data_packet_metadata(
+        kind="balance", value=100, raw_payload=None, cycle_hint=1,
+        call_started_ts_ms=1000, response_received_ts_ms=1200, source="test",
+    ))
+    emitted = []
+    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: 2000)
+    monkeypatch.setattr(passivbot_module, "emit_diagnostic_event", lambda bot, event: emitted.append(event))
+    bot._finalize_live_data_packet_metadata_inner("balance", signature=100)
+    assert emitted[0].ts_ms == 2000
+    assert emitted[0].payload["response_received_ts_ms"] == 1200
+
+
+@pytest.mark.parametrize("status,cause", [("pending", "open_hint"), ("canceling", "cancel_hint")])
+def test_weex_provisional_self_echo_still_requests_refresh(status, cause, monkeypatch, caplog):
+    import utils
+
+    bot = _unit_bot()
+    bot.exchange = "weex"
+    _set_authoritative_epoch_state(bot, epoch=1)
+    bot._account_invalidation_generation = 0
+    bot.state_change_detected_by_symbol = set()
+    now = 1_000_000
+    monkeypatch.setattr(utils, "utc_ms", lambda: now)
+    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: now)
+    order = dict(id="local", symbol="BTC/USDT:USDT", side="buy", position_side="long",
+                 qty=1.0, price=100.0, status=status)
+    recent = [{**order, "execution_timestamp": now}]
+    bot.recent_order_executions = recent
+    bot.recent_order_cancellations = recent
+    with caplog.at_level(logging.DEBUG):
+        bot.handle_order_update([order])
+    records = [row for row in caplog.records if "[ws] account refresh requested" in row.message]
+    assert len(records) == 1 and records[0].levelno == logging.DEBUG
+    assert f"cause={cause}" in records[0].message
+    # The provisional state still needs fresh open orders, but a fill-free
+    # local write is not an external account change.
+    assert bot._authoritative_pending_confirmations == {"open_orders": 2}
+    assert bot._account_invalidation_generation == 0
+    assert bot.state_change_detected_by_symbol == set()
+    assert bot.execution_scheduled is True
+
+
+@pytest.mark.parametrize("status", ["pending", "canceling"])
+def test_weex_provisional_fill_or_foreign_echo_requests_full_refresh(status, monkeypatch):
+    bot = _unit_bot()
+    bot.exchange = "weex"
+    _set_authoritative_epoch_state(bot, epoch=1)
+    bot._account_invalidation_generation = 0
+    bot.state_change_detected_by_symbol = set()
+    now = 1_000_000
+    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: now)
+    order = dict(id="local", symbol="BTC/USDT:USDT", side="buy", position_side="long",
+                 qty=1.0, price=100.0, status=status)
+    recent = [{**order, "execution_timestamp": now}]
+    bot.recent_order_executions = recent
+    bot.recent_order_cancellations = recent
+    for update in ({**order, "filled": 0.25}, {**order, "id": "foreign"}):
+        bot._authoritative_pending_confirmations = {}
+        bot.handle_order_update([update])
+        assert set(bot._authoritative_pending_confirmations) == {
+            "balance", "positions", "open_orders", "fills"
+        }
+    assert bot._account_invalidation_generation == 2
+    assert bot.state_change_detected_by_symbol == {"BTC/USDT:USDT"}

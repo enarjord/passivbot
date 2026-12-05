@@ -1,13 +1,14 @@
-"""Scoped HSL through real multi-coin screening and replay buffers."""
+"""V9 forward HSL dispatch, candidate isolation and temporal replay structure."""
 
+from config.universe import set_side_universe_sources
 from copy import deepcopy
 import numpy as np
 import pytest
 from config import prepare_config
 from config.hsl import generated_template
-from config.schema import get_template_config
-from optimization.gpu.service import MpsMulticoinProxy
-from tools.gpu_proxy_benchmark import _synthetic_hlcvs
+from config.schema import get_expanded_config_prototype
+from optimization.gpu.service import SharedAccountReplay
+from tools.synthetic_backtest_data import synthetic_hlcvs as _synthetic_hlcvs
 
 torch = pytest.importorskip("torch")
 pytestmark = pytest.mark.skipif(
@@ -20,49 +21,66 @@ def make_proxy(
     mode,
     strategy="trailing_martingale",
     sides=("long", "short"),
-    minutes=3000,
+    minutes=256,
     enabled=True,
     override=None,
     chunk=False,
-    lookback=1,
+    memory_span=1440.0,
     coin_count=2,
+    prepared_data_cache=None,
+    interrupt_check=None,
+    factual_hsl=True,
+    override_side="long",
+    dispatch_budget=1000000,
+    batch_size=3,
+    tuning_mode="conservative",
 ):
-    config = generated_template(get_template_config(), mode)
-    config["live"].update(hsl_signal_mode=mode)
-    coins = ["AAA", "BBB"] + [f"COIN{i}" for i in range(2, coin_count)]
-    config["live"].update(
-        strategy_kind=strategy,
-        approved_coins={s: coins if s in sides else [] for s in ("long", "short")},
-        ignored_coins={"long": [], "short": []},
-        pnls_max_lookback_days=lookback,
-        max_warmup_minutes=60,
-    )
+    config = generated_template(get_expanded_config_prototype(), mode)
+    config["optimize"]["bounds"] = {}
+    config["optimize"]["gpu"]["tuning_mode"] = tuning_mode
+    assert coin_count >= 1
+    coins = (["AAA", "BBB"] + [f"COIN{i}" for i in range(2, coin_count)])[:coin_count]
+    config['bot']["portfolio"]['strategy_kind'] = strategy
+    set_side_universe_sources(config, 'approved_coins', {s: coins if s in sides else [] for s in ('long', 'short')})
+    set_side_universe_sources(config, 'ignored_coins', {'long': [], 'short': []})
+    config['bot']["portfolio"]['warmup']['max_minutes'] = 60
     config["backtest"].update(
-        coins={"binance": coins}, starting_balance=1000.0, btc_collateral_cap=0.0
+        starting_balance=1000.0,
+        btc_collateral_target_ratio=0.0,
+        limit_order_fill_buffer_fraction=0.0,
     )
     for side in ("long", "short"):
-        config["bot"][side]["risk"].update(
-            n_positions=1 if side in sides else 0,
-            total_wallet_exposure_limit=2 if side in sides else 0,
-            position_exposure_enforcer_enabled=False,
+        bot = config["bot"][side]
+        bot["enabled"] = side in sides
+        bot["risk"]["unstuck"]["enabled"] = False
+        bot["universe"]["minimum_coin_age_days"] = 0.0
+        # The short fixture exercises HSL without adaptive cooldown or RMS history.
+        bot["entry_cooldown"].update(
+            base_duration_minutes=24.1,
+            min_duration_minutes=0.0,
+            max_duration_minutes=None,
+            weights_minutes={"adverse_directionality": 0.0, "exposure_ratio": 0.0},
         )
-        config["bot"][side]["hsl"].update(
-            enabled=enabled and mode != "unified",
-            red_threshold=0.02,
-            ema_span_minutes=2.5,
-            cooldown_minutes_after_red=5,
-            restart_after_red_policy="always",
+        bot["forager"]["score_weights"]["rms_directionality"] = 0.0
+        config['bot'][side]['risk'].update({'max_positions': 1 if side in sides else 0, 'total_wallet_exposure_limit_ratio': 2 if side in sides else 0, 'position_exposure_enforcer': {**config['bot'][side]['risk']['position_exposure_enforcer'], 'enabled': False}})
+        config["bot"][side]["risk"]["hsl"].update(
+            enabled=enabled and mode != "portfolio",
+            drawdown_threshold_fraction=0.02,
+            drawdown_fraction_ema_span_minutes=2.5,
+            memory_ema_span_minutes=memory_span,
+            cooldown_after_red_minutes=5,
         )
-    if mode == "unified":
-        config["bot"]["hsl"].update(
+    if mode == "portfolio":
+        config["bot"]["portfolio"]["risk"]["hsl"].update(
             enabled=enabled,
-            red_threshold=0.02,
-            ema_span_minutes=2.5,
-            cooldown_minutes_after_red=5,
-            restart_after_red_policy="always",
+            drawdown_threshold_fraction=0.02,
+            drawdown_fraction_ema_span_minutes=2.5,
+            memory_ema_span_minutes=memory_span,
+            cooldown_after_red_minutes=5,
         )
+    config["bot"]["portfolio"]["risk"]["loss_realization"]["memory_ema_span_minutes"] = memory_span
     if override:
-        config["coin_overrides"] = {"AAA": {"bot": {"long": {"hsl": override}}}}
+        config["coin_overrides"] = {"AAA": {"bot": {override_side: {"risk": {"hsl": override}}}}}
     config = prepare_config(config, verbose=False, target="canonical", runtime=None)
     config["backtest"]["coins"] = {"binance": coins}
     candles, timestamps = _synthetic_hlcvs(minutes, len(coins), 43)
@@ -79,34 +97,38 @@ def make_proxy(
         )
         for c in coins
     }
-    proxy = MpsMulticoinProxy(
+    proxy = SharedAccountReplay(
         config=config,
         hlcvs=candles,
         mss=markets,
         btc=np.full(minutes, 50000.0),
         timestamps=timestamps,
         exchange="binance",
-        batch_size=3,
-        needed_metrics={"adg_usd"},
+        batch_size=batch_size,
+        tuning_mode=tuning_mode,
+        needed_metrics={"cagr_fraction_strategy_equity"},
+        prepared_data_cache=prepared_data_cache,
+        interrupt_check=interrupt_check,
+        factual_hsl=factual_hsl,
         max_dispatch_candidate_bars=(
-            minutes * len(coins) * len(sides) if chunk else 1000000
+            minutes * len(coins) * len(sides) if chunk else dispatch_budget
         ),
     )
     if chunk:
-        assert proxy.fused_runner is None  # temporal multi-coin replay is single-side
-        for runner in proxy.runners.values():
+        runners = [proxy.fused_runner] if proxy.fused_runner else list(proxy.runners.values())
+        for runner in runners:
             runner.max_dispatch_candidate_bars = 500
     return proxy
 
 
 @pytest.mark.parametrize("strategy", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("mode", ["coin", "pside", "unified"])
+@pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])
 @pytest.mark.parametrize("sides", [("long",), ("short",), ("long", "short")])
 def test_multicoin_hsl_service_dispatch(strategy, mode, sides):
     proxy = make_proxy(mode, strategy, sides)
     rows = proxy.evaluate([{}])
     assert len(rows) == 1
-    assert np.isfinite(rows[0]["adg_usd"])
+    assert np.isfinite(rows[0]["cagr_fraction_strategy_equity"])
     runners = (
         [proxy.fused_runner] if proxy.fused_runner else list(proxy.runners.values())
     )
@@ -146,7 +168,7 @@ def compare(a, b):
 
 
 @pytest.mark.parametrize("strategy", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("mode", ["coin", "pside", "unified"])
+@pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])
 @pytest.mark.parametrize("sides", [("long",), ("short",), ("long", "short")])
 def test_disabled_multicoin_hsl_policy_does_not_change_strategy(strategy, mode, sides):
     proxy = make_proxy(mode, strategy, sides, enabled=False)
@@ -155,24 +177,24 @@ def test_disabled_multicoin_hsl_policy_does_not_change_strategy(strategy, mode, 
         proxy,
         [
             {
-                "long_hsl_red_threshold": 1e-6,
-                "short_hsl_red_threshold": 1e-6,
-                "hsl_red_threshold": 1e-6,
+                "long_hsl_drawdown_threshold_fraction": 1e-6,
+                "short_hsl_drawdown_threshold_fraction": 1e-6,
+                "hsl_drawdown_threshold_fraction": 1e-6,
             }
         ],
     )
-    assert runner.dispatch_hsl_disabled is False
+    assert runner.dispatch_hsl_disabled is (mode != "coin")
     compare(baseline, changed)
     assert float(baseline["fill_count"].sum()) > 0
     assert not (baseline["hsl_triggers_long"] + baseline["hsl_triggers_short"]).any()
 
 
-@pytest.mark.parametrize("mode", ["coin", "pside", "unified"])
+@pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])
 def test_multicoin_temporal_replay_and_scratch_batches(mode):
     candidates = [
-        {f"long_hsl_red_threshold": 1e-6, "hsl_red_threshold": 1e-6},
-        {"long_hsl_red_threshold": 0.002, "hsl_red_threshold": 0.002},
-        {"long_hsl_red_threshold": 0.006, "hsl_red_threshold": 0.006},
+        {f"long_hsl_drawdown_threshold_fraction": 1e-6, "hsl_drawdown_threshold_fraction": 1e-6},
+        {"long_hsl_drawdown_threshold_fraction": 0.002, "hsl_drawdown_threshold_fraction": 0.002},
+        {"long_hsl_drawdown_threshold_fraction": 0.006, "hsl_drawdown_threshold_fraction": 0.006},
     ]
     full = make_proxy(mode, sides=("long",))
     _, expected = raw(full, candidates)
@@ -180,7 +202,7 @@ def test_multicoin_temporal_replay_and_scratch_batches(mode):
     runner, actual = raw(chunks, candidates)
     compare(expected, actual)
     assert float(actual["fill_count"].sum()) > 0
-    runner.hsl_scratch_budget_bytes = runner._history_bytes_per_candidate() * 2
+    runner.hsl_scratch_budget_bytes = runner._history_batch_bytes(2)
     _, split = raw(chunks, candidates, profile=True)
     compare(actual, split)
     assert runner.last_profile["candidate_batch_count"] == 2
@@ -189,15 +211,15 @@ def test_multicoin_temporal_replay_and_scratch_batches(mode):
 
 
 @pytest.mark.parametrize("strategy", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("mode", ["coin", "pside", "unified"])
+@pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])
 def test_multicoin_candidates_do_not_share_history(strategy, mode):
     p = make_proxy(mode, strategy)
     candidates = [
         {},
         {
-            "long_hsl_red_threshold": 1e-6,
-            "short_hsl_red_threshold": 1e-6,
-            "hsl_red_threshold": 1e-6,
+            "long_hsl_drawdown_threshold_fraction": 1e-6,
+            "short_hsl_drawdown_threshold_fraction": 1e-6,
+            "hsl_drawdown_threshold_fraction": 1e-6,
         },
     ]
     runner, first = raw(p, candidates)
@@ -206,22 +228,22 @@ def test_multicoin_candidates_do_not_share_history(strategy, mode):
         {k: v.flip(0) if isinstance(v, torch.Tensor) else v for k, v in first.items()},
         reordered,
     )
-    runner.hsl_scratch_budget_bytes = runner._history_bytes_per_candidate()
+    runner.hsl_scratch_budget_bytes = runner._history_batch_bytes(1)
     _, split = raw(p, candidates)
     compare(first, split)
 
 
 @pytest.mark.parametrize("strategy", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("mode", ["coin", "pside", "unified"])
+@pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])
 def test_multicoin_hsl_threshold_controls_actual_panics(strategy, mode):
     p = make_proxy(mode, strategy)
     _, r = raw(
         p,
         [
             {
-                "long_hsl_red_threshold": 1e-6,
-                "short_hsl_red_threshold": 1e-6,
-                "hsl_red_threshold": 1e-6,
+                "long_hsl_drawdown_threshold_fraction": 1e-6,
+                "short_hsl_drawdown_threshold_fraction": 1e-6,
+                "hsl_drawdown_threshold_fraction": 1e-6,
             },
             {},
         ],
@@ -230,25 +252,16 @@ def test_multicoin_hsl_threshold_controls_actual_panics(strategy, mode):
     assert triggers[0] > 0
     assert triggers[1] == 0
     assert r["alive"].all()
-    if mode == "unified":
+    if mode == "portfolio":
         assert (r["hsl_triggers_short"] == 0).all()  # one portfolio owner
-
-
-@pytest.mark.parametrize("lookback", [0, "all"])
-@pytest.mark.parametrize("strategy", ["ema_anchor", "trailing_martingale"])
-def test_multicoin_inactive_history_is_inert(strategy, lookback):
-    p = make_proxy("coin", strategy, enabled=False, lookback=lookback)
-    _, r = raw(p, [{}])
-    assert r["alive"].all()
-    assert (r["hsl_triggers_long"] + r["hsl_triggers_short"] == 0).all()
 
 
 @pytest.mark.parametrize("strategy", ["ema_anchor", "trailing_martingale"])
 def test_multicoin_static_policy_does_not_replace_other_coin_base(strategy):
-    p = make_proxy("coin", strategy, override={"enabled": False, "red_threshold": 0.7})
+    p = make_proxy("coin", strategy, override={"enabled": False, "drawdown_threshold_fraction": 0.7})
     assert p.base_params["long"]["hsl_enabled"] == 1.0
-    assert p.base_params["long"]["hsl_red_threshold"] == pytest.approx(0.02)
-    _, r = raw(p, [{"long_hsl_red_threshold": 1e-6, "short_hsl_red_threshold": 1e-6}])
+    assert p.base_params["long"]["hsl_drawdown_threshold_fraction"] == pytest.approx(0.02)
+    _, r = raw(p, [{"long_hsl_drawdown_threshold_fraction": 1e-6, "short_hsl_drawdown_threshold_fraction": 1e-6}])
     assert r["alive"].all()
 
 
@@ -268,8 +281,8 @@ def test_scratch_profiles_count_each_candidate_once(strategy, chunk, sides):
     p = make_proxy("coin", strategy, sides=sides, chunk=chunk)
     candidates = [{}, {}, {}]
     runner, _ = raw(p, candidates)
-    runner.hsl_scratch_budget_bytes = runner._history_bytes_per_candidate() * 2
-    ends = np.array([3000, 1700, 500], dtype=np.int32)
+    runner.hsl_scratch_budget_bytes = runner._history_batch_bytes(2)
+    ends = np.array([runner.n, runner.n // 2, runner.n // 4], dtype=np.int32)
     runner, _ = raw(p, candidates, end_steps=ends, profile=True)
     steps = int((np.clip(ends, 1, runner.n - 1) - 1).sum())
     assert runner.last_profile["kernel_candidate_steps"] == steps
@@ -288,26 +301,23 @@ def test_scratch_profiles_count_each_candidate_once(strategy, chunk, sides):
     not torch.backends.mps.is_available(), reason="Metal specialization"
 )
 @pytest.mark.parametrize("strategy", ["ema_anchor", "trailing_martingale"])
-@pytest.mark.parametrize("mode", ["coin", "pside", "unified"])
+@pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])
 @pytest.mark.parametrize("sides", [("long",), ("long", "short")])
 def test_metal_hsl_capacity_matches_full_arrays(strategy, mode, sides):
     candidates = [
         {},
         {
-            "long_hsl_red_threshold": 1e-6,
-            "short_hsl_red_threshold": 1e-6,
-            "hsl_red_threshold": 1e-6,
+            "long_hsl_drawdown_threshold_fraction": 1e-6,
+            "short_hsl_drawdown_threshold_fraction": 1e-6,
+            "hsl_drawdown_threshold_fraction": 1e-6,
         },
     ]
     small = make_proxy(mode, strategy, sides, coin_count=3)
     runner, actual = raw(small, candidates)
-    assert runner.mps_coin_capacity == (
-        4 if strategy == "trailing_martingale" else None
-    )
+    assert runner.mps_coin_capacity == 4
     full = make_proxy(mode, strategy, sides, coin_count=3)
     full_runner = full.fused_runner if full.fused_runner else full.runners["long"]
-    if strategy == "trailing_martingale":
-        full_runner.mps_coin_capacity = 64
+    full_runner.mps_coin_capacity = 64
     _, expected = raw(full, candidates)
     compare(actual, expected)
 

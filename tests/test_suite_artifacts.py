@@ -1,3 +1,5 @@
+from config.schema import get_expanded_config_prototype
+from config.universe import set_side_universe_sources
 from copy import deepcopy
 import json
 from types import SimpleNamespace
@@ -5,17 +7,17 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from config_utils import get_template_config
 import suite_runner as suite
 
 
 @pytest.fixture
 def prepared():
-    config = get_template_config()
+    config = get_expanded_config_prototype()
     config["backtest"].update(
         start_date="2026-01-01", end_date="2026-01-02", coins={}, cache_dir={}
     )
-    config["live"].update(warmup_ratio=0, max_warmup_minutes=0)
+    config['bot']["portfolio"]['warmup']['activation_span_fraction'] = 0
+    config['bot']["portfolio"]['warmup']['max_minutes'] = None
     coins = ["BTC", "XMR"]
     dataset = suite.ExchangeDataset(
         exchange="combined",
@@ -184,9 +186,10 @@ async def test_suite_selection_preserves_dataset_identities(
     from tools import iterative_backtester
 
     config, template, _ = prepared
+    config["bot"]["long"]["enabled"] = True
     config["backtest"]["exchanges"] = ["binance", "bybit"]
-    config["live"]["approved_coins"] = {"long": ["ETH"], "short": ["ETH"]}
-    config["live"]["ignored_coins"] = {"long": [], "short": []}
+    set_side_universe_sources(config, "approved_coins", ["ETH"])
+    set_side_universe_sources(config, "ignored_coins", [])
     scenario_configs = [
         {"label": "base_pool", "coins": ["ETH"]},
         {"label": "bitget_only", "coins": ["BTC"], "exchanges": ["bitget"],
@@ -210,11 +213,11 @@ async def test_suite_selection_preserves_dataset_identities(
     cross_venue = dataset_case == "cross_venue_settings"
     if cross_venue:
         config["backtest"]["exchanges"] = ["binance"]
-        config["live"]["approved_coins"] = {"long": ["BTC"], "short": ["BTC"]}
+        set_side_universe_sources(config, "approved_coins", ["BTC"])
         scenario_configs = [{"label": "binance_only", "coins": ["BTC"]}]
         datasets = {}
 
-        async def prepare_hlcvs_mss(cfg, exchange):
+        async def prepare_hlcvs_mss(cfg, exchange, *, inception_fact_coins=None):
             assert exchange == "binance"
             return (
                 ["BTC"], np.ones((3, 1, 4)),

@@ -1,5 +1,10 @@
 # Verification Test Suite: Data Strategy Redesign
 
+> Historical scenario-flattening verification plan. Its legacy migration examples do not
+> describe current config loading or metric formulas. Use [current suite examples](suite_examples.md)
+> and the [explicit v8 migration guide](v8_to_v9_migration.md) for current behavior.
+
+
 You are testing the new flattened scenario configuration system for passivbot's backtest/optimizer suite mode. The key behavior rules are:
 
 | Config State | Expected Behavior |
@@ -345,15 +350,15 @@ config = {
             {
                 "label": "conservative",
                 "overrides": {
-                    "bot.long.risk.total_wallet_exposure_limit": 0.5,
-                    "bot.short.risk.total_wallet_exposure_limit": 0.5
+                    "bot.long.risk.total_wallet_exposure_limit_ratio": 0.5,
+                    "bot.short.risk.total_wallet_exposure_limit_ratio": 0.5
                 }
             }
         ]
     },
     "bot": {
-        "long": {"risk": {"total_wallet_exposure_limit": 1.0}},
-        "short": {"risk": {"total_wallet_exposure_limit": 1.0}}
+        "long": {"risk": {"total_wallet_exposure_limit_ratio": 1.0}},
+        "short": {"risk": {"total_wallet_exposure_limit_ratio": 1.0}}
     }
 }
 ```
@@ -367,11 +372,11 @@ config = {
         "scenarios": [
             {
                 "label": "long_only",
-                "overrides": {"bot.short.risk.total_wallet_exposure_limit": 0}
+                "overrides": {"bot.short.risk.total_wallet_exposure_limit_ratio": 0}
             },
             {
                 "label": "short_only",
-                "overrides": {"bot.long.risk.total_wallet_exposure_limit": 0}
+                "overrides": {"bot.long.risk.total_wallet_exposure_limit_ratio": 0}
             }
         ]
     }
@@ -388,15 +393,15 @@ config = {
             {
                 "label": "pure_grid",
                 "overrides": {
-                    "bot.long.strategy.trailing_martingale.entry.retracement_base_pct": 0,
-                    "bot.long.strategy.trailing_martingale.close.retracement_base_pct": 0
+                    "bot.long.strategy.trailing_martingale.entry.retracement_base": 0,
+                    "bot.long.strategy.trailing_martingale.close.retracement_base": 0
                 }
             },
             {
                 "label": "pure_trailing",
                 "overrides": {
-                    "bot.long.strategy.trailing_martingale.entry.retracement_base_pct": 0.005,
-                    "bot.long.strategy.trailing_martingale.close.retracement_base_pct": 0.005
+                    "bot.long.strategy.trailing_martingale.entry.retracement_base": 0.005,
+                    "bot.long.strategy.trailing_martingale.close.retracement_base": 0.005
                 }
             }
         ]
@@ -411,9 +416,9 @@ config = {
     "backtest": {
         "exchanges": ["binance"],
         "scenarios": [
-            {"label": "n3", "overrides": {"bot.long.risk.n_positions": 3}},
-            {"label": "n5", "overrides": {"bot.long.risk.n_positions": 5}},
-            {"label": "n10", "overrides": {"bot.long.risk.n_positions": 10}}
+            {"label": "n3", "overrides": {"bot.long.risk.max_positions": 3}},
+            {"label": "n5", "overrides": {"bot.long.risk.max_positions": 5}},
+            {"label": "n10", "overrides": {"bot.long.risk.max_positions": 10}}
         ]
     }
 }
@@ -461,7 +466,7 @@ config = {
         "exchanges": ["binance"],
         "reducer": {
             "default": "mean",
-            "mdg": "min",
+            "mdg_fraction": "min",
             "sharpe_ratio": "median"
         },
         "scenarios": [
@@ -471,7 +476,7 @@ config = {
     }
 }
 ```
-**Expected:** mdg uses min, sharpe uses median, others use mean.
+**Expected:** mdg_fraction uses min, sharpe uses median, others use mean.
 
 ---
 
@@ -555,7 +560,7 @@ config = {
             "enabled": True,
             "include_base_scenario": True,
             "base_label": "combined",
-            "aggregate": {"default": "mean", "mdg": "min"},
+            "aggregate": {"default": "mean", "mdg_fraction": "min"},
             "scenarios": [
                 {"label": "binance", "exchanges": ["binance"]},
                 {"label": "bybit", "exchanges": ["bybit"]}
@@ -568,7 +573,7 @@ config = {
 - `combine_ohlcvs` removed
 - `suite` removed
 - `scenarios` = [{"label": "combined"}, {"label": "binance", ...}, {"label": "bybit", ...}]
-- `aggregate` = {"default": "mean", "mdg": "min"}
+- `aggregate` = {"default": "mean", "mdg_fraction": "min"}
 
 ---
 

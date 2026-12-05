@@ -12,13 +12,13 @@ def hsl_report(plot_data):
         not isinstance(report, dict)
         or report.get("schema_version") != 1
         or report.get("engine") != "hsl"
-        or report.get("mode") not in {"coin", "pside", "unified"}
+        or report.get("mode") not in {"coin", "pside", "portfolio"}
     ):
         raise ValueError("unsupported HSL report schema")
     return report
 
 
-def create_hsl_figures(report, *, figsize, autoplot, return_figures, display=None):
+def create_hsl_figures(report, *, figsize, autoplot, return_figures, display=None, trace=None):
     import matplotlib.pyplot as plt
     import pandas as pd
 
@@ -26,8 +26,21 @@ def create_hsl_figures(report, *, figsize, autoplot, return_figures, display=Non
         logging.warning("HSL plots unavailable: native report was not supplied")
         return {}
     if not report["detailed"]:
+        if trace is not None:
+            from types import SimpleNamespace
+            from backtest_reports import ReportOptions, create_hsl_overview
+            store = SimpleNamespace(hsl=lambda: report, hsl_trace=lambda: trace)
+            fig = create_hsl_overview(store, ReportOptions())
+            if fig is None:
+                return {}
+            if autoplot:
+                display(fig) if display is not None else fig.show()
+            if return_figures:
+                return {"hsl": fig}
+            plt.close(fig)
+            return {}
         logging.info(
-            "HSL drawdown plots omitted: enable backtest.hsl_detailed_report for per-minute samples (unavailable in metrics-only runs)"
+            "HSL plot trace unavailable in this legacy result; replay to retain native plot facts"
         )
         return {}
 
@@ -51,23 +64,23 @@ def create_hsl_figures(report, *, figsize, autoplot, return_figures, display=Non
         elif report["mode"] == "pside":
             name, key = side_name, f"hard_stop_drawdown_{side_name}"
         else:
-            name, key = "portfolio", "hard_stop_drawdown_unified"
+            name, key = "portfolio", "hard_stop_drawdown_portfolio"
         policy = scope["policy"]
         frame = pd.DataFrame(rows)
         x = pd.to_datetime(frame["timestamp"], unit="ms")
         fig, (signal_ax, state_ax) = plt.subplots(
             2, 1, sharex=True, figsize=figsize, gridspec_kw={"height_ratios": [3, 1]}
         )
-        signal_ax.plot(x, frame["raw"].astype(float), label="Raw drawdown", alpha=0.6)
-        signal_ax.plot(x, frame["ema"].astype(float), label="EMA drawdown")
+        signal_ax.plot(x, frame["signal_raw_fraction"].astype(float), label="Raw drawdown", alpha=0.6)
+        signal_ax.plot(x, frame["signal_ema_fraction"].astype(float), label="EMA drawdown")
         signal_ax.axhline(
-            policy["red_threshold"],
+            policy["drawdown_threshold_fraction"],
             color="firebrick",
             linestyle="--",
             label="RED threshold",
         )
         signal_ax.set_title(
-            f"HSL: {name} (EMA span {policy['ema_span_minutes']:g} min)"
+            f"HSL: {name} (EMA span {policy['drawdown_fraction_ema_span_minutes']:g} min)"
         )
         signal_ax.set_ylabel("Drawdown")
         # Preserve native same-timestamp observation order, including fill-boundary transitions.

@@ -61,7 +61,7 @@ def _make_monitor_publisher(tmp_path, **overrides):
         "root_dir": str(tmp_path),
         "snapshot_interval_seconds": 1.0,
         "checkpoint_interval_minutes": 10.0,
-        "event_rotation_mb": 128.0,
+        "event_rotation_mib": 128.0,
         "event_rotation_minutes": 60.0,
         "retain_days": 7.0,
         "max_total_bytes": 1_000_000,
@@ -759,7 +759,6 @@ def test_route_table_keeps_data_events_off_console_by_default():
         EventTypes.CACHE_WARMUP_DECISION,
         EventTypes.EXCHANGE_CONFIG_REFRESH,
         EventTypes.WEBSOCKET_RECONNECT,
-        EventTypes.FILLS_REFRESH_SUMMARY,
         EventTypes.PLANNING_DEFER_SUMMARY,
         EventTypes.HSL_RAW_RED_PENDING,
         EventTypes.HSL_RED_TRIGGERED,
@@ -2200,7 +2199,7 @@ def test_memory_snapshot_event_payload_is_bounded_and_monitor_safe():
     live_event_emitters.emit_memory_snapshot_event(
         bot,
         rss_bytes=198 * 1024 * 1024,
-        rss_delta_pct=91.0,
+        rss_delta_percent=91.0,
         cache_bytes=5 * 1024 * 1024,
         cache_candles=100,
         cache_symbols=39,
@@ -2240,7 +2239,7 @@ def test_memory_snapshot_event_payload_is_bounded_and_monitor_safe():
     )
     data = kwargs["data"]
     assert data["rss_bytes"] == 198 * 1024 * 1024
-    assert data["rss_delta_pct"] == 91.0
+    assert data["rss_delta_percent"] == 91.0
     assert data["cache"]["bytes"] == 5 * 1024 * 1024
     assert len(data["cache"]["samples"]) == 3
     assert data["cache"]["samples"][0]["bytes"] == (1 << 63) - 1
@@ -2261,7 +2260,7 @@ def test_memory_snapshot_event_payload_is_bounded_and_monitor_safe():
 def test_memory_snapshot_console_formatter_is_compact_and_omits_samples():
     data = {
         "rss_bytes": 198 * 1024 * 1024,
-        "rss_delta_pct": 91.0,
+        "rss_delta_percent": 91.0,
         "cache": {
             "bytes": 5 * 1024 * 1024,
             "symbols": 39,
@@ -2785,10 +2784,8 @@ def test_console_format_summarizes_order_wave_payload():
     )
 
     assert format_console_event(event) == (
-        "[execute] deferred wave=ow_7 cancel=1/1 create=2/3 "
-        "deferred_create=1 elapsed=642ms "
-        "symbols=BTC/USDT:USDT,ETH/USDT:USDT,SOL/USDT:USDT "
-        "reason=create_deferred"
+        "[execute] partially executed reason=create_deferred wave=ow_7 cancel=1/1 create=2/3 "
+        "deferred_create=1 elapsed=642ms symbols=BTC/USDT:USDT,ETH/USDT:USDT,+1"
     )
 
 
@@ -3198,6 +3195,32 @@ def test_rust_forager_selection_event_skips_console_and_text_only():
     assert pipeline.close(timeout=2.0) is True
 
 
+def test_rust_forager_entry_stall_warning_is_operator_visible():
+    console = ListEventSink()
+    text = ListEventSink()
+    pipeline = LiveEventPipeline(console_sink=console, text_sink=text)
+    event = LiveEvent(
+        EventTypes.FORAGER_SELECTION,
+        level="warning",
+        pside="long",
+        reason_code="no_entries_with_free_slots",
+        data={
+            "source": "rust_orchestrator",
+            "eligible_count": 2,
+            "slots_to_fill": 1,
+            "entry_stall_ms": 900_000,
+        },
+    )
+
+    pipeline.emit(event)
+
+    assert pipeline.flush(timeout=2.0)
+    assert console.events == [event]
+    assert text.events == [event]
+    assert "no_entry_for=15.0m" in format_console_event(event)
+    assert pipeline.close(timeout=2.0)
+
+
 def test_python_forager_selection_event_remains_operator_visible():
     structured = ListEventSink()
     monitor = ListEventSink()
@@ -3240,7 +3263,7 @@ def test_console_format_summarizes_hsl_status_distance_to_red():
             "tier": "green",
             "dist_to_red": 0.02,
             "drawdown_score": 0.03,
-            "red_threshold": 0.05,
+            "drawdown_threshold_fraction": 0.05,
             "cooldown_remaining": "none",
             "last_red_ts": 1_600_000,
             "has_open_position": True,
@@ -3249,7 +3272,7 @@ def test_console_format_summarizes_hsl_status_distance_to_red():
 
     assert format_console_event(event) == (
         "[risk] succeeded cycle=cy_hsl mode=coin tier=green "
-        "dist_to_red=0.020000 drawdown_score=0.030000 red_threshold=0.050000 "
+        "dist_to_red=0.020000 drawdown_score=0.030000 drawdown_threshold_fraction=0.050000 "
         "cooldown=none last_red_ts=1600000 symbol=ZEC/USDT:USDT "
         "pside=long reason=green"
     )
@@ -3284,7 +3307,7 @@ def test_console_format_summarizes_min_effective_cost_block():
             "effective_min_cost": 10.0,
             "balance": 250.0,
             "effective_limit": 0.12,
-            "entry_initial_qty_pct": 0.05,
+            "entry_initial_qty_fraction": 0.05,
         },
     )
 
@@ -3309,7 +3332,7 @@ def test_console_format_summarizes_realized_loss_gate_block():
             "projected_pnl": -12.5,
             "projected_balance_after": 987.5,
             "balance_floor": 990.0,
-            "max_realized_loss_pct": 0.01,
+            "loss_gate_max_drawdown_fraction": 0.01,
         },
     )
 
@@ -3334,15 +3357,15 @@ def test_console_format_summarizes_trailing_status():
             "trailing_status": "waiting_threshold",
             "selected_mode": "grid",
             "threshold_met": False,
-            "threshold_pct": 0.0125,
+            "threshold_fraction": 0.0125,
             "threshold_price": 98_750.0,
             "retracement_met": False,
-            "retracement_pct": 0.004,
+            "retracement_fraction": 0.004,
             "retracement_price": 99_145.0,
             "threshold_projection_retracement_price": 99_145.0,
             "current_price": 101_000.0,
-            "current_vs_threshold_ratio": 101_000.0 / 98_750.0 - 1.0,
-            "current_vs_retracement_ratio": 101_000.0 / 99_145.0 - 1.0,
+            "current_price_change_from_threshold_fraction": 101_000.0 / 98_750.0 - 1.0,
+            "current_price_change_from_retracement_fraction": 101_000.0 / 99_145.0 - 1.0,
         },
     )
 
@@ -3367,14 +3390,14 @@ def test_console_format_compacts_trailing_status_with_long_identifiers():
             "trailing_status": "armed",
             "selected_mode": "auto_reduce",
             "threshold_met": True,
-            "threshold_pct": -0.019649,
+            "threshold_fraction": -0.019649,
             "threshold_price": 887.25,
             "retracement_met": True,
-            "retracement_pct": 0.000212,
+            "retracement_fraction": 0.000212,
             "retracement_price": 1049.58,
             "current_price": 902.465,
-            "current_vs_threshold_ratio": -0.140163,
-            "current_vs_retracement_ratio": -0.140163,
+            "current_price_change_from_threshold_fraction": -0.140163,
+            "current_price_change_from_retracement_fraction": -0.140163,
             "threshold_projection_retracement_price": 1030.0,
         },
     )
@@ -3386,8 +3409,8 @@ def test_console_format_compacts_trailing_status_with_long_identifiers():
         "gates=t:y/r:y threshold=-1.9649%@887.25 retracement=0.0212%@1049.58 cur=902.465"
     )
     assert len(rendered) <= 240
-    assert event.data["current_vs_threshold_ratio"] == -0.140163
-    assert event.data["current_vs_retracement_ratio"] == -0.140163
+    assert event.data["current_price_change_from_threshold_fraction"] == -0.140163
+    assert event.data["current_price_change_from_retracement_fraction"] == -0.140163
     assert event.data["threshold_projection_retracement_price"] == 1030.0
 
 
@@ -3428,8 +3451,8 @@ def test_console_format_summarizes_unstuck_status():
                     "over_budget": True,
                     "next_symbol": "BTC/USDT:USDT",
                     "next_target_price": 101_000.0,
-                    "next_target_distance_ratio": 0.005,
-                    "next_unstuck_trigger_distance_ratio": 0.0125,
+                    "next_target_price_offset_fraction": 0.005,
+                    "next_unstuck_trigger_price_offset_fraction": 0.0125,
                 },
                 "short": {"status": "disabled"},
             },
@@ -3454,13 +3477,13 @@ def test_console_format_summarizes_unstuck_selection():
             "changed": True,
             "entry_price": 1.0,
             "current_price": 1.1,
-            "price_diff_pct": 10.0,
+            "signed_entry_distance_fraction": 0.1,
             "allowance": -12.3,
         },
     )
 
     assert format_console_event(event) == (
-        "[unstuck] succeeded entry=1 current=1.1 pos_pnl_dist=10.0000% "
+        "[unstuck] succeeded entry=1 current=1.1 entry_dist=+10.00% "
         "allowance=-12.3 changed=true symbol=SUI/USDT:USDT pside=long "
         "reason=unstuck_selection"
     )
@@ -3498,9 +3521,8 @@ def test_console_format_summarizes_periodic_health():
     )
 
     assert format_console_event(event) == (
-        "[health] up=2m3s last_loop=1.2s pos=2L/1S open_orders=? account_age=? last_cycle=? last_write=? "
-        "errors_1h=1/10 ws_reconnects_total=2 rate_limits_total=3 "
-        "rss=150.0MiB event_q=4/1000 event_drop=2 sink_err=1"
+        "[health] last_accepted_plan=? last_order_ack=? pos=2L/1S ws_reconn=2 rl=3 loop=1.2s "
+        "execution_errors_1h=1/10 event_drop=2 sink_err=1"
     )
 
 
@@ -3534,8 +3556,7 @@ def test_console_health_keeps_cumulative_activity_in_durable_event():
     )
 
     assert format_console_event(event) == (
-        "[health] up=19m33s last_loop=39.5s pos=0L/0S open_orders=? account_age=? last_cycle=? last_write=? "
-        "errors_1h=0/10 rss=83.6MiB"
+        "[health] last_accepted_plan=? last_order_ack=? pos=0L/0S loop=39.5s"
     )
 
 
@@ -3571,9 +3592,8 @@ def test_console_format_periodic_health_compacts_representative_longest_payload(
     rendered = format_console_event(event)
 
     assert rendered == (
-        "[health] up=19m33s last_loop=39.5s pos=0L/0S open_orders=? account_age=? last_cycle=? last_write=? "
-        "errors_1h=0/10 ws_reconnects_total=4 rate_limits_total=5 rss=83.6MiB "
-        "summary_late=2.3s slow=maintenance:5.0s,account:3.0s,market:1.0s"
+        "[health] last_accepted_plan=? last_order_ack=? pos=0L/0S ws_reconn=4 rl=5 loop=39.5s summary_late=2.3s "
+        "slow=maintenance:5.0s,account:3.0s,market:1.0s"
     )
     from live.event_bus import split_health_console
     assert all(len("2026-07-15T12:34:56Z INFO [hyperliquid] " + line) <= 240
@@ -3740,7 +3760,7 @@ def test_operator_visibility_suppresses_all_operator_sinks_only():
     )
     trailing_event = LiveEvent(
         EventTypes.TRAILING_STATUS,
-        data={"operator_visible": False, "threshold_pct": 0.01},
+        data={"operator_visible": False, "threshold_fraction": 0.01},
     )
     missing_metadata_event = LiveEvent(EventTypes.TRAILING_STATUS, data={})
 
@@ -3881,6 +3901,7 @@ def test_console_format_position_changed_aligns_columns_and_preserves_event_data
             "wel_ratio": 1.095924,
             "wele_ratio": 0.862929,
             "twel_ratio": 0.178443,
+            "signed_entry_distance_fraction": -0.02,
             "upnl": -265.815872,
         },
     )
@@ -3891,7 +3912,7 @@ def test_console_format_position_changed_aligns_columns_and_preserves_event_data
     assert rendered == (
         "[pos]     new BTC        long  0 @ 0                  "
         "-> 0.07328 @ 67352.9      | WE=23.4841% WEL=109.5924% "
-        "eWEL=86.2929% TWEL=17.8443% uPnL=-265.815872"
+        "eWEL=86.2929% TWEL=17.8443% uPnL=-265.815872 entry_dist=-2.00%"
     )
     assert event.to_dict() == before
 
@@ -3904,6 +3925,7 @@ def test_console_format_position_changed_renders_zero_and_missing_metrics():
         data={
             "action": "closed",
             "old_size": 0.0,
+            "price_action_distance": 0.02,
             "old_price": 0.0,
             "new_size": 0.0,
             "new_price": 0.0,
@@ -3917,6 +3939,7 @@ def test_console_format_position_changed_renders_zero_and_missing_metrics():
 
     assert "0 @ 0" in rendered
     assert "WE=0.0000% WEL=0.0000% eWEL=- TWEL=- uPnL=0" in rendered
+    assert "entry_dist=" not in rendered
 
 
 def test_console_format_position_changed_does_not_truncate_long_values():
@@ -3949,6 +3972,7 @@ def test_console_format_position_changed_preserves_signed_short_values():
         pside="short",
         data={
             "action": "added",
+            "signed_entry_distance_fraction": 0.02,
             "old_size": -0.2,
             "old_price": 67_000.0,
             "new_size": -0.35,
@@ -3967,6 +3991,7 @@ def test_console_format_position_changed_preserves_signed_short_values():
     assert "-> -0.35 @ 66500" in rendered
     assert "eWEL=50.0000%" in rendered
     assert "uPnL=-7.5" in rendered
+    assert "entry_dist=+2.00%" in rendered
 
 
 def test_console_format_position_changed_handles_nonfinite_and_missing_values():
@@ -4284,7 +4309,7 @@ def test_console_format_summarizes_hsl_transition():
             "tier": "orange",
             "dist_to_red": 0.012345678,
             "drawdown_score": 0.1875,
-            "red_threshold": 0.2,
+            "drawdown_threshold_fraction": 0.2,
             "balance": 1_000.0,
             "strategy_equity": 950.0,
             "metrics": {"balance": 1_000.0},
@@ -4294,7 +4319,7 @@ def test_console_format_summarizes_hsl_transition():
 
     assert format_console_event(event) == (
         "[risk] succeeded cycle=cy_hsl_transition mode=coin tier=yellow->orange "
-        "dist_to_red=0.012346 drawdown_score=0.187500 red_threshold=0.200000 "
+        "dist_to_red=0.012346 drawdown_score=0.187500 drawdown_threshold_fraction=0.200000 "
         "ts=1782946000000 symbol=NEAR/USDT:USDT pside=long reason=yellow_to_orange"
     )
 
@@ -4547,3 +4572,49 @@ def test_authoritative_duration_is_numeric_only_and_context_scoped():
     for value in ('secret', {'secret': 'value'}, True, -1, 10**1000, float('inf'), float('nan')):
         assert redact_payload({'timings_ms': {'authoritative': value}})['timings_ms']['authoritative'] == REDACTED
         assert LiveEvent(EventTypes.CYCLE_COMPLETED, data={'timings_ms': {'authoritative': value}}).data['timings_ms']['authoritative'] == REDACTED
+
+
+def test_slow_fill_refresh_console_threshold_and_throttle():
+    console = ListEventSink()
+    structured = ListEventSink()
+    pipeline = LiveEventPipeline(structured_sinks=[structured], console_sink=console)
+    for stamp, elapsed in ((1, 9999), (2, 10000), (3, 20000), (900002, 10000)):
+        pipeline.emit(LiveEvent(EventTypes.FILLS_REFRESH_SUMMARY, ts_ms=stamp,
+                                level="warning", data={"elapsed_ms": elapsed}))
+    assert pipeline.close(timeout=2)
+    assert [event.ts_ms for event in console.events] == [2, 900002]
+    assert len(structured.events) == 4
+
+
+def test_realized_close_warning_throttle_preserves_other_skip_reasons():
+    console = ListEventSink()
+    pipeline = LiveEventPipeline(console_sink=console)
+    for stamp, reason in ((1, ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED),
+                          (2, ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED),
+                          (3, ReasonCodes.STATE_CHANGE_DETECTED)):
+        pipeline.emit(LiveEvent(EventTypes.EXECUTION_CREATE_SKIPPED, reason_code=reason,
+                                ts_ms=stamp, level="warning"))
+    assert pipeline.close(timeout=2)
+    assert [event.ts_ms for event in console.events] == [1, 3]
+
+
+def test_rust_returned_event_samples_close_availability_without_debug_profile():
+    from types import SimpleNamespace
+
+    emitted = []
+    bot = SimpleNamespace(_emit_live_event=lambda kind, **kw: emitted.append(LiveEvent(kind, **kw)))
+    rows = [
+        {"symbol_idx": i, "pside": "long", "status": "evaluated_with_orders",
+         "degraded_threshold_only": True, "entries_suppressed": False}
+        for i in range(15)
+    ]
+    symbols = {i: f"S{i}" for i in range(len(rows))}
+    live_event_emitters.emit_rust_orchestrator_returned_event(
+        bot, rust_call_id="test", status="succeeded", input_hash="abc", elapsed_ms=1,
+        diagnostics={"close_availability": rows}, idx_to_symbol=symbols,
+    )
+    event, = emitted
+    assert event.data["close_availability_count"] == 15
+    assert event.data["close_availability"] == [
+        dict(row, symbol=symbols[row["symbol_idx"]]) for row in rows[:12]
+    ]

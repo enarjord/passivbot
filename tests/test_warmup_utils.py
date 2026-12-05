@@ -33,40 +33,31 @@ def base_config():
     return {
         "bot": {
             "long": {
-                "forager_volume_ema_span_1m": 2000.0,
-                "forager_volatility_ema_span_1m": 100.0,
+                "enabled": False,
+                "forager_volume_ema_span_minutes": 2000.0,
+                "forager_log_range_ema_span_minutes": 100.0,
                 "strategy": {
                     "trailing_martingale": {
-                        "entry": {
-                            "ema_span_0": 1000.0,
-                            "ema_span_1": 1500.0,
-                        },
-                        "volatility_ema_span_1h": 1.0,
+                        "entry": {"ema_span_0_minutes": 1000.0, "ema_span_1_minutes": 1500.0},
+                        "log_range_ema_span_1h_candles": 1.0,
                     }
                 },
             },
             "short": {
-                "forager_volume_ema_span_1m": 2000.0,
-                "forager_volatility_ema_span_1m": 100.0,
+                "enabled": False,
+                "forager_volume_ema_span_minutes": 2000.0,
+                "forager_log_range_ema_span_minutes": 100.0,
                 "strategy": {
                     "trailing_martingale": {
-                        "entry": {
-                            "ema_span_0": 1000.0,
-                            "ema_span_1": 1500.0,
-                        },
-                        "volatility_ema_span_1h": 1.0,
+                        "entry": {"ema_span_0_minutes": 1000.0, "ema_span_1_minutes": 1500.0},
+                        "log_range_ema_span_1h_candles": 1.0,
                     }
                 },
             },
+            "portfolio": {"strategy_kind": "trailing_martingale", "warmup": {"activation_span_fraction": 3.0, "max_minutes": None}},
         },
-        "live": {
-            "strategy_kind": "trailing_martingale",
-            "warmup_ratio": 3.0,
-            "max_warmup_minutes": 0.0,  # 0 means no limit
-        },
-        "optimize": {
-            "bounds": {},
-        },
+        "live": {},
+        "optimize": {"bounds": {}},
     }
 
 
@@ -80,8 +71,8 @@ def config_with_coin_overrides(base_config):
                     "strategy": {
                         "trailing_martingale": {
                             "entry": {
-                                "ema_span_0": 5000.0,
-                                "ema_span_1": 7000.0,
+                                "ema_span_0_minutes": 5000.0,
+                                "ema_span_1_minutes": 7000.0,
                             },
                         }
                     },
@@ -93,7 +84,7 @@ def config_with_coin_overrides(base_config):
                 "long": {
                     "strategy": {
                         "trailing_martingale": {
-                            "ema_span_0": 500.0,
+                            "ema_span_0_minutes": 500.0,
                         }
                     },
                 },
@@ -108,14 +99,14 @@ def config_with_bounds(base_config):
     """Config with optimization bounds."""
     base_config["optimize"]["bounds"] = {
         "long": {
-            "forager": {"volume_ema_span_1m": [1000, 5000]},
+            "forager": {"volume_ema_span_minutes": [1000, 5000]},
             "strategy": {
                 "trailing_martingale": {
                     "entry": {
-                        "ema_span_0": [500, 5000],
-                        "ema_span_1": [1000, 10000],
+                        "ema_span_0_minutes": [500, 5000],
+                        "ema_span_1_minutes": [1000, 10000],
                     },
-                    "volatility_ema_span_1h": [0.5, 5.0],
+                    "log_range_ema_span_1h_candles": [0.5, 5.0],
                 }
             },
         },
@@ -123,8 +114,8 @@ def config_with_bounds(base_config):
             "strategy": {
                 "trailing_martingale": {
                     "entry": {
-                        "ema_span_0": [500, 5000],
-                        "ema_span_1": [1000, 10000],
+                        "ema_span_0_minutes": [500, 5000],
+                        "ema_span_1_minutes": [1000, 10000],
                     },
                 }
             }
@@ -145,25 +136,25 @@ class TestWarmupCalculation:
         """Test with default config."""
         warmup_minutes = compute_backtest_warmup_minutes(base_config)
 
-        # Max span is forager_volume_ema_span_1m = 2000.0
-        # Warmup = 2000.0 * 3.0 (warmup_ratio) = 6000 minutes
+        # Max span is forager_volume_ema_span_minutes = 2000.0
+        # Warmup = 2000.0 * 3.0 (activation_span_fraction) = 6000 minutes
         expected = int(math.ceil(2000.0 * 3.0))
 
         assert warmup_minutes == expected
         assert warmup_minutes == 6000
 
     def test_compute_backtest_warmup_minutes_considers_entry_volatility_hours(self, base_config):
-        """Test that volatility_ema_span_1h is converted to minutes."""
-        # volatility_ema_span_1h = 1.0 -> 60 minutes
+        """Test that log_range_ema_span_1h_candles is converted to minutes."""
+        # log_range_ema_span_1h_candles = 1.0 -> 60 minutes
         # This is less than other spans (2000.0), so max is still 2000.0
 
         warmup_minutes = compute_backtest_warmup_minutes(base_config)
 
-        # Max span should still be 2000.0 from forager_volume_ema_span_1m
+        # Max span should still be 2000.0 from forager_volume_ema_span_minutes
         assert warmup_minutes == 6000
 
-        # Now test with larger volatility_ema_span_1h
-        base_config["bot"]["long"]["strategy"]["trailing_martingale"]["volatility_ema_span_1h"] = 100.0
+        # Now test with larger log_range_ema_span_1h_candles
+        base_config["bot"]["long"]["strategy"]["trailing_martingale"]["log_range_ema_span_1h_candles"] = 100.0
         warmup_minutes = compute_backtest_warmup_minutes(base_config)
 
         # Max span should now be 6000 minutes
@@ -175,8 +166,8 @@ class TestWarmupCalculation:
         warmup_minutes = compute_backtest_warmup_minutes(config_with_bounds)
 
         # Max from bounds:
-        # - long_ema_span_1: 10000
-        # - long_volatility_ema_span_1h: 5.0 = 300 minutes
+        # - long_ema_span_1_minutes: 10000
+        # - long_log_range_ema_span_1h_candles: 5.0 = 300 minutes
         # Max is 10000
         # Warmup = 10000 * 3.0 = 30000 minutes
         assert warmup_minutes == 30000
@@ -184,16 +175,16 @@ class TestWarmupCalculation:
     def test_max_warmup_limit_enforcement(self, base_config):
         """Test that max_warmup_minutes limit is enforced."""
         # Set a limit of 1000 minutes
-        base_config["live"]["max_warmup_minutes"] = 1000.0
+        base_config['bot']["portfolio"]['warmup']['max_minutes'] = 1000.0
 
         warmup_minutes = compute_backtest_warmup_minutes(base_config)
 
         # Should be capped at 1000 despite calculated value being 6000
         assert warmup_minutes == 1000
 
-    def test_zero_warmup_edge_case(self, base_config):
-        """Test with max_warmup_minutes = 0 (disabled limit)."""
-        base_config["live"]["max_warmup_minutes"] = 0.0
+    def test_uncapped_warmup_keeps_span_requirement(self, base_config):
+        """Null removes the cap without removing the indicator history requirement."""
+        base_config['bot']["portfolio"]['warmup']['max_minutes'] = None
 
         warmup_minutes = compute_backtest_warmup_minutes(base_config)
 
@@ -201,9 +192,9 @@ class TestWarmupCalculation:
         assert warmup_minutes > 0
         assert warmup_minutes == 6000
 
-    def test_zero_warmup_ratio_edge_case(self, base_config):
-        """Test with warmup_ratio = 0."""
-        base_config["live"]["warmup_ratio"] = 0.0
+    def test_zero_activation_span_fraction_edge_case(self, base_config):
+        """Test with activation_span_fraction = 0."""
+        base_config['bot']["portfolio"]['warmup']['activation_span_fraction'] = 0.0
 
         warmup_minutes = compute_backtest_warmup_minutes(base_config)
 
@@ -213,7 +204,7 @@ class TestWarmupCalculation:
     def test_extreme_spans_edge_case(self, base_config):
         """Test with very large EMA spans."""
         base_config["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-            "ema_span_0"
+            "ema_span_0_minutes"
         ] = 1_000_000.0
 
         warmup_minutes = compute_backtest_warmup_minutes(base_config)
@@ -222,9 +213,9 @@ class TestWarmupCalculation:
         # Warmup = 1_000_000 * 3.0 = 3_000_000 minutes
         assert warmup_minutes == 3_000_000
 
-    def test_negative_warmup_ratio_clamped_to_zero(self, base_config):
-        """Test that negative warmup_ratio is treated as 0."""
-        base_config["live"]["warmup_ratio"] = -5.0
+    def test_negative_activation_span_fraction_clamped_to_zero(self, base_config):
+        """Test that negative activation_span_fraction is treated as 0."""
+        base_config['bot']["portfolio"]['warmup']['activation_span_fraction'] = -5.0
 
         warmup_minutes = compute_backtest_warmup_minutes(base_config)
 
@@ -257,14 +248,14 @@ class TestPerCoinWarmupCalculation:
         assert "BTC" in per_coin_warmup
         assert "ETH" in per_coin_warmup
 
-        # BTC has larger spans: max is 7000 (ema_span_1)
+        # BTC has larger spans: max is 7000 (ema_span_1_minutes)
         # Warmup = 7000 * 3.0 = 21000
         assert per_coin_warmup["BTC"] == 21000
 
         # ETH has mixed spans:
-        # - ema_span_0 override: 500.0
-        # - ema_span_1 from base: 1500.0
-        # - forager_volume_ema_span_1m from base: 2000.0
+        # - ema_span_0_minutes override: 500.0
+        # - ema_span_1_minutes from base: 1500.0
+        # - forager_volume_ema_span_minutes from base: 2000.0
         # Max is 2000.0, warmup = 2000 * 3.0 = 6000
         assert per_coin_warmup["ETH"] == 6000
 
@@ -273,7 +264,7 @@ class TestPerCoinWarmupCalculation:
 
     def test_per_coin_warmup_max_limit_enforcement(self, config_with_coin_overrides):
         """Test that max_warmup_minutes limit applies per-coin."""
-        config_with_coin_overrides["live"]["max_warmup_minutes"] = 5000.0
+        config_with_coin_overrides['bot']["portfolio"]['warmup']['max_minutes'] = 5000.0
 
         per_coin_warmup = compute_per_coin_warmup_minutes(config_with_coin_overrides)
 
@@ -287,14 +278,14 @@ class TestPerCoinWarmupCalculation:
         assert per_coin_warmup["__default__"] == 5000
 
     def test_per_coin_warmup_with_entry_volatility_hours(self, base_config):
-        """Test that volatility_ema_span_1h is properly handled per-coin."""
+        """Test that log_range_ema_span_1h_candles is properly handled per-coin."""
         base_config["coin_overrides"] = {
             "BTC": {
                 "bot": {
                     "long": {
                         "strategy": {
                             "trailing_martingale": {
-                                "volatility_ema_span_1h": 50.0,
+                                "log_range_ema_span_1h_candles": 50.0,
                             }
                         },
                     },
@@ -309,39 +300,30 @@ class TestPerCoinWarmupCalculation:
         # Warmup = 3000 * 3.0 = 9000
         assert per_coin_warmup["BTC"] == 9000
 
-    def test_per_coin_warmup_with_trailing_grid_v7_nested_entry_volatility_hours(
-        self, base_config
-    ):
-        base_config["live"]["strategy_kind"] = "trailing_grid_v7"
+    @pytest.mark.parametrize("strategy", ["ema_anchor", "trailing_martingale"])
+    def test_per_coin_warmup_with_supported_hour_volatility(self, base_config, strategy):
+        base_config['bot']["portfolio"]['strategy_kind'] = strategy
+        hour_key = "offset_log_range_ema_span_1h_candles" if strategy == "ema_anchor" else "log_range_ema_span_1h_candles"
+        minute_key = "offset_log_range_ema_span_minutes" if strategy == "ema_anchor" else "log_range_ema_span_minutes"
         for pside in ("long", "short"):
             side = base_config["bot"][pside]
-            side["forager_volume_ema_span_1m"] = 1.0
-            side["forager_volatility_ema_span_1m"] = 1.0
-            side["strategy"] = {
-                "trailing_grid_v7": {
-                    "ema_span_0": 1.0,
-                    "ema_span_1": 1.0,
-                    "entry": {"volatility_ema_span_hours": 4.0},
-                }
-            }
+            side["forager_volume_ema_span_minutes"] = 1.0
+            side["forager_log_range_ema_span_minutes"] = 1.0
+            spans = {"ema_span_0_minutes": 1.0, "ema_span_1_minutes": 1.0}
+            side["strategy"] = {strategy: {
+                **({"entry": spans} if strategy == "trailing_martingale" else spans),
+                minute_key: 1.0, hour_key: 4.25,
+            }}
         base_config["coin_overrides"] = {
-            "BTC": {
-                "bot": {
-                    "long": {
-                        "strategy": {
-                            "trailing_grid_v7": {
-                                "entry": {"volatility_ema_span_hours": 10.0}
-                            }
-                        }
-                    }
-                }
-            }
+            "BTC": {"bot": {"long": {"strategy": {strategy: {
+                hour_key: 10.125,
+            }}}}}
         }
 
         per_coin = compute_per_coin_warmup_minutes(base_config)
 
-        assert per_coin["__default__"] == 720
-        assert per_coin["BTC"] == 1800
+        assert per_coin["__default__"] == 765
+        assert per_coin["BTC"] == 1823
 
 
 # ============================================================================
@@ -356,34 +338,34 @@ class TestEMASpanExtraction:
         """Test that all EMA-related fields are considered."""
         # Modify each field to be the maximum and verify it's used
 
-        # Test ema_span_0
+        # Test ema_span_0_minutes
         base_config["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-            "ema_span_0"
+            "ema_span_0_minutes"
         ] = 10000.0
         warmup = compute_backtest_warmup_minutes(base_config)
         assert warmup == 30000  # 10000 * 3.0
 
-        # Reset and test ema_span_1
+        # Reset and test ema_span_1_minutes
         base_config["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-            "ema_span_0"
+            "ema_span_0_minutes"
         ] = 1000.0
         base_config["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-            "ema_span_1"
+            "ema_span_1_minutes"
         ] = 10000.0
         warmup = compute_backtest_warmup_minutes(base_config)
         assert warmup == 30000
 
-        # Reset and test forager_volume_ema_span_1m
+        # Reset and test forager_volume_ema_span_minutes
         base_config["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-            "ema_span_1"
+            "ema_span_1_minutes"
         ] = 1500.0
-        base_config["bot"]["long"]["forager_volume_ema_span_1m"] = 10000.0
+        base_config["bot"]["long"]["forager_volume_ema_span_minutes"] = 10000.0
         warmup = compute_backtest_warmup_minutes(base_config)
         assert warmup == 30000
 
-        # Reset and test forager_volatility_ema_span_1m
-        base_config["bot"]["long"]["forager_volume_ema_span_1m"] = 2000.0
-        base_config["bot"]["long"]["forager_volatility_ema_span_1m"] = 10000.0
+        # Reset and test forager_log_range_ema_span_minutes
+        base_config["bot"]["long"]["forager_volume_ema_span_minutes"] = 2000.0
+        base_config["bot"]["long"]["forager_log_range_ema_span_minutes"] = 10000.0
         warmup = compute_backtest_warmup_minutes(base_config)
         assert warmup == 30000
 
@@ -391,7 +373,7 @@ class TestEMASpanExtraction:
         """Test that short-side params are also considered."""
         # Make short side have larger span
         base_config["bot"]["short"]["strategy"]["trailing_martingale"]["entry"][
-            "ema_span_0"
+            "ema_span_0_minutes"
         ] = 15000.0
 
         warmup = compute_backtest_warmup_minutes(base_config)
@@ -403,13 +385,13 @@ class TestEMASpanExtraction:
         """Test that bounds for all fields are extracted."""
         warmup = compute_backtest_warmup_minutes(config_with_bounds)
 
-        # Max from bounds is long_ema_span_1: 10000
+        # Max from bounds is long_ema_span_1_minutes: 10000
         # Warmup = 10000 * 3.0 = 30000
         assert warmup == 30000
 
         # Now add larger bound for short side
         config_with_bounds["optimize"]["bounds"]["short"]["forager"] = {
-            "forager_volume_ema_span_1m": [1000, 20000]
+            "forager_volume_ema_span_minutes": [1000, 20000]
         }
 
         warmup = compute_backtest_warmup_minutes(config_with_bounds)
@@ -417,26 +399,37 @@ class TestEMASpanExtraction:
         # New max is 20000, warmup = 60000
         assert warmup == 60000
 
-    def test_trailing_grid_v7_entry_volatility_hours_bound_is_considered(self, base_config):
-        base_config["live"]["strategy_kind"] = "trailing_grid_v7"
+    @pytest.mark.parametrize("strategy", ["ema_anchor", "trailing_martingale"])
+    def test_supported_hour_volatility_bound_is_considered(self, base_config, strategy):
+        base_config['bot']["portfolio"]['strategy_kind'] = strategy
+        hour_key = "offset_log_range_ema_span_1h_candles" if strategy == "ema_anchor" else "log_range_ema_span_1h_candles"
+        minute_key = "offset_log_range_ema_span_minutes" if strategy == "ema_anchor" else "log_range_ema_span_minutes"
         for pside in ("long", "short"):
             side = base_config["bot"][pside]
-            side["forager_volume_ema_span_1m"] = 1.0
-            side["forager_volatility_ema_span_1m"] = 1.0
-            side["strategy"] = {
-                "trailing_grid_v7": {
-                    "ema_span_0": 1.0,
-                    "ema_span_1": 1.0,
-                    "entry": {"volatility_ema_span_hours": 1.0},
-                }
-            }
+            side["forager_volume_ema_span_minutes"] = 1.0
+            side["forager_log_range_ema_span_minutes"] = 1.0
+            spans = {"ema_span_0_minutes": 1.0, "ema_span_1_minutes": 1.0}
+            side["strategy"] = {strategy: {
+                **({"entry": spans} if strategy == "trailing_martingale" else spans),
+                minute_key: 1.0, hour_key: 1.0,
+            }}
         base_config["optimize"]["bounds"] = {
-            "long_entry_volatility_ema_span_hours": [4.0, 20.0, 1.0],
+            "long": {"strategy": {strategy: {
+                hour_key: [4.0, 20.125, 0.125],
+            }}}
         }
 
         warmup = compute_backtest_warmup_minutes(base_config)
 
-        assert warmup == 3600
+        assert warmup == 3623
+
+    @pytest.mark.parametrize("compute", [
+        compute_backtest_warmup_minutes, compute_per_coin_warmup_minutes,
+    ])
+    def test_retired_strategy_rejected_before_warmup(self, base_config, compute):
+        base_config['bot']["portfolio"]['strategy_kind'] = "trailing_grid_v7"
+        with pytest.raises(ValueError, match="unsupported strategy kind.*trailing_grid_v7"):
+            compute(base_config)
 
 
 # ============================================================================
@@ -447,18 +440,17 @@ class TestEMASpanExtraction:
 class TestWarmupEdgeCases:
     """Test edge cases and error conditions."""
 
-    def test_missing_warmup_ratio_defaults_to_zero(self):
-        """Test handling of missing warmup_ratio."""
+    def test_missing_activation_span_fraction_defaults_to_zero(self):
+        """Test handling of missing activation_span_fraction."""
         config = {
             "bot": {
                 "long": {
-                    "strategy": {
-                        "trailing_martingale": {"entry": {"ema_span_0": 1000.0}}
-                    }
+                    "strategy": {"trailing_martingale": {"entry": {"ema_span_0_minutes": 1000.0}}}
                 },
                 "short": {},
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
-            "live": {"strategy_kind": "trailing_martingale"},  # Missing warmup_ratio
+            "live": {},
             "optimize": {"bounds": {}},
         }
 
@@ -471,13 +463,12 @@ class TestWarmupEdgeCases:
         config = {
             "bot": {
                 "long": {
-                    "strategy": {
-                        "trailing_martingale": {"entry": {"ema_span_0": 1000.0}}
-                    }
+                    "strategy": {"trailing_martingale": {"entry": {"ema_span_0_minutes": 1000.0}}}
                 },
                 "short": {},
+                "portfolio": {"strategy_kind": "trailing_martingale", "warmup": {'activation_span_fraction': 3.0}},
             },
-            "live": {"strategy_kind": "trailing_martingale", "warmup_ratio": 3.0},
+            "live": {},
             "optimize": {"bounds": {}},
         }
 
@@ -488,8 +479,12 @@ class TestWarmupEdgeCases:
     def test_empty_bot_params(self):
         """Test with empty bot params."""
         config = {
-            "bot": {"long": {}, "short": {}},
-            "live": {"strategy_kind": "trailing_martingale", "warmup_ratio": 3.0, "max_warmup_minutes": 0.0},
+            "bot": {
+                "long": {"enabled": False},
+                "short": {"enabled": False},
+                "portfolio": {"strategy_kind": "trailing_martingale", "warmup": {"activation_span_fraction": 3.0, "max_minutes": None}},
+            },
+            "live": {},
             "optimize": {"bounds": {}},
         }
 
@@ -503,17 +498,12 @@ class TestWarmupEdgeCases:
         config = {
             "bot": {
                 "long": {
-                    "strategy": {
-                        "trailing_martingale": {"entry": {"ema_span_0": math.inf}}
-                    }
+                    "strategy": {"trailing_martingale": {"entry": {"ema_span_0_minutes": math.inf}}}
                 },
                 "short": {},
+                "portfolio": {"strategy_kind": "trailing_martingale", "warmup": {"activation_span_fraction": 3.0, "max_minutes": None}},
             },
-            "live": {
-                "strategy_kind": "trailing_martingale",
-                "warmup_ratio": 3.0,
-                "max_warmup_minutes": 0.0,
-            },
+            "live": {},
             "optimize": {"bounds": {}},
         }
 
@@ -525,17 +515,12 @@ class TestWarmupEdgeCases:
         config = {
             "bot": {
                 "long": {
-                    "strategy": {
-                        "trailing_martingale": {"entry": {"ema_span_0": math.nan}}
-                    }
+                    "strategy": {"trailing_martingale": {"entry": {"ema_span_0_minutes": math.nan}}}
                 },
                 "short": {},
+                "portfolio": {"strategy_kind": "trailing_martingale", "warmup": {"activation_span_fraction": 3.0, "max_minutes": None}},
             },
-            "live": {
-                "strategy_kind": "trailing_martingale",
-                "warmup_ratio": 3.0,
-                "max_warmup_minutes": 0.0,
-            },
+            "live": {},
             "optimize": {"bounds": {}},
         }
 
@@ -544,23 +529,23 @@ class TestWarmupEdgeCases:
 
     def test_malformed_shared_span_raises(self, base_config):
         """Shared/forager warmup spans must fail loudly when present and malformed."""
-        base_config["bot"]["long"]["forager_volume_ema_span_1m"] = "not-a-number"
+        base_config["bot"]["long"]["forager_volume_ema_span_minutes"] = "not-a-number"
 
         with pytest.raises(
             ValueError,
-            match=r"invalid warmup value for long\.forager_volume_ema_span_1m",
+            match=r"invalid warmup value for long\.forager_volume_ema_span_minutes",
         ):
             compute_backtest_warmup_minutes(base_config)
 
     def test_per_coin_malformed_shared_span_raises_with_coin_context(self, base_config):
         """Per-coin shared warmup spans must not silently collapse to zero."""
         base_config["coin_overrides"] = {
-            "BTC": {"bot": {"long": {"forager_volume_ema_span_1m": None}}}
+            "BTC": {"bot": {"long": {"forager_volume_ema_span_minutes": None}}}
         }
 
         with pytest.raises(
             ValueError,
-            match=r"invalid warmup value for BTC\.long\.forager_volume_ema_span_1m",
+            match=r"invalid warmup value for BTC\.long\.forager_volume_ema_span_minutes",
         ):
             compute_per_coin_warmup_minutes(base_config)
 
@@ -594,7 +579,7 @@ Test Coverage Summary:
    - Bounds all fields extracted
 
 ✅ Edge Cases (5 tests):
-   - Missing warmup_ratio
+   - Missing activation_span_fraction
    - Missing max_warmup_minutes
    - Empty bot params
    - Infinite span

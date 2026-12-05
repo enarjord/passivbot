@@ -55,16 +55,19 @@ def test_heartbeat_labels_unknowns_and_preserves_anomalies_with_bounded_rows():
     data = dict(bot_label='example', uptime_ms=86400000, last_loop_duration_ms=26000,
         positions_long=10, positions_short=2, open_order_count=4,
         close_coverage=dict(resting=4, waiting=6, blocked=1, unknown=1),
+        ordinary_plan_status="stale", equity=None, rate_limits=2, event_queue_wait_ms_max=1000,
         account_age_ms=None, account_pending=['positions'], cpu_percent=88.,
         errors_last_hour=1, ws_reconnects=3, health_summary_lag_ms=71000,
         event_queue_depth=8, event_queue_maxsize=128, event_dropped_total=2,
         event_sink_error_total=1, event_pipeline_worker_alive=False)
     message = format_periodic_health_summary(data)
-    for expected in ('last_loop=26.0s', 'open_orders=4', 'account_age=?',
-                     'summary_late=71.0s', 'ws_reconnects_total=3', 'errors_1h=1/10',
+    assert message.startswith('[health] last_accepted_plan=? last_order_ack=? pos=10L/2S')
+    for expected in ('orders=4', 'loop=26.0s', 'acct_age=?', 'plan=stale',
+                     'equity=unavail', 'rl=2', 'ws_reconn=3', 'ev_stall=1.0s',
+                     'summary_late=71.0s', 'account_pending=positions', 'execution_errors_1h=1/10',
                      'event_drop=2', 'sink_err=1', 'event_worker=dead'):
         assert expected in message
-    assert 'ord=+' not in message and 'lag=' not in message
+    assert 'rss=' not in message and 'last_loop=' not in message
     lines = split_health_console(message)
     assert all(len('2026-01-01T00:00:00Z WARNING  [hyperliquid] ' + line) <= 240 for line in lines)
     assert 'event_worker=dead' in lines[-1]
@@ -82,6 +85,11 @@ def test_ws_console_echo_classification_never_hides_fill_progress_or_mutates_bat
     assert ws_presentation_self_echo(bot, [order]) is True
     assert order['_pb_order_update_requires_authoritative_refresh'] is True
     assert bot.recent_order_executions is recent
+    bot.exchange = "weex"
+    bot.recent_order_cancellations = recent
+    for status in ("pending", "canceling"):
+        assert ws_presentation_self_echo(bot, [{**order, "status": status}])
+        assert not ws_presentation_self_echo(bot, [{**order, "status": status, "filled": .25}])
     assert ws_presentation_self_echo(bot, [{**order, 'filled': .25}]) is False
     assert ws_presentation_self_echo(bot, [{**order, 'remaining': .75}]) is False
     assert ws_presentation_self_echo(bot, [{**order, 'filled': 'invalid'}]) is False
@@ -172,99 +180,96 @@ def test_last_write_survives_retry_cache_pruning(monkeypatch):
     assert readiness_payload(bot, 1801000)['last_write_age_ms'] == 900000
 
 
-def test_ordinary_progress_alert_requires_continued_cycles_and_reports_recovery(caplog):
+def test_health_labels_execution_budget_and_passive_async_failures_separately():
+    message = format_periodic_health_summary(dict(errors_last_hour=0, async_errors_total=4,
+        last_cycle_completed_age_ms=0, last_write_age_ms=None))
+    assert 'execution_errors_1h=' not in message
+    assert 'async_errors_total=4' in message
+    assert 'last_order_ack=?' in message
+
+
+def test_health_ack_tracks_only_acknowledged_connector_results(monkeypatch):
+    from live.event_bus import EventTypes, ReasonCodes
+    from live.event_emitters import emit_execution_order_event
+
+    bot = SimpleNamespace(
+        _emit_live_event=lambda *args, **kwargs: None,
+        _current_live_event_cycle_id=lambda: None,
+    )
+    monkeypatch.setattr("live.event_emitters.utc_ms", lambda: 1_000)
+    emit_execution_order_event(
+        bot, event_type=EventTypes.EXECUTION_CREATE_FAILED, order=None,
+        action="create", status="failed",
+    )
+    assert readiness_payload(bot, 2_000)["last_order_ack_age_ms"] is None
+    emit_execution_order_event(
+        bot, event_type=EventTypes.EXECUTION_CREATE_SUCCEEDED, order=None,
+        action="create", status="succeeded", reason_code=ReasonCodes.EXCHANGE_ACKNOWLEDGED,
+    )
+    assert "last_order_ack=1.0s" in format_periodic_health_summary(readiness_payload(bot, 2_000))
+
+
+def test_first_plan_is_logged_once_after_startup(caplog):
+    from live.console_health import observe_ordinary_acceptance
+    from live.event_bus import EventTypes, LiveEvent, format_console_event
+
+    assert format_console_event(LiveEvent(EventTypes.BOT_READY)) == "[boot] startup checks complete"
+    bot = SimpleNamespace(_bot_ready=True)
+    with caplog.at_level(logging.INFO):
+        observe_ordinary_acceptance(bot, 1_000)
+        observe_ordinary_acceptance(bot, 2_000)
+    assert caplog.messages.count("[boot] first ordinary plan accepted") == 1
+
+
+def test_slow_ordinary_preparation_warns_once_per_episode(caplog):
     from live.console_health import (
         observe_ordinary_acceptance,
+        observe_ordinary_defer,
         observe_ordinary_outer_cycle,
         ordinary_progress_payload,
     )
-    from live.planning_gates import log_staged_execution_defer
 
-    caplog.set_level("INFO")
-    bot = SimpleNamespace(
-        _format_staged_execution_defer_message=lambda details: "defer"
-    )
-    assert ordinary_progress_payload(bot, 1000) == {}
-    observe_ordinary_outer_cycle(bot, 1000, accepted=False)
-    # Elapsed wall time alone is not evidence that cycles are still advancing.
-    observe_ordinary_outer_cycle(bot, 501_000, accepted=False)
-    observe_ordinary_outer_cycle(bot, 701_000, accepted=False)
-    assert not ordinary_progress_payload(bot, 801_000)["ordinary_progress"]["stalled"]
-    log_staged_execution_defer(
-        bot,
-        {
-            "context": "rust order calculation",
-            "defer_reason": "captured_planning_snapshot_unavailable",
-            "missing": ["market_snapshot", "secret"],
-            "exception": "secret",
-        },
-    )
-    log_staged_execution_defer(
-        bot,
-        {
-            "context": "protective rust order calculation",
-            "defer_reason": "current_account_inputs_unavailable",
-            "missing": ["balance"],
-        },
-    )
-    observe_ordinary_outer_cycle(bot, 801_000, accepted=False)
-    observe_ordinary_outer_cycle(bot, 811_000, accepted=False)
-    progress = ordinary_progress_payload(bot, 811_300)
-    assert progress["ordinary_progress"] == {
-        "last_accepted_age_ms": None,
-        "last_outer_cycle_age_ms": 300,
-        "without_acceptance_ms": 310_000,
-        "stalled": True,
-        "last_defer": {
-            "phase": "rust_order_calculation",
-            "reason": "captured_planning_snapshot_unavailable",
-            "missing_surfaces": ["market_snapshot"],
-        },
-    }
-    assert caplog.text.count("ordinary planning stalled") == 1
-    assert "missing=market_snapshot" in caplog.text
-    assert "secret" not in caplog.text
-    assert "ordinary_progress=stalled/310.0s" in format_periodic_health_summary(
-        progress
-    )
-    observe_ordinary_acceptance(bot, 812_000)
-    observe_ordinary_acceptance(bot, 813_000)
-    assert caplog.text.count("ordinary planning recovered") == 1
-    progress = ordinary_progress_payload(bot, 814_000)
-    assert progress["ordinary_progress"]["last_defer"] is None
-    assert not progress["ordinary_progress"]["stalled"]
-    assert "ordinary_accepted_age=1.0s" in format_periodic_health_summary(progress)
-
-
-def test_pending_preparation_warns_once_without_a_false_stall_or_recovery(caplog):
-    from live.console_health import observe_ordinary_acceptance, observe_ordinary_outer_cycle
-
-    task = SimpleNamespace(done=lambda: False)
-    bot = SimpleNamespace(_hsl_live=SimpleNamespace(_ordinary=task, _ordinary_started_ms=1000))
+    owner = SimpleNamespace(_ordinary=SimpleNamespace(done=lambda: False), _ordinary_started_ms=1_000)
+    bot = SimpleNamespace(_hsl_live=owner)
     caplog.set_level(logging.INFO)
-    for now in (1000, 200_000, 301_000, 310_000):
+    for started in (1_000, 321_000):
+        owner._ordinary_started_ms = started
+        for elapsed in (0, 299_999):
+            observe_ordinary_outer_cycle(bot, started + elapsed, accepted=False)
+        assert caplog.text.count("ordinary preparation still running") == int(started > 1_000)
+        for elapsed in (300_000, 310_000):
+            now = started + elapsed
+            observe_ordinary_outer_cycle(bot, now, accepted=False)
+            assert ordinary_progress_payload(bot, now)["ordinary_progress"]["stalled"] is False
+            assert readiness_payload(bot, now)["ordinary_pending_age_ms"] == elapsed
+        if started == 1_000:
+            observe_ordinary_acceptance(bot, 320_000)
+            assert "ordinary planning recovered" not in caplog.text
+
+    assert caplog.text.count("ordinary preparation still running | pending_age=300.0s") == 2
+    assert "ordinary planning stalled" not in caplog.text
+    # The rejected attempt can make progress stall even with its replacement pending.
+    observe_ordinary_defer(bot, {
+        "context": "ordinary preparation: account_facts_changed",
+        "defer_reason": "account_facts_changed",
+    }, 632_000)
+    for now in (633_000, 634_000):
         observe_ordinary_outer_cycle(bot, now, accepted=False)
-    assert caplog.text.count("ordinary preparation still running") == 1
-    assert "pending_age=300.0s" in caplog.text
-    observe_ordinary_acceptance(bot, 320_000)
-    assert "stalled" not in caplog.text and "recovered" not in caplog.text
+    assert ordinary_progress_payload(bot, 634_000)["ordinary_progress"]["stalled"] is True
+    assert caplog.text.count("ordinary planning stalled") == 1
+    assert "last_defer_phase=preparation reason=account_facts_changed" in caplog.text
+    observe_ordinary_acceptance(bot, 635_000)
+    observe_ordinary_acceptance(bot, 636_000)
+    assert caplog.text.count("ordinary planning recovered") == 1
 
 
-def test_only_ordinary_discards_bypass_the_staged_event_throttle(monkeypatch, caplog):
-    from live import planning_gates
+def test_startup_default_and_weight_details_stay_at_debug(caplog):
+    from config.log_output import log_config_message
 
-    now = 10_000
-    monkeypatch.setattr(planning_gates, "_utc_ms", lambda: now)
-    events = []
-    bot = SimpleNamespace(_emit_planning_unavailable_diagnostic=events.append,
-                          _format_staged_execution_defer_message=lambda details: "input wait")
-    details = {"context": "rust order calculation"}
-    caplog.set_level(logging.INFO)
-    for ordinary_discard in (False, False, True, True):
-        planning_gates.log_staged_execution_defer(bot, details, ordinary_discard=ordinary_discard)
-    assert len(events) == 3
-    assert caplog.text.count("input wait") == 1
-    now += 15_000
-    planning_gates.log_staged_execution_defer(bot, details)
-    assert len(events) == 4
-    assert caplog.text.count("input wait") == 2
+    with caplog.at_level(logging.DEBUG):
+        log_config_message(True, logging.INFO, "Adding missing key -> val %s -> %s to config", "example", 1)
+        log_config_message(True, logging.INFO, "normalizing bot.long.forager.score_weights to relative unit-sum weights")
+        log_config_message(True, logging.WARNING, "example warning")
+    assert [record.levelno for record in caplog.records] == [
+        logging.DEBUG, logging.DEBUG, logging.WARNING,
+    ]

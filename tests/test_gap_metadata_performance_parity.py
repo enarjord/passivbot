@@ -73,6 +73,8 @@ class FullScanReference(CandlestickManager):
         symbol: str,
         start_ts: int,
         end_ts: int,
+        *,
+        index: Optional[dict] = None,
     ) -> List[Tuple[int, int]]:
         """Return unresolved unknown gaps that must remain unavailable."""
         ranges: List[Tuple[int, int]] = []
@@ -93,6 +95,9 @@ class FullScanReference(CandlestickManager):
         symbol: str,
         start_ts: int,
         end_ts: int,
+        *,
+        index: Optional[dict] = None,
+        rows: Optional[np.ndarray] = None,
     ) -> List[Tuple[int, int]]:
         """Return full still-missing spans from unknown gaps overlapping a range.
 
@@ -100,6 +105,8 @@ class FullScanReference(CandlestickManager):
         has already populated. Width-sensitive provisional policy must measure
         the remaining contiguous outage, not either the caller-clipped overlap
         or stale outer metadata bounds.
+
+        The frozen algorithm measures spans from the in-memory cache.
         """
         cached = self._cache.get(symbol)
         if cached is None or cached.size == 0:

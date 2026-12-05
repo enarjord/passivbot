@@ -131,13 +131,13 @@ Compare a base config against a small number of targeted runtime overrides:
       {
         "label": "twel_1_5",
         "overrides": {
-          "bot.long.risk.total_wallet_exposure_limit": 1.5
+          "bot.long.risk.total_wallet_exposure_limit_ratio": 1.5
         }
       },
       {
         "label": "npos_5",
         "overrides": {
-          "bot.long.risk.n_positions": 5
+          "bot.long.risk.max_positions": 5
         }
       }
     ]
@@ -172,10 +172,10 @@ Good defaults:
 {
   "reducer": {
     "default": "mean",
-    "drawdown_worst_strategy_eq": "max",
-    "drawdown_worst_mean_1pct_strategy_eq": "max",
-    "strategy_eq_recovery_days_max": "max",
-    "position_held_days_max": "max"
+    "drawdown_max_fraction_strategy_equity": "max",
+    "ulcer_index_fraction_strategy_equity": "max",
+    "peak_recovery_max_days_strategy_equity": "max",
+    "position_held_max_days": "max"
   }
 }
 ```
@@ -194,9 +194,9 @@ reduction, and optionally set an objective-only `reducer`. For example:
   "optimize": {
     "objective_scenario": "base",
     "scoring": [
-      {"metric": "adg_strategy_eq", "goal": "max"},
+      {"metric": "cagr_fraction_strategy_equity", "goal": "max"},
       {
-        "metric": "strategy_eq_underwater_pct_mean",
+        "metric": "pain_index_fraction_strategy_equity",
         "goal": "min",
         "scenario": null
       }
@@ -205,7 +205,7 @@ reduction, and optionally set an objective-only `reducer`. For example:
 }
 ```
 
-Here ADG uses `base`, while underwater percentage uses the configured suite reduction.
+Here CAGR uses `base`, while Pain Index uses the configured suite reduction.
 
 Limits choose their basis independently. This example applies a tighter drawdown threshold to the
 base scenario and a looser worst-scenario threshold across the whole suite:
@@ -215,13 +215,13 @@ base scenario and a looser worst-scenario threshold across the whole suite:
   "optimize": {
     "limits": [
       {
-        "metric": "drawdown_worst_strategy_eq",
+        "metric": "drawdown_max_fraction_strategy_equity",
         "penalize_if": "greater_than",
         "scenario": "base",
         "value": 0.5
       },
       {
-        "metric": "drawdown_worst_strategy_eq",
+        "metric": "drawdown_max_fraction_strategy_equity",
         "penalize_if": "greater_than",
         "reducer": "max",
         "value": 0.7

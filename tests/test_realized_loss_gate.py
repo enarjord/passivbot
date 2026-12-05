@@ -1,17 +1,19 @@
-"""Tests for the realized-loss gate feature (live.max_realized_loss_pct)."""
+"""Tests for the account loss gate and shared realized-loss memory."""
+from config.universe import set_side_universe_sources
 
+import json
 import logging
 import types
 from copy import deepcopy
 from types import MethodType
 from unittest.mock import AsyncMock, MagicMock
 
-import numpy as np
 import pytest
 
 from passivbot import Passivbot
+from config.schema import get_expanded_config_prototype
 from backtest import prep_backtest_args
-from fill_events_manager import FillEventsManager
+from fill_events_manager import BinanceFetcher, FillEvent, FillEventsManager
 from live.event_bus import EventTypes, ListEventSink, LiveEventPipeline
 
 # ---------------------------------------------------------------------------
@@ -21,10 +23,11 @@ from live.event_bus import EventTypes, ListEventSink, LiveEventPipeline
 
 def _make_fill_event(
     pnl: float,
-    timestamp: float = 0.0,
+    timestamp: int = 0,
     pnl_status: str = "complete",
     fee_paid: float = 0.0,
     pnl_source: str = "authoritative",
+    event_id: str | None = None,
 ) -> types.SimpleNamespace:
     """Create a minimal fill-event namespace with a .pnl attribute."""
     return types.SimpleNamespace(
@@ -33,7 +36,7 @@ def _make_fill_event(
         timestamp=timestamp,
         pnl_status=pnl_status,
         pnl_source=pnl_source,
-        id="test-fill",
+        id=event_id or f"fill-{timestamp}-{pnl}-{fee_paid}",
         symbol="BTC/USDT:USDT",
         position_side="long",
         pb_order_type="close_grid_long",
@@ -81,10 +84,26 @@ class _RiskCache:
 _DEFAULT_RISK_CACHE = object()
 
 
+def _risk_memory_config(span_minutes=3.0):
+    config = get_expanded_config_prototype()
+    config["bot"]["portfolio"]["risk"]["loss_realization"]["memory_ema_span_minutes"] = span_minutes
+    config["bot"]["portfolio"]["risk"]["loss_realization"]["loss_gate"] = {
+        "enabled": True, "max_realized_drawdown_fraction": 0.99,
+    }
+    for side in ("long", "short"):
+        config["bot"][side]["risk"]["unstuck"]["enabled"] = False
+        config["bot"][side]["risk"]["hsl"]["enabled"] = False
+    return config
+
+
 def _make_bot_with_events(events, balance=10000.0, cache=_DEFAULT_RISK_CACHE):
     """Return a Passivbot instance with a mocked FillEventsManager."""
     bot = object.__new__(Passivbot)
     bot._orchestrator_uses_realized_pnl = lambda: True
+    bot._unstuck_uses_realized_pnl = lambda: False
+    bot._loss_gate_enabled = lambda: True
+    bot.config = _risk_memory_config()
+    bot.get_exchange_time = lambda: 0
     bot._pnls_manager = MagicMock()
 
     def _get_events(start_ms=None, end_ms=None, symbol=None):
@@ -127,12 +146,16 @@ def _make_bot_with_events(events, balance=10000.0, cache=_DEFAULT_RISK_CACHE):
             "covered_start_ms": 0,
             "oldest_event_ts": 0,
         }
+    ledger = bot._ensure_freshness_ledger()
+    ledger.begin_epoch()
+    ledger.stamp("fills", now_ms=0)
     bot.balance = balance
     return bot
 
 
-def _set_pnl_lookback(bot, *, lookback_days: float | str, now_ms: int) -> None:
-    bot.config = {"live": {"pnls_max_lookback_days": lookback_days}}
+def _set_memory_horizon(bot, *, minutes: float, now_ms: int) -> None:
+    bot.config = _risk_memory_config(minutes / 5.0)
+    bot.config["live"]["startup"]["risk_bootstrap_max_lookback_minutes"] = minutes
     bot.get_exchange_time = lambda: now_ms
 
 
@@ -161,24 +184,6 @@ def _make_replay_fill(
     }
 
 
-def _rust_effective_pnl_cumsum_reference(events, *, start_ms=None):
-    active = [
-        ev
-        for ev in events
-        if start_ms is None or getattr(ev, "timestamp", 0.0) >= start_ms
-    ]
-    if not active:
-        return {"max": 0.0, "last": 0.0}
-    cumsum = 0.0
-    peak = 0.0
-    for ev in active:
-        cumsum += float(getattr(ev, "pnl", 0.0) or 0.0) + float(
-            getattr(ev, "fee_paid", 0.0) or 0.0
-        )
-        peak = max(peak, cumsum)
-    return {"max": peak, "last": cumsum}
-
-
 def _make_bot_for_logging():
     """Return a Passivbot instance with throttle state initialized."""
     bot = object.__new__(Passivbot)
@@ -193,7 +198,7 @@ class _FailingConsoleSink:
 
 
 # ---------------------------------------------------------------------------
-# _get_realized_pnl_cumsum_stats
+# Independent realized-memory consumers
 # ---------------------------------------------------------------------------
 
 
@@ -201,17 +206,17 @@ class TestRealizedPnlConsumers:
     @staticmethod
     def _make_bot(
         *,
-        max_realized_loss_pct=1.0,
+        loss_gate_max_drawdown_fraction=1.0,
         hsl_enabled=False,
-        total_wallet_exposure_limit=1.0,
+        total_wallet_exposure_limit_ratio=1.0,
         values=None,
     ):
         bot = object.__new__(Passivbot)
         bot.coin_overrides = {}
-        bot._live_max_realized_loss_pct = lambda: max_realized_loss_pct
+        bot._loss_gate_enabled = lambda: loss_gate_max_drawdown_fraction < 1.0
         bot._equity_hard_stop_enabled = lambda: hsl_enabled
         bot.bot_value = lambda pside, key: (
-            total_wallet_exposure_limit if key == "total_wallet_exposure_limit" else 0.0
+            total_wallet_exposure_limit_ratio if key == "total_wallet_exposure_limit_ratio" else 0.0
         )
         values = values or {}
         bot.bp = lambda pside, key, symbol=None: values.get(
@@ -226,26 +231,25 @@ class TestRealizedPnlConsumers:
         assert bot._live_risk_uses_authoritative_pnl() is False
 
     @pytest.mark.parametrize(
-        "max_realized_loss_pct,hsl_enabled",
+        "loss_gate_max_drawdown_fraction,hsl_enabled",
         [(0.99, False), (1.0, True)],
     )
     def test_only_realized_loss_gate_requires_authoritative_pnl(
-        self, max_realized_loss_pct, hsl_enabled
+        self, loss_gate_max_drawdown_fraction, hsl_enabled
     ):
         bot = self._make_bot(
-            max_realized_loss_pct=max_realized_loss_pct,
+            loss_gate_max_drawdown_fraction=loss_gate_max_drawdown_fraction,
             hsl_enabled=hsl_enabled,
         )
 
-        assert bot._live_risk_uses_authoritative_pnl() is (max_realized_loss_pct < 1.0)
+        assert bot._live_risk_uses_authoritative_pnl() is (loss_gate_max_drawdown_fraction < 1.0)
 
     @pytest.mark.parametrize("symbol", [None, "SOL/USDT:USDT"])
     def test_enabled_unstuck_requires_authoritative_pnl(self, symbol):
         values = {
             (symbol, "long", "unstuck_enabled"): True,
-            (symbol, "long", "unstuck_loss_allowance_pct"): 0.01,
-            (symbol, "long", "unstuck_close_pct"): 0.1,
-            (symbol, "long", "unstuck_threshold"): 0.9,
+            (symbol, "long", "unstuck_loss_allowance_fraction"): 0.01,
+            (symbol, "long", "unstuck_exposure_trigger_ratio"): 0.9,
         }
         bot = self._make_bot(values=values)
         if symbol is not None:
@@ -256,151 +260,316 @@ class TestRealizedPnlConsumers:
     def test_unstuck_with_zero_total_exposure_does_not_require_pnl(self):
         values = {
             (None, "long", "unstuck_enabled"): True,
-            (None, "long", "unstuck_loss_allowance_pct"): 0.01,
-            (None, "long", "unstuck_close_pct"): 0.1,
-            (None, "long", "unstuck_threshold"): 0.9,
+            (None, "long", "unstuck_loss_allowance_fraction"): 0.01,
+            (None, "long", "unstuck_exposure_trigger_ratio"): 0.9,
         }
         bot = self._make_bot(
-            total_wallet_exposure_limit=0.0,
+            total_wallet_exposure_limit_ratio=0.0,
             values=values,
         )
 
         assert bot._live_risk_uses_authoritative_pnl() is False
 
 
-class TestGetRealizedPnlCumsumStats:
-    def test_no_manager_returns_zeros(self):
-        bot = object.__new__(Passivbot)
-        bot._pnls_manager = None
-        result = bot._get_realized_pnl_cumsum_stats()
-        assert result == {"max": 0.0, "last": 0.0}
+def _assert_unavailable_memory(bot, reason_code):
+    events = []
+    bot._emit_live_event = lambda kind, **data: events.append((kind, data))
+    assert bot._get_realized_loss_memory() is None
+    assert len(events) == 1
+    kind, event = events[0]
+    assert kind == "risk.input.status"
+    assert event["reason_code"] == reason_code
+    assert event["status"] == "degraded"
 
-    def test_empty_events_returns_zeros(self):
+
+class TestGetRealizedMemories:
+    def test_no_manager_with_disabled_consumers_returns_no_filter_state(self):
         bot = _make_bot_with_events([])
-        result = bot._get_realized_pnl_cumsum_stats()
-        assert result == {"max": 0.0, "last": 0.0}
+        bot._pnls_manager = None
+        bot._loss_gate_enabled = lambda: False
+        bot._orchestrator_uses_realized_pnl = lambda: False
+        assert bot._get_realized_loss_memory() is None
+
+    def test_pending_fill_confirmation_recovers_at_required_epoch(self):
+        bot = _make_bot_with_events([_make_fill_event(-10.0)])
+        bot._authoritative_pending_confirmations = {"fills": 2}
+        _assert_unavailable_memory(bot, "fills_unconfirmed")
+        ledger = bot._ensure_freshness_ledger()
+        ledger.begin_epoch()
+        ledger.stamp("fills", now_ms=0)
+        assert bot._get_realized_loss_memory()["drawdown"] == 10.0
+
+    def test_missing_manager_disables_realized_risk(self):
+        bot = _make_bot_with_events([])
+        bot._pnls_manager = None
+        assert bot._get_realized_loss_memory() is None
 
     @pytest.mark.parametrize(
         "pnl_status,pnl_source",
         [("pending", "unknown"), ("complete", "synthetic_degraded")],
     )
     def test_disabled_consumers_do_not_read_unsafe_pnl(self, pnl_status, pnl_source):
-        bot = _make_bot_with_events(
-            [
-                _make_fill_event(
-                    -10.0,
-                    pnl_status=pnl_status,
-                    pnl_source=pnl_source,
-                )
-            ]
-        )
+        bot = _make_bot_with_events([
+            _make_fill_event(-10.0, pnl_status=pnl_status, pnl_source=pnl_source)
+        ])
+        bot._loss_gate_enabled = lambda: False
         bot._orchestrator_uses_realized_pnl = lambda: False
+        assert bot._get_realized_loss_memory() is None
+        bot._pnls_manager.get_events.assert_not_called()
 
-        assert bot._get_realized_pnl_cumsum_stats() == {"max": 0.0, "last": 0.0}
+    @pytest.mark.parametrize("rows,expected", [
+        ([], 0.0),
+        ([(50.0, 0.0)], 0.0),
+        ([(-20.0, 0.0)], 20.0),
+        ([(0.0, -2.0)], 2.0),
+        ([(-20.0, 0.0), (5.0, 2.0)], 13.0),
+        ([(-20.0, 0.0), (30.0, 0.0), (-4.0, 0.0)], 4.0),
+    ])
+    def test_gate_only_uses_full_ordered_net_fill_debits(self, rows, expected):
+        events = [_make_fill_event(pnl, fee_paid=fee, event_id=f"{i:02d}")
+                  for i, (pnl, fee) in enumerate(rows)]
+        bot = _make_bot_with_events(events)
+        assert bot._unstuck_uses_realized_pnl() is False
+        assert bot._get_realized_loss_memory()["drawdown"] == expected
+        diagnostic = bot._realized_loss_memory_diagnostics
+        assert diagnostic["unknown_prefix"] is False
+        assert diagnostic["initialization"] == "known_zero_origin"
+        assert diagnostic["initial_drawdown"] == 0.0
 
-    def test_single_positive_event(self):
-        bot = _make_bot_with_events([_make_fill_event(50.0)])
-        result = bot._get_realized_pnl_cumsum_stats()
-        assert result["max"] == pytest.approx(50.0)
-        assert result["last"] == pytest.approx(50.0)
-
-    def test_realized_loss_gate_uses_net_pnl_with_fee_paid(self):
-        bot = _make_bot_with_events([_make_fill_event(50.0, fee_paid=-5.0)])
-        result = bot._get_realized_pnl_cumsum_stats()
-        assert result["max"] == pytest.approx(45.0)
-        assert result["last"] == pytest.approx(45.0)
-
-    def test_cumsum_peak_differs_from_last(self):
-        events = [
-            _make_fill_event(100.0),
-            _make_fill_event(-60.0),
-            _make_fill_event(10.0),
+    def test_profit_then_loss_at_same_time_is_not_netted(self):
+        bot = _make_bot_with_events([
+            _make_fill_event(-15.0, event_id="z-loss"),
+            _make_fill_event(10.0, event_id="a-profit"),
+        ])
+        assert bot._get_realized_loss_memory()["drawdown"] == 15.0
+        assert bot._realized_loss_memory_diagnostics["ambiguous_cohort_count"] == 1
+        assert bot._realized_loss_memory_diagnostics["ordering_reasons"] == [
+            "ambiguous_same_time_realized_order"
         ]
-        # cumsum: [100, 40, 50] → max=100, last=50
-        bot = _make_bot_with_events(events)
-        result = bot._get_realized_pnl_cumsum_stats()
-        assert result["max"] == pytest.approx(100.0)
-        assert result["last"] == pytest.approx(50.0)
 
-    def test_all_negative_events(self):
-        events = [_make_fill_event(-10.0), _make_fill_event(-20.0)]
-        # cumsum: [-10, -30] with an explicit zero starting-balance peak.
-        bot = _make_bot_with_events(events)
-        result = bot._get_realized_pnl_cumsum_stats()
-        assert result["max"] == pytest.approx(0.0)
-        assert result["last"] == pytest.approx(-30.0)
+    @pytest.mark.parametrize("gate_enabled", [True, False], ids=["gate-only", "unstuck-only"])
+    def test_binance_income_only_pnl_and_fee_contribute_to_account_memory(self, gate_enabled):
+        fetcher = BinanceFetcher(api=object(), symbol_resolver=lambda symbol: symbol)
+        entry = {"tradeId": "income", "time": 1_500, "symbol": "BTC/USDT:USDT", "asset": "USDT"}
+        income = fetcher._normalize_income(dict(entry, income="5"))
+        commission = fetcher._normalize_income(dict(entry, income="-2"), income_type="COMMISSION")
+        income["fees"] = commission["fees"]
+        income["raw"].extend(commission["raw"])
+        accounting = FillEvent.from_dict(income)
+        assert (accounting.position_side, accounting.side, accounting.qty, accounting.price) == (
+            "unknown", "", 0.0, 0.0,
+        )
+        assert (accounting.pnl, accounting.fee_paid) == (5.0, -2.0)
 
-    def test_uses_only_events_inside_configured_lookback_window(self):
-        now_ms = 10 * 86_400_000
-        events = [
-            _make_fill_event(100.0, timestamp=now_ms - 3 * 86_400_000),
-            _make_fill_event(-80.0, timestamp=now_ms - 3 * 86_400_000 + 1),
-            _make_fill_event(10.0, timestamp=now_ms - 60_000),
-            _make_fill_event(-5.0, timestamp=now_ms - 30_000),
-        ]
-        bot = _make_bot_with_events(events)
-        _set_pnl_lookback(bot, lookback_days=1.0, now_ms=now_ms)
+        close = _make_fill_event(-8.0, timestamp=1_000)
+        close.position_side = "short"
+        bot = _make_bot_with_events([close, accounting])
+        del bot._orchestrator_uses_realized_pnl
+        del bot._loss_gate_enabled
+        bot.config["bot"]["portfolio"]["risk"]["loss_realization"]["loss_gate"]["enabled"] = gate_enabled
+        bot._unstuck_uses_realized_pnl = lambda: not gate_enabled
+        bot.get_exchange_time = lambda: 2_000
 
-        result = bot._get_realized_pnl_cumsum_stats()
+        memory = bot._get_realized_loss_memory()
+        assert memory["drawdown"] == 5.0
+        assert memory["fills"] == 2
 
-        assert result["max"] == pytest.approx(10.0)
-        assert result["last"] == pytest.approx(5.0)
+    def test_idle_decay_once_per_minute_and_repeated_queries_are_inert(self):
+        bot = _make_bot_with_events([_make_fill_event(-20.0)])
+        for now, expected in [(0, 20.0), (59_999, 20.0), (60_000, 10.0),
+                              (60_000, 10.0), (120_000, 5.0)]:
+            bot.get_exchange_time = lambda: now
+            assert bot._get_realized_loss_memory()["drawdown"] == expected
 
-    def test_zero_lookback_uses_minimal_history(self):
-        now_ms = 10 * 86_400_000
-        events = [
-            _make_fill_event(100.0, timestamp=now_ms - 3 * 86_400_000),
-            _make_fill_event(-80.0, timestamp=now_ms - 3 * 86_400_000 + 1),
-            _make_fill_event(10.0, timestamp=now_ms - 60_000),
-        ]
-        bot = _make_bot_with_events(events)
-        _set_pnl_lookback(bot, lookback_days=0.0, now_ms=now_ms)
+    def test_gate_and_unstuck_use_one_replay_and_span(self, monkeypatch):
+        import passivbot as module
+        native = module.pbr.realized_memory_v9
+        calls = []
 
-        result = bot._get_realized_pnl_cumsum_stats()
+        def replay(payload):
+            calls.append(json.loads(payload))
+            return native(payload)
 
-        assert result["max"] == pytest.approx(0.0)
-        assert result["last"] == pytest.approx(0.0)
+        monkeypatch.setattr(module.pbr, "realized_memory_v9", replay)
+        bot = _make_bot_with_events([_make_fill_event(-15.0)])
+        bot._unstuck_uses_realized_pnl = lambda: True
+        bot.get_exchange_time = lambda: 60_000
+        assert bot._get_realized_loss_memory()["drawdown"] == 7.5
+        assert len(calls) == 1
+        bot.config["bot"]["portfolio"]["risk"]["loss_realization"]["memory_ema_span_minutes"] = 7.0
+        assert bot._get_realized_loss_memory()["drawdown"] == 11.25
+        assert [row["memory_ema_span_minutes"] for row in calls] == [3.0, 7.0]
+        assert calls[0]["fills"] == calls[1]["fills"]
 
-    def test_all_lookback_uses_full_history(self):
-        now_ms = 10 * 86_400_000
-        events = [
-            _make_fill_event(100.0, timestamp=now_ms - 3 * 86_400_000),
-            _make_fill_event(-80.0, timestamp=now_ms - 3 * 86_400_000 + 1),
-            _make_fill_event(10.0, timestamp=now_ms - 60_000),
-        ]
-        bot = _make_bot_with_events(events)
-        _set_pnl_lookback(bot, lookback_days="all", now_ms=now_ms)
+    def test_known_origin_restart_with_same_facts_and_clock_reproduces_memory(self):
+        rows = [_make_fill_event(-20.0), _make_fill_event(5.0, timestamp=60_000)]
+        first, restarted = _make_bot_with_events(rows), _make_bot_with_events(rows)
+        first.get_exchange_time = lambda: 60_000
+        assert first._get_realized_loss_memory()["drawdown"] == 5.0
+        for value in (first, restarted):
+            value.get_exchange_time = lambda: 120_000
+        assert first._get_realized_loss_memory()["drawdown"] == 2.5
+        assert first._get_realized_loss_memory() == restarted._get_realized_loss_memory()
+        assert first._realized_loss_memory_diagnostics == restarted._realized_loss_memory_diagnostics
 
-        result = bot._get_realized_pnl_cumsum_stats()
+    def test_unknown_prefix_is_declared_and_not_a_rolling_expiry(self, caplog):
+        rows = [_make_fill_event(-15.0, timestamp=540_001)]
+        bot = _make_bot_with_events(rows)
+        bot.config["bot"]["portfolio"]["risk"]["loss_realization"]["memory_ema_span_minutes"] = 60.0
+        bot.config["live"]["startup"]["risk_bootstrap_max_lookback_minutes"] = 1.0
+        bot.get_exchange_time = lambda: 600_000
+        with caplog.at_level(logging.WARNING):
+            first = bot._get_realized_loss_memory()
+            assert bot._get_realized_loss_memory() == first
+            assert caplog.text.count("approximate zero initializer") == 1
+        assert bot._realized_loss_memory_diagnostics["initialization"] == "unknown_prefix_zero"
+        assert bot._realized_loss_memory_diagnostics["unknown_prefix"] is True
+        assert 0 < bot._realized_loss_memory_diagnostics["prefix_attenuation"] < 1
+        assert "not an economic error bound" in caplog.text
 
-        assert result["max"] == pytest.approx(100.0)
-        assert result["last"] == pytest.approx(30.0)
+        bot.get_exchange_time = lambda: 720_000
+        continuous = bot._get_realized_loss_memory()
+        assert continuous["drawdown"] > 0
+        assert bot._realized_loss_memory_diagnostics["start"] == 540_000
+        restarted = _make_bot_with_events(rows)
+        restarted.config = deepcopy(bot.config)
+        restarted.get_exchange_time = lambda: 720_000
+        assert restarted._get_realized_loss_memory()["drawdown"] == 0.0
+        assert restarted._realized_loss_memory_diagnostics["start"] == 660_000
+        assert restarted._realized_loss_memory_diagnostics["unknown_prefix"] is True
+        # A new suffix is a new declared initializer, not exact infinite history.
 
-    def test_live_cumsum_matches_rust_effective_contract_reference(self):
-        now_ms = 10 * 86_400_000
-        events = [
-            _make_fill_event(100.0, timestamp=now_ms - 4 * 86_400_000, fee_paid=-2.0),
-            _make_fill_event(50.0, timestamp=now_ms - 2 * 86_400_000),
-            _make_fill_event(-120.0, timestamp=now_ms - 86_400_000, fee_paid=-1.5),
-            _make_fill_event(190.0, timestamp=now_ms - 60_000, fee_paid=-0.5),
-        ]
-        bot = _make_bot_with_events(events)
-        _set_pnl_lookback(bot, lookback_days=2.0, now_ms=now_ms)
-        start_ms = now_ms - 2 * 86_400_000
+    def test_derived_diagnostics_loss_preserves_origin_and_decision(self):
+        bot = _make_bot_with_events([_make_fill_event(-15.0)])
+        bot.get_exchange_time = lambda: 60_000
+        before = bot._get_realized_loss_memory()
+        origin = bot._realized_memory_origin_ms
+        del bot._realized_loss_memory_diagnostics
+        assert bot._get_realized_loss_memory() == before
+        assert bot._realized_memory_origin_ms == origin
 
-        result = bot._get_realized_pnl_cumsum_stats()
-        expected = _rust_effective_pnl_cumsum_reference(events, start_ms=start_ms)
+    @pytest.mark.parametrize("change", ["backward_clock", "larger_bootstrap_cap"])
+    def test_initialized_origin_does_not_admit_an_older_prefix(self, change, caplog):
+        bot = _make_bot_with_events([
+            _make_fill_event(-50.0, timestamp=539_999),
+            _make_fill_event(-15.0, timestamp=540_001),
+        ])
+        bot.config["bot"]["portfolio"]["risk"]["loss_realization"]["memory_ema_span_minutes"] = 60.0
+        bot.config["live"]["startup"]["risk_bootstrap_max_lookback_minutes"] = 1.0
+        now = [600_000]
+        bot.get_exchange_time = lambda: now[0]
+        with caplog.at_level(logging.WARNING):
+            first = bot._get_realized_loss_memory()
+            assert bot._realized_memory_origin_ms == 540_000
+            if change == "backward_clock":
+                now[0] = 599_999
+                expected = 15.0  # No elapsed minute after this fill.
+            else:
+                bot.config["live"]["startup"][
+                    "risk_bootstrap_max_lookback_minutes"
+                ] = 2.0
+                expected = first["drawdown"]
+            assert bot._get_realized_loss_memory()["drawdown"] == expected
+            assert bot._get_realized_loss_memory()["drawdown"] == expected
+        bot._pnls_manager.get_events.assert_called_with(
+            start_ms=540_000, end_ms=now[0]
+        )
+        assert bot._realized_memory_origin_ms == 540_000
+        assert bot._realized_loss_memory_diagnostics["start"] == 540_000
+        assert bot._realized_loss_memory_diagnostics["fills"] == 1
+        assert bot._realized_loss_memory_diagnostics["unknown_prefix"] is True
+        assert caplog.text.count("approximate zero initializer") == 1
 
-        assert result["max"] == pytest.approx(expected["max"])
-        assert result["last"] == pytest.approx(expected["last"])
+    def test_unknown_prefix_restart_with_retained_initializer_reproduces_memory(self):
+        rows = [_make_fill_event(-15.0, timestamp=540_001)]
+        first, restarted = _make_bot_with_events(rows), _make_bot_with_events(rows)
+        for bot in (first, restarted):
+            bot.config["bot"]["portfolio"]["risk"]["loss_realization"]["memory_ema_span_minutes"] = 60.0
+            bot.config["live"]["startup"]["risk_bootstrap_max_lookback_minutes"] = 1.0
+        first.get_exchange_time = lambda: 600_000
+        first._get_realized_loss_memory()
+        # Supplying the same factual initializer is different from inventing
+        # the unknown prefix or persisting a prior allowance/permission.
+        restarted._realized_memory_origin_ms = first._realized_memory_origin_ms
+        for bot in (first, restarted):
+            bot.get_exchange_time = lambda: 720_000
+        assert first._get_realized_loss_memory() == restarted._get_realized_loss_memory()
+        assert first._realized_loss_memory_diagnostics == restarted._realized_loss_memory_diagnostics
 
-    def test_pending_close_pnl_fails_loudly(self):
+    @pytest.mark.parametrize("status,source", [
+        ("pending", "unknown"), ("complete", "synthetic_degraded")
+    ])
+    def test_structural_cooldown_history_does_not_rebase_realized_memory(self, status, source):
+        bot = _make_bot_with_events([
+            _make_fill_event(-50.0, timestamp=1_000, pnl_status=status, pnl_source=source),
+            _make_fill_event(-15.0, timestamp=600_000),  # No elapsed minute after this fill.
+        ])
+        bot.config["bot"]["portfolio"]["risk"]["loss_realization"]["memory_ema_span_minutes"] = 60.0
+        bot.config["live"]["startup"]["risk_bootstrap_max_lookback_minutes"] = 1.0
+        bot.get_exchange_time = lambda: 600_000
+        bot._max_configured_entry_cooldown_minutes = lambda: 720.0
+        assert bot._required_fill_history_start_ms(600_000, pnl_start_ms=540_000) == (True, 0)
+        assert bot._get_realized_loss_memory()["drawdown"] == 15.0
+        assert bot._realized_memory_origin_ms == 540_000
+        assert bot._realized_loss_memory_diagnostics["start"] == 540_000
+        assert bot._realized_loss_memory_diagnostics["fills"] == 1
+        assert bot._required_fill_history_start_ms(600_000, pnl_start_ms=0) == (True, 0)
+        assert bot._get_realized_loss_memory()["drawdown"] == 15.0
+
+    def test_current_fact_query_excludes_future_pending_rows(self):
+        bot = _make_bot_with_events([
+            _make_fill_event(-15.0),
+            _make_fill_event(0.0, timestamp=60_001, pnl_status="pending"),
+        ])
+        bot.get_exchange_time = lambda: 60_000
+        assert bot._get_realized_loss_memory()["drawdown"] == 7.5
+        bot._pnls_manager.get_events.assert_called_once_with(start_ms=0, end_ms=60_000)
+
+    def test_corrections_and_exact_duplicates_replay_without_double_debit(self):
+        loss = _make_fill_event(-20.0, event_id="loss")
+        rows = [loss, deepcopy(loss), _make_fill_event(5.0, event_id="profit")]
+        bot = _make_bot_with_events(rows)
+        assert bot._get_realized_loss_memory()["drawdown"] == 15.0
+        rows[0].pnl = rows[1].pnl = -12.0
+        assert bot._get_realized_loss_memory()["drawdown"] == 7.0
+        assert bot._get_realized_loss_memory()["drawdown"] == 7.0
+
+    def test_conflicting_identity_cannot_choose_a_revision(self):
+        from live.realized_facts import RealizedFactsError
+        bot = _make_bot_with_events([
+            _make_fill_event(-20.0, event_id="same"),
+            _make_fill_event(-12.0, event_id="same"),
+        ])
+        with pytest.raises(RealizedFactsError, match="conflicting realized fill identity"):
+            bot._get_realized_loss_memory()
+
+    @pytest.mark.parametrize("field,value", [
+        ("unknown_prefix", True), ("initialization", "exact"),
+        ("initial_drawdown", 1.0), ("fills", True), ("fills", 0),
+        ("prefix_attenuation", float("nan")), ("prefix_attenuation", 1.01),
+        ("drawdown", -1.0), ("drawdown", True), ("start", True), ("now", -1),
+    ])
+    def test_malformed_producer_initialization_is_fatal(self, monkeypatch, field, value):
+        import passivbot as module
+        from passivbot import FatalBotException
+        native = module.pbr.realized_memory_v9
+
+        def corrupt(payload):
+            result = json.loads(native(payload))
+            result[field] = value
+            return json.dumps(result)
+
+        monkeypatch.setattr(module.pbr, "realized_memory_v9", corrupt)
+        bot = _make_bot_with_events([_make_fill_event(-20.0)])
+        with pytest.raises(FatalBotException, match="invalid v9 realized-loss memory producer"):
+            bot._get_realized_loss_memory()
+
+    def test_pending_close_pnl_restricts_realized_risk(self):
         bot = _make_bot_with_events([_make_fill_event(0.0, pnl_status="pending")])
 
-        with pytest.raises(RuntimeError, match="realized PnL pending"):
-            bot._get_realized_pnl_cumsum_stats()
+        _assert_unavailable_memory(bot, "pending_realized_pnl")
 
-    def test_degraded_synthetic_pnl_fails_loudly(self):
+    def test_degraded_synthetic_pnl_restricts_realized_risk(self):
         bot = _make_bot_with_events(
             [
                 _make_fill_event(
@@ -410,8 +579,7 @@ class TestGetRealizedPnlCumsumStats:
             ]
         )
 
-        with pytest.raises(RuntimeError, match="degraded realized PnL"):
-            bot._get_realized_pnl_cumsum_stats()
+        _assert_unavailable_memory(bot, "degraded_realized_pnl")
 
     def test_missing_cache_blocks_risk_history_coverage(self):
         now_ms = 10 * 86_400_000
@@ -419,12 +587,11 @@ class TestGetRealizedPnlCumsumStats:
             [_make_fill_event(10.0, timestamp=now_ms - 60_000)],
             cache=None,
         )
-        _set_pnl_lookback(bot, lookback_days=1.0, now_ms=now_ms)
+        _set_memory_horizon(bot, minutes=1440.0, now_ms=now_ms)
 
-        with pytest.raises(RuntimeError, match="missing FillEventsManager cache"):
-            bot._get_realized_pnl_cumsum_stats()
+        _assert_unavailable_memory(bot, "fill_history_coverage_unavailable")
 
-    def test_known_gap_overlapping_lookback_fails_loudly(self):
+    def test_known_gap_overlapping_lookback_restricts_realized_risk(self):
         now_ms = 10 * 86_400_000
         start_ms = now_ms - 86_400_000
         cache = _RiskCache(
@@ -444,20 +611,16 @@ class TestGetRealizedPnlCumsumStats:
             [_make_fill_event(10.0, timestamp=start_ms + 180_000)],
             cache=cache,
         )
-        _set_pnl_lookback(bot, lookback_days=1.0, now_ms=now_ms)
+        _set_memory_horizon(bot, minutes=1440.0, now_ms=now_ms)
 
-        with pytest.raises(
-            RuntimeError, match="fill history gap overlaps risk lookback"
-        ):
-            bot._get_realized_pnl_cumsum_stats()
+        _assert_unavailable_memory(bot, "fill_history_coverage_unavailable")
 
-    def test_uncovered_empty_history_fails_loudly(self):
+    def test_uncovered_empty_history_restricts_realized_risk(self):
         now_ms = 10 * 86_400_000
         bot = _make_bot_with_events([], cache=_RiskCache(history_scope="window"))
-        _set_pnl_lookback(bot, lookback_days=1.0, now_ms=now_ms)
+        _set_memory_horizon(bot, minutes=1440.0, now_ms=now_ms)
 
-        with pytest.raises(RuntimeError, match="fill history coverage unknown"):
-            bot._get_realized_pnl_cumsum_stats()
+        _assert_unavailable_memory(bot, "fill_history_coverage_unavailable")
 
     def test_oldest_event_without_coverage_does_not_prove_risk_lookback(self):
         now_ms = 10 * 86_400_000
@@ -470,12 +633,11 @@ class TestGetRealizedPnlCumsumStats:
                 oldest_event_ts=start_ms - 60_000,
             ),
         )
-        _set_pnl_lookback(bot, lookback_days=1.0, now_ms=now_ms)
+        _set_memory_horizon(bot, minutes=1440.0, now_ms=now_ms)
 
-        with pytest.raises(RuntimeError, match="fill history coverage unknown"):
-            bot._get_realized_pnl_cumsum_stats()
+        _assert_unavailable_memory(bot, "fill_history_coverage_unavailable")
 
-    def test_covered_empty_history_returns_zero_cumsum(self):
+    def test_covered_empty_history_returns_declared_zero_memory(self):
         now_ms = 10 * 86_400_000
         start_ms = now_ms - 86_400_000
         bot = _make_bot_with_events(
@@ -485,9 +647,9 @@ class TestGetRealizedPnlCumsumStats:
                 history_scope="window",
             ),
         )
-        _set_pnl_lookback(bot, lookback_days=1.0, now_ms=now_ms)
+        _set_memory_horizon(bot, minutes=1440.0, now_ms=now_ms)
 
-        assert bot._get_realized_pnl_cumsum_stats() == {"max": 0.0, "last": 0.0}
+        assert bot._get_realized_loss_memory()["drawdown"] == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -520,7 +682,8 @@ class TestLogRealizedLossGateBlocks:
             "projected_pnl": -200.0,
             "projected_balance_after": 9800.0,
             "balance_floor": 9900.0,
-            "max_realized_loss_pct": 0.01,
+            "loss_gate_enabled": True,
+            "loss_gate_max_drawdown_fraction": 0.01,
         }
         out = {"diagnostics": {"loss_gate_blocks": [block]}}
         idx_to_symbol = {0: "BTCUSDT"}
@@ -551,7 +714,8 @@ class TestLogRealizedLossGateBlocks:
             "projected_pnl": -200.0,
             "projected_balance_after": 9800.0,
             "balance_floor": 9900.0,
-            "max_realized_loss_pct": 0.01,
+            "loss_gate_enabled": True,
+            "loss_gate_max_drawdown_fraction": 0.01,
         }
         try:
             with caplog.at_level(logging.WARNING):
@@ -581,7 +745,7 @@ class TestLogRealizedLossGateBlocks:
         assert event.data["projected_pnl"] == pytest.approx(-200.0)
         assert event.data["projected_balance_after"] == pytest.approx(9800.0)
         assert event.data["balance_floor"] == pytest.approx(9900.0)
-        assert event.data["max_realized_loss_pct"] == pytest.approx(0.01)
+        assert event.data["loss_gate_max_drawdown_fraction"] == pytest.approx(0.01)
 
     def test_missing_pipeline_uses_legacy_warning(self, caplog):
         bot = _make_bot_for_logging()
@@ -599,7 +763,8 @@ class TestLogRealizedLossGateBlocks:
             "projected_pnl": -200.0,
             "projected_balance_after": 9800.0,
             "balance_floor": 9900.0,
-            "max_realized_loss_pct": 0.01,
+            "loss_gate_enabled": True,
+            "loss_gate_max_drawdown_fraction": 0.01,
         }
 
         with caplog.at_level(logging.WARNING):
@@ -635,7 +800,8 @@ class TestLogRealizedLossGateBlocks:
             "projected_pnl": -200.0,
             "projected_balance_after": 9800.0,
             "balance_floor": 9900.0,
-            "max_realized_loss_pct": 0.01,
+            "loss_gate_enabled": True,
+            "loss_gate_max_drawdown_fraction": 0.01,
         }
 
         try:
@@ -683,7 +849,8 @@ class TestLogRealizedLossGateBlocks:
             "projected_pnl": -200.0,
             "projected_balance_after": 9800.0,
             "balance_floor": 9900.0,
-            "max_realized_loss_pct": 0.01,
+            "loss_gate_enabled": True,
+            "loss_gate_max_drawdown_fraction": 0.01,
         }
 
         try:
@@ -709,7 +876,8 @@ class TestLogRealizedLossGateBlocks:
             "projected_pnl": -100.0,
             "projected_balance_after": 9900.0,
             "balance_floor": 9950.0,
-            "max_realized_loss_pct": 0.005,
+            "loss_gate_enabled": True,
+            "loss_gate_max_drawdown_fraction": 0.005,
         }
         out = {"diagnostics": {"loss_gate_blocks": [block]}}
         with caplog.at_level(logging.WARNING):
@@ -740,7 +908,8 @@ class TestLogRealizedLossGateBlocks:
             "projected_pnl": -100.0,
             "projected_balance_after": 9900.0,
             "balance_floor": 9950.0,
-            "max_realized_loss_pct": 0.01,
+            "loss_gate_enabled": True,
+            "loss_gate_max_drawdown_fraction": 0.01,
         }
         out = {"diagnostics": {"loss_gate_blocks": [block]}}
         idx_to_symbol = {0: "BTCUSDT"}
@@ -761,7 +930,8 @@ class TestLogRealizedLossGateBlocks:
             "projected_pnl": -100.0,
             "projected_balance_after": 9900.0,
             "balance_floor": 9950.0,
-            "max_realized_loss_pct": 0.01,
+            "loss_gate_enabled": True,
+            "loss_gate_max_drawdown_fraction": 0.01,
         }
         block_sui = {
             "symbol_idx": 1,
@@ -772,7 +942,8 @@ class TestLogRealizedLossGateBlocks:
             "projected_pnl": -50.0,
             "projected_balance_after": 9950.0,
             "balance_floor": 9950.0,
-            "max_realized_loss_pct": 0.01,
+            "loss_gate_enabled": True,
+            "loss_gate_max_drawdown_fraction": 0.01,
         }
         out = {"diagnostics": {"loss_gate_blocks": [block_btc, block_sui]}}
         idx_to_symbol = {0: "BTCUSDT", 1: "SUIUSDT"}
@@ -885,52 +1056,19 @@ class TestEntryCooldownDeltaGuardEvents:
 
 
 class TestPrepBacktestArgsMaxRealizedLossPct:
-    def _make_config(self, max_realized_loss_pct=None):
-        hsl_long = {
-            "hsl_enabled": False,
-            "hsl_red_threshold": 0.25,
-            "hsl_ema_span_minutes": 60.0,
-            "hsl_cooldown_minutes_after_red": 0.0,
-            "hsl_panic_close_order_type": "market",
-            "hsl_restart_after_red_policy": "always",
-        }
-        hsl_short = deepcopy(hsl_long)
-        config = {
-            "backtest": {
-                "coins": {"binance": ["BTC"]},
-                "starting_balance": 10000,
-                "btc_collateral_cap": 0.5,
-                "btc_collateral_ltv_cap": None,
-                "filter_by_min_effective_cost": False,
-                "hsl_detailed_report": False,
-                "dynamic_wel_by_tradability": True,
-                "limit_order_fill_buffer_pct": 0.0,
-            },
-            "bot": {
-                "long": {
-                    **hsl_long,
-                    "n_positions": 1,
-                    "total_wallet_exposure_limit": 1.0,
-                    "wallet_exposure_limit": 0.5,
-                },
-                "short": {
-                    **hsl_short,
-                    "n_positions": 1,
-                    "total_wallet_exposure_limit": 0.0,
-                    "wallet_exposure_limit": 0.0,
-                },
-            },
-            "live": {
-                "approved_coins": {"long": ["BTC"], "short": []},
-                "hedge_mode": True,
-                "hsl_signal_mode": "coin",
-                "max_realized_loss_pct": 1.0,
-                "pnls_max_lookback_days": 30.0,
-            },
-            "coin_overrides": {},
-        }
-        if max_realized_loss_pct is not None:
-            config["live"]["max_realized_loss_pct"] = max_realized_loss_pct
+    def _make_config(self, loss_gate_max_drawdown_fraction=None):
+        config = get_expanded_config_prototype()
+        config["backtest"].update(coins={"binance": ["BTC"]}, starting_balance=10000,
+                                  btc_collateral_target_ratio=.5)
+        set_side_universe_sources(config, 'approved_coins', {"long": ["BTC"], "short": []})
+        config["bot"]["long"]["risk"].update(max_positions=1, total_wallet_exposure_limit_ratio=1.0)
+        config["bot"]["short"]["risk"].update(max_positions=1, total_wallet_exposure_limit_ratio=0.0)
+        config["bot"]["long"]["wallet_exposure_limit_ratio"] = .5
+        config["bot"]["short"]["wallet_exposure_limit_ratio"] = 0.0
+        if loss_gate_max_drawdown_fraction is not None:
+            config["bot"]["portfolio"]["risk"]["loss_realization"]["loss_gate"] = {
+                "enabled": True, "max_realized_drawdown_fraction": loss_gate_max_drawdown_fraction,
+            }
         return config
 
     def _make_mss(self):
@@ -946,37 +1084,43 @@ class TestPrepBacktestArgsMaxRealizedLossPct:
             }
         }
 
-    def test_default_value_is_1(self):
+    def test_default_is_disabled_with_no_cap(self):
         config = self._make_config()
         _, _, _, bp = prep_backtest_args(config, self._make_mss(), "binance")
-        assert bp["max_realized_loss_pct"] == pytest.approx(1.0)
-        assert bp["pnls_max_lookback_days"] == pytest.approx(30.0)
+        assert bp["loss_gate_enabled"] is False
+        assert bp["loss_gate_max_drawdown_fraction"] is None
+        assert bp["realized_loss_memory_ema_span_minutes"] == pytest.approx(85511.137)
+        assert "lookback_ema_span_minutes" not in bp
+        assert "realized_loss_gate_lookback_minutes" not in bp
 
     def test_explicit_value_passthrough(self):
-        config = self._make_config(max_realized_loss_pct=0.05)
-        config["live"]["pnls_max_lookback_days"] = 14
+        config = self._make_config(loss_gate_max_drawdown_fraction=0.05)
+        config["bot"]["portfolio"]["risk"]["loss_realization"]["memory_ema_span_minutes"] = 7.0
         _, _, _, bp = prep_backtest_args(config, self._make_mss(), "binance")
-        assert bp["max_realized_loss_pct"] == pytest.approx(0.05)
-        assert bp["pnls_max_lookback_days"] == pytest.approx(14.0)
+        assert bp["loss_gate_max_drawdown_fraction"] == pytest.approx(0.05)
+        assert "realized_loss_gate_lookback_minutes" not in bp
+        assert bp["loss_gate_enabled"] is True
+        assert bp["realized_loss_memory_ema_span_minutes"] == pytest.approx(7.0)
+        assert "lookback_ema_span_minutes" not in bp
 
     def test_zero_disables_lossy_closes(self):
-        config = self._make_config(max_realized_loss_pct=0.0)
+        config = self._make_config(loss_gate_max_drawdown_fraction=0.0)
         _, _, _, bp = prep_backtest_args(config, self._make_mss(), "binance")
-        assert bp["max_realized_loss_pct"] == pytest.approx(0.0)
+        assert bp["loss_gate_max_drawdown_fraction"] == pytest.approx(0.0)
 
 
 class TestPrepBacktestArgsEquityHardStopLoss:
     def _make_config(self, policy=None):
         from config.hsl import generated_template
-        from config.schema import get_template_config
+        from config.schema import get_expanded_config_prototype
 
-        config = generated_template(get_template_config())
+        config = generated_template(get_expanded_config_prototype())
         config["backtest"].update(coins={"binance": ["BTC"]}, starting_balance=10000)
-        config["live"]["approved_coins"] = {"long": ["BTC"], "short": []}
-        config["bot"]["long"]["hsl"].update(enabled=False)
-        config["bot"]["short"]["hsl"].update(enabled=False)
+        set_side_universe_sources(config, 'approved_coins', {"long": ["BTC"], "short": []})
+        config["bot"]["long"]["risk"]["hsl"].update(enabled=False)
+        config["bot"]["short"]["risk"]["hsl"].update(enabled=False)
         if policy:
-            config["bot"]["long"]["hsl"].update(policy)
+            config["bot"]["long"]["risk"]["hsl"].update(policy)
         return config
 
     def _make_mss(self):
@@ -998,30 +1142,34 @@ class TestPrepBacktestArgsEquityHardStopLoss:
         hs = bp["equity_hard_stop_loss"]
         assert hs["mode"] == "coin"
         assert hs["portfolio"] is None
-        assert hs["sides"] == [config["bot"][s]["hsl"] for s in ("long", "short")]
+        expected = [deepcopy(config["bot"][s]["risk"]["hsl"]) for s in ("long", "short")]
+        for policy in expected:
+            policy["cooldown_minutes_after_red"] = policy.pop("cooldown_after_red_minutes")
+        assert hs["sides"] == expected
         assert not any(s["enabled"] for s in hs["sides"])
 
     def test_custom_passthrough(self):
         policy = dict(
             enabled=True,
-            red_threshold=0.3,
-            ema_span_minutes=45.5,
-            cooldown_minutes_after_red=30.0,
-            restart_after_red_policy="never",
+            drawdown_threshold_fraction=0.3,
+            drawdown_fraction_ema_span_minutes=45.5,
+            memory_ema_span_minutes=123.5,
+            cooldown_after_red_minutes=30.0,
             panic_close_order_type="limit",
         )
         config = self._make_config(policy)
         _, _, _, bp = prep_backtest_args(config, self._make_mss(), "binance")
-        assert bp["equity_hard_stop_loss"]["sides"][0] == {
-            **policy, "scale_budget_with_excess_allowance": False
-        }
+        expected = {**policy, "scale_budget_with_excess_allowance": False}
+        expected["cooldown_minutes_after_red"] = expected.pop("cooldown_after_red_minutes")
+        assert bp["equity_hard_stop_loss"]["sides"][0] == expected
 
     @pytest.mark.parametrize(
         "policy,field",
         [
-            ({"cooldown_minutes_after_red": -1.0}, "cooldown_minutes_after_red"),
-            ({"red_threshold": 0.0}, "red_threshold"),
-            ({"ema_span_minutes": 0.5}, "ema_span_minutes"),
+            ({"cooldown_after_red_minutes": -1.0}, "cooldown_after_red_minutes"),
+            ({"drawdown_threshold_fraction": 0.0}, "drawdown_threshold_fraction"),
+            ({"drawdown_fraction_ema_span_minutes": 0.5}, "drawdown_fraction_ema_span_minutes"),
+            ({"memory_ema_span_minutes": 0.5}, "memory_ema_span_minutes"),
             ({"restart_after_red_policy": "threshold"}, "restart_after_red_policy"),
         ],
     )

@@ -36,6 +36,13 @@ the run, but they do not mirror those raw daily files into `caches/ohlcvs/`.
 
 For `.npz` files, the archive must contain a `candles` key with a structured NumPy array having fields `ts` (int64 timestamp), `o` (open), `h` (high), `l` (low), `c` (close), `bv` (base volume). Timestamps should be in milliseconds. For `.npy` files, the array should have columns `[timestamp, open, high, low, close, volume]`.
 
+
+If a symbol's final valid candle is more than 24 hours before the dataset ends, the backtest
+treats that tail as a delisting and closes any remaining position on the final valid candle.
+Shorter missing tails still require a valuation candle while a position is held, and GPU
+optimization preflight rejects tradable exposure-eligible symbols with unclosed `<= 24h`
+trailing gaps before replay starts. An internal candle gap is an input error.
+
 ## BTC benchmark source
 
 Combined backtests and optimizations try BTC price history from the configured
@@ -54,6 +61,67 @@ the current candidate before trying the next venue; it does not search every
 venue's cache before downloading. Offline preparation uses local inputs only and
 fails if no candidate supplies the required benchmark. Changing the selected BTC
 source can change BTC-denominated metrics and simulations using BTC collateral.
+
+## Public candle acquisition
+
+`backtest.acquisition_mode` selects simulation candle transport. The default `"auto"`
+uses eligible Binance monthly/daily archives and repairs remaining gaps through public REST.
+Set it to `"rest"` (or pass `--acquisition-mode rest` to download/backtest/optimize) to skip archives
+without changing coverage, price validation, or the requested dates. Both modes use existing
+local candles first and use public unauthenticated endpoints only when online preparation
+needs missing inputs. The setting has no live-trading effect and does not override `offline`.
+
+Archive planning respects confirmed venue/symbol history boundaries. When a local suffix
+has an unverified leading prefix, archive discovery is limited to four requests wholly
+inside that prefix per source/range during one preparation. Remaining missing history goes
+through the existing strict REST repair path. An archive 404 or request error is not proof
+of pre-inception coverage; unresolved required history still fails preparation. An entirely
+missing dataset remains ordinary bulk acquisition rather than an inferred listing edge.
+
+A first returned candle may reflect API retention, not a market's birthdate. Confirming a
+leading boundary requires independently published metadata for the same venue and contract:
+Binance [`onboardDate`](https://developers.binance.info/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data)
+or Bybit [`launchTime`](https://bybit-exchange.github.io/docs/v5/market/instrument), together
+with a real candle in the launch timestamp's UTC minute. Contradictory older source history
+prevents confirmation. Missing or unsupported launch metadata leaves required history
+unavailable; neither REST nor archives may silently shorten the request.
+
+An administrative listing timestamp can precede the first published candle. For Binance and
+Bybit linear USDT sources, v2 preparation can verify a separate `leading_unavailable` fact:
+at most four explicit, closed requests of up to 1,000 minutes each must return successful
+empty candle lists from the published listing minute to the first cached candle. An adjacent
+one-minute historical control must return that exact source candle, including its canonical
+HLCV values. The versioned catalog fact retains source/symbol bindings, request and response
+content and hashes, the observation time, the independent listing bound, and bounded prior-gap
+provenance: a count and aggregate digest plus up to eight dated note-hash summaries. Previous
+certificates are referenced by digest rather than recursively embedded.
+Missing pages, failed responses, conflicting controls or older contradictory source candles
+leave the prefix unverified. Earlier genuine rows are ordinary cache repairs, not absence proof.
+After repair, the same owner may continue only at a strictly earlier first-valid boundary, with
+at most four proof attempts per source/symbol/preparation across requested ranges. Remaining
+unknown history stays unavailable when that transport budget is exhausted.
+
+This attests only observed source-leading unavailability. It does not establish no trading,
+market inception or coin age, and does not rewrite those facts. A first row, archive 404, or
+retention observation alone remains insufficient; longer unknown prefixes are not waived by
+the bounded discovery budget. Raw online preparation honors the catalog retry deadline and
+forced gap refresh before reusing this observed-unavailability fact. A failed refresh cannot
+reuse the old proof. Offline and cache-only use consume previously completed proof without probes.
+
+Already materialized, integrity-verified prepared caches retain their historical input snapshot;
+ordinary cache reuse does not promise periodic source rediscovery. An explicit forced gap refresh
+bypasses the automatic prepared cache and revalidates raw source coverage.
+
+An unverified source remains ineligible for online combined selection; another approved source
+with verified data may still supply that coin. Unexpected selection-source parsing or integrity failures propagate
+instead of silently removing the coin. Forced sources and offline source failures remain strict.
+
+New preparation uses algorithm 12 and offline boundary proof version 3. Candle observations
+remain intact. Offline use does not upgrade old gap notes, and older prepared proof versions
+cannot certify current coverage. Online revalidation can replace covered weak gap notes only
+after independent corroboration. Re-verify the raw cache online with independent source
+metadata, then copy the resulting candles, catalog and metadata for offline reuse. No new
+listing request is needed when current source-bound catalog proof already covers the prefix.
 
 ## Offline preparation
 
@@ -83,6 +151,62 @@ runs also need inputs for candidate exchanges used in source selection and volum
 normalization. Copy a consistent cache snapshot while no downloader is writing it;
 SQLite catalog paths must refer to the copied chunks on the receiving machine.
 
+### Portable cache snapshots
+
+Use the offline `data-cache` tool to transfer a consistent cache snapshot instead of
+editing absolute SQLite chunk paths by hand:
+
+```bash
+passivbot tool data-cache export --cache-root caches --output /transfer/candle-bundle \
+  --exchange binance --exchange bybit \
+  --prepared-dataset combined__example_dataset
+passivbot tool data-cache import --bundle /transfer/candle-bundle --cache-root caches
+```
+
+`--prepared-dataset` is repeatable and takes an exact directory name under
+`caches/hlcvs_data/`; omit it to transfer only the selected raw store and metadata.
+The export copies every raw chunk for the selected exchanges, their market metadata,
+and existing listing/alias metadata. It checks chunk integrity under the store's locks,
+uses SQLite's backup API, and rejects a source that changes during the snapshot.
+All operations are offline and make no exchange requests.
+
+The versioned directory bundle stores catalog locations relative to the OHLCV root,
+with SHA-256 checksums and original file modification times. Import validates and stages
+all files before writing, resolves locations beneath the destination root, and merges
+catalog records in one transaction. Unrelated destination records remain intact.
+Chunk locks are bounded rather than held for the whole history; final artifact and
+catalog fingerprints reject a changed snapshot. Publication stages each file beside
+its destination so mounted cache roots and artifact directories remain supported.
+Existing artifacts and factual records must match exactly; metadata refresh times must
+also match. Conflicting data is refused rather than overwritten. For a newer candle tail
+or refreshed metadata, import into the `caches/` directory of a fresh working directory
+or checkout, and run preparation there. Current consumers then use that cache normally.
+The command does not redirect or modify a running job.
+
+Use an offline destination with no application readers or writers.
+Import requires a writable parent directory for the cache root, even when the cache
+itself is an existing writable mount: the import lease and complete preflight staging
+live in that parent. Choose a cache root beneath a writable directory if this prerequisite
+is not met. Individual artifact publication still stages on each target filesystem.
+
+The tool refuses locked chunks and concurrent imports, and rolls back installed files
+and database changes on an exception. A new empty catalog and operational lock files can remain;
+existing catalogs are never deleted during cleanup. An abrupt process or machine failure
+can leave unreferenced verified files; retrying the same bundle completes the import
+without overwriting existing facts. Do not use an
+incomplete destination until import succeeds. Directory bundles reject symlinks,
+path traversal, missing files, checksum changes, and unsupported artifact paths.
+Retries also recognize and complete an interrupted owner catalog schema without
+replacing existing rows; unknown or incompatible tables remain an error.
+
+A catalog copied previously with paths from another root requires an explicit
+`--legacy-ohlcv-root /original/caches/ohlcvs` on export. Only exact canonical chunk
+locations beneath that declared root are relocated; arbitrary basenames are not guessed.
+Prepared manifests, ordered memberships, candle bytes, source/listing facts, cache hashes,
+and historical fitness remain unchanged. A transfer is not proof of complete requested
+history: normal offline preparation still checks coverage, provenance, warmup, and
+compatibility. Missing listing metadata is never fabricated by this tool.
+
 Missing or incompatible metadata, incomplete candles, or unconfirmed range edges
 fail with an input/range diagnostic. Refresh those inputs on the connected machine
 and copy them again. Offline mode does not replace missing prices or silently shorten
@@ -99,16 +223,25 @@ offline mode.
 
 ```shell
 passivbot backtest
-```
-Or
-```shell
 passivbot backtest path/to/config.json
 ```
-If no config is specified, backtesting starts from the in-code schema defaults in `src/config/schema.py`.
-The example config `configs/examples/default_trailing_martingale_long.json` mirrors those defaults exactly.
-See [Config Workflow](config_workflow.md) for the recommended way to copy and customize configs.
+
+Omitting the config path uses the long-only starter and its approved universe. For a smaller
+run, pass CLI overrides such as `passivbot backtest -s BTC -sd 2025`. An explicit config
+supplies its own activation and coin approval. See [Config Workflow](config_workflow.md) for
+how to copy and customize the starter.
 
 ## Backtest Results
+
+The terminal summary aligns canonical metric names and values in a table, using five
+significant digits and `%` for fraction-valued metrics. Ratios retain their raw scale.
+Explicitly disabled sides and HSL omit their zero-valued rows when no activity was observed;
+enabled features still show zero activity, and unknown applicability remains visible.
+The terminal summary omits short profit contribution when either side is explicitly disabled
+and has no fills.
+Infinite, undefined and invalid values retain their distinct statuses, with reasons beside
+the metric. Counts and unfinished recovery tails appear as compact support information.
+This presentation does not round or filter `analysis.json`, or change optimizer metrics.
 
 Standalone runs write metrics and plots to `backtests/{exchange}/<session>/`. Suite runs
 collect results under `backtests/suite_runs/<session>/` with a top-level `suite_summary.json`.
@@ -159,6 +292,138 @@ The workspace includes `config`, `analysis`, `fills`, `balance_and_equity`, `hlc
 `timestamps`, `btc_usd_prices`, `coins`, `market_settings`, `candles_for_coin`, and
 `plot_fills_for_coin`.
 
+### Saved facts and reports
+
+Normal backtests retain exact observations independently of their plots:
+
+- `result.json` versions the result format and identifies its factual artifacts.
+- Saved `config.json` records use `result_version: 1`. Their `config` member is reusable
+  authored policy. Metrics and links to `dataset.json` or `suite_summary.json` sit outside
+  that member. Backtest and config export commands can read the whole saved record.
+- `balance_and_equity.npz` stores integer millisecond clocks and float64 equity/cash
+  columns at every native observation. Missing cash observations remain missing.
+- `fills.csv`, `analysis.json`, config, dataset and session metadata remain available.
+- `hsl_report.json` holds native policy, summaries, lifecycle events and executed-stop
+  details. `hsl_trace.npz` stores ordered native numeric plot facts automatically.
+- `timings.json` separates startup, preparation, identity, simulation, conversion,
+  export and rendering. `reports/report.json` records report selection and completion
+  or failure separately from saved simulation facts.
+
+Standalone startup timings measure module import work. Reusing the programmatic
+entry point does not include idle time since import. Suite artifacts label timings
+limited to post-processing explicitly.
+
+The default plots are `reports/equity.png`, `reports/total_wallet_exposure.png`, and,
+when HSL is enabled, `reports/hsl.png`. Equity uses log scale by default. A nonpositive
+observation causes an explicitly labelled linear fallback so losses stay visible.
+Drawdown uses full-resolution strategy equity before view reduction, preserving the
+original peak and trough timestamps. Plot sampling never changes native metric support.
+
+```bash
+passivbot backtest CONFIG --equity-scale linear
+passivbot backtest CONFIG --report-btc
+passivbot backtest CONFIG --plots all --equity-csv
+passivbot backtest CONFIG --plots none
+```
+
+Plot groups are `equity`, `hsl`, `hsl_episodes`, `coin_fills`, `twe` and `fills`; `all` and
+`none` select the complete set or disable rendering.
+BTC-denominated views, full-history fill plots, stop zooms and dense equity CSV are
+optional. The `twe` plot shows the long and short entry-price notionals separately
+as percentages of wallet balance. It carries the last post-fill snapshot at each
+timestamp forward until the next fill and uses the saved equity clock to include
+time before the first fill and after the last. BTC collateral is valued at fill times.
+The plot reports elapsed-time-weighted mean and 95th percentile exposure,
+peak exposure, time exposed, and native position-budget utilization RMS when
+available. Time statistics exclude periods with unavailable exposure. Saved
+results need the per-side fill snapshots to generate this plot.
+
+Fill reports align cached candles and position-price observations by saved UTC
+execution clocks, including when a suite scenario starts inside a master dataset.
+
+The `fills` group writes `reports/fills.html`, a self-contained interactive page that
+works offline. It reads saved fills, equity and the cached 1m candles referenced by
+`dataset.json`, and replays no strategy logic. It contains:
+
+- run KPIs and the equity curve, which switches to log scale when equity spans more
+  than 10×;
+- a position-episode map. An episode runs from a coin/side's first entry until its
+  position size falls to the market minimum quantity. The map plots hold time
+  against realized PnL as a percentage of the balance before the episode opened;
+- exit anatomy: closes grouped by mechanism and side, with gains and losses summed
+  as percentages of the balance before each fill;
+- per-coin swimlanes. A run with at most 2,000 fills draws every fill. Larger runs draw
+  weekly (or daily) cells of realized PnL. A single-coin run gets one lane per side;
+- a coin view with candles, fills, position-price lines and wallet exposure. Drag to
+  zoom. A fill type with more than 150 marks in view collapses into a notional flow
+  panel unless "All marks" is on;
+- a fill ledger that groups consecutive fills of one order type, and a sortable
+  episode table that opens any episode in the coin view.
+
+Fill marks use shape for intent: triangles are entries (colored by side), circles are
+grid, trailing and EMA-anchor closes, and diamonds are unstuck, auto-reduce and panic
+closes. Closes are colored by PnL sign. A panic close can be an HSL stop or a forced
+close of a delisted market; the saved order type does not distinguish them, so the
+report labels both "panic".
+
+Candles are embedded at three resolutions: an overview of at most 4,000 bars per coin,
+a full-span tier bounded across all coins, and fine windows around the largest-PnL,
+longest and highest-exposure episodes. For finer candles elsewhere, narrow the report:
+
+```bash
+passivbot tool backtest-report RUN --plots fills
+passivbot tool backtest-report RUN --plots fills --fills-coins ENA --fills-start 2024-08-01 --fills-end 2024-08-10
+```
+
+`--fills-start` and `--fills-end` accept UTC dates or datetimes. Episodes come from
+the whole ledger, so a position that opened before the window keeps its full entry
+count and PnL. It appears when at least one of its fills is inside the window. `disable_plotting: coin_fills` also disables
+this report.
+
+Reports can be regenerated without running the strategy or contacting an exchange:
+
+```bash
+passivbot tool backtest-report RUN --equity-scale linear
+passivbot tool backtest-report RUN --plots twe
+passivbot tool backtest-report RUN --plots hsl,hsl_episodes --scope BTC:long
+passivbot tool backtest-report RUN --plots coin_fills --output-dir RUN/detail
+passivbot tool backtest-report RUN --plots none --equity-csv
+passivbot tool backtest-dash RUN
+```
+
+The analyzer binds only to localhost and prints its URL. It opens metadata first,
+then reads requested equity/HSL columns and pages the fill ledger. It supports time
+intervals, native HSL controller selection, executed-stop inspection, log/linear
+equity and optional BTC denomination. It serves only the selected result and bundled
+UI resources, rejects foreign Host/Origin headers, and has no write or exchange API.
+
+The binary files contain no Python objects and are read with pickles disabled.
+Native float64 HSL and accounting precision are preserved. Trace
+columns retain same-timestamp sequence, observation phase, exposure, raw/EMA/trigger
+signals, remembered currency drawdown, budget, UPNL and controller state. Flat idle
+periods are omitted, while the first inactive boundary after activity is retained;
+plots show those idle intervals as gaps. Lifecycle transitions remain ordered even
+when trigger, flatten and restart share a timestamp. Unused sides do not generate
+an all-GREEN default plot. An enabled controller with no exposure gets an explicit
+empty-observation report rather than an invented zero signal.
+
+`backtest.hsl_detailed_report` retains its opt-in verbose diagnostic row dictionaries;
+normal plots do not require it. Metrics-only optimizer evaluations retain neither
+plot traces nor verbose rows. Older CSV results and detailed JSON HSL reports remain
+readable. A legacy result without native HSL samples cannot supply an exact HSL plot;
+its absence is reported explicitly. Full candle/fill plots additionally require the
+verified dataset referenced by `dataset.json`; missing caches are not downloaded by
+the report tools.
+
+For lazy Python access, use `backtest_results.ResultStore(RUN)`. Its `equity`,
+`fills`, `hsl` and `hsl_trace` methods load their respective facts on demand. The
+existing `load_backtest_artifact_workspace` remains an eager notebook convenience.
+Dense equity CSV is an explicit export under the report output directory and is
+not a second default copy of the binary history.
+
+To inspect changes across completed runs, see
+[Compare two saved backtests](tools.md#compare-two-saved-backtests).
+
 ## HLCV Data Contract
 
 Direct or prepared backtest inputs must contain finite high, low, and close prices throughout
@@ -191,9 +456,16 @@ datasets also require valid manifests and checksums.
 
 Final cache identity follows the direction-agnostic data payload: the sorted union
 of enabled long and short coins, date window, exchanges, source assignments,
-minimum coin age, and gap tolerance. Long-only, short-only, and both-side runs
+the side age-policy pair, preparation version, and gap tolerance. Long-only, short-only, and both-side runs
 therefore reuse the same prepared cache when their effective coin union and other
-data inputs match. Side membership remains run-specific; manifests retain the
+data inputs match. Age no longer crops the shared candle history: inception is retained as a factual market input,
+and Rust applies each side's initial-entry gate at its decision timestamp. Unknown inception fails
+a positive age gate without discarding otherwise usable warmup data. Automatic cache recovery
+is scoped to coins approved and not ignored on enabled positive-age sides. Optimizer acquisition
+uses its reachable-side configuration. Suite preparation resolves source policy once per context
+and reuses that frozen membership during execution, including explicit same-file replacements;
+zero-age or disabled contexts do not require unused facts from other shared dataset columns.
+Side membership remains run-specific; manifests retain the
 build request for provenance and explicit dataset replay. Warmup is checked
 separately, so a cache with greater warmup coverage may satisfy a smaller request.
 
@@ -218,7 +490,7 @@ the override dataset:
 
 ## Backtest CLI args
 
-- `-dp` to disable individual coin plotting.
+- `--plots none` disables plot rendering. Select individual plots by name with `--plots`.
 - `--suite [y/n]` to override `backtest.suite_enabled` (omit the value to enable, e.g. `--suite`).
 - `--scenarios label1,label2,...` to run only specific scenarios by label (implies `--suite y`).
 - `--suite-config path/to/overrides.json` to merge an additional suite definition onto the base config. Useful when you want to keep suite definitions outside the main config file.
@@ -242,8 +514,42 @@ approved-coin selection flow as the backtester, but stops after preparing cache 
 
 ```shell
 passivbot download configs/examples/default_trailing_martingale_long.json
-passivbot download --start-date 2025-01-01 --end-date 2025-02-01 --exchanges binance,bybit
+passivbot download configs/examples/default_trailing_martingale_long.json \
+  --symbols BTC --start-date 2025-01-01 --end-date 2025-02-01 --exchanges binance,bybit
 ```
+
+The default command warms the base backtest request. For an optimizer, use
+`--for-optimize` to prepare its complete enabled suite, scenario-specific source
+requirements, fixed runtime source overrides, and maximum searched warmup through
+the same owners as `optimize`. This performs no candidate replay and produces no fitness:
+
+```shell
+passivbot download path/to/config.json --for-optimize --plan --target-cuda-free-gib 8
+passivbot download path/to/config.json --for-optimize --manifest prepared-inputs.json
+passivbot download path/to/config.json --for-optimize --offline y --manifest verified-inputs.json
+```
+
+`--plan` reads configuration and existing small metadata files without fetching,
+loading candle arrays, probing a GPU, or writing caches. It requires a current
+source-stamped Rust extension and fails without rebuilding when it is absent or stale.
+It reports declared date
+literals, resolved clocks, scenario sources, warmup, missing metadata and unresolved
+coverage. Dynamic universes remain unknown until owner resolution. The optional CUDA
+estimate uses the supplied free-memory budget and conservative declared identifier
+counts; it is not actual device admission and never changes dates, coins or precision.
+Without `--for-optimize`, the plan describes only the default base request.
+
+`--manifest` writes a report to the explicitly selected file. Completed optimizer
+preparation reports record the actual master cache directories and manifest hashes,
+ordered coins and scenario shapes. They are input provenance, not an evaluation
+contract or permission to reuse previous fitness. Offline preparation still requires
+genuine complete candle, listing and metadata evidence.
+
+Candle request schema 2 stores gap tolerance as a finite nonnegative minute quantity
+with one float representation. Consequently `120` and `120.0` select the same new
+content cache. Literal start-date spellings and authoritative list order remain
+distinct. Existing cache directories and saved evaluation identities are not renamed,
+rewritten or treated as equivalent fitness.
 
 ## Suite Runs
 
@@ -270,7 +576,8 @@ Each scenario may override:
 - `start_date`/`end_date`
 - `exchanges`: restricts which exchanges' data the scenario can see
 - `coin_sources`: force a specific exchange for individual coins (see below)
-- `overrides`: arbitrary config path overrides (e.g., `{"live.long.we": 0.5}`)
+- `overrides`: canonical, scenario-eligible config paths such as
+  `{"bot.long.risk.total_wallet_exposure_limit_ratio": 0.5}`
 
 Top-level suite keys (directly under `backtest`):
 
@@ -334,7 +641,9 @@ When multiple exchanges are configured (`backtest.exchanges` has >1 entry), the 
 }
 ```
 
-Suite scenarios can add more overrides under `coin_sources`; conflicts between scenarios are rejected so every run uses a single consistent exchange assignment.
+Suite scenarios can add more overrides under `coin_sources`. Conflicts between scenarios are
+rejected so every run uses a single consistent exchange assignment. Source overrides apply to
+coins already in the suite's universe.
 
 ## Supported Exchanges
 

@@ -73,7 +73,7 @@ _AUTH_HEADER_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+")
 _EXCHANGE_CONFIG_EVENT_SYMBOL_RE = re.compile(r"[A-Za-z0-9_./:-]{1,160}")
 _EXCHANGE_CONFIG_EVENT_RESPONSE_CODE_RE = re.compile(r"-?[0-9]{1,12}")
 _EXCHANGE_CONFIG_EVENT_ERROR_TYPE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")
-_EXCHANGE_CONFIG_EVENT_OUTCOMES = {"confirmed", "unchanged", "failed"}
+_EXCHANGE_CONFIG_EVENT_OUTCOMES = {"confirmed", "unchanged", "portfolio_margin_noop", "failed"}
 _LIVE_EVENT_LEVELS = {"debug", "info", "warning", "error"}
 _MEMORY_SNAPSHOT_MAX_BYTES = (1 << 63) - 1
 _MEMORY_SNAPSHOT_MAX_COUNT = 1_000_000_000
@@ -1033,10 +1033,11 @@ def emit_live_cycle_completed(
     loop_start_ms: int,
     timings_ms: dict[str, int],
     execution_owner: str = "ordinary",
-    ordinary_executed: bool | None = None,
     ordinary_pending: bool | None = None,
+    ordinary_executed: bool | None = None,
     ordinary_prepare_elapsed_ms: int | None = None,
     ordinary_pending_age_ms: int | None = None,
+    ordinary_admission: dict[str, Any] | None = None,
 ) -> None:
     if not cycle_id:
         return
@@ -1054,11 +1055,7 @@ def emit_live_cycle_completed(
             "elapsed_ms": elapsed_ms,
             "timings_ms": dict(timings_ms or {}),
             "execution_owner": execution_owner,
-            **(
-                {"ordinary_executed": ordinary_executed}
-                if ordinary_executed is not None
-                else {}
-            ),
+            **({"ordinary_executed": ordinary_executed} if ordinary_executed is not None else {}),
             **(
                 {"ordinary_pending": ordinary_pending}
                 if ordinary_pending is not None
@@ -1072,6 +1069,11 @@ def emit_live_cycle_completed(
             **(
                 {"ordinary_pending_age_ms": ordinary_pending_age_ms}
                 if ordinary_pending_age_ms is not None
+                else {}
+            ),
+            **(
+                {"ordinary_admission": ordinary_admission}
+                if ordinary_admission is not None
                 else {}
             ),
             "authoritative_epoch": _freshness_epoch(bot),
@@ -1207,6 +1209,7 @@ def emit_order_wave_completed_event(
         "skipped_cancel": skipped_cancel,
         "deferred_create": deferred_create,
         "skipped_create": skipped_create,
+        "filter_counts": dict(wave.get("filter_counts") or {}),
         "symbols": list(wave.get("symbols") or []),
         "requested_confirmations": dict(wave.get("requested_confirmations") or {}),
     }
@@ -1390,7 +1393,7 @@ def emit_memory_snapshot_event(
     bot: Any,
     *,
     rss_bytes: Any,
-    rss_delta_pct: Any = None,
+    rss_delta_percent: Any = None,
     cache_bytes: Any = None,
     cache_candles: Any = None,
     cache_symbols: Any = None,
@@ -1414,9 +1417,9 @@ def emit_memory_snapshot_event(
         if bounded_rss is None:
             return None
         data["rss_bytes"] = bounded_rss
-        delta = _bounded_memory_snapshot_delta(rss_delta_pct)
+        delta = _bounded_memory_snapshot_delta(rss_delta_percent)
         if delta is not None:
-            data["rss_delta_pct"] = delta
+            data["rss_delta_percent"] = delta
         cache: dict[str, Any] = {}
         for key, raw_value, maximum in (
             ("bytes", cache_bytes, _MEMORY_SNAPSHOT_MAX_BYTES),
@@ -2033,6 +2036,7 @@ def _emit_state_refresh_progress_event_unchecked(
     threshold_s: float | None = None,
     repeated: bool = False,
     level: str = "info",
+    suppressed_refreshes: int = 0,
 ) -> None:
     data: dict[str, Any] = {
         "plan": _sorted_str_list(plan),
@@ -2044,6 +2048,8 @@ def _emit_state_refresh_progress_event_unchecked(
     threshold = _safe_float(threshold_s)
     if threshold is not None:
         data["threshold_s"] = max(0.0, float(threshold))
+    if suppressed_refreshes > 0:
+        data["suppressed_refreshes"] = min(suppressed_refreshes, 999_999)
     if live_event_debug_profile_enabled(bot, "state"):
         data["debug"] = _state_refresh_debug_payload(data)
         data["debug_profile"] = "state"
@@ -2457,8 +2463,8 @@ def _forager_top_score_sample(
         for key in (
             "volume_component",
             "ema_readiness_component",
-            "volatility_component",
-            "unilateralness_component",
+            "log_range_component",
+            "rms_directionality_component",
         ):
             value = _safe_float(item.get(key))
             if value is not None:
@@ -2601,6 +2607,25 @@ def _emit_rust_orchestrator_returned_event_unchecked(
         data["diagnostic_keys"] = (
             sorted(diagnostics) if isinstance(diagnostics, dict) else []
         )
+        availability = diagnostics.get("close_availability", []) if isinstance(diagnostics, dict) else []
+        if idx_to_symbol is not None:
+            bot._monitor_close_availability = {
+                (idx_to_symbol[row["symbol_idx"]], row["pside"]): row["status"]
+                for row in availability
+            }
+        if availability:
+            data["close_availability_count"] = len(availability)
+            data["close_availability"] = [
+                {**row, "symbol": (idx_to_symbol or {}).get(row["symbol_idx"])}
+                for row in availability[:12]
+            ]
+        close_rows = diagnostics.get("close_allocations", []) if isinstance(diagnostics, dict) else []
+        if close_rows and live_event_debug_profile_enabled(bot, "rust"):
+            data["close_allocation_count"] = len(close_rows)
+            data["close_allocation_sample"] = [
+                {**row, "symbol": (idx_to_symbol or {}).get(row["symbol_idx"])}
+                for row in close_rows[:32]
+            ]
         if output_order_sample is None and live_event_debug_profile_enabled(
             bot, "rust"
         ):
@@ -3013,13 +3038,12 @@ def _emit_forager_selection_event_unchecked(
     selected_symbols: list[str] | tuple[str, ...],
     slots_open: bool,
     max_n_positions: int | None,
-    clip_pct: float | None,
     volatility_drop_pct: float | None,
     max_age_ms: int | None,
     fetch_budget: int | None,
     incumbent_symbols: list[str] | tuple[str, ...] | None = None,
     slots_to_fill: int | None = None,
-    score_hysteresis_pct: float | None = None,
+    score_hysteresis_margin: float | None = None,
     top_scores: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
     hysteresis_event_count: int = 0,
     source: str = "python_filter",
@@ -3027,6 +3051,12 @@ def _emit_forager_selection_event_unchecked(
     volatility_dropped_count: int = 0,
     reason_code: str = "selected",
     status: str = "succeeded",
+    ranking_required: bool | None = None,
+    excluded_candidates: list[dict[str, str]] | None = None,
+    deferral_reason: str | None = None,
+    persistent_exclusions: list[dict[str, str]] | None = None,
+    entry_stall_ms: int = 0,
+    level: str = "info",
 ) -> None:
     selected = [str(symbol) for symbol in selected_symbols or []]
     incumbent = [str(symbol) for symbol in incumbent_symbols or []]
@@ -3042,12 +3072,11 @@ def _emit_forager_selection_event_unchecked(
             int(max_n_positions) if max_n_positions is not None else None
         ),
         "slots_to_fill": int(slots_to_fill) if slots_to_fill is not None else None,
-        "clip_pct": float(clip_pct) if clip_pct is not None else None,
         "volatility_drop_pct": (
             float(volatility_drop_pct) if volatility_drop_pct is not None else None
         ),
-        "score_hysteresis_pct": (
-            float(score_hysteresis_pct) if score_hysteresis_pct is not None else None
+        "score_hysteresis_margin": (
+            float(score_hysteresis_margin) if score_hysteresis_margin is not None else None
         ),
         "max_age_ms": int(max_age_ms) if max_age_ms is not None else None,
         "fetch_budget": int(fetch_budget) if fetch_budget is not None else None,
@@ -3057,13 +3086,21 @@ def _emit_forager_selection_event_unchecked(
         "hysteresis_event_count": int(hysteresis_event_count),
         "top_scores": _forager_top_score_sample(top_scores),
     }
+    if ranking_required is not None:
+        data.update(
+            ranking_required=ranking_required,
+            excluded_candidates=(excluded_candidates or [])[:12],
+            deferral_reason=deferral_reason,
+            persistent_exclusions=(persistent_exclusions or [])[:12],
+            entry_stall_ms=entry_stall_ms,
+        )
     if live_event_debug_profile_enabled(bot, "forager"):
         data["debug"] = _forager_debug_payload(data)
         data["debug_profile"] = "forager"
     _safe_emit(
         bot,
         EventTypes.FORAGER_SELECTION,
-        level="info",
+        level=level,
         component="forager.selection",
         tags=(EventTags.FORAGER, EventTags.SELECTION),
         cycle_id=current_live_event_cycle_id(bot),
@@ -3386,6 +3423,58 @@ def emit_cache_load_completed_event(bot: Any, *args: Any, **kwargs: Any) -> None
         logging.debug(
             "[event] failed to emit %s: %s",
             EventTypes.CACHE_LOAD_COMPLETED,
+            _bounded_exception_type(exc),
+        )
+
+
+def _emit_candle_ohlc_envelope_repaired_event_unchecked(
+    bot: Any,
+    payload: dict[str, Any],
+) -> None:
+    data_in = dict(payload or {})
+    source = str(data_in.get("source") or "rest")
+    count = _safe_int(data_in.get("count")) or 0
+    if count <= 0:
+        return
+    try:
+        max_rel_diff = float(data_in.get("max_rel_diff") or 0.0)
+        if not math.isfinite(max_rel_diff) or max_rel_diff < 0.0:
+            max_rel_diff = 0.0
+    except (TypeError, ValueError):
+        max_rel_diff = 0.0
+    raw_samples = data_in.get("sample_symbols") or ()
+    sample_symbols = sorted(
+        {str(sym) for sym in raw_samples if sym}
+    )[:3]
+    data: dict[str, Any] = {
+        "source": source,
+        "count": int(count),
+        "max_rel_diff": float(max_rel_diff),
+        "sample_symbols": sample_symbols,
+    }
+    _safe_emit(
+        bot,
+        EventTypes.CANDLE_OHLC_ENVELOPE_REPAIRED,
+        level="debug",
+        component="candles.ingress",
+        tags=(EventTags.CANDLE,),
+        cycle_id=current_live_event_cycle_id(bot),
+        symbol=sample_symbols[0] if len(sample_symbols) == 1 else None,
+        status="repaired",
+        reason_code=ReasonCodes.OHLC_ENVELOPE_REPAIRED,
+        data=data,
+    )
+
+
+def emit_candle_ohlc_envelope_repaired_event(
+    bot: Any, *args: Any, **kwargs: Any
+) -> None:
+    try:
+        _emit_candle_ohlc_envelope_repaired_event_unchecked(bot, *args, **kwargs)
+    except Exception as exc:
+        logging.debug(
+            "[event] failed to emit %s: %s",
+            EventTypes.CANDLE_OHLC_ENVELOPE_REPAIRED,
             _bounded_exception_type(exc),
         )
 
@@ -3777,6 +3866,16 @@ def emit_ema_unavailable_event(bot: Any, *args: Any, **kwargs: Any) -> bool:
         return False
 
 
+def _event_client_order_id(bot, order):
+    from live.reconciler import extract_order_custom_id
+
+    client_id = extract_order_custom_id(order)
+    # CCXT adds Gate's wire prefix when submitting our generated marker.
+    if getattr(bot, "exchange", None) == "gateio" and client_id.startswith("0x"):
+        return "t-" + client_id
+    return client_id or None
+
+
 def _short_order_id(value: Any, *, max_len: int = 32) -> str | None:
     if value is None:
         return None
@@ -3893,6 +3992,57 @@ def emit_action_planned_event(
         )
 
 
+def emit_close_liveness_alarm(
+    bot,
+    event_type,
+    *,
+    data,
+    symbol=None,
+    pside=None,
+    reason_code=None,
+    level="warning",
+):
+    return _safe_emit(
+        bot,
+        event_type,
+        level=level,
+        component="order.liveness",
+        tags=(EventTags.ORDER, EventTags.RISK),
+        cycle_id=current_live_event_cycle_id(bot),
+        symbol=symbol,
+        pside=pside,
+        reason_code=reason_code,
+        data=data,
+    )
+
+
+def emit_close_availability(bot, symbol, pside, status, degraded, suppressed):
+    _safe_emit(
+        bot, EventTypes.CLOSE_AVAILABILITY,
+        level="warning" if degraded or status == "close_unavailable" else "info",
+        component="order.planning", tags=(EventTags.ORDER, EventTags.RISK),
+        cycle_id=current_live_event_cycle_id(bot), symbol=symbol, pside=pside,
+        data={"status": status, "degraded_threshold_only": degraded, "entries_suppressed": suppressed},
+    )
+
+
+def emit_resting_close_preserved(bot, symbol, pside, orders, position_qty):
+    _safe_emit(
+        bot, EventTypes.RESTING_CLOSE_PRESERVED, level="warning",
+        component="order.reconciliation", tags=(EventTags.ORDER, EventTags.RISK),
+        cycle_id=current_live_event_cycle_id(bot), symbol=symbol, pside=pside,
+        data={
+            "order_count": len(orders), "position_qty": position_qty,
+            "remaining_qty": sum(order["qty"] for order in orders),
+            "orders": [
+                {"id": str(order["id"])[:96] if order.get("id") is not None else None,
+                 "qty": order["qty"], "price": order["price"]}
+                for order in orders[:12]
+            ],
+        },
+    )
+
+
 def emit_order_churn_evidence_event(
     bot: Any,
     *,
@@ -3981,13 +4131,13 @@ def emit_order_churn_admission_event(
             "reason_counts": dict(sorted(reasons.items())[:16]),
             "rolling_count": max(0, int(rolling_count)),
             "activation_count": max(0, int(activation_count)),
-            "market_distance_threshold_pct": _safe_float(
+            "market_distance_threshold_percent": _safe_float(
                 float(market_distance_threshold) * 100.0
             ),
             "symbols": symbols[:12],
             "symbols_count": len(symbols),
             "symbols_truncated": len(symbols) > 12,
-            "distance_pct_sample": [
+            "distance_percent_sample": [
                 float(distance) * 100.0 for distance in sorted(distances)[:8]
             ],
         }
@@ -4077,7 +4227,7 @@ def _order_event_data(
     if isinstance(delta, dict):
         compact_delta = {
             key: delta.get(key)
-            for key in ("price_pct_diff", "qty_pct_diff")
+            for key in ("price_difference_percent", "qty_difference_percent")
             if delta.get(key) is not None
         }
         if compact_delta:
@@ -4175,7 +4325,7 @@ def emit_execution_connector_call_started_event(
         if isinstance(delta, dict):
             safe_delta = {
                 key: safe_value
-                for key in ("price_pct_diff", "qty_pct_diff")
+                for key in ("price_difference_percent", "qty_difference_percent")
                 if (safe_value := _safe_finite_float(delta.get(key))) is not None
             }
             if safe_delta:
@@ -4210,12 +4360,7 @@ def emit_execution_connector_call_started_event(
                 and (order.get("id") or order.get("order_id"))
                 else None
             ),
-            client_order_id=(
-                str(order.get("custom_id") or order.get("clientOrderId"))
-                if isinstance(order, dict)
-                and (order.get("custom_id") or order.get("clientOrderId"))
-                else None
-            ),
+            client_order_id=_event_client_order_id(bot, order),
             status="started",
             reason_code=ReasonCodes.CONNECTOR_CALL_STARTED,
             data=data,
@@ -4243,6 +4388,9 @@ def emit_execution_create_filter_event(
     data: dict | None = None,
 ) -> bool:
     """Emit a bounded event for create orders filtered before exchange write."""
+    from live.ordinary_diagnostics import observe_create_filter
+    observe_create_filter(bot, event_type=event_type, reason_code=reason_code,
+                          order_count=order_count, wave=wave, data=data, now_ms=utc_ms())
     try:
         order_wave_id, _action_id = _execution_event_ids(
             wave, action="create", index=None
@@ -4251,6 +4399,13 @@ def emit_execution_create_filter_event(
             symbol_values = sorted({str(symbol) for symbol in symbols or [] if symbol})
         except TypeError:
             symbol_values = [str(symbols)]
+        if wave is not None and reason_code in {
+            ReasonCodes.BATCH_CAPACITY, ReasonCodes.ACCOUNT_CANCEL_FIRST_BARRIER,
+            ReasonCodes.STATE_CHANGE_DETECTED, ReasonCodes.WRITE_CONFIRMATION_PENDING,
+            ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED,
+        }:
+            counts = wave.setdefault("filter_counts", {})
+            counts[reason_code] = counts.get(reason_code, 0) + order_count
         payload = dict(data or {})
         payload.update(
             {
@@ -4270,7 +4425,7 @@ def emit_execution_create_filter_event(
         )
         emitted = bot._emit_live_event(
             event_type,
-            level=level,
+            level="warning" if reason_code == ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED else level,
             component="execution.create_filter",
             tags=(EventTags.EXECUTION, EventTags.ORDER, EventTags.GATE, "create"),
             cycle_id=bot._current_live_event_cycle_id(),
@@ -4389,6 +4544,13 @@ def emit_execution_order_event(
     extra: dict | None = None,
 ) -> None:
     try:
+        from live.reconciler import extract_order_exchange_id
+
+        if status == "succeeded" and reason_code == ReasonCodes.EXCHANGE_ACKNOWLEDGED and event_type in {
+            EventTypes.EXECUTION_CREATE_SUCCEEDED,
+            EventTypes.EXECUTION_CANCEL_SUCCEEDED,
+        }:
+            bot._console_last_order_ack_ms = int(utc_ms())
         order_wave_id, action_id = _execution_event_ids(
             wave, action=action, index=index
         )
@@ -4448,15 +4610,11 @@ def emit_execution_order_event(
                 else None
             ),
             order_id=(
-                str((result or {}).get("id"))
-                if isinstance(result, dict) and (result or {}).get("id")
-                else None
+                extract_order_exchange_id(result)
+                or (extract_order_exchange_id(order) if action == "cancel" else None)
+                or None
             ),
-            client_order_id=(
-                str(order.get("custom_id"))
-                if isinstance(order, dict) and order.get("custom_id")
-                else None
-            ),
+            client_order_id=_event_client_order_id(bot, result) or _event_client_order_id(bot, order),
             status=status,
             reason_code=reason_code,
             data={key: value for key, value in data.items() if value is not None},
@@ -4700,7 +4858,8 @@ def emit_realized_loss_gate_blocked_event(
     projected_pnl: float,
     projected_balance: float,
     balance_floor: float,
-    max_realized_loss_pct: float,
+    loss_gate_enabled: bool,
+    loss_gate_max_drawdown_fraction: float | None,
 ) -> None:
     try:
         bot._emit_live_event(
@@ -4720,7 +4879,8 @@ def emit_realized_loss_gate_blocked_event(
                 "projected_pnl": _safe_float(projected_pnl),
                 "projected_balance_after": _safe_float(projected_balance),
                 "balance_floor": _safe_float(balance_floor),
-                "max_realized_loss_pct": _safe_float(max_realized_loss_pct),
+                "loss_gate_enabled": loss_gate_enabled,
+                "loss_gate_max_drawdown_fraction": _safe_float(loss_gate_max_drawdown_fraction),
             },
         )
     except Exception as exc:
@@ -4783,7 +4943,7 @@ def emit_entry_min_effective_cost_blocked_event(
     effective_min_cost: float,
     balance: float,
     effective_limit: float,
-    entry_initial_qty_pct: float,
+    entry_initial_qty_fraction: float,
 ) -> None:
     try:
         bot._emit_live_event(
@@ -4801,7 +4961,7 @@ def emit_entry_min_effective_cost_blocked_event(
                 "effective_min_cost": _safe_float(effective_min_cost),
                 "balance": _safe_float(balance),
                 "effective_limit": _safe_float(effective_limit),
-                "entry_initial_qty_pct": _safe_float(entry_initial_qty_pct),
+                "entry_initial_qty_fraction": _safe_float(entry_initial_qty_fraction),
                 "action": "skip_create",
             },
         )
@@ -4819,27 +4979,30 @@ def _unstuck_status_side_summary(
     *,
     override_limit: int = 8,
 ) -> dict[str, Any]:
+    if info.get("native") is True:
+        # Constructed by live.unstuck_diagnostics from a fixed native schema.
+        return dict(info)
     status = str(info.get("status") or "unknown")
     out: dict[str, Any] = {"status": status}
-    for key in ("allowance", "peak", "pct_from_peak", "loss_allowance_pct"):
+    for key in ("allowance", "peak", "change_from_peak_percent", "loss_allowance_fraction"):
         value = _safe_float(info.get(key))
         if value is not None:
             out[key] = value
     allowance = _safe_float(info.get("allowance"))
     if allowance is not None:
         out["over_budget"] = allowance < 0.0
-    override_pcts = info.get("override_loss_allowance_pcts")
-    if isinstance(override_pcts, dict):
+    override_fractions = info.get("override_loss_allowance_fractions")
+    if isinstance(override_fractions, dict):
         items = sorted(
-            (str(symbol), _safe_float(pct)) for symbol, pct in override_pcts.items()
+            (str(symbol), _safe_float(fraction)) for symbol, fraction in override_fractions.items()
         )
-        clean_items = [(symbol, pct) for symbol, pct in items if pct is not None]
+        clean_items = [(symbol, fraction) for symbol, fraction in items if fraction is not None]
         if clean_items:
-            out["override_loss_allowance_pct_count"] = len(clean_items)
-            out["override_loss_allowance_pcts"] = {
-                symbol: pct for symbol, pct in clean_items[:override_limit]
+            out["override_loss_allowance_fraction_count"] = len(clean_items)
+            out["override_loss_allowance_fractions"] = {
+                symbol: fraction for symbol, fraction in clean_items[:override_limit]
             }
-            out["override_loss_allowance_pcts_truncated"] = max(
+            out["override_loss_allowance_fractions_truncated"] = max(
                 0, len(clean_items) - override_limit
             )
     override_allowances = info.get("override_allowances")
@@ -4862,8 +5025,8 @@ def _unstuck_status_side_summary(
     for key in (
         "next_symbol",
         "next_target_price",
-        "next_target_distance_ratio",
-        "next_unstuck_trigger_distance_ratio",
+        "next_target_price_offset_fraction",
+        "next_unstuck_trigger_price_offset_fraction",
     ):
         value = info.get(key)
         if value is None:
@@ -4882,24 +5045,26 @@ def _trailing_threshold_projection(
     kind: str,
     pside: str,
     threshold_price: float | None,
-    retracement_pct: float | None,
+    retracement_fraction: float | None,
 ) -> float | None:
-    if threshold_price is None or retracement_pct is None:
+    if threshold_price is None or retracement_fraction is None:
         return None
-    if threshold_price <= 0.0 or retracement_pct < 0.0:
+    if threshold_price <= 0.0 or retracement_fraction < 0.0:
         return None
     if (kind == "entry" and pside == "long") or (kind == "close" and pside == "short"):
-        return threshold_price * (1.0 + retracement_pct)
-    if (kind == "entry" and pside == "short") or (kind == "close" and pside == "long"):
-        return threshold_price * (1.0 - retracement_pct)
-    return None
+        projected = threshold_price * (1.0 + retracement_fraction)
+    elif (kind == "entry" and pside == "short") or (kind == "close" and pside == "long"):
+        projected = threshold_price * (1.0 - retracement_fraction)
+    else:
+        return None
+    return projected if math.isfinite(projected) else None
 
 
 def _trailing_status_summary(payload: dict[str, Any]) -> dict[str, Any]:
     kind = str(payload.get("kind") or "unknown")
     pside = str(payload.get("pside") or "unknown")
     threshold_price = _safe_float(payload.get("threshold_price"))
-    retracement_pct = _safe_float(payload.get("retracement_pct"))
+    retracement_fraction = _safe_float(payload.get("retracement_fraction"))
     out: dict[str, Any] = {
         "kind": kind,
         "diagnostics_supported": bool(payload.get("diagnostics_supported", True)),
@@ -4911,39 +5076,63 @@ def _trailing_status_summary(payload: dict[str, Any]) -> dict[str, Any]:
         "order_type": str(payload.get("order_type") or "") or None,
         "triggered": bool(payload.get("triggered", False)),
         "threshold_met": (
-            bool(payload.get("threshold_met", False))
-            if "threshold_met" in payload
+            bool(payload["threshold_met"])
+            if payload.get("threshold_met") is not None
             else None
         ),
         "retracement_met": (
-            bool(payload.get("retracement_met", False))
-            if "retracement_met" in payload
+            bool(payload["retracement_met"])
+            if payload.get("retracement_met") is not None
             else None
         ),
-        "threshold_pct": _safe_float(payload.get("threshold_pct")),
+        "threshold_fraction": _safe_float(payload.get("threshold_fraction")),
         "threshold_price": threshold_price,
-        "retracement_pct": retracement_pct,
+        "retracement_fraction": retracement_fraction,
         "retracement_price": _safe_float(payload.get("retracement_price")),
         "threshold_projection_retracement_price": _trailing_threshold_projection(
             kind=kind,
             pside=pside,
             threshold_price=threshold_price,
-            retracement_pct=retracement_pct,
+            retracement_fraction=retracement_fraction,
         ),
         "current_price": _safe_float(payload.get("current_price")),
         "position_price": _safe_float(payload.get("position_price")),
         "position_size": _safe_float(payload.get("position_size")),
-        "current_vs_threshold_ratio": _safe_float(
-            payload.get("current_vs_threshold_ratio")
+        "current_price_change_from_threshold_fraction": _safe_float(
+            payload.get("current_price_change_from_threshold_fraction")
         ),
-        "current_vs_retracement_ratio": _safe_float(
-            payload.get("current_vs_retracement_ratio")
+        "current_price_change_from_retracement_fraction": _safe_float(
+            payload.get("current_price_change_from_retracement_fraction")
         ),
         "unsupported_reason": str(payload.get("unsupported_reason") or "") or None,
         "changed": bool(payload.get("changed", False)),
         "operator_visible": bool(payload.get("operator_visible", True)),
     }
-    return {key: value for key, value in out.items() if value is not None}
+    summary = {key: value for key, value in out.items() if value is not None}
+    # Preserve explicit diagnostic absence rather than turning it into a negative
+    # comparison or omitting the producer's availability explanation.
+    for name in ("threshold", "retracement"):
+        for field in (
+            f"{name}_fraction", f"{name}_price", f"{name}_met",
+            f"current_price_change_from_{name}_fraction",
+        ):
+            if field in payload and payload[field] is None:
+                summary[field] = None
+            status = payload.get(f"{field}_status")
+            if status in ("available", "unavailable", "not_required"):
+                summary[f"{field}_status"] = status
+            reason = payload.get(f"{field}_reason")
+            if reason in (
+                "projection_fraction_unavailable", "projection_fraction_non_finite",
+                "trailing_extremum_non_finite",
+                "trailing_extremum_uninitialized", "position_price_non_finite",
+                "projected_price_overflow", "current_price_non_finite",
+                "projected_change_overflow",
+            ):
+                summary[f"{field}_reason"] = reason
+    if payload.get("projection_status") in ("available", "unavailable"):
+        summary["projection_status"] = payload["projection_status"]
+    return summary
 
 
 def emit_trailing_status_event(
@@ -4994,7 +5183,7 @@ def emit_unstuck_status_event(
     side_statuses: dict[str, dict[str, Any]],
     changed: bool,
     operator_visible: bool,
-) -> None:
+):
     try:
         sides = {
             str(pside): _unstuck_status_side_summary(dict(info or {}))
@@ -5010,8 +5199,10 @@ def emit_unstuck_status_event(
         over_budget_sides = sorted(
             pside for pside, info in sides.items() if bool(info.get("over_budget"))
         )
-        bot._emit_live_event(
+        return bot._emit_live_event(
             EventTypes.UNSTUCK_STATUS,
+            require_enqueue=True,
+            defer_sync_sinks_until_enqueued=True,
             level="info",
             component="risk.unstuck.status",
             tags=(EventTags.RISK, EventTags.UNSTUCK, EventTags.SUMMARY),
@@ -5044,16 +5235,17 @@ def emit_unstuck_selection_event(
     changed: bool,
 ) -> None:
     try:
+        from live.diagnostic_valuation import observe_signed_entry_distance_fraction
+
         entry = _safe_float(entry_price)
         current = _safe_float(current_price)
-        price_diff_pct = None
-        if entry is not None and current is not None and entry > 0.0 and current > 0.0:
-            price_diff_pct = (current / entry - 1.0) * 100.0
         data = {
             "changed": bool(changed),
             "entry_price": entry,
             "current_price": current,
-            "price_diff_pct": price_diff_pct,
+            "signed_entry_distance_fraction": observe_signed_entry_distance_fraction(
+                pside, entry, current
+            ),
             "allowance": _safe_float(allowance),
         }
         bot._emit_live_event(
@@ -5320,6 +5512,7 @@ def _emit_fills_refresh_summary_event_unchecked(
     coverage_before: dict[str, Any] | None = None,
     coverage_after: dict[str, Any] | None = None,
     overlap_minutes: float | None = None,
+    refresh_work: dict[str, Any] | None = None,
     retry_count: int | None = None,
     next_retry_in_ms: int | None = None,
     start_ms: int | None = None,
@@ -5351,6 +5544,8 @@ def _emit_fills_refresh_summary_event_unchecked(
         "pending_pnl_count": _safe_int(pending_pnl_count),
         "degraded_pnl_count": _safe_int(degraded_pnl_count),
     }
+    if refresh_work is not None:
+        data["refresh_work"] = refresh_work
     if coverage_before_summary:
         data["coverage_before"] = coverage_before_summary
         if "ready" in coverage_before_summary:
@@ -5418,7 +5613,7 @@ def _emit_fills_refresh_summary_event_unchecked(
     _safe_emit(
         bot,
         EventTypes.FILLS_REFRESH_SUMMARY,
-        level=str(level).lower(),
+        level="warning" if data["elapsed_ms"] >= 10_000 and str(level).lower() not in ("error", "critical") else str(level).lower(),
         component="fills.refresh",
         tags=(EventTags.FILLS, EventTags.REFRESH, EventTags.COVERAGE),
         cycle_id=current_live_event_cycle_id(bot),
@@ -5448,6 +5643,12 @@ def emit_fill_ingested_event(
     try:
         fill_payload = dict(payload or {})
         fill_id = getattr(event, "id", None)
+        from live.realized_close_admission import fill_exchange_order_ids
+
+        order_ids = set(fill_exchange_order_ids(event))
+        direct_order_id = getattr(event, "order_id", None)
+        if direct_order_id not in (None, ""):
+            order_ids.add(str(direct_order_id))
         client_order_id = getattr(event, "client_order_id", None)
         source_ids = list(getattr(event, "source_ids", []) or [])
         data = {
@@ -5484,6 +5685,7 @@ def emit_fill_ingested_event(
             symbol=getattr(event, "symbol", None),
             pside=str(getattr(event, "position_side", "") or "").lower() or None,
             side=str(getattr(event, "side", "") or "").lower() or None,
+            order_id=next(iter(order_ids)) if len(order_ids) == 1 else None,
             client_order_id=str(client_order_id) if client_order_id else None,
             status="succeeded",
             reason_code=ReasonCodes.NEW_FILL,
@@ -5539,7 +5741,7 @@ def emit_position_changed_event(
     wel_ratio: float,
     wele_ratio: float,
     twel_ratio: float,
-    price_action_distance: float,
+    signed_entry_distance_fraction: float | None,
     upnl: float,
     last_price: float | None,
 ) -> None:
@@ -5548,6 +5750,12 @@ def emit_position_changed_event(
         new_size = _safe_float(new.get("size")) or 0.0
         old_price = _safe_float(old.get("price")) or 0.0
         new_price = _safe_float(new.get("price")) or 0.0
+        entry_distance = _safe_finite_float(signed_entry_distance_fraction)
+        entry_distance_data = (
+            {"signed_entry_distance_fraction": entry_distance}
+            if entry_distance is not None
+            else {}
+        )
         status = "succeeded"
         reason_code = str(action).strip().replace(" ", "_") or "position_changed"
         bot._emit_live_event(
@@ -5572,7 +5780,7 @@ def emit_position_changed_event(
                 "wel_ratio": float(wel_ratio),
                 "wele_ratio": float(wele_ratio),
                 "twel_ratio": float(twel_ratio),
-                "price_action_distance": float(price_action_distance),
+                **entry_distance_data,
                 "upnl": float(upnl),
             },
         )

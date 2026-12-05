@@ -29,15 +29,21 @@ def test_trailing_snapshot_reuses_settings_and_observes_next_snapshot_changes(
     overrides = {('long', symbols[0]): .017, ('short', symbols[1]): .028}
     def params(side, symbol):
         calls[side, symbol] += 1
+
+
         result = deepcopy(defaults[side])
-        result['entry']['initial_qty_pct'] = overrides.get((side, symbol), .011)
+        result['entry']['initial_qty_fraction'] = overrides.get((side, symbol), .011)
         return result
     def bp(side, key, symbol=None):
         return 'bounded' if key == 'risk_we_excess_allowance_mode' else .2
     bot = SimpleNamespace(
-        config={'live': {'strategy_kind': 'trailing_martingale'}},
+        config={"live": {}, "bot": {"portfolio": {"strategy_kind": "trailing_martingale"}}},
         positions={s: {'long': {'size': 1., 'price': 100.}, 'short': {'size': -.5, 'price': 100.}} for s in symbols},
         _strategy_params_to_rust_dict=params,
+        _monitor_runtime_m1_log_range_emas={s: {defaults[side]['log_range_ema_span_minutes']: .01
+                                               for side in ('long', 'short')} for s in symbols},
+        _monitor_runtime_h1_log_range_emas={s: {defaults[side]['log_range_ema_span_1h_candles']: .02
+                                               for side in ('long', 'short')} for s in symbols},
         _orchestrator_exchange_params=lambda s: {'qty_step': .01},
         _bot_params_to_rust_dict=lambda side, symbol: {'n_positions': 2},
         bp=bp, bot_value=lambda *args: 1.,
@@ -56,7 +62,7 @@ def test_trailing_snapshot_reuses_settings_and_observes_next_snapshot_changes(
     calls.clear()
     overrides['long', symbols[0]] = .043
     fresh = build()
-    assert fresh[symbols[0]]['long']['entry']['entry_initial_qty_pct'] == .043
+    assert fresh[symbols[0]]['long']['entry']['entry_initial_qty_fraction'] == .043
     assert fresh[symbols[1]] == cached[symbols[1]]
     assert calls == Counter({(side, s): 1 for s in symbols for side in ('long', 'short')})
 
@@ -67,13 +73,13 @@ def test_failed_strategy_resolution_is_not_cached():
         calls.append(1)
         if len(calls) == 1:
             raise ValueError('invalid strategy')
-        return {'entry': {'initial_qty_pct': .02}}
+        return {'entry': {'initial_qty_fraction': .02}}
     bot = SimpleNamespace(_strategy_params_to_rust_dict=getter)
     cache = {}
     with pytest.raises(ValueError):
-        monitor._monitor_strategy_value(bot, 'long', 'entry_initial_qty_pct', 'A', strategy_cache=cache)
+        monitor._monitor_strategy_value(bot, 'long', 'entry_initial_qty_fraction', 'A', strategy_cache=cache)
     assert cache == {}
-    assert monitor._monitor_strategy_value(bot, 'long', 'entry_initial_qty_pct', 'A', strategy_cache=cache) == .02
+    assert monitor._monitor_strategy_value(bot, 'long', 'entry_initial_qty_fraction', 'A', strategy_cache=cache) == .02
 
 
 def test_market_snapshot_reuses_h1_resolution_and_observes_changes():
@@ -82,7 +88,7 @@ def test_market_snapshot_reuses_h1_resolution_and_observes_changes():
 
     def params(side, symbol):
         calls[side, symbol] += 1
-        return {'volatility_ema_span_1h': span}
+        return {'log_range_ema_span_1h_candles': span}
 
     def bp(*args):
         raise KeyError(args)
@@ -98,5 +104,5 @@ def test_market_snapshot_reuses_h1_resolution_and_observes_changes():
     calls.clear()
     second = monitor._build_monitor_market_section(bot)
     assert calls == Counter({('long', 'A'): 1, ('short', 'A'): 1})
-    assert first['A']['entry_volatility_logrange_ema'] == {'long': .02, 'short': .02}
-    assert second['A']['entry_volatility_logrange_ema'] == {'long': .03, 'short': .03}
+    assert first['A']['entry_log_range_ema_1h'] == {'long': .02, 'short': .02}
+    assert second['A']['entry_log_range_ema_1h'] == {'long': .03, 'short': .03}

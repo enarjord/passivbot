@@ -9,19 +9,18 @@ use std::collections::HashSet;
 pub struct CoinFeature {
     pub index: usize,
     pub enabled: bool,
-    pub volume_score: f64,
-    pub volatility_score: f64,
-    pub unilateralness_score: f64,
-    pub ema_readiness_score: f64,
+    pub volume_ema: f64,
+    pub log_range_ema: f64,
+    pub rms_directionality_score: f64,
+    pub ema_entry_price_gap_fraction: f64,
 }
 
 #[derive(Debug, Clone)]
 pub struct SelectionConfig {
     pub slots_to_fill: usize,
-    pub volume_drop_pct: f64,
     pub weights: ForagerScoreWeights,
     pub require_forager: bool,
-    pub score_hysteresis_pct: f64,
+    pub score_hysteresis_margin: f64,
     pub incumbent_indices: HashSet<usize>,
 }
 
@@ -47,24 +46,23 @@ impl ForagerPositionSide {
 pub struct ForagerCandidate {
     pub index: usize,
     pub enabled: bool,
-    pub volume_score: f64,
-    pub volatility_score: f64,
-    pub unilateralness_score: f64,
+    pub volume_ema: f64,
+    pub log_range_ema: f64,
+    pub rms_directionality_score: f64,
     pub bid: f64,
     pub ask: f64,
     pub ema_lower: f64,
     pub ema_upper: f64,
-    pub entry_initial_ema_dist: f64,
+    pub entry_initial_ema_distance_fraction: f64,
 }
 
 #[derive(Debug, Clone)]
 pub struct ForagerSelectionConfig {
     pub slots_to_fill: usize,
-    pub volume_drop_pct: f64,
     pub weights: ForagerScoreWeights,
     pub require_forager: bool,
     pub position_side: ForagerPositionSide,
-    pub score_hysteresis_pct: f64,
+    pub score_hysteresis_margin: f64,
     pub incumbent_indices: HashSet<usize>,
 }
 
@@ -74,8 +72,8 @@ pub struct ForagerScoredCandidate {
     pub score: f64,
     pub volume_component: f64,
     pub ema_readiness_component: f64,
-    pub volatility_component: f64,
-    pub unilateralness_component: f64,
+    pub log_range_component: f64,
+    pub rms_directionality_component: f64,
     pub selected: bool,
     pub incumbent: bool,
     pub rank: usize,
@@ -91,7 +89,7 @@ pub struct ForagerHysteresisEvent {
     pub kept_incumbent: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ForagerSelectionResult {
     pub selected_indices: Vec<usize>,
     pub scored: Vec<ForagerScoredCandidate>,
@@ -105,23 +103,13 @@ pub enum ForagerSelectionError {
     InvalidConfig { field: &'static str, value: String },
 }
 
-impl SelectionConfig {
-    fn volume_drop(&self) -> Result<f64, ForagerSelectionError> {
-        validate_unit_pct("forager_volume_drop_pct", self.volume_drop_pct)
-    }
-}
-
 impl ForagerSelectionConfig {
-    fn volume_drop(&self) -> Result<f64, ForagerSelectionError> {
-        validate_unit_pct("forager_volume_drop_pct", self.volume_drop_pct)
-    }
-
     fn volume_required(&self) -> Result<bool, ForagerSelectionError> {
-        Ok(self.require_forager && (self.volume_drop()? > 0.0 || self.weights.volume != 0.0))
+        Ok(self.require_forager && self.weights.volume != 0.0)
     }
 
-    fn volatility_required(&self) -> bool {
-        self.require_forager && self.weights.volatility != 0.0
+    fn log_range_required(&self) -> bool {
+        self.require_forager && self.weights.log_range != 0.0
     }
 
     fn ema_readiness_required(&self) -> bool {
@@ -129,11 +117,11 @@ impl ForagerSelectionConfig {
     }
 
     fn score_hysteresis(&self) -> Result<f64, ForagerSelectionError> {
-        validate_non_negative_pct("forager_score_hysteresis_pct", self.score_hysteresis_pct)
+        validate_finite_nonnegative("forager_score_hysteresis_margin", self.score_hysteresis_margin)
     }
 }
 
-fn validate_unit_pct(field: &'static str, value: f64) -> Result<f64, ForagerSelectionError> {
+fn validate_unit_interval(field: &'static str, value: f64) -> Result<f64, ForagerSelectionError> {
     if !value.is_finite() || !(0.0..=1.0).contains(&value) {
         return Err(ForagerSelectionError::InvalidConfig {
             field,
@@ -143,7 +131,7 @@ fn validate_unit_pct(field: &'static str, value: f64) -> Result<f64, ForagerSele
     Ok(value)
 }
 
-fn validate_non_negative_pct(
+fn validate_finite_nonnegative(
     field: &'static str,
     value: f64,
 ) -> Result<f64, ForagerSelectionError> {
@@ -173,7 +161,7 @@ fn validate_forager_weights(
     let normalized = canonicalize_forager_weights(weights)?;
     if !(normalized.volume.is_finite()
         && normalized.ema_readiness.is_finite()
-        && normalized.volatility.is_finite())
+        && normalized.log_range.is_finite())
     {
         return Err(ForagerSelectionError::NonFiniteInput {
             field: "forager_score_weights",
@@ -183,7 +171,7 @@ fn validate_forager_weights(
     Ok(normalized)
 }
 
-fn validate_required_score(
+fn validate_required_finite_value(
     value: f64,
     field: &'static str,
     index: usize,
@@ -194,22 +182,22 @@ fn validate_required_score(
     Ok(value)
 }
 
-fn compute_ema_readiness_score(
+fn compute_ema_entry_price_gap_fraction(
     candidate: &ForagerCandidate,
     cfg: &ForagerSelectionConfig,
 ) -> Result<f64, ForagerSelectionError> {
-    let entry_initial_ema_dist = validate_required_score(
-        candidate.entry_initial_ema_dist,
-        "entry_initial_ema_dist",
+    let entry_initial_ema_distance_fraction = validate_required_finite_value(
+        candidate.entry_initial_ema_distance_fraction,
+        "entry_initial_ema_distance_fraction",
         candidate.index,
     )?;
     match cfg.position_side {
         ForagerPositionSide::Long => {
             let market_price =
-                validate_required_score(candidate.bid, "forager_market_bid", candidate.index)?;
+                validate_required_finite_value(candidate.bid, "forager_market_bid", candidate.index)?;
             let ema_lower =
-                validate_required_score(candidate.ema_lower, "forager_ema_lower", candidate.index)?;
-            let entry_threshold = ema_lower * (1.0 - entry_initial_ema_dist);
+                validate_required_finite_value(candidate.ema_lower, "forager_ema_lower", candidate.index)?;
+            let entry_threshold = ema_lower * (1.0 - entry_initial_ema_distance_fraction);
             if !(market_price > 0.0 && entry_threshold.is_finite() && entry_threshold > 0.0) {
                 return Err(ForagerSelectionError::NonFiniteInput {
                     field: "forager_ema_readiness",
@@ -220,10 +208,10 @@ fn compute_ema_readiness_score(
         }
         ForagerPositionSide::Short => {
             let market_price =
-                validate_required_score(candidate.ask, "forager_market_ask", candidate.index)?;
+                validate_required_finite_value(candidate.ask, "forager_market_ask", candidate.index)?;
             let ema_upper =
-                validate_required_score(candidate.ema_upper, "forager_ema_upper", candidate.index)?;
-            let entry_threshold = ema_upper * (1.0 + entry_initial_ema_dist);
+                validate_required_finite_value(candidate.ema_upper, "forager_ema_upper", candidate.index)?;
+            let entry_threshold = ema_upper * (1.0 + entry_initial_ema_distance_fraction);
             if !(market_price > 0.0 && entry_threshold.is_finite() && entry_threshold > 0.0) {
                 return Err(ForagerSelectionError::NonFiniteInput {
                     field: "forager_ema_readiness",
@@ -240,7 +228,7 @@ fn build_coin_features(
     cfg: &ForagerSelectionConfig,
 ) -> Result<Vec<CoinFeature>, ForagerSelectionError> {
     let require_volume = cfg.volume_required()?;
-    let require_volatility = cfg.volatility_required();
+    let require_log_range = cfg.log_range_required();
     let require_ema_readiness = cfg.ema_readiness_required();
 
     candidates
@@ -250,47 +238,47 @@ fn build_coin_features(
                 return Ok(CoinFeature {
                     index: candidate.index,
                     enabled: false,
-                    volume_score: 0.0,
-                    volatility_score: 0.0,
-                    unilateralness_score: 0.0,
-                    ema_readiness_score: 0.0,
+                    volume_ema: 0.0,
+                    log_range_ema: 0.0,
+                    rms_directionality_score: 0.0,
+                    ema_entry_price_gap_fraction: 0.0,
                 });
             }
-            let volume_score = if require_volume {
-                validate_required_score(
-                    candidate.volume_score,
-                    "forager_volume_score",
+            let volume_ema = if require_volume {
+                validate_required_finite_value(
+                    candidate.volume_ema,
+                    "forager_volume_ema",
                     candidate.index,
                 )?
             } else {
-                candidate.volume_score
+                candidate.volume_ema
             };
-            let volatility_score = if require_volatility {
-                validate_required_score(
-                    candidate.volatility_score,
-                    "forager_volatility_score",
+            let log_range_ema = if require_log_range {
+                validate_required_finite_value(
+                    candidate.log_range_ema,
+                    "forager_log_range_ema",
                     candidate.index,
                 )?
             } else {
-                candidate.volatility_score
+                candidate.log_range_ema
             };
-            let unilateralness_score = if cfg.require_forager && cfg.weights.unilateralness > 0.0 {
-                validate_unit_pct("unilateralness_score", candidate.unilateralness_score)?
+            let rms_directionality_score = if cfg.require_forager && cfg.weights.rms_directionality > 0.0 {
+                validate_unit_interval("rms_directionality_score", candidate.rms_directionality_score)?
             } else {
                 0.0
             };
-            let ema_readiness_score = if require_ema_readiness {
-                compute_ema_readiness_score(candidate, cfg)?
+            let ema_entry_price_gap_fraction = if require_ema_readiness {
+                compute_ema_entry_price_gap_fraction(candidate, cfg)?
             } else {
                 0.0
             };
             Ok(CoinFeature {
                 index: candidate.index,
                 enabled: candidate.enabled,
-                volume_score,
-                volatility_score,
-                unilateralness_score,
-                ema_readiness_score,
+                volume_ema,
+                log_range_ema,
+                rms_directionality_score,
+                ema_entry_price_gap_fraction,
             })
         })
         .collect()
@@ -307,25 +295,40 @@ pub fn select_forager_candidates_with_diagnostics(
     candidates: &[ForagerCandidate],
     cfg: &ForagerSelectionConfig,
 ) -> Result<ForagerSelectionResult, ForagerSelectionError> {
+    select_forager_candidates_impl(candidates, cfg, false)
+}
+
+pub(crate) fn select_eligible_forager_candidates(
+    candidates: &[ForagerCandidate],
+    cfg: &ForagerSelectionConfig,
+) -> Result<ForagerSelectionResult, ForagerSelectionError> {
+    select_forager_candidates_impl(candidates, cfg, true)
+}
+
+fn select_forager_candidates_impl(
+    candidates: &[ForagerCandidate],
+    cfg: &ForagerSelectionConfig,
+    skip_scoring_if_fit: bool,
+) -> Result<ForagerSelectionResult, ForagerSelectionError> {
     let normalized_weights = validate_forager_weights(&cfg.weights)?;
-    let volume_drop_pct = cfg.volume_drop()?;
-    let score_hysteresis_pct = cfg.score_hysteresis()?;
+    let score_hysteresis_margin = cfg.score_hysteresis()?;
     let normalized_cfg = ForagerSelectionConfig {
         slots_to_fill: cfg.slots_to_fill,
-        volume_drop_pct,
         weights: normalized_weights,
         require_forager: cfg.require_forager,
         position_side: cfg.position_side,
-        score_hysteresis_pct,
+        score_hysteresis_margin,
         incumbent_indices: cfg.incumbent_indices.clone(),
     };
     let features = build_coin_features(candidates, &normalized_cfg)?;
     let selection_cfg = SelectionConfig {
         slots_to_fill: normalized_cfg.slots_to_fill,
-        volume_drop_pct: normalized_cfg.volume_drop_pct,
         weights: normalized_cfg.weights,
-        require_forager: normalized_cfg.require_forager,
-        score_hysteresis_pct: normalized_cfg.score_hysteresis_pct,
+        // Validate the features first even when exclusions remove the need to score.
+        require_forager: normalized_cfg.require_forager
+            && (!skip_scoring_if_fit
+                || features.iter().filter(|feature| feature.enabled).count() > cfg.slots_to_fill),
+        score_hysteresis_margin: normalized_cfg.score_hysteresis_margin,
         incumbent_indices: normalized_cfg.incumbent_indices,
     };
     Ok(select_coins_with_diagnostics(&features, &selection_cfg))
@@ -363,56 +366,7 @@ pub fn select_coins_with_diagnostics(
     }
 
     let slots_to_fill = cfg.slots_to_fill.max(1);
-    prune_low_volume_tail(
-        &mut enabled_pos,
-        cfg.volume_drop().expect("invalid forager_volume_drop_pct"),
-        slots_to_fill,
-        |pos| (features[pos].volume_score, features[pos].index),
-    );
     score_forager_candidates(features, &enabled_pos, cfg, slots_to_fill)
-}
-
-/// Positions whose scores can affect selection after deterministic volume pruning.
-/// Shares the exact keep count and tie break with final coin selection.
-pub(crate) fn forager_scoring_positions(
-    candidates: &[ForagerCandidate],
-    cfg: &ForagerSelectionConfig,
-) -> Result<Vec<usize>, ForagerSelectionError> {
-    let mut positions: Vec<usize> = candidates.iter().enumerate()
-        .filter_map(|(pos, candidate)| candidate.enabled.then_some(pos)).collect();
-    if cfg.require_forager {
-        prune_low_volume_tail(&mut positions, cfg.volume_drop()?, cfg.slots_to_fill.max(1),
-            |pos| (candidates[pos].volume_score, candidates[pos].index));
-    }
-    Ok(positions)
-}
-
-fn prune_low_volume_tail(
-    positions: &mut Vec<usize>,
-    volume_drop_pct: f64,
-    slots_to_fill: usize,
-    volume_and_index: impl Fn(usize) -> (f64, usize),
-) {
-    if positions.is_empty() {
-        return;
-    }
-
-    let mut keep = ((positions.len() as f64) * (1.0 - volume_drop_pct)).round() as usize;
-    if keep == 0 {
-        keep = 1;
-    }
-    keep = keep.max(slots_to_fill).min(positions.len());
-    if keep >= positions.len() {
-        return;
-    }
-
-    let cmp_volume = |pa: &usize, pb: &usize| {
-        let (a_volume, a_index) = volume_and_index(*pa);
-        let (b_volume, b_index) = volume_and_index(*pb);
-        compare_desc(a_volume, b_volume, a_index, b_index)
-    };
-    positions.select_nth_unstable_by(keep.saturating_sub(1), cmp_volume);
-    positions.truncate(keep);
 }
 
 fn score_forager_candidates(
@@ -432,27 +386,27 @@ fn score_forager_candidates(
     let volume_scores = normalize_higher_is_better(
         &positions
             .iter()
-            .map(|&pos| features[pos].volume_score)
+            .map(|&pos| features[pos].volume_ema)
             .collect::<Vec<f64>>(),
     );
     let ema_readiness_scores = normalize_lower_is_better(
         &positions
             .iter()
-            .map(|&pos| features[pos].ema_readiness_score)
+            .map(|&pos| features[pos].ema_entry_price_gap_fraction)
             .collect::<Vec<f64>>(),
     );
-    let volatility_scores = normalize_higher_is_better(
+    let log_range_scores = normalize_higher_is_better(
         &positions
             .iter()
-            .map(|&pos| features[pos].volatility_score)
+            .map(|&pos| features[pos].log_range_ema)
             .collect::<Vec<f64>>(),
     );
 
-    let unilateralness_scores = if cfg.weights.unilateralness > 0.0 {
+    let rms_directionality_scores = if cfg.weights.rms_directionality > 0.0 {
         normalize_lower_is_better(
             &positions
                 .iter()
-                .map(|&pos| features[pos].unilateralness_score)
+                .map(|&pos| features[pos].rms_directionality_score)
                 .collect::<Vec<f64>>(),
         )
     } else {
@@ -464,15 +418,15 @@ fn score_forager_candidates(
         .map(|(i, &pos)| {
             let score = cfg.weights.volume * volume_scores[i]
                 + cfg.weights.ema_readiness * ema_readiness_scores[i]
-                + cfg.weights.volatility * volatility_scores[i]
-                + cfg.weights.unilateralness * unilateralness_scores[i];
+                + cfg.weights.log_range * log_range_scores[i]
+                + cfg.weights.rms_directionality * rms_directionality_scores[i];
             ScoredPosition {
                 pos,
                 score,
                 volume_component: volume_scores[i],
                 ema_readiness_component: ema_readiness_scores[i],
-                volatility_component: volatility_scores[i],
-                unilateralness_component: unilateralness_scores[i],
+                log_range_component: log_range_scores[i],
+                rms_directionality_component: rms_directionality_scores[i],
             }
         })
         .collect();
@@ -514,8 +468,8 @@ fn score_forager_candidates(
                 score: item.score,
                 volume_component: item.volume_component,
                 ema_readiness_component: item.ema_readiness_component,
-                volatility_component: item.volatility_component,
-                unilateralness_component: item.unilateralness_component,
+                log_range_component: item.log_range_component,
+                rms_directionality_component: item.rms_directionality_component,
                 selected: selected_set.contains(&index),
                 incumbent: cfg.incumbent_indices.contains(&index),
                 rank: rank + 1,
@@ -535,8 +489,8 @@ struct ScoredPosition {
     score: f64,
     volume_component: f64,
     ema_readiness_component: f64,
-    volatility_component: f64,
-    unilateralness_component: f64,
+    log_range_component: f64,
+    rms_directionality_component: f64,
 }
 
 fn apply_score_hysteresis(
@@ -546,10 +500,10 @@ fn apply_score_hysteresis(
     selected: &mut Vec<ScoredPosition>,
     events: &mut Vec<ForagerHysteresisEvent>,
 ) {
-    let hysteresis = cfg.score_hysteresis_pct;
+    let hysteresis = cfg.score_hysteresis_margin;
     assert!(
         hysteresis.is_finite() && hysteresis >= 0.0,
-        "invalid forager_score_hysteresis_pct"
+        "invalid forager_score_hysteresis_margin"
     );
     if hysteresis <= 0.0 || cfg.incumbent_indices.is_empty() || selected.is_empty() {
         return;
@@ -676,26 +630,26 @@ fn compare_desc(value_a: f64, value_b: f64, idx_a: usize, idx_b: usize) -> Order
 pub struct CoinFeatureInput {
     pub index: usize,
     pub enabled: bool,
-    pub volume_score: f64,
-    pub volatility_score: f64,
-    pub unilateralness_score: f64,
-    pub ema_readiness_score: f64,
+    pub volume_ema: f64,
+    pub log_range_ema: f64,
+    pub rms_directionality_score: f64,
+    pub ema_entry_price_gap_fraction: f64,
 }
 
 impl<'source> FromPyObject<'source> for CoinFeatureInput {
     fn extract(ob: &'source PyAny) -> PyResult<Self> {
         let index = ob.get_item("index")?.extract::<usize>()?;
         let enabled = ob.get_item("enabled")?.extract::<bool>()?;
-        let volume_score = ob.get_item("volume_score")?.extract::<f64>()?;
-        let volatility_score = ob.get_item("volatility_score")?.extract::<f64>()?;
-        let ema_readiness_score = ob.get_item("ema_readiness_score")?.extract::<f64>()?;
+        let volume_ema = ob.get_item("volume_ema")?.extract::<f64>()?;
+        let log_range_ema = ob.get_item("log_range_ema")?.extract::<f64>()?;
+        let ema_entry_price_gap_fraction = ob.get_item("ema_entry_price_gap_fraction")?.extract::<f64>()?;
         Ok(CoinFeatureInput {
             index,
             enabled,
-            volume_score,
-            volatility_score,
-            unilateralness_score: optional_feature(ob, "unilateralness_score")?,
-            ema_readiness_score,
+            volume_ema,
+            log_range_ema,
+            rms_directionality_score: extract_rms_directionality_score(ob)?,
+            ema_entry_price_gap_fraction,
         })
     }
 }
@@ -703,12 +657,12 @@ impl<'source> FromPyObject<'source> for CoinFeatureInput {
 impl From<CoinFeatureInput> for CoinFeature {
     fn from(value: CoinFeatureInput) -> Self {
         CoinFeature {
-            unilateralness_score: value.unilateralness_score,
+            rms_directionality_score: value.rms_directionality_score,
             index: value.index,
             enabled: value.enabled,
-            volume_score: value.volume_score,
-            volatility_score: value.volatility_score,
-            ema_readiness_score: value.ema_readiness_score,
+            volume_ema: value.volume_ema,
+            log_range_ema: value.log_range_ema,
+            ema_entry_price_gap_fraction: value.ema_entry_price_gap_fraction,
         }
     }
 }
@@ -718,8 +672,10 @@ impl<'source> FromPyObject<'source> for ForagerScoreWeights {
         Ok(Self {
             volume: ob.get_item("volume")?.extract::<f64>()?,
             ema_readiness: ob.get_item("ema_readiness")?.extract::<f64>()?,
-            volatility: ob.get_item("volatility")?.extract::<f64>()?,
-            unilateralness: optional_score(ob, "unilateralness")?,
+            log_range: ob.get_item("log_range")?.extract::<f64>()?,
+            rms_directionality: extract_rms_directionality_weight(
+                ob.downcast::<pyo3::types::PyDict>()?,
+            )?,
         })
     }
 }
@@ -729,14 +685,14 @@ impl<'source> FromPyObject<'source> for ForagerCandidate {
         Ok(Self {
             index: ob.get_item("index")?.extract::<usize>()?,
             enabled: ob.get_item("enabled")?.extract::<bool>()?,
-            volume_score: ob.get_item("volume_score")?.extract::<f64>()?,
-            volatility_score: ob.get_item("volatility_score")?.extract::<f64>()?,
-            unilateralness_score: optional_feature(ob, "unilateralness_score")?,
+            volume_ema: ob.get_item("volume_ema")?.extract::<f64>()?,
+            log_range_ema: ob.get_item("log_range_ema")?.extract::<f64>()?,
+            rms_directionality_score: extract_rms_directionality_score(ob)?,
             bid: ob.get_item("bid")?.extract::<f64>()?,
             ask: ob.get_item("ask")?.extract::<f64>()?,
             ema_lower: ob.get_item("ema_lower")?.extract::<f64>()?,
             ema_upper: ob.get_item("ema_upper")?.extract::<f64>()?,
-            entry_initial_ema_dist: ob.get_item("entry_initial_ema_dist")?.extract::<f64>()?,
+            entry_initial_ema_distance_fraction: ob.get_item("entry_initial_ema_distance_fraction")?.extract::<f64>()?,
         })
     }
 }
@@ -745,7 +701,6 @@ impl<'source> FromPyObject<'source> for ForagerCandidate {
 pub fn select_coin_indices_py(
     py_features: Vec<CoinFeatureInput>,
     slots_to_fill: usize,
-    volume_drop_pct: f64,
     weights: ForagerScoreWeights,
     require_forager: bool,
 ) -> PyResult<Vec<usize>> {
@@ -754,20 +709,17 @@ pub fn select_coin_indices_py(
             "forager_score_weights must be finite and non-negative",
         )
     })?;
-    validate_unit_pct("forager_volume_drop_pct", volume_drop_pct)
-        .map_err(|err| pyo3::exceptions::PyValueError::new_err(format!("{err:?}")))?;
     let features: Vec<CoinFeature> = py_features.into_iter().map(Into::into).collect();
     let cfg = SelectionConfig {
         slots_to_fill,
-        volume_drop_pct,
         weights,
         require_forager,
-        score_hysteresis_pct: 0.0,
+        score_hysteresis_margin: 0.0,
         incumbent_indices: HashSet::new(),
     };
-    if require_forager && cfg.weights.unilateralness > 0.0 {
+    if require_forager && cfg.weights.rms_directionality > 0.0 {
         for f in features.iter().filter(|f| f.enabled) {
-            validate_unit_pct("unilateralness_score", f.unilateralness_score)
+            validate_unit_interval("rms_directionality_score", f.rms_directionality_score)
                 .map_err(|err| pyo3::exceptions::PyValueError::new_err(format!("{err:?}")))?;
         }
     }
@@ -779,7 +731,6 @@ pub fn select_forager_candidates_py(
     py_candidates: Vec<ForagerCandidate>,
     pside: &str,
     slots_to_fill: usize,
-    volume_drop_pct: f64,
     weights: ForagerScoreWeights,
     require_forager: bool,
 ) -> PyResult<Vec<usize>> {
@@ -793,7 +744,6 @@ pub fn select_forager_candidates_py(
     })?;
     let cfg = ForagerSelectionConfig {
         slots_to_fill,
-        volume_drop_pct,
         weights: validate_forager_weights(&weights).map_err(|_| {
             pyo3::exceptions::PyValueError::new_err(
                 "forager_score_weights must be finite and non-negative",
@@ -801,7 +751,7 @@ pub fn select_forager_candidates_py(
         })?,
         require_forager,
         position_side,
-        score_hysteresis_pct: 0.0,
+        score_hysteresis_margin: 0.0,
         incumbent_indices: HashSet::new(),
     };
     select_forager_candidates(&py_candidates, &cfg).map_err(|err| match err {
@@ -830,65 +780,64 @@ mod tests {
     fn make_candidate(
         index: usize,
         volume: f64,
-        volatility: f64,
+        log_range: f64,
         bid: f64,
         ask: f64,
     ) -> ForagerCandidate {
         ForagerCandidate {
-            unilateralness_score: 0.0,
+            rms_directionality_score: 0.0,
             index,
             enabled: true,
-            volume_score: volume,
-            volatility_score: volatility,
+            volume_ema: volume,
+            log_range_ema: log_range,
             bid,
             ask,
             ema_lower: 100.0,
             ema_upper: 100.0,
-            entry_initial_ema_dist: 0.1,
+            entry_initial_ema_distance_fraction: 0.1,
         }
     }
 
     #[test]
-    fn rms_scoring_set_matches_volume_pruning_with_ties_and_disabled_candidates() {
-        let mut candidates: Vec<_> = [7, 3, 9, 0].iter()
-            .map(|&index| make_candidate(index, 100.0, 1.0, 100.0, 100.0)).collect();
+    fn rms_scoring_set_covers_all_enabled_candidates_with_ties() {
+        let mut candidates: Vec<_> = [7, 3, 9, 0]
+            .iter()
+            .map(|&index| make_candidate(index, 100.0, 1.0, 100.0, 100.0))
+            .collect();
         candidates[3].enabled = false;
         for slots in [1, 2, 3] {
-            for drop in [0.0, 0.5, 1.0] {
-                let cfg = ForagerSelectionConfig {
-                    slots_to_fill: slots,
-                    volume_drop_pct: drop,
-                    ..default_forager_config(ForagerPositionSide::Long)
-                };
-                let mut expected: Vec<_> = forager_scoring_positions(&candidates, &cfg)
-                    .unwrap().iter().map(|&pos| candidates[pos].index).collect();
-                let mut actual: Vec<_> = select_forager_candidates_with_diagnostics(&candidates, &cfg)
-                    .unwrap().scored.iter().map(|item| item.index).collect();
-                expected.sort_unstable();
-                actual.sort_unstable();
-                assert_eq!(expected, actual);
-            }
+            let cfg = ForagerSelectionConfig {
+                slots_to_fill: slots,
+                ..default_forager_config(ForagerPositionSide::Long)
+            };
+            let mut ranked: Vec<_> = select_forager_candidates_with_diagnostics(&candidates, &cfg)
+                .unwrap()
+                .scored
+                .iter()
+                .map(|item| item.index)
+                .collect();
+            ranked.sort_unstable();
+            assert_eq!(ranked, vec![3, 7, 9]);
         }
     }
 
-    fn make_feature(index: usize, volume: f64, volatility: f64, ema_readiness: f64) -> CoinFeature {
+    fn make_feature(index: usize, volume: f64, log_range: f64, ema_readiness: f64) -> CoinFeature {
         CoinFeature {
-            unilateralness_score: 0.0,
+            rms_directionality_score: 0.0,
             index,
             enabled: true,
-            volume_score: volume,
-            volatility_score: volatility,
-            ema_readiness_score: ema_readiness,
+            volume_ema: volume,
+            log_range_ema: log_range,
+            ema_entry_price_gap_fraction: ema_readiness,
         }
     }
 
     fn default_config() -> SelectionConfig {
         SelectionConfig {
             slots_to_fill: 3,
-            volume_drop_pct: 0.0,
             weights: ForagerScoreWeights::default(),
             require_forager: true,
-            score_hysteresis_pct: 0.0,
+            score_hysteresis_margin: 0.0,
             incumbent_indices: HashSet::new(),
         }
     }
@@ -896,11 +845,10 @@ mod tests {
     fn default_forager_config(pside: ForagerPositionSide) -> ForagerSelectionConfig {
         ForagerSelectionConfig {
             slots_to_fill: 3,
-            volume_drop_pct: 0.0,
             weights: ForagerScoreWeights::default(),
             require_forager: true,
             position_side: pside,
-            score_hysteresis_pct: 0.0,
+            score_hysteresis_margin: 0.0,
             incumbent_indices: HashSet::new(),
         }
     }
@@ -909,28 +857,28 @@ mod tests {
     fn returns_enabled_indices_when_not_forager() {
         let features = vec![
             CoinFeature {
-                unilateralness_score: 0.0,
+                rms_directionality_score: 0.0,
                 index: 0,
                 enabled: true,
-                volume_score: 0.1,
-                volatility_score: 0.1,
-                ema_readiness_score: 0.1,
+                volume_ema: 0.1,
+                log_range_ema: 0.1,
+                ema_entry_price_gap_fraction: 0.1,
             },
             CoinFeature {
-                unilateralness_score: 0.0,
+                rms_directionality_score: 0.0,
                 index: 1,
                 enabled: false,
-                volume_score: 1.0,
-                volatility_score: 1.0,
-                ema_readiness_score: 1.0,
+                volume_ema: 1.0,
+                log_range_ema: 1.0,
+                ema_entry_price_gap_fraction: 1.0,
             },
             CoinFeature {
-                unilateralness_score: 0.0,
+                rms_directionality_score: 0.0,
                 index: 2,
                 enabled: true,
-                volume_score: 0.2,
-                volatility_score: 0.2,
-                ema_readiness_score: 0.2,
+                volume_ema: 0.2,
+                log_range_ema: 0.2,
+                ema_entry_price_gap_fraction: 0.2,
             },
         ];
         let cfg = SelectionConfig {
@@ -945,7 +893,7 @@ mod tests {
         let mut enabled = make_candidate(0, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
         enabled.ema_lower = f64::NAN;
         enabled.ema_upper = f64::NAN;
-        enabled.entry_initial_ema_dist = f64::NAN;
+        enabled.entry_initial_ema_distance_fraction = f64::NAN;
         let mut disabled = make_candidate(1, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
         disabled.enabled = false;
         let cfg = ForagerSelectionConfig {
@@ -962,7 +910,7 @@ mod tests {
     }
 
     #[test]
-    fn respects_volume_drop_percentage_but_keeps_enough_candidates() {
+    fn volume_ranking_keeps_all_candidates_in_the_scored_population() {
         let features = vec![
             make_feature(0, 0.1, 0.1, 0.1),
             make_feature(1, 0.2, 0.2, 0.2),
@@ -971,10 +919,11 @@ mod tests {
         ];
         let cfg = SelectionConfig {
             slots_to_fill: 3,
-            volume_drop_pct: 0.9,
             ..default_config()
         };
-        assert_eq!(select_coins(&features, &cfg), vec![3, 2, 1]);
+        let result = select_coins_with_diagnostics(&features, &cfg);
+        assert_eq!(result.selected_indices, vec![3, 2, 1]);
+        assert_eq!(result.scored.len(), features.len());
     }
 
     #[test]
@@ -986,10 +935,10 @@ mod tests {
         let cfg = SelectionConfig {
             slots_to_fill: 1,
             weights: ForagerScoreWeights {
-                unilateralness: 0.0,
+                rms_directionality: 0.0,
                 volume: 0.0,
                 ema_readiness: 1.0,
-                volatility: 0.0,
+                log_range: 0.0,
             },
             ..default_config()
         };
@@ -1016,10 +965,10 @@ mod tests {
         let cfg = SelectionConfig {
             slots_to_fill: 2,
             weights: ForagerScoreWeights {
-                unilateralness: 0.0,
+                rms_directionality: 0.0,
                 volume: 0.0,
                 ema_readiness: 0.0,
-                volatility: 0.0,
+                log_range: 0.0,
             },
             ..default_config()
         };
@@ -1036,10 +985,10 @@ mod tests {
         let cfg = SelectionConfig {
             slots_to_fill: 2,
             weights: ForagerScoreWeights {
-                unilateralness: 0.0,
+                rms_directionality: 0.0,
                 volume: 1.0,
                 ema_readiness: 0.0,
-                volatility: 0.0,
+                log_range: 0.0,
             },
             ..default_config()
         };
@@ -1056,12 +1005,12 @@ mod tests {
         let cfg = SelectionConfig {
             slots_to_fill: 1,
             weights: ForagerScoreWeights {
-                unilateralness: 0.0,
+                rms_directionality: 0.0,
                 volume: 1.0,
                 ema_readiness: 0.0,
-                volatility: 0.0,
+                log_range: 0.0,
             },
-            score_hysteresis_pct: 0.02,
+            score_hysteresis_margin: 0.02,
             incumbent_indices: HashSet::from([1]),
             ..default_config()
         };
@@ -1087,12 +1036,12 @@ mod tests {
         let cfg = SelectionConfig {
             slots_to_fill: 1,
             weights: ForagerScoreWeights {
-                unilateralness: 0.0,
+                rms_directionality: 0.0,
                 volume: 1.0,
                 ema_readiness: 0.0,
-                volatility: 0.0,
+                log_range: 0.0,
             },
-            score_hysteresis_pct: 0.02,
+            score_hysteresis_margin: 0.02,
             incumbent_indices: HashSet::from([1]),
             ..default_config()
         };
@@ -1114,10 +1063,10 @@ mod tests {
         let cfg = ForagerSelectionConfig {
             slots_to_fill: 1,
             weights: ForagerScoreWeights {
-                unilateralness: 0.0,
+                rms_directionality: 0.0,
                 volume: 0.0,
                 ema_readiness: 1.0,
-                volatility: 0.0,
+                log_range: 0.0,
             },
             ..default_forager_config(ForagerPositionSide::Long)
         };
@@ -1136,10 +1085,10 @@ mod tests {
         let cfg = ForagerSelectionConfig {
             slots_to_fill: 1,
             weights: ForagerScoreWeights {
-                unilateralness: 0.0,
+                rms_directionality: 0.0,
                 volume: 0.0,
                 ema_readiness: 1.0,
-                volatility: 0.0,
+                log_range: 0.0,
             },
             ..default_forager_config(ForagerPositionSide::Short)
         };
@@ -1158,10 +1107,10 @@ mod tests {
         let cfg = ForagerSelectionConfig {
             slots_to_fill: 1,
             weights: ForagerScoreWeights {
-                unilateralness: 0.0,
+                rms_directionality: 0.0,
                 volume: 0.0,
                 ema_readiness: 1.0,
-                volatility: 0.0,
+                log_range: 0.0,
             },
             ..default_forager_config(ForagerPositionSide::Long)
         };
@@ -1175,17 +1124,26 @@ mod tests {
     }
 }
 
-fn optional_score(ob: &PyAny, key: &str) -> PyResult<f64> {
-    let dict = ob.downcast::<pyo3::types::PyDict>()?;
-    match dict.get_item(key)? {
+pub(crate) fn extract_rms_directionality_weight(dict: &pyo3::types::PyDict) -> PyResult<f64> {
+    if dict.contains("unilateralness")? {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "unilateralness is retired; use rms_directionality",
+        ));
+    }
+    match dict.get_item("rms_directionality")? {
         Some(v) => v.extract(),
         None => Ok(0.0),
     }
 }
 
-fn optional_feature(ob: &PyAny, key: &str) -> PyResult<f64> {
+fn extract_rms_directionality_score(ob: &PyAny) -> PyResult<f64> {
     let dict = ob.downcast::<pyo3::types::PyDict>()?;
-    match dict.get_item(key)? {
+    if dict.contains("unilateralness_score")? {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "unilateralness_score is retired; use rms_directionality_score",
+        ));
+    }
+    match dict.get_item("rms_directionality_score")? {
         Some(v) => v.extract(),
         None => Ok(f64::NAN),
     }

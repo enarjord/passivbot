@@ -1,41 +1,42 @@
 # Releases and development versions
 
-The latest tagged v8 release is **[v8.2.1](https://github.com/enarjord/passivbot/releases/tag/v8.2.1)**,
-dated 2026-12-05. See the [v8.2.1 release notes](release_notes_v8.2.1.md) before upgrading.
+The latest tagged release is **[v9.0.0](https://github.com/enarjord/passivbot/releases/tag/v9.0.0)**,
+published on 2026-12-05. See the [v9.0.0 release notes](release_notes_v9.0.0.md).
 
-A normal `git clone` or a pull on `master` follows the default development branch. Read
-[Unreleased in the development changelog](https://github.com/enarjord/passivbot/blob/master/CHANGELOG.md#unreleased)
-for changes beyond its latest tag. Select a tag to install a fixed revision.
+For changes on `master` after that tag, read **Unreleased** in `CHANGELOG.md` at the
+revision you intend to install.
 
 | Version surface | Meaning |
 |---|---|
-| Release tag, such as `v8.2.1` | A fixed published revision with release notes |
+| Release tag, such as `v9.0.0` | A fixed published revision with release notes |
 | Package version (`passivbot --version`) | The package's declared version; record the Git commit too when using `master` |
 | `config_version` | Config schema compatibility, independent of the package/release number |
 
-The v8.2.1 release uses config schema **v8.6.0** (unchanged from v8.2.0). Supported schemas v8.0.0 through v8.5.0 migrate on
-load subject to the compatibility requirements below. The literal schema value `"v8.2.0"` is an
-older schema and identifies a different config format. Use examples from the installed revision
-and keep an original config for rollback. See [Config Workflow](config_workflow.md).
+This revision uses config schema **v9.0.0**. Use the
+[v8 migration guide](v8_to_v9_migration.md) to identify supported inputs and prepare a
+compatible config before switching to v9. Keep the original config, checkout, and environment
+together for rollback. Use examples and documentation from the installed revision.
 
-## v8.2.0 upgrade compatibility
+The v9 risk model is an incompatible behavior change: choose new loss-memory spans,
+retune and re-backtest migrated configurations, and discard old optimizer fitness/checkpoints.
+See the migration guide for the changes to HSL and auto-unstuck memory.
 
-**This final v8 feature release has incompatible HSL and wallet-exposure changes despite the
-minor package version.** Convert older enabled HSL configs with `passivbot tool migrate-hsl`,
-re-backtest, and reevaluate saved HSL optimizer fitness. Config loading rejects
-`we_excess_allowance_mode: "legacy_raw"`. Remove that setting, review the new allowance bounded
-by the side's total wallet exposure limit, and re-backtest. Follow the
-[upgrade checklist](release_notes_v8.2.0.md#upgrade-checklist).
+## v8 rollback reference
+
+[v8.2.1](https://github.com/enarjord/passivbot/releases/tag/v8.2.1) is the final v8 release,
+at commit [`b3e2d0dca4147ae37dc38ffa28d271adf0707097`](https://github.com/enarjord/passivbot/tree/b3e2d0dca4147ae37dc38ffa28d271adf0707097).
+For your installation, retain the exact v8 revision that ran it and its matching
+configuration, native extension, environment, and launch command.
 
 ## Choose an installation revision
 
-A fresh clone defaults to `master`. To install the tagged release instead, select it before
-installing dependencies:
+A fresh clone selects `master`, the released v9 line. For a fixed revision,
+select the tag before installing dependencies.
 
 ```bash
 git clone https://github.com/enarjord/passivbot.git
 cd passivbot
-git switch --detach v8.2.1
+git switch --detach v9.0.0
 ```
 
 Then follow [Installation](installation.md), using the guide and examples at that revision.
@@ -54,12 +55,13 @@ Review status output before sharing it; include only relevant public code change
 
 ## Release history
 
+- [v9.0.0 — 2026-12-05](release_notes_v9.0.0.md)
 - [v8.2.1 — 2026-12-05](release_notes_v8.2.1.md)
 - [v8.2.0 — 2026-11-29](release_notes_v8.2.0.md)
 - [v8.1.0 — 2026-08-10](release_notes_v8.1.0.md)
 - [v8.0.0 — 2026-07-14](release_notes_v8.0.0.md), including the v7 upgrade boundary
-- [Complete v8 changelog](https://github.com/enarjord/passivbot/blob/v8.2.1/CHANGELOG.md)
-- [Earlier post-v8.1.0 implementation ledger](development_history_since_v8.1.0.md)
+- [Complete changelog](https://github.com/enarjord/passivbot/blob/master/CHANGELOG.md)
+- [Earlier post-v8.1.0 implementation ledger](https://github.com/enarjord/passivbot/blob/0acfeaae6d70dc5527dc1e6ff56cb6e2ace06655/docs/development_history_since_v8.1.0.md)
 
 Contributors should add net user-facing changes under `Unreleased`, combining superseded entries
 for the same feature. Leave tagged sections faithful to their release. Version bumps, release

@@ -1,5 +1,11 @@
 # Tools
 
+### Config schema
+
+`passivbot tool config-schema` prints the generated authored-v9 JSON Schema. Use `--check` for a
+read-only freshness check, `--output PATH` to export it, or `--field DOTTED_PATH` for a separate
+field metadata report. See [editor setup and validation boundaries](config_editor.md).
+
 Most tools below require the full install profile:
 
 ```shell
@@ -8,13 +14,13 @@ python3 -m pip install -e ".[full]"
 
 ## Pareto dashboard for optimizer runs
 
-`passivbot tool pareto-dash` scans one or more `optimize_results/` directories and launches a Plotly Dash UI with scatter plots, histograms, suite-aware metrics, and CSV export. Use the full install profile (`python3 -m pip install -e ".[full]"`) if those dashboard dependencies are not already installed.
+`passivbot tool pareto-dash` scans a results directory for `<run>/pareto/` subdirectories and launches a Plotly Dash UI with scatter plots, histograms, suite-aware metrics, and CSV export. Use the full install profile (`python3 -m pip install -e ".[full]"`) if those dashboard dependencies are not already installed.
 
 ```shell
-passivbot tool pareto-dash --data-root optimize_results
+passivbot tool pareto-dash --data-root optimize_results --host 127.0.0.1 --port 8050
 ```
 
-Pass `--run optimize_results/<timestamp>/` to load a specific run or point it at the entire results directory to browse multiple runs at once.
+`--data-root` (default `optimize_results`) must point to the parent directory containing one or more `<run>/pareto/` run directories; switch between discovered runs using the dashboard's **Optimization Run** dropdown. Use `--host` (default `127.0.0.1`) and `--port` (default `8050`) to configure the bind address.
 
 ## Pareto single-candidate explorer
 
@@ -23,27 +29,32 @@ optimizer-style limit expressions, and selects one candidate using a named decis
 If you omit the path entirely, it defaults to the newest local `optimize_results/.../pareto`
 directory by lexicographic run-directory name, considering only runs whose `pareto/`
 subdirectory contains at least one `*.json` candidate. If you point it at an optimize run
-directory instead of the nested `pareto/` directory, it resolves that automatically.
+directory instead of the nested `pareto/` directory, it resolves that automatically. Pass a
+candidate JSON to inspect a single file. CLI limits apply only when supplied on the command
+line.
 
 ```shell
 passivbot tool pareto optimize_results/.../pareto
 passivbot tool pareto
+passivbot tool pareto optimize_results/.../pareto --front
+passivbot tool pareto optimize_results/.../pareto --list-metrics
 passivbot tool pareto optimize_results/.../pareto -m reference \
-  --target adg_strategy_eq=0.001 \
-  --target drawdown_worst_strategy_eq=0.25
+  --target cagr_fraction_strategy_equity=0.10 \
+  --target drawdown_max_fraction_strategy_equity=0.25
 passivbot tool pareto optimize_results/.../pareto \
-  -l 'drawdown_worst_strategy_eq<=0.35' \
-  -l 'adg_strategy_eq>0.0' \
+  -l 'drawdown_max_fraction_strategy_equity<=0.35' \
+  -l 'cagr_fraction_strategy_equity>0.0' \
   --save-selected configs/promoted_candidate.local.json
 passivbot tool pareto optimize_results/.../pareto \
-  -l 'drawdown_worst_strategy_eq<=0.35' \
-  -l 'adg_strategy_eq>0.0' \
+  -l 'drawdown_max_fraction_strategy_equity<=0.35' \
+  -l 'cagr_fraction_strategy_equity>0.0' \
   --save-filtered optimize_results/filtered_pareto
-passivbot tool pareto -o sharpe_ratio_strategy_eq,adg_strategy_eq,strategy_eq_recovery_days_max \
+passivbot tool pareto -o sharpe_ratio_strategy_equity,cagr_fraction_strategy_equity,peak_recovery_max_days_strategy_equity \
   -m ideal
 passivbot tool pareto optimize_results/... -m utility \
-  --weight adg_strategy_eq=4 \
-  --weight drawdown_worst_strategy_eq=2 \
+  --objectives cagr_fraction_strategy_equity,drawdown_max_fraction_strategy_equity \
+  --weight cagr_fraction_strategy_equity=4 \
+  --weight drawdown_max_fraction_strategy_equity=2 \
   --show-top 5
 passivbot tool pareto optimize_results/... --scenario opt_2025_to_present
 passivbot tool pareto --json
@@ -52,29 +63,82 @@ passivbot tool pareto --json
 Available methods:
 
 - `knee` - balanced compromise point when you want a compromise selector instead of ideal-point distance
-- `reference` - closest to user-specified aspiration targets
+- `reference` - closest to exact user-specified targets
+- `aspiration` - smallest worst weighted shortfall from directional targets
 - `ideal` - closest to the observed ideal point on the current front; default method
 - `utility` - highest weighted normalized utility
 - `lexicographic` - strict objective priority order
 - `outranking` - simplified PROMETHEE-style pairwise net-flow ranking
 
-The explorer applies limits first, then ranks the retained candidates. It is intended for quickly
+The explorer applies limits first, rebuilds the nondominated front on the active objectives,
+then normalizes and ranks only that front. Text and JSON output distinguish loaded candidates,
+limit survivors, and active-front members (`active_front_count` in JSON). Equal active-objective
+vectors retain the first member in filename order. It is intended for quickly
 promoting one config out of a large Pareto front without opening the dashboard. Its selection
 methods are practical decision heuristics for high-dimensional Passivbot fronts, not full formal
 multi-criteria decision-analysis implementations.
 
+Weighted methods exclude zero-weight objectives before rebuilding and normalizing the front.
+The `reference` method preserves closest-target semantics: an exact target match may be dominated,
+so it ranks and normalizes the full post-limit pool instead. Its output still reports the active
+Pareto-front count, plus the ranked candidate count and normalization scope. JSON includes
+`selection_count` and `normalization_scope` for every method.
+
 For suite optimization results, `--scenario LABEL` projects every saved Pareto member onto that
 scenario's stored metric values, applies CLI limits in that scenario context, rebuilds a
-nondominated sub-front using the original `optimize.scoring` goals, and then runs the selected
+nondominated sub-front using the active objectives and their min/max goals, and then runs the selected
 decision method. Suite artifacts store one mean value per scenario and metric, so explicit
 non-`mean` limit statistics are unavailable in this mode. The rebuilt front covers only members of
 the saved aggregate-suite Pareto front: candidates already discarded by the optimizer cannot be
 recovered, so it is not the complete scenario Pareto front across all evaluated candidates.
 
-`passivbot tool pareto-explorer` is a CLI alias for the same tool.
+For suite artifacts, an explicit limit `reducer` reduces the saved values
+across the declared scenarios, even if that statistic was not saved by the original run.
+Missing or unavailable values in that population make the limit fail with an error. Without
+an explicit reducer, limits continue to use the stored aggregate. With `--scenario`, limits
+use that scenario's scalar value; set `scenario=null` on a limit to reduce the full suite.
 
-The output also shows the retained front's ideal point: the best observed value for each active
-objective after any `--limit` filters are applied.
+The terminal report shows the selected candidate and the next-ranked alternative by default.
+Objective arrows show the direction used for ranking. The default table shows exact metric
+keys and values in raw units, rounded to at most six significant digits for display. Use
+the keys directly in filters such as
+`-l 'cagr_fraction_strategy_equity_ew>0.5'`. Selection and JSON output retain full numerical
+precision.
+
+The table shows the best and worst observed value for each objective in the ranked pool. These
+extrema can come from different files. When the method provides them, it also shows the selected
+member's utility and the effective objective weights normalized to sum to one. With default
+scaling, utility runs from zero at the worst value to one at the best value. A constant
+objective has utility one. With fixed scales, the report labels the signed coordinates
+`Scaled utility`.
+
+`--show-top N` includes the selected member in the count. Use `--show-top 1` for just the selected
+candidate. JSON and plots continue to include five ranked candidates by default. Their raw
+objective deltas are alternative minus selected, in the metric's original units.
+
+The report prints shell-ready commands to backtest the selected file and open the same source
+and selection preferences in `pareto-plot`. The replay command includes the suite scenario when
+one was selected. The plot command spells out `--objectives`, since `-o` names an output file in
+`pareto-plot`.
+
+Use `--front` to see active-front ranges and the file at each favorable endpoint without ranking.
+It accepts `--objectives`, `--scenario` and limits. Use `--list-metrics` to see exact metric keys,
+raw units, directions and value coverage for the source, with optional scenario and limits.
+Use raw fractions for thresholds, targets and scales. Enter `0.05` for a threshold of `5%`.
+
+New Pareto result filenames start with 24 hex characters of the full entry hash. If two entries
+would use the same filename, the writer uses a longer prefix for the new entry. The CLI and HTML
+viewer show the filename for new results. They abbreviate older full-length hash names to 24
+characters and extend the label as needed to distinguish members. Existing files keep their
+original names. Use the actual selected path for replay. The optimizer publishes new Pareto files
+atomically, so its output filesystem needs to support hard links.
+
+Use `--json` to save a versioned selection record. It identifies the loaded set by hashing
+the ordered filename and file-digest pairs. The selected member and shortlist include SHA-256
+digests of the exact result JSON bytes read. The record also includes the ranked pool size,
+resolved objectives and directions, applied limits, method, scales, weights, targets and
+sensitivity checks where applicable. Freeze a copy of a changing optimizer front if you need
+to reproduce a decision later.
 
 Use `-s FILE` / `--save-selected FILE` to copy the selected member without reserializing it. Use
 `-f DIR` / `--save-filtered DIR` to copy every member retained immediately after limits and write
@@ -87,24 +151,118 @@ Destinations must not overlap the source Pareto directory and must not already e
 staged before installation. Concurrent destination mutation is outside the tool's contract.
 
 `-o` / `--objectives` is not limited to the original `optimize.scoring` list. You can also name
-other stored metrics such as `sharpe_ratio_strategy_eq` as long as the Pareto JSON
+other stored metrics such as `sharpe_ratio_strategy_equity` as long as the Pareto JSON
 members contain that metric and Passivbot knows whether higher or lower is better.
+When requested as an objective, `peak_recovery_max_days_strategy_equity` defaults to minimizing
+recovery days. A direction explicitly saved in `optimize.scoring` takes precedence.
+Default scaling applies `(2 / pi) * atan(value)` and uses the ranked pool's min/max values.
+Changing the pool can change the ranking scale. The front covers the saved candidates.
+A newly constrained optimization can discover candidates discarded from the original front.
+
+### Fixed scales, aspirations and sensitivity
+
+Repeat `--scale METRIC=VALUE` once per active objective for `ideal`, `utility`,
+`reference`, `aspiration` or `outranking`. A scale is the size of a meaningful
+change in raw metric units. For example, a scale of `0.01` for a fractional Ulcer
+Index means one percentage point. Fixed scales require finite active objective values.
+For `reference`, fixed scales measure distance to the supplied raw target. Default scaling
+clamps targets to the observed range. The ideal point still moves with the ranked pool when the method uses the observed ideal.
+
+For `aspiration`, provide a finite target and positive scale for each active objective.
+Each objective's shortfall is the gap in the unfavorable direction, divided by its scale
+and floored at zero. The rank minimizes the largest weighted shortfall, then minimizes the
+weighted sum of signed shortfalls. Exceeding an aspiration can improve the tie-break. The
+nondominated pool is ranked after applying any explicit eligibility limits.
+
+```sh
+# Illustrative targets and scales. Replace them with your own preferences.
+passivbot tool pareto optimize_results/.../pareto --method aspiration \
+  --target position_held_time_weighted_mean_hours=24 \
+  --target ulcer_index_fraction_strategy_equity=0.08 \
+  --scale position_held_time_weighted_mean_hours=2 \
+  --scale ulcer_index_fraction_strategy_equity=0.01 \
+  --sensitivity-target-scales 0.5 --json > selection.json
+```
+
+Weighted methods probe transfers of one percentage point of total weight between pairs of
+active objectives by default. Set `--sensitivity-weight-fraction` to change the transfer
+or to `0` to disable these checks. For aspiration, `--sensitivity-target-scales` also
+moves each target by the specified multiple of its scale in both directions. The probes
+keep the ranked pool fixed. The report gives the number of checks that changed the pick and one
+example when a check changed it. Use `--json` for every check.
+
+### Attach native CPU qualification evidence
+
+Use `--qualification FILE` with either Pareto command to display saved native CPU replay
+evidence next to the selection. The operator supplies the evidence after replay. Candidate
+entries join on the result file's byte SHA-256 from the selection record. Record the frozen
+effective config digest separately, the native engine binary digest, and the digest of each
+scenario's frozen replay input manifest, including data and execution assumptions. This sidecar
+reports evidence independently of the ranking.
+
+The following example uses placeholder SHA-256 digests. Replace them with digests from your run.
+
+```json
+{
+  "schema_version": 1,
+  "definition_version": 2,
+  "engine": "rust_cpu",
+  "engine_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "scenarios": {
+    "holdout-stress": {
+      "split": "holdout",
+      "execution": "stress",
+      "start_date": "2026-01-01",
+      "end_date": "2026-02-01",
+      "inputs_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "candidates": {
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc": {
+      "effective_config_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "results": {
+        "holdout-stress": {
+          "status": "completed",
+          "effective_start_date": "2026-01-01T00:00:00Z",
+          "effective_end_date": "2026-02-01T23:59:00Z",
+          "liquidated": false,
+          "report": "replay/analysis.json",
+          "metrics": {"drawdown_max_fraction_strategy_equity": 0.12}
+        }
+      }
+    }
+  }
+}
+```
+
+Use `development`, `holdout` or `forward` for the split and `baseline` or `stress`
+for execution. Scenario bounds accept inclusive UTC dates or UTC timestamps. Completed and
+terminated results include the actual UTC replay bounds, liquidation flag, and a report
+reference. Completed results also include raw metrics, including the native `metric_status`
+entries for null values. A terminated result requires a reason and may include metrics.
+An unavailable result includes a reason and optionally a report reference. An optional
+top-level `incumbent` has the same shape as a candidate entry.
+
+References are displayed as supplied. The evidence file is operator-attested. Use comparable
+replays and keep unused holdouts separate from development scenarios.
+See the [campaign qualification runbook](ai/runbooks/optimization_campaign.md#cpu-qualification-of-gpu-candidates).
 
 ## Pareto trade-off explorer
 
 `passivbot tool pareto-plot [PATH]` exports a standalone HTML explorer with all saved
 objective, aggregate/mean, and statistic metrics. Choose X/Y metrics or switch to X/Y/Z
-inside the page; no rerun, server, or internet connection is needed. Use the full install
+inside the page. The viewer runs offline. Use the full install
 profile (`python3 -m pip install -e ".[full]"`).
 
 ```bash
 # Omit PATH to use the latest populated optimizer Pareto front.
 passivbot tool pareto-plot --open
 passivbot tool pareto-plot optimize_results/.../pareto --open
+passivbot tool pareto-plot optimize_results/.../pareto --offline --open
 passivbot tool pareto-plot optimize_results/.../pareto --list-metrics
 # Optional positional metrics set the initial axes; the HTML still includes all metrics.
 passivbot tool pareto-plot optimize_results/... \
-  adg_strategy_eq strategy_eq_underwater_pct_mean sortino_ratio_strategy_eq \
+  cagr_fraction_strategy_equity pain_index_fraction_strategy_equity sortino_ratio_strategy_equity \
   --output plots/tradeoffs.html --open
 ```
 
@@ -114,74 +272,142 @@ relative to the current working directory, matching the other Pareto tools. Run 
 timestamps; directory modification times do not affect selection. Empty and sidecar-only
 fronts are skipped; malformed candidate data still fails visibly. Missing candidates produce
 a clear error. Positional initial metrics follow an explicit PATH. Without positional
-metrics, the first two available metrics (scoring objectives first) are selected. Known metric aliases
-are accepted. Metric selectors group objectives, other metrics, and named statistics;
-`stats.<metric>.<stat>` identifies an explicit statistic, such as `stats.adg_strategy_eq.mean`.
-Saved objective values take precedence over aggregates, which take precedence over means.
-Canonical names take precedence over legacy aliases regardless of file ordering; conflicting
-aliases without a canonical value are rejected.
-Objectives can include penalties and legacy engine values are converted by the shared loader.
+metrics, the first two finite-valued metrics (scoring objectives first) are selected.
+Only exact current metric names are accepted. Metrics group objectives, other quantities
+and named statistics; `stats.<metric>.<stat>` identifies an explicit stored statistic,
+such as `stats.cagr_fraction_strategy_equity.mean`. Saved raw objectives take precedence
+over aggregates, which take precedence over means. Current definition-version metadata
+is required; stale engine-space records need fresh evaluation. Infinite and unavailable
+facts retain explicit export statuses and have no plot coordinates. Off-axis filters
+compare genuine infinite endpoints normally; missing or undefined values fail a filter.
 Per-scenario values are not exported as separate metrics. No full configs are embedded.
 
-The highlighted **star is the chosen Pareto member closest to the theoretical ideal** on
-those selected axes. Distance is Euclidean with equal weights after normalizing each axis
-to the surviving, plottable candidates' range, matching the Pareto selector's unweighted
-`ideal` method. Constant axes (range at most `1e-15`) contribute zero distance; exact ties
-choose the first member in saved loading order. The chosen filename and values appear below
-the plot and on hover.
+The **CLI selection** uses the same Python selector, objectives, and selection arguments as
+`passivbot tool pareto`. It embeds the versioned record in the export, including ranking,
+sensitivity and any matching qualification evidence. For example, use the same
+`--method`, `--objectives` and `--limit` arguments in both commands. With `--scenario`,
+the chart uses that scenario's stored values. Browser axis, direction and filter changes leave
+the CLI selection fixed. The panel still identifies it when the selected point is off the chart
+or excluded by a browser filter. Use `passivbot tool pareto PATH --json` for the CLI
+selection record in a script.
 
-An **open blue diamond shows the theoretical ideal**: the best visible value on each selected
-axis, using its higher/lower-is-better direction. Different candidates may provide each
-coordinate, so the diamond need not represent a real candidate. Both markers update when
-axes, directions, or limits change, and remain distinct when they coincide. Direction selectors use saved
-scoring goals or known metric goals; unknown directions, including standard deviations,
-require a choice before either marker appears. In 2D, maximization axes are reversed so better
-values always lie toward the lower-left. 3D axes use normal orientation.
+Use `--open` for **Scoring pick after limits** and **Export filtered seeds**.
+This mode serves the viewer on loopback until you press Ctrl+C. Use `--serve` to print the
+viewer URL without opening a browser. The standalone HTML is also saved. Use
+`--offline --open` to open that file directly. The loopback viewer adds enabled plot limits to any launch
+limits and runs the Python CLI selector with the same method, active objectives, weights,
+targets, and scenario. Expand **Scoring objectives for square marker** to rank the filtered
+candidates using a subset of the objectives active at launch. An unchecked metric can
+still serve as an axis or a limit. Changing scatter axes, their directions, or the
+plotted-axis selector leaves this selection unchanged. The square marker shows the
+scoring pick when it has finite coordinates on the current axes.
+
+The loopback viewer uses CLI limit resolution. A limit on a named statistic requests that reducer.
+The CLI resolves a limit on an ordinary metric from its saved aggregate or applicable fallback.
+If a limit cannot be resolved or leaves no candidates, the viewer displays the CLI error.
+**Export filtered seeds** saves the members that pass the limits beside the HTML in a new
+directory. It preserves candidate bytes and includes only candidate files so the directory
+can go directly to `passivbot optimize --start`.
+
+**Copy commands** includes the Pareto selection command with the chosen objectives and exact limit arguments and a
+backtest command for the selected file. Backtest replays the file and any selected scenario.
+After export, copy the optimization command to use the selected source file as the base config,
+the new directory as `--start`, and the applied constraints as `--limits`. Review the base
+config before starting a new optimization. The exported candidates are evaluated under the
+new run as usual.
+
+Use **Selector on plotted axes** to rank candidates with finite coordinates that pass the plot
+limits. The star marks the first candidate in **Plotted-axis shortlist**. Each axis scales to
+its current visible raw range. An axis with range at most `1e-15` has zero distance and full
+utility. Exact ties retain the saved loading order after any method-specific tie breaks.
+
+| Selector | Preference |
+|---|---|
+| Euclidean ideal | Minimize weighted Euclidean distance to the best visible value on each axis. Equal weights are the default. |
+| Knee point | Prefer the strongest bend toward the ideal from the axis extremes, using only non-dominated visible points. Falls back to maximin if no bend toward the ideal is detected. |
+| Maximin | Maximize the worst normalized axis utility, then favor higher total utility. |
+| Weighted utility | Maximize the weighted average of normalized axis utilities. |
+| Axis priority | Optimize X first. Use Y and then Z to break ties. |
+
+The knee selector adapts the idea of finding the largest bulge of a Pareto front to the
+visible saved points. See [Das's characterization of Pareto knees](https://doi.org/10.1007/BF01195985).
+
+The **theoretical ideal** diamond combines the best visible value on each axis. Different
+candidates can provide those values. Direction controls default to saved scoring goals or
+known metric goals. For a metric without a known goal, an enabled floor suggests higher and
+an enabled ceiling suggests lower. You can override either direction in the axis control.
+Choose a direction manually if there is no enabled limit on an undirected metric.
+In 2D, maximization axes are reversed so better values
+lie toward the lower-left. 3D axes use normal orientation. **Download view JSON** captures
+the plotted-axis ranking with candidate filenames, raw values, and scores. The JSON also
+records the axes, directions, enabled limits, and selector settings.
 
 Limit cards offer inclusive floors and ceilings, a slider over the saved range, and an exact
 numeric input that also permits thresholds outside that range. Moving a slider or entering a
-number enables the limit; uncheck its box to disable it. **Add** creates a limit on any metric,
-including one not plotted. Enabled limits remain active when axes change. **Reset all limits**
-restores the unfiltered data. The ideal is recomputed from candidates surviving every enabled
-limit and having finite values on every selected axis. Counts report exclusions from limits
-and missing axis values separately. No survivors means neither marker is shown. Axis and color ranges
-stay fixed to the saved data during filtering, so changes remain visually comparable; zoom
-and the 3D camera are retained when only limits change.
+number enables the limit. Uncheck its box to disable it. **Add** creates a limit on any metric.
+Enabled limits apply across all views and remain active when axes change. **Reset all limits**
+restores the unfiltered data. The scatter reports exclusions from limits and missing axis
+values separately. In 2D, the axes and Y color scale fit the plotted candidates when enabled
+limits change. In 3D, the axes, Z color scale, and camera stay stable during filtering. Hover
+for candidate filenames and raw values, drag to zoom in 2D or rotate in 3D, or use the toolbar
+to reset or export PNG.
 
-Hover for candidate filenames and raw values. Drag to zoom in 2D or rotate in 3D; the toolbar
-supports reset and PNG export. Color follows Y in 2D and Z in 3D. This shows saved members
-without recomputing a lower-dimensional Pareto front. Missing optional metrics are recorded
-as unavailable, never zero; missing required scoring objectives still fail through the shared
-loader. JSON sidecars without scoring metadata are ignored.
+**Metric profiles** shows parallel coordinates for up to eight metrics among candidates that
+pass the plot limits. Each metric scales to its finite range in that pool, with better values
+toward the top when a direction is known. Larger values go toward the top for metrics with
+unknown direction. Constant values sit in the middle and missing values leave gaps. Click a
+scatter or profile point, or use **Inspect candidate**, to compare its raw metrics and deltas
+with the scatter pick.
+
+**Parameter correlations** ranks numeric bot parameters and per-coin bot overrides by the
+absolute Pearson or Spearman coefficient for a chosen backtest metric. It uses candidates
+that pass the plot limits and requires at least three finite paired observations and
+variation in both variables. The table shows up to 20 results and their pair counts.
+Search by parameter path or click a result for a scatter of the raw values. Correlations
+describe associations among saved candidates and can reflect other parameters that vary
+alongside the selected parameter.
+
+Missing optional metrics are recorded as unavailable. Missing required scoring objectives
+fail through the shared loader. JSON sidecars without scoring metadata are ignored.
 
 Default plots go in `pareto_plots/` under the current working directory, named after the
 input: `optimize_results/<run>/pareto` or its run directory produces `pareto_plots/<run>.html`;
 a custom front directory uses its directory name, and a single JSON uses its filename stem.
 Both initial dimensions use the same filename because the HTML supports switching views.
 The generated directory is ignored by Git. `--output` overrides this location. Use `--force`
-to replace existing output and `--open` to launch a browser. Regenerate older HTML files to obtain the new controls. Exports contain filenames and all saved metric
-values, so keep plots made from private results private. Large fronts produce larger HTML files.
+to replace existing output and `--open` to launch a browser. Regenerate older HTML files
+to obtain the new controls. Exports contain filenames, saved metric values, varying numeric
+bot parameters, and any attached qualification evidence, so keep plots made from private
+results private. Large fronts produce larger HTML files.
 
 ## Pareto transformations / static plots
 
-`src/tools/pareto_transform.py` converts `all_results.bin` or individual Pareto JSON entries into CSV/JSON summaries for external analysis. The legacy `src/pareto_store.py` still produces quick matplotlib scatter plots if you prefer static images.
+`pareto-transform --prune` previews which candidate files to remove from a saved front.
+Add `--apply` to remove them. Replay saved configurations to obtain current metrics from
+legacy results. The retired `--convert-metrics` flag leaves the original artifacts intact.
+The legacy `src/pareto_store.py` produces quick matplotlib scatter plots.
 
 ```shell
-passivbot tool pareto-transform optimize_results/.../all_results.bin --out summary.csv
+passivbot tool pareto-transform optimize_results/.../pareto --prune 100 --seed 0
 python3 src/pareto_store.py optimize_results/.../pareto/
 ```
 
 `passivbot tool pareto-analyze` inspects a Pareto front's config and metric distributions,
 including the strongest metric-to-metric correlations among the displayed metrics.
-`passivbot tool pareto-analysis` is an alias for the same command. `passivbot tool
-pareto-compress` selects a compact representative subset from a front, and
+`passivbot tool pareto-compress` selects a compact representative subset from a front, and
 `passivbot tool merge-paretos` merges Pareto fronts into starting configs.
 
 ```shell
 passivbot tool pareto-analyze optimize_results/.../pareto
 passivbot tool pareto-compress optimize_results/.../pareto 8 --output-dir selected_pareto_8
-passivbot tool merge-paretos optimize_results/run_a/pareto optimize_results/run_b/pareto
+passivbot tool merge-paretos optimize_results/run_a/pareto optimize_results/run_b/pareto merged_seeds
+passivbot optimize search-config.json --start merged_seeds
 ```
+
+Merge current v9 fronts that use the same strategy and HSL scope. The output retains each
+enabled side's inherited numeric settings and can seed a fresh search. The new search owns
+side activation, bounds, and scoring. Give the search independent long and short bounds for
+any tuned parameter whose values differ between the two merged sides.
 
 ## Optimizer starting-config preselection
 
@@ -192,24 +418,24 @@ the optimizer's final effective limits, including config limits and CLI `--limit
 `--clear-limits` changes:
 
 ```shell
-passivbot optimize configs/examples/suite_example.json \
+passivbot optimize path/to/suite-config.json \
   -t optimize_results/.../pareto \
   --filter-starting-configs \
-  -l 'adg_strategy_eq>0.0' \
-  -l 'strategy_eq_recovery_days_max<100' \
-  -l '{"metric":"strategy_eq_recovery_days_max","penalize_if":"greater_than","reducer":"max","value":120}'
+  -l 'cagr_fraction_strategy_equity>0.0' \
+  -l 'peak_recovery_max_days_strategy_equity<100' \
+  -l '{"metric":"peak_recovery_max_days_strategy_equity","penalize_if":"greater_than","reducer":"max","value":120}'
 ```
 
-Optionally add `--compress-starting-configs N` (alias `--starting-configs-max N`) to retain at most
+Optionally add `--compress-starting-configs N` to retain at most
 `N` filtered candidates using the same `anchors-farthest` objective-anchor and diversity selection
 as `passivbot tool pareto-compress N`. Compression may also be used without filtering:
 
 ```shell
-passivbot optimize configs/examples/suite_example.json \
+passivbot optimize path/to/suite-config.json \
   -t optimize_results/.../pareto \
   --filter-starting-configs \
   --compress-starting-configs 60 \
-  -l 'drawdown_worst_strategy_eq<0.5 scenario=base'
+  -l 'drawdown_max_fraction_strategy_equity<0.5 scenario=base'
 ```
 
 Both options trust the metrics and objectives stored in the seed artifacts. Passivbot cannot prove
@@ -228,12 +454,16 @@ optimization.
 
 ```shell
 passivbot tool iterative-backtester configs/your_config.json --auto-run
-passivbot tool iterative-backtester configs/examples/ema_anchor.json --auto-run \
+passivbot tool iterative-backtester configs/examples/default_trailing_martingale_long.json --auto-run \
   --override backtest.start_date=2022-01-01 \
   --override backtest.end_date=now \
   --quit-after-run
-passivbot tool iterative-history-plot backtests/.../fills.csv
+passivbot tool iterative-history-plot backtests/iterative/SESSION/history.jsonl
 ```
+
+Pass either the session directory or its `history.jsonl` file to the plotter.
+Choose stored scoring or limit metrics with `--x-metric` and `--y-metric` when the
+session did not collect the defaults.
 
 Iterative sessions use the [shared session naming format](backtesting.md#backtest-results)
 under `backtests/iterative/`. The setup fingerprint describes the initial configuration,
@@ -243,17 +473,22 @@ Changing dataset inputs starts a new session with an updated setup fingerprint; 
 there, while all earlier session artifacts remain intact. Iteration directories are created
 exclusively to prevent accidental replacement.
 
+For completed backtest runs, see also:
+
+- `passivbot tool backtest-report` – Render plots or equity CSVs from a saved backtest without replay; see [saved facts and reports](backtesting.md#saved-facts-and-reports).
+- `passivbot tool backtest-dash` – Inspect a saved backtest in a localhost browser analyzer; see [saved facts and reports](backtesting.md#saved-facts-and-reports).
+
 ## Trailing parameter inspector
 
 `passivbot tool trailing-inspect` explains the effective `trailing_martingale` entry and close
 behavior. It is offline and read-only. Passing only a config path produces an overview for both
-sides across quiet, normal, and high example volatility plus 0%, 50%, and 90% usage of the
+sides across quiet, normal, and high example log ranges plus 0%, 50%, and 90% usage of the
 effective exposure limit. Each row shows the threshold and retracement percentages, threshold
 price, nominal reversal-confirmation price, and Rust order-reference price from a readable 100.0
 average-position-price anchor. Use `--price-anchor` to change it.
 
 With a config, the overview labels each side as active or dormant and explains entry cooldown,
-simultaneous versus staged entry ladders, EMA gating, volatility/exposure sensitivity, recursive
+simultaneous versus staged entry ladders, EMA gating, log-range/exposure sensitivity, recursive
 close sizing, and relevant portfolio/PnL risk paths. Without a config, only strategy defaults are
 loaded, so runtime paths are explicitly labeled as unknown. The descriptions are heuristics for
 intuition, not assessments of strategy quality.
@@ -261,44 +496,55 @@ intuition, not assessments of strategy quality.
 Without either a positional config path or `--config`, the command uses the Rust-owned strategy
 defaults. A positional config path or the legacy `--config` form loads canonical
 `bot.<side>.strategy.trailing_martingale` parameters. Individual flags override either source.
-Percent values use config ratios, so `0.01` means 1%.
+Price offsets and trailing distances are scale-one fractions, so `0.01` means 1%.
+Exposure-ratio inputs describe usage of the effective exposure limit. Log-range inputs
+are EMAs of `ln(high / low)`.
 
 ```shell
 passivbot tool trailing-inspect configs/examples/default_trailing_martingale_long.json
 passivbot tool trailing-inspect configs/examples/default_trailing_martingale_long.json \
   --side long --price-anchor 250
 
-# Customize the overview grid (values are config ratios, not percentage numbers).
+# Customize exposure ratios and raw logarithmic high/low range scenarios.
 passivbot tool trailing-inspect configs/examples/default_trailing_martingale_long.json \
   --exposure-ratios 0,0.25,0.5,0.75,0.95 \
-  --volatility-scenarios quiet:0.001:0.0005,normal:0.005:0.0025,high:0.015:0.0075
+  --log-range-scenarios quiet:0.001:0.0005,normal:0.005:0.0025,high:0.015:0.0075
 
 # Detailed single-scenario mode remains available.
 passivbot tool trailing-inspect \
   --symbol COIN --side long \
   --position-size 150 --position-price 20 \
-  --wallet-exposure 0.6 --effective-wallet-exposure-limit 0.9 \
-  --volatility-ema-1m 0.007 --volatility-ema-1h 0.0033
+  --wallet-exposure 0.6 --effective-wallet-exposure-limit-ratio 0.9 \
+  --log-range-ema-1m 0.007 --log-range-ema-1h 0.0033
 
 passivbot tool trailing-inspect configs/examples/default_trailing_martingale_long.json \
   --side long --position-price 20 \
-  --wallet-exposure 0.6 --effective-wallet-exposure-limit 0.9 \
-  --volatility-ema-1m 0.007 --volatility-ema-1h 0.0033 \
-  --entry-threshold-base-pct 0.02 --json
+  --wallet-exposure 0.6 --effective-wallet-exposure-limit-ratio 0.9 \
+  --log-range-ema-1m 0.007 --log-range-ema-1h 0.0033 \
+  --entry-threshold-base 0.02 --json
 ```
 
 ## Config cleanup and formatting
 
 `passivbot tool clean-config SRC DST` exports a clean config offline. The default `--mode full`
 uses the shared config normalization and schema cleaner: fill missing defaults, normalize supported
-V8 aliases, remove result metrics, helper metadata, unknown static fields and inactive strategy
-subtrees/bounds, then sort keys and write streamlined JSON. It accepts full or lean V8 configs and
-result envelopes containing a `config` object with `bot` and `live` sections. A missing bot side
+values, remove recognized result/helper metadata and inactive strategy subtrees/bounds, then sort
+keys and write streamlined JSON. It accepts final canonical v9 configs and recognized result
+envelopes containing a `config` object with `bot` and `live` sections. A missing bot side
 stays disabled. The command preserves authored date tokens such as `"now"`, approved/ignored coin
 lists and file references, sparse coin overrides, scenarios, reducers and optimizer runtime pins.
 It does not apply optimizer pins to bot values or flatten referenced override files.
+Cleanup modes standardize numeric output using declared field types: float settings use `0.0`
+and integer settings use `0`, including sparse coin patches, scenario overrides, runtime pins
+and optimizer bounds. Position counts use integers. Fractional values are never rounded to match
+an integer default, and converting an integer to a float must preserve its value exactly.
+Supported override selectors use their canonical field types. Numeric market-setting overrides
+such as `price_step`, `qty_step`, `min_qty`, `min_cost`, contract multipliers and fees use floats.
+Optimizer limit thresholds and range endpoints also use floats, regardless of list order.
 Relative `override_config_path` values are kept verbatim and resolve relative to the exported
-config's directory. Keep the output beside the input or update those references when relocating it.
+config's directory in the existing `full`, `live`, `backtest` and `optimize` modes. Keep those outputs
+beside the input or update their references when relocating them. `compact` rebases those references
+to the destination directory; `resolved` replaces them with validated inline pins.
 
 Modes:
 
@@ -308,16 +554,29 @@ Modes:
 | `live` | `config_version`, `bot`, `coin_overrides`, `live`, `logging`, `monitor` |
 | `backtest` | Backtest inputs and shared bot/live/logging sections; no optimize or monitor |
 | `optimize` | Optimizer and backtest inputs with shared bot/live/logging sections; no monitor |
+| `compact` | Authored settings with redundant defaults removed; retain eligibility, search policy, sparse pins, scenarios, explicit nulls and optional HSL authorization |
+| `resolved` | Complete defaults, local approved/ignored list contents and validated inline coin overrides, including sources in scenario/runtime patches |
 | `format` | Strict JSON formatting only; preserve every value, numeric spelling and duplicate object member |
 
-Cleanup validates selected sections using the shared loader before export; irrelevant sections are
-discarded before normalization. Only `format` accepts arbitrary JSON (including arrays and result
-documents) without requiring a config. Cleanup rejects duplicate object keys instead of silently
-choosing one. Dynamic schema areas such as scenarios and coin patches remain sparse. Full cleanup
-can change values through the same supported normalization/default rules as loading: inspect a new
-output before adopting it. Explicit strategy/HSL migrations remain separate: enabled pre-v8.6 HSL
-requires `migrate-hsl`, and V7 trailing-grid configs require `migrate-config-v7`. Cleanup does not
-authorize strategy migration or remove the need to re-backtest a migrated configuration.
+`compact` verifies that the normal loader produces the same canonical policy after pruning.
+Context-dependent defaults conservatively retain authored settings. It keeps the authored bounds
+section, including sparse or empty bounds, rather than replacing it with a recommended search space.
+
+`resolved` snapshots local list files using the loader's existing lookup rules and resolves coin
+override files relative to their source config. It retains date tokens and null inheritance; it
+does not apply optimizer pins to root bot settings. Dataset files and exchange capabilities are
+outside this policy snapshot. An `approved_coins="all"` universe cannot be expanded offline, so
+resolved export requires explicit lists. Missing list files fail instead of becoming coin names.
+
+Cleanup accepts final canonical v9 configuration and explicitly extracts supported config wrappers
+and known top-level result metadata from saved artifacts. It rejects unknown authored keys and
+obsolete structural aliases rather than silently dropping or migrating them. Output modes select
+sections only after validation. Only `format` accepts arbitrary JSON (including arrays and result
+documents) without requiring a config; it preserves numeric spelling and duplicate members.
+Semantic cleanup rejects duplicate object keys. Sparse coin/scenario patches remain sparse.
+Cleanup can apply documented normalization/defaults; inspect new output before adopting it.
+Released v8 inputs require [explicit migration](v8_to_v9_migration.md) with chosen spans and
+required acknowledgments. Pre-v8 layouts and the removed v7 strategy are unsupported.
 
 ```shell
 # Default full cleanup to a separate file.
@@ -329,6 +588,10 @@ passivbot tool clean-config configs/private/input.json configs/private/live.json
 # Formatting only, without schema/default changes or metadata removal.
 passivbot tool clean-config input.json pretty.json --mode format
 passivbot tool clean-config input.json pretty.json --mode format --sort-keys --max-inline 100
+
+# Compact editing and a resolved local policy snapshot.
+passivbot tool clean-config input.json compact.json --mode compact
+passivbot tool clean-config input.json resolved.json --mode resolved
 
 # Explicit in-place replacement (never the default).
 passivbot tool clean-config configs/private/input.json --in-place
@@ -363,19 +626,151 @@ The tool makes no network or authenticated exchange calls and starts no bot.
 
 `streamline-json` retains its existing in-place, recursively selected formatting interface for
 compatibility. Prefer `clean-config --mode format` for explicit output paths and bounded depth.
+
+### Optional directional refactoring
+
+`clean-config` and `migrate-config-v9` share two opt-in refactoring flags. Their defaults preserve
+the existing source policy; ordinary `compact` output still retains explicit side pins even when
+they equal a common value. Refactoring is unavailable with `--mode format`.
+
+| Flag | Choices and effect |
+| --- | --- |
+| `--disabled-sides` | `preserve` (default) retains the existing activation and profiles; `disable` explicitly disables dormant sides while retaining their parameters; `omit` removes dormant side profiles and their unused side policy. |
+| `--bot-layout` | `preserve` (default) keeps existing scopes; `global` puts a single active directional profile in `bot.global`, leaving its side block with activation; `side` puts directional profiles in their respective side blocks. Portfolio settings remain under `bot.portfolio`. |
+
+A dormant side is explicitly disabled or has zero total exposure or zero positions after normal
+loading. Migration uses resolved released-v8 defaults and normalized position counts. Automatic
+disabling or omission rejects alternate fixed/scenario or optimizer contexts that can make the
+side usable, including stored scenarios whose suite is currently disabled. Existing validation
+still rejects positive exposure with zero positions; these flags do not repair invalid capacities.
+Coin policy and optimizer transforms participate in validation; ambiguous transformations fail
+with an actionable error rather than silently dropping a reachable profile.
+
+`global` requires exactly one retained side that is enabled and has positive exposure and position
+capacity. Retained dormant profiles keep their own values, and side-specific optimizer bounds may
+remain side-specific. Both layout changes reject nonempty `optimize.bounds.global`: declare the
+intended side bounds explicitly first, or retain `--bot-layout preserve`. Refactoring never combines
+independent optimizer coordinates merely because their current values or bounds are equal.
+
+`omit` removes the dormant side's profile, bounds and inline side patches, reporting the removals.
+It cannot remove long while `mirror_short_from_long` consumes its profile. Any remaining referenced
+coin override file, including fixed/scenario references, requires an initial `--mode resolved`
+export to inline validated sources before omission. The tool does not modify referenced files;
+reloadable approved/ignored coin-list files remain supported.
+
+Omitting a side discards its profile, so later enabling it uses inherited or schema defaults.
+Disabled sides still manage held positions; changing their inherited parameters can change closes
+and protection. Inspect the reported changes and warnings before adopting the output. Moving an
+active profile to global also makes it follow future common edits. Exposure budgets remain per
+side if another direction is later enabled.
+
+`clean-config` prints change reasons and warnings to stderr, including during `--dry-run` and
+`--check`. Migration includes them in its usual change report and warnings.
+
+```shell
+# Retain dormant profiles but make their disabled status explicit.
+passivbot tool clean-config input.json disabled.json --disabled-sides disable
+
+# Discard a dormant opposite profile and use one shared directional base.
+passivbot tool clean-config input.json lean.json --mode compact \
+  --disabled-sides omit --bot-layout global
+
+# Keep directional settings under their respective side blocks.
+passivbot tool clean-config input.json directional.json --bot-layout side
+```
+
+## Explain a config setting
+
+```shell
+passivbot tool config-explain input.json bot.long.risk.unstuck.ema_span_0_minutes
+passivbot tool config-explain input.json bot.long.risk.unstuck.ema_span_0_minutes --coin BTC --json
+passivbot tool config-explain input.json bot.long.risk.unstuck.loss_allowance_fraction --scenario base --optimize
+```
+
+The read-only offline report shows the value, declared type, scope, unit/denominator when known,
+declared default, authored/default/override sources and optimizer bounds/fixed selectors. Unknown
+metadata stays unknown. `--optimize` applies fixed runtime settings and existing optimizer transforms;
+`--scenario` selects an explicit scenario label and applies its dates, exchanges and authored
+overrides. `--coin` inspects the validated file/inline coin pins after those layers. Reports remain
+separate from config objects and are not accepted as authored configuration.
+
+The authoring views accept valid sparse configs and preserve whole-section omission.
+Both sides default to disabled when `bot` is omitted or empty. Search
+treatment distinguishes a sampled gene from effective fixed/runtime/scenario shadowing and retains
+the original gene status and bounds. Omitted independent genes are fixed at their configured values;
+enabled optimizer relationships report their actual derived targets and dependency paths, including
+coupled spans that are absent from the genome. Scenario optimizer metadata does not redefine the
+outer search space. Bound declarations and their derived bot targets retain separate provenance.
+`--coin` selects a normalized authored override key; exact market
+and exchange-qualified identifiers remain intact. Mapping a different market alias requires prepared
+market metadata and is outside this offline view.
+
+An explanation does not discover exchange markets or prepared dataset membership. The `all`
+sentinel remains visibly unresolved. Scenario eligibility questions require a prepared dataset;
+inspect the `backtest.scenarios` record directly for the requested selection instead of treating
+that request as established historical membership.
 The migration tools retain their own reports and explicit semantic choices; all cleanup modes use
 the shared config pipeline rather than adding a second migration implementation.
+
+### Related config authoring tools
+
+- `passivbot tool compose-coin-overrides` – Compose a directory of single-coin configs into one config with minimal inline `coin_overrides`; see [composing single-coin configs](coin_overrides.md#composing-single-coin-configs).
+- `passivbot tool optimizer-bounds` – Explicitly apply recommended `optimize.bounds` presets to a v9 config; see [optimizer bounds](configuration.md#bounds) and [optimizing](optimizing.md#running-optimization).
 
 ## Historical data helpers
 
 - `passivbot download` – Pre-warm the v2 OHLCV store using the same config/date/exchange selection as backtesting.
 - `passivbot tool inspect-ohlcvs` – Inspect v2 OHLCV cache metadata and gaps.
-- `passivbot tool pad-historical-daily` – Ensures daily OHLCV shards are present for the downloader when new coins are added.
-- `passivbot tool verify-hlcvs-data` – Validates prepared HLCV datasets and coverage metadata before long optimizations/backtests.
+- `passivbot tool pad-historical-daily` – Legacy daily OHLCV conversion that fills missing minutes
+  with synthetic rows. It previews by default and writes only with `--apply`. Keep padded files
+  out of v2 imports that treat input rows as observed candles.
+- `passivbot tool verify-hlcvs-data summarize PATH --json` – Verifies prepared v9 dataset
+  manifests and artifacts in plain or gzip-compressed NPY form, including strict timestamp order.
+  Reports invalid and skipped paths and exits nonzero when verification is incomplete.
+  `--fast` skips extra statistics while still verifying the artifacts.
+  For historical daily shards, generate current manifests with `hash-historical`.
+  `compare-historical-hashes --apply --local-root PATH` requires two current manifests
+  and removes only mismatched files whose hashes still match the first manifest.
 - `passivbot tool streamline-json` – Normalizes/compacts JSON configs (`passivbot tool streamline-json configs/examples/default_trailing_martingale_long.json`).
 - `passivbot tool cache-integrity-doctor` – Read-only local cache smoke report for missing roots, file counts/sizes, cache-family summaries, report-only warm-cache readiness evidence, v2 candle coverage/gap evidence with interior/boundary gap summaries, fill/HSL metadata evidence, and empty or corrupt JSON/NDJSON/NPY artifacts.
-- `passivbot tool candle-doctor` – Audits legacy `caches/ohlcv/...` shards for corruption, stale index entries, and legacy-format issues; add `--fix` to apply automatic repairs before importing into the v2 store.
-- `passivbot tool migrate-historical-data` – Converts legacy `historical_data/ohlcvs_<exchange>/...` shards into the current `caches/ohlcv/...` layout.
+- `passivbot tool candle-doctor` – Audits legacy `caches/ohlcv/...` shards for corruption, stale
+  index entries, and legacy-format issues. Add `--fix` to apply automatic repairs before
+  importing into the v2 store. Repairs preserve index paths that already point to the scanned
+  shard and resolve the parent directory of replacement paths. If timestamp alignment moves a
+  shard maximum that matches the indexed final candle, repair updates that final timestamp using
+  the aligned maximum and any later verified in-day maxima. The command exits nonzero when
+  errors remain.
+- `passivbot tool ohlcvs-doctor` – Audits current v2 data chunks and their SQLite catalog.
+  `--repair-catalog` indexes valid chunks and rebuilds bounds, while `--prune-missing-catalog`
+  removes catalog rows for missing chunk files. Opening an existing catalog can initialize its
+  SQLite metadata. Use `cache-integrity-doctor` for a read-only inventory.
+- `passivbot tool import-historical-data` – Explicitly imports validated legacy daily-cache or historical shards into the current OHLCV store. Dry run is the default; `--execute` writes missing rows while preserving valid current rows and every source file. Startup never performs this conversion.
+- `passivbot tool data-cache` – Export or import verified portable offline OHLCV and prepared-dataset bundles; see [portable cache snapshots](backtesting.md#portable-cache-snapshots).
+- `passivbot tool organillo-validate` – Validate an external historical coin-eligibility CSV offline; see [Organillo](organillo.md).
+
+
+### Explicit historical import
+
+```sh
+passivbot tool import-historical-data --legacy-root historical_data \
+  --source-layout historical --store-root caches/ohlcvs --exchange binance \
+  --symbol BTCUSDT --timeframe 1m --start-ms 1704067200000 --end-ms 1704153600000
+```
+
+Choose the source root, layout, symbol and aligned half-open time range `[start-ms, end-ms)`.
+Inspect the reported row count, then add `--execute` to import. `daily_cache` is the other
+source layout. Historical imports resolve compact symbols such as `BTCUSDT` to the base-coin
+directory and recognize established exchange directory aliases, including `ohlcvs_binanceusdm`
+and `ohlcvs_futures`. Historical GateIO shards are rejected because their volume units are
+ambiguous; daily-cache shards with explicit base-volume fields remain supported.
+
+Existing valid current-store rows win; repeated import adds no duplicates. The importer validates
+source rows and overlapping destination chunks before writing any rows. Malformed source rows
+and corrupt/conflicting current chunks fail explicitly. Writes recheck each destination chunk
+under its lock; a later I/O failure or concurrent change can still leave earlier months imported.
+Source shards are never renamed, deleted or rewritten. Dry inspection does not create or modify
+the requested target store, including lock files or SQLite sidecars. Current-store integrity
+checks remain part of startup independently of legacy conversion.
 
 ## Crash finder
 
@@ -401,8 +796,8 @@ passivbot tool crash-finder \
   --source-timeframe 1m \
   --timeframe 1h \
   --direction both \
-  --threshold -0.10 \
-  --pump-threshold 0.10 \
+  --crash-log-return-threshold -0.10 \
+  --pump-log-return-threshold 0.10 \
   --pre-days 14 \
   --post-days 60 \
   --scenario-force-normal adverse \
@@ -423,14 +818,15 @@ passivbot tool crash-finder \
 Useful suite controls:
 
 - `--direction down|up|both` chooses high-to-later-low crashes, low-to-later-high pumps, or both.
-  `--threshold` is the negative crash threshold and `--pump-threshold` is the positive pump
-  threshold, both expressed as log returns.
+  `--crash-log-return-threshold` is the negative crash threshold and
+  `--pump-log-return-threshold` is the positive pump threshold, both expressed as natural-log
+  returns (no percentage rescaling).
 - `--scenario-kind market-wide` keeps broad market crashes only.
 - `--scenario-kind coin-focused` keeps non-market-wide crashes, including isolated multi-coin
   clusters such as a DEXE/M event.
 - `--scenario-kind single-coin` keeps strict one-coin crashes only.
 - `--write-filtered-suites` writes all three filtered suites alongside the main suite.
-- `--scenario-force-normal long|short|both` emits per-coin `forced_mode_* = "normal"` overrides
+- `--scenario-force-normal long|short|both` emits per-coin `live.modes.<side> = "normal"` overrides
   only for idiosyncratic non-market-wide crash coins. Market-wide scenario coins are not forced.
   If a merged scenario would contain more than two forced coins, the tool splits it into repeated
   scenario windows with at most two forced coins per scenario.
@@ -446,7 +842,12 @@ validation workflow.
 ## Fill Events Tooling
 
 `passivbot tool fill-events-dash` launches a Dash UI for inspecting cached fill-event history,
-PnL, symbol-level details, cache health, and CSV export.
+PnL, symbol-level details, cache health, and CSV export. Browsing cached data works offline.
+An explicit refresh uses authenticated read-only exchange endpoints, including account-mode
+detection for Bitget. Stopping the dashboard cancels active refreshes and gives clients a bounded
+window to close. The dashboard listens on `127.0.0.1` by default.
+Use `--host` to change the bind address. The dashboard serves account data and has no built-in
+authentication. For remote access, keep the loopback bind and use a tunnel or an authenticated proxy.
 
 ```shell
 passivbot tool fill-events-dash --users bybit_01
@@ -458,6 +859,8 @@ passivbot tool fill-events-dash --users bybit_01
 passivbot tool fill-events-doctor --exchange bybit --user bybit_01
 passivbot tool fill-events-doctor --exchange bybit --user bybit_01 --repair
 ```
+
+- `passivbot tool runtime-attribution` – Attribute local fills to recorded ingestion and candidate runtime windows offline without exchange access; see [runtime attribution](ai/features/runtime_attribution.md).
 
 ## Monitor Tooling
 
@@ -479,10 +882,10 @@ Monitor commands are documented in detail in [monitor.md](monitor.md). The CLI s
   scoped HSL observations when present, with expired or degraded captures explicitly
   labeled stale/unavailable. Current drawdown, cooldown and startup panic-order prediction
   remain unavailable: a saved observation does not prove current exchange state.
-- HSL performance probes use the current evaluator: see
-  `tests/hsl_live_benchmark.py`, `tests/hsl_backtest_benchmark.py`
-  and `tests/hsl_gpu_benchmark.py`. These deterministic offline probes
-  replace the retired legacy `hsl-replay-benchmark` tool.
+- Use the current [optimizer benchmark suite](optimizer_benchmark.md) and
+  [GPU parity tools](gpu_parity.md) for v9 measurements. The standalone v8 HSL
+  probes and legacy `hsl-replay-benchmark` tool are retired; historical probe
+  sources are linked in [HSL validation](hsl_testing.md#performance).
 - `passivbot tool live-event-query` validates and queries local structured monitor event
   segments. It is read-only and does not contact exchanges. Use `--event-type`,
   `--level`, `--cycle-id`, ID filters, `--symbol`, `--pside`, `--tag`,
@@ -662,11 +1065,10 @@ Monitor commands are documented in detail in [monitor.md](monitor.md). The CLI s
   40-character Git commit, zero tracked changes while preserving untracked
   artifacts, the expected fingerprint recorded by the repository-owned Rust
   build verification, and a loaded Rust extension whose source stamp exactly
-  matches that fingerprint and the checked-out Rust build inputs. This explicit
-  fingerprint matters because the build inputs include the host-local ignored
-  `Cargo.lock`, so identical Git heads need not produce the same fingerprint.
-  Each runtime check rehashes those inputs after extension verification so an
-  ignored input cannot change inside the check unnoticed. It repeats that
+  matches that fingerprint and the checked-out Rust build inputs. Those inputs include
+  the tracked `passivbot-rust/Cargo.lock`, which Rust builds use with `--locked`.
+  Each runtime check rehashes the inputs after extension verification to detect changes
+  made during the check. It repeats that
   runtime contract immediately before the first signal and before relaunch. It
   also requires the caller-confirmed
   full-command fingerprint, takes an immediate action snapshot, and sends one
@@ -686,8 +1088,8 @@ Monitor commands are documented in detail in [monitor.md](monitor.md). The CLI s
   both exact fingerprints; command content is never emitted.
 - `passivbot tool live-repository-prepare --expected-current-head COMMIT
   --expected-target-head COMMIT --expected-rust-source-fingerprint SHA256
-  --execute` prepares the local canonical checkout before target sampling or
-  restart execution. It runs only on tracked-clean `master` with no merge,
+  --execute` prepares the local canonical `master` checkout before target sampling or
+  restart execution. It requires a tracked-clean `master` with no merge,
   rebase, cherry-pick, revert, or bisect in progress; requires `origin` to be
   the pinned public canonical HTTPS repository; fetches only `origin/master`;
   requires the fetched commit to equal the caller-confirmed
@@ -827,13 +1229,14 @@ Monitor commands are documented in detail in [monitor.md](monitor.md). The CLI s
 ## Exchange Helpers
 
 `passivbot tool fetch-balance` is a lightweight credential smoke test that loads one user from
-`api-keys.json`, instantiates the matching ccxt exchange, and prints the raw balance payload.
+`api-keys.json`, constructs the corresponding perpetual-futures client, and prints the raw
+balance payload.
 
 ```shell
 passivbot tool fetch-balance --user bybit_01
 ```
 
-Ticker probes inspect CCXT ticker support and latency without placing orders:
+Developer ticker probes remain directly callable. They inspect CCXT ticker support and latency without placing orders:
 
 - `passivbot tool ticker-probe` checks ticker capability behavior for one exchange/user context.
 - `passivbot tool ticker-endpoint-probe` compares CCXT ticker endpoint latency across configured
@@ -862,9 +1265,8 @@ Ticker probes inspect CCXT ticker support and latency without placing orders:
 
 ## Hyperliquid live probes
 
-These probes were added to investigate live Hyperliquid balance/state quirks, especially HIP-3
-stock perps. They are intended to be reused for future live diagnostics instead of creating new
-one-off scripts.
+Invoke these developer probes directly for Hyperliquid balance and account-state diagnostics,
+including HIP-3 stock perpetuals.
 
 - `passivbot tool hyperliquid-balance-probe` is read-only. It fetches one wallet balance and prints
   a normalized summary.
@@ -895,19 +1297,50 @@ Recommended usage:
 
 ## Repro and diagnostics helpers
 
+### Compare two saved backtests
+
+Use completed runs over the same data and dates to inspect the effect of a migration or policy
+change. The tool compares recorded dataset identity, fills and strategy equity at common sample
+times. It computes metric deltas only when both runs use the current metric definitions.
+
+```sh
+passivbot tool compare-backtests path/to/baseline-run path/to/candidate-run \
+  --output comparison.json
+```
+
+The tool reads local artifacts. Use `--json` to print the report instead of the text summary.
+Check data identity and the number of common equity samples before interpreting any deltas.
+
+### Inspect local log exposure
+
+```sh
+passivbot tool log-secret-inventory logs --summary
+```
+
+The read-only inventory reports classes and counts of secret-like content without emitting
+the matched values. `--summary` also omits per-file paths and hashes.
+
+### Replay and memory diagnostics
+
 `src/repro_harness.py` replays a stored config or Pareto JSON through both the optimizer-evaluation path and the backtest path in one process, then compares the resulting metrics and Rust binary provenance.
 
 ```shell
 PYTHONPATH=src python3 src/repro_harness.py optimize_results/.../pareto/<hash>.json --json
 ```
 
-`src/tools/capture_optimize_memory.py` samples process-tree RSS, `/dev/shm`, and host memory state while an optimizer run is active.
+`src/tools/capture_optimize_memory.py` runs on Linux with procps `ps` and `free`.
+It samples process-tree RSS, `/dev/shm`, and host memory state while an optimizer run is active.
 
 ```shell
 PYTHONPATH=src python3 src/tools/capture_optimize_memory.py --wait --output tmp/optimize_memory.json
 ```
 
-`src/analysis_visibility.py` is a reusable helper module for resolving `backtest.visible_metrics` against optimize scoring/limits so analysis views can consistently show only the requested metric surface.
+### Benchmarks and GPU parity
+
+- `passivbot tool gpu-parity` – Compare offline Rust CPU and GPU backtest metrics on reproducible fixtures or prepared datasets; see [GPU/CPU parity checks](gpu_parity.md).
+- `passivbot tool gpu-cohort-benchmark` – Measure offline CPU/GPU cohorts and native CUDA service latency; see [GPU cohort benchmark](gpu_cohort_benchmark.md).
+- `passivbot tool gpu-service-benchmark` – Measure offline native CUDA suite resource usage and tuning evidence; see [native CUDA service benchmark](gpu_service_benchmark.md).
+- `passivbot tool optimizer-benchmark` – Freeze offline candidate populations and compare optimizer implementations; see [optimizer benchmark suite](optimizer_benchmark.md).
 
 ## VPS sync helpers
 
@@ -922,25 +1355,55 @@ The archive helper also supports symmetric `pull` and local `extract` modes, inc
 
 ## Market-cap based approved coins
 
-`src/tools/generate_mcap_list.py` emits a JSON list of coins filtered by market cap and optionally by exchange availability.
+`src/tools/generate_mcap_list.py` emits a JSON list of coins filtered by market cap and optionally
+by exchange availability. The companion `_full.json` file contains market metadata. A failed
+required fetch exits nonzero and preserves the existing files.
 
 ```shell
 passivbot tool generate-mcap-list -n 80 -m 200 -e binance,bybit -o configs/approved_coins_top80.json
 ```
 
-## HSL configuration migration
+## V9 configuration migration
 
-`passivbot tool migrate-hsl input.json output.json` prepares a separate HSL
-configuration without exchange access or deployment. It works with the live-only installation,
-including configs that select the GPU optimizer; migration does not load optimizer or GPU runtimes.
-To replace the input after full validation,
-use `passivbot tool migrate-hsl input.json --in-place --restart-policy long=always`, choosing
-restart policy for each required scope. `--in-place` and an output path are mutually exclusive.
-Replacement is atomic and preserves file ownership and permissions; validation or write failure leaves the
-input unchanged. No backup is created; retain a copy yourself if needed.
-File-backed coin overrides are validated
-and saved inline (including scenario-local patches), so moving the output cannot change their policy.
-Effective optimizer and scenario policies are validated as well as the base config. Explicit restart choices also
-update matching optimizer fixed overrides; retired or unmatched fixed selectors are rejected.
-See the [migration contract](configuration.md#hsl-configuration)
-for explicit restart choices, unified portfolio policy, and compatibility limits.
+`passivbot tool migrate-config-v9` performs explicit offline migration to canonical
+`v9.0.0` without exchange access or deployment. It supports two inputs:
+
+- **Supported versioned v8 configs (`v8.0.0` through `v8.6.0`)** – Converts strategy,
+  risk, HSL, universe, optimizer, and metric settings. Strict mode requires explicit
+  choices such as `--lookback-ema-span-minutes` (an EMA span is not equivalent to a
+  finite rolling window) and acknowledgments for changed semantics. Opt-in
+  `--best-effort` infers metric replacements and inactive-gate memory spans. Active
+  realized-loss gates still require an explicit span and acknowledgment; removing a
+  permanent-stop policy still requires `--acknowledge-permanent-stop-removal`.
+- **Pre-additive `v9.0.0` configs** – Converts legacy multiplicative volatility/exposure
+  coefficients and bases to additive slopes without requiring
+  `--lookback-ema-span-minutes`.
+
+```sh
+# Strict v8 migration preview and write
+passivbot tool migrate-config-v9 input.v8.json \
+  --lookback-ema-span-minutes 43200.0 --dry-run --diff
+passivbot tool migrate-config-v9 input.v8.json output.v9.json \
+  --lookback-ema-span-minutes 43200.0
+
+# Opt-in best-effort v8 migration preview
+passivbot tool migrate-config-v9 input.v8.json output.v9.json \
+  --best-effort --dry-run --diff --report migration-report.json
+
+# Pre-additive v9 conversion (no --lookback-ema-span-minutes required)
+passivbot tool migrate-config-v9 pre_additive.v9.json output.v9.json
+```
+
+The example span is a policy choice requiring retuning. Distinct scenario/window overrides
+need explicit choices, and removed permanent-stop policies require acknowledgment.
+The retired `migrate-hsl` command cannot choose v9 policy.
+
+The tool works on live-only installations and validates effective base, referenced-file,
+scenario and optimizer policies without loading GPU runtimes. Referenced coin policies
+are materialized inline with file-then-inline precedence. Optional `--disabled-sides` and
+`--bot-layout` flags refactor directional layout. Separate outputs are protected
+from overwrite. `--in-place` creates a backup before atomic replacement and preserves
+ownership and permissions; failed validation leaves the input unchanged. Retain private
+configs and reports privately. See the [v8 to v9 migration guide](v8_to_v9_migration.md)
+for supported schemas, `--best-effort` rules, [pre-additive v9 conversions](v8_to_v9_migration.md#pre-additive-v9-configurations),
+backup/rollback behavior, and fresh optimizer evaluation requirements.

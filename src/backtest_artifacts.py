@@ -7,6 +7,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from config.result_records import extract_result_config
+
 HLCV_COLUMNS = ("high", "low", "close", "volume")
 
 
@@ -47,29 +49,6 @@ def _resolve_artifact_path(
     if required:
         raise FileNotFoundError(f"dataset path {key!r} does not exist: {raw}")
     return None
-
-
-def _read_csv_if_exists(path: Path, *, compression: str | None = None) -> pd.DataFrame:
-    if not path.exists():
-        raise FileNotFoundError(path)
-    return pd.read_csv(path, compression=compression)
-
-
-def _normalize_timestamp_column(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.copy()
-    if "timestamp" not in out.columns:
-        first_col = out.columns[0] if len(out.columns) else None
-        if first_col is not None and str(first_col).startswith("Unnamed"):
-            out = out.rename(columns={first_col: "timestamp"})
-    else:
-        generated_index_cols = [
-            col for col in out.columns if str(col).startswith("Unnamed")
-        ]
-        if generated_index_cols:
-            out = out.drop(columns=generated_index_cols)
-    if "timestamp" in out.columns:
-        out["timestamp"] = pd.to_datetime(out["timestamp"], errors="raise")
-    return out
 
 
 @dataclass(frozen=True)
@@ -141,7 +120,7 @@ def load_backtest_artifact(artifact_dir: str | Path) -> BacktestArtifact:
     if not artifact_dir.exists():
         raise FileNotFoundError(artifact_dir)
     dataset = _load_json(artifact_dir / "dataset.json")
-    config = _load_json(artifact_dir / "config.json")
+    config = extract_result_config(_load_json(artifact_dir / "config.json"))
     analysis = _load_json(artifact_dir / "analysis.json")
     report_path = artifact_dir / "hsl_report.json"
     hsl_report = None
@@ -150,12 +129,9 @@ def load_backtest_artifact(artifact_dir: str | Path) -> BacktestArtifact:
 
         hsl_report = hsl_report({"hsl": _load_json(report_path)})
 
-    fills = _normalize_timestamp_column(_read_csv_if_exists(artifact_dir / "fills.csv"))
-    balance_and_equity = _normalize_timestamp_column(
-        _read_csv_if_exists(
-            artifact_dir / "balance_and_equity.csv.gz", compression="gzip"
-        )
-    )
+    from backtest_results import ResultStore, load_equity_frame
+    fills = ResultStore(artifact_dir).fills()
+    balance_and_equity = load_equity_frame(artifact_dir).rename_axis("timestamp").reset_index()
 
     hlcvs_path = _resolve_artifact_path(
         dataset, "hlcvs_file", artifact_dir=artifact_dir

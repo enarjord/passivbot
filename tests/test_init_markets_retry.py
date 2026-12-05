@@ -66,7 +66,7 @@ class _FakeBot:
     def refresh_approved_ignored_coins_lists(self):
         return None
 
-    def set_wallet_exposure_limits(self):
+    def set_wallet_exposure_limit_ratios(self):
         return None
 
     async def refresh_authoritative_state(self):
@@ -141,7 +141,7 @@ class _InitMarketsSizingBot(CCXTBot):
     def refresh_approved_ignored_coins_lists(self):
         self.approved_coins_minus_ignored_coins = {"long": set(), "short": set()}
 
-    def set_wallet_exposure_limits(self):
+    def set_wallet_exposure_limit_ratios(self):
         return None
 
     async def refresh_authoritative_state(self):
@@ -607,7 +607,10 @@ async def test_init_markets_with_unavailable_overrides_completes_mode_lookup(
     )
     bot = Bot(update_exchange_config)
     bot.config = {
-        "live": {"forced_mode_long": "", "forced_mode_short": ""},
+        "live": {"modes": {"long": None, "short": None}},
+        "bot": {"long": {"enabled": True, "risk": {
+            "max_positions": 1, "total_wallet_exposure_limit_ratio": 1.0,
+        }}, "short": {"enabled": False}},
         "coin_overrides": {"AAA": {}, "UNLISTED": {}},
     }
     bot.positions = {}
@@ -679,6 +682,8 @@ async def test_bitget_protective_snapshot_checks_mode_after_routing(
         row = {
             "symbol": "BTCUSDT",
             "total": str(contracts),
+            "openPriceAvg": "100",
+            "holdSide": "long",
             "holdMode" if uta else "posMode": position_mode,
         }
         market = {
@@ -725,13 +730,19 @@ async def test_protective_preflight_is_read_only_and_requires_existing_mode(
 
     cls = {"bitunix": BitunixBot, "binance": BinanceBot, "kucoin": KucoinBot}[exchange]
     bot = cls.__new__(cls)
+    mode = {"hedged": hedged}
+    if exchange == "kucoin" and hedged is not None:
+        mode["info"] = {"positionMode": int(hedged)}
     bot.cca = SimpleNamespace(
-        fetch_position_mode=AsyncMock(return_value={"hedged": hedged}),
+        fetch_position_mode=AsyncMock(return_value=mode),
         fetch_balance=AsyncMock(),
         set_position_mode=AsyncMock(),
     )
     if hedged is True:
         await bot._prepare_protective_account()
+    elif exchange == "kucoin" and hedged is None:
+        with pytest.raises(ValueError, match="position mode response"):
+            await bot._prepare_protective_account()
     else:
         with pytest.raises(RuntimeError, match="existing hedge"):
             await bot._prepare_protective_account()
@@ -840,3 +851,20 @@ async def test_protective_refresh_rechecks_newly_held_position_before_applying_o
     with pytest.raises(FatalBotException, match="protective execution requires"):
         await refresh_protective_authoritative_state(bot, require_balance=False)
     assert bot._apply_open_orders_snapshot.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_load_markets_logs_bounded_exception_context(tmp_path, monkeypatch, caplog):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import utils
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(utils, "is_offline", lambda: False)
+    error = RuntimeError("untrusted response content")
+    client = SimpleNamespace(load_markets=AsyncMock(side_effect=error))
+    with pytest.raises(RuntimeError) as raised:
+        await utils.load_markets("gateio", cc=client)
+    assert raised.value is error
+    assert "RuntimeError" in caplog.text
+    assert "untrusted response content" not in caplog.text

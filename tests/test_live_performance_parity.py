@@ -65,6 +65,54 @@ def test_unchanged_shards_are_not_read_again(manager, monkeypatch, timeframe, st
         np.testing.assert_array_equal(load(manager, rows, timeframe), rows)
 
 
+@pytest.mark.skipif(sys.platform.startswith('win'), reason='parsed-row reuse requires a metadata-change clock')
+@pytest.mark.parametrize('merge_memory_cache', [False, True])
+def test_compatible_ranges_share_parsed_shards(manager, monkeypatch, merge_memory_cache):
+    """Range bounds within one unchanged shard do not change the loaded rows."""
+    rows = candles(8)
+    persist(manager, rows)
+    np.testing.assert_array_equal(
+        load(manager, rows[1:4], merge_memory_cache=merge_memory_cache), rows
+    )
+    opened = []
+    real_read = manager._load_shard
+
+    def track_read(path, **kwargs):
+        opened.append(path)
+        return real_read(path, **kwargs)
+
+    monkeypatch.setattr(manager, '_load_shard', track_read)
+    result = load(manager, rows[3:7], merge_memory_cache=merge_memory_cache)
+    np.testing.assert_array_equal(result, rows)
+    assert not opened
+    # Consumer mutation does not affect the immutable source rows on a hit.
+    result['c'][-1] = 9.0
+    np.testing.assert_array_equal(
+        load(manager, rows[2:6], merge_memory_cache=merge_memory_cache), rows
+    )
+    assert not opened
+
+
+def test_shard_selection_and_correction_across_requested_ranges(manager, tmp_path):
+    """A neighboring shard and an atomic correction both change the source facts."""
+    rows = candles(6)
+    day_start = int(rows['ts'][-1]) // (1440 * 60_000) * (1440 * 60_000)
+    rows['ts'] = day_start + np.arange(-3, 3) * 60_000
+    persist(manager, rows)
+    np.testing.assert_array_equal(load(manager, rows[:2], merge_memory_cache=False), rows[:3])
+    np.testing.assert_array_equal(load(manager, rows[1:5], merge_memory_cache=False), rows)
+
+    path = Path(manager._shard_path(SYMBOL, manager._date_key(day_start), tf='1m'))
+    corrected = rows[3:].copy()
+    corrected['c'][0] = 88.0
+    replacement = tmp_path / 'replacement.npy'
+    np.save(replacement, corrected)
+    os.replace(replacement, path)
+    np.testing.assert_array_equal(
+        load(manager, rows[2:6], merge_memory_cache=False), np.concatenate([rows[:3], corrected])
+    )
+
+
 @pytest.mark.parametrize('change', ['replace', 'same_size_same_mtime', 'inplace_same_mtime', 'delete', 'corrupt', 'strict'])
 def test_changed_or_unusable_sources_match_uncached_loader(manager, tmp_path, change):
     """Corrections, failures and forced reads cannot inherit a warm certificate."""
@@ -237,6 +285,63 @@ def test_returned_array_mutation_does_not_modify_cached_disk_rows(manager, timef
     np.testing.assert_array_equal(load(manager, rows, timeframe), rows)
 
 
+@pytest.mark.parametrize("days", [1, 2])
+@pytest.mark.parametrize("ordered", [True, False])
+def test_disk_shard_assembly_matches_structured_sort(manager, monkeypatch, days, ordered):
+    """Read fresh shards with disjoint, overlapping, and duplicate timestamps."""
+    step = 3_600_000
+    first_day = NOW // (24 * step) * (24 * step)
+    first = candles(3, step=step)
+    first["ts"] = first_day + np.arange(3) * step
+    shards = [first]
+    if days == 2:
+        second = first.copy()
+        second["ts"] += 24 * step
+        shards.append(second)
+    persist(manager, np.concatenate(shards), "1h")
+
+    if not ordered:
+        # Equal timestamps still sort by other structured fields, including
+        # when rows from different day files overlap.
+        day_key = manager._date_key(int(shards[-1]["ts"][0]))
+        path = manager._shard_path(SYMBOL, day_key, tf="1h")
+        shards[-1]["ts"][:2] = first_day + step
+        shards[-1]["c"][:2] = (105.0, 95.0)
+        with open(path, "wb") as handle:
+            np.save(handle, shards[-1])
+
+    decoded = []
+    original_load = manager._load_shard
+
+    def record_load(*args, **kwargs):
+        arr = original_load(*args, **kwargs)
+        decoded.append(arr)
+        return arr
+
+    monkeypatch.setattr(manager, "_load_shard", record_load)
+    actual = manager._load_from_disk(
+        SYMBOL, first_day, first_day + (days * 24 - 1) * step,
+        timeframe="1h", strict=True,
+    )
+    expected = np.sort(np.concatenate(shards), order="ts")
+    np.testing.assert_array_equal(actual, expected)
+    assert len(decoded) == days
+    assert all(not np.shares_memory(actual, source) for source in decoded)
+
+
+def test_disk_shard_assembly_rejects_scalar_file(manager):
+    rows = candles(3, step=3_600_000)
+    persist(manager, rows, "1h")
+    day_key = manager._date_key(int(rows["ts"][-1]))
+    path = manager._shard_path(SYMBOL, day_key, tf="1h")
+    with open(path, "wb") as handle:
+        np.save(handle, rows[-1])
+
+    assert load(manager, rows, "1h") is None
+    with pytest.raises(ValueError, match="zero-dimensional"):
+        load(manager, rows, "1h", strict=True)
+
+
 @pytest.mark.parametrize('case', range(48))
 def test_merge_shortcut_matches_last_write_wins_reference(manager, case):
     """Exact unchanged subsets, corrections, duplicates and disorder retain semantics."""
@@ -264,12 +369,37 @@ def test_merge_shortcut_matches_last_write_wins_reference(manager, case):
     assert not np.shares_memory(result, incoming)
 
 
+@pytest.mark.parametrize(
+    'indices,corrected',
+    [([1, 2, 3], False), ([1, 2, 3], True), ([1, 3, 5], False), ([1, 3, 5], True)],
+)
+def test_merge_preserves_existing_equal_rows_and_applies_real_corrections(
+    manager, indices, corrected
+):
+    existing = candles(8)
+    existing['bv'][indices] = 0.0
+    incoming = existing[indices].copy()
+    incoming['bv'] = -0.0
+    expected = existing.copy()
+    if corrected:
+        incoming['c'][1] = 99.0
+        expected[indices] = incoming
+
+    merged = manager._merge_overwrite(existing, incoming)
+
+    assert merged.tobytes() == expected.tobytes()
+    assert not np.shares_memory(merged, existing)
+    assert not np.shares_memory(merged, incoming)
+
+
 def test_reuse_bounds_and_restart_reconstruction(manager):
-    """Reuse is disposable and bounded even with many requested ranges."""
-    rows = candles(64); persist(manager, rows)
-    for offset in range(24):
-        manager._load_from_disk(SYMBOL, int(rows['ts'][offset]), int(rows['ts'][-1]))
-    assert len(manager._disk_rows_cache) <= 16
+    """Reuse is disposable and bounded even with many shard selections."""
+    rows = candles(300); persist(manager, rows)
+    keys = [(SYMBOL, '1m', ((offset, 'primary'),)) for offset in range(260)]
+    for key in keys:
+        manager._remember_disk_rows(key, ('source',), rows)
+    assert len(manager._disk_rows_cache) == 256
+    assert next(iter(manager._disk_rows_cache)) == keys[4]
     assert sum(v[1].nbytes for v in manager._disk_rows_cache.values()) <= 8*1024*1024
     warm = load(manager, rows).copy()
     manager._disk_rows_cache.clear(); manager._cache.clear()
@@ -341,7 +471,7 @@ def hsl_case(index):
     now = 1_800_000 + [0, 1, 12_345, 59_999][index % 4]
     start = [0, 1, 59_999][(index // 4) % 3]
     short = bool(index & 16); side = 'short' if short else 'long'; sign = -1 if short else 1
-    mode = ['coin','pside','unified'][(index//32)%3]
+    mode = ['coin','pside','portfolio'][(index//32)%3]
     flat = bool(index & 128)
     first = start + (60_000-start%60_000)%60_000
     prices = {str(t): float([100,120,80,105][(t//60000+index)%4])
@@ -372,12 +502,14 @@ def hsl_case(index):
                 fills=fills,prices=prices,revisions=[0,0,0,0])
     snapshot = dict(now=now,start=start,balance=[1000,250,100][index%3],balance_at=now,
                     config_at=now,max_current_age_ms=10000,mode=mode,pairs=[pair])
-    if mode != 'unified':snapshot['pside']=side
+    if mode != 'portfolio':snapshot['pside']=side
     if mode == 'coin':snapshot['symbol']=SYMBOL
     return dict(snapshot=snapshot,slots=0 if index%17==0 else 1,
-                span=[1,2.5,703][index%3],threshold=[.01,.2,.5][index%3],
-                cooldown_ms=[0,60000,3600000][index%3],
-                restart='never' if index&32 else 'always')
+                scale_budget_with_excess_allowance=False, exposure_budget=None,
+                memory_ema_span_minutes=[1,2.5,703][index%3],
+                drawdown_fraction_ema_span_minutes=[1,2.5,703][index%3],
+                drawdown_threshold_fraction=[.01,.2,.5][index%3],
+                cooldown_ms=[0,60000,3600000][index%3], budget_observations=[])
 
 
 @pytest.mark.parametrize('index', range(64))
@@ -391,13 +523,21 @@ def test_real_native_binding_matches_json_reference(index):
             for ts,price in pair['prices'].items() if int(ts)%60000 == 0]
     grid = pbr.HslCandleSource(rows).project(snap['start'],snap['now'])[0]
     pair['prices'] = grid.values()
-    expected = json.loads(pbr.hsl_evaluate(json.dumps(value)))
+    if snap['mode'] == 'coin' and value['slots'] == 0:
+        with pytest.raises(ValueError, match='held enabled HSL scope has zero configured slots'):
+            pbr.hsl_v9_evaluate(json.dumps(value))
+        pair['prices'] = {}
+        with pytest.raises(ValueError, match='held enabled HSL scope has zero configured slots'):
+            pbr.hsl_v9_evaluate_grids(json.dumps(value), [grid])
+        return
+    expected = json.loads(pbr.hsl_v9_evaluate(json.dumps(value)))
+    assert expected['risk'] is not None
     pair['prices'] = {}
-    assert expected == json.loads(pbr.hsl_evaluate_grids(json.dumps(value),[grid]))
+    assert expected == json.loads(pbr.hsl_v9_evaluate_grids(json.dumps(value),[grid]))
     # Reuse the factual grid, but re-evaluate changed current account/market facts.
     snap['balance'] *= .5
     pair['position']['mark'] *= .75
     pair['prices'] = grid.values()
-    expected = json.loads(pbr.hsl_evaluate(json.dumps(value)))
+    expected = json.loads(pbr.hsl_v9_evaluate(json.dumps(value)))
     pair['prices'] = {}
-    assert expected == json.loads(pbr.hsl_evaluate_grids(json.dumps(value),[grid]))
+    assert expected == json.loads(pbr.hsl_v9_evaluate_grids(json.dumps(value),[grid]))

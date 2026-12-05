@@ -1,121 +1,262 @@
 # Equity Hard Stop Loss contract
 
-HSL uses one Rust-owned, best-effort reconstruction and controller across live,
-backtest and optimizer paths. Python acquires facts and enforces execution admission;
-it does not own a second drawdown formula or retain an earlier panic decision.
-The [user guide](../../equity_hard_stop_loss.md) defines configuration and examples.
+Live and CPU backtests share Rust’s forward `ScopeState`. GPU replay maintains an
+independent device recurrence in the Metal shader source. Changes to either
+implementation require device parity verification.
+Python acquires immutable facts and enforces execution admission. The
+[numerical contract](../../v9_risk_model.md) freezes arithmetic, sampling and bootstrap;
+the [user guide](../../equity_hard_stop_loss.md) covers configuration.
 
 ## Signal authority
 
-- Coin has one controller per symbol/position side; pside has one per side;
-  unified has one portfolio controller with an explicit `bot.hsl` policy.
-- Reconstruct retained net realized cashflows and UPNL, anchor to current equity
-  (balance budget plus current UPNL), and measure drawdown from the episode peak.
-  EMA smooths raw drawdown, seeded by the first raw sample. Fractional spans remain floats.
-- Current RED means `min(raw_drawdown, ema_drawdown) > red_threshold`. Historical
-  breaches alone have no authority. GREEN immediately retires outstanding panic intent.
-- A partial close retains the current episode; its updated current signal decides
-  whether to continue closing. There are no retained RED commitments or emergency journals.
-- Rust's reconciler is the sole authority for estimated history and episode boundaries.
-  Missing or ambiguous historical facts produce bounded documented approximations and
-  diagnostics, not a correctness-proof barrier to a current decision.
-- With no useful history, current size, basis, mark and budget define the single-sample
-  loss signal. This is part of the same evaluator, not a separately timed UPNL fallback.
-  Missing/unusable current facts remain unavailable; they are not invented.
+- `coin` is one symbol/position-side scope; `position_side` is every position on one side;
+  `portfolio` has one explicit `bot.portfolio.risk.hsl` policy across both sides.
+- Slow decaying currency drawdown uses scoped UPNL deltas and ordered net realized
+  cashflows, including fees and signed rebates. Balance/slot changes are budget facts,
+  never scoped trading PnL. The independent fast EMA smooths the contemporaneous ratio,
+  rather than currency drawdown normalized against a later budget.
+- Current RED is strict `min(raw_ratio, ratio_ema) > drawdown_threshold_fraction`. Finite nonpositive
+  equity or denominator is immediate RED with diagnostic ratio 1. Nonfinite or
+  overflowing required inputs are errors. GREEN retires unfinished panic intent.
+- Completed minute marks, genuine fill boundaries, observed budget changes and factual
+  account reconciliations commit economic samples.
+  Backtest fill accounting, conversions and risk budgets use the last completed BTC
+  collateral close. The next close revalues the wallet at the completed-bar boundary.
+  Completed marks precede next-bar executions at equal timestamps. A current quote
+  previews cloned state and cannot become a later D/EMA baseline. Repeated queries
+  never reapply fees or decay. Terminal completed marks remain observations even
+  when their equity triggers liquidation; a depleted fill does not consume a future close.
+- The new risk arithmetic follows the explicit binary32/FMA graph. Inventory and
+  fee/PnL accounting retain their existing precision and conservation contracts.
 
-## Episodes and lifecycle
+## Episodes and finite cooldown
 
-Only the current or latest completed episode matters. Current exchange positions are
-flatness authority, including when the final fill is delayed or absent. Only a RED
-terminal accounting sample, including final PnL/fees, starts cooldown; order type is
-irrelevant. Use the reconstructed final timestamp, or the latest retained causal fill
-for an estimated missing close. Repeated observations do not renew the timestamp.
-No retained causal fill means no historical cooldown.
+A proven flat-to-exposed transition initializes drawdown and fast EMA to zero before
+entry economics. Partial closes and aggregate constituent changes retain the episode.
+Flatness means zero gross inventory, including a hedged portfolio.
 
-Any renewed exposure clears preceding cooldown. `always` permits restart after cooldown;
-`never` restricts restart only while the terminal stop remains within lookback. Retained
-history, budget changes or corrected evidence can change terminal RED and thus remaining
-cooldown. Everything outside configured lookback is forgotten. No local artifact can
-preserve an otherwise unreconstructible trading decision after restart.
+A final close qualifies when its latest causal pre-fill assessment OR its post-fill
+accounting assessment is RED. The integer deadline is flatten time plus the configured
+finite duration. Manual closes qualify identically. Later GREEN, balance changes and
+flat queries cannot cancel, renew or recreate that event. Corrected facts require
+reconstruction. Zero duration permits immediate restart. Actual new exposure clears
+an old terminal record. No `never` policy or local permission journal exists.
 
-## Inputs and execution
+Rust's reconciler owns missing or ambiguous historical facts and reports its estimates.
+With an unknown exposed prefix, observed current size/basis/mark/budget initialize an
+explicit approximate seed with M=R, avoiding a new fast-EMA warmup that conceals current
+loss. This is not proof of an infinite history. Missing current facts remain unavailable.
+A delayed or missing final fill may use the documented causal timestamp estimate;
+without retained causal fill evidence it cannot invent a historical cooldown.
 
-Enabled HSL requires explicit supported restart policy and 1–90 days of lookback.
-Coin budgets divide current raw balance by applicable configured slots; inactive zero-slot
-sides do not invent a divisor. Aggregate budgets use raw balance. TWEL does not directly
-scale HSL. `bot.<side>.hsl.scale_budget_with_excess_allowance` defaults to false and
-is global per side. In coin mode only, true multiplies the slot budget by
-`1 + effective_we_excess_allowance_pct`, using each coin's authored WEL and excess
-percentage, or TWEL / applicable slots for automatic WEL. Use the same bounded
-allowance as Rust entry sizing; actual exposure does not determine this multiplier.
-Both current and terminal replay use the current budget. Changed balance, slots or
-headroom invalidates cached signals and can reclassify terminal cooldown without
-renewing the original flatten timestamp. Reject true for aggregate modes and reject
-coin overrides of this switch.
+## Budgets, history and admission
 
-Use minute closes in live and backtest reconstruction. Historical coarser candles use the
-shared deterministic OHLC expansion; remaining gaps forward-fill then backfill a missing
-prefix. Current held exposure requires fresh usable marks, positions and balance.
-An unquoted, candle-free flat pair with no usable retained fills needs no mark or contract multiplier;
-reason-only damaged rows remain diagnostics, not valuation inputs.
-preserve its scope for panic retirement without blocking aggregate protection. Fresh complete account
-positions prove flatness even with unknown or skewed fill capture, which remains
-explicit in diagnostics. Retained usable history is never discarded by this rule.
+Current HSL observations expose `signal_raw_fraction = D / (E + D)` and its fast
+`signal_ema_fraction`; `trigger_signal_fraction` is their minimum. `D` is the USD drawdown
+memory and `E` is the applicable scope budget plus unrealized PnL. The explicit insolvency
+diagnostic remains `1.0`. The native risk observation names its currency amount
+`drawdown_memory_usd`; the private realized-loss memory is a separate accounting surface.
+`drawdown_threshold_fraction` is the existing configured threshold.
+Detailed report summaries use `signal_raw_max_fraction`, `signal_ema_max_fraction` and
+`panic_fill_loss_sum_usd`, the loss-only sum of net panic-fill PnL.
+Current smoke reports expose `red_threshold_gap_fraction = threshold - trigger_signal`:
+positive is below RED and negative is beyond the threshold. `red_threshold_proximity_percent`
+is `100 * trigger_signal / threshold`; `ema_red_threshold_gap_percent` is
+`100 * (threshold - signal_ema) / threshold`. These are scale-100 observations with unchanged
+rounding, not scale-one fractions. Historical top-level event-tape keys remain isolated readers.
 
-Keep account/order/quote freshness, plan receipts, protection-first scheduling, shutdown
-checks and connector admission. Routine account-change reporting runs after
-protection in one owned background task, with one coalesced pending receipt; slow
-or failed diagnostics cannot become a protective prerequisite. Position-to-fill settling
-is shared with all trading and remains bounded; missing history cannot indefinitely lock that gate. A prior
-permission is never a substitute for current facts before a write. Ordinary strategy,
-unstucking and PnL consumers retain their own readiness contracts.
+Coin budgets divide raw balance by configured applicable slots. Flat zero-slot scopes
+are inactive; an enabled coin scope holding inventory with zero slots fails explicitly.
+Aggregate budgets use raw balance. Coin-only excess-allowance scaling uses
+configured WEL/TWEL headroom through the same bounded entry-sizing policy. Actual
+exposure never sets that multiplier. Reject aggregate scaling; coin policies may override the scaling switch. Historical ratios retain observed contemporaneous budgets;
+missing historical budgets require an explicit estimate diagnostic.
 
-Ordinary work that finishes during the scheduled refresh or protection pass is checked before
-the owner sleeps. A ready plan blocked only by account age gets one recheck after that refresh
-and protection pass. Changed facts, pending confirmations and expired inputs still block writes.
+Each effective HSL policy uses its own `memory_ema_span_minutes` and independent
+`drawdown_fraction_ema_span_minutes`. Bootstrap targets five memory spans, capped by `live.startup.risk_bootstrap_max_lookback_minutes` (at most 90 days), and retains
+the full finite HSL cooldown horizon. Live policies whose cooldown exceeds the supported
+cap fail explicitly. Acquisition coverage is distinct from exponential memory.
+Historical candle gaps/coarse projections follow the numerical contract and disclose
+approximations. An empty flat pair needs no invented mark or contract multiplier.
 
-## Configuration and removal boundary
+Fresh account balance, complete positions, orders and acted-on quotes remain mandatory
+before writes. Historical uncertainty does not create a second fallback controller or
+preserve old permission. Keep protection-first scheduling, shutdown checks, plan receipts
+and connector admission. Bounded position/fill settling applies to history acquisition
+and ordinary writes. Dedicated HSL cancels and reduce-only panic closes use the latest
+confirmed account observation without waiting for retrospective fill history. Confirm
+account state after the batch. Keep current account and permission checks at submission.
+An acknowledged close may already have reduced the exchange position. The remaining
+bound actions may use the same confirmed observation until a newer account fact,
+invalidation or uncertain response is observed. No ordinary order shares that allowance.
+Cancel resting entries and same-position orders before market panic creates.
+If an entry cancellation remains unacknowledged, including when the batch
+cap defers it, wait before flattening its risk scope. A still-resting
+same-position reduce-only order also blocks the affected market create.
+Same-position limit replacements still wait for cancellation confirmation.
+The separate ordinary cancellation wave in the live readiness contract requires
+all HSL scopes to be disabled, including coin overrides. A continuation cannot
+enter transport after protection becomes applicable. The execution owner returns
+to its normal refresh and protection path after the wave.
+Routine account-change reporting
+runs after protection in one owned background task with one coalesced pending receipt;
+slow or failed diagnostics cannot become a protective prerequisite. Ordinary strategy, auto-unstuck
+and the realized-loss gate retain their own readiness requirements. Unstuck and the gate use
+one account-wide realized-loss memory under `bot.portfolio.risk.loss_realization`. Each
+canonical net-realized fill enters that memory and the economic ledger once. The gate's
+explicit enablement controls its use of the shared memory and its cap applies at account
+scale. Panic orders bypass the gate and their fills still contribute to realized-loss memory. A bounded authoritative
+suffix starts from an explicitly unknown-prefix zero initializer unless a known
+origin is factually proven. Attenuation is a disclosed estimate, not exact-history
+or safety proof; losing the initializer declares a new bounded bootstrap.
+Passive per-symbol HSL quote reads update the owner's factual quote cache without stamping the
+planner's market-snapshot surface. A protective wave stamps its cohort when it has panic or
+retired-order work, under the same input validation and write admission rules.
+Freeze each candle acquisition's requested symbol cohort when scheduling it. Later
+position or fill refreshes cannot remove a source from that in-flight request.
+With HSL enabled, one owned background task prepares the ordinary symbol universe,
+remote candle data, EMA inputs and quotes. It can join an account refresh already in flight
+before giving the current owned fill task up to two seconds. Early trailing work only preloads
+factual candles under one bounded remote budget. On Hyperliquid a new routine fill refresh can
+share the order limiter and replace an ordinary plan's consumed receipt while its write is queued.
+When ordinary preparation is available or in progress and fill inputs are ready, run protection
+and the ordinary attempt against the latest published history, then start a due routine refresh in
+the same pass. Schedule it after recoverable I/O failures too, except when exchange backpressure
+or an explicit retry delay requires waiting. Keep bootstrap, history-window repair, pending fill
+confirmation and in-flight reads on their existing schedule.
 
-HSL has one implementation. Old enabled configurations require migration and revalidation
-after CLI mutation, including overrides and scenarios. Disabled legacy configurations warn
-and load with engine selection and restart authorization cleared in the normalized copy.
-Fresh optimizer seeds accept legacy HSL parameter values best effort; activation/restart
-policy belongs to the main config and fitness is reevaluated. This does not relax runtime
-or checkpoint compatibility.
-Retired tier/intervention/terminal-threshold controls cannot silently acquire a different
-meaning; optimization over removed controls is rejected. Unified policy is never hydrated
-from a side or hidden template. Legacy optimizer fitness and checkpoints are not evidence
-for new signal semantics; reevaluate configurations.
+If a preparation is ready at entry and the previous account cohort is still current,
+the owner can run protection before the scheduled read. The serialized owner then refreshes
+balance, positions and open orders and runs protection on that cohort. When a write requires
+account confirmation, start new preparation from the confirming cohort.
+After protection it can consume one ready preparation, including work that completed during
+the same pass. It verifies that the just-refreshed account cohort survived protection
+and that the prepared positions, open orders, sizing balance, required fill facts,
+universe and modes still match. Rust sees the current exact raw balance. It remains
+pinned through connector admission.
 
-Backtest stop counts describe observed current permissions and same-capture
-lifecycle transitions. A newly reconstructed historical breach cannot add a stop
-or restart when the current permission is GREEN. Same-time execution sequences
-remain observable even when their elapsed RED duration is zero.
+Select the complete quote cohort at the canonical fetch age and retain its factual
+acquisition timestamps. Preparation and quote retries leave planner surface publication
+to the owner. For expired quotes the owner can start one background refresh for the full quote cohort
+alongside the scheduled account read while retaining the prepared candle and EMA inputs
+within the same completed-candle minute. Age-bounded EMA carry-forward and cache-only
+candidate readiness require new preparation. Apply the same reuse checks when the
+shared cache supplies a replacement for expired prepared quotes. The owner keeps its normal inter-cycle wait and consumes only completed quote work.
+The planner, venue order caps and reconciliation ranking use the same accepted
+quote cohort.
 
-## Code and validation
+For held trailing positions, read the current local candles after protection. Confirm the
+account cohort, current quotes and trailing anchors after that read. Freeze the actual HSL
+candle-source and fill receipts, then derive trailing inputs and pending confirmations
+from current canonical fills and the acquired candles without yielding after the first
+fill or confirmation read. Revalidate prior trailing evidence under the
+[canonical fill-confirmation contract](fill_events_manager.md). Same-ID corrections
+require current after-state and replay facts. Missing cached coverage stays explicitly
+unavailable. A receipt renewed before consumption can supply the new factual inputs.
+A replacement after consumption invalidates reconciliation, ordinary acceptance and
+connector admission, including equal payloads and empty plans.
 
-- `passivbot-rust/src/hsl_*`: factual reconciliation, signal and current controller.
-- `passivbot-rust/src/backtest_hsl_*`: simulator integration, disposable caches and reporting.
-- `src/live/hsl_*`: immutable observation, current execution admission and diagnostics.
-- `src/live/position_fill_sync.py`: bounded shared position-to-fill confirmation.
-- `src/config/hsl.py`: canonical policy/configuration validation.
+The active plan strongly owns consumed receipts through execution. Per-order wave
+history keeps weak references. Retire receipt identities on completion or discard.
+Expired or retired references fail closed. Record bounded defer reasons and the
+post-protection calculation duration without raw input payloads.
 
-Require shared reference/unit tests, source-verified native caller tests, offline fake-live
-cycles, restart and history-repair cases, current RED recovery, terminal cooldown and
-HSL-disabled trace parity. GPU values are screening estimates; exact Rust validation owns
-retained candidates. Cache loss/rebuild must preserve intent. Performance acceptance compares
-trading traces before timings and includes disabled HSL. Live trials require separate approval;
-offline tests do not establish exchange execution correctness.
+With HSL disabled, ordinary preparation retains initial receipt and readiness checks.
+It can join an account refresh already in flight before native calculation and
+reacquires canonical quotes after the wait. If another refresh starts during quote
+renewal or the final local candle read, the background task can join it once and
+repeat those reads after checking the prepared facts against the completed account
+cohort. The retry wait is bounded by the account age limit and leaves the owner's
+refresh running. The serialized owner can recheck a ready plan once after the scheduled
+refresh and protection if account age alone blocked it. The plan retains its original
+snapshot and acquisition times. Admission requires exact account facts, valid clocks,
+no pending confirmations and current consumed receipts.
 
-### Evaluation-local minute-prefix reuse
+The offline fake runner drains unmet account confirmations, owner-required fill readiness and
+ordinary execution changes before advancing a bar. After a typed create/cancel connector deferral
+or an ordinary account-confirmation request, a fresh accepted ordinary plan must complete without
+another write or deferral, with its real planning account generation still current. Protective
+plans cannot clear that receipt. An accepted empty or policy-filtered nonwriting plan can settle
+when its generation is current. Each pass uses the normal owner and fresh planning. The eight-pass
+readiness budget permits one additional eight-pass drain after actual ordinary execution progress;
+generation changes alone do not extend it. Exhaustion is explicit and cannot certify a completed
+bar. Optional fill debt does not create a new readiness requirement.
 
-A complete minute-aligned source grid may omit only the non-minute current cut.
-The reconciler already appends that cut using the current observed position and
-mark. After ordinary snapshot validation, evaluation may reuse this call's
-prepared history if every selected pair has the exact dense positive minute
-prefix at the current observation cut. Preserve the full normalizer's endpoint
-diagnostic. Empty, sparse, off-grid, invalid or differently observed price inputs
-retain full normalization. No result is reused across evaluations; current
-balance, fills, positions, marks, policies and admission checks remain authority.
-Regression coverage compares full outputs and simulator cursors against forced
-normalization and reconstruction.
+## Configuration and validation
+
+Normal backtest reporting retains native typed plot observations while exposed or in
+cooldown, plus the first inactive boundary. This is independent of verbose diagnostic
+dictionary retention and never supplies trading inputs or metric support. Preserve
+native ordering at equal timestamps, immediate insolvency flags, and all lifecycle
+events. Report-only gaps indicate omitted idle periods, not fabricated observations.
+Executed-episode records use the same native owner, loss-only net cashflows and causal
+account-balance anchor as the core metric accumulator. Actual HSL order fills retain
+their originating controller episode through later GREEN observations; this accounting
+identity never preserves trading permission. See `backtest_metrics.md` for execution
+attribution, exclusions and definition-version requirements. Metrics-only optimizer runs
+retain neither plot observations nor verbose rows.
+
+Released-v8 configs require explicit migration to config schema v9.0.0, including CLI mutations, overrides,
+scenarios, seeds and optimizer bounds. Mode `unified`, rolling-day memory and restart
+selectors and the separate realized-loss gate window are migration inputs only.
+Active gate contexts require explicit acknowledgment of decaying realized-loss memory and a shared EMA span.
+`portfolio` policy is never inferred from a side.
+The offline converter requires explicit acknowledgment for authored `never` and
+potentially active tagged `threshold` restart policies, including in best-effort
+mode. See [migration policy](../../v8_to_v9_migration.md).
+New memory span/allowance semantics require
+retuning; migrated optimizer fitness and old checkpoints are invalid evidence.
+
+CPU/GPU replay retains constant risk state per scope and never scans historical candles
+after a fill or query. Live startup/correction may replay factual history. Disposable
+derived-cache rebuild reproduces intent from the same retained boundary and ordered facts.
+Bound factual history using the acquisition horizon, full supported cooldown and at least
+one minute. Once history exceeds twice this horizon, checkpoint just before the completed
+minute at `now - horizon`; retain compact D/M, clocks, lifecycle/deadline, causal inventory
+and marks, the later factual suffix and one predecessor budget. Discard older raw grids,
+steps, initializer duplicates and diagnostic event vectors. Routine pruning never resets
+remembered drawdown or renews/cancels a known cooldown. A time horizon bounds age, not bytes
+under arbitrary event rates.
+
+Live capture can reuse strict JSON encodings of retained budget rows within a bounded in-memory
+memo. Replacement and pruning release the corresponding encodings. Captures beyond the memo's
+limits still encode the complete budget facts with the same wire format.
+
+Expire dormant owners and their budget maps after their horizon. Partial capture absence
+is not proof of flatness. Restart, owner loss, incompatible policy or a correction requiring
+discarded support uses explicit bounded approximate reconstruction, which may shift timing
+in either direction. Exact unknown historical RED qualification cannot be promised after a
+cold restart. Supported factual corrections and intentional policy changes may change a
+deadline; routine pruning and cache rebuilding may not. Keep no persisted panic latch.
+Corrections inside support rebuild exactly from the compact boundary. Native diagnostics
+report initializer status/clocks, retained support, boundary, horizon and reconstruction
+reason; cache counts cover facts, steps, event vectors and owners. Do not mark a no-ledger
+unavailable/inactive result as initialized. Account reconciliation cannot use a later mark
+as an earlier causal valuation.
+
+Backtest stop counts describe observed current permissions and same-capture lifecycle
+transitions. A newly reconstructed historical breach cannot add a stop or restart when
+the current permission is GREEN. Same-time execution sequences remain observable even
+when their elapsed RED duration is zero.
+
+Require independent arithmetic fixtures, Rust/property tests, source-verified native
+callers, real fake-live planning/reconciliation, history corrections, restart cuts,
+pre-RED/post-GREEN flattening, cooldown boundaries and HSL-disabled controls. Supported
+GPU numerical acceptance requires actual Metal/CUDA execution; absent hardware is missing
+evidence. V8 is an economic/performance control, not the v9 correctness oracle. Account
+return/drawdown and recovery metrics remain independent of the HSL signal. Useful-search
+acceptance includes required CPU confirmation, held-out scenarios and durable export.
+Live trials and merges need separate authorization.
+
+## Code map
+
+- `passivbot-rust/src/hsl_decay.rs`: shared forward arithmetic and lifecycle.
+- `passivbot-rust/src/hsl_v9_live.rs`: factual reconstruction and live native API.
+- `passivbot-rust/src/hsl_v9_continuity.rs`: retained facts, forward fold and correction rebuild.
+- `passivbot-rust/src/hsl_{history,snapshot,prices,support,intent}.rs`: factual support and envelopes.
+- `passivbot-rust/src/backtest_hsl_runtime.rs`: forward CPU integration.
+- `passivbot-rust/src/backtest_hsl_report.rs`: detailed observational reporting and core episode facts.
+- `passivbot-rust/src/backtest_core_metrics.rs`: causal selected performance observations.
+- `src/live/hsl_*`: capture, acquisition, admission and diagnostics.
+- `src/live/hsl_continuity.py`: bounded factual ownership and transactional initialization.
+- `src/config/hsl.py`, `src/config/risk_memory.py`: canonical validation.

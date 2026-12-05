@@ -168,57 +168,6 @@ def test_format_exchange_config_error_is_bounded_and_value_safe():
     )
 
 
-def make_defx_config_bot(cca):
-    from exchanges.defx import DefxBot
-
-    bot = DefxBot.__new__(DefxBot)
-    bot.cca = cca
-    bot.max_leverage = {"BTC/USDC:USDC": 10}
-    bot.config_get = lambda path, *, symbol=None: 5
-    bot.get_wallet_exposure_limit = lambda pside, symbol: 1.0
-    return bot
-
-
-@pytest.mark.asyncio
-async def test_defx_exchange_config_response_is_value_safe(caplog):
-    class SuccessfulCCA:
-        async def set_leverage(self, **params):
-            return {"leverage": params["leverage"], "apiKey": "SECRET"}
-
-    bot = make_defx_config_bot(SuccessfulCCA())
-
-    with caplog.at_level(logging.INFO):
-        await bot.update_exchange_config_by_symbols(["BTC/USDC:USDC"])
-
-    assert "set_leverage leverage=2x" in caplog.text
-    assert "SECRET" not in caplog.text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error", "expected"),
-    [
-        (RuntimeError("SECRET"), "error_type=RuntimeError"),
-        (
-            RuntimeError('{"code":"59107","msg":"SECRET"}'),
-            "set_leverage ok (unchanged) code=59107",
-        ),
-    ],
-)
-async def test_defx_exchange_config_failure_is_value_safe(caplog, error, expected):
-    class FailingCCA:
-        async def set_leverage(self, **_params):
-            raise error
-
-    bot = make_defx_config_bot(FailingCCA())
-
-    with caplog.at_level(logging.INFO):
-        await bot.update_exchange_config_by_symbols(["BTC/USDC:USDC"])
-
-    assert expected in caplog.text
-    assert "SECRET" not in caplog.text
-
-
 @pytest.mark.asyncio
 async def test_update_exchange_configs_does_not_mark_invalid_kucoin_leverage_cap(
     monkeypatch,
@@ -533,6 +482,11 @@ async def test_exchange_update_config_reraises_hedge_mode_failures(
             return_value={"code": "00000"}
         )
 
+    elif class_name == "KucoinBot":
+        bot.cca.fetch_position_mode = AsyncMock(
+            return_value={"info": {"positionMode": 0}, "hedged": False}
+        )
+
     with caplog.at_level(logging.ERROR):
         with pytest.raises(RuntimeError, match="SECRET"):
             await bot.update_exchange_config()
@@ -542,33 +496,16 @@ async def test_exchange_update_config_reraises_hedge_mode_failures(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("module_name", "class_name", "response"),
-    [
-        (
-            "exchanges.bitget",
-            "BitgetBot",
-            {"code": "00000", "data": {"posMode": "hedge_mode"}},
+async def test_bitget_exchange_update_config_accepts_live_same_mode_success():
+    from exchanges.bitget import BitgetBot
+
+    bot = BitgetBot.__new__(BitgetBot)
+    bot.cca = SimpleNamespace(
+        set_position_mode=AsyncMock(
+            return_value={"code": "00000", "data": {"posMode": "hedge_mode"}}
         ),
-        (
-            "exchanges.kucoin",
-            "KucoinBot",
-            {"code": "200000", "data": {"positionMode": 1}},
-        ),
-    ],
-)
-async def test_exchange_update_config_accepts_live_same_mode_success(
-    module_name, class_name, response
-):
-    module = __import__(module_name, fromlist=[class_name])
-    bot_cls = getattr(module, class_name)
-    bot = bot_cls.__new__(bot_cls)
-    bot.cca = SimpleNamespace(set_position_mode=AsyncMock(return_value=response))
-    if class_name == "BitgetBot":
-        # Bitget probes the UTA account mode before setting hedge mode.
-        bot.cca.private_uta_get_v3_account_assets = AsyncMock(
-            return_value={"code": "00000"}
-        )
+        private_uta_get_v3_account_assets=AsyncMock(return_value={"code": "00000"}),
+    )
 
     await bot.update_exchange_config()
 
@@ -720,7 +657,7 @@ async def test_okx_already_gone_cancel_does_not_log_raw_exception(
 ):
     from live.hsl_live import Owner
 
-    monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+    monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
     from exchanges.okx import OKXBot
 
     markers = []
@@ -731,6 +668,7 @@ async def test_okx_already_gone_cancel_does_not_log_raw_exception(
 
     bot = OKXBot.__new__(OKXBot)
     bot.cca = SimpleNamespace(cancel_order=cancel_order)
+    bot._orchestrator_uses_realized_pnl = lambda: False
     bot.recent_order_cancellations = []
     bot.log_order_action = lambda *args, **kwargs: None
     bot._log_order_action_summary = lambda *args, **kwargs: None
@@ -789,7 +727,8 @@ async def test_execute_to_exchange_stops_after_exchange_config_shutdown(monkeypa
 
         async def calc_orders_to_cancel_and_create(self):
             self.calc_called = True
-            return [], [
+            return [{"id": "stale", "symbol": "SOL/USDT:USDT", "side": "buy",
+                     "position_side": "long", "qty": 1.0, "price": 1.0}], [
                 {
                     "symbol": "ETH/USDT:USDT",
                     "side": "buy",
@@ -800,7 +739,7 @@ async def test_execute_to_exchange_stops_after_exchange_config_shutdown(monkeypa
             ]
 
         async def execute_cancellations_parent(self, orders):
-            self.cancel_called = True
+            self.cancel_called = [order["id"] for order in orders] == ["stale"]
             return []
 
         def get_raw_balance(self):
@@ -813,6 +752,7 @@ async def test_execute_to_exchange_stops_after_exchange_config_shutdown(monkeypa
             self.create_called = True
             return []
 
+        _ensure_freshness_ledger = pb_mod.Passivbot._ensure_freshness_ledger
         _shutdown_requested = pb_mod.Passivbot._shutdown_requested
 
     bot = FakeBot()
@@ -1050,7 +990,8 @@ async def test_execute_to_exchange_allows_reduce_only_create_when_balance_too_lo
             return None
 
         async def calc_orders_to_cancel_and_create(self):
-            return [], [
+            return [{"id": "stale", "symbol": "SOL/USDT:USDT", "side": "buy",
+                     "position_side": "long", "qty": 1.0, "price": 1.0}], [
                 {
                     "symbol": "BTC/USDT:USDT",
                     "side": "sell",
@@ -1067,7 +1008,7 @@ async def test_execute_to_exchange_allows_reduce_only_create_when_balance_too_lo
             return 0.0
 
         async def execute_cancellations_parent(self, orders):
-            self.cancel_called = True
+            self.cancel_called = [order["id"] for order in orders] == ["stale"]
             return []
 
         async def update_exchange_configs(self, symbols=None):
@@ -1462,6 +1403,9 @@ async def test_execute_order_plan_defers_replacement_until_cancel_confirmation()
     import passivbot as pb_mod
 
     class FakeBot:
+        def _loss_gate_enabled(self):
+            return False
+
         debug_mode = False
         balance_threshold = 0.0
         quote = "USDT"
@@ -1551,12 +1495,8 @@ async def test_execute_order_plan_defers_replacement_until_cancel_confirmation()
     assert bot.cancelled_orders == to_cancel
     assert bot.config_symbols is None
     assert bot.created_orders is None
-    assert set(bot._authoritative_pending_confirmations) == {
-        "balance",
-        "positions",
-        "open_orders",
-        "fills",
-    }
+    # A clean cancel of a non-loss-spending close needs only open orders.
+    assert set(bot._authoritative_pending_confirmations) == {"open_orders"}
     assert bot.execution_scheduled is True
 
 
@@ -1565,6 +1505,9 @@ async def test_execute_order_plan_defers_creations_after_cancel():
     import passivbot as pb_mod
 
     class FakeBot:
+        def _loss_gate_enabled(self):
+            return False
+
         _current_live_event_cycle_id = pb_mod.Passivbot._current_live_event_cycle_id
         _emit_execution_create_filter_event = (
             pb_mod.Passivbot._emit_execution_create_filter_event
@@ -1686,8 +1629,16 @@ async def test_execute_order_plan_defers_creations_after_cancel():
 
 
 @pytest.mark.asyncio
-async def test_execute_to_exchange_skips_creations_pending_exchange_config():
+@pytest.mark.parametrize(
+    ("account_level", "response_code"),
+    [("2", "59107"), ("4", "51039")],
+    ids=["pending-leverage", "portfolio-margin"],
+)
+async def test_execute_to_exchange_applies_okx_exchange_config_gate(
+    account_level, response_code
+):
     import passivbot as pb_mod
+    from exchanges.okx import OKXBot
 
     class FakeBot:
         _current_live_event_cycle_id = pb_mod.Passivbot._current_live_event_cycle_id
@@ -1752,10 +1703,11 @@ async def test_execute_to_exchange_skips_creations_pending_exchange_config():
 
         async def update_exchange_configs(self, symbols=None):
             self.config_symbols = symbols
-            return {"READY/USDT:USDT"}
+            return await self.okx_settings.update_exchange_configs(symbols)
 
-        def _order_requires_exchange_config_before_create(self, order):
-            return order.get("reduce_only") is not True
+        _order_requires_exchange_config_before_create = (
+            pb_mod.Passivbot._order_requires_exchange_config_before_create
+        )
 
         def _pending_exchange_config_consumes_error_budget(self, blocked_orders):
             return bool(blocked_orders)
@@ -1802,28 +1754,50 @@ async def test_execute_to_exchange_skips_creations_pending_exchange_config():
 
         _ensure_freshness_ledger = pb_mod.Passivbot._ensure_freshness_ledger
 
+    settings = OKXBot.__new__(OKXBot)
+    settings.cca = SimpleNamespace(
+        private_get_account_config=AsyncMock(
+            return_value={"data": [{"posMode": "long_short_mode", "acctLv": account_level}]}
+        ),
+        set_margin_mode=AsyncMock(side_effect=RuntimeError(f'{{"code":"{response_code}"}}')),
+        market=lambda symbol: {"id": "PENDING-USDT-SWAP"},
+        fetch_leverage=AsyncMock(return_value={"info": [
+            {"instId": "PENDING-USDT-SWAP", "mgnMode": "cross", "posSide": side, "lever": "3"}
+            for side in ("long", "short")
+        ]}),
+    )
+    settings._get_margin_mode_for_symbol = lambda symbol: "cross"
+    settings._calc_leverage_for_symbol = lambda symbol: 5
+    settings.already_updated_exchange_config_symbols = {"READY/USDT:USDT"}
+    await settings._detect_account_config()
+
     bot = FakeBot()
+    bot.okx_settings = settings
     await pb_mod.Passivbot.execute_to_exchange(bot)
 
     assert bot._live_event_pipeline.flush(timeout=2.0) is True
     assert bot.config_symbols == ["PENDING/USDT:USDT", "READY/USDT:USDT"]
-    assert [order["symbol"] for order in bot.created_orders] == [
-        "READY/USDT:USDT",
-        "PENDING/USDT:USDT",
-    ]
-    assert bot.created_orders[1]["reduce_only"] is True
-    assert bot.restart_budget_calls == 1
+    submitted = [(order["symbol"], order.get("reduce_only", False)) for order in bot.created_orders]
+    expected = [("READY/USDT:USDT", False), ("PENDING/USDT:USDT", True)]
+    if account_level == "4":
+        expected.insert(1, ("PENDING/USDT:USDT", False))
+    assert submitted == expected
     skipped_events = [
         event
         for event in bot._live_event_sink.events
         if event.event_type == EventTypes.EXECUTION_CREATE_SKIPPED
     ]
-    assert len(skipped_events) == 1
-    assert skipped_events[0].cycle_id == "cy_pending_config"
-    assert skipped_events[0].status == "skipped"
-    assert skipped_events[0].reason_code == ReasonCodes.PENDING_EXCHANGE_CONFIG
-    assert skipped_events[0].data["order_count"] == 1
-    assert skipped_events[0].data["symbols"] == ["PENDING/USDT:USDT"]
-    assert skipped_events[0].data["protective_allowed_count"] == 1
-    assert skipped_events[0].data["pending_symbols_count"] == 1
+    if account_level == "4":
+        assert skipped_events == []
+        assert bot.restart_budget_calls == 0
+    else:
+        skipped, = skipped_events
+        assert skipped.cycle_id == "cy_pending_config"
+        assert skipped.status == "skipped"
+        assert skipped.reason_code == ReasonCodes.PENDING_EXCHANGE_CONFIG
+        assert skipped.data["order_count"] == 1
+        assert skipped.data["symbols"] == ["PENDING/USDT:USDT"]
+        assert skipped.data["protective_allowed_count"] == 1
+        assert skipped.data["pending_symbols_count"] == 1
+        assert bot.restart_budget_calls == 1
     assert bot._live_event_pipeline.close(timeout=2.0) is True

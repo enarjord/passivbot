@@ -1,19 +1,15 @@
-#[path = "backtest_hsl_analysis.rs"]
-mod hsl_analysis;
-#[path = "backtest_hsl_cache.rs"]
-mod hsl_cache;
-#[path = "backtest_hsl.rs"]
-mod hsl_inputs;
+#[path = "backtest_core_metrics.rs"]
+mod core_metric_observer;
+pub(crate) use core_metric_observer::CoreMetricsSetupError;
 #[path = "backtest_hsl_report.rs"]
 mod hsl_report;
 #[path = "backtest_hsl_runtime.rs"]
 pub(crate) mod hsl_runtime;
 
-use crate::analysis::{analyze_equity_series, calc_fill_activity_metrics, FillActivityMetrics};
 use crate::constants::{CLOSE, HIGH, LONG, LOW, SHORT, VOLUME};
 use crate::entries::{
-    calc_min_entry_qty, effective_we_excess_allowance_pct,
-    wallet_exposure_limit_with_allowance_from_base,
+    calc_min_entry_qty, effective_we_excess_allowance_fraction,
+    wallet_exposure_limit_ratio_with_allowance_from_base,
 };
 use crate::orchestrator;
 use crate::orchestrator::{
@@ -21,28 +17,26 @@ use crate::orchestrator::{
     EntryPeekHints, ForagerHysteresisState,
 };
 use crate::strategies::{
-    parse_strategy_params, strategy_ema_spans, strategy_entry_volatility_span_hours,
-    strategy_has_trailing, strategy_initial_qty_pct, strategy_needs_log_range_1h,
-    strategy_needs_log_range_1m, strategy_offset_volatility_span_minutes, StrategyParams,
+    parse_strategy_params, strategy_price_ema_spans_minutes, strategy_log_range_ema_span_1h_candles,
+    strategy_has_trailing, strategy_initial_qty_fraction, strategy_needs_log_range_1h,
+    strategy_needs_log_range_1m, strategy_log_range_ema_span_minutes, StrategyParams,
 };
 use crate::trailing::{reset_trailing_bundle, update_trailing_bundle_with_candle};
 use crate::types::{
-    BacktestParams, Balance, BotParams, BotParamsPair, EMABands, Equities, ExchangeParams, Fill,
+    BacktestParams, Balance, BotParams, BotParamsPair, Equities, ExchangeParams, Fill,
     Order, OrderBook, OrderType, Position, RuntimeBudgetState, RuntimeBudgetStatePair,
     StrategyParamsPairValue, TrailingPriceBundle,
 };
 use crate::utils::{
-    calc_auto_unstuck_allowance, calc_new_psize_pprice, calc_pnl_long, calc_pnl_short,
-    calc_wallet_exposure, hysteresis, qty_to_cost, round_, round_dn, round_up,
+    calc_new_psize_pprice, calc_pnl_long, calc_pnl_short, calc_wallet_exposure, hysteresis,
+    qty_to_cost, round_, round_dn, round_up,
 };
 use serde::Serialize;
-use std::cmp::Ordering;
 use std::collections::HashSet;
 
 // Orchestrator-only: legacy backtest order-generation path removed in this branch.
 const DEBUG_DUMP_ORDERS: bool = false;
 const DEBUG_TRACE_BALANCE: bool = false;
-const DEBUG_DUMP_UNSTUCK_CALC: bool = false;
 // Runtime profiler for the orchestrator path. Enable by setting env var `PASSIVBOT_ORCH_PROFILE=1`.
 const ORCH_PROFILE_ENV: &str = "PASSIVBOT_ORCH_PROFILE";
 // Limit debug snapshots to a narrow window in the backtest.
@@ -52,10 +46,6 @@ const DEBUG_MAX_STEPS: usize = 0;
 const DEBUG_EXTRA_WINDOW: Option<(usize, usize)> = None;
 // Optional coin filter for debug dumps (by coin name, e.g. Some("LINK")); None dumps all coins.
 const DEBUG_COIN_FILTER: Option<&str> = None;
-// Optional window for unstuck debug dump (inclusive bounds). Set to None to disable.
-const DEBUG_UNSTUCK_WINDOW: Option<(usize, usize)> = None;
-// Optional coin filter for unstuck debug dump (by coin name, e.g. Some("LINK")); None dumps all.
-const DEBUG_UNSTUCK_COIN_FILTER: Option<&str> = None;
 // Optional window for balance trace debug (inclusive bounds). Set to None to disable.
 const DEBUG_TRACE_WINDOW: Option<(usize, usize)> = None;
 // Optional coin filter for balance trace debug (by coin name, e.g. Some("SOL")); None dumps all.
@@ -67,65 +57,10 @@ pub const INTERRUPT_CHECK_BARS: usize = 1024;
 pub const BACKTEST_INTERRUPTED: &str = "backtest interrupted";
 use ndarray::{ArrayView1, ArrayView3};
 use serde_json;
-use std::collections::VecDeque;
 use std::fs::{create_dir_all, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
-
-#[derive(Serialize)]
-struct UnstuckCalcDebug {
-    step: usize,
-    coin: String,
-    idx: usize,
-    side: usize,
-    balance: f64,
-    balance_bits: u64,
-    allowance: f64,
-    allowance_bits: u64,
-    position_size: f64,
-    position_size_bits: u64,
-    position_price: f64,
-    position_price_bits: u64,
-    current_price: f64,
-    current_price_bits: u64,
-    ema_band_upper: f64,
-    ema_band_upper_bits: u64,
-    ema_band_lower: f64,
-    ema_band_lower_bits: u64,
-    wallet_exposure_limit: f64,
-    wallet_exposure_limit_bits: u64,
-    risk_we_excess_allowance_pct: f64,
-    unstuck_threshold: f64,
-    unstuck_close_pct: f64,
-    unstuck_ema_dist: f64,
-    qty_step: f64,
-    price_step: f64,
-    min_qty: f64,
-    min_cost: f64,
-    c_mult: f64,
-    effective_wel: f64,
-    effective_wel_bits: u64,
-    wallet_exposure: f64,
-    wallet_exposure_bits: u64,
-    ema_price_target: f64,
-    ema_price_target_bits: u64,
-    ema_price_rounded: f64,
-    ema_price_rounded_bits: u64,
-    meets_trigger: bool,
-    min_entry_qty: f64,
-    min_entry_qty_bits: u64,
-    target_qty_raw: f64,
-    target_qty_raw_bits: u64,
-    target_qty_dn: f64,
-    target_qty_dn_bits: u64,
-    close_qty_pre_allowance: f64,
-    close_qty_pre_allowance_bits: u64,
-    pnl_if_closed: f64,
-    pnl_if_closed_bits: u64,
-    close_qty_final: f64,
-    close_qty_final_bits: u64,
-}
 
 fn calc_effective_min_cost(price: f64, exchange: &ExchangeParams) -> f64 {
     qty_to_cost(calc_min_entry_qty(price, exchange), price, exchange.c_mult)
@@ -141,10 +76,10 @@ pub struct EmaAlphas {
     pub vol_alpha_short: f64,
     pub log_range_alpha_long: f64,
     pub log_range_alpha_short: f64,
-    pub volatility_ema_1m_alpha_long: f64,
-    pub volatility_ema_1m_alpha_short: f64,
-    pub volatility_ema_1h_alpha_long: f64,
-    pub volatility_ema_1h_alpha_short: f64,
+    pub log_range_ema_1m_alpha_long: f64,
+    pub log_range_ema_1m_alpha_short: f64,
+    pub log_range_ema_1h_alpha_long: f64,
+    pub log_range_ema_1h_alpha_short: f64,
 }
 
 #[derive(Clone, Default, Copy, Debug)]
@@ -178,18 +113,18 @@ pub struct EMAs {
     pub log_range_short: f64,
     pub log_range_short_num: f64,
     pub log_range_short_den: f64,
-    pub volatility_ema_1m_long: f64,
-    pub volatility_ema_1m_long_num: f64,
-    pub volatility_ema_1m_long_den: f64,
-    pub volatility_ema_1m_short: f64,
-    pub volatility_ema_1m_short_num: f64,
-    pub volatility_ema_1m_short_den: f64,
-    pub volatility_ema_1h_long: f64,
-    pub volatility_ema_1h_long_num: f64,
-    pub volatility_ema_1h_long_den: f64,
-    pub volatility_ema_1h_short: f64,
-    pub volatility_ema_1h_short_num: f64,
-    pub volatility_ema_1h_short_den: f64,
+    pub log_range_ema_1m_long: f64,
+    pub log_range_ema_1m_long_num: f64,
+    pub log_range_ema_1m_long_den: f64,
+    pub log_range_ema_1m_short: f64,
+    pub log_range_ema_1m_short_num: f64,
+    pub log_range_ema_1m_short_den: f64,
+    pub log_range_ema_1h_long: f64,
+    pub log_range_ema_1h_long_num: f64,
+    pub log_range_ema_1h_long_den: f64,
+    pub log_range_ema_1h_short: f64,
+    pub log_range_ema_1h_short_num: f64,
+    pub log_range_ema_1h_short_den: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -220,132 +155,93 @@ struct StrategyParamsPair {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct OrchestratorM1LogRangeSlots {
-    forager_long: Option<usize>,
-    forager_short: Option<usize>,
-    offset_long: Option<usize>,
-    offset_short: Option<usize>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct OrchestratorH1LogRangeSlots {
-    long: Option<usize>,
-    short: Option<usize>,
+struct MaintainedEmas {
+    volume: [bool; 2],
+    forager_log_range: [bool; 2],
+    strategy_log_range_m1: [bool; 2],
+    strategy_log_range_h1: [bool; 2],
 }
 
 #[derive(Debug, Clone, Copy)]
 struct OrchestratorEmaSlots {
-    m1_volume_long: Option<usize>,
-    m1_volume_short: Option<usize>,
-    m1_log_range: OrchestratorM1LogRangeSlots,
-    h1_log_range: OrchestratorH1LogRangeSlots,
+    volume: [Option<usize>; 2],
+    forager_log_range: [Option<usize>; 2],
+    strategy_log_range_m1: [Option<usize>; 2],
 }
 
-/// Optional EMA accumulators which `update_emas` advances every candle.
-#[derive(Debug, Clone, Copy, Default)]
-struct MaintainedEmas {
-    volume_long: bool,
-    volume_short: bool,
-    log_range_long: bool,
-    log_range_short: bool,
-    volatility_1m_long: bool,
-    volatility_1m_short: bool,
-    volatility_1h_long: bool,
-    volatility_1h_short: bool,
-}
-
-/// Assigns orchestrator EMA positions to maintained accumulators only. The orchestrator
-/// resolves EMAs by span and takes the first match, so publishing a never-updated accumulator
-/// would shadow a maintained one that shares its span.
 fn make_orchestrator_ema_slots(
-    strategy_params: &StrategyParamsPair,
+    strategies: &StrategyParamsPair,
     maintained: MaintainedEmas,
 ) -> OrchestratorEmaSlots {
-    fn next_slot(next: &mut usize, published: bool) -> Option<usize> {
-        if !published {
+    fn next_slot(next: &mut usize, maintained: bool) -> Option<usize> {
+        if !maintained {
             return None;
         }
-        let idx = *next;
+        let slot = *next;
         *next += 1;
-        Some(idx)
+        Some(slot)
     }
 
-    let mut next_m1_volume = 0usize;
-    let m1_volume_long = next_slot(&mut next_m1_volume, maintained.volume_long);
-    let m1_volume_short = next_slot(&mut next_m1_volume, maintained.volume_short);
-
-    let mut next_m1_log_range = 0usize;
-    let forager_long = next_slot(&mut next_m1_log_range, maintained.log_range_long);
-    let forager_short = next_slot(&mut next_m1_log_range, maintained.log_range_short);
-    let offset_long = next_slot(
-        &mut next_m1_log_range,
-        maintained.volatility_1m_long
-            && strategy_offset_volatility_span_minutes(&strategy_params.long).unwrap_or(0.0) > 0.0,
-    );
-    let offset_short = next_slot(
-        &mut next_m1_log_range,
-        maintained.volatility_1m_short
-            && strategy_offset_volatility_span_minutes(&strategy_params.short).unwrap_or(0.0) > 0.0,
-    );
-
-    let mut next_h1_log_range = 0usize;
-    let h1_long = next_slot(
-        &mut next_h1_log_range,
-        maintained.volatility_1h_long
-            && strategy_entry_volatility_span_hours(&strategy_params.long).unwrap_or(0.0) > 0.0,
-    );
-    let h1_short = next_slot(
-        &mut next_h1_log_range,
-        maintained.volatility_1h_short
-            && strategy_entry_volatility_span_hours(&strategy_params.short).unwrap_or(0.0) > 0.0,
-    );
-
+    // Span lookup returns the first match. An idle accumulator could shadow a
+    // maintained EMA after their initially equal bootstrap values diverge.
+    let mut next_volume = 0;
+    let mut next_log_range = 0;
     OrchestratorEmaSlots {
-        m1_volume_long,
-        m1_volume_short,
-        m1_log_range: OrchestratorM1LogRangeSlots {
-            forager_long,
-            forager_short,
-            offset_long,
-            offset_short,
-        },
-        h1_log_range: OrchestratorH1LogRangeSlots {
-            long: h1_long,
-            short: h1_short,
-        },
+        volume: maintained
+            .volume
+            .map(|needed| next_slot(&mut next_volume, needed)),
+        forager_log_range: maintained
+            .forager_log_range
+            .map(|needed| next_slot(&mut next_log_range, needed)),
+        strategy_log_range_m1: [LONG, SHORT].map(|side| {
+            let strategy = [&strategies.long, &strategies.short][side];
+            let has_span =
+                strategy_log_range_ema_span_minutes(strategy).is_some_and(|span| span > 0.0);
+            next_slot(
+                &mut next_log_range,
+                maintained.strategy_log_range_m1[side] && has_span,
+            )
+        }),
     }
 }
 
-impl EMAs {
-    pub fn compute_unstuck_bands(&self, pside: usize) -> EMABands {
-        let (upper, lower) = match pside {
-            LONG => (
-                *self
-                    .unstuck_long
-                    .iter()
-                    .max_by(|a, b| a.partial_cmp(b).unwrap())
-                    .unwrap_or(&f64::MIN),
-                *self
-                    .unstuck_long
-                    .iter()
-                    .min_by(|a, b| a.partial_cmp(b).unwrap())
-                    .unwrap_or(&f64::MAX),
-            ),
-            SHORT => (
-                *self
-                    .unstuck_short
-                    .iter()
-                    .max_by(|a, b| a.partial_cmp(b).unwrap())
-                    .unwrap_or(&f64::MIN),
-                *self
-                    .unstuck_short
-                    .iter()
-                    .min_by(|a, b| a.partial_cmp(b).unwrap())
-                    .unwrap_or(&f64::MAX),
-            ),
-            _ => panic!("Invalid pside"),
-        };
-        EMABands { upper, lower }
+fn update_ema_slot(values: &mut [(f64, f64)], slot: Option<usize>, value: f64) {
+    if let Some(slot) = slot {
+        values[slot].1 = value;
+    }
+}
+
+fn refresh_orchestrator_hourly_log_ranges(
+    values: &mut Vec<(f64, f64)>,
+    strategies: &StrategyParamsPair,
+    emas: &EMAs,
+    maintained: [bool; 2],
+) {
+    // An idle EMA or an EMA without an observed hour cannot satisfy a lookup.
+    // Rebuild the vector because either side can gain an observation later.
+    values.clear();
+    for (strategy, value, denominator, maintained) in [
+        (
+            &strategies.long,
+            emas.log_range_ema_1h_long,
+            emas.log_range_ema_1h_long_den,
+            maintained[LONG],
+        ),
+        (
+            &strategies.short,
+            emas.log_range_ema_1h_short,
+            emas.log_range_ema_1h_short_den,
+            maintained[SHORT],
+        ),
+    ] {
+        if !maintained {
+            continue;
+        }
+        if let Some(span) = strategy_log_range_ema_span_1h_candles(strategy) {
+            if span > 0.0 && denominator > 0.0 && value.is_finite() {
+                values.push((span, value));
+            }
+        }
     }
 }
 
@@ -364,6 +260,11 @@ fn update_adjusted_ema(value: f64, alpha: f64, numerator: &mut f64, denominator:
         } else {
             value
         };
+    }
+    if *denominator <= 0.0 {
+        *numerator = value;
+        *denominator = 1.0;
+        return value;
     }
     let one_minus_alpha = 1.0 - alpha;
     let new_num = alpha * value + one_minus_alpha * *numerator;
@@ -394,20 +295,7 @@ pub struct OpenOrderBundle {
 pub struct BacktestOrder {
     pub order: Order,
     pub execution_type: orchestrator::ExecutionType,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct RollingPnlEvent {
-    k: usize,
-    pnl: f64,
-    abs_cumulative_after: f64,
-    seq: usize,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct RollingPnlPeakCandidate {
-    seq: usize,
-    abs_cumulative_after: f64,
+    pub(crate) hsl_origin: Option<hsl_report::ExecutionOrigin>,
 }
 
 #[derive(Default, Debug)]
@@ -471,87 +359,24 @@ pub struct TradingEnabled {
     short: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HardStopMetrics {
-    pub triggers: u32,
-    pub triggers_per_year: f64,
-    pub triggers_long: u32,
-    pub triggers_short: u32,
-    pub halt_to_restart_equity_loss_pct: f64,
-    pub restarts: u32,
-    pub restarts_per_year: f64,
-    pub restarts_per_year_long: f64,
-    pub restarts_per_year_short: f64,
-    pub restarts_long: u32,
-    pub restarts_short: u32,
-    pub time_in_red_pct: f64,
-    pub duration_minutes_mean: f64,
-    pub duration_minutes_max: f64,
-    pub trigger_drawdown_mean: f64,
-    pub panic_close_loss_sum: f64,
-    pub panic_close_loss_max: f64,
-    pub panic_close_loss_drawdown_pct_min: f64,
-    pub panic_close_loss_drawdown_pct_mean: f64,
-    pub panic_close_loss_drawdown_pct_max: f64,
-    pub flatten_time_minutes_mean: f64,
-    pub post_restart_retrigger_pct: f64,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StrategyEquityMetrics {
-    pub gain_strategy_eq: f64,
-    pub adg_strategy_eq: f64,
-    pub adg_rolling_hmean_strategy_eq: f64,
-    pub adg_time_integrated_strategy_eq: f64,
-    pub positive_gain_participation_strategy_eq: f64,
-    pub mdg_strategy_eq: f64,
-    pub sharpe_ratio_strategy_eq: f64,
-    pub sortino_ratio_strategy_eq: f64,
-    pub omega_ratio_strategy_eq: f64,
-    pub expected_shortfall_1pct_strategy_eq: f64,
-    pub calmar_ratio_strategy_eq: f64,
-    pub sterling_ratio_strategy_eq: f64,
-    pub drawdown_worst_strategy_eq: f64,
-    pub drawdown_worst_ema_strategy_eq: f64,
-    pub drawdown_worst_mean_1pct_strategy_eq: f64,
-    pub drawdown_worst_mean_1pct_ema_strategy_eq: f64,
-    pub strategy_eq_underwater_pct_mean: f64,
-    pub strategy_eq_underwater_pct_median: f64,
-    pub strategy_eq_recovery_days_mean: f64,
-    pub strategy_eq_recovery_days_median: f64,
-    pub strategy_eq_recovery_days_p95: f64,
-    pub strategy_eq_recovery_days_p99: f64,
-    pub strategy_eq_recovery_days_mean_worst_5pct: f64,
-    pub strategy_eq_recovery_days_mean_worst_1pct: f64,
-    pub strategy_eq_recovery_days_max: f64,
-    pub peak_recovery_hours_strategy_eq: f64,
-    pub peak_recovery_days_strategy_eq: f64,
-    pub adg_strategy_eq_w: f64,
-    pub mdg_strategy_eq_w: f64,
-    pub sharpe_ratio_strategy_eq_w: f64,
-    pub sortino_ratio_strategy_eq_w: f64,
-    pub omega_ratio_strategy_eq_w: f64,
-    pub calmar_ratio_strategy_eq_w: f64,
-    pub sterling_ratio_strategy_eq_w: f64,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StrategyEquityMetricsBundle {
-    pub overall: StrategyEquityMetrics,
-    pub long: StrategyEquityMetrics,
-    pub short: StrategyEquityMetrics,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct OrderFillExecution {
+    /// Forced delisting is a bar-close event; ordinary fills precede that close.
+    at_bar_close: bool,
     price: f64,
-    fee_rate: f64,
+    fee_fraction: f64,
     liquidity: &'static str,
+    hsl_origin: Option<hsl_report::ExecutionOrigin>,
 }
 
 // RollingSum (SMA) removed — volume & log range are now tracked via EMAs in `EMAs`.
 
-pub struct Backtest<'a> {
+#[cfg(test)]
+pub type Backtest<'a> = BacktestEngine<'a, false>;
+
+pub struct BacktestEngine<'a, const ORGANILLO: bool> {
+    pub eligibility: Option<ndarray::ArrayView2<'a, u8>>,
+    pub eligibility_rows: Option<ArrayView1<'a, i32>>,
     hlcvs: ArrayView3<'a, f64>,
     btc_usd_prices: ArrayView1<'a, f64>, // Change to ArrayView1 (1D view)
     active_coin_indices: Vec<usize>,
@@ -570,17 +395,11 @@ pub struct Backtest<'a> {
     n_coins: usize,
     ema_alphas: Vec<EmaAlphas>,
     emas: Vec<EMAs>,
-    unilateralness: Vec<Vec<(f64, crate::unilateralness::RollingRms)>>,
-    unilateralness_step: Option<usize>,
+    ordinary_ema_bootstrapped: Vec<bool>,
+    rms_directionality: Vec<Vec<(f64, crate::rms_directionality::RollingRms)>>,
+    rms_directionality_step: Option<usize>,
     orchestrator_ema_slots: Vec<OrchestratorEmaSlots>,
-    needs_volume_ema_long: bool,
-    needs_volume_ema_short: bool,
-    needs_log_range_long: bool,
-    needs_log_range_short: bool,
-    needs_volatility_ema_1m_long: bool,
-    needs_volatility_ema_1m_short: bool,
-    needs_volatility_ema_1h_long: bool,
-    needs_volatility_ema_1h_short: bool,
+    maintained_emas: MaintainedEmas,
     coin_first_valid_idx: Vec<usize>,
     coin_last_valid_idx: Vec<usize>,
     coin_trade_start_idx: Vec<usize>,
@@ -599,17 +418,7 @@ pub struct Backtest<'a> {
     pnl_cumsum_running: f64,
     pnl_cumsum_max: f64,
     pnl_cumsum_running_net: f64,
-    pnl_cumsum_max_net: f64,
     pnl_cumsum_running_net_pside: [f64; 2],
-    pnl_cumsum_running_net_coin_pside: [Vec<f64>; 2],
-    pnl_cumsum_max_net_coin_pside: [Vec<f64>; 2],
-    pnl_lookback_bars: usize,
-    pnl_events: VecDeque<RollingPnlEvent>,
-    pnl_event_seq: usize,
-    rolling_pnl_peak_candidates: VecDeque<RollingPnlPeakCandidate>,
-    coin_pnl_events: [Vec<VecDeque<RollingPnlEvent>>; 2],
-    coin_pnl_event_seq: usize,
-    coin_rolling_pnl_peak_candidates: [Vec<VecDeque<RollingPnlPeakCandidate>>; 2],
     fills: Vec<Fill>,
     trading_enabled: TradingEnabled,
     trailing_enabled: Vec<TrailingEnabled>,
@@ -621,7 +430,6 @@ pub struct Backtest<'a> {
     did_fill_short: Vec<bool>,
     last_increase_fill_timestamp_long: Vec<Option<u64>>,
     last_increase_fill_timestamp_short: Vec<Option<u64>>,
-    pub total_wallet_exposures: Vec<f64>,
     // removed rolling_volume_sum & buffer — replaced by per-coin EMAs in `emas`
     equity_tracking_active: bool,
     debug_writer: Option<DebugOrderWriter>,
@@ -631,22 +439,26 @@ pub struct Backtest<'a> {
     orch_profile: Option<OrchProfile>,
     max_tradable_coins_seen: EffectiveNPositions,
     hsl_scopes: Vec<hsl_runtime::Scope>,
-    hsl_cutoffs: hsl_cache::Cutoffs,
-    hsl_traces: hsl_cache::Traces,
-    hsl_slides: hsl_cache::Slides,
-    /// Tests compare every sliding-window result with a fresh reconstruction.
-    #[cfg(test)]
-    hsl_verify_slides: bool,
-    #[cfg(test)]
-    hsl_slide_checks: usize,
+    hsl_scope_indices: Vec<[Option<usize>; 2]>,
+    hsl_initialized: bool,
+    hsl_marks: Vec<f64>,
+    realized_loss_memory: crate::hsl_decay::RealizedMemory,
+    realized_loss_memory_enabled: bool,
+    pub(crate) strategy_input_unavailable_count: u64,
     hsl_report: hsl_report::Report,
     btc_collateral_initialized: bool,
     strategy_equity_series: Vec<f64>,
-    strategy_equity_series_pside: [Vec<f64>; 2],
-    strategy_equity_timestamps_ms_pside: [Vec<u64>; 2],
     liquidated: bool,
-    final_hard_stop_metrics: Option<HardStopMetrics>,
-    final_strategy_equity_metrics: Option<StrategyEquityMetricsBundle>,
+    core_request: Option<crate::core_metrics::MetricRequest>,
+    core_observer: Option<crate::core_metrics::CoreMetrics>,
+    core_window: Option<crate::core_metrics::EvaluationWindow>,
+    core_half_life_days: f64,
+    final_core_metrics: Option<crate::core_metrics::CoreMetricsResult>,
+    core_side_start: [f64; 2],
+    core_marks: Vec<f64>,
+    last_fill_index: Option<usize>,
+    last_raw_account_equity: Option<f64>,
+    core_actual_end_timestamp_ms: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -824,24 +636,11 @@ impl OrchProfile {
     }
 }
 
-fn calc_entry_balance_pct(
-    params: &BotParams,
-    effective_n_positions: usize,
-    entry_initial_qty_pct: f64,
-) -> f64 {
-    if effective_n_positions == 0 {
-        return 0.0;
-    }
-    let base_limit = params.total_wallet_exposure_limit / effective_n_positions as f64;
-    let allowance_multiplier = 1.0 + effective_we_excess_allowance_pct(params, base_limit);
-    base_limit * entry_initial_qty_pct * allowance_multiplier
-}
-
-fn configured_wallet_exposure_limit(params: &BotParams) -> f64 {
-    if params.wallet_exposure_limit > 0.0 {
-        params.wallet_exposure_limit
+fn configured_wallet_exposure_limit_ratio(params: &BotParams) -> f64 {
+    if params.wallet_exposure_limit_ratio > 0.0 {
+        params.wallet_exposure_limit_ratio
     } else if params.n_positions > 0 {
-        params.total_wallet_exposure_limit / params.n_positions as f64
+        params.total_wallet_exposure_limit_ratio / params.n_positions as f64
     } else {
         0.0
     }
@@ -851,10 +650,10 @@ fn make_runtime_budget_state(
     params: &BotParams,
     effective_n_positions: usize,
 ) -> RuntimeBudgetState {
-    let configured_wallet_exposure_limit = configured_wallet_exposure_limit(params);
+    let configured_wallet_exposure_limit_ratio = configured_wallet_exposure_limit_ratio(params);
     RuntimeBudgetState {
-        configured_wallet_exposure_limit,
-        effective_wallet_exposure_limit: configured_wallet_exposure_limit,
+        configured_wallet_exposure_limit_ratio,
+        effective_wallet_exposure_limit_ratio: configured_wallet_exposure_limit_ratio,
         configured_n_positions: params.n_positions,
         effective_n_positions,
     }
@@ -884,32 +683,32 @@ fn parse_strategy_params_pair(
 #[cfg(test)]
 fn test_trailing_martingale_params_value_from_flat(bot_params: &BotParams) -> serde_json::Value {
     crate::strategies::TrailingMartingaleParams {
-        volatility_ema_span_1h: bot_params.entry_volatility_ema_span_1h,
-        volatility_ema_span_1m: bot_params.entry_volatility_ema_span_1m,
+        log_range_ema_span_1h_candles: bot_params.entry_log_range_ema_span_1h_candles,
+        log_range_ema_span_minutes: bot_params.entry_log_range_ema_span_minutes,
         entry: crate::strategies::TrailingMartingaleEntryParams {
-            ema_span_0: bot_params.ema_span_0,
-            ema_span_1: bot_params.ema_span_1,
-            double_down_factor: bot_params.entry_grid_double_down_factor,
+            ema_span_0_minutes: bot_params.ema_span_0_minutes,
+            ema_span_1_minutes: bot_params.ema_span_1_minutes,
+            reentry_qty_multiplier: bot_params.entry_grid_reentry_qty_multiplier,
             ema_gate_mode: crate::strategies::EmaGateMode::Initial,
-            initial_ema_dist: bot_params.entry_initial_ema_dist,
-            initial_qty_pct: bot_params.entry_initial_qty_pct,
-            threshold_base_pct: bot_params.entry_grid_spacing_pct,
-            threshold_we_weight: bot_params.entry_we_weight,
-            threshold_volatility_1h_weight: bot_params.entry_weight_volatility_1h,
-            threshold_volatility_1m_weight: bot_params.entry_weight_volatility_1m,
-            retracement_base_pct: bot_params.entry_trailing_retracement_pct,
-            retracement_we_weight: bot_params.entry_we_weight,
-            retracement_volatility_1h_weight: bot_params.entry_weight_volatility_1h,
-            retracement_volatility_1m_weight: bot_params.entry_weight_volatility_1m,
+            initial_ema_distance_fraction: bot_params.entry_initial_ema_distance_fraction,
+            initial_qty_fraction: bot_params.entry_initial_qty_fraction,
+            threshold_base: bot_params.entry_grid_threshold_base,
+            threshold_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
+            threshold_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
+            threshold_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
+            retracement_base: bot_params.entry_trailing_retracement_base,
+            retracement_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
+            retracement_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
+            retracement_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
         },
         close: crate::strategies::TrailingMartingaleCloseParams {
-            qty_pct: bot_params.close_grid_qty_pct,
-            threshold_base_pct: bot_params.close_trailing_threshold_pct,
-            threshold_volatility_1h_weight: bot_params.close_weight_volatility_1h,
-            threshold_volatility_1m_weight: bot_params.close_weight_volatility_1m,
-            retracement_base_pct: bot_params.close_trailing_retracement_pct,
-            retracement_volatility_1h_weight: bot_params.close_weight_volatility_1h,
-            retracement_volatility_1m_weight: bot_params.close_weight_volatility_1m,
+            qty_fraction: bot_params.close_grid_qty_fraction,
+            threshold_base: bot_params.close_trailing_threshold_base,
+            threshold_log_range_1h_slope: bot_params.close_log_range_1h_slope,
+            threshold_log_range_1m_slope: bot_params.close_log_range_1m_slope,
+            retracement_base: bot_params.close_trailing_retracement_base,
+            retracement_log_range_1h_slope: bot_params.close_log_range_1h_slope,
+            retracement_log_range_1m_slope: bot_params.close_log_range_1m_slope,
             ..Default::default()
         },
     }
@@ -926,7 +725,7 @@ fn test_strategy_params_pair_value_from_flat(
     }
 }
 
-impl<'a> Backtest<'a> {
+impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
     #[inline]
     fn snapshot_balance(&self) -> BalanceSnapshot {
         BalanceSnapshot {
@@ -938,199 +737,21 @@ impl<'a> Backtest<'a> {
         }
     }
 
-    fn debug_dump_unstuck_calc(&mut self, k: usize, idx: usize, side: usize) {
-        if !DEBUG_DUMP_UNSTUCK_CALC {
-            return;
-        }
-        if DEBUG_UNSTUCK_WINDOW
-            .map(|(start, end)| k < start || k > end)
-            .unwrap_or(true)
-        {
-            return;
-        }
-
-        let coin = self
-            .backtest_params
-            .coins
-            .get(idx)
-            .cloned()
-            .unwrap_or_else(|| format!("idx_{idx}"));
-        if let Some(want) = DEBUG_UNSTUCK_COIN_FILTER {
-            if coin != want {
-                return;
-            }
-        }
-
-        let position = match side {
-            LONG => self.positions.long[idx],
-            SHORT => self.positions.short[idx],
-            _ => return,
-        };
-        if position.size == 0.0 || !position.price.is_finite() || position.price <= 0.0 {
-            return;
-        }
-
-        let balance = self.balance.usd_total_balance_rounded;
-        let balance_raw = self.balance.usd_total_balance;
-        let (effective_cumsum_max, effective_cumsum_last) = self.effective_pnl_cumsum(k);
+    #[cfg(test)]
+    fn unstuck_allowance_for_position(&self, idx: usize, side: usize) -> Result<f64, String> {
         let bp = self.bp(idx, side);
-        let allowance = match side {
-            LONG => {
-                if bp.unstuck_enabled && bp.unstuck_loss_allowance_pct > 0.0 {
-                    calc_auto_unstuck_allowance(
-                        balance_raw,
-                        bp.unstuck_loss_allowance_pct * bp.total_wallet_exposure_limit,
-                        effective_cumsum_max,
-                        effective_cumsum_last,
-                    )
-                } else {
-                    0.0
-                }
-            }
-            SHORT => {
-                if bp.unstuck_enabled && bp.unstuck_loss_allowance_pct > 0.0 {
-                    calc_auto_unstuck_allowance(
-                        balance_raw,
-                        bp.unstuck_loss_allowance_pct * bp.total_wallet_exposure_limit,
-                        effective_cumsum_max,
-                        effective_cumsum_last,
-                    )
-                } else {
-                    0.0
-                }
-            }
-            _ => 0.0,
-        };
-
-        let runtime_budget = self.runtime_budget(idx, side);
-        let ema_bands = self.emas[idx].compute_unstuck_bands(side);
-        let current_price = self.hlcvs_value(k, idx, CLOSE);
-        let ex = &self.exchange_params_list[idx];
-
-        let size_abs = position.size.abs();
-        let effective_wel = wallet_exposure_limit_with_allowance_from_base(
-            bp,
-            runtime_budget.effective_wallet_exposure_limit,
-        );
-        let wallet_exposure = calc_wallet_exposure(ex.c_mult, balance, size_abs, position.price);
-        let ema_price_target = match side {
-            LONG => ema_bands.upper * (1.0 + bp.unstuck_ema_dist),
-            SHORT => ema_bands.lower * (1.0 - bp.unstuck_ema_dist),
-            _ => 0.0,
-        };
-        let ema_price_rounded = match side {
-            LONG => round_up(ema_price_target, ex.price_step),
-            SHORT => round_dn(ema_price_target, ex.price_step),
-            _ => 0.0,
-        };
-        let meets_trigger = match side {
-            LONG => current_price >= ema_price_rounded,
-            SHORT => current_price <= ema_price_rounded,
-            _ => false,
-        };
-
-        let min_entry_qty = calc_min_entry_qty(current_price, ex);
-        let target_qty_raw = crate::utils::cost_to_qty(
-            balance * effective_wel * bp.unstuck_close_pct,
-            current_price,
-            ex.c_mult,
-        );
-        let target_qty_dn = round_dn(target_qty_raw, ex.qty_step).max(0.0);
-        let close_qty_pre_allowance = match side {
-            LONG => -f64::min(size_abs, f64::max(min_entry_qty, target_qty_dn)),
-            SHORT => f64::min(size_abs, f64::max(min_entry_qty, target_qty_dn)),
-            _ => 0.0,
-        };
-
-        let pnl_if_closed = match side {
-            LONG => calc_pnl_long(
-                position.price,
-                current_price,
-                close_qty_pre_allowance,
-                ex.c_mult,
-            ),
-            SHORT => calc_pnl_short(
-                position.price,
-                current_price,
-                close_qty_pre_allowance,
-                ex.c_mult,
-            ),
-            _ => 0.0,
-        };
-
-        let mut close_qty_final = close_qty_pre_allowance;
-        if allowance > 0.0 && pnl_if_closed < 0.0 {
-            let pnl_abs = pnl_if_closed.abs();
-            if pnl_abs > allowance {
-                let scaled_qty = close_qty_pre_allowance.abs() * (allowance / pnl_abs);
-                let scaled_qty = f64::min(size_abs, scaled_qty);
-                let scaled_qty = f64::max(min_entry_qty, round_dn(scaled_qty, ex.qty_step));
-                close_qty_final = match side {
-                    LONG => -scaled_qty,
-                    SHORT => scaled_qty,
-                    _ => close_qty_pre_allowance,
-                };
-            }
+        if !bp.unstuck_enabled
+            || bp.unstuck_loss_allowance_fraction <= 0.0
+            || bp.total_wallet_exposure_limit_ratio <= 0.0
+        {
+            return Ok(0.0);
         }
-
-        let payload = UnstuckCalcDebug {
-            step: k,
-            coin,
-            idx,
-            side,
-            balance,
-            balance_bits: balance.to_bits(),
-            allowance,
-            allowance_bits: allowance.to_bits(),
-            position_size: position.size,
-            position_size_bits: position.size.to_bits(),
-            position_price: position.price,
-            position_price_bits: position.price.to_bits(),
-            current_price,
-            current_price_bits: current_price.to_bits(),
-            ema_band_upper: ema_bands.upper,
-            ema_band_upper_bits: ema_bands.upper.to_bits(),
-            ema_band_lower: ema_bands.lower,
-            ema_band_lower_bits: ema_bands.lower.to_bits(),
-            wallet_exposure_limit: runtime_budget.effective_wallet_exposure_limit,
-            wallet_exposure_limit_bits: runtime_budget.effective_wallet_exposure_limit.to_bits(),
-            risk_we_excess_allowance_pct: bp.risk_we_excess_allowance_pct,
-            unstuck_threshold: bp.unstuck_threshold,
-            unstuck_close_pct: bp.unstuck_close_pct,
-            unstuck_ema_dist: bp.unstuck_ema_dist,
-            qty_step: ex.qty_step,
-            price_step: ex.price_step,
-            min_qty: ex.min_qty,
-            min_cost: ex.min_cost,
-            c_mult: ex.c_mult,
-            effective_wel,
-            effective_wel_bits: effective_wel.to_bits(),
-            wallet_exposure,
-            wallet_exposure_bits: wallet_exposure.to_bits(),
-            ema_price_target,
-            ema_price_target_bits: ema_price_target.to_bits(),
-            ema_price_rounded,
-            ema_price_rounded_bits: ema_price_rounded.to_bits(),
-            meets_trigger,
-            min_entry_qty,
-            min_entry_qty_bits: min_entry_qty.to_bits(),
-            target_qty_raw,
-            target_qty_raw_bits: target_qty_raw.to_bits(),
-            target_qty_dn,
-            target_qty_dn_bits: target_qty_dn.to_bits(),
-            close_qty_pre_allowance,
-            close_qty_pre_allowance_bits: close_qty_pre_allowance.to_bits(),
-            pnl_if_closed,
-            pnl_if_closed_bits: pnl_if_closed.to_bits(),
-            close_qty_final,
-            close_qty_final_bits: close_qty_final.to_bits(),
-        };
-
-        let fname = "debug_unstuck_calc_orchestrator.json";
-        if let Ok(mut f) = File::create(fname) {
-            let _ = serde_json::to_writer_pretty(&mut f, &payload);
-            let _ = writeln!(f);
-        }
+        crate::hsl_decay::allowance_for(
+            self.balance.usd_total_balance,
+            bp.unstuck_loss_allowance_fraction,
+            bp.total_wallet_exposure_limit_ratio,
+            self.realized_loss_memory.drawdown(),
+        )
     }
 
     fn record_balance_trace(
@@ -1143,6 +764,7 @@ impl<'a> Backtest<'a> {
         fill_price: f64,
         pnl: f64,
         fee_paid: f64,
+        btc_price: f64,
         before: BalanceSnapshot,
         after: BalanceSnapshot,
     ) {
@@ -1183,7 +805,7 @@ impl<'a> Backtest<'a> {
             fill_price,
             pnl,
             fee_paid,
-            btc_price: self.btc_usd_prices[k],
+            btc_price,
             usd_cash_wallet_before: before.usd_cash_wallet,
             usd_cash_wallet_after: after.usd_cash_wallet,
             usd_total_balance_before: before.usd_total_balance,
@@ -1225,34 +847,9 @@ impl<'a> Backtest<'a> {
     {
         let balance = self.balance.usd_total_balance_rounded;
         let balance_raw = self.balance.usd_total_balance;
-        let (effective_cumsum_max, effective_cumsum_last) = self.effective_pnl_cumsum(k);
 
-        let long_allowance = if self.bot_params_master.long.unstuck_enabled
-            && self.bot_params_master.long.unstuck_loss_allowance_pct > 0.0
-        {
-            calc_auto_unstuck_allowance(
-                balance_raw,
-                self.bot_params_master.long.unstuck_loss_allowance_pct
-                    * self.bot_params_master.long.total_wallet_exposure_limit,
-                effective_cumsum_max,
-                effective_cumsum_last,
-            )
-        } else {
-            0.0
-        };
-        let short_allowance = if self.bot_params_master.short.unstuck_enabled
-            && self.bot_params_master.short.unstuck_loss_allowance_pct > 0.0
-        {
-            calc_auto_unstuck_allowance(
-                balance_raw,
-                self.bot_params_master.short.unstuck_loss_allowance_pct
-                    * self.bot_params_master.short.total_wallet_exposure_limit,
-                effective_cumsum_max,
-                effective_cumsum_last,
-            )
-        } else {
-            0.0
-        };
+        let long_allowance = self.unstuck_allowance_diagnostic(LONG);
+        let short_allowance = self.unstuck_allowance_diagnostic(SHORT);
 
         let symbols: Vec<orchestrator::SymbolInput> = indices
             .into_iter()
@@ -1280,9 +877,9 @@ impl<'a> Backtest<'a> {
                         (0.0, 0.0)
                     };
                     Some(orchestrator::NextCandle {
-                        limit_order_fill_buffer_pct: self
+                        limit_order_fill_buffer_fraction: self
                             .backtest_params
-                            .limit_order_fill_buffer_pct,
+                            .limit_order_fill_buffer_fraction,
                         low,
                         high,
                         tradable: tradable_next,
@@ -1318,7 +915,8 @@ impl<'a> Backtest<'a> {
                     }
                 }
 
-                if self.backtest_params.filter_by_min_effective_cost {
+                self.apply_organillo_modes(idx, k, &mut mode_long, &mut mode_short);
+                {
                     if !self.coin_passes_min_effective_cost(idx, LONG) && pos_long.size == 0.0 {
                         mode_long = Some(orchestrator::TradingMode::GracefulStop);
                     }
@@ -1339,7 +937,7 @@ impl<'a> Backtest<'a> {
 
                 {
                     let strategy = &self.strategy_params[idx].long;
-                    let (span0, span1) = strategy_ema_spans(strategy);
+                    let (span0, span1) = strategy_price_ema_spans_minutes(strategy);
                     let mut spans = [span0, span1, (span0 * span1).sqrt()];
                     spans.sort_by(|a, b| a.partial_cmp(b).unwrap());
                     for (span, value) in spans.into_iter().zip(self.emas[idx].long.into_iter()) {
@@ -1348,7 +946,7 @@ impl<'a> Backtest<'a> {
                 }
                 {
                     let strategy = &self.strategy_params[idx].short;
-                    let (span0, span1) = strategy_ema_spans(strategy);
+                    let (span0, span1) = strategy_price_ema_spans_minutes(strategy);
                     let mut spans = [span0, span1, (span0 * span1).sqrt()];
                     spans.sort_by(|a, b| a.partial_cmp(b).unwrap());
                     for (span, value) in spans.into_iter().zip(self.emas[idx].short.into_iter()) {
@@ -1368,83 +966,70 @@ impl<'a> Backtest<'a> {
                         }
                     }
                 }
-                let vol_span_long = self.bot_params_master.long.filter_volume_ema_span_1m as f64;
-                let vol_span_short = self.bot_params_master.short.filter_volume_ema_span_1m as f64;
-                let lr_span_long = self.bot_params_master.long.filter_volatility_ema_span_1m as f64;
+                let vol_span_long = self.bot_params_master.long.forager_volume_ema_span_minutes as f64;
+                let vol_span_short = self.bot_params_master.short.forager_volume_ema_span_minutes as f64;
+                let lr_span_long = self.bot_params_master.long.forager_log_range_ema_span_minutes as f64;
                 let lr_span_short =
-                    self.bot_params_master.short.filter_volatility_ema_span_1m as f64;
+                    self.bot_params_master.short.forager_log_range_ema_span_minutes as f64;
 
                 debug_assert_eq!(
-                    self.bot_params[idx].long.filter_volume_ema_span_1m as f64, vol_span_long,
-                    "coin {} long filter_volume_ema_span_1m differs from master",
+                    self.bot_params[idx].long.forager_volume_ema_span_minutes as f64, vol_span_long,
+                    "coin {} long forager_volume_ema_span_minutes differs from master",
                     idx
                 );
                 debug_assert_eq!(
-                    self.bot_params[idx].short.filter_volume_ema_span_1m as f64, vol_span_short,
-                    "coin {} short filter_volume_ema_span_1m differs from master",
+                    self.bot_params[idx].short.forager_volume_ema_span_minutes as f64, vol_span_short,
+                    "coin {} short forager_volume_ema_span_minutes differs from master",
                     idx
                 );
                 debug_assert_eq!(
-                    self.bot_params[idx].long.filter_volatility_ema_span_1m as f64, lr_span_long,
-                    "coin {} long filter_volatility_ema_span_1m differs from master",
+                    self.bot_params[idx].long.forager_log_range_ema_span_minutes as f64, lr_span_long,
+                    "coin {} long forager_log_range_ema_span_minutes differs from master",
                     idx
                 );
                 debug_assert_eq!(
-                    self.bot_params[idx].short.filter_volatility_ema_span_1m as f64, lr_span_short,
-                    "coin {} short filter_volatility_ema_span_1m differs from master",
+                    self.bot_params[idx].short.forager_log_range_ema_span_minutes as f64, lr_span_short,
+                    "coin {} short forager_log_range_ema_span_minutes differs from master",
                     idx
                 );
 
-                m1.signed_unilateralness = self.unilateralness_at(idx, k);
-                // Push order must match the positions assigned by make_orchestrator_ema_slots.
+                m1.signed_rms_directionality = self.rms_directionality_at(idx, k);
+                // Append in the same order as the slots used to refresh the cache.
                 let slots = self.orchestrator_ema_slots[idx];
-                if slots.m1_volume_long.is_some() {
-                    m1.volume.push((vol_span_long, self.emas[idx].vol_long));
-                }
-                if slots.m1_volume_short.is_some() {
-                    m1.volume.push((vol_span_short, self.emas[idx].vol_short));
-                }
-                if slots.m1_log_range.forager_long.is_some() {
-                    m1.log_range
-                        .push((lr_span_long, self.emas[idx].log_range_long));
-                }
-                if slots.m1_log_range.forager_short.is_some() {
-                    m1.log_range
-                        .push((lr_span_short, self.emas[idx].log_range_short));
-                }
-                if slots.m1_log_range.offset_long.is_some() {
-                    if let Some(span) =
-                        strategy_offset_volatility_span_minutes(&self.strategy_params[idx].long)
-                    {
-                        m1.log_range
-                            .push((span, self.emas[idx].volatility_ema_1m_long));
+                let ema = &self.emas[idx];
+                for (slot, entry) in slots.volume.into_iter().zip([
+                    (vol_span_long, ema.vol_long),
+                    (vol_span_short, ema.vol_short),
+                ]) {
+                    if slot.is_some() {
+                        m1.volume.push(entry);
                     }
                 }
-                if slots.m1_log_range.offset_short.is_some() {
-                    if let Some(span) =
-                        strategy_offset_volatility_span_minutes(&self.strategy_params[idx].short)
-                    {
-                        m1.log_range
-                            .push((span, self.emas[idx].volatility_ema_1m_short));
+                for (slot, entry) in slots.forager_log_range.into_iter().zip([
+                    (lr_span_long, ema.log_range_long),
+                    (lr_span_short, ema.log_range_short),
+                ]) {
+                    if slot.is_some() {
+                        m1.log_range.push(entry);
+                    }
+                }
+                for (slot, (strategy, value)) in slots.strategy_log_range_m1.into_iter().zip([
+                    (&self.strategy_params[idx].long, ema.log_range_ema_1m_long),
+                    (&self.strategy_params[idx].short, ema.log_range_ema_1m_short),
+                ]) {
+                    if slot.is_some() {
+                        let span = strategy_log_range_ema_span_minutes(strategy)
+                            .expect("published strategy log-range EMA has a span");
+                        m1.log_range.push((span, value));
                     }
                 }
 
-                if slots.h1_log_range.long.is_some() {
-                    if let Some(span) =
-                        strategy_entry_volatility_span_hours(&self.strategy_params[idx].long)
-                    {
-                        h1.log_range
-                            .push((span, self.emas[idx].volatility_ema_1h_long));
-                    }
-                }
-                if slots.h1_log_range.short.is_some() {
-                    if let Some(span) =
-                        strategy_entry_volatility_span_hours(&self.strategy_params[idx].short)
-                    {
-                        h1.log_range
-                            .push((span, self.emas[idx].volatility_ema_1h_short));
-                    }
-                }
+                refresh_orchestrator_hourly_log_ranges(
+                    &mut h1.log_range,
+                    &self.strategy_params[idx],
+                    ema,
+                    self.maintained_emas.strategy_log_range_h1,
+                );
 
                 let emas = OrchestratorEmaBundle { m1, h1 };
 
@@ -1452,18 +1037,26 @@ impl<'a> Backtest<'a> {
                 let trailing_short = self.trailing_prices.short[idx].clone();
 
                 orchestrator::SymbolInput {
+                    inception_timestamp_ms: self
+                        .backtest_params
+                        .inception_timestamps_ms
+                        .get(idx)
+                        .copied()
+                        .flatten(),
                     symbol_idx: idx,
+                    symbol: self.backtest_params.coins[idx].clone(),
                     order_book,
                     exchange,
                     tradable,
                     allow_missing_strategy_inputs: false,
-                    unilateralness_warmup_spans: self.unilateralness_warmup_spans(idx, k),
-                    unilateralness_unavailable: Default::default(),
+                    rms_directionality_warmup_spans: self.rms_directionality_warmup_spans(idx, k),
+                    rms_directionality_unavailable: Default::default(),
                     next_candle,
                     effective_min_cost,
                     emas,
                     forager_m1: None,
                     long: orchestrator::SymbolSideInput {
+                        minimum_coin_age_days: self.backtest_params.minimum_coin_age_days[LONG],
                         mode: mode_long,
                         position: pos_long,
                         trailing: trailing_long,
@@ -1476,6 +1069,7 @@ impl<'a> Backtest<'a> {
                         runtime_budget: Some(self.runtime_budget[idx].long.clone()),
                     },
                     short: orchestrator::SymbolSideInput {
+                        minimum_coin_age_days: self.backtest_params.minimum_coin_age_days[SHORT],
                         mode: mode_short,
                         position: pos_short,
                         trailing: trailing_short,
@@ -1496,19 +1090,24 @@ impl<'a> Backtest<'a> {
             balance,
             balance_raw,
             global: orchestrator::OrchestratorGlobal {
+                side_activation: self.backtest_params.side_activation,
+                forager_score_hysteresis: self.backtest_params.forager_score_hysteresis,
                 filter_by_min_effective_cost: self.backtest_params.filter_by_min_effective_cost,
                 market_orders_allowed: self.backtest_params.market_orders_allowed,
-                market_order_near_touch_threshold: self
+                market_order_near_touch_fraction: self
                     .backtest_params
-                    .market_order_near_touch_threshold,
-                market_order_slippage_pct: self.backtest_params.market_order_slippage_pct,
+                    .market_order_near_touch_fraction,
+                market_order_slippage_fraction: self.backtest_params.market_order_slippage_fraction,
                 panic_close_market: false,
                 auto_unstuck_allowed: Some(true),
                 unstuck_allowance_long: long_allowance,
                 unstuck_allowance_short: short_allowance,
-                max_realized_loss_pct: self.backtest_params.max_realized_loss_pct,
-                realized_pnl_cumsum_max: effective_cumsum_max,
-                realized_pnl_cumsum_last: effective_cumsum_last,
+                loss_gate_enabled: self.backtest_params.loss_gate_enabled,
+                limit_orders_post_only: true,
+                loss_gate_max_drawdown_fraction: self
+                    .backtest_params
+                    .loss_gate_max_drawdown_fraction,
+                realized_pnl_drawdown: self.realized_loss_memory.drawdown(),
                 sort_global: false,
                 global_bot_params: self.bot_params_master.clone(),
                 hedge_mode: self.backtest_params.hedge_mode,
@@ -1517,6 +1116,7 @@ impl<'a> Backtest<'a> {
             symbols,
             peek_hints,
             forager_hysteresis,
+            forager_ranking_ready: Default::default(),
         }
     }
 
@@ -1534,38 +1134,14 @@ impl<'a> Backtest<'a> {
         input.balance = self.balance.usd_total_balance_rounded;
         input.balance_raw = self.balance.usd_total_balance;
         input.timestamp_ms = self.first_timestamp_ms + (k as u64) * self.interval_ms;
+        input.global.side_activation = self.backtest_params.side_activation;
 
-        let balance_raw = input.balance_raw;
-        let (effective_cumsum_max, effective_cumsum_last) = self.effective_pnl_cumsum(k);
-        input.global.unstuck_allowance_long = if self.bot_params_master.long.unstuck_enabled
-            && self.bot_params_master.long.unstuck_loss_allowance_pct > 0.0
-        {
-            calc_auto_unstuck_allowance(
-                balance_raw,
-                self.bot_params_master.long.unstuck_loss_allowance_pct
-                    * self.bot_params_master.long.total_wallet_exposure_limit,
-                effective_cumsum_max,
-                effective_cumsum_last,
-            )
-        } else {
-            0.0
-        };
-        input.global.unstuck_allowance_short = if self.bot_params_master.short.unstuck_enabled
-            && self.bot_params_master.short.unstuck_loss_allowance_pct > 0.0
-        {
-            calc_auto_unstuck_allowance(
-                balance_raw,
-                self.bot_params_master.short.unstuck_loss_allowance_pct
-                    * self.bot_params_master.short.total_wallet_exposure_limit,
-                effective_cumsum_max,
-                effective_cumsum_last,
-            )
-        } else {
-            0.0
-        };
-        input.global.max_realized_loss_pct = self.backtest_params.max_realized_loss_pct;
-        input.global.realized_pnl_cumsum_max = effective_cumsum_max;
-        input.global.realized_pnl_cumsum_last = effective_cumsum_last;
+        input.global.unstuck_allowance_long = self.unstuck_allowance_diagnostic(LONG);
+        input.global.unstuck_allowance_short = self.unstuck_allowance_diagnostic(SHORT);
+        input.global.loss_gate_enabled = self.backtest_params.loss_gate_enabled;
+        input.global.loss_gate_max_drawdown_fraction =
+            self.backtest_params.loss_gate_max_drawdown_fraction;
+        input.global.realized_pnl_drawdown = self.realized_loss_memory.drawdown();
 
         input.peek_hints = peek_hints;
         input.forager_hysteresis = forager_hysteresis;
@@ -1590,7 +1166,9 @@ impl<'a> Backtest<'a> {
                     (0.0, 0.0)
                 };
                 Some(orchestrator::NextCandle {
-                    limit_order_fill_buffer_pct: self.backtest_params.limit_order_fill_buffer_pct,
+                    limit_order_fill_buffer_fraction: self
+                        .backtest_params
+                        .limit_order_fill_buffer_fraction,
                     low,
                     high,
                     tradable: tradable_next,
@@ -1639,7 +1217,8 @@ impl<'a> Backtest<'a> {
                 }
             }
 
-            if self.backtest_params.filter_by_min_effective_cost {
+            self.apply_organillo_modes(idx, k, &mut mode_long, &mut mode_short);
+            {
                 if !self.coin_passes_min_effective_cost(idx, LONG) && pos_long.size == 0.0 {
                     mode_long = Some(orchestrator::TradingMode::GracefulStop);
                 }
@@ -1657,17 +1236,9 @@ impl<'a> Backtest<'a> {
 
             sym.long.mode = mode_long;
             sym.short.mode = mode_short;
-            if self.hsl_enabled() {
-                let long = self.hsl_order_params(LONG, idx);
-                let short = self.hsl_order_params(SHORT, idx);
-                sym.long.bot_params.hsl_enabled = long.hsl_enabled;
-                sym.long.bot_params.hsl_panic_close_order_type = long.hsl_panic_close_order_type;
-                sym.short.bot_params.hsl_enabled = short.hsl_enabled;
-                sym.short.bot_params.hsl_panic_close_order_type = short.hsl_panic_close_order_type;
-            }
 
-            sym.emas.m1.signed_unilateralness = self.unilateralness_at(idx, k);
-            sym.unilateralness_warmup_spans = self.unilateralness_warmup_spans(idx, k);
+            sym.emas.m1.signed_rms_directionality = self.rms_directionality_at(idx, k);
+            sym.rms_directionality_warmup_spans = self.rms_directionality_warmup_spans(idx, k);
             // Update EMA values (spans are stable; we overwrite only values).
             // m1.close: 3 long then 3 short.
             if sym.emas.m1.close.len() >= 6 {
@@ -1691,46 +1262,36 @@ impl<'a> Backtest<'a> {
                 }
             }
             let slots = self.orchestrator_ema_slots[idx];
-            if let Some(slot) = slots.m1_volume_long {
-                if sym.emas.m1.volume.len() > slot {
-                    sym.emas.m1.volume[slot].1 = self.emas[idx].vol_long;
-                }
-            }
-            if let Some(slot) = slots.m1_volume_short {
-                if sym.emas.m1.volume.len() > slot {
-                    sym.emas.m1.volume[slot].1 = self.emas[idx].vol_short;
-                }
-            }
-            if let Some(slot) = slots.m1_log_range.forager_long {
-                if sym.emas.m1.log_range.len() > slot {
-                    sym.emas.m1.log_range[slot].1 = self.emas[idx].log_range_long;
-                }
-            }
-            if let Some(slot) = slots.m1_log_range.forager_short {
-                if sym.emas.m1.log_range.len() > slot {
-                    sym.emas.m1.log_range[slot].1 = self.emas[idx].log_range_short;
-                }
-            }
-            if let Some(slot) = slots.m1_log_range.offset_long {
-                if sym.emas.m1.log_range.len() > slot {
-                    sym.emas.m1.log_range[slot].1 = self.emas[idx].volatility_ema_1m_long;
-                }
-            }
-            if let Some(slot) = slots.m1_log_range.offset_short {
-                if sym.emas.m1.log_range.len() > slot {
-                    sym.emas.m1.log_range[slot].1 = self.emas[idx].volatility_ema_1m_short;
-                }
-            }
-            if let Some(slot) = slots.h1_log_range.long {
-                if sym.emas.h1.log_range.len() > slot {
-                    sym.emas.h1.log_range[slot].1 = self.emas[idx].volatility_ema_1h_long;
-                }
-            }
-            if let Some(slot) = slots.h1_log_range.short {
-                if sym.emas.h1.log_range.len() > slot {
-                    sym.emas.h1.log_range[slot].1 = self.emas[idx].volatility_ema_1h_short;
-                }
-            }
+            let ema = &self.emas[idx];
+            let minute = &mut sym.emas.m1;
+            update_ema_slot(&mut minute.volume, slots.volume[LONG], ema.vol_long);
+            update_ema_slot(&mut minute.volume, slots.volume[SHORT], ema.vol_short);
+            update_ema_slot(
+                &mut minute.log_range,
+                slots.forager_log_range[LONG],
+                ema.log_range_long,
+            );
+            update_ema_slot(
+                &mut minute.log_range,
+                slots.forager_log_range[SHORT],
+                ema.log_range_short,
+            );
+            update_ema_slot(
+                &mut minute.log_range,
+                slots.strategy_log_range_m1[LONG],
+                ema.log_range_ema_1m_long,
+            );
+            update_ema_slot(
+                &mut minute.log_range,
+                slots.strategy_log_range_m1[SHORT],
+                ema.log_range_ema_1m_short,
+            );
+            refresh_orchestrator_hourly_log_ranges(
+                &mut sym.emas.h1.log_range,
+                &self.strategy_params[idx],
+                ema,
+                self.maintained_emas.strategy_log_range_h1,
+            );
         }
 
         input
@@ -1779,19 +1340,28 @@ impl<'a> Backtest<'a> {
         backtest_params: &BacktestParams,
     ) -> Self {
         assert!(
-            backtest_params.maker_fee.is_finite(),
-            "backtest maker_fee must be finite"
+            backtest_params.maker_fee_fraction.is_finite(),
+            "backtest maker_fee_fraction must be finite"
         );
         assert!(
-            backtest_params.taker_fee.is_finite(),
-            "backtest taker_fee must be finite"
+            backtest_params.taker_fee_fraction.is_finite(),
+            "backtest taker_fee_fraction must be finite"
         );
-        crate::limit_fills::validate_buffer(backtest_params.limit_order_fill_buffer_pct)
+        crate::limit_fills::validate_buffer(backtest_params.limit_order_fill_buffer_fraction)
             .expect("invalid backtest fill buffer");
+        for days in backtest_params.minimum_coin_age_days {
+            crate::age_admission::validate_minimum_days(days).expect("invalid minimum coin age");
+        }
+        assert!(
+            backtest_params.inception_timestamps_ms.is_empty()
+                || backtest_params.inception_timestamps_ms.len() == bot_params.len(),
+            "inception timestamps must match the active coin count"
+        );
         let mut balance = Balance::default();
-        balance.btc_collateral_cap = backtest_params.btc_collateral_cap.max(0.0);
-        balance.btc_collateral_ltv_cap = backtest_params.btc_collateral_ltv_cap;
-        balance.use_btc_collateral = balance.btc_collateral_cap > 0.0;
+        balance.btc_collateral_target_ratio = backtest_params.btc_collateral_target_ratio.max(0.0);
+        balance.max_usd_debt_to_wallet_value_ratio =
+            backtest_params.max_usd_debt_to_wallet_value_ratio;
+        balance.use_btc_collateral = balance.btc_collateral_target_ratio > 0.0;
 
         let starting_balance = backtest_params.starting_balance;
         let initial_btc_price = btc_usd_prices[0].max(f64::EPSILON);
@@ -1954,18 +1524,18 @@ impl<'a> Backtest<'a> {
                     log_range_short: 0.0,
                     log_range_short_num: 0.0,
                     log_range_short_den: 1.0,
-                    volatility_ema_1m_long: 0.0,
-                    volatility_ema_1m_long_num: 0.0,
-                    volatility_ema_1m_long_den: 1.0,
-                    volatility_ema_1m_short: 0.0,
-                    volatility_ema_1m_short_num: 0.0,
-                    volatility_ema_1m_short_den: 1.0,
-                    volatility_ema_1h_long: 0.0,
-                    volatility_ema_1h_long_num: 0.0,
-                    volatility_ema_1h_long_den: 1.0,
-                    volatility_ema_1h_short: 0.0,
-                    volatility_ema_1h_short_num: 0.0,
-                    volatility_ema_1h_short_den: 1.0,
+                    log_range_ema_1m_long: 0.0,
+                    log_range_ema_1m_long_num: 0.0,
+                    log_range_ema_1m_long_den: 0.0,
+                    log_range_ema_1m_short: 0.0,
+                    log_range_ema_1m_short_num: 0.0,
+                    log_range_ema_1m_short_den: 0.0,
+                    log_range_ema_1h_long: 0.0,
+                    log_range_ema_1h_long_num: 0.0,
+                    log_range_ema_1h_long_den: 0.0,
+                    log_range_ema_1h_short: 0.0,
+                    log_range_ema_1h_short_num: 0.0,
+                    log_range_ema_1h_short_den: 0.0,
                 }
             })
             .collect();
@@ -1976,13 +1546,13 @@ impl<'a> Backtest<'a> {
         let mut bot_params = bot_params;
         let bot_params_original = bot_params.clone();
         for bp in bot_params.iter_mut() {
-            if bp.long.wallet_exposure_limit == 0.0 && bp.long.n_positions > 0 {
-                bp.long.wallet_exposure_limit =
-                    bp.long.total_wallet_exposure_limit / bp.long.n_positions as f64;
+            if bp.long.wallet_exposure_limit_ratio == 0.0 && bp.long.n_positions > 0 {
+                bp.long.wallet_exposure_limit_ratio =
+                    bp.long.total_wallet_exposure_limit_ratio / bp.long.n_positions as f64;
             }
-            if bp.short.wallet_exposure_limit == 0.0 && bp.short.n_positions > 0 {
-                bp.short.wallet_exposure_limit =
-                    bp.short.total_wallet_exposure_limit / bp.short.n_positions as f64;
+            if bp.short.wallet_exposure_limit_ratio == 0.0 && bp.short.n_positions > 0 {
+                bp.short.wallet_exposure_limit_ratio =
+                    bp.short.total_wallet_exposure_limit_ratio / bp.short.n_positions as f64;
             }
         }
         let strategy_params_parsed: Vec<StrategyParamsPair> = strategy_params
@@ -2009,7 +1579,6 @@ impl<'a> Backtest<'a> {
                 short: make_runtime_budget_state(&bp.short, configured_n_positions.short),
             })
             .collect();
-
         // Calculate EMA alphas for each coin, adjusted for candle interval
         let interval = backtest_params.candle_interval_minutes;
         let ema_alphas: Vec<EmaAlphas> = bot_params
@@ -2033,56 +1602,57 @@ impl<'a> Backtest<'a> {
             .collect();
         let any_trailing_long = trailing_enabled.iter().any(|te| te.long);
         let any_trailing_short = trailing_enabled.iter().any(|te| te.short);
-        let needs_log_range_long = bot_params
-            .iter()
-            .any(|bp| bp.long.forager_score_weights.volatility != 0.0)
-            || strategy_params_parsed
+        let strategy_log_range_m1 = [
+            strategy_params_parsed
                 .iter()
-                .any(|sp| strategy_needs_log_range_1m(&sp.long));
-        let needs_log_range_short = bot_params
-            .iter()
-            .any(|bp| bp.short.forager_score_weights.volatility != 0.0)
-            || strategy_params_parsed
+                .any(|sp| strategy_needs_log_range_1m(&sp.long)),
+            strategy_params_parsed
                 .iter()
-                .any(|sp| strategy_needs_log_range_1m(&sp.short));
-        let needs_volatility_ema_1m_long = strategy_params_parsed
-            .iter()
-            .any(|sp| strategy_needs_log_range_1m(&sp.long));
-        let needs_volatility_ema_1m_short = strategy_params_parsed
-            .iter()
-            .any(|sp| strategy_needs_log_range_1m(&sp.short));
-        let needs_volatility_ema_1h_long = strategy_params_parsed
-            .iter()
-            .any(|sp| strategy_needs_log_range_1h(&sp.long));
-        let needs_volatility_ema_1h_short = strategy_params_parsed
-            .iter()
-            .any(|sp| strategy_needs_log_range_1h(&sp.short));
-        let needs_volume_ema_long = bot_params.iter().any(|bp| {
-            bp.long.forager_volume_drop_pct != 0.0 || bp.long.forager_score_weights.volume != 0.0
-        });
-        let needs_volume_ema_short = bot_params.iter().any(|bp| {
-            bp.short.forager_volume_drop_pct != 0.0 || bp.short.forager_score_weights.volume != 0.0
-        });
+                .any(|sp| strategy_needs_log_range_1m(&sp.short)),
+        ];
         let maintained_emas = MaintainedEmas {
-            volume_long: needs_volume_ema_long,
-            volume_short: needs_volume_ema_short,
-            log_range_long: needs_log_range_long,
-            log_range_short: needs_log_range_short,
-            volatility_1m_long: needs_volatility_ema_1m_long,
-            volatility_1m_short: needs_volatility_ema_1m_short,
-            volatility_1h_long: needs_volatility_ema_1h_long,
-            volatility_1h_short: needs_volatility_ema_1h_short,
+            volume: [
+                bot_params
+                    .iter()
+                    .any(|bp| bp.long.forager_score_weights.volume != 0.0),
+                bot_params
+                    .iter()
+                    .any(|bp| bp.short.forager_score_weights.volume != 0.0),
+            ],
+            forager_log_range: [
+                strategy_log_range_m1[LONG]
+                    || bot_params
+                        .iter()
+                        .any(|bp| bp.long.forager_score_weights.log_range != 0.0),
+                strategy_log_range_m1[SHORT]
+                    || bot_params
+                        .iter()
+                        .any(|bp| bp.short.forager_score_weights.log_range != 0.0),
+            ],
+            strategy_log_range_m1,
+            strategy_log_range_h1: [
+                strategy_params_parsed
+                    .iter()
+                    .any(|sp| strategy_needs_log_range_1h(&sp.long)),
+                strategy_params_parsed
+                    .iter()
+                    .any(|sp| strategy_needs_log_range_1h(&sp.short)),
+            ],
         };
-        let orchestrator_ema_slots: Vec<OrchestratorEmaSlots> = strategy_params_parsed
+        let orchestrator_ema_slots = strategy_params_parsed
             .iter()
             .map(|sp| make_orchestrator_ema_slots(sp, maintained_emas))
             .collect();
         let btc_collateral_initialized = !balance.use_btc_collateral;
 
-        let rms_enabled = crate::unilateralness::backtest_enabled_sides(
-            &bot_params, backtest_params.dynamic_wel_by_tradability,
+        let rms_enabled = crate::rms_directionality::backtest_enabled_sides(
+            &bot_params,
+            backtest_params.dynamic_wel_by_tradability,
+            backtest_params.side_activation,
         );
-        Backtest {
+        BacktestEngine {
+            eligibility: None,
+            eligibility_rows: None,
             hlcvs,
             btc_usd_prices,
             active_coin_indices,
@@ -2101,35 +1671,33 @@ impl<'a> Backtest<'a> {
             n_coins,
             ema_alphas,
             emas: initial_emas,
-            unilateralness: bot_params
+            ordinary_ema_bootstrapped: vec![false; n_coins],
+            rms_directionality: bot_params
                 .iter()
                 .zip(rms_enabled.iter())
                 .map(|(pair, enabled)| {
                     let mut trackers = Vec::new();
                     for (bp, enabled) in [&pair.long, &pair.short].iter().zip(enabled) {
                         if *enabled
-                            && !trackers.iter().any(|(span, _)| *span == bp.unilateralness_ema_span_1m)
+                            && !trackers
+                                .iter()
+                                .any(|(span, _)| *span == bp.rms_directionality_ema_span_minutes)
                         {
                             trackers.push((
-                                bp.unilateralness_ema_span_1m,
-                                crate::unilateralness::RollingRms::new(bp.unilateralness_ema_span_1m)
-                                    .expect("validated unilateralness span"),
+                                bp.rms_directionality_ema_span_minutes,
+                                crate::rms_directionality::RollingRms::new(
+                                    bp.rms_directionality_ema_span_minutes,
+                                )
+                                .expect("validated RMS directionality span"),
                             ));
                         }
                     }
                     trackers
                 })
                 .collect(),
-            unilateralness_step: None,
+            rms_directionality_step: None,
             orchestrator_ema_slots,
-            needs_volume_ema_long,
-            needs_volume_ema_short,
-            needs_log_range_long,
-            needs_log_range_short,
-            needs_volatility_ema_1m_long,
-            needs_volatility_ema_1m_short,
-            needs_volatility_ema_1h_long,
-            needs_volatility_ema_1h_short,
+            maintained_emas,
             coin_first_valid_idx: first_valid_idx,
             coin_last_valid_idx: last_valid_idx,
             coin_trade_start_idx: trade_start_idx,
@@ -2145,39 +1713,16 @@ impl<'a> Backtest<'a> {
             pnl_cumsum_running: 0.0,
             pnl_cumsum_max: 0.0,
             pnl_cumsum_running_net: 0.0,
-            pnl_cumsum_max_net: 0.0,
             pnl_cumsum_running_net_pside: [0.0, 0.0],
-            pnl_cumsum_running_net_coin_pside: [vec![0.0; n_coins], vec![0.0; n_coins]],
-            pnl_cumsum_max_net_coin_pside: [vec![0.0; n_coins], vec![0.0; n_coins]],
-            pnl_lookback_bars: if backtest_params.pnls_max_lookback_days < 0.0 {
-                usize::MAX
-            } else {
-                let minutes = backtest_params.pnls_max_lookback_days * 24.0 * 60.0;
-                (minutes / backtest_params.candle_interval_minutes.max(1) as f64)
-                    .ceil()
-                    .max(1.0) as usize
-            },
-            pnl_events: VecDeque::new(),
-            pnl_event_seq: 0,
-            rolling_pnl_peak_candidates: VecDeque::new(),
-            coin_pnl_events: [
-                (0..n_coins).map(|_| VecDeque::new()).collect(),
-                (0..n_coins).map(|_| VecDeque::new()).collect(),
-            ],
-            coin_pnl_event_seq: 0,
-            coin_rolling_pnl_peak_candidates: [
-                (0..n_coins).map(|_| VecDeque::new()).collect(),
-                (0..n_coins).map(|_| VecDeque::new()).collect(),
-            ],
             fills: Vec::new(),
             trading_enabled: TradingEnabled {
                 long: bot_params
                     .iter()
-                    .any(|bp| bp.long.entry_eligible && bp.long.wallet_exposure_limit != 0.0)
+                    .any(|bp| bp.long.entry_eligible && bp.long.wallet_exposure_limit_ratio != 0.0)
                     && bot_params_master.long.n_positions > 0,
                 short: bot_params
                     .iter()
-                    .any(|bp| bp.short.entry_eligible && bp.short.wallet_exposure_limit != 0.0)
+                    .any(|bp| bp.short.entry_eligible && bp.short.wallet_exposure_limit_ratio != 0.0)
                     && bot_params_master.short.n_positions > 0,
             },
             trailing_enabled,
@@ -2189,7 +1734,6 @@ impl<'a> Backtest<'a> {
             did_fill_short: vec![false; n_coins],
             last_increase_fill_timestamp_long: vec![None; n_coins],
             last_increase_fill_timestamp_short: vec![None; n_coins],
-            total_wallet_exposures: Vec::with_capacity(n_timesteps),
             equity_tracking_active: false,
             debug_writer: if DEBUG_DUMP_ORDERS {
                 DebugOrderWriter::new_for_mode()
@@ -2213,24 +1757,41 @@ impl<'a> Backtest<'a> {
                 }),
             max_tradable_coins_seen: EffectiveNPositions { long: 0, short: 0 },
             hsl_scopes: Vec::new(),
-            hsl_cutoffs: std::collections::BTreeMap::new(),
-            hsl_traces: std::collections::BTreeMap::new(),
-            hsl_slides: std::collections::BTreeMap::new(),
-            #[cfg(test)]
-            hsl_verify_slides: false,
-            #[cfg(test)]
-            hsl_slide_checks: 0,
+            hsl_scope_indices: Vec::new(),
+            hsl_initialized: false,
+            hsl_marks: vec![f64::NAN; n_coins],
+            realized_loss_memory_enabled: backtest_params.loss_gate_enabled || bot_params.iter().any(|pair| {
+                [&pair.long, &pair.short].iter().any(|p| {
+                    p.unstuck_enabled
+                        && p.unstuck_loss_allowance_fraction > 0.0
+                        && p.unstuck_exposure_trigger_ratio > 0.0
+                        && p.total_wallet_exposure_limit_ratio > 0.0
+                })
+            }),
+            realized_loss_memory: crate::hsl_decay::RealizedMemory::new(
+                backtest_params.realized_loss_memory_ema_span_minutes,
+                i64::try_from(backtest_params.first_timestamp_ms)
+                    .expect("risk timestamp exceeds i64"),
+            )
+            .expect("invalid realized-loss memory span"),
+            strategy_input_unavailable_count: 0,
             hsl_report: hsl_report::Report::new(
                 backtest_params.hsl_detailed_report && !backtest_params.metrics_only,
                 !backtest_params.metrics_only,
             ),
             btc_collateral_initialized,
             strategy_equity_series: Vec::new(),
-            strategy_equity_series_pside: [Vec::new(), Vec::new()],
-            strategy_equity_timestamps_ms_pside: [Vec::new(), Vec::new()],
             liquidated: false,
-            final_hard_stop_metrics: None,
-            final_strategy_equity_metrics: None,
+            core_request: None,
+            core_observer: None,
+            core_window: None,
+            core_half_life_days: crate::core_metrics::DEFAULT_EW_HALF_LIFE_DAYS,
+            final_core_metrics: None,
+            core_side_start: [0.0; 2],
+            core_marks: vec![f64::NAN; n_coins],
+            last_fill_index: None,
+            last_raw_account_equity: None,
+            core_actual_end_timestamp_ms: None,
             // EMAs already initialized in `emas`; no rolling buffers needed
         }
     }
@@ -2252,7 +1813,7 @@ impl<'a> Backtest<'a> {
                 }
             }
             if let Some((first, last)) = self.coin_valid_range(idx) {
-                let requires_rms = !self.unilateralness[idx].is_empty();
+                let requires_rms = !self.rms_directionality[idx].is_empty();
                 for k in first..=last {
                     if requires_rms && self.hlcvs_value(k, idx, CLOSE) <= 0.0 {
                         return Err(format!(
@@ -2272,6 +1833,12 @@ impl<'a> Backtest<'a> {
             }
         }
         Ok(())
+    }
+
+    fn tail_indicates_delisting(end: usize, n_timesteps: usize, interval_minutes: u64) -> bool {
+        const DELIST_TAIL_MINUTES: usize = 24 * 60;
+        n_timesteps.saturating_sub(1).saturating_sub(end)
+            > DELIST_TAIL_MINUTES / interval_minutes.max(1) as usize
     }
 
     fn validate_held_position_valuation(&self, k: usize) -> Result<(), String> {
@@ -2303,14 +1870,17 @@ impl<'a> Backtest<'a> {
         mut interrupted: impl FnMut() -> bool,
     ) -> Result<(Vec<Fill>, Equities), String> {
         self.validate_candle_coverage()?;
-        self.update_unilateralness(0)?;
+        self.initialize_hsl()?;
+        self.update_rms_directionality(0)?;
         let n_timesteps = self.hlcvs.shape()[0];
 
         // --- register first & last valid candle for every coin ---
         for idx in 0..self.n_coins {
             if let Some((_start, end)) = self.coin_valid_range(idx) {
-                if end.saturating_add(1400) < n_timesteps {
-                    // add only if delisted more than one day before last timestamp
+                if Self::tail_indicates_delisting(
+                    end, n_timesteps, self.backtest_params.candle_interval_minutes,
+                ) {
+                    // A tail more than one day before the dataset ends indicates a delisting.
                     self.last_valid_timestamps[idx] = Some(end);
                 }
             }
@@ -2326,8 +1896,9 @@ impl<'a> Backtest<'a> {
                 return Err(BACKTEST_INTERRUPTED.into());
             }
             self.current_step = k;
+            self.begin_core_metrics_if_due(k)?;
             self.validate_held_position_valuation(k)?;
-            self.update_unilateralness(k)?;
+            self.update_rms_directionality(k)?;
             for idx in 0..self.n_coins {
                 if !self.trade_activation_logged[idx] && self.coin_is_tradeable_at(idx, k) {
                     self.trade_activation_logged[idx] = true;
@@ -2343,15 +1914,29 @@ impl<'a> Backtest<'a> {
                 }
             }
             self.check_for_fills(k)?;
+            let depleted_at_fill = self.balance.usd_total_balance <= 0.0;
+            let risk_close_timestamp =
+                i64::try_from(self.first_timestamp_ms + (k as u64 + 1) * self.interval_ms)
+                    .map_err(|_| "risk close timestamp overflow")?;
+            if self.realized_loss_memory_enabled {
+                self.realized_loss_memory.advance_to(risk_close_timestamp)?;
+            }
             self.update_emas(k);
             self.update_rounded_balance(k);
             self.update_trailing_prices(k);
             if self.equity_tracking_active
                 && self.balance.usd_total_balance.is_finite()
                 && (self.balance.usd_total_balance <= 0.0
-                    || (self.fills.last().is_some_and(|fill| fill.index == k)
+                    || ((self.last_fill_index == Some(k)
+                        || self.fills.last().is_some_and(|fill| fill.index == k))
                         && self.hsl_fill_is_terminal(k)))
             {
+                if !depleted_at_fill {
+                    // A terminal close valuation can only be known
+                    // after this bar completes. Retain that final economic
+                    // observation before recording metrics and stopping.
+                    self.update_hsl(k)?;
+                }
                 self.update_equities(k);
                 if !self.check_and_apply_liquidation(k) {
                     return Err(format!(
@@ -2359,12 +1944,13 @@ impl<'a> Backtest<'a> {
                         k, self.balance.usd_total_balance
                     ));
                 }
-                self.record_hsl_analysis(k, true);
+                self.record_core_observation(k, depleted_at_fill)?;
                 break;
             }
             let current_ts = self.first_timestamp_ms + (k as u64) * self.interval_ms;
             if k > warmup_bars && current_ts >= guard_timestamp_ms {
-                if self.update_n_positions_and_wallet_exposure_limits(k) {
+                self.bootstrap_ordinary_emas(k);
+                if self.update_n_positions_and_wallet_exposure_limit_ratios(k) {
                     self.equity_tracking_active = true;
                 }
                 self.initialize_btc_collateral_if_needed(k);
@@ -2375,12 +1961,11 @@ impl<'a> Backtest<'a> {
             if self.equity_tracking_active {
                 self.update_equities(k);
                 if self.check_and_apply_liquidation(k) {
-                    self.record_hsl_analysis(k, false);
+                    self.record_core_observation(k, false)?;
                     break;
                 }
-                self.record_hsl_analysis(k, false);
-                self.record_total_wallet_exposure();
             }
+            self.record_core_observation(k, false)?;
         }
         if let Some(mut writer) = self.debug_writer.take() {
             writer.finish();
@@ -2391,8 +1976,9 @@ impl<'a> Backtest<'a> {
         if let Some(profile) = self.orch_profile.take() {
             profile.write_to_file();
         }
-        self.final_hard_stop_metrics = Some(self.hard_stop_metrics());
-        self.final_strategy_equity_metrics = Some(self.strategy_equity_metrics_for_analysis());
+        if self.core_request.is_some() {
+            self.finish_core_metrics()?;
+        }
         let fills = std::mem::take(&mut self.fills);
         let equities = std::mem::take(&mut self.equities);
         Ok((fills, equities))
@@ -2400,12 +1986,15 @@ impl<'a> Backtest<'a> {
 
     #[inline(always)]
     fn liquidation_equity_floor_usd(&self) -> f64 {
-        let threshold = self.backtest_params.liquidation_threshold.max(0.0);
+        let threshold = self.backtest_params.equity_floor_fraction.max(0.0);
         self.backtest_params.starting_balance.max(0.0) * threshold
     }
 
-    fn check_and_apply_liquidation(&mut self, k: usize) -> bool {
-        let Some(&equity_usd) = self.equities.usd_total_equity.last() else {
+    fn check_and_apply_liquidation(&mut self, _k: usize) -> bool {
+        let Some(equity_usd) = self
+            .last_raw_account_equity
+            .or_else(|| self.equities.usd_total_equity.last().copied())
+        else {
             return false;
         };
         let floor_usd = self.liquidation_equity_floor_usd();
@@ -2422,17 +2011,38 @@ impl<'a> Backtest<'a> {
         }
         self.liquidated = true;
 
-        if let Some(last_usd_equity) = self.equities.usd_total_equity.last_mut() {
-            *last_usd_equity = floor_usd.max(0.0);
-        }
-        if let Some(last_btc_equity) = self.equities.btc_total_equity.last_mut() {
-            let btc_price = self.btc_usd_prices[k].max(f64::EPSILON);
-            *last_btc_equity = floor_usd.max(0.0) / btc_price;
-        }
         true
     }
 
-    fn update_n_positions_and_wallet_exposure_limits(&mut self, k: usize) -> bool {
+    #[inline(always)]
+    fn organillo_allowed(&self, idx: usize, k: usize) -> bool {
+        if ORGANILLO {
+            self.eligibility.unwrap()[[
+                self.eligibility_rows.unwrap()[k] as usize,
+                self.active_coin_indices[idx],
+            ]] != 0
+        } else {
+            true
+        }
+    }
+
+    fn apply_organillo_modes(
+        &self,
+        idx: usize,
+        k: usize,
+        long: &mut Option<orchestrator::TradingMode>,
+        short: &mut Option<orchestrator::TradingMode>,
+    ) {
+        if ORGANILLO && !self.organillo_allowed(idx, k) {
+            for mode in [long, short] {
+                if matches!(*mode, None | Some(orchestrator::TradingMode::Normal)) {
+                    *mode = Some(orchestrator::TradingMode::GracefulStop);
+                }
+            }
+        }
+    }
+
+    fn update_n_positions_and_wallet_exposure_limit_ratios(&mut self, k: usize) -> bool {
         let eligible: Vec<usize> = (0..self.n_coins)
             .filter(|&idx| self.coin_is_tradeable_at(idx, k))
             .collect();
@@ -2446,7 +2056,17 @@ impl<'a> Backtest<'a> {
             .copied()
             .filter(|&idx| {
                 self.bot_params_original[idx].long.entry_eligible
-                    && self.bot_params_original[idx].long.wallet_exposure_limit != 0.0
+                    && self.bot_params_original[idx].long.wallet_exposure_limit_ratio != 0.0
+                    && (self.positions.long[idx].size != 0.0
+                        || crate::age_admission::eligible(
+                            self.first_timestamp_ms + k as u64 * self.interval_ms,
+                            self.backtest_params
+                                .inception_timestamps_ms
+                                .get(idx)
+                                .copied()
+                                .flatten(),
+                            self.backtest_params.minimum_coin_age_days[LONG],
+                        ))
             })
             .collect();
         let eligible_short: Vec<usize> = eligible
@@ -2454,12 +2074,36 @@ impl<'a> Backtest<'a> {
             .copied()
             .filter(|&idx| {
                 self.bot_params_original[idx].short.entry_eligible
-                    && self.bot_params_original[idx].short.wallet_exposure_limit != 0.0
+                    && self.bot_params_original[idx].short.wallet_exposure_limit_ratio != 0.0
+                    && (self.positions.short[idx].size != 0.0
+                        || crate::age_admission::eligible(
+                            self.first_timestamp_ms + k as u64 * self.interval_ms,
+                            self.backtest_params
+                                .inception_timestamps_ms
+                                .get(idx)
+                                .copied()
+                                .flatten(),
+                            self.backtest_params.minimum_coin_age_days[SHORT],
+                        ))
             })
             .collect();
 
-        let tradable_long_now = eligible_long.len();
-        let tradable_short_now = eligible_short.len();
+        let tradable_long_now = if ORGANILLO {
+            eligible_long
+                .iter()
+                .filter(|&&i| self.organillo_allowed(i, k))
+                .count()
+        } else {
+            eligible_long.len()
+        };
+        let tradable_short_now = if ORGANILLO {
+            eligible_short
+                .iter()
+                .filter(|&&i| self.organillo_allowed(i, k))
+                .count()
+        } else {
+            eligible_short.len()
+        };
         let tradable_long_for_denom = if self.backtest_params.dynamic_wel_by_tradability {
             // Grow-only tradable universe: once a coin has been tradable, later delistings
             // do not reduce the denominator.
@@ -2493,20 +2137,26 @@ impl<'a> Backtest<'a> {
             self.configured_n_positions.short
         };
 
-        // avoid division by zero (possible directly after a delisting)
+        // A zero eligibility mask pauses entries, not the accounting clock.
+        // Preserve ordinary no-capacity behavior when the mask is not the cause.
         if self.effective_n_positions.long == 0 && self.effective_n_positions.short == 0 {
-            return false;
+            if !ORGANILLO
+                || ((self.configured_n_positions.long == 0 || eligible_long.is_empty())
+                    && (self.configured_n_positions.short == 0 || eligible_short.is_empty()))
+            {
+                return false;
+            }
         }
 
         // ---------- 3. dynamic WELs ----------
         let dyn_wel_long_base = if self.effective_n_positions.long > 0 {
-            self.bot_params_master.long.total_wallet_exposure_limit
+            self.bot_params_master.long.total_wallet_exposure_limit_ratio
                 / self.effective_n_positions.long as f64
         } else {
             0.0
         };
         let dyn_wel_short_base = if self.effective_n_positions.short > 0 {
-            self.bot_params_master.short.total_wallet_exposure_limit
+            self.bot_params_master.short.total_wallet_exposure_limit_ratio
                 / self.effective_n_positions.short as f64
         } else {
             0.0
@@ -2518,17 +2168,17 @@ impl<'a> Backtest<'a> {
             runtime_budget.short.effective_n_positions = self.effective_n_positions.short;
         }
         for &idx in &eligible_long {
-            if self.bot_params_original[idx].long.wallet_exposure_limit < 0.0 {
+            if self.bot_params_original[idx].long.wallet_exposure_limit_ratio < 0.0 {
                 self.runtime_budget[idx]
                     .long
-                    .effective_wallet_exposure_limit = dyn_wel_long_base;
+                    .effective_wallet_exposure_limit_ratio = dyn_wel_long_base;
             }
         }
         for &idx in &eligible_short {
-            if self.bot_params_original[idx].short.wallet_exposure_limit < 0.0 {
+            if self.bot_params_original[idx].short.wallet_exposure_limit_ratio < 0.0 {
                 self.runtime_budget[idx]
                     .short
-                    .effective_wallet_exposure_limit = dyn_wel_short_base;
+                    .effective_wallet_exposure_limit_ratio = dyn_wel_short_base;
             }
         }
         true
@@ -2559,10 +2209,11 @@ impl<'a> Backtest<'a> {
         }
 
         let btc_price = self.btc_usd_prices[k].max(f64::EPSILON);
-        let total_balance = self.balance.usd_total_balance;
-        let btc_value = self.balance.btc_collateral_cap * total_balance;
-        self.balance.btc_cash_wallet = btc_value / btc_price;
-        self.balance.usd_cash_wallet = total_balance - btc_value;
+        let total_wallet_value_usd = self.balance.usd_total_balance;
+        let btc_collateral_value_usd =
+            self.balance.btc_collateral_target_ratio * total_wallet_value_usd;
+        self.balance.btc_cash_wallet = btc_collateral_value_usd / btc_price;
+        self.balance.usd_cash_wallet = total_wallet_value_usd - btc_collateral_value_usd;
         self.balance.usd_total_balance =
             (self.balance.btc_cash_wallet * btc_price) + self.balance.usd_cash_wallet;
         self.balance.btc_total_balance = self.balance.usd_total_balance / btc_price;
@@ -2630,7 +2281,11 @@ impl<'a> Backtest<'a> {
     }
 
     fn coin_passes_min_effective_cost(&self, idx: usize, pside: usize) -> bool {
-        if !self.backtest_params.filter_by_min_effective_cost {
+        if !self
+            .backtest_params
+            .filter_by_min_effective_cost
+            .for_side(pside)
+        {
             return true;
         }
         if idx >= self.exchange_params_list.len() {
@@ -2651,154 +2306,20 @@ impl<'a> Backtest<'a> {
             SHORT => &self.strategy_params[idx].short,
             _ => return false,
         };
-        let entry_initial_qty_pct = strategy_initial_qty_pct(strategy);
-        if entry_initial_qty_pct <= 0.0 {
+        let entry_initial_qty_fraction = strategy_initial_qty_fraction(strategy);
+        if entry_initial_qty_fraction <= 0.0 {
             return false;
         }
         let base_limit = self
             .runtime_budget(idx, pside)
-            .effective_wallet_exposure_limit;
+            .effective_wallet_exposure_limit_ratio;
         if base_limit <= 0.0 {
             return false;
         }
-        let effective_limit = wallet_exposure_limit_with_allowance_from_base(bot, base_limit);
+        let effective_limit = wallet_exposure_limit_ratio_with_allowance_from_base(bot, base_limit);
         let projected_cost =
-            self.balance.usd_total_balance * effective_limit * entry_initial_qty_pct;
+            self.balance.usd_total_balance * effective_limit * entry_initial_qty_fraction;
         projected_cost >= min_cost
-    }
-
-    fn prune_rolling_pnl_window(&mut self, k: usize) {
-        if self.pnl_lookback_bars == 0 || self.pnl_lookback_bars == usize::MAX {
-            return;
-        }
-        while let Some(event) = self.pnl_events.front().copied() {
-            if k.saturating_sub(event.k) > self.pnl_lookback_bars {
-                self.pnl_events.pop_front();
-                if self
-                    .rolling_pnl_peak_candidates
-                    .front()
-                    .map(|candidate| candidate.seq == event.seq)
-                    .unwrap_or(false)
-                {
-                    self.rolling_pnl_peak_candidates.pop_front();
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn record_rolling_pnl(&mut self, k: usize, pnl: f64) {
-        if self.pnl_lookback_bars == 0 || self.pnl_lookback_bars == usize::MAX {
-            return;
-        }
-        self.prune_rolling_pnl_window(k);
-        let abs_cumulative_after = self.pnl_cumsum_running_net;
-        let seq = self.pnl_event_seq;
-        self.pnl_event_seq = self.pnl_event_seq.saturating_add(1);
-        self.pnl_events.push_back(RollingPnlEvent {
-            k,
-            pnl,
-            abs_cumulative_after,
-            seq,
-        });
-        while let Some(candidate) = self.rolling_pnl_peak_candidates.back().copied() {
-            if candidate.abs_cumulative_after <= abs_cumulative_after {
-                self.rolling_pnl_peak_candidates.pop_back();
-            } else {
-                break;
-            }
-        }
-        self.rolling_pnl_peak_candidates
-            .push_back(RollingPnlPeakCandidate {
-                seq,
-                abs_cumulative_after,
-            });
-    }
-
-    fn prune_coin_rolling_pnl_window(&mut self, k: usize, idx: usize, pside: usize) {
-        if self.pnl_lookback_bars == 0 || self.pnl_lookback_bars == usize::MAX {
-            return;
-        }
-        while let Some(event) = self.coin_pnl_events[pside][idx].front().copied() {
-            if k.saturating_sub(event.k) > self.pnl_lookback_bars {
-                self.coin_pnl_events[pside][idx].pop_front();
-                if self.coin_rolling_pnl_peak_candidates[pside][idx]
-                    .front()
-                    .map(|candidate| candidate.seq == event.seq)
-                    .unwrap_or(false)
-                {
-                    self.coin_rolling_pnl_peak_candidates[pside][idx].pop_front();
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn record_coin_rolling_pnl(&mut self, k: usize, idx: usize, pside: usize, pnl: f64) {
-        self.pnl_cumsum_running_net_coin_pside[pside][idx] += pnl;
-        self.pnl_cumsum_max_net_coin_pside[pside][idx] = self.pnl_cumsum_max_net_coin_pside[pside]
-            [idx]
-            .max(self.pnl_cumsum_running_net_coin_pside[pside][idx]);
-        if self.pnl_lookback_bars == 0 || self.pnl_lookback_bars == usize::MAX {
-            return;
-        }
-        self.prune_coin_rolling_pnl_window(k, idx, pside);
-        let abs_cumulative_after = self.pnl_cumsum_running_net_coin_pside[pside][idx];
-        let seq = self.coin_pnl_event_seq;
-        self.coin_pnl_event_seq = self.coin_pnl_event_seq.saturating_add(1);
-        self.coin_pnl_events[pside][idx].push_back(RollingPnlEvent {
-            k,
-            pnl,
-            abs_cumulative_after,
-            seq,
-        });
-        while let Some(candidate) = self.coin_rolling_pnl_peak_candidates[pside][idx]
-            .back()
-            .copied()
-        {
-            if candidate.abs_cumulative_after <= abs_cumulative_after {
-                self.coin_rolling_pnl_peak_candidates[pside][idx].pop_back();
-            } else {
-                break;
-            }
-        }
-        self.coin_rolling_pnl_peak_candidates[pside][idx].push_back(RollingPnlPeakCandidate {
-            seq,
-            abs_cumulative_after,
-        });
-    }
-
-    #[inline]
-    fn effective_pnl_cumsum(&mut self, k: usize) -> (f64, f64) {
-        if self.pnl_lookback_bars == usize::MAX {
-            return (self.pnl_cumsum_max_net, self.pnl_cumsum_running_net);
-        }
-        if self.pnl_lookback_bars > 0 {
-            self.prune_rolling_pnl_window(k);
-            if self.pnl_events.is_empty() {
-                return (0.0, 0.0);
-            }
-            // Match the live contract exactly: filter fills inside the active lookback window,
-            // then compute cumsum.max() / cumsum[-1] over just that filtered sequence.
-            // We keep the state incrementally for speed, but derive both values from the same
-            // absolute cumulative basis so the rolling peak can never fall below the current sum.
-            let base_abs_cumsum = self
-                .pnl_events
-                .front()
-                .map(|event| event.abs_cumulative_after - event.pnl)
-                .unwrap_or(0.0);
-            let rolling_peak = self
-                .rolling_pnl_peak_candidates
-                .front()
-                .map(|candidate| candidate.abs_cumulative_after - base_abs_cumsum)
-                .unwrap_or(0.0)
-                .max(0.0);
-            let rolling_current = self.pnl_cumsum_running_net - base_abs_cumsum;
-            return (rolling_peak, rolling_current);
-        }
-        (self.pnl_cumsum_max_net, self.pnl_cumsum_running_net)
     }
 
     fn apply_hard_stop_mode_overrides(
@@ -2812,44 +2333,57 @@ impl<'a> Backtest<'a> {
         self.apply_hsl_modes(idx, mode_long, mode_short);
     }
 
-    fn update_balance(&mut self, k: usize, pnl: f64, fee_paid: f64) {
+    fn update_balance(&mut self, btc_price: f64, pnl: f64, fee_paid: f64) {
         const CONVERSION_FEE_RATE: f64 = 0.001;
 
         // Apply fees immediately to the USD balance
         self.balance.usd_cash_wallet += fee_paid;
 
-        let btc_price = self.btc_usd_prices[k].max(f64::EPSILON);
         self.balance.usd_cash_wallet += pnl;
 
         if self.balance.use_btc_collateral {
-            let btc_value = self.balance.btc_cash_wallet * btc_price;
-            let equity = btc_value + self.balance.usd_cash_wallet;
+            let btc_collateral_value_usd = self.balance.btc_cash_wallet * btc_price;
+            let total_wallet_value_usd = btc_collateral_value_usd + self.balance.usd_cash_wallet;
 
-            if equity > 0.0 {
-                let current_ratio = btc_value / equity;
-                let target_cap = self.balance.btc_collateral_cap.max(0.0);
-                let debt = if self.balance.usd_cash_wallet < 0.0 {
+            if total_wallet_value_usd > 0.0 {
+                let btc_collateral_ratio = btc_collateral_value_usd / total_wallet_value_usd;
+                let btc_collateral_target_ratio = self.balance.btc_collateral_target_ratio.max(0.0);
+                let usd_debt = if self.balance.usd_cash_wallet < 0.0 {
                     -self.balance.usd_cash_wallet
                 } else {
                     0.0
                 };
-                let ltv = debt / equity;
+                let usd_debt_to_wallet_value_ratio = usd_debt / total_wallet_value_usd;
 
-                if target_cap > 0.0 && current_ratio + 1e-12 < target_cap {
-                    let ltv_allows = match self.balance.btc_collateral_ltv_cap {
-                        Some(cap) if cap.is_finite() && cap > 0.0 => ltv + 1e-12 < cap,
+                if btc_collateral_target_ratio > 0.0
+                    && btc_collateral_ratio + 1e-12 < btc_collateral_target_ratio
+                {
+                    let debt_ratio_allows = match self.balance.max_usd_debt_to_wallet_value_ratio {
+                        Some(max_usd_debt_to_wallet_value_ratio)
+                            if max_usd_debt_to_wallet_value_ratio.is_finite()
+                                && max_usd_debt_to_wallet_value_ratio > 0.0 =>
+                        {
+                            usd_debt_to_wallet_value_ratio + 1e-12
+                                < max_usd_debt_to_wallet_value_ratio
+                        }
                         _ => true,
                     };
 
-                    if ltv_allows {
-                        let mut usd_to_spend = (target_cap - current_ratio) * equity;
+                    if debt_ratio_allows {
+                        let mut usd_to_spend = (btc_collateral_target_ratio - btc_collateral_ratio)
+                            * total_wallet_value_usd;
 
-                        if let Some(cap) = self.balance.btc_collateral_ltv_cap {
-                            if cap.is_finite() && cap > 0.0 {
-                                let max_debt = cap * equity;
-                                let allowable_extra_debt = (max_debt - debt).max(0.0);
-                                if usd_to_spend > allowable_extra_debt {
-                                    usd_to_spend = allowable_extra_debt;
+                        if let Some(max_usd_debt_to_wallet_value_ratio) =
+                            self.balance.max_usd_debt_to_wallet_value_ratio
+                        {
+                            if max_usd_debt_to_wallet_value_ratio.is_finite()
+                                && max_usd_debt_to_wallet_value_ratio > 0.0
+                            {
+                                let max_usd_debt =
+                                    max_usd_debt_to_wallet_value_ratio * total_wallet_value_usd;
+                                let allowable_extra_usd_debt = (max_usd_debt - usd_debt).max(0.0);
+                                if usd_to_spend > allowable_extra_usd_debt {
+                                    usd_to_spend = allowable_extra_usd_debt;
                                 }
                             }
                         }
@@ -2927,24 +2461,21 @@ impl<'a> Backtest<'a> {
         &mut self,
         pside: usize,
         idx: usize,
-        k: usize,
+        origin: Option<hsl_report::ExecutionOrigin>,
         net_pnl: f64,
+        pre_fill_balance: f64,
     ) {
         let key = self.hsl_report_key(pside, idx);
-        // Fills precede the bar's ordinary balance revaluation. Observe
-        // current collateral here without mutating trading balances.
-        let balance = if self.balance.use_btc_collateral {
-            self.balance.btc_cash_wallet * self.btc_usd_prices[k] + self.balance.usd_cash_wallet
-        } else {
-            self.balance.usd_total_balance
-        };
-        let equity =
-            balance + self.unrealized_pnl_pside(LONG, k) + self.unrealized_pnl_pside(SHORT, k);
-        self.hsl_report.panic_fill(key, net_pnl, equity);
+        // Share the fill's raw causal balance, before any trading wallet update.
+        self.hsl_report.panic_fill(key, origin, net_pnl, pre_fill_balance);
     }
 
     fn update_equities(&mut self, k: usize) {
         let equity_usd = self.current_usd_equity_at(k);
+        self.last_raw_account_equity = Some(equity_usd);
+        if self.core_request.is_some() {
+            return;
+        }
         let btc_price = self.btc_usd_prices[k].max(f64::EPSILON);
         let equity_btc = equity_usd / btc_price;
 
@@ -2953,12 +2484,6 @@ impl<'a> Backtest<'a> {
         self.equities.usd_total_equity.push(equity_usd);
         self.equities.btc_total_equity.push(equity_btc);
         self.equities.timestamps_ms.push(timestamp_ms);
-    }
-
-    fn record_total_wallet_exposure(&mut self) {
-        // For analysis time series we record the net TWE (long + short, where short is negative).
-        let (_, _, twe_net) = self.compute_twe_components();
-        self.total_wallet_exposures.push(twe_net);
     }
 
     fn compute_twe_components(&self) -> (f64, f64, f64) {
@@ -2991,9 +2516,7 @@ impl<'a> Backtest<'a> {
     fn check_for_fills(&mut self, k: usize) -> Result<(), String> {
         self.did_fill_long.fill(false);
         self.did_fill_short.fill(false);
-        if self.trading_enabled.long
-            || (self.hsl_enabled() && self.positions.long.iter().any(|p| p.size != 0.0))
-        {
+        if self.trading_enabled.long || self.positions.long.iter().any(|p| p.size != 0.0) {
             for idx in 0..self.n_coins {
                 // Process close fills long
                 if !self.open_orders.long[idx].closes.is_empty() {
@@ -3013,7 +2536,10 @@ impl<'a> Backtest<'a> {
                     }
                 }
                 // Process entry fills long
-                if self.trading_enabled.long && !self.open_orders.long[idx].entries.is_empty() {
+                if self.backtest_params.side_activation.long
+                    && self.trading_enabled.long
+                    && !self.open_orders.long[idx].entries.is_empty()
+                {
                     let mut entries_to_process = Vec::new();
                     {
                         for entry_order in &self.open_orders.long[idx].entries {
@@ -3023,22 +2549,26 @@ impl<'a> Backtest<'a> {
                         }
                     }
                     for (order, exec) in entries_to_process {
+                        if ORGANILLO
+                            && !self.organillo_allowed(idx, k)
+                            && self.positions.long[idx].size == 0.0
+                        {
+                            continue;
+                        }
                         if self.hsl_enabled()
-                            && self.hsl_action(LONG, idx) != crate::hsl_controller::Action::Normal
+                            && self.hsl_action(LONG, idx) != crate::hsl_intent::Action::Normal
                         {
                             continue;
                         }
                         self.did_fill_long[idx] = true;
                         self.last_increase_fill_timestamp_long[idx] =
                             Some(self.first_timestamp_ms + (k as u64) * self.interval_ms);
-                        self.process_entry_fill_long(k, idx, &order, exec);
+                        self.process_entry_fill_long(k, idx, &order, exec)?;
                     }
                 }
             }
         }
-        if self.trading_enabled.short
-            || (self.hsl_enabled() && self.positions.short.iter().any(|p| p.size != 0.0))
-        {
+        if self.trading_enabled.short || self.positions.short.iter().any(|p| p.size != 0.0) {
             for idx in 0..self.n_coins {
                 // Process close fills short
                 if !self.open_orders.short[idx].closes.is_empty() {
@@ -3058,7 +2588,10 @@ impl<'a> Backtest<'a> {
                     }
                 }
                 // Process entry fills short
-                if self.trading_enabled.short && !self.open_orders.short[idx].entries.is_empty() {
+                if self.backtest_params.side_activation.short
+                    && self.trading_enabled.short
+                    && !self.open_orders.short[idx].entries.is_empty()
+                {
                     let mut entries_to_process = Vec::new();
                     {
                         for entry_order in &self.open_orders.short[idx].entries {
@@ -3068,15 +2601,21 @@ impl<'a> Backtest<'a> {
                         }
                     }
                     for (order, exec) in entries_to_process {
+                        if ORGANILLO
+                            && !self.organillo_allowed(idx, k)
+                            && self.positions.short[idx].size == 0.0
+                        {
+                            continue;
+                        }
                         if self.hsl_enabled()
-                            && self.hsl_action(SHORT, idx) != crate::hsl_controller::Action::Normal
+                            && self.hsl_action(SHORT, idx) != crate::hsl_intent::Action::Normal
                         {
                             continue;
                         }
                         self.did_fill_short[idx] = true;
                         self.last_increase_fill_timestamp_short[idx] =
                             Some(self.first_timestamp_ms + (k as u64) * self.interval_ms);
-                        self.process_entry_fill_short(k, idx, &order, exec);
+                        self.process_entry_fill_short(k, idx, &order, exec)?;
                     }
                 }
             }
@@ -3084,18 +2623,52 @@ impl<'a> Backtest<'a> {
         Ok(())
     }
 
-    /// Consume an exact fill boundary before another fill can reopen its scope.
-    /// Account for a scope flattening before a possible same-bar re-entry.
-    fn finish_hard_stop_episode_at_fill(
-        &mut self,
-        k: usize,
-        idx: usize,
-        filled_pside: usize,
-    ) -> Result<(), String> {
-        if !self.balance.usd_total_balance.is_finite() {
-            return Err(format!("non-finite balance at HSL fill boundary: k {}", k));
+    /// BTC inputs are candle closes. At the opening/fill boundary only the
+    /// preceding close is complete; a completed-bar observation admits close k.
+    fn completed_btc_price(&self, k: usize, at_bar_close: bool) -> Result<f64, String> {
+        let completed_index = if at_bar_close {
+            k
+        } else {
+            k.checked_sub(1)
+                .ok_or("opening observation has no completed BTC close")?
+        };
+        Ok(self.btc_usd_prices[completed_index])
+    }
+
+    fn fill_timestamp_ms(&self, k: usize, exec: OrderFillExecution) -> Result<u64, String> {
+        let index = (k as u64)
+            .checked_add(u64::from(exec.at_bar_close))
+            .ok_or("fill index overflow")?;
+        self.first_timestamp_ms
+            .checked_add(
+                index
+                    .checked_mul(self.interval_ms)
+                    .ok_or("fill timestamp overflow")?,
+            )
+            .ok_or_else(|| "fill timestamp overflow".into())
+    }
+
+    fn unstuck_allowance_diagnostic(&self, side: usize) -> f64 {
+        let p = if side == LONG {
+            &self.bot_params_master.long
+        } else {
+            &self.bot_params_master.short
+        };
+        if !p.unstuck_enabled
+            || p.unstuck_loss_allowance_fraction <= 0.0
+            || p.total_wallet_exposure_limit_ratio <= 0.0
+        {
+            return 0.0;
         }
-        self.finish_hsl_flat(k, idx, filled_pside)
+        // A malformed diagnostic remains explicitly invalid; orchestrator input
+        // validation rejects it before any order construction.
+        crate::hsl_decay::allowance_for(
+            self.balance.usd_total_balance,
+            p.unstuck_loss_allowance_fraction,
+            p.total_wallet_exposure_limit_ratio,
+            self.realized_loss_memory.drawdown(),
+        )
+        .unwrap_or(f64::NAN)
     }
 
     fn process_close_fill_long(
@@ -3105,6 +2678,9 @@ impl<'a> Backtest<'a> {
         close_fill: &Order,
         exec: OrderFillExecution,
     ) -> Result<(), String> {
+        let btc_price = self.completed_btc_price(k, exec.at_bar_close)?;
+        self.hsl_before_fill(k, idx, exec)?;
+        let core_pre_fill_balance = self.core_raw_account_balance(k, exec.at_bar_close)?;
         let current_position = self.positions.long[idx];
         let mut new_psize = round_(
             current_position.size + close_fill.qty,
@@ -3124,7 +2700,7 @@ impl<'a> Backtest<'a> {
             adjusted_close_qty,
             exec.price,
             self.exchange_params_list[idx].c_mult,
-        ) * exec.fee_rate;
+        ) * exec.fee_fraction;
         let pnl = calc_pnl_long(
             current_position.price,
             exec.price,
@@ -3134,15 +2710,21 @@ impl<'a> Backtest<'a> {
         self.pnl_cumsum_running += pnl;
         self.pnl_cumsum_max = self.pnl_cumsum_max.max(self.pnl_cumsum_running);
         self.pnl_cumsum_running_net += pnl + fee_paid;
-        self.pnl_cumsum_max_net = self.pnl_cumsum_max_net.max(self.pnl_cumsum_running_net);
         self.pnl_cumsum_running_net_pside[LONG] += pnl + fee_paid;
-        self.record_rolling_pnl(k, pnl + fee_paid);
-        self.record_coin_rolling_pnl(k, idx, LONG, pnl + fee_paid);
-        if matches!(close_fill.order_type, OrderType::ClosePanicLong) {
-            self.record_hard_stop_panic_close_loss(LONG, idx, k, pnl + fee_paid);
+        // Forced delisting shares the panic order label but is not an HSL execution.
+        if !exec.at_bar_close
+            && matches!(close_fill.order_type, OrderType::ClosePanicLong)
+        {
+            self.record_hard_stop_panic_close_loss(
+                LONG,
+                idx,
+                exec.hsl_origin,
+                pnl + fee_paid,
+                core_pre_fill_balance,
+            );
         }
         let balance_before = self.snapshot_balance();
-        self.update_balance(k, pnl, fee_paid);
+        self.update_balance(btc_price, pnl, fee_paid);
         let balance_after = self.snapshot_balance();
         self.record_balance_trace(
             k,
@@ -3153,6 +2735,7 @@ impl<'a> Backtest<'a> {
             exec.price,
             pnl,
             fee_paid,
+            btc_price,
             balance_before,
             balance_after,
         );
@@ -3163,7 +2746,19 @@ impl<'a> Backtest<'a> {
         } else {
             self.positions.long[idx].size = new_psize;
         }
-        let timestamp_ms = self.first_timestamp_ms + (k as u64) * self.interval_ms;
+        let timestamp_ms = self.fill_timestamp_ms(k, exec)?;
+        self.record_core_fill(
+            k,
+            idx,
+            LONG,
+            exec,
+            current_position.size,
+            new_psize,
+            adjusted_close_qty,
+            core_pre_fill_balance,
+            pnl + fee_paid,
+        )?;
+        if self.core_request.is_none() || !self.backtest_params.metrics_only {
         let wallet_exposure = if new_psize != 0.0 {
             calc_wallet_exposure(
                 self.exchange_params_list[idx].c_mult,
@@ -3184,7 +2779,7 @@ impl<'a> Backtest<'a> {
             usd_total_balance: self.balance.usd_total_balance,
             btc_cash_wallet: self.balance.btc_cash_wallet,
             usd_cash_wallet: self.balance.usd_cash_wallet,
-            btc_price: self.btc_usd_prices[k],         // Added
+            btc_price,
             fill_qty: adjusted_close_qty,              // fill qty
             fill_price: exec.price,                    // fill price
             position_size: new_psize,                  // psize after fill
@@ -3196,9 +2791,8 @@ impl<'a> Backtest<'a> {
             twe_short,
             twe_net,
         });
-        if new_psize == 0.0 && current_position.size != 0.0 {
-            self.finish_hard_stop_episode_at_fill(k, idx, LONG)?;
         }
+        self.hsl_after_fill(k, idx, LONG, exec, pnl + fee_paid)?;
         Ok(())
     }
 
@@ -3209,6 +2803,9 @@ impl<'a> Backtest<'a> {
         order: &Order,
         exec: OrderFillExecution,
     ) -> Result<(), String> {
+        let btc_price = self.completed_btc_price(k, exec.at_bar_close)?;
+        self.hsl_before_fill(k, idx, exec)?;
+        let core_pre_fill_balance = self.core_raw_account_balance(k, exec.at_bar_close)?;
         let current_position = self.positions.short[idx];
         let mut new_psize = round_(
             current_position.size + order.qty,
@@ -3227,7 +2824,7 @@ impl<'a> Backtest<'a> {
             adjusted_close_qty,
             exec.price,
             self.exchange_params_list[idx].c_mult,
-        ) * exec.fee_rate;
+        ) * exec.fee_fraction;
         let pnl = calc_pnl_short(
             current_position.price,
             exec.price,
@@ -3237,15 +2834,21 @@ impl<'a> Backtest<'a> {
         self.pnl_cumsum_running += pnl;
         self.pnl_cumsum_max = self.pnl_cumsum_max.max(self.pnl_cumsum_running);
         self.pnl_cumsum_running_net += pnl + fee_paid;
-        self.pnl_cumsum_max_net = self.pnl_cumsum_max_net.max(self.pnl_cumsum_running_net);
         self.pnl_cumsum_running_net_pside[SHORT] += pnl + fee_paid;
-        self.record_rolling_pnl(k, pnl + fee_paid);
-        self.record_coin_rolling_pnl(k, idx, SHORT, pnl + fee_paid);
-        if matches!(order.order_type, OrderType::ClosePanicShort) {
-            self.record_hard_stop_panic_close_loss(SHORT, idx, k, pnl + fee_paid);
+        // Forced delisting shares the panic order label but is not an HSL execution.
+        if !exec.at_bar_close
+            && matches!(order.order_type, OrderType::ClosePanicShort)
+        {
+            self.record_hard_stop_panic_close_loss(
+                SHORT,
+                idx,
+                exec.hsl_origin,
+                pnl + fee_paid,
+                core_pre_fill_balance,
+            );
         }
         let balance_before = self.snapshot_balance();
-        self.update_balance(k, pnl, fee_paid);
+        self.update_balance(btc_price, pnl, fee_paid);
         let balance_after = self.snapshot_balance();
         self.record_balance_trace(
             k,
@@ -3256,6 +2859,7 @@ impl<'a> Backtest<'a> {
             exec.price,
             pnl,
             fee_paid,
+            btc_price,
             balance_before,
             balance_after,
         );
@@ -3266,7 +2870,19 @@ impl<'a> Backtest<'a> {
         } else {
             self.positions.short[idx].size = new_psize;
         }
-        let timestamp_ms = self.first_timestamp_ms + (k as u64) * self.interval_ms;
+        let timestamp_ms = self.fill_timestamp_ms(k, exec)?;
+        self.record_core_fill(
+            k,
+            idx,
+            SHORT,
+            exec,
+            current_position.size,
+            new_psize,
+            adjusted_close_qty,
+            core_pre_fill_balance,
+            pnl + fee_paid,
+        )?;
+        if self.core_request.is_none() || !self.backtest_params.metrics_only {
         let wallet_exposure = if new_psize != 0.0 {
             calc_wallet_exposure(
                 self.exchange_params_list[idx].c_mult,
@@ -3287,7 +2903,7 @@ impl<'a> Backtest<'a> {
             usd_total_balance: self.balance.usd_total_balance,
             btc_cash_wallet: self.balance.btc_cash_wallet,
             usd_cash_wallet: self.balance.usd_cash_wallet,
-            btc_price: self.btc_usd_prices[k],
+            btc_price,
             fill_qty: adjusted_close_qty,
             fill_price: exec.price,
             position_size: new_psize,
@@ -3299,9 +2915,8 @@ impl<'a> Backtest<'a> {
             twe_short,
             twe_net,
         });
-        if new_psize == 0.0 && current_position.size != 0.0 {
-            self.finish_hard_stop_episode_at_fill(k, idx, SHORT)?;
         }
+        self.hsl_after_fill(k, idx, SHORT, exec, pnl + fee_paid)?;
         Ok(())
     }
 
@@ -3311,17 +2926,18 @@ impl<'a> Backtest<'a> {
         idx: usize,
         order: &Order,
         exec: OrderFillExecution,
-    ) {
+    ) -> Result<(), String> {
+        let btc_price = self.completed_btc_price(k, exec.at_bar_close)?;
+        self.hsl_before_fill(k, idx, exec)?;
+        let core_pre_fill_balance = self.core_raw_account_balance(k, exec.at_bar_close)?;
+        let position_size_before = self.positions.long[idx].size;
         // long entry fill
         let fee_paid = -qty_to_cost(order.qty, exec.price, self.exchange_params_list[idx].c_mult)
-            * exec.fee_rate;
+            * exec.fee_fraction;
         self.pnl_cumsum_running_net += fee_paid;
-        self.pnl_cumsum_max_net = self.pnl_cumsum_max_net.max(self.pnl_cumsum_running_net);
         self.pnl_cumsum_running_net_pside[LONG] += fee_paid;
-        self.record_rolling_pnl(k, fee_paid);
-        self.record_coin_rolling_pnl(k, idx, LONG, fee_paid);
         let balance_before = self.snapshot_balance();
-        self.update_balance(k, 0.0, fee_paid);
+        self.update_balance(btc_price, 0.0, fee_paid);
         let balance_after = self.snapshot_balance();
         self.record_balance_trace(
             k,
@@ -3332,6 +2948,7 @@ impl<'a> Backtest<'a> {
             exec.price,
             0.0,
             fee_paid,
+            btc_price,
             balance_before,
             balance_after,
         );
@@ -3345,7 +2962,19 @@ impl<'a> Backtest<'a> {
         );
         self.positions.long[idx].size = new_psize;
         self.positions.long[idx].price = new_pprice;
-        let timestamp_ms = self.first_timestamp_ms + (k as u64) * self.interval_ms;
+        let timestamp_ms = self.fill_timestamp_ms(k, exec)?;
+        self.record_core_fill(
+            k,
+            idx,
+            LONG,
+            exec,
+            position_size_before,
+            new_psize,
+            order.qty,
+            core_pre_fill_balance,
+            fee_paid,
+        )?;
+        if self.core_request.is_none() || !self.backtest_params.metrics_only {
         let wallet_exposure = if new_psize != 0.0 {
             calc_wallet_exposure(
                 self.exchange_params_list[idx].c_mult,
@@ -3366,7 +2995,7 @@ impl<'a> Backtest<'a> {
             usd_total_balance: self.balance.usd_total_balance,
             btc_cash_wallet: self.balance.btc_cash_wallet,
             usd_cash_wallet: self.balance.usd_cash_wallet,
-            btc_price: self.btc_usd_prices[k],
+            btc_price,
             fill_qty: order.qty,
             fill_price: exec.price,
             position_size: self.positions.long[idx].size,
@@ -3378,6 +3007,9 @@ impl<'a> Backtest<'a> {
             twe_short,
             twe_net,
         });
+        }
+        self.hsl_after_fill(k, idx, LONG, exec, fee_paid)?;
+        Ok(())
     }
 
     fn process_entry_fill_short(
@@ -3386,17 +3018,18 @@ impl<'a> Backtest<'a> {
         idx: usize,
         order: &Order,
         exec: OrderFillExecution,
-    ) {
+    ) -> Result<(), String> {
+        let btc_price = self.completed_btc_price(k, exec.at_bar_close)?;
+        self.hsl_before_fill(k, idx, exec)?;
+        let core_pre_fill_balance = self.core_raw_account_balance(k, exec.at_bar_close)?;
+        let position_size_before = self.positions.short[idx].size;
         // short entry fill
         let fee_paid = -qty_to_cost(order.qty, exec.price, self.exchange_params_list[idx].c_mult)
-            * exec.fee_rate;
+            * exec.fee_fraction;
         self.pnl_cumsum_running_net += fee_paid;
-        self.pnl_cumsum_max_net = self.pnl_cumsum_max_net.max(self.pnl_cumsum_running_net);
         self.pnl_cumsum_running_net_pside[SHORT] += fee_paid;
-        self.record_rolling_pnl(k, fee_paid);
-        self.record_coin_rolling_pnl(k, idx, SHORT, fee_paid);
         let balance_before = self.snapshot_balance();
-        self.update_balance(k, 0.0, fee_paid);
+        self.update_balance(btc_price, 0.0, fee_paid);
         let balance_after = self.snapshot_balance();
         self.record_balance_trace(
             k,
@@ -3407,6 +3040,7 @@ impl<'a> Backtest<'a> {
             exec.price,
             0.0,
             fee_paid,
+            btc_price,
             balance_before,
             balance_after,
         );
@@ -3419,6 +3053,18 @@ impl<'a> Backtest<'a> {
         );
         self.positions.short[idx].size = new_psize;
         self.positions.short[idx].price = new_pprice;
+        self.record_core_fill(
+            k,
+            idx,
+            SHORT,
+            exec,
+            position_size_before,
+            new_psize,
+            order.qty,
+            core_pre_fill_balance,
+            fee_paid,
+        )?;
+        if self.core_request.is_none() || !self.backtest_params.metrics_only {
         let wallet_exposure = if new_psize != 0.0 {
             calc_wallet_exposure(
                 self.exchange_params_list[idx].c_mult,
@@ -3432,14 +3078,14 @@ impl<'a> Backtest<'a> {
         let (twe_long, twe_short, twe_net) = self.compute_twe_components();
         self.fills.push(Fill {
             index: k,
-            timestamp_ms: self.first_timestamp_ms + (k as u64) * self.interval_ms,
+            timestamp_ms: self.fill_timestamp_ms(k, exec)?,
             coin: self.backtest_params.coins[idx].clone(),
             pnl: 0.0,
             fee_paid,
             usd_total_balance: self.balance.usd_total_balance,
             btc_cash_wallet: self.balance.btc_cash_wallet,
             usd_cash_wallet: self.balance.usd_cash_wallet,
-            btc_price: self.btc_usd_prices[k],
+            btc_price,
             fill_qty: order.qty,
             fill_price: exec.price,
             position_size: self.positions.short[idx].size,
@@ -3451,11 +3097,14 @@ impl<'a> Backtest<'a> {
             twe_short,
             twe_net,
         });
+        }
+        self.hsl_after_fill(k, idx, SHORT, exec, fee_paid)?;
+        Ok(())
     }
 
     fn update_trailing_prices(&mut self, k: usize) {
         // ----- LONG side -----
-        if self.trading_enabled.long && self.any_trailing_long {
+        if self.any_trailing_long {
             for (idx, position) in self.positions.long.iter().enumerate() {
                 if position.size == 0.0 {
                     continue;
@@ -3481,7 +3130,7 @@ impl<'a> Backtest<'a> {
         }
 
         // ----- SHORT side -----
-        if self.trading_enabled.short && self.any_trailing_short {
+        if self.any_trailing_short {
             for (idx, position) in self.positions.short.iter().enumerate() {
                 if position.size == 0.0 {
                     continue;
@@ -3531,7 +3180,7 @@ impl<'a> Backtest<'a> {
             self.hlcvs_value(k, idx, HIGH),
             order.qty,
             order.price,
-            self.backtest_params.limit_order_fill_buffer_pct,
+            self.backtest_params.limit_order_fill_buffer_fraction,
         )
     }
 
@@ -3555,8 +3204,10 @@ impl<'a> Backtest<'a> {
                         order_type: OrderType::ClosePanicLong,
                     };
                     let exec = OrderFillExecution {
+                        at_bar_close: true,
+                        hsl_origin: None,
                         price,
-                        fee_rate: self.exchange_params_list[idx].taker_fee,
+                        fee_fraction: self.exchange_params_list[idx].taker_fee_fraction,
                         liquidity: "taker",
                     };
                     self.did_fill_long[idx] = true;
@@ -3575,8 +3226,10 @@ impl<'a> Backtest<'a> {
                         order_type: OrderType::ClosePanicShort,
                     };
                     let exec = OrderFillExecution {
+                        at_bar_close: true,
+                        hsl_origin: None,
                         price,
-                        fee_rate: self.exchange_params_list[idx].taker_fee,
+                        fee_fraction: self.exchange_params_list[idx].taker_fee_fraction,
                         liquidity: "taker",
                     };
                     self.did_fill_short[idx] = true;
@@ -3660,12 +3313,12 @@ impl<'a> Backtest<'a> {
     fn market_fill_price_for_qty(&self, k: usize, idx: usize, qty: f64) -> Option<f64> {
         let close_price = self.hlcvs_value(k, idx, CLOSE).max(f64::EPSILON);
         let price_step = self.exchange_params_list[idx].price_step.max(f64::EPSILON);
-        let slippage_pct = self.backtest_params.market_order_slippage_pct.max(0.0);
+        let slippage_fraction = self.backtest_params.market_order_slippage_fraction.max(0.0);
         if qty > 0.0 {
-            let slipped = close_price * (1.0 + slippage_pct);
+            let slipped = close_price * (1.0 + slippage_fraction);
             Some(round_up(slipped, price_step).max(price_step))
         } else if qty < 0.0 {
-            let slipped = close_price * (1.0 - slippage_pct);
+            let slipped = close_price * (1.0 - slippage_fraction);
             Some(round_dn(slipped, price_step).max(price_step))
         } else {
             None
@@ -3693,15 +3346,19 @@ impl<'a> Backtest<'a> {
             return self
                 .market_fill_price(k, idx, &order.order)
                 .map(|price| OrderFillExecution {
+                    at_bar_close: false,
+                    hsl_origin: order.hsl_origin,
                     price,
-                    fee_rate: self.exchange_params_list[idx].taker_fee,
+                    fee_fraction: self.exchange_params_list[idx].taker_fee_fraction,
                     liquidity: "taker",
                 });
         }
         if self.order_filled(k, idx, &order.order) {
             return Some(OrderFillExecution {
+                at_bar_close: false,
+                hsl_origin: order.hsl_origin,
                 price: order.order.price,
-                fee_rate: self.exchange_params_list[idx].maker_fee,
+                fee_fraction: self.exchange_params_list[idx].maker_fee_fraction,
                 liquidity: "maker",
             });
         }
@@ -3738,61 +3395,39 @@ impl<'a> Backtest<'a> {
             }
         }
         ForagerHysteresisState {
-            score_hysteresis_pct: self.backtest_params.forager_score_hysteresis_pct,
             incumbent_long,
             incumbent_short,
         }
     }
 
     fn update_open_orders_all_orchestrator(&mut self, k: usize) -> Result<(), String> {
-        let total_t0 = Instant::now();
+        let profiling = self.orch_profile.is_some();
+        let total_t0 = profiling.then(Instant::now);
         if let Some(p) = self.orch_profile.as_mut() {
             p.steps = p.steps.saturating_add(1);
         }
 
-        let t0 = Instant::now();
+        let t0 = profiling.then(Instant::now);
         let forager_hysteresis = self.forager_hysteresis_state_from_open_orders();
         self.open_orders.clear_all();
-        if let Some(p) = self.orch_profile.as_mut() {
-            OrchProfile::add_ns(&mut p.clear_orders_ns, t0.elapsed());
+        if let (Some(p), Some(started)) = (self.orch_profile.as_mut(), t0) {
+            OrchProfile::add_ns(&mut p.clear_orders_ns, started.elapsed());
         }
 
         // Backtest-only peek: if next order will fill next candle, expand the full grid.
         // The orchestrator can do this internally when provided `next_candle` in the input.
-        let t0 = Instant::now();
+        let t0 = profiling.then(Instant::now);
         let peek_hints: Option<EntryPeekHints> = None;
-        if let Some(p) = self.orch_profile.as_mut() {
-            OrchProfile::add_ns(&mut p.peek_hints_ns, t0.elapsed());
-        }
-
-        // Debug: dump exact unstuck calculation inputs/components for parity investigations.
-        let long_position_keys: Vec<usize> = self
-            .positions
-            .long
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, position)| (position.size != 0.0).then_some(idx))
-            .collect();
-        for idx in long_position_keys {
-            self.debug_dump_unstuck_calc(k, idx, LONG);
-        }
-        let short_position_keys: Vec<usize> = self
-            .positions
-            .short
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, position)| (position.size != 0.0).then_some(idx))
-            .collect();
-        for idx in short_position_keys {
-            self.debug_dump_unstuck_calc(k, idx, SHORT);
+        if let (Some(p), Some(started)) = (self.orch_profile.as_mut(), t0) {
+            OrchProfile::add_ns(&mut p.peek_hints_ns, started.elapsed());
         }
 
         let (res, input_update_elapsed, compute_elapsed) = {
-            let t0 = Instant::now();
+            let t0 = profiling.then(Instant::now);
             let input = self.get_orchestrator_input_cached(k, peek_hints, Some(forager_hysteresis));
-            let input_update_elapsed = t0.elapsed();
+            let input_update_elapsed = t0.map(|started| started.elapsed());
 
-            let t1 = Instant::now();
+            let t1 = profiling.then(Instant::now);
             let mut res = orchestrator::compute_ideal_orders_with_workspace(
                 &input,
                 &mut self.orchestrator_workspace,
@@ -3805,29 +3440,54 @@ impl<'a> Backtest<'a> {
                     } else {
                         SHORT
                     };
-                    self.hsl_action(side, order.symbol_idx) == crate::hsl_controller::Action::Normal
+                    self.hsl_action(side, order.symbol_idx) == crate::hsl_intent::Action::Normal
                 });
                 res.orders.extend(self.hsl_protective_orders(k)?);
             }
-            let compute_elapsed = t1.elapsed();
+            let compute_elapsed = t1.map(|started| started.elapsed());
             self.orchestrator_input_cache = Some(input);
             (res, input_update_elapsed, compute_elapsed)
         };
-        if let Some(p) = self.orch_profile.as_mut() {
+        if let (Some(p), Some(input_update_elapsed), Some(compute_elapsed)) = (
+            self.orch_profile.as_mut(),
+            input_update_elapsed,
+            compute_elapsed,
+        ) {
             OrchProfile::add_ns(&mut p.input_update_ns, input_update_elapsed);
             OrchProfile::add_ns(&mut p.compute_ns, compute_elapsed);
         }
 
-        let t0 = Instant::now();
+        let t0 = profiling.then(Instant::now);
+        self.strategy_input_unavailable_count += res
+            .diagnostics
+            .warnings
+            .iter()
+            .filter(|warning| {
+                matches!(
+                    warning,
+                    orchestrator::OrchestratorWarning::StrategyInputUnavailable { .. }
+                )
+            })
+            .count() as u64;
         for o in res.orders {
             let order = Order {
                 qty: o.qty,
                 price: o.price,
                 order_type: o.order_type,
             };
+            let side = if o.pside == orchestrator::PositionSide::Long { LONG } else { SHORT };
+            let hsl_origin = if matches!(
+                order.order_type, OrderType::ClosePanicLong | OrderType::ClosePanicShort
+            ) && self.hsl_action(side, o.symbol_idx) == crate::hsl_intent::Action::Panic {
+                Some(self.hsl_report.execution_origin(self.hsl_report_key(side, o.symbol_idx))
+                    .expect("HSL protective order requires its causal origin"))
+            } else {
+                None
+            };
             let bt_order = BacktestOrder {
                 order: order.clone(),
                 execution_type: o.execution_type,
+                hsl_origin,
             };
             match o.pside {
                 orchestrator::PositionSide::Long => {
@@ -3848,8 +3508,8 @@ impl<'a> Backtest<'a> {
                 }
             }
         }
-        if let Some(p) = self.orch_profile.as_mut() {
-            OrchProfile::add_ns(&mut p.distribute_ns, t0.elapsed());
+        if let (Some(p), Some(started)) = (self.orch_profile.as_mut(), t0) {
+            OrchProfile::add_ns(&mut p.distribute_ns, started.elapsed());
         }
 
         // The orchestrator guarantees deterministic per-symbol entry/close ordering; we preserve
@@ -3857,8 +3517,8 @@ impl<'a> Backtest<'a> {
 
         self.record_debug_orders_stage(k, "orch_final");
 
-        if let Some(p) = self.orch_profile.as_mut() {
-            OrchProfile::add_ns(&mut p.total_ns, total_t0.elapsed());
+        if let (Some(p), Some(started)) = (self.orch_profile.as_mut(), total_t0) {
+            OrchProfile::add_ns(&mut p.total_ns, started.elapsed());
         }
         Ok(())
     }
@@ -3986,43 +3646,44 @@ impl<'a> Backtest<'a> {
         }
     }
 
-    fn unilateralness_warmup_spans(&self, idx: usize, k: usize) -> Vec<f64> {
+    fn rms_directionality_warmup_spans(&self, idx: usize, k: usize) -> Vec<f64> {
         let Some((start, end)) = self.coin_valid_range(idx) else {
             return Vec::new();
         };
-        self.unilateralness[idx].iter()
+        self.rms_directionality[idx]
+            .iter()
             .filter(|(span, _)| {
                 k <= end
                     && k < start.saturating_add(
-                        crate::unilateralness::warmup_returns(*span)
-                            .expect("validated unilateralness span"),
+                        crate::rms_directionality::warmup_returns(*span)
+                            .expect("validated RMS directionality span"),
                     )
             })
             .map(|(span, _)| *span)
             .collect()
     }
 
-    fn update_unilateralness(&mut self, k: usize) -> Result<(), String> {
+    fn update_rms_directionality(&mut self, k: usize) -> Result<(), String> {
         for idx in 0..self.n_coins {
-            if self.unilateralness[idx].is_empty() || !self.coin_is_valid_at(idx, k) {
+            if self.rms_directionality[idx].is_empty() || !self.coin_is_valid_at(idx, k) {
                 continue;
             }
             let close = self.hlcvs_value(k, idx, CLOSE);
-            for (_, tracker) in &mut self.unilateralness[idx] {
+            for (_, tracker) in &mut self.rms_directionality[idx] {
                 tracker.push_close(close)?;
             }
         }
-        self.unilateralness_step = Some(k);
+        self.rms_directionality_step = Some(k);
         Ok(())
     }
 
     #[inline]
-    fn unilateralness_at(&self, idx: usize, k: usize) -> Vec<(f64, f64)> {
-        if self.unilateralness_step == Some(k) {
+    fn rms_directionality_at(&self, idx: usize, k: usize) -> Vec<(f64, f64)> {
+        if self.rms_directionality_step == Some(k) {
             if !self.coin_is_valid_at(idx, k) {
                 return Vec::new();
             }
-            return self.unilateralness[idx]
+            return self.rms_directionality[idx]
                 .iter()
                 .filter_map(|(span, tracker)| tracker.score().map(|value| (*span, value)))
                 .collect();
@@ -4030,10 +3691,10 @@ impl<'a> Backtest<'a> {
         // Standalone snapshots may request another index. Replay that window
         // rather than use a cached score from a different candle.
         let mut out = Vec::new();
-        for (span, _) in &self.unilateralness[idx] {
+        for (span, _) in &self.rms_directionality[idx] {
             let span = *span;
             let n =
-                crate::unilateralness::warmup_returns(span).expect("validated unilateralness span");
+                crate::rms_directionality::warmup_returns(span).expect("validated RMS directionality span");
             let (start, end) = self.coin_valid_range(idx).unwrap_or((0, 0));
             if k < start.saturating_add(n) || k > end {
                 continue;
@@ -4041,11 +3702,259 @@ impl<'a> Backtest<'a> {
             let closes: Vec<f64> = (k - n..=k)
                 .map(|j| self.hlcvs_value(j, idx, CLOSE))
                 .collect();
-            let score = crate::unilateralness::signed_rms(&closes, span)
-                .expect("validated unilateralness candle window");
+            let score = crate::rms_directionality::signed_rms(&closes, span)
+                .expect("validated rms_directionality candle window");
             out.push((span, score));
         }
         out
+    }
+
+    fn bootstrap_market_ema(
+        &self,
+        coin: usize,
+        k: usize,
+        alpha: f64,
+        metric: usize,
+        span_samples: f64,
+    ) -> f64 {
+        if alpha <= 0.0 {
+            return 0.0;
+        }
+        crate::utils::ema_bootstrap_f64(
+            self.market_ema_samples(coin, k, metric, span_samples),
+            alpha,
+        )
+    }
+
+    fn market_ema_samples(
+        &self,
+        coin: usize,
+        k: usize,
+        metric: usize,
+        span_samples: f64,
+    ) -> impl Iterator<Item = f64> + use<'_, 'a, ORGANILLO> {
+        let count = crate::utils::ema_bootstrap_count(span_samples, usize::MAX as u64) as usize;
+        let first = self.coin_first_valid_idx[coin];
+        let start = k.saturating_add(1).saturating_sub(count).max(first);
+        (start..=k).map(move |j| {
+            let close = self.hlcvs_value(j, coin, CLOSE);
+            let high = self.hlcvs_value(j, coin, HIGH);
+            let low = self.hlcvs_value(j, coin, LOW);
+            if !(close.is_finite() && high.is_finite() && low.is_finite()) {
+                return f64::NAN;
+            }
+            match metric {
+                0 => close,
+                1 => self.hlcvs_value(j, coin, VOLUME).max(0.0) * (high + low + close) / 3.0,
+                _ if high > 0.0 && low > 0.0 && high >= low => (high / low).ln(),
+                _ => f64::NAN,
+            }
+        })
+    }
+
+    fn bootstrap_hour_ema(
+        &self,
+        coin: usize,
+        k: usize,
+        alpha: f64,
+        span_hours: f64,
+    ) -> (f64, f64, f64) {
+        if alpha <= 0.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        // Replay update_emas's observed hour boundaries, not nominal buckets:
+        // floor-based windows overlap crossing candles, the first one-candle
+        // window is skipped, and an empty segment retains the latest bucket.
+        // Jump directly between boundary observations and keep no sample series.
+        let ranges = || {
+            let mut last_boundary = self.first_timestamp_ms / 3_600_000 * 3_600_000;
+            let mut latest = HourBucket::default();
+            std::iter::from_fn(move || loop {
+                let next_boundary = last_boundary.checked_add(3_600_000)?;
+                let boundary_k =
+                    (next_boundary - self.first_timestamp_ms).div_ceil(self.interval_ms) as usize;
+                if boundary_k > k {
+                    return None;
+                }
+                let current_ts = self.first_timestamp_ms + boundary_k as u64 * self.interval_ms;
+                let window_start = self.first_timestamp_ms.max(last_boundary);
+                last_boundary = current_ts / 3_600_000 * 3_600_000;
+                let (coin_start, coin_end) = self.coin_valid_range(coin)?;
+                if current_ts > window_start + self.interval_ms {
+                    let start =
+                        ((window_start - self.first_timestamp_ms) / self.interval_ms) as usize;
+                    let start = start.max(coin_start);
+                    let end = (boundary_k - 1).min(coin_end);
+                    if start <= end {
+                        let mut high = f64::MIN;
+                        let mut low = f64::MAX;
+                        let mut seen = false;
+                        for j in start..=end {
+                            let h = self.hlcvs_value(j, coin, HIGH);
+                            let l = self.hlcvs_value(j, coin, LOW);
+                            if h.is_finite() && l.is_finite() {
+                                high = high.max(h);
+                                low = low.min(l);
+                                seen = true;
+                            }
+                        }
+                        if seen {
+                            latest = HourBucket { high, low };
+                        }
+                    }
+                }
+                if latest.high > 0.0 && latest.low > 0.0 {
+                    let value = (latest.high / latest.low).ln();
+                    if value.is_finite() {
+                        return Some(value);
+                    }
+                }
+            })
+        };
+        // The first pass preserves a latest bucket originating before the
+        // retained suffix. The second folds only the bounded observed samples.
+        let available = ranges().count();
+        let count = crate::utils::ema_bootstrap_count(span_hours, available as u64) as usize;
+        crate::utils::ema_bootstrap_bias_corrected_f64(ranges().skip(available - count), alpha)
+    }
+
+    /// The first usable planning boundary owns bootstrap. Warmup never reads future bars.
+    fn bootstrap_ordinary_emas(&mut self, k: usize) {
+        for i in 0..self.n_coins {
+            if self.ordinary_ema_bootstrapped[i] || !self.coin_is_tradeable_at(i, k) {
+                continue;
+            }
+            let alphas = self.ema_alphas[i];
+            let interval = self.backtest_params.candle_interval_minutes as f64;
+            let strategies = &self.strategy_params[i];
+            let bots = &self.bot_params[i];
+            let price_spans = |strategy: &StrategyParams| {
+                let (a, b) = strategy_price_ema_spans_minutes(strategy);
+                let mut spans = [a, b, (a * b).sqrt()];
+                spans.sort_by(f64::total_cmp);
+                spans
+            };
+            let band = |rates: [f64; 3], spans: [f64; 3]| {
+                std::array::from_fn(|z| {
+                    self.bootstrap_market_ema(i, k, rates[z], 0, spans[z] / interval)
+                })
+            };
+            let long = band(alphas.long.alphas, price_spans(&strategies.long));
+            let short = band(alphas.short.alphas, price_spans(&strategies.short));
+            let unstuck_long = band(alphas.unstuck_long.alphas, unstuck_spans(&bots.long));
+            let unstuck_short = band(alphas.unstuck_short.alphas, unstuck_spans(&bots.short));
+            let scalars = [
+                self.bootstrap_market_ema(
+                    i,
+                    k,
+                    alphas.vol_alpha_long,
+                    1,
+                    bots.long.forager_volume_ema_span_minutes / interval,
+                ),
+                self.bootstrap_market_ema(
+                    i,
+                    k,
+                    alphas.vol_alpha_short,
+                    1,
+                    bots.short.forager_volume_ema_span_minutes / interval,
+                ),
+                self.bootstrap_market_ema(
+                    i,
+                    k,
+                    alphas.log_range_alpha_long,
+                    2,
+                    bots.long.forager_log_range_ema_span_minutes / interval,
+                ),
+                self.bootstrap_market_ema(
+                    i,
+                    k,
+                    alphas.log_range_alpha_short,
+                    2,
+                    bots.short.forager_log_range_ema_span_minutes / interval,
+                ),
+            ];
+            let minute_state = |params: &StrategyParams, alpha| {
+                let span = strategy_log_range_ema_span_minutes(params).unwrap_or(0.0) / interval;
+                crate::utils::ema_bootstrap_bias_corrected_f64(
+                    self.market_ema_samples(i, k, 2, span),
+                    alpha,
+                )
+            };
+            let ranges = [
+                minute_state(&strategies.long, alphas.log_range_ema_1m_alpha_long),
+                minute_state(&strategies.short, alphas.log_range_ema_1m_alpha_short),
+                self.bootstrap_hour_ema(
+                    i,
+                    k,
+                    alphas.log_range_ema_1h_alpha_long,
+                    strategy_log_range_ema_span_1h_candles(&strategies.long).unwrap_or(0.0),
+                ),
+                self.bootstrap_hour_ema(
+                    i,
+                    k,
+                    alphas.log_range_ema_1h_alpha_short,
+                    strategy_log_range_ema_span_1h_candles(&strategies.short).unwrap_or(0.0),
+                ),
+            ];
+            let ema = &mut self.emas[i];
+            macro_rules! band {
+                ($field:ident, $num:ident, $den:ident, $value:expr) => {
+                    ema.$field = $value;
+                    ema.$num = $value;
+                    ema.$den = [1.0; 3];
+                };
+            }
+            band!(long, long_num, long_den, long);
+            band!(short, short_num, short_den, short);
+            band!(
+                unstuck_long,
+                unstuck_long_num,
+                unstuck_long_den,
+                unstuck_long
+            );
+            band!(
+                unstuck_short,
+                unstuck_short_num,
+                unstuck_short_den,
+                unstuck_short
+            );
+            macro_rules! scalar {
+                ($field:ident, $num:ident, $den:ident, $index:expr) => {
+                    if scalars[$index].is_finite() {
+                        ema.$field = scalars[$index];
+                        ema.$num = scalars[$index];
+                        ema.$den = 1.0;
+                    } else {
+                        ema.$den = 0.0;
+                    }
+                };
+            }
+            scalar!(vol_long, vol_long_num, vol_long_den, 0);
+            scalar!(vol_short, vol_short_num, vol_short_den, 1);
+            scalar!(log_range_long, log_range_long_num, log_range_long_den, 2);
+            scalar!(log_range_short, log_range_short_num, log_range_short_den, 3);
+            (
+                ema.log_range_ema_1m_long,
+                ema.log_range_ema_1m_long_num,
+                ema.log_range_ema_1m_long_den,
+            ) = ranges[0];
+            (
+                ema.log_range_ema_1m_short,
+                ema.log_range_ema_1m_short_num,
+                ema.log_range_ema_1m_short_den,
+            ) = ranges[1];
+            (
+                ema.log_range_ema_1h_long,
+                ema.log_range_ema_1h_long_num,
+                ema.log_range_ema_1h_long_den,
+            ) = ranges[2];
+            (
+                ema.log_range_ema_1h_short,
+                ema.log_range_ema_1h_short_num,
+                ema.log_range_ema_1h_short_den,
+            ) = ranges[3];
+            self.ordinary_ema_bootstrapped[i] = true;
+        }
     }
 
     fn update_emas(&mut self, k: usize) {
@@ -4095,7 +4004,9 @@ impl<'a> Backtest<'a> {
             self.last_hour_boundary_ms = hour_boundary;
 
             // Update hourly log-range EMAs for entry volatility adjustments
-            if self.needs_volatility_ema_1h_long || self.needs_volatility_ema_1h_short {
+            if self.maintained_emas.strategy_log_range_h1[LONG]
+                || self.maintained_emas.strategy_log_range_h1[SHORT]
+            {
                 for i in 0..self.n_coins {
                     if self.coin_valid_range(i).is_none() {
                         continue;
@@ -4109,23 +4020,23 @@ impl<'a> Backtest<'a> {
                         continue;
                     }
                     let hour_log_range = (bucket.high / bucket.low).ln();
-                    let alpha_long = self.ema_alphas[i].volatility_ema_1h_alpha_long;
-                    let alpha_short = self.ema_alphas[i].volatility_ema_1h_alpha_short;
+                    let alpha_long = self.ema_alphas[i].log_range_ema_1h_alpha_long;
+                    let alpha_short = self.ema_alphas[i].log_range_ema_1h_alpha_short;
                     let emas = &mut self.emas[i];
-                    if self.needs_volatility_ema_1h_long && alpha_long > 0.0 {
-                        emas.volatility_ema_1h_long = update_adjusted_ema(
+                    if self.maintained_emas.strategy_log_range_h1[LONG] && alpha_long > 0.0 {
+                        emas.log_range_ema_1h_long = crate::utils::update_bias_corrected_ema(
                             hour_log_range,
                             alpha_long,
-                            &mut emas.volatility_ema_1h_long_num,
-                            &mut emas.volatility_ema_1h_long_den,
+                            &mut emas.log_range_ema_1h_long_num,
+                            &mut emas.log_range_ema_1h_long_den,
                         );
                     }
-                    if self.needs_volatility_ema_1h_short && alpha_short > 0.0 {
-                        emas.volatility_ema_1h_short = update_adjusted_ema(
+                    if self.maintained_emas.strategy_log_range_h1[SHORT] && alpha_short > 0.0 {
+                        emas.log_range_ema_1h_short = crate::utils::update_bias_corrected_ema(
                             hour_log_range,
                             alpha_short,
-                            &mut emas.volatility_ema_1h_short_num,
-                            &mut emas.volatility_ema_1h_short_den,
+                            &mut emas.log_range_ema_1h_short_num,
+                            &mut emas.log_range_ema_1h_short_den,
                         );
                     }
                 }
@@ -4189,8 +4100,8 @@ impl<'a> Backtest<'a> {
             }
 
             // volume EMAs (single value per pside)
-            if self.needs_volume_ema_long || self.needs_volume_ema_short {
-                if self.needs_volume_ema_long {
+            if self.maintained_emas.volume[LONG] || self.maintained_emas.volume[SHORT] {
+                if self.maintained_emas.volume[LONG] {
                     let vol_alpha_long = self.ema_alphas[i].vol_alpha_long;
                     emas.vol_long = update_adjusted_ema(
                         vol,
@@ -4199,7 +4110,7 @@ impl<'a> Backtest<'a> {
                         &mut emas.vol_long_den,
                     );
                 }
-                if self.needs_volume_ema_short {
+                if self.maintained_emas.volume[SHORT] {
                     let vol_alpha_short = self.ema_alphas[i].vol_alpha_short;
                     emas.vol_short = update_adjusted_ema(
                         vol,
@@ -4211,17 +4122,17 @@ impl<'a> Backtest<'a> {
             }
 
             // log range metric: ln(high / low)
-            if self.needs_log_range_long
-                || self.needs_log_range_short
-                || self.needs_volatility_ema_1m_long
-                || self.needs_volatility_ema_1m_short
+            if self.maintained_emas.forager_log_range[LONG]
+                || self.maintained_emas.forager_log_range[SHORT]
+                || self.maintained_emas.strategy_log_range_m1[LONG]
+                || self.maintained_emas.strategy_log_range_m1[SHORT]
             {
                 let log_range = if high > 0.0 && low > 0.0 {
                     (high / low).ln()
                 } else {
                     0.0
                 };
-                if self.needs_log_range_long {
+                if self.maintained_emas.forager_log_range[LONG] {
                     emas.log_range_long = update_adjusted_ema(
                         log_range,
                         self.ema_alphas[i].log_range_alpha_long,
@@ -4229,7 +4140,7 @@ impl<'a> Backtest<'a> {
                         &mut emas.log_range_long_den,
                     );
                 }
-                if self.needs_log_range_short {
+                if self.maintained_emas.forager_log_range[SHORT] {
                     emas.log_range_short = update_adjusted_ema(
                         log_range,
                         self.ema_alphas[i].log_range_alpha_short,
@@ -4237,497 +4148,45 @@ impl<'a> Backtest<'a> {
                         &mut emas.log_range_short_den,
                     );
                 }
-                if self.needs_volatility_ema_1m_long {
-                    let alpha = self.ema_alphas[i].volatility_ema_1m_alpha_long;
+                let valid_strategy_range =
+                    high.is_finite() && low.is_finite() && high > 0.0 && low > 0.0 && high >= low;
+                if valid_strategy_range && self.maintained_emas.strategy_log_range_m1[LONG] {
+                    let alpha = self.ema_alphas[i].log_range_ema_1m_alpha_long;
                     if alpha > 0.0 {
-                        emas.volatility_ema_1m_long = update_adjusted_ema(
+                        emas.log_range_ema_1m_long = crate::utils::update_bias_corrected_ema(
                             log_range,
                             alpha,
-                            &mut emas.volatility_ema_1m_long_num,
-                            &mut emas.volatility_ema_1m_long_den,
+                            &mut emas.log_range_ema_1m_long_num,
+                            &mut emas.log_range_ema_1m_long_den,
                         );
                     }
                 }
-                if self.needs_volatility_ema_1m_short {
-                    let alpha = self.ema_alphas[i].volatility_ema_1m_alpha_short;
+                if valid_strategy_range && self.maintained_emas.strategy_log_range_m1[SHORT] {
+                    let alpha = self.ema_alphas[i].log_range_ema_1m_alpha_short;
                     if alpha > 0.0 {
-                        emas.volatility_ema_1m_short = update_adjusted_ema(
+                        emas.log_range_ema_1m_short = crate::utils::update_bias_corrected_ema(
                             log_range,
                             alpha,
-                            &mut emas.volatility_ema_1m_short_num,
-                            &mut emas.volatility_ema_1m_short_den,
+                            &mut emas.log_range_ema_1m_short_num,
+                            &mut emas.log_range_ema_1m_short_den,
                         );
                     }
                 }
             }
         }
-    }
-
-    pub fn initial_entry_balance_pct(&self) -> (f64, f64) {
-        let default_long_qty_pct = self.bot_params_master.long.entry_initial_qty_pct;
-        let default_short_qty_pct = self.bot_params_master.short.entry_initial_qty_pct;
-        let (long_qty_pct, short_qty_pct) = self
-            .strategy_params
-            .first()
-            .map(|params| {
-                (
-                    strategy_initial_qty_pct(&params.long),
-                    strategy_initial_qty_pct(&params.short),
-                )
-            })
-            .unwrap_or((default_long_qty_pct, default_short_qty_pct));
-        let long = calc_entry_balance_pct(
-            &self.bot_params_master.long,
-            self.effective_n_positions.long,
-            long_qty_pct,
-        );
-        let short = calc_entry_balance_pct(
-            &self.bot_params_master.short,
-            self.effective_n_positions.short,
-            short_qty_pct,
-        );
-        (long, short)
-    }
-
-    pub fn fill_activity_metrics_for_analysis(
-        &self,
-        fills: &[Fill],
-        equities: &Equities,
-    ) -> FillActivityMetrics {
-        let long_slots = if self.bot_params_master.long.n_positions > 0
-            && self.bot_params_master.long.total_wallet_exposure_limit > 0.0
-        {
-            self.bot_params_master.long.n_positions
-        } else {
-            0
-        };
-        let short_slots = if self.bot_params_master.short.n_positions > 0
-            && self.bot_params_master.short.total_wallet_exposure_limit > 0.0
-        {
-            self.bot_params_master.short.n_positions
-        } else {
-            0
-        };
-        calc_fill_activity_metrics(fills, &equities.timestamps_ms, long_slots, short_slots)
-    }
-
-    fn strategy_equity_metrics_from_series(
-        &self,
-        strategy_equity_series: &[f64],
-        drawdown_ema_samples: Option<&[f64]>,
-        strategy_equity_timestamps_ms: Option<&[u64]>,
-    ) -> StrategyEquityMetrics {
-        let sample_count = strategy_equity_series
-            .len()
-            .min(self.equities.timestamps_ms.len());
-        if sample_count < 2 {
-            return StrategyEquityMetrics::default();
-        }
-        let timestamps_offset = self.equities.timestamps_ms.len() - sample_count;
-        let series = &strategy_equity_series[strategy_equity_series.len() - sample_count..];
-        let timestamps = &self.equities.timestamps_ms[timestamps_offset..];
-        let daily_metric_timestamps = strategy_equity_timestamps_ms
-            .map(|values| {
-                assert_eq!(
-                    values.len(),
-                    strategy_equity_series.len(),
-                    "per-side strategy-equity timestamps must align with samples"
-                );
-                &values[values.len() - sample_count..]
-            })
-            .unwrap_or(timestamps);
-        let drawdowns = calc_strategy_equity_drawdowns(series);
-        let drawdown_emas = drawdown_ema_samples.map(|samples| {
-            let ema_sample_count = sample_count.min(samples.len());
-            &samples[samples.len() - ema_sample_count..]
-        });
-
-        let compute_metrics = |series: &[f64],
-                               timestamps_ms: &[u64],
-                               daily_metric_timestamps_ms: &[u64],
-                               drawdowns: &[f64],
-                               drawdown_emas: Option<&[f64]>| {
-            let equity_metrics = analyze_equity_series(series, timestamps_ms);
-            let drawdown_worst = drawdowns
-                .iter()
-                .fold(0.0_f64, |max_dd, &x| max_dd.max(x.abs()));
-            let daily_worst_drawdowns =
-                daily_worst_positive_drawdowns(drawdowns, daily_metric_timestamps_ms, series.len());
-            let drawdown_worst_mean_1pct = mean_worst_1pct_abs(&daily_worst_drawdowns);
-            let strategy_eq_underwater_pct_mean = mean_abs(&daily_worst_drawdowns);
-            let strategy_eq_underwater_pct_median = median_abs(&daily_worst_drawdowns);
-            let drawdown_worst_ema_strategy_eq = drawdown_emas
-                .map(|values| {
-                    values
-                        .iter()
-                        .fold(0.0_f64, |max_dd, &x| max_dd.max(x.abs()))
-                })
-                .unwrap_or(0.0);
-            let drawdown_worst_mean_1pct_ema_strategy_eq =
-                drawdown_emas.map(mean_worst_1pct_abs).unwrap_or(0.0);
-            StrategyEquityMetrics {
-                gain_strategy_eq: equity_metrics.gain,
-                adg_strategy_eq: equity_metrics.adg,
-                adg_rolling_hmean_strategy_eq: equity_metrics.adg_rolling_hmean,
-                adg_time_integrated_strategy_eq: equity_metrics.adg_time_integrated,
-                positive_gain_participation_strategy_eq: equity_metrics.positive_gain_participation,
-                mdg_strategy_eq: equity_metrics.mdg,
-                sharpe_ratio_strategy_eq: equity_metrics.sharpe_ratio,
-                sortino_ratio_strategy_eq: equity_metrics.sortino_ratio,
-                omega_ratio_strategy_eq: equity_metrics.omega_ratio,
-                expected_shortfall_1pct_strategy_eq: equity_metrics.expected_shortfall_1pct,
-                calmar_ratio_strategy_eq: equity_metrics.adg / drawdown_worst.max(1e-12),
-                sterling_ratio_strategy_eq: equity_metrics.adg
-                    / drawdown_worst_mean_1pct.max(1e-12),
-                drawdown_worst_strategy_eq: drawdown_worst,
-                drawdown_worst_ema_strategy_eq,
-                drawdown_worst_mean_1pct_strategy_eq: drawdown_worst_mean_1pct,
-                drawdown_worst_mean_1pct_ema_strategy_eq,
-                strategy_eq_underwater_pct_mean,
-                strategy_eq_underwater_pct_median,
-                ..StrategyEquityMetrics::default()
-            }
-        };
-
-        let full = compute_metrics(
-            series,
-            timestamps,
-            daily_metric_timestamps,
-            &drawdowns,
-            drawdown_emas,
-        );
-        let recovery = calc_strategy_eq_recovery_days(series, timestamps);
-        let peak_recovery_days_strategy_eq = recovery.max;
-        let peak_recovery_hours_strategy_eq = peak_recovery_days_strategy_eq * 24.0;
-        let n = sample_count;
-        let mut subset_metrics = Vec::with_capacity(10);
-        subset_metrics.push(StrategyEquityMetrics {
-            strategy_eq_recovery_days_mean: recovery.mean,
-            strategy_eq_recovery_days_median: recovery.median,
-            strategy_eq_recovery_days_p95: recovery.p95,
-            strategy_eq_recovery_days_p99: recovery.p99,
-            strategy_eq_recovery_days_mean_worst_5pct: recovery.mean_worst_5pct,
-            strategy_eq_recovery_days_mean_worst_1pct: recovery.mean_worst_1pct,
-            strategy_eq_recovery_days_max: recovery.max,
-            peak_recovery_hours_strategy_eq,
-            peak_recovery_days_strategy_eq,
-            ..full
-        });
-        for i in 1..10 {
-            let fraction = 1.0 / (1.0 + i as f64);
-            let start_idx = (n as f64 - fraction * (n as f64)).round() as usize;
-            let subset_series = &series[start_idx..];
-            if subset_series.is_empty() {
-                break;
-            }
-            let subset_timestamps = &timestamps[start_idx..];
-            let subset_daily_metric_timestamps = &daily_metric_timestamps[start_idx..];
-            let subset_drawdowns = &drawdowns[start_idx..];
-            let mut subset_metric = compute_metrics(
-                subset_series,
-                subset_timestamps,
-                subset_daily_metric_timestamps,
-                subset_drawdowns,
-                // Only the full-window EMA metrics are returned; weighted metrics
-                // below consume no EMA fields. Avoid sorting unused suffix samples.
-                None,
-            );
-            subset_metric.peak_recovery_days_strategy_eq =
-                calc_strategy_eq_recovery_days(subset_series, subset_timestamps).max;
-            subset_metric.peak_recovery_hours_strategy_eq =
-                subset_metric.peak_recovery_days_strategy_eq * 24.0;
-            subset_metrics.push(subset_metric);
-        }
-
-        StrategyEquityMetrics {
-            strategy_eq_recovery_days_mean: subset_metrics[0].strategy_eq_recovery_days_mean,
-            strategy_eq_recovery_days_median: subset_metrics[0].strategy_eq_recovery_days_median,
-            strategy_eq_recovery_days_p95: subset_metrics[0].strategy_eq_recovery_days_p95,
-            strategy_eq_recovery_days_p99: subset_metrics[0].strategy_eq_recovery_days_p99,
-            strategy_eq_recovery_days_mean_worst_5pct: subset_metrics[0]
-                .strategy_eq_recovery_days_mean_worst_5pct,
-            strategy_eq_recovery_days_mean_worst_1pct: subset_metrics[0]
-                .strategy_eq_recovery_days_mean_worst_1pct,
-            strategy_eq_recovery_days_max: subset_metrics[0].strategy_eq_recovery_days_max,
-            peak_recovery_hours_strategy_eq: subset_metrics[0].peak_recovery_hours_strategy_eq,
-            peak_recovery_days_strategy_eq: subset_metrics[0].peak_recovery_days_strategy_eq,
-            adg_strategy_eq_w: subset_metrics
-                .iter()
-                .map(|m| m.adg_strategy_eq)
-                .sum::<f64>()
-                / 10.0,
-            mdg_strategy_eq_w: subset_metrics
-                .iter()
-                .map(|m| m.mdg_strategy_eq)
-                .sum::<f64>()
-                / 10.0,
-            sharpe_ratio_strategy_eq_w: subset_metrics
-                .iter()
-                .map(|m| m.sharpe_ratio_strategy_eq)
-                .sum::<f64>()
-                / 10.0,
-            sortino_ratio_strategy_eq_w: subset_metrics
-                .iter()
-                .map(|m| m.sortino_ratio_strategy_eq)
-                .sum::<f64>()
-                / 10.0,
-            omega_ratio_strategy_eq_w: subset_metrics
-                .iter()
-                .map(|m| m.omega_ratio_strategy_eq)
-                .sum::<f64>()
-                / 10.0,
-            calmar_ratio_strategy_eq_w: subset_metrics
-                .iter()
-                .map(|m| m.calmar_ratio_strategy_eq)
-                .sum::<f64>()
-                / 10.0,
-            sterling_ratio_strategy_eq_w: subset_metrics
-                .iter()
-                .map(|m| m.sterling_ratio_strategy_eq)
-                .sum::<f64>()
-                / 10.0,
-            ..full
-        }
-    }
-
-    pub fn strategy_equity_metrics_for_analysis(&self) -> StrategyEquityMetricsBundle {
-        if self.equities.timestamps_ms.is_empty() {
-            if let Some(metrics) = self.final_strategy_equity_metrics {
-                return metrics;
-            }
-        }
-        self.hsl_strategy_metrics()
     }
 
     pub fn strategy_equity_series_for_artifacts(&self) -> &[f64] {
         &self.strategy_equity_series
     }
 
-    pub fn hard_stop_metrics(&self) -> HardStopMetrics {
-        if self.equities.timestamps_ms.is_empty() {
-            if let Some(metrics) = self.final_hard_stop_metrics {
-                return metrics;
-            }
-        }
-        let minutes = match (
-            self.equities.timestamps_ms.first(),
-            self.equities.timestamps_ms.last(),
-        ) {
-            (Some(first), Some(last)) => (last.saturating_sub(*first) as f64 / 60_000.0).max(1.0),
-            _ => 0.0,
-        };
-        self.hsl_report
-            .metrics(self.backtest_params.starting_balance, minutes)
-    }
-}
-
-fn mean_worst_1pct_abs(values: &[f64]) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    let mut sorted = values.to_vec();
-    let by_magnitude = |a: &f64, b: &f64| {
-        a.abs().partial_cmp(&b.abs()).unwrap_or_else(|| {
-            if a.is_nan() && b.is_nan() {
-                Ordering::Equal
-            } else if a.is_nan() {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            }
-        })
-    };
-    let cutoff_index = std::cmp::max(1, (sorted.len() as f64 * 0.01) as usize);
-    let worst_n = std::cmp::min(cutoff_index, sorted.len());
-    let split = sorted.len() - worst_n;
-    if sorted.iter().all(|x| x.is_finite()) {
-        // Select in linear time, then sort only the tail to preserve the exact
-        // ascending summation order of the full-sort reference (including ties).
-        sorted.select_nth_unstable_by(split, by_magnitude);
-        sorted[split..].sort_by(by_magnitude);
-    } else {
-        // Preserve the existing ordering/NaN contract for exceptional inputs.
-        sorted.sort_by(by_magnitude);
-    }
-    sorted[split..].iter().map(|x| x.abs()).sum::<f64>() / worst_n as f64
-}
-
-fn mean_abs(values: &[f64]) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    values.iter().map(|x| x.abs()).sum::<f64>() / values.len() as f64
-}
-
-fn median_abs(values: &[f64]) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    let mut sorted = values.iter().map(|x| x.abs()).collect::<Vec<_>>();
-    sorted.sort_by(|a, b| {
-        a.partial_cmp(b).unwrap_or_else(|| {
-            if a.is_nan() && b.is_nan() {
-                Ordering::Equal
-            } else if a.is_nan() {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            }
-        })
-    });
-    let mid = sorted.len() / 2;
-    if sorted.len() % 2 == 0 {
-        (sorted[mid - 1] + sorted[mid]) / 2.0
-    } else {
-        sorted[mid]
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct StrategyEqRecoveryDays {
-    mean: f64,
-    median: f64,
-    p95: f64,
-    p99: f64,
-    mean_worst_5pct: f64,
-    mean_worst_1pct: f64,
-    max: f64,
-}
-
-fn calc_strategy_eq_recovery_days(series: &[f64], timestamps_ms: &[u64]) -> StrategyEqRecoveryDays {
-    if series.is_empty() || timestamps_ms.is_empty() {
-        return StrategyEqRecoveryDays::default();
-    }
-    let n = series.len().min(timestamps_ms.len());
-    if n == 0 {
-        return StrategyEqRecoveryDays::default();
-    }
-
-    let final_ts = timestamps_ms[n - 1];
-    let mut durations_ms = vec![0_u64; n];
-    let mut pending: Vec<usize> = Vec::with_capacity(n);
-    for i in 0..n {
-        let value = series[i];
-        while let Some(&idx) = pending.last() {
-            if value > series[idx] {
-                durations_ms[idx] = timestamps_ms[i].saturating_sub(timestamps_ms[idx]);
-                pending.pop();
-            } else {
-                break;
-            }
-        }
-        pending.push(i);
-    }
-    for idx in pending {
-        durations_ms[idx] = final_ts.saturating_sub(timestamps_ms[idx]);
-    }
-    summarize_recovery_durations_days(&mut durations_ms)
-}
-
-fn summarize_recovery_durations_days(durations_ms: &mut [u64]) -> StrategyEqRecoveryDays {
-    if durations_ms.is_empty() {
-        return StrategyEqRecoveryDays::default();
-    }
-    durations_ms.sort_unstable();
-    let denom = 86_400_000.0;
-    let mean =
-        durations_ms.iter().map(|x| *x as f64).sum::<f64>() / (durations_ms.len() as f64 * denom);
-    let median = percentile_sorted_u64(durations_ms, 50.0) / denom;
-    StrategyEqRecoveryDays {
-        mean,
-        median,
-        p95: percentile_sorted_u64(durations_ms, 95.0) / denom,
-        p99: percentile_sorted_u64(durations_ms, 99.0) / denom,
-        mean_worst_5pct: mean_worst_pct_sorted_u64(durations_ms, 5.0) / denom,
-        mean_worst_1pct: mean_worst_pct_sorted_u64(durations_ms, 1.0) / denom,
-        max: durations_ms.last().copied().unwrap_or(0) as f64 / denom,
-    }
-}
-
-fn percentile_sorted_u64(sorted: &[u64], percentile: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    if sorted.len() == 1 {
-        return sorted[0] as f64;
-    }
-    let pct = percentile.clamp(0.0, 100.0);
-    let rank = (pct / 100.0) * (sorted.len() - 1) as f64;
-    let lower = rank.floor() as usize;
-    let upper = rank.ceil() as usize;
-    if lower == upper {
-        sorted[lower] as f64
-    } else {
-        let weight = rank - lower as f64;
-        sorted[lower] as f64 + (sorted[upper] as f64 - sorted[lower] as f64) * weight
-    }
-}
-
-fn mean_worst_pct_sorted_u64(sorted: &[u64], pct: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let clamped = pct.clamp(0.0, 100.0);
-    let cutoff_index = ((sorted.len() as f64) * clamped / 100.0).max(1.0) as usize;
-    let worst_n = cutoff_index.min(sorted.len());
-    sorted[sorted.len() - worst_n..]
-        .iter()
-        .map(|x| *x as f64)
-        .sum::<f64>()
-        / worst_n as f64
-}
-
-fn calc_strategy_equity_drawdowns(values: &[f64]) -> Vec<f64> {
-    let mut drawdowns = Vec::with_capacity(values.len());
-    let mut running = f64::NEG_INFINITY;
-    for &v in values {
-        running = running.max(v);
-        let denom = running.abs().max(1e-12);
-        drawdowns.push((running - v) / denom);
-    }
-    drawdowns
-}
-
-fn daily_worst_positive_drawdowns(
-    drawdowns: &[f64],
-    timestamps_ms: &[u64],
-    expected_len: usize,
-) -> Vec<f64> {
-    if drawdowns.is_empty() {
-        return Vec::new();
-    }
-
-    let use_timestamps = !timestamps_ms.is_empty() && timestamps_ms.len() == expected_len;
-    let mut daily_worst = Vec::new();
-    let mut current_day = if use_timestamps {
-        (timestamps_ms[0] / 86_400_000) as usize
-    } else {
-        0
-    };
-    let mut current_worst = drawdowns[0];
-    for (i, &drawdown) in drawdowns.iter().enumerate() {
-        let day = if use_timestamps {
-            (timestamps_ms[i] / 86_400_000) as usize
-        } else {
-            i / 1440
-        };
-        if day > current_day {
-            daily_worst.push(current_worst);
-            current_day = day;
-            current_worst = drawdown;
-        } else {
-            current_worst = current_worst.max(drawdown);
-        }
-    }
-    daily_worst.push(current_worst);
-    daily_worst
 }
 
 fn unstuck_spans(bot: &BotParams) -> [f64; 3] {
     let mut spans = [
-        bot.unstuck_ema_span_0,
-        bot.unstuck_ema_span_1,
-        (bot.unstuck_ema_span_0 * bot.unstuck_ema_span_1).sqrt(),
+        bot.unstuck_ema_span_0_minutes,
+        bot.unstuck_ema_span_1_minutes,
+        (bot.unstuck_ema_span_0_minutes * bot.unstuck_ema_span_1_minutes).sqrt(),
     ];
     spans.sort_by(f64::total_cmp);
     spans
@@ -4752,11 +4211,11 @@ fn calc_ema_alphas(
     };
 
     // EMA spans are in minutes. Divide by interval to get number of candle periods.
-    let (long_span_0, long_span_1) = strategy_ema_spans(&strategy_params_pair.long);
+    let (long_span_0, long_span_1) = strategy_price_ema_spans_minutes(&strategy_params_pair.long);
     let mut ema_spans_long = [long_span_0, long_span_1, (long_span_0 * long_span_1).sqrt()];
     ema_spans_long.sort_by(|a, b| a.partial_cmp(b).unwrap());
 
-    let (short_span_0, short_span_1) = strategy_ema_spans(&strategy_params_pair.short);
+    let (short_span_0, short_span_1) = strategy_price_ema_spans_minutes(&strategy_params_pair.short);
     let mut ema_spans_short = [
         short_span_0,
         short_span_1,
@@ -4785,29 +4244,29 @@ fn calc_ema_alphas(
         },
         // EMA spans for the volume/log range filters (alphas precomputed from spans)
         vol_alpha_long: clamp_alpha(
-            2.0 / (bot_params_pair.long.filter_volume_ema_span_1m as f64 / interval_f + 1.0),
+            2.0 / (bot_params_pair.long.forager_volume_ema_span_minutes as f64 / interval_f + 1.0),
         ),
         vol_alpha_short: clamp_alpha(
-            2.0 / (bot_params_pair.short.filter_volume_ema_span_1m as f64 / interval_f + 1.0),
+            2.0 / (bot_params_pair.short.forager_volume_ema_span_minutes as f64 / interval_f + 1.0),
         ),
         log_range_alpha_long: clamp_alpha(
-            2.0 / (bot_params_pair.long.filter_volatility_ema_span_1m as f64 / interval_f + 1.0),
+            2.0 / (bot_params_pair.long.forager_log_range_ema_span_minutes as f64 / interval_f + 1.0),
         ),
         log_range_alpha_short: clamp_alpha(
-            2.0 / (bot_params_pair.short.filter_volatility_ema_span_1m as f64 / interval_f + 1.0),
+            2.0 / (bot_params_pair.short.forager_log_range_ema_span_minutes as f64 / interval_f + 1.0),
         ),
-        volatility_ema_1m_alpha_long: {
+        log_range_ema_1m_alpha_long: {
             let span =
-                strategy_offset_volatility_span_minutes(&strategy_params_pair.long).unwrap_or(0.0);
+                strategy_log_range_ema_span_minutes(&strategy_params_pair.long).unwrap_or(0.0);
             if span > 0.0 {
                 clamp_alpha(2.0 / (span / interval_f + 1.0))
             } else {
                 0.0
             }
         },
-        volatility_ema_1m_alpha_short: {
+        log_range_ema_1m_alpha_short: {
             let span =
-                strategy_offset_volatility_span_minutes(&strategy_params_pair.short).unwrap_or(0.0);
+                strategy_log_range_ema_span_minutes(&strategy_params_pair.short).unwrap_or(0.0);
             if span > 0.0 {
                 clamp_alpha(2.0 / (span / interval_f + 1.0))
             } else {
@@ -4816,18 +4275,18 @@ fn calc_ema_alphas(
         },
         // Note: entry_volatility spans are in HOURS and computed from hourly buckets,
         // so they do NOT need interval adjustment (hourly buckets are calendar-based)
-        volatility_ema_1h_alpha_long: {
+        log_range_ema_1h_alpha_long: {
             let span =
-                strategy_entry_volatility_span_hours(&strategy_params_pair.long).unwrap_or(0.0);
+                strategy_log_range_ema_span_1h_candles(&strategy_params_pair.long).unwrap_or(0.0);
             if span > 0.0 {
                 2.0 / (span.max(1.0) + 1.0)
             } else {
                 0.0
             }
         },
-        volatility_ema_1h_alpha_short: {
+        log_range_ema_1h_alpha_short: {
             let span =
-                strategy_entry_volatility_span_hours(&strategy_params_pair.short).unwrap_or(0.0);
+                strategy_log_range_ema_span_1h_candles(&strategy_params_pair.short).unwrap_or(0.0);
             if span > 0.0 {
                 2.0 / (span.max(1.0) + 1.0)
             } else {
@@ -4839,9 +4298,9 @@ fn calc_ema_alphas(
 
 #[cfg(test)]
 mod tests {
+    include!("backtest_activation_tests.rs");
     use super::*;
     use crate::strategies::{
-        TrailingGridV7CloseParams, TrailingGridV7EntryParams, TrailingGridV7Params,
         TrailingMartingaleCloseParams, TrailingMartingaleEntryParams, TrailingMartingaleParams,
     };
     use crate::types::EquityHardStopLossConfig;
@@ -4850,32 +4309,32 @@ mod tests {
 
     fn tm_params_for_ema_tests(bot_params: &BotParams) -> TrailingMartingaleParams {
         TrailingMartingaleParams {
-            volatility_ema_span_1h: bot_params.entry_volatility_ema_span_1h,
-            volatility_ema_span_1m: bot_params.entry_volatility_ema_span_1m,
+            log_range_ema_span_1h_candles: bot_params.entry_log_range_ema_span_1h_candles,
+            log_range_ema_span_minutes: bot_params.entry_log_range_ema_span_minutes,
             entry: TrailingMartingaleEntryParams {
-                ema_span_0: bot_params.ema_span_0,
-                ema_span_1: bot_params.ema_span_1,
-                double_down_factor: bot_params.entry_grid_double_down_factor,
+                ema_span_0_minutes: bot_params.ema_span_0_minutes,
+                ema_span_1_minutes: bot_params.ema_span_1_minutes,
+                reentry_qty_multiplier: bot_params.entry_grid_reentry_qty_multiplier,
                 ema_gate_mode: crate::strategies::EmaGateMode::Initial,
-                initial_ema_dist: bot_params.entry_initial_ema_dist,
-                initial_qty_pct: bot_params.entry_initial_qty_pct,
-                threshold_base_pct: bot_params.entry_grid_spacing_pct,
-                threshold_we_weight: bot_params.entry_we_weight,
-                threshold_volatility_1h_weight: bot_params.entry_weight_volatility_1h,
-                threshold_volatility_1m_weight: bot_params.entry_weight_volatility_1m,
-                retracement_base_pct: bot_params.entry_trailing_retracement_pct,
-                retracement_we_weight: bot_params.entry_we_weight,
-                retracement_volatility_1h_weight: bot_params.entry_weight_volatility_1h,
-                retracement_volatility_1m_weight: bot_params.entry_weight_volatility_1m,
+                initial_ema_distance_fraction: bot_params.entry_initial_ema_distance_fraction,
+                initial_qty_fraction: bot_params.entry_initial_qty_fraction,
+                threshold_base: bot_params.entry_grid_threshold_base,
+                threshold_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
+                threshold_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
+                threshold_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
+                retracement_base: bot_params.entry_trailing_retracement_base,
+                retracement_exposure_ratio_slope: bot_params.entry_exposure_ratio_slope,
+                retracement_log_range_1h_slope: bot_params.entry_log_range_1h_slope,
+                retracement_log_range_1m_slope: bot_params.entry_log_range_1m_slope,
             },
             close: TrailingMartingaleCloseParams {
-                qty_pct: bot_params.close_grid_qty_pct,
-                threshold_base_pct: bot_params.close_trailing_threshold_pct,
-                threshold_volatility_1h_weight: bot_params.close_weight_volatility_1h,
-                threshold_volatility_1m_weight: bot_params.close_weight_volatility_1m,
-                retracement_base_pct: bot_params.close_trailing_retracement_pct,
-                retracement_volatility_1h_weight: bot_params.close_weight_volatility_1h,
-                retracement_volatility_1m_weight: bot_params.close_weight_volatility_1m,
+                qty_fraction: bot_params.close_grid_qty_fraction,
+                threshold_base: bot_params.close_trailing_threshold_base,
+                threshold_log_range_1h_slope: bot_params.close_log_range_1h_slope,
+                threshold_log_range_1m_slope: bot_params.close_log_range_1m_slope,
+                retracement_base: bot_params.close_trailing_retracement_base,
+                retracement_log_range_1h_slope: bot_params.close_log_range_1h_slope,
+                retracement_log_range_1m_slope: bot_params.close_log_range_1m_slope,
                 ..Default::default()
             },
         }
@@ -4886,6 +4345,678 @@ mod tests {
             long: StrategyParams::TrailingMartingale(tm_params_for_ema_tests(&bot_params.long)),
             short: StrategyParams::TrailingMartingale(tm_params_for_ema_tests(&bot_params.short)),
         }
+    }
+
+    pub(super) fn ordinary_ema_fixture_params(n: usize, interval: u64) -> BacktestParams {
+        BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
+            starting_balance: 1000.0,
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.00055,
+            coins: vec!["TEST".to_string()],
+            active_coin_indices: None,
+            first_timestamp_ms: 0,
+            requested_start_timestamp_ms: 0,
+            first_valid_indices: vec![0],
+            last_valid_indices: vec![n - 1],
+            warmup_minutes: vec![0],
+            trade_start_indices: vec![0],
+            global_warmup_bars: 1,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
+            metrics_only: true,
+            ew_half_life_days: None,
+            hsl_detailed_report: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
+            dynamic_wel_by_tradability: true,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+            hedge_mode: true,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
+            equity_hard_stop_loss: EquityHardStopLossConfig::default(),
+            market_orders_allowed: false,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0,
+            candle_interval_minutes: interval,
+        }
+    }
+
+    #[test]
+    fn ordinary_ema_bootstrap_is_causal_then_consumes_each_suffix_once() {
+        let mut data = Array3::from_elem((4, 1, 4), 1.0);
+        for (k, close) in [2.0, 4.0, 8.0, 999.0].into_iter().enumerate() {
+            for metric in [HIGH, LOW, CLOSE] {
+                data[[k, 0, metric]] = close;
+            }
+        }
+        let btc = Array1::from_elem(4, 20_000.0);
+        let mut pair = BotParamsPair::default();
+        pair.long.ema_span_0_minutes = 3.0;
+        pair.long.ema_span_1_minutes = 3.0;
+        pair.long.unstuck_ema_span_0_minutes = 3.0;
+        pair.long.unstuck_ema_span_1_minutes = 3.0;
+        let params = ordinary_ema_fixture_params(4, 1);
+        let mut bt = Backtest::new(
+            data.view(),
+            btc.view(),
+            vec![pair.clone()],
+            vec![ExchangeParams::default()],
+            &params,
+        );
+        bt.bootstrap_ordinary_emas(1);
+        assert!((bt.emas[0].long[0] - 10.0 / 3.0).abs() < 1e-12);
+        assert_eq!(bt.emas[0].long, bt.emas[0].unstuck_long);
+        bt.update_emas(2);
+        assert!((bt.emas[0].long[0] - 17.0 / 3.0).abs() < 1e-12);
+        bt.bootstrap_ordinary_emas(2);
+        assert!((bt.emas[0].long[0] - 17.0 / 3.0).abs() < 1e-12);
+        let mut run = Backtest::new(
+            data.view(),
+            btc.view(),
+            vec![pair],
+            vec![ExchangeParams::default()],
+            &params,
+        );
+        run.run().unwrap();
+        // The normal first planning boundary is k=2. It uses the three
+        // completed samples and cannot see the future 999-valued candle.
+        assert!(run.ordinary_ema_bootstrapped[0]);
+        assert!((run.emas[0].long[0] - 6.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn flat_strategy_range_records_deferral_and_preserves_hsl_panic_close() {
+        let n = 6;
+        let mut data = Array3::from_elem((n, 1, 4), 100.0);
+        // Flat candles can gap between minutes, triggering HSL with zero minute range.
+        for column in [HIGH, LOW, CLOSE] {
+            data[[2, 0, column]] = 10.0;
+        }
+        let btc = Array1::from_elem(n, 20_000.0);
+        let mut pair = BotParamsPair::default();
+        for bp in [&mut pair.long, &mut pair.short] {
+            bp.n_positions = 1;
+            bp.total_wallet_exposure_limit_ratio = 1.0;
+            bp.ema_span_0_minutes = 1.0;
+            bp.ema_span_1_minutes = 2.0;
+            bp.entry_log_range_ema_span_minutes = 3.0;
+            bp.entry_log_range_1m_slope = 1.0;
+        }
+        let mut params = ordinary_ema_fixture_params(n, 1);
+        params.equity_hard_stop_loss.hsl.as_mut().unwrap().sides[LONG] = hsl_runtime::Policy {
+            enabled: true,
+            drawdown_threshold_fraction: 0.005,
+            memory_ema_span_minutes: 3.0,
+            drawdown_fraction_ema_span_minutes: 1.0,
+            ..Default::default()
+        };
+        let mut bt = Backtest::new(
+            data.view(),
+            btc.view(),
+            vec![pair],
+            vec![ExchangeParams::default()],
+            &params,
+        );
+        bt.bootstrap_ordinary_emas(1);
+        let order = Order {
+            qty: 1.0,
+            price: 100.0,
+            order_type: OrderType::EntryInitialNormalLong,
+        };
+        let execution = OrderFillExecution {
+            hsl_origin: None,
+            at_bar_close: false,
+            price: 100.0,
+            fee_fraction: 0.0,
+            liquidity: "maker",
+        };
+        bt.process_entry_fill_long(1, 0, &order, execution).unwrap();
+        bt.update_hsl(1).unwrap();
+        bt.update_open_orders_all_orchestrator(1).unwrap();
+        assert!(bt.strategy_input_unavailable_count > 0);
+        bt.update_emas(2);
+        assert_eq!(bt.emas[0].log_range_ema_1m_long, 0.0);
+        bt.update_hsl(2).unwrap();
+        bt.update_open_orders_all_orchestrator(2).unwrap();
+        assert!(bt.open_orders.long[0]
+            .closes
+            .iter()
+            .any(|o| o.order.order_type == OrderType::ClosePanicLong));
+    }
+
+    #[test]
+    fn minute_strategy_range_retains_bias_correction_across_bootstrap() {
+        let mut data = Array3::from_elem((4, 1, 4), 1.0);
+        data[[1, 0, HIGH]] = 2.0;
+        data[[2, 0, HIGH]] = 4.0;
+        let btc = Array1::from_elem(4, 20_000.0);
+        let mut pair = BotParamsPair::default();
+        pair.long.entry_log_range_ema_span_minutes = 3.0;
+        pair.long.entry_log_range_1m_slope = 1.0;
+        let params = ordinary_ema_fixture_params(4, 1);
+        let mut bt = Backtest::new(
+            data.view(),
+            btc.view(),
+            vec![pair],
+            vec![ExchangeParams::default()],
+            &params,
+        );
+        bt.bootstrap_ordinary_emas(1);
+        assert_eq!(bt.emas[0].log_range_ema_1m_long_den, 0.75);
+        assert!((bt.emas[0].log_range_ema_1m_long - 2.0_f64.ln() / 1.5).abs() < 1e-12);
+        bt.update_emas(2);
+        assert!((bt.emas[0].log_range_ema_1m_long - 10.0 / 7.0 * 2.0_f64.ln()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ordinary_hour_ema_bootstrap_preserves_completed_bucket_cadence() {
+        let n = 182;
+        let mut data = Array3::from_elem((n, 1, 4), 1.0);
+        for k in 0..n {
+            data[[k, 0, HIGH]] = if k < 60 {
+                2.0
+            } else if k < 120 {
+                4.0
+            } else if k < 180 {
+                128.0
+            } else {
+                256.0
+            };
+        }
+        let btc = Array1::from_elem(n, 20_000.0);
+        let params = ordinary_ema_fixture_params(n, 1);
+        let mut pair = BotParamsPair::default();
+        pair.long.entry_log_range_ema_span_1h_candles = 3.0;
+        pair.long.entry_log_range_1h_slope = 1.0;
+        let mut bt = Backtest::new(
+            data.view(),
+            btc.view(),
+            vec![pair],
+            vec![ExchangeParams::default()],
+            &params,
+        );
+        for k in 1..=120 {
+            bt.update_emas(k);
+        }
+        bt.bootstrap_ordinary_emas(120);
+        let seed = 5.0 / 3.0 * 2.0_f64.ln();
+        assert!((bt.emas[0].log_range_ema_1h_long - seed).abs() < 1e-12);
+        for k in 121..180 {
+            bt.update_emas(k);
+        }
+        assert_eq!(bt.emas[0].log_range_ema_1h_long, seed);
+        bt.update_emas(180);
+        // Three completed buckets carry normalized weights 1:2:4.
+        assert!((bt.emas[0].log_range_ema_1h_long - 33.0 / 7.0 * 2.0_f64.ln()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ordinary_hour_bootstrap_preserves_crossing_candle_overlap_and_cutoff() {
+        let n = 20;
+        let mut data = Array3::from_elem((n, 1, 4), 1.0);
+        for j in 0..n {
+            data[[j, 0, HIGH]] = 101.0;
+            data[[j, 0, LOW]] = 99.0;
+        }
+        // The 00:56 candle belongs to both native observation windows ending
+        // at 01:03 and 02:06; aggregated candles cannot be split at 01:00.
+        data[[8, 0, HIGH]] = 200.0;
+        data[[8, 0, LOW]] = 50.0;
+        // Neither the current boundary candle nor a future candle is hourly input.
+        data[[18, 0, HIGH]] = 1.0e8;
+        data[[19, 0, HIGH]] = 1.0e12;
+        let btc = Array1::from_elem(n, 20_000.0);
+        let params = ordinary_ema_fixture_params(n, 7);
+        let mut pair = BotParamsPair::default();
+        pair.long.entry_log_range_ema_span_1h_candles = 1.0;
+        pair.long.entry_log_range_1h_slope = 1.0;
+        let mut bt = Backtest::new(
+            data.view(),
+            btc.view(),
+            vec![pair],
+            vec![ExchangeParams::default()],
+            &params,
+        );
+        for j in 1..=18 {
+            bt.update_emas(j);
+        }
+        assert_eq!(bt.latest_hour[0].high, 200.0);
+        assert_eq!(bt.latest_hour[0].low, 50.0);
+        assert!((bt.emas[0].log_range_ema_1h_long - 4.0_f64.ln()).abs() < 1e-12);
+        assert!((bt.bootstrap_hour_ema(0, 18, 0.5, 3.0).0 - 4.0_f64.ln()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ordinary_hour_bootstrap_preserves_initial_single_candle_skip() {
+        for (interval, first_timestamp_ms, k) in [(1, 59 * 60_000, 2), (60, 0, 3)] {
+            let n = k + 2;
+            let mut data = Array3::from_elem((n, 1, 4), 1.0);
+            for j in 0..n {
+                data[[j, 0, HIGH]] = 110.0;
+                data[[j, 0, LOW]] = 90.0;
+            }
+            let btc = Array1::from_elem(n, 20_000.0);
+            let mut params = ordinary_ema_fixture_params(n, interval);
+            params.first_timestamp_ms = first_timestamp_ms;
+            let mut pair = BotParamsPair::default();
+            pair.long.entry_log_range_ema_span_1h_candles = 3.0;
+            pair.long.entry_log_range_1h_slope = 1.0;
+            let mut bt = Backtest::new(
+                data.view(),
+                btc.view(),
+                vec![pair],
+                vec![ExchangeParams::default()],
+                &params,
+            );
+            for j in 1..=k {
+                bt.update_emas(j);
+            }
+            assert_eq!(bt.latest_hour[0].high, 0.0);
+            assert!(bt.bootstrap_hour_ema(0, k, 0.5, 3.0).0.is_nan());
+        }
+    }
+
+    fn hour_basis_fixture_pair() -> BotParamsPair {
+        let mut pair = BotParamsPair::default();
+        pair.long.n_positions = 1;
+        pair.long.total_wallet_exposure_limit_ratio = 1.0;
+        pair.long.wallet_exposure_limit_ratio = 1.0;
+        pair.long.ema_span_0_minutes = 1.0;
+        pair.long.ema_span_1_minutes = 1.0;
+        pair.long.entry_initial_qty_fraction = 0.1;
+        pair.long.entry_grid_threshold_base = 0.02;
+        pair.long.entry_log_range_ema_span_1h_candles = 3.0;
+        pair.long.entry_log_range_1h_slope = 1.0;
+        pair.long.close_grid_qty_fraction = 1.0;
+        pair.long.close_trailing_threshold_base = 0.01;
+        pair
+    }
+
+    fn hour_basis_fixture_data(n: usize) -> Array3<f64> {
+        let mut data = Array3::from_elem((n, 1, 4), 1.0);
+        for k in 0..n {
+            data[[k, 0, HIGH]] = 110.0;
+            data[[k, 0, LOW]] = 90.0;
+            data[[k, 0, CLOSE]] = 100.0;
+        }
+        data
+    }
+
+    #[test]
+    fn ordinary_hour_basis_missing_reaches_planner_in_both_snapshot_paths() {
+        let n = 6;
+        let data = hour_basis_fixture_data(n);
+        let btc = Array1::from_elem(n, 20_000.0);
+        let params = ordinary_ema_fixture_params(n, 60);
+        for cached in [false, true] {
+            let mut bt = Backtest::new(
+                data.view(),
+                btc.view(),
+                vec![hour_basis_fixture_pair()],
+                vec![ExchangeParams::default()],
+                &params,
+            );
+            // Exercise a previously populated cache as well as the fresh builder.
+            if cached {
+                bt.orchestrator_input_cache =
+                    Some(bt.build_orchestrator_input_iter(0, None, None, 0..1));
+            }
+            for k in 1..=3 {
+                bt.update_emas(k);
+            }
+            bt.bootstrap_ordinary_emas(3);
+            assert_eq!(bt.emas[0].log_range_ema_1h_long_den, 0.0);
+            let input = if cached {
+                bt.get_orchestrator_input_cached(3, None, None)
+            } else {
+                bt.build_orchestrator_input_iter(3, None, None, 0..1)
+            };
+            assert!(
+                matches!(
+                    orchestrator::compute_ideal_orders(&input),
+                    Err(orchestrator::OrchestratorError::MissingEma { symbol_idx: 0 })
+                ),
+                "cached={cached}: an unobserved hourly range must not become a zero-valued input"
+            );
+            assert!(input.symbols[0].emas.h1.log_range.is_empty());
+        }
+    }
+
+    #[test]
+    fn ordinary_hour_basis_aligned_hour_candles_fail_at_actual_planning_boundary() {
+        let n = 6;
+        let data = hour_basis_fixture_data(n);
+        let btc = Array1::from_elem(n, 20_000.0);
+        let params = ordinary_ema_fixture_params(n, 60);
+        let mut bt = Backtest::new(
+            data.view(),
+            btc.view(),
+            vec![hour_basis_fixture_pair()],
+            vec![ExchangeParams::default()],
+            &params,
+        );
+        let error = bt
+            .run()
+            .err()
+            .expect("no native hourly bucket can be observed at this cadence");
+        assert!(error.contains("MissingEma"), "{error}");
+    }
+
+    #[test]
+    fn ordinary_hour_basis_recovers_after_real_bucket_in_both_snapshot_paths() {
+        let n = 64;
+        let data = hour_basis_fixture_data(n);
+        let btc = Array1::from_elem(n, 20_000.0);
+        let mut params = ordinary_ema_fixture_params(n, 1);
+        params.first_timestamp_ms = 59 * 60_000;
+        let mut pair = hour_basis_fixture_pair();
+        // Equal spans must keep their established lookup ordering on cache refresh.
+        pair.short = pair.long.clone();
+        let mut bt = Backtest::new(
+            data.view(),
+            btc.view(),
+            vec![pair],
+            vec![ExchangeParams::default()],
+            &params,
+        );
+        for k in 1..=2 {
+            bt.update_emas(k);
+        }
+        bt.bootstrap_ordinary_emas(2);
+        let first = bt.get_orchestrator_input_cached(2, None, None);
+        assert!(matches!(
+            orchestrator::compute_ideal_orders(&first),
+            Err(orchestrator::OrchestratorError::MissingEma { symbol_idx: 0 })
+        ));
+        assert!(first.symbols[0].emas.h1.log_range.is_empty());
+        bt.orchestrator_input_cache = Some(first);
+        for k in 3..=61 {
+            bt.update_emas(k);
+        }
+        let expected = (110.0_f64 / 90.0).ln();
+        assert!(bt.emas[0].log_range_ema_1h_long_den > 0.0);
+        let fresh = bt.build_orchestrator_input_iter(61, None, None, 0..1);
+        let cached = bt.get_orchestrator_input_cached(61, None, None);
+        for input in [&fresh, &cached] {
+            let hourly = &input.symbols[0].emas.h1.log_range;
+            assert_eq!(hourly.len(), 2);
+            assert_eq!(hourly[0].0, 3.0);
+            assert_eq!(hourly[1].0, 3.0);
+            assert!((hourly[0].1 - expected).abs() < 1e-12);
+            assert!((hourly[1].1 - expected).abs() < 1e-12);
+            assert!(!orchestrator::compute_ideal_orders(input)
+                .unwrap()
+                .orders
+                .is_empty());
+        }
+        assert_eq!(
+            fresh.symbols[0].emas.h1.log_range,
+            cached.symbols[0].emas.h1.log_range
+        );
+        bt.orchestrator_input_cache = Some(cached);
+        let repeat = bt.get_orchestrator_input_cached(61, None, None);
+        assert_eq!(
+            repeat.symbols[0].emas.h1.log_range,
+            fresh.symbols[0].emas.h1.log_range
+        );
+    }
+
+    #[test]
+    fn orchestrator_uses_maintained_emas_when_spans_match_idle_accumulators() {
+        let n = 121;
+        let mut data = Array3::zeros((n, 1, 4));
+        for k in 0..n {
+            let spread = if k < 60 { 1.0 } else { 5.0 };
+            data[[k, 0, HIGH]] = 100.0 + spread;
+            data[[k, 0, LOW]] = 100.0 - spread;
+            data[[k, 0, CLOSE]] = 100.0;
+            data[[k, 0, VOLUME]] = 100.0 + k as f64;
+        }
+        let btc = Array1::from_elem(n, 20_000.0);
+        let params = ordinary_ema_fixture_params(n, 1);
+        let mut pair = hour_basis_fixture_pair();
+        pair.short = pair.long.clone();
+        pair.long.forager_volume_ema_span_minutes = 10.0;
+        pair.short.forager_volume_ema_span_minutes = 10.0;
+        pair.long.forager_score_weights.volume = 0.0;
+        pair.short.forager_score_weights.volume = 1.0;
+        pair.long.forager_score_weights.log_range = 0.0;
+        pair.short.forager_score_weights.log_range = 0.0;
+        pair.long.forager_log_range_ema_span_minutes = 20.0;
+        pair.short.forager_log_range_ema_span_minutes = 10.0;
+        pair.long.entry_log_range_ema_span_minutes = 10.0;
+        pair.long.entry_log_range_1m_slope = 1.0;
+        pair.long.entry_log_range_1h_slope = 0.0;
+
+        let mut bt = Backtest::new(
+            data.view(),
+            btc.view(),
+            vec![pair],
+            vec![ExchangeParams::default()],
+            &params,
+        );
+        // Bootstrap also seeds the idle accumulators. Only the maintained
+        // ones follow later candles, so the values diverge after this boundary.
+        bt.bootstrap_ordinary_emas(60);
+        bt.orchestrator_input_cache = Some(bt.build_orchestrator_input_iter(60, None, None, 0..1));
+        for k in 61..n {
+            bt.update_emas(k);
+        }
+
+        let fresh = bt.build_orchestrator_input_iter(120, None, None, 0..1);
+        let cached = bt.get_orchestrator_input_cached(120, None, None);
+        let ema = &bt.emas[0];
+        let first_by_span = |values: &[(f64, f64)], span: f64| {
+            values
+                .iter()
+                .find(|(key, _)| *key == span)
+                .map(|(_, value)| *value)
+        };
+        let hourly_span = bt.bot_params[0].short.entry_log_range_ema_span_1h_candles;
+        for input in [&fresh, &cached] {
+            let emas = &input.symbols[0].emas;
+            assert_eq!(
+                [
+                    first_by_span(&emas.m1.volume, 10.0),
+                    first_by_span(&emas.m1.log_range, 10.0),
+                    first_by_span(&emas.h1.log_range, hourly_span),
+                ],
+                [
+                    Some(ema.vol_short),
+                    Some(ema.log_range_ema_1m_long),
+                    Some(ema.log_range_ema_1h_short),
+                ],
+                "first volume, minute log-range, and hourly log-range values by span"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_hour_basis_cache_keeps_spans_when_only_one_side_has_known_state() {
+        let n = 62;
+        // A measured zero range is valid and must remain distinct from no basis.
+        let data = Array3::from_elem((n, 1, 4), 100.0);
+        let btc = Array1::from_elem(n, 20_000.0);
+        let params = ordinary_ema_fixture_params(n, 1);
+        let mut pair = hour_basis_fixture_pair();
+        pair.short = pair.long.clone();
+        pair.short.entry_log_range_ema_span_1h_candles = 5.0;
+        let mut bt = Backtest::new(
+            data.view(),
+            btc.view(),
+            vec![pair],
+            vec![ExchangeParams::default()],
+            &params,
+        );
+        for k in 1..=60 {
+            bt.update_emas(k);
+        }
+        bt.bootstrap_ordinary_emas(60);
+        let known_denominator = bt.emas[0].log_range_ema_1h_long_den;
+        assert!(known_denominator > 0.0);
+        assert_eq!(bt.emas[0].log_range_ema_1h_long, 0.0);
+        let initial = bt.get_orchestrator_input_cached(60, None, None);
+        assert_eq!(
+            initial.symbols[0].emas.h1.log_range,
+            vec![(3.0, 0.0), (5.0, 0.0)]
+        );
+        bt.orchestrator_input_cache = Some(initial);
+        // The transport must not attach the short value to the long span when
+        // one state is unavailable, or leave stale tuples in an existing cache.
+        for (denominator, value, known) in [
+            (0.0, 0.0, false),
+            (known_denominator, 0.0, true),
+            (known_denominator, f64::NAN, false),
+        ] {
+            bt.emas[0].log_range_ema_1h_long_den = denominator;
+            bt.emas[0].log_range_ema_1h_long = value;
+            let fresh = bt.build_orchestrator_input_iter(60, None, None, 0..1);
+            let cached = bt.get_orchestrator_input_cached(60, None, None);
+            let expected = if known {
+                vec![(3.0, 0.0), (5.0, 0.0)]
+            } else {
+                vec![(5.0, 0.0)]
+            };
+            for input in [&fresh, &cached] {
+                assert_eq!(input.symbols[0].emas.h1.log_range, expected);
+                let result = orchestrator::compute_ideal_orders(input);
+                if known {
+                    assert!(!result.unwrap().orders.is_empty());
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(orchestrator::OrchestratorError::MissingEma { symbol_idx: 0 })
+                    ));
+                }
+            }
+            bt.orchestrator_input_cache = Some(cached);
+        }
+    }
+
+    #[test]
+    fn ordinary_hour_basis_absence_preserves_unconsumed_close_and_disabled_side() {
+        let n = 6;
+        let data = hour_basis_fixture_data(n);
+        let btc = Array1::from_elem(n, 20_000.0);
+        let params = ordinary_ema_fixture_params(n, 60);
+        let mut bt = Backtest::new(
+            data.view(),
+            btc.view(),
+            vec![hour_basis_fixture_pair()],
+            vec![ExchangeParams::default()],
+            &params,
+        );
+        for k in 1..=3 {
+            bt.update_emas(k);
+        }
+        bt.bootstrap_ordinary_emas(3);
+        for cached in [false, true] {
+            let mut input = if cached {
+                bt.get_orchestrator_input_cached(3, None, None)
+            } else {
+                bt.build_orchestrator_input_iter(3, None, None, 0..1)
+            };
+            input.symbols[0].long.mode = Some(orchestrator::TradingMode::Manual);
+            assert!(orchestrator::compute_ideal_orders(&input)
+                .unwrap()
+                .orders
+                .is_empty());
+            input.symbols[0].long.mode = Some(orchestrator::TradingMode::TpOnly);
+            input.symbols[0].long.position = Position {
+                size: 1.0,
+                price: 100.0,
+            };
+            let output = orchestrator::compute_ideal_orders(&input).unwrap();
+            assert!(output.orders.iter().any(|order| order.qty < 0.0));
+            bt.orchestrator_input_cache = Some(input);
+        }
+    }
+
+    #[test]
+    fn ordinary_hour_bootstrap_retains_latest_across_missing_discarded_prefix() {
+        let n = 242;
+        let mut data = Array3::from_elem((n, 1, 4), f64::NAN);
+        for j in 0..60 {
+            data[[j, 0, HIGH]] = 8.0;
+            data[[j, 0, LOW]] = 1.0;
+        }
+        let btc = Array1::from_elem(n, 20_000.0);
+        let params = ordinary_ema_fixture_params(n, 1);
+        let mut bt = Backtest::new(
+            data.view(),
+            btc.view(),
+            vec![BotParamsPair::default()],
+            vec![ExchangeParams::default()],
+            &params,
+        );
+        // Three retained observations all carry the bucket from before that suffix.
+        for j in 1..=240 {
+            bt.update_emas(j);
+        }
+        assert_eq!(bt.latest_hour[0].high, 8.0);
+        assert!((bt.bootstrap_hour_ema(0, 240, 0.8, 1.5).0 - 8.0_f64.ln()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ordinary_hour_bootstrap_respects_coin_range_and_available_observations() {
+        let n = 182;
+        let mut data = Array3::from_elem((n, 1, 4), 1.0);
+        for j in 0..n {
+            data[[j, 0, HIGH]] = if j < 70 || j > 89 { 1.0e6 } else { 4.0 };
+        }
+        let btc = Array1::from_elem(n, 20_000.0);
+        let mut params = ordinary_ema_fixture_params(n, 1);
+        params.first_valid_indices[0] = 70;
+        params.last_valid_indices[0] = 89;
+        let mut bt = Backtest::new(
+            data.view(),
+            btc.view(),
+            vec![BotParamsPair::default()],
+            vec![ExchangeParams::default()],
+            &params,
+        );
+        assert!(bt.bootstrap_hour_ema(0, 60, 0.5, 3.0).0.is_nan());
+        for j in 1..=180 {
+            bt.update_emas(j);
+        }
+        assert_eq!(bt.latest_hour[0].high, 4.0);
+        assert!((bt.bootstrap_hour_ema(0, 180, 0.5, 3.0).0 - 4.0_f64.ln()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ordinary_hour_bootstrap_bounds_suffix_from_original_float_span() {
+        let n = 542;
+        let mut data = Array3::from_elem((n, 1, 4), 1.0);
+        for j in 0..n {
+            data[[j, 0, HIGH]] = if j < 120 {
+                1.0e6
+            } else if j < 180 {
+                1024.0
+            } else {
+                2.0
+            };
+        }
+        let btc = Array1::from_elem(n, 20_000.0);
+        let params = ordinary_ema_fixture_params(n, 1);
+        let bt = Backtest::new(
+            data.view(),
+            btc.view(),
+            vec![BotParamsPair::default()],
+            vec![ExchangeParams::default()],
+            &params,
+        );
+        // Nine completed observations exist. Span 3 retains six buckets with
+        // range ln(2); the next float also retains the seventh bucket ln(1024).
+        assert!((bt.bootstrap_hour_ema(0, 540, 0.5, 3.0).0 - 2.0_f64.ln()).abs() < 1e-12);
+        let span = f64::from_bits(3.0_f64.to_bits() + 1);
+        let alpha = 2.0 / (span + 1.0);
+        let expected = 136.0 / 127.0 * 2.0_f64.ln();
+        assert!((bt.bootstrap_hour_ema(0, 540, alpha, span).0 - expected).abs() < 1e-12);
     }
 
     #[test]
@@ -4909,13 +5040,16 @@ mod tests {
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 1;
-        bp_pair.long.ema_span_0 = 1.0;
-        bp_pair.long.ema_span_1 = 1.0;
+        bp_pair.long.ema_span_0_minutes = 1.0;
+        bp_pair.long.ema_span_1_minutes = 1.0;
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.00055,
             coins: vec!["TEST".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -4925,23 +5059,24 @@ mod tests {
             warmup_minutes: vec![1],
             trade_start_indices: vec![1],
             global_warmup_bars: 1,
-            btc_collateral_cap: 0.9,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.9,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
-            forager_score_hysteresis_pct: 0.0,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0,
             candle_interval_minutes: 1,
         };
 
@@ -4977,21 +5112,24 @@ mod tests {
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.wallet_exposure_limit = 1.0;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
         bp_pair.long.is_forced_active = true;
         bp_pair.short.n_positions = 1;
-        bp_pair.short.total_wallet_exposure_limit = 1.0;
-        bp_pair.short.wallet_exposure_limit = 1.0;
-        bp_pair.short.ema_span_0 = 10.0;
-        bp_pair.short.ema_span_1 = 20.0;
+        bp_pair.short.total_wallet_exposure_limit_ratio = 1.0;
+        bp_pair.short.wallet_exposure_limit_ratio = 1.0;
+        bp_pair.short.ema_span_0_minutes = 10.0;
+        bp_pair.short.ema_span_1_minutes = 20.0;
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.00055,
             coins: vec!["TEST".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -5001,23 +5139,24 @@ mod tests {
             warmup_minutes: vec![0],
             trade_start_indices: vec![0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            forager_score_hysteresis_pct: 0.0,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0,
             candle_interval_minutes: 1,
         };
 
@@ -5048,14 +5187,17 @@ mod tests {
         let btc_usd_prices = Array1::from_vec(vec![20_000.0; 3]);
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.wallet_exposure_limit = 1.0;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.00055,
             coins: vec!["TEST".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -5065,23 +5207,24 @@ mod tests {
             warmup_minutes: vec![0],
             trade_start_indices: vec![0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            forager_score_hysteresis_pct: 0.0,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0,
             candle_interval_minutes: 1,
         };
         let mut bt = Backtest::new(
@@ -5147,16 +5290,19 @@ mod tests {
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
 
         let hs = EquityHardStopLossConfig::default();
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.0002,
-            taker_fee: 0.00055,
+            maker_fee_fraction: 0.0002,
+            taker_fee_fraction: 0.00055,
             coins: vec!["TEST".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -5166,23 +5312,24 @@ mod tests {
             warmup_minutes: vec![0],
             trade_start_indices: vec![0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: hs,
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.5,
-            forager_score_hysteresis_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.5,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
             candle_interval_minutes: 1,
         };
 
@@ -5204,6 +5351,7 @@ mod tests {
                 order_type: OrderType::ClosePanicLong,
             },
             execution_type: orchestrator::ExecutionType::Market,
+            hsl_origin: None,
         });
 
         bt.check_for_fills(1).unwrap();
@@ -5229,16 +5377,19 @@ mod tests {
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
 
         let hs = EquityHardStopLossConfig::default();
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.0002,
-            taker_fee: 0.00055,
+            maker_fee_fraction: 0.0002,
+            taker_fee_fraction: 0.00055,
             coins: vec!["TEST".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -5248,23 +5399,24 @@ mod tests {
             warmup_minutes: vec![0],
             trade_start_indices: vec![0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: hs,
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
             candle_interval_minutes: 1,
         };
 
@@ -5286,12 +5438,23 @@ mod tests {
                 order_type: OrderType::ClosePanicLong,
             },
             execution_type: orchestrator::ExecutionType::Limit,
+            hsl_origin: None,
         });
 
         bt.check_for_fills(1).unwrap();
 
         assert_ne!(bt.positions.long[0].size, 0.0);
         assert!(bt.fills.is_empty());
+    }
+
+    #[test]
+    fn delisting_tail_uses_elapsed_minutes_and_requires_more_than_one_day() {
+        for (interval_minutes, one_day_bars) in [(1, 1440), (5, 288)] {
+            let last_valid = 100;
+            let n_timesteps = last_valid + 1 + one_day_bars;
+            assert!(!Backtest::tail_indicates_delisting(last_valid, n_timesteps, interval_minutes));
+            assert!(Backtest::tail_indicates_delisting(last_valid, n_timesteps + 1, interval_minutes));
+        }
     }
 
     #[test]
@@ -5308,20 +5471,23 @@ mod tests {
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.wallet_exposure_limit = 1.0;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
         bp_pair.short.n_positions = 1;
-        bp_pair.short.total_wallet_exposure_limit = 1.0;
-        bp_pair.short.wallet_exposure_limit = 1.0;
-        bp_pair.short.ema_span_0 = 10.0;
-        bp_pair.short.ema_span_1 = 20.0;
+        bp_pair.short.total_wallet_exposure_limit_ratio = 1.0;
+        bp_pair.short.wallet_exposure_limit_ratio = 1.0;
+        bp_pair.short.ema_span_0_minutes = 10.0;
+        bp_pair.short.ema_span_1_minutes = 20.0;
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.001,
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.001,
             coins: vec!["COIN".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -5331,23 +5497,24 @@ mod tests {
             warmup_minutes: vec![0],
             trade_start_indices: vec![0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0,
+            limit_order_fill_buffer_fraction: 0.0,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
             candle_interval_minutes: 1,
         };
 
@@ -5398,20 +5565,23 @@ mod tests {
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.wallet_exposure_limit = 1.0;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
         bp_pair.short.n_positions = 1;
-        bp_pair.short.total_wallet_exposure_limit = 1.0;
-        bp_pair.short.wallet_exposure_limit = 1.0;
-        bp_pair.short.ema_span_0 = 10.0;
-        bp_pair.short.ema_span_1 = 20.0;
+        bp_pair.short.total_wallet_exposure_limit_ratio = 1.0;
+        bp_pair.short.wallet_exposure_limit_ratio = 1.0;
+        bp_pair.short.ema_span_0_minutes = 10.0;
+        bp_pair.short.ema_span_1_minutes = 20.0;
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.001,
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.001,
             coins: vec!["DELIST".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -5421,23 +5591,24 @@ mod tests {
             warmup_minutes: vec![0],
             trade_start_indices: vec![0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0,
+            limit_order_fill_buffer_fraction: 0.0,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
             candle_interval_minutes: 1,
         };
 
@@ -5483,7 +5654,7 @@ mod tests {
     }
 
     #[test]
-    fn non_panic_market_entry_uses_slippage_exchange_taker_fee_and_liquidity_tag() {
+    fn non_panic_market_entry_uses_slippage_exchange_taker_fee_fraction_and_liquidity_tag() {
         let hlcvs = Array3::from_shape_vec(
             (2, 1, 4),
             vec![
@@ -5496,14 +5667,17 @@ mod tests {
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.0002,
-            taker_fee: 0.00099,
+            maker_fee_fraction: 0.0002,
+            taker_fee_fraction: 0.00099,
             coins: vec!["TEST".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -5513,23 +5687,24 @@ mod tests {
             warmup_minutes: vec![0],
             trade_start_indices: vec![0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: true,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
             candle_interval_minutes: 1,
         };
 
@@ -5538,7 +5713,7 @@ mod tests {
             btc_usd_prices.view(),
             vec![bp_pair],
             vec![ExchangeParams {
-                taker_fee: 0.00055,
+                taker_fee_fraction: 0.00055,
                 ..Default::default()
             }],
             &backtest_params,
@@ -5550,6 +5725,7 @@ mod tests {
                 order_type: OrderType::EntryGridNormalLong,
             },
             execution_type: orchestrator::ExecutionType::Market,
+            hsl_origin: None,
         });
 
         bt.check_for_fills(1).unwrap();
@@ -5563,7 +5739,7 @@ mod tests {
     }
 
     #[test]
-    fn limit_entry_uses_exchange_maker_fee_and_liquidity_tag() {
+    fn limit_entry_uses_exchange_maker_fee_fraction_and_liquidity_tag() {
         let hlcvs = Array3::from_shape_vec(
             (2, 1, 4),
             vec![
@@ -5576,14 +5752,17 @@ mod tests {
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.00099,
-            taker_fee: 0.00055,
+            maker_fee_fraction: 0.00099,
+            taker_fee_fraction: 0.00055,
             coins: vec!["TEST".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -5593,23 +5772,24 @@ mod tests {
             warmup_minutes: vec![0],
             trade_start_indices: vec![0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: true,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
             candle_interval_minutes: 1,
         };
 
@@ -5618,7 +5798,7 @@ mod tests {
             btc_usd_prices.view(),
             vec![bp_pair],
             vec![ExchangeParams {
-                maker_fee: 0.0002,
+                maker_fee_fraction: 0.0002,
                 ..Default::default()
             }],
             &backtest_params,
@@ -5630,6 +5810,7 @@ mod tests {
                 order_type: OrderType::EntryGridNormalLong,
             },
             execution_type: orchestrator::ExecutionType::Limit,
+            hsl_origin: None,
         });
 
         bt.check_for_fills(1).unwrap();
@@ -5666,16 +5847,19 @@ mod tests {
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
 
         bp_pair.long.hsl_panic_close_order_type = "limit".to_string();
         bp_pair.short.hsl_panic_close_order_type = "limit".to_string();
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.00099,
-            taker_fee: 0.00055,
+            maker_fee_fraction: 0.00099,
+            taker_fee_fraction: 0.00055,
             coins: vec!["TEST".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -5685,23 +5869,24 @@ mod tests {
             warmup_minutes: vec![0],
             trade_start_indices: vec![0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: true,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0001,
-            forager_score_hysteresis_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0001,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
             candle_interval_minutes: 1,
         };
 
@@ -5710,7 +5895,7 @@ mod tests {
             btc_usd_prices.view(),
             vec![bp_pair],
             vec![ExchangeParams {
-                maker_fee: 0.0002,
+                maker_fee_fraction: 0.0002,
                 ..Default::default()
             }],
             &backtest_params,
@@ -5730,12 +5915,13 @@ mod tests {
                     order_type,
                 },
                 execution_type: orchestrator::ExecutionType::Limit,
+                hsl_origin: None,
             };
             assert!(bt.order_fill_execution(0, 0, &order).is_none());
             assert!(bt.order_fill_execution(1, 0, &order).is_none());
             let fill = bt.order_fill_execution(2, 0, &order).unwrap();
             assert_eq!(fill.price, 100.0);
-            assert_eq!(fill.fee_rate, 0.0002);
+            assert_eq!(fill.fee_fraction, 0.0002);
             assert_eq!(fill.liquidity, "maker");
             if !matches!(
                 order_type,
@@ -5756,7 +5942,7 @@ mod tests {
                 .next_candle
                 .as_ref()
                 .unwrap()
-                .limit_order_fill_buffer_pct,
+                .limit_order_fill_buffer_fraction,
             0.0001
         );
         bt.orchestrator_input_cache = Some(input);
@@ -5766,560 +5952,28 @@ mod tests {
                 .next_candle
                 .as_ref()
                 .unwrap()
-                .limit_order_fill_buffer_pct,
+                .limit_order_fill_buffer_fraction,
             0.0001
         );
     }
 
     #[test]
-    fn trailing_grid_v7_zero_cooldown_fills_multiple_grid_entries_in_one_candle() {
-        let hlcvs = Array3::from_shape_vec(
-            (2, 1, 4),
-            vec![
-                101.0, 99.0, 100.0, 1.0, //
-                101.0, 80.0, 90.0, 1.0,
-            ],
-        )
-        .unwrap();
-        let btc_usd_prices = Array1::from_vec(vec![20_000.0, 20_000.0]);
-
-        let mut bp_pair = BotParamsPair::default();
-        bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.wallet_exposure_limit = 1.0;
-        bp_pair.long.risk_entry_cooldown_minutes = 0.0;
-        bp_pair.short.n_positions = 0;
-        bp_pair.short.total_wallet_exposure_limit = 0.0;
-        bp_pair.short.wallet_exposure_limit = 0.0;
-
-        let strategy = TrailingGridV7Params {
-            ema_span_0: 1.0,
-            ema_span_1: 1.0,
-            entry: TrailingGridV7EntryParams {
-                grid_double_down_factor: 1.0,
-                grid_spacing_pct: 0.02,
-                initial_qty_pct: 0.1,
-                trailing_double_down_factor: 1.0,
-                trailing_grid_ratio: -0.072114,
-                trailing_retracement_pct: 0.037427,
-                trailing_threshold_pct: 0.01,
-                volatility_ema_span_hours: 1.0,
-                ..Default::default()
-            },
-            close: TrailingGridV7CloseParams::default(),
-        };
-        let strategy_params = StrategyParamsPairValue {
-            long: serde_json::to_value(strategy).unwrap(),
-            short: serde_json::to_value(strategy).unwrap(),
-        };
-        let backtest_params = BacktestParams {
-            starting_balance: 1_000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
-            coins: vec!["TEST".to_string()],
-            active_coin_indices: None,
-            first_timestamp_ms: 0,
-            requested_start_timestamp_ms: 0,
-            first_valid_indices: vec![0],
-            last_valid_indices: vec![1],
-            warmup_minutes: vec![0],
-            trade_start_indices: vec![0],
-            global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
-            metrics_only: true,
-            hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
-            dynamic_wel_by_tradability: false,
-            hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
-            equity_hard_stop_loss: EquityHardStopLossConfig::default(),
-            market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
-            candle_interval_minutes: 1,
-        };
-        let exchange = ExchangeParams {
-            qty_step: 0.01,
-            price_step: 0.01,
-            min_qty: 0.0,
-            min_cost: 0.0,
-            c_mult: 1.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
-        };
-
-        let mut bt = Backtest::new_with_strategy_params(
-            hlcvs.view(),
-            btc_usd_prices.view(),
-            crate::strategies::StrategyKind::TrailingGridV7,
-            vec![bp_pair],
-            vec![strategy_params],
-            vec![exchange],
-            &backtest_params,
-        );
-
-        bt.bot_params[0].long.risk_entry_cooldown_minutes = 0.05;
-        bt.orchestrator_input_cache = None;
-        bt.update_open_orders_all(0).unwrap();
-        assert_eq!(
-            bt.open_orders.long[0].entries.len(),
-            1,
-            "positive cooldown must still stage only one v7 add order"
-        );
-
-        bt.bot_params[0].long.risk_entry_cooldown_minutes = 0.0;
-        bt.orchestrator_input_cache = None;
-        bt.update_open_orders_all(0).unwrap();
-        let staged_entry_count = bt.open_orders.long[0].entries.len();
-        assert!(
-            staged_entry_count >= 2,
-            "expected the v7 grid leg to stage multiple entries, got {staged_entry_count}"
-        );
-
-        bt.check_for_fills(1).unwrap();
-
-        let same_candle_entries: Vec<&Fill> = bt
-            .fills
-            .iter()
-            .filter(|fill| fill.index == 1 && fill.fill_qty > 0.0)
-            .collect();
-        assert_eq!(same_candle_entries.len(), staged_entry_count);
-        assert!(same_candle_entries.len() >= 2);
-        assert!(same_candle_entries
-            .iter()
-            .all(|fill| fill.timestamp_ms == 60_000));
-    }
-
-    #[test]
-    fn trailing_grid_v7_fills_unstuck_and_trailing_close_in_same_candle() {
-        let hlcvs = Array3::from_shape_vec(
-            (2, 1, 4),
-            vec![
-                100.0, 100.0, 100.0, 1.0, //
-                102.0, 99.0, 100.0, 1.0,
-            ],
-        )
-        .unwrap();
-        let btc_usd_prices = Array1::from_vec(vec![20_000.0, 20_000.0]);
-
-        let mut bp_pair = BotParamsPair::default();
-        bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 10.0;
-        bp_pair.long.wallet_exposure_limit = 10.0;
-        bp_pair.long.risk_wel_enforcer_enabled = false;
-        bp_pair.long.risk_twel_enforcer_enabled = false;
-        bp_pair.long.unstuck_enabled = true;
-        bp_pair.long.unstuck_ema_gating_enabled = false;
-        bp_pair.long.unstuck_close_pct = 0.0195;
-        bp_pair.long.unstuck_threshold = 0.9;
-        bp_pair.long.unstuck_loss_allowance_pct = 0.01;
-        bp_pair.short.n_positions = 0;
-        bp_pair.short.total_wallet_exposure_limit = 0.0;
-        bp_pair.short.wallet_exposure_limit = 0.0;
-
-        let strategy = TrailingGridV7Params {
-            ema_span_0: 1.0,
-            ema_span_1: 1.0,
-            entry: TrailingGridV7EntryParams::default(),
-            close: TrailingGridV7CloseParams {
-                trailing_grid_ratio: 1.0,
-                trailing_qty_pct: 0.2624,
-                trailing_retracement_pct: 0.005,
-                trailing_threshold_pct: 0.01,
-                ..Default::default()
-            },
-        };
-        let strategy_params = StrategyParamsPairValue {
-            long: serde_json::to_value(strategy).unwrap(),
-            short: serde_json::to_value(strategy).unwrap(),
-        };
-        let backtest_params = BacktestParams {
-            starting_balance: 1_000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
-            coins: vec!["TEST".to_string()],
-            active_coin_indices: None,
-            first_timestamp_ms: 0,
-            requested_start_timestamp_ms: 0,
-            first_valid_indices: vec![0],
-            last_valid_indices: vec![1],
-            warmup_minutes: vec![0],
-            trade_start_indices: vec![0],
-            global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
-            metrics_only: true,
-            hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
-            dynamic_wel_by_tradability: false,
-            hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
-            equity_hard_stop_loss: EquityHardStopLossConfig::default(),
-            market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
-            candle_interval_minutes: 1,
-        };
-        let exchange = ExchangeParams {
-            qty_step: 0.01,
-            price_step: 0.01,
-            min_qty: 0.0,
-            min_cost: 0.0,
-            c_mult: 1.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
-        };
-
-        let mut bt = Backtest::new_with_strategy_params(
-            hlcvs.view(),
-            btc_usd_prices.view(),
-            crate::strategies::StrategyKind::TrailingGridV7,
-            vec![bp_pair],
-            vec![strategy_params],
-            vec![exchange],
-            &backtest_params,
-        );
-        bt.positions.long[0] = Position {
-            size: 95.6,
-            price: 100.0,
-        };
-        bt.trailing_prices.long[0] = TrailingPriceBundle {
-            min_since_open: 99.0,
-            max_since_min: 102.0,
-            max_since_open: 102.0,
-            min_since_max: 100.0,
-        };
-        bt.orchestrator_input_cache = None;
-        bt.update_open_orders_all(0).unwrap();
-
-        let staged_closes = &bt.open_orders.long[0].closes;
-        assert_eq!(staged_closes.len(), 2);
-        assert!(staged_closes.iter().any(|order| {
-            order.order.order_type == OrderType::CloseUnstuckLong
-                && (order.order.qty + 1.95).abs() < 1e-12
-        }));
-        assert!(staged_closes.iter().any(|order| {
-            order.order.order_type == OrderType::CloseTrailingLong
-                && (order.order.qty + 26.24).abs() < 1e-12
-        }));
-
-        bt.check_for_fills(1).unwrap();
-
-        let same_candle_closes: Vec<&Fill> = bt
-            .fills
-            .iter()
-            .filter(|fill| fill.index == 1 && fill.fill_qty < 0.0)
-            .collect();
-        assert_eq!(same_candle_closes.len(), 2);
-        assert!(same_candle_closes
-            .iter()
-            .any(|fill| fill.order_type == OrderType::CloseUnstuckLong));
-        assert!(same_candle_closes
-            .iter()
-            .any(|fill| fill.order_type == OrderType::CloseTrailingLong));
-        assert!(same_candle_closes
-            .iter()
-            .all(|fill| fill.timestamp_ms == 60_000));
-    }
-
-    #[test]
-    fn worst_percentile_selection_matches_full_sort_bit_for_bit() {
-        fn reference(values: &[f64]) -> f64 {
-            if values.is_empty() {
-                return 0.0;
-            }
-            let mut sorted = values.to_vec();
-            sorted.sort_by(|a, b| {
-                a.abs().partial_cmp(&b.abs()).unwrap_or_else(|| {
-                    if a.is_nan() && b.is_nan() {
-                        Ordering::Equal
-                    } else if a.is_nan() {
-                        Ordering::Less
-                    } else {
-                        Ordering::Greater
-                    }
-                })
-            });
-            let cutoff_index = std::cmp::max(1, (sorted.len() as f64 * 0.01) as usize);
-            let worst_n = std::cmp::min(cutoff_index, sorted.len());
-            sorted[sorted.len() - worst_n..]
-                .iter()
-                .map(|x| x.abs())
-                .sum::<f64>()
-                / worst_n as f64
-        }
-
-        let mut seed = 0x123456789abcdef_u64;
-        for n in [0, 1, 2, 99, 100, 101, 199, 200, 201, 10001] {
-            let values: Vec<f64> = (0..n)
-                .map(|i| {
-                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                    let magnitude = ((seed >> 32) % 1000) as f64 / 37.0;
-                    if i % 2 == 0 {
-                        magnitude
-                    } else {
-                        -magnitude
-                    }
-                })
-                .collect();
-            for data in [
-                values.clone(),
-                vec![0.0; n],
-                vec![-1.0; n],
-                values.iter().map(|v| v * 1e200).collect(),
-                values.iter().map(|v| v * 1e-200).collect(),
-            ] {
-                assert_eq!(
-                    mean_worst_1pct_abs(&data).to_bits(),
-                    reference(&data).to_bits(),
-                    "n={n}"
-                );
-                let mut reversed = data.clone();
-                reversed.reverse();
-                assert_eq!(
-                    mean_worst_1pct_abs(&reversed).to_bits(),
-                    reference(&reversed).to_bits()
-                );
-            }
-        }
-        for data in [
-            vec![f64::NAN],
-            vec![0.0, f64::NAN, -1.0],
-            vec![f64::INFINITY, -f64::INFINITY, f64::NAN],
-        ] {
-            assert_eq!(
-                mean_worst_1pct_abs(&data).to_bits(),
-                reference(&data).to_bits()
-            );
-        }
-    }
-
-    #[test]
-    fn strategy_equity_drawdowns_are_positive_severity_samples() {
-        let mut series = vec![100.0; 198];
-        series.push(1.0);
-        series.push(50.0);
-
-        let drawdowns = calc_strategy_equity_drawdowns(&series);
-
-        assert!(drawdowns.iter().all(|x| *x >= 0.0));
-        assert!((drawdowns[198] - 0.99).abs() < 1e-12);
-        assert!((drawdowns[199] - 0.5).abs() < 1e-12);
-        assert!((mean_worst_1pct_abs(&drawdowns) - 0.745).abs() < 1e-12);
-    }
-
-    #[test]
-    fn daily_worst_positive_drawdowns_preserve_intraday_strategy_eq_stress() {
-        let series = vec![100.0, 50.0, 110.0, 109.0];
-        let timestamps = vec![0, 3_600_000, 86_400_000, 90_000_000];
-        let drawdowns = calc_strategy_equity_drawdowns(&series);
-        let daily_worst = daily_worst_positive_drawdowns(&drawdowns, &timestamps, series.len());
-
-        assert_eq!(daily_worst.len(), 2);
-        assert!((daily_worst[0] - 0.5).abs() < 1e-12);
-        assert!((daily_worst[1] - (1.0 / 110.0)).abs() < 1e-12);
-        assert!((mean_worst_1pct_abs(&daily_worst) - 0.5).abs() < 1e-12);
-    }
-
-    #[test]
-    fn strategy_eq_underwater_pct_uses_daily_worst_drawdowns() {
-        let day = 86_400_000;
-        let series = vec![100.0, 50.0, 110.0, 109.0, 110.0, 99.0];
-        let timestamps = vec![
-            0,
-            3_600_000,
-            day,
-            day + 3_600_000,
-            2 * day,
-            2 * day + 3_600_000,
-        ];
-        let drawdowns = calc_strategy_equity_drawdowns(&series);
-        let daily_worst = daily_worst_positive_drawdowns(&drawdowns, &timestamps, series.len());
-
-        assert_eq!(daily_worst.len(), 3);
-        assert!((mean_abs(&daily_worst) - ((0.5 + (1.0 / 110.0) + 0.1) / 3.0)).abs() < 1e-12);
-        assert!((median_abs(&daily_worst) - 0.1).abs() < 1e-12);
-    }
-
-    #[test]
-    fn strategy_eq_recovery_days_measure_time_to_strictly_exceed_each_sample() {
-        let day = 86_400_000;
-        let series = vec![100.0, 90.0, 95.0, 101.0, 100.0, 102.0];
-        let timestamps: Vec<u64> = (0..series.len()).map(|i| i as u64 * day).collect();
-
-        let recovery = calc_strategy_eq_recovery_days(&series, &timestamps);
-
-        assert!((recovery.mean - (8.0 / 6.0)).abs() < 1e-12);
-        assert!((recovery.median - 1.0).abs() < 1e-12);
-        assert!((recovery.p95 - 2.75).abs() < 1e-12);
-        assert!((recovery.p99 - 2.95).abs() < 1e-12);
-        assert!((recovery.mean_worst_5pct - 3.0).abs() < 1e-12);
-        assert!((recovery.mean_worst_1pct - 3.0).abs() < 1e-12);
-        assert!((recovery.max - 3.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn strategy_eq_recovery_days_keeps_equal_equity_unresolved_until_strictly_higher() {
-        let day = 86_400_000;
-        let series = vec![100.0, 100.0, 101.0];
-        let timestamps: Vec<u64> = (0..series.len()).map(|i| i as u64 * day).collect();
-
-        let recovery = calc_strategy_eq_recovery_days(&series, &timestamps);
-
-        assert!((recovery.mean - 1.0).abs() < 1e-12);
-        assert!((recovery.median - 1.0).abs() < 1e-12);
-        assert!((recovery.max - 2.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn hard_stop_side_metrics_use_runtime_series_shared_max_and_sample_timestamps() {
-        let hlcvs = Array3::from_shape_vec((4, 1, 4), vec![1.0; 4 * 1 * 4]).unwrap();
-        let btc_usd_prices = Array1::from_vec(vec![20_000.0; 4]);
-
-        let mut bp_pair = BotParamsPair::default();
-        bp_pair.long.n_positions = 1;
-        bp_pair.short.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.short.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
-        bp_pair.short.ema_span_0 = 10.0;
-        bp_pair.short.ema_span_1 = 20.0;
-        bp_pair.long.hsl_enabled = true;
-        bp_pair.short.hsl_enabled = true;
-
-        let hs = EquityHardStopLossConfig::default();
-
-        let backtest_params = BacktestParams {
-            starting_balance: 100.0,
-            maker_fee: 0.0,
-            taker_fee: 0.0,
-            coins: vec!["TEST".to_string()],
-            active_coin_indices: None,
-            first_timestamp_ms: 0,
-            requested_start_timestamp_ms: 0,
-            first_valid_indices: vec![0],
-            last_valid_indices: vec![3],
-            warmup_minutes: vec![0],
-            trade_start_indices: vec![0],
-            global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
-            metrics_only: true,
-            hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
-            dynamic_wel_by_tradability: true,
-            hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 365.0,
-            liquidation_threshold: 0.05,
-            market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
-            equity_hard_stop_loss: hs,
-            candle_interval_minutes: 1,
-        };
-
-        let mut bt = Backtest::new(
-            hlcvs.view(),
-            btc_usd_prices.view(),
-            vec![bp_pair],
-            vec![ExchangeParams::default()],
-            &backtest_params,
-        );
-
-        bt.equities.timestamps_ms = vec![0, 60_000, 120_000, 180_000];
-        bt.strategy_equity_series_pside[LONG] = vec![100.0, 90.0, 90.0, 90.0];
-        bt.strategy_equity_timestamps_ms_pside[LONG] = vec![0, 60_000, 120_000, 180_000];
-        bt.hsl_report.signal_emas[1] = vec![0.0, 0.10, 0.10, 0.10];
-        bt.strategy_equity_series_pside[SHORT] = vec![100.0, 90.0, 100.0, 90.0];
-        bt.strategy_equity_timestamps_ms_pside[SHORT] = vec![0, 60_000, 120_000, 180_000];
-        bt.hsl_report.signal_emas[2] = vec![0.0, 0.01, 0.005, 0.02];
-
-        let strategy_metrics = bt.strategy_equity_metrics_for_analysis();
-        assert!((strategy_metrics.long.drawdown_worst_ema_strategy_eq - 0.10).abs() < 1e-12);
-        assert!((strategy_metrics.short.drawdown_worst_ema_strategy_eq - 0.02).abs() < 1e-12);
-        assert!(
-            (strategy_metrics
-                .long
-                .drawdown_worst_ema_strategy_eq
-                .max(strategy_metrics.short.drawdown_worst_ema_strategy_eq)
-                - 0.10)
-                .abs()
-                < 1e-12
-        );
-        assert!(
-            (strategy_metrics
-                .long
-                .drawdown_worst_mean_1pct_ema_strategy_eq
-                .max(
-                    strategy_metrics
-                        .short
-                        .drawdown_worst_mean_1pct_ema_strategy_eq
-                )
-                - 0.10)
-                .abs()
-                < 1e-12
-        );
-
-        // Reproduce a halted-controller tail-alignment edge over 200 days.
-        // The raw stresses of 90% late on day 0 and 80% early on day 1 are
-        // separate daily worst samples with their true controller timestamps.
-        // Tail-aligning the shortened series to account timestamps merges both
-        // into one day and changes the worst-1% mean from 85% to 50%.
-        let day_ms = 86_400_000_u64;
-        let mut actual_timestamps = Vec::with_capacity(600);
-        let mut series = Vec::with_capacity(600);
-        for day in 0..200_u64 {
-            actual_timestamps.extend([day * day_ms, day * day_ms + 60_000, day * day_ms + 120_000]);
-            let peak = 100.0 + day as f64;
-            let first_drawdown = if day == 1 { 0.8 } else { 0.1 };
-            let second_drawdown = if day == 0 { 0.9 } else { 0.1 };
-            series.extend([
-                peak,
-                peak * (1.0 - first_drawdown),
-                peak * (1.0 - second_drawdown),
-            ]);
-        }
-        bt.equities.timestamps_ms = actual_timestamps.clone();
-        bt.equities.timestamps_ms.push(200 * day_ms);
-
-        let actual =
-            bt.strategy_equity_metrics_from_series(&series, None, Some(&actual_timestamps));
-        let legacy_tail_aligned = bt.strategy_equity_metrics_from_series(&series, None, None);
-
-        assert!((actual.drawdown_worst_mean_1pct_strategy_eq - 0.85).abs() < 1e-9);
-        assert!((legacy_tail_aligned.drawdown_worst_mean_1pct_strategy_eq - 0.50).abs() < 1e-9);
-    }
-
-    #[test]
-    fn liquidation_threshold_clamps_equity_and_stops() {
+    fn equity_floor_fraction_preserves_factual_equity_and_stops() {
         let hlcvs = Array3::from_shape_vec((2, 1, 4), vec![1.0; 2 * 1 * 4]).unwrap();
         let btc_usd_prices = Array1::from_vec(vec![20_000.0, 20_000.0]);
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 1;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.00055,
             coins: vec!["TEST".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -6329,23 +5983,24 @@ mod tests {
             warmup_minutes: vec![0],
             trade_start_indices: vec![0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
             candle_interval_minutes: 1,
         };
 
@@ -6361,8 +6016,9 @@ mod tests {
         bt.equities.usd_total_equity.push(-10.0);
         bt.equities.btc_total_equity.push(-0.001);
         assert!(bt.check_and_apply_liquidation(0));
-        assert!((bt.equities.usd_total_equity[0] - 50.0).abs() < 1e-12);
-        assert!((bt.equities.btc_total_equity[0] - 0.0025).abs() < 1e-12);
+        assert_eq!(bt.equities.usd_total_equity[0], -10.0);
+        assert!(bt.liquidated());
+        assert_eq!(bt.equities.btc_total_equity[0], -0.001);
     }
 
     #[test]
@@ -6373,13 +6029,16 @@ mod tests {
 
             let mut bp_pair = BotParamsPair::default();
             bp_pair.long.n_positions = 1;
-            bp_pair.long.ema_span_0 = 10.0;
-            bp_pair.long.ema_span_1 = 20.0;
+            bp_pair.long.ema_span_0_minutes = 10.0;
+            bp_pair.long.ema_span_1_minutes = 20.0;
 
             let backtest_params = BacktestParams {
+                side_activation: crate::types::SideActivation::uniform(true),
+                minimum_coin_age_days: [0.0; 2],
+                inception_timestamps_ms: vec![],
                 starting_balance: 1000.0,
-                maker_fee: 0.0,
-                taker_fee: 0.00055,
+                maker_fee_fraction: 0.0,
+                taker_fee_fraction: 0.00055,
                 coins: vec!["TEST".to_string()],
                 active_coin_indices: None,
                 first_timestamp_ms: 0,
@@ -6389,23 +6048,24 @@ mod tests {
                 warmup_minutes: vec![0],
                 trade_start_indices: vec![0],
                 global_warmup_bars: 0,
-                btc_collateral_cap: 0.0,
-                btc_collateral_ltv_cap: None,
+                btc_collateral_target_ratio: 0.0,
+                max_usd_debt_to_wallet_value_ratio: None,
                 metrics_only: true,
+                ew_half_life_days: None,
                 hsl_detailed_report: false,
-                skip_btc_analysis: false,
-                filter_by_min_effective_cost: false,
+                filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
                 dynamic_wel_by_tradability: true,
                 hedge_mode: true,
-                max_realized_loss_pct: 1.0,
-                pnls_max_lookback_days: 30.0,
-                liquidation_threshold: 0.05,
+                loss_gate_enabled: false,
+                loss_gate_max_drawdown_fraction: None,
+                realized_loss_memory_ema_span_minutes: 43_200.0,
+                equity_floor_fraction: 0.05,
                 equity_hard_stop_loss: EquityHardStopLossConfig::default(),
                 market_orders_allowed: false,
-                market_order_near_touch_threshold: 0.001,
-                market_order_slippage_pct: 0.0005,
-                limit_order_fill_buffer_pct: 0.0,
-                forager_score_hysteresis_pct: 0.0,
+                market_order_near_touch_fraction: 0.001,
+                market_order_slippage_fraction: 0.0005,
+                limit_order_fill_buffer_fraction: 0.0,
+                forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
                 candle_interval_minutes: 1,
             };
 
@@ -6424,8 +6084,8 @@ mod tests {
 
             assert!(bt.check_and_apply_liquidation(0));
             assert!(bt.liquidated());
-            assert!((bt.equities.usd_total_equity[0] - 50.0).abs() < 1e-12);
-            assert!((bt.equities.btc_total_equity[0] - 0.0025).abs() < 1e-12);
+            assert_eq!(bt.equities.usd_total_equity[0], 100.0);
+            assert_eq!(bt.equities.btc_total_equity[0], 0.005);
         }
     }
 
@@ -6436,18 +6096,21 @@ mod tests {
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.5;
-        bp_pair.long.wallet_exposure_limit = 1.5;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 1.5;
+        bp_pair.long.wallet_exposure_limit_ratio = 1.5;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
         bp_pair.long.hsl_enabled = true;
 
         let hs = EquityHardStopLossConfig::default();
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 100.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.00055,
             coins: vec!["TEST".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -6457,23 +6120,24 @@ mod tests {
             warmup_minutes: vec![0],
             trade_start_indices: vec![0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: hs,
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
             candle_interval_minutes: 1,
         };
 
@@ -6511,15 +6175,18 @@ mod tests {
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 5.0;
-        bp_pair.long.wallet_exposure_limit = 5.0;
-        bp_pair.long.ema_span_0 = 1.0;
-        bp_pair.long.ema_span_1 = 1.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 5.0;
+        bp_pair.long.wallet_exposure_limit_ratio = 5.0;
+        bp_pair.long.ema_span_0_minutes = 1.0;
+        bp_pair.long.ema_span_1_minutes = 1.0;
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 100.0,
-            maker_fee: 0.0,
-            taker_fee: 0.0,
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.0,
             coins: vec!["TEST".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -6529,23 +6196,24 @@ mod tests {
             warmup_minutes: vec![0],
             trade_start_indices: vec![2],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0,
+            limit_order_fill_buffer_fraction: 0.0,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
             candle_interval_minutes: 1,
         };
 
@@ -6554,8 +6222,8 @@ mod tests {
             btc_usd_prices.view(),
             vec![bp_pair],
             vec![ExchangeParams {
-                maker_fee: 0.0,
-                taker_fee: 0.0,
+                maker_fee_fraction: 0.0,
+                taker_fee_fraction: 0.0,
                 ..Default::default()
             }],
             &backtest_params,
@@ -6571,6 +6239,7 @@ mod tests {
                 order_type: OrderType::CloseGridLong,
             },
             execution_type: orchestrator::ExecutionType::Limit,
+            hsl_origin: None,
         });
         bt.equity_tracking_active = true;
 
@@ -6580,24 +6249,31 @@ mod tests {
         assert_eq!(fills.len(), 1);
         assert!(fills[0].usd_total_balance < 0.0);
         assert_eq!(equities.timestamps_ms, vec![60_000, 120_000]);
-        assert_eq!(equities.usd_total_equity, vec![100.0, 5.0]);
-        assert!((equities.btc_total_equity[1] - 0.00025).abs() < 1e-12);
+        // Two contracts closed from 100 at execution price 1 realize -198.
+        assert_eq!(equities.usd_total_equity, vec![100.0, -98.0]);
+        assert!((equities.btc_total_equity[1] + 0.0049).abs() < 1e-12);
     }
 
     #[test]
-    fn liquidation_floor_sample_is_reflected_in_hsl_metrics() {
+    fn cached_orchestrator_input_updates_dynamic_wallet_exposure_limit_ratio() {
         let hlcvs = Array3::from_shape_vec((2, 1, 4), vec![1.0; 2 * 1 * 4]).unwrap();
         let btc_usd_prices = Array1::from_vec(vec![20_000.0, 20_000.0]);
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 1;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.wallet_exposure_limit_ratio = 0.1;
+        bp_pair.long.entry_initial_qty_fraction = 0.1;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.00055,
             coins: vec!["TEST".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -6607,96 +6283,24 @@ mod tests {
             warmup_minutes: vec![0],
             trade_start_indices: vec![0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
-            candle_interval_minutes: 1,
-        };
-
-        let mut bt = Backtest::new(
-            hlcvs.view(),
-            btc_usd_prices.view(),
-            vec![bp_pair],
-            vec![ExchangeParams::default()],
-            &backtest_params,
-        );
-
-        bt.balance.usd_total_balance = 1000.0;
-
-        bt.equities.timestamps_ms.push(0);
-        bt.equities.usd_total_equity.push(1000.0);
-        bt.equities.btc_total_equity.push(0.05);
-        bt.record_hsl_analysis(0, false);
-
-        bt.equities.timestamps_ms.push(60_000);
-        bt.equities.usd_total_equity.push(40.0);
-        bt.equities.btc_total_equity.push(0.002);
-        assert!(bt.check_and_apply_liquidation(1));
-        bt.pnl_cumsum_running_net = -960.0;
-        bt.record_hsl_analysis(1, true);
-
-        let strategy_metrics = bt.strategy_equity_metrics_for_analysis();
-        assert!((bt.equities.usd_total_equity[1] - 50.0).abs() < 1e-12);
-        assert!((strategy_metrics.overall.drawdown_worst_strategy_eq - 0.96).abs() < 1e-12);
-    }
-
-    #[test]
-    fn cached_orchestrator_input_updates_dynamic_wallet_exposure_limit() {
-        let hlcvs = Array3::from_shape_vec((2, 1, 4), vec![1.0; 2 * 1 * 4]).unwrap();
-        let btc_usd_prices = Array1::from_vec(vec![20_000.0, 20_000.0]);
-
-        let mut bp_pair = BotParamsPair::default();
-        bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.wallet_exposure_limit = 0.1;
-        bp_pair.long.entry_initial_qty_pct = 0.1;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
-
-        let backtest_params = BacktestParams {
-            starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
-            coins: vec!["TEST".to_string()],
-            active_coin_indices: None,
-            first_timestamp_ms: 0,
-            requested_start_timestamp_ms: 0,
-            first_valid_indices: vec![0],
-            last_valid_indices: vec![1],
-            warmup_minutes: vec![0],
-            trade_start_indices: vec![0],
-            global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
-            metrics_only: true,
-            hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
-            dynamic_wel_by_tradability: true,
-            hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
-            equity_hard_stop_loss: EquityHardStopLossConfig::default(),
-            market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
             candle_interval_minutes: 1,
         };
 
@@ -6715,12 +6319,12 @@ mod tests {
             .as_ref()
             .expect("expected long runtime budget");
         assert!(
-            (runtime_budget.effective_wallet_exposure_limit - 0.1).abs() < 1e-12,
+            (runtime_budget.effective_wallet_exposure_limit_ratio - 0.1).abs() < 1e-12,
             "expected cached input WEL to match initial runtime budget"
         );
         bt.orchestrator_input_cache = Some(input);
 
-        bt.runtime_budget[0].long.effective_wallet_exposure_limit = 0.2;
+        bt.runtime_budget[0].long.effective_wallet_exposure_limit_ratio = 0.2;
 
         let input = bt.get_orchestrator_input_cached(1, None, None);
         let runtime_budget = input.symbols[0]
@@ -6729,7 +6333,7 @@ mod tests {
             .as_ref()
             .expect("expected refreshed long runtime budget");
         assert!(
-            (runtime_budget.effective_wallet_exposure_limit - 0.2).abs() < 1e-12,
+            (runtime_budget.effective_wallet_exposure_limit_ratio - 0.2).abs() < 1e-12,
             "expected cached input WEL to update after runtime budget change"
         );
         bt.orchestrator_input_cache = Some(input);
@@ -6742,15 +6346,19 @@ mod tests {
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 0.5;
-        bp_pair.long.unstuck_loss_allowance_pct = 0.2;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 0.5;
+        bp_pair.long.unstuck_loss_allowance_fraction = 0.2;
+        bp_pair.long.unstuck_enabled = true;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.00055,
             coins: vec!["TEST".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -6760,23 +6368,24 @@ mod tests {
             warmup_minutes: vec![0],
             trade_start_indices: vec![0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: -1.0,
-            liquidation_threshold: 0.05,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
             candle_interval_minutes: 1,
         };
 
@@ -6792,8 +6401,8 @@ mod tests {
         bt.balance.usd_total_balance_rounded = 100.0;
         bt.pnl_cumsum_max = 10.0;
         bt.pnl_cumsum_running = 0.0;
-        bt.pnl_cumsum_max_net = 10.0;
         bt.pnl_cumsum_running_net = 0.0;
+        bt.realized_loss_memory.fill(0, -10.0).unwrap();
 
         let input = bt.get_orchestrator_input_cached(1, None, None);
         assert!(
@@ -6805,19 +6414,10 @@ mod tests {
             "expected raw balance to route to input.balance_raw"
         );
 
-        let allowance_pct = 0.2 * 0.5;
-        let expected_from_raw = calc_auto_unstuck_allowance(
-            200.0,
-            allowance_pct,
-            bt.pnl_cumsum_max_net,
-            bt.pnl_cumsum_running_net,
-        );
-        let expected_from_snapped = calc_auto_unstuck_allowance(
-            100.0,
-            allowance_pct,
-            bt.pnl_cumsum_max_net,
-            bt.pnl_cumsum_running_net,
-        );
+        let expected_from_raw =
+            crate::hsl_decay::allowance_for(200.0, 0.2, 0.5, bt.realized_loss_memory.drawdown()).unwrap();
+        let expected_from_snapped =
+            crate::hsl_decay::allowance_for(100.0, 0.2, 0.5, bt.realized_loss_memory.drawdown()).unwrap();
         assert!(
             (input.global.unstuck_allowance_long - expected_from_raw).abs() < 1e-12,
             "expected unstuck allowance to use raw balance"
@@ -6826,6 +6426,17 @@ mod tests {
             (input.global.unstuck_allowance_long - expected_from_snapped).abs() > 1e-9,
             "allowance should differ from snapped-balance path in this scenario"
         );
+
+        // Debug allowance must use effective coin settings and continuous D,
+        // independently of side-master settings.
+        bt.bot_params[0].long.unstuck_loss_allowance_fraction = 0.125;
+        bt.bot_params[0].long.total_wallet_exposure_limit_ratio = 2.0;
+        assert_eq!(bt.unstuck_allowance_for_position(0, LONG).unwrap(), 42.5);
+        assert_ne!(bt.unstuck_allowance_diagnostic(LONG), 42.5);
+        bt.bot_params[0].long.unstuck_loss_allowance_fraction = f64::NAN;
+        assert!(bt.unstuck_allowance_for_position(0, LONG).is_err());
+        bt.bot_params[0].long.unstuck_enabled = false;
+        assert_eq!(bt.unstuck_allowance_for_position(0, LONG).unwrap(), 0.0);
     }
 
     #[test]
@@ -6837,15 +6448,18 @@ mod tests {
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 0.5;
-        bp_pair.long.unstuck_loss_allowance_pct = 0.2;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 0.5;
+        bp_pair.long.unstuck_loss_allowance_fraction = 0.2;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.00055,
             coins: vec!["TEST".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -6855,23 +6469,24 @@ mod tests {
             warmup_minutes: vec![0],
             trade_start_indices: vec![0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 0.0,
-            liquidation_threshold: 0.05,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
             candle_interval_minutes: 1,
         };
 
@@ -6888,7 +6503,6 @@ mod tests {
         bt.balance.usd_total_balance_rounded = 1000.0;
         bt.pnl_cumsum_max = 0.0;
         bt.pnl_cumsum_running = 0.0;
-        bt.pnl_cumsum_max_net = 0.0;
         bt.pnl_cumsum_running_net = 0.0;
 
         let input1 = bt.get_orchestrator_input_cached(1, None, None);
@@ -6908,7 +6522,6 @@ mod tests {
         bt.balance.usd_total_balance_rounded = 1000.0; // snapped stays (hysteresis)
         bt.pnl_cumsum_max = 50.0;
         bt.pnl_cumsum_running = 50.0;
-        bt.pnl_cumsum_max_net = 50.0;
         bt.pnl_cumsum_running_net = 50.0;
 
         let input2 = bt.get_orchestrator_input_cached(1, None, None);
@@ -6922,8 +6535,9 @@ mod tests {
         );
 
         // Verify the unstuck allowance used the new raw balance, not the old one
-        let allowance_pct = 0.2 * 0.5;
-        let expected_allowance = calc_auto_unstuck_allowance(1050.0, allowance_pct, 50.0, 50.0);
+        let expected_allowance =
+            crate::hsl_decay::allowance_for(1050.0, 0.2, 0.5, bt.realized_loss_memory.drawdown())
+                .unwrap();
         assert!(
             (input2.global.unstuck_allowance_long - expected_allowance).abs() < 1e-12,
             "unstuck allowance should use updated raw balance (1050), got {}",
@@ -6932,442 +6546,284 @@ mod tests {
     }
 
     #[test]
-    fn rolling_effective_pnl_cumsum_uses_true_window_and_expires_without_new_fills() {
-        let hlcvs = Array3::from_shape_vec((4, 1, 4), vec![1.0; 4 * 1 * 4]).unwrap();
-        let btc_usd_prices = Array1::from_vec(vec![20_000.0; 4]);
+    fn organillo_rotation_counts_peaks_modes_and_retired_budgets() {
+        let hlcvs = Array3::from_shape_vec((6, 4, 4), vec![1.0; 6 * 4 * 4]).unwrap();
+        let btc_usd_prices = Array1::from_vec(vec![20_000.0; 6]);
 
         let mut bp_pair = BotParamsPair::default();
-        bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.n_positions = 4;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 1.2;
+        bp_pair.long.wallet_exposure_limit_ratio = -1.0;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
+        bp_pair.short.n_positions = 4;
+        bp_pair.short.total_wallet_exposure_limit_ratio = 2.0;
+        bp_pair.short.wallet_exposure_limit_ratio = -1.0;
+        bp_pair.short.ema_span_0_minutes = 10.0;
+        bp_pair.short.ema_span_1_minutes = 20.0;
+
+        bp_pair.long.wallet_exposure_limit_ratio = 0.2;
+        let mut short_only = bp_pair.clone();
+        short_only.long.entry_eligible = false;
+        short_only.long.n_positions = 0;
+        short_only.long.total_wallet_exposure_limit_ratio = 0.0;
+        short_only.long.wallet_exposure_limit_ratio = 0.0;
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
-            coins: vec!["TEST".to_string()],
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.00055,
+            coins: vec![
+                "A".to_string(),
+                "B".to_string(),
+                "C".to_string(),
+                "D".to_string(),
+            ],
             active_coin_indices: None,
             first_timestamp_ms: 0,
             requested_start_timestamp_ms: 0,
-            first_valid_indices: vec![0],
-            last_valid_indices: vec![3],
-            warmup_minutes: vec![0],
-            trade_start_indices: vec![0],
+            first_valid_indices: vec![0, 0, 0, 0],
+            last_valid_indices: vec![5, 5, 5, 5],
+            warmup_minutes: vec![0, 0, 0, 0],
+            trade_start_indices: vec![0, 0, 0, 0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 1.0,
-            liquidation_threshold: 0.05,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
-            candle_interval_minutes: 24 * 60,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0,
+            candle_interval_minutes: 1,
         };
 
-        let mut bt = Backtest::new(
-            hlcvs.view(),
-            btc_usd_prices.view(),
-            vec![bp_pair],
-            vec![ExchangeParams::default()],
-            &backtest_params,
-        );
-
-        record_realized_pnl_for_test(&mut bt, 0, 100.0);
-        record_realized_pnl_for_test(&mut bt, 1, -90.0);
-
-        let (peak1, current1) = bt.effective_pnl_cumsum(1);
-        assert!((peak1 - 100.0).abs() < 1e-12);
-        assert!((current1 - 10.0).abs() < 1e-12);
-
-        let (peak2, current2) = bt.effective_pnl_cumsum(2);
-        assert!(
-            peak2.abs() < 1e-12,
-            "expected stale positive peak to expire to the zero baseline"
-        );
-        assert!(
-            (current2 - -90.0).abs() < 1e-12,
-            "expected only the k=1 fill to remain active at k=2"
-        );
-
-        let (peak3, current3) = bt.effective_pnl_cumsum(3);
-        assert!(
-            peak3.abs() < 1e-12 && current3.abs() < 1e-12,
-            "expected rolling pnl window to decay to zero after all fills expire"
-        );
-    }
-
-    #[test]
-    fn rolling_pnl_window_expiry_restores_unstuck_allowance_after_stale_peak_ages_out() {
-        let hlcvs = Array3::from_shape_vec((4, 1, 4), vec![1.0; 4 * 1 * 4]).unwrap();
-        let btc_usd_prices = Array1::from_vec(vec![20_000.0; 4]);
-
-        let mut bp_pair = BotParamsPair::default();
-        bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.unstuck_loss_allowance_pct = 0.02;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
-
-        let backtest_params = BacktestParams {
-            starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
-            coins: vec!["TEST".to_string()],
-            active_coin_indices: None,
-            first_timestamp_ms: 0,
-            requested_start_timestamp_ms: 0,
-            first_valid_indices: vec![0],
-            last_valid_indices: vec![3],
-            warmup_minutes: vec![0],
-            trade_start_indices: vec![0],
-            global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
-            metrics_only: true,
-            hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
-            dynamic_wel_by_tradability: true,
-            hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 1.0,
-            liquidation_threshold: 0.05,
-            equity_hard_stop_loss: EquityHardStopLossConfig::default(),
-            market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
-            candle_interval_minutes: 24 * 60,
-        };
-
-        let mut bt = Backtest::new(
-            hlcvs.view(),
-            btc_usd_prices.view(),
-            vec![bp_pair],
-            vec![ExchangeParams::default()],
-            &backtest_params,
-        );
-
-        bt.balance.usd_total_balance = 1000.0;
-        bt.balance.usd_total_balance_rounded = 1000.0;
-
-        record_realized_pnl_for_test(&mut bt, 0, 100.0);
-        record_realized_pnl_for_test(&mut bt, 1, -90.0);
-
-        let input1 = bt.get_orchestrator_input_cached(1, None, None);
-        assert!(
-            input1.global.unstuck_allowance_long.abs() < 1e-12,
-            "expected stale positive peak to suppress allowance while still in-window"
-        );
-
-        let input2 = bt.get_orchestrator_input_cached(2, None, None);
-        assert!(
-            input2.global.realized_pnl_cumsum_max.abs() < 1e-12,
-            "expected rolling peak to decay to the zero baseline after the old positive fill expires"
-        );
-        assert!(
-            (input2.global.realized_pnl_cumsum_last - -90.0).abs() < 1e-12,
-            "expected rolling current pnl to keep only the still-active fill"
-        );
-        assert!(
-            input2.global.unstuck_allowance_long.abs() < 1e-12,
-            "expected allowance to stay exhausted while current realized PnL is below the zero baseline"
-        );
-    }
-
-    fn naive_live_style_effective_pnl_cumsum(
-        events: &[(usize, f64)],
-        k: usize,
-        lookback_bars: usize,
-    ) -> (f64, f64) {
-        let active: Vec<f64> = events
-            .iter()
-            .filter(|(event_k, _)| {
-                lookback_bars == usize::MAX || k.saturating_sub(*event_k) <= lookback_bars
-            })
-            .map(|(_, pnl)| *pnl)
-            .collect();
-        if active.is_empty() {
-            return (0.0, 0.0);
-        }
-        let mut cumsum = 0.0;
-        let mut peak: f64 = 0.0;
-        for pnl in active {
-            cumsum += pnl;
-            peak = peak.max(cumsum);
-        }
-        (peak, cumsum)
-    }
-
-    fn record_realized_pnl_for_test(bt: &mut Backtest, k: usize, pnl: f64) {
-        bt.pnl_cumsum_running += pnl;
-        bt.pnl_cumsum_max = bt.pnl_cumsum_max.max(bt.pnl_cumsum_running);
-        bt.pnl_cumsum_running_net += pnl;
-        bt.pnl_cumsum_max_net = bt.pnl_cumsum_max_net.max(bt.pnl_cumsum_running_net);
-        bt.record_rolling_pnl(k, pnl);
-    }
-
-    #[test]
-    fn rolling_effective_pnl_cumsum_keeps_peak_at_or_above_current_after_window_slide() {
-        let hlcvs = Array3::from_shape_vec((4, 1, 4), vec![1.0; 4 * 1 * 4]).unwrap();
-        let btc_usd_prices = Array1::from_vec(vec![20_000.0; 4]);
-
-        let mut bp_pair = BotParamsPair::default();
-        bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
-
-        let backtest_params = BacktestParams {
-            starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
-            coins: vec!["TEST".to_string()],
-            active_coin_indices: None,
-            first_timestamp_ms: 0,
-            requested_start_timestamp_ms: 0,
-            first_valid_indices: vec![0],
-            last_valid_indices: vec![3],
-            warmup_minutes: vec![0],
-            trade_start_indices: vec![0],
-            global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
-            metrics_only: true,
-            hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
-            dynamic_wel_by_tradability: true,
-            hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 2.0,
-            liquidation_threshold: 0.05,
-            equity_hard_stop_loss: EquityHardStopLossConfig::default(),
-            market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
-            candle_interval_minutes: 24 * 60,
-        };
-
-        let mut bt = Backtest::new(
-            hlcvs.view(),
-            btc_usd_prices.view(),
-            vec![bp_pair],
-            vec![ExchangeParams::default()],
-            &backtest_params,
-        );
-
-        // True in-window sequence at k=3 with a 2-bar lookback:
-        // k=1: +50
-        // k=2: -120
-        // k=3: +190
-        // current rolling pnl = 120, and the in-window peak should also be 120.
-        record_realized_pnl_for_test(&mut bt, 0, 100.0);
-        record_realized_pnl_for_test(&mut bt, 1, 50.0);
-        record_realized_pnl_for_test(&mut bt, 2, -120.0);
-        record_realized_pnl_for_test(&mut bt, 3, 190.0);
-
-        let (peak, current) = bt.effective_pnl_cumsum(3);
-
-        assert!(
-            peak >= current - 1e-12,
-            "rolling peak must never fall below current rolling pnl: peak={}, current={}",
-            peak,
-            current
-        );
-        assert!(
-            (peak - 120.0).abs() < 1e-12,
-            "expected in-window rolling peak to track the later high after the old base expired"
-        );
-        assert!(
-            (current - 120.0).abs() < 1e-12,
-            "expected in-window rolling current pnl to equal the surviving 3-event sum"
-        );
-    }
-
-    #[test]
-    fn rolling_pnl_rebase_bug_does_not_inflate_unstuck_allowance() {
-        let hlcvs = Array3::from_shape_vec((4, 1, 4), vec![1.0; 4 * 1 * 4]).unwrap();
-        let btc_usd_prices = Array1::from_vec(vec![20_000.0; 4]);
-
-        let mut bp_pair = BotParamsPair::default();
-        bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.unstuck_loss_allowance_pct = 0.01;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
-
-        let backtest_params = BacktestParams {
-            starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
-            coins: vec!["TEST".to_string()],
-            active_coin_indices: None,
-            first_timestamp_ms: 0,
-            requested_start_timestamp_ms: 0,
-            first_valid_indices: vec![0],
-            last_valid_indices: vec![3],
-            warmup_minutes: vec![0],
-            trade_start_indices: vec![0],
-            global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
-            metrics_only: true,
-            hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
-            dynamic_wel_by_tradability: true,
-            hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 2.0,
-            liquidation_threshold: 0.05,
-            equity_hard_stop_loss: EquityHardStopLossConfig::default(),
-            market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
-            candle_interval_minutes: 24 * 60,
-        };
-
-        let mut bt = Backtest::new(
-            hlcvs.view(),
-            btc_usd_prices.view(),
-            vec![bp_pair],
-            vec![ExchangeParams::default()],
-            &backtest_params,
-        );
-
-        bt.balance.usd_total_balance = 1000.0;
-        bt.balance.usd_total_balance_rounded = 1000.0;
-
-        record_realized_pnl_for_test(&mut bt, 0, 100.0);
-        record_realized_pnl_for_test(&mut bt, 1, 50.0);
-        record_realized_pnl_for_test(&mut bt, 2, -120.0);
-        record_realized_pnl_for_test(&mut bt, 3, 190.0);
-
-        let input = bt.get_orchestrator_input_cached(3, None, None);
-
-        assert!(
-            input.global.realized_pnl_cumsum_max >= input.global.realized_pnl_cumsum_last - 1e-12,
-            "realized pnl peak must not be below current: peak={}, current={}",
-            input.global.realized_pnl_cumsum_max,
-            input.global.realized_pnl_cumsum_last
-        );
-        assert!(
-            (input.global.realized_pnl_cumsum_max - 120.0).abs() < 1e-12,
-            "expected current window peak to equal the current rolling pnl at the new high"
-        );
-        assert!(
-            (input.global.realized_pnl_cumsum_last - 120.0).abs() < 1e-12,
-            "expected current rolling pnl to equal the surviving 3-event sum"
-        );
-        assert!(
-            (input.global.unstuck_allowance_long - 10.0).abs() < 1e-12,
-            "expected allowance to remain anchored to balance when current rolling pnl is at the window peak"
-        );
-    }
-
-    #[test]
-    fn rolling_effective_pnl_cumsum_matches_naive_live_style_reference() {
-        let hlcvs = Array3::from_shape_vec((7, 1, 4), vec![1.0; 7 * 1 * 4]).unwrap();
-        let btc_usd_prices = Array1::from_vec(vec![20_000.0; 7]);
-
-        let mut bp_pair = BotParamsPair::default();
-        bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.unstuck_loss_allowance_pct = 0.01;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
-
-        let backtest_params = BacktestParams {
-            starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
-            coins: vec!["TEST".to_string()],
-            active_coin_indices: None,
-            first_timestamp_ms: 0,
-            requested_start_timestamp_ms: 0,
-            first_valid_indices: vec![0],
-            last_valid_indices: vec![6],
-            warmup_minutes: vec![0],
-            trade_start_indices: vec![0],
-            global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
-            metrics_only: true,
-            hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
-            dynamic_wel_by_tradability: true,
-            hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 2.0,
-            liquidation_threshold: 0.05,
-            equity_hard_stop_loss: EquityHardStopLossConfig::default(),
-            market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
-            candle_interval_minutes: 24 * 60,
-        };
-
-        let mut bt = Backtest::new(
-            hlcvs.view(),
-            btc_usd_prices.view(),
-            vec![bp_pair],
-            vec![ExchangeParams::default()],
-            &backtest_params,
-        );
-
-        let events = [
-            (0usize, 100.0),
-            (1, 50.0),
-            (2, -120.0),
-            (3, 190.0),
-            (5, -30.0),
+        let eligibility = ndarray::array![
+            [1u8, 0, 0, 0],
+            [0, 1, 0, 0],
+            [1, 1, 1, 1],
+            [0, 0, 0, 0],
+            [1, 0, 0, 0],
+            [1, 1, 1, 1]
         ];
-        let mut next_event_idx = 0usize;
+        let rows = Array1::from_vec(vec![0i32, 1, 2, 3, 4, 5]);
+        let mut bt = BacktestEngine::<true>::new(
+            hlcvs.view(),
+            btc_usd_prices.view(),
+            vec![bp_pair.clone(), bp_pair.clone(), bp_pair, short_only],
+            vec![
+                ExchangeParams::default(),
+                ExchangeParams::default(),
+                ExchangeParams::default(),
+                ExchangeParams::default(),
+            ],
+            &backtest_params,
+        );
 
-        for k in 0..=6 {
-            while next_event_idx < events.len() && events[next_event_idx].0 == k {
-                let pnl = events[next_event_idx].1;
-                record_realized_pnl_for_test(&mut bt, k, pnl);
-                next_event_idx += 1;
-            }
-            let expected = naive_live_style_effective_pnl_cumsum(&events[..next_event_idx], k, 2);
-            let actual = bt.effective_pnl_cumsum(k);
-            assert!(
-                (actual.0 - expected.0).abs() < 1e-12 && (actual.1 - expected.1).abs() < 1e-12,
-                "expected live-style rolling pnl stats at k={} to be {:?}, got {:?}",
-                k,
-                expected,
-                actual
+        let initial_zero = ndarray::Array2::<u8>::zeros((6, 4));
+        bt.eligibility = Some(initial_zero.view());
+        bt.eligibility_rows = Some(rows.view());
+        assert!(bt.update_n_positions_and_wallet_exposure_limit_ratios(0));
+        assert_eq!(bt.effective_n_positions.long, 0);
+        assert_eq!(bt.effective_n_positions.short, 0);
+        assert_eq!(
+            bt.runtime_budget[1].short.effective_wallet_exposure_limit_ratio,
+            0.0
+        );
+        assert_eq!(
+            bt.runtime_budget[0].long.effective_wallet_exposure_limit_ratio,
+            0.2
+        );
+        let configured = (
+            bt.configured_n_positions.long,
+            bt.configured_n_positions.short,
+        );
+        bt.configured_n_positions.long = 0;
+        bt.configured_n_positions.short = 0;
+        assert!(!bt.update_n_positions_and_wallet_exposure_limit_ratios(0));
+        (
+            bt.configured_n_positions.long,
+            bt.configured_n_positions.short,
+        ) = configured;
+        bt.coin_trade_start_idx.fill(2);
+        assert!(!bt.update_n_positions_and_wallet_exposure_limit_ratios(0));
+        bt.coin_trade_start_idx.fill(0);
+
+        bt.eligibility = Some(eligibility.view());
+        for (k, long, short) in [(0, 1, 1), (1, 1, 1), (2, 3, 4), (3, 3, 4), (4, 3, 4)] {
+            bt.update_n_positions_and_wallet_exposure_limit_ratios(k);
+            assert_eq!(bt.effective_n_positions.long, long);
+            assert_eq!(bt.effective_n_positions.short, short);
+            // An explicit per-coin WEL remains authoritative when retired.
+            assert_eq!(
+                bt.runtime_budget[0].long.effective_wallet_exposure_limit_ratio,
+                0.2
             );
-            let input = bt.get_orchestrator_input_cached(k, None, None);
-            let expected_allowance =
-                calc_auto_unstuck_allowance(1000.0, 0.01, expected.0, expected.1);
             assert!(
-                (input.global.unstuck_allowance_long - expected_allowance).abs() < 1e-12,
-                "expected unstuck allowance at k={} to match live-style reference",
-                k
+                (bt.runtime_budget[1].short.effective_wallet_exposure_limit_ratio - 2.0 / short as f64)
+                    .abs()
+                    < 1e-12
             );
         }
+        let initial = bt.get_orchestrator_input_cached(0, None, None);
+        assert_eq!(initial.symbols[0].long.mode, None);
+        assert_eq!(
+            initial.symbols[1].long.mode,
+            Some(orchestrator::TradingMode::GracefulStop)
+        );
+        bt.orchestrator_input_cache = Some(initial);
+        let rotated = bt.get_orchestrator_input_cached(1, None, None);
+        assert_eq!(
+            rotated.symbols[0].long.mode,
+            Some(orchestrator::TradingMode::GracefulStop)
+        );
+        assert_eq!(rotated.symbols[1].long.mode, None);
+        let mut long = Some(orchestrator::TradingMode::Panic);
+        let mut short = Some(orchestrator::TradingMode::Normal);
+        bt.apply_organillo_modes(0, 1, &mut long, &mut short);
+        assert_eq!(long, Some(orchestrator::TradingMode::Panic));
+        assert_eq!(short, Some(orchestrator::TradingMode::GracefulStop));
+    }
+
+    #[test]
+    fn organillo_execution_candle_blocks_flat_but_manages_held_on_both_sides() {
+        let hlcvs = Array3::from_shape_vec(
+            (3, 1, 4),
+            vec![
+                100.005,
+                99.995,
+                100.0,
+                1.0,
+                100.0 * (1.0 + 0.0001),
+                100.0 * (1.0 - 0.0001),
+                100.0,
+                1.0,
+                100.02,
+                99.98,
+                100.0,
+                1.0,
+            ],
+        )
+        .unwrap();
+        let btc_usd_prices = Array1::from_vec(vec![20_000.0; 3]);
+
+        let mut bp_pair = BotParamsPair::default();
+        bp_pair.long.n_positions = 1;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
+
+        bp_pair.short = bp_pair.long.clone();
+        bp_pair.long.hsl_panic_close_order_type = "limit".to_string();
+        bp_pair.short.hsl_panic_close_order_type = "limit".to_string();
+        let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
+            starting_balance: 1000.0,
+            maker_fee_fraction: 0.00099,
+            taker_fee_fraction: 0.00055,
+            coins: vec!["TEST".to_string()],
+            active_coin_indices: None,
+            first_timestamp_ms: 0,
+            requested_start_timestamp_ms: 0,
+            first_valid_indices: vec![0],
+            last_valid_indices: vec![2],
+            warmup_minutes: vec![0],
+            trade_start_indices: vec![0],
+            global_warmup_bars: 0,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
+            metrics_only: true,
+            ew_half_life_days: None,
+            hsl_detailed_report: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
+            dynamic_wel_by_tradability: true,
+            hedge_mode: true,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
+            equity_hard_stop_loss: EquityHardStopLossConfig::default(),
+            market_orders_allowed: true,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0001,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+            candle_interval_minutes: 1,
+        };
+
+        let eligibility = ndarray::array![[1u8], [0], [1]];
+        let rows = Array1::from_vec(vec![0i32, 1, 2]);
+        let mut bt = BacktestEngine::<true>::new(
+            hlcvs.view(),
+            btc_usd_prices.view(),
+            vec![bp_pair],
+            vec![ExchangeParams {
+                maker_fee_fraction: 0.0002,
+                ..Default::default()
+            }],
+            &backtest_params,
+        );
+        bt.eligibility = Some(eligibility.view());
+        bt.eligibility_rows = Some(rows.view());
+        let order = |qty, order_type| BacktestOrder {
+            order: Order {
+                qty,
+                price: 100.0,
+                order_type,
+            },
+            execution_type: orchestrator::ExecutionType::Market,
+            hsl_origin: None,
+        };
+        bt.open_orders.long[0]
+            .entries
+            .push(order(1.0, OrderType::EntryGridNormalLong));
+        bt.open_orders.short[0]
+            .entries
+            .push(order(-1.0, OrderType::EntryGridNormalShort));
+        // These orders were admitted at k=0 but execute on a newly ineligible candle.
+        bt.check_for_fills(1).unwrap();
+        assert_eq!(bt.positions.long[0].size, 0.0);
+        assert_eq!(bt.positions.short[0].size, 0.0);
+        // Held coins can still increase (configured DCA) while ineligible.
+        bt.positions.long[0] = Position {
+            size: 1.0,
+            price: 100.0,
+        };
+        bt.positions.short[0] = Position {
+            size: -1.0,
+            price: 100.0,
+        };
+        bt.check_for_fills(1).unwrap();
+        assert_eq!(bt.positions.long[0].size, 2.0);
+        assert_eq!(bt.positions.short[0].size, -2.0);
+        bt.open_orders.long[0]
+            .closes
+            .push(order(-2.0, OrderType::CloseGridLong));
+        bt.open_orders.short[0]
+            .closes
+            .push(order(2.0, OrderType::CloseGridShort));
+        // Closes execute first; stale entries cannot reopen in the same candle.
+        bt.check_for_fills(1).unwrap();
+        assert_eq!(bt.positions.long[0].size, 0.0);
+        assert_eq!(bt.positions.short[0].size, 0.0);
+        bt.check_for_fills(2).unwrap();
+        assert_eq!(bt.positions.long[0].size, 1.0);
+        assert_eq!(bt.positions.short[0].size, -1.0);
     }
 
     #[test]
@@ -7377,15 +6833,18 @@ mod tests {
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 3;
-        bp_pair.long.total_wallet_exposure_limit = 1.5;
-        bp_pair.long.wallet_exposure_limit = -1.0;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 1.5;
+        bp_pair.long.wallet_exposure_limit_ratio = -1.0;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.00055,
             coins: vec!["A".to_string(), "B".to_string(), "C".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -7395,23 +6854,24 @@ mod tests {
             warmup_minutes: vec![0, 0, 1],
             trade_start_indices: vec![0, 0, 1],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
             candle_interval_minutes: 1,
         };
 
@@ -7427,30 +6887,55 @@ mod tests {
             &backtest_params,
         );
 
-        assert!(bt.update_n_positions_and_wallet_exposure_limits(0));
+        assert!(bt.update_n_positions_and_wallet_exposure_limit_ratios(0));
         assert!(
-            (bt.runtime_budget[0].long.effective_wallet_exposure_limit - 0.75).abs() < 1e-12,
+            (bt.runtime_budget[0].long.effective_wallet_exposure_limit_ratio - 0.75).abs() < 1e-12,
             "k=0 expected wel 1.5/2"
         );
         assert!(
-            (bt.bot_params[0].long.wallet_exposure_limit + 1.0).abs() < 1e-12,
+            (bt.bot_params[0].long.wallet_exposure_limit_ratio + 1.0).abs() < 1e-12,
             "configured bot params must remain unchanged"
         );
         assert_eq!(bt.effective_n_positions.long, 2);
 
-        assert!(bt.update_n_positions_and_wallet_exposure_limits(1));
+        assert!(bt.update_n_positions_and_wallet_exposure_limit_ratios(1));
         assert!(
-            (bt.runtime_budget[0].long.effective_wallet_exposure_limit - 0.5).abs() < 1e-12,
+            (bt.runtime_budget[0].long.effective_wallet_exposure_limit_ratio - 0.5).abs() < 1e-12,
             "k=1 expected wel 1.5/3 after third coin becomes tradable"
         );
         assert_eq!(bt.effective_n_positions.long, 3);
 
-        assert!(bt.update_n_positions_and_wallet_exposure_limits(4));
+        assert!(bt.update_n_positions_and_wallet_exposure_limit_ratios(4));
         assert!(
-            (bt.runtime_budget[0].long.effective_wallet_exposure_limit - 0.5).abs() < 1e-12,
+            (bt.runtime_budget[0].long.effective_wallet_exposure_limit_ratio - 0.5).abs() < 1e-12,
             "k=4 expected wel to remain 1.5/3 after B delists"
         );
         assert_eq!(bt.effective_n_positions.long, 3);
+
+        // Exposure diagnostics read the retained runtime budget for a held,
+        // nontradable coin, independently of cached order-generation inputs.
+        bt.runtime_budget[1].long.effective_wallet_exposure_limit_ratio = 0.75;
+        bt.positions.long[1] = Position {
+            size: 5.0,
+            price: 100.0,
+        };
+        assert!(bt.update_n_positions_and_wallet_exposure_limit_ratios(4));
+        // The preceding assertions test runtime budgets directly. Give this
+        // independent six-candle observer fixture an explicit short warmup.
+        bt.warmup_bars = 0;
+        let metric = crate::core_metrics::Metric::PositionUtilizationLong;
+        bt.configure_core_metrics(
+            crate::core_metrics::MetricRequest::from_metrics([metric]),
+            crate::core_metrics::DEFAULT_EW_HALF_LIFE_DAYS,
+        )
+        .unwrap();
+        bt.begin_core_metrics_if_due(2).unwrap();
+        bt.record_core_observation(2, false).unwrap();
+        bt.finish_core_metrics().unwrap();
+        let value = bt.core_metrics_result().unwrap().metrics[metric.definition().name]
+            .value
+            .unwrap();
+        assert!((value - (0.25_f64 / (1.5 * 0.75)).sqrt()).abs() < 1e-12);
     }
 
     #[test]
@@ -7460,26 +6945,29 @@ mod tests {
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 4;
-        bp_pair.long.total_wallet_exposure_limit = 1.2;
-        bp_pair.long.wallet_exposure_limit = -1.0;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 1.2;
+        bp_pair.long.wallet_exposure_limit_ratio = -1.0;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
         bp_pair.short.n_positions = 4;
-        bp_pair.short.total_wallet_exposure_limit = 2.0;
-        bp_pair.short.wallet_exposure_limit = -1.0;
-        bp_pair.short.ema_span_0 = 10.0;
-        bp_pair.short.ema_span_1 = 20.0;
+        bp_pair.short.total_wallet_exposure_limit_ratio = 2.0;
+        bp_pair.short.wallet_exposure_limit_ratio = -1.0;
+        bp_pair.short.ema_span_0_minutes = 10.0;
+        bp_pair.short.ema_span_1_minutes = 20.0;
 
         let mut short_only = bp_pair.clone();
         short_only.long.entry_eligible = false;
         short_only.long.n_positions = 0;
-        short_only.long.total_wallet_exposure_limit = 0.0;
-        short_only.long.wallet_exposure_limit = 0.0;
+        short_only.long.total_wallet_exposure_limit_ratio = 0.0;
+        short_only.long.wallet_exposure_limit_ratio = 0.0;
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.00055,
             coins: vec![
                 "A".to_string(),
                 "B".to_string(),
@@ -7494,23 +6982,24 @@ mod tests {
             warmup_minutes: vec![0, 0, 0, 0],
             trade_start_indices: vec![0, 0, 0, 0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            forager_score_hysteresis_pct: 0.0,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0,
             candle_interval_minutes: 1,
         };
 
@@ -7527,13 +7016,13 @@ mod tests {
             &backtest_params,
         );
 
-        assert!(bt.update_n_positions_and_wallet_exposure_limits(0));
+        assert!(bt.update_n_positions_and_wallet_exposure_limit_ratios(0));
         assert_eq!(bt.effective_n_positions.long, 3);
         assert_eq!(bt.effective_n_positions.short, 4);
-        assert!((bt.runtime_budget[0].long.effective_wallet_exposure_limit - 0.4).abs() < 1e-12);
-        assert!((bt.runtime_budget[0].short.effective_wallet_exposure_limit - 0.5).abs() < 1e-12);
+        assert!((bt.runtime_budget[0].long.effective_wallet_exposure_limit_ratio - 0.4).abs() < 1e-12);
+        assert!((bt.runtime_budget[0].short.effective_wallet_exposure_limit_ratio - 0.5).abs() < 1e-12);
         assert_eq!(
-            bt.runtime_budget[3].long.effective_wallet_exposure_limit,
+            bt.runtime_budget[3].long.effective_wallet_exposure_limit_ratio,
             0.0
         );
         let input = bt.build_orchestrator_input_iter(0, None, None, 0..4);
@@ -7551,15 +7040,18 @@ mod tests {
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 4;
-        bp_pair.long.total_wallet_exposure_limit = 2.0;
-        bp_pair.long.wallet_exposure_limit = -1.0;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 2.0;
+        bp_pair.long.wallet_exposure_limit_ratio = -1.0;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
 
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.00055,
             coins: vec!["A".to_string(), "B".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -7569,23 +7061,24 @@ mod tests {
             warmup_minutes: vec![0, 0],
             trade_start_indices: vec![0, 0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: false,
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
             candle_interval_minutes: 1,
         };
 
@@ -7597,20 +7090,20 @@ mod tests {
             &backtest_params,
         );
 
-        assert!(bt.update_n_positions_and_wallet_exposure_limits(0));
+        assert!(bt.update_n_positions_and_wallet_exposure_limit_ratios(0));
         assert!(
-            (bt.runtime_budget[0].long.effective_wallet_exposure_limit - 0.5).abs() < 1e-12,
+            (bt.runtime_budget[0].long.effective_wallet_exposure_limit_ratio - 0.5).abs() < 1e-12,
             "k=0 expected fixed wel 2.0/4"
         );
         assert!(
-            (bt.bot_params[0].long.wallet_exposure_limit + 1.0).abs() < 1e-12,
+            (bt.bot_params[0].long.wallet_exposure_limit_ratio + 1.0).abs() < 1e-12,
             "configured bot params must remain unchanged"
         );
         assert_eq!(bt.effective_n_positions.long, 4);
 
-        assert!(bt.update_n_positions_and_wallet_exposure_limits(4));
+        assert!(bt.update_n_positions_and_wallet_exposure_limit_ratios(4));
         assert!(
-            (bt.runtime_budget[0].long.effective_wallet_exposure_limit - 0.5).abs() < 1e-12,
+            (bt.runtime_budget[0].long.effective_wallet_exposure_limit_ratio - 0.5).abs() < 1e-12,
             "k=4 expected fixed wel to stay 2.0/4 despite fewer tradable coins"
         );
         assert_eq!(bt.effective_n_positions.long, 4);
@@ -7624,20 +7117,23 @@ mod tests {
 
         let mut bp_pair = BotParamsPair::default();
         bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.wallet_exposure_limit = 0.1;
-        bp_pair.long.entry_initial_qty_pct = 0.1;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
+        bp_pair.long.total_wallet_exposure_limit_ratio = 1.0;
+        bp_pair.long.wallet_exposure_limit_ratio = 0.1;
+        bp_pair.long.entry_initial_qty_fraction = 0.1;
+        bp_pair.long.ema_span_0_minutes = 10.0;
+        bp_pair.long.ema_span_1_minutes = 20.0;
 
-        bp_pair.long.unstuck_ema_span_0 = 7.5;
-        bp_pair.long.unstuck_ema_span_1 = 31.25;
-        bp_pair.short.unstuck_ema_span_0 = 10.0;
-        bp_pair.short.unstuck_ema_span_1 = 20.0;
+        bp_pair.long.unstuck_ema_span_0_minutes = 7.5;
+        bp_pair.long.unstuck_ema_span_1_minutes = 31.25;
+        bp_pair.short.unstuck_ema_span_0_minutes = 10.0;
+        bp_pair.short.unstuck_ema_span_1_minutes = 20.0;
         let backtest_params = BacktestParams {
+            side_activation: crate::types::SideActivation::uniform(true),
+            minimum_coin_age_days: [0.0; 2],
+            inception_timestamps_ms: vec![],
             starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
+            maker_fee_fraction: 0.0,
+            taker_fee_fraction: 0.00055,
             coins: vec!["TEST".to_string()],
             active_coin_indices: None,
             first_timestamp_ms: 0,
@@ -7647,23 +7143,24 @@ mod tests {
             warmup_minutes: vec![0],
             trade_start_indices: vec![0],
             global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
+            btc_collateral_target_ratio: 0.0,
+            max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: true,
+            ew_half_life_days: None,
             hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
+            filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: true,
             hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
+            loss_gate_enabled: false,
+            loss_gate_max_drawdown_fraction: None,
+            realized_loss_memory_ema_span_minutes: 43_200.0,
+            equity_floor_fraction: 0.05,
             equity_hard_stop_loss: EquityHardStopLossConfig::default(),
             market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
+            market_order_near_touch_fraction: 0.001,
+            market_order_slippage_fraction: 0.0005,
+            limit_order_fill_buffer_fraction: 0.0,
+            forager_score_hysteresis: crate::types::ForagerScoreHysteresis::uniform(0.0),
             candle_interval_minutes: 1,
         };
 
@@ -7703,13 +7200,12 @@ mod tests {
         let mut bp = BotParamsPair::default();
         let strategies = strategy_pair_for_ema_tests(&bp);
         let baseline = calc_warmup_bars(&[bp.clone()], &[strategies.clone()]);
-        bp.long.unstuck_loss_allowance_pct = 0.01;
-        bp.long.unstuck_close_pct = 0.1;
-        bp.long.unstuck_threshold = 0.9;
-        bp.long.total_wallet_exposure_limit = 1.0;
+        bp.long.unstuck_loss_allowance_fraction = 0.01;
+        bp.long.unstuck_exposure_trigger_ratio = 0.9;
+        bp.long.total_wallet_exposure_limit_ratio = 1.0;
         bp.long.n_positions = 1;
-        bp.long.unstuck_ema_span_0 = 400_000.25;
-        bp.long.unstuck_ema_span_1 = 500_000.25;
+        bp.long.unstuck_ema_span_0_minutes = 400_000.25;
+        bp.long.unstuck_ema_span_1_minutes = 500_000.25;
         bp.long.unstuck_enabled = false;
         assert_eq!(
             calc_warmup_bars(&[bp.clone()], &[strategies.clone()]),
@@ -7729,10 +7225,10 @@ mod tests {
         for control in 0..5 {
             let mut inactive = bp.clone();
             match control {
-                0 => inactive.long.unstuck_loss_allowance_pct = 0.0,
-                1 => inactive.long.unstuck_close_pct = 0.0,
-                2 => inactive.long.unstuck_threshold = 0.0,
-                3 => inactive.long.total_wallet_exposure_limit = 0.0,
+                0 => inactive.long.unstuck_loss_allowance_fraction = 0.0,
+                1 => inactive.long.unstuck_exposure_trigger_ratio = 0.0,
+                2 => inactive.long.unstuck_exposure_trigger_ratio = 0.0,
+                3 => inactive.long.total_wallet_exposure_limit_ratio = 0.0,
                 _ => inactive.long.n_positions = 0,
             }
             assert_eq!(
@@ -7745,8 +7241,8 @@ mod tests {
     #[test]
     fn independent_unstuck_alphas_preserve_fractional_minutes_at_every_interval() {
         let mut bp = BotParamsPair::default();
-        bp.long.unstuck_ema_span_0 = 17.25;
-        bp.long.unstuck_ema_span_1 = 211.75;
+        bp.long.unstuck_ema_span_0_minutes = 17.25;
+        bp.long.unstuck_ema_span_1_minutes = 211.75;
         let strategies = strategy_pair_for_ema_tests(&bp);
         for interval in [1, 5, 15] {
             let alphas = calc_ema_alphas(&bp, &strategies, interval);
@@ -7763,14 +7259,14 @@ mod tests {
     fn test_ema_alpha_interval_1_matches_original_formula() {
         // With interval=1, alpha should equal 2/(span+1) (the original formula)
         let mut bp = BotParamsPair::default();
-        bp.long.ema_span_0 = 100.0;
-        bp.long.ema_span_1 = 200.0;
-        bp.short.ema_span_0 = 50.0;
-        bp.short.ema_span_1 = 150.0;
-        bp.long.filter_volume_ema_span_1m = 300.0;
-        bp.short.filter_volume_ema_span_1m = 400.0;
-        bp.long.filter_volatility_ema_span_1m = 500.0;
-        bp.short.filter_volatility_ema_span_1m = 600.0;
+        bp.long.ema_span_0_minutes = 100.0;
+        bp.long.ema_span_1_minutes = 200.0;
+        bp.short.ema_span_0_minutes = 50.0;
+        bp.short.ema_span_1_minutes = 150.0;
+        bp.long.forager_volume_ema_span_minutes = 300.0;
+        bp.short.forager_volume_ema_span_minutes = 400.0;
+        bp.long.forager_log_range_ema_span_minutes = 500.0;
+        bp.short.forager_log_range_ema_span_minutes = 600.0;
         let strategy_pair = strategy_pair_for_ema_tests(&bp);
 
         let alphas = calc_ema_alphas(&bp, &strategy_pair, 1);
@@ -7803,10 +7299,10 @@ mod tests {
         // With interval=5, a 60-minute span becomes 12 candle periods
         // alpha = 2 / (60/5 + 1) = 2/13
         let mut bp = BotParamsPair::default();
-        bp.long.ema_span_0 = 60.0;
-        bp.long.ema_span_1 = 60.0; // same so span2=60 too
-        bp.short.ema_span_0 = 60.0;
-        bp.short.ema_span_1 = 60.0;
+        bp.long.ema_span_0_minutes = 60.0;
+        bp.long.ema_span_1_minutes = 60.0; // same so span2=60 too
+        bp.short.ema_span_0_minutes = 60.0;
+        bp.short.ema_span_1_minutes = 60.0;
         let strategy_pair = strategy_pair_for_ema_tests(&bp);
 
         let alphas = calc_ema_alphas(&bp, &strategy_pair, 5);
@@ -7824,185 +7320,47 @@ mod tests {
     }
 
     #[test]
-    fn test_make_orchestrator_ema_slots_assigns_fixed_positions() {
+    fn test_make_orchestrator_ema_slots_assigns_compact_m1_positions() {
         let strategy_pair = StrategyParamsPair {
             long: StrategyParams::EmaAnchor(crate::strategies::EmaAnchorParams {
-                offset_volatility_ema_span_1m: 30.0,
-                offset_volatility_1m_weight: 2.0,
-                offset_volatility_ema_span_1h: 12.0,
-                offset_volatility_1h_weight: 1.0,
+                offset_log_range_ema_span_minutes: 30.0,
+                offset_log_range_1m_slope: 2.0,
+                offset_log_range_ema_span_1h_candles: 12.0,
+                offset_log_range_1h_slope: 1.0,
                 ..Default::default()
             }),
             short: StrategyParams::EmaAnchor(crate::strategies::EmaAnchorParams {
-                offset_volatility_ema_span_1m: 45.0,
-                offset_volatility_1m_weight: 3.0,
-                offset_volatility_ema_span_1h: 18.0,
-                offset_volatility_1h_weight: 0.5,
+                offset_log_range_ema_span_minutes: 45.0,
+                offset_log_range_1m_slope: 3.0,
+                offset_log_range_ema_span_1h_candles: 18.0,
+                offset_log_range_1h_slope: 0.5,
                 ..Default::default()
             }),
         };
 
-        let all_maintained = MaintainedEmas {
-            volume_long: true,
-            volume_short: true,
-            log_range_long: true,
-            log_range_short: true,
-            volatility_1m_long: true,
-            volatility_1m_short: true,
-            volatility_1h_long: true,
-            volatility_1h_short: true,
+        let maintained = MaintainedEmas {
+            volume: [true; 2],
+            forager_log_range: [true; 2],
+            strategy_log_range_m1: [true; 2],
+            strategy_log_range_h1: [true; 2],
         };
-        let slots = make_orchestrator_ema_slots(&strategy_pair, all_maintained);
-
-        assert_eq!(slots.m1_volume_long, Some(0));
-        assert_eq!(slots.m1_volume_short, Some(1));
-        assert_eq!(slots.m1_log_range.forager_long, Some(0));
-        assert_eq!(slots.m1_log_range.forager_short, Some(1));
-        assert_eq!(slots.m1_log_range.offset_long, Some(2));
-        assert_eq!(slots.m1_log_range.offset_short, Some(3));
-        assert_eq!(slots.h1_log_range.long, Some(0));
-        assert_eq!(slots.h1_log_range.short, Some(1));
+        let slots = make_orchestrator_ema_slots(&strategy_pair, maintained);
+        assert_eq!(slots.volume, [Some(0), Some(1)]);
+        assert_eq!(slots.forager_log_range, [Some(0), Some(1)]);
+        assert_eq!(slots.strategy_log_range_m1, [Some(2), Some(3)]);
 
         let slots = make_orchestrator_ema_slots(
             &strategy_pair,
             MaintainedEmas {
-                volume_short: true,
-                log_range_long: true,
-                volatility_1m_short: true,
-                volatility_1h_short: true,
-                ..Default::default()
+                volume: [false, true],
+                forager_log_range: [false, true],
+                strategy_log_range_m1: [true, false],
+                ..maintained
             },
         );
-
-        assert_eq!(slots.m1_volume_long, None);
-        assert_eq!(slots.m1_volume_short, Some(0));
-        assert_eq!(slots.m1_log_range.forager_long, Some(0));
-        assert_eq!(slots.m1_log_range.forager_short, None);
-        assert_eq!(slots.m1_log_range.offset_long, None);
-        assert_eq!(slots.m1_log_range.offset_short, Some(1));
-        assert_eq!(slots.h1_log_range.long, None);
-        assert_eq!(slots.h1_log_range.short, Some(0));
-    }
-
-    #[test]
-    fn orchestrator_input_omits_unmaintained_emas_sharing_a_maintained_span() {
-        // Rising high/low spread gives every maintained log-range and volume EMA a nonzero value.
-        let n = 180usize;
-        let mut candles = Vec::with_capacity(n * 4);
-        for k in 0..n {
-            let close = 100.0 + k as f64 * 0.01;
-            candles.extend_from_slice(&[close * 1.01, close * 0.99, close, 1_000.0]);
-        }
-        let hlcvs = Array3::from_shape_vec((n, 1, 4), candles).unwrap();
-        let btc_usd_prices = Array1::from_vec(vec![20_000.0; n]);
-
-        let shared_span = 10.0;
-        let mut bp_pair = BotParamsPair::default();
-        // Long consumes only strategy volatility; its forager volume EMA stays idle.
-        bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.entry_volatility_ema_span_1m = shared_span;
-        bp_pair.long.entry_weight_volatility_1m = 1.0;
-        bp_pair.long.entry_volatility_ema_span_1h = 1.0;
-        bp_pair.long.filter_volume_ema_span_1m = shared_span;
-        bp_pair.long.filter_volatility_ema_span_1m = 30.0;
-        // Short consumes only forager volume and hourly strategy volatility; its forager
-        // log-range EMA and one-minute strategy volatility EMA stay idle.
-        bp_pair.short.n_positions = 1;
-        bp_pair.short.total_wallet_exposure_limit = 1.0;
-        bp_pair.short.forager_score_weights.volume = 1.0;
-        bp_pair.short.forager_score_weights.volatility = 0.0;
-        bp_pair.short.filter_volume_ema_span_1m = shared_span;
-        bp_pair.short.filter_volatility_ema_span_1m = shared_span;
-        bp_pair.short.entry_volatility_ema_span_1m = shared_span;
-        bp_pair.short.entry_volatility_ema_span_1h = 1.0;
-        bp_pair.short.entry_weight_volatility_1h = 1.0;
-
-        let backtest_params = BacktestParams {
-            starting_balance: 1000.0,
-            maker_fee: 0.0,
-            taker_fee: 0.00055,
-            coins: vec!["TEST".to_string()],
-            active_coin_indices: None,
-            first_timestamp_ms: 0,
-            requested_start_timestamp_ms: 0,
-            first_valid_indices: vec![0],
-            last_valid_indices: vec![n - 1],
-            warmup_minutes: vec![0],
-            trade_start_indices: vec![0],
-            global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
-            metrics_only: true,
-            hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
-            dynamic_wel_by_tradability: true,
-            hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
-            equity_hard_stop_loss: EquityHardStopLossConfig::default(),
-            market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0005,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
-            candle_interval_minutes: 1,
-        };
-
-        let mut bt = Backtest::new(
-            hlcvs.view(),
-            btc_usd_prices.view(),
-            vec![bp_pair],
-            vec![ExchangeParams::default()],
-            &backtest_params,
-        );
-        assert!(bt.needs_volatility_ema_1m_long && !bt.needs_log_range_short);
-        assert!(bt.needs_volume_ema_short && !bt.needs_volume_ema_long);
-        assert!(bt.needs_volatility_ema_1h_short && !bt.needs_volatility_ema_1h_long);
-
-        // The orchestrator resolves an EMA by span and takes the first match.
-        fn first_by_span(emas: &orchestrator::EmaBySpan, span: f64) -> Option<f64> {
-            emas.iter().find(|(k, _)| *k == span).map(|(_, v)| *v)
-        }
-
-        for k in 0..n {
-            bt.update_emas(k);
-            if k != 0 && k != n - 1 {
-                continue;
-            }
-            // k == 0 builds the input, k == n - 1 refreshes the cached one in place.
-            let input = bt.get_orchestrator_input_cached(k, None, None);
-            let emas = &input.symbols[0].emas;
-            assert_eq!(
-                first_by_span(&emas.m1.log_range, shared_span),
-                Some(bt.emas[0].volatility_ema_1m_long)
-            );
-            assert_eq!(
-                first_by_span(&emas.m1.volume, shared_span),
-                Some(bt.emas[0].vol_short)
-            );
-            assert_eq!(
-                first_by_span(&emas.h1.log_range, 1.0),
-                Some(bt.emas[0].volatility_ema_1h_short)
-            );
-            assert_eq!(emas.m1.log_range.len(), 2);
-            assert_eq!(emas.m1.volume.len(), 1);
-            assert_eq!(emas.h1.log_range.len(), 1);
-            bt.orchestrator_input_cache = Some(input);
-        }
-
-        // The idle accumulators kept their seed values, so publishing them would be observable.
-        assert_ne!(
-            bt.emas[0].volatility_ema_1m_long,
-            bt.emas[0].log_range_short
-        );
-        assert_ne!(bt.emas[0].vol_short, bt.emas[0].vol_long);
-        assert_ne!(
-            bt.emas[0].volatility_ema_1h_short,
-            bt.emas[0].volatility_ema_1h_long
-        );
+        assert_eq!(slots.volume, [None, Some(0)]);
+        assert_eq!(slots.forager_log_range, [None, Some(0)]);
+        assert_eq!(slots.strategy_log_range_m1, [Some(1), None]);
     }
 
     #[test]
@@ -8043,20 +7401,20 @@ mod tests {
     fn test_ema_alpha_hourly_volatility_not_adjusted() {
         // entry_volatility spans are in hours and calendar-based; should NOT change with interval
         let mut bp = BotParamsPair::default();
-        bp.long.entry_volatility_ema_span_1h = 24.0;
-        bp.short.entry_volatility_ema_span_1h = 48.0;
+        bp.long.entry_log_range_ema_span_1h_candles = 24.0;
+        bp.short.entry_log_range_ema_span_1h_candles = 48.0;
         let strategy_pair = strategy_pair_for_ema_tests(&bp);
 
         let alphas_1 = calc_ema_alphas(&bp, &strategy_pair, 1);
         let alphas_5 = calc_ema_alphas(&bp, &strategy_pair, 5);
 
         assert!(
-            (alphas_1.volatility_ema_1h_alpha_long - alphas_5.volatility_ema_1h_alpha_long).abs()
+            (alphas_1.log_range_ema_1h_alpha_long - alphas_5.log_range_ema_1h_alpha_long).abs()
                 < 1e-12,
             "hourly volatility alpha should not change with interval"
         );
         assert!(
-            (alphas_1.volatility_ema_1h_alpha_short - alphas_5.volatility_ema_1h_alpha_short).abs()
+            (alphas_1.log_range_ema_1h_alpha_short - alphas_5.log_range_ema_1h_alpha_short).abs()
                 < 1e-12,
             "hourly volatility alpha should not change with interval"
         );
@@ -8065,26 +7423,20 @@ mod tests {
     #[test]
     fn test_hourly_volatility_span_below_one_hour_floors_alpha_to_one() {
         let strategy_pair = StrategyParamsPair {
-            long: StrategyParams::TrailingGridV7(TrailingGridV7Params {
-                entry: TrailingGridV7EntryParams {
-                    volatility_ema_span_hours: 0.75,
-                    ..Default::default()
-                },
+            long: StrategyParams::TrailingMartingale(TrailingMartingaleParams {
+                log_range_ema_span_1h_candles: 0.75,
                 ..Default::default()
             }),
-            short: StrategyParams::TrailingGridV7(TrailingGridV7Params {
-                entry: TrailingGridV7EntryParams {
-                    volatility_ema_span_hours: 0.25,
-                    ..Default::default()
-                },
+            short: StrategyParams::TrailingMartingale(TrailingMartingaleParams {
+                log_range_ema_span_1h_candles: 0.25,
                 ..Default::default()
             }),
         };
 
         let alphas = calc_ema_alphas(&BotParamsPair::default(), &strategy_pair, 1);
 
-        assert_eq!(alphas.volatility_ema_1h_alpha_long, 1.0);
-        assert_eq!(alphas.volatility_ema_1h_alpha_short, 1.0);
+        assert_eq!(alphas.log_range_ema_1h_alpha_long, 1.0);
+        assert_eq!(alphas.log_range_ema_1h_alpha_short, 1.0);
     }
 }
 
@@ -8092,69 +7444,65 @@ fn calc_warmup_bars(bot_params: &[BotParamsPair], strategy_params: &[StrategyPar
     let mut max_span_minutes = 0.0f64;
 
     for (pair, strategy_pair) in bot_params.iter().zip(strategy_params.iter()) {
-        let (long_span_0, long_span_1) = strategy_ema_spans(&strategy_pair.long);
-        let (short_span_0, short_span_1) = strategy_ema_spans(&strategy_pair.short);
+        let (long_span_0, long_span_1) = strategy_price_ema_spans_minutes(&strategy_pair.long);
+        let (short_span_0, short_span_1) = strategy_price_ema_spans_minutes(&strategy_pair.short);
         let spans_long = [
             long_span_0,
             long_span_1,
             if pair.long.unstuck_enabled
                 && pair.long.unstuck_ema_gating_enabled
-                && pair.long.unstuck_loss_allowance_pct > 0.0
-                && pair.long.unstuck_close_pct > 0.0
-                && pair.long.unstuck_threshold > 0.0
-                && pair.long.total_wallet_exposure_limit > 0.0
+                && pair.long.unstuck_loss_allowance_fraction > 0.0
+                && pair.long.unstuck_exposure_trigger_ratio > 0.0
+                && pair.long.total_wallet_exposure_limit_ratio > 0.0
                 && pair.long.n_positions > 0
             {
-                pair.long.unstuck_ema_span_0
+                pair.long.unstuck_ema_span_0_minutes
             } else {
                 0.0
             },
             if pair.long.unstuck_enabled
                 && pair.long.unstuck_ema_gating_enabled
-                && pair.long.unstuck_loss_allowance_pct > 0.0
-                && pair.long.unstuck_close_pct > 0.0
-                && pair.long.unstuck_threshold > 0.0
-                && pair.long.total_wallet_exposure_limit > 0.0
+                && pair.long.unstuck_loss_allowance_fraction > 0.0
+                && pair.long.unstuck_exposure_trigger_ratio > 0.0
+                && pair.long.total_wallet_exposure_limit_ratio > 0.0
                 && pair.long.n_positions > 0
             {
-                pair.long.unstuck_ema_span_1
+                pair.long.unstuck_ema_span_1_minutes
             } else {
                 0.0
             },
-            pair.long.filter_volume_ema_span_1m as f64,
-            pair.long.filter_volatility_ema_span_1m as f64,
-            strategy_entry_volatility_span_hours(&strategy_pair.long).unwrap_or(0.0) * 60.0,
+            pair.long.forager_volume_ema_span_minutes as f64,
+            pair.long.forager_log_range_ema_span_minutes as f64,
+            strategy_log_range_ema_span_1h_candles(&strategy_pair.long).unwrap_or(0.0) * 60.0,
         ];
         let spans_short = [
             short_span_0,
             short_span_1,
             if pair.short.unstuck_enabled
                 && pair.short.unstuck_ema_gating_enabled
-                && pair.short.unstuck_loss_allowance_pct > 0.0
-                && pair.short.unstuck_close_pct > 0.0
-                && pair.short.unstuck_threshold > 0.0
-                && pair.short.total_wallet_exposure_limit > 0.0
+                && pair.short.unstuck_loss_allowance_fraction > 0.0
+                && pair.short.unstuck_exposure_trigger_ratio > 0.0
+                && pair.short.total_wallet_exposure_limit_ratio > 0.0
                 && pair.short.n_positions > 0
             {
-                pair.short.unstuck_ema_span_0
+                pair.short.unstuck_ema_span_0_minutes
             } else {
                 0.0
             },
             if pair.short.unstuck_enabled
                 && pair.short.unstuck_ema_gating_enabled
-                && pair.short.unstuck_loss_allowance_pct > 0.0
-                && pair.short.unstuck_close_pct > 0.0
-                && pair.short.unstuck_threshold > 0.0
-                && pair.short.total_wallet_exposure_limit > 0.0
+                && pair.short.unstuck_loss_allowance_fraction > 0.0
+                && pair.short.unstuck_exposure_trigger_ratio > 0.0
+                && pair.short.total_wallet_exposure_limit_ratio > 0.0
                 && pair.short.n_positions > 0
             {
-                pair.short.unstuck_ema_span_1
+                pair.short.unstuck_ema_span_1_minutes
             } else {
                 0.0
             },
-            pair.short.filter_volume_ema_span_1m as f64,
-            pair.short.filter_volatility_ema_span_1m as f64,
-            strategy_entry_volatility_span_hours(&strategy_pair.short).unwrap_or(0.0) * 60.0,
+            pair.short.forager_volume_ema_span_minutes as f64,
+            pair.short.forager_log_range_ema_span_minutes as f64,
+            strategy_log_range_ema_span_1h_candles(&strategy_pair.short).unwrap_or(0.0) * 60.0,
         ];
         for span in spans_long.iter().chain(spans_short.iter()) {
             if span.is_finite() {

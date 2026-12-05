@@ -1,5 +1,5 @@
-use crate::dynamic::{calc_dynamic_distance_multiplier, DynamicDistanceInputs};
-use crate::entries::{calc_min_entry_qty, wallet_exposure_limit_with_allowance};
+use crate::dynamic::{calc_dynamic_distance, checked_dynamic_distance, DynamicDistanceInputs};
+use crate::entries::{calc_min_entry_qty, wallet_exposure_limit_ratio_with_allowance};
 use crate::strategies::{StrategySide, TrailingMartingaleCloseParams};
 use crate::types::{
     BotParams, ExchangeParams, Order, OrderType, Position, RuntimeOrderContext, StateParams,
@@ -16,8 +16,8 @@ use serde::Serialize;
 pub struct TrailingMartingaleCloseThresholdTerms {
     pub base: f64,
     pub wallet_exposure: f64,
-    pub volatility_ema_1m: f64,
-    pub volatility_ema_1h: f64,
+    pub log_range_ema_1m: f64,
+    pub log_range_ema_1h: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -30,16 +30,16 @@ pub struct TrailingMartingaleCloseDiagnostic {
     pub price: f64,
     pub triggered: bool,
     pub status: &'static str,
-    pub threshold_pct: f64,
+    pub threshold_fraction: f64,
     pub threshold_met: bool,
     pub threshold_terms: TrailingMartingaleCloseThresholdTerms,
-    pub retracement_pct: f64,
+    pub retracement_fraction: f64,
     pub retracement_met: bool,
     pub wallet_exposure: f64,
-    pub effective_wallet_exposure_limit: f64,
+    pub effective_wallet_exposure_limit_ratio: f64,
     pub wallet_exposure_ratio: f64,
-    pub volatility_ema_1m: f64,
-    pub volatility_ema_1h: f64,
+    pub log_range_ema_1m: f64,
+    pub log_range_ema_1h: f64,
     pub extrema: TrailingPriceBundle,
 }
 
@@ -64,12 +64,12 @@ pub fn calc_close_qty(
     bot_params: &BotParams,
     runtime_context: &RuntimeOrderContext,
     position: &Position,
-    close_qty_pct: f64,
+    close_qty_fraction: f64,
     balance: f64,
     close_price: f64,
 ) -> f64 {
     let full_psize = cost_to_qty(
-        balance * wallet_exposure_limit_with_allowance(bot_params, runtime_context),
+        balance * wallet_exposure_limit_ratio_with_allowance(bot_params, runtime_context),
         position.price,
         exchange_params.c_mult,
     );
@@ -81,7 +81,7 @@ pub fn calc_close_qty(
         f64::max(
             min_entry_qty,
             round_up(
-                full_psize * close_qty_pct + leftover,
+                full_psize * close_qty_fraction + leftover,
                 exchange_params.qty_step,
             ),
         ),
@@ -104,18 +104,19 @@ pub(crate) fn calc_wel_auto_reduce_long(
     position: &Position,
     wallet_exposure: f64,
 ) -> Option<Order> {
-    if !bot_params.risk_wel_enforcer_enabled || bot_params.risk_wel_enforcer_threshold <= 0.0 {
+    if !bot_params.risk_wel_enforcer_enabled || bot_params.risk_wel_enforcer_threshold_ratio <= 0.0
+    {
         return None;
     }
     if state_params.balance <= 0.0 || position.price <= 0.0 {
         return None;
     }
-    let allowed_limit = wallet_exposure_limit_with_allowance(bot_params, runtime_context);
+    let allowed_limit = wallet_exposure_limit_ratio_with_allowance(bot_params, runtime_context);
     if allowed_limit <= 0.0 {
         return None;
     }
     // Strict target: must enforce WE < target_exposure
-    let target_exposure = allowed_limit * bot_params.risk_wel_enforcer_threshold;
+    let target_exposure = allowed_limit * bot_params.risk_wel_enforcer_threshold_ratio;
     if wallet_exposure <= target_exposure {
         return None;
     }
@@ -190,18 +191,19 @@ pub(crate) fn calc_wel_auto_reduce_short(
     position: &Position,
     wallet_exposure: f64,
 ) -> Option<Order> {
-    if !bot_params.risk_wel_enforcer_enabled || bot_params.risk_wel_enforcer_threshold <= 0.0 {
+    if !bot_params.risk_wel_enforcer_enabled || bot_params.risk_wel_enforcer_threshold_ratio <= 0.0
+    {
         return None;
     }
     if state_params.balance <= 0.0 || position.price <= 0.0 {
         return None;
     }
-    let allowed_limit = wallet_exposure_limit_with_allowance(bot_params, runtime_context);
+    let allowed_limit = wallet_exposure_limit_ratio_with_allowance(bot_params, runtime_context);
     if allowed_limit <= 0.0 {
         return None;
     }
     // Strict target: must enforce WE < target_exposure
-    let target_exposure = allowed_limit * bot_params.risk_wel_enforcer_threshold;
+    let target_exposure = allowed_limit * bot_params.risk_wel_enforcer_threshold_ratio;
     if wallet_exposure <= target_exposure {
         return None;
     }
@@ -266,22 +268,44 @@ pub(crate) fn calc_wel_auto_reduce_short(
     })
 }
 
-fn calc_close_retracement_multiplier(
+pub(crate) fn calc_close_retracement_fraction(
     state_params: &StateParams,
     close_params: &TrailingMartingaleCloseParams,
 ) -> f64 {
-    calc_dynamic_distance_multiplier(DynamicDistanceInputs {
-        volatility_ema_1m: state_params.volatility_ema_1m,
-        volatility_ema_1h: state_params.volatility_ema_1h,
-        weight_volatility_1m: close_params.retracement_volatility_1m_weight,
-        weight_volatility_1h: close_params.retracement_volatility_1h_weight,
-        wallet_exposure_ratio: None,
-        weight_wallet_exposure: 0.0,
-        min_multiplier: 1.0,
-    })
+    calc_dynamic_distance(close_retracement_inputs(state_params, close_params))
 }
 
-fn calc_close_threshold_pct(
+fn close_retracement_inputs(
+    state_params: &StateParams,
+    close_params: &TrailingMartingaleCloseParams,
+) -> DynamicDistanceInputs {
+    DynamicDistanceInputs {
+        log_range_ema_1m: state_params.log_range_ema_1m,
+        log_range_ema_1h: state_params.log_range_ema_1h,
+        log_range_1m_slope: close_params.retracement_log_range_1m_slope,
+        log_range_1h_slope: close_params.retracement_log_range_1h_slope,
+        wallet_exposure_ratio: 0.0,
+        exposure_ratio_slope: 0.0,
+        base: close_params.retracement_base,
+    }
+}
+
+pub(crate) fn close_retracement_deferred(
+    state_params: &StateParams,
+    params: &TrailingMartingaleCloseParams,
+    distance: f64,
+) -> bool {
+    crate::dynamic::is_flat_volatility_zero_distance(
+        params.retracement_base,
+        distance,
+        params.retracement_log_range_1h_slope,
+        params.retracement_log_range_1m_slope,
+        state_params.log_range_ema_1h,
+        state_params.log_range_ema_1m,
+    )
+}
+
+pub(crate) fn calc_close_threshold_fraction(
     exchange_params: &ExchangeParams,
     state_params: &StateParams,
     bot_params: &BotParams,
@@ -289,21 +313,22 @@ fn calc_close_threshold_pct(
     close_params: &TrailingMartingaleCloseParams,
     position: &Position,
 ) -> f64 {
-    let wallet_exposure_limit = wallet_exposure_limit_with_allowance(bot_params, runtime_context);
-    let wallet_exposure_ratio = if wallet_exposure_limit > 0.0 {
+    let wallet_exposure_limit_ratio =
+        wallet_exposure_limit_ratio_with_allowance(bot_params, runtime_context);
+    let wallet_exposure_ratio = if wallet_exposure_limit_ratio > 0.0 {
         calc_wallet_exposure(
             exchange_params.c_mult,
             state_params.balance,
             position.size.abs(),
             position.price,
-        ) / wallet_exposure_limit
+        ) / wallet_exposure_limit_ratio
     } else {
         0.0
     };
-    close_params.threshold_base_pct
-        + wallet_exposure_ratio * close_params.threshold_we_weight
-        + state_params.volatility_ema_1m * close_params.threshold_volatility_1m_weight
-        + state_params.volatility_ema_1h * close_params.threshold_volatility_1h_weight
+    close_params.threshold_base
+        + wallet_exposure_ratio * close_params.threshold_exposure_ratio_slope
+        + state_params.log_range_ema_1m * close_params.threshold_log_range_1m_slope
+        + state_params.log_range_ema_1h * close_params.threshold_log_range_1h_slope
 }
 
 pub fn calc_grid_close_long(
@@ -317,7 +342,7 @@ pub fn calc_grid_close_long(
     if position.size <= 0.0 {
         return Order::default();
     }
-    let threshold_pct = calc_close_threshold_pct(
+    let threshold_fraction = calc_close_threshold_fraction(
         exchange_params,
         state_params,
         bot_params,
@@ -329,22 +354,22 @@ pub fn calc_grid_close_long(
         state_params.order_book.ask,
         round_price_distance(
             position.price,
-            threshold_pct,
+            threshold_fraction,
             exchange_params.price_step,
             RoundingMode::Ceil,
         ),
     );
-    let qty_pct = if close_params.threshold_we_weight == 0.0 {
+    let qty_fraction = if close_params.threshold_exposure_ratio_slope == 0.0 {
         1.0
     } else {
-        close_params.qty_pct
+        close_params.qty_fraction
     };
     let close_qty = -calc_close_qty(
         &exchange_params,
         &bot_params,
         runtime_context,
         &position,
-        qty_pct,
+        qty_fraction,
         state_params.balance,
         close_price,
     );
@@ -367,7 +392,7 @@ pub fn calc_trailing_close_long(
     if position.size == 0.0 {
         return Order::default();
     }
-    let close_trailing_threshold_pct = calc_close_threshold_pct(
+    let close_trailing_threshold_fraction = calc_close_threshold_fraction(
         exchange_params,
         state_params,
         bot_params,
@@ -375,13 +400,13 @@ pub fn calc_trailing_close_long(
         close_params,
         position,
     );
-    let close_trailing_retracement_pct = close_params.retracement_base_pct.max(0.0)
-        * calc_close_retracement_multiplier(state_params, close_params);
-    if close_trailing_threshold_pct <= 0.0 {
+    let close_trailing_retracement_fraction =
+        calc_close_retracement_fraction(state_params, close_params);
+    if close_trailing_threshold_fraction <= 0.0 {
         // means trailing close immediately from pos open
-        if close_trailing_retracement_pct > 0.0
+        if close_trailing_retracement_fraction > 0.0
             && trailing_price_bundle.min_since_max
-                < trailing_price_bundle.max_since_open * (1.0 - close_trailing_retracement_pct)
+                < trailing_price_bundle.max_since_open * (1.0 - close_trailing_retracement_fraction)
         {
             Order {
                 qty: -calc_close_qty(
@@ -389,7 +414,7 @@ pub fn calc_trailing_close_long(
                     &bot_params,
                     runtime_context,
                     &position,
-                    close_params.qty_pct,
+                    close_params.qty_fraction,
                     state_params.balance,
                     state_params.order_book.ask,
                 ),
@@ -405,13 +430,13 @@ pub fn calc_trailing_close_long(
         }
     } else {
         // means trailing close will activate only after a threshold
-        if close_trailing_retracement_pct <= 0.0 {
+        if close_trailing_retracement_fraction <= 0.0 {
             // close at threshold
             let close_price = f64::max(
                 state_params.order_book.ask,
                 round_price_distance(
                     position.price,
-                    close_trailing_threshold_pct,
+                    close_trailing_threshold_fraction,
                     exchange_params.price_step,
                     RoundingMode::Ceil,
                 ),
@@ -422,7 +447,7 @@ pub fn calc_trailing_close_long(
                     &bot_params,
                     runtime_context,
                     &position,
-                    close_params.qty_pct,
+                    close_params.qty_fraction,
                     state_params.balance,
                     close_price,
                 ),
@@ -432,16 +457,17 @@ pub fn calc_trailing_close_long(
         } else {
             // close if both conditions are met
             if trailing_price_bundle.max_since_open
-                > position.price * (1.0 + close_trailing_threshold_pct)
+                > position.price * (1.0 + close_trailing_threshold_fraction)
                 && trailing_price_bundle.min_since_max
-                    < trailing_price_bundle.max_since_open * (1.0 - close_trailing_retracement_pct)
+                    < trailing_price_bundle.max_since_open
+                        * (1.0 - close_trailing_retracement_fraction)
             {
                 let close_price = f64::max(
                     state_params.order_book.ask,
                     round_compound_price_distance(
                         position.price,
-                        close_trailing_threshold_pct,
-                        -close_trailing_retracement_pct,
+                        close_trailing_threshold_fraction,
+                        -close_trailing_retracement_fraction,
                         exchange_params.price_step,
                         RoundingMode::Ceil,
                     ),
@@ -452,7 +478,7 @@ pub fn calc_trailing_close_long(
                         &bot_params,
                         runtime_context,
                         &position,
-                        close_params.qty_pct,
+                        close_params.qty_fraction,
                         state_params.balance,
                         close_price,
                     ),
@@ -511,7 +537,11 @@ pub fn calc_next_close_long(
     ) {
         return quantize_close_price(order, exchange_params);
     }
-    let order = if close_params.retracement_base_pct > 0.0 {
+    let retracement = calc_close_retracement_fraction(state_params, close_params);
+    if close_retracement_deferred(state_params, close_params, retracement) {
+        return Order::default();
+    }
+    let order = if retracement > 0.0 {
         calc_trailing_close_long(
             exchange_params,
             state_params,
@@ -546,7 +576,7 @@ pub fn calc_grid_close_short(
     if position_size_abs == 0.0 {
         return Order::default();
     }
-    let threshold_pct = calc_close_threshold_pct(
+    let threshold_fraction = calc_close_threshold_fraction(
         exchange_params,
         state_params,
         bot_params,
@@ -558,22 +588,22 @@ pub fn calc_grid_close_short(
         state_params.order_book.bid,
         round_price_distance(
             position.price,
-            -threshold_pct,
+            -threshold_fraction,
             exchange_params.price_step,
             RoundingMode::Floor,
         ),
     );
-    let qty_pct = if close_params.threshold_we_weight == 0.0 {
+    let qty_fraction = if close_params.threshold_exposure_ratio_slope == 0.0 {
         1.0
     } else {
-        close_params.qty_pct
+        close_params.qty_fraction
     };
     let close_qty = calc_close_qty(
         &exchange_params,
         &bot_params,
         runtime_context,
         &position,
-        qty_pct,
+        qty_fraction,
         state_params.balance,
         close_price,
     );
@@ -597,7 +627,7 @@ pub fn calc_trailing_close_short(
     if position_size_abs == 0.0 {
         return Order::default();
     }
-    let close_trailing_threshold_pct = calc_close_threshold_pct(
+    let close_trailing_threshold_fraction = calc_close_threshold_fraction(
         exchange_params,
         state_params,
         bot_params,
@@ -605,13 +635,13 @@ pub fn calc_trailing_close_short(
         close_params,
         position,
     );
-    let close_trailing_retracement_pct = close_params.retracement_base_pct.max(0.0)
-        * calc_close_retracement_multiplier(state_params, close_params);
-    if close_trailing_threshold_pct <= 0.0 {
+    let close_trailing_retracement_fraction =
+        calc_close_retracement_fraction(state_params, close_params);
+    if close_trailing_threshold_fraction <= 0.0 {
         // means trailing stop immediately from pos open
-        if close_trailing_retracement_pct > 0.0
+        if close_trailing_retracement_fraction > 0.0
             && trailing_price_bundle.max_since_min
-                > trailing_price_bundle.min_since_open * (1.0 + close_trailing_retracement_pct)
+                > trailing_price_bundle.min_since_open * (1.0 + close_trailing_retracement_fraction)
         {
             Order {
                 qty: calc_close_qty(
@@ -619,7 +649,7 @@ pub fn calc_trailing_close_short(
                     &bot_params,
                     runtime_context,
                     &position,
-                    close_params.qty_pct,
+                    close_params.qty_fraction,
                     state_params.balance,
                     state_params.order_book.bid,
                 ),
@@ -635,13 +665,13 @@ pub fn calc_trailing_close_short(
         }
     } else {
         // means trailing stop will activate only after a threshold
-        if close_trailing_retracement_pct <= 0.0 {
+        if close_trailing_retracement_fraction <= 0.0 {
             // close at threshold
             let close_price = f64::min(
                 state_params.order_book.bid,
                 round_price_distance(
                     position.price,
-                    -close_trailing_threshold_pct,
+                    -close_trailing_threshold_fraction,
                     exchange_params.price_step,
                     RoundingMode::Floor,
                 ),
@@ -652,7 +682,7 @@ pub fn calc_trailing_close_short(
                     &bot_params,
                     runtime_context,
                     &position,
-                    close_params.qty_pct,
+                    close_params.qty_fraction,
                     state_params.balance,
                     close_price,
                 ),
@@ -661,16 +691,17 @@ pub fn calc_trailing_close_short(
             }
         } else {
             if trailing_price_bundle.min_since_open
-                < position.price * (1.0 - close_trailing_threshold_pct)
+                < position.price * (1.0 - close_trailing_threshold_fraction)
                 && trailing_price_bundle.max_since_min
-                    > trailing_price_bundle.min_since_open * (1.0 + close_trailing_retracement_pct)
+                    > trailing_price_bundle.min_since_open
+                        * (1.0 + close_trailing_retracement_fraction)
             {
                 let close_price = f64::min(
                     state_params.order_book.bid,
                     round_compound_price_distance(
                         position.price,
-                        -close_trailing_threshold_pct,
-                        close_trailing_retracement_pct,
+                        -close_trailing_threshold_fraction,
+                        close_trailing_retracement_fraction,
                         exchange_params.price_step,
                         RoundingMode::Floor,
                     ),
@@ -681,7 +712,7 @@ pub fn calc_trailing_close_short(
                         &bot_params,
                         runtime_context,
                         &position,
-                        close_params.qty_pct,
+                        close_params.qty_fraction,
                         state_params.balance,
                         close_price,
                     ),
@@ -729,7 +760,11 @@ pub fn calc_next_close_short(
     ) {
         return quantize_close_price(order, exchange_params);
     }
-    let order = if close_params.retracement_base_pct > 0.0 {
+    let retracement = calc_close_retracement_fraction(state_params, close_params);
+    if close_retracement_deferred(state_params, close_params, retracement) {
+        return Order::default();
+    }
+    let order = if retracement > 0.0 {
         calc_trailing_close_short(
             exchange_params,
             state_params,
@@ -762,20 +797,20 @@ pub fn calc_trailing_martingale_close_diagnostic(
     position: &Position,
     trailing_price_bundle: &TrailingPriceBundle,
 ) -> TrailingMartingaleCloseDiagnostic {
-    let effective_wallet_exposure_limit =
-        wallet_exposure_limit_with_allowance(bot_params, runtime_context);
+    let effective_wallet_exposure_limit_ratio =
+        wallet_exposure_limit_ratio_with_allowance(bot_params, runtime_context);
     let wallet_exposure = calc_wallet_exposure(
         exchange_params.c_mult,
         state_params.balance,
         position.size,
         position.price,
     );
-    let wallet_exposure_ratio = if effective_wallet_exposure_limit > 0.0 {
-        wallet_exposure / effective_wallet_exposure_limit
+    let wallet_exposure_ratio = if effective_wallet_exposure_limit_ratio > 0.0 {
+        wallet_exposure / effective_wallet_exposure_limit_ratio
     } else {
         0.0
     };
-    let threshold_pct = calc_close_threshold_pct(
+    let threshold_fraction = calc_close_threshold_fraction(
         exchange_params,
         state_params,
         bot_params,
@@ -783,17 +818,30 @@ pub fn calc_trailing_martingale_close_diagnostic(
         close_params,
         position,
     );
-    let retracement_pct = close_params.retracement_base_pct.max(0.0)
-        * calc_close_retracement_multiplier(state_params, close_params);
+    // Serde emits an unavailable projection as null. Skip order evaluation
+    // when an overflowing distance cannot produce a meaningful diagnostic.
+    let retracement_fraction =
+        checked_dynamic_distance(close_retracement_inputs(state_params, close_params))
+            .unwrap_or(f64::NAN);
 
     let (pside, threshold_met, retracement_met, order) = match side {
+        _ if !threshold_fraction.is_finite() || !retracement_fraction.is_finite() => (
+            match side {
+                StrategySide::Long => "long",
+                StrategySide::Short => "short",
+            },
+            false,
+            false,
+            Order::default(),
+        ),
         StrategySide::Long => (
             "long",
-            threshold_pct <= 0.0
-                || trailing_price_bundle.max_since_open > position.price * (1.0 + threshold_pct),
-            retracement_pct <= 0.0
+            threshold_fraction <= 0.0
+                || trailing_price_bundle.max_since_open
+                    > position.price * (1.0 + threshold_fraction),
+            retracement_fraction <= 0.0
                 || trailing_price_bundle.min_since_max
-                    < trailing_price_bundle.max_since_open * (1.0 - retracement_pct),
+                    < trailing_price_bundle.max_since_open * (1.0 - retracement_fraction),
             calc_next_close_long(
                 exchange_params,
                 state_params,
@@ -806,11 +854,12 @@ pub fn calc_trailing_martingale_close_diagnostic(
         ),
         StrategySide::Short => (
             "short",
-            threshold_pct <= 0.0
-                || trailing_price_bundle.min_since_open < position.price * (1.0 - threshold_pct),
-            retracement_pct <= 0.0
+            threshold_fraction <= 0.0
+                || trailing_price_bundle.min_since_open
+                    < position.price * (1.0 - threshold_fraction),
+            retracement_fraction <= 0.0
                 || trailing_price_bundle.max_since_min
-                    > trailing_price_bundle.min_since_open * (1.0 + retracement_pct),
+                    > trailing_price_bundle.min_since_open * (1.0 + retracement_fraction),
             calc_next_close_short(
                 exchange_params,
                 state_params,
@@ -836,7 +885,9 @@ pub fn calc_trailing_martingale_close_diagnostic(
         OrderType::Empty => "none",
         _ => "other",
     };
-    let status = if triggered {
+    let status = if !threshold_fraction.is_finite() || !retracement_fraction.is_finite() {
+        "unavailable"
+    } else if triggered {
         "triggered"
     } else if !threshold_met {
         "waiting_threshold"
@@ -855,23 +906,23 @@ pub fn calc_trailing_martingale_close_diagnostic(
         price: order.price,
         triggered,
         status,
-        threshold_pct,
+        threshold_fraction,
         threshold_met,
         threshold_terms: TrailingMartingaleCloseThresholdTerms {
-            base: close_params.threshold_base_pct,
-            wallet_exposure: wallet_exposure_ratio * close_params.threshold_we_weight,
-            volatility_ema_1m: state_params.volatility_ema_1m
-                * close_params.threshold_volatility_1m_weight,
-            volatility_ema_1h: state_params.volatility_ema_1h
-                * close_params.threshold_volatility_1h_weight,
+            base: close_params.threshold_base,
+            wallet_exposure: wallet_exposure_ratio * close_params.threshold_exposure_ratio_slope,
+            log_range_ema_1m: state_params.log_range_ema_1m
+                * close_params.threshold_log_range_1m_slope,
+            log_range_ema_1h: state_params.log_range_ema_1h
+                * close_params.threshold_log_range_1h_slope,
         },
-        retracement_pct,
+        retracement_fraction,
         retracement_met,
         wallet_exposure,
-        effective_wallet_exposure_limit,
+        effective_wallet_exposure_limit_ratio,
         wallet_exposure_ratio,
-        volatility_ema_1m: state_params.volatility_ema_1m,
-        volatility_ema_1h: state_params.volatility_ema_1h,
+        log_range_ema_1m: state_params.log_range_ema_1m,
+        log_range_ema_1h: state_params.log_range_ema_1h,
         extrema: trailing_price_bundle.clone(),
     }
 }
@@ -882,7 +933,7 @@ mod tests {
 
     fn make_runtime_context() -> RuntimeOrderContext {
         RuntimeOrderContext {
-            effective_wallet_exposure_limit: 1.0,
+            effective_wallet_exposure_limit_ratio: 1.0,
         }
     }
 
@@ -899,15 +950,57 @@ mod tests {
 
     fn make_close_params() -> TrailingMartingaleCloseParams {
         TrailingMartingaleCloseParams {
-            qty_pct: 1.0,
-            threshold_base_pct: 0.01,
-            threshold_we_weight: 0.0,
-            threshold_volatility_1h_weight: 0.0,
-            threshold_volatility_1m_weight: 0.0,
-            retracement_base_pct: 0.0,
-            retracement_volatility_1h_weight: 0.0,
-            retracement_volatility_1m_weight: 0.0,
+            qty_fraction: 1.0,
+            threshold_base: 0.01,
+            threshold_exposure_ratio_slope: 0.0,
+            threshold_log_range_1h_slope: 0.0,
+            threshold_log_range_1m_slope: 0.0,
+            retracement_base: 0.0,
+            retracement_log_range_1h_slope: 0.0,
+            retracement_log_range_1m_slope: 0.0,
         }
+    }
+
+    #[test]
+    fn signed_threshold_switches_between_grid_and_immediate_trailing_at_positive_range() {
+        let exchange = make_exchange_params();
+        let bot = make_recursive_close_bot();
+        let mut state = make_recursive_close_state();
+        state.order_book.ask = 90.0;
+        state.log_range_ema_1m = 0.02;
+        let position = Position {
+            size: 2.0,
+            price: 100.0,
+        };
+        let trailing = TrailingPriceBundle {
+            max_since_open: 95.0,
+            min_since_max: 90.0,
+            ..Default::default()
+        };
+        let mut close = make_close_params();
+        close.qty_fraction = 0.01;
+        close.threshold_base = -0.02;
+        let order = |params| {
+            calc_next_close_long(
+                &exchange,
+                &state,
+                &bot,
+                &make_runtime_context(),
+                &params,
+                &position,
+                &trailing,
+            )
+        };
+        let grid = order(close);
+        assert_eq!(
+            (grid.order_type, grid.price, grid.qty),
+            (OrderType::CloseGridLong, 98.0, -2.0)
+        );
+        close.retracement_log_range_1m_slope = 0.5;
+        let retraced = order(close);
+        assert_eq!(retraced.order_type, OrderType::CloseTrailingLong);
+        assert!(retraced.qty < 0.0);
+        assert_eq!(retraced.price, state.order_book.ask);
     }
 
     #[test]
@@ -924,9 +1017,9 @@ mod tests {
             ..Default::default()
         };
         let bot = BotParams {
-            wallet_exposure_limit: 1.0, // WEL_base
-            risk_we_excess_allowance_pct: 0.0,
-            risk_wel_enforcer_threshold: 1.0,
+            wallet_exposure_limit_ratio: 1.0, // WEL_base
+            risk_we_excess_allowance_fraction: 0.0,
+            risk_wel_enforcer_threshold_ratio: 1.0,
             ..Default::default()
         };
         let pos = Position {
@@ -965,11 +1058,11 @@ mod tests {
             ..Default::default()
         };
         let bot = BotParams {
-            wallet_exposure_limit: 1.0,
-            total_wallet_exposure_limit: 1.0,
+            wallet_exposure_limit_ratio: 1.0,
+            total_wallet_exposure_limit_ratio: 1.0,
             n_positions: 1,
-            risk_we_excess_allowance_pct: 1.5,
-            risk_wel_enforcer_threshold: 1.0,
+            risk_we_excess_allowance_fraction: 1.5,
+            risk_wel_enforcer_threshold_ratio: 1.0,
             ..Default::default()
         };
         let pos = Position {
@@ -1005,9 +1098,9 @@ mod tests {
             ..Default::default()
         };
         let bot = BotParams {
-            wallet_exposure_limit: 1.0,
+            wallet_exposure_limit_ratio: 1.0,
             risk_wel_enforcer_enabled: false,
-            risk_wel_enforcer_threshold: 1.0,
+            risk_wel_enforcer_threshold_ratio: 1.0,
             ..Default::default()
         };
         let pos = Position {
@@ -1047,8 +1140,8 @@ mod tests {
             ..Default::default()
         };
         let bot = BotParams {
-            wallet_exposure_limit: 1.0,
-            risk_wel_enforcer_threshold: 1.0,
+            wallet_exposure_limit_ratio: 1.0,
+            risk_wel_enforcer_threshold_ratio: 1.0,
             ..Default::default()
         };
         let pos = Position {
@@ -1094,9 +1187,9 @@ mod tests {
         };
         // price 50, psize 10.1 -> WE = (10.1*50)/500 = 1.01; target=1.0
         let bot = BotParams {
-            wallet_exposure_limit: 1.0,
-            risk_we_excess_allowance_pct: 0.0,
-            risk_wel_enforcer_threshold: 1.0,
+            wallet_exposure_limit_ratio: 1.0,
+            risk_we_excess_allowance_fraction: 0.0,
+            risk_wel_enforcer_threshold_ratio: 1.0,
             ..Default::default()
         };
         let pos = Position {
@@ -1135,16 +1228,16 @@ mod tests {
             ..Default::default()
         };
         let bot = BotParams {
-            wallet_exposure_limit: 1.0,
+            wallet_exposure_limit_ratio: 1.0,
             ..Default::default()
         };
         let runtime = make_runtime_context();
         let close = TrailingMartingaleCloseParams {
-            threshold_base_pct: 0.0,
-            threshold_we_weight: 0.0,
-            threshold_volatility_1h_weight: 0.0,
-            threshold_volatility_1m_weight: 0.0,
-            retracement_base_pct: 0.0,
+            threshold_base: 0.0,
+            threshold_exposure_ratio_slope: 0.0,
+            threshold_log_range_1h_slope: 0.0,
+            threshold_log_range_1m_slope: 0.0,
+            retracement_base: 0.0,
             ..make_close_params()
         };
         for ulps in 1..=8 {
@@ -1191,16 +1284,16 @@ mod tests {
             ..Default::default()
         };
         let bot = BotParams {
-            wallet_exposure_limit: 1.0,
+            wallet_exposure_limit_ratio: 1.0,
             ..Default::default()
         };
         let runtime = make_runtime_context();
         let mut close = TrailingMartingaleCloseParams {
-            threshold_base_pct: 0.0,
-            threshold_we_weight: 0.0,
-            threshold_volatility_1h_weight: 0.0,
-            threshold_volatility_1m_weight: 0.0,
-            retracement_base_pct: 0.0,
+            threshold_base: 0.0,
+            threshold_exposure_ratio_slope: 0.0,
+            threshold_log_range_1h_slope: 0.0,
+            threshold_log_range_1m_slope: 0.0,
+            retracement_base: 0.0,
             ..make_close_params()
         };
         let grid_long = |price, params: &TrailingMartingaleCloseParams| {
@@ -1231,7 +1324,7 @@ mod tests {
         assert_eq!(grid_long(130.08 + 1e-8, &close), 130.09);
         assert_eq!(grid_short(131.04 - 1e-8, &close), 131.03);
         // Decimal reference: 100 * 1.0011 = 100.11.
-        close.threshold_base_pct = 0.0011;
+        close.threshold_base = 0.0011;
         assert_eq!(grid_long(100.0, &close), 100.11);
         assert_eq!(
             calc_trailing_close_long(
@@ -1250,7 +1343,7 @@ mod tests {
             100.11
         );
         // Decimal reference: 131.25 * (1 - 0.0016) = 131.04.
-        close.threshold_base_pct = 0.0016;
+        close.threshold_base = 0.0016;
         assert_eq!(grid_short(131.25, &close), 131.04);
         assert_eq!(
             calc_trailing_close_short(
@@ -1269,10 +1362,10 @@ mod tests {
             131.04
         );
         // The threshold/retracement branch uses the same directional contract.
-        close.threshold_base_pct = 0.0013;
-        close.retracement_base_pct = 0.0002;
-        close.retracement_volatility_1h_weight = 0.0;
-        close.retracement_volatility_1m_weight = 0.0;
+        close.threshold_base = 0.0013;
+        close.retracement_base = 0.0002;
+        close.retracement_log_range_1h_slope = 0.0;
+        close.retracement_log_range_1m_slope = 0.0;
         let trail = TrailingPriceBundle {
             max_since_open: 101.0,
             min_since_max: 100.5,
@@ -1295,7 +1388,7 @@ mod tests {
             .price,
             100.11
         );
-        close.threshold_base_pct = 0.0018;
+        close.threshold_base = 0.0018;
         assert_eq!(
             calc_trailing_close_short(
                 &exchange,
@@ -1324,21 +1417,21 @@ mod tests {
                 bid: 100.0,
                 ..Default::default()
             },
-            volatility_ema_1h: 0.004,
-            volatility_ema_1m: 0.002,
+            log_range_ema_1h: 0.004,
+            log_range_ema_1m: 0.002,
             ..Default::default()
         };
         let bot = BotParams {
-            wallet_exposure_limit: 1.0,
-            risk_we_excess_allowance_pct: 0.0,
+            wallet_exposure_limit_ratio: 1.0,
+            risk_we_excess_allowance_fraction: 0.0,
             ..Default::default()
         };
         let close = TrailingMartingaleCloseParams {
-            threshold_base_pct: 0.008,
-            threshold_we_weight: -0.002,
-            threshold_volatility_1h_weight: 0.25,
-            threshold_volatility_1m_weight: 0.15,
-            qty_pct: 0.1,
+            threshold_base: 0.008,
+            threshold_exposure_ratio_slope: -0.002,
+            threshold_log_range_1h_slope: 0.25,
+            threshold_log_range_1m_slope: 0.15,
+            qty_fraction: 0.1,
             ..make_close_params()
         };
         let pos = Position {
@@ -1374,10 +1467,10 @@ mod tests {
 
     fn make_recursive_close_bot() -> BotParams {
         BotParams {
-            wallet_exposure_limit: 1.0,
-            risk_we_excess_allowance_pct: 0.0,
+            wallet_exposure_limit_ratio: 1.0,
+            risk_we_excess_allowance_fraction: 0.0,
             risk_wel_enforcer_enabled: false,
-            risk_wel_enforcer_threshold: 0.0,
+            risk_wel_enforcer_threshold_ratio: 0.0,
             ..Default::default()
         }
     }
@@ -1388,9 +1481,9 @@ mod tests {
         let state = make_recursive_close_state();
         let bot = make_recursive_close_bot();
         let close = TrailingMartingaleCloseParams {
-            qty_pct: 0.1,
-            threshold_base_pct: 0.02,
-            threshold_we_weight: -0.01,
+            qty_fraction: 0.1,
+            threshold_base: 0.02,
+            threshold_exposure_ratio_slope: -0.01,
             ..make_close_params()
         };
         let pos = Position {
@@ -1431,9 +1524,9 @@ mod tests {
         let state = make_recursive_close_state();
         let bot = make_recursive_close_bot();
         let close = TrailingMartingaleCloseParams {
-            qty_pct: 0.1,
-            threshold_base_pct: 0.01,
-            threshold_we_weight: 0.01,
+            qty_fraction: 0.1,
+            threshold_base: 0.01,
+            threshold_exposure_ratio_slope: 0.01,
             ..make_close_params()
         };
         let pos = Position {
@@ -1476,9 +1569,9 @@ mod tests {
         let state = make_recursive_close_state();
         let bot = make_recursive_close_bot();
         let close = TrailingMartingaleCloseParams {
-            qty_pct: 0.1,
-            threshold_base_pct: 0.01,
-            threshold_we_weight: 0.0,
+            qty_fraction: 0.1,
+            threshold_base: 0.01,
+            threshold_exposure_ratio_slope: 0.0,
             ..make_close_params()
         };
         let pos = Position {
@@ -1508,10 +1601,10 @@ mod tests {
         let state = make_recursive_close_state();
         let bot = make_recursive_close_bot();
         let close = TrailingMartingaleCloseParams {
-            qty_pct: 0.1,
-            threshold_base_pct: 0.01,
-            threshold_we_weight: -0.005,
-            retracement_base_pct: 0.002,
+            qty_fraction: 0.1,
+            threshold_base: 0.01,
+            threshold_exposure_ratio_slope: -0.005,
+            retracement_base: 0.002,
             ..make_close_params()
         };
         let pos = Position {
@@ -1549,6 +1642,195 @@ mod tests {
             order_type: OrderType::CloseGridLong,
         }];
         sort_closes_by_price(&mut closes, false, "calc_closes_long");
+    }
+
+    #[test]
+    fn test_calc_closes_long_same_price_merge_preserves_wel_auto_reduce_order_type() {
+        let exchange = make_exchange_params();
+        let state = StateParams {
+            balance: 1000.0,
+            order_book: crate::types::OrderBook {
+                bid: 100.0,
+                ask: 100.0,
+            },
+            ..Default::default()
+        };
+        let bot = BotParams {
+            wallet_exposure_limit_ratio: 0.5,
+            risk_we_excess_allowance_fraction: 0.0,
+            risk_wel_enforcer_enabled: true,
+            risk_wel_enforcer_threshold_ratio: 1.0,
+            ..Default::default()
+        };
+        let runtime_context = RuntimeOrderContext {
+            effective_wallet_exposure_limit_ratio: 0.5,
+        };
+        let pos = Position {
+            size: 10.0,
+            price: 100.0,
+        };
+
+        // Case 1: full position merges at the same price as WEL auto-reduce.
+        let full_merge_close = TrailingMartingaleCloseParams {
+            qty_fraction: 0.5,
+            threshold_base: 0.0,
+            threshold_exposure_ratio_slope: 0.0,
+            ..make_close_params()
+        };
+        let full_closes = calc_closes_long(
+            &exchange,
+            &state,
+            &bot,
+            &runtime_context,
+            &full_merge_close,
+            &pos,
+            &TrailingPriceBundle::default(),
+        );
+        assert_eq!(full_closes.len(), 1);
+        assert_eq!(full_closes[0].order_type, OrderType::CloseAutoReduceWelLong);
+        assert_eq!(full_closes[0].price, 100.0);
+        assert_eq!(full_closes[0].qty, -10.0);
+
+        // Case 2: first grid rung merges with WEL at ask, later grid rung at higher price stays CloseGridLong.
+        let partial_state = StateParams {
+            balance: 1000.0,
+            order_book: crate::types::OrderBook {
+                bid: 101.0,
+                ask: 101.0,
+            },
+            ..Default::default()
+        };
+        let partial_merge_close = TrailingMartingaleCloseParams {
+            qty_fraction: 0.5,
+            threshold_base: 0.015,
+            threshold_exposure_ratio_slope: -0.01,
+            ..make_close_params()
+        };
+        let partial_closes = calc_closes_long(
+            &exchange,
+            &partial_state,
+            &bot,
+            &runtime_context,
+            &partial_merge_close,
+            &pos,
+            &TrailingPriceBundle::default(),
+        );
+        assert!(
+            partial_closes.len() >= 2,
+            "expected merged WEL close plus higher grid close, got {:?}",
+            partial_closes
+        );
+        assert_eq!(
+            partial_closes[0].order_type,
+            OrderType::CloseAutoReduceWelLong
+        );
+        assert_eq!(partial_closes[0].price, 101.0);
+        assert!(
+            partial_closes[0].qty < -5.1,
+            "expected WEL close (-5.1) merged with same-price grid close, got {}",
+            partial_closes[0].qty
+        );
+        assert!(partial_closes[1..]
+            .iter()
+            .all(|order| order.order_type == OrderType::CloseGridLong && order.price > 101.0));
+        let total_qty: f64 = partial_closes.iter().map(|o| o.qty).sum();
+        assert!((total_qty + 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_calc_closes_short_same_price_merge_preserves_wel_auto_reduce_order_type() {
+        let exchange = make_exchange_params();
+        let state = StateParams {
+            balance: 1000.0,
+            order_book: crate::types::OrderBook {
+                bid: 100.0,
+                ask: 100.0,
+            },
+            ..Default::default()
+        };
+        let bot = BotParams {
+            wallet_exposure_limit_ratio: 0.5,
+            risk_we_excess_allowance_fraction: 0.0,
+            risk_wel_enforcer_enabled: true,
+            risk_wel_enforcer_threshold_ratio: 1.0,
+            ..Default::default()
+        };
+        let runtime_context = RuntimeOrderContext {
+            effective_wallet_exposure_limit_ratio: 0.5,
+        };
+        let pos = Position {
+            size: -10.0,
+            price: 100.0,
+        };
+
+        // Case 1: full position merges at the same price as WEL auto-reduce.
+        let full_merge_close = TrailingMartingaleCloseParams {
+            qty_fraction: 0.5,
+            threshold_base: 0.0,
+            threshold_exposure_ratio_slope: 0.0,
+            ..make_close_params()
+        };
+        let full_closes = calc_closes_short(
+            &exchange,
+            &state,
+            &bot,
+            &runtime_context,
+            &full_merge_close,
+            &pos,
+            &TrailingPriceBundle::default(),
+        );
+        assert_eq!(full_closes.len(), 1);
+        assert_eq!(
+            full_closes[0].order_type,
+            OrderType::CloseAutoReduceWelShort
+        );
+        assert_eq!(full_closes[0].price, 100.0);
+        assert_eq!(full_closes[0].qty, 10.0);
+
+        // Case 2: first grid rung merges with WEL at bid, later grid rung at lower price stays CloseGridShort.
+        let partial_state = StateParams {
+            balance: 1000.0,
+            order_book: crate::types::OrderBook {
+                bid: 99.0,
+                ask: 99.0,
+            },
+            ..Default::default()
+        };
+        let partial_merge_close = TrailingMartingaleCloseParams {
+            qty_fraction: 0.5,
+            threshold_base: 0.015,
+            threshold_exposure_ratio_slope: -0.01,
+            ..make_close_params()
+        };
+        let partial_closes = calc_closes_short(
+            &exchange,
+            &partial_state,
+            &bot,
+            &runtime_context,
+            &partial_merge_close,
+            &pos,
+            &TrailingPriceBundle::default(),
+        );
+        assert!(
+            partial_closes.len() >= 2,
+            "expected merged WEL close plus lower grid close, got {:?}",
+            partial_closes
+        );
+        assert_eq!(
+            partial_closes[0].order_type,
+            OrderType::CloseAutoReduceWelShort
+        );
+        assert_eq!(partial_closes[0].price, 99.0);
+        assert!(
+            partial_closes[0].qty > 5.1,
+            "expected WEL close (5.1) merged with same-price grid close, got {}",
+            partial_closes[0].qty
+        );
+        assert!(partial_closes[1..]
+            .iter()
+            .all(|order| order.order_type == OrderType::CloseGridShort && order.price < 99.0));
+        let total_qty: f64 = partial_closes.iter().map(|o| o.qty).sum();
+        assert!((total_qty - 10.0).abs() < 1e-9);
     }
 }
 
@@ -1598,17 +1880,21 @@ pub fn calc_closes_long(
                 break;
             }
             if closes[closes.len() - 1].price == close.price {
-                let previous_close = closes.pop();
+                let previous_close = closes
+                    .pop()
+                    .expect("calc_closes_long merge requires existing close");
+                let merged_order_type = if previous_close.order_type
+                    == OrderType::CloseAutoReduceWelLong
+                    || close.order_type == OrderType::CloseAutoReduceWelLong
+                {
+                    OrderType::CloseAutoReduceWelLong
+                } else {
+                    close.order_type
+                };
                 let merged_close = Order {
-                    qty: round_(
-                        previous_close
-                            .expect("calc_closes_long merge requires existing close")
-                            .qty
-                            + close.qty,
-                        exchange_params.qty_step,
-                    ),
+                    qty: round_(previous_close.qty + close.qty, exchange_params.qty_step),
                     price: close.price,
-                    order_type: close.order_type,
+                    order_type: merged_order_type,
                 };
                 let mut merged_close = merged_close;
                 merged_close.price = quantize_price(
@@ -1680,17 +1966,21 @@ pub fn calc_closes_short(
                 break;
             }
             if closes[closes.len() - 1].price == close.price {
-                let previous_close = closes.pop();
+                let previous_close = closes
+                    .pop()
+                    .expect("calc_closes_short merge requires existing close");
+                let merged_order_type = if previous_close.order_type
+                    == OrderType::CloseAutoReduceWelShort
+                    || close.order_type == OrderType::CloseAutoReduceWelShort
+                {
+                    OrderType::CloseAutoReduceWelShort
+                } else {
+                    close.order_type
+                };
                 let merged_close = Order {
-                    qty: round_(
-                        previous_close
-                            .expect("calc_closes_short merge requires existing close")
-                            .qty
-                            + close.qty,
-                        exchange_params.qty_step,
-                    ),
+                    qty: round_(previous_close.qty + close.qty, exchange_params.qty_step),
                     price: close.price,
-                    order_type: close.order_type,
+                    order_type: merged_order_type,
                 };
                 let mut merged_close = merged_close;
                 merged_close.price = quantize_price(

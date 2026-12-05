@@ -6,7 +6,7 @@ import errno
 import json
 import logging
 import os
-import re
+import shutil
 import stat
 import threading
 import time
@@ -117,7 +117,9 @@ def _json_default(value: Any) -> Any:
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
-def _atomic_write_json(path: Path, payload: dict) -> None:
+def _atomic_write_json(
+    path: Path, payload: dict, *, publish: Callable[[Path, Path], None] | None = None
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(
         f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
@@ -130,11 +132,15 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
                 separators=(",", ":"),
                 sort_keys=True,
                 default=_json_default,
+                allow_nan=False,
             )
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, path)
+        if publish is None:
+            os.replace(tmp_path, path)
+        else:
+            publish(tmp_path, path)
     finally:
         try:
             if tmp_path.exists():
@@ -160,7 +166,7 @@ class MonitorPublisher:
         root_dir: str,
         snapshot_interval_seconds: float,
         checkpoint_interval_minutes: float,
-        event_rotation_mb: float,
+        event_rotation_mib: float,
         event_rotation_minutes: float,
         retain_days: float,
         max_total_bytes: int,
@@ -185,7 +191,7 @@ class MonitorPublisher:
         self.current_events_path = self.events_dir / "current.ndjson"
         self.snapshot_interval_ms = max(1, int(float(snapshot_interval_seconds) * 1000.0))
         self.checkpoint_interval_ms = max(0, int(float(checkpoint_interval_minutes) * 60_000.0))
-        self.event_rotation_bytes = max(1, int(float(event_rotation_mb) * 1024.0 * 1024.0))
+        self.event_rotation_bytes = max(1, int(float(event_rotation_mib) * 1024.0 * 1024.0))
         self.event_rotation_interval_ms = max(1, int(float(event_rotation_minutes) * 60_000.0))
         self.retain_days = float(retain_days)
         self.max_total_bytes = int(max_total_bytes)
@@ -207,9 +213,15 @@ class MonitorPublisher:
         self._current_history_paths: dict[str, Path] = {}
         self._last_price_tick_emitted_ms: dict[str, int] = {}
         self._last_candle_ts_by_key: dict[tuple[str, str], int] = {}
+        self._last_hour_rollup_ts: dict[str, int] = {}
         self._disk_full_last_log_ms = 0
         self._disk_full_suppressed = 0
         self._lock = threading.RLock()
+        self._history_cursor_lock = threading.RLock()
+        self._retention_lock = threading.Lock()
+        self._compressing_paths: set[Path] = set()
+        self._compression_temp_paths: set[Path] = set()
+        self._snapshot_write_lock = threading.Lock()
         self._pending_retention_timing = {
             key: 0 for key in _RETENTION_TIMING_KEYS
         }
@@ -238,7 +250,7 @@ class MonitorPublisher:
             root_dir=str(config["root_dir"]),
             snapshot_interval_seconds=float(config["snapshot_interval_seconds"]),
             checkpoint_interval_minutes=float(config["checkpoint_interval_minutes"]),
-            event_rotation_mb=float(config["event_rotation_mb"]),
+            event_rotation_mib=float(config["event_rotation_mib"]),
             event_rotation_minutes=float(config["event_rotation_minutes"]),
             retain_days=float(config["retain_days"]),
             max_total_bytes=int(config["max_total_bytes"]),
@@ -246,7 +258,7 @@ class MonitorPublisher:
             retain_price_ticks=bool(config["retain_price_ticks"]),
             retain_candles=bool(config["retain_candles"]),
             retain_fills=bool(config["retain_fills"]),
-            price_tick_min_interval_ms=int(config["price_tick_min_interval_ms"]),
+            price_tick_min_interval_ms=int(config["price_tick_min_interval_milliseconds"]),
             emit_completed_candles=bool(config["emit_completed_candles"]),
             include_raw_fill_payloads=bool(config["include_raw_fill_payloads"]),
             runtime_identity=runtime_identity,
@@ -394,6 +406,7 @@ class MonitorPublisher:
             separators=(",", ":"),
             sort_keys=True,
             default=_json_default,
+            allow_nan=False,
         )
         seq_text = str(int(envelope["seq"]))
         digest = hashlib.blake2b(digest_size=_EVENT_RECOVERY_CHECKSUM_BYTES)
@@ -442,6 +455,7 @@ class MonitorPublisher:
             "config": {
                 "snapshot_interval_seconds": self.snapshot_interval_ms / 1000.0,
                 "checkpoint_interval_minutes": self.checkpoint_interval_ms / 60_000.0,
+                # Keep the existing manifest key for readers of monitor history.
                 "event_rotation_mb": self.event_rotation_bytes / (1024.0 * 1024.0),
                 "event_rotation_minutes": self.event_rotation_interval_ms / 60_000.0,
                 "retain_days": self.retain_days,
@@ -532,11 +546,45 @@ class MonitorPublisher:
 
     def _gzip_file(self, path: Path) -> Path:
         gz_path = path.with_suffix(path.suffix + ".gz")
-        with open(path, "rb") as src:
-            with gzip.open(gz_path, "wb") as dst:
-                dst.write(src.read())
-        path.unlink()
-        return gz_path
+        temp_path = self.root / f".compression-{uuid.uuid4().hex}.tmp"
+        with self._lock:
+            self._compression_temp_paths.add(temp_path)
+        try:
+            with path.open("rb") as src, temp_path.open("xb") as temp:
+                with gzip.GzipFile(filename=path.name, mode="wb", fileobj=temp) as dst:
+                    shutil.copyfileobj(src, dst)
+            with self._lock:
+                os.replace(temp_path, gz_path)
+                path.unlink()
+            return gz_path
+        finally:
+            try:
+                temp_path.unlink(missing_ok=True)
+            finally:
+                with self._lock:
+                    self._compression_temp_paths.discard(temp_path)
+
+    def _compress_rotated(self, path: Optional[Path]) -> None:
+        if path is None:
+            return
+        try:
+            self._gzip_file(path)
+        except Exception as exc:
+            logging.error("[monitor] archive compression failed: %s", exc)
+        finally:
+            with self._lock:
+                self._compressing_paths.discard(path)
+
+    def _unlink_retention_candidate(self, path: Path) -> bool:
+        with self._lock:
+            if (
+                path in self._compressing_paths
+                or path in self._compression_temp_paths
+                or path in self._current_history_paths.values()
+            ):
+                return False
+            path.unlink()
+            return True
 
     def _retention_inventory(
         self,
@@ -550,9 +598,12 @@ class MonitorPublisher:
             self.manifest_path,
             self.state_latest_path,
             self.current_events_path,
-            *self._current_history_paths.values(),
         }
+        with self._lock:
+            protected.update(self._current_history_paths.values())
+            protected.update(self._compressing_paths)
         candidate_dirs = {self.events_dir, self.history_dir, self.checkpoints_dir}
+        compression_temp_cutoff = time.time() - 60 * 60
         total_bytes = 0
         candidates: list[tuple[Path, int, float]] = []
         pending_dirs = deque([self.root])
@@ -584,8 +635,24 @@ class MonitorPublisher:
                         continue
                     if not stat.S_ISREG(file_stat.st_mode):
                         continue
+                    if (
+                        directory == self.root
+                        and path.name.startswith(".compression-")
+                        and path.suffix == ".tmp"
+                        and file_stat.st_mtime < compression_temp_cutoff
+                        and not entry.is_symlink()
+                    ):
+                        try:
+                            if self._unlink_retention_candidate(path):
+                                continue
+                        except FileNotFoundError:
+                            continue
                     total_bytes += file_stat.st_size
-                    if path.parent in candidate_dirs and path not in protected:
+                    if (
+                        path.parent in candidate_dirs
+                        and path not in protected
+                        and not path.name.endswith(".current.ndjson")
+                    ):
                         candidates.append((path, file_stat.st_size, file_stat.st_mtime))
                         if on_candidate is not None:
                             on_candidate()
@@ -696,7 +763,9 @@ class MonitorPublisher:
         if on_run is None and on_phase is None and on_counter is None:
             self._record_pending_retention_timing(now_ms)
             return
-        with self._lock:
+        if not self._retention_lock.acquire(blocking=False):
+            return
+        try:
             now_ms = self._now_ms() if now_ms is None else int(now_ms)
             if not self._retention_due(now_ms):
                 return
@@ -736,7 +805,8 @@ class MonitorPublisher:
                                     time.monotonic_ns() if on_phase is not None else None
                                 )
                                 try:
-                                    path.unlink()
+                                    if not self._unlink_retention_candidate(path):
+                                        continue
                                 except FileNotFoundError:
                                     total_bytes -= size
                                     continue
@@ -774,7 +844,11 @@ class MonitorPublisher:
                             time.monotonic_ns() if on_phase is not None else None
                         )
                         try:
-                            path.unlink()
+                            if not self._unlink_retention_candidate(path):
+                                continue
+                        except FileNotFoundError:
+                            total_bytes -= size
+                            continue
                         finally:
                             if cap_unlink_started_ns is not None:
                                 on_phase(
@@ -793,6 +867,9 @@ class MonitorPublisher:
             except Exception as exc:
                 logging.error("[monitor] retention pruning failed: %s", exc)
 
+        finally:
+            self._retention_lock.release()
+
     def _rotated_path(self, directory: Path, stem: str, suffix: str) -> Path:
         path = directory / f"{stem}{suffix}"
         if not path.exists() and not path.with_suffix(path.suffix + ".gz").exists():
@@ -805,36 +882,39 @@ class MonitorPublisher:
                 return candidate
         return directory / f"{stem}.{uuid.uuid4().hex}{suffix}"
 
-    def _rotate_events_if_needed(self, now_ms: Optional[int] = None) -> None:
+    def _rotate_events_if_needed(self, now_ms: Optional[int] = None) -> Optional[Path]:
         with self._lock:
             now_ms = self._now_ms() if now_ms is None else int(now_ms)
             try:
                 if not self.current_events_path.exists():
                     self.current_events_path.touch()
                     self.current_segment_started_ms = now_ms
-                    return
+                    return None
                 size_bytes = self.current_events_path.stat().st_size
                 age_ms = now_ms - self.current_segment_started_ms
                 if size_bytes <= 0:
-                    return
+                    return None
                 if size_bytes < self.event_rotation_bytes and age_ms < self.event_rotation_interval_ms:
-                    return
+                    return None
                 rotated = self._rotated_path(
                     self.events_dir, self._segment_label(now_ms), ".ndjson"
                 )
                 # Preserve the current sequence before the active segment moves.
                 if not self._write_manifest(now_ms=now_ms):
-                    return
+                    return None
                 os.replace(self.current_events_path, rotated)
-                if self.compress_rotated_segments:
-                    rotated = self._gzip_file(rotated)
+                # Create the new current file while the old inode is still linked.
                 self.current_events_path.touch()
                 self.current_segment_started_ms = now_ms
                 self._mark_manifest_dirty()
                 self._write_manifest(now_ms=now_ms)
-                self._prune_retention(now_ms=now_ms)
+                if self.compress_rotated_segments:
+                    self._compressing_paths.add(rotated)
+                    return rotated
+                return None
             except Exception as exc:
                 logging.error("[monitor] event rotation failed: %s", exc)
+                return None
 
     def _history_current_path(self, stream: str) -> Path:
         path = self._current_history_paths.get(stream)
@@ -843,7 +923,7 @@ class MonitorPublisher:
             self._current_history_paths[stream] = path
         return path
 
-    def _rotate_history_if_needed(self, stream: str, *, now_ms: int) -> None:
+    def _rotate_history_if_needed(self, stream: str, *, now_ms: int) -> Optional[Path]:
         with self._lock:
             try:
                 current_path = self._history_current_path(stream)
@@ -851,26 +931,29 @@ class MonitorPublisher:
                 if not current_path.exists():
                     current_path.touch()
                     self.history_segment_started_ms[stream] = now_ms
-                    return
+                    return None
                 size_bytes = current_path.stat().st_size
                 age_ms = now_ms - started_ms
                 if size_bytes <= 0:
-                    return
+                    return None
                 if size_bytes < self.event_rotation_bytes and age_ms < self.event_rotation_interval_ms:
-                    return
+                    return None
                 rotated = self._rotated_path(
                     self.history_dir, f"{stream}.{self._segment_label(now_ms)}", ".ndjson"
                 )
                 os.replace(current_path, rotated)
-                if self.compress_rotated_segments:
-                    rotated = self._gzip_file(rotated)
+                # Create the new current file while the old inode is still linked.
                 current_path.touch()
                 self.history_segment_started_ms[stream] = now_ms
                 self._mark_manifest_dirty()
                 self._write_manifest(now_ms=now_ms)
-                self._prune_retention(now_ms=now_ms)
+                if self.compress_rotated_segments:
+                    self._compressing_paths.add(rotated)
+                    return rotated
+                return None
             except Exception as exc:
                 logging.error("[monitor] history rotation failed for %s: %s", stream, exc)
+                return None
 
     def record_history_entry(
         self,
@@ -883,10 +966,10 @@ class MonitorPublisher:
         pside: Optional[str] = None,
         timeframe: Optional[str] = None,
     ) -> Optional[dict]:
+        rotated = None
         with self._lock:
             now_ms = self._now_ms() if ts is None else int(ts)
             try:
-                self._rotate_history_if_needed(stream, now_ms=now_ms)
                 envelope = {
                     "ts": now_ms,
                     "kind": str(kind),
@@ -901,25 +984,29 @@ class MonitorPublisher:
                     envelope["pside"] = str(pside)
                 if timeframe is not None:
                     envelope["timeframe"] = str(timeframe)
-                current_path = self._history_current_path(stream)
-                if not current_path.exists():
-                    current_path.touch()
-                    self.history_segment_started_ms[stream] = now_ms
                 line = json.dumps(
                     envelope,
                     separators=(",", ":"),
                     sort_keys=True,
                     default=_json_default,
+                    allow_nan=False,
                 )
+                rotated = self._rotate_history_if_needed(stream, now_ms=now_ms)
+                current_path = self._history_current_path(stream)
+                if not current_path.exists():
+                    current_path.touch()
+                    self.history_segment_started_ms[stream] = now_ms
                 with open(current_path, "a", encoding="utf-8") as f:
                     f.write(line + "\n")
                 self._mark_manifest_dirty()
                 self._write_manifest_if_due(now_ms=now_ms)
-                self._prune_retention(now_ms=now_ms)
-                return envelope
             except Exception as exc:
                 self._log_write_failure(f"recording history entry {stream}/{kind}", exc)
-                return None
+                envelope = None
+        self._compress_rotated(rotated)
+        if envelope is not None:
+            self._prune_retention(now_ms=now_ms)
+        return envelope
 
     def record_fill(
         self,
@@ -954,7 +1041,7 @@ class MonitorPublisher:
         ask: Optional[float] = None,
         source: Optional[str] = None,
     ) -> Optional[dict]:
-        with self._lock:
+        with self._history_cursor_lock:
             if not self.retain_price_ticks:
                 return None
             now_ms = self._now_ms() if ts is None else int(ts)
@@ -984,45 +1071,78 @@ class MonitorPublisher:
                 self._last_price_tick_emitted_ms[symbol] = now_ms
             return entry
 
+    def completed_hour_rollup_due(self, symbol: str, ts: int) -> bool:
+        """Allow a minute observer to skip work for an already published hour."""
+        with self._history_cursor_lock:
+            if not (self.retain_candles and self.emit_completed_candles):
+                return False
+            symbol = str(symbol)
+            native_ts = self._last_candle_ts_by_key.get((symbol, "1h"))
+            rollup_ts = self._last_hour_rollup_ts.get(symbol)
+            return all(last_ts is None or ts > last_ts for last_ts in (native_ts, rollup_ts))
+
+    def record_completed_hour_rollup(self, symbol: str, candle: dict) -> Optional[dict]:
+        """Append a derived hour while retaining the independent native cursor."""
+        with self._history_cursor_lock:
+            symbol = str(symbol)
+            ts = int(candle["ts"])
+            if not self.completed_hour_rollup_due(symbol, ts):
+                return None
+            entry = self.record_history_entry(
+                "candles_1h",
+                "completed_candle",
+                {**candle, "source": "minute_rollup"},
+                ts=ts,
+                symbol=symbol,
+                timeframe="1h",
+            )
+            if entry is not None:
+                self._last_hour_rollup_ts[symbol] = ts
+            return entry
+
     def record_completed_candles(
         self,
         symbol: str,
         timeframe: str,
         candles: Iterable[dict],
     ) -> list[dict]:
-        with self._lock:
+        with self._history_cursor_lock:
             if not (self.retain_candles and self.emit_completed_candles):
                 return []
             timeframe = str(timeframe)
             stream = f"candles_{timeframe}"
-            candles_list = list(candles)
-            if not candles_list:
-                return []
             key = (str(symbol), timeframe)
-            sorted_candles = sorted(candles_list, key=lambda candle: int(candle["ts"]))
             last_known_ts = self._last_candle_ts_by_key.get(key)
-            if last_known_ts is None:
-                to_emit = [sorted_candles[-1]]
-            else:
-                to_emit = [
-                    candle for candle in sorted_candles if int(candle["ts"]) > last_known_ts
-                ]
-            if not to_emit:
-                self._last_candle_ts_by_key[key] = int(sorted_candles[-1]["ts"])
+            eligible = []
+            for candle in candles:
+                ts = int(candle["ts"])
+                if last_known_ts is None or ts > last_known_ts:
+                    eligible.append((ts, candle))
+            if not eligible:
                 return []
+            latest_ts, latest_candle = max(reversed(eligible), key=lambda row: row[0])
+            cutoff_ts = latest_ts - 48 * 60 * 60 * 1000
+            if last_known_ts is None:
+                to_emit = [(latest_ts, latest_candle)]
+            else:
+                to_emit = sorted(
+                    (row for row in eligible if row[0] >= cutoff_ts),
+                    key=lambda row: row[0],
+                )
             emitted: list[dict] = []
-            for candle in to_emit:
+            for ts, candle in to_emit:
                 entry = self.record_history_entry(
                     stream,
                     "completed_candle",
                     dict(candle),
-                    ts=int(candle["ts"]),
+                    ts=ts,
                     symbol=symbol,
                     timeframe=timeframe,
                 )
-                if entry is not None:
-                    emitted.append(entry)
-            self._last_candle_ts_by_key[key] = int(sorted_candles[-1]["ts"])
+                if entry is None:
+                    break
+                emitted.append(entry)
+                self._last_candle_ts_by_key[key] = ts
             return emitted
 
     def record_event(
@@ -1059,24 +1179,16 @@ class MonitorPublisher:
     ) -> tuple[Optional[dict], dict[str, int]]:
         timing = _empty_monitor_event_phase_timing()
         lock_wait_started_ns = time.monotonic_ns()
+        rotated = None
         with self._lock:
             timing["lock_wait_ns"] = max(0, time.monotonic_ns() - lock_wait_started_ns)
             now_ms = self._now_ms() if ts is None else int(ts)
             try:
-                rotation_started_ns = time.monotonic_ns()
-                try:
-                    self._rotate_events_if_needed(now_ms=now_ms)
-                finally:
-                    timing["rotation_ns"] = max(
-                        0, time.monotonic_ns() - rotation_started_ns
-                    )
-
                 persist_started_ns = time.monotonic_ns()
                 try:
-                    self.seq += 1
                     envelope = {
                         "ts": now_ms,
-                        "seq": self.seq,
+                        "seq": self.seq + 1,
                         "kind": str(kind),
                         "tags": [str(tag) for tag in tags],
                         "exchange": self.exchange,
@@ -1088,10 +1200,25 @@ class MonitorPublisher:
                     if pside is not None:
                         envelope["pside"] = str(pside)
                     line = self._serialize_event_line(envelope)
+                finally:
+                    timing["persist_ns"] = max(0, time.monotonic_ns() - persist_started_ns)
+
+                rotation_started_ns = time.monotonic_ns()
+                try:
+                    rotated = self._rotate_events_if_needed(now_ms=now_ms)
+                finally:
+                    timing["rotation_ns"] = max(
+                        0, time.monotonic_ns() - rotation_started_ns
+                    )
+
+                persist_started_ns = time.monotonic_ns()
+                try:
+                    # Reserve before append: an I/O failure may still leave a complete row.
+                    self.seq = envelope["seq"]
                     with open(self.current_events_path, "a", encoding="utf-8") as f:
                         f.write(line + "\n")
                 finally:
-                    timing["persist_ns"] = max(0, time.monotonic_ns() - persist_started_ns)
+                    timing["persist_ns"] += max(0, time.monotonic_ns() - persist_started_ns)
 
                 maintenance_started_ns = time.monotonic_ns()
                 try:
@@ -1116,82 +1243,88 @@ class MonitorPublisher:
                             timing["manifest_checkpoint_ns_max"] = max(
                                 timing["manifest_checkpoint_ns_max"], manifest_checkpoint_ns
                             )
-                    retention_started_ns: int | None = None
-                    retention_thread_cpu_started_ns: int | None = None
-
-                    def on_retention_run() -> None:
-                        nonlocal retention_started_ns, retention_thread_cpu_started_ns
-                        retention_started_ns = time.monotonic_ns()
-                        retention_thread_cpu_started_ns = self._thread_cpu_time_ns()
-                        timing["retention_run_count"] += 1
-
-                    def on_retention_phase(phase: str, duration_ns: int) -> None:
-                        total_key = f"retention_{phase}_ns_total"
-                        max_key = f"retention_{phase}_ns_max"
-                        duration_ns = max(0, int(duration_ns))
-                        timing[total_key] += duration_ns
-                        timing[max_key] = max(timing[max_key], duration_ns)
-
-                    def on_retention_counter(counter: str) -> None:
-                        timing[f"retention_{counter}"] += 1
-
-                    if consume_pending_retention_timing:
-                        self._prune_retention(
-                            now_ms=now_ms,
-                            on_run=on_retention_run,
-                            on_phase=on_retention_phase,
-                            on_counter=on_retention_counter,
-                        )
-                    else:
-                        self._prune_retention(now_ms=now_ms)
-                    if consume_pending_retention_timing:
-                        if retention_started_ns is not None:
-                            retention_thread_cpu_finished_ns = (
-                                self._thread_cpu_time_ns()
-                                if retention_thread_cpu_started_ns is not None
-                                else None
-                            )
-                            retention_ns = max(
-                                0, time.monotonic_ns() - retention_started_ns
-                            )
-                            timing["retention_ns_total"] += retention_ns
-                            timing["retention_ns_max"] = max(
-                                timing["retention_ns_max"], retention_ns
-                            )
-                            if retention_thread_cpu_finished_ns is not None:
-                                retention_thread_cpu_ns = max(
-                                    0,
-                                    retention_thread_cpu_finished_ns
-                                    - int(retention_thread_cpu_started_ns),
-                                )
-                                retention_non_cpu_ns = max(
-                                    0, retention_ns - retention_thread_cpu_ns
-                                )
-                                timing["retention_thread_cpu_ns_total"] += (
-                                    retention_thread_cpu_ns
-                                )
-                                timing["retention_thread_cpu_ns_max"] = max(
-                                    timing["retention_thread_cpu_ns_max"],
-                                    retention_thread_cpu_ns,
-                                )
-                                timing["retention_non_cpu_ns_total"] += (
-                                    retention_non_cpu_ns
-                                )
-                                timing["retention_non_cpu_ns_max"] = max(
-                                    timing["retention_non_cpu_ns_max"],
-                                    retention_non_cpu_ns,
-                                )
                 finally:
                     timing["maintenance_ns"] = max(
                         0, time.monotonic_ns() - maintenance_started_ns
                     )
-                return envelope, timing
             except Exception as exc:
                 self._log_write_failure(f"recording event {kind}", exc)
-                return None, timing
-            finally:
-                if consume_pending_retention_timing:
-                    self._consume_pending_retention_timing(timing)
+                envelope = None
+        if rotated is not None:
+            rotation_started_ns = time.monotonic_ns()
+            self._compress_rotated(rotated)
+            timing["rotation_ns"] += time.monotonic_ns() - rotation_started_ns
+        if envelope is not None:
+            maintenance_started_ns = time.monotonic_ns()
+            retention_started_ns: int | None = None
+            retention_thread_cpu_started_ns: int | None = None
+
+            def on_retention_run() -> None:
+                nonlocal retention_started_ns, retention_thread_cpu_started_ns
+                retention_started_ns = time.monotonic_ns()
+                retention_thread_cpu_started_ns = self._thread_cpu_time_ns()
+                timing["retention_run_count"] += 1
+
+            def on_retention_phase(phase: str, duration_ns: int) -> None:
+                total_key = f"retention_{phase}_ns_total"
+                max_key = f"retention_{phase}_ns_max"
+                duration_ns = max(0, int(duration_ns))
+                timing[total_key] += duration_ns
+                timing[max_key] = max(timing[max_key], duration_ns)
+
+            def on_retention_counter(counter: str) -> None:
+                timing[f"retention_{counter}"] += 1
+
+            if consume_pending_retention_timing:
+                self._prune_retention(
+                    now_ms=now_ms,
+                    on_run=on_retention_run,
+                    on_phase=on_retention_phase,
+                    on_counter=on_retention_counter,
+                )
+            else:
+                self._prune_retention(now_ms=now_ms)
+            if consume_pending_retention_timing:
+                if retention_started_ns is not None:
+                    retention_thread_cpu_finished_ns = (
+                        self._thread_cpu_time_ns()
+                        if retention_thread_cpu_started_ns is not None
+                        else None
+                    )
+                    retention_ns = max(
+                        0, time.monotonic_ns() - retention_started_ns
+                    )
+                    timing["retention_ns_total"] += retention_ns
+                    timing["retention_ns_max"] = max(
+                        timing["retention_ns_max"], retention_ns
+                    )
+                    if retention_thread_cpu_finished_ns is not None:
+                        retention_thread_cpu_ns = max(
+                            0,
+                            retention_thread_cpu_finished_ns
+                            - int(retention_thread_cpu_started_ns),
+                        )
+                        retention_non_cpu_ns = max(
+                            0, retention_ns - retention_thread_cpu_ns
+                        )
+                        timing["retention_thread_cpu_ns_total"] += (
+                            retention_thread_cpu_ns
+                        )
+                        timing["retention_thread_cpu_ns_max"] = max(
+                            timing["retention_thread_cpu_ns_max"],
+                            retention_thread_cpu_ns,
+                        )
+                        timing["retention_non_cpu_ns_total"] += (
+                            retention_non_cpu_ns
+                        )
+                        timing["retention_non_cpu_ns_max"] = max(
+                            timing["retention_non_cpu_ns_max"],
+                            retention_non_cpu_ns,
+                        )
+            timing["maintenance_ns"] += time.monotonic_ns() - maintenance_started_ns
+        if consume_pending_retention_timing:
+            self._consume_pending_retention_timing(timing)
+        return envelope, timing
 
     def record_error(
         self,
@@ -1216,43 +1349,65 @@ class MonitorPublisher:
         )
 
     def write_snapshot(
-        self, snapshot: dict, *, ts: Optional[int] = None, force: bool = False
+        self, snapshot: dict, *, ts: Optional[int] = None, force: bool = False,
+        cancelled: threading.Event | None = None,
     ) -> bool:
-        with self._lock:
-            now_ms = self._now_ms() if ts is None else int(ts)
-            if not force and self.last_snapshot_ms and (
-                now_ms - self.last_snapshot_ms < self.snapshot_interval_ms
-            ):
-                return False
+        with self._snapshot_write_lock:
             try:
-                payload = dict(snapshot)
-                payload["schema_version"] = self.schema_version
-                meta = dict(payload.get("meta") or {})
-                meta.setdefault("exchange", self.exchange)
-                meta.setdefault("user", self.user)
-                meta.setdefault("runtime", deepcopy(self.runtime_identity))
-                meta["snapshot_ts_ms"] = now_ms
-                meta["seq"] = self.seq
-                payload["meta"] = meta
-                _atomic_write_json(self.state_latest_path, payload)
-                self.last_snapshot_ms = now_ms
-                self._write_manifest(now_ms=now_ms)
-                if self.checkpoint_interval_ms > 0 and (
-                    force or now_ms - self.last_checkpoint_ms >= self.checkpoint_interval_ms
-                ):
-                    checkpoint = self._rotated_path(
-                        self.checkpoints_dir,
-                        f"state.{self._segment_label(now_ms)}",
-                        ".json",
-                    )
-                    _atomic_write_json(checkpoint, payload)
-                    if self.compress_rotated_segments:
-                        self._gzip_file(checkpoint)
-                    self.last_checkpoint_ms = now_ms
+                with self._lock:
+                    now_ms = self._now_ms() if ts is None else int(ts)
+                    if not force and self.last_snapshot_ms and (
+                        now_ms - self.last_snapshot_ms < self.snapshot_interval_ms
+                    ):
+                        return False
+                    payload = dict(snapshot)
+                    payload["schema_version"] = self.schema_version
+                    meta = dict(payload.get("meta") or {})
+                    meta.setdefault("exchange", self.exchange)
+                    meta.setdefault("user", self.user)
+                    meta.setdefault("runtime", deepcopy(self.runtime_identity))
+                    meta["snapshot_ts_ms"] = now_ms
+                    meta["seq"] = self.seq
+                    payload["meta"] = meta
+                # This snapshot represents the captured sequence. Event
+                # publication may advance while its file is being written.
+                if cancelled is None:
+                    _atomic_write_json(self.state_latest_path, payload)
+                else:
+                    def publish(temp_path: Path, final_path: Path) -> None:
+                        # Teardown takes the same lock to flush the old manifest.
+                        # A cancelled worker can finish its private temporary file
+                        # without publishing into a replacement publisher's root.
+                        with self._lock:
+                            if not cancelled.is_set():
+                                os.replace(temp_path, final_path)
+
+                    _atomic_write_json(self.state_latest_path, payload, publish=publish)
+                rotated = None
+                with self._lock:
+                    if cancelled is not None and cancelled.is_set():
+                        return False
+                    self.last_snapshot_ms = now_ms
+                    self._write_manifest(now_ms=now_ms)
+                    if self.checkpoint_interval_ms > 0 and (
+                        force or now_ms - self.last_checkpoint_ms >= self.checkpoint_interval_ms
+                    ):
+                        checkpoint = self._rotated_path(
+                            self.checkpoints_dir,
+                            f"state.{self._segment_label(now_ms)}",
+                            ".json",
+                        )
+                        _atomic_write_json(checkpoint, payload)
+                        if self.compress_rotated_segments:
+                            self._compressing_paths.add(checkpoint)
+                            rotated = checkpoint
+                        self.last_checkpoint_ms = now_ms
+                self._compress_rotated(rotated)
                 self._prune_retention(now_ms=now_ms)
                 return True
             except Exception as exc:
-                self._log_write_failure("writing snapshot", exc)
+                with self._lock:
+                    self._log_write_failure("writing snapshot", exc)
                 return False
 
     def close(self) -> None:

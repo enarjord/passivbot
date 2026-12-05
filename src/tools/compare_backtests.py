@@ -11,6 +11,13 @@ from typing import Any, Iterable
 import numpy as np
 import pandas as pd
 
+from metrics_schema import (
+    copy_metric_value,
+    decode_metric_value,
+    MetricAggregationError,
+    require_metric_definition,
+)
+
 DATASET_IDENTITY_KEYS = (
     "cache_hash",
     "exchange",
@@ -19,13 +26,13 @@ DATASET_IDENTITY_KEYS = (
     "requested_end_date",
 )
 ANALYSIS_METRICS = (
-    "adg_strategy_eq",
-    "drawdown_worst_strategy_eq",
+    "cagr_fraction_strategy_equity",
+    "drawdown_max_fraction_strategy_equity",
     "loss_profit_ratio",
-    "position_held_days_max",
-    "high_exposure_days_max_long",
-    "high_exposure_days_max_short",
-    "strategy_eq_recovery_days_max",
+    "position_held_max_days",
+    "gross_exposure_rms_ratio_strategy_equity",
+    "gross_exposure_max_ratio_strategy_equity",
+    "peak_recovery_max_days_strategy_equity",
 )
 FULL_FILL_KEY_COLUMNS = (
     "timestamp",
@@ -56,7 +63,7 @@ def _load_json(path: Path) -> dict:
 def _load_csv(path: Path, *, compression: str | None = None) -> pd.DataFrame:
     if not path.exists():
         raise FileNotFoundError(f"missing backtest artifact file: {path}")
-    return pd.read_csv(path, compression=compression)
+    return pd.read_csv(path, compression=compression, float_precision="round_trip")
 
 
 def _normalize_scalar(value: Any) -> Any:
@@ -75,9 +82,10 @@ def _row_counter(frame: pd.DataFrame, columns: Iterable[str]) -> Counter:
     )
 
 
-def _multiset_match_ratio(
+def _multiset_match_fraction(
     base: pd.DataFrame, candidate: pd.DataFrame, columns: Iterable[str]
 ) -> float:
+    """Matched row multiplicity / larger row count; two empty inputs yield zero."""
     base_counter = _row_counter(base, columns)
     candidate_counter = _row_counter(candidate, columns)
     matched = sum((base_counter & candidate_counter).values())
@@ -135,21 +143,59 @@ def _dataset_identity(base: dict, candidate: dict) -> dict:
 
 
 def _metric_comparison(base: dict, candidate: dict) -> dict:
+    """Compare only matching current definitions; retain unavailable facts explicitly."""
     metrics = {}
+    try:
+        require_metric_definition(base)
+        require_metric_definition(candidate)
+    except MetricAggregationError:
+        for key in ANALYSIS_METRICS:
+            if key in base and key in candidate:
+                metrics[key] = {
+                    "comparison": "incomparable_definition",
+                    "absolute_delta": None,
+                    "relative_delta_fraction": None,
+                }
+        return metrics
     for key in ANALYSIS_METRICS:
         if key not in base or key not in candidate:
             continue
-        base_value = float(base[key])
-        candidate_value = float(candidate[key])
-        absolute_delta = candidate_value - base_value
-        metrics[key] = {
-            "base": base_value,
-            "candidate": candidate_value,
-            "absolute_delta": absolute_delta,
-            "relative_delta": (
-                None if base_value == 0.0 else absolute_delta / abs(base_value)
-            ),
-        }
+        row = {}
+        for name, source in (("base", base), ("candidate", candidate)):
+            field = copy_metric_value(source, key, output_name=name)
+            statuses = field.pop("metric_status", {})
+            row.update(field)
+            if statuses:
+                row.setdefault("metric_status", {}).update(statuses)
+        try:
+            base_value = decode_metric_value(base, key)
+            candidate_value = decode_metric_value(candidate, key)
+        except MetricAggregationError:
+            row.update(
+                comparison="unavailable",
+                absolute_delta=None,
+                relative_delta_fraction=None,
+            )
+        else:
+            if not math.isfinite(base_value) or not math.isfinite(candidate_value):
+                row.update(
+                    comparison="nonfinite",
+                    absolute_delta=None,
+                    relative_delta_fraction=None,
+                )
+            else:
+                delta = candidate_value - base_value
+                # Arithmetic overflow is unavailable, never a JSON Infinity literal.
+                relative = None if base_value == 0.0 else delta / abs(base_value)
+                row.update(
+                    absolute_delta=delta if math.isfinite(delta) else None,
+                    relative_delta_fraction=(
+                        relative
+                        if relative is None or math.isfinite(relative)
+                        else None
+                    ),
+                )
+        metrics[key] = row
     return metrics
 
 
@@ -181,10 +227,10 @@ def _fill_comparison(base: pd.DataFrame, candidate: pd.DataFrame) -> dict:
         "base_count": len(base),
         "candidate_count": len(candidate),
         "count_delta": len(candidate) - len(base),
-        "event_multiset_match_ratio": _multiset_match_ratio(
+        "event_multiset_match_fraction": _multiset_match_fraction(
             base, candidate, EVENT_FILL_KEY_COLUMNS
         ),
-        "exact_multiset_match_ratio": _multiset_match_ratio(
+        "exact_multiset_match_fraction": _multiset_match_fraction(
             base, candidate, exact_columns
         ),
         "exact_match_columns": list(exact_columns),
@@ -224,6 +270,7 @@ def _equity_series(frame: pd.DataFrame, *, source: str) -> pd.Series:
 
 
 def _equity_comparison(base: pd.DataFrame, candidate: pd.DataFrame) -> dict:
+    """Compare sampled equity, retaining each metric's base-equity denominator."""
     base_series = _equity_series(base, source="base balance_and_equity.csv.gz")
     candidate_series = _equity_series(
         candidate, source="candidate balance_and_equity.csv.gz"
@@ -237,7 +284,7 @@ def _equity_comparison(base: pd.DataFrame, candidate: pd.DataFrame) -> dict:
     initial_equity = abs(float(base_series.iloc[0]))
     if initial_equity == 0.0:
         raise ValueError(
-            "base strategy equity starts at zero; percentage comparison is undefined"
+            "base strategy equity starts at zero; relative comparison is undefined"
         )
     denominator = base_common.abs().replace(0.0, np.nan)
     final_base = float(base_series.iloc[-1])
@@ -248,15 +295,17 @@ def _equity_comparison(base: pd.DataFrame, candidate: pd.DataFrame) -> dict:
         "common_sample_count": len(common_index),
         "final_base": final_base,
         "final_candidate": final_candidate,
-        "final_pct_delta": (
+        "final_equity_relative_delta_fraction": (
             None
             if final_base == 0.0
             else (final_candidate - final_base) / abs(final_base)
         ),
-        "rmse_pct_of_initial": float(
+        "equity_rmse_initial_equity_fraction": float(
             np.sqrt(np.mean(np.square(delta))) / initial_equity
         ),
-        "max_abs_pct_delta": float((delta.abs() / denominator).max()),
+        "max_abs_relative_equity_delta_fraction": float(
+            (delta.abs() / denominator).max()
+        ),
     }
 
 
@@ -269,10 +318,15 @@ def compare_backtest_artifacts(base_dir: str | Path, candidate_dir: str | Path) 
     candidate_analysis = _load_json(candidate_dir / "analysis.json")
     base_fills = _load_csv(base_dir / "fills.csv")
     candidate_fills = _load_csv(candidate_dir / "fills.csv")
-    base_equity = _load_csv(base_dir / "balance_and_equity.csv.gz", compression="gzip")
-    candidate_equity = _load_csv(
-        candidate_dir / "balance_and_equity.csv.gz", compression="gzip"
-    )
+    from backtest_results import EQUITY_FILE, load_equity_frame
+    def equity_samples(directory):
+        if (directory / EQUITY_FILE).exists():
+            return load_equity_frame(directory).rename_axis("timestamp").reset_index()
+        # Legacy comparisons also support sample identifiers without a UTC
+        # clock. Preserve those identifiers; do not invent timestamps for them.
+        return _load_csv(directory / "balance_and_equity.csv.gz", compression="gzip")
+    base_equity = equity_samples(base_dir)
+    candidate_equity = equity_samples(candidate_dir)
     return {
         "base_artifact_dir": str(base_dir),
         "candidate_artifact_dir": str(candidate_dir),
@@ -287,7 +341,7 @@ def compare_backtest_artifacts(base_dir: str | Path, candidate_dir: str | Path) 
     }
 
 
-def _format_pct(value: float | None) -> str:
+def _format_fraction_as_percent(value: float | None) -> str:
     return "n/a" if value is None else f"{value * 100:+.3f}%"
 
 
@@ -301,25 +355,21 @@ def format_human_summary(report: dict) -> str:
             f"{fills['base_count']} -> {fills['candidate_count']} "
             f"({fills['count_delta']:+d})"
         ),
-        f"Fill-event match: {fills['event_multiset_match_ratio'] * 100:.2f}%",
-        f"Exact fill-row match: {fills['exact_multiset_match_ratio'] * 100:.2f}%",
-        f"Final strategy equity delta: {_format_pct(equity['final_pct_delta'])}",
-        f"Equity RMSE vs initial balance: {equity['rmse_pct_of_initial'] * 100:.3f}%",
+        f"Fill-event match: {fills['event_multiset_match_fraction'] * 100:.2f}%",
+        f"Exact fill-row match: {fills['exact_multiset_match_fraction'] * 100:.2f}%",
+        "Final strategy equity delta: "
+        f"{_format_fraction_as_percent(equity['final_equity_relative_delta_fraction'])}",
+        "Equity RMSE vs initial strategy equity: "
+        f"{equity['equity_rmse_initial_equity_fraction'] * 100:.3f}%",
     ]
-    for key in (
-        "adg_strategy_eq",
-        "drawdown_worst_strategy_eq",
-        "position_held_days_max",
-        "high_exposure_days_max_long",
-        "high_exposure_days_max_short",
-    ):
-        metric = report["metrics"].get(key)
-        if metric is None:
-            continue
-        lines.append(
-            f"{key}: {metric['base']:.8g} -> {metric['candidate']:.8g} "
-            f"(relative {_format_pct(metric['relative_delta'])})"
-        )
+    for key, metric in report["metrics"].items():
+        if "comparison" in metric:
+            lines.append(f"{key}: {metric['comparison']}; delta unavailable")
+        else:
+            lines.append(
+                f"{key}: {metric['base']:.8g} -> {metric['candidate']:.8g} "
+                f"(relative {_format_fraction_as_percent(metric['relative_delta_fraction'])})"
+            )
     type_deltas = sorted(
         fills["type_count_delta"].items(), key=lambda item: (-abs(item[1]), item[0])
     )
@@ -361,7 +411,7 @@ def main(argv: list[str] | None = None) -> int:
     ) as exc:
         print(f"compare-backtests: {exc}", file=sys.stderr)
         return 2
-    payload = json.dumps(report, indent=2, sort_keys=True)
+    payload = json.dumps(report, indent=2, sort_keys=True, allow_nan=False)
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(payload + "\n", encoding="utf-8")

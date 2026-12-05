@@ -5,12 +5,22 @@ import copy
 import hashlib
 import json
 import math
+import shutil
+import tempfile
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+# Keep sibling tool entrypoints from shadowing application modules.
+if __package__ in (None, "", "src.tools"):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from config.bot_inheritance import get_side_field_catalog, resolve_bot_policy
+from config.migrations.v9 import V9_SCHEMA_VERSION
+from config.result_records import build_result_record, result_config_view
 from config.scoring import ObjectiveSpec
+from config.strategy import normalize_strategy_kind, prune_inactive_strategy_subtrees
 from pareto_explorer import (
     ParetoCandidate,
     _normalize_objective_matrix,
@@ -45,6 +55,7 @@ class SideComponent:
     objectives: dict[str, float]
     quality: float
     config_hash: str
+    current_schema: bool
     selectors: tuple[str, ...] = ()
 
 
@@ -63,23 +74,21 @@ def _json_fingerprint(value: Any) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
-def _entry_config(entry: Mapping[str, Any]) -> Mapping[str, Any]:
-    wrapped = entry.get("config")
-    if isinstance(wrapped, Mapping):
-        return wrapped
-    return entry
-
-
-def _entry_bot(entry: Mapping[str, Any]) -> Mapping[str, Any]:
-    config = _entry_config(entry)
+def _config_bot(config: Mapping[str, Any]) -> Mapping[str, Any]:
     bot = config.get("bot")
     if not isinstance(bot, Mapping):
         raise ValueError("Pareto candidate is missing config.bot/bot")
+    if config.get("config_version") == V9_SCHEMA_VERSION:
+        policy = resolve_bot_policy(bot, get_side_field_catalog())
+        resolved = policy.effective_view()
+        resolved["global"] = policy.source_view(include_defaults=True)["global"]
+        prune_inactive_strategy_subtrees({"bot": resolved})
+        return resolved
     return bot
 
 
 def _entry_optimize_bounds(entry: Mapping[str, Any]) -> Mapping[str, Any]:
-    config = _entry_config(entry)
+    config = result_config_view(entry)
     optimize = config.get("optimize")
     if not isinstance(optimize, Mapping):
         return {}
@@ -90,20 +99,44 @@ def _entry_optimize_bounds(entry: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _side_enablement_values(side_config: Mapping[str, Any]) -> tuple[Any, Any]:
+    risk = side_config.get("risk")
+    if isinstance(risk, Mapping) and "max_positions" in risk:
+        count = risk["max_positions"]
+        exposure = risk.get("total_wallet_exposure_limit_ratio")
+        # This tool also reads historical result artifacts. Their old fields
+        # must not override an explicitly authored canonical policy.
+        for path, alias, canonical in (
+            ("n_positions", side_config.get("n_positions"), count),
+            ("risk.n_positions", risk.get("n_positions"), count),
+            ("total_wallet_exposure_limit", side_config.get("total_wallet_exposure_limit"), exposure),
+            ("risk.total_wallet_exposure_limit", risk.get("total_wallet_exposure_limit"), exposure),
+        ):
+            if alias is None:
+                continue
+            try:
+                equal = float(alias) == float(canonical)
+            except (TypeError, ValueError):
+                equal = alias == canonical
+            if not equal:
+                raise ValueError(f"Conflicting historical {path} and canonical risk policy")
+        return count, exposure
     n_positions_raw = side_config.get("n_positions")
     exposure_limit_raw = side_config.get("total_wallet_exposure_limit")
-    risk = side_config.get("risk")
     if isinstance(risk, Mapping):
         if n_positions_raw is None:
             n_positions_raw = risk.get("n_positions")
         if exposure_limit_raw is None:
-            exposure_limit_raw = risk.get("total_wallet_exposure_limit")
+            exposure_limit_raw = risk.get(
+                "total_wallet_exposure_limit_ratio", risk.get("total_wallet_exposure_limit")
+            )
     return n_positions_raw, exposure_limit_raw
 
 
-def _side_is_enabled(side_config: Mapping[str, Any]) -> bool:
+def _side_is_enabled(side_config: Mapping[str, Any], *, current_schema=False) -> bool:
+    if current_schema and side_config["enabled"] is not True:
+        return False
+    n_positions_raw, exposure_limit_raw = _side_enablement_values(side_config)
     try:
-        n_positions_raw, exposure_limit_raw = _side_enablement_values(side_config)
         if n_positions_raw is None or exposure_limit_raw is None:
             return False
         n_positions = float(n_positions_raw)
@@ -149,11 +182,13 @@ def _component_from_candidate(
     *,
     selector: str | None = None,
 ) -> SideComponent | None:
-    bot = _entry_bot(candidate.entry)
+    config = result_config_view(candidate.entry)
+    current_schema = config.get("config_version") == V9_SCHEMA_VERSION
+    bot = _config_bot(config)
     raw_side_config = bot.get(side)
     if not isinstance(raw_side_config, Mapping):
         return None
-    if not _side_is_enabled(raw_side_config):
+    if not _side_is_enabled(raw_side_config, current_schema=current_schema):
         return None
     side_config = copy.deepcopy(dict(raw_side_config))
     config_hash = _json_fingerprint(side_config)
@@ -168,6 +203,7 @@ def _component_from_candidate(
         objectives=dict(candidate.objectives),
         quality=_candidate_quality(front, candidate),
         config_hash=config_hash,
+        current_schema=current_schema,
         selectors=selectors,
     )
 
@@ -194,18 +230,7 @@ def _upsert_component(
         return
     selectors = _merge_selectors(existing.selectors, component.selectors)
     if selectors != existing.selectors:
-        registry[component.config_hash] = SideComponent(
-            side=existing.side,
-            side_config=existing.side_config,
-            base_bot=existing.base_bot,
-            front_index=existing.front_index,
-            pareto_dir=existing.pareto_dir,
-            candidate_path=existing.candidate_path,
-            objectives=existing.objectives,
-            quality=existing.quality,
-            config_hash=existing.config_hash,
-            selectors=selectors,
-        )
+        registry[component.config_hash] = replace(existing, selectors=selectors)
 
 
 def _best_candidate_for_metric(
@@ -328,7 +353,7 @@ def _iter_bound_items(raw: Mapping[str, Any], prefix: tuple[str, ...] = ()):
 
 
 def _bounds_are_nested(bounds: Mapping[str, Any]) -> bool:
-    return any(isinstance(bounds.get(side), Mapping) for side in SIDES)
+    return any(isinstance(bounds.get(scope), Mapping) for scope in ("global", "portfolio", *SIDES))
 
 
 def _bound_side(path: tuple[str, ...]) -> str | None:
@@ -358,11 +383,14 @@ def _merge_bounds(fronts: Sequence[LoadedFront]) -> dict[str, Any]:
     use_nested_output = False
     for front in fronts:
         for candidate in front.candidates:
-            bot = _entry_bot(candidate.entry)
+            config = result_config_view(candidate.entry)
+            current_schema = config.get("config_version") == V9_SCHEMA_VERSION
+            bot = _config_bot(config)
             enabled_sides = {
                 side
                 for side in SIDES
-                if isinstance(bot.get(side), Mapping) and _side_is_enabled(bot[side])
+                if isinstance(bot.get(side), Mapping)
+                and _side_is_enabled(bot[side], current_schema=current_schema)
             }
             if not enabled_sides:
                 continue
@@ -440,10 +468,14 @@ def _build_merged_config(
 ) -> dict[str, Any]:
     config: dict[str, Any] = {
         "bot": _merge_bot(long_component, short_component),
-        "merge_paretos": _merge_metadata(long_component, short_component, phase=phase),
     }
     if merged_bounds:
         config["optimize"] = {"bounds": copy.deepcopy(dict(merged_bounds))}
+    provenance = _merge_metadata(long_component, short_component, phase=phase)
+    if long_component.current_schema:
+        config["config_version"] = V9_SCHEMA_VERSION
+        return build_result_record(config, provenance={"merge_paretos": provenance})
+    config["merge_paretos"] = provenance
     return config
 
 
@@ -485,6 +517,17 @@ def build_merged_configs(
 ) -> tuple[list[dict[str, Any]], MergeStats]:
     if max_outputs < 1:
         raise ValueError("--max must be at least 1")
+
+    configs = [result_config_view(candidate.entry) for front in fronts for candidate in front.candidates]
+    versions = {config.get("config_version") for config in configs}
+    if V9_SCHEMA_VERSION in versions:
+        if versions != {V9_SCHEMA_VERSION}:
+            raise ValueError("current v9 and historical Pareto inputs cannot be merged together")
+        portfolios = [config.get("bot", {}).get("portfolio", {}) for config in configs]
+        if len({normalize_strategy_kind(portfolio.get("strategy_kind")) for portfolio in portfolios}) > 1:
+            raise ValueError("v9 Pareto inputs must use the same portfolio strategy_kind")
+        if len({portfolio.get("risk", {}).get("hsl", {}).get("scope", "coin") for portfolio in portfolios}) > 1:
+            raise ValueError("v9 Pareto inputs must use the same portfolio HSL scope")
 
     all_components = _collect_all_components(fronts)
     if not all_components["long"]:
@@ -545,23 +588,36 @@ def build_merged_configs(
     return outputs, stats
 
 
-def _prepare_output_dir(path: Path, *, overwrite: bool) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    existing = [item for item in path.iterdir() if item.name != ".DS_Store"]
-    if not existing:
-        return
-    if not overwrite:
-        raise FileExistsError(
-            f"Output directory is not empty: {path} (use --overwrite to replace JSON outputs)"
-        )
-    for item in existing:
-        if item.is_file() and item.suffix == ".json":
-            item.unlink()
-        else:
+def _validate_output_dir(path: Path, fronts: Sequence[LoadedFront]) -> Path:
+    output = path.resolve()
+    for front in fronts:
+        for source in (front.input_path, front.pareto_dir):
+            source = source.resolve()
+            if output.is_relative_to(source) or source.is_relative_to(output):
+                raise ValueError(f"Output directory overlaps an input: {path} and {source}")
+        if any(candidate.path.resolve().is_relative_to(output) for candidate in front.candidates):
+            raise ValueError(f"Output directory contains an input candidate: {path}")
+    return output
+
+
+def _preflight_output_dir(
+    path: Path, *, overwrite: bool
+) -> dict[str, tuple[int, int, int, int]] | None:
+    if not path.exists():
+        return None
+    entries = {}
+    for item in path.iterdir():
+        if item.is_symlink() or not item.is_file() or (
+            item.name != ".DS_Store" and item.suffix != ".json"
+        ):
+            raise FileExistsError(f"Refusing to overwrite output path entry: {item}")
+        if item.name != ".DS_Store" and not overwrite:
             raise FileExistsError(
-                f"Refusing to overwrite non-JSON output path entry: {item}. "
-                "Use an empty output directory."
+                f"Output directory is not empty: {path} (use --overwrite to replace JSON outputs)"
             )
+        info = item.stat()
+        entries[item.name] = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return entries
 
 
 def write_outputs(
@@ -573,7 +629,49 @@ def write_outputs(
     max_outputs: int,
     overwrite: bool,
 ) -> list[Path]:
-    _prepare_output_dir(output_dir, overwrite=overwrite)
+    output_dir = _validate_output_dir(output_dir, fronts)
+    existing = _preflight_output_dir(output_dir, overwrite=overwrite)
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    workspace = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}.", dir=output_dir.parent))
+    staged = workspace / "new"
+    backup = workspace / "previous"
+    try:
+        staged.mkdir(mode=output_dir.stat().st_mode if existing is not None else 0o777)
+        written = _stage_outputs(staged, configs, fronts, stats, max_outputs=max_outputs)
+        if existing is not None and ".DS_Store" in existing:
+            shutil.copy2(output_dir / ".DS_Store", staged / ".DS_Store")
+        if (
+            output_dir.is_symlink()
+            or _preflight_output_dir(output_dir, overwrite=overwrite) != existing
+        ):
+            raise FileExistsError(f"Output directory changed while staging: {output_dir}")
+        if existing is not None:
+            output_dir.rename(backup)
+        try:
+            if backup.exists() and _preflight_output_dir(backup, overwrite=overwrite) != existing:
+                raise FileExistsError(f"Output directory changed during publication: {output_dir}")
+            staged.rename(output_dir)
+        except OSError:
+            if backup.exists():
+                backup.rename(output_dir)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
+    finally:
+        # If restoring the previous output failed, leave it available for recovery.
+        if not backup.exists():
+            shutil.rmtree(workspace)
+    return [output_dir / path.name for path in written]
+
+
+def _stage_outputs(
+    output_dir: Path,
+    configs: Sequence[Mapping[str, Any]],
+    fronts: Sequence[LoadedFront],
+    stats: MergeStats,
+    *,
+    max_outputs: int,
+) -> list[Path]:
     width = max(4, len(str(len(configs))))
     written: list[Path] = []
     for idx, config in enumerate(configs):
@@ -646,6 +744,7 @@ def run_from_args(args: argparse.Namespace) -> int:
     input_paths = [Path(raw).expanduser() for raw in args.paths[:-1]]
     output_dir = Path(args.paths[-1]).expanduser()
     fronts = _load_fronts(input_paths)
+    _validate_output_dir(output_dir, fronts)
     configs, stats = build_merged_configs(fronts, max_outputs=args.max_outputs)
 
     print(f"Loaded {len(fronts)} Pareto fronts:")
@@ -682,7 +781,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     try:
         return run_from_args(args)
-    except (FileExistsError, FileNotFoundError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         parser.error(str(exc))
     return 2
 

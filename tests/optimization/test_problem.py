@@ -1,9 +1,26 @@
 import numpy as np
+from copy import deepcopy
 from multiprocessing.reduction import ForkingPickler
 from unittest.mock import MagicMock
 
 from optimization.bounds import Bound
 from optimization.problem import PassivbotProblem, PymooAsyncRecordingRunner, PymooEvaluatorAdapter
+
+
+def recording_template():
+    from config.load import prepare_config
+    from config.schema import get_template_config
+    config = get_template_config()
+    config["optimize"]["bounds"] = {"global": {"risk": {"unstuck": {"loss_allowance_fraction": [0.0, 1.0]}}}}
+    return prepare_config(config, verbose=False)
+
+
+def recording_config(vector, _overrides_fn, _overrides_list, template):
+    from config.bot_inheritance import apply_bot_config_patch
+    config = deepcopy(template)
+    apply_bot_config_patch(config, {"bot.global.risk.unstuck.loss_allowance_fraction": float(vector[0])}, channel="gene")
+    config["backtest"]["coins"] = {"binance": ["BTC/USDT:USDT"]}
+    return config
 
 
 class FakeEvaluator:
@@ -20,7 +37,7 @@ class FakeEvaluator:
             {
                 "objectives": {"w_0": -1.5, "w_1": 0.2},
                 "constraint_violation": 0.3,
-                "stats": {"adg": {"mean": 1.5}},
+                "stats": {"adg_fraction": {"mean": 1.5}},
             },
         )
 
@@ -92,7 +109,7 @@ def test_problem_evaluate_passthroughs_metrics_and_vector():
     adapter = PymooEvaluatorAdapter(evaluator, overrides_list=["foo"])
     problem = PassivbotProblem(
         bounds=[Bound(0.0, 1.0), Bound(0.0, 2.0)],
-        scoring_keys=["adg", "drawdown_worst"],
+        scoring_keys=["adg_fraction", "drawdown_max_fraction"],
         evaluator_adapter=adapter,
     )
 
@@ -106,19 +123,19 @@ def test_problem_evaluate_passthroughs_metrics_and_vector():
     assert evaluator.calls == [([0.7, 1.1], ["foo"])]
 
 
-def test_problem_without_constraints_omits_g():
+def test_problem_without_numeric_limits_retains_validity_constraint():
     evaluator = SingleObjectiveEvaluator()
     adapter = PymooEvaluatorAdapter(evaluator)
     problem = PassivbotProblem(
         bounds=[Bound(0.0, 1.0)],
-        scoring_keys=["adg"],
+        scoring_keys=["adg_fraction"],
         evaluator_adapter=adapter,
     )
 
     out = {}
     problem._evaluate(np.asarray([0.7]), out)
 
-    assert "G" not in out
+    assert out["G"].tolist() == [-1.0]
     assert out["F"].tolist() == [-1.5]
 
 
@@ -126,7 +143,7 @@ def test_problem_accepts_shared_evaluation_payload_vector():
     adapter = PymooEvaluatorAdapter(PayloadEvaluator())
     problem = PassivbotProblem(
         bounds=[Bound(0.0, 1.0), Bound(0.0, 2.0)],
-        scoring_keys=["adg"],
+        scoring_keys=["adg_fraction"],
         evaluator_adapter=adapter,
     )
 
@@ -146,12 +163,8 @@ def test_async_recording_runner_records_and_strips_metrics():
         n_obj=2,
         pool=FakeAsyncPool(),
         recorder=recorder,
-        template={"optimize": {"backend": "pymoo"}},
-        build_config_fn=lambda vector, overrides_fn, overrides_list, template: {
-            "bot": {"long": {"a": float(vector[0])}},
-            "backtest": {"coins": {"binance": ["BTC/USDT:USDT"]}},
-            **template,
-        },
+        template=recording_template(),
+        build_config_fn=recording_config,
         overrides_fn=object(),
         overrides_list=["x"],
     )
@@ -173,12 +186,8 @@ def test_async_recording_runner_does_not_reseed_parent_numpy_rng():
         n_obj=2,
         pool=FakeAsyncPool(),
         recorder=recorder,
-        template={"optimize": {"backend": "pymoo"}},
-        build_config_fn=lambda vector, overrides_fn, overrides_list, template: {
-            "bot": {"long": {"a": float(vector[0])}},
-            "backtest": {"coins": {"binance": ["BTC/USDT:USDT"]}},
-            **template,
-        },
+        template=recording_template(),
+        build_config_fn=recording_config,
         overrides_fn=object(),
         overrides_list=["x"],
     )
@@ -202,12 +211,8 @@ def test_async_recording_runner_profiles_record_result_when_enabled(monkeypatch,
         n_obj=2,
         pool=FakeAsyncPool(),
         recorder=recorder,
-        template={"optimize": {"backend": "pymoo"}},
-        build_config_fn=lambda vector, overrides_fn, overrides_list, template: {
-            "bot": {"long": {"a": float(vector[0])}},
-            "backtest": {"coins": {"binance": ["BTC/USDT:USDT"]}},
-            **template,
-        },
+        template=recording_template(),
+        build_config_fn=recording_config,
         overrides_fn=object(),
         overrides_list=["x"],
     )
@@ -230,12 +235,8 @@ def test_async_recording_runner_uses_picklable_worker_target():
         n_obj=2,
         pool=PickleCheckingPool(),
         recorder=recorder,
-        template={"optimize": {"backend": "pymoo"}},
-        build_config_fn=lambda vector, overrides_fn, overrides_list, template: {
-            "bot": {"long": {"a": float(vector[0])}},
-            "backtest": {"coins": {"binance": ["BTC/USDT:USDT"]}},
-            **template,
-        },
+        template=recording_template(),
+        build_config_fn=recording_config,
         overrides_fn=object(),
         overrides_list=["x"],
     )

@@ -14,17 +14,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import atexit
 import json
 import logging
-import os
-import signal
 import sys
 import threading
-import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -35,18 +30,19 @@ import plotly.express as px
 import plotly.graph_objects as go
 from dash import Dash, Input, Output, State, callback_context, dash_table, dcc, html
 from dash.exceptions import PreventUpdate
-from config import load_prepared_config
 
 # Ensure we can import modules from src/
 SRC_ROOT = Path(__file__).resolve().parents[1]
 if str(SRC_ROOT) not in sys.path:
     sys.path.append(str(SRC_ROOT))
 
+from config import load_prepared_config
 from fill_events_manager import (
     FillEventsManager,
     _build_fetcher_for_bot,
     _extract_symbol_pool,
     _instantiate_bot,
+    _prepare_cli_fetcher_bot,
     fee_policy_kwargs_from_config,
     signed_fee_paid_from_payload,
 )
@@ -68,36 +64,95 @@ _REFRESH_STATE: Dict[str, Any] = {
     "error": None,
 }
 _REFRESH_LOCK = threading.Lock()
-_REFRESH_EXECUTOR = ThreadPoolExecutor(max_workers=1)
+_REFRESH_FUTURE: Optional[Future] = None
+_STOPPING = False
+_SHUTDOWN_TIMEOUT_SECONDS = 5
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+_CLIENT_CLOSE_TASKS: set[asyncio.Task] = set()
 
 
 def _get_or_create_event_loop() -> asyncio.AbstractEventLoop:
     """Get or create a persistent event loop running in a background thread."""
     global _EVENT_LOOP, _LOOP_THREAD
 
-    if _EVENT_LOOP is not None and _EVENT_LOOP.is_running():
-        return _EVENT_LOOP
+    # Callers hold _REFRESH_LOCK while starting the loop and submitting work.
+    if _EVENT_LOOP is None:
+        loop = asyncio.new_event_loop()
 
-    # Create new event loop in a background thread
-    _EVENT_LOOP = asyncio.new_event_loop()
+        def run_loop():
+            asyncio.set_event_loop(loop)
+            try:
+                loop.run_forever()
+            finally:
+                loop.close()
 
-    def run_loop():
-        asyncio.set_event_loop(_EVENT_LOOP)
-        _EVENT_LOOP.run_forever()
-
-    _LOOP_THREAD = threading.Thread(target=run_loop, daemon=True)
-    _LOOP_THREAD.start()
-
-    # Give the loop a moment to start
-    time.sleep(0.1)
+        _EVENT_LOOP = loop
+        _LOOP_THREAD = threading.Thread(target=run_loop, daemon=True)
+        _LOOP_THREAD.start()
     return _EVENT_LOOP
+
+
+def _submit_background_operation(coro):
+    async def run():
+        task = asyncio.current_task()
+        _BACKGROUND_TASKS.add(task)
+        try:
+            return await coro
+        finally:
+            _BACKGROUND_TASKS.discard(task)
+
+    return asyncio.run_coroutine_threadsafe(run(), _get_or_create_event_loop())
 
 
 def _run_async(coro):
     """Run an async coroutine on the persistent event loop."""
-    loop = _get_or_create_event_loop()
-    future = asyncio.run_coroutine_threadsafe(coro, loop)
-    return future.result(timeout=600)  # 10 minute timeout
+    with _REFRESH_LOCK:
+        if _STOPPING:
+            coro.close()
+            raise RuntimeError("Fill dashboard is shutting down")
+        future = _submit_background_operation(coro)
+    try:
+        return future.result(timeout=600)
+    except TimeoutError:
+        future.cancel()
+        raise
+
+
+async def _cancel_pending_operations():
+    loop = asyncio.get_running_loop()
+    operations = {task for task in _BACKGROUND_TASKS if task.get_loop() is loop}
+    closing = {task for task in _CLIENT_CLOSE_TASKS if task.get_loop() is loop}
+    for task in operations:
+        task.cancel()
+    tasks = operations | closing
+    if tasks:
+        _, pending = await asyncio.wait(tasks, timeout=_SHUTDOWN_TIMEOUT_SECONDS)
+        if pending:
+            logging.warning("Timed out waiting for fill dashboard client cleanup")
+
+
+def _shutdown_background_operations():
+    global _EVENT_LOOP, _LOOP_THREAD, _REFRESH_FUTURE, _STOPPING
+    with _REFRESH_LOCK:
+        _STOPPING = True
+        loop, thread = _EVENT_LOOP, _LOOP_THREAD
+    if loop is None:
+        return
+
+    # Wait on the loop for coroutine cleanup. Cancelling the concurrent future
+    # alone would report completion before the coroutine's finally block runs.
+    cleanup = asyncio.run_coroutine_threadsafe(_cancel_pending_operations(), loop)
+    try:
+        cleanup.result(timeout=_SHUTDOWN_TIMEOUT_SECONDS + 1)
+    except TimeoutError:
+        logging.warning("Timed out stopping fill dashboard background operations")
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=1)
+        with _REFRESH_LOCK:
+            if not thread.is_alive():
+                _EVENT_LOOP = _LOOP_THREAD = _REFRESH_FUTURE = None
+            _REFRESH_STATE["is_running"] = False
 
 
 class DashLogHandler(logging.Handler):
@@ -204,7 +259,7 @@ def _build_managers(
                 target="live",
                 runtime="live",
             )
-            config.setdefault("live", {})["user"] = user
+            config.setdefault("live", {})["account"]["user"] = user
             bot = _instantiate_bot(config)
             symbol_pool = _extract_symbol_pool(config, symbols_override)
             fetcher = _build_fetcher_for_bot(bot, symbol_pool)
@@ -218,7 +273,6 @@ def _build_managers(
                     cache_path=cache_path,
                     **fee_policy_kwargs_from_config(config),
                 ),
-                "bot": bot,
                 "exchange": bot.exchange,
                 "user": bot.user,
                 "config_path": config_path,
@@ -239,45 +293,42 @@ def _ensure_loaded(accounts: Dict[str, Dict[str, Any]]) -> None:
             logging.error(f"Failed to load {key}: {e}")
 
 
-def _rebuild_manager(data: Dict[str, Any]) -> None:
-    """Rebuild a manager with fresh bot/fetcher instances to avoid stale connections."""
+async def _refresh_single(data: Dict[str, Any], start_ms: int, end_ms: int) -> int:
+    """Refresh using a fresh client with verified read-only account routing."""
+    config = load_prepared_config(
+        data["config_path"],
+        verbose=False,
+        target="live",
+        runtime="live",
+    )
+    config.setdefault("live", {})["account"]["user"] = data["user"]
+    bot = _instantiate_bot(config)
     try:
-        config = load_prepared_config(
-            data["config_path"],
-            verbose=False,
-            target="live",
-            runtime="live",
-        )
-        config.setdefault("live", {})["user"] = data["user"]
-        bot = _instantiate_bot(config)
+        await _prepare_cli_fetcher_bot(bot)
         symbol_pool = _extract_symbol_pool(config, data["symbols_override"])
-        fetcher = _build_fetcher_for_bot(bot, symbol_pool)
-        cache_path = Path(data["cache_root"]) / bot.exchange / bot.user
-
-        # Create new manager
-        data["manager"] = FillEventsManager(
+        manager = FillEventsManager(
             exchange=bot.exchange,
             user=bot.user,
-            fetcher=fetcher,
-            cache_path=cache_path,
+            fetcher=_build_fetcher_for_bot(bot, symbol_pool),
+            cache_path=Path(data["cache_root"]) / bot.exchange / bot.user,
             **fee_policy_kwargs_from_config(config),
         )
-        data["bot"] = bot
-        logging.debug(f"Rebuilt manager for {data['exchange']}:{data['user']}")
-    except Exception as e:
-        logging.error(f"Failed to rebuild manager for {data['exchange']}:{data['user']}: {e}")
+        await manager.refresh_range(start_ms, end_ms)
+        await manager.ensure_loaded()
+        data["manager"] = manager
+        return len(manager._events)
+    finally:
+        async def close_client():
+            try:
+                await bot.close()
+            except Exception as exc:
+                logging.warning("Failed to close dashboard refresh clients: %s", exc)
 
-
-async def _refresh_single(data: Dict[str, Any], start_ms: int, end_ms: int) -> int:
-    """Refresh a single account. Returns number of events after refresh."""
-    try:
-        await data["manager"].refresh_range(start_ms, end_ms)
-        # Reload from disk to get fresh data
-        await data["manager"].ensure_loaded()
-        return len(data["manager"]._events)
-    except Exception as e:
-        logging.error(f"Failed to refresh {data['exchange']}:{data['user']}: {e}")
-        return 0
+        # Cancellation during an already-running close must not interrupt it.
+        close_task = asyncio.create_task(close_client())
+        _CLIENT_CLOSE_TASKS.add(close_task)
+        close_task.add_done_callback(_CLIENT_CLOSE_TASKS.discard)
+        await asyncio.shield(close_task)
 
 
 async def _refresh_all_parallel(
@@ -296,7 +347,7 @@ async def _refresh_all_parallel(
         logging.info(f"Starting parallel refresh for {len(tasks)} account(s)")
         task_results = await asyncio.gather(*tasks.values(), return_exceptions=True)
         for account, result in zip(tasks.keys(), task_results):
-            if isinstance(result, Exception):
+            if isinstance(result, (Exception, asyncio.CancelledError)):
                 logging.error(f"Refresh failed for {account}: {result}")
                 results[account] = 0
             else:
@@ -305,64 +356,44 @@ async def _refresh_all_parallel(
     return results
 
 
-def _refresh_range(
-    accounts: Dict[str, Dict[str, Any]], selected_accounts: List[str], start_ms: int, end_ms: int
-) -> Dict[str, int]:
-    """Refresh accounts in parallel using persistent event loop."""
-    # Rebuild managers to get fresh connections before refresh
-    for account in selected_accounts:
-        data = accounts.get(account)
-        if data:
-            _rebuild_manager(data)
-
-    return _run_async(_refresh_all_parallel(accounts, selected_accounts, start_ms, end_ms))
-
-
 def _start_background_refresh(
     accounts: Dict[str, Dict[str, Any]], selected_accounts: List[str], start_ms: int, end_ms: int
 ) -> bool:
     """Start a background refresh if not already running. Returns True if started."""
-    with _REFRESH_LOCK:
-        if _REFRESH_STATE["is_running"]:
-            return False
-        _REFRESH_STATE["is_running"] = True
-        _REFRESH_STATE["progress"] = "Starting refresh..."
-        _REFRESH_STATE["result"] = None
-        _REFRESH_STATE["error"] = None
+    global _REFRESH_FUTURE
 
-    def do_refresh():
+    async def do_refresh():
         try:
-            with _REFRESH_LOCK:
-                _REFRESH_STATE["progress"] = f"Refreshing {len(selected_accounts)} account(s)..."
-
-            # Rebuild managers to get fresh connections before refresh
-            for i, account in enumerate(selected_accounts):
-                data = accounts.get(account)
-                if data:
-                    with _REFRESH_LOCK:
-                        _REFRESH_STATE["progress"] = (
-                            f"Rebuilding {account} ({i+1}/{len(selected_accounts)})..."
-                        )
-                    _rebuild_manager(data)
-
-            with _REFRESH_LOCK:
-                _REFRESH_STATE["progress"] = "Fetching fill events from exchanges..."
-
-            results = _run_async(_refresh_all_parallel(accounts, selected_accounts, start_ms, end_ms))
-
+            async with asyncio.timeout(600):
+                results = await _refresh_all_parallel(
+                    accounts, selected_accounts, start_ms, end_ms
+                )
             with _REFRESH_LOCK:
                 _REFRESH_STATE["result"] = results
                 _REFRESH_STATE["progress"] = "Complete"
-        except Exception as e:
-            logging.error(f"Background refresh failed: {e}")
+        except asyncio.CancelledError:
             with _REFRESH_LOCK:
-                _REFRESH_STATE["error"] = str(e)
-                _REFRESH_STATE["progress"] = f"Error: {e}"
+                _REFRESH_STATE["progress"] = "Cancelled"
+            raise
+        except Exception as exc:
+            logging.error("Background refresh failed: %s", exc)
+            with _REFRESH_LOCK:
+                _REFRESH_STATE["error"] = str(exc)
+                _REFRESH_STATE["progress"] = f"Error: {exc}"
         finally:
             with _REFRESH_LOCK:
                 _REFRESH_STATE["is_running"] = False
 
-    _REFRESH_EXECUTOR.submit(do_refresh)
+    with _REFRESH_LOCK:
+        if _STOPPING or (_REFRESH_FUTURE is not None and not _REFRESH_FUTURE.done()):
+            return False
+        _REFRESH_STATE.update(
+            is_running=True,
+            progress=f"Refreshing {len(selected_accounts)} account(s)...",
+            result=None,
+            error=None,
+        )
+        _REFRESH_FUTURE = _submit_background_operation(do_refresh())
     return True
 
 
@@ -603,8 +634,22 @@ def build_cache_health_panel(summaries: List[Dict[str, Any]]) -> html.Div:
     return dbc.Row(cards)
 
 
-def serve_dash(accounts: Dict[str, Dict[str, Any]], default_days: int = 30, port: int = 8050) -> None:
+DEFAULT_HOST = "127.0.0.1"
+
+
+def serve_dash(
+    accounts: Dict[str, Dict[str, Any]],
+    default_days: int = 30,
+    port: int = 8050,
+    *,
+    host: str = DEFAULT_HOST,
+) -> None:
     """Serve the Dash application."""
+    global _STOPPING
+    with _REFRESH_LOCK:
+        if _STOPPING and _LOOP_THREAD is not None:
+            raise RuntimeError("Previous fill dashboard event loop has not stopped")
+        _STOPPING = False
     _ensure_loaded(accounts)
     now = pd.Timestamp.utcnow()
     start_default = now - pd.Timedelta(days=default_days)
@@ -620,7 +665,6 @@ def serve_dash(accounts: Dict[str, Dict[str, Any]], default_days: int = 30, port
     log_handler.setFormatter(
         logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     )
-    logging.getLogger().addHandler(log_handler)
 
     app.layout = dbc.Container(
         [
@@ -1141,30 +1185,20 @@ def serve_dash(accounts: Dict[str, Dict[str, Any]], default_days: int = 30, port
         raise PreventUpdate
 
     # Run server
-    logging.info(f"Starting dashboard on http://localhost:{port}")
+    logging.info("Starting fill dashboard | host=%s port=%d", host, port)
     logging.info("Press Ctrl+C to stop the server")
 
-    def force_exit():
-        logging.info("Force exiting...")
-        os._exit(0)
-
-    def shutdown_handler(signum, frame):
-        logging.info("Shutting down...")
-        # Schedule force exit after 2 seconds if graceful shutdown fails
-        threading.Timer(2.0, force_exit).start()
-        sys.exit(0)
-
-    signal.signal(signal.SIGINT, shutdown_handler)
-    signal.signal(signal.SIGTERM, shutdown_handler)
-
+    root_logger = logging.getLogger()
+    root_logger.addHandler(log_handler)
     try:
-        app.run_server(host="0.0.0.0", port=port, debug=False, use_reloader=False)
-    except SystemExit:
-        pass
+        app.run_server(host=host, port=port, debug=False, use_reloader=False)
     except KeyboardInterrupt:
-        pass
+        logging.info("Shutting down fill dashboard")
     finally:
-        force_exit()
+        try:
+            _shutdown_background_operations()
+        finally:
+            root_logger.removeHandler(log_handler)
 
 
 def parse_args() -> argparse.Namespace:
@@ -1177,7 +1211,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--users",
         required=True,
-        help="Comma-separated list of live.user identifiers",
+        help="Comma-separated list of live.account.user identifiers",
     )
     parser.add_argument(
         "--cache-root",
@@ -1201,6 +1235,7 @@ def parse_args() -> argparse.Namespace:
         default="info",
         help="Logging verbosity (warning/info/debug/trace or 0-3)",
     )
+    parser.add_argument("--host", default=DEFAULT_HOST, help="Bind address (default: %(default)s)")
     parser.add_argument(
         "--port",
         type=int,
@@ -1218,7 +1253,7 @@ def main() -> None:
     if not accounts:
         logging.error("No accounts could be loaded. Check your --users argument and api-keys.json")
         sys.exit(1)
-    serve_dash(accounts, default_days=args.lookback_days, port=args.port)
+    serve_dash(accounts, default_days=args.lookback_days, port=args.port, host=args.host)
 
 
 if __name__ == "__main__":

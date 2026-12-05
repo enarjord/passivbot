@@ -43,18 +43,19 @@ async def test_pending_history_cannot_starve_real_protective_execution(
     )
     if side == "short":
         cfg["bot"]["short"] = deepcopy(cfg["bot"]["long"])
-        cfg["bot"]["long"]["hsl"]["enabled"] = False
+        cfg["bot"]["long"]["risk"]["hsl"]["enabled"] = False
         cfg["bot"]["long"]["risk"].update(
-            n_positions=0, total_wallet_exposure_limit=0.0
+            max_positions=0, total_wallet_exposure_limit_ratio=0.0
         )
-    cfg["bot"][side]["hsl"].update(
+    cfg["bot"][side]["risk"]["hsl"].update(
         enabled=True,
-        red_threshold=0.9,
-        ema_span_minutes=356.0,
+        drawdown_threshold_fraction=0.9,
+        # Isolate the fill-sync deadline from intentional fast-EMA warmup.
+        memory_ema_span_minutes=288.0,
+        drawdown_fraction_ema_span_minutes=1.0,
         panic_close_order_type="market",
-        restart_after_red_policy="always",
     )
-    cfg["live"]["pnls_max_lookback_days"] = 1.0
+    cfg["bot"]["portfolio"]["risk"]["loss_realization"]["memory_ema_span_minutes"] = 288.0
     config = tmp_path / "config.json"
     config.write_text(
         json.dumps({k: v for k, v in cfg.items() if not k.startswith("_")})
@@ -87,7 +88,7 @@ async def test_pending_history_cannot_starve_real_protective_execution(
         bot.cca.positions[(symbol, side)]["size"] = 2.0
         await bot.refresh_protective_authoritative_state(require_balance=True)
         assert sync.blocked((symbol, side))
-        bot.config["bot"][side]["hsl"]["red_threshold"] = 0.03
+        bot.config["bot"][side]["risk"]["hsl"]["drawdown_threshold_fraction"] = 0.03
         bot.cca.get_current_step()["prices"][symbol] = 10.0 if side == "long" else 190.0
         bot.market_snapshot_provider._cache.clear()
         owner = bot._hsl_live = hsl_live.Owner(bot)
@@ -135,17 +136,18 @@ async def test_pending_history_cannot_starve_real_protective_execution(
                 )
                 assert await bot.execute_orders_parent([order]) == []
                 assert await bot.execute_cancellations_parent([order]) == []
-                await owner.protect()
-                assert (
-                    len(
-                        [
-                            c
-                            for c in bot.cca.export_request_log()
-                            if c["method"] == "create_order"
-                        ]
-                    )
-                    == before
+            # Fresh current facts authorize protection before fill settling.
+            assert sync.blocked((symbol, side))
+            await asyncio.wait_for(owner.protect(), 3.0)
+            assert (
+                len(
+                    [c for c in bot.cca.export_request_log() if c["method"] == "create_order"]
                 )
+                == before + 1
+            )
+            assert any(f.get("reduceOnly") for f in bot.cca.fills)
+            # Keep the local pre-close observation to exercise the history gate
+            # independently of the protective write and its confirmation.
             clock[0] = 5.0
             task = asyncio.create_task(owner._refresh_history({"since_ms": 0}))
             if failure == "never_returns":
@@ -167,37 +169,19 @@ async def test_pending_history_cannot_starve_real_protective_execution(
                 for t in (6.0, 10.0, 14.999):
                     clock[0] = t
                     if failure == "continuous_changes":
-                        bot.cca.positions[(symbol, side)]["size"] += 0.1
-                    await bot.refresh_protective_authoritative_state(
-                        require_balance=True
-                    )
-                    await owner.protect()
-                    assert (
-                        len(
-                            [
-                                c
-                                for c in bot.cca.export_request_log()
-                                if c["method"] == "create_order"
-                            ]
+                        bot.cca._apply_manual_fill(
+                            dict(
+                                symbol=symbol, position_side=side,
+                                side="buy" if side == "long" else "sell",
+                                qty=0.1, price=100.0,
+                            )
                         )
-                        == before
-                    )
+                        await bot.refresh_protective_authoritative_state(
+                            require_balance=True
+                        )
+                    assert sync.blocked((symbol, side))
                 clock[0] = 15.0
-            await bot.refresh_protective_authoritative_state(require_balance=True)
-            await asyncio.wait_for(owner.protect(), 3.0)
-            assert (
-                len(
-                    [
-                        c
-                        for c in bot.cca.export_request_log()
-                        if c["method"] == "create_order"
-                    ]
-                )
-                > before
-            )
-            await bot.refresh_protective_authoritative_state(require_balance=True)
-            assert bot.positions[symbol][side]["size"] == 0.0
-            assert any(f.get("reduceOnly") for f in bot.cca.fills)
+                assert not sync.blocked((symbol, side))
             completed.append(True)
         finally:
             release.set()

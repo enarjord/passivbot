@@ -4,32 +4,81 @@ Nothing in this module persists a permission: a wave carries an immutable observ
 must be admitted again from current facts immediately before a connector write.
 """
 
-from dataclasses import dataclass, replace
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from functools import wraps
+import json
 import logging
+from math import isfinite
+from random import uniform
+from time import monotonic
+from typing import TYPE_CHECKING
+import weakref
 from uuid import uuid4
 
-from live import hsl_runtime as runtime
-from live import position_fill_sync
-from live.console_health import (
-    observe_ordinary_acceptance,
-    observe_ordinary_outer_cycle,
+from ccxt.base.errors import (
+    DDoSProtection,
+    ExchangeError,
+    InvalidNonce,
+    NetworkError,
+    OnMaintenance,
+    RateLimitExceeded,
 )
-from live.events import run_diagnostic_step
+
+from live import hsl_runtime as runtime
+from live import position_fill_sync, realized_close_admission, reconciler
+from live.console_health import observe_ordinary_acceptance, observe_ordinary_outer_cycle
 from live.diagnostic_safety import log_process_recovery
+from live.events import run_diagnostic_step
+from live.freshness import ACCOUNT_SURFACES
 from live.market_snapshot import MarketSnapshotUnavailable
+from live.ordinary_diagnostics import describe_ordinary_admission
+
+if TYPE_CHECKING:
+    from live.bitunix_create_wave import OrdinaryCloseWaveMember
+    from live.planning_snapshot import PlanningSnapshot
+
+
+ORDINARY_DEFERRAL_LIMIT = 3
+ORDINARY_DEFERRAL_SECONDS = 30
+_CHURN_REASONS = frozenset(
+    {
+        "account_facts_changed",
+        "account_facts_changed_during_preparation",
+        "account_cohort_changed_during_protection",
+        "account_cohort_changed_during_consumption",
+        "raw_balance_changed",
+        "required_fill_facts_changed",
+        "hsl_fill_receipt_replaced",
+        "hsl_candle_receipt_replaced",
+    }
+)
+# Pre-plan input retries. No exchange or order state has diverged, so they must
+# not wipe order-replacement churn history.
+_CHURN_PRESERVING_DEFERRALS = frozenset(
+    {
+        "prepared_market_inputs_unavailable",
+        "prepared_strategy_inputs_expired",
+        "current_account_inputs_unavailable",
+        "current_account_refresh_unavailable",
+        "account_refresh_in_progress",
+        "shutdown",
+    }
+)
+_EXCHANGE_BACKPRESSURE_ERRORS = (DDoSProtection, OnMaintenance, RateLimitExceeded)
 
 
 def policy(bot, side, symbol=None):
-    if bot.config["live"]["hsl_signal_mode"] == "unified":
-        return dict(bot.config["bot"]["hsl"])
-    result = dict(bot.config["bot"][side]["hsl"])
-    if symbol is not None and bot.config["live"]["hsl_signal_mode"] == "coin":
+    if bot.config["bot"]["portfolio"]["risk"]["hsl"]["scope"] == "portfolio":
+        return dict(bot.config["bot"]["portfolio"]["risk"]["hsl"])
+    result = dict(bot.config["bot"][side]["risk"]["hsl"])
+    if symbol is not None and bot.config["bot"]["portfolio"]["risk"]["hsl"]["scope"] == "coin":
         result.update(
             bot.coin_overrides.get(symbol, {})
             .get("bot", {})
             .get(side, {})
-            .get("hsl", {})
+            .get("risk", {}).get("hsl", {})
         )
     return result
 
@@ -42,13 +91,61 @@ def owner(bot):
     return instance
 
 
-def connector_write(action):
-    """Serialize hsl admission and writes, including adapter batch overrides.
+def active_protective_batch(bot):
+    return getattr(getattr(bot, "_hsl_live", None), "_protective_batch", None)
 
-    A write may change aggregate risk before its REST result is reflected locally.
-    The next write needs a newer complete account read, even after an ambiguous
-    failure. All writes share bounded position/fill settling.
-    """
+
+def active_ordinary_cancel_wave(bot):
+    return getattr(getattr(bot, "_hsl_live", None), "_ordinary_cancel_wave", None)
+
+
+def end_ordinary_cancel_wave(bot, cancel_wave):
+    """Release the connector once the wave's serial cancels have finished."""
+    instance = getattr(bot, "_hsl_live", None)
+    if getattr(instance, "_ordinary_cancel_wave", None) is cancel_wave:
+        instance._ordinary_cancel_wave = None
+    cancel_wave.confirm(bot)
+
+
+def active_ordinary_create_wave(bot):
+    return getattr(getattr(bot, "_hsl_live", None), "_ordinary_create_wave", None)
+
+
+async def _submit_before_wave_deadline(operation, bot, order, transport, deadline):
+    import asyncio
+
+    timeout = asyncio.timeout_at(deadline)
+    # The bound is for a queued sibling, not for a wire request or its response.
+    transport.callbacks.append(lambda: timeout.reschedule(None))
+    try:
+        async with timeout:
+            return await operation(bot, order)
+    except TimeoutError:
+        if timeout.expired() and not transport.submitted:
+            raise position_fill_sync.WriteDeferred() from None
+        raise
+
+
+_priority_confirmations = ContextVar("priority_confirmations", default=None)
+
+
+@contextmanager
+def priority_confirmation_scope(bot, postponed, creates):
+    if not postponed:
+        yield
+        return
+    confirmations = set()
+    token = _priority_confirmations.set((bot, {id(order) for order in creates}, confirmations))
+    try:
+        yield
+    finally:
+        _priority_confirmations.reset(token)
+        if confirmations:
+            bot._request_authoritative_confirmation(confirmations)
+
+
+def connector_write(action):
+    """Serialize connector admission, using a fresh cohort for each ordinary write."""
 
     def decorate(operation):
         @wraps(operation)
@@ -60,24 +157,162 @@ def connector_write(action):
                 if action == "create"
                 else executor.DeferredOrderCancellation
             )
-            if not position_fill_sync.permits(bot, order):
+            if not position_fill_sync.permits(bot, order, action):
                 return deferred()
+            instance = owner(bot)
             try:
-                with position_fill_sync.connector_context(bot, order):
-                    instance = owner(bot)
-                    async with instance._write_lock:
-                        if not instance.admit(order):
-                            return deferred()
+                async with instance._write_lock:
+                    batch = getattr(instance, "_protective_batch", None)
+                    cancel_wave = active_ordinary_cancel_wave(bot)
+                    create_wave = active_ordinary_create_wave(bot)
+                    ordinary_wave = cancel_wave or create_wave
+                    if ordinary_wave is not None and not ordinary_wave.permits(
+                        bot, order, action
+                    ):
+                        return deferred()
+                    if batch is not None and (
+                        batch.needs_refresh or not batch.contains(order, action)
+                    ):
+                        return deferred()
+                    if not instance.admit(order, action):
+                        if (
+                            action == "create" and order.get("_hsl_wave")
+                            and instance.waiting_for_local_write(order)
+                        ):
+                            return deferred(executor.ReasonCodes.WRITE_CONFIRMATION_PENDING)
+                        return deferred()
+                    if action == "create" and not realized_close_admission.permits(bot, order):
+                        from live.event_bus import ReasonCodes
+
+                        return deferred(ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED)
+
+                    def recheck(order):
+                        return (
+                            active_protective_batch(bot) is batch
+                            and active_ordinary_cancel_wave(bot) is cancel_wave
+                            and active_ordinary_create_wave(bot) is create_wave
+                            and instance.admit(order, action)
+                            and (
+                                action != "create"
+                                or realized_close_admission.permits(bot, order)
+                            )
+                            and (
+                                ordinary_wave is None
+                                or ordinary_wave.permits(bot, order, action)
+                            )
+                        )
+
+                    with position_fill_sync.connector_context(
+                        bot,
+                        order,
+                        action,
+                        recheck=recheck,
+                    ) as transport:
                         if action == "cancel":
                             executor.record_cancel_connector_admission(bot, order)
-                        try:
-                            return await operation(bot, order)
-                        finally:
-                            # Reads completed while the call was pending cannot
-                            # confirm its final outcome.
-                            bot._request_authoritative_confirmation(
-                                {"balance", "positions", "open_orders"}
+                        if ordinary_wave is not None:
+                            transport.callbacks.append(
+                                lambda: ordinary_wave.record_submission(order)
                             )
+                        needs_confirmation = True
+                        rejected = False
+                        result = error = None
+                        try:
+                            if ordinary_wave is not None and ordinary_wave.continuing:
+                                result = await _submit_before_wave_deadline(
+                                    operation, bot, order, transport, ordinary_wave.deadline
+                                )
+                            else:
+                                result = await operation(bot, order)
+                            rejected = (
+                                action == "create"
+                                and executor.definitive_create_rejection(
+                                    bot, result, order=order
+                                )
+                            )
+                            if action == "create" and transport.submitted:
+                                realized_close_admission.result(bot, order, response=result)
+                            if batch is not None:
+                                if action == "create":
+                                    batch.needs_refresh = not bot.did_create_order(result)
+                                else:
+                                    batch.needs_refresh = (
+                                        not bot.did_cancel_order(result, order)
+                                        or bot._cancel_result_requires_full_authoritative_confirmation(
+                                            result
+                                        )
+                                    )
+                                    if not batch.needs_refresh:
+                                        batch.acknowledged_cancels.add(id(order))
+                            return result
+                        except position_fill_sync.WriteDeferred:
+                            needs_confirmation = False
+                            raise
+                        except BaseException as exc:
+                            error = exc
+                            rejected = (
+                                action == "create"
+                                and executor.definitive_create_rejection(
+                                    bot, exc, order=order
+                                )
+                            )
+                            if action == "create" and transport.submitted:
+                                realized_close_admission.result(bot, order, error=exc)
+                            if batch is not None:
+                                batch.needs_refresh = True
+                            raise
+                        finally:
+                            if action == "create" and reconciler.inflight_create_registered(
+                                bot, order
+                            ):
+                                # Only an acknowledged create may keep vouching for
+                                # its WS echo until the batch records it.
+                                reconciler.settle_inflight_create(
+                                    bot,
+                                    order,
+                                    acknowledged=(
+                                        error is None
+                                        and not rejected
+                                        and bot.did_create_order(result)
+                                    ),
+                                    result=result,
+                                )
+                            # A read made during submission cannot confirm its result.
+                            if needs_confirmation:
+                                if create_wave is not None:
+                                    # A create wave confirms its account and fills once.
+                                    surfaces = set(ACCOUNT_SURFACES)
+                                else:
+                                    surfaces = executor.write_confirmation_surfaces(
+                                        bot, order, action, result=result, error=error
+                                    )
+                                if batch is not None:
+                                    # A protective ack can omit a fill that raced it.
+                                    # Protection itself reads only account surfaces.
+                                    surfaces = set(ACCOUNT_SURFACES)
+                                if surfaces == executor.OPEN_ORDER_CONFIRMATION_SURFACES:
+                                    # A later open-order snapshot must prove no fill.
+                                    reconciler.record_write_fill_proof(
+                                        bot, order, action, result
+                                    )
+                                scope = _priority_confirmations.get()
+                                if rejected and scope and scope[0] is bot and id(order) in scope[1]:
+                                    scope[2].update(surfaces)
+                                elif ordinary_wave is not None:
+                                    if transport.submitted:
+                                        if (
+                                            active_ordinary_cancel_wave(bot) is cancel_wave
+                                            and active_ordinary_create_wave(bot) is create_wave
+                                        ):
+                                            ordinary_wave.confirmations.update(surfaces)
+                                        else:
+                                            bot._request_authoritative_confirmation(surfaces)
+                                elif batch is not None and active_protective_batch(bot) is batch:
+                                    batch.confirmations.update(surfaces)
+                                else:
+                                    if transport.submitted:
+                                        instance._last_write_wave = order.get("_hsl_wave")
+                                    bot._request_authoritative_confirmation(surfaces)
             except position_fill_sync.WriteDeferred:
                 return deferred()
 
@@ -92,6 +327,51 @@ def matches(scope, symbol, side):
     )
 
 
+class OrdinaryPlanDeferred(RuntimeError):
+    """Discard preparation when its current-account facts cannot be confirmed."""
+
+    def __init__(self, reason, missing=(), *, changed_account_facts=()):
+        self.reason = str(reason)
+        self.missing = tuple(missing)
+        self.changed_account_facts = tuple(changed_account_facts)
+        super().__init__(self.reason)
+
+    @property
+    def preserves_churn_history(self) -> bool:
+        """True when this retry observed no exchange or order divergence."""
+        return self.reason in _CHURN_PRESERVING_DEFERRALS
+
+
+@dataclass(frozen=True, eq=False)
+class OrdinaryReceipts:
+    """Strong references retained from actual ordinary input consumption."""
+
+    sources: tuple
+    fills: object
+
+    def mismatch_reason(self, other, *, decisions_unchanged=False):
+        if decisions_unchanged:
+            return None
+        if self.fills is not other.fills and self.fills != other.fills:
+            return "hsl_fill_receipt_replaced"
+        if self.sources != other.sources:
+            return "hsl_candle_receipt_replaced"
+        return None
+
+    def matches(self, other):
+        return self.mismatch_reason(other) is None
+
+
+@dataclass(frozen=True)
+class _OrdinaryPreparation:
+    account: tuple
+    strategy: object
+    strategy_minute: int
+    trailing_anchors: dict
+    quotes: dict
+    quotes_reacquired: bool = False
+
+
 @dataclass(frozen=True)
 class Wave:
     captured_ms: int
@@ -104,6 +384,14 @@ class Wave:
     balance: float
     generation: int
     required_fills: tuple | None = None
+    ordinary_receipts: OrdinaryReceipts | None = None
+    balance_observed_ms: int | None = None
+    ordinary_receipt_ref: object | None = None
+    ordinary: bool = False
+    close_only: bool = False
+    snapped_balance: float | None = None
+    fill_write_facts: tuple | None = None
+    plan_symbols: frozenset[str] | None = None
 
     def permission(self, symbol, side):
         if any(matches(item.scope, symbol, side) for item in self.unavailable):
@@ -118,6 +406,210 @@ class Wave:
         )
 
 
+@dataclass
+class ProtectiveBatch:
+    """The exact risk-reducing operations owned by one protection dispatch."""
+
+    wave: Wave
+    cancels: tuple[dict, ...]
+    creates: tuple[dict, ...]
+    confirmations: set[str] = field(default_factory=set)
+    acknowledged_cancels: set[int] = field(default_factory=set)
+    needs_refresh: bool = False
+
+    def contains(self, order, action=None):
+        if action in (None, "cancel") and any(order is o for o in self.cancels):
+            return True
+        return action in (None, "create") and any(order is o for o in self.creates)
+
+    def confirm(self, bot):
+        if self.confirmations:
+            bot._request_authoritative_confirmation(self.confirmations)
+            self.confirmations.clear()
+
+
+@dataclass
+class OrdinaryCancelWave:
+    """Serial cancels sharing a plan when there is no active HSL policy."""
+
+    orders: tuple[dict, ...]
+    deadline: float
+    confirmations: set[str] = field(default_factory=set)
+    submitted: set[tuple[str, str]] = field(default_factory=set)
+    continuing: bool = False
+
+    def permits(self, bot, order, action):
+        import asyncio
+
+        return (
+            action == "cancel"
+            and any(order is candidate for candidate in self.orders)
+            and not runtime.enabled(bot)
+            and (
+                not self.continuing or asyncio.get_running_loop().time() < self.deadline
+            )
+        )
+
+    def record_submission(self, order):
+        self.submitted.add((order["symbol"], str(order["id"])))
+
+    def matches_submission(self, order):
+        return (order.get("symbol"), str(order.get("id"))) in self.submitted
+
+    def confirm(self, bot):
+        if self.confirmations:
+            bot._request_authoritative_confirmation(self.confirmations)
+            self.confirmations.clear()
+
+
+@dataclass
+class OrdinaryCreateWave:
+    """At most two close creates bound to the same ordinary planning snapshot."""
+
+    members: tuple["OrdinaryCloseWaveMember", "OrdinaryCloseWaveMember"]
+    snapshot: "PlanningSnapshot"
+    deadline: float
+    account_cohort: tuple
+    existing_order_ids: frozenset[str] = field(default_factory=frozenset)
+    wave_id: str = field(default_factory=lambda: uuid4().hex)
+    confirmations: set[str] = field(default_factory=set)
+    submitted: list[dict] = field(default_factory=list)
+    acknowledged_ids: set[str] = field(default_factory=set)
+
+    @property
+    def continuing(self):
+        return bool(self.acknowledged_ids)
+
+    def permits(self, bot, order, action):
+        import asyncio
+        from utils import utc_ms
+        from live.bitunix_create_wave import close_is_passive
+        from live.planning_gates import current_planning_snapshot_invalid_for_creations
+
+        index = len(self.submitted)
+        if (
+            action != "create"
+            or index != len(self.acknowledged_ids)
+            or index >= len(self.members)
+            or self.members[index].order is not order
+            or getattr(bot, "_current_planning_snapshot", None) is not self.snapshot
+            or runtime.enabled(bot)
+            or not realized_close_admission.wave_allowed(bot)
+            or bot.live_value("time_in_force") != "post_only"
+            or (self.continuing and asyncio.get_running_loop().time() >= self.deadline)
+        ):
+            return False
+        member = self.members[index]
+        symbol = order["symbol"]
+        instance = owner(bot)
+        return (
+            instance._ordinary_account_cohort() == self.account_cohort
+            and bot.cca._position_ids.get((symbol, order["position_side"]))
+            == member.position_id
+            and not current_planning_snapshot_invalid_for_creations(
+                bot, (symbol,), snapshot=self.snapshot
+            )
+            and close_is_passive(
+                member,
+                instance.quotes.get(symbol),
+                now_ms=int(utc_ms()),
+                max_age_ms=bot._live_market_snapshot_fetch_max_age_ms(),
+            )
+        )
+
+    def record_submission(self, order):
+        self.submitted.append(order)
+
+    def confirm(self, bot):
+        if self.confirmations:
+            bot._request_authoritative_confirmation(self.confirmations)
+            self.confirmations.clear()
+
+
+def bind_ordinary_create_wave(bot, orders, snapshot):
+    """Choose a wave after order-specific admission, while the original plan is current."""
+    import asyncio
+    from utils import utc_ms
+    from live.bitunix_create_wave import select_ordinary_close_wave
+
+    instance = getattr(bot, "_hsl_live", None)
+    if instance is None or snapshot is None or runtime.enabled(bot):
+        return None
+    recovery = getattr(getattr(bot, "cca", None), "ordinary_create_recovery", None)
+    if recovery is not None and recovery.pending:
+        return None
+    now_ms = int(utc_ms())
+    members = select_ordinary_close_wave(
+        bot,
+        orders,
+        instance.quotes,
+        now_ms=now_ms,
+        max_age_ms=bot._live_market_snapshot_fetch_max_age_ms(),
+    )
+    if not members:
+        return None
+    if not all(
+        position_fill_sync.permits(bot, member.order, "create") for member in members
+    ):
+        return None
+    ledger = bot._ensure_freshness_ledger()
+    oldest_ms = min(
+        ledger.surface_updated_ms(surface)
+        for surface in ("balance", "positions", "open_orders")
+    )
+    account_time_left = (
+        oldest_ms + bot._live_market_snapshot_max_age_ms() - now_ms
+    ) / 1000
+    interval = float(bot.live_value("execution_delay_seconds"))
+    if not isfinite(interval) or min(interval, account_time_left) <= 0:
+        return None
+    return OrdinaryCreateWave(
+        members,
+        snapshot,
+        asyncio.get_running_loop().time() + min(interval, account_time_left),
+        account_cohort=instance._ordinary_account_cohort(),
+        existing_order_ids=frozenset(order["id"] for order in bot.fetched_open_orders),
+    )
+
+
+@dataclass
+class CurrentIoRetry:
+    """Transport retry state shared by replacement bots in one live process."""
+
+    failures: int = 0
+    category: str | None = None
+    retry_at: float = 0.0
+    next_outage_log_at: float = 0.0
+
+    def record_failure(self, *, now, category, error_type, retry_after, execution_delay):
+        self.failures += 1
+        base = 10.0 if category == "exchange_backpressure" else 2.0
+        delay = min(60.0, base * 2 ** min(self.failures - 1, 5) * uniform(1.0, 1.25))
+        delay = max(delay, retry_after, execution_delay)
+        self.retry_at = now + delay
+        if self.failures == 10 or (self.failures > 1 and now >= self.next_outage_log_at):
+            logging.error(
+                "[risk] current I/O outage persists | failures=%d error_type=%s retry_seconds=%.4g",
+                self.failures, error_type, delay,
+            )
+        elif category != self.category:
+            logging.warning(
+                "[risk] current I/O retry | category=%s error_type=%s retry_seconds=%.4g",
+                category, error_type, delay,
+            )
+        if self.failures in (1, 10) or now >= self.next_outage_log_at:
+            self.next_outage_log_at = now + 900.0
+        self.category = category
+
+    def recover(self):
+        if self.failures:
+            logging.info("[risk] current I/O recovered | failed_cycles=%d", self.failures)
+        self.failures = 0
+        self.category = None
+        self.retry_at = 0.0
+        self.next_outage_log_at = 0.0
+
+
 class Owner:
     def __init__(self, bot):
         import asyncio
@@ -129,27 +621,43 @@ class Owner:
         self._schedule_clock = monotonic
         self._next_sources = self._next_history = 0.0
         self._ordinary = None
+        self._ordinary_quote_retry = None
         self._account_report = None
         self._ordinary_started_ms = None
         self._cycle_running = False
         self._running = False
         self.bot = bot
+        self._current_io_retry = getattr(bot, "_current_io_retry_state", None)
+        if self._current_io_retry is None:
+            self._current_io_retry = CurrentIoRetry()
         self.sources = {}
         self.quotes = {}
         self._waves = {}
+        self._protective_batch = None
+        self._ordinary_cancel_wave = None
+        self._ordinary_create_wave = None
+        self._retired_ordinary_receipts = weakref.WeakSet()
+        self._ordinary_deferral_count = 0
+        self._ordinary_deferred_since = None
+        self._ordinary_starvation_reported = False
         self._quote_tasks = {}
         self._quote_started = {}
         self._discard_quote_tasks = set()
         self._quote_cursor = 0
         self._position_observation = None
+        # Transport clock configuration survives replacement of disposable
+        # HSL observation/replay owners; real live uses UTC by default.
+        self._observation_clock_offset = getattr(bot, "_hsl_observation_clock_offset", None)
+        self._account_clock_projector = getattr(bot, "_hsl_account_clock_projector", None)
 
-    def capture(self, quotes=None, *, target=None):
+    def capture(self, quotes=None, *, target=None, ordinary_receipts=None):
         # Factual caches only. The adapter clips every observation again to the
         # current window; neither prior GREEN nor prior RED is an input.
         bot = self.bot
         if quotes is not None:
             self.quotes.update(quotes)
         now_utc, max_age = self.remember_position()
+        balance_observed_ms = bot._ensure_freshness_ledger().surfaces["balance"].updated_ms
         requests, unavailable = runtime.capture(
             bot,
             self.quotes,
@@ -164,8 +672,18 @@ class Owner:
             position_observation=self._position_observation,
             use_observed_fills=True,
             target=target,
+            observation_clock_offset_ms=(
+                0 if self._observation_clock_offset is None
+                else self._observation_clock_offset(now_utc)
+            ),
+            account_clock_projector=self._account_clock_projector,
+            fact_clock_projector=getattr(bot, "_hsl_fact_clock_projector", None),
         )
-        decisions = runtime.evaluate(requests)
+        evaluated = runtime.evaluate(requests)
+        if any(not isinstance(item, (runtime.Decision, runtime.Unavailable)) for item in evaluated):
+            raise runtime.InvalidHslOutput("invalid HSL evaluation result type")
+        decisions = tuple(item for item in evaluated if isinstance(item, runtime.Decision))
+        unavailable += tuple(item for item in evaluated if isinstance(item, runtime.Unavailable))
         wave = Wave(
             now_utc,
             self._position_observation.observed_ms,
@@ -176,6 +694,17 @@ class Owner:
             runtime.observe_open_orders(bot),
             bot.get_raw_balance(),
             int(getattr(bot, "_account_invalidation_generation", 0)),
+            balance_observed_ms=balance_observed_ms,
+            ordinary_receipts=ordinary_receipts,
+            ordinary=ordinary_receipts is not None,
+            snapped_balance=(
+                bot.get_hysteresis_snapped_balance()
+                if ordinary_receipts is not None
+                else None
+            ),
+            fill_write_facts=(
+                self._fill_write_facts() if ordinary_receipts is not None else None
+            ),
         )
         return wave
 
@@ -187,12 +716,21 @@ class Owner:
         previous = self._position_observation
         now_utc = int(utc_ms())
         max_age = int(bot._live_market_snapshot_max_age_ms())
-        if (
-            previous is None
-            or previous.payload != current_position.payload
-            or previous.generation != current_position.generation
-            or not 0 <= now_utc - previous.observed_ms <= max_age // 2
-        ):
+        retain = (
+            previous is not None
+            and previous.payload == current_position.payload
+            and previous.generation == current_position.generation
+            and 0 <= now_utc - previous.observed_ms <= max_age // 2
+        )
+        if retain and self._account_clock_projector is not None:
+            observed = self._account_clock_projector(
+                "positions", previous.revision, previous.observed_ms
+            )
+            now_event = int(bot.get_exchange_time())
+            if type(observed) is not int or not 0 < observed <= now_event:
+                raise ValueError("invalid projected HSL account clock")
+            retain = now_event - observed <= max_age // 2
+        if not retain:
             self._position_observation = current_position
         return now_utc, max_age
 
@@ -201,99 +739,410 @@ class Owner:
 
         record(self.bot, wave)
 
+    def waiting_for_local_write(self, order):
+        from utils import utc_ms
+
+        token = order.get("_hsl_wave")
+        if token is None or token != getattr(self, "_last_write_wave", None):
+            return False
+        wave = self._waves.get(token)
+        now = int(utc_ms())
+        if wave is None or self._account_facts_mismatch_reason(wave) is not None:
+            return False
+        reason = self._account_mismatch_reason(wave, now)
+        if reason not in {"current_account_inputs_unavailable", "required_fill_facts_changed"}:
+            return False
+        if reason == "required_fill_facts_changed":
+            current = self.required_fill_facts()
+            if current is None or current[0] != wave.required_fills[0] or current[1]:
+                return False
+        ledger = self.bot._ensure_freshness_ledger()
+        max_age = self.bot._live_market_snapshot_max_age_ms()
+        pending = getattr(self.bot, "_authoritative_pending_confirmations", {})
+        return all(
+            0 <= now - ledger.surfaces[name].updated_ms <= max_age
+            for name in ("balance", "positions", "open_orders")
+        ) and any(ledger.surfaces[name].epoch < epoch for name, epoch in pending.items())
+
     def _account_matches(self, wave, now):
         return self._account_mismatch_reason(wave, now) is None
 
-    def _account_mismatch_reason(self, wave, now):
-        bot = self.bot
+    def _account_mismatch_reason(self, wave, now, *, check_plan_decisions=True):
         if self._shutdown_requested():
             return "shutdown"
         if self._refresh_lock.locked():
             return "account_refresh_in_progress"
+        receipts = wave.ordinary_receipts
+        if wave.ordinary_receipt_ref is not None:
+            receipts = wave.ordinary_receipt_ref()
+            if receipts is None:
+                return "ordinary_plan_retired"
+        if receipts is not None and receipts in self._retired_ordinary_receipts:
+            return "ordinary_plan_retired"
+        if self._current_account_unavailable(now):
+            return "current_account_inputs_unavailable"
+        if receipts is not None and check_plan_decisions:
+            reason = self._ordinary_receipt_mismatch(wave, receipts)
+            if reason is not None:
+                return reason
+        reason = self._account_facts_mismatch_reason(wave)
+        if reason == "account_facts_changed":
+            return reason
         if (
             wave.required_fills is not None
             and wave.required_fills != self.required_fill_facts()
         ):
             return "required_fill_facts_changed"
-        # Expiry is retryable only if every other admission condition passed.
-        ledger = bot._ensure_freshness_ledger()
-        pending = getattr(bot, "_authoritative_pending_confirmations", {})
-        max_age = bot._live_market_snapshot_max_age_ms()
-        expired = False
-        for surface in ("balance", "positions", "open_orders"):
-            state = ledger.surfaces[surface]
+        return reason
+
+    def _ordinary_receipt_mismatch(self, wave, receipts):
+        current = self.ordinary_receipts()
+        if receipts.matches(current):
+            return None
+        if runtime.enabled(self.bot):
+            current_wave = self.capture()
+            symbols = wave.plan_symbols
+            if symbols is None:
+                symbols = set(self.bot.positions) | set(self.bot.open_orders)
+            unchanged = all(
+                wave.permission(symbol, pside) == current_wave.permission(symbol, pside)
+                for symbol in symbols
+                for pside in ("long", "short")
+            )
+        else:
+            unchanged = True
+        return receipts.mismatch_reason(current, decisions_unchanged=unchanged)
+
+    def _fill_write_facts(self):
+        bot = self.bot
+        state = bot._ensure_freshness_ledger().surfaces["fills"]
+        minimum = max(
+            1, getattr(bot, "_authoritative_pending_confirmations", {}).get("fills", 0)
+        )
+        return state.signature, state.epoch >= minimum
+
+    def _needs_fill_write_facts(self, order):
+        if order.get("reduce_only"):
+            order_type = order.get("pb_order_type", "")
+            return order_type.startswith("close_unstuck_") or (
+                self.bot._loss_gate_enabled()
+                and not realized_close_admission.proven_profitable_passive_close(
+                    self.bot, order
+                )
+            )
+        cooldown = getattr(self.bot, "_entry_cooldown_horizon", None)
+        return (
+            callable(cooldown) and cooldown(order["position_side"], order["symbol"]) > 0
+        )
+
+    def _record_ordinary_deferral(self, reason):
+        from live import event_emitters
+        from live.event_bus import EventTypes
+
+        now = monotonic()
+        if self._ordinary_deferred_since is None:
+            self._ordinary_deferred_since = now
+        self._ordinary_deferral_count += 1
+        elapsed = now - self._ordinary_deferred_since
+        if self._ordinary_starved() and not self._ordinary_starvation_reported:
+            self._ordinary_starvation_reported = True
+            event_emitters.emit_close_liveness_alarm(
+                self.bot,
+                EventTypes.ORDINARY_PLANNING_STARVED,
+                reason_code=reason,
+                data={
+                    "deferral_count": self._ordinary_deferral_count,
+                    "stalled_seconds": elapsed,
+                },
+            )
+
+    def _ordinary_starved(self):
+        return self._ordinary_deferred_since is not None and (
+            self._ordinary_deferral_count >= ORDINARY_DEFERRAL_LIMIT
+            or monotonic() - self._ordinary_deferred_since >= ORDINARY_DEFERRAL_SECONDS
+        )
+
+    def _next_deferral_is_starved(self):
+        return (
+            self._ordinary_deferral_count + 1 >= ORDINARY_DEFERRAL_LIMIT
+            or self._ordinary_starved()
+        )
+
+    def _reset_ordinary_deferrals(self):
+        self._ordinary_deferral_count = 0
+        self._ordinary_deferred_since = None
+        self._ordinary_starvation_reported = False
+
+    def _fresh_close_quote(self, symbol, now):
+        quote = self.quotes.get(symbol)
+        return (
+            quote is not None
+            and quote.is_valid()
+            and 0 < quote.fetched_ms <= now
+            and now - quote.fetched_ms <= self.bot._live_market_snapshot_max_age_ms()
+        )
+
+    def _scoped_closes(self, wave, orders, now):
+        """Keep Rust's close intent for positions and orders that still match."""
+        from live.executor import _is_ordinary_limit_close, _order_is_panic
+
+        bot = self.bot
+        if (
+            self._shutdown_requested()
+            or self._refresh_lock.locked()
+            or self._current_account_unavailable(now)
+            or wave.snapped_balance != bot.get_hysteresis_snapped_balance()
+        ):
+            return []
+        positions = {}
+        for symbol, pside, size, basis in json.loads(wave.positions):
+            positions.setdefault(symbol, {})[pside] = (size, basis)
+        before_orders = {}
+        after_orders = {}
+        for source, grouped in (
+            (wave.open_orders, before_orders),
+            (runtime.observe_open_orders(bot), after_orders),
+        ):
+            for symbol, row in source:
+                grouped.setdefault(symbol, []).append(row)
+        allowed = []
+        for order in orders:
+            if not _is_ordinary_limit_close(order) or _order_is_panic(order):
+                continue
+            symbol, pside = order["symbol"], order["position_side"]
+            current = {
+                side: (pos["size"], pos["price"])
+                for side, pos in bot.positions.get(symbol, {}).items()
+                if pos["size"] != 0
+            }
             if (
-                not 0 < state.updated_ms <= now
-                or int(pending.get(surface, 0)) > state.epoch
+                pside not in current
+                or not 0 < abs(order["qty"]) <= abs(current[pside][0])
+                or current != positions.get(symbol)
+                or before_orders.get(symbol) != after_orders.get(symbol)
+                or not self._fresh_close_quote(symbol, now)
+                or bot.get_forced_PB_mode(pside, symbol) == "manual"
+                or self._needs_fill_write_facts(order)
             ):
-                return "current_account_inputs_unavailable"
-            if now - state.updated_ms > max_age:
-                expired = True
-        if wave.generation != int(getattr(bot, "_account_invalidation_generation", 0)):
-            return "account_generation_changed"
-        if wave.positions != runtime.observe_positions(bot).payload:
-            return "positions_changed"
-        if wave.open_orders != runtime.observe_open_orders(bot):
-            return "open_orders_changed"
+                continue
+            allowed.append(order)
+        return allowed
+
+    def _account_facts_mismatch_reason(self, wave):
+        bot = self.bot
+        # A complete plan requires its original account generation and facts.
+        if (
+            wave.generation != int(getattr(bot, "_account_invalidation_generation", 0))
+            or wave.positions != runtime.observe_positions(bot).payload
+            or wave.open_orders != runtime.observe_open_orders(bot)
+        ):
+            return "account_facts_changed"
         if wave.balance != bot.get_raw_balance():
             return "raw_balance_changed"
+        return None
 
-        return "account_surface_expired" if expired else None
+    def _can_retry_expired_account(self, wave, now):
+        """Check whether an account-unavailable rejection was caused only by expiry."""
+        bot = self.bot
+        ledger = bot._ensure_freshness_ledger()
+        pending = getattr(bot, "_authoritative_pending_confirmations", {})
+        for surface in ("balance", "positions", "open_orders"):
+            state = ledger.surfaces[surface]
+            if not 0 < state.updated_ms <= now or int(pending.get(surface, 0)) > state.epoch:
+                return False
+        return self._account_facts_mismatch_reason(wave) is None
 
-    def _defer_ordinary(
-        self, reason, *, phase, changed=(), details=None, gate_ms=None, plan=None
-    ):
-        def report():
-            bot = self.bot
-            ledger = bot._ensure_freshness_ledger()
-            payload = dict(details or {})
-            payload.update(
-                context=f"ordinary {phase}: {reason}",
-                defer_reason=reason,
-                epoch=ledger.epoch,
+    def _defer_ordinary(self, reason, *, phase, missing=(), changed_account_facts=()):
+        # This describes an existing discard, never an admission decision.
+        from live.events import run_diagnostic_step
+
+        from passivbot_monitor import observe_close_deferral
+
+        bot = self.bot
+        if reason in _CHURN_REASONS:
+            self._record_ordinary_deferral(reason)
+        if hasattr(bot, "positions"):
+            run_diagnostic_step(
+                "observe held close deferral",
+                lambda: observe_close_deferral(bot, reason),
             )
-            invalid = dict(payload.get("invalid", {}))
-            if changed:
-                invalid.update({fact: [{"reason": "changed"}] for fact in changed})
-            if plan is not None:
-                invalid["ordinary_plan"] = [
-                    dict(reason=reason, cancels=len(plan[0]), creates=len(plan[1]))
-                ]
-            if gate_ms is not None and reason in {
-                "account_surface_expired",
-                "current_account_inputs_unavailable",
-            }:
-                max_age = bot._live_market_snapshot_max_age_ms()
-                pending = getattr(bot, "_authoritative_pending_confirmations", {})
-                for name in ("balance", "positions", "open_orders"):
-                    state = ledger.surfaces[name]
-                    age = gate_ms - state.updated_ms if state.updated_ms > 0 else None
-                    if (
-                        age is None
-                        or not 0 <= age <= max_age
-                        or pending.get(name, 0) > state.epoch
-                    ):
-                        invalid[name] = [
-                            dict(reason=reason, age_ms=age, max_age_ms=max_age)
-                        ]
-                payload["missing"] = [
-                    name
-                    for name in ("balance", "positions", "open_orders")
-                    if name in invalid
-                ]
-            payload["invalid"] = invalid
-            bot._log_staged_execution_defer(payload, ordinary_discard=True)
+        details = dict(
+            context=f"ordinary {phase}: {reason}",
+            defer_reason=reason,
+            missing=list(missing),
+            required=["balance", "positions", "open_orders"],
+            invalid={"ordinary_plan": [{"reason": reason}]},
+            epoch=bot._ensure_freshness_ledger().epoch,
+        )
+        if changed_account_facts:
+            details["changed_account_facts"] = changed_account_facts
+        run_diagnostic_step(
+            "observe ordinary plan discard",
+            lambda: bot._log_staged_execution_defer(details, ordinary_discard=True),
+        )
 
-        run_diagnostic_step("report ordinary plan deferral", report)
+    async def prepare_ordinary_consumption(
+        self, prepared_account, *, joined_epoch=None, preparation=None, quotes=None,
+    ):
+        """Rebuild fill-dependent inputs after remote work, then freeze their cohort."""
+        candles = await self.bot._preload_trailing_candles(allow_remote_fetch=False)
+        if preparation is not None and not self.bot._orchestrator_preparation_is_current(preparation):
+            raise OrdinaryPlanDeferred("prepared_universe_changed")
+        return await self._consume_ordinary_candles(
+            prepared_account, candles, joined_epoch=joined_epoch, quotes=quotes
+        )
 
-    def admit(self, order):
+    async def _consume_ordinary_candles(self, prepared_account, candles, *, joined_epoch=None, quotes=None):
+        if prepared_account is not None:
+            self.require_ordinary_account(prepared_account, joined_epoch=joined_epoch)
+        receipts = self.ordinary_receipts()
+        # The prepared-candle route is a complete nonyielding derivation: no
+        # confirmation state can leak from an abandoned cache-read cohort.
+        await self.bot.update_trailing_data(
+            allow_remote_fetch=False, prepared_candles=candles, quotes=quotes
+        )
+        if prepared_account is not None:
+            self.require_ordinary_account(prepared_account, joined_epoch=joined_epoch)
+        reason = receipts.mismatch_reason(self.ordinary_receipts())
+        if reason is not None:
+            raise OrdinaryPlanDeferred(reason)
+        return receipts
+
+    def _current_account_unavailable(self, now):
+        bot = self.bot
+        ledger = bot._ensure_freshness_ledger()
+        pending = getattr(bot, "_authoritative_pending_confirmations", {})
+        return tuple(
+            surface
+            for surface in ("balance", "positions", "open_orders")
+            if (
+                (state := ledger.surfaces[surface]).updated_ms <= 0
+                or not 0 <= now - state.updated_ms <= bot._live_market_snapshot_max_age_ms()
+                or int(pending.get(surface, 0)) > state.epoch
+            )
+        )
+
+    async def refresh_ordinary_account(
+        self, prepared_account, *, allow_new_refresh: bool = True,
+        join_timeout_s: float | None = None,
+    ) -> bool:
+        """Confirm unchanged facts after slow preparation, before capturing permission.
+
+        A confirming read may advance receipt times, never rewrite an old one.
+        Changed economic facts still invalidate the prepared universe. This work
+        stays in the ordinary task. Protection never awaits EMA preparation.
+        With no new read allowed, return whether an existing refresh was joined.
+        """
+        import asyncio
+        from utils import utc_ms
+
+        bot = self.bot
+        if self._refresh_lock.locked():
+            # Timing out cancels only the ordinary lock waiter.
+            try:
+                async with asyncio.timeout(join_timeout_s):
+                    async with self._refresh_lock:
+                        pass
+            except TimeoutError as exc:
+                raise OrdinaryPlanDeferred("account_refresh_in_progress") from exc
+        elif not allow_new_refresh:
+            return False
+        if self._shutdown_requested():
+            raise OrdinaryPlanDeferred("shutdown")
+        if changed := self._ordinary_account_fact_changes(prepared_account):
+            raise OrdinaryPlanDeferred(
+                "account_facts_changed_during_preparation", changed_account_facts=changed
+            )
+        if allow_new_refresh and self._current_account_unavailable(int(utc_ms())):
+            from ccxt.base.errors import InvalidNonce, NetworkError
+            from live.state_refresh import AuthoritativeSurfaceUnavailable
+
+            try:
+                refreshed = await bot.refresh_protective_authoritative_state(
+                    require_balance=True
+                )
+            except InvalidNonce:
+                raise
+            except (NetworkError, AuthoritativeSurfaceUnavailable) as exc:
+                raise OrdinaryPlanDeferred(
+                    "current_account_refresh_unavailable",
+                    self._current_account_unavailable(int(utc_ms())),
+                ) from exc
+            if not refreshed:
+                raise OrdinaryPlanDeferred(
+                    "current_account_refresh_unavailable",
+                    self._current_account_unavailable(int(utc_ms())),
+                )
+        self.require_ordinary_account(prepared_account)
+        return True
+
+    def require_ordinary_account(self, prepared_account, *, joined_epoch=None):
+        from utils import utc_ms
+
+        if self._shutdown_requested():
+            raise OrdinaryPlanDeferred("shutdown")
+        if changed := self._ordinary_account_fact_changes(prepared_account):
+            raise OrdinaryPlanDeferred(
+                "account_facts_changed_during_preparation", changed_account_facts=changed
+            )
+        missing = self._current_account_unavailable(int(utc_ms()))
+        if missing:
+            raise OrdinaryPlanDeferred("current_account_inputs_unavailable", missing)
+        if self._refresh_lock.locked():
+            raise OrdinaryPlanDeferred("account_refresh_in_progress")
+        if joined_epoch is not None:
+            ledger = self.bot._ensure_freshness_ledger()
+            if ledger.epoch != joined_epoch:
+                raise OrdinaryPlanDeferred("account_cohort_changed_during_consumption")
+            # A failed refresh can release its lock with prior young receipts.
+            stamped = ledger.surfaces_at_epoch(joined_epoch)
+            missing = tuple(
+                surface for surface in ("balance", "positions", "open_orders")
+                if surface not in stamped
+            )
+            if missing:
+                raise OrdinaryPlanDeferred("current_account_inputs_unavailable", missing)
+
+    def admit(self, order, action=None):
         from utils import utc_ms
 
         if not position_fill_sync.permits(self.bot, order):
             return False
         wave = self._waves.get(order.get("_hsl_wave"))
-        if not isinstance(wave, Wave) or not self._account_matches(wave, int(utc_ms())):
+        now = int(utc_ms())
+        if not isinstance(wave, Wave):
             return False
+        scoped = wave.close_only
+        if not scoped:
+            # Reevaluate only the target's applicable HSL scope below. The
+            # handoff already checked the complete plan against new receipts.
+            reason = self._account_mismatch_reason(
+                wave, now, check_plan_decisions=False
+            )
+            if reason is not None:
+                scoped = wave.ordinary and reason in {
+                    "raw_balance_changed",
+                    "required_fill_facts_changed",
+                }
+                if not scoped:
+                    return False
+        if scoped:
+            receipt = (
+                wave.ordinary_receipt_ref()
+                if wave.ordinary_receipt_ref is not None
+                else None
+            )
+            if (
+                action != "create"
+                or receipt is None
+                or receipt in self._retired_ordinary_receipts
+                or not self._scoped_closes(wave, (order,), now)
+            ):
+                return False
+        if wave.ordinary and action == "create" and self._needs_fill_write_facts(order):
+            facts = self._fill_write_facts()
+            if not facts[1] or facts != wave.fill_write_facts:
+                return False
         # Capture is side-effect free with respect to diagnostic sinks. Reporting
         # happens after the protective wave, outside the write freshness budget.
         if order.get("_hsl_retired_panic") and self.bot.get_forced_PB_mode(
@@ -304,7 +1153,13 @@ class Owner:
         now = int(utc_ms())
         # A long synchronous reconstruction can consume the remaining freshness
         # budget even without an await. Recheck at the actual write boundary.
-        if not self._account_matches(wave, now):
+        if scoped:
+            if not self._scoped_closes(wave, (order,), now):
+                return False
+        elif (
+            self._account_mismatch_reason(wave, now, check_plan_decisions=False)
+            is not None
+        ):
             return False
         scopes = [
             d.scope
@@ -316,18 +1171,33 @@ class Owner:
                 p["size"] != 0 and any(matches(scope, symbol, side) for scope in scopes)
                 for side, p in sides.items()
             ):
-                quote = self.quotes.get(symbol)
-                if (
-                    quote is None
-                    or not quote.is_valid()
-                    or not 0 < quote.fetched_ms <= now
-                    or now - quote.fetched_ms
-                    > self.bot._live_market_snapshot_max_age_ms()
-                ):
+                if not self._fresh_close_quote(symbol, now):
                     return False
         before = wave.permission(order["symbol"], order["position_side"])
         after = current.permission(order["symbol"], order["position_side"])
-        return after[0] != "unavailable" and before == after
+        if before != after:
+            return False
+        if after[0] == "unavailable":
+            from live import executor
+
+            return (
+                wave.ordinary
+                and self._fresh_close_quote(order["symbol"], now)
+                and self.bot.get_forced_PB_mode(order["position_side"], order["symbol"])
+                != "manual"
+                and (
+                    (
+                        action == "create"
+                        and executor._is_ordinary_limit_close(order)
+                        and realized_close_admission.is_strategy_take_profit(order)
+                    )
+                    or (
+                        action == "cancel"
+                        and self.bot._canonical_open_order_reduce_only(order) is False
+                    )
+                )
+            )
+        return True
 
     def _shutdown_requested(self):
         from passivbot import Passivbot
@@ -336,7 +1206,24 @@ class Owner:
 
     def bind(self, wave, cancels, creates, *, ordinary=False):
         if ordinary:
-            wave = replace(wave, required_fills=self.required_fill_facts())
+            wave = replace(
+                wave,
+                ordinary=True,
+                required_fills=(
+                    self.required_fill_facts()
+                    if not wave.close_only
+                    else wave.required_fills
+                ),
+                plan_symbols=frozenset(
+                    order["symbol"] for order in (*cancels, *creates)
+                ),
+                ordinary_receipt_ref=(
+                    weakref.ref(wave.ordinary_receipts)
+                    if wave.ordinary_receipts is not None
+                    else None
+                ),
+                ordinary_receipts=None,
+            )
         # A fresh owner must not recycle an old order's receipt identifier.
         token = uuid4().hex
         self._waves[token] = wave
@@ -344,6 +1231,7 @@ class Owner:
             del self._waves[next(iter(self._waves))]
         for order in (*cancels, *creates):
             order["_hsl_wave"] = token
+        return token
 
     async def protect(self, *, deferred_reports=None):
         """One finite wave over all currently evaluable RED scopes.
@@ -356,6 +1244,8 @@ class Owner:
         if self._shutdown_requested():
             return False
         if not runtime.enabled(bot):
+            return False
+        if self._protective_batch is not None:
             return False
         symbols = {
             symbol
@@ -413,12 +1303,26 @@ class Owner:
                     )
                 )
             cancels.extend(retired)
-            if self._shutdown_requested():
+            if self._shutdown_requested() or self._protective_batch is not None:
                 return False
-            self.bind(wave, cancels, creates)
-            await bot.execute_order_plan_to_exchange(
-                cancels, creates, configure_creations=False
-            )
+            if any(
+                order.get("reduce_only") is not True
+                or order.get("pb_order_type") != f"close_panic_{order['position_side']}"
+                for order in creates
+            ):
+                raise runtime.InvalidHslOutput("non-protective creation in HSL batch")
+            token = self.bind(wave, cancels, creates)
+            batch = self._protective_batch = ProtectiveBatch(wave, tuple(cancels), tuple(creates))
+            try:
+                await bot.execute_order_plan_to_exchange(
+                    cancels, creates, configure_creations=False
+                )
+            finally:
+                self._protective_batch = None
+                self._waves.pop(token, None)
+                # The normal executor records confirmations with its wave.
+                # Flush any remaining debt on error or cancellation too.
+                batch.confirm(bot)
             return bool(cancels or creates)
         finally:
             # Synchronous projection/logging must not age a wave before its
@@ -433,9 +1337,7 @@ class Owner:
         if not runtime.enabled(bot) or bot._pnls_manager is None:
             return set()
         now = int(bot.get_exchange_time())
-        start = max(
-            0, now - round(bot.config["live"]["pnls_max_lookback_days"] * 86_400_000)
-        )
+        start = runtime.history_start_ms(bot, now)
         tape = runtime.capture_fills(
             bot._pnls_manager.get_events(start_ms=start), bot.c_mults
         )
@@ -467,7 +1369,8 @@ class Owner:
                 try:
                     result = task.result()
                 except (NetworkError, MarketSnapshotUnavailable):
-                    # A failed refresh does not invalidate a still-fresh quote.
+                    # A transient refresh failure does not invalidate a prior
+                    # observation or change its fetch time.
                     continue
                 if not discarded:
                     quotes.update(result)
@@ -480,7 +1383,9 @@ class Owner:
         for symbol in ordered:
             if symbol not in self._quote_tasks and len(self._quote_tasks) < 8:
                 self._quote_tasks[symbol] = asyncio.create_task(
-                    self.bot._get_orchestrator_market_snapshots([symbol])
+                    self.bot._get_orchestrator_market_snapshots(
+                        [symbol], record_surface=False
+                    )
                 )
                 self._quote_started[symbol] = monotonic()
                 self._quote_cursor += 1
@@ -499,8 +1404,7 @@ class Owner:
                     task.cancel()
         collect()
         self.quotes.update(quotes)
-        # Earlier factual quotes remain usable only until their original TTL;
-        # capture validates each fetched time, including held marks.
+        # Capture and admission enforce the original TTL for held marks.
         return {
             symbol: quote for symbol, quote in self.quotes.items() if symbol in symbols
         }
@@ -510,6 +1414,61 @@ class Owner:
             task = getattr(self, name, None)
             if task is not None and task.done():
                 task.result()
+
+    async def wait_for_ordinary_fill_refresh(self):
+        """Give the owned fill refresh a bounded head start before ordinary capture."""
+
+        if self._refresh_lock.locked():
+            # Join the account read before selecting the current fill task.
+            # Eager refreshes are scheduled before the owner yields to waiters.
+            async with self._refresh_lock:
+                pass
+        await self._wait_for_owned_fill_task(getattr(self, "_fill_task", None))
+
+    async def _wait_for_owned_fill_task(self, task):
+        import asyncio
+
+        if self._shutdown_requested():
+            raise OrdinaryPlanDeferred("shutdown")
+        if task is None:
+            return
+        if not task.done():
+            # Neither a timeout nor ordinary cancellation cancels the owner's read.
+            await asyncio.wait((task,), timeout=2.0)
+            if self._shutdown_requested():
+                raise OrdinaryPlanDeferred("shutdown")
+        if task.done():
+            task.result()
+
+    def _history_window_coverage_ready(self, start_ms: int, end_ms: int) -> bool:
+        bot = self.bot
+        status_fn = getattr(bot, "_fill_history_coverage_status", None)
+        if callable(status_fn):
+            status = status_fn(start_ms=start_ms, end_ms=end_ms)
+            return bool(isinstance(status, dict) and status.get("ready", False))
+        manager = getattr(bot, "_pnls_manager", None)
+        get_coverage_status = getattr(manager, "get_coverage_status", None)
+        if not callable(get_coverage_status):
+            return False
+        status = get_coverage_status(start_ms=start_ms, end_ms=end_ms)
+        return bool(isinstance(status, dict) and status.get("ready", False))
+
+    def _history_window_repair_start_ms(self, now):
+        if not runtime.enabled(self.bot) or now < getattr(
+            self, "_next_history_window", 0.0
+        ):
+            return None
+        end = int(self.bot.get_exchange_time())
+        start_ms = runtime.history_start_ms(self.bot, end)
+        if self._history_window_coverage_ready(start_ms, end):
+            return None
+        return start_ms
+
+    def _strict_fill_coverage_ready(self) -> bool:
+        ready_fn = getattr(self.bot, "_fill_history_coverage_ready", None)
+        if not callable(ready_fn):
+            return True
+        return bool(ready_fn())
 
     def schedule_history(self):
         import asyncio
@@ -524,18 +1483,45 @@ class Owner:
         # Ordinary fill consumers keep their own readiness gates. This task only
         # refreshes their canonical manager; it does not stamp synthetic readiness.
         now = self._schedule_clock()
+        if now < getattr(self, "_history_retry_after", 0.0):
+            return
+        if now < getattr(self, "_strict_lookback_retry_at", 0.0):
+            if not self._strict_fill_coverage_ready():
+                return
+            self._strict_lookback_retry_at = 0.0
         kwargs = {}
         if runtime.enabled(self.bot) and now >= getattr(
             self, "_next_history_window", 0.0
         ):
-            end = int(self.bot.get_exchange_time())
-            kwargs["since_ms"] = max(
-                0,
-                end
-                - round(self.bot.config["live"]["pnls_max_lookback_days"] * 86_400_000),
-            )
+            if self._history_window_repair_start_ms(now) is not None:
+                kwargs["prove_hsl_window"] = True
+            else:
+                self._history_window_retry_failures = 0
+                self._strict_lookback_retry_at = 0.0
             self._next_history_window = now + 900.0
         self._fill_task = asyncio.create_task(self._refresh_history(kwargs))
+
+    def _schedule_periodic_history(self, now):
+        if now >= self._next_history:
+            self.schedule_history()
+            self._next_history = max(getattr(self, "_next_history", 0.0), now + 5.0)
+
+    def _can_delay_periodic_history(self, now):
+        bot = self.bot
+        task = getattr(self, "_fill_task", None)
+        if (
+            # Keep bootstrap and history-window repair eager.
+            getattr(bot, "_hsl_fill_observation", None) is None
+            or self._history_window_repair_start_ms(now) is not None
+            or (task is not None and not task.done())
+        ):
+            return False
+        pending = getattr(bot, "_authoritative_pending_confirmations", {})
+        fill_epoch = bot._ensure_freshness_ledger().surfaces["fills"].epoch
+        if int(pending.get("fills", 0)) > fill_epoch:
+            return False
+        required_fills = self.required_fill_facts()
+        return required_fills is None or required_fills[1]
 
     async def _refresh_history(self, kwargs):
         import asyncio
@@ -546,24 +1532,100 @@ class Owner:
         # Give the actual millisecond clock a chance to separate the account
         # read from the tail read. A tied observation stays explicitly uncertain.
         await asyncio.sleep(0.001)
+        retry_after = 0.0
+        attempted_exc = False
+        self.bot._last_fill_refresh_retry_after_seconds = 0.0
+        self.bot._last_fill_refresh_block_reason = None
+        self.bot._last_fill_refresh_hsl_window_attempted = True
         try:
             ready = await self.bot.update_pnls(source="hsl", **kwargs)
+            retry_after = max(
+                0.0,
+                float(getattr(self.bot, "_last_fill_refresh_retry_after_seconds", 0.0) or 0.0),
+            )
         except (
             NetworkError,
             OSError,
             AuthoritativeSurfaceUnavailable,
             FillEventDataError,
         ) as exc:
+            attempted_exc = True
+            retry_after = max(0.0, float(getattr(exc, "retry_after_seconds", 0.0) or 0.0))
             logging.warning(
                 "[risk] hsl history repair unavailable | error_type=%s",
                 type(exc).__name__,
             )
             ready = False
+        clock_now = self._schedule_clock()
+        if retry_after > 0.0:
+            retry_until = clock_now + retry_after
+            self._history_retry_after = max(
+                getattr(self, "_history_retry_after", 0.0), retry_until
+            )
+            self._next_history = max(getattr(self, "_next_history", 0.0), retry_until)
         if not ready:
             # A failed/incomplete refresh cannot leave an older tape certified
             # for ordinary fill consumers. The canonical successful refresh owns
             # renewal; account-only and protective actions do not require fills.
             self.bot._request_authoritative_confirmation({"fills"})
+        if kwargs.get("prove_hsl_window"):
+            if runtime.enabled(self.bot):
+                end = int(self.bot.get_exchange_time())
+                window_ready = self._history_window_coverage_ready(
+                    runtime.history_start_ms(self.bot, end), end
+                )
+            else:
+                window_ready = True
+            if window_ready:
+                self._history_window_retry_failures = 0
+                self._strict_lookback_retry_at = 0.0
+            else:
+                io_retry_at = float(
+                    getattr(getattr(self, "_current_io_retry", None), "retry_at", 0.0) or 0.0
+                )
+                block_reason = getattr(self.bot, "_last_fill_refresh_block_reason", None)
+                local_skip = (
+                    not ready
+                    and not attempted_exc
+                    and retry_after <= 0.0
+                    and block_reason in {"position_fill_settling", "fill_refresh_skipped"}
+                )
+                strict_bootstrap_only = (
+                    ready
+                    and not attempted_exc
+                    and retry_after <= 0.0
+                    and not getattr(
+                        self.bot, "_last_fill_refresh_hsl_window_attempted", True
+                    )
+                )
+                if local_skip or strict_bootstrap_only:
+                    if strict_bootstrap_only:
+                        self._strict_lookback_retry_at = 0.0
+                    self._next_history_window = max(
+                        clock_now,
+                        float(getattr(self, "_history_retry_after", 0.0) or 0.0),
+                        io_retry_at,
+                    )
+                else:
+                    failures = int(getattr(self, "_history_window_retry_failures", 0)) + 1
+                    self._history_window_retry_failures = failures
+                    backoff = min(900.0, 60.0 * (2 ** min(failures - 1, 4)))
+                    if retry_after > 0.0 or clock_now < io_retry_at:
+                        self._next_history_window = max(
+                            getattr(self, "_next_history_window", 0.0),
+                            clock_now + backoff,
+                            clock_now + retry_after,
+                            io_retry_at,
+                        )
+                    else:
+                        self._next_history_window = clock_now + backoff
+                    if not self._strict_fill_coverage_ready():
+                        self._strict_lookback_retry_at = max(
+                            getattr(self, "_strict_lookback_retry_at", 0.0),
+                            self._next_history_window,
+                        )
+                    else:
+                        self._strict_lookback_retry_at = 0.0
         return ready
 
     def schedule_sources(self):
@@ -585,11 +1647,9 @@ class Owner:
             from utils import utc_ms
 
             self._reader = CandleSourceReader(
-                self.bot.cm, observation_clock=lambda: int(utc_ms())
+                self.bot.cm, observation_clock=lambda: int(utc_ms()),
+                receipt_observer=getattr(self.bot, "_hsl_candle_receipt_observer", None),
             )
-        self._source_task = asyncio.create_task(self._read_sources())
-
-    async def _read_sources(self):
         bot = self.bot
         symbols = {
             symbol
@@ -597,15 +1657,19 @@ class Owner:
             if any(position["size"] != 0 for position in sides.values())
         }
         symbols.update(self.history_symbols())
+        # Own the requested cohort before protection can close its last held
+        # position and before the canonical closing fill becomes visible.
+        self._source_task = asyncio.create_task(self._read_sources(tuple(sorted(symbols))))
+
+    async def _read_sources(self, symbols):
+        bot = self.bot
         self.sources = {
             symbol: source
             for symbol, source in self.sources.items()
             if symbol in symbols
         }
         now = int(bot.get_exchange_time())
-        start = max(
-            0, now - round(bot.config["live"]["pnls_max_lookback_days"] * 86_400_000)
-        )
+        start = runtime.history_start_ms(bot, now)
         # Publish each factual result as it arrives; no all-symbol barrier.
         for symbol in sorted(symbols):
             self.sources[symbol] = await self._reader.acquire(
@@ -650,25 +1714,62 @@ class Owner:
             ("strategy_balance", before[2], after[2]),
             ("required_fills", before[3], after[3]),
         )
-        return tuple(
-            fact for fact, previous, current in comparisons if previous != current
+        return tuple(fact for fact, previous, current in comparisons if previous != current)
+
+    def ordinary_receipts(self):
+        # Retain exact receipts to detect a new observation. Admission compares
+        # the resulting HSL permission when those observations are replaced.
+        return OrdinaryReceipts(
+            tuple(sorted(self.sources.items())),
+            getattr(self.bot, "_hsl_fill_observation", None),
         )
 
-    async def _ordinary_plan(self):
-        bot = self.bot
+    async def _ordinary_preparation_account(self):
+        await realized_close_admission.recover(self.bot)
         account = self.account_facts()
+        required_fills = account[3]
+        task = getattr(self, "_fill_task", None)
+        if (
+            required_fills is not None
+            and not required_fills[1]
+            and task is not None
+            and not task.done()
+        ):
+            _, details = self.bot._staged_execution_ready_state(
+                include_market_snapshot=False, context="hsl ordinary planning"
+            )
+            if details.get("missing") == ["fills"]:
+                # Give this owned read a bounded chance to settle before the
+                # staged gate would discard preparation for missing fills.
+                await self._wait_for_owned_fill_task(task)
+                return self.account_facts()
+        return account
+
+    async def _ordinary_plan(self):
+        account = await self._ordinary_preparation_account()
+        plan = None
+        try:
+            plan = await self._prepare_ordinary_plan(account)
+            return plan
+        finally:
+            self._release_planning_wave(plan)
+
+    async def _prepare_ordinary_universe(self, account, *, tolerate_scope_churn=False):
+        bot = self.bot
         await bot.prepare_planning_universe()
-        if changed := self._ordinary_account_fact_changes(account):
+        changed = self._ordinary_account_fact_changes(account)
+        if changed and (not tolerate_scope_churn or "strategy_balance" in changed):
             self._defer_ordinary(
-                "account_facts_changed", phase="preparation", changed=changed
+                "account_facts_changed", phase="preparation", changed_account_facts=changed
             )
             return None
-        if not await bot.refresh_market_state_if_needed():
+        if not await bot.refresh_market_state_if_needed(trailing_acquisition_only=True):
             self._defer_ordinary("market_inputs_unavailable", phase="preparation")
             return None
-        if changed := self._ordinary_account_fact_changes(account):
+        changed = self._ordinary_account_fact_changes(account)
+        if changed and (not tolerate_scope_churn or "strategy_balance" in changed):
             self._defer_ordinary(
-                "account_facts_changed", phase="preparation", changed=changed
+                "account_facts_changed", phase="preparation", changed_account_facts=changed
             )
             return None
         ready, details = bot._staged_execution_ready_state(
@@ -676,27 +1777,372 @@ class Owner:
         )
         if not ready:
             self._defer_ordinary(
-                "staged_inputs_unavailable", phase="preparation", details=details
+                "staged_inputs_unavailable", phase="preparation",
+                missing=details.get("missing", ()),
             )
             return None
-        cancels, creates = await bot.calc_orders_to_cancel_and_create()
-        if changed := self._ordinary_account_fact_changes(account):
+        return True
+
+    async def _prepare_ordinary_plan(self, account):
+        bot = self.bot
+        if not await self._prepare_ordinary_universe(account):
+            return None
+        try:
+            cancels, creates = await bot.calc_orders_to_cancel_and_create()
+        except OrdinaryPlanDeferred as exc:
             self._defer_ordinary(
-                "account_facts_changed", phase="after_reconciliation", changed=changed
+                exc.reason, phase="consumption", missing=exc.missing,
+                changed_account_facts=exc.changed_account_facts,
             )
             return None
-        # Preparation may span confirming raw-balance changes. Ordinary Rust
-        # risk consumes the latest raw balance at its actual calculation, so
-        # reconciliation and submission must retain that exact observation.
-        if bot._hsl_planning_wave.balance != bot.get_raw_balance():
-            self._defer_ordinary("raw_balance_changed", phase="after_reconciliation")
+        return self._freeze_ordinary_plan(account, cancels, creates)
+
+    async def _acquire_ordinary_inputs(self):
+        from live import reconciler
+        from utils import utc_ms
+
+        if self._shutdown_requested():
             return None
-        # Empty plans need the same immutable receipt as nonempty plans. An
-        # order dictionary is not the authority for the completed calculation.
-        wave = replace(
-            bot._hsl_planning_wave, required_fills=self.required_fill_facts()
+        missing = self._current_account_unavailable(int(utc_ms()))
+        if missing:
+            self._defer_ordinary(
+                "current_account_inputs_unavailable", phase="preparation", missing=missing
+            )
+            return None
+        bot = self.bot
+        account = await self._ordinary_preparation_account()
+        tolerate_scope_churn = self._next_deferral_is_starved()
+        if not await self._prepare_ordinary_universe(
+            account, tolerate_scope_churn=tolerate_scope_churn
+        ):
+            return None
+        try:
+            symbols = sorted(set(bot.active_symbols))
+            strategy_minute = bot._completed_candle_health_now_ms() // 60_000
+
+            def entry_anchors():
+                getter = getattr(bot, "_get_last_increase_fill_timestamps", None)
+                return getter(symbols) if getter is not None else {}
+
+            def open_order_symbols():
+                return {symbol for symbol, orders in bot.open_orders.items() if orders}
+
+            initial_open_order_symbols = open_order_symbols()
+            initial_entry_anchors = entry_anchors()
+            initial_anchors = bot._get_last_position_change_anchors()
+            strategy = await bot._prepare_orchestrator_inputs(symbols)
+            await self.wait_for_ordinary_fill_refresh()
+            anchors = bot._get_last_position_change_anchors()
+            quotes = await self._acquire_ordinary_quotes(symbols)
+            if changed := self._ordinary_account_fact_changes(account):
+                universe_current = (
+                    not (open_order_symbols() - initial_open_order_symbols)
+                    and symbols == sorted(set(bot.active_symbols))
+                    and strategy_minute
+                    == bot._completed_candle_health_now_ms() // 60_000
+                    and bot._orchestrator_preparation_is_current(strategy)
+                )
+                anchors_current = (
+                    initial_entry_anchors == entry_anchors()
+                    and initial_anchors == anchors
+                    and anchors == bot._get_last_position_change_anchors()
+                )
+                if (
+                    universe_current
+                    and tolerate_scope_churn
+                    and "strategy_balance" not in changed
+                    and ("positions" in changed or not anchors_current)
+                ):
+                    return _OrdinaryPreparation(
+                        account, strategy, strategy_minute, initial_anchors, quotes
+                    )
+                if (
+                    not universe_current
+                    or "positions" in changed
+                    or not anchors_current
+                ):
+                    raise OrdinaryPlanDeferred(
+                        "account_facts_changed_during_preparation", changed_account_facts=changed
+                    )
+                account = self.account_facts()
+                if account[3] is not None and not account[3][1]:
+                    raise OrdinaryPlanDeferred("current_account_inputs_unavailable", ("fills",))
+                self.require_ordinary_account(account)
+            return _OrdinaryPreparation(account, strategy, strategy_minute, anchors, quotes)
+        except Exception as exc:
+            reconciler.record_ordinary_planning_failure(bot, exc)
+            raise
+
+    async def _acquire_ordinary_quotes(self, symbols, *, refresh=False):
+        try:
+            getter = getattr(self.bot, "_get_ordinary_market_snapshots", None)
+            if getter is None:
+                getter = self.bot._get_orchestrator_market_snapshots
+            return await getter(symbols, record_surface=False, refresh=refresh)
+        except MarketSnapshotUnavailable as exc:
+            raise OrdinaryPlanDeferred("prepared_market_inputs_unavailable") from exc
+
+    def _require_reusable_strategy(self, preparation):
+        if (
+            not preparation.strategy.allow_quote_retry
+            or preparation.strategy_minute != self.bot._completed_candle_health_now_ms() // 60_000
+        ):
+            raise OrdinaryPlanDeferred("prepared_strategy_inputs_expired")
+
+    async def _reacquire_prepared_quotes(self, preparation):
+        from live import reconciler
+
+        try:
+            self._require_reusable_strategy(preparation)
+            # Refresh the full set once. Successive partial reads can keep
+            # aging the previous cache hits on symbol-scoped connectors.
+            quotes = await self._acquire_ordinary_quotes(
+                preparation.strategy.symbols, refresh=True
+            )
+            return replace(preparation, quotes=quotes, quotes_reacquired=True)
+        except Exception as exc:
+            reconciler.record_ordinary_planning_failure(self.bot, exc)
+            raise
+
+    def _ready_ordinary_quotes(self, preparation):
+        bot = self.bot
+        symbols = preparation.strategy.symbols
+        if not symbols:
+            return {}
+        # Consumption uses the safety TTL. The shorter fetch TTL only refreshes
+        # cache hits while quotes are being acquired.
+        max_age_ms = bot._live_market_snapshot_max_age_ms()
+        quotes = bot.market_snapshot_provider.get_cached_snapshots(
+            symbols, max_age_ms=max_age_ms
         )
+        if quotes is not None:
+            return quotes
+        # A partial ordinary set or Hyperliquid's canonical fallback need
+        # not populate every prepared symbol in the provider.
+        if (
+            bot.exchange == "hyperliquid"
+            or hasattr(bot, "_get_ordinary_market_snapshots")
+        ) and self._prepared_ordinary_quotes_current(preparation):
+            return preparation.quotes
+        return None
+
+    def _prepared_ordinary_quotes_current(self, preparation):
+        from utils import utc_ms
+
+        now = int(utc_ms())
+        max_age_ms = self.bot._live_market_snapshot_max_age_ms()
+        quotes = preparation.quotes
+        symbols = set(preparation.strategy.symbols)
+        required = symbols
+        if hasattr(self.bot, "_get_ordinary_market_snapshots"):
+            required = {
+                symbol
+                for symbol in symbols
+                if any(
+                    pos["size"] for pos in self.bot.positions.get(symbol, {}).values()
+                )
+                or self.bot.open_orders.get(symbol)
+            }
+        return required <= quotes.keys() <= symbols and all(
+            0 < snap.fetched_ms <= now
+            and now - snap.fetched_ms <= max_age_ms
+            and snap.is_valid()
+            for snap in quotes.values()
+        )
+
+    def _require_ordinary_quotes(self, preparation):
+        quotes = self._ready_ordinary_quotes(preparation)
+        if quotes is None:
+            raise OrdinaryPlanDeferred("prepared_market_inputs_unavailable")
+        if preparation.quotes_reacquired or not self._prepared_ordinary_quotes_current(preparation):
+            self._require_reusable_strategy(preparation)
+        return quotes
+
+    def _ordinary_account_cohort(self):
+        bot = self.bot
+        ledger = bot._ensure_freshness_ledger()
+        return (
+            ledger.epoch,
+            int(getattr(bot, "_account_invalidation_generation", 0)),
+            bot.get_raw_balance(),
+            tuple(ledger.surfaces[name].revision for name in ("balance", "positions", "open_orders")),
+        )
+
+    async def _plan_with_current_account(self, preparation, account_cohort):
+        """Calculate and reconcile under the account cohort that just ran protection."""
+        from live import reconciler
+
+        bot = self.bot
+        plan = None
+        reconciling = False
+        try:
+            account = preparation.account
+            current_cohort = self._ordinary_account_cohort()
+            changed = self._ordinary_account_fact_changes(account)
+            rebase_reason = None
+            if current_cohort != account_cohort:
+                rebase_reason = "account_cohort_changed_during_protection"
+            elif changed:
+                rebase_reason = "account_facts_changed_during_preparation"
+            if rebase_reason is not None:
+                if (
+                    not self._next_deferral_is_starved()
+                    or "strategy_balance" in changed
+                ):
+                    raise OrdinaryPlanDeferred(
+                        rebase_reason, changed_account_facts=changed
+                    )
+                # Reuse prepared strategy inputs against confirmed current
+                # account facts. The old cohort will restrict the result to
+                # closes with unchanged size, orders and trailing anchors.
+                account = self.account_facts()
+                account_cohort = current_cohort
+            self.require_ordinary_account(account)
+            strategy = preparation.strategy
+            if not bot._orchestrator_preparation_is_current(strategy):
+                raise OrdinaryPlanDeferred("prepared_universe_changed")
+            anchors = bot._get_last_position_change_anchors()
+            if rebase_reason is None and anchors != preparation.trailing_anchors:
+                raise OrdinaryPlanDeferred("prepared_trailing_inputs_changed")
+            quotes = self._require_ordinary_quotes(preparation)
+            candles = {}
+            if anchors:
+                # The remote preload ran in preparation. Read the current local
+                # rows after protection, including same-minute corrections.
+                candles = await bot._preload_trailing_candles(allow_remote_fetch=False)
+                self.poll_inputs()
+                if self._ordinary_account_cohort() != account_cohort:
+                    raise OrdinaryPlanDeferred("account_cohort_changed_during_consumption")
+                if anchors != bot._get_last_position_change_anchors():
+                    raise OrdinaryPlanDeferred("prepared_trailing_inputs_changed")
+                if not bot._orchestrator_preparation_is_current(strategy):
+                    raise OrdinaryPlanDeferred("prepared_universe_changed")
+                quotes = self._require_ordinary_quotes(preparation)
+            receipts = await self._consume_ordinary_candles(
+                account, candles, quotes=quotes
+            )
+            if self._ordinary_account_cohort() != account_cohort:
+                raise OrdinaryPlanDeferred("account_cohort_changed_during_consumption")
+            if strategy.symbols:
+                bot._record_market_snapshot_surface(strategy.symbols, quotes)
+            reconciling = True
+            cancels, creates = await bot._reconcile_prepared_ordinary(strategy, quotes, receipts)
+            ready = self._freeze_ordinary_plan(account, cancels, creates)
+            if ready is None or rebase_reason is None:
+                plan = ready
+            else:
+                from utils import utc_ms
+
+                cancels, creates, snapshot, wave = ready
+                before_positions, before_orders, before_balance, _ = preparation.account
+                before = replace(
+                    wave,
+                    positions=before_positions.payload,
+                    open_orders=before_orders,
+                    snapped_balance=before_balance,
+                )
+                unchanged_anchors = [
+                    order
+                    for order in creates
+                    if anchors.get(order["symbol"])
+                    == preparation.trailing_anchors.get(order["symbol"])
+                ]
+                reduced = self._reduce_ordinary_plan(
+                    cancels, unchanged_anchors, before, rebase_reason, int(utc_ms())
+                )
+                if reduced is None:
+                    self._defer_ordinary(rebase_reason, phase="after_reconciliation")
+                else:
+                    cancels, creates, wave = reduced
+                    plan = cancels, creates, snapshot, wave
+            return plan
+        except Exception as exc:
+            if not reconciling:
+                reconciler.record_ordinary_planning_failure(bot, exc)
+            raise
+        finally:
+            self._release_planning_wave(plan)
+
+    def _release_planning_wave(self, plan):
+        # The returned plan owns the consumed receipts until execution finishes.
+        wave = getattr(self.bot, "_hsl_planning_wave", None)
+        if isinstance(wave, Wave) and wave.ordinary_receipts is not None:
+            if plan is None:
+                self._retired_ordinary_receipts.add(wave.ordinary_receipts)
+            self.bot._hsl_planning_wave = replace(wave, ordinary_receipts=None)
+
+    def _freeze_ordinary_plan(self, account, cancels, creates):
+        from live import close_replacement_diagnostics
+        from utils import utc_ms
+
+        bot = self.bot
+        wave = replace(
+            bot._hsl_planning_wave,
+            plan_symbols=frozenset(order["symbol"] for order in (*cancels, *creates)),
+        )
+        receipts = wave.ordinary_receipts
+        if not isinstance(receipts, OrdinaryReceipts):
+            raise RuntimeError("ordinary plan is missing its consumed input receipt")
+        changed = self._ordinary_account_fact_changes(account)
+        reason = (
+            "required_fill_facts_changed"
+            if changed == ("required_fills",)
+            else "account_facts_changed" if changed else None
+        )
+        if reason is None:
+            reason = self._ordinary_receipt_mismatch(wave, receipts)
+        if reason is None and wave.balance != bot.get_raw_balance():
+            reason = "raw_balance_changed"
+        wave = replace(wave, required_fills=account[3])
+        if reason is not None:
+            reduced = self._reduce_ordinary_plan(
+                cancels, creates, wave, reason, int(utc_ms())
+            )
+            if reduced is None:
+                self._defer_ordinary(
+                    reason, phase="after_reconciliation", changed_account_facts=changed
+                )
+                return None
+            cancels, creates, wave = reduced
+        if getattr(bot, "_console_close_replacements", None) and not bot.debug_mode:
+            run_diagnostic_step(
+                "observe reconciled close replacement",
+                lambda: close_replacement_diagnostics.observe_reconciled_plan(
+                    bot, creates, int(utc_ms())
+                ),
+            )
         return cancels, creates, bot._current_planning_snapshot, wave
+
+    def _reduce_ordinary_plan(self, cancels, creates, wave, reason, now):
+        """Drop all cancels and entries from a churn-invalidated ordinary plan."""
+        if reason not in _CHURN_REASONS or not creates:
+            return None
+        routine_tick = reason in {"raw_balance_changed", "required_fill_facts_changed"}
+        if not routine_tick and not self._next_deferral_is_starved():
+            return None
+        candidates = self._scoped_closes(wave, creates, now)
+        if not candidates:
+            return None
+        # A discarded cancellation may have freed size that Rust allocated to
+        # this create. Leave such replacements for normal reconciliation.
+        canceled_symbols = {order["symbol"] for order in cancels}
+        candidates = [
+            order for order in candidates if order["symbol"] not in canceled_symbols
+        ]
+        if not candidates:
+            return None
+        current = self.capture()
+        candidates = [
+            order
+            for order in candidates
+            if wave.permission(order["symbol"], order["position_side"])
+            == current.permission(order["symbol"], order["position_side"])
+        ]
+        if not candidates:
+            return None
+        if not routine_tick or len(candidates) != len(creates) or cancels:
+            self._defer_ordinary(reason, phase="scoped_close_handoff")
+        return [], candidates, replace(wave, close_only=True)
 
     def schedule_account_reporting(self):
         import asyncio
@@ -715,6 +2161,7 @@ class Owner:
             )
 
     def cancel_inputs(self):
+        self._ordinary_quote_retry = None
         for task in (
             self._ordinary,
             self._account_report,
@@ -755,6 +2202,9 @@ class Owner:
         try:
             while not task.done() and not self._shutdown_requested():
                 self.poll_inputs()
+                if self._schedule_clock() < self._current_io_retry.retry_at:
+                    await asyncio.wait((task,), timeout=1.0)
+                    continue
                 try:
                     if await self.bot.refresh_protective_authoritative_state(
                         require_balance=True
@@ -764,15 +2214,26 @@ class Owner:
                         self.schedule_sources()
                         await self.protect()
                         self.schedule_account_reporting()
+                        self._current_io_retry.recover()
                 except (
                     NetworkError,
                     AuthoritativeSurfaceUnavailable,
                     MarketSnapshotUnavailable,
                 ) as exc:
-                    logging.warning(
-                        "[risk] hsl startup current I/O unavailable | error_type=%s",
-                        type(exc).__name__,
-                    )
+                    delay = getattr(exc, "retry_after_seconds", 0.0)
+                    if isinstance(exc, NetworkError) and delay > 0.0:
+                        self._current_io_retry.record_failure(
+                            now=self._schedule_clock(),
+                            category="exchange_backpressure",
+                            error_type=type(exc).__name__,
+                            retry_after=delay,
+                            execution_delay=float(self.bot.live_value("execution_delay_seconds")),
+                        )
+                    else:
+                        logging.warning(
+                            "[risk] hsl startup current I/O unavailable | error_type=%s",
+                            type(exc).__name__,
+                        )
                 await asyncio.wait((task,), timeout=1.0)
             if task.done():
                 return task.result()
@@ -787,6 +2248,30 @@ class Owner:
         elapsed_ms = None if started_ms is None else max(0, now_ms - started_ms)
         try:
             return task.result(), elapsed_ms
+        except OrdinaryPlanDeferred as exc:
+            self._defer_ordinary(
+                exc.reason, phase="preparation", missing=exc.missing,
+                changed_account_facts=exc.changed_account_facts,
+            )
+            return None, elapsed_ms
+        except MarketSnapshotUnavailable:
+            self._defer_ordinary(
+                "prepared_market_inputs_unavailable",
+                phase="preparation",
+                missing=("market_snapshot",),
+            )
+            return None, elapsed_ms
+        except InvalidNonce:
+            raise
+        except NetworkError as exc:
+            # Preserve exchange-request backoff and time-sync recovery.
+            if (
+                isinstance(exc, _EXCHANGE_BACKPRESSURE_ERRORS)
+                or getattr(exc, "retry_after_seconds", 0.0) > 0.0
+            ):
+                raise
+            self._defer_ordinary("ordinary_transport_unavailable", phase="preparation")
+            return None, elapsed_ms
         except RuntimeError as exc:
             handled, details = self.bot._handle_staged_execution_precondition_error(exc)
             if not handled:
@@ -795,17 +2280,107 @@ class Owner:
             return None, elapsed_ms
 
     async def _service_ordinary(self, plan, timings, *, now):
+        import asyncio
         from time import perf_counter
+        from passivbot_monitor import clear_close_deferrals
         from utils import utc_ms
 
         bot = self.bot
         cancels, creates, snapshot, wave = plan
-        reason = self._account_mismatch_reason(wave, now)
-        if reason is not None:
-            return reason
+        if not wave.close_only:
+            reason = self._account_mismatch_reason(wave, now)
+            if reason is not None:
+                reduced = self._reduce_ordinary_plan(
+                    cancels, creates, wave, reason, now
+                )
+                if reduced is None:
+                    return reason
+                cancels, creates, wave = reduced
+        if wave.close_only:
+            from live.planning_snapshot import PlanningSnapshot
+
+            creates = self._scoped_closes(wave, creates, now)
+            if not creates:
+                return "account_facts_changed"
+            symbols = {order["symbol"] for order in creates}
+            ledger = bot._ensure_freshness_ledger()
+            required = ("balance", "positions", "open_orders")
+            snapshot = PlanningSnapshot.capture(
+                ts_ms=now,
+                exchange=snapshot.exchange,
+                user=snapshot.user,
+                ledger=ledger,
+                required_surfaces=required,
+                min_epochs={
+                    surface: ledger.surface_epoch(surface) for surface in required
+                },
+                symbols=symbols,
+                market_snapshots=self.quotes,
+                market_snapshot_max_age_ms=bot._live_market_snapshot_max_age_ms(),
+                account_invalidation_generation=int(
+                    getattr(bot, "_account_invalidation_generation", 0)
+                ),
+            )
+            self.bind(wave, (), creates, ordinary=True)
+        else:
+            self._reset_ordinary_deferrals()
         bot._current_planning_snapshot = snapshot
         started = perf_counter()
-        await bot.execute_order_plan_to_exchange(cancels, creates)
+        cancel_wave = None
+        # Enabled scopes (including coin overrides) retain the legacy handoff.
+        # That owner evaluates protection across the account between writes.
+        if (
+            len(cancels) > 1
+            and getattr(getattr(bot, "cca", None), "supports_ordinary_cancel_wave", False)
+            and not bot.debug_mode
+            and int(bot.live_value("max_n_cancellations_per_batch")) > 1
+            and not runtime.enabled(bot)
+        ):
+            from live import executor
+            from live.order_churn_gate import connector_supports_order_churn_gate
+
+            if (
+                connector_supports_order_churn_gate(bot)
+                and not any(
+                    executor._order_is_risk_critical(order) or executor._order_is_panic(order)
+                    for order in creates
+                )
+                and not executor._close_first_creations(bot, cancels, creates, snapshot)
+            ):
+                # Only siblings get the extra time bound. The first cancel keeps
+                # the established timeout even when the transport limiter is busy.
+                delay = max(0.05, float(bot.live_value("execution_delay_seconds")))
+                surfaces = bot._ensure_freshness_ledger().surfaces
+                oldest_ms = min(
+                    surfaces[surface].updated_ms
+                    for surface in ("balance", "positions", "open_orders")
+                )
+                account_time_left = (
+                    oldest_ms + bot._live_market_snapshot_max_age_ms() - int(utc_ms())
+                ) / 1000
+                cancel_wave = OrdinaryCancelWave(
+                    tuple(cancels),
+                    asyncio.get_running_loop().time() + min(delay, account_time_left),
+                )
+        self._ordinary_cancel_wave = cancel_wave
+        before_execution = monotonic()
+        try:
+            await bot.execute_order_plan_to_exchange(cancels, creates)
+            covered_scopes = (
+                {(order["symbol"], order["position_side"]) for order in creates}
+                if wave.close_only
+                else getattr(bot, "_held_close_deferrals", {}).keys()
+            )
+            run_diagnostic_step(
+                "clear recovered close deferrals",
+                lambda: clear_close_deferrals(
+                    bot, tuple(covered_scopes), before=before_execution
+                ),
+            )
+        finally:
+            self._ordinary_cancel_wave = None
+            if cancel_wave is not None:
+                cancel_wave.confirm(bot)
         if not self._shutdown_requested():
             run_diagnostic_step(
                 "record ordinary acceptance",
@@ -815,6 +2390,16 @@ class Owner:
         timings["ordinary_execute"] += int((perf_counter() - started) * 1000)
         return None
 
+    def _describe_ordinary_rejection(self, plan, *, now_ms, handoff, reason):
+        cancels, creates = plan[:2]
+        return run_diagnostic_step(
+            "describe ordinary admission",
+            lambda: describe_ordinary_admission(
+                self.bot, now_ms=now_ms, handoff=handoff, reason=reason,
+                create_count=len(creates), cancel_count=len(cancels),
+            ),
+        )
+
     async def cycle(self):
         """One finite production pass; offline scenario stepping uses this same owner.
 
@@ -823,7 +2408,6 @@ class Owner:
         """
         import asyncio
         from live.state_refresh import AuthoritativeSurfaceUnavailable
-        from ccxt.base.errors import NetworkError, InvalidNonce
 
         if self._cycle_running:
             raise RuntimeError("HSL execution cycle is already running")
@@ -836,11 +2420,15 @@ class Owner:
 
         started_ms = int(utc_ms())
         completed_cycle = False
+        history_after_ordinary = False
+        recoverable_io_failure = False
         ordinary_executed = False
         retry_after_refresh = False
         timings = dict(authoritative=0, protection=0, ordinary_execute=0)
         cycle_id = None
+        ordinary_admission = None
         ordinary_elapsed_ms = None
+        completed_receipts = None
         try:
             bot._begin_live_event_cycle(loop_start_ms=started_ms)
             cycle_id = getattr(bot, "_live_event_current_cycle_id", None)
@@ -848,12 +2436,18 @@ class Owner:
             bot.state_change_detected_by_symbol = set()
             self.poll_inputs()
             plan = None
+            preparation = None
+            late_calculation = callable(
+                getattr(bot, "_prepare_orchestrator_inputs", None)
+            ) and runtime.enabled(bot)
             completed_plan = self._ordinary is not None and self._ordinary.done()
             # Retrieve completed failures before any fallible account refresh.
             if completed_plan:
-                plan, ordinary_elapsed_ms = self._collect_completed_ordinary(
-                    int(utc_ms())
-                )
+                plan, ordinary_elapsed_ms = self._collect_completed_ordinary(int(utc_ms()))
+                if isinstance(plan, _OrdinaryPreparation):
+                    preparation, plan = plan, None
+                if plan is not None:
+                    completed_receipts = plan[3].ordinary_receipts
             protective_work = False
             if self._shutdown_requested():
                 return dict(
@@ -861,10 +2455,13 @@ class Owner:
                     ordinary_completed=completed_plan,
                     ordinary_executed=False,
                 )
-            if plan is not None:
-                # Service ready work before a new confirming account read can
-                # invalidate it. Protection still gets first turn; every write
-                # retains its current-input and exact raw-balance admission.
+            if plan is not None or (
+                preparation is not None
+                and not self._refresh_lock.locked()
+                and not self._current_account_unavailable(int(utc_ms()))
+            ):
+                # Preserve the protective opportunity on a still-current
+                # cohort before the scheduled account read can block or fail.
                 phase_started = perf_counter()
                 protective_work = await self.protect(deferred_reports=reports)
                 timings["protection"] += int((perf_counter() - phase_started) * 1000)
@@ -875,26 +2472,46 @@ class Owner:
                         ordinary_executed=False,
                         protective_work=protective_work,
                     )
+            if plan is not None:
                 gate_ms = int(utc_ms())
                 reason = await self._service_ordinary(plan, timings, now=gate_ms)
                 ordinary_executed = reason is None
                 if reason is not None:
-                    retry_after_refresh = reason == "account_surface_expired"
-                    if not retry_after_refresh:
-                        self._defer_ordinary(
-                            reason, phase="after_protection", plan=plan, gate_ms=gate_ms
-                        )
-            phase_started = perf_counter()
-            refreshed = False
-            try:
-                refreshed = await bot.refresh_protective_authoritative_state(require_balance=True)
-            finally:
-                if retry_after_refresh and not refreshed and not self._shutdown_requested():
-                    self._defer_ordinary(
-                        "current_account_refresh_unavailable", phase="after_protection", plan=plan
+                    retry_after_refresh = (
+                        reason == "current_account_inputs_unavailable"
+                        and self._can_retry_expired_account(plan[3], gate_ms)
                     )
+                    ordinary_admission = self._describe_ordinary_rejection(
+                        plan, now_ms=gate_ms, handoff="ready_at_entry", reason=reason
+                    )
+                    if not retry_after_refresh:
+                        self._defer_ordinary(reason, phase="after_protection")
+            quote_retry, self._ordinary_quote_retry = self._ordinary_quote_retry, None
+            if (
+                preparation is not None
+                and not preparation.quotes_reacquired
+                and preparation.strategy.allow_quote_retry
+                and self._ready_ordinary_quotes(preparation) is None
+            ):
+                quote_retry = preparation
+                preparation, completed_plan = None, False
+            if quote_retry is not None:
+                # Renew expired quotes alongside the normal owner read while
+                # keeping the completed candle and EMA preparation.
+                self._ordinary_started_ms = int(utc_ms())
+                self._ordinary = asyncio.create_task(
+                    self._reacquire_prepared_quotes(quote_retry)
+                )
+            phase_started = perf_counter()
+            refreshed = await bot.refresh_protective_authoritative_state(
+                require_balance=True
+            )
             timings["authoritative"] = int((perf_counter() - phase_started) * 1000)
             if not refreshed or self._shutdown_requested():
+                if retry_after_refresh and not self._shutdown_requested():
+                    self._defer_ordinary(
+                        "current_account_inputs_unavailable", phase="after_protection"
+                    )
                 return dict(
                     updated=False,
                     ordinary_completed=completed_plan,
@@ -903,10 +2520,29 @@ class Owner:
                 )
             self.remember_position()
             now = self._schedule_clock()
-            if now >= self._next_history:
-                self.schedule_history()
-                self._next_history = now + 5.0
+            # A routine Hyperliquid fill fetch shares the order limiter and can
+            # replace the consumed receipt while a ready plan waits to submit.
+            history_after_ordinary = (
+                now >= self._next_history
+                and late_calculation
+                and bot.exchange == "hyperliquid"
+                and (preparation is not None or self._ordinary is not None)
+                and self._can_delay_periodic_history(now)
+            )
+            if not history_after_ordinary:
+                self._schedule_periodic_history(now)
             self.schedule_sources()
+            if (
+                late_calculation
+                and self._ordinary is None
+                and preparation is None
+                and not self._current_account_unavailable(int(utc_ms()))
+            ):
+                # A previous write can leave no usable preparation. Start
+                # from the confirming account cohort while protection runs.
+                self._ordinary_started_ms = int(utc_ms())
+                self._ordinary = asyncio.create_task(self._acquire_ordinary_inputs())
+            account_cohort = self._ordinary_account_cohort() if late_calculation else None
             phase_started = perf_counter()
             protective_work = (
                 await self.protect(deferred_reports=reports) or protective_work
@@ -920,27 +2556,62 @@ class Owner:
                 and self._ordinary is not None
                 and self._ordinary.done()
             )
-            if (
-                retry_after_refresh or ready_at_tail
-            ) and not self._shutdown_requested():
+            if (retry_after_refresh or ready_at_tail or preparation is not None) and not self._shutdown_requested():
                 self.poll_inputs()  # Surface completed input failures before any write.
                 if ready_at_tail:
                     completed_plan = True
-                    plan, ordinary_elapsed_ms = self._collect_completed_ordinary(
-                        int(utc_ms())
-                    )
+                    plan, ordinary_elapsed_ms = self._collect_completed_ordinary(int(utc_ms()))
+                    if isinstance(plan, _OrdinaryPreparation):
+                        preparation, plan = plan, None
+                    if plan is not None:
+                        completed_receipts = plan[3].ordinary_receipts
+                if preparation is not None:
+                    phase_started = perf_counter()
+                    try:
+                        plan = await self._plan_with_current_account(preparation, account_cohort)
+                    except OrdinaryPlanDeferred as exc:
+                        if (
+                            exc.reason == "prepared_market_inputs_unavailable"
+                            and not preparation.quotes_reacquired
+                            and preparation.strategy.allow_quote_retry
+                        ):
+                            self._ordinary_quote_retry = preparation
+                        self._defer_ordinary(
+                            exc.reason, phase="consumption", missing=exc.missing,
+                            changed_account_facts=exc.changed_account_facts,
+                        )
+                    except RuntimeError as exc:
+                        handled, details = bot._handle_staged_execution_precondition_error(exc)
+                        if not handled:
+                            raise
+                        bot._log_staged_execution_defer(details, ordinary_discard=True)
+                    finally:
+                        timings["ordinary_calculate"] = int((perf_counter() - phase_started) * 1000)
+                    if plan is not None:
+                        completed_receipts = plan[3].ordinary_receipts
                 if plan is not None:
                     gate_ms = int(utc_ms())
                     reason = await self._service_ordinary(plan, timings, now=gate_ms)
                     ordinary_executed = reason is None
                     if reason is not None:
-                        self._defer_ordinary(
-                            reason, phase="after_protection", plan=plan, gate_ms=gate_ms
+                        handoff = "after_protection_calculation" if preparation is not None else (
+                            "after_refresh_retry" if retry_after_refresh else "same_cycle"
                         )
+                        ordinary_admission = self._describe_ordinary_rejection(
+                            plan, now_ms=gate_ms, handoff=handoff, reason=reason
+                        )
+                        self._defer_ordinary(reason, phase="after_protection")
             self.schedule_account_reporting()
-            if self._ordinary is None and not self._shutdown_requested():
+            if (
+                self._ordinary is None
+                and self._ordinary_quote_retry is None
+                and not self._shutdown_requested()
+                and (not late_calculation or not self._current_account_unavailable(int(utc_ms())))
+            ):
                 self._ordinary_started_ms = int(utc_ms())
-                self._ordinary = asyncio.create_task(self._ordinary_plan())
+                self._ordinary = asyncio.create_task(
+                    self._acquire_ordinary_inputs() if late_calculation else self._ordinary_plan()
+                )
             completed_cycle = not self._shutdown_requested()
             return dict(
                 updated=True,
@@ -950,20 +2621,53 @@ class Owner:
             )
         except InvalidNonce:
             raise
-        except (
-            NetworkError,
-            AuthoritativeSurfaceUnavailable,
-            MarketSnapshotUnavailable,
-        ) as exc:
+        except NetworkError as exc:
+            category = (
+                "exchange_backpressure"
+                if isinstance(exc, _EXCHANGE_BACKPRESSURE_ERRORS)
+                else "network"
+            )
+            retry_after = getattr(exc, "retry_after_seconds", 0.0)
+            recoverable_io_failure = (
+                history_after_ordinary and category == "network" and (retry_after or 0.0) <= 0.0
+            )
+            return dict(
+                updated=False,
+                current_io_unavailable=True,
+                transport_failure=(category, type(exc).__name__, retry_after),
+            )
+        except (AuthoritativeSurfaceUnavailable, MarketSnapshotUnavailable) as exc:
+            recoverable_io_failure = True
             logging.warning(
                 "[risk] hsl current I/O unavailable | error_type=%s", type(exc).__name__
             )
             return dict(updated=False, current_io_unavailable=True)
         finally:
+            from passivbot_monitor import observe_held_close_liveness
+
+            if hasattr(bot, "fetched_open_orders"):
+                run_diagnostic_step(
+                    "observe held close liveness",
+                    lambda: observe_held_close_liveness(bot),
+                )
+            if completed_receipts is not None:
+                self._retired_ordinary_receipts.add(completed_receipts)
             self._running = was_running
             self._cycle_running = False
-            for wave in reports:
-                self.report(wave)
+            # Keep expired samples until the newest queued observation is projected.
+            self.bot._hsl_pending_diagnostic_samples = []
+            try:
+                for wave in reports:
+                    self.report(wave)
+            finally:
+                from live.hsl_diagnostics import flush_pending_samples
+                run_diagnostic_step("flush queued HSL status", lambda: flush_pending_samples(self.bot))
+            if (
+                history_after_ordinary
+                and (completed_cycle or recoverable_io_failure)
+                and not self._shutdown_requested()
+            ):
+                self._schedule_periodic_history(self._schedule_clock())
             if completed_cycle:
                 run_diagnostic_step(
                     "record ordinary cycle progress",
@@ -981,6 +2685,7 @@ class Owner:
                         timings_ms=timings,
                         execution_owner="hsl",
                         ordinary_executed=ordinary_executed,
+                        ordinary_admission=ordinary_admission,
                         ordinary_pending=self._ordinary is not None
                         and not self._ordinary.done(),
                         ordinary_prepare_elapsed_ms=ordinary_elapsed_ms,
@@ -998,6 +2703,30 @@ class Owner:
                         type(exc).__name__,
                     )
 
+    def _execution_delay_seconds(self):
+        """Use the narrow retry cadence while only an open-order confirmation is unmet.
+
+        The next pass still reads balance, positions and open orders for
+        protection; only the wait before it is shortened.
+        """
+        bot = self.bot
+        pending = getattr(bot, "_authoritative_pending_confirmations", {}) or {}
+        unmet = []
+        if pending:
+            ledger = bot._ensure_freshness_ledger()
+            unmet = sorted(
+                surface
+                for surface, epoch in pending.items()
+                if ledger.surface_epoch(surface) < int(epoch or 0)
+            )
+        if unmet:
+            return float(
+                bot._authoritative_confirmation_retry_delay_seconds(
+                    details={"required": unmet}
+                )
+            )
+        return float(bot.live_value("execution_delay_seconds"))
+
     async def run(self):
         """Serialized writes with periodic protection while preparation is pending."""
         from utils import utc_ms
@@ -1008,8 +2737,11 @@ class Owner:
         self._running = True
         try:
             while not self._shutdown_requested():
+                retry_delay = self._current_io_retry.retry_at - self._schedule_clock()
+                if retry_delay > 0.0:
+                    await bot._sleep_unless_shutdown(retry_delay, stage="current_io_retry")
+                    continue
                 started = int(utc_ms())
-                from ccxt.base.errors import ExchangeError, InvalidNonce
 
                 try:
                     result = await self.cycle()
@@ -1026,6 +2758,18 @@ class Owner:
                     bot._health_errors += 1
                     await bot._sleep_unless_shutdown(0.5, stage="exchange_time_sync")
                     continue
+                if transport_failure := result.get("transport_failure"):
+                    category, error_type, retry_after = transport_failure
+                    self._current_io_retry.record_failure(
+                        now=self._schedule_clock(),
+                        category=category,
+                        error_type=error_type,
+                        retry_after=retry_after,
+                        execution_delay=float(bot.live_value("execution_delay_seconds")),
+                    )
+                    continue
+                if result["updated"]:
+                    self._current_io_retry.recover()
                 if not result["updated"] and not result.get("current_io_unavailable"):
                     await bot._sleep_unless_shutdown(0.5, stage="hsl_current_inputs")
                     continue
@@ -1038,8 +2782,13 @@ class Owner:
                         "[trailing] status presentation failed | error_type=%s",
                         type(exc).__name__,
                     )
+                from live.events import run_diagnostic_step
+
+                run_diagnostic_step(
+                    "unstuck status", lambda: bot._maybe_log_unstuck_status()
+                )
                 await bot._sleep_unless_shutdown(
-                    max(0.05, float(bot.live_value("execution_delay_seconds"))),
+                    max(0.05, self._execution_delay_seconds()),
                     stage="hsl_execution_delay",
                 )
         finally:

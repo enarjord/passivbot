@@ -3,6 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from pathlib import Path
+import subprocess
+import sys
+import threading
 import time
 from typing import List
 
@@ -10,6 +14,130 @@ import numpy as np
 import pytest
 
 from candlestick_manager import CANDLE_DTYPE, CandlestickManager
+
+
+@pytest.mark.asyncio
+async def test_empty_rest_refresh_persists_checkpoint_without_candles(tmp_path, monkeypatch):
+    import candlestick_manager as candle
+
+    manager = CandlestickManager(
+        exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False,
+        default_window_candles=5,
+    )
+    symbol = "BTC/USDT:USDT"
+    now = 100 * candle.ONE_MIN_MS + 123
+    manager._now_ms_callback = lambda: now
+    monkeypatch.setattr(candle, "_utc_now_ms", lambda: now)
+    requested = []
+
+    async def fetch(symbol, since, end_exclusive, **kwargs):
+        requested.append((symbol, since, end_exclusive))
+        return np.empty(0, dtype=CANDLE_DTYPE)
+
+    monkeypatch.setattr(manager, "_fetch_ohlcv_paginated", fetch)
+    await manager.refresh(symbol, force_overlap=True)
+
+    assert requested == [(symbol, 95 * candle.ONE_MIN_MS, 100 * candle.ONE_MIN_MS)]
+    restarted = CandlestickManager(
+        exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False,
+    )
+    assert restarted.get_last_refresh_ms(symbol) == now
+    restarted._load_from_disk(symbol, 95 * candle.ONE_MIN_MS, 100 * candle.ONE_MIN_MS)
+    assert restarted._ensure_symbol_cache(symbol).size == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", [None, "competing_writer", "local_mutation", "cancellation"])
+async def test_empty_refresh_index_staging_keeps_publication_in_owner(
+    tmp_path, monkeypatch, interruption,
+):
+    import candlestick_manager as candle
+    import portalocker
+
+    owner = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False)
+    successor = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False)
+    symbol = "BTC/USDT:USDT"
+    path = Path(owner._index_path(symbol))
+    owner._set_last_refresh_meta(symbol, 1000)
+    staging_started = asyncio.Event()
+    unblock_fsync = threading.Event()
+    loop = asyncio.get_running_loop()
+    original_fsync = candle.os.fsync
+    event_loop_thread = threading.get_ident()
+
+    def delayed_fsync(fd):
+        if threading.get_ident() != event_loop_thread:
+            loop.call_soon_threadsafe(staging_started.set)
+            assert unblock_fsync.wait(timeout=10)
+        original_fsync(fd)
+
+    monkeypatch.setattr(candle.os, "fsync", delayed_fsync)
+    owner_task = asyncio.create_task(owner._save_empty_refresh_checkpoint(symbol, 2000))
+    try:
+        await asyncio.wait_for(staging_started.wait(), timeout=2)
+        assert not owner_task.done()
+        assert owner.get_last_refresh_ms(symbol) == 1000
+        if interruption == "competing_writer":
+            successor._set_last_refresh_meta(symbol, 3000)
+        if interruption == "local_mutation":
+            owner._ensure_symbol_index(symbol)["meta"]["last_refresh_ms"] = 4000
+        if interruption == "cancellation":
+            owner_task.cancel()
+            await asyncio.sleep(0)
+            owner_task.cancel()
+    finally:
+        unblock_fsync.set()
+
+    if interruption == "cancellation":
+        with pytest.raises(asyncio.CancelledError):
+            await owner_task
+    elif interruption in {"competing_writer", "local_mutation"}:
+        with pytest.raises(portalocker.exceptions.LockException, match="changed during"):
+            await owner_task
+    else:
+        await owner_task
+
+    expected = {None: 2000, "competing_writer": 3000, "local_mutation": 1000, "cancellation": 1000}[interruption]
+    restarted = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False)
+    assert restarted.get_last_refresh_ms(symbol) == expected
+    assert owner.get_last_refresh_ms(symbol) == (4000 if interruption == "local_mutation" else expected)
+    assert list(path.parent.glob(".index-*.tmp")) == []
+
+
+@pytest.mark.asyncio
+async def test_fetch_lock_file_survives_handoff_to_another_process(tmp_path):
+    manager = CandlestickManager(
+        exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False,
+    )
+    symbol, timeframe = "BTC/USDT:USDT", "1m"
+    path = Path(manager._fetch_lock_path(symbol, timeframe))
+    child_script = (
+        "import sys; import portalocker\n"
+        "try:\n"
+        "    with portalocker.Lock(sys.argv[1], timeout=0, fail_when_locked=True):\n"
+        "        pass\n"
+        "except portalocker.exceptions.LockException:\n"
+        "    sys.exit(23)\n"
+    )
+
+    def child_attempt():
+        return subprocess.run(
+            [sys.executable, "-c", child_script, str(path)],
+            check=False, capture_output=True, timeout=10,
+        ).returncode
+
+    async with manager._acquire_fetch_lock(symbol, timeframe):
+        original_inode = path.stat().st_ino
+        assert child_attempt() == 23
+    assert path.stat().st_ino == original_inode
+    assert child_attempt() == 0
+
+    restarted = CandlestickManager(
+        exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False,
+    )
+    async with restarted._acquire_fetch_lock(symbol, timeframe):
+        assert path.stat().st_ino == original_inode
+        assert child_attempt() == 23
 
 
 class FakeExchange:
@@ -311,3 +439,380 @@ async def test_stalled_refresh_preserves_pages_releases_lock_and_ws_can_extend(t
     ) == 1
     assert cm.get_last_final_ts(symbol) == 998 * minute
     assert cm._held_fetch_locks == {}
+
+
+@pytest.mark.asyncio
+async def test_live_fetch_budget_cancels_fetch_releases_lock_and_allows_retry(tmp_path):
+    exchange = FakeExchange()
+    exchange._sleep = 10.0
+    cm = CandlestickManager(
+        exchange=exchange, exchange_name="fake", cache_dir=str(tmp_path),
+        default_window_candles=5, archive_enabled=False,
+    )
+    with cm.remote_fetch_budget(0.02):
+        with pytest.raises(TimeoutError, match="budget expired"):
+            await cm.refresh("BTC/USDT:USDT")
+    assert cm._held_fetch_locks == {}
+
+    # The deadline is caller-owned; a subsequent pass can acquire and fetch.
+    exchange._sleep = 0.0
+    await asyncio.wait_for(cm.refresh("BTC/USDT:USDT"), timeout=1.0)
+    assert cm._held_fetch_locks == {}
+    assert cm.get_last_final_ts("BTC/USDT:USDT") is not None
+
+
+@pytest.mark.asyncio
+async def test_live_fetch_budget_bounds_contended_lock_wait(tmp_path):
+    holder = CandlestickManager(
+        exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False,
+    )
+    waiter = CandlestickManager(
+        exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False,
+    )
+    key = ("BTC/USDT:USDT", "1m")
+    async with holder._acquire_fetch_lock(*key):
+        started = time.monotonic()
+        with waiter.remote_fetch_budget(0.02):
+            with pytest.raises(TimeoutError):
+                async with waiter._acquire_fetch_lock(*key):
+                    pytest.fail("contender acquired the holder's lock")
+        assert time.monotonic() - started < 0.25
+        assert key in holder._held_fetch_locks
+    assert waiter._held_fetch_locks == {}
+
+
+@pytest.mark.asyncio
+async def test_fetch_lock_preserves_index_write_contention_and_releases(tmp_path):
+    import portalocker
+
+    owner = CandlestickManager(
+        exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False,
+    )
+    successor = CandlestickManager(
+        exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False,
+    )
+    symbol = "BTC/USDT:USDT"
+    key = (symbol, "1m")
+    owner._ensure_symbol_index(symbol)
+    owner._save_index(symbol)
+
+    index_lock_path = owner._index_path(symbol) + ".lock"
+    with portalocker.Lock(index_lock_path, timeout=0, fail_when_locked=True):
+        write_error = None
+        with pytest.raises(portalocker.exceptions.LockException) as failure:
+            async with owner._acquire_fetch_lock(*key):
+                try:
+                    owner._save_index(symbol)
+                except portalocker.exceptions.LockException as exc:
+                    write_error = exc
+                    raise
+        assert failure.value is write_error
+        assert owner._held_fetch_locks == {}
+
+        with successor.remote_fetch_budget(0.1):
+            async with successor._acquire_fetch_lock(*key):
+                assert key in successor._held_fetch_locks
+    assert successor._held_fetch_locks == {}
+
+
+@pytest.mark.asyncio
+async def test_live_budget_shared_by_children_preserves_cache_reads_after_expiry(tmp_path):
+    cm = CandlestickManager(
+        exchange=FakeExchange(), exchange_name="fake", cache_dir=str(tmp_path),
+        default_window_candles=5, archive_enabled=False,
+    )
+    minute = 60_000
+    cm._now_ms_callback = lambda: 1000 * minute + 1000
+    symbol = "CACHED/USDT:USDT"
+    rows = np.array([(i * minute, 1, 1, 1, 1, 1) for i in range(995, 1000)], dtype=CANDLE_DTYPE)
+    cm._cache[symbol] = rows.copy()
+
+    async def after_expiry():
+        await asyncio.sleep(0.03)
+        with pytest.raises(TimeoutError):
+            await cm._ccxt_fetch_ohlcv_once("MISSING/USDT:USDT", 995 * minute, 5)
+        # A later/narrower scope must not renew the inherited exhausted budget.
+        with cm.remote_fetch_budget(10.0):
+            with pytest.raises(TimeoutError):
+                cm._remote_fetch_time_remaining()
+        return await cm.get_candles(
+            symbol, start_ts=995 * minute, end_ts=999 * minute,
+            allow_remote_fetch=False, standardize=False,
+        )
+
+    with cm.remote_fetch_budget(0.01):
+        task = asyncio.create_task(after_expiry())
+        result = await task
+    np.testing.assert_array_equal(result, rows)
+    assert cm._remote_fetch_time_remaining() is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_at_lock_acquisition_releases_for_next_owner(tmp_path, monkeypatch):
+    import portalocker
+
+    cm = CandlestickManager(
+        exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False,
+    )
+    successor = CandlestickManager(
+        exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False,
+    )
+    original_acquire = portalocker.Lock.acquire
+    loop = asyncio.get_running_loop()
+    owner = None
+    cancel_once = True
+
+    def acquire_then_cancel(lock, *args, **kwargs):
+        nonlocal cancel_once
+        result = original_acquire(lock, *args, **kwargs)
+        if cancel_once:
+            cancel_once = False
+            loop.call_soon_threadsafe(owner.cancel)
+        return result
+
+    monkeypatch.setattr(portalocker.Lock, "acquire", acquire_then_cancel)
+    key = ("BTC/USDT:USDT", "1m")
+
+    async def hold():
+        async with cm._acquire_fetch_lock(*key):
+            await asyncio.sleep(10)
+
+    owner = asyncio.create_task(hold())
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    assert cm._held_fetch_locks == {}
+    with successor.remote_fetch_budget(0.1):
+        async with successor._acquire_fetch_lock(*key):
+            assert key in successor._held_fetch_locks
+    assert successor._held_fetch_locks == {}
+
+
+@pytest.mark.asyncio
+async def test_live_timeout_preserves_successful_pages_for_restart(tmp_path):
+    minute = 60_000
+
+    class SlowSecondPage(FakeExchange):
+        def __init__(self):
+            self.calls = 0
+
+        async def fetch_ohlcv(self, symbol, **kwargs):
+            self.calls += 1
+            if self.calls > 1:
+                await asyncio.sleep(10)
+            return [[i * minute, 1, 1, 1, 1, 1] for i in range(995, 998)]
+
+    cm = CandlestickManager(
+        exchange=SlowSecondPage(), exchange_name="fake", cache_dir=str(tmp_path),
+        default_window_candles=5, archive_enabled=False,
+    )
+    cm._now_ms_callback = lambda: 1000 * minute + 1000
+    symbol = "PARTIAL/USDT:USDT"
+    with cm.remote_fetch_budget(0.02):
+        with pytest.raises(TimeoutError):
+            await cm.refresh(symbol)
+    assert cm._held_fetch_locks == {}
+    assert cm.get_last_final_ts(symbol) == 997 * minute
+
+    restarted = CandlestickManager(
+        exchange=None, exchange_name="fake", cache_dir=str(tmp_path),
+        default_window_candles=5, archive_enabled=False,
+    )
+    restarted._now_ms_callback = cm._now_ms_callback
+    rows = await restarted.get_candles(
+        symbol, start_ts=995 * minute, end_ts=999 * minute,
+        allow_remote_fetch=False, standardize=False,
+    )
+    assert rows["ts"].tolist() == [i * minute for i in range(995, 998)]
+
+
+@pytest.mark.asyncio
+async def test_budget_timeout_emits_terminal_remote_fetch_diagnostic_without_retry(tmp_path):
+    exchange = FakeExchange()
+    exchange._sleep = 10.0
+    events = []
+    cm = CandlestickManager(
+        exchange=exchange, exchange_name="fake", cache_dir=str(tmp_path),
+        archive_enabled=False, remote_fetch_callback=events.append,
+    )
+    with cm.remote_fetch_budget(0.02):
+        with pytest.raises(TimeoutError, match="budget expired"):
+            await cm._ccxt_fetch_ohlcv_once("BTC/USDT:USDT", 995 * 60_000, 5)
+    requests = [event for event in events if event.get("kind") == "ccxt_fetch_ohlcv"]
+    assert [event["stage"] for event in requests] == ["start", "error"]
+    assert requests[1]["attempt"] == 1
+    assert requests[1]["error_type"] == "TimeoutError"
+    assert requests[1]["elapsed_ms"] >= 0
+    assert requests[0]["symbol"] == requests[1]["symbol"] == "BTC/USDT:USDT"
+    assert requests[0]["tf"] == requests[1]["tf"] == "1m"
+    assert requests[0]["since_ts"] == requests[1]["since_ts"]
+
+
+@pytest.mark.asyncio
+async def test_live_budget_bounds_spacing_lock_wait_without_cancelling_holder(tmp_path):
+    cm = CandlestickManager(
+        exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False,
+        remote_fetch_min_interval_ms=1.0,
+    )
+    acquired, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_spacing_lock():
+        async with cm._remote_fetch_spacing_lock:
+            acquired.set()
+            await release.wait()
+
+    holder = asyncio.create_task(hold_spacing_lock())
+    await acquired.wait()
+    started = time.monotonic()
+    try:
+        with cm.remote_fetch_budget(0.02):
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(
+                    cm._ccxt_fetch_ohlcv_once("BTC/USDT:USDT", 60_000, 2), timeout=0.3
+                )
+        assert time.monotonic() - started < 0.12
+        assert cm._remote_fetch_spacing_lock.locked()
+        assert not holder.done()
+    finally:
+        release.set()
+        await holder
+    assert not cm._remote_fetch_spacing_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_archive_http_body_obeys_budget_and_emits_terminal_event(tmp_path):
+    closed = []
+    events = []
+
+    class Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            closed.append(True)
+
+        def raise_for_status(self):
+            pass
+
+        async def read(self):
+            await asyncio.sleep(0.15)
+            return b"late"
+
+    class Session:
+        def get(self, _url):
+            return Response()
+
+    cm = CandlestickManager(
+        exchange=None, cache_dir=str(tmp_path), remote_fetch_callback=events.append,
+    )
+
+    async def get_session():
+        return Session()
+
+    cm._get_http_session = get_session
+    started = time.monotonic()
+    with cm.remote_fetch_budget(0.02):
+        with pytest.raises(TimeoutError):
+            await cm._archive_fetch_bytes("https://archive.invalid/day.zip")
+    assert time.monotonic() - started < 0.12
+    assert closed == [True]
+    assert [event["stage"] for event in events] == ["start", "error"]
+    assert events[-1]["error_type"] == "TimeoutError"
+    assert events[-1]["elapsed_ms"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_archive_prefetch_budget_keeps_completed_days_and_stops_new_batches(tmp_path, monkeypatch):
+    clock = [100.0]
+
+    class DeadlineClock:
+        def monotonic(self):
+            return clock[0]
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    # Isolate the manager's deadline clock from filesystem/index setup time.
+    # asyncio still uses its real clock to time out and cancel the blocked day.
+    monkeypatch.setattr("candlestick_manager.time", DeadlineClock())
+    cm = CandlestickManager(exchange=None, exchange_name="test", cache_dir=str(tmp_path))
+    cm._archive_supported = lambda: True
+    day_ms, minute = 86_400_000, 60_000
+    first = 1_577_836_800_000  # 2020-01-01 UTC
+    rows = np.array([
+        (first + i * minute, 1, 1, 1, 1, 1) for i in range(1440)
+    ], dtype=CANDLE_DTYPE)
+    started_days, cancelled_days, events = [], [], []
+    cm._remote_fetch_callback = events.append
+
+    async def fetch_day(_symbol, day):
+        started_days.append(day)
+        if day == "2020-01-01":
+            return rows
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled_days.append(day)
+            clock[0] += 0.031
+            raise
+
+    cm._archive_fetch_day = fetch_day
+    symbol = "BTC/USDT:USDT"
+    with cm.remote_fetch_budget(0.03):
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(
+                cm._prefetch_archives_for_range(
+                    symbol, first, first + 3 * day_ms - minute, parallel_days=2,
+                ),
+                timeout=5.0,
+            )
+        # The expired remote budget does not prevent a factual local read.
+        cached = await cm.get_candles(
+            symbol, start_ts=first, end_ts=first + day_ms - minute,
+            allow_remote_fetch=False, standardize=False,
+        )
+    assert clock[0] == 100.031
+    assert started_days == ["2020-01-01", "2020-01-02"]
+    assert cancelled_days == ["2020-01-02"]
+    np.testing.assert_array_equal(cached, rows)
+    persisted_index = json.loads(open(cm._index_path(symbol)).read())
+    assert "2020-01-01" in persisted_index["shards"]
+    assert "2020-01-03" not in persisted_index["shards"]
+    assert events[-1]["stage"] == "error"
+    assert events[-1]["kind"] == "archive_prefetch"
+    restarted = CandlestickManager(exchange=None, exchange_name="test", cache_dir=str(tmp_path))
+    from_disk = await restarted.get_candles(
+        symbol, start_ts=first, end_ts=first + day_ms - minute,
+        allow_remote_fetch=False, standardize=False,
+    )
+    np.testing.assert_array_equal(from_disk, rows)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_archive_prefetch_drains_all_current_children(tmp_path):
+    cm = CandlestickManager(exchange=None, cache_dir=str(tmp_path))
+    cm._archive_supported = lambda: True
+    day_ms, minute = 86_400_000, 60_000
+    first = 1_577_836_800_000
+    entered, finished = [], []
+    both_started = asyncio.Event()
+
+    async def fetch_day(_symbol, day):
+        entered.append(day)
+        if len(entered) == 2:
+            both_started.set()
+        try:
+            await asyncio.sleep(10)
+        finally:
+            finished.append(day)
+
+    cm._archive_fetch_day = fetch_day
+    task = asyncio.create_task(cm._prefetch_archives_for_range(
+        "BTC/USDT:USDT", first, first + 3 * day_ms - minute, parallel_days=2,
+    ))
+    await asyncio.wait_for(both_started.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert sorted(finished) == sorted(entered) == ["2020-01-01", "2020-01-02"]

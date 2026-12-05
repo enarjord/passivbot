@@ -113,7 +113,6 @@ def _reconciliation_bot(symbol: str, actual_orders: list[dict]) -> Passivbot:
     bot.is_pside_enabled = lambda pside: pside == "long"
     bot._annotate_order_deltas = lambda cancel, create: (cancel, create)
     bot._apply_order_match_tolerance = lambda cancel, create: (cancel, create, 0)
-    bot._order_plan_summary_is_interesting = lambda **kwargs: False
 
     async def keep_sort(self, orders, _label):
         return orders
@@ -193,6 +192,9 @@ async def test_malformed_open_order_snapshot_blocks_every_account_action():
 class _CreateBot:
     _request_authoritative_confirmation = Passivbot._request_authoritative_confirmation
     _ensure_freshness_ledger = Passivbot._ensure_freshness_ledger
+    _cancel_result_requires_full_authoritative_confirmation = (
+        Passivbot._cancel_result_requires_full_authoritative_confirmation
+    )
 
     def __init__(self, trace: FreshEntryEligibilityTrace):
         self._fresh_entry_eligibility_trace = trace
@@ -210,6 +212,9 @@ class _CreateBot:
 
     def get_exchange_time(self):
         return 123456
+
+    def _orchestrator_uses_realized_pnl(self):
+        return False
 
     def log_order_action(self, *args, **kwargs):
         return None
@@ -261,7 +266,7 @@ async def test_final_batch_cap_classifies_eligible_and_blocked_without_changing_
 ):
     from live.hsl_live import Owner
 
-    monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+    monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
     first = _initial("ADA/USDT:USDT")
     second = _initial("BTC/USDT:USDT")
     trace = FreshEntryEligibilityTrace()
@@ -481,7 +486,9 @@ async def test_pre_create_market_filter_records_exact_existing_gate_reasons():
     order = _initial("BTC/USDT:USDT", price=1.0)
 
     class MarketBot:
-        config = {"live": {"limit_order_create_max_market_dist_pct": 0.1}}
+        config = {
+            "live": {"execution": {"limit_order_create_max_market_distance_fraction": 0.1}}
+        }
 
         def __init__(self, invalid=None, snapshot_error=None):
             self._fresh_entry_eligibility_trace = FreshEntryEligibilityTrace()
@@ -569,7 +576,9 @@ async def test_pre_create_market_filter_records_exact_existing_gate_reasons():
 
 def test_disabled_generic_distance_guard_still_annotates_churn_distance():
     class Bot:
-        config = {"live": {"limit_order_create_max_market_dist_pct": 0.0}}
+        config = {
+            "live": {"execution": {"limit_order_create_max_market_distance_fraction": 0.0}}
+        }
 
     order = _initial("BTC/USDT:USDT", price=99.0)
     snapshot = MarketSnapshot(
@@ -591,7 +600,7 @@ def test_disabled_generic_distance_guard_still_annotates_churn_distance():
 async def test_eligibility_emitter_failure_cannot_change_connector_batch(monkeypatch):
     from live.hsl_live import Owner
 
-    monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+    monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
     order = _initial("BTC/USDT:USDT")
     trace = FreshEntryEligibilityTrace()
     trace.record_ideal_orders([order])
@@ -625,7 +634,7 @@ async def test_connector_bound_create_attempt_is_counted_once_even_when_ambiguou
 ):
     from live.hsl_live import Owner
 
-    monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+    monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
     order = _initial("BTC/USDT:USDT")
     bot = _CreateBot(FreshEntryEligibilityTrace())
     bot._order_churn_gate_state = OrderChurnGateState()
@@ -671,8 +680,10 @@ async def test_connector_bound_create_attempt_is_counted_once_even_when_ambiguou
             "rolling_count": 1,
             "wave": {
                 "event_id": "ow_1",
+                # An ambiguous create may have filled.
                 "requested_confirmations": {
                     "balance": 1,
+                    "fills": 1,
                     "open_orders": 1,
                     "positions": 1,
                 },
@@ -687,7 +698,7 @@ async def test_restart_after_mixed_create_results_omits_unclassified_eligibility
 ):
     from live.hsl_live import Owner
 
-    monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+    monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
     from types import MethodType, SimpleNamespace
     from exchanges.ccxt_bot import CCXTBot
     from passivbot_exceptions import RestartBotException

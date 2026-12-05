@@ -8,8 +8,9 @@ import re
 import time
 import uuid
 from copy import deepcopy
-from decimal import Decimal
-from typing import Any, Iterable
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, Callable, Iterable
 from urllib.parse import urlencode
 
 import aiohttp
@@ -26,8 +27,18 @@ from ccxt.base.errors import (
 
 from config.access import require_live_value
 from custom_endpoint_overrides import CustomEndpointConfigError
+from candlestick_manager import sanitize_ohlc_envelope
 from exchanges.ccxt_bot import CCXTBot, format_exchange_config_response
+from exchanges.retry_after import retry_after_from_headers
 from live.balance_composition import normalize_bitunix_balance_composition
+from live.bitunix_create_journal import (
+    CLIENT_ORDER_ID_PATTERN as BITUNIX_CLIENT_ORDER_ID_PATTERN,
+    BitunixCreateJournal,
+    WIRE_TOKEN_PATTERN,
+)
+from live.bitunix_create_recovery import BitunixCreateRecovery
+from live.candle_ws_health import MalformedCandleFallback
+from live.diagnostic_safety import bounded_exception_code
 from live.state_refresh import AuthoritativeSurfaceUnavailable
 from passivbot import logging
 from utils import symbol_to_coin
@@ -95,6 +106,8 @@ class BitunixClient:
     """Minimal async Bitunix futures client with a CCXT-compatible live boundary."""
 
     _position_fill_transport_guard = True
+    supports_ordinary_cancel_wave = True
+    supports_ordinary_create_wave = True
     id = "bitunix"
     name = "Bitunix"
     precisionMode = 4  # ccxt.TICK_SIZE
@@ -120,6 +133,15 @@ class BitunixClient:
     DEFAULT_TAKER_FEE = 0.0006
     RESERVED_AUTH_HEADERS = frozenset({"api-key", "nonce", "timestamp", "sign"})
     ORDER_STATUS_TOKEN_RE = re.compile(r"[A-Z][A-Z0-9_]{0,31}")
+    PLACE_ORDER_PATH = "/api/v1/futures/trade/place_order"
+    # Explicit business rejections of this placement. Transport, duplicate-ID,
+    # unknown business errors and malformed responses leave recovery pending.
+    PLACE_ORDER_REJECTED = frozenset({
+        "403", "10002", "10003", "10004", "10007", "10008", "10010", "10011",
+        "20001", "20002", "20003", "20004", "20008", "20011", "20012", "20015",
+        "30001", "30002", "30003", "30004", "30013", "30014", "30015", "30016",
+        "30017", "30018", "30019", "30039", "30040",
+    })
     PENDING_STATUS_WARNING_INTERVAL_SECONDS = 300.0
 
     has = {
@@ -392,7 +414,7 @@ class BitunixClient:
         }
 
     @staticmethod
-    def _raise_api_error(code: Any, message: Any) -> None:
+    def _raise_api_error(code: Any, message: Any, *, placement_rejected: bool = False) -> None:
         code_text = str(code)
         safe_message = str(message or "Bitunix API error")[:240]
         text = f"Bitunix error {code_text}: {safe_message}"
@@ -423,6 +445,8 @@ class BitunixClient:
         # Retaining the numeric/code token here makes failed writes actionable
         # without publishing the response message or payload.
         error.code = code_text
+        if placement_rejected:
+            error._passivbot_create_rejected = True
         raise error
 
     async def _request(
@@ -450,8 +474,36 @@ class BitunixClient:
         url = f"{self.rest_url}{path}" + (f"?{query}" if query else "")
         await self._throttle(cancel=cancel)
         session = await self._get_session()
-        from live.position_fill_sync import check_transport_admission
-        check_transport_admission(is_write=method.upper() != "GET")
+        from live.position_fill_sync import WriteDeferred, check_transport_admission
+        recovery = getattr(self, "ordinary_create_recovery", None)
+        attempt = None
+        create_wave = None
+        if method == "POST" and path == self.PLACE_ORDER_PATH and recovery is not None:
+
+            def prepare(context):
+                from live.hsl_live import active_ordinary_create_wave
+
+                nonlocal attempt, create_wave
+                if context is not None:
+                    create_wave = active_ordinary_create_wave(context.bot)
+                wire_body = body
+                if create_wave is not None:
+                    member = create_wave.members[len(create_wave.submitted)]
+                    wire_body = json.loads(body_text)
+                    if not member.matches_wire(
+                        wire_body, venue_symbol=self.market(member.symbol)["id"]
+                    ):
+                        raise WriteDeferred()
+                attempt = recovery.record(wire_body, context)
+                if create_wave is not None and attempt is None:
+                    raise WriteDeferred()
+                if attempt is not None:
+                    return lambda: recovery.resolve(attempt, "not_sent")
+                return None
+
+            check_transport_admission(prepare_write=prepare)
+        else:
+            check_transport_admission(is_write=method.upper() != "GET")
         try:
             async with session.request(
                 method,
@@ -460,12 +512,13 @@ class BitunixClient:
                 data=body_text if body is not None else None,
             ) as response:
                 response_text = await response.text()
-                if response.status == 429:
-                    raise RateLimitExceeded("Bitunix HTTP 429")
                 if response.status in {401, 403}:
                     raise AuthenticationError(f"Bitunix HTTP {response.status}")
                 if response.status >= 400:
-                    raise NetworkError(f"Bitunix HTTP {response.status}")
+                    error_type = RateLimitExceeded if response.status == 429 else NetworkError
+                    failure = error_type(f"Bitunix HTTP {response.status}")
+                    failure.retry_after_seconds = retry_after_from_headers(response.headers)
+                    raise failure
         except asyncio.CancelledError:
             raise
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
@@ -478,9 +531,31 @@ class BitunixClient:
             raise ExchangeError("Bitunix returned a non-object response")
         code = payload.get("code")
         if code not in (0, "0"):
-            self._raise_api_error(code, payload.get("msg"))
+            placement_rejected = (
+                attempt is not None
+                and str(code) in self.PLACE_ORDER_REJECTED
+                and payload.get("data") in (None, {}, [])
+            )
+            if placement_rejected:
+                recovery.resolve(attempt, "rejected")
+            self._raise_api_error(code, payload.get("msg"), placement_rejected=placement_rejected)
         if "data" not in payload:
             raise ExchangeError("Bitunix success response missing data")
+        if create_wave is not None:
+            data = payload["data"]
+            order_id = data.get("orderId") if isinstance(data, dict) else None
+            if (
+                type(code) not in (int, str)
+                or not isinstance(order_id, str)
+                or not WIRE_TOKEN_PATTERN.fullmatch(order_id)
+                or data.keys() != {"orderId", "clientId"}
+                or order_id in create_wave.existing_order_ids
+                or order_id in create_wave.acknowledged_ids
+                or data.get("clientId") != attempt.client_id
+            ):
+                raise ExchangeError("Bitunix create wave received an inexact placement acknowledgment")
+            if not recovery.record_acknowledgment(attempt, order_id):
+                raise ExchangeError("Bitunix create wave could not persist acknowledged order ID")
         return payload["data"]
 
     async def load_markets(self, reload: bool = False) -> dict[str, dict]:
@@ -493,8 +568,8 @@ class BitunixClient:
                     "GET", "/api/v1/futures/market/trading_pairs"
                 )
                 break
-            except NetworkError:
-                if attempt == 2:
+            except NetworkError as exc:
+                if attempt == 2 or getattr(exc, "retry_after_seconds", 0.0):
                     raise
                 await asyncio.sleep(0.5 * (2**attempt))
         if not isinstance(rows, list):
@@ -828,13 +903,19 @@ class BitunixClient:
         qty = _float(row.get("qty"), field="order.qty")
         if qty <= 0.0:
             raise ValueError("Bitunix response has non-positive order.qty")
-        filled = abs(
-            _float(
-                row.get("tradeQty") or row.get("dealAmount"),
-                field="order.tradeQty",
-                default=0.0,
-            )
-        )
+        fill_quantities = []
+        for field in ("tradeQty", "dealAmount"):
+            value = row.get(field)
+            if value in (None, ""):
+                continue
+            if isinstance(value, bool):
+                raise ValueError(f"Bitunix response has invalid order.{field}")
+            fill_quantities.append(_float(value, field=f"order.{field}"))
+        if not fill_quantities:
+            raise ValueError("Bitunix response missing order.tradeQty/dealAmount")
+        filled = fill_quantities[0]
+        if not 0.0 <= filled <= qty or any(value != filled for value in fill_quantities):
+            raise ValueError("Bitunix response has inconsistent cumulative order fill quantity")
         timestamp = _int(row.get("ctime"), field="order.ctime")
         order_id = str(row.get("orderId") or "")
         if not order_id:
@@ -1059,7 +1140,7 @@ class BitunixClient:
         data = _singleton_or_mapping(
             await self._request(
                 "POST",
-                "/api/v1/futures/trade/place_order",
+                self.PLACE_ORDER_PATH,
                 body=body,
                 private=True,
             ),
@@ -1148,6 +1229,40 @@ class BitunixClient:
             "status": "canceled",
             "info": deepcopy(data),
         }
+
+    @staticmethod
+    def ordinary_cancel_acknowledged(order, result):
+        """Prove this singleton cancel was acknowledged without a conflicting row."""
+        info = result.get("info") if isinstance(result, dict) else None
+        if not isinstance(info, dict):
+            return False
+        successes = info.get("successList")
+        failures = info.get("failureList", [])
+        return (
+            result.get("status") == "canceled"
+            and result.get("symbol") == order["symbol"]
+            and str(result.get("id")) == str(order["id"])
+            and isinstance(successes, list)
+            and len(successes) == 1
+            and isinstance(successes[0], dict)
+            and str(successes[0].get("orderId")) == str(order["id"])
+            and failures == []
+        )
+
+    @staticmethod
+    def ordinary_cancel_echo_has_no_fill(order):
+        # Only explicit venue evidence can keep a wave's account receipt current.
+        info = order.get("info")
+        if not isinstance(info, dict):
+            return False
+        amounts = [info[field] for field in ("tradeQty", "dealAmount") if field in info]
+        try:
+            return bool(amounts) and all(
+                type(value) in (str, int, float) and Decimal(str(value)).is_zero()
+                for value in amounts
+            )
+        except InvalidOperation:
+            return False
 
     def _normalize_trade(self, row: dict) -> dict:
         market_id = str(row.get("symbol") or "")
@@ -1372,6 +1487,7 @@ class BitunixClient:
             "/api/v1/futures/market/depth",
             params={"symbol": self.market(symbol)["id"], "limit": 1},
         )
+        received_at = self.milliseconds()
         if not isinstance(data, dict):
             raise ValueError("Bitunix depth response has invalid shape")
         bids = data.get("bids") or []
@@ -1387,7 +1503,7 @@ class BitunixClient:
             "bid": bid,
             "ask": ask,
             "last": (bid + ask) / 2.0,
-            "timestamp": self.milliseconds(),
+            "snapshot_received_ms": received_at,
             "source": "bitunix_depth_mid",
             "info": data,
         }
@@ -1441,6 +1557,7 @@ class BitunixClient:
                                     "ask": ask,
                                     "last": last,
                                     "timestamp": timestamp,
+                                    "snapshot_received_ms": received_at,
                                     "info": deepcopy(row),
                                 }
                                 self._ticker_received_monotonic[
@@ -1492,19 +1609,38 @@ class BitunixClient:
             )
 
     def _ticker_is_fresh(
-        self, symbol: str, now_monotonic: float
+        self,
+        symbol: str,
+        now_monotonic: float,
+        *,
+        now_ms: int,
+        max_age_ms: int,
     ) -> bool:
-        if symbol not in self._ticker_cache:
+        ticker = self._ticker_cache.get(symbol)
+        if ticker is None:
             return False
         received_monotonic = self._ticker_received_monotonic.get(symbol)
         if received_monotonic is None:
             return False
+        received_ms = ticker.get("snapshot_received_ms")
         age_ms = (now_monotonic - received_monotonic) * 1000.0
-        return 0.0 <= age_ms <= self.TICKER_MAX_AGE_MS
+        return (
+            0.0 <= age_ms <= max_age_ms
+            and type(received_ms) is int
+            and 0 < received_ms <= now_ms
+            and now_ms - received_ms <= max_age_ms
+        )
 
     async def fetch_tickers(
-        self, symbols: list[str] | None = None, params: dict | None = None
+        self,
+        symbols: list[str] | None = None,
+        params: dict | None = None,
+        *,
+        max_age_ms: int | None = None,
     ) -> dict[str, dict]:
+        age_limit = self.TICKER_MAX_AGE_MS
+        if max_age_ms is not None:
+            age_limit = min(age_limit, max_age_ms)
         await self._ensure_markets()
         desired = list(
             dict.fromkeys(
@@ -1534,12 +1670,27 @@ class BitunixClient:
                 for symbol in desired
             }
         self._ensure_ticker_tasks()
+
+        def missing_tickers():
+            now_monotonic = time.monotonic()
+            now_ms = self.milliseconds()
+            return [
+                symbol for symbol in desired
+                if not self._ticker_is_fresh(
+                    symbol, now_monotonic, now_ms=now_ms, max_age_ms=age_limit
+                )
+            ]
+
         deadline = time.monotonic() + self.TICKER_WAIT_SECONDS
         while time.monotonic() < deadline:
-            now_monotonic = time.monotonic()
-            if all(
-                self._ticker_is_fresh(symbol, now_monotonic)
-                for symbol in desired
+            missing = missing_tickers()
+            # A live targeted read can repair an established stream's stale
+            # subset promptly. Give cold subscriptions their normal startup wait.
+            if not missing or (
+                symbols
+                and max_age_ms is not None
+                and len(missing) <= self.MAX_DEPTH_FALLBACK_SYMBOLS
+                and all(symbol in self._ticker_cache for symbol in missing)
             ):
                 break
             try:
@@ -1550,14 +1701,14 @@ class BitunixClient:
                 self._ticker_ready.clear()
             except asyncio.TimeoutError:
                 pass
-        now_monotonic = time.monotonic()
+        missing = missing_tickers()
+        missing_set = set(missing)
         result = {
             symbol: deepcopy(self._ticker_cache[symbol])
             for symbol in desired
-            if self._ticker_is_fresh(symbol, now_monotonic)
+            if symbol not in missing_set
         }
         if symbols:
-            missing = [symbol for symbol in desired if symbol not in result]
             if len(missing) > self.MAX_DEPTH_FALLBACK_SYMBOLS:
                 raise NetworkError(
                     "Bitunix ticker websocket missing "
@@ -1647,12 +1798,17 @@ class BitunixClient:
 
     async def close(self) -> None:
         self._closed = True
-        for task in self._ticker_tasks:
-            task.cancel()
-        if self._ticker_tasks:
-            await asyncio.gather(*self._ticker_tasks, return_exceptions=True)
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
+        try:
+            recovery = getattr(self, "ordinary_create_recovery", None)
+            if recovery is not None:
+                await recovery.close()
+        finally:
+            for task in self._ticker_tasks:
+                task.cancel()
+            if self._ticker_tasks:
+                await asyncio.gather(*self._ticker_tasks, return_exceptions=True)
+            if self._session is not None and not self._session.closed:
+                await self._session.close()
 
 
 class BitunixOrderStream:
@@ -1667,6 +1823,15 @@ class BitunixOrderStream:
     KLINE_QUEUE_SIZE = 4
     MAX_CONSECUTIVE_MALFORMED_KLINES = 5
     KLINE_SILENCE_TIMEOUT_SECONDS = 45.0
+    MALFORMED_KLINE_LOG_INTERVAL_SECONDS = 300.0
+    MALFORMED_KLINE_REASONS = {
+        "Bitunix kline websocket has inconsistent OHLC values": "inconsistent_ohlc",
+        "Bitunix kline websocket has invalid price or volume": "invalid_price_or_volume",
+        **{
+            f"Bitunix kline websocket invalid {field}": "invalid_" + field.replace(" ", "_")
+            for field in ("open", "high", "low", "close", "base volume")
+        },
+    }
 
     def __init__(self, rest: BitunixClient):
         self.rest = rest
@@ -1679,7 +1844,82 @@ class BitunixOrderStream:
         self._ohlcv_tasks: dict[int, asyncio.Task] = {}
         self._ohlcv_queues: dict[str, asyncio.Queue] = {}
         self._ohlcv_fallback_pending: set[str] = set()
+        self._ohlcv_paused_symbols: set[str] = set()
         self._ohlcv_closed = False
+        self._last_malformed_kline_warning: float | None = None
+        self._malformed_kline_drops = 0
+        self._malformed_kline_fallbacks = 0
+        self._malformed_kline_samples: set[str] = set()
+        self._last_ohlc_repair_log: float | None = None
+        self._ohlc_repair_count = 0
+        self._ohlc_repair_max_rel_diff = 0.0
+        self._ohlc_repair_samples: set[str] = set()
+        self._ohlc_repair_observer: Callable[[dict[str, Any]], None] | None = None
+
+    def set_ohlc_repair_observer(
+        self, observer: Callable[[dict[str, Any]], None] | None
+    ) -> None:
+        self._ohlc_repair_observer = observer
+
+    def _log_ohlc_envelope_repaired(self, symbol: str, rel_diff: float) -> None:
+        """Summarize benign OHLC envelope repairs across this stream's sockets."""
+        self._ohlc_repair_count += 1
+        if rel_diff > self._ohlc_repair_max_rel_diff:
+            self._ohlc_repair_max_rel_diff = rel_diff
+        if len(self._ohlc_repair_samples) < 3:
+            self._ohlc_repair_samples.add(symbol)
+        now = time.monotonic()
+        last = self._last_ohlc_repair_log
+        if last is not None and now - last < self.MALFORMED_KLINE_LOG_INTERVAL_SECONDS:
+            return
+        samples = sorted(self._ohlc_repair_samples)
+        payload = {
+            "source": "bitunix_ws",
+            "count": int(self._ohlc_repair_count),
+            "max_rel_diff": float(self._ohlc_repair_max_rel_diff),
+            "sample_symbols": samples,
+        }
+        observer = self._ohlc_repair_observer
+        if callable(observer):
+            try:
+                observer(payload)
+            except Exception:
+                pass
+        else:
+            logging.debug(
+                "[bitunix] [candle] ohlc envelope repaired | "
+                "count=%d max_rel_diff=%.4f%% sample=%s",
+                payload["count"],
+                payload["max_rel_diff"] * 100.0,
+                ",".join(samples),
+            )
+        self._ohlc_repair_count = 0
+        self._ohlc_repair_max_rel_diff = 0.0
+        self._ohlc_repair_samples.clear()
+        self._last_ohlc_repair_log = now
+
+    def _log_malformed_kline(self, symbol: str, reason: str, *, fallback: bool) -> None:
+        """Summarize dropped frames across this stream's public sockets."""
+        self._malformed_kline_drops += 1
+        self._malformed_kline_fallbacks += int(fallback)
+        if len(self._malformed_kline_samples) < 3:
+            self._malformed_kline_samples.add(symbol)
+        now = time.monotonic()
+        last = self._last_malformed_kline_warning
+        if last is not None and now - last < self.MALFORMED_KLINE_LOG_INTERVAL_SECONDS:
+            return
+        logging.warning(
+            "[bitunix] [candle] malformed kline updates dropped | "
+            "drops=%d fallback_requests=%d latest_reason=%s sample=%s",
+            self._malformed_kline_drops,
+            self._malformed_kline_fallbacks,
+            reason,
+            ",".join(sorted(self._malformed_kline_samples)),
+        )
+        self._last_malformed_kline_warning = now
+        self._malformed_kline_drops = 0
+        self._malformed_kline_fallbacks = 0
+        self._malformed_kline_samples.clear()
 
     async def _receive_with_keepalive(
         self, ws: aiohttp.ClientWebSocketResponse
@@ -1797,15 +2037,24 @@ class BitunixOrderStream:
         data = payload.get("data")
         if not isinstance(data, dict):
             raise ValueError("Bitunix kline websocket data is not an object")
-        open_price = _float(data.get("o"), field="kline websocket open")
-        high = _float(data.get("h"), field="kline websocket high")
-        low = _float(data.get("l"), field="kline websocket low")
-        close = _float(data.get("c"), field="kline websocket close")
-        base_volume = _float(data.get("b"), field="kline websocket base volume")
+        values = []
+        for key, field in (("o", "open"), ("h", "high"), ("l", "low"),
+                           ("c", "close"), ("b", "base volume")):
+            # Keep rejection messages structural; a bad public field must not
+            # leak its unbounded raw contents into diagnostics.
+            try:
+                values.append(_float(data.get(key), field=f"kline websocket {field}"))
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise ValueError(f"Bitunix kline websocket invalid {field}") from exc
+        open_price, high, low, close, base_volume = values
         if min(open_price, high, low, close) <= 0.0 or base_volume < 0.0:
             raise ValueError("Bitunix kline websocket has invalid price or volume")
-        if low > min(open_price, close) or high < max(open_price, close) or low > high:
+        sanitized = sanitize_ohlc_envelope(open_price, high, low, close, base_volume)
+        if sanitized is None:
             raise ValueError("Bitunix kline websocket has inconsistent OHLC values")
+        open_price, high, low, close, base_volume, repaired, rel_diff = sanitized
+        if repaired:
+            self._log_ohlc_envelope_repaired(symbol, rel_diff)
         bucket_timestamp = timestamp - timestamp % self.rest.timeframe_milliseconds["1m"]
         return symbol, [
             [bucket_timestamp, open_price, high, low, close, base_volume]
@@ -1838,8 +2087,9 @@ class BitunixOrderStream:
 
     def _queue_ohlcv_fallback(self, symbol: str, error: BaseException) -> bool:
         queue = self._ohlcv_queues.get(symbol)
-        if queue is None:
+        if queue is None or symbol in self._ohlcv_paused_symbols:
             return False
+        self._ohlcv_paused_symbols.add(symbol)
         self._ohlcv_fallback_pending.add(symbol)
         self._queue_latest(queue, error, clear=True)
         return True
@@ -1876,6 +2126,11 @@ class BitunixOrderStream:
         for shard_index in range(self._required_ohlcv_shards()):
             task = self._ohlcv_tasks.get(shard_index)
             if task is not None and not task.done():
+                continue
+            if all(
+                symbol in self._ohlcv_paused_symbols
+                for symbol in self._ohlcv_shard_symbols(shard_index)
+            ):
                 continue
             task = asyncio.create_task(
                 self._ohlcv_loop(shard_index),
@@ -1923,7 +2178,7 @@ class BitunixOrderStream:
                         symbol = subscribed_symbols_by_id.get(market_id)
                         if (
                             symbol is None
-                            or symbol in self._ohlcv_fallback_pending
+                            or symbol in self._ohlcv_paused_symbols
                         ):
                             continue
                         last_activity = last_symbol_activity.get(
@@ -1949,7 +2204,7 @@ class BitunixOrderStream:
                     desired_ids = {
                         market_id
                         for market_id, symbol in desired_by_id.items()
-                        if symbol not in self._ohlcv_fallback_pending
+                        if symbol not in self._ohlcv_paused_symbols
                     }
                     removed = sorted(subscribed_ids - desired_ids)
                     added = sorted(desired_ids - subscribed_ids)
@@ -2082,7 +2337,7 @@ class BitunixOrderStream:
                                 continue
                         try:
                             symbol, rows = self._normalize_ohlcv_payload(payload)
-                        except ValueError:
+                        except ValueError as exc:
                             # Bitunix has emitted transient internally inconsistent
                             # OHLC updates (for example, low one tick above open).
                             # Never clamp or persist them, and do not sacrifice
@@ -2105,22 +2360,23 @@ class BitunixOrderStream:
                             malformed_counts[malformed_symbol] = (
                                 malformed_counts.get(malformed_symbol, 0) + 1
                             )
+                            reason = self.MALFORMED_KLINE_REASONS.get(str(exc), "invalid_kline_schema")
                             if malformed_symbol not in malformed_warned:
-                                logging.warning(
-                                    "[bitunix] [candle] malformed kline update dropped "
-                                    "| symbol=%s action=drop_update "
-                                    "rest_fallback_after=%d",
+                                logging.debug(
+                                    "[bitunix] [candle] malformed kline update dropped | symbol=%s reason=%s",
                                     malformed_symbol,
-                                    self.MAX_CONSECUTIVE_MALFORMED_KLINES,
+                                    reason,
                                 )
                                 malformed_warned.add(malformed_symbol)
-                            if (
+                            fallback = (
                                 malformed_counts[malformed_symbol]
                                 >= self.MAX_CONSECUTIVE_MALFORMED_KLINES
-                            ):
+                            )
+                            self._log_malformed_kline(malformed_symbol, reason, fallback=fallback)
+                            if fallback:
                                 self._queue_ohlcv_fallback(
                                     malformed_symbol,
-                                    NetworkError(
+                                    MalformedCandleFallback(
                                         "Bitunix public kline websocket received "
                                         "consecutive malformed updates"
                                     ),
@@ -2135,7 +2391,7 @@ class BitunixOrderStream:
                         queue = self._ohlcv_queues.get(symbol)
                         if (
                             queue is not None
-                            and symbol not in self._ohlcv_fallback_pending
+                            and symbol not in self._ohlcv_paused_symbols
                         ):
                             self._queue_latest(queue, rows)
                     elif message.type in {
@@ -2181,6 +2437,10 @@ class BitunixOrderStream:
         if queue is None:
             queue = asyncio.Queue(maxsize=self.KLINE_QUEUE_SIZE)
             self._ohlcv_queues[symbol] = queue
+        # Consuming fallback hands control to the watcher for its own backoff.
+        # Only a later watch call can re-enable an already delivered fallback.
+        if symbol not in self._ohlcv_fallback_pending:
+            self._ohlcv_paused_symbols.discard(symbol)
         self._ensure_ohlcv_task()
         item = await queue.get()
         if isinstance(item, BaseException):
@@ -2195,6 +2455,7 @@ class BitunixOrderStream:
             raise BadRequest(f"Unsupported Bitunix WebSocket OHLCV timeframe {timeframe!r}")
         queue = self._ohlcv_queues.pop(symbol, None)
         self._ohlcv_fallback_pending.discard(symbol)
+        self._ohlcv_paused_symbols.discard(symbol)
         if queue is not None:
             self._queue_latest(queue, None, clear=True)
         required_shards = self._required_ohlcv_shards()
@@ -2217,6 +2478,7 @@ class BitunixOrderStream:
             self._queue_latest(queue, None, clear=True)
         self._ohlcv_queues.clear()
         self._ohlcv_fallback_pending.clear()
+        self._ohlcv_paused_symbols.clear()
         ohlcv_tasks = tuple(self._ohlcv_tasks.values())
         for task in ohlcv_tasks:
             task.cancel()
@@ -2235,13 +2497,34 @@ class BitunixBot(CCXTBot):
     """Bitunix USDT-margined perpetual-futures connector."""
 
     MAX_OPEN_ORDERS = 100
-    CLIENT_ORDER_ID_PATTERN = re.compile(r"^[.A-Z:/a-z0-9_-]{1,36}$")
+    CLIENT_ORDER_ID_PATTERN = BITUNIX_CLIENT_ORDER_ID_PATTERN
 
     def __init__(self, config: dict):
         super().__init__(config)
         self.custom_id_max_length = 36
         self.quote = "USDT"
         self.hedge_mode = True
+
+    def _classify_exchange_symbol_unavailable_error(
+        self, exc: BaseException
+    ) -> str | None:
+        """Back off the affected market after an exact product-admission rejection."""
+        if isinstance(exc, ExchangeError) and bounded_exception_code(exc) == "710003":
+            return "bitunix_product_permission_unavailable"
+        return None
+
+    def _order_requires_exchange_config_before_create(self, order: dict) -> bool:
+        """Require symbol setup except for a close during a product-entry cooldown."""
+        symbol = order.get("symbol")
+        if (
+            order.get("reduce_only") is True
+            and isinstance(symbol, str)
+            and symbol in self._active_exchange_symbol_unavailable_cooldowns([symbol])
+        ):
+            # CLOSE uses the authoritative positionId; it does not need a
+            # leverage or margin-mode change postponed by the entry cooldown.
+            return False
+        return True
 
     def create_ccxt_sessions(self) -> None:
         ccxt_config = self._build_ccxt_config()
@@ -2250,12 +2533,31 @@ class BitunixBot(CCXTBot):
             ccxt_config, getattr(self, "endpoint_override", None)
         )
         self.cca = BitunixClient(ccxt_config)
+        self.cca.ordinary_create_recovery = BitunixCreateRecovery(
+            self,
+            BitunixCreateJournal(
+                Path("var")
+                / self.exchange
+                / self.user
+                / "create_attempts.sqlite3"
+            ),
+        )
         self.cca.options.update(self.user_info.get("options", {}))
         if self.ws_enabled:
             self.ccp = BitunixOrderStream(self.cca)
         else:
             self.ccp = None
             logging.info("bitunix: WebSocket disabled, using REST polling")
+
+    def _ordinary_create_recovery_pending(self) -> bool:
+        recovery = getattr(self.cca, "ordinary_create_recovery", None)
+        return recovery is not None and recovery.pending
+
+    async def prepare_planning_universe(self):
+        recovery = getattr(self.cca, "ordinary_create_recovery", None)
+        if recovery is not None:
+            recovery.poll(self.cca._request)
+        await super().prepare_planning_universe()
 
     def _market_snapshot_ticker_strategy(self) -> str:
         if not self.ws_enabled:
@@ -2268,10 +2570,17 @@ class BitunixBot(CCXTBot):
             raw = fetched[symbol]
             if raw.get("timestamp") is not None:
                 ticker["timestamp"] = int(raw["timestamp"])
+            ticker["snapshot_received_ms"] = raw["snapshot_received_ms"]
             source = raw.get("source")
             if isinstance(source, str) and source.strip():
                 ticker["source"] = source.strip()
         return tickers
+
+    async def fetch_market_tickers_for_symbols(
+        self, symbols: list[str], *, max_age_ms: int
+    ) -> dict:
+        fetched = await self.cca.fetch_tickers(symbols, max_age_ms=max_age_ms)
+        return self._normalize_tickers(fetched)
 
     def _normalize_balance_diagnostics(self, fetched: object) -> dict:
         """Expose only documented Bitunix account components for diagnostics."""
@@ -2372,7 +2681,7 @@ class BitunixBot(CCXTBot):
         for symbol in sizing_symbols:
             # Fail during initialization, before entering the execution loop,
             # if native metadata ever stops providing mandatory planning fees.
-            self._get_exchange_fee_rates(symbol)
+            self._get_exchange_fee_fractions(symbol)
             raw = self.markets_dict[symbol].get("info") or {}
             max_leverage = _float(
                 raw.get("maxLeverage"), field=f"{symbol}.maxLeverage"
@@ -2401,6 +2710,14 @@ class BitunixBot(CCXTBot):
                 if require_live_value(self.config, "time_in_force") == "post_only"
                 else "GTC"
             )
+        from live.hsl_live import active_ordinary_create_wave
+
+        wave = active_ordinary_create_wave(self)
+        if wave is not None:
+            member = wave.members[len(wave.submitted)]
+            if member.order is not order:
+                raise ValueError("Bitunix create wave member does not match order")
+            params["positionId"] = member.position_id
         return params
 
     def _get_position_side_for_order(self, order: dict) -> str:

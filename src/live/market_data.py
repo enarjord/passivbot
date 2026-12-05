@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -138,7 +139,7 @@ def market_snapshot_ticker_strategy(bot) -> str:
             return mode
         else:
             logging.warning(
-                "[market] invalid live.market_snapshot_ticker_strategy=%r; using exchange default",
+                "[market] invalid live.api.market_snapshot_ticker_strategy=%r; using exchange default",
                 explicit,
             )
     if str(getattr(bot, "exchange", "") or "").lower() == "bitget":
@@ -152,6 +153,35 @@ def market_snapshot_ticker_strategy(bot) -> str:
         # unrelated quiet markets. Refresh only the quotes this action needs.
         return "symbols"
     return "bulk"
+
+
+async def partition_market_quotes(symbols, read, *, max_age_ms, priority_symbols=()):
+    """Retry an incomplete cohort per symbol within half the quote lifetime."""
+    try:
+        return await read(symbols)
+    except MarketSnapshotUnavailable:
+        if len(symbols) < 2:
+            raise
+
+    # A bulk outage must not fan out into unbounded concurrent connector calls.
+    slots = asyncio.Semaphore(8)
+    ordered = sorted(symbols, key=lambda symbol: symbol not in priority_symbols)
+
+    async def probe(symbol):
+        try:
+            async with asyncio.timeout(max_age_ms / 2000), slots:
+                return await read([symbol])
+        except (MarketSnapshotUnavailable, TimeoutError):
+            return {}
+
+    results = await asyncio.gather(*(probe(symbol) for symbol in ordered), return_exceptions=True)
+    snapshots = {}
+    for symbol, result in zip(ordered, results):
+        if isinstance(result, BaseException):
+            raise result
+        if symbol in result:
+            snapshots[symbol] = result[symbol]
+    return snapshots
 
 
 async def filter_fresh_market_snapshot_creations(
@@ -180,20 +210,25 @@ async def filter_fresh_market_snapshot_creations(
         )
 
     if planning_snapshot_invalid:
-        refreshable_reasons = {
-            ("market_snapshot", "snapshot_too_old"),
-        }
-        if not all(
-            isinstance(item, dict)
-            and (str(item.get("surface")), str(item.get("reason")))
-            in refreshable_reasons
-            for item in planning_snapshot_invalid
-        ):
+        blocked_symbols = set()
+        for row in planning_snapshot_invalid:
+            category = (row.get("surface"), row.get("reason")) if isinstance(row, dict) else None
+            if category == ("market_snapshot", "snapshot_too_old"):
+                continue
+            if category in {
+                ("market_snapshot", "missing_symbols"),
+                ("planning_snapshot", "creation_symbols_not_in_snapshot"),
+            } and row.get("symbols"):
+                blocked_symbols.update(row["symbols"])
+            else:
+                blocked_symbols.update(symbols)
+        if blocked_symbols:
+            skipped = [order for order in orders if order["symbol"] in blocked_symbols]
             structured_console_owned = _emit_pre_create_skip_event(
                 bot,
                 reason_code=ReasonCodes.PRE_CREATE_PLANNING_SNAPSHOT_INVALID,
-                orders=orders,
-                symbols=symbols,
+                orders=skipped,
+                symbols=sorted(blocked_symbols),
                 stage="planning_snapshot",
                 message="create orders skipped because planning snapshot is invalid before create",
                 details=planning_snapshot_invalid,
@@ -201,24 +236,33 @@ async def filter_fresh_market_snapshot_creations(
             if not structured_console_owned:
                 logging.warning(
                     "[market] skipping order creation; planning snapshot invalid before create | symbols=%s details=%s",
-                    bot._log_symbols(symbols, limit=12),
+                    bot._log_symbols(sorted(blocked_symbols), limit=12),
                     bot._log_compact_symbol_payload(planning_snapshot_invalid[:8]),
                 )
             _record_fresh_entry_blocks(
-                bot, orders, "pre_create_planning_snapshot_invalid"
+                bot, skipped, "pre_create_planning_snapshot_invalid"
             )
-            return []
-        logging.info(
-            "[market] refreshing stale planning market snapshot before create | symbols=%s stale=%s",
-            bot._log_symbols(symbols, limit=12),
-            len(planning_snapshot_invalid),
+            orders = [order for order in orders if order["symbol"] not in blocked_symbols]
+            symbols = sorted(set(symbols) - blocked_symbols)
+            if not orders:
+                return []
+        else:
+            logging.info(
+                "[market] refreshing stale planning market snapshot before create | symbols=%s stale=%s",
+                bot._log_symbols(symbols, limit=12),
+                len(planning_snapshot_invalid),
+            )
+
+    async def read(group):
+        return await bot._get_live_market_snapshots(
+            group, max_age_ms=bot._live_market_snapshot_max_age_ms(),
+            context="pre_create", allow_completed_candle_fallback=False,
         )
+
     try:
-        snapshots = await bot._get_live_market_snapshots(
-            symbols,
-            max_age_ms=bot._live_market_snapshot_max_age_ms(),
-            context="pre_create",
-            allow_completed_candle_fallback=False,
+        snapshots = await partition_market_quotes(
+            symbols, read, max_age_ms=bot._live_market_snapshot_max_age_ms(),
+            priority_symbols={order["symbol"] for order in orders if order.get("reduce_only")},
         )
         bot._record_market_snapshot_surface(symbols, snapshots)
         invalid = bot._market_snapshot_signature_invalid(symbols)
@@ -245,11 +289,15 @@ async def filter_fresh_market_snapshot_creations(
         )
         return []
     if invalid:
+        rejected = {row["symbol"] for row in invalid if "symbol" in row}
+        if any("symbol" not in row for row in invalid):
+            rejected = set(symbols)
+        skipped = [order for order in orders if order["symbol"] in rejected]
         structured_console_owned = _emit_pre_create_skip_event(
             bot,
             reason_code=ReasonCodes.PRE_CREATE_MARKET_SNAPSHOT_UNAVAILABLE,
-            orders=orders,
-            symbols=symbols,
+            orders=skipped,
+            symbols=sorted(rejected),
             stage="market_snapshot_validation",
             message="create orders skipped because pre-create market snapshots are stale",
             details=invalid,
@@ -257,13 +305,16 @@ async def filter_fresh_market_snapshot_creations(
         if not structured_console_owned:
             logging.warning(
                 "[market] skipping order creation; stale pre-create market snapshots | symbols=%s details=%s",
-                bot._log_symbols(symbols, limit=12),
+                bot._log_symbols(sorted(rejected), limit=12),
                 bot._log_compact_symbol_payload(invalid[:8]),
             )
         _record_fresh_entry_blocks(
-            bot, orders, "pre_create_market_snapshot_unavailable"
+            bot, skipped, "pre_create_market_snapshot_unavailable"
         )
-        return []
+        orders = [order for order in orders if order["symbol"] not in rejected]
+        snapshots = {symbol: snap for symbol, snap in snapshots.items() if symbol not in rejected}
+        if not orders:
+            return []
     from live import hsl_live
 
     hsl_live.owner(bot).quotes.update(snapshots)
@@ -271,20 +322,19 @@ async def filter_fresh_market_snapshot_creations(
     return orders
 
 
-def _limit_order_create_max_market_dist_pct(bot) -> float:
+def _limit_order_create_max_market_distance_fraction(bot) -> float:
     raw = get_optional_live_value(
-        bot.config, "limit_order_create_max_market_dist_pct", 0.8
+        bot.config, "limit_order_create_max_market_distance_fraction", 0.8
     )
     try:
         threshold = float(raw)
     except (TypeError, ValueError) as exc:
         raise ValueError(
-            "live.limit_order_create_max_market_dist_pct must be numeric"
+            "live.execution.limit_order_create_max_market_distance_fraction must be numeric"
         ) from exc
     if not math.isfinite(threshold) or threshold < 0.0 or threshold >= 1.0:
         raise ValueError(
-            "live.limit_order_create_max_market_dist_pct must be finite and "
-            ">= 0.0 and < 1.0"
+            "live.execution.limit_order_create_max_market_distance_fraction must be finite and >= 0.0 and < 1.0"
         )
     return threshold
 
@@ -292,7 +342,7 @@ def _limit_order_create_max_market_dist_pct(bot) -> float:
 def _filter_limit_order_creations_by_market_distance(
     bot, orders: list[dict], snapshots: dict[str, MarketSnapshot]
 ) -> list[dict]:
-    threshold = _limit_order_create_max_market_dist_pct(bot)
+    threshold = _limit_order_create_max_market_distance_fraction(bot)
     order_market_diff = getattr(_passivbot_module(), "order_market_diff")
     kept: list[dict] = []
     skipped: list[dict] = []
@@ -591,9 +641,9 @@ async def get_live_market_snapshots(
 
 
 async def get_orchestrator_market_snapshots(
-    bot, symbols: list[str]
+    bot, symbols: list[str], *, refresh: bool = False
 ) -> dict[str, MarketSnapshot]:
-    """Return current bid/ask/last snapshots for orchestrator planning."""
+    """Acquire current bid/ask/last snapshots without publishing planner state."""
     fetch_ttl_ms = bot._live_market_snapshot_fetch_max_age_ms()
     provider = getattr(bot, "market_snapshot_provider", None)
     snapshots: dict[str, MarketSnapshot] = {}
@@ -604,7 +654,10 @@ async def get_orchestrator_market_snapshots(
             fetch_ttl_ms,
         )
         try:
-            snapshots = await provider.get_snapshots(symbols, max_age_ms=fetch_ttl_ms)
+            refresh_options = {"refresh": True} if refresh else {}
+            snapshots = await provider.get_snapshots(
+                symbols, max_age_ms=fetch_ttl_ms, **refresh_options
+            )
         except MarketSnapshotUnavailable as exc:
             if str(getattr(bot, "exchange", "") or "").lower() != "hyperliquid":
                 raise
@@ -640,7 +693,6 @@ async def get_orchestrator_market_snapshots(
                     context="orchestrator",
                     allow_completed_candle_fallback=False,
                 )
-                bot._record_market_snapshot_surface(symbols, snapshots)
                 sources = Counter(snap.source for snap in snapshots.values())
                 logging.debug(
                     "[state] staged market snapshots ready | symbols=%s | ok=%s | invalid=0 | sources=%s",
@@ -668,7 +720,6 @@ async def get_orchestrator_market_snapshots(
         len(symbols),
         ",".join(f"{k}:{v}" for k, v in sorted(sources.items())),
     )
-    bot._record_market_snapshot_surface(symbols, snapshots)
     return snapshots
 
 
@@ -737,7 +788,7 @@ def market_snapshot_signature_invalid(bot, symbols: Iterable[str]) -> list[dict]
             continue
         fetched_ms = int(item[4])
         age_ms = int(now - fetched_ms)
-        if age_ms > max_age_ms:
+        if fetched_ms <= 0 or age_ms < 0 or age_ms > max_age_ms:
             invalid.append(
                 {
                     "symbol": symbol,

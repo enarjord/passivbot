@@ -1,8 +1,4 @@
-"""Configuration boundary for the sole HSL engine.
-
-Missing restart choices remain explicit nulls while a scope is disabled, so later
-CLI/scenario enablement cannot mistake hydration for an operator's policy choice.
-"""
+"""Configuration boundary for the v9 decaying-risk HSL engine."""
 
 from copy import deepcopy
 import logging
@@ -10,6 +6,13 @@ import math
 import re
 
 from .shared_bot import canonicalize_shared_bot_side
+
+
+def minutes_to_ms_half_up(minutes):
+    """Round a finite nonnegative duration as Rust f64::round does."""
+    fraction, whole = math.modf(minutes * 60_000.0)
+    return int(whole) + (fraction >= 0.5)
+
 
 REMOVED_FIELDS = frozenset(
     {"tier_ratios", "orange_tier_mode", "no_restart_drawdown_threshold"}
@@ -25,11 +28,11 @@ FIELDS = frozenset(
     {
         "enabled",
         "scale_budget_with_excess_allowance",
-        "red_threshold",
-        "ema_span_minutes",
+        "drawdown_threshold_fraction",
+        "drawdown_fraction_ema_span_minutes",
+        "memory_ema_span_minutes",
         "panic_close_order_type",
-        "cooldown_minutes_after_red",
-        "restart_after_red_policy",
+        "cooldown_after_red_minutes",
     }
 )
 
@@ -47,85 +50,37 @@ def _authored_paths(node, path=""):
         yield path, node
 
 
-def _requires_hsl_migration(node, path=""):
-    """Inspect authored policies before hydration can erase their schema origin."""
-    for path, value in _authored_paths(node, path):
-        if not _is_hsl_path(path):
-            continue
-        if path.endswith("enabled") and value not in (False, None, 0):
-            return True
-    return False
-
-
 def require_current_hsl_schema(config, *, base_config_path="", additional_inputs=()):
-    """Check raw root, attached inputs and referenced files before hydration."""
-    from .migrations.legacy_v7 import _parse_version_tuple
+    """Reject v8 policy before hydration or CLI/scenario enablement can erase it."""
+    from .migrations.v9 import require_v9_runtime_config
 
-    version = _parse_version_tuple(config.get("config_version"))
-    retired_selector = "hsl_engine" in config.get("live", {})
-    if version is not None and version >= (8, 6, 0) and not retired_selector:
-        return
-    message = "pre-v8.6 HSL configuration requires explicit migration with passivbot tool migrate-hsl and re-backtesting before use"
-    inputs = (config, *additional_inputs)
-    if any(_requires_hsl_migration(node) for node in inputs):
-        if retired_selector:
-            engine(config)
-        raise ValueError(message)
-    from .overrides import load_override_config, parse_old_coin_flags
+    require_v9_runtime_config(config, additional_inputs=additional_inputs)
+    from .overrides import load_override_config, _validated_file_patch, _resolve_override_config_path
     from .parse import load_raw_config
 
-    # Use the normal resolver (root-relative path, then cwd), but inspect the
-    # authored file without first merging it into a current-schema template.
-    for node in inputs:
+    for node in (config, *additional_inputs):
         for path, value in _authored_paths(node):
             if "coin_overrides" in path and path.endswith("override_config_path"):
                 reference = value
-            elif "coin_flags." in path and isinstance(value, str):
-                # Reuse the actual legacy flag parser rather than guessing how
-                # -lc and its path are represented, including scenario patches.
-                flags = parse_old_coin_flags({"live": {"coin_flags": {"input": value}}})
-                reference = flags["input"].get("override_config_path")
-                if reference is None:
-                    continue
             else:
                 continue
             context = {
                 "coin_overrides": {"input": {"override_config_path": reference}},
-                "live": {
-                    "base_config_path": base_config_path
-                    or config.get("live", {}).get("base_config_path", "")
-                },
+                "live": {"base_config_path": base_config_path or config.get("live", {}).get("base_config_path", "")},
             }
-            authored = load_override_config(
-                context, "input", config_loader=load_raw_config
-            )
-            if _requires_hsl_migration(authored):
-                raise ValueError(message)
-    logging.warning(
-        "Legacy HSL settings loaded with HSL disabled; retired engine selection and "
-        "restart authorization are ignored. Migrate with passivbot tool migrate-hsl "
-        "and re-backtest before enabling HSL."
-    )
-    for node in inputs:
-        clear_legacy_hsl_authorization(node)
-
-
-def clear_legacy_hsl_authorization(node, path=""):
-    """Clear dormant legacy authority in a copy, including dotted patches."""
-    if isinstance(node, dict):
-        for key in list(node):
-            if str(key).startswith("_"):
-                continue
-            leaf_path = f"{path}.{key}" if path else str(key)
-            if leaf_path.endswith("live.hsl_engine"):
-                del node[key]
-            elif _is_hsl_path(leaf_path) and leaf_path.endswith("restart_after_red_policy"):
-                del node[key]
-            else:
-                clear_legacy_hsl_authorization(node[key], leaf_path)
-    elif isinstance(node, list):
-        for value in node:
-            clear_legacy_hsl_authorization(value, path)
+            try:
+                authored = load_override_config(context, "input", config_loader=load_raw_config)
+                require_v9_runtime_config(config, additional_inputs=(authored,))
+                _validated_file_patch(
+                    authored, config=config, coin="input", source=path,
+                    resolved_path=_resolve_override_config_path(context, "input"),
+                )
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(f"{path} not found: {reference!r}") from exc
+            except OSError as exc:
+                raise type(exc)(f"{path} {reference!r} could not be read: {exc}") from exc
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"{path} {reference!r} is invalid: {exc}") from exc
 
 
 def engine(config):
@@ -134,21 +89,21 @@ def engine(config):
     value = config["live"]["hsl_engine"]
     if isinstance(value, str) and value.strip().lower() == "legacy":
         raise ValueError(
-            "legacy HSL has been removed; migrate this config with passivbot tool migrate-hsl and re-backtest before use"
+            "legacy HSL has been removed; migrate this config with passivbot tool migrate-config-v9 and re-backtest before use"
         )
     raise ValueError(
-        "live.hsl_engine is obsolete; migrate this config with passivbot tool migrate-hsl and re-backtest before use"
+        "live.hsl_engine is obsolete; migrate this config with passivbot tool migrate-config-v9 and re-backtest before use"
     )
 
 
 def _mode(config):
-    value = config.get("live", {}).get("hsl_signal_mode", "coin")
+    value = config.get("bot", {}).get("portfolio", {}).get("risk", {}).get("hsl", {}).get("scope", "coin")
     if not isinstance(value, str) or value.strip().lower() not in {
         "coin",
-        "pside",
-        "unified",
+        "position_side",
+        "portfolio",
     }:
-        raise ValueError("live.hsl_signal_mode must be coin, pside or unified")
+        raise ValueError("bot.portfolio.risk.hsl.scope must be coin, position_side or portfolio")
     return value.strip().lower()
 
 
@@ -159,12 +114,11 @@ def normalization_template(template, config):
     result["live"].pop("hsl_engine", None)
     result["live"].pop("hsl_position_during_cooldown_policy", None)
     for side in ("long", "short"):
-        block = result["bot"][side]["hsl"]
+        block = result["bot"][side]["risk"]["hsl"]
         for key in REMOVED_FIELDS:
             block.pop(key, None)
-        block["restart_after_red_policy"] = None
-        if _mode(config) == "unified":
-            result["optimize"]["bounds"].get(side, {}).pop("hsl", None)
+        if _mode(config) == "portfolio":
+            result["optimize"]["bounds"].get(side, {}).get("risk", {}).pop("hsl", None)
     # Inherited optimizer policy defaults cannot satisfy explicit migration.
     overrides = result["optimize"]["fixed_runtime_overrides"]
     for key in list(overrides):
@@ -174,25 +128,18 @@ def normalization_template(template, config):
 
 
 def generated_template(template, mode="coin"):
-    """Explicitly generate a new HSL config with authored restart choices."""
+    """Generate an explicit v9 HSL configuration."""
     config = deepcopy(template)
-    config["live"].update(hsl_signal_mode=mode)
-    config = normalization_template(config, config)
-    for side in ("long", "short"):
-        config["bot"][side]["hsl"]["restart_after_red_policy"] = "always"
-    if mode == "unified":
-        config["bot"]["hsl"] = deepcopy(config["bot"]["long"]["hsl"])
-        config["optimize"]["bounds"]["hsl"] = deepcopy(
-            template["optimize"]["bounds"]["long"]["hsl"]
+    config["bot"]["portfolio"]["risk"]["hsl"]["scope"] = mode
+    if mode == "portfolio":
+        from .schema import get_expanded_config_prototype
+        prototype = get_expanded_config_prototype()
+        config["bot"]["portfolio"]["risk"]["hsl"].update(deepcopy(prototype["bot"]["global"]["risk"]["hsl"]))
+        config["optimize"]["bounds"].setdefault("portfolio", {}).setdefault("risk", {})["hsl"] = deepcopy(
+            prototype["optimize"]["bounds"]["long"]["risk"]["hsl"]
         )
-        config["optimize"]["fixed_runtime_overrides"][
-            "bot.hsl.restart_after_red_policy"
-        ] = "always"
-    else:
-        for side in ("long", "short"):
-            config["optimize"]["fixed_runtime_overrides"][
-                f"bot.{side}.hsl.restart_after_red_policy"
-            ] = "always"
+        for scope in ("global", "long", "short"):
+            config["optimize"]["bounds"].get(scope, {}).get("risk", {}).pop("hsl", None)
     return config
 
 
@@ -219,7 +166,7 @@ def normalize_block(
     if not isinstance(block, dict):
         raise TypeError(f"{path} must be a mapping")
     if portfolio:
-        required = FIELDS - {"restart_after_red_policy", "scale_budget_with_excess_allowance"}
+        required = FIELDS - {"scale_budget_with_excess_allowance"}
         missing = required - block.keys()
         if missing:
             raise ValueError(
@@ -232,48 +179,36 @@ def normalize_block(
                     "%s.%s is removed in HSL and has no trading effect", path, key
                 )
             del block[key]
-    unknown = block.keys() - FIELDS
+    unknown = block.keys() - FIELDS - ({"scope"} if portfolio else set())
     if unknown:
         raise ValueError(f"{path} has unknown fields: {', '.join(sorted(unknown))}")
-    # All ordinary defaults are canonical; restart needs an explicit choice.
-    for key in FIELDS - {"restart_after_red_policy"}:
+    # All ordinary defaults are canonical.
+    for key in FIELDS:
         if key not in block:
             block[key] = (
                 False if key == "scale_budget_with_excess_allowance"
                 else deepcopy(defaults[key])
             )
-    block.setdefault("restart_after_red_policy", None)
     if type(block["enabled"]) is not bool:
         raise TypeError(f"{path}.enabled must be a boolean")
     if type(block["scale_budget_with_excess_allowance"]) is not bool:
         raise TypeError(f"{path}.scale_budget_with_excess_allowance must be a boolean")
-    policy = block["restart_after_red_policy"]
-    if isinstance(policy, str):
-        policy = policy.strip().lower()
-    if policy is not None and not isinstance(policy, str):
-        raise ValueError(f"{path}.restart_after_red_policy must be always or never")
-    if active and block["enabled"] and policy not in {"always", "never"}:
-        raise ValueError(
-            f"{path}.restart_after_red_policy requires an explicit choice of always or never; threshold is removed"
+    from .risk_memory import normalize_memory_ema_span_minutes
+
+    for field in ("drawdown_fraction_ema_span_minutes", "memory_ema_span_minutes"):
+        block[field] = normalize_memory_ema_span_minutes(
+            block[field], field=f"{path}.{field}"
         )
-    if policy == "threshold":
-        policy = None
-    if policy not in {None, "always", "never"}:
-        raise ValueError(f"{path}.restart_after_red_policy must be always or never")
-    block["restart_after_red_policy"] = policy
-    block["ema_span_minutes"] = _number(
-        block["ema_span_minutes"], f"{path}.ema_span_minutes", minimum=1
-    )
-    block["red_threshold"] = _number(
-        block["red_threshold"],
-        f"{path}.red_threshold",
+    block["drawdown_threshold_fraction"] = _number(
+        block["drawdown_threshold_fraction"],
+        f"{path}.drawdown_threshold_fraction",
         minimum=0,
         maximum=1,
         strict=True,
     )
-    block["cooldown_minutes_after_red"] = _number(
-        block["cooldown_minutes_after_red"],
-        f"{path}.cooldown_minutes_after_red",
+    block["cooldown_after_red_minutes"] = _number(
+        block["cooldown_after_red_minutes"],
+        f"{path}.cooldown_after_red_minutes",
         minimum=0,
     )
     order_type = block["panic_close_order_type"]
@@ -290,25 +225,24 @@ def _is_hsl_path(path):
 
 
 def validate_parameter_path(path, mode):
-    if "scale_budget_with_excess_allowance" in path and "coin_overrides" in path:
-        raise ValueError(
-            f"{path} is global per-side HSL policy and cannot be overridden per coin"
-        )
     if "hsl_position_during_cooldown_policy" in path:
         raise ValueError(f"{path} is removed in HSL; exposure clears cooldown")
     if any(key in path for key in REMOVED_LIVE_FIELDS):
         raise ValueError(
             f"{path} is a removed HSL recovery control; remove this bound/override"
         )
+    if ("restart_after_red_policy" in path or "pnls_max_lookback_days" in path
+            or "realized_loss_gate_lookback_minutes" in path):
+        raise ValueError(f"{path} is removed in v9; use passivbot tool migrate-config-v9")
     if not _is_hsl_path(path):
         return
     if any(key in path for key in REMOVED_FIELDS):
         raise ValueError(
             f"{path} targets a removed HSL parameter; remove this bound/override"
         )
-    if mode == "unified" and re.search(r"(^|[._])(long|short)[._]hsl([._]|$)", path):
+    if mode == "portfolio" and re.search(r"(^|[._])(long|short)(?:[._]risk)?[._]hsl([._]|$)", path):
         raise ValueError(
-            f"{path} is inactive in unified mode; use explicit bot.hsl portfolio parameter paths"
+            f"{path} is inactive in portfolio mode; use explicit bot.portfolio.risk.hsl portfolio parameter paths"
         )
 
 
@@ -345,15 +279,64 @@ def validate_hsl_paths(config):
             )
 
 
+def _readonly_override_selection(config):
+    """Whether selector reads can use this ordinary config without copying it.
+
+    Validation consumes only the engine and scope paths. Other values, including
+    recording metadata, need not be copied when no selector is being patched.
+    Foreign containers on consumed paths retain their deepcopy semantics.
+    """
+    def ordinary_mapping(node):
+        return type(node) is dict and all(type(key) is str for key in node)
+
+    if not ordinary_mapping(config):
+        return False
+    live = config.get("live", {})
+    if not ordinary_mapping(live) or "hsl_engine" in live:
+        return False
+    bot = config.get("bot", {})
+    if type(bot) is not dict:
+        from copyreg import dispatch_table
+        from .activation import PreparedActivationBot
+        from .bot_inheritance import PreparedBotPolicy
+
+        if type(bot) not in (PreparedActivationBot, PreparedBotPolicy):
+            return False
+        attributes = getattr(bot, "__dict__", {})
+        if type(bot) in dispatch_table or any(
+            name in type(bot).__dict__ or name in attributes
+            for name in ("__deepcopy__", "__reduce__", "__reduce_ex__")
+        ):
+            return False
+    if any(type(key) is not str for key in bot):
+        return False
+    portfolio = bot.get("portfolio", {})
+    if not ordinary_mapping(portfolio):
+        return False
+    risk = portfolio.get("risk", {})
+    if not ordinary_mapping(risk):
+        return False
+    hsl = risk.get("hsl", {})
+    return ordinary_mapping(hsl) and type(hsl.get("scope", "coin")) is str
+
+
 def validate_override_paths(config, overrides, *, allow_engine=False):
     """Check explicit patch paths using the final selected engine and scope mode."""
+    from .migrations.v9 import _walk, reject_retired_risk_path
+
+    for path, _, _ in _walk(overrides):
+        reject_retired_risk_path(path)
     leaves = dict(_walk_paths(overrides))
     if "live.hsl_engine" in leaves and not allow_engine:
         raise ValueError(
             "live.hsl_engine is a startup selector, not a scenario or optimizer override"
         )
-    selected = {"live": dict(config.get("live", {}))}
-    for key in ("hsl_engine", "hsl_signal_mode"):
+    changes_selection = ("bot.portfolio.risk.hsl.scope" in leaves or "live.hsl_engine" in leaves)
+    selected = (config if not changes_selection and _readonly_override_selection(config)
+                else deepcopy(config))
+    if "bot.portfolio.risk.hsl.scope" in leaves:
+        selected.setdefault("bot", {}).setdefault("portfolio", {}).setdefault("risk", {}).setdefault("hsl", {})["scope"] = leaves["bot.portfolio.risk.hsl.scope"]
+    for key in ("hsl_engine",):
         if f"live.{key}" in leaves:
             selected["live"][key] = leaves[f"live.{key}"]
     # CLI mutation precedes the schema gate: an explicit disable must be able
@@ -365,17 +348,39 @@ def validate_override_paths(config, overrides, *, allow_engine=False):
     validate_hsl_paths({**selected, "optimize": {"scoring": overrides}})
 
 
+def validate_portfolio_policy_scope(block, mode):
+    if mode != "portfolio" and set(block) - {"scope"}:
+        raise ValueError("bot.portfolio.risk.hsl policy fields require portfolio scope; use bot.<side>.risk.hsl in coin/position_side scope")
+
+
+def validate_budget_scaling_scope(block, mode, path):
+    if mode != "coin" and block["scale_budget_with_excess_allowance"]:
+        raise ValueError(f"{path}.scale_budget_with_excess_allowance requires coin HSL mode")
+
+
 def normalize_hsl(config, template, *, verbose=True):
     """Run before hydration, and again for effective CLI/scenario configurations."""
     engine(config)
     config.setdefault("live", {}).pop("hsl_engine", None)
-    mode = _mode(config)
-    config["live"]["hsl_signal_mode"] = mode
+    from .risk_memory import normalize_risk_memory_config
+
+    config["live"].setdefault("startup", {}).setdefault(
+        "risk_bootstrap_max_lookback_minutes",
+        deepcopy(template["live"]["startup"]["risk_bootstrap_max_lookback_minutes"]),
+    )
     bot = config.setdefault("bot", {})
-    if mode == "unified" and "hsl" not in bot:
-        raise ValueError(
-            "unified HSL requires an explicit bot.hsl block; supply it or select pside for separate side controllers"
-        )
+    bot.setdefault("portfolio", deepcopy(template["bot"]["portfolio"]))
+    risk = bot["portfolio"].setdefault("risk", {})
+    risk.setdefault("hsl", {"scope": "coin"})
+    default_realized = template["bot"]["portfolio"]["risk"]["loss_realization"]
+    realized = risk.setdefault("loss_realization", {})
+    realized.setdefault("memory_ema_span_minutes", default_realized["memory_ema_span_minutes"])
+    gate = realized.setdefault("loss_gate", {})
+    gate.setdefault("enabled", default_realized["loss_gate"]["enabled"])
+    normalize_risk_memory_config(config)
+    mode = _mode(config)
+    bot["portfolio"]["risk"]["hsl"]["scope"] = mode
+    validate_portfolio_policy_scope(bot["portfolio"]["risk"]["hsl"], mode)
     validate_hsl_paths(config)
     enabled = False
     for side in ("long", "short"):
@@ -391,46 +396,45 @@ def normalize_hsl(config, template, *, verbose=True):
             side_cfg, path_prefix=("bot", side), seed_missing_groups=True
         )
         normalize_block(
-            side_cfg["hsl"],
-            template["bot"][side]["hsl"],
-            f"bot.{side}.hsl",
-            active=mode != "unified",
+            side_cfg["risk"].setdefault("hsl", {}),
+            template["bot"][side]["risk"]["hsl"],
+            f"bot.{side}.risk.hsl",
+            active=mode != "portfolio",
             verbose=verbose,
         )
-        if mode != "coin" and side_cfg["hsl"]["scale_budget_with_excess_allowance"]:
-            raise ValueError(f"bot.{side}.hsl.scale_budget_with_excess_allowance requires coin HSL mode")
-        enabled |= mode != "unified" and side_cfg["hsl"]["enabled"]
-    if "hsl" in bot:
+        validate_budget_scaling_scope(side_cfg["risk"]["hsl"], mode, f"bot.{side}.risk.hsl")
+        enabled |= mode != "portfolio" and side_cfg["risk"]["hsl"]["enabled"]
+    if mode == "portfolio":
         normalize_block(
-            bot["hsl"],
+            bot["portfolio"]["risk"]["hsl"],
             {},
-            "bot.hsl",
-            active=mode == "unified",
+            "bot.portfolio.risk.hsl",
+            active=mode == "portfolio",
             portfolio=True,
             verbose=verbose,
         )
-        if bot["hsl"]["scale_budget_with_excess_allowance"]:
-            raise ValueError("bot.hsl.scale_budget_with_excess_allowance requires coin HSL mode")
-        enabled |= mode == "unified" and bot["hsl"]["enabled"]
+        validate_budget_scaling_scope(bot["portfolio"]["risk"]["hsl"], mode, "bot.portfolio.risk.hsl")
+        enabled |= mode == "portfolio" and bot["portfolio"]["risk"]["hsl"]["enabled"]
     for coin, patch in config.get("coin_overrides", {}).items():
         for side, values in patch.get("bot", {}).items():
             if side not in {"long", "short"} or not isinstance(values, dict):
                 continue
             canonicalize_shared_bot_side(values)
-            if mode != "coin" and values.get("hsl"):
+            coin_hsl = values.get("risk", {}).get("hsl", {})
+            if mode != "coin" and coin_hsl:
                 raise ValueError(
-                    f"coin_overrides.{coin}.bot.{side}.hsl is inactive outside coin mode"
+                    f"coin_overrides.{coin}.bot.{side}.risk.hsl is inactive outside coin mode"
                 )
-            for path, _ in _walk_paths(values.get("hsl", {})):
+            for path, _ in _walk_paths(coin_hsl):
                 validate_parameter_path(
-                    f"coin_overrides.{coin}.bot.{side}.hsl.{path}", mode
+                    f"coin_overrides.{coin}.bot.{side}.risk.hsl.{path}", mode
                 )
-            if mode == "coin" and values.get("hsl"):
-                effective = {**bot[side]["hsl"], **values["hsl"]}
+            if mode == "coin" and coin_hsl:
+                effective = {**bot[side]["risk"]["hsl"], **coin_hsl}
                 normalize_block(
                     effective,
                     {},
-                    f"coin_overrides.{coin}.bot.{side}.hsl",
+                    f"coin_overrides.{coin}.bot.{side}.risk.hsl",
                     verbose=verbose,
                 )
                 enabled |= effective["enabled"]
@@ -448,37 +452,64 @@ def normalize_hsl(config, template, *, verbose=True):
                 "live.hsl_position_during_cooldown_policy is removed in HSL; exposure clears cooldown"
             )
         del config["live"]["hsl_position_during_cooldown_policy"]
-    if enabled:
-        value = config["live"].get(
-            "pnls_max_lookback_days", template["live"]["pnls_max_lookback_days"]
-        )
-        config["live"]["pnls_max_lookback_days"] = _number(
-            value, "enabled HSL lookback days [1,90]", minimum=1, maximum=90
-        )
+
+
+def require_live_runtime_support(config):
+    """Validate live replay capability and return the required cooldown horizon."""
+    from .risk_memory import normalize_risk_bootstrap_max_lookback_minutes
+
+    cap = normalize_risk_bootstrap_max_lookback_minutes(
+        config["live"]["startup"]["risk_bootstrap_max_lookback_minutes"]
+    )
+    mode = _mode(config)
+    policies = []
+    if mode == "portfolio":
+        policies.append(("bot.portfolio.risk.hsl", config["bot"]["portfolio"]["risk"]["hsl"]))
+    else:
+        for side in ("long", "short"):
+            base = config["bot"][side]["risk"]["hsl"]
+            policies.append((f"bot.{side}.risk.hsl", base))
+            if mode == "coin":
+                for coin, patch in config.get("coin_overrides", {}).items():
+                    hsl = patch.get("bot", {}).get(side, {}).get("risk", {}).get("hsl", {})
+                    if hsl:
+                        policies.append((f"coin_overrides.{coin}.bot.{side}.risk.hsl", {**base, **hsl}))
+    required = 0.0
+    for path, policy in policies:
+        if not policy["enabled"]:
+            continue
+        required = max(required, policy["cooldown_after_red_minutes"])
+        if policy["cooldown_after_red_minutes"] > cap:
+            raise ValueError(
+                f"{path}.cooldown_after_red_minutes exceeds live.startup.risk_bootstrap_max_lookback_minutes; "
+                "live cannot reconstruct its full finite cooldown within this history cap"
+            )
+    return required
 
 
 def require_live_balance_support(config, override=None):
     """Reject unsupported live account-level replay before account acquisition."""
+    require_live_runtime_support(config)
     mode = _mode(config)
     if mode == "coin":
         return
     value = (
         override
         if override is not None
-        else config.get("live", {}).get("balance_override")
+        else config.get("live", {}).get("account", {}).get("balance_override")
     )
     bot = config.get("bot", {})
     enabled = (
-        bot.get("hsl", {}).get("enabled", False)
-        if mode == "unified"
+        bot["portfolio"]["risk"]["hsl"]["enabled"]
+        if mode == "portfolio"
         else any(
-            bot.get(side, {}).get("hsl", {}).get("enabled", False)
+            bot.get(side, {}).get("risk", {}).get("hsl", {}).get("enabled", False)
             for side in ("long", "short")
         )
     )
     if enabled and value not in (None, ""):
         raise ValueError(
-            "enabled unified/pside HSL does not support live.balance_override; remove the override, select coin mode, or disable HSL"
+            "enabled portfolio/position_side HSL does not support live.account.balance_override; remove the override, select coin mode, or disable HSL"
         )
 
 
@@ -491,7 +522,7 @@ def require_runtime_support(config, supported_modes=()):
 
 
 def _side_has_enabled_policy(config, side, markets_by_exchange):
-    base_enabled = config["bot"][side]["hsl"]["enabled"]
+    base_enabled = config["bot"][side]["risk"]["hsl"]["enabled"]
     if _mode(config) != "coin":
         return base_enabled
     datasets = config.get("backtest", {}).get("coins")
@@ -501,7 +532,7 @@ def _side_has_enabled_policy(config, side, markets_by_exchange):
         return base_enabled or any(
             patch.get("bot", {})
             .get(side, {})
-            .get("hsl", {})
+            .get("risk", {}).get("hsl", {})
             .get("enabled", base_enabled)
             for patch in config.get("coin_overrides", {}).values()
         )
@@ -514,7 +545,7 @@ def _side_has_enabled_policy(config, side, markets_by_exchange):
             if (
                 patch.get("bot", {})
                 .get(side, {})
-                .get("hsl", {})
+                .get("risk", {}).get("hsl", {})
                 .get("enabled", base_enabled)
             ):
                 return True
@@ -522,48 +553,36 @@ def _side_has_enabled_policy(config, side, markets_by_exchange):
 
 
 def validate_optimizer_metrics(config, metrics, *, markets_by_exchange=None):
-    """Validate only objectives/limits consuming this effective scenario's results."""
+    """Validate selected core HSL quantities against effective controller policy."""
     engine(config)
-    from .metrics import (
-        canonical_metric_name,
-        canonicalize_metric_name,
-        split_metric_stat_suffix,
-    )
+    from .metrics import reject_retired_metric
 
     for metric in metrics:
-        name = canonicalize_metric_name(metric)
-        name = name.removesuffix("_usd").removesuffix("_btc")
-        name, _ = split_metric_stat_suffix(canonical_metric_name(name))
-        if name.startswith(("hard_stop_time_in_yellow", "hard_stop_time_in_orange")):
-            raise ValueError(
-                f"{metric} is removed for HSL; choose a supported objective/limit"
+        reject_retired_metric(metric, path="optimizer metric")
+        if not metric.startswith("hsl_"):
+            continue
+        enabled = (
+            config["bot"]["portfolio"]["risk"]["hsl"]["enabled"]
+            if _mode(config) == "portfolio"
+            else any(
+                _side_has_enabled_policy(config, side, markets_by_exchange)
+                for side in ("long", "short")
             )
-        signal = (
-            name.startswith("hard_stop_")
-            or name.startswith("drawdown_worst_ema_strategy_eq")
-            or name.startswith("drawdown_worst_mean_1pct_ema_strategy_eq")
         )
-        side_signal = signal and name.endswith(("_long", "_short"))
-        if _mode(config) == "unified" and side_signal:
-            raise ValueError(
-                f"{metric} has no side controller in unified HSL; use the portfolio metric"
-            )
-        if side_signal and not _side_has_enabled_policy(
-            config, name.rsplit("_", 1)[1], markets_by_exchange
-        ):
-            raise ValueError(
-                f"{metric} has no enabled side controller in this HSL scenario"
-            )
-        if signal and not side_signal:
-            enabled = (
-                config["bot"]["hsl"]["enabled"]
-                if _mode(config) == "unified"
-                else any(
-                    _side_has_enabled_policy(config, side, markets_by_exchange)
-                    for side in ("long", "short")
-                )
-            )
-            if not enabled:
-                raise ValueError(
-                    f"{metric} has no enabled controller in this HSL scenario"
-                )
+        if not enabled:
+            raise ValueError(f"{metric} has no enabled controller in this HSL scenario")
+
+
+def native_hsl_policy(policy):
+    """Copy a public HSL policy and lower the native cooldown-duration name."""
+    result = deepcopy(policy)
+    result["cooldown_minutes_after_red"] = result.pop("cooldown_after_red_minutes")
+    return result
+
+
+def native_hsl_mode(mode):
+    """Translate a validated public scope to the native engine's mode token."""
+    from .coerce import normalize_hsl_signal_mode
+
+    mode = normalize_hsl_signal_mode(mode)
+    return "pside" if mode == "position_side" else mode

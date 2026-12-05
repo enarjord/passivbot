@@ -7,6 +7,43 @@ import numpy as np
 import pytest
 
 import session_artifacts as artifacts
+
+
+def test_search_manifest_records_actual_population_without_overwriting_initial_facts(tmp_path):
+    config = {"results_dir": str(tmp_path), "optimize": {
+        "backend": "gpu", "pymoo": {"algorithm": "auto"}, "seed": 19,
+    }}
+    algorithm = SimpleNamespace(pop_size=36, ref_dirs=np.zeros((36, 8)))
+    plan = {"algorithm_name": "nsga3", "requested_population_size": 10}
+    artifacts.record_optimizer_search(config, algorithm, plan, starting_individuals=17)
+    saved = json.loads((tmp_path / artifacts.SEARCH_MANIFEST).read_text())
+    assert saved["requested_algorithm"] == "auto"
+    assert saved["resolved_algorithm"] == "nsga3"
+    assert saved["requested_population_size"] == 10
+    assert saved["population_size"] == saved["reference_directions"] == 36
+    assert saved["seed"] == 19 and saved["starting_individuals"] == 17
+    before = (tmp_path / artifacts.SEARCH_MANIFEST).read_bytes()
+    with pytest.raises(FileExistsError):
+        artifacts.record_optimizer_search(config, algorithm, plan, starting_individuals=0)
+    assert (tmp_path / artifacts.SEARCH_MANIFEST).read_bytes() == before
+
+
+@pytest.mark.parametrize("device", ["cuda", "metal"])
+def test_search_manifest_records_max_bootstrap_and_cohort_separately(tmp_path, device):
+    config = {"results_dir": str(tmp_path), "optimize": {
+        "backend": "gpu", "pymoo": {"algorithm": "nsga2"}, "seed": 19,
+    }}
+    algorithm = SimpleNamespace(pop_size=128)
+    plan = {"algorithm_name": "nsga2", "requested_population_size": 128}
+    search = dict(bootstrapped_individuals=512, initial_cohort_target=512, generated_attempt_budget=2048)
+    key = f"{device}_max_search"
+    artifacts.record_optimizer_search(config, algorithm, plan, starting_individuals=50, **{key: search})
+    saved = json.loads((tmp_path / artifacts.SEARCH_MANIFEST).read_text())
+    assert saved["population_size"] == 128
+    assert saved["starting_individuals"] == 50
+    assert saved[key] == search
+
+
 from config_utils import get_template_config
 from optimization.prepared_dataset_identity import materialized_dataset_identity
 
@@ -79,10 +116,14 @@ def test_setup_projection_ignores_paths_logging_and_output_settings():
     other["backtest"].update(
         base_dir="another",
         cache_dir={"binance": "elsewhere"},
-        visible_metrics=["nothing"],
         offline=True,
     )
-    other["live"].update(user="some_account", base_config_path="other.json")
+    other["live"].update(
+        {
+            "base_config_path": "other.json",
+            "account": {**other["live"].get("account", {}), "user": "some_account"},
+        }
+    )
     other["logging"] = {"level": 4}
     other["results_dir"] = "generated/path"
     other["optimize"].update(compress_results_file=False, write_all_results=False)

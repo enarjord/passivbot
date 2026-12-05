@@ -2,12 +2,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import math
 from typing import Any, Iterable, Sequence
 
 from .access import require_config_dict
 from .limits import resolve_reducer_mode
 from .log_output import log_config_message
-from .metrics import canonicalize_metric_name
+from .metrics import (
+    canonicalize_metric_name,
+    reject_retired_metric,
+    CORE_METRIC_CATALOG,
+    metric_base_name,
+)
 from .reducers import REDUCER_ALIASES, normalize_reducer, reducer_from_aliases
 
 OBJECTIVE_GOALS = ("min", "max")
@@ -19,156 +25,9 @@ class ScenarioSelection(Enum):
 
 
 DEFAULT_OBJECTIVE_GOALS = {
-    "n_days": "max",
-    "positions_held_per_day": "min",
-    "positions_held_per_day_w": "min",
-    "position_held_time_weighted_mean_hours": "min",
-    "position_held_hours_mean": "min",
-    "position_held_hours_max": "min",
-    "position_held_hours_median": "min",
-    "position_unchanged_hours_max": "min",
-    "entry_interval_hours_mean": "min",
-    "entry_interval_hours_median": "min",
-    "entry_interval_hours_p95": "min",
-    "entry_interval_hours_p99": "min",
-    "entry_interval_hours_max": "min",
-    "fills_active_days_count": "max",
-    "fills_active_days_ratio": "max",
-    "fills_active_symbols_count": "max",
-    "fills_count": "max",
-    "fills_count_close": "max",
-    "fills_count_entry": "max",
-    "fills_count_long": "max",
-    "fills_count_short": "max",
-    "fills_gap_longest_days": "min",
-    "fills_gap_mean_hours": "min",
-    "fills_gap_median_hours": "min",
-    "fills_gap_p95_hours": "min",
-    "fills_gap_p99_hours": "min",
-    "fills_gap_time_weighted_mean_hours": "min",
-    "fills_per_day": "max",
-    "fills_per_day_close": "max",
-    "fills_per_day_entry": "max",
-    "fills_per_day_long": "max",
-    "fills_per_day_per_position_slot": "max",
-    "fills_per_day_per_position_slot_long": "max",
-    "fills_per_day_per_position_slot_short": "max",
-    "fills_per_day_short": "max",
-    "fills_top_symbol_share": "min",
-    "backtest_completion_ratio": "max",
-    "high_exposure_hours_mean_long": "min",
-    "high_exposure_hours_max_long": "min",
-    "high_exposure_hours_mean_short": "min",
-    "high_exposure_hours_max_short": "min",
-    "adg_pnl": "max",
-    "adg_pnl_w": "max",
-    "gain_strategy_eq": "max",
-    "adg_strategy_eq": "max",
-    "adg_rolling_hmean_strategy_eq": "max",
-    "adg_time_integrated_strategy_eq": "max",
-    "positive_gain_participation_strategy_eq": "max",
-    "mdg_strategy_eq": "max",
-    "sharpe_ratio_strategy_eq": "max",
-    "sortino_ratio_strategy_eq": "max",
-    "omega_ratio_strategy_eq": "max",
-    "expected_shortfall_1pct_strategy_eq": "min",
-    "calmar_ratio_strategy_eq": "max",
-    "sterling_ratio_strategy_eq": "max",
-    "adg_strategy_eq_w": "max",
-    "mdg_strategy_eq_w": "max",
-    "sharpe_ratio_strategy_eq_w": "max",
-    "sortino_ratio_strategy_eq_w": "max",
-    "omega_ratio_strategy_eq_w": "max",
-    "calmar_ratio_strategy_eq_w": "max",
-    "sterling_ratio_strategy_eq_w": "max",
-    "drawdown_worst_strategy_eq": "min",
-    "drawdown_worst_strategy_eq_long": "min",
-    "drawdown_worst_strategy_eq_short": "min",
-    "drawdown_worst_ema_strategy_eq": "min",
-    "drawdown_worst_ema_strategy_eq_long": "min",
-    "drawdown_worst_ema_strategy_eq_short": "min",
-    "drawdown_worst_mean_1pct_ema_strategy_eq": "min",
-    "drawdown_worst_mean_1pct_ema_strategy_eq_long": "min",
-    "drawdown_worst_mean_1pct_ema_strategy_eq_short": "min",
-    "drawdown_worst_mean_1pct_strategy_eq": "min",
-    "drawdown_worst_mean_1pct_strategy_eq_long": "min",
-    "drawdown_worst_mean_1pct_strategy_eq_short": "min",
-    "strategy_eq_underwater_pct_mean": "min",
-    "strategy_eq_underwater_pct_median": "min",
-    "strategy_eq_recovery_days_mean": "min",
-    "strategy_eq_recovery_days_median": "min",
-    "strategy_eq_recovery_days_p95": "min",
-    "strategy_eq_recovery_days_p99": "min",
-    "strategy_eq_recovery_days_mean_worst_5pct": "min",
-    "strategy_eq_recovery_days_mean_worst_1pct": "min",
-    "strategy_eq_recovery_days_max": "min",
-    "peak_recovery_hours_strategy_eq": "min",
-    "peak_recovery_hours_strategy_eq_long": "min",
-    "peak_recovery_hours_strategy_eq_short": "min",
-    "peak_recovery_days_strategy_eq_long": "min",
-    "peak_recovery_days_strategy_eq_short": "min",
-    "mdg_pnl": "max",
-    "mdg_pnl_w": "max",
-    "sharpe_ratio_pnl": "max",
-    "sharpe_ratio_pnl_w": "max",
-    "sortino_ratio_pnl": "max",
-    "sortino_ratio_pnl_w": "max",
-    "adg": "max",
-    "adg_per_exposure_long": "max",
-    "adg_per_exposure_short": "max",
-    "adg_w": "max",
-    "adg_w_per_exposure_long": "max",
-    "adg_w_per_exposure_short": "max",
-    "calmar_ratio": "max",
-    "calmar_ratio_w": "max",
-    "drawdown_worst": "min",
-    "drawdown_worst_mean_1pct": "min",
-    "equity_balance_diff_neg_max": "min",
-    "equity_balance_diff_neg_mean": "min",
-    "equity_balance_diff_pos_max": "min",
-    "equity_balance_diff_pos_mean": "min",
-    "paper_loss_ratio": "max",
-    "paper_loss_mean_ratio": "max",
-    "exposure_ratio": "max",
-    "exposure_mean_ratio": "max",
-    "equity_choppiness": "min",
-    "equity_choppiness_w": "min",
-    "equity_jerkiness": "min",
-    "equity_jerkiness_w": "min",
-    "peak_recovery_hours_equity": "min",
-    "expected_shortfall_1pct": "min",
-    "exponential_fit_error": "min",
-    "exponential_fit_error_w": "min",
-    "gain": "max",
-    "gain_per_exposure_long": "max",
-    "gain_per_exposure_short": "max",
-    "loss_profit_ratio": "min",
-    "loss_profit_ratio_w": "min",
-    "mdg": "max",
-    "mdg_per_exposure_long": "max",
-    "mdg_per_exposure_short": "max",
-    "mdg_w": "max",
-    "mdg_w_per_exposure_long": "max",
-    "mdg_w_per_exposure_short": "max",
-    "omega_ratio": "max",
-    "omega_ratio_w": "max",
-    "sharpe_ratio": "max",
-    "sharpe_ratio_w": "max",
-    "sortino_ratio": "max",
-    "sortino_ratio_w": "max",
-    "sterling_ratio": "max",
-    "sterling_ratio_w": "max",
-    "paper_loss_ratio_w": "max",
-    "paper_loss_mean_ratio_w": "max",
-    "exposure_ratio_w": "max",
-    "exposure_mean_ratio_w": "max",
-    "total_wallet_exposure_max": "min",
-    "total_wallet_exposure_mean": "min",
-    "total_wallet_exposure_median": "min",
-    "volume_pct_per_day_avg": "max",
-    "volume_pct_per_day_avg_w": "max",
-    "entry_initial_balance_pct_long": "max",
-    "entry_initial_balance_pct_short": "max",
+    name: {"maximize": "max", "minimize": "min"}[item["role"]]
+    for name, item in CORE_METRIC_CATALOG.items()
+    if item["role"] != "limit"
 }
 
 
@@ -210,7 +69,9 @@ def _normalize_scenario(value: Any, *, path: str) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
-        raise ValueError(f"{path} must be a scenario label string or null, got {value!r}")
+        raise ValueError(
+            f"{path} must be a scenario label string or null, got {value!r}"
+        )
     scenario = value.strip()
     if not scenario:
         raise ValueError(f"{path} must be a non-empty scenario label or null")
@@ -218,16 +79,7 @@ def _normalize_scenario(value: Any, *, path: str) -> str | None:
 
 
 def default_objective_goal(metric: str) -> str | None:
-    canonical = canonicalize_metric_name(metric)
-    goal = DEFAULT_OBJECTIVE_GOALS.get(canonical) or DEFAULT_OBJECTIVE_GOALS.get(str(metric).strip())
-    if goal is not None:
-        return goal
-    if canonical.endswith(("_usd", "_btc")):
-        base_metric = canonical.rsplit("_", 1)[0]
-        goal = DEFAULT_OBJECTIVE_GOALS.get(base_metric)
-        if goal is not None:
-            return goal
-    return None
+    return DEFAULT_OBJECTIVE_GOALS.get(metric_base_name(metric))
 
 
 def _normalize_spec(
@@ -237,6 +89,9 @@ def _normalize_spec(
     unknown_goal: str,
 ) -> tuple[ObjectiveSpec, bool]:
     if isinstance(item, ObjectiveSpec):
+        reject_retired_metric(
+            item.metric, path=f"config.optimize.scoring[{index}].metric"
+        )
         scenario = item.scenario
         if scenario is not ScenarioSelection.INHERIT:
             scenario = _normalize_scenario(
@@ -245,7 +100,9 @@ def _normalize_spec(
             )
         spec = ObjectiveSpec(
             metric=canonicalize_metric_name(item.metric),
-            goal=_normalize_goal(item.goal, path=f"config.optimize.scoring[{index}].goal"),
+            goal=_normalize_goal(
+                item.goal, path=f"config.optimize.scoring[{index}].goal"
+            ),
             scenario=scenario,
             reducer=normalize_reducer(
                 item.reducer,
@@ -260,9 +117,12 @@ def _normalize_spec(
         return spec, False
 
     if isinstance(item, str):
+        reject_retired_metric(item, path=f"config.optimize.scoring[{index}]")
         metric = canonicalize_metric_name(item.strip())
         if not metric:
-            raise ValueError(f"config.optimize.scoring[{index}] must be a non-empty metric name")
+            raise ValueError(
+                f"config.optimize.scoring[{index}] must be a non-empty metric name"
+            )
         goal = default_objective_goal(metric)
         if goal is None:
             if unknown_goal == "error":
@@ -280,9 +140,14 @@ def _normalize_spec(
                 f"config.optimize.scoring[{index}] has unknown field(s): "
                 f"{', '.join(unknown_fields)}"
             )
+        reject_retired_metric(
+            item.get("metric", ""), path=f"config.optimize.scoring[{index}].metric"
+        )
         metric = canonicalize_metric_name(str(item.get("metric", "")).strip())
         if not metric:
-            raise ValueError(f"config.optimize.scoring[{index}].metric must be a non-empty string")
+            raise ValueError(
+                f"config.optimize.scoring[{index}].metric must be a non-empty string"
+            )
         raw_goal = item.get("goal")
         if raw_goal is None:
             goal = default_objective_goal(metric)
@@ -293,7 +158,9 @@ def _normalize_spec(
                     )
                 goal = unknown_goal
         else:
-            goal = _normalize_goal(raw_goal, path=f"config.optimize.scoring[{index}].goal")
+            goal = _normalize_goal(
+                raw_goal, path=f"config.optimize.scoring[{index}].goal"
+            )
         scenario = (
             _normalize_scenario(
                 item.get("scenario"),
@@ -311,12 +178,15 @@ def _normalize_spec(
                 f"config.optimize.scoring[{index}] cannot set both a named scenario "
                 "and reducer"
             )
-        return ObjectiveSpec(
-            metric=metric,
-            goal=goal,
-            scenario=scenario,
-            reducer=reducer,
-        ), False
+        return (
+            ObjectiveSpec(
+                metric=metric,
+                goal=goal,
+                scenario=scenario,
+                reducer=reducer,
+            ),
+            False,
+        )
 
     raise ValueError(
         "config.optimize.scoring entries must be strings or objects like "
@@ -338,18 +208,26 @@ def normalize_scoring_entries(
         )
     normalized: list[ObjectiveSpec] = []
     changed = False
-    seen_metrics: set[str] = set()
+    seen_metrics: dict[str, ObjectiveSpec] = {}
     for idx, item in enumerate(scoring):
-        spec, converted_legacy = _normalize_spec(item, index=idx, unknown_goal=unknown_goal)
+        spec, converted_legacy = _normalize_spec(
+            item, index=idx, unknown_goal=unknown_goal
+        )
         changed = changed or converted_legacy or not isinstance(item, ObjectiveSpec)
         if dedupe and spec.metric in seen_metrics:
+            if spec != seen_metrics[spec.metric]:
+                raise ValueError(
+                    f"config.optimize.scoring[{idx}] conflicts with another objective for {spec.metric!r}"
+                )
             continue
         normalized.append(spec)
-        seen_metrics.add(spec.metric)
+        seen_metrics[spec.metric] = spec
     return normalized, changed
 
 
-def normalize_scoring_config(config: dict, *, verbose: bool = True, tracker=None) -> None:
+def normalize_scoring_config(
+    config: dict, *, verbose: bool = True, tracker=None
+) -> None:
     optimize_cfg = require_config_dict(config, "optimize")
     before = optimize_cfg.get("scoring", [])
     normalized, changed = normalize_scoring_entries(before, unknown_goal="error")
@@ -380,7 +258,9 @@ def objective_metric_names(config_or_scoring: Any) -> list[str]:
 
 
 def objective_goal_map(config_or_scoring: Any) -> dict[str, str]:
-    return {spec.metric: spec.goal for spec in extract_objective_specs(config_or_scoring)}
+    return {
+        spec.metric: spec.goal for spec in extract_objective_specs(config_or_scoring)
+    }
 
 
 def objective_index_map(config_or_scoring: Any) -> dict[str, list[int]]:
@@ -400,7 +280,11 @@ def resolve_objective_basis(
     default_scenario: str | None,
     reducer_cfg: dict[str, Any] | None,
 ) -> ObjectiveBasis:
-    scenario = default_scenario if spec.scenario is ScenarioSelection.INHERIT else spec.scenario
+    scenario = (
+        default_scenario
+        if spec.scenario is ScenarioSelection.INHERIT
+        else spec.scenario
+    )
     if scenario is not None:
         if spec.reducer is not None:
             raise ValueError(
@@ -414,21 +298,21 @@ def resolve_objective_basis(
 
 
 def to_engine_value(spec: ObjectiveSpec, raw_value: float) -> float:
-    return float(raw_value) * spec.engine_sign
+    value = float(raw_value)
+    if math.isnan(value):
+        raise ValueError("undefined objective cannot be adapted")
+    return (2.0 / math.pi) * math.atan(value * spec.engine_sign)
 
 
 def from_engine_value(spec: ObjectiveSpec, engine_value: float) -> float:
-    return float(engine_value) * spec.engine_sign
-
-
-def engine_space_fitness_weights(config_or_scoring: Any) -> tuple[float, ...]:
-    """
-    Shared optimizer fitness weights for engine-space objectives.
-
-    Engine-space values are already normalized so that lower is better for every
-    objective, regardless of the original raw metric goal.
-    """
-    return tuple(-1.0 for _ in extract_objective_specs(config_or_scoring))
+    value = float(engine_value)
+    if not math.isfinite(value) or abs(value) > 1:
+        raise ValueError("invalid adapted objective")
+    return (
+        math.copysign(math.inf, value)
+        if abs(value) == 1
+        else math.tan(value * math.pi / 2)
+    ) * spec.engine_sign
 
 
 def dominates_objectives(

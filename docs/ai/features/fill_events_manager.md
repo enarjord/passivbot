@@ -2,8 +2,9 @@
 
 ## Contract
 
-All trading writes also share the [bounded position-to-fill settling gate](equity_hard_stop_loss.md#inputs-and-execution).
-It schedules tail fetches after position changes and temporarily defers affected coin-sides;
+Ordinary writes share the [bounded position-to-fill settling gate](equity_hard_stop_loss.md#budgets-history-and-admission).
+Dedicated HSL protection uses fresh account observations while fill history settles.
+The gate schedules tail fetches after position changes and temporarily defers affected coin-sides;
 it is not the trailing reconstruction or historical-PnL proof described below. A successful
 qualifying fetch need not contain the expected fill. Its 15-second maximum cannot be renewed by
 repeated changes, failures or a hung request. Expiry releases the settling gate, not required
@@ -18,15 +19,15 @@ strategy inputs; HSL still uses the Rust best-effort reconciler independently.
    is derived as `pnl + fee_paid`.
 5. Fee resolution is best-effort but observable: reported quote fee, reported
    non-quote fee converted by a fresh ticker, reported fee rate, then
-   `live.fee_pct_fallback`. Every fill is sanity-checked by fee/notional ratio
-   against `live.fee_pct_sanity_abs_max`; outliers use the fallback percentage.
+   `live.fills.fallback_fee_fraction`. Every fill is sanity-checked by fee/notional ratio
+   against `live.fills.max_abs_fee_fraction`; outliers use the fallback percentage.
    Explicit finite zero fees and fully resolved zero-sum fee lists are authoritative amounts.
    Loading a cached fallback or rate estimate rechecks retained amounts and persists a resolved fee;
    unresolved historical estimates retain their original policy. Same-currency offsetting
    fees need no ticker when their net amount is zero.
    Coalescing preserves missing or malformed fee amounts for fallback resolution.
    A zero non-quote fee needs no ticker and records `fee_conversion_source=zero_amount`.
-   Cached conversion quotes remain subject to `live.fee_conversion_max_age_ms` against the
+   Cached conversion quotes remain subject to `live.fills.fee_conversion_max_age_milliseconds` against the
    current time, fetch time, and each fill timestamp. Failed conversion lookups retry after
    at most one minute, bounded further by that same configured age. A batch reuses an identical
    pair/fill-time lookup, including an unavailable result. A quote rejected only for one fill
@@ -44,46 +45,13 @@ strategy inputs; HSL still uses the Rust best-effort reconciler independently.
    Preserving that distinction ensures the next incremental refresh covers fills
    after a repaired historical range and fills which occurred while the bot was
    offline.
-9. Trailing-dependent ordinary planning requires its latest fill identity and reconstructed
-   after-state to match the authoritative exchange position. Live orchestration
-   retries from the position/fill anchor with bounded in-memory backoff. Direction,
-   quantity, and price alone do not prove a flat-to-position transition when truncated
-   history has polluted reconstructed `psize`/`pprice`. An explicit exchange position
-   opening timestamp may prove a zero-state boundary only for a singleton opening-fill
-   cohort: after a successful post-snapshot fill refresh, require the exact identified
-   fill timestamp to equal both the opening timestamp and the authoritative latest
-   position-update timestamp, then require its zero-state replay to match the
-   authoritative position. Multi-fill cohorts and later position updates remain pending
-   because final size/VWAP equality cannot prove omitted round trips are absent. Generic
-   and update-only position timestamps alone do not establish this boundary.
-   For connectors implementing the explicit complete-cohort query capability
-   (currently Binance USDT-M), an alternative proof is a fresh inclusive trade
-   query with both bounds equal to the authoritative position update timestamp.
-   Its unsaturated response must identify exactly one fill for the coin-side;
-   that fill must also be the singleton cached cohort and exact anchor identity,
-   with matching execution fields. Its additive replay from flat must reproduce
-   current size and price at half-tick tolerance. The anchor timestamp must equal
-   the update time and any explicit opening time. This proves only the trailing
-   reset point: it never rebases historical fills, PnL or coverage metadata.
-   Acquisition uses the existing fill single-flight lock after the mandatory
-   post-snapshot refresh. Each recovery pass rotates through at most four
-   unresolved coin-sides; losing a receipt, restarting, replacing the manager,
-   or observing another position state requires fresh evidence. A failed query
-   leaves the affected trailing input unavailable without revoking ordinary
-   fills/PnL readiness. Successful use emits a warning and structured fallback
-   diagnostic only after every confirmation predicate, including the required
-   post-snapshot fill generation, has cleared.
-   Ordinary recorded after-state price comparison accepts at most one effective
-   executable price tick because exchanges may round or truncate a sub-tick reconstructed
-   VWAP. The effective tick is connector-aware, including Hyperliquid's decimal and
-   significant-digit price ladder. It is derived from both compared prices so the
-   narrower, lower-side interval governs discrepancies that cross a power-of-ten
-   boundary; the inclusive boundary admits only floating-point representation slack.
-   Quantity and fill identity remain strict. The explicit position-opening replay retains
-   the ordinary half-tick comparison because it has no reconstructed VWAP rounding
-   evidence. Acceptance outside that comparison but within one full tick emits one
-   warning and `fill.position_price_tolerance_used` with bounded numeric discrepancy
-   context after confirmation clears; larger discrepancies remain pending.
+9. On first observing a held trailing side or a change to its size or entry price, request a
+   post-snapshot fill refresh. Its latest positive fill timestamp confirms the trailing anchor
+   when the reconstructed size matches within quantity tolerance. A price discrepancy over one
+   executable tick emits an accounting diagnostic. Rust prices orders from the exchange position.
+   After 15 seconds, use the latest of the first observation, exchange position timestamp and
+   available fill timestamp. Log the degraded anchor and retain it until a newer matching fill
+   advances it or the position changes. A restart with unconfirmed history starts a new window.
 10. A degraded synthetic PnL row inside the configured live risk lookback is not
     authoritative merely because cache metadata proves time coverage. Refetch bounded
     windows around each such row, preserving the pre-repair incremental checkpoint and
@@ -116,28 +84,75 @@ strategy inputs; HSL still uses the Rust best-effort reconciler independently.
     fetch records an unproven range; every such range remains retryable under the
     execution loop's backoff regardless of attempt count, and a successful bounded
     traversal clears it even when the response contains no fills.
-12. Live coverage requirements follow the enabled consumer. Realized-PnL risk
-    features require the configured PnL lookback and authoritative PnL quality.
-    Entry cooldown without a PnL consumer requires structural fill coverage only
-    across its maximum configured cooldown horizon. Trailing reconstruction retains
+12. Live coverage requirements follow the enabled consumer. Auto-unstuck and the
+    realized-loss gate require authoritative PnL across their shared retained suffix
+    from its declared continuous-memory bootstrap origin. An unknown-prefix zero
+    initializer and attenuation remain explicit; finite suffix coverage does not
+    prove complete infinite-history memory or make its initial allowance safe.
+    Entry cooldown independently requires structural fill coverage across its maximum
+    configured horizon. The horizon calculation reads authored approval bindings and
+    uses current eligible and held symbols when evaluating effective cooldown policy.
+    When both consumers are enabled, acquire and prove the earlier boundary. Check
+    PnL quality and replay realized memory only from its fixed origin. Older
+    structural fills do not rebase that origin. Trailing reconstruction retains
     its symbol/position-side confirmation and bounded recovery. With no historical
     consumer enabled, routine ingestion starts from a bounded recent fetch rather
-    than proving an unrelated PnL window. Coin HSL with
-    `restart_after_red_policy=always` uses its canonical fill-proven held-episode
-    boundary plus the flat-scope RED cooldown horizon; a recent fill for a flat
-    scope, ambiguous reconstruction, another restart policy, or a broader HSL
-    signal mode preserves the configured PnL lookback. Coin scopes use their
-    effective per-coin HSL policy and cooldown. Recompute both coverage and PnL
+    than proving an unrelated PnL window. HSL separately acquires its bounded
+    bootstrap history and full finite cooldown horizon using its best-effort Rust
+    reconciliation contract. HSL alone does not require strict authoritative PnL
+    across the separate shared realized-memory suffix required by unstuck or the gate.
+    Coin scopes use their effective per-coin HSL policy and cooldown. Recompute both coverage and PnL
     requirements after fetching so delayed fills cannot be accepted under the
     earlier boundary and older discarded episodes cannot remain PnL blockers.
 
-## Empty-refresh replay reuse
+## Migrating legacy adapter callers
 
-A successful empty fetch may skip reconstruction only after a full replay proved the same history
-was unchanged, with the same fee policy and no new PnL observations. The disposable proof owns a
-deep copy including mutable raw/fee/provenance data. Fetched duplicates and all enrichment still
-use the full path. Fetches, failure propagation, coverage repair, metadata and refresh checkpoints
-remain unconditional; restart or loss of the proof simply repeats full reconstruction.
+Live planning reads fills through `FillEventsManager`. Legacy exchange-adapter
+methods such as `fetch_pnls` and `gather_fill_events` are compatibility paths.
+They do not establish the manager's coverage, fee quality, or replay state.
+
+For existing bot integrations, use the manager initialized by the live fill
+owner and reuse its cache. For independent consumers, construct a
+`FillEventsManager` with the venue's `BaseFetcher` implementation and an
+explicit cache location. Await `ensure_loaded()` to read existing local data.
+If the caller needs fresh exchange facts, await `refresh_for_lookback(start_ms)`
+and require `manager.get_coverage_status(start_ms=...)["ready"]` before reading
+`get_events(start_ms=...)`.
+The read accessor filters loaded rows and does not prove interval coverage by
+itself. Consumers that require realized PnL must also check pending or degraded
+PnL under the contract above.
+
+Use each event's signed quantity and position side, and read net realized PnL
+through `fill_event_net_pnl(event)`. Keep the manager as the sole writer of its fill
+cache. Legacy method removal should follow migration of their callers.
+
+## Refresh day persistence
+
+Refreshes serialize per manager. Bulk day-file reads and atomic writes run off the event loop.
+A refresh awaits those writes before publishing new in-memory events or advancing coverage and
+refresh metadata. A cancelled refresh drains its current disk write before another refresh can
+start. Failed writes propagate to the existing caller policy.
+
+## Fill refresh replay reuse
+
+A successful empty or exact-duplicate-only fetch may skip reconstruction after a full replay proves
+the complete ordered history is unchanged under the same fee policy and Hyperliquid replay suffix. Check duplicate rows after
+normalization, fee enrichment, source-ID replacement, and provenance handling. Only omitted
+replay-derived position annotations may be copied from the matching cached row for comparison.
+Changes to facts, explicit annotations, raw evidence, fees, or any PnL observation take the full
+path. The disposable proof owns a deep copy and is restored only after successful publication.
+It compares canonical rows and process-local type-preserving bytes for their raw evidence, fees,
+and provenance. Evidence outside the supported encoding keeps the exact recursive comparison.
+Duplicate days are verified once using final annotated rows, so a missing or partially published
+file can be repaired without rewriting unchanged data. Fetches, failure propagation, coverage repair,
+metadata, and refresh checkpoints still run. Restart or loss of the proof requires a full replay
+before reuse.
+
+A completed Hyperliquid lookback or structural gap repair supplies coverage for its own replay.
+Unresolved gaps are half-open intervals `[start_ts, end_ts)`. The usable suffix begins at the
+later of the covered start and the latest unresolved gap’s `end_ts`. Persist affected days, including later cached fills, before committing
+coverage and publishing the normalized tape. If publication fails, synchronous readers keep
+the previous tape. The next load reconstructs durable rows using committed coverage.
 
 ## Runtime Provenance
 
@@ -158,11 +173,11 @@ logs, runtime windows, and immutable manifests.
 |----------|----------------------|------------------|
 | Binance | `fetch_my_trades` | income history |
 | Bybit | `fetch_my_trades` | closed-pnl (explicit time windows + cursor pagination) |
-| Bitget | `fetch_my_trades` | embedded in trade payload |
+| Bitget | Classic `fill-history` or UTA `trade/fills` | embedded in trade payload |
 | Hyperliquid | fill events | embedded |
-| OKX | `fetch_my_trades` | positions history |
+| OKX | `fills` / `fills-history` | gross `fillPnl` on each fill |
 | KuCoin | trades + positions history | positions history |
-| Gate.io | `fetch_my_trades` | embedded |
+| Gate.io | `fetch_my_trades` | finished-order pnl |
 | Lighter | account-wide perpetual trades with cursor pagination | account-side PnL and raw pre-fill position evidence |
 | WEEX | `fetch_my_trades` in seven-day windows | embedded `realizedPnl` |
 
@@ -173,6 +188,34 @@ logs, runtime windows, and immutable manifests.
    endpoint's seven-day maximum. Every window is cursor-paginated to exhaustion
    before moving to the next older window; sparse pages do not determine window
    boundaries.
+   Executions remain separate through persistence and risk capture. When refresh splits
+   a cached Bybit aggregate, each execution inherits its first-ingestion provenance. For a saturated
+   timestamp without a usable cursor, defer coverage. KuCoin pages trades and
+   position history within fixed inclusive windows. OKX exhausts the bill cursor
+   across the inclusive start and requires finite gross PnL on reductions. The OKX
+   rate-limit retry budget resets after each successful page.
+   Gate.io certifies reducing-fill PnL only from an explicit finite finished-order
+   `pnl`, including zero. A reducing fill (nonzero `close_size` or reduce-only) whose
+   finished order is still missing after an empty page, a short page, or the
+   closed-order pagination cap is unavailable, unless working-order evidence proves
+   it is still resting. The pinned CCXT scan lists only finished orders, so a
+   reduce-only order with a partial fill and a resting remainder is absent. A
+   per-order lookup on the fill's one symbol must return the same id, the same
+   symbol, unified and raw `open` status, and finite raw `size`/`left` with a
+   nonzero filled quantity and a nonzero resting `left`. `left` must be zero or
+   share the sign of `size`; an opposite sign proves no fill quantity. Its fills are then published as pending, never
+   authoritative zero, so structural fill history stays current and the ordinary
+   pending-PnL reconstruction and blocker rules apply. Not-found, finished, cancelled, unfilled, mismatched, or
+   unlooked-up orders and more than twenty missing reducing orders remain
+   unavailable; a failed lookup is unavailable with a bounded error type. Once the
+   order finishes, a refresh certifies its explicit `pnl`. Finished-order PnL is
+   split by the order's raw filled quantity (`|size| - |left|`, never less than the
+   window's fill total), so a window holding only some of its fills receives only
+   their share. Gate.io reports a long close with a
+   negative `close_size` and a short close with a positive `close_size`. A matched
+   order with missing, blank, malformed, or non-finite `pnl` stays pending and is
+   not authoritative zero.
+   Existing coverage certificates from before these checks require a fresh lookback.
 3. Historical retention limits can make old PnL records unavailable.
 4. WEEX trade-detail queries are limited to 100 rows and seven days per request,
    with up to 365 days of retention; its client order id may require an order-detail lookup.
@@ -197,6 +240,7 @@ logs, runtime windows, and immutable manifests.
    are pending until reconstruction against the cached basis or cycle reconciliation.
    On ordinary current-contract cache load, use the KuCoin doctor to back up and repair
    trade-derived reductions mislabeled as `authoritative`, including nonzero estimates.
+   Reject retained explicit position sides that contradict reduce-only evidence, as with fresh fills.
    Preserve explicit synthetic and cycle-reconciled sources, raw data, provenance, coverage,
    and the incremental refresh checkpoint. This accounting normalization is automatic;
    standalone doctor check mode remains read-only. An incomplete basis remains degraded
@@ -210,18 +254,29 @@ logs, runtime windows, and immutable manifests.
    chained additions in the same nonzero timestamp cohort only when the raw close component
    explicitly reports PnL. A normalized default of zero does not prove zero realized PnL. A matching
    position size at a later timestamp does not prove continuity across a potentially incomplete
-   history window. Within an explicitly covered suffix, matching exchange sizes, complete raw components,
-   and unambiguous order let subsequent additions use the basis from a flat opening or an
-   explicitly priced reduction. Use the exact native remaining size after a partial close.
-   Preserve a proven entry price when it agrees with every reported component. Each nonzero
-   native `closedPnl` implies an entry interval with tolerance `1e-6 / component_size` plus
-   `1e-9 * abs(implied_entry)`. A reported zero confirms a carried basis only at breakeven.
-   To replace a conflicting basis, every component must provide nonzero native PnL, a positive
-   implied entry and a common interval. Clamp their size-weighted estimate into that interval.
-   Contradictory native and CCXT PnL break the proof. A full close clears the basis. Split executions
-   crossing zero into a close and an opening on opposite sides, allocating realized PnL to the close. Allocate the ordinary normalized execution fee by
-   leg size, assigning its remainder to the opening leg. Restore legacy flip rows from
-   retained execution evidence when loading the cache.
+   history window. An explicitly covered suffix can carry a raw flat opening's basis through
+   consecutive additive fills with matching exchange sizes and complete raw components.
+   A covered partial close can also keep that proof. Every raw component must be a reduction
+   with consecutive exact native sizes, and the components must sum to the event quantity. A
+   partial close does not change the average entry. Each nonzero native `closedPnl` implies
+   an entry of `px - closedPnl / sz` for long positions and `px + closedPnl / sz` for short
+   positions. Its interval half-width is Hyperliquid's fixed 1e-6 quote precision divided by
+   the size, plus a relative slack of 1e-9. How the string spells trailing zeros does not
+   change it. When the closing execution starts exactly at the proven size, the carried basis
+   is kept if it lies in the intersection of those intervals. A reported zero confirms a
+   carried basis only at breakeven. When native PnL is absent or empty, explicit CCXT PnL
+   can price a flip or support replay within the same timestamp. Without a carried proof, or on
+   disagreement, the basis comes from the exchange's `closedPnl`. That source requires every
+   component to report a nonzero value with a positive implied entry and the intervals
+   to intersect. The quantity-weighted
+   implied entry is clamped into that intersection and must be positive. This also works when
+   the cache starts mid-position. Component after-sizes use exact native arithmetic for
+   component and same-millisecond chain ordering. The proof records the exact remaining
+   native size, which replaces float arithmetic for the annotated size. A later addition
+   continues only from that exact size. Missing or zero `closedPnl` without a carried
+   proof, a value contradicting the CCXT PnL, an uncovered or ambiguous cohort, an
+   incomplete or mixed component, a size mismatch, or a quantity mismatch breaks the proof.
+   A full close ends it; the next basis starts at a raw flat opening.
    If the chain is ambiguous, keep the existing order and do not choose a different
    anchor from mutable exchange position state. Hyperliquid's incremental overlap counts timestamp
    cohorts rather than individual executions and uses the earlier of that cohort anchor and the
@@ -233,6 +288,25 @@ logs, runtime windows, and immutable manifests.
    cache-contract failure: quarantine the cache and rebuild the configured lookback before
    accepting individually fetched components.
 
+### Hyperliquid one-way execution attribution
+
+Hyperliquid's account fill feed can contain spot and perpetual executions. Only perpetual
+executions enter this ledger. Use the signed native `startPosition`, execution side and size to
+distinguish an addition, reduction, or position flip. Accept an explicit, side-consistent
+opening or closing action on older rows without a signed position. A reduction needs explicit
+finite realized PnL. A full page that stalls on a timestamp cannot certify coverage.
+
+A flip yields two components of the same raw execution with distinct event and source IDs.
+Allocate gross realized PnL to the close and the reported fee in proportion to each leg's
+quantity at the common execution price, assigning the fee remainder to the opening leg. The native
+Hyperliquid fee already includes the builder fee. Missing fees continue through the existing best-effort fee policy. Retain raw
+evidence and component roles for same-millisecond position replay. On cache load, reconstruct a
+legacy single-row flip only when its original execution reconciles to the retained identity,
+timestamp, market, side, price, total quantity and gross PnL. Missing or contradictory split
+legs and unreconciled cache aggregates require the existing quarantine/rebuild path.
+
+[Hyperliquid account fill payloads](https://hyperliquid.gitbook.io/Hyperliquid-docs/for-developers/api/info-endpoint#retrieve-a-users-fills)
+
 ## Failure Semantics And Risks
 
 1. Missing records from pagination assumptions.
@@ -243,12 +317,75 @@ Exchange fetch methods propagate endpoint failures. The manager or caller may re
 quarantine, rebuild, or defer according to `../error_contract.md`; it must not attach neutral PnL
 merely because an auxiliary endpoint failed.
 
+Bitget classic and UTA, Bybit executions, Hyperliquid, OKX, and Binance propagate pagination
+cap exhaustion when another page would be required. A failed bounded traversal leaves the
+interval retryable and does not advance coverage or the refresh checkpoint.
+
+Binance income and user-trade pages certify a window only when the page is short of its
+limit. A full page resumes at that page's maximum timestamp, including an unsorted page,
+and deduplicates rows already seen. A repeated parameter set, a cursor that does not
+advance, or a full page saturated on one millisecond is unavailable. An omitted time
+range that returns a short page is the endpoint's complete default recent window. A full
+omitted-range page is re-read from seven days before now through now plus one hour,
+because that page may be the newest slice rather than the oldest. A full omitted page
+that is saturated, lacks a timestamp, or falls outside that window stays unavailable.
+Neither result sets `history_scope=all`. A positions or open-orders symbol-provider
+failure is unavailable. An exception while shutdown is requested propagates
+instead of returning an empty complete history. Unsupported market symbols still
+contribute no trades. None of these failures advance `covered_start_ms` or clear
+known gaps.
+
+`FillEventsManager.set_history_scope("all")` is refused when an omitted `since_ms`
+cannot prove full account history. The check uses the stripped, lowercased scope,
+so `ALL` and surrounding whitespace are the same request. The venue check uses
+the canonical exchange name (`to_standard_exchange_name`, including `gate` and
+`binanceusdm`), and falls back to the stripped lowercase name. The refusal is
+`AuthoritativeSurfaceUnavailable` and does not change the cached scope. `window`
+and `unknown` remain valid. Omitted-range limits: Binance, the last seven days;
+Bitget, the endpoint default window; Bybit, `overlap_days` (three days unless
+overridden); Gate.io, thirty days; Hyperliquid, the recent `userFills` cap and
+then forward pages only; KuCoin, the last twenty-four hours; OKX, `/fills` for
+the last three days, skipping `fills-history`; WEEX, the last seven days. `fake`
+returns the requested ledger range. Bitunix pages by `skip` to the reported trade
+total with no default start. Lighter pages by cursor and fails closed when a full
+page has no continuation. Those three may record `all`.
+
+A cache upgraded with `history_scope=all` already on disk is not a certificate
+for a bounded-window venue. `get_history_scope()`, `get_coverage_status()`, and
+`get_coverage_summary()` treat that persisted value as `unknown`, so it does
+not make coverage `ready` with reason `full_history`. A finite window is ready
+only when `covered_start_ms` proves it. Loading the cache does not rewrite the
+stored field. `fake`, Bitunix, and Lighter still honor a persisted `all`.
+
+Bitget requires a successful envelope with an explicit fill list. UTA also accepts an explicit
+null list paired with an explicit null cursor as a terminal empty page. Bounded Classic requests
+traverse contiguous seven-day windows using `endId`/`idLessThan`. UTA uses windows up to thirty
+days and its opaque `cursor`. The UTA endpoint requires distinct start and end timestamps. The
+reader widens single-millisecond queries by one millisecond and excludes the extra timestamp
+from its result. Saturated windows retain their bounds until the cursor is exhausted. A missing
+or stalled continuation leaves coverage unproven, including at the inclusive start millisecond.
+Previously cached Bitget executions remain available, while their old traversal claims and
+incremental checkpoints are cleared before a new lookback can be certified. A request without a
+start time can fetch recent events but its endpoint-default window cannot certify all history.
+Bitget UTA verifies requests within 90 days of the acquisition observation. A cold 90-day
+bootstrap uses that same clock for its start and end. An earlier prefix requires a previously
+certified contiguous interval reaching the retained window. Routine refreshes bridge from its
+last proven timestamp, including after restart. A longer unverified gap blocks coverage even
+when the venue returns an empty list. Bounded repairs do not advance this checkpoint.
+[Classic fill history](https://www.bitget.com/docs/catalog/classic-contract-trade/classic-contract-trade#get-historical-transaction-details) · [UTA fill history](https://www.bitget.com/docs/catalog/trading/order-management#get-fill-history)
+
+Position replay requires a resolved long or short side. The OKX fill reader requires the venue's
+explicit long, short, or net position mode and buy or sell execution side. Binance income-only
+realized PnL and commission records with zero quantity and price may retain an explicit unknown
+side for accounting. They carry no position change.
+
 Unproven required coverage is a controlled live-planning deferral. The execution loop owns its
 bounded, reason-aware retry cadence, and failed coverage ranges do not consume the generic
 process-restart budget or become terminal after an independent manager retry limit. A change
 between coverage and PnL block reasons restarts that reason's backoff at its configured base.
-Already-latched HSL RED supervisors continue protective management without fills while coverage
-repair proceeds. Manager-owned failed-range state remains evidence about coverage, not a second
+Current HSL protection continues from fresh account facts and its explicit best-effort
+reconstruction while strict-consumer coverage repair proceeds. A prior RED is not permission.
+Manager-owned failed-range state remains evidence about coverage, not a second
 orchestration timer.
 
 ## Validation

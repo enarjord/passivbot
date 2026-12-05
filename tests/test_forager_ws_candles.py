@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -106,6 +107,46 @@ async def test_ws_requires_canonical_basis_then_persists_only_finalized_rows(
         3 * ONE_MIN_MS,
         4 * ONE_MIN_MS,
     ]
+
+
+@pytest.mark.asyncio
+async def test_ws_checks_canonical_basis_only_for_finalized_candidates(tmp_path, monkeypatch):
+    symbol = "BTC/USDT:USDT"
+    cm = _manager(tmp_path, now_ms=3 * ONE_MIN_MS)
+    cm._persist_batch(
+        symbol,
+        _candles((ONE_MIN_MS, 100, 100, 100, 100, 1)),
+        timeframe="1m",
+        merge_cache=True,
+    )
+    checked = []
+    get_last_final_ts = cm.get_last_final_ts
+
+    def check_basis(*args, **kwargs):
+        checked.append(args[0])
+        return get_last_final_ts(*args, **kwargs)
+
+    monkeypatch.setattr(cm, "get_last_final_ts", check_basis)
+    opening = [2 * ONE_MIN_MS, 100, 101, 99, 100.5, 2]
+    updated = [2 * ONE_MIN_MS, 100, 102, 99, 101.5, 3]
+    assert await cm.ingest_live_ws_ohlcv(
+        symbol, [opening], now_ms=2 * ONE_MIN_MS + 1_000
+    ) == 0
+    assert await cm.ingest_live_ws_ohlcv(
+        symbol, [updated], now_ms=2 * ONE_MIN_MS + 2_000
+    ) == 0
+    assert await cm.ingest_live_ws_ohlcv(
+        symbol, [updated], now_ms=2 * ONE_MIN_MS + 3_000
+    ) == 0
+    assert checked == []
+
+    successor = [3 * ONE_MIN_MS, 101.5, 102, 101, 101.7, 1]
+    assert await cm.ingest_live_ws_ohlcv(
+        symbol, [successor], now_ms=3 * ONE_MIN_MS + 1_000
+    ) == 1
+    assert checked == [symbol]
+    disk = cm._load_from_disk(symbol, 2 * ONE_MIN_MS, 2 * ONE_MIN_MS, timeframe="1m")
+    assert disk[disk["ts"] == 2 * ONE_MIN_MS]["c"].tolist() == [101.5]
 
 
 @pytest.mark.asyncio
@@ -634,14 +675,14 @@ async def test_ws_failed_existing_shard_read_preserves_history(
     if failure == "corrupt":
         shard.write_bytes(b"invalid numpy shard")
     else:
-        load = np.load
+        open_file = builtins.open
 
-        def unreadable(file, *args, **kwargs):
-            if Path(file.name) == shard:
+        def unreadable(file, mode="r", *args, **kwargs):
+            if isinstance(file, (str, Path)) and Path(file) == shard and mode == "rb":
                 raise PermissionError("unreadable fixture")
-            return load(file, *args, **kwargs)
+            return open_file(file, mode, *args, **kwargs)
 
-        monkeypatch.setattr(np, "load", unreadable)
+        monkeypatch.setattr(builtins, "open", unreadable)
     original_bytes = {path: path.read_bytes() for path in [primary, legacy] if path and path.exists()}
     expected_error = ValueError if failure == "corrupt" else PermissionError
     with pytest.raises(expected_error):
@@ -664,17 +705,18 @@ async def test_ws_merge_read_failure_after_successful_canonical_read(tmp_path, m
     cm._persist_batch(symbol, basis, timeframe="1m", merge_cache=True)
     shard = Path(cm._shard_path(symbol, "1970-01-01", timeframe="1m"))
     original_bytes = shard.read_bytes()
-    load = np.load
+    open_file = builtins.open
     reads = 0
 
-    def fail_second_read(file, *args, **kwargs):
+    def fail_second_read(file, mode="r", *args, **kwargs):
         nonlocal reads
-        reads += 1
-        if reads == 2:
-            raise PermissionError("merge read unavailable")
-        return load(file, *args, **kwargs)
+        if isinstance(file, (str, Path)) and Path(file) == shard and mode == "rb":
+            reads += 1
+            if reads == 2:
+                raise PermissionError("merge read unavailable")
+        return open_file(file, mode, *args, **kwargs)
 
-    monkeypatch.setattr(np, "load", fail_second_read)
+    monkeypatch.setattr(builtins, "open", fail_second_read)
     with pytest.raises(PermissionError):
         await _prime_and_finalize_ws_row(
             cm, symbol, [2 * ONE_MIN_MS, 100, 101, 99, 100.5, 2]
@@ -705,14 +747,14 @@ async def test_ws_merge_reads_actual_shard_after_another_manager_publishes_day(
     original_bytes = shard.read_bytes()
     row = [midnight + ONE_MIN_MS, 101, 103, 100, 102, 3]
     if unreadable:
-        load = np.load
+        open_file = builtins.open
 
-        def fail_read(file, *args, **kwargs):
-            if Path(file.name) == shard:
+        def fail_read(file, mode="r", *args, **kwargs):
+            if isinstance(file, (str, Path)) and Path(file) == shard and mode == "rb":
                 raise PermissionError("newly discovered target unavailable")
-            return load(file, *args, **kwargs)
+            return open_file(file, mode, *args, **kwargs)
 
-        monkeypatch.setattr(np, "load", fail_read)
+        monkeypatch.setattr(builtins, "open", fail_read)
         with pytest.raises(PermissionError):
             await _prime_and_finalize_ws_row(cm, symbol, row)
         assert shard.read_bytes() == original_bytes
@@ -988,8 +1030,10 @@ def test_zero_ohlcv_budget_disables_forager_ws_network_path():
     bot = SimpleNamespace(
         config={
             "live": {
-                "enable_forager_ws_candles": True,
-                "max_ohlcv_fetches_per_minute": 0,
+                "candles": {
+                    "enable_forager_ws_candles": True,
+                    "max_ohlcv_fetches_per_minute": 0,
+                }
             }
         },
         ws_enabled=True,
@@ -1014,8 +1058,10 @@ def test_ws_disabled_or_unsupported_preserves_rest_only_mode(
     bot = SimpleNamespace(
         config={
             "live": {
-                "enable_forager_ws_candles": feature_enabled,
-                "max_ohlcv_fetches_per_minute": 30,
+                "candles": {
+                    "enable_forager_ws_candles": feature_enabled,
+                    "max_ohlcv_fetches_per_minute": 30,
+                }
             }
         },
         ws_enabled=ws_enabled,
@@ -1089,7 +1135,7 @@ async def test_ws_failures_identify_stage_and_preserve_rest_fallback_cooldown(
 async def test_dynamic_subscriptions_follow_flat_forager_universe():
     ccp = _BlockingCCP()
     bot = SimpleNamespace(
-        config={"live": {"enable_forager_ws_candles": True}},
+        config={"live": {"candles": {"enable_forager_ws_candles": True}}},
         ws_enabled=True,
         ccp=ccp,
         cm=SimpleNamespace(ingest_live_ws_ohlcv=lambda *_args: 0),
@@ -1237,7 +1283,7 @@ async def test_reconcile_cancellation_keeps_removed_watcher_owned():
     watcher = asyncio.create_task(asyncio.Event().wait())
     tasks = {symbol: watcher}
     bot = SimpleNamespace(
-        config={"live": {"enable_forager_ws_candles": True}},
+        config={"live": {"candles": {"enable_forager_ws_candles": True}}},
         ws_enabled=True,
         ccp=_BlockingBulkCCP(),
         cm=SimpleNamespace(clear_live_ws_ohlcv_state=lambda _symbol: None),
@@ -1507,7 +1553,7 @@ async def test_reconcile_retires_removed_watchers_in_one_bulk_unsubscribe():
 
     ccp = _BulkWakeupCCP()
     bot = SimpleNamespace(
-        config={"live": {"enable_forager_ws_candles": True}},
+        config={"live": {"candles": {"enable_forager_ws_candles": True}}},
         ws_enabled=True,
         ccp=ccp,
         cm=SimpleNamespace(
@@ -1539,10 +1585,13 @@ async def test_reconcile_retires_removed_watchers_in_one_bulk_unsubscribe():
 @pytest.mark.asyncio
 async def test_ws_maintainer_starts_before_forager_mode_becomes_active():
     bot = Passivbot.__new__(Passivbot)
+    bot._schedule_first_timestamp_refresh = lambda: None
     bot.config = {
         "live": {
-            "enable_forager_ws_candles": True,
-            "max_ohlcv_fetches_per_minute": 30,
+            "candles": {
+                "enable_forager_ws_candles": True,
+                "max_ohlcv_fetches_per_minute": 30,
+            }
         }
     }
     bot.ws_enabled = True
@@ -1572,7 +1621,7 @@ async def test_ws_maintainer_starts_before_forager_mode_becomes_active():
 
 def test_ws_tail_rest_audit_is_periodic_and_one_minute_only():
     bot = SimpleNamespace(
-        config={"live": {"forager_ws_candle_rest_audit_minutes": 30}}
+        config={"live": {"candles": {"forager_ws_candle_rest_audit_minutes": 30}}}
     )
     now_ms = 100 * ONE_MIN_MS
     health = {
@@ -1641,10 +1690,13 @@ async def test_forager_due_ws_audit_forces_rest_overlap(monkeypatch):
 
     class _AuditBot:
         config = {
+            "bot": {"portfolio": {"warmup": {"max_minutes": None}}},
             "live": {
-                "max_ohlcv_fetches_per_minute": 4,
-                "max_forager_candle_refresh_seconds": 0,
-                "forager_ws_candle_rest_audit_minutes": 30,
+                "candles": {
+                    "max_ohlcv_fetches_per_minute": 4,
+                    "max_forager_candle_refresh_seconds": 0,
+                    "forager_ws_candle_rest_audit_minutes": 30,
+                }
             }
         }
         approved_coins_minus_ignored_coins = {"long": {symbol}, "short": set()}
@@ -1727,6 +1779,7 @@ async def test_force_overlap_refresh_fetches_when_canonical_tail_is_fresh(
         merge_cache=True,
         last_refresh_ms=ONE_MIN_MS,
     )
+    cm._record_verified_gap(symbol, 2 * ONE_MIN_MS, 2 * ONE_MIN_MS)
     calls = []
 
     async def fetch(symbol_arg, start_ts, end_ts, **kwargs):
@@ -1750,7 +1803,7 @@ async def test_force_overlap_refresh_fetches_when_canonical_tail_is_fresh(
         force_overlap=True,
     )
 
-    assert len(calls) == 1
+    assert calls == [(symbol, 0, 5 * ONE_MIN_MS)]
     disk = cm._load_from_disk(
         symbol,
         4 * ONE_MIN_MS,
@@ -1796,6 +1849,54 @@ async def test_shared_network_failure_preserves_each_symbol_and_recovery(monkeyp
     assert [e['status'] for e in events] == ['failed']*3 + ['recovered']*3
     assert all(e['event_type'] == EventTypes.CANDLE_WEBSOCKET_STATUS for e in events)
     assert bot._console_candle_receive is None
+
+
+def test_malformed_receive_repeats_keep_durable_events_and_distinct_network_warnings(
+    monkeypatch, caplog
+):
+    from ccxt.base.errors import NetworkError
+    from live import candle_ws_health
+    from live.event_bus import ListEventSink, LiveEventPipeline
+
+    now = 0.0
+    monkeypatch.setattr(candle_ws_health, "time", SimpleNamespace(monotonic=lambda: now))
+    durable = ListEventSink()
+    pipeline = LiveEventPipeline(structured_sinks=[durable])
+    bot = SimpleNamespace(_live_event_pipeline=pipeline)
+    observe = candle_ws_health.observe_receive_status
+    malformed = candle_ws_health.MalformedCandleFallback("private malformed payload")
+    transport = NetworkError("private request URL")
+    try:
+        with caplog.at_level(logging.INFO):
+            observe(bot, "BTC", error=malformed)
+            now = 1.0
+            observe(bot, "ETH", error=transport)
+            now = 100.0
+            observe(bot, "ETH", error=transport)
+            now = 301.0
+            observe(bot, "BTC", error=malformed)
+            now = 302.0
+            observe(bot, "ETH", error=transport)
+            observe(bot, "ETH", recovered=True)
+            observe(bot, "BTC", recovered=True)
+            observe(bot, "BTC", error=malformed)
+        assert pipeline.flush()
+    finally:
+        pipeline.close()
+
+    warnings = [record.message for record in caplog.records if record.levelno == logging.WARNING]
+    assert ["cause=malformed_kline" in message for message in warnings] == [
+        True, False, False, True,
+    ]
+    assert "failures=2" in warnings[1]
+    assert "receive recovered symbols=2 failures=5" in caplog.text
+    assert "private" not in caplog.text
+    assert [event.data["receive_status"] for event in durable.events] == [
+        "failed", "failed", "failed", "failed", "failed", "recovered", "recovered", "failed",
+    ]
+    assert [event.data.get("receive_cause") for event in durable.events] == [
+        "malformed_kline", None, None, "malformed_kline", None, None, None, "malformed_kline",
+    ]
 
 
 @pytest.mark.asyncio

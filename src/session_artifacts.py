@@ -16,6 +16,7 @@ import numpy as np
 
 LAYOUT_VERSION = 2
 SESSION_MANIFEST = "session.json"
+SEARCH_MANIFEST = "search.json"
 _WINDOWS_DEVICES = {"CON", "PRN", "AUX", "NUL"} | {
     f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10)
 }
@@ -128,32 +129,34 @@ def iter_starting_snapshot(stream):
 def effective_setup_config(config, *, optimize=False) -> dict:
     """Project execution inputs; never hash helper state or machine-local paths."""
     from config_utils import clean_config
-    from optimization.evaluation_contract import BACKTEST_LIVE_KEYS
+    from config.policy import effective_minimum_cost_filters
     from optimization.fine_tune_anchors import get_anchor_plan
 
+    # Source export intentionally makes directional policy sparse. Resolve the
+    # simulation inheritance from the prepared execution view before projecting.
     effective = clean_config(config)
+    from config.bot_inheritance import get_bot_policy, get_side_field_catalog, resolve_bot_policy
+    runtime = (config if get_bot_policy(config) is not None else
+               {**effective, "bot": resolve_bot_policy(effective["bot"], get_side_field_catalog()).effective_view()})
+    filters = effective_minimum_cost_filters(runtime)
     backtest = deepcopy(effective["backtest"])
     for key in (
+        "acquisition_mode",
         "base_dir",
         "cache_dir",
         "coins",
         "hlcvs_data_dir",
         "ohlcv_source_dir",
         "offline",
-        "visible_metrics",
         "balance_sample_divider",
         "cm_debug_level",
         "cm_progress_log_interval_seconds",
         "compress_cache",
     ):
         backtest.pop(key, None)
+    backtest["filter_by_min_effective_cost"] = filters
     result = {
         "bot": effective["bot"],
-        "live": {
-            key: effective["live"][key]
-            for key in sorted(BACKTEST_LIVE_KEYS)
-            if key in effective["live"]
-        },
         "backtest": backtest,
         "coin_overrides": effective.get("coin_overrides", {}),
     }
@@ -232,6 +235,42 @@ def write_json(path, payload):
         + "\n",
         encoding="utf-8",
     )
+
+
+def record_optimizer_search(
+    config, algorithm, population_plan, *, starting_individuals,
+    cuda_max_search=None, metal_max_search=None,
+):
+    """Record resolved search facts for a new session, never restore fitness.
+
+    Called only for a new algorithm. Resume retains the original record, and
+    legacy sessions are not backfilled with facts inferred from current defaults.
+    """
+    directory = config.get("results_dir")
+    if directory is None:
+        return  # Algorithm construction is also used without a session in tools/tests.
+    ref_dirs = getattr(algorithm, "ref_dirs", None)
+    payload = {
+        "schema_version": 1,
+        "backend": config["optimize"]["backend"],
+        "requested_algorithm": config["optimize"]["pymoo"]["algorithm"],
+        "resolved_algorithm": population_plan["algorithm_name"],
+        "algorithm_class": type(algorithm).__name__,
+        "seed": config["optimize"].get("seed"),
+        "requested_population_size": population_plan["requested_population_size"],
+        "population_size": int(algorithm.pop_size),
+        "reference_directions": None if ref_dirs is None else int(len(ref_dirs)),
+        "starting_individuals": int(starting_individuals),
+        "scope": "Initial search construction, not evaluation counts or reusable fitness.",
+    }
+    if cuda_max_search is not None:
+        payload["cuda_max_search"] = cuda_max_search
+    if metal_max_search is not None:
+        payload["metal_max_search"] = metal_max_search
+    # Exclusive creation preserves the initial facts if a caller accidentally
+    # tries to initialize an existing run rather than resume its checkpoint.
+    with (Path(directory) / SEARCH_MANIFEST).open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(payload, indent=2, allow_nan=False) + "\n")
 
 
 def artifact_paths(directory, relative_to):

@@ -9,8 +9,6 @@ pub struct StrategyParameterSpec {
     pub optimize_key: String,
     pub default: f64,
     pub bounds: Vec<f64>,
-    pub mirror_from: Option<&'static str>,
-    pub legacy_config_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -31,10 +29,11 @@ pub struct StrategySpec {
     pub fixed_parameters: Vec<StrategyFixedParameterSpec>,
 }
 
+// Common authored defaults are deliberately shared by both position sides.
+// Recommended search ranges remain side-specific and never hydrate omissions.
 struct ParamSeed {
     name: &'static str,
-    long_default: f64,
-    short_default: f64,
+    default: f64,
     long_bounds: &'static [f64],
     short_bounds: &'static [f64],
 }
@@ -42,472 +41,239 @@ struct ParamSeed {
 struct NestedParamSeed {
     name: &'static str,
     path: &'static [&'static str],
-    long_default: f64,
-    short_default: f64,
+    default: f64,
     long_bounds: &'static [f64],
     short_bounds: &'static [f64],
 }
 
 const TRAILING_MARTINGALE_PARAM_SEEDS: &[NestedParamSeed] = &[
     NestedParamSeed {
-        name: "ema_span_0",
-        path: &["entry", "ema_span_0"],
-        long_default: 790.0,
-        short_default: 60.0,
-        long_bounds: &[100.0, 2880.0, 10.0],
+        name: "entry_ema_span_0_minutes",
+        path: &["entry", "ema_span_0_minutes"],
+        default: 844.90759,
+        long_bounds: &[10.0, 3000.0],
         short_bounds: &[100.0, 1440.0, 10.0],
     },
     NestedParamSeed {
-        name: "ema_span_1",
-        path: &["entry", "ema_span_1"],
-        long_default: 1080.0,
-        short_default: 60.0,
-        long_bounds: &[100.0, 2880.0, 10.0],
+        name: "entry_ema_span_1_minutes",
+        path: &["entry", "ema_span_1_minutes"],
+        default: 1151.7853,
+        long_bounds: &[10.0, 3000.0],
         short_bounds: &[100.0, 1440.0, 10.0],
     },
     NestedParamSeed {
-        name: "volatility_ema_span_1h",
-        path: &["volatility_ema_span_1h"],
-        long_default: 683.0,
-        short_default: 672.0,
-        long_bounds: &[168.0, 2016.0, 1.0],
+        name: "log_range_ema_span_1h_candles",
+        path: &["log_range_ema_span_1h_candles"],
+        default: 954.84237,
+        long_bounds: &[10.0, 3000.0],
         short_bounds: &[672.0, 2016.0, 1.0],
     },
     NestedParamSeed {
-        name: "volatility_ema_span_1m",
-        path: &["volatility_ema_span_1m"],
-        long_default: 604.0,
-        short_default: 5.0,
-        long_bounds: &[5.0, 2880.0, 1.0],
+        name: "log_range_ema_span_minutes",
+        path: &["log_range_ema_span_minutes"],
+        default: 543.84367,
+        long_bounds: &[10.0, 3000.0],
         short_bounds: &[5.0, 720.0, 1.0],
     },
     NestedParamSeed {
-        name: "entry_double_down_factor",
-        path: &["entry", "double_down_factor"],
-        long_default: 0.94,
-        short_default: 0.2,
-        long_bounds: &[0.2, 1.2, 0.01],
+        name: "entry_reentry_qty_multiplier",
+        path: &["entry", "reentry_qty_multiplier"],
+        default: 1.0673422,
+        long_bounds: &[0.1, 1.7],
         short_bounds: &[0.2, 2.0, 0.01],
     },
     NestedParamSeed {
-        name: "entry_initial_qty_pct",
-        path: &["entry", "initial_qty_pct"],
-        long_default: 0.0081,
-        short_default: 0.005,
-        long_bounds: &[0.005, 0.1, 0.0001],
+        name: "entry_initial_qty_fraction",
+        path: &["entry", "initial_qty_fraction"],
+        default: 0.0081143155,
+        long_bounds: &[0.005, 0.05],
         short_bounds: &[0.005, 0.1, 0.0001],
     },
     NestedParamSeed {
-        name: "entry_initial_ema_dist",
-        path: &["entry", "initial_ema_dist"],
-        long_default: 0.0028,
-        short_default: -0.1,
-        long_bounds: &[-0.05, 0.005, 0.0001],
+        name: "entry_initial_ema_distance_fraction",
+        path: &["entry", "initial_ema_distance_fraction"],
+        default: 0.0026543044,
+        long_bounds: &[-0.05, 0.005],
         short_bounds: &[-0.1, 0.02, 0.0001],
     },
     NestedParamSeed {
-        name: "entry_threshold_base_pct",
-        path: &["entry", "threshold_base_pct"],
-        long_default: 0.019,
-        short_default: 0.001,
-        long_bounds: &[0.001, 0.035, 0.0001],
+        name: "entry_threshold_base",
+        path: &["entry", "threshold_base"],
+        default: 0.037889696,
+        long_bounds: &[0.001, 0.05],
         short_bounds: &[0.0, 0.04, 0.0001],
     },
     NestedParamSeed {
-        name: "entry_threshold_we_weight",
-        path: &["entry", "threshold_we_weight"],
-        long_default: 1.007,
-        short_default: 0.0,
-        long_bounds: &[0.0, 5.0, 0.001],
-        short_bounds: &[0.0, 5.0, 0.001],
+        name: "entry_threshold_exposure_ratio_slope",
+        path: &["entry", "threshold_exposure_ratio_slope"],
+        default: 0.0805112239511424,
+        long_bounds: &[0.0, 0.25],
+        short_bounds: &[0.0, 0.2],
     },
     NestedParamSeed {
-        name: "entry_threshold_volatility_1h_weight",
-        path: &["entry", "threshold_volatility_1h_weight"],
-        long_default: 4.58,
-        short_default: 0.01,
-        long_bounds: &[0.01, 80.0, 0.01],
-        short_bounds: &[0.01, 70.0, 0.01],
+        name: "entry_threshold_log_range_1h_slope",
+        path: &["entry", "threshold_log_range_1h_slope"],
+        default: 0.1975915932724448,
+        long_bounds: &[1e-05, 5.0],
+        short_bounds: &[0.0, 2.8],
     },
     NestedParamSeed {
-        name: "entry_threshold_volatility_1m_weight",
-        path: &["entry", "threshold_volatility_1m_weight"],
-        long_default: 17.68,
-        short_default: 0.01,
-        long_bounds: &[0.01, 80.0, 0.01],
-        short_bounds: &[0.01, 70.0, 0.01],
+        name: "entry_threshold_log_range_1m_slope",
+        path: &["entry", "threshold_log_range_1m_slope"],
+        default: 0.688059336430752,
+        long_bounds: &[1e-05, 5.0],
+        short_bounds: &[0.0, 2.8],
     },
     NestedParamSeed {
-        name: "entry_retracement_base_pct",
-        path: &["entry", "retracement_base_pct"],
-        long_default: 0.0008,
-        short_default: -0.01,
-        long_bounds: &[0.0001, 0.01, 0.0001],
+        name: "entry_retracement_base",
+        path: &["entry", "retracement_base"],
+        default: 0.00087551751,
+        long_bounds: &[0.0001, 0.02],
         short_bounds: &[0.0001, 0.015, 0.0001],
     },
     NestedParamSeed {
-        name: "entry_retracement_we_weight",
-        path: &["entry", "retracement_we_weight"],
-        long_default: 0.334,
-        short_default: 0.0,
-        long_bounds: &[0.0, 5.0, 0.001],
-        short_bounds: &[0.0, 5.0, 0.001],
+        name: "entry_retracement_exposure_ratio_slope",
+        path: &["entry", "retracement_exposure_ratio_slope"],
+        default: 0.0002836474400303439,
+        long_bounds: &[0.0, 0.1],
+        short_bounds: &[0.0, 0.075],
     },
     NestedParamSeed {
-        name: "entry_retracement_volatility_1h_weight",
-        path: &["entry", "retracement_volatility_1h_weight"],
-        long_default: 15.5,
-        short_default: 0.01,
-        long_bounds: &[0.01, 80.0, 0.01],
-        short_bounds: &[0.01, 70.0, 0.01],
+        name: "entry_retracement_log_range_1h_slope",
+        path: &["entry", "retracement_log_range_1h_slope"],
+        default: 0.02035813112097933,
+        long_bounds: &[1e-06, 2.0],
+        short_bounds: &[1e-06, 1.05],
     },
     NestedParamSeed {
-        name: "entry_retracement_volatility_1m_weight",
-        path: &["entry", "retracement_volatility_1m_weight"],
-        long_default: 50.42,
-        short_default: 0.01,
-        long_bounds: &[0.01, 80.0, 0.01],
-        short_bounds: &[0.01, 70.0, 0.01],
+        name: "entry_retracement_log_range_1m_slope",
+        path: &["entry", "retracement_log_range_1m_slope"],
+        default: 0.02946443426939985,
+        long_bounds: &[1e-06, 2.0],
+        short_bounds: &[1e-06, 1.05],
     },
     NestedParamSeed {
-        name: "close_qty_pct",
-        path: &["close", "qty_pct"],
-        long_default: 0.84,
-        short_default: 0.05,
-        long_bounds: &[0.05, 1.0, 0.01],
+        name: "close_qty_fraction",
+        path: &["close", "qty_fraction"],
+        default: 0.96744324,
+        long_bounds: &[0.05, 1.0],
         short_bounds: &[0.05, 1.0, 0.01],
     },
     NestedParamSeed {
-        name: "close_threshold_base_pct",
-        path: &["close", "threshold_base_pct"],
-        long_default: -0.0027,
-        short_default: -0.02,
-        long_bounds: &[-0.005, 0.01, 0.0001],
+        name: "close_threshold_base",
+        path: &["close", "threshold_base"],
+        default: -0.0023059504,
+        long_bounds: &[-0.03, 0.03],
         short_bounds: &[-0.05, 0.02, 0.0001],
     },
     NestedParamSeed {
-        name: "close_threshold_we_weight",
-        path: &["close", "threshold_we_weight"],
-        long_default: -0.0001,
-        short_default: -0.1,
-        long_bounds: &[-0.05, 0.05, 0.0001],
+        name: "close_threshold_exposure_ratio_slope",
+        path: &["close", "threshold_exposure_ratio_slope"],
+        default: -0.00059250011,
+        long_bounds: &[-0.1, 0.0],
         short_bounds: &[-0.1, 0.1, 0.0001],
     },
     NestedParamSeed {
-        name: "close_threshold_volatility_1h_weight",
-        path: &["close", "threshold_volatility_1h_weight"],
-        long_default: 0.48,
-        short_default: 0.01,
-        long_bounds: &[0.01, 80.0, 0.01],
+        name: "close_threshold_log_range_1h_slope",
+        path: &["close", "threshold_log_range_1h_slope"],
+        default: 0.48374635,
+        long_bounds: &[0.01, 10.0],
         short_bounds: &[0.01, 70.0, 0.01],
     },
     NestedParamSeed {
-        name: "close_threshold_volatility_1m_weight",
-        path: &["close", "threshold_volatility_1m_weight"],
-        long_default: 3.22,
-        short_default: 0.01,
-        long_bounds: &[0.01, 80.0, 0.01],
+        name: "close_threshold_log_range_1m_slope",
+        path: &["close", "threshold_log_range_1m_slope"],
+        default: 4.8845369,
+        long_bounds: &[0.01, 25.0],
         short_bounds: &[0.01, 70.0, 0.01],
     },
     NestedParamSeed {
-        name: "close_retracement_base_pct",
-        path: &["close", "retracement_base_pct"],
-        long_default: 0.0005,
-        short_default: 0.0,
-        long_bounds: &[0.0001, 0.01, 0.0001],
+        name: "close_retracement_base",
+        path: &["close", "retracement_base"],
+        default: 0.0057398883,
+        long_bounds: &[0.0001, 0.01],
         short_bounds: &[0.0001, 0.01, 0.0001],
     },
     NestedParamSeed {
-        name: "close_retracement_volatility_1h_weight",
-        path: &["close", "retracement_volatility_1h_weight"],
-        long_default: 22.95,
-        short_default: 0.01,
-        long_bounds: &[0.01, 80.0, 0.01],
-        short_bounds: &[0.01, 70.0, 0.01],
+        name: "close_retracement_log_range_1h_slope",
+        path: &["close", "retracement_log_range_1h_slope"],
+        default: 0.1218344270844009,
+        long_bounds: &[1e-06, 1.0],
+        short_bounds: &[1e-06, 0.7],
     },
     NestedParamSeed {
-        name: "close_retracement_volatility_1m_weight",
-        path: &["close", "retracement_volatility_1m_weight"],
-        long_default: 52.34,
-        short_default: 0.01,
-        long_bounds: &[0.01, 80.0, 0.01],
-        short_bounds: &[0.01, 70.0, 0.01],
-    },
-];
-
-const TRAILING_GRID_V7_PARAM_SEEDS: &[NestedParamSeed] = &[
-    NestedParamSeed {
-        name: "ema_span_0",
-        path: &["ema_span_0"],
-        long_default: 385.0,
-        short_default: 300.0,
-        long_bounds: &[200.0, 1440.0, 1.0],
-        short_bounds: &[200.0, 1440.0, 1.0],
-    },
-    NestedParamSeed {
-        name: "ema_span_1",
-        path: &["ema_span_1"],
-        long_default: 620.0,
-        short_default: 700.0,
-        long_bounds: &[200.0, 1440.0, 1.0],
-        short_bounds: &[200.0, 1440.0, 1.0],
-    },
-    NestedParamSeed {
-        name: "entry_grid_double_down_factor",
-        path: &["entry", "grid_double_down_factor"],
-        long_default: 1.39,
-        short_default: 1.0,
-        long_bounds: &[0.0, 2.0, 0.01],
-        short_bounds: &[0.0, 2.0, 0.01],
-    },
-    NestedParamSeed {
-        name: "entry_grid_spacing_pct",
-        path: &["entry", "grid_spacing_pct"],
-        long_default: 0.02312,
-        short_default: 0.02,
-        long_bounds: &[0.001, 0.03, 0.0001],
-        short_bounds: &[0.001, 0.03, 0.0001],
-    },
-    NestedParamSeed {
-        name: "entry_grid_spacing_we_weight",
-        path: &["entry", "grid_spacing_we_weight"],
-        long_default: 0.6766,
-        short_default: 1.0,
-        long_bounds: &[0.0, 10.0, 0.001],
-        short_bounds: &[0.0, 10.0, 0.001],
-    },
-    NestedParamSeed {
-        name: "entry_grid_spacing_volatility_weight",
-        path: &["entry", "grid_spacing_volatility_weight"],
-        long_default: 17.8,
-        short_default: 10.0,
-        long_bounds: &[0.0, 50.0, 0.01],
-        short_bounds: &[0.0, 50.0, 0.01],
-    },
-    NestedParamSeed {
-        name: "entry_initial_ema_dist",
-        path: &["entry", "initial_ema_dist"],
-        long_default: 0.0078,
-        short_default: 0.01,
-        long_bounds: &[-0.1, 0.02, 0.0001],
-        short_bounds: &[-0.1, 0.02, 0.0001],
-    },
-    NestedParamSeed {
-        name: "entry_initial_qty_pct",
-        path: &["entry", "initial_qty_pct"],
-        long_default: 0.0122,
-        short_default: 0.01,
-        long_bounds: &[0.005, 0.1, 0.0001],
-        short_bounds: &[0.005, 0.1, 0.0001],
-    },
-    NestedParamSeed {
-        name: "entry_trailing_double_down_factor",
-        path: &["entry", "trailing_double_down_factor"],
-        long_default: 1.0,
-        short_default: 1.0,
-        long_bounds: &[0.0, 2.0, 0.01],
-        short_bounds: &[0.0, 2.0, 0.01],
-    },
-    NestedParamSeed {
-        name: "entry_trailing_grid_ratio",
-        path: &["entry", "trailing_grid_ratio"],
-        long_default: -0.32,
-        short_default: -0.7,
-        long_bounds: &[-0.8, -0.2, 0.01],
-        short_bounds: &[-0.8, -0.2, 0.01],
-    },
-    NestedParamSeed {
-        name: "entry_trailing_retracement_pct",
-        path: &["entry", "trailing_retracement_pct"],
-        long_default: 0.01498,
-        short_default: 0.01,
-        long_bounds: &[0.0, 0.1, 0.0001],
-        short_bounds: &[0.0, 0.1, 0.0001],
-    },
-    NestedParamSeed {
-        name: "entry_trailing_retracement_we_weight",
-        path: &["entry", "trailing_retracement_we_weight"],
-        long_default: 4.958,
-        short_default: 1.0,
-        long_bounds: &[0.0, 10.0, 0.001],
-        short_bounds: &[0.0, 10.0, 0.001],
-    },
-    NestedParamSeed {
-        name: "entry_trailing_retracement_volatility_weight",
-        path: &["entry", "trailing_retracement_volatility_weight"],
-        long_default: 37.9,
-        short_default: 10.0,
-        long_bounds: &[0.0, 50.0, 0.01],
-        short_bounds: &[0.0, 50.0, 0.01],
-    },
-    NestedParamSeed {
-        name: "entry_trailing_threshold_pct",
-        path: &["entry", "trailing_threshold_pct"],
-        long_default: 0.00215,
-        short_default: 0.002,
-        long_bounds: &[0.0, 0.1, 0.0001],
-        short_bounds: &[0.0, 0.1, 0.0001],
-    },
-    NestedParamSeed {
-        name: "entry_trailing_threshold_we_weight",
-        path: &["entry", "trailing_threshold_we_weight"],
-        long_default: 4.243,
-        short_default: 1.0,
-        long_bounds: &[0.0, 10.0, 0.001],
-        short_bounds: &[0.0, 10.0, 0.001],
-    },
-    NestedParamSeed {
-        name: "entry_trailing_threshold_volatility_weight",
-        path: &["entry", "trailing_threshold_volatility_weight"],
-        long_default: 15.2,
-        short_default: 10.0,
-        long_bounds: &[0.0, 50.0, 0.01],
-        short_bounds: &[0.0, 50.0, 0.01],
-    },
-    NestedParamSeed {
-        name: "entry_volatility_ema_span_hours",
-        path: &["entry", "volatility_ema_span_hours"],
-        long_default: 1909.0,
-        short_default: 1000.0,
-        long_bounds: &[672.0, 2016.0, 1.0],
-        short_bounds: &[672.0, 2016.0, 1.0],
-    },
-    NestedParamSeed {
-        name: "close_grid_markup_start",
-        path: &["close", "grid_markup_start"],
-        long_default: 0.01041,
-        short_default: 0.00402,
-        long_bounds: &[0.0015, 0.012, 1e-05],
-        short_bounds: &[0.0015, 0.012, 1e-05],
-    },
-    NestedParamSeed {
-        name: "close_grid_markup_end",
-        path: &["close", "grid_markup_end"],
-        long_default: 0.00241,
-        short_default: 0.00223,
-        long_bounds: &[-0.1, 0.012, 1e-05],
-        short_bounds: &[-0.1, 0.012, 1e-05],
-    },
-    NestedParamSeed {
-        name: "close_grid_qty_pct",
-        path: &["close", "grid_qty_pct"],
-        long_default: 0.88,
-        short_default: 0.5,
-        long_bounds: &[0.05, 1.0, 0.01],
-        short_bounds: &[0.05, 1.0, 0.01],
-    },
-    NestedParamSeed {
-        name: "close_trailing_grid_ratio",
-        path: &["close", "trailing_grid_ratio"],
-        long_default: -0.07,
-        short_default: -0.03,
-        long_bounds: &[-1.0, 1.0, 0.01],
-        short_bounds: &[-1.0, 1.0, 0.01],
-    },
-    NestedParamSeed {
-        name: "close_trailing_qty_pct",
-        path: &["close", "trailing_qty_pct"],
-        long_default: 0.89,
-        short_default: 0.5,
-        long_bounds: &[0.05, 1.0, 0.01],
-        short_bounds: &[0.05, 1.0, 0.01],
-    },
-    NestedParamSeed {
-        name: "close_trailing_retracement_pct",
-        path: &["close", "trailing_retracement_pct"],
-        long_default: 0.00413,
-        short_default: 0.005,
-        long_bounds: &[0.0, 0.1, 0.0001],
-        short_bounds: &[0.0, 0.1, 0.0001],
-    },
-    NestedParamSeed {
-        name: "close_trailing_threshold_pct",
-        path: &["close", "trailing_threshold_pct"],
-        long_default: 0.0125,
-        short_default: 0.005,
-        long_bounds: &[-0.05, 0.1, 0.0001],
-        short_bounds: &[-0.05, 0.1, 0.0001],
+        name: "close_retracement_log_range_1m_slope",
+        path: &["close", "retracement_log_range_1m_slope"],
+        default: 0.3229823379638985,
+        long_bounds: &[1e-06, 1.0],
+        short_bounds: &[1e-06, 0.7],
     },
 ];
 
 const EMA_ANCHOR_PARAM_SEEDS: &[ParamSeed] = &[
     ParamSeed {
-        name: "base_qty_pct",
-        long_default: 0.01,
-        short_default: 0.01,
+        name: "base_qty_fraction",
+        default: 0.01,
         long_bounds: &[0.001, 0.05, 0.0001],
         short_bounds: &[0.001, 0.05, 0.0001],
     },
     ParamSeed {
-        name: "ema_span_0",
-        long_default: 200.0,
-        short_default: 200.0,
+        name: "ema_span_0_minutes",
+        default: 200.0,
         long_bounds: &[20.0, 1440.0, 1.0],
         short_bounds: &[20.0, 1440.0, 1.0],
     },
     ParamSeed {
-        name: "ema_span_1",
-        long_default: 800.0,
-        short_default: 800.0,
+        name: "ema_span_1_minutes",
+        default: 800.0,
         long_bounds: &[20.0, 1440.0, 1.0],
         short_bounds: &[20.0, 1440.0, 1.0],
     },
     ParamSeed {
-        name: "entry_double_down_factor",
-        long_default: 0.0,
-        short_default: 0.0,
+        name: "entry_qty_exposure_coefficient",
+        default: 0.0,
         long_bounds: &[0.0, 2.0, 0.01],
         short_bounds: &[0.0, 2.0, 0.01],
     },
     ParamSeed {
-        name: "offset",
-        long_default: 0.002,
-        short_default: 0.002,
+        name: "offset_base",
+        default: 0.002,
         long_bounds: &[0.0, 0.05, 0.0001],
         short_bounds: &[0.0, 0.05, 0.0001],
     },
     ParamSeed {
-        name: "offset_volatility_ema_span_1m",
-        long_default: 60.0,
-        short_default: 60.0,
+        name: "offset_log_range_ema_span_minutes",
+        default: 60.0,
         long_bounds: &[5.0, 720.0, 1.0],
         short_bounds: &[5.0, 720.0, 1.0],
     },
     ParamSeed {
-        name: "offset_volatility_1m_weight",
-        long_default: 0.0,
-        short_default: 0.0,
-        long_bounds: &[0.0, 40.0, 0.1],
-        short_bounds: &[0.0, 40.0, 0.1],
+        name: "offset_log_range_1m_slope",
+        default: 0.0,
+        long_bounds: &[0.0, 2.0],
+        short_bounds: &[0.0, 2.0],
     },
     ParamSeed {
-        name: "offset_volatility_ema_span_1h",
-        long_default: 24.0,
-        short_default: 24.0,
-        long_bounds: &[1.0, 672.0, 1.0],
-        short_bounds: &[1.0, 672.0, 1.0],
+        name: "offset_log_range_ema_span_1h_candles",
+        default: 24.0,
+        long_bounds: &[1.0, 3600.0, 1.0],
+        short_bounds: &[1.0, 3600.0, 1.0],
     },
     ParamSeed {
-        name: "offset_volatility_1h_weight",
-        long_default: 0.0,
-        short_default: 0.0,
-        long_bounds: &[0.0, 40.0, 0.1],
-        short_bounds: &[0.0, 40.0, 0.1],
+        name: "offset_log_range_1h_slope",
+        default: 0.0,
+        long_bounds: &[0.0, 2.0],
+        short_bounds: &[0.0, 2.0],
     },
     ParamSeed {
-        name: "offset_psize_weight",
-        long_default: 0.1,
-        short_default: 0.1,
+        name: "inventory_offset_exposure_coefficient",
+        default: 0.1,
         long_bounds: &[0.0, 2.0, 0.001],
         short_bounds: &[0.0, 2.0, 0.001],
     },
 ];
 
-fn build_strategy_spec(
-    strategy_kind: &'static str,
-    param_seeds: &[ParamSeed],
-    legacy_path_builder: impl Fn(&str, &'static str) -> Vec<String>,
-) -> StrategySpec {
+fn build_strategy_spec(strategy_kind: &'static str, param_seeds: &[ParamSeed]) -> StrategySpec {
     let mut defaults: BTreeMap<&'static str, BTreeMap<&'static str, f64>> = BTreeMap::new();
     defaults.insert("long", BTreeMap::new());
     defaults.insert("short", BTreeMap::new());
@@ -517,10 +283,11 @@ fn build_strategy_spec(
 
     for side in ["long", "short"] {
         for seed in param_seeds {
-            let (default, bounds) = if side == "long" {
-                (seed.long_default, seed.long_bounds)
+            let default = seed.default;
+            let bounds = if side == "long" {
+                seed.long_bounds
             } else {
-                (seed.short_default, seed.short_bounds)
+                seed.short_bounds
             };
             defaults
                 .get_mut(side)
@@ -535,8 +302,6 @@ fn build_strategy_spec(
                 optimize_key,
                 default,
                 bounds: bounds.to_vec(),
-                mirror_from: None,
-                legacy_config_paths: legacy_path_builder(side, seed.name),
             });
         }
     }
@@ -563,10 +328,11 @@ fn build_nested_strategy_spec(
 
     for side in ["long", "short"] {
         for seed in param_seeds {
-            let (default, bounds) = if side == "long" {
-                (seed.long_default, seed.long_bounds)
+            let default = seed.default;
+            let bounds = if side == "long" {
+                seed.long_bounds
             } else {
-                (seed.short_default, seed.short_bounds)
+                seed.short_bounds
             };
             defaults
                 .get_mut(side)
@@ -583,8 +349,6 @@ fn build_nested_strategy_spec(
                 optimize_key,
                 default,
                 bounds: bounds.to_vec(),
-                mirror_from: None,
-                legacy_config_paths: Vec::new(),
             });
         }
     }
@@ -613,12 +377,6 @@ pub fn trailing_martingale_spec() -> StrategySpec {
     spec
 }
 
-pub fn trailing_grid_v7_spec() -> StrategySpec {
-    build_nested_strategy_spec("trailing_grid_v7", TRAILING_GRID_V7_PARAM_SEEDS)
-}
-
 pub fn ema_anchor_spec() -> StrategySpec {
-    build_strategy_spec("ema_anchor", EMA_ANCHOR_PARAM_SEEDS, |_side, _name| {
-        Vec::new()
-    })
+    build_strategy_spec("ema_anchor", EMA_ANCHOR_PARAM_SEEDS)
 }

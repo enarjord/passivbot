@@ -638,7 +638,7 @@ class TestCCXTBotConnectorCallEvents:
         # have separate current-account and stale-permission integration tests.
         from live.hsl_live import Owner
 
-        monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+        monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
 
         from exchanges.ccxt_bot import CCXTBot
         from live.event_bus import EventTypes, ReasonCodes
@@ -661,6 +661,7 @@ class TestCCXTBotConnectorCallEvents:
                 return {"id": "oid-1", "status": "open"}
 
         bot = CCXTBot.__new__(CCXTBot)
+        bot._orchestrator_uses_realized_pnl = lambda: False
         bot.exchange = "binance"
         bot.user = "binance_01"
         bot.bot_id = "bot-1"
@@ -683,12 +684,8 @@ class TestCCXTBotConnectorCallEvents:
 
         assert result == {"id": "oid-1", "status": "open"}
         assert [marker[0] for marker in markers[:3]] == ["event", "event", "connector"]
-        # The completed write also requests a fresh account confirmation.
-        assert set(bot._authoritative_pending_confirmations) == {
-            "balance",
-            "positions",
-            "open_orders",
-        }
+        # An acknowledged passive create requests open-order confirmation.
+        assert set(bot._authoritative_pending_confirmations) == {"open_orders"}
         assert markers[0][1] == EventTypes.EXECUTION_CREATE_SENT
         _, event_type, event = markers[1]
         assert event_type == EventTypes.EXECUTION_CREATE_CONNECTOR_CALL_STARTED
@@ -704,7 +701,7 @@ class TestCCXTBotConnectorCallEvents:
         # have separate current-account and stale-permission integration tests.
         from live.hsl_live import Owner
 
-        monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+        monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
 
         from exchanges.ccxt_bot import CCXTBot
 
@@ -716,6 +713,7 @@ class TestCCXTBotConnectorCallEvents:
                 return {"id": order_id, "status": "canceled"}
 
         bot = CCXTBot.__new__(CCXTBot)
+        bot._orchestrator_uses_realized_pnl = lambda: False
         bot.exchange = "binance"
         bot.cca = CCA()
         bot.recent_order_cancellations = []
@@ -743,11 +741,12 @@ class TestCCXTBotExecuteCancellation:
         # have separate current-account and stale-permission integration tests.
         from live.hsl_live import Owner
 
-        monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+        monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
 
         from exchanges.ccxt_bot import CCXTBot
 
         bot = CCXTBot.__new__(CCXTBot)
+        bot._orchestrator_uses_realized_pnl = lambda: False
         bot.exchange = "bybit"
         bot.cca = MagicMock()
         bot.cca.cancel_order = AsyncMock(
@@ -779,11 +778,12 @@ class TestCCXTBotExecuteCancellation:
         # have separate current-account and stale-permission integration tests.
         from live.hsl_live import Owner
 
-        monkeypatch.setattr(Owner, "admit", lambda self, order: True)
+        monkeypatch.setattr(Owner, "admit", lambda self, order, action=None: True)
 
         from exchanges.ccxt_bot import CCXTBot
 
         bot = CCXTBot.__new__(CCXTBot)
+        bot._orchestrator_uses_realized_pnl = lambda: False
         bot.exchange = "bybit"
         bot.cca = MagicMock()
         bot.cca.cancel_order = AsyncMock(
@@ -813,7 +813,7 @@ class TestCCXTBotExecuteCancellation:
 
         bot = CCXTBot.__new__(CCXTBot)
         bot.exchange = "testexchange"
-        bot.config = {"live": {"margin_mode_preference": "cross"}}
+        bot.config = {"live": {"account": {"margin_mode_preference": "cross"}}}
         bot._blocked_margin_symbols_warned = set()
         bot._blocked_margin_symbols_evented = set()
         bot.markets_dict = {
@@ -838,7 +838,7 @@ class TestCCXTBotExecuteCancellation:
         cross_symbol = "CROSS/USDT:USDT"
         bot = CCXTBot.__new__(CCXTBot)
         bot.exchange = "testexchange"
-        bot.config = {"live": {"margin_mode_preference": "cross"}}
+        bot.config = {"live": {"account": {"margin_mode_preference": "cross"}}}
         bot._blocked_margin_symbols_warned = set()
         bot._blocked_margin_symbols_evented = set()
         bot.markets_dict = {
@@ -880,7 +880,7 @@ class TestCCXTBotExecuteCancellation:
         symbol = "ISO/USDT:USDT"
         bot = CCXTBot.__new__(CCXTBot)
         bot.exchange = "testexchange"
-        bot.config = {"live": {"margin_mode_preference": "cross"}}
+        bot.config = {"live": {"account": {"margin_mode_preference": "cross"}}}
         bot._blocked_margin_symbols_warned = set()
         bot._blocked_margin_symbols_evented = set()
         bot.markets_dict = {symbol: {"info": {"onlyIsolated": True}}}
@@ -919,7 +919,7 @@ class TestCCXTBotExecuteCancellation:
         symbol = "ISO/USDT:USDT"
         bot = CCXTBot.__new__(CCXTBot)
         bot.exchange = "testexchange"
-        bot.config = {"live": {"margin_mode_preference": "cross"}}
+        bot.config = {"live": {"account": {"margin_mode_preference": "cross"}}}
         bot._blocked_margin_symbols_warned = set()
         bot._blocked_margin_symbols_evented = set()
         bot.markets_dict = {symbol: {"info": {"onlyIsolated": True}}}
@@ -946,7 +946,7 @@ class TestCCXTBotExecuteCancellation:
         from exchanges.ccxt_bot import CCXTBot
 
         bot = CCXTBot.__new__(CCXTBot)
-        bot.config = {"live": {"margin_mode_preference": "cross"}}
+        bot.config = {"live": {"account": {"margin_mode_preference": "cross"}}}
         bot._blocked_margin_symbols_warned = set()
         bot._blocked_margin_symbols_evented = set()
         bot.markets_dict = {
@@ -975,7 +975,7 @@ class TestCCXTBotExecuteCancellation:
 
         symbol = "ISO/USDT:USDT"
         bot = CCXTBot.__new__(CCXTBot)
-        bot.config = {"live": {"margin_mode_preference": "cross"}}
+        bot.config = {"live": {"account": {"margin_mode_preference": "cross"}}}
         bot._blocked_margin_symbols_warned = set()
         bot._blocked_margin_symbols_evented = set()
         bot.markets_dict = {symbol: {"info": {"onlyIsolated": True}}}
@@ -1411,21 +1411,34 @@ class TestCCXTBotFetchOHLCV:
         bot.exchange = "testexchange"
         bot.cca = AsyncMock()
 
-        # Simulate two pages of results
-        call_count = [0]
+        start = 1704067200000
+        first_page = [[start + index * 60_000, 1, 2, 3, 4, 5] for index in range(2)]
+        last_page = [[start + 120_000, 1, 2, 3, 4, 5]]
+        bot.cca.fetch_ohlcv = AsyncMock(side_effect=[first_page, last_page])
 
-        async def mock_fetch(*args, **kwargs):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                return [[1704067200000, 1, 2, 3, 4, 5]] * 1000  # Full page
-            else:
-                return [[1704067260000, 1, 2, 3, 4, 5]] * 500  # Partial page (stops)
+        result = await bot.fetch_ohlcvs_1m("BTC/USDT:USDT", since=start, limit=2)
 
-        bot.cca.fetch_ohlcv = mock_fetch
+        assert result == first_page + last_page
+        assert [call.kwargs["since"] for call in bot.cca.fetch_ohlcv.await_args_list] == [
+            start, start + 120_000,
+        ]
 
-        result = await bot.fetch_ohlcvs_1m("BTC/USDT:USDT", since=1704067200000)
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("repeated", [False, True])
+    async def test_fetch_ohlcvs_1m_rejects_incomplete_pagination(self, repeated):
+        from exchanges.ccxt_bot import CCXTBot
+        from live.state_refresh import AuthoritativeSurfaceUnavailable
 
-        assert call_count[0] == 2  # Two paginated calls
+        start = 1704067200000
+        bot = CCXTBot.__new__(CCXTBot)
+        bot.exchange = "testexchange"
+        pages = [[[start + index * 60_000, 1, 2, 3, 4, 5]] for index in range(5)]
+        bot.cca = MagicMock()
+        bot.cca.fetch_ohlcv = AsyncMock(side_effect=[pages[0]] * 2 if repeated else pages)
+
+        reason = "pagination_did_not_advance" if repeated else "pagination_limit_exceeded"
+        with pytest.raises(AuthoritativeSurfaceUnavailable, match=reason):
+            await bot.fetch_ohlcvs_1m("BTC/USDT:USDT", since=start, limit=1)
 
 
 class TestCCXTBotValidateWebSocketSupport:

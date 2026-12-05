@@ -13,7 +13,7 @@ from pathlib import Path
 
 from cli_utils import help_requested
 from passivbot_version import __version__
-from passivbot_exceptions import GPUScreeningMigrationError
+from passivbot_exceptions import GPUScreeningMigrationError, SimulationConfigError
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,7 @@ class CommandSpec:
     module: str
     summary: str
     requires_full: bool = False
+    listed: bool = True
 
 
 CORE_COMMANDS: dict[str, CommandSpec] = {
@@ -43,6 +44,11 @@ CORE_COMMANDS: dict[str, CommandSpec] = {
 }
 
 TOOL_COMMANDS: dict[str, CommandSpec] = {
+    "backtest-report": CommandSpec("tools.backtest_report", "render saved backtest results without replay", requires_full=True),
+    "backtest-dash": CommandSpec("tools.backtest_dash", "inspect a saved backtest in a local browser", requires_full=True),
+    "optimizer-bounds": CommandSpec(
+        "tools.optimizer_bounds", "explicitly apply recommended optimizer bounds to a v9 config"
+    ),
     "candle-doctor": CommandSpec(
         "tools.candle_doctor",
         "audit candle caches (requires full install)",
@@ -71,18 +77,22 @@ TOOL_COMMANDS: dict[str, CommandSpec] = {
     "hyperliquid-balance-probe": CommandSpec(
         "tools.probe_hyperliquid_balance",
         "read-only Hyperliquid balance smoke test",
+        listed=False,
     ),
     "hyperliquid-abstraction-probe": CommandSpec(
         "tools.probe_hyperliquid_abstraction",
         "read-only Hyperliquid account abstraction probe",
+        listed=False,
     ),
     "hyperliquid-order-margin-probe": CommandSpec(
         "tools.probe_hyperliquid_order_margin",
         "mutating Hyperliquid order-margin diagnostic",
+        listed=False,
     ),
     "hyperliquid-position-probe": CommandSpec(
         "tools.probe_hyperliquid_position_balance",
         "mutating Hyperliquid position/balance diagnostic",
+        listed=False,
     ),
     "fill-events-dash": CommandSpec(
         "tools.fill_events_dash",
@@ -141,9 +151,28 @@ TOOL_COMMANDS: dict[str, CommandSpec] = {
         "tools.hsl_startup_preview",
         "read-only offline HSL startup preview",
     ),
-    "gpu-proxy-benchmark": CommandSpec(
-        "tools.gpu_proxy_benchmark",
-        "benchmark deterministic Apple MPS proxy workloads",
+    "organillo-validate": CommandSpec(
+        "organillo", "Validate an external historical eligibility CSV.",
+    ),
+    "gpu-parity": CommandSpec(
+        "tools.gpu_parity",
+        "compare offline CPU/GPU backtest metrics (requires full install)",
+        requires_full=True,
+    ),
+    "gpu-cohort-benchmark": CommandSpec(
+        "tools.gpu_cohort_benchmark",
+        "measure offline CPU/GPU cohorts and native CUDA service latency (requires full install)",
+        requires_full=True,
+    ),
+    "optimizer-benchmark": CommandSpec(
+        "tools.optimizer_benchmark",
+        "freeze offline candidate populations and compare optimizer implementations",
+        requires_full=True,
+    ),
+    "gpu-service-benchmark": CommandSpec(
+        "tools.gpu_service_benchmark",
+        "measure offline native CUDA suite resources and default tuning evidence (requires full install)",
+        requires_full=True,
     ),
     "live-smoke-report": CommandSpec(
         "tools.live_smoke_report",
@@ -187,17 +216,18 @@ TOOL_COMMANDS: dict[str, CommandSpec] = {
         "audit and repair v2 OHLCV catalog metadata (requires full install)",
         requires_full=True,
     ),
-    "migrate-historical-data": CommandSpec(
-        "tools.migrate_historical_data",
-        "migrate historical data layout (requires full install)",
+    "data-cache": CommandSpec(
+        "tools.data_cache",
+        "export/import verified portable offline data caches (requires full install)",
         requires_full=True,
     ),
-    "migrate-hsl": CommandSpec(
-        "tools.migrate_hsl_config", "write a validated HSL config without deploying it"
+    "import-historical-data": CommandSpec(
+        "tools.import_historical_data",
+        "explicit offline import preserving source and current OHLCV rows (requires full install)",
+        requires_full=True,
     ),
-    "migrate-config-v7": CommandSpec(
-        "tools.migrate_config_v7",
-        "migrate a v7 trailing-grid config to v8 trailing_grid_v7",
+    "migrate-config-v9": CommandSpec(
+        "tools.migrate_config_v9", "explicitly migrate v8 risk policy to v9 without exchange access"
     ),
     "merge-paretos": CommandSpec(
         "tools.merge_paretos",
@@ -249,19 +279,9 @@ TOOL_COMMANDS: dict[str, CommandSpec] = {
         "analyze Pareto front config and metric distributions (requires full install)",
         requires_full=True,
     ),
-    "pareto-analysis": CommandSpec(
-        "tools.pareto_analyzer",
-        "analyze Pareto front config and metric distributions (requires full install)",
-        requires_full=True,
-    ),
     "pareto-compress": CommandSpec(
         "tools.pareto_compress",
         "select a compact representative subset from a Pareto front (requires full install)",
-        requires_full=True,
-    ),
-    "pareto-explorer": CommandSpec(
-        "tools.pareto_explorer",
-        "select a single candidate from a Pareto front (requires full install)",
         requires_full=True,
     ),
     "pareto-transform": CommandSpec(
@@ -275,6 +295,12 @@ TOOL_COMMANDS: dict[str, CommandSpec] = {
     "clean-config": CommandSpec(
         "tools.clean_config", "clean/export configs or format JSON with explicit output paths"
     ),
+    "config-explain": CommandSpec(
+        "tools.config_explain", "explain config values, sources and search treatment offline"
+    ),
+    "config-schema": CommandSpec(
+        "tools.config_schema", "print/check the authored-config JSON Schema or field metadata"
+    ),
     "trailing-inspect": CommandSpec(
         "tools.trailing_inspect",
         "explain trailing_martingale entry and close thresholds",
@@ -282,10 +308,12 @@ TOOL_COMMANDS: dict[str, CommandSpec] = {
     "ticker-probe": CommandSpec(
         "tools.probe_ticker_capabilities",
         "read-only exchange ticker capability probe",
+        listed=False,
     ),
     "ticker-endpoint-probe": CommandSpec(
         "tools.probe_ccxt_ticker_endpoints",
         "multi-user CCXT ticker endpoint latency probe",
+        listed=False,
     ),
     "verify-hlcvs-data": CommandSpec(
         "tools.verify_hlcvs_data",
@@ -296,22 +324,18 @@ TOOL_COMMANDS: dict[str, CommandSpec] = {
 
 FULL_INSTALL_MODULE_HINTS = {
     "aiohttp",
-    "colorama",
     "dash",
     "dash_bootstrap_components",
-    "deap",
-    "dictdiffer",
     "matplotlib",
     "msgpack",
     "plotly",
     "pymoo",
     "psutil",
-    "pyecharts",
     "requests",
 }
 
 
-FULL_INSTALL_MARKER_MODULES = tuple(sorted(FULL_INSTALL_MODULE_HINTS | {"websockets"}))
+FULL_INSTALL_MARKER_MODULES = tuple(sorted(FULL_INSTALL_MODULE_HINTS))
 ENV_MISMATCH_IGNORE_ENV = "PASSIVBOT_IGNORE_ENV_MISMATCH"
 ENV_REEXEC_GUARD_ENV = "PASSIVBOT_ENV_REEXEC"
 VERSION_FLAGS = {"-V", "--version"}
@@ -536,6 +560,11 @@ def _run_module(
             print(_full_install_message(prog_name, exc.name), file=sys.stderr)
             return 2
         raise
+    except SimulationConfigError as exc:
+        from simulation_validation import simulation_config_error_message
+
+        print(simulation_config_error_message(exc, prog_name), file=sys.stderr)
+        return 2
     except GPUScreeningMigrationError as exc:
         print(f"Configuration migration required: {exc}", file=sys.stderr)
         return 2
@@ -556,8 +585,9 @@ def _dispatch_tool(argv: list[str]) -> int:
     if not argv or argv[0] in {"-h", "--help"}:
         parser.print_help()
         print("\nAvailable tools:")
-        for name in sorted(TOOL_COMMANDS):
-            print(f"  {name:<24} {TOOL_COMMANDS[name].summary}")
+        for name, spec in sorted(TOOL_COMMANDS.items()):
+            if spec.listed:
+                print(f"  {name:<24} {spec.summary}")
         return 0
 
     tool_name = argv[0]

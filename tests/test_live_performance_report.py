@@ -319,7 +319,7 @@ def test_live_performance_report_filters_by_bot_exchange_and_user(tmp_path):
                 seq=2,
                 ts=2000,
                 exchange="okx",
-                user="okx_faisal",
+                user="okx_account",
                 data={"elapsed_ms": 2000, "debug_profile": "startup"},
             ),
             _monitor_row(
@@ -335,19 +335,19 @@ def test_live_performance_report_filters_by_bot_exchange_and_user(tmp_path):
 
     report = build_live_performance_report(
         tmp_path / "monitor",
-        bot_filters=["okx/okx_faisal"],
+        bot_filters=["okx/okx_account"],
     )
 
     assert report["live_events"] == 1
     assert report["filters"] == {
         "enabled": True,
-        "bots": ["okx/okx_faisal"],
+        "bots": ["okx/okx_account"],
         "exchanges": [],
         "users": [],
         "debug_profiles": [],
         "events_skipped": 2,
     }
-    assert report["bots"] == [{"bot": "okx/okx_faisal", "events": 1}]
+    assert report["bots"] == [{"bot": "okx/okx_account", "events": 1}]
     groups = _groups_by_operation(report)
     assert groups["cycle.elapsed"]["max_ms"] == 2000
 
@@ -1515,7 +1515,7 @@ def test_live_performance_report_startup_readiness_assesses_configured_budgets(
                 "status": "over_budget",
                 "latest_ms": 3000,
                 "budget_ms": 2500,
-                "usage_pct": 120,
+                "usage_percent": 120,
                 "over_budget_by_ms": 500,
                 "source": "config",
             },
@@ -1523,7 +1523,7 @@ def test_live_performance_report_startup_readiness_assesses_configured_budgets(
                 "status": "within_budget",
                 "latest_ms": 1600,
                 "budget_ms": 5000,
-                "usage_pct": 32,
+                "usage_percent": 32,
                 "over_budget_by_ms": 0,
                 "source": "config",
             },
@@ -1583,7 +1583,7 @@ def test_live_performance_report_startup_readiness_rejects_malformed_config_budg
             "status": "invalid_budget",
             "latest_ms": 900,
             "budget_ms": None,
-            "usage_pct": None,
+            "usage_percent": None,
             "over_budget_by_ms": None,
             "source": "config",
         }
@@ -3473,7 +3473,7 @@ def test_live_performance_report_fill_refresh_from_existing_events(tmp_path):
     assert recovered["refresh_mode"] == "periodic"
     assert recovered["total_events"] == 2
     assert recovered["failed"] == 1
-    assert recovered["failure_pct"] == 50
+    assert recovered["failure_percent"] == 50
     assert recovered["recovered"] is True
     assert recovered["latest"]["status"] == "succeeded"
     assert recovered["latest"]["data"]["history_scope"] == "all"
@@ -3966,9 +3966,9 @@ def test_live_performance_report_risk_activity_is_value_safe(tmp_path):
                 symbol="XLM/USDT:USDT",
                 pside="long",
                 data={
-                    "threshold_pct": 0.031,
+                    "threshold_fraction": 0.031,
                     "threshold_price": 0.20123,
-                    "retracement_pct": 0.012,
+                    "retracement_fraction": 0.012,
                     "retracement_price": 0.19876,
                     "projected_retracement_price": 0.19765,
                     "secret_marker": "trailing-secret",
@@ -4842,7 +4842,7 @@ def test_live_performance_report_resource_pressure_summary_is_bounded(
                 seq=2,
                 ts=2000,
                 exchange="okx",
-                user="okx_faisal",
+                user="okx_account",
                 data={
                     "rss_bytes": 2000,
                     "event_queue_depth": 2,
@@ -4923,7 +4923,7 @@ def test_live_performance_report_exchange_config_refresh_health(tmp_path):
     assert refresh["total"] == 2
     assert refresh["succeeded"] == 1
     assert refresh["failed"] == 1
-    assert refresh["failure_pct"] == 50.0
+    assert refresh["failure_percent"] == 50.0
     assert refresh["bots"] == 1
     assert refresh["failed_bots"] == 1
     assert refresh["latest_failed_bots"] == 1
@@ -5028,7 +5028,7 @@ def test_live_performance_report_exchange_config_refresh_summary_is_bounded(tmp_
                 seq=2,
                 ts=2000,
                 exchange="okx",
-                user="okx_faisal",
+                user="okx_account",
                 status="failed",
                 reason_code="exchange_config_refresh_failed",
                 data={"operation": "set_position_mode", "elapsed_ms": 300},
@@ -5043,7 +5043,7 @@ def test_live_performance_report_exchange_config_refresh_summary_is_bounded(tmp_
     assert report["exchange_config_refresh"]["bots"] == 2
     assert len(summary["exchange_config_refresh"]["groups"]) == 1
     assert summary["exchange_config_refresh"]["groups_truncated"] is True
-    assert summary["exchange_config_refresh"]["groups"][0]["bot"] == "okx/okx_faisal"
+    assert summary["exchange_config_refresh"]["groups"][0]["bot"] == "okx/okx_account"
     assert summary["operation_durations"]["total_groups"] >= 2
     assert (
         summary["operation_durations"]["operation_category_counts"][
@@ -5218,7 +5218,7 @@ def test_live_performance_report_cli_summary_and_filters(tmp_path, capsys):
                 seq=2,
                 ts=2000,
                 exchange="okx",
-                user="okx_faisal",
+                user="okx_account",
                 data={"elapsed_ms": 2000, "debug_profile": "startup"},
             ),
         ],
@@ -5614,9 +5614,9 @@ def test_live_performance_report_max_event_files_prefers_current_then_recent(tmp
     )
 
     assert report["ok"] is True
-    assert report["files"] == [
-        str(current),
-        str(new_rotated),
+    assert [Path(path).expanduser() for path in report["files"]] == [
+        current,
+        new_rotated,
     ]
     assert report["files_scanned"] == 2
     assert report["records_total"] == 2
@@ -5718,11 +5718,11 @@ def test_live_performance_report_max_event_files_per_bot_is_fair(tmp_path):
     )
 
     assert report["ok"] is True
-    assert report["files"] == [
-        str(paths["okx_current"]),
-        str(paths["binance_current"]),
-        str(paths["okx_new"]),
-        str(paths["binance_new"]),
+    assert [Path(path).expanduser() for path in report["files"]] == [
+        paths["okx_current"],
+        paths["binance_current"],
+        paths["okx_new"],
+        paths["binance_new"],
     ]
     assert report["files_scanned"] == 4
     assert report["records_total"] == 4

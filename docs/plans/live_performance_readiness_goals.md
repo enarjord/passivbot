@@ -70,11 +70,13 @@ slices.
   27 minutes.
 - [x] Add an offline deterministic fixture so rows/s, stage timings, and
   equivalence can be checked without live exchange access.
-  - Result: `passivbot tool hsl-replay-benchmark` replays a bounded in-memory
-    coin-HSL fixture through the current initializer, with distinct profiled
+  - Historical v8 result. The retired `hsl-replay-benchmark` replayed a bounded
+    in-memory coin-HSL fixture through the v8 initializer. See
+    [HSL testing](../hsl_testing.md#performance) for pinned v8 probe
+    sources and the supported v9 benchmark tools. The replay reported separate
     timeline-rows/s and pair-rows/s, per-stage timing, counter, fixture-hash,
-    final-state-hash, and side-effect-counter output. The active sparse-replay
-    slice extends this to a 43,201-minute, 30-pair fixture with held and
+    final-state-hash, and side-effect-counter output. The sparse-replay
+    slice extended this to a 43,201-minute, 30-pair fixture with held and
     historical-flat pairs, cooldown/panic transitions, same-timestamp fills,
     account-balance changes, EMA smoothing, and exact dense-reference state and
     sample-count comparison. The stage-profile slice adds exclusive candidate,
@@ -87,6 +89,11 @@ slices.
     `147.403s` of reference full-replay time was residual orchestration after
     `5.873s` of measured held/background metric sampling. Candidate and
     reference fixture contract, sample counts, and final state all matched.
+- [x] Bound each causal budget lookup by using the tape's validated timestamp and fill-phase order.
+  On a synthetic flat coin with 12,000 balance facts ten seconds apart and one-minute marks,
+  median CPU time for a repeated warm native evaluation fell from 124 ms to 21 ms across nine
+  evaluations per build. The serialized results were byte-identical. This measures native replay
+  and its Python boundary, with no exchange or monitor work.
 - [ ] Acceptance: before optimizing, the report identifies the dominant cost
   category and provides a repeatable local benchmark.
 

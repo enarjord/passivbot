@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import re
+import shlex
 import shutil
 import tempfile
-import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
@@ -16,22 +18,36 @@ import numpy as np
 from config.limits import (
     normalize_limit_entries,
     parse_limit_cli_entries,
+    parse_limit_cli_payload,
     resolve_reducer_mode,
     resolve_limit_basis,
 )
-from config.metrics import resolve_metric_value
+from config.metrics import (
+    CORE_METRIC_CATALOG,
+    CORE_METRIC_DEFINITION_VERSION,
+    resolve_metric_value,
+)
+from config.result_records import result_config_view
 from config.scoring import (
     ObjectiveSpec,
     default_objective_goal,
     default_scoring_weights,
     dominates_objectives,
     extract_objective_specs,
-    from_engine_value,
     objective_spec_by_metric,
 )
 from limit_utils import resolve_auto_limit_entries
-from metrics_schema import flatten_metric_stats
-from pareto_core import detect_latest_pareto_dir
+from metrics_schema import (
+    MetricAggregationError,
+    copy_metric_value,
+    decode_metric_value,
+    encode_metric_values,
+    require_metric_definition,
+    flatten_metric_stats,
+    raw_reduce,
+)
+from pareto_core import PARETO_FILENAME_PREFIX_LENGTH
+from pareto_qualification import load_qualification, qualification_for_candidates
 
 
 METHOD_ALIASES = {
@@ -40,6 +56,7 @@ METHOD_ALIASES = {
     "reference": "reference",
     "ref": "reference",
     "r": "reference",
+    "aspiration": "aspiration",
     "ideal": "ideal",
     "i": "ideal",
     "utility": "utility",
@@ -57,14 +74,18 @@ METHOD_ALIASES = {
 METHOD_DESCRIPTIONS = {
     "knee": "Approximate knee-point chooser. Picks a balanced compromise on the Pareto front.",
     "reference": "Reference-point chooser. Picks the candidate closest to user targets.",
+    "aspiration": "Aspiration chooser. Minimizes the worst weighted shortfall from the targets, then the weighted signed shortfall.",
     "ideal": "Distance-to-ideal chooser. Picks the candidate closest to the observed ideal point.",
     "utility": "Weighted utility chooser. Picks the highest weighted normalized utility.",
     "lexicographic": "Strict priority chooser. Sorts by objective priority order.",
     "outranking": "Simplified PROMETHEE-style chooser based on pairwise net preference flow.",
 }
 
+WEIGHTED_METHODS = frozenset({"aspiration", "ideal", "reference", "utility", "outranking"})
+
 
 FILTERED_SELECTION_MANIFEST = "selection.json"
+SELECTION_RECORD_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -75,6 +96,12 @@ class ParetoCandidate:
     stats_flat: Dict[str, float]
     aggregated_values: Dict[str, float]
     scenario: Optional[str] = None
+    file_sha256: str | None = None
+    source_filename: str | None = None
+
+    @property
+    def filename(self) -> str:
+        return self.source_filename or self.path.name
 
 
 @dataclass(frozen=True)
@@ -90,82 +117,35 @@ def _json_ready(value: Any) -> Any:
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, np.generic):
-        return value.item()
+        return _json_ready(value.item())
     if isinstance(value, np.ndarray):
-        return value.tolist()
+        return _json_ready(value.tolist())
     if isinstance(value, dict):
-        return {str(k): _json_ready(v) for k, v in value.items()}
+        result, extended = {}, {}
+        for key, item in value.items():
+            name = str(key)
+            if isinstance(item, (float, np.floating)) and not math.isfinite(item):
+                extended[name] = float(item)
+            else:
+                result[name] = _json_ready(item)
+        encoded = encode_metric_values(extended)
+        statuses = encoded.pop("metric_status", {})
+        result.update(encoded)
+        if statuses:
+            result.setdefault("metric_status", {}).update(statuses)
+        return result
     if isinstance(value, (list, tuple)):
         return [_json_ready(v) for v in value]
     return value
 
 
 def _public_selection_details(details: Mapping[str, Any]) -> Dict[str, Any]:
-    hidden = {"ranking_order", "score_vector"}
-    return {str(k): _json_ready(v) for k, v in details.items() if k not in hidden}
+    hidden = {"ranking_order", "score_vector", "secondary_score_vector", "sensitivity"}
+    return {key: value for key, value in details.items() if key not in hidden}
 
 
 def _method_explanation(method: str) -> str:
     return METHOD_DESCRIPTIONS.get(method, "").strip()
-
-
-def _selection_rationale_lines(result: SelectionResult) -> List[str]:
-    method = result.method
-    if method == "knee":
-        mode = str(result.details.get("knee_mode", "")).strip()
-        if mode == "hyperplane_distance":
-            return ["Why this winner: strongest balanced compromise away from the extreme-anchor hyperplane."]
-        if mode == "maximin_fallback":
-            return ["Why this winner: strongest worst-objective utility among retained candidates."]
-        return ["Why this winner: only retained candidate."]
-    if method == "reference":
-        return ["Why this winner: smallest weighted distance to the supplied target utilities."]
-    if method == "ideal":
-        return ["Why this winner: smallest weighted distance to the observed ideal point on this front."]
-    if method == "utility":
-        return ["Why this winner: highest weighted normalized utility after objective scaling."]
-    if method == "lexicographic":
-        return ["Why this winner: best on the first priority objective, then tie-broken by the next priorities."]
-    if method == "outranking":
-        return ["Why this winner: strongest net pairwise preference flow against the other retained candidates."]
-    return []
-
-
-def _summarize_anchor_files(anchor_files: Sequence[str], *, preview: int = 4) -> str:
-    if len(anchor_files) <= preview:
-        return ", ".join(str(item) for item in anchor_files)
-    shown = ", ".join(str(item) for item in list(anchor_files)[:preview])
-    hidden = len(anchor_files) - preview
-    return f"{shown} ... (+{hidden} more)"
-
-
-def _abbreviate_path(path: Path | str, *, max_len: int = 100) -> str:
-    value = str(path)
-    home = str(Path.home())
-    if value.startswith(home):
-        value = "~" + value[len(home) :]
-    if len(value) <= max_len:
-        return value
-    parts = value.split(os.sep)
-    if len(parts) <= 3:
-        keep = max(0, max_len - 3)
-        return f"...{value[-keep:]}"
-    prefix = parts[0]
-    suffix = parts[-2:]
-    middle = parts[1:-2]
-    candidate = os.sep.join([prefix, "...", *suffix])
-    while len(candidate) > max_len and suffix:
-        suffix = suffix[1:]
-        candidate = os.sep.join([prefix, "...", *suffix]) if suffix else f"{prefix}{os.sep}..."
-    if len(candidate) <= max_len:
-        return candidate
-    if middle:
-        tail = os.sep.join(parts[-1:])
-        keep = max(0, max_len - len(prefix) - len(tail) - 6)
-        mid_joined = os.sep.join(middle)
-        return f"{prefix}{os.sep}...{mid_joined[-keep:]}{os.sep}{tail}"
-    keep = max(0, max_len - 3)
-    return f"...{value[-keep:]}"
 
 
 def _display_path(path: Path | str, *, base_dir: Path | None = None) -> str:
@@ -211,7 +191,7 @@ def _render_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> List
     return lines
 
 
-def _format_limit_entry(entry: Mapping[str, Any]) -> str:
+def _format_limit_entry(entry: Mapping[str, Any], *, include_scope: bool = False) -> str:
     metric = str(entry.get("metric", "")).strip()
     mode = str(entry.get("penalize_if", "")).strip().lower()
     value = entry.get("value")
@@ -224,6 +204,14 @@ def _format_limit_entry(entry: Mapping[str, Any]) -> str:
         "equal_to": "==",
         "not_equal": "!=",
     }
+    if include_scope:
+        scope = []
+        if "reducer" in entry:
+            scope.append(f"{entry['reducer']} reducer")
+        if "scenario" in entry:
+            scope.append(f"scenario {entry['scenario'] or 'all'}")
+        if scope:
+            metric += f" ({', '.join(scope)})"
     if mode in op_map and value is not None:
         return f"{metric} {op_map[mode]} {value}"
     if mode == "outside_range" and isinstance(range_value, Sequence) and len(range_value) == 2:
@@ -231,11 +219,6 @@ def _format_limit_entry(entry: Mapping[str, Any]) -> str:
     if mode == "inside_range" and isinstance(range_value, Sequence) and len(range_value) == 2:
         return f"{metric} inside [{range_value[0]}, {range_value[1]}]"
     return str(dict(entry))
-
-
-def _wrap_csv(values: Sequence[str], *, width: int = 104, indent: str = "") -> List[str]:
-    text = ", ".join(str(value) for value in values)
-    return textwrap.wrap(text, width=width, subsequent_indent=indent) or [""]
 
 
 def _format_metric_value(value: Any) -> str:
@@ -251,18 +234,13 @@ def _format_metric_value(value: Any) -> str:
     return str(value)
 
 
-def _score_label_and_value(result: SelectionResult) -> tuple[str, str]:
+def _score_label_and_value(result: SelectionResult) -> tuple[str, float]:
     if result.method in {"ideal", "reference"}:
-        return "Distance", f"{abs(float(result.score)):.6f}"
-    if result.method == "utility":
-        return "Utility score", f"{float(result.score):.6f}"
-    if result.method == "outranking":
-        return "Net flow", f"{float(result.score):.6f}"
-    if result.method == "lexicographic":
-        return "Lexicographic score", f"{float(result.score):.6f}"
-    if result.method == "knee":
-        return "Knee score", f"{float(result.score):.6f}"
-    return "Score", f"{float(result.score):.6f}"
+        return "distance", abs(result.score)
+    if result.method == "aspiration":
+        return "worst shortfall", abs(result.score)
+    labels = {"utility": "utility score", "outranking": "net flow", "knee": "knee score"}
+    return labels[result.method], result.score
 
 
 def resolve_pareto_directory(path: str | os.PathLike[str]) -> Path:
@@ -298,16 +276,19 @@ def _parse_key_value_pairs(raw_pairs: Iterable[str], *, value_name: str) -> Dict
     return parsed
 
 
-def _resolve_candidate_metric_value(candidate: ParetoCandidate, metric: str) -> Optional[float]:
-    value = resolve_metric_value(candidate.objectives, metric)
+def _resolve_candidate_metric_value(
+    candidate: ParetoCandidate, metric: str
+) -> Optional[float]:
+    value = candidate.objectives.get(metric)
     if value is not None:
+        # This mapping contains already-decoded raw values, including infinities.
         return float(value)
     value = resolve_metric_value(candidate.aggregated_values, metric)
     if value is not None:
         return float(value)
     mean_key = f"{metric}_mean"
     value = resolve_metric_value(candidate.stats_flat, mean_key)
-    if isinstance(value, (int, float)) and math.isfinite(float(value)):
+    if isinstance(value, (int, float)) and not math.isnan(float(value)):
         return float(value)
     return None
 
@@ -320,40 +301,10 @@ def parse_method_name(raw_method: str) -> str:
     return method
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="passivbot tool pareto",
-        description=(
-            "Select a single candidate from a Pareto front directory and optionally copy the "
-            "winner or filtered set."
-        ),
-        formatter_class=argparse.RawTextHelpFormatter,
-        epilog=(
-            "Methods:\n"
-            "  knee         Approximate balanced compromise selector.\n"
-            "  reference    Closest to user targets (--target metric=value).\n"
-            "  ideal        Closest to the observed ideal point.\n"
-            "  utility      Highest weighted normalized utility (--weight metric=value).\n"
-            "  lexicographic Strict priority order (--priority metric_a,metric_b,...).\n"
-            "  outranking   Simplified PROMETHEE-style net flow selector.\n\n"
-            "Limits are applied before selection. Repeat -l/--limit for multiple keep-conditions:\n"
-            "  -l 'adg_strategy_eq>0.0'\n"
-            "  -l 'drawdown_worst_strategy_eq<=0.35'\n"
-            "  --limits '[{\"metric\":\"drawdown_worst_strategy_eq\",\"penalize_if\":\">\",\"value\":0.35}]'\n\n"
-            "Outputs:\n"
-            "  -s configs/selected.local.json          Copy the selected member.\n"
-            "  -f optimize_results/filtered_pareto     Copy members retained after limits.\n"
-        ),
-    )
-    parser.add_argument(
-        "path",
-        nargs="?",
-        type=str,
-        help=(
-            "Pareto directory or optimization run directory. Defaults to the "
-            "lexicographically latest optimize_results/<run>/pareto with JSON candidates."
-        ),
-    )
+def add_selection_arguments(
+    parser: argparse.ArgumentParser, *, objective_short: bool = False
+) -> None:
+    objective_flags = ("-o", "--objectives") if objective_short else ("--objectives",)
     parser.add_argument(
         "-m",
         "--method",
@@ -388,25 +339,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Whole-list limit payload using canonical optimize.limits schema.",
     )
     parser.add_argument(
-        "-o",
-        "--objectives",
+        *objective_flags,
         type=str,
         default=None,
-        help="Optional comma-separated subset of metrics to consider. May include stored non-scoring metrics with known min/max direction.",
+        help="Rebuild and normalize the front on these comma-separated objectives. May include stored non-scoring metrics with known min/max direction.",
     )
     parser.add_argument(
         "--weight",
         action="append",
         default=None,
         metavar="METRIC=VALUE",
-        help="Repeatable method weight. Used by utility, ideal, reference, and outranking.",
+        help="Repeatable weight for ideal, utility, reference, aspiration, or outranking.",
     )
     parser.add_argument(
         "--target",
         action="append",
         default=None,
         metavar="METRIC=VALUE",
-        help="Repeatable reference-point target. Required for method=reference.",
+        help="Repeatable raw target for reference or aspiration.",
     )
     parser.add_argument(
         "--priority",
@@ -417,10 +367,79 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--show-top",
         type=int,
-        default=1,
         metavar="N",
-        help="Show the top N ranked candidates instead of only the winner. Default: 1.",
+        help=(
+            "Show N ranked candidates including the selected file. "
+            "Default: 2 in terminal reports, 5 in JSON."
+            if objective_short
+            else "Include N ranked candidates in the selection record, counting the selected file. Default: 5."
+        ),
     )
+    parser.add_argument(
+        "--scale",
+        action="append",
+        metavar="METRIC=VALUE",
+        help="Meaningful positive change in raw metric units. Required for aspiration.",
+    )
+    parser.add_argument(
+        "--sensitivity-weight-fraction",
+        type=float,
+        metavar="FRACTION",
+        help="Transfer this share of total weight between pairs of active objectives. "
+        "Default for weighted methods: 0.01. Use 0 to disable.",
+    )
+    parser.add_argument(
+        "--sensitivity-target-scales",
+        type=float,
+        metavar="MULTIPLE",
+        help="Move each aspiration target in either direction by this multiple of its scale.",
+    )
+    parser.add_argument(
+        "--qualification",
+        type=Path,
+        metavar="FILE",
+        help="Attach matching native CPU replay evidence from a qualification JSON sidecar.",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="passivbot tool pareto",
+        description=(
+            "Summarize a saved Pareto front and select a candidate using its scoring objectives "
+            "unless you override them. CLI limits are opt-in."
+        ),
+        formatter_class=argparse.RawTextHelpFormatter,
+        epilog=(
+            "Methods:\n"
+            "  knee         Approximate balanced compromise selector.\n"
+            "  reference    Closest to exact targets; uses the full post-limit pool.\n"
+            "  aspiration   Smallest worst directional shortfall to targets in raw units.\n"
+            "  ideal        Closest to the observed ideal point.\n"
+            "  utility      Highest weighted normalized utility (--weight metric=value).\n"
+            "  lexicographic Strict priority order (--priority metric_a,metric_b,...).\n"
+            "  outranking   Simplified PROMETHEE-style net flow selector.\n\n"
+            "Limits are applied before selection. Repeat -l/--limit for multiple keep-conditions:\n"
+            "  -l 'cagr_fraction_strategy_equity>0.0'\n"
+            "  -l 'drawdown_max_fraction_strategy_equity<=0.35'\n"
+            "  --limits '[{\"metric\":\"drawdown_max_fraction_strategy_equity\",\"penalize_if\":\">\",\"value\":0.35}]'\n\n"
+            "Fractional inputs use raw units (0.05 means 5%). Use --list-metrics for exact keys.\n"
+            "Use an explicit path to revisit a run, or freeze the directory for repeatable selection.\n\n"
+            "Outputs:\n"
+            "  -s configs/selected.local.json          Copy the selected member.\n"
+            "  -f optimize_results/filtered_pareto     Copy members retained after limits.\n"
+        ),
+    )
+    parser.add_argument(
+        "path",
+        nargs="?",
+        type=str,
+        help=(
+            "Pareto directory, optimization run directory, or candidate JSON. Defaults to the "
+            "latest populated optimize_results/<run>/pareto by directory name."
+        ),
+    )
+    add_selection_arguments(parser, objective_short=True)
     output_group = parser.add_mutually_exclusive_group()
     output_group.add_argument(
         "-s",
@@ -441,7 +460,18 @@ def build_parser() -> argparse.ArgumentParser:
             "Without limits, copy the full loaded set."
         ),
     )
-    parser.add_argument(
+    view_group = parser.add_mutually_exclusive_group()
+    view_group.add_argument(
+        "--front",
+        action="store_true",
+        help="Show active-front ranges and objective leaders without selecting a candidate.",
+    )
+    view_group.add_argument(
+        "--list-metrics",
+        action="store_true",
+        help="List saved metric keys, raw units, directions, and value coverage.",
+    )
+    view_group.add_argument(
         "--json",
         action="store_true",
         dest="json_output",
@@ -450,122 +480,69 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _extract_suite_metrics(
-    entry: Mapping[str, Any],
-    reducer_cfg: Mapping[str, Any] | None = None,
-    scenario_labels: Sequence[str] | None = None,
-) -> tuple[Dict[str, float], Dict[str, float]]:
-    aggregated_values: Dict[str, float] = {}
-    stats_flat: Dict[str, float] = {}
-    suite_metrics = entry.get("suite_metrics")
-    if not isinstance(suite_metrics, Mapping):
-        return stats_flat, aggregated_values
-    selected_labels = (
-        tuple(dict.fromkeys(str(label) for label in scenario_labels))
-        if scenario_labels is not None
-        else None
+def _extract_suite_metrics(entry, reducer_cfg=None, scenario_labels=None):
+    from metrics_schema import (
+        require_metric_definition,
+        decode_metric_value,
+        encode_metric_values,
+        raw_reduce,
+        MetricAggregationError,
     )
-    effective_reducer_cfg = (
+
+    suite = entry.get("suite_metrics")
+    if not isinstance(suite, Mapping):
+        return {}, {}
+    require_metric_definition(suite)
+    modes = (
         reducer_cfg
         if reducer_cfg is not None
-        else entry.get("backtest", {}).get(
-            "reducer", entry.get("backtest", {}).get("aggregate")
-        )
-        if isinstance(entry.get("backtest"), Mapping)
-        else None
+        else result_config_view(entry).get("backtest", {}).get("reducer", {})
     )
-
-    if "metrics" in suite_metrics:
-        if selected_labels is not None:
-            raw_scenario_labels = suite_metrics.get("scenario_labels")
-            if isinstance(raw_scenario_labels, list):
-                available_scenario_labels = {
-                    str(label) for label in raw_scenario_labels
-                }
-            else:
-                available_scenario_labels = set()
-                for payload in suite_metrics["metrics"].values():
-                    if not isinstance(payload, Mapping):
-                        continue
-                    scenarios = payload.get("scenarios")
-                    if isinstance(scenarios, Mapping):
-                        available_scenario_labels.update(str(label) for label in scenarios)
-            if any(
-                label not in available_scenario_labels for label in selected_labels
-            ):
-                return stats_flat, aggregated_values
-        for metric, payload in suite_metrics["metrics"].items():
-            if not isinstance(payload, Mapping):
-                continue
-            aggregated = payload.get("aggregated")
-            stats = payload.get("stats") or {}
-            if selected_labels is not None:
-                scenarios = payload.get("scenarios")
-                selected_values: list[float] = []
-                if isinstance(scenarios, Mapping):
-                    for label in selected_labels:
-                        value = scenarios.get(label)
-                        if isinstance(value, (int, float)) and math.isfinite(
-                            float(value)
-                        ):
-                            selected_values.append(float(value))
-                if selected_values:
-                    values = np.asarray(selected_values, dtype=float)
-                    stats = {
-                        "mean": float(np.mean(values)),
-                        "min": float(np.min(values)),
-                        "max": float(np.max(values)),
-                        "std": float(np.std(values)),
-                        "median": float(np.median(values)),
+    labels = tuple(scenario_labels) if scenario_labels is not None else None
+    stats, aggregates = {}, {}
+    for metric, payload in suite.get("metrics", {}).items():
+        fields = payload.get("stats", {})
+        mode = resolve_reducer_mode(metric, modes)
+        if reducer_cfg is not None or labels is not None:
+            scenarios = payload.get("scenarios", {})
+            selected = (
+                labels
+                if labels is not None
+                else tuple(suite.get("scenario_labels", ()))
+            )
+            try:
+                if not selected:
+                    raise MetricAggregationError("no scenario population available")
+                fields = encode_metric_values(
+                    {
+                        mode: raw_reduce(
+                            [
+                                decode_metric_value(scenarios, label)
+                                for label in selected
+                            ],
+                            mode,
+                        )
                     }
-                else:
-                    stats = {}
-                aggregated = None
-            if reducer_cfg is not None or selected_labels is not None:
-                aggregated = None
-                if isinstance(stats, Mapping) and stats:
-                    mode = resolve_reducer_mode(str(metric), effective_reducer_cfg)
-                    aggregated = stats.get(mode)
-            elif aggregated is None and isinstance(stats, Mapping):
-                mode = resolve_reducer_mode(str(metric), effective_reducer_cfg)
-                aggregated = stats.get(mode, stats.get("mean"))
-            if isinstance(aggregated, (int, float)) and math.isfinite(float(aggregated)):
-                aggregated_values[str(metric)] = float(aggregated)
-            if isinstance(stats, Mapping) and stats:
-                stats_flat.update(flatten_metric_stats({str(metric): dict(stats)}))
-        return stats_flat, aggregated_values
-
-    if selected_labels is not None:
-        return stats_flat, aggregated_values
-
-    aggregate = suite_metrics.get("aggregate") or {}
-    if isinstance(aggregate, Mapping):
-        stats = aggregate.get("stats") or {}
-        if isinstance(stats, Mapping):
-            stats_flat.update(flatten_metric_stats(dict(stats)))
-        aggregated = aggregate.get("aggregated") or {}
-        if reducer_cfg is not None:
-            if isinstance(stats, Mapping) and stats:
-                for metric, metric_stats in stats.items():
-                    if not isinstance(metric_stats, Mapping):
-                        continue
-                    mode = resolve_reducer_mode(str(metric), effective_reducer_cfg)
-                    value = metric_stats.get(mode)
-                    if isinstance(value, (int, float)) and math.isfinite(float(value)):
-                        aggregated_values[str(metric)] = float(value)
-        elif isinstance(aggregated, Mapping):
-            for metric, value in aggregated.items():
-                if isinstance(value, (int, float)) and math.isfinite(float(value)):
-                    aggregated_values[str(metric)] = float(value)
-        elif isinstance(stats, Mapping):
-            for metric, metric_stats in stats.items():
-                if not isinstance(metric_stats, Mapping):
-                    continue
-                mode = resolve_reducer_mode(str(metric), effective_reducer_cfg)
-                value = metric_stats.get(mode, metric_stats.get("mean"))
-                if isinstance(value, (int, float)) and math.isfinite(float(value)):
-                    aggregated_values[str(metric)] = float(value)
-    return stats_flat, aggregated_values
+                )
+            except MetricAggregationError as error:
+                fields = {
+                    mode: None,
+                    "metric_status": {
+                        mode: {"status": error.status, "reason": str(error)}
+                    },
+                }
+        stats[metric] = fields
+        if reducer_cfg is None and labels is None and "aggregated" in payload:
+            try:
+                aggregates[metric] = decode_metric_value(payload, "aggregated")
+            except MetricAggregationError:
+                pass  # Unselected diagnostic remains represented by its stat status.
+        elif mode in fields:
+            try:
+                aggregates[metric] = decode_metric_value(fields, mode)
+            except MetricAggregationError:
+                pass  # A selected lookup below still rejects its explicit stat status.
+    return flatten_metric_stats(stats), encode_metric_values(aggregates)
 
 
 def _scenario_metric_values(
@@ -577,6 +554,7 @@ def _scenario_metric_values(
             f"Scenario {scenario!r} requires suite Pareto artifacts, but {source.name} "
             "has no suite_metrics payload."
         )
+    require_metric_definition(suite_metrics)
     metrics = suite_metrics.get("metrics")
     if not isinstance(metrics, Mapping):
         raise ValueError(
@@ -592,25 +570,40 @@ def _scenario_metric_values(
         scenarios = payload.get("scenarios")
         if not isinstance(scenarios, Mapping):
             continue
-        available_labels.update(str(label) for label in scenarios)
+        available_labels.update(
+            str(label) for label in scenarios if label != "metric_status"
+        )
         if scenario not in scenarios:
             continue
-        value = scenarios[scenario]
-        if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
-            raise ValueError(
-                f"Scenario metric {metric!r} for {scenario!r} in {source.name} "
-                f"is not a finite number: {value!r}"
-            )
-        values[str(metric)] = float(value)
+        copied = copy_metric_value(scenarios, scenario, output_name=str(metric))
+        statuses = copied.pop("metric_status", {})
+        values.update(copied)
+        if statuses:
+            values.setdefault("metric_status", {}).update(statuses)
 
     if not values:
-        available = ", ".join(sorted(available_labels)) if available_labels else "<none>"
+        available = (
+            ", ".join(sorted(available_labels)) if available_labels else "<none>"
+        )
         raise ValueError(
             f"Unknown or unavailable scenario {scenario!r} in {source.name}. "
             f"Available scenarios: {available}"
         )
     return values
 
+
+
+def _scenario_mean_values(values):
+    means = {}
+    for metric in values:
+        if metric == "metric_status":
+            continue
+        copied = copy_metric_value(values, metric, output_name=f"{metric}_mean")
+        statuses = copied.pop("metric_status", {})
+        means.update(copied)
+        if statuses:
+            means.setdefault("metric_status", {}).update(statuses)
+    return means
 
 def project_candidates_to_scenario(
     candidates: Sequence[ParetoCandidate],
@@ -628,24 +621,25 @@ def project_candidates_to_scenario(
         objectives: Dict[str, float] = {}
         missing: List[str] = []
         for metric in required_metrics:
-            value = resolve_metric_value(values, metric)
-            if value is None:
+            if metric not in values:
                 missing.append(metric)
             else:
-                objectives[metric] = float(value)
+                objectives[metric] = decode_metric_value(values, metric)
         if missing:
             raise ValueError(
                 f"Scenario {label!r} is missing scoring metric(s) {missing} "
-                f"in {candidate.path.name}."
+                f"in {candidate.filename}."
             )
         projected.append(
             ParetoCandidate(
                 path=candidate.path,
                 entry=candidate.entry,
                 objectives=objectives,
-                stats_flat={f"{metric}_mean": value for metric, value in values.items()},
+                stats_flat=_scenario_mean_values(values),
                 aggregated_values=values,
                 scenario=label,
+                file_sha256=candidate.file_sha256,
+                source_filename=candidate.source_filename,
             )
         )
     return projected
@@ -655,11 +649,19 @@ def build_scenario_front(
     candidates: Sequence[ParetoCandidate],
     scoring_specs: Sequence[ObjectiveSpec],
 ) -> List[ParetoCandidate]:
+    return build_objective_front(candidates, scoring_specs)
+
+
+def build_objective_front(
+    candidates: Sequence[ParetoCandidate],
+    scoring_specs: Sequence[ObjectiveSpec],
+) -> List[ParetoCandidate]:
+    """Keep nondominated objective vectors, retaining the first member of a tie."""
     metrics = [spec.metric for spec in scoring_specs]
     front: List[ParetoCandidate] = []
     front_vectors: List[tuple[float, ...]] = []
     for candidate in candidates:
-        vector = tuple(float(candidate.objectives[metric]) for metric in metrics)
+        vector = tuple(float(_resolve_candidate_metric_value(candidate, metric)) for metric in metrics)
         if vector in front_vectors:
             continue
         if any(
@@ -680,46 +682,32 @@ def build_scenario_front(
     return front
 
 
-def _extract_objectives(entry: Mapping[str, Any]) -> Dict[str, float]:
-    scoring_specs = extract_objective_specs(entry)
-    metrics_block = entry.get("metrics") or {}
-    if not isinstance(metrics_block, Mapping):
-        metrics_block = {}
-    objective_payload = metrics_block.get("objectives") or {}
-    objectives: Dict[str, float] = {}
+def _extract_objectives(entry):
+    from metrics_schema import require_metric_definition
+    from config.metrics import metric_stat_key
 
-    if isinstance(objective_payload, Mapping):
-        for idx, spec in enumerate(scoring_specs):
-            value = resolve_metric_value(objective_payload, spec.metric)
-            if value is None:
-                legacy_key = f"w_{idx}"
-                if legacy_key in objective_payload:
-                    value = from_engine_value(spec, float(objective_payload[legacy_key]))
-            if isinstance(value, (int, float)) and math.isfinite(float(value)):
-                objectives[spec.metric] = float(value)
-
-    if len(objectives) == len(scoring_specs):
-        return objectives
-
-    stats_flat: Dict[str, float] = {}
-    raw_stats = metrics_block.get("stats") or {}
-    if isinstance(raw_stats, Mapping):
-        stats_flat.update(flatten_metric_stats(dict(raw_stats)))
-    suite_stats_flat, aggregated_values = _extract_suite_metrics(entry)
-    stats_flat.update(suite_stats_flat)
-
-    for spec in scoring_specs:
-        if spec.metric in objectives:
-            continue
-        value = resolve_metric_value(aggregated_values, spec.metric)
-        if value is not None:
-            objectives[spec.metric] = float(value)
-            continue
-        metric_key = f"{spec.metric}_mean"
-        value = resolve_metric_value(stats_flat, metric_key)
-        if isinstance(value, (int, float)) and math.isfinite(float(value)):
-            objectives[spec.metric] = float(value)
-    return objectives
+    metrics = entry.get("metrics") or {}
+    require_metric_definition(metrics if metrics else entry.get("suite_metrics", {}))
+    specs = extract_objective_specs(result_config_view(entry))
+    raw = metrics.get("objectives", {})
+    flat = flatten_metric_stats(metrics.get("stats", {}))
+    suite_flat, aggregate = _extract_suite_metrics(entry)
+    flat.update(suite_flat)
+    result = {}
+    for spec in specs:
+        value = resolve_metric_value(raw, spec.metric)
+        if value is None:
+            value = resolve_metric_value(aggregate, spec.metric)
+        if value is None:
+            value = resolve_metric_value(
+                flat, metric_stat_key(spec.metric, spec.reducer or "mean")
+            )
+        if value is None:
+            raise ValueError(
+                f"selected objective {spec.metric!r} has no current raw value; re-evaluate"
+            )
+        result[spec.metric] = value
+    return result
 
 
 class NoParetoCandidatesError(ValueError):
@@ -730,7 +718,7 @@ def load_candidates(path: str | os.PathLike[str]) -> tuple[Path, List[ParetoCand
     raw_path = Path(path).expanduser()
     if raw_path.is_file():
         pareto_dir = raw_path.parent.resolve()
-        json_paths = [raw_path.resolve()]
+        json_paths = [pareto_dir / raw_path.name]
     else:
         pareto_dir = resolve_pareto_directory(raw_path)
         json_paths = sorted(pareto_dir.glob("*.json"))
@@ -742,11 +730,12 @@ def load_candidates(path: str | os.PathLike[str]) -> tuple[Path, List[ParetoCand
     baseline_metrics: Optional[List[str]] = None
 
     for entry_path in json_paths:
-        with open(entry_path) as f:
-            entry = json.load(f)
+        resolved_path = entry_path.resolve()
+        contents = resolved_path.read_bytes()
+        entry = json.loads(contents)
         if not isinstance(entry, Mapping):
             continue
-        specs = extract_objective_specs(entry)
+        specs = extract_objective_specs(result_config_view(entry))
         if not specs:
             continue
         metrics = [spec.metric for spec in specs]
@@ -776,11 +765,13 @@ def load_candidates(path: str | os.PathLike[str]) -> tuple[Path, List[ParetoCand
 
         candidates.append(
             ParetoCandidate(
-                path=entry_path.resolve(),
+                path=resolved_path,
                 entry=entry,
                 objectives=objectives,
                 stats_flat=stats_flat,
                 aggregated_values=aggregated_values,
+                file_sha256=hashlib.sha256(contents).hexdigest(),
+                source_filename=entry_path.name,
             )
         )
 
@@ -790,6 +781,33 @@ def load_candidates(path: str | os.PathLike[str]) -> tuple[Path, List[ParetoCand
             "JSON artifacts without optimize.scoring were ignored."
         )
     return pareto_dir, candidates, baseline_specs
+
+
+def load_selection_candidates(path: str | Path | None):
+    """Load the explicit source or the latest front with actual candidate files."""
+    if path:
+        return load_candidates(path)
+    root = Path("optimize_results")
+    if root.is_dir():
+        for run in sorted(root.iterdir(), key=lambda item: item.name, reverse=True):
+            front = run / "pareto"
+            if not front.is_dir():
+                continue
+            try:
+                return load_candidates(front)
+            except NoParetoCandidatesError:
+                continue
+    raise FileNotFoundError(
+        "No Pareto path provided and no optimize_results/<run>/pareto directory "
+        "with candidate JSON files was found."
+    )
+
+
+def default_pareto_goal(metric: str) -> str | None:
+    """Return the direction for a requested saved metric without a scoring spec."""
+    if metric == "peak_recovery_max_days_strategy_equity":
+        return "min"
+    return default_objective_goal(metric)
 
 
 def _resolve_active_objective_metrics(
@@ -807,7 +825,7 @@ def _resolve_active_objective_metrics(
         requested = [item.strip() for item in priority_arg.split(",") if item.strip()]
     elif objectives_arg:
         requested = [item.strip() for item in objectives_arg.split(",") if item.strip()]
-    elif method == "reference" and target_map:
+    elif method in {"reference", "aspiration"} and target_map:
         requested = list(target_map.keys())
     else:
         requested = available
@@ -821,7 +839,7 @@ def _resolve_active_objective_metrics(
         if metric in available_specs:
             resolved.append(available_specs[metric])
             continue
-        goal = default_objective_goal(metric)
+        goal = default_pareto_goal(metric)
         if goal is None:
             invalid.append(metric)
             continue
@@ -834,31 +852,50 @@ def _resolve_active_objective_metrics(
         raise ValueError(
             f"Unknown or unavailable objective metric(s): {invalid}; available scoring metrics: {available}"
         )
+    if not resolved:
+        raise ValueError("Choose at least one selection objective.")
+    if len({spec.metric for spec in resolved}) != len(resolved):
+        raise ValueError("Choose distinct selection objectives.")
     return resolved
+
+
+def _raw_objective_matrix(
+    candidates: Sequence[ParetoCandidate],
+    active_specs: Sequence[ObjectiveSpec],
+) -> np.ndarray:
+    raw = np.array(
+        [
+            [
+                _resolve_candidate_metric_value(candidate, spec.metric)
+                for spec in active_specs
+            ]
+            for candidate in candidates
+        ],
+        dtype=float,
+    )
+    undefined = np.argwhere(np.isnan(raw))
+    if undefined.size:
+        row, col = undefined[0]
+        raise ValueError(
+            f"undefined objective {active_specs[col].metric!r} in {candidates[row].filename}"
+        )
+    return raw
 
 
 def _normalize_objective_matrix(
     candidates: Sequence[ParetoCandidate],
     active_specs: Sequence[ObjectiveSpec],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    active_metrics = [spec.metric for spec in active_specs]
-    raw = np.array(
-        [
-            [float(_resolve_candidate_metric_value(candidate, metric)) for metric in active_metrics]
-            for candidate in candidates
-        ],
-        dtype=float,
-    )
+    raw = (2.0 / np.pi) * np.arctan(_raw_objective_matrix(candidates, active_specs))
     lows = raw.min(axis=0)
     highs = raw.max(axis=0)
     spans = highs - lows
     utilities = np.ones_like(raw, dtype=float)
-    for idx, metric in enumerate(active_metrics):
+    for idx, spec in enumerate(active_specs):
         span = spans[idx]
         if span <= 1e-15:
             utilities[:, idx] = 1.0
             continue
-        spec = active_specs[idx]
         if spec.goal == "max":
             utilities[:, idx] = (raw[:, idx] - lows[idx]) / span
         else:
@@ -868,11 +905,28 @@ def _normalize_objective_matrix(
 
 def _weights_for_metrics(metrics: Sequence[str], weight_map: Optional[Dict[str, float]]) -> np.ndarray:
     weights = np.array([float((weight_map or {}).get(metric, 1.0)) for metric in metrics], dtype=float)
-    if np.any(weights < 0):
-        raise ValueError("Weights must be non-negative.")
-    if float(weights.sum()) <= 0.0:
+    if not np.all(np.isfinite(weights)) or np.any(weights < 0):
+        raise ValueError("Weights must be finite and non-negative.")
+    with np.errstate(over="ignore"):
+        total = float(weights.sum())
+    if total <= 0.0:
         raise ValueError("At least one weight must be positive.")
-    return weights / weights.sum()
+    if not math.isfinite(total):
+        raise ValueError("The sum of objective weights must be finite.")
+    return weights / total
+
+
+def _fixed_coordinates(
+    raw: np.ndarray,
+    origins: np.ndarray,
+    directions: np.ndarray,
+    scales: np.ndarray,
+) -> np.ndarray:
+    with np.errstate(over="ignore", invalid="ignore"):
+        utilities = directions * (raw - origins) / scales
+    if not np.all(np.isfinite(utilities)):
+        raise ValueError("Fixed-scale selection requires finite scaled objective values.")
+    return utilities
 
 
 def _build_ideal_point(
@@ -919,9 +973,8 @@ def _ranked_rows(
             {
                 "rank": rank,
                 "score": float(score_vector[int(idx)]),
-                "file": candidate.path.name,
-                "hash": candidate.path.stem,
-                "path": str(candidate.path),
+                "file": candidate.filename,
+                "hash": Path(candidate.filename).stem,
                 "objectives": {
                     metric: float(_resolve_candidate_metric_value(candidate, metric))
                     for metric in active_metrics
@@ -942,7 +995,10 @@ def _normalize_reference_targets(
     for idx, metric in enumerate(active_metrics):
         if metric not in targets:
             raise ValueError(f"Reference method requires target for {metric}")
-        raw_value = float(targets[metric])
+        target = float(targets[metric])
+        if math.isnan(target):
+            raise ValueError(f"Reference target for {metric!r} is undefined")
+        raw_value = (2.0 / math.pi) * math.atan(target)
         low = lows[idx]
         high = highs[idx]
         span = high - low
@@ -977,10 +1033,7 @@ def _resolve_limit_value(
             basis.scenario,
             source=candidate.path,
         )
-        value = resolve_metric_value(scenario_values, metric)
-        if isinstance(value, (int, float)) and math.isfinite(float(value)):
-            return float(value)
-        return None
+        return resolve_metric_value(scenario_values, metric)
     explicit_suite_basis = (
         candidate.scenario is not None
         and "scenario" in entry
@@ -1003,21 +1056,53 @@ def _resolve_limit_value(
             reducer_cfg=reducer_cfg,
             scenario_labels=scenario_labels,
         )
-    if candidate.scenario is not None and "reducer" in entry and not explicit_suite_basis:
+    if (
+        candidate.scenario is not None
+        and "reducer" in entry
+        and not explicit_suite_basis
+    ):
         requested_reducer = str(entry.get("reducer", "")).strip().lower()
         if requested_reducer != "mean":
             raise ValueError(
                 f"Scenario {candidate.scenario!r} stores one mean value per metric; "
-                f"limit reducer={requested_reducer!r} is unavailable for {candidate.path.name}."
+                f"limit reducer={requested_reducer!r} is unavailable for {candidate.filename}."
             )
     reducer = basis.reducer
+    suite = candidate.entry.get("suite_metrics")
+    if (
+        "reducer" in entry
+        and isinstance(suite, Mapping)
+        and (candidate.scenario is None or explicit_suite_basis)
+        and (scenario_labels is not None or "scenario_labels" in suite)
+    ):
+        # Saved stats contain only reducers requested by the original run. Reduce
+        # the declared scenario population for this request, including its statuses.
+        selected = (
+            tuple(scenario_labels)
+            if scenario_labels is not None
+            else tuple(suite["scenario_labels"])
+        )
+        try:
+            require_metric_definition(suite)
+            if not selected:
+                raise MetricAggregationError("no scenario population available")
+            scenarios = suite.get("metrics", {}).get(metric, {}).get("scenarios", {})
+            return raw_reduce(
+                [decode_metric_value(scenarios, label) for label in selected], reducer
+            )
+        except MetricAggregationError as error:
+            raise MetricAggregationError(
+                f"Limit metric {metric!r} with reducer={reducer!r} could not be "
+                f"resolved for {candidate.filename}: {error}",
+                status=error.status,
+            ) from error
     if "reducer" not in entry:
         value = resolve_metric_value(aggregated_values, metric)
-        if isinstance(value, (int, float)) and math.isfinite(float(value)):
+        if isinstance(value, (int, float)) and not math.isnan(float(value)):
             return float(value)
     key = f"{metric}_{reducer}"
     value = resolve_metric_value(stats_flat, key)
-    if isinstance(value, (int, float)) and math.isfinite(float(value)):
+    if isinstance(value, (int, float)) and not math.isnan(float(value)):
         return float(value)
     if (
         "reducer" not in entry
@@ -1026,7 +1111,7 @@ def _resolve_limit_value(
         and not applies_current_scenario_set
     ):
         fallback = _resolve_candidate_metric_value(candidate, metric)
-        if isinstance(fallback, (int, float)) and math.isfinite(float(fallback)):
+        if isinstance(fallback, (int, float)) and not math.isnan(float(fallback)):
             return float(fallback)
     return None
 
@@ -1073,7 +1158,7 @@ def filter_candidates(
 ) -> tuple[List[ParetoCandidate], List[Dict[str, Any]]]:
     normalized_limits: List[Dict[str, Any]] = []
     if limits_payload is not None:
-        normalized_limits.extend(normalize_limit_entries(limits_payload))
+        normalized_limits.extend(parse_limit_cli_payload(limits_payload))
     if limit_entries:
         normalized_limits.extend(parse_limit_cli_entries(list(limit_entries)))
     return filter_candidates_with_limits(
@@ -1114,9 +1199,13 @@ def filter_candidates_with_limits(
             if value is None:
                 metric = str(entry.get("metric", "")).strip() or "<missing>"
                 available = _format_available_limit_metrics(candidate)
+                reducer_note = (
+                    f" Requested reducer: {entry['reducer']!r}."
+                    if "reducer" in entry else ""
+                )
                 raise ValueError(
                     f"Limit metric {metric!r} could not be resolved for "
-                    f"{candidate.path.name}. Available metrics: {available}"
+                    f"{candidate.filename}.{reducer_note} Available metrics: {available}"
                 )
             if _limit_rejects(entry, value):
                 rejected = True
@@ -1137,7 +1226,7 @@ def _select_knee(
         score = 0.0
         scores = np.array([score], dtype=float)
         mode = "single_candidate"
-        anchor_files: list[str] = [candidates[0].path.name]
+        anchor_files: list[str] = [candidates[0].filename]
     else:
         anchor_indices = [int(np.argmax(utilities[:, j])) for j in range(n_obj)]
         unique_anchor_indices = list(dict.fromkeys(anchor_indices))
@@ -1159,8 +1248,8 @@ def _select_knee(
             idx = int(np.argmax(scores))
             score = float(scores[idx])
             mode = "maximin_fallback"
-        anchor_files = [candidates[i].path.name for i in unique_anchor_indices]
-    ranking_order = list(np.argsort(-scores))
+        anchor_files = [candidates[i].filename for i in unique_anchor_indices]
+    ranking_order = list(np.argsort(-scores, kind="stable"))
     candidate = candidates[idx]
     return SelectionResult(
         candidate=candidate,
@@ -1181,6 +1270,17 @@ def _select_knee(
     )
 
 
+def _weighted_distance(
+    utilities: np.ndarray, weights: np.ndarray, target_vector: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    with np.errstate(over="ignore", invalid="ignore"):
+        components = ((utilities - target_vector) ** 2) * weights
+        squared_distances = components.sum(axis=1)
+    if not np.all(np.isfinite(squared_distances)):
+        raise ValueError("Weighted selection distances are not finite; check the objective scales.")
+    return np.sqrt(squared_distances), components
+
+
 def _select_ideal_like(
     method: str,
     candidates: Sequence[ParetoCandidate],
@@ -1191,8 +1291,7 @@ def _select_ideal_like(
     *,
     details: Optional[Dict[str, Any]] = None,
 ) -> SelectionResult:
-    weighted_sq = ((utilities - target_vector) ** 2) * weights
-    distances = np.sqrt(weighted_sq.sum(axis=1))
+    distances, weighted_sq = _weighted_distance(utilities, weights, target_vector)
     idx = int(np.argmin(distances))
     candidate = candidates[idx]
     payload = {} if details is None else dict(details)
@@ -1204,7 +1303,7 @@ def _select_ideal_like(
     payload["distance_components"] = {
         metric: float(weighted_sq[idx, j]) for j, metric in enumerate(active_metrics)
     }
-    payload["ranking_order"] = list(np.argsort(distances))
+    payload["ranking_order"] = list(np.argsort(distances, kind="stable"))
     payload["score_vector"] = [float(-d) for d in distances]
     return SelectionResult(
         candidate=candidate,
@@ -1217,13 +1316,21 @@ def _select_ideal_like(
     )
 
 
+def _weighted_totals(utilities: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    with np.errstate(over="ignore", invalid="ignore"):
+        scores = utilities @ weights
+    if not np.all(np.isfinite(scores)):
+        raise ValueError("Weighted selection totals are not finite; check the objective scales.")
+    return scores
+
+
 def _select_utility(
     candidates: Sequence[ParetoCandidate],
     active_metrics: Sequence[str],
     utilities: np.ndarray,
     weights: np.ndarray,
 ) -> SelectionResult:
-    scores = utilities @ weights
+    scores = _weighted_totals(utilities, weights)
     idx = int(np.argmax(scores))
     candidate = candidates[idx]
     return SelectionResult(
@@ -1240,7 +1347,7 @@ def _select_utility(
             "utility_contributions": {
                 metric: float(utilities[idx, j] * weights[j]) for j, metric in enumerate(active_metrics)
             },
-            "ranking_order": list(np.argsort(-scores)),
+            "ranking_order": list(np.argsort(-scores, kind="stable")),
             "score_vector": [float(x) for x in scores],
         },
     )
@@ -1292,20 +1399,17 @@ def _select_outranking(
     weights: np.ndarray,
 ) -> SelectionResult:
     n = len(candidates)
-    if n == 1:
-        idx = 0
-        net_flows = np.array([0.0], dtype=float)
-    else:
-        net_flows = np.zeros(n, dtype=float)
-        for i in range(n):
-            for j in range(n):
-                if i == j:
-                    continue
-                pref_ij = float(np.sum(weights * np.maximum(utilities[i] - utilities[j], 0.0)))
-                pref_ji = float(np.sum(weights * np.maximum(utilities[j] - utilities[i], 0.0)))
-                net_flows[i] += pref_ij - pref_ji
-            net_flows[i] /= max(1, n - 1)
-        idx = int(np.argmax(net_flows))
+    # Positive preference minus negative preference is the weighted utility difference.
+    scores = _weighted_totals(utilities, weights)
+    with np.errstate(over="ignore", invalid="ignore"):
+        net_flows = (
+            np.zeros(1)
+            if n == 1
+            else (scores - np.sum(scores / n)) * (n / (n - 1))
+        )
+    if not np.all(np.isfinite(net_flows)):
+        raise ValueError("Selection net flows are not finite; check the objective scales.")
+    idx = int(np.argmax(scores))
     candidate = candidates[idx]
     return SelectionResult(
         candidate=candidate,
@@ -1318,10 +1422,127 @@ def _select_outranking(
             "active_metrics": list(active_metrics),
             "weights": dict(zip(active_metrics, [float(x) for x in weights])),
             "selected_utilities": {metric: float(utilities[idx, j]) for j, metric in enumerate(active_metrics)},
-            "ranking_order": list(np.argsort(-net_flows)),
+            "ranking_order": list(np.argsort(-scores, kind="stable")),
             "score_vector": [float(x) for x in net_flows],
         },
     )
+
+
+def _aspiration_scores(
+    utilities: np.ndarray, weights: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    worst_shortfalls = np.max(np.maximum(-utilities, 0.0) * weights, axis=1)
+    signed_shortfalls = -_weighted_totals(utilities, weights)
+    return worst_shortfalls, signed_shortfalls
+
+
+def _select_aspiration(
+    candidates: Sequence[ParetoCandidate],
+    active_metrics: Sequence[str],
+    utilities: np.ndarray,
+    weights: np.ndarray,
+) -> SelectionResult:
+    worst_shortfalls, signed_shortfalls = _aspiration_scores(utilities, weights)
+    ranking = np.lexsort((signed_shortfalls, worst_shortfalls))
+    idx = int(ranking[0])
+    candidate = candidates[idx]
+    return SelectionResult(
+        candidate=candidate,
+        method="aspiration",
+        score=float(-worst_shortfalls[idx]),
+        objective_values={
+            metric: float(_resolve_candidate_metric_value(candidate, metric))
+            for metric in active_metrics
+        },
+        details={
+            "active_metrics": list(active_metrics),
+            "weights": dict(zip(active_metrics, weights.tolist())),
+            "shortfalls": dict(zip(active_metrics, np.maximum(-utilities[idx], 0.0).tolist())),
+            "worst_weighted_shortfall": float(worst_shortfalls[idx]),
+            "weighted_signed_shortfall": float(signed_shortfalls[idx]),
+            "ranking_order": ranking.tolist(),
+            "score_vector": (-worst_shortfalls).tolist(),
+            "secondary_score_vector": (-signed_shortfalls).tolist(),
+        },
+    )
+
+
+def _selection_sensitivity(
+    candidates: Sequence[ParetoCandidate],
+    result: SelectionResult,
+    utilities: np.ndarray,
+    weights: np.ndarray,
+    target_vector: np.ndarray,
+    *,
+    weight_fraction: float | None,
+    target_scale: float | None,
+    fixed: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
+) -> Dict[str, Any]:
+    """Probe changes in preference while keeping the evaluated candidate pool fixed."""
+    active_metrics = result.details["active_metrics"]
+
+    def winner(coordinates: np.ndarray, scenario_weights: np.ndarray) -> str:
+        if result.method == "aspiration":
+            worst, signed = _aspiration_scores(coordinates, scenario_weights)
+            idx = np.lexsort((signed, worst))[0]
+        elif result.method in {"ideal", "reference"}:
+            distances, _ = _weighted_distance(coordinates, scenario_weights, target_vector)
+            idx = np.argmin(distances)
+        else:  # Utility and linear outranking have the same ordering.
+            idx = np.argmax(_weighted_totals(coordinates, scenario_weights))
+        return candidates[int(idx)].filename
+
+    checks: list[dict[str, Any]] = []
+    if weight_fraction is not None:
+        for source, source_metric in enumerate(active_metrics):
+            if weight_fraction >= weights[source]:
+                continue
+            for dest, dest_metric in enumerate(active_metrics):
+                if dest == source or weights[dest] == 0.0:
+                    continue
+                updated = weights.copy()
+                updated[source] -= weight_fraction
+                updated[dest] += weight_fraction
+                checks.append(
+                    {
+                        "kind": "weight_transfer",
+                        "from_metric": source_metric,
+                        "to_metric": dest_metric,
+                        "winner": winner(utilities, updated),
+                    }
+                )
+
+    if target_scale is not None:
+        assert fixed is not None
+        raw, origins, directions, scales = fixed
+        updated = utilities.copy()
+        for col, metric in enumerate(active_metrics):
+            origin = float(origins[col])
+            step = target_scale * float(scales[col])
+            for direction in (-1, 1):
+                target = origin + direction * step
+                if not math.isfinite(target) or target == origin:
+                    raise ValueError(
+                        f"Sensitivity target change for {metric!r} must be finite and representable."
+                    )
+                updated[:, col] = _fixed_coordinates(raw[:, col], target, directions[col], scales[col])
+                checks.append(
+                    {
+                        "kind": "target_step",
+                        "metric": metric,
+                        "target": target,
+                        "winner": winner(updated, weights),
+                    }
+                )
+            updated[:, col] = utilities[:, col]
+
+    return {
+        "weight_transfer_fraction": weight_fraction,
+        "target_step_scales": target_scale,
+        "check_count": len(checks),
+        "changed_check_count": sum(check["winner"] != result.candidate.filename for check in checks),
+        "checks": checks,
+    }
 
 
 def select_candidate(
@@ -1333,6 +1554,9 @@ def select_candidate(
     weight_pairs: Optional[Sequence[str]] = None,
     target_pairs: Optional[Sequence[str]] = None,
     priority_arg: Optional[str] = None,
+    scale_pairs: Optional[Sequence[str]] = None,
+    sensitivity_weight_fraction: float | None = None,
+    sensitivity_target_scale: float | None = None,
 ) -> SelectionResult:
     if not candidates:
         raise ValueError("No Pareto candidates available for selection.")
@@ -1348,31 +1572,73 @@ def select_candidate(
         method=normalized_method,
     )
     active_metrics = [spec.metric for spec in active_specs]
-    utilities, lows, highs = _normalize_objective_matrix(candidates, active_specs)
-    weight_map = _parse_key_value_pairs(weight_pairs or [], value_name="weight") if weight_pairs else {}
+    weight_map = _parse_key_value_pairs(weight_pairs or [], value_name="weight")
+    scale_map = _parse_key_value_pairs(scale_pairs or [], value_name="scale")
+    if weight_map and normalized_method not in WEIGHTED_METHODS:
+        raise ValueError(f"Method {normalized_method!r} does not support objective weights.")
+    if target_map and normalized_method not in {"reference", "aspiration"}:
+        raise ValueError(f"Method {normalized_method!r} does not support objective targets.")
+    for option, values in (("weight", weight_map), ("target", target_map), ("scale", scale_map)):
+        extra = sorted(values.keys() - set(active_metrics))
+        if extra:
+            raise ValueError(f"Unknown or inactive {option} metric(s): {', '.join(extra)}.")
     weights = _weights_for_metrics(active_metrics, weight_map)
+    if sensitivity_weight_fraction is not None and (
+        normalized_method not in WEIGHTED_METHODS or not 0.0 < sensitivity_weight_fraction < 1.0
+    ):
+        raise ValueError("Weight sensitivity requires a weighted method and a fraction between 0 and 1.")
+    if sensitivity_target_scale is not None and (
+        normalized_method != "aspiration"
+        or not math.isfinite(sensitivity_target_scale)
+        or sensitivity_target_scale <= 0.0
+    ):
+        raise ValueError("Target sensitivity requires aspiration and a positive finite scale multiplier.")
+    if normalized_method in {"reference", "aspiration"} and not target_map:
+        raise ValueError(f"Method {normalized_method!r} requires at least one --target metric=value.")
+    if normalized_method == "aspiration" and not scale_map:
+        raise ValueError("Method 'aspiration' requires --scale metric=value for every objective.")
+
+    details: Dict[str, Any] = {"scaling": "atan_front_minmax"}
+    fixed = None
+    target_vector = np.ones(len(active_metrics), dtype=float)
+    if scale_map:
+        if normalized_method not in WEIGHTED_METHODS:
+            raise ValueError(f"Method {normalized_method!r} does not support fixed scales.")
+        for metric in active_metrics:
+            scale = scale_map.get(metric)
+            if scale is None or not math.isfinite(scale) or scale <= 0.0:
+                raise ValueError(f"Fixed scale for {metric!r} must be positive and finite.")
+        raw = _raw_objective_matrix(candidates, active_specs)
+        nonfinite = np.argwhere(~np.isfinite(raw))
+        if nonfinite.size:
+            row, col = nonfinite[0]
+            raise ValueError(
+                f"Fixed-scale selection requires a finite {active_metrics[col]!r} "
+                f"value in {candidates[row].filename}."
+            )
+        directions = np.array([1.0 if spec.goal == "max" else -1.0 for spec in active_specs])
+        scales = np.array([scale_map[metric] for metric in active_metrics])
+        if normalized_method in {"reference", "aspiration"}:
+            for metric in active_metrics:
+                if metric not in target_map or not math.isfinite(target_map[metric]):
+                    raise ValueError(f"Fixed-scale {normalized_method} requires a finite target for {metric!r}.")
+            origins = np.array([target_map[metric] for metric in active_metrics])
+        else:
+            origins = (raw * directions).max(axis=0) * directions
+        fixed = (raw, origins, directions, scales)
+        utilities = _fixed_coordinates(*fixed)
+        target_vector = np.zeros(len(active_metrics), dtype=float)
+        details = {"scaling": "fixed_raw", "scales": scale_map}
+    else:
+        utilities, lows, highs = _normalize_objective_matrix(candidates, active_specs)
+        if normalized_method == "reference":
+            target_vector = _normalize_reference_targets(target_map, active_specs, lows, highs)
 
     if normalized_method == "knee":
         result = _select_knee(candidates, active_metrics, utilities)
-        return _attach_shared_selection_details(result, candidates=candidates, active_specs=active_specs)
-    if normalized_method == "reference":
-        if not target_map:
-            raise ValueError("Method 'reference' requires at least one --target metric=value.")
-        target_vector = _normalize_reference_targets(target_map, active_specs, lows, highs)
+    elif normalized_method in {"reference", "ideal"}:
         result = _select_ideal_like(
-            "reference",
-            candidates,
-            active_metrics,
-            utilities,
-            weights,
-            target_vector,
-            details={"targets": target_map, "weights": dict(zip(active_metrics, weights))},
-        )
-        return _attach_shared_selection_details(result, candidates=candidates, active_specs=active_specs)
-    if normalized_method == "ideal":
-        target_vector = np.ones(len(active_metrics), dtype=float)
-        result = _select_ideal_like(
-            "ideal",
+            normalized_method,
             candidates,
             active_metrics,
             utilities,
@@ -1380,173 +1646,409 @@ def select_candidate(
             target_vector,
             details={"weights": dict(zip(active_metrics, weights))},
         )
-        return _attach_shared_selection_details(result, candidates=candidates, active_specs=active_specs)
-    if normalized_method == "utility":
+    elif normalized_method == "aspiration":
+        result = _select_aspiration(candidates, active_metrics, utilities, weights)
+    elif normalized_method == "utility":
         result = _select_utility(candidates, active_metrics, utilities, weights)
-        return _attach_shared_selection_details(result, candidates=candidates, active_specs=active_specs)
-    if normalized_method == "lexicographic":
+    elif normalized_method == "lexicographic":
         result = _select_lexicographic(candidates, active_metrics, utilities)
-        return _attach_shared_selection_details(result, candidates=candidates, active_specs=active_specs)
-    if normalized_method == "outranking":
+    elif normalized_method == "outranking":
         result = _select_outranking(candidates, active_metrics, utilities, weights)
-        return _attach_shared_selection_details(result, candidates=candidates, active_specs=active_specs)
-    raise ValueError(f"Unsupported selection method {normalized_method!r}")
+    else:
+        raise ValueError(f"Unsupported selection method {normalized_method!r}")
+    if normalized_method in {"reference", "aspiration"}:
+        details["targets"] = target_map
+    if sensitivity_weight_fraction is not None or sensitivity_target_scale is not None:
+        details["sensitivity"] = _selection_sensitivity(
+            candidates,
+            result,
+            utilities,
+            weights,
+            target_vector,
+            weight_fraction=sensitivity_weight_fraction,
+            target_scale=sensitivity_target_scale,
+            fixed=fixed,
+        )
+    result.details.update(details)
+    return _attach_shared_selection_details(result, candidates=candidates, active_specs=active_specs)
+
+
+def _format_objective_value(value: float) -> str:
+    return "+inf" if value == math.inf else f"{value:.6g}"
+
+
+def _report_table(
+    headers: Sequence[str],
+    rows: Sequence[Sequence[str]],
+    *,
+    right_align: Sequence[int] = (),
+) -> list[str]:
+    widths = [max(map(len, column)) for column in zip(headers, *rows)]
+    terminal_width = shutil.get_terminal_size(fallback=(240, 24)).columns
+    table_width = sum(widths) + 3 * len(widths) + 1
+    if rows and table_width > terminal_width:
+        # Stack the columns while keeping each exact metric key intact for copying.
+        key_width = max(map(len, headers[1:]))
+        value_width = max(len(value) for row in rows for value in row[1:])
+        inner_width = max(key_width + value_width + 3, max(len(row[0]) for row in rows))
+        value_width = inner_width - key_width - 3
+        border = f"+{'-' * (inner_width + 2)}+"
+        divider = f"+-{'-' * key_width}-+-{'-' * value_width}-+"
+        lines = [border]
+        for name, *values in rows:
+            lines.extend([f"| {name:<{inner_width}} |", divider])
+            lines.extend(
+                f"| {key:<{key_width}} | {value:>{value_width}} |"
+                for key, value in zip(headers[1:], values)
+            )
+            lines.append(border)
+        return lines
+
+    border = "+-" + "-+-".join("-" * width for width in widths) + "-+"
+
+    def align(row):
+        cells = [
+            value.rjust(width) if idx in right_align else value.ljust(width)
+            for idx, (value, width) in enumerate(zip(row, widths))
+        ]
+        return "| " + " | ".join(cells) + " |"
+
+    return [border, align(headers), border, *(align(row) for row in rows), border]
+
+
+def _command_path(path: Path) -> str:
+    displayed = _display_path(path)
+    return f"./{displayed}" if displayed.startswith("-") else displayed
+
+
+def _report_source(pareto_dir: Path, args: argparse.Namespace) -> str:
+    raw_path = getattr(args, "path", None)
+    if raw_path and Path(raw_path).expanduser().is_file():
+        # Keep the supplied filename, even if it is a link to a different basename.
+        path = Path(raw_path).expanduser().absolute()
+        if path.is_relative_to(Path.cwd()):
+            path = path.relative_to(Path.cwd())
+        return f"./{path}" if str(path).startswith("-") else str(path)
+    return _command_path(pareto_dir)
+
+
+def _plot_command(source: str, args: argparse.Namespace) -> str:
+    return shlex.join(["passivbot", "tool", "pareto-plot", source, "--open", *selection_cli_args(args)])
+
+
+def selection_cli_args(args: argparse.Namespace) -> list[str]:
+    """Recreate explicitly set selection options for either Pareto entry point."""
+    command = []
+    for attr, flag in (
+        ("method", "--method"),
+        ("scenario", "--scenario"),
+        ("limit_entries", "--limit"),
+        ("limits_payload", "--limits"),
+        ("objectives", "--objectives"),
+        ("weight", "--weight"),
+        ("target", "--target"),
+        ("priority", "--priority"),
+        ("show_top", "--show-top"),
+        ("scale", "--scale"),
+        ("sensitivity_weight_fraction", "--sensitivity-weight-fraction"),
+        ("sensitivity_target_scales", "--sensitivity-target-scales"),
+        ("qualification", "--qualification"),
+    ):
+        value = getattr(args, attr, None)
+        if value is None or (attr == "method" and value == "ideal"):
+            continue
+        for item in value if isinstance(value, (list, tuple)) else [value]:
+            token = str(item)
+            if token.startswith("-"):
+                command.append(f"{flag}={token}")
+            else:
+                command.extend([flag, token])
+    return command
+
+
+def selection_backtest_command(candidate: ParetoCandidate, scenario: str | None) -> str | None:
+    """Replay the selected member under the selected suite scenario, when expressible."""
+    if scenario is not None and "," in scenario:
+        return None
+    replay = ["passivbot", "backtest", _command_path(candidate.path)]
+    if scenario is not None:
+        if scenario.startswith("-"):
+            replay.append(f"--scenarios={scenario}")
+        else:
+            replay.extend(["--scenarios", scenario])
+    return shlex.join(replay)
+
+
+def _report_header(source, *, loaded, retained, front, ranked=None, limits, scenario):
+    counts = [f"{loaded} loaded"] if retained != loaded or front != loaded else []
+    if retained != loaded:
+        counts.append(f"{retained} after limits")
+    if ranked is None or ranked != front:
+        counts.append(f"{front} on active front")
+    if ranked is not None:
+        counts.append(f"{ranked} ranked")
+    if limits:
+        noun = "limit" if len(limits) == 1 else "limits"
+        counts.append(f"{len(limits)} CLI {noun}")
+    else:
+        counts.append("no CLI limits")
+    lines = [f"Source: {source}", f"Candidates: {' · '.join(counts)}"]
+    if scenario is not None:
+        lines.append(f"Scenario: {scenario} · rebuilt from saved aggregate Pareto members")
+    if limits:
+        lines.extend(f"  Exclude if {_format_limit_entry(entry, include_scope=True)}" for entry in limits)
+    return lines
+
+
+def _report_sensitivity(sensitivity, labels, selected):
+    if not sensitivity or not sensitivity["check_count"]:
+        return []
+    checked = sensitivity["check_count"]
+    changed = sensitivity["changed_check_count"]
+    probes = []
+    weight_fraction = sensitivity["weight_transfer_fraction"]
+    if weight_fraction is not None:
+        probes.append(f"{100 * weight_fraction:g}-percentage-point weight transfers")
+    if sensitivity["target_step_scales"] is not None:
+        probes.append(f"target shifts of {sensitivity['target_step_scales']:g} scale units")
+    scope = f"on this pool ({'; '.join(probes)})"
+    lines = [f"Sensitivity: {changed}/{checked} checks changed the pick {scope}."]
+    if changed:
+        check = next(
+            check for check in sensitivity["checks"] if check["winner"] != selected
+        )
+        if check["kind"] == "weight_transfer":
+            src = check["from_metric"]
+            dest = check["to_metric"]
+            step = 100 * weight_fraction
+            unit = "percentage point" if step == 1 else "percentage points"
+            change = f"move {step:g} {unit} of weight from {src} to {dest}"
+        else:
+            value = _format_objective_value(check["target"])
+            change = f"set {check['metric']} target to {value}"
+        winner = labels.get(check["winner"], check["winner"])
+        lines.append(f"  {winner} ranks first if you {change}.")
+    return lines
+
+
+def _report_qualification(qualification, shortlist, labels):
+    if qualification is None:
+        return ["CPU replay evidence: none attached."]
+    lines = ["CPU replay evidence (attached):"]
+    subjects = [
+        (labels.get(row["file"], row["file"]), qualification["candidates"].get(row["file_sha256"]))
+        for row in shortlist
+    ]
+    if "incumbent" in qualification:
+        subjects.append(("Incumbent", qualification["incumbent"]))
+    for name, subject in subjects:
+        if subject is None or not subject["results"]:
+            lines.append(f"  {name}: no matching replay results")
+            continue
+        for scenario, replay in subject["results"].items():
+            scope = qualification["scenarios"][scenario]
+            result = f"{name} · {scenario} ({scope['split']}, {scope['execution']}) · {replay['status']}"
+            if replay.get("liquidated"):
+                result += " · liquidated"
+            if replay.get("reason"):
+                result += f" · {replay['reason']}"
+            lines.append(f"  {result}")
+    return lines
+
+
+def _objective_rows(specs, *value_columns):
+    rows = []
+    for spec in specs:
+        metric = spec.metric
+        direction = "↑" if spec.goal == "max" else "↓"
+        rows.append([f"{direction} {metric}", *[column(metric) for column in value_columns]])
+    return rows
+
+
+def _format_saved_value(values, metric):
+    value = values[metric]
+    if value is None:
+        status = values["metric_status"][metric]["status"]
+        return {"positive_infinity": "+inf", "negative_infinity": "-inf"}.get(status, status)
+    return _format_objective_value(value)
 
 
 def format_selection_result(
     pareto_dir: Path,
-    *,
-    candidates: Sequence[ParetoCandidate],
-    loaded_count: int,
-    retained_count: int,
-    scenario: Optional[str] = None,
-    scenario_front_count: Optional[int] = None,
-    active_limits: Sequence[Dict[str, Any]],
-    result: SelectionResult,
-    show_top: int = 1,
+    evaluation: SelectionEvaluation,
+    record: Mapping[str, Any],
+    args: argparse.Namespace,
 ) -> str:
-    selected_filename = result.candidate.path.name
-    score_label, score_value = _score_label_and_value(result)
-    selected_display_path = _display_path(result.candidate.path)
-    backtest_command = f"passivbot backtest {selected_display_path}"
-    lines: List[str] = []
-    summary_rows = [
-        ("Pareto directory", _display_path(pareto_dir)),
-        ("Loaded candidates", str(loaded_count)),
-        ("Retained after limits", str(retained_count)),
-    ]
-    if scenario is not None:
-        summary_rows.extend(
-            [
-                ("Scenario", scenario),
-                ("Scenario front", str(scenario_front_count or 0)),
-                ("Front scope", "saved aggregate Pareto members"),
-            ]
-        )
-    summary_rows.extend(
-        [
-            ("Applied limits", str(len(active_limits))),
-            ("Method", result.method),
-            (score_label, score_value),
-            ("Selected file", selected_filename),
-            ("Selected path", selected_display_path),
-        ]
+    result = evaluation.result
+    source = _report_source(pareto_dir, args)
+    labels = record["candidate_labels"]
+    lines = _report_header(
+        source,
+        loaded=record["loaded_count"],
+        retained=record["retained_count"],
+        front=record["active_front_count"],
+        ranked=record["selection_count"],
+        limits=evaluation.active_limits,
+        scenario=evaluation.scenario,
     )
-    lines.extend(_render_key_value_box(summary_rows))
-    if scenario is not None:
-        lines.append(
-            "Scenario-front note: rebuilt only from saved aggregate Pareto members; "
-            "candidates discarded by the suite optimizer are not recoverable here."
-        )
-    lines.append(f"Backtest command: {backtest_command}")
-    lines.append(f"Method summary: {_method_explanation(result.method)}")
-    active_metrics = result.details.get("active_metrics")
-    spec_map = objective_spec_by_metric(result.candidate.entry)
-    if isinstance(active_metrics, list) and active_metrics:
-        lines.append("Active objectives:")
-        objective_rows = []
-        for metric in active_metrics:
-            goal = spec_map.get(metric).goal if metric in spec_map else (default_objective_goal(metric) or "?")
-            objective_rows.append([str(metric), str(goal)])
-        lines.extend(_render_table(["metric", "goal"], objective_rows))
-    if active_limits:
-        lines.append("Limit filters:")
-        for entry in active_limits:
-            lines.append(f"  - {_format_limit_entry(entry)}")
-    weights = result.details.get("weights")
-    targets = result.details.get("targets")
-    if isinstance(targets, Mapping) and targets:
-        lines.append("Reference targets:")
-        for metric, value in targets.items():
-            lines.append(f"  - {metric} = {_format_metric_value(value)}")
-    priority = result.details.get("priority")
-    if isinstance(priority, list) and priority:
-        lines.append(f"Priority order: {', '.join(str(metric) for metric in priority)}")
-    knee_mode = result.details.get("knee_mode")
-    if isinstance(knee_mode, str) and knee_mode:
-        lines.append(f"Knee mode: {knee_mode}")
-    anchor_files = result.details.get("anchor_files")
-    if isinstance(anchor_files, list) and anchor_files:
-        lines.append(
-            f"Anchor files ({len(anchor_files)}): {_summarize_anchor_files([str(item) for item in anchor_files])}"
-        )
-    lines.extend(_selection_rationale_lines(result))
-    selected_utilities = result.details.get("selected_utilities")
-    utility_contributions = result.details.get("utility_contributions")
-    target_utilities = result.details.get("target_utilities")
-    distance_components = result.details.get("distance_components")
-    ideal_point = result.details.get("ideal_point")
-    if "minimum_selected_utility" in result.details:
-        lines.append(
-            f"Minimum selected utility: {float(result.details['minimum_selected_utility']):.6f}"
-        )
-    if isinstance(selected_utilities, Mapping) and selected_utilities:
-        metric_rows: List[List[str]] = []
-        for metric, value in result.objective_values.items():
-            goal = spec_map.get(metric).goal if metric in spec_map else (default_objective_goal(metric) or "?")
-            row = [
-                metric,
-                str(goal),
-                _format_metric_value(value),
-                _format_metric_value(selected_utilities.get(metric, "")),
-                _format_metric_value(ideal_point.get(metric, "")) if isinstance(ideal_point, Mapping) else "",
-            ]
-            if isinstance(weights, Mapping) and weights:
-                row.append(_format_metric_value(weights.get(metric, "")))
-            if isinstance(distance_components, Mapping) and distance_components:
-                row.append(_format_metric_value(distance_components.get(metric, "")))
-            if isinstance(utility_contributions, Mapping) and utility_contributions:
-                row.append(_format_metric_value(utility_contributions.get(metric, "")))
-            if isinstance(targets, Mapping) and targets:
-                row.append(_format_metric_value(targets.get(metric, "")))
-            elif isinstance(target_utilities, Mapping) and target_utilities and result.method != "ideal":
-                row.append(_format_metric_value(target_utilities.get(metric, "")))
-            metric_rows.append(row)
+    selected = result.candidate.filename
+    lines.append(f"Selected file: {labels.get(selected, selected)}")
 
-        headers = ["metric", "goal", "value", "utility", "ideal"]
-        if isinstance(weights, Mapping) and weights:
-            headers.append("weight")
-        if isinstance(distance_components, Mapping) and distance_components:
-            headers.append("distance")
-        if isinstance(utility_contributions, Mapping) and utility_contributions:
-            headers.append("contrib")
-        if isinstance(targets, Mapping) and targets:
-            headers.append("target")
-        elif isinstance(target_utilities, Mapping) and target_utilities and result.method != "ideal":
-            headers.append("target_u")
-        lines.extend(["", "Objective table:"])
-        lines.extend(_render_table(headers, metric_rows))
+    settings = record["settings"]
+    method = [result.method]
+    scope = "post-limit pool" if result.method == "reference" else "active front"
+    if result.method != "lexicographic":
+        method.append("fixed raw scales" if settings.get("scales") else f"scaled to {scope}")
+        label, value = _score_label_and_value(result)
+        method.append(f"{label} {value:.4g}")
     else:
-        lines.extend(["", "Objectives:"])
-        for metric, value in result.objective_values.items():
-            goal = spec_map.get(metric).goal if metric in spec_map else (default_objective_goal(metric) or "?")
-            lines.append(f"  {metric} ({goal}): {value}")
-    ranking_order = result.details.get("ranking_order")
-    score_vector = result.details.get("score_vector")
-    if (
-        isinstance(ranking_order, list)
-        and isinstance(score_vector, list)
-        and show_top > 1
-        and len(ranking_order) > 1
-    ):
-        lines.extend(["", "Top candidates:"])
-        shortlist = _ranked_rows(
-            candidates,
-            list(active_metrics) if isinstance(active_metrics, list) else list(result.objective_values),
-            ranking_order,
-            score_vector,
-            limit=show_top,
+        method.append("priority in table order")
+    lines.append(f"Method: {' · '.join(method)}")
+
+    shortlist = record["top_candidates"]
+    if getattr(args, "show_top", None) is None:
+        shortlist = shortlist[:2]
+    alternative = shortlist[1] if len(shortlist) > 1 else None
+    headers = ["Objective", "Selected"]
+    columns = [lambda metric: _format_objective_value(result.objective_values[metric])]
+    if alternative:
+        headers.append("#2")
+        columns.append(lambda metric: _format_saved_value(alternative["objectives"], metric))
+    targets = result.details.get("targets")
+    if targets:
+        headers.append("Target")
+        columns.append(lambda metric: _format_objective_value(targets[metric]) if metric in targets else "—")
+    best = result.details["ideal_point"]
+    worst = {}
+    for spec in evaluation.active_specs:
+        least_favorable = max if spec.goal == "min" else min
+        worst[spec.metric] = least_favorable(
+            _resolve_candidate_metric_value(candidate, spec.metric)
+            for candidate in evaluation.selection_pool
         )
-        top_rows = [
-            [
-                f"#{row['rank']}",
-                f"{row['score']:.6f}",
-                str(row["file"]),
-                str(row["hash"]),
-            ]
-            for row in shortlist
-        ]
-        lines.extend(_render_table(["rank", "score", "file", "hash"], top_rows))
+    extrema_scope = "Pool" if result.method == "reference" else "Front"
+    headers.extend([f"{extrema_scope} best", f"{extrema_scope} worst"])
+    columns.extend([
+        lambda metric: _format_objective_value(best[metric]),
+        lambda metric: _format_objective_value(worst[metric]),
+    ])
+    utilities = result.details.get("selected_utilities")
+    if utilities:
+        headers.append("Scaled utility" if settings.get("scales") else "Utility")
+        columns.append(lambda metric: f"{utilities[metric]:.6g}")
+    weights = settings.get("weights")
+    if weights:
+        headers.append("Weight")
+        columns.append(lambda metric: f"{weights[metric]:.6g}")
+    lines.append("")
+    rows = _objective_rows(evaluation.active_specs, *columns)
+    lines.extend(_report_table(headers, rows, right_align=range(1, len(headers))))
+    lines.append(f"{extrema_scope} extrema may come from different files.")
+    if weights:
+        lines.append("Weights are normalized across active objectives.")
+    if alternative:
+        lines.append("")
+        lines.append("Ranked alternatives")
+        for row in shortlist[1:]:
+            filename = row["file"]
+            lines.append(f"  #{row['rank']}  {labels.get(filename, filename)}")
+            if row is not alternative:
+                values = [
+                    f"{metric} {_format_saved_value(row['objectives'], metric)}"
+                    for metric in result.objective_values
+                ]
+                lines.extend(f"      {value}" for value in values)
+    contributions = result.details.get("distance_components")
+    if contributions and sum(contributions.values()) > 0:
+        metric = max(contributions, key=contributions.get)
+        share = contributions[metric] / sum(contributions.values())
+        origin = "ideal" if result.method == "ideal" else "target"
+        lines.extend(["", f"{metric} accounts for {share:.0%} of squared distance to {origin}."])
+
+    sensitivity = record["sensitivity"]
+    if sensitivity:
+        lines.extend(_report_sensitivity(sensitivity, labels, selected))
+    lines.extend(_report_qualification(record["qualification"], shortlist, labels))
+
+    replay = selection_backtest_command(result.candidate, evaluation.scenario)
+    lines.extend(["", "Backtest"])
+    if replay is None:
+        lines.append("Choose this scenario in the backtest suite config. --scenarios splits labels on commas.")
+    else:
+        lines.append(replay)
+    lines.extend(["", "Explore in browser", _plot_command(source, args)])
+    return "\n".join(lines)
+
+
+def _format_inspection(pareto_dir, candidates, scoring_specs, args):
+    front_view = args.front
+    unsupported = [
+        name for name in (
+            "priority", "weight", "target", "scale", "show_top", "qualification",
+            "sensitivity_weight_fraction", "sensitivity_target_scales", "save_selected", "save_filtered",
+        )
+        if getattr(args, name, None) is not None
+    ]
+    if args.method != "ideal":
+        unsupported.append("method")
+    if not front_view and args.objectives is not None:
+        unsupported.append("objectives")
+    if unsupported:
+        flags = ", ".join(f"--{name.replace('_', '-')}" for name in unsupported)
+        raise ValueError(f"Selection options do not apply to this view: {flags}")
+
+    source = _report_source(pareto_dir, args)
+    _, filtered, limits, scenario = _selection_inputs(candidates, scoring_specs, args)
+    if not front_view:
+        saved_goals = {spec.metric: spec.goal for spec in scoring_specs}
+        rows = []
+        for metric, definition in CORE_METRIC_CATALOG.items():
+            available = 0
+            for candidate in filtered:
+                try:
+                    value = _resolve_candidate_metric_value(candidate, metric)
+                except MetricAggregationError:
+                    continue  # Explicit unavailable facts are excluded from value coverage.
+                available += value is not None
+            if available:
+                goal = saved_goals.get(metric) or default_pareto_goal(metric)
+                rows.append([metric, definition["unit"], goal or "limit only", f"{available}/{len(filtered)}"])
+        lines = [f"Source: {source}"]
+        if scenario is not None:
+            lines.append(f"Scenario: {scenario}")
+        if limits:
+            lines.append(f"Candidates: {len(filtered)} of {len(candidates)} after limits")
+        lines.append("")
+        lines.extend(_report_table(["Saved metric key", "Raw unit", "Goal", "Values"], rows, right_align=(3,)))
+        lines.append("Fraction inputs use raw units (0.05 means 5%).")
+        return "\n".join(lines)
+
+    specs = _resolve_active_objective_metrics(
+        scoring_specs, filtered, objectives_arg=args.objectives, priority_arg=None,
+        target_map=None, method="ideal",
+    )
+    _raw_objective_matrix(filtered, specs)
+    front = build_objective_front(filtered, specs)
+    labels = _candidate_labels(candidates)
+    extrema = {}
+    for spec in specs:
+        values = [_resolve_candidate_metric_value(candidate, spec.metric) for candidate in front]
+        low, high = min(values), max(values)
+        best = low if spec.goal == "min" else high
+        name = front[values.index(best)].filename
+        extrema[spec.metric] = (low, high, labels.get(name, name))
+    lines = _report_header(
+        source, loaded=len(candidates), retained=len(filtered), front=len(front),
+        limits=limits, scenario=scenario,
+    )
+    rows = _objective_rows(
+        specs,
+        lambda metric: _format_objective_value(extrema[metric][0]),
+        lambda metric: _format_objective_value(extrema[metric][1]),
+        lambda metric: extrema[metric][2],
+    )
+    lines.append("")
+    lines.extend(_report_table(["Objective", "Min", "Max", "Best file"], rows, right_align=(1, 2)))
     return "\n".join(lines)
 
 
@@ -1622,7 +2124,7 @@ def _prepare_filtered_output(
         raise FileExistsError(f"Filtered output directory already exists: {unresolved_output}")
     output = unresolved_output.resolve()
     _validate_output_path(output, pareto_dir, directory=True)
-    names = [candidate.path.name for candidate in candidates]
+    names = [candidate.filename for candidate in candidates]
     folded_names = [name.casefold() for name in names]
     if len(folded_names) != len(set(folded_names)):
         raise ValueError("Filtered members contain duplicate filenames.")
@@ -1637,6 +2139,13 @@ def _prepare_filtered_output(
     if output.parent.exists() and not output.parent.is_dir():
         raise NotADirectoryError(f"Filtered output parent is not a directory: {output.parent}")
     return output
+
+
+def _verify_export_digest(candidate: ParetoCandidate, copied_file: Path) -> None:
+    with copied_file.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != candidate.file_sha256:
+        raise ValueError(f"Pareto candidate changed after loading: {candidate.filename}")
 
 
 def _stage_selected(candidate: ParetoCandidate, output: Path) -> Path:
@@ -1657,6 +2166,7 @@ def _stage_selected(candidate: ParetoCandidate, output: Path) -> Path:
             file_descriptor = -1
             with candidate.path.open("rb") as source:
                 shutil.copyfileobj(source, destination)
+        _verify_export_digest(candidate, temporary)
         return temporary
     except Exception:
         if file_descriptor >= 0:
@@ -1674,6 +2184,25 @@ def _install_selected(temporary: Path, output: Path) -> None:
         _remove_selected_stage(temporary)
 
 
+def _stage_filtered_files(output: Path, candidates: Sequence[ParetoCandidate]) -> Path:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(dir=output.parent, prefix=".pareto-filtered-"))
+    try:
+        for candidate in candidates:
+            destination = stage / candidate.filename
+            if destination.exists():
+                raise ValueError(
+                    f"Filtered member filename collides on the destination filesystem: "
+                    f"{candidate.filename}"
+                )
+            shutil.copyfile(candidate.path, destination)
+            _verify_export_digest(candidate, destination)
+        return stage
+    except Exception:
+        _remove_export_tree(stage)
+        raise
+
+
 def _stage_filtered(
     output: Path,
     pareto_dir: Path,
@@ -1684,17 +2213,8 @@ def _stage_filtered(
     scenario: str | None,
     selected: ParetoCandidate,
 ) -> Path:
-    output.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(dir=output.parent, prefix=".pareto-filtered-"))
+    stage = _stage_filtered_files(output, candidates)
     try:
-        for candidate in candidates:
-            destination = stage / candidate.path.name
-            if destination.exists():
-                raise ValueError(
-                    f"Filtered member filename collides on the destination filesystem: "
-                    f"{candidate.path.name}"
-                )
-            shutil.copyfile(candidate.path, destination)
         manifest = {
             "tool": "passivbot tool pareto",
             "pareto_dir": str(pareto_dir),
@@ -1702,8 +2222,8 @@ def _stage_filtered(
             "retained_count": len(candidates),
             "scenario": scenario,
             "applied_limits": _json_ready(active_limits),
-            "selected_member": selected.path.name,
-            "members": [candidate.path.name for candidate in candidates],
+            "selected_member": selected.filename,
+            "members": [candidate.filename for candidate in candidates],
         }
         manifest_path = stage / FILTERED_SELECTION_MANIFEST
         if manifest_path.exists():
@@ -1730,29 +2250,40 @@ def _remove_selected_stage(path: Path) -> None:
         _remove_export_tree(path.parent)
 
 
-def _install_filtered(stage: Path, output: Path) -> Path:
+def _install_filtered(stage: Path, output: Path) -> None:
     try:
         if output.exists():
             raise FileExistsError(f"Filtered output directory already exists: {output}")
         stage.rename(output)
-        return output / FILTERED_SELECTION_MANIFEST
     finally:
         if stage.exists():
             _remove_export_tree(stage)
 
 
-def run_from_args(args: argparse.Namespace) -> SelectionResult:
-    method = parse_method_name(args.method)
-    raw_path = getattr(args, "path", None)
-    if not raw_path:
-        latest = detect_latest_pareto_dir()
-        if latest is None:
-            raise FileNotFoundError(
-                "No pareto path provided and no valid optimize_results/<run>/pareto directory "
-                "with at least one *.json candidate was found."
-            )
-        raw_path = str(latest)
-    pareto_dir, candidates, scoring_specs = load_candidates(raw_path)
+def export_selection_seeds(
+    output: Path, pareto_dir: Path, evaluation: SelectionEvaluation
+) -> Path:
+    """Install just the retained candidate files for optimize --start."""
+    output = _prepare_filtered_output(output, pareto_dir, evaluation.filtered_candidates)
+    assert output is not None
+    stage = _stage_filtered_files(output, evaluation.filtered_candidates)
+    _install_filtered(stage, output)
+    return output
+
+
+@dataclass(frozen=True)
+class SelectionEvaluation:
+    selection_candidates: Sequence[ParetoCandidate]
+    filtered_candidates: Sequence[ParetoCandidate]
+    active_limits: Sequence[Dict[str, Any]]
+    active_specs: Sequence[ObjectiveSpec]
+    active_front: Sequence[ParetoCandidate]
+    selection_pool: Sequence[ParetoCandidate]
+    scenario: str | None
+    result: SelectionResult
+
+
+def _selection_inputs(candidates, scoring_specs, args):
     raw_scenario = getattr(args, "scenario", None)
     scenario = str(raw_scenario).strip() if raw_scenario is not None else None
     selection_candidates = (
@@ -1767,22 +2298,232 @@ def run_from_args(args: argparse.Namespace) -> SelectionResult:
     )
     if not filtered_candidates:
         raise ValueError("No Pareto candidates remained after applying limits.")
-    scenario_front = (
-        build_scenario_front(filtered_candidates, scoring_specs)
-        if scenario is not None
-        else filtered_candidates
+    return selection_candidates, filtered_candidates, active_limits, scenario
+
+
+def evaluate_selection(
+    candidates: Sequence[ParetoCandidate],
+    scoring_specs: Sequence[ObjectiveSpec],
+    args: argparse.Namespace,
+) -> SelectionEvaluation:
+    method = parse_method_name(args.method)
+    selection_candidates, filtered_candidates, active_limits, scenario = _selection_inputs(
+        candidates, scoring_specs, args
     )
-    if not scenario_front:
-        raise ValueError("No Pareto candidates remained after rebuilding the scenario front.")
-    result = select_candidate(
-        scenario_front,
+    option_maps = {
+        name: _parse_key_value_pairs(getattr(args, name, None) or [], value_name=name)
+        for name in ("weight", "target", "scale")
+    }
+    priority = getattr(args, "priority", None)
+    if priority is not None and method != "lexicographic":
+        raise ValueError("--priority requires method=lexicographic.")
+    if priority is not None and getattr(args, "objectives", None):
+        raise ValueError("Choose either --priority or --objectives.")
+    active_specs = _resolve_active_objective_metrics(
         scoring_specs,
-        method=method,
+        filtered_candidates,
         objectives_arg=getattr(args, "objectives", None),
-        weight_pairs=getattr(args, "weight", None),
-        target_pairs=getattr(args, "target", None),
-        priority_arg=getattr(args, "priority", None),
+        priority_arg=priority,
+        target_map=option_maps["target"],
+        method=method,
     )
+    active_metrics = [spec.metric for spec in active_specs]
+    if not active_metrics or len(set(active_metrics)) != len(active_metrics):
+        raise ValueError("Choose at least one distinct objective.")
+    for option, values in option_maps.items():
+        unknown = values.keys() - set(active_metrics)
+        if unknown:
+            raise ValueError(f"--{option} names inactive objectives: {', '.join(sorted(unknown))}")
+
+    if method in WEIGHTED_METHODS:
+        weights = _weights_for_metrics(active_metrics, option_maps["weight"])
+        active_specs = [
+            spec for spec, weight in zip(active_specs, weights) if weight > 0.0
+        ]
+    effective_metrics = [spec.metric for spec in active_specs]
+    effective_pairs = {
+        name: [f"{metric}={values[metric]}" for metric in effective_metrics if metric in values]
+        for name, values in option_maps.items()
+    }
+    weight_step = getattr(args, "sensitivity_weight_fraction", None)
+    if weight_step is None and method in WEIGHTED_METHODS:
+        weight_step = 0.01
+
+    active_front = build_objective_front(filtered_candidates, active_specs)
+    # Exact reference targets can favor a dominated candidate.
+    selection_pool = filtered_candidates if method == "reference" else active_front
+    result = select_candidate(
+        selection_pool,
+        active_specs,
+        method=method,
+        weight_pairs=effective_pairs["weight"],
+        target_pairs=effective_pairs["target"],
+        scale_pairs=effective_pairs["scale"],
+        sensitivity_weight_fraction=weight_step if weight_step != 0 else None,
+        sensitivity_target_scale=getattr(args, "sensitivity_target_scales", None),
+    )
+    return SelectionEvaluation(
+        selection_candidates=selection_candidates,
+        filtered_candidates=filtered_candidates,
+        active_limits=active_limits,
+        active_specs=active_specs,
+        active_front=active_front,
+        selection_pool=selection_pool,
+        scenario=scenario,
+        result=result,
+    )
+
+
+def _objective_deltas(
+    objectives: Mapping[str, float], selected: Mapping[str, float]
+) -> dict[str, Any]:
+    deltas: dict[str, Any] = {}
+    statuses: dict[str, dict[str, str]] = {}
+    for metric, value in objectives.items():
+        baseline = selected[metric]
+        delta = value - baseline
+        if math.isnan(delta):
+            deltas[metric] = None
+            statuses[metric] = {"status": "undefined", "reason": "equal_infinite_values"}
+        elif math.isinf(delta) and math.isfinite(value) and math.isfinite(baseline):
+            deltas[metric] = None
+            statuses[metric] = {"status": "invalid", "reason": "delta_overflow"}
+        else:
+            deltas[metric] = delta
+    if statuses:
+        deltas["metric_status"] = statuses
+    return deltas
+
+
+def _candidate_labels(candidates: Sequence[ParetoCandidate]) -> dict[str, str]:
+    """Abbreviate legacy full hashes while keeping the displayed filenames distinct."""
+    filenames = {candidate.filename for candidate in candidates}
+    groups: dict[str, list[str]] = {}
+    for filename in sorted(filenames):
+        if re.fullmatch(r"[0-9a-f]{64}\.json", filename):
+            prefix = filename[:PARETO_FILENAME_PREFIX_LENGTH]
+            groups.setdefault(prefix, []).append(filename)
+
+    labels = {}
+    for group in groups.values():
+        for filename in group:
+            for width in range(PARETO_FILENAME_PREFIX_LENGTH, 64):
+                prefix = filename[:width]
+                label = f"{prefix}.json"
+                if label in filenames:
+                    continue
+                if any(other != filename and other.startswith(prefix) for other in group):
+                    continue
+                labels[filename] = label
+                break
+    return labels
+
+
+def build_selection_record(
+    evaluation: SelectionEvaluation, args: argparse.Namespace
+) -> dict[str, Any]:
+    result = evaluation.result
+    pool = evaluation.selection_pool
+    active_metrics = [spec.metric for spec in evaluation.active_specs]
+    requested_count = getattr(args, "show_top", None)
+    show_top = 5 if requested_count is None else int(requested_count)
+    if show_top < 1:
+        raise ValueError("--show-top must be positive.")
+    rows = _ranked_rows(
+        pool,
+        active_metrics,
+        result.details["ranking_order"],
+        result.details["score_vector"],
+        limit=show_top,
+    )
+    loaded_candidates = evaluation.selection_candidates
+    fingerprints = [
+        (candidate.filename, candidate.file_sha256) for candidate in loaded_candidates
+    ]
+    candidate_set_hash = hashlib.sha256(
+        json.dumps(fingerprints, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    ).hexdigest()
+    secondary_scores = result.details.get("secondary_score_vector")
+    for row, index in zip(rows, result.details["ranking_order"]):
+        row["file_sha256"] = pool[int(index)].file_sha256
+        row["objective_deltas"] = _objective_deltas(row["objectives"], result.objective_values)
+        if result.method != "lexicographic":
+            row["score_margin"] = result.score - row["score"]
+        if secondary_scores is not None:
+            row["secondary_score"] = secondary_scores[int(index)]
+
+    qualification_path = getattr(args, "qualification", None)
+    qualification = (
+        qualification_for_candidates(
+            load_qualification(qualification_path), [row["file_sha256"] for row in rows]
+        )
+        if qualification_path is not None
+        else None
+    )
+    details = _public_selection_details(result.details)
+    payload = {
+        "schema_version": SELECTION_RECORD_VERSION,
+        "metric_definition_version": CORE_METRIC_DEFINITION_VERSION,
+        "candidate_set_sha256": candidate_set_hash,
+        "candidate_labels": _candidate_labels(loaded_candidates),
+        "loaded_count": len(loaded_candidates),
+        "retained_count": len(evaluation.filtered_candidates),
+        "active_front_count": len(evaluation.active_front),
+        "selection_count": len(pool),
+        "normalization_scope": (
+            "post_limit_pool" if result.method == "reference" else "active_front"
+        ),
+        "applied_limits": evaluation.active_limits,
+        "objectives": [
+            (
+                spec.to_config()
+                if evaluation.scenario is None
+                else {"metric": spec.metric, "goal": spec.goal, "scenario": evaluation.scenario}
+            )
+            for spec in evaluation.active_specs
+        ],
+        "method": result.method,
+        "method_description": _method_explanation(result.method),
+        "settings": {
+            key: details[key]
+            for key in ("scaling", "weights", "scales", "targets", "priority")
+            if key in details
+        },
+        "selected": {
+            "file": result.candidate.filename,
+            "hash": Path(result.candidate.filename).stem,
+            "file_sha256": result.candidate.file_sha256,
+            "score": float(result.score),
+            "objectives": result.objective_values,
+            "details": details,
+        },
+        "top_candidates": rows,
+        "sensitivity": result.details.get("sensitivity"),
+        "qualification": qualification,
+    }
+    if evaluation.scenario is not None:
+        payload.update(
+            {
+                "scenario": evaluation.scenario,
+                "front_scope": "saved_aggregate_pareto_members",
+                "scenario_front_count": len(evaluation.active_front),
+                "scenario_front_complete": False,
+            }
+        )
+    return _json_ready(payload)
+
+
+def run_from_args(args: argparse.Namespace) -> SelectionResult | None:
+    pareto_dir, candidates, scoring_specs = load_selection_candidates(getattr(args, "path", None))
+    if getattr(args, "front", False) or getattr(args, "list_metrics", False):
+        print(_format_inspection(pareto_dir, candidates, scoring_specs, args))
+        return None
+    evaluation = evaluate_selection(candidates, scoring_specs, args)
+    record = build_selection_record(evaluation, args)
+    result = evaluation.result
+    filtered_candidates = evaluation.filtered_candidates
+    scenario = evaluation.scenario
+    active_limits = evaluation.active_limits
     selected_output = _prepare_selected_output(
         getattr(args, "save_selected", None),
         pareto_dir,
@@ -1815,55 +2556,20 @@ def run_from_args(args: argparse.Namespace) -> SelectionResult:
             _install_selected(selected_stage, selected_output)
             selected_stage = None
         if filtered_output is not None and filtered_stage is not None:
-            filtered_manifest = _install_filtered(
-                filtered_stage,
-                filtered_output,
-            )
+            _install_filtered(filtered_stage, filtered_output)
+            filtered_manifest = filtered_output / FILTERED_SELECTION_MANIFEST
             filtered_stage = None
     finally:
         if selected_stage is not None:
             _remove_selected_stage(selected_stage)
         if filtered_stage is not None and filtered_stage.exists():
             _remove_export_tree(filtered_stage)
-    show_top = max(1, int(getattr(args, "show_top", 1) or 1))
     if getattr(args, "json_output", False):
-        ranking_order = result.details.get("ranking_order") or [scenario_front.index(result.candidate)]
-        score_vector = result.details.get("score_vector") or [result.score] * len(scenario_front)
-        active_metrics = result.details.get("active_metrics") or list(result.objective_values)
-        payload = {
-            "pareto_dir": str(pareto_dir),
-            "loaded_count": len(candidates),
-            "retained_count": len(filtered_candidates),
-            "applied_limits": _json_ready(active_limits),
-            "method": result.method,
-            "method_description": _method_explanation(result.method),
-            "selected": {
-                "file": result.candidate.path.name,
-                "hash": result.candidate.path.stem,
-                "path": str(result.candidate.path),
-                "score": float(result.score),
-                "objectives": _json_ready(result.objective_values),
-                "details": _public_selection_details(result.details),
-            },
-            "top_candidates": _json_ready(
-                _ranked_rows(
-                    scenario_front,
-                    active_metrics,
-                    ranking_order,
-                    score_vector,
-                    limit=show_top,
-                )
-            ),
-        }
-        if scenario is not None:
-            payload.update(
-                {
-                    "scenario": scenario,
-                    "front_scope": "saved_aggregate_pareto_members",
-                    "scenario_front_count": len(scenario_front),
-                    "scenario_front_complete": False,
-                }
-            )
+        payload = record
+        payload["pareto_dir"] = str(pareto_dir)
+        payload["selected"]["path"] = str(result.candidate.path)
+        for row, index in zip(payload["top_candidates"], result.details["ranking_order"]):
+            row["path"] = str(evaluation.selection_pool[int(index)].path)
         if selected_output is not None:
             payload["selected"]["saved_path"] = str(selected_output)
         if filtered_output is not None and filtered_manifest is not None:
@@ -1872,22 +2578,14 @@ def run_from_args(args: argparse.Namespace) -> SelectionResult:
                 "manifest": str(filtered_manifest),
                 "count": len(filtered_candidates),
             }
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False))
     else:
-        output = format_selection_result(
-            pareto_dir,
-            candidates=scenario_front,
-            loaded_count=len(candidates),
-            retained_count=len(filtered_candidates),
-            scenario=scenario,
-            scenario_front_count=len(scenario_front) if scenario is not None else None,
-            active_limits=active_limits,
-            result=result,
-            show_top=show_top,
-        )
+        output = format_selection_result(pareto_dir, evaluation, record, args)
         saved_lines: List[str] = []
         if selected_output is not None:
-            saved_lines.append(f"Saved selected member: {_display_path(selected_output)}")
+            saved_lines.append(
+                f"Saved selected member: {_display_path(selected_output)}"
+            )
         if filtered_output is not None and filtered_manifest is not None:
             saved_lines.append(
                 f"Saved filtered members: {len(filtered_candidates)} to "
@@ -1902,5 +2600,8 @@ def run_from_args(args: argparse.Namespace) -> SelectionResult:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    run_from_args(args)
+    try:
+        run_from_args(args)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     return 0

@@ -69,9 +69,6 @@ async def refresh_protective_authoritative_state(
         return await _refresh_protective_authoritative_state(
             bot, require_balance=require_balance
         )
-    return await _refresh_protective_authoritative_state(
-        bot, require_balance=require_balance
-    )
 
 
 async def _refresh_protective_authoritative_state(
@@ -335,14 +332,8 @@ async def capture_positions_staged_snapshot(bot) -> tuple[object, list[dict]]:
 def authoritative_staged_refresh_plan(bot) -> set[str]:
     """Return the minimal staged authoritative surfaces needed this cycle."""
     pending = set(getattr(bot, "_authoritative_pending_confirmations", {}) or {})
-    trailing_recovery_due = getattr(bot, "_trailing_fill_recovery_prefetch_due", None)
-    should_prefetch_trailing_recovery = bool(
-        callable(trailing_recovery_due) and trailing_recovery_due()
-    )
     if pending == {"open_orders"}:
         plan = {"open_orders"}
-        if should_prefetch_trailing_recovery:
-            bot._schedule_routine_fill_refresh_prefetch(reason="trailing_recovery")
         bot._authoritative_refresh_plan_surfaces = set(plan)
         return plan
     plan = {"balance", "positions", "open_orders", "fills"}
@@ -354,15 +345,6 @@ def authoritative_staged_refresh_plan(bot) -> set[str]:
         if not coverage_ready:
             logging.debug(
                 "[state] staged fills refresh required: risk lookback coverage unproven"
-            )
-        elif (
-            should_prefetch_trailing_recovery
-            and bot._staged_fills_can_prefetch_routine()
-            and bot._schedule_routine_fill_refresh_prefetch(reason="trailing_recovery")
-        ):
-            plan.discard("fills")
-            logging.debug(
-                "[state] trailing fill recovery scheduled outside blocking staged refresh"
             )
         elif not bot._staged_fills_refresh_due():
             plan.discard("fills")
@@ -680,6 +662,23 @@ def record_staged_refresh_timing_summary(
     summaries.pop(plan_key, None)
 
 
+def _refresh_progress_log_level(bot, plan, pending, now_ms, *, repeated):
+    """Coalesce equivalent slow refreshes across successive refresh tasks."""
+    if repeated:
+        return logging.DEBUG, 0
+    states = getattr(bot, "_staged_refresh_progress_log_state", None)
+    if states is None:
+        states = {}
+        bot._staged_refresh_progress_log_state = states
+    key = (tuple(sorted(plan)), pending)
+    last, repeats = states.get(key, (None, 0))
+    if last is not None and 0 <= now_ms - last < 300_000:
+        states[key] = (last, repeats + 1)
+        return logging.DEBUG, 0
+    states[key] = (now_ms, 0)
+    return logging.INFO, repeats
+
+
 async def log_staged_refresh_progress_until(
     bot,
     plan: set[str],
@@ -708,16 +707,18 @@ async def log_staged_refresh_progress_until(
             )
             if not pending:
                 return
-            elapsed_ms = int(max(0, _utc_ms() - wall_started_ms))
+            now = _utc_ms()
+            elapsed_ms = int(max(0, now - wall_started_ms))
             completed = " ".join(
                 f"{surface}={int(timings_ms[surface])}ms"
                 for surface in sorted(timings_ms)
                 if surface not in pending
             )
-            key = pending
-            level = logging.INFO if key not in logged_pending else logging.DEBUG
-            repeated = key in logged_pending
-            logged_pending.add(key)
+            repeated = pending in logged_pending
+            logged_pending.add(pending)
+            level, repeats = _refresh_progress_log_level(
+                bot, plan, pending, now, repeated=repeated
+            )
             event_emitters.emit_state_refresh_progress_event(
                 bot,
                 plan=plan,
@@ -730,15 +731,17 @@ async def log_staged_refresh_progress_until(
                 },
                 threshold_s=threshold_s,
                 repeated=repeated,
-                level="info" if level >= logging.INFO else "debug",
+                level="debug" if repeated else "info",
+                suppressed_refreshes=repeats,
             )
             logging.log(
                 level,
-                "[state] staged refresh still waiting | plan=%s | pending=%s | elapsed=%dms%s",
+                "[state] staged refresh still waiting | plan=%s | pending=%s | elapsed=%dms%s%s",
                 ",".join(sorted(plan)),
                 ",".join(pending),
                 elapsed_ms,
                 f" | completed={completed}" if completed else "",
+                f" | suppressed_refreshes={repeats}" if repeats else "",
             )
             await bot._sleep_unless_shutdown(
                 interval_s, stage="staged_refresh_progress"

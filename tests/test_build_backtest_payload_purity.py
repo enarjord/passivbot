@@ -8,6 +8,7 @@ Synthetic fixtures, millisecond runtime. Deliberately do NOT call
 `execute_backtest` — the Rust engine is invariant under the refactor, and
 these tests need to run in a tight loop when the refactor lands.
 """
+from config.universe import set_side_universe_sources
 
 from copy import deepcopy
 
@@ -20,24 +21,24 @@ from backtest import (
     _validate_hlcvs_valid_windows,
     build_backtest_payload,
 )
-from config_utils import get_template_config
+from config.schema import get_expanded_config_prototype
 from ohlcv_utils import aggregate_hlcvs
 import utils
 
 
 def _base_config(candle_interval_minutes: int = 1) -> dict:
-    cfg = get_template_config()
+    cfg = get_expanded_config_prototype()
     cfg["backtest"]["exchanges"] = ["binance"]
     cfg["backtest"]["coins"] = {"binance": ["BTC"]}
     cfg["backtest"]["candle_interval_minutes"] = candle_interval_minutes
     cfg["backtest"]["filter_by_min_effective_cost"] = False
     cfg["backtest"]["start_date"] = "2021-01-01"
     cfg["backtest"]["end_date"] = "2021-01-02"
-    cfg["backtest"]["maker_fee_override"] = None
-    cfg["backtest"]["taker_fee_override"] = None
-    cfg["live"]["warmup_ratio"] = 0.0
-    cfg["live"]["max_warmup_minutes"] = 0
-    cfg["live"]["hedge_mode"] = False
+    cfg["backtest"]["maker_fee_override_fraction"] = None
+    cfg["backtest"]["taker_fee_override_fraction"] = None
+    cfg['bot']["portfolio"]['warmup']['activation_span_fraction'] = 0.0
+    cfg['bot']["portfolio"]['warmup']['max_minutes'] = None
+    cfg['bot']["portfolio"]['hedge_mode'] = False
     return cfg
 
 
@@ -82,16 +83,18 @@ def test_build_backtest_payload_keeps_per_side_approved_coin_universe():
     n_minutes = 60
     coins = ["COIN1", "COIN2", "COIN3", "COIN4"]
     config = _base_config(candle_interval_minutes=1)
+    for side in ("long", "short"):
+        config["bot"][side]["enabled"] = True
     config["backtest"]["coins"] = {"binance": coins}
-    config["live"]["approved_coins"] = {
+    set_side_universe_sources(config, 'approved_coins', {
         "long": ["COIN1", "COIN2", "COIN3"],
         "short": ["COIN1", "COIN2", "COIN3", "COIN4"],
-    }
-    config["live"]["ignored_coins"] = {"long": [], "short": []}
-    config["bot"]["long"]["total_wallet_exposure_limit"] = 1.0
-    config["bot"]["long"]["n_positions"] = 3
-    config["bot"]["short"]["total_wallet_exposure_limit"] = 1.0
-    config["bot"]["short"]["n_positions"] = 4
+    })
+    set_side_universe_sources(config, 'ignored_coins', {"long": [], "short": []})
+    config["bot"]["long"]["risk"]["total_wallet_exposure_limit_ratio"] = 1.0
+    config["bot"]["long"]["risk"]["max_positions"] = 3
+    config["bot"]["short"]["risk"]["total_wallet_exposure_limit_ratio"] = 1.0
+    config["bot"]["short"]["risk"]["max_positions"] = 4
     mss = {
         coin: {
             "qty_step": 0.001,
@@ -119,8 +122,8 @@ def test_build_backtest_payload_keeps_per_side_approved_coin_universe():
     payload = build_backtest_payload(hlcvs, mss, config, "binance", btc_usd_prices, timestamps)
     coin4_idx = payload.backtest_params["coins"].index("COIN4")
 
-    assert payload.bot_params_list[coin4_idx]["long"]["wallet_exposure_limit"] == 0.0
-    assert payload.bot_params_list[coin4_idx]["short"]["wallet_exposure_limit"] != 0.0
+    assert payload.bot_params_list[coin4_idx]["long"]["wallet_exposure_limit_ratio"] == 0.0
+    assert payload.bot_params_list[coin4_idx]["short"]["wallet_exposure_limit_ratio"] != 0.0
     assert payload.bot_params_list[coin4_idx]["long"]["entry_eligible"] is False
     assert payload.bot_params_list[coin4_idx]["short"]["entry_eligible"] is True
 
@@ -211,11 +214,11 @@ def test_build_backtest_payload_marks_normal_forced_coin_active():
     n_minutes = 60
     config = _base_config(candle_interval_minutes=1)
     config["backtest"]["coins"] = {"binance": ["BTC", "OM"]}
-    config["live"]["approved_coins"] = {"long": ["BTC", "OM"], "short": []}
-    config["live"]["ignored_coins"] = {"long": [], "short": []}
-    config["bot"]["long"]["total_wallet_exposure_limit"] = 1.0
-    config["bot"]["long"]["n_positions"] = 2
-    config["coin_overrides"] = {"OM": {"live": {"forced_mode_long": "normal"}}}
+    set_side_universe_sources(config, 'approved_coins', {"long": ["BTC", "OM"], "short": []})
+    set_side_universe_sources(config, 'ignored_coins', {"long": [], "short": []})
+    config["bot"]["long"]["risk"]["total_wallet_exposure_limit_ratio"] = 1.0
+    config["bot"]["long"]["risk"]["max_positions"] = 2
+    config["coin_overrides"] = {"OM": {"live": {"modes": {"long": "normal"}}}}
     mss = {
         coin: {
             "qty_step": 0.001,
@@ -252,8 +255,8 @@ def test_build_backtest_payload_applies_market_settings_override():
     n_minutes = 60
     config = _base_config(candle_interval_minutes=1)
     config["backtest"]["coins"] = {"binance": ["TON"]}
-    config["live"]["approved_coins"] = {"long": ["TON"], "short": []}
-    config["live"]["ignored_coins"] = {"long": [], "short": []}
+    set_side_universe_sources(config, 'approved_coins', {"long": ["TON"], "short": []})
+    set_side_universe_sources(config, 'ignored_coins', {"long": [], "short": []})
     config["backtest"]["market_settings"] = {"overrides": {"TON": {"c_mult": 1.0}}}
     mss = {
         "TON": {
@@ -286,8 +289,8 @@ def test_build_backtest_payload_prefers_exchange_market_settings_override():
     n_minutes = 60
     config = _base_config(candle_interval_minutes=1)
     config["backtest"]["coins"] = {"combined": ["TON"]}
-    config["live"]["approved_coins"] = {"long": ["TON"], "short": []}
-    config["live"]["ignored_coins"] = {"long": [], "short": []}
+    set_side_universe_sources(config, 'approved_coins', {"long": ["TON"], "short": []})
+    set_side_universe_sources(config, 'ignored_coins', {"long": [], "short": []})
     config["backtest"]["market_settings"] = {
         "overrides": {"TON": {"c_mult": 1.0}},
         "overrides_by_exchange": {"bybit": {"TON": {"c_mult": 0.1}}},
@@ -322,8 +325,8 @@ def test_build_backtest_payload_defaults_missing_c_mult_with_warning(caplog):
     n_minutes = 60
     config = _base_config(candle_interval_minutes=1)
     config["backtest"]["coins"] = {"binance": ["TON"]}
-    config["live"]["approved_coins"] = {"long": ["TON"], "short": []}
-    config["live"]["ignored_coins"] = {"long": [], "short": []}
+    set_side_universe_sources(config, 'approved_coins', {"long": ["TON"], "short": []})
+    set_side_universe_sources(config, 'ignored_coins', {"long": [], "short": []})
     mss = {
         "TON": {
             "qty_step": 0.01,
@@ -368,8 +371,8 @@ def test_build_backtest_payload_rejects_invalid_explicit_c_mult(bad_c_mult):
     n_minutes = 60
     config = _base_config(candle_interval_minutes=1)
     config["backtest"]["coins"] = {"binance": ["TON"]}
-    config["live"]["approved_coins"] = {"long": ["TON"], "short": []}
-    config["live"]["ignored_coins"] = {"long": [], "short": []}
+    set_side_universe_sources(config, 'approved_coins', {"long": ["TON"], "short": []})
+    set_side_universe_sources(config, 'ignored_coins', {"long": [], "short": []})
     config["backtest"]["market_settings"] = {
         "overrides": {"TON": {"c_mult": bad_c_mult}}
     }
@@ -524,26 +527,14 @@ def test_build_backtest_payload_propagates_metrics_only_flag():
     assert payload.backtest_params["metrics_only"] is True
 
 
-def test_build_backtest_payload_propagates_skip_btc_analysis_hint():
+def test_build_backtest_payload_rejects_removed_denomination_hint():
     start_ts = 1609459200000
-    n_minutes = 60
     config = _base_config(candle_interval_minutes=1)
     mss = _base_mss(start_ts)
-    hlcvs, btc, timestamps = _synthetic_1m_hlcvs(n_minutes, start_ts)
-
-    payload = build_backtest_payload(
-        hlcvs,
-        mss,
-        config,
-        "binance",
-        btc,
-        timestamps,
-        metrics_only=True,
-        skip_btc_analysis=True,
-    )
-
-    assert payload.backtest_params["metrics_only"] is True
-    assert payload.backtest_params["skip_btc_analysis"] is True
+    hlcvs, btc, timestamps = _synthetic_1m_hlcvs(60, start_ts)
+    with pytest.raises(TypeError, match="skip_btc_analysis"):
+        build_backtest_payload(hlcvs, mss, config, "binance", btc, timestamps,
+                               metrics_only=True, skip_btc_analysis=True)
 
 
 def test_hlcvs_valid_window_rejects_nonfinite_price_inside_valid_window():
@@ -779,33 +770,47 @@ def test_gpu_hlcvs_validation_rejects_nan_first_valid_boundary():
 
 
 def test_gpu_hlcvs_validation_rejects_nan_forced_delist_endpoint():
-    hlcvs = np.ones((1402, 1, 4), dtype=np.float64)
-    hlcvs[1, 0] = np.nan
+    # Exactly 24h (1440 elapsed minutes) is not a forced-delist tail.
+    non_delist = np.ones((1442, 1, 4), dtype=np.float64)
+    non_delist[1, 0] = np.nan
+    _validate_hlcvs_valid_windows(non_delist, None, ["BTC"], [0], [1], allow_internal_nan_gaps=True)
 
+    # One minute past 24h (1441 elapsed minutes) triggers forced-delist endpoint validation.
+    delist = np.ones((1443, 1, 4), dtype=np.float64)
+    delist[1, 0] = np.nan
     with pytest.raises(ValueError, match="all-NaN H/L/C.*forced-delist endpoint"):
-        _validate_hlcvs_valid_windows(
-            hlcvs,
-            None,
-            ["BTC"],
-            [0],
-            [1],
-            allow_internal_nan_gaps=True,
-        )
+        _validate_hlcvs_valid_windows(delist, None, ["BTC"], [0], [1], allow_internal_nan_gaps=True)
 
 
 def test_gpu_hlcvs_raw_delist_gate_scales_with_candle_interval():
-    hlcvs = np.ones((1502, 1, 4), dtype=np.float64)
-    hlcvs[1, 0, :3] = np.nan
-
+    # Raw 1m rows with candle_interval_minutes=5, end=9 (5m bar 1 = rows 5..9 all-NaN):
+    # 1450 rows = 290 5m bars -> 288 trailing bars (exact 24h); 1455 rows -> 289 (>24h -> forced delist).
+    exact_24h_1m = np.ones((1450, 1, 4), dtype=np.float64)
+    exact_24h_1m[5:10, 0, :3] = np.nan
     _validate_hlcvs_valid_windows(
-        hlcvs,
-        None,
-        ["BTC"],
-        [0],
-        [1],
-        allow_internal_nan_gaps=True,
-        candle_interval_minutes=5,
+        exact_24h_1m, None, ["BTC"], [0], [9], allow_internal_nan_gaps=True, candle_interval_minutes=5
     )
+
+    over_24h_1m = np.ones((1455, 1, 4), dtype=np.float64)
+    over_24h_1m[5:10, 0, :3] = np.nan
+    with pytest.raises(ValueError, match="all-NaN H/L/C.*forced-delist endpoint"):
+        _validate_hlcvs_valid_windows(
+            over_24h_1m, None, ["BTC"], [0], [9], allow_internal_nan_gaps=True, candle_interval_minutes=5
+        )
+
+    # Pre-aggregated 5m rows: 290 bars with end=1 -> 288 trailing (24h); 291 -> 289 (>24h).
+    ts_5m = np.arange(291, dtype=np.int64) * 5 * 60_000
+    exact_24h_5m = np.ones((290, 1, 4), dtype=np.float64)
+    exact_24h_5m[1, 0, :3] = np.nan
+    _validate_hlcvs_valid_windows(
+        exact_24h_5m, ts_5m[:290], ["BTC"], [0], [1], allow_internal_nan_gaps=True, candle_interval_minutes=5
+    )
+    over_24h_5m = np.ones((291, 1, 4), dtype=np.float64)
+    over_24h_5m[1, 0, :3] = np.nan
+    with pytest.raises(ValueError, match="all-NaN H/L/C.*forced-delist endpoint"):
+        _validate_hlcvs_valid_windows(
+            over_24h_5m, ts_5m, ["BTC"], [0], [1], allow_internal_nan_gaps=True, candle_interval_minutes=5
+        )
 
 
 def test_build_backtest_payload_allows_sparse_nan_outside_valid_window():
@@ -890,10 +895,10 @@ def test_build_backtest_payload_allows_empty_multicoin_valid_window():
     coins = ["BTC", "EMPTY"]
     config = _base_config(candle_interval_minutes=1)
     config["backtest"]["coins"] = {"binance": coins}
-    config["live"]["approved_coins"] = {"long": coins, "short": []}
-    config["live"]["ignored_coins"] = {"long": [], "short": []}
-    config["bot"]["long"]["total_wallet_exposure_limit"] = 1.0
-    config["bot"]["long"]["n_positions"] = 2
+    set_side_universe_sources(config, 'approved_coins', {"long": coins, "short": []})
+    set_side_universe_sources(config, 'ignored_coins', {"long": [], "short": []})
+    config["bot"]["long"]["risk"]["total_wallet_exposure_limit_ratio"] = 1.0
+    config["bot"]["long"]["risk"]["max_positions"] = 2
     mss = {
         coin: {
             "qty_step": 0.001,

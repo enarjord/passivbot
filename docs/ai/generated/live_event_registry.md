@@ -18,6 +18,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `cache.load.completed`
 - `cache.warmup_decision`
 - `candle.coverage_checked`
+- `candle.ohlc_envelope_repaired`
 - `candle.tail_projected`
 - `candle.websocket_status`
 - `config.market_compatibility`
@@ -28,12 +29,15 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `ema.bundle.completed`
 - `ema.bundle.started`
 - `ema.fallback_used`
+- `ema.rms_provisional_gaps_used`
+- `ema.rms_read_failed`
 - `ema.unavailable`
 - `entry.initial_eligibility`
 - `entry.min_effective_cost_blocked`
 - `exchange.config_refresh`
 - `exchange.time_sync`
 - `execution.ambiguous`
+- `execution.bitunix_create_recovery_expired`
 - `execution.cancel_ambiguous_terminal`
 - `execution.cancel_connector_call_started`
 - `execution.cancel_deferred`
@@ -60,6 +64,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `forager.eligibility_changed`
 - `forager.feature_unavailable`
 - `forager.selection`
+- `health.held_position_uncovered_close_stalled`
 - `health.summary`
 - `hsl.cooldown_ended`
 - `hsl.cooldown_started`
@@ -73,9 +78,12 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `order.churn_actions_accounted`
 - `order.churn_admission`
 - `order.churn_evidence`
+- `order.close_replacement_timing`
+- `order.resting_close_preserved`
 - `order_wave.completed`
 - `order_wave.started`
 - `planning.defer_summary`
+- `planning.ordinary_planning_starved`
 - `planning.unavailable`
 - `position.changed`
 - `remote_call.failed`
@@ -86,6 +94,8 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `risk.entry_cooldown_delta_anchored`
 - `risk.input.status`
 - `risk.mode_changed`
+- `risk.realized_close_recovery`
+- `risk.realized_close_reservation_expired`
 - `risk.realized_loss_gate_blocked`
 - `runtime.started`
 - `rust_orchestrator.called`
@@ -94,6 +104,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `snapshot.built`
 - `state.refresh_progress`
 - `state.refresh_timing`
+- `strategy.close_availability`
 - `trailing.status`
 - `unstuck.selection`
 - `unstuck.status`
@@ -177,6 +188,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `exchange_config_refresh`
 - `exchange_config_refresh_failed`
 - `exchange_exception`
+- `exchange_margin_retry`
 - `exchange_time_sync`
 - `exchange_time_sync_unavailable`
 - `execution_loop_error_burst`
@@ -207,6 +219,8 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `min_effective_cost_blocked`
 - `new_fill`
 - `new_fill_batch`
+- `no_entries_with_free_slots`
+- `ohlc_envelope_repaired`
 - `open_orders_snapshot_delta`
 - `open_tail_projection`
 - `optional_ema_dropped`
@@ -216,13 +230,28 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `order_churn_history`
 - `order_churn_market_data_unavailable`
 - `order_write_signer_rejected`
+- `ordinary_create_wave_stopped`
 - `pending_exchange_config`
 - `periodic_health_summary`
+- `persistent_feature_exclusion`
 - `pipeline_closing`
 - `pre_create_market_snapshot_unavailable`
 - `pre_create_planning_snapshot_invalid`
 - `queue_full`
 - `ranking_features_unavailable`
+- `realized_close_admission_deferred`
+- `realized_close_ambiguous_fill_identity`
+- `realized_close_conflicting_fill_identity`
+- `realized_close_conflicting_fill_quantity`
+- `realized_close_conflicting_resting_side`
+- `realized_close_duplicate_client_order_id`
+- `realized_close_duplicate_exchange_order_id`
+- `realized_close_lookup_unavailable`
+- `realized_close_lookup_unsupported`
+- `realized_close_missing_remaining_qty`
+- `realized_close_order_evidence_unavailable`
+- `realized_close_unknown_reduce_only`
+- `realized_close_unknown_resting_execution_type`
 - `realized_loss_gate_blocked`
 - `recent_execution`
 - `remote_fetch`
@@ -234,13 +263,16 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `staged_refresh_timing`
 - `startup_error`
 - `startup_phase_ready`
+- `startup_refresh_pending`
 - `state_change_detected`
 - `submitted_to_exchange`
 - `trailing_status`
+- `unresolved_create_attempt`
 - `unstuck_selection`
 - `unstuck_status`
 - `warmup_cache_decision`
 - `websocket_reconnect`
+- `write_confirmation_pending`
 
 ## Debug Profiles
 

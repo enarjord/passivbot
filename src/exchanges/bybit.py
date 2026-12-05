@@ -4,11 +4,11 @@ from uuid import uuid4
 import asyncio
 import math
 import ccxt
-from copy import deepcopy
 from collections import defaultdict
 from utils import symbol_to_coin, ts_to_date, utc_ms
 from config.access import require_live_value
 from passivbot_exceptions import FatalBotException
+from live.state_refresh import AuthoritativeSurfaceUnavailable
 from pure_funcs import (
     floatify,
     calc_hash,
@@ -31,6 +31,14 @@ class BybitBot(CCXTBot):
                 client.options["brokerId"] = self.broker_code
 
     # ═══════════════════ HOOK OVERRIDES ═══════════════════
+
+    def _realized_close_exact_lookup_routes(self, symbol, exchange_order_id, client_order_id):
+        if getattr(self.cca, "has", {}).get("fetchCanceledAndClosedOrders") is True:
+            identity = (
+                {"orderId": exchange_order_id}
+                if exchange_order_id else {"orderLinkId": client_order_id}
+            )
+            yield self.cca.fetch_canceled_and_closed_orders, (symbol, None, 2, identity), True
 
     @staticmethod
     def _strict_position_idx(raw_position_idx) -> int:
@@ -88,29 +96,84 @@ class BybitBot(CCXTBot):
 
     # ═══════════════════ BYBIT-SPECIFIC METHODS ═══════════════════
 
+    @staticmethod
+    def _require_open_order_id(order) -> str:
+        if not isinstance(order, dict):
+            raise AuthoritativeSurfaceUnavailable("open_orders", "invalid_order")
+        order_id = order.get("id")
+        if isinstance(order_id, str) and order_id.strip():
+            return order_id
+        raise AuthoritativeSurfaceUnavailable("open_orders", "invalid_order_id")
+
+    @staticmethod
+    def _open_order_page_cursor(orders: list):
+        """Return the page's non-empty Bybit cursor, if it has one.
+
+        CCXT copies ``nextPageCursor`` onto one raw order before sorting the
+        parsed page, so the cursor may sit on an order already collected.
+        """
+        cursor = None
+        for order in orders:
+            info = order.get("info")
+            if not isinstance(info, dict) or "nextPageCursor" not in info:
+                continue
+            raw_cursor = info.get("nextPageCursor")
+            if raw_cursor in (None, ""):
+                continue
+            if not isinstance(raw_cursor, str) or not raw_cursor.strip():
+                raise AuthoritativeSurfaceUnavailable(
+                    "open_orders", "invalid_pagination_cursor"
+                )
+            if cursor is not None and raw_cursor != cursor:
+                raise AuthoritativeSurfaceUnavailable(
+                    "open_orders", "conflicting_pagination_cursors"
+                )
+            cursor = raw_cursor
+        return cursor
+
     async def _do_fetch_open_orders(self, symbol: str = None) -> list:
-        """Bybit: Handle nextPageCursor pagination."""
+        """Bybit: paginate open orders and fail closed on an incomplete snapshot."""
         open_orders = []
         seen_ids = set()
+        seen_cursors = set()
         limit = 50
-        fetched = await self.cca.fetch_open_orders(symbol=symbol, limit=limit)
+        params = {"paginate": False}
 
-        while True:
-            if all(elm["id"] in seen_ids for elm in fetched):
-                break
-            next_page_cursor = None
-            for elm in fetched:
-                if elm["id"] in seen_ids:
-                    continue
-                seen_ids.add(elm["id"])
-                open_orders.append(elm)
-                if "nextPageCursor" in elm.get("info", {}):
-                    next_page_cursor = elm["info"]["nextPageCursor"]
-            if len(fetched) < limit or next_page_cursor is None:
-                break
+        for _ in range(1000):
             fetched = await self.cca.fetch_open_orders(
-                symbol=symbol, limit=limit, params={"cursor": next_page_cursor}
+                symbol=symbol, limit=limit, params=params
             )
+            if not isinstance(fetched, list):
+                raise AuthoritativeSurfaceUnavailable("open_orders", "invalid_payload")
+            if not fetched:
+                break
+            page_ids = [self._require_open_order_id(order) for order in fetched]
+            # Read the cursor before skipping seen IDs. It is often attached to
+            # the overlapping boundary order from the previous page.
+            next_page_cursor = self._open_order_page_cursor(fetched)
+            added = False
+            for order, order_id in zip(fetched, page_ids):
+                if order_id in seen_ids:
+                    continue
+                seen_ids.add(order_id)
+                open_orders.append(order)
+                added = True
+            if next_page_cursor is None:
+                break
+            if next_page_cursor in seen_cursors:
+                raise AuthoritativeSurfaceUnavailable(
+                    "open_orders", "repeated_pagination_cursor"
+                )
+            # A cursor that adds no orders is incomplete. An overlapping page
+            # with no cursor is the normal final page.
+            if not added:
+                raise AuthoritativeSurfaceUnavailable(
+                    "open_orders", "pagination_did_not_advance"
+                )
+            seen_cursors.add(next_page_cursor)
+            params = {"paginate": False, "cursor": next_page_cursor}
+        else:
+            raise AuthoritativeSurfaceUnavailable("open_orders", "pagination_exhausted")
         return open_orders
 
     def _normalize_open_orders(self, fetched: list) -> list:
@@ -126,57 +189,67 @@ class BybitBot(CCXTBot):
         fetched = await self._do_fetch_open_orders(symbol=symbol)
         return self._normalize_open_orders(fetched)
 
-    async def _do_fetch_positions_paginated(self) -> list:
-        """Bybit: Handle nextPageCursor pagination for raw position capture."""
-        positions = []
-        seen_keys = set()
-        limit = 200
-        fetched = await self.cca.fetch_positions(params={"limit": limit})
-
-        while True:
-            if all(elm["symbol"] + elm["side"] in seen_keys for elm in fetched):
-                break
-            next_page_cursor = None
-            for elm in fetched:
-                key = elm["symbol"] + elm["side"]
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                positions.append(elm)
-                if "nextPageCursor" in elm.get("info", {}):
-                    next_page_cursor = elm["info"]["nextPageCursor"]
-            if len(fetched) < limit or next_page_cursor is None:
-                break
-            fetched = await self.cca.fetch_positions(
-                params={"cursor": next_page_cursor, "limit": limit}
-            )
-        return positions
-
-    def _normalize_positions_snapshot(self, fetched: list) -> list:
-        positions = {}
-        for elm in fetched:
-            key = elm["symbol"] + elm["side"]
-            normalized = {
-                "symbol": elm["symbol"],
-                "position_side": elm.get("side", "long").lower(),
-                "size": float(elm["contracts"]),
-                "price": float(elm["entryPrice"]),
-            }
-            self._preserve_position_timing(elm, normalized)
-            margin_mode = self._extract_live_margin_mode(elm)
-            if margin_mode is not None:
-                normalized["margin_mode"] = margin_mode
-            self._record_live_margin_mode(elm["symbol"], margin_mode)
-            positions[key] = normalized
-        return list(positions.values())
+    def _get_position_side(self, row: dict) -> str:
+        side = super()._get_position_side(row)
+        info = row.get("info")
+        if isinstance(info, dict) and "positionIdx" in info:
+            try:
+                position_idx = self._strict_position_idx(info["positionIdx"])
+            except (ValueError, OverflowError):
+                return ""
+            # CCXT may map an unknown nonzero positionIdx to short. A
+            # provided native hedge index must agree with the normalized side.
+            if (position_idx == 1 and side != "long") or (
+                position_idx == 2 and side != "short"
+            ):
+                return ""
+        return side
 
     async def fetch_positions(self) -> list:
-        fetched = await self._do_fetch_positions_paginated()
-        return self._normalize_positions_snapshot(fetched)
+        _, positions = await self.capture_positions_snapshot()
+        return positions
 
     async def capture_positions_snapshot(self) -> tuple[list, list]:
-        fetched = await self._do_fetch_positions_paginated()
-        return fetched, self._normalize_positions_snapshot(deepcopy(fetched))
+        """Capture Bybit's paginated positions and validate rows before deduplication."""
+        raw_positions = []
+        positions = {}
+        seen_cursors = set()
+        params = {"limit": 200, "paginate": False}
+
+        for _ in range(1000):
+            fetched = await self.cca.fetch_positions(params=params)
+            if not isinstance(fetched, list):
+                raise AuthoritativeSurfaceUnavailable("positions", "invalid_payload")
+            if not fetched:
+                break
+            for row in fetched:
+                normalized = self._normalize_position(row)
+                if normalized is None:
+                    raw_positions.append(row)
+                    continue
+                key = (normalized["symbol"], normalized["position_side"])
+                if key not in positions:
+                    positions[key] = normalized
+                    raw_positions.append(row)
+            # CCXT attaches the page cursor to the first raw row. Position
+            # filtering and deduplication cannot determine page completion.
+            info = fetched[0].get("info")
+            cursor = info.get("nextPageCursor") if isinstance(info, dict) else None
+            if cursor in (None, ""):
+                break
+            if not isinstance(cursor, str) or not cursor.strip():
+                raise AuthoritativeSurfaceUnavailable("positions", "invalid_pagination_cursor")
+            if cursor in seen_cursors:
+                raise AuthoritativeSurfaceUnavailable("positions", "repeated_pagination_cursor")
+            seen_cursors.add(cursor)
+            params = {**params, "cursor": cursor}
+        else:
+            raise AuthoritativeSurfaceUnavailable("positions", "pagination_exhausted")
+
+        for position in positions.values():
+            if "margin_mode" in position:
+                self._record_live_margin_mode(position["symbol"], position["margin_mode"])
+        return raw_positions, list(positions.values())
 
     def _get_balance(self, fetched_balance: dict) -> float:
         """Bybit UTA raw balance is account equity excluding perpetual UPNL."""
@@ -541,15 +614,17 @@ class BybitBot(CCXTBot):
         return "long" if float(x["info"]["closedSize"]) != 0.0 else "short"
 
     def _build_order_params(self, order: dict) -> dict:
-        return {
+        params = {
             "positionIdx": 1 if order["position_side"] == "long" else 2,
-            "timeInForce": (
+        }
+        if order.get("type", "limit") == "limit":
+            params["timeInForce"] = (
                 "postOnly"
                 if require_live_value(self.config, "time_in_force") == "post_only"
                 else "GTC"
-            ),
-            "orderLinkId": order["custom_id"],
-        }
+            )
+        params["orderLinkId"] = order["custom_id"]
+        return params
 
     async def update_exchange_config_by_symbols(self, symbols):
         for symbol in symbols:

@@ -9,6 +9,7 @@ import json
 import types
 import zlib
 from collections import OrderedDict
+from fractions import Fraction
 import pytest
 import numpy as np
 from pathlib import Path
@@ -217,7 +218,8 @@ async def test_resolution_ladder_rejects_coarse_bucket_crossing_1m_boundary():
 
 
 @pytest.mark.asyncio
-async def test_manager_resolution_ladder_reuses_canonical_candle_reads(tmp_path):
+@pytest.mark.parametrize("allow_remote_fetch", [True, False])
+async def test_manager_resolution_ladder_reuses_canonical_candle_reads(tmp_path, allow_remote_fetch):
     manager = CandlestickManager(exchange=None, cache_dir=str(tmp_path))
     manager._now_ms_callback = lambda: 13 * ONE_MIN_MS
     calls = []
@@ -226,6 +228,7 @@ async def test_manager_resolution_ladder_reuses_canonical_candle_reads(tmp_path)
         symbol, *, start_ts, end_ts, strict, timeframe=None, **_kwargs
     ):
         calls.append((symbol, timeframe or "1m", start_ts, end_ts, strict))
+        assert _kwargs["allow_remote_fetch"] is allow_remote_fetch
         if timeframe is None:
             return _resolution_candles(10, 11)
         if timeframe == "5m":
@@ -235,7 +238,8 @@ async def test_manager_resolution_ladder_reuses_canonical_candle_reads(tmp_path)
     manager.get_candles = fake_get_candles
 
     result = await manager.get_candles_with_resolution_ladder(
-        "TEST/USDT", start_ts=0, end_ts=11 * ONE_MIN_MS, strict=False
+        "TEST/USDT", start_ts=0, end_ts=11 * ONE_MIN_MS, strict=False,
+        allow_remote_fetch=allow_remote_fetch,
     )
 
     assert [call[1] for call in calls] == ["1m", "5m"]
@@ -335,12 +339,12 @@ def test_ema_series_skips_leading_nonfinite_without_poisoning_window(tmp_path):
     out = cm._ema_series(values, span=3.0)
 
     assert math.isnan(float(out[0]))
-    assert float(out[-1]) == pytest.approx(2.0)
+    assert float(out[-1]) == pytest.approx(7.0 / 3.0)
     assert math.isnan(float(cm._ema_series(np.asarray([float("nan")]), span=3.0)[-1]))
 
 
 @pytest.mark.parametrize("span", [1.0, 2.5, 10.0, 100.0])
-def test_final_ema_matches_full_series_without_allocation(tmp_path, span):
+def test_final_ema_normalized_bootstrap_without_series_allocation(tmp_path, span, monkeypatch):
     cm = CandlestickManager(
         exchange=None,
         exchange_name="test",
@@ -351,11 +355,13 @@ def test_final_ema_matches_full_series_without_allocation(tmp_path, span):
         dtype=np.float64,
     )
 
-    assert cm._ema(values, span) == pytest.approx(
-        float(cm._ema_series(values, span)[-1]),
-        rel=0.0,
-        abs=1e-15,
-    )
+    monkeypatch.setattr("candlestick_manager._RUST_EMA_LAST", None)
+    tail = values[-max(1, math.ceil(2.0 * span)):]
+    tail = tail[np.isfinite(tail)]
+    decay = 1.0 - min(1.0, 2.0 / (span + 1.0))
+    weights = decay ** np.arange(tail.size - 1, -1, -1)
+    assert cm._ema(values, span) == pytest.approx(float(np.sum(weights * tail) / weights.sum()))
+
 
 
 @pytest.mark.parametrize("span", [1.0, 2.5, 10.0, 100.0, 2_000.0])
@@ -366,15 +372,19 @@ def test_rust_ema_last_matches_python_reference(span):
         [float("nan"), 1.0, 2.0, float("nan"), -3.0, 8.0, 13.0],
         dtype=np.float64,
     )
-    alpha = 2.0 / (span + 1.0)
-    expected = 1.0
-    for value in [2.0, -3.0, 8.0, 13.0]:
-        expected = alpha * value + (1.0 - alpha) * expected
-    assert pbr.ema_last(values, span) == pytest.approx(
-        expected,
-        rel=0.0,
-        abs=1e-15,
-    )
+    if getattr(pbr, "__is_stub__", False):
+        pytest.skip("current native Rust EMA required")
+    from rust_utils import verify_loaded_runtime_extension
+    verify_loaded_runtime_extension()
+    tail = values[-max(1, math.ceil(2.0 * span)):]
+    tail = tail[np.isfinite(tail)]
+    decay = 1 - min(Fraction(1), Fraction(2) / (Fraction(span) + 1))
+    weights = [decay ** (tail.size - 1 - index) for index in range(tail.size)]
+    exact = sum(weight * Fraction(float(value)) for value, weight in zip(tail, weights)) / sum(weights)
+    expected = float(exact)
+    # The binary64 scalar fold rounds each operation. Compare these short
+    # fixtures to independently evaluated exact weights within one final ULP.
+    assert abs(pbr.ema_last(values, span) - expected) <= math.ulp(expected)
 
 
 @pytest.mark.asyncio
@@ -600,7 +610,8 @@ async def test_latest_cached_h1_ema_metrics_use_h1_index(tmp_path):
     )
 
     assert out["log_range"] > 0.0
-    assert symbol not in cm._ema_cache
+    assert ("log_range", 4.0, str(hour_ms)) not in cm._ema_cache.get(symbol, {})
+    assert ("log_range:cached", 4.0, str(hour_ms)) in cm._ema_cache[symbol]
     too_stale = await cm.get_latest_cached_ema_metrics(
         symbol,
         {"log_range": 4.0},
@@ -696,6 +707,44 @@ def test_standardize_gaps_complete_range_returns_equal_independent_copy(tmp_path
     )
 
     assert np.array_equal(out, candles)
+    assert not np.shares_memory(out, candles)
+
+
+def test_standardize_gaps_preserves_exact_minute_seeds_and_exclusions(tmp_path):
+    cm = CandlestickManager(
+        exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches")
+    )
+    t0 = _floor_minute(int(time.time() * 1000)) - 10 * ONE_MIN_MS
+    t1, t2, t3, t4, t5, t6 = (t0 + i * ONE_MIN_MS for i in range(1, 7))
+    candles = np.array(
+        [
+            (t0 - 1, 10, 10, 10, 10, 1),
+            (t1, 11, 12, 9, 11, 2),
+            (t2 - 1, 99, 99, 99, 99, 1),
+            (t3, 12, 12, 12, 12, 1),
+            (t3, 13, 13, 13, 13, 1),
+            (t5, 14, 15, 13, 14, 2),
+        ],
+        dtype=CANDLE_DTYPE,
+    )
+    out = cm.standardize_gaps(
+        candles,
+        start_ts=t0,
+        end_ts=t6,
+        assume_sorted=True,
+        symbol="GAPS",
+        excluded_synthetic_ranges=[(t4, t5), (t2 - 30_000, t2 - 1)],
+    )
+
+    assert out.tolist() == [
+        (t0, 10, 10, 10, 10, 0),
+        (t1, 11, 12, 9, 11, 2),
+        (t2, 11, 11, 11, 11, 0),
+        (t3, 13, 13, 13, 13, 1),
+        (t5, 14, 15, 13, 14, 2),
+        (t6, 14, 14, 14, 14, 0),
+    ]
+    assert cm._synthetic_timestamps["GAPS"] == {t0, t2, t6}
     assert not np.shares_memory(out, candles)
 
 
@@ -867,6 +916,74 @@ def test_candle_manager_emits_high_volume_cache_debug_at_trace(tmp_path, caplog)
     assert records[0].levelno == int(getattr(logging, "TRACE", 5))
 
 
+@pytest.mark.parametrize(
+    "debug,event,logger_level",
+    [
+        (0, "archive_requested", logging.DEBUG),
+        (1, "saved_range", logging.DEBUG),
+        (1, "ccxt_fetch_ohlcv", logging.DEBUG),
+        (2, "index_cached", logging.DEBUG),
+        (2, "saved_range", logging.INFO),
+        (3, "index_cached", logging.DEBUG),
+    ],
+)
+def test_suppressed_candle_debug_skips_message_work(
+    tmp_path, monkeypatch, caplog, debug, event, logger_level
+):
+    cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches"))
+    cm.debug_level = debug
+    caplog.set_level(logger_level, logger=cm.log.name)
+    formatted = []
+
+    def record_format(value):
+        formatted.append(value)
+        return "formatted"
+
+    monkeypatch.setattr(candlestick_manager, "get_caller_name", lambda: record_format("caller"))
+    monkeypatch.setattr(candlestick_manager, "_log_symbol", record_format)
+    monkeypatch.setattr(cm, "_fmt_ts", record_format)
+    caplog.clear()
+
+    cm._log("debug", event, symbol="BTC/USDT:USDT", start_ts=np.int64(0))
+
+    assert not caplog.records
+    assert not formatted
+
+
+@pytest.mark.parametrize(
+    "debug,severity,event,expected_level,include_caller",
+    [
+        (0, "info", "saved_range", logging.INFO, False),
+        (1, "debug", "archive_requested", logging.DEBUG, True),
+        (2, "debug", "saved_range", logging.DEBUG, True),
+        (3, "debug", "index_cached", int(getattr(logging, "TRACE", 5)), True),
+        (3, "debug", "saved_range", logging.DEBUG, True),
+        (1, "warning", "ccxt_fetch_ohlcv_failed", logging.WARNING, False),
+        (1, "error", "index_failed", logging.ERROR, True),
+    ],
+)
+def test_admitted_candle_log_keeps_message_and_level(
+    tmp_path, monkeypatch, caplog, debug, severity, event, expected_level, include_caller
+):
+    cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches"))
+    cm.debug_level = debug
+    caplog.set_level(1, logger=cm.log.name)
+    monkeypatch.setattr(candlestick_manager, "get_caller_name", lambda: "sample_caller")
+    monkeypatch.setattr(candlestick_manager, "_log_symbol", lambda symbol: "BTC")
+    caplog.clear()
+
+    cm._log(severity, event, symbol="BTC/USDT:USDT", start_ts=np.int64(0), rows=2)
+
+    caller = " called_by=sample_caller" if include_caller else ""
+    assert [(record.levelno, record.getMessage()) for record in caplog.records] == [
+        (
+            expected_level,
+            f"[candle] event={event}{caller} exchange=ex symbol=BTC "
+            "start_ts=1970-01-01T00:00:00 rows=2",
+        )
+    ]
+
+
 @pytest.mark.asyncio
 async def test_get_candles_aborts_when_stop_requested(tmp_path):
     cm = CandlestickManager(
@@ -920,24 +1037,19 @@ def test_remote_fetch_callback_is_sanitized_and_exception_is_isolated(tmp_path):
     assert sanitize_remote_fetch_diagnostic(payload) == payload
 
 
-def test_cache_migration_diagnostics_redact_hostile_exception_text(tmp_path, monkeypatch, caplog):
+def test_startup_integrity_diagnostics_redact_hostile_exception_text(tmp_path, monkeypatch, caplog):
     secret = "cache-secret-should-not-reach-logs"
 
     def fail_cleanup(_cache_base):
         raise RuntimeError(secret)
 
-    def fail_migration(_cache_base):
-        raise RuntimeError(secret)
-
     monkeypatch.setattr(candlestick_manager, "_quarantine_root_level_timeframe_debris", fail_cleanup)
-    monkeypatch.setattr(candlestick_manager, "standardize_cache_directories", fail_migration)
     caplog.set_level(logging.ERROR)
 
     CandlestickManager(exchange=None, exchange_name="cache-test", cache_dir=str(tmp_path / "caches"))
 
     messages = [record.getMessage() for record in caplog.records]
     assert any("Root-level OHLCV cache cleanup failed" in message for message in messages)
-    assert any("Cache migration failed" in message for message in messages)
     assert all(secret not in message for message in messages)
     assert all("error_type=RuntimeError" in message for message in messages)
     assert all(record.exc_info is None for record in caplog.records)
@@ -981,7 +1093,7 @@ async def test_cache_diagnostics_redact_hostile_exception_text_and_keep_context(
         def release(self):
             raise RuntimeError(secret)
 
-    await cm._release_lock(FailingLock(), str(tmp_path / "fetch.lock"), symbol, "1m")
+    await cm._release_lock(FailingLock(), symbol, "1m")
 
     index_path = Path(cm._index_path(symbol, tf="1m"))
     index_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1416,9 +1528,8 @@ async def test_get_latest_ema_close_correctness(tmp_path, monkeypatch):
     ema = await cm.get_latest_ema_close(symbol, span)
     # compute expected EMA manually
     alpha = 2.0 / (span + 1.0)
-    expected = closes[0]
-    for v in closes[1:]:
-        expected = alpha * v + (1 - alpha) * expected
+    weights = (1.0 - alpha) ** np.arange(len(closes) - 1, -1, -1)
+    expected = float(np.dot(weights, closes) / weights.sum())
     assert pytest.approx(expected, rel=1e-9) == ema
 
 
@@ -2060,24 +2171,24 @@ async def test_get_latest_ema_metrics_calls_get_candles_once_and_caches(monkeypa
     assert set(out1.keys()) == set(spans.keys())
 
     qv_series = (
-        np.asarray(arr[-5:]["bv"], dtype=np.float64)
+        np.asarray(arr[-10:]["bv"], dtype=np.float64)
         * (
-            np.asarray(arr[-5:]["h"], dtype=np.float64)
-            + np.asarray(arr[-5:]["l"], dtype=np.float64)
-            + np.asarray(arr[-5:]["c"], dtype=np.float64)
+            np.asarray(arr[-10:]["h"], dtype=np.float64)
+            + np.asarray(arr[-10:]["l"], dtype=np.float64)
+            + np.asarray(arr[-10:]["c"], dtype=np.float64)
         )
         / 3.0
     )
     lr_series = np.log(
-        np.maximum(np.asarray(arr[-3:]["h"], dtype=np.float64), 1e-12)
-        / np.maximum(np.asarray(arr[-3:]["l"], dtype=np.float64), 1e-12)
+        np.maximum(np.asarray(arr[-6:]["h"], dtype=np.float64), 1e-12)
+        / np.maximum(np.asarray(arr[-6:]["l"], dtype=np.float64), 1e-12)
     )
     assert out1["qv"] == pytest.approx(float(cm._ema(qv_series, 5.0)))
     assert out1["log_range"] == pytest.approx(float(cm._ema(lr_series, 3.0)))
 
-    # Second call should hit EMA cache (no new get_candles call).
+    # Revalidate the completed prefix without consuming it again.
     out2 = await cm.get_latest_ema_metrics(symbol, spans, max_age_ms=60_000, timeframe=None)
-    assert calls["n"] == 1
+    assert calls["n"] == 2
     assert out2["qv"] == pytest.approx(out1["qv"])
     assert out2["log_range"] == pytest.approx(out1["log_range"])
 
@@ -2132,11 +2243,85 @@ async def test_get_latest_ema_close_1h_excludes_current_hour_at_boundary(monkeyp
     assert np.isfinite(value)
     assert seen == {
         "symbol": symbol,
-        "start_ts": expected_start,
+        "start_ts": fixed_now_ms - 4 * hour_ms,
         "end_ts": expected_end,
         "timeframe": "1h",
     }
     assert seen["end_ts"] < fixed_now_ms
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["cold_live", "custom_cap", "strict", "historical", "forced", "cache_only"]
+)
+async def test_okx_cold_hourly_seed_after_empty_historical_page(tmp_path, case):
+    import ccxt.async_support as ccxt
+
+    hour_ms = 60 * ONE_MIN_MS
+    now = 500_000 * hour_ms
+    last_final = now - hour_ms
+    first_trade = last_final - 199 * hour_ms
+    start = last_final - 799 * hour_ms
+    symbol = "TEST/USDT:USDT"
+    market = {"id": "TEST-USDT-SWAP", "symbol": symbol, "type": "swap"}
+    requests = []
+    exchange = ccxt.okx()
+    exchange.milliseconds = lambda: now
+    exchange.markets = {symbol: market}
+    exchange.market = lambda name: exchange.markets[name]
+
+    async def candles(request):
+        requests.append(request)
+        return {
+            "code": "0",
+            "data": [
+                [str(ts), "100", "101", "99", "100", "1", "1", "100", "1"]
+                for ts in range(now, first_trade - hour_ms, -hour_ms)
+                if request["before"] < ts < request["after"]
+            ][:request["limit"]],
+        }
+
+    # Use CCXT's actual request builder against deterministic endpoint data.
+    exchange.publicGetMarketCandles = candles
+    exchange.publicGetMarketHistoryCandles = candles
+    manager = CandlestickManager(exchange=exchange, cache_dir=str(tmp_path))
+    manager._now_ms_callback = lambda: now
+    if case == "custom_cap":
+        manager._ccxt_limit_default = 72
+    try:
+        candles_1h = await manager.get_candles(
+            symbol,
+            start_ts=start,
+            end_ts=last_final - (hour_ms if case == "historical" else 0),
+            max_age_ms=0 if case == "forced" else 1,
+            timeframe="1h",
+            strict=case == "strict",
+            allow_remote_fetch=case != "cache_only",
+        )
+        if case not in ("cold_live", "custom_cap"):
+            assert len(requests) == (0 if case == "cache_only" else 1)
+            assert candles_1h.size == 0
+            return
+
+        page_hours = 72 if case == "custom_cap" else 300
+        tail_since = now - page_hours * hour_ms
+        assert [(item["before"], item["after"]) for item in requests] == [
+            (start - 1, start + page_hours * hour_ms),
+            (tail_since - 1, now),
+        ]
+        assert candles_1h["ts"].tolist() == list(range(max(first_trade, tail_since), now, hour_ms))
+        manager._tf_range_cache.clear()
+        assert manager.get_last_final_ts(symbol, timeframe="1h") == last_final
+
+        # The bounded native tail persists, while the longer strategy EMA
+        # remains unavailable until the entire required span is present.
+        ema = await manager.get_latest_ema_metric_spans(
+            symbol, {"log_range": [400.0]}, timeframe="1h", allow_remote_fetch=False
+        )
+        assert math.isnan(ema["log_range"][400.0])
+        assert len(requests) == 2
+    finally:
+        await exchange.close()
 
 
 @pytest.mark.asyncio
@@ -2579,7 +2764,10 @@ async def test_get_candles_1m_avoids_refetch_after_sharding(monkeypatch, tmp_pat
     class _Ex:
         id = "okx"
 
-    cm = CandlestickManager(exchange=_Ex(), exchange_name="okx", cache_dir=str(tmp_path / "caches"))
+    cm = CandlestickManager(
+        exchange=_Ex(), exchange_name="okx", cache_dir=str(tmp_path / "caches"),
+        max_memory_candles_per_symbol=3,
+    )
     symbol = "AVAX/USDT:USDT"
 
     calls = {"fetch": 0}
@@ -2607,7 +2795,8 @@ async def test_get_candles_1m_avoids_refetch_after_sharding(monkeypatch, tmp_pat
 
     # First call fetches and writes shards
     arr1 = await cm.get_candles(symbol, start_ts=start_ts, end_ts=end_final, strict=True)
-    assert arr1.size > 0
+    assert arr1.size == 121
+    assert cm._cache[symbol].size == 3
     assert calls["fetch"] == 1
 
     # Drop memory to force disk load path
@@ -2615,7 +2804,8 @@ async def test_get_candles_1m_avoids_refetch_after_sharding(monkeypatch, tmp_pat
 
     # Second call for same range should load from shards, not fetch again
     arr2 = await cm.get_candles(symbol, start_ts=start_ts, end_ts=end_final, strict=True)
-    assert arr2.size > 0
+    np.testing.assert_array_equal(arr2, arr1)
+    assert cm._cache[symbol].size == 3
     assert calls["fetch"] == 1
 
 
@@ -3112,6 +3302,47 @@ def test_completed_candle_health_excludes_current_minute_and_reports_gaps(tmp_pa
     assert one_m["loaded_rows"] == 2
 
 
+def test_completed_candle_health_keeps_disk_window_out_of_runtime_cache(tmp_path):
+    cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
+    symbol = "HEALTH/USDT:USDT"
+    now_ms = 1725590400000
+    candle_count = 200
+    start_ts = now_ms - candle_count * ONE_MIN_MS
+    rows = np.array(
+        [(ts, 10, 10, 10, 10, 1) for ts in range(start_ts, now_ms, ONE_MIN_MS)],
+        dtype=CANDLE_DTYPE,
+    )
+    cm._persist_batch(symbol, rows, timeframe="1m")
+    # Simulate the hot cache retaining only the most recent candles.
+    tail = rows[-2:].copy()
+    cm._cache[symbol] = tail
+
+    report = cm.get_completed_candle_health(symbol, {"1m": candle_count}, now_ms=now_ms)
+
+    assert report["ok"]
+    assert report["timeframes"]["1m"]["disk_loaded_rows"] == candle_count
+    assert report["timeframes"]["1m"]["runtime_loaded_rows"] == len(tail)
+    assert cm._cache[symbol] is tail
+
+
+def test_completed_candle_health_finds_predecessor_in_detached_disk_shard(tmp_path):
+    cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
+    symbol = "HEALTH/USDT:USDT"
+    now_ms = 1725591000000
+    prior_ts = now_ms - 2 * ONE_MIN_MS
+    rows = np.array(
+        [(ts, 10, 10, 10, 10, 1) for ts in (prior_ts, now_ms)], dtype=CANDLE_DTYPE
+    )
+    cm._persist_batch(symbol, rows, timeframe="1m", last_refresh_ms=now_ms)
+    cm._cache.pop(symbol)
+
+    report = cm.get_completed_candle_health(symbol, {"1m": 1}, now_ms=now_ms)["timeframes"]["1m"]
+
+    assert report["last_cached_ts"] == prior_ts
+    assert report["tail_gap_age_ms"] == ONE_MIN_MS
+    assert symbol not in cm._cache
+
+
 def test_completed_candle_health_reports_open_tail_gap(tmp_path):
     cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches"))
     symbol = "TAILHEALTH/USDT:USDT"
@@ -3505,7 +3736,7 @@ def test_completed_candle_health_scales_to_many_sparse_deferred_gaps(
         for index in range(gap_count)
     ]
     monkeypatch.setattr(cm, "_load_from_disk", lambda *_args, **_kwargs: candles)
-    monkeypatch.setattr(cm, "_get_known_gaps_enhanced", lambda _symbol: gaps)
+    cm._save_known_gaps_enhanced(symbol, gaps)
     monkeypatch.setattr(cm, "_should_retry_gap", lambda *_args, **_kwargs: False)
 
     started = time.perf_counter()
@@ -3553,7 +3784,7 @@ def test_completed_candle_health_scales_to_many_verified_sparse_gaps(
         for index in range(gap_count)
     ]
     monkeypatch.setattr(cm, "_load_from_disk", lambda *_args, **_kwargs: candles)
-    monkeypatch.setattr(cm, "_get_known_gaps_enhanced", lambda _symbol: gaps)
+    cm._save_known_gaps_enhanced(symbol, gaps)
 
     started = time.perf_counter()
     report = cm.get_completed_candle_health(
@@ -4443,13 +4674,22 @@ async def test_forager_metrics_bridge_bounded_internal_gap_without_persistence(
         allow_remote_fetch=False,
         allow_provisional_internal_gaps=True,
     )
-    expected_qv = cm._ema(np.asarray([100.0, 0.0, 120.0]), 3.0)
+    expected_qv = cm._ema(np.asarray([100.0, np.nan, 120.0]), 3.0)
     expected_log_range = cm._ema(
-        np.log(np.asarray([101.0 / 99.0, 1.0, 121.0 / 119.0])),
+        np.asarray([math.log(101.0 / 99.0), np.nan, math.log(121.0 / 119.0)]),
         3.0,
     )
     assert refreshed["qv"][3.0] == pytest.approx(expected_qv)
     assert refreshed["log_range"][3.0] == pytest.approx(expected_log_range)
+    # Default allow_provisional_internal_gaps is decoupled from allow_remote_fetch:
+    # cache-only reads tolerate bounded internal gaps identically.
+    cache_only_default = await cm.get_latest_ema_metric_spans(
+        symbol,
+        spans,
+        allow_remote_fetch=False,
+    )
+    assert cache_only_default["qv"][3.0] == pytest.approx(expected_qv)
+    assert cache_only_default["log_range"][3.0] == pytest.approx(expected_log_range)
     assert cm.ema_spans_use_provisional_internal_gap(
         symbol, [3.0], timeframe="1m"
     )
@@ -4714,6 +4954,60 @@ async def test_historical_fetch_splits_around_deferred_gap(
         for since, end_exclusive in calls
     )
     assert deferred not in set(result["ts"].astype(np.int64))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["rest", "cached_prefix", "archive"])
+async def test_historical_query_keeps_rows_evicted_by_retention(tmp_path, monkeypatch, source):
+    day = 1440 * ONE_MIN_MS
+    start = 1725321600000  # UTC midnight
+    end = start + 2 * day - ONE_MIN_MS
+    symbol = "BTC/USDT:USDT"
+    cache_dir = str(tmp_path)
+    expected = np.array(
+        [(ts, 100, 101, 99, 100, 1) for ts in range(start, end + ONE_MIN_MS, ONE_MIN_MS)],
+        dtype=CANDLE_DTYPE,
+    )
+    served = []
+
+    class Exchange:
+        id = "binanceusdm" if source == "archive" else "demo"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            assert source != "archive"
+            offset = (since - start) // ONE_MIN_MS
+            candles = expected[offset : offset + min(limit, 400)]
+            served.extend(candles["ts"])
+            return candles.tolist()
+
+    exchange = Exchange()
+    caps = dict(max_disk_candles_per_symbol_per_tf=1440, max_memory_candles_per_symbol=3)
+    cm = CandlestickManager(exchange=exchange, cache_dir=cache_dir, **caps)
+    cm._now_ms_callback = lambda: end + 5 * day
+    monkeypatch.setattr(candlestick_manager, "_utc_now_ms", cm._now_ms_callback)
+    if source == "cached_prefix":
+        cm._persist_batch(symbol, expected[:1440], timeframe="1m")
+    elif source == "archive":
+        async def fetch_archive(_symbol, day_key):
+            day_start, day_end = cm._date_range_of_key(day_key)
+            candles = cm._slice_ts_range(expected, day_start, day_end)
+            served.extend(candles["ts"])
+            return candles
+
+        monkeypatch.setattr(cm, "_archive_fetch_day", fetch_archive)
+
+    rows = await cm.get_candles(symbol, start_ts=start, end_ts=end, strict=True)
+
+    first_fetched = 1440 if source == "cached_prefix" else 0
+    assert sorted(set(served)) == expected["ts"][first_fetched:].tolist()
+    np.testing.assert_array_equal(rows, expected)
+    np.testing.assert_array_equal(cm._cache[symbol], expected[-3:])
+    assert cm._get_known_gaps_enhanced(symbol) == []
+
+    restarted = CandlestickManager(exchange_name=exchange.id, cache_dir=cache_dir, **caps)
+    disk = restarted._load_from_disk(symbol, start, end, merge_memory_cache=False)
+    np.testing.assert_array_equal(disk, expected[-1440:])
+    assert restarted._get_known_gaps_enhanced(symbol) == []
 
 
 @pytest.mark.asyncio
@@ -6025,3 +6319,974 @@ async def test_paginated_overlap_with_advancing_tail_completes(tmp_path):
     )
     assert not pages
     assert list(result["ts"]) == [start + i * ONE_MIN_MS for i in range(5)]
+
+
+@pytest.mark.asyncio
+async def test_unrecorded_internal_outage_is_not_no_trade_proof(tmp_path):
+    cm = CandlestickManager(exchange=None, exchange_name="bitunix", cache_dir=str(tmp_path))
+    minute = 60_000
+    cm._now_ms_callback = lambda: 2000 * minute
+    symbol = "GAP/USDT:USDT"
+    original = np.array([
+        (500 * minute, 1, 1, 1, 1, 1),
+        (1896 * minute, 2, 2, 2, 2, 1),
+    ], dtype=CANDLE_DTYPE)
+    cm._cache[symbol] = original.copy()
+    rows = await cm.get_candles(
+        symbol, start_ts=500 * minute, end_ts=1896 * minute,
+        allow_remote_fetch=False,
+    )
+    np.testing.assert_array_equal(rows, original)
+    assert not cm._synthetic_timestamps.get(symbol)
+    # A narrowed window cannot turn part of the same long outage into an
+    # admissible short provisional continuity span.
+    narrow = await cm.get_candles(
+        symbol, start_ts=1890 * minute, end_ts=1896 * minute,
+        allow_remote_fetch=False, allow_provisional_internal_gaps=True,
+    )
+    assert narrow["ts"].tolist() == [1896 * minute]
+    assert not cm._synthetic_timestamps.get(symbol)
+    # Neither scalar nor batched EMA readers may fill the missing reset history.
+    cm._now_ms_callback = lambda: 1897 * minute + 1000
+    assert math.isnan(await cm.get_latest_ema_close(
+        symbol, 10.0, allow_remote_fetch=False,
+    ))
+    metrics = await cm.get_latest_ema_metric_spans(
+        symbol, {"close": [10.0], "log_range": [10.0]},
+        allow_remote_fetch=False,
+    )
+    assert math.isnan(metrics["close"][10.0])
+    assert math.isnan(metrics["log_range"][10.0])
+    np.testing.assert_array_equal(cm._cache[symbol], original)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proof_start,expected", [
+    (101, [100, 101, 102, 105]),
+    (102, [100, 105]),
+])
+async def test_explicit_no_trade_proof_allows_only_its_covered_internal_minutes(tmp_path, proof_start, expected):
+    cm = CandlestickManager(exchange=None, exchange_name="kucoin", cache_dir=str(tmp_path))
+    minute = 60_000
+    cm._now_ms_callback = lambda: 120 * minute
+    symbol = "SPARSE/USDT:USDT"
+    cm._cache[symbol] = np.array([
+        (100 * minute, 1, 1, 1, 1, 1),
+        (105 * minute, 2, 2, 2, 2, 1),
+    ], dtype=CANDLE_DTYPE)
+    cm._record_verified_gap(symbol, proof_start * minute, 102 * minute)
+    rows = await cm.get_candles(
+        symbol, start_ts=100 * minute, end_ts=105 * minute,
+        allow_remote_fetch=False,
+    )
+    assert rows["ts"].tolist() == [i * minute for i in expected]
+    assert rows["bv"].tolist() == [1.0 if i in (100, 105) else 0.0 for i in expected]
+    # Unproven minutes remain absent; standardization never mutates the source.
+    assert cm._cache[symbol]["ts"].tolist() == [100 * minute, 105 * minute]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejected_timestamp", [101 * 60_000, "bad-timestamp"])
+async def test_kucoin_rejected_minute_is_not_verified_no_trade_omission(tmp_path, rejected_timestamp):
+    class SparseExchange:
+        id = "kucoinfutures"
+
+    cm = CandlestickManager(
+        exchange=SparseExchange(), exchange_name="kucoin", cache_dir=str(tmp_path),
+    )
+    minute = 60_000
+
+    async def fetch(*args, **kwargs):
+        return [
+            [100 * minute, 1, 1, 1, 1, 1],
+            [rejected_timestamp, 1, -1, 1, 1, 1],
+            [102 * minute, 1, 1, 1, 1, 1],
+        ]
+
+    cm._ccxt_fetch_ohlcv_once = fetch
+    rows = await cm._fetch_ohlcv_paginated("SPARSE/USDT:USDT", 100 * minute, 103 * minute)
+    assert rows["ts"].tolist() == [100 * minute, 102 * minute]
+    gaps = cm._get_known_gaps_in_range("SPARSE/USDT:USDT", 101 * minute, 101 * minute)
+    assert gaps and all(gap["reason"] == "fetch_failed" for gap in gaps)
+
+
+@pytest.mark.asyncio
+async def test_unrecorded_cache_hole_repairs_from_real_source_and_recovers_ema(tmp_path):
+    minute = 60_000
+    requests = []
+
+    class RecoveredSource:
+        id = "bitunix"
+
+        async def fetch_ohlcv(self, symbol, *, since, limit, **kwargs):
+            requests.append(since)
+            return [
+                [i * minute, i, i + 1, i - 1, i, 3.0]
+                for i in range(max(100, since // minute), min(110, since // minute + limit))
+            ]
+
+    cm = CandlestickManager(
+        exchange=RecoveredSource(), exchange_name="bitunix", cache_dir=str(tmp_path),
+        archive_enabled=False,
+    )
+    cm._now_ms_callback = lambda: 110 * minute + 1000
+    symbol = "REPAIR/USDT:USDT"
+    original = np.array([
+        (100 * minute, 100, 101, 99, 100, 3),
+        (109 * minute, 109, 110, 108, 109, 3),
+    ], dtype=CANDLE_DTYPE)
+    cm._persist_batch(symbol, original, timeframe="1m", merge_cache=True)
+    assert cm._get_known_gaps_in_range(symbol, 100 * minute, 109 * minute) == []
+    assert math.isnan(await cm.get_latest_ema_close(
+        symbol, 10.0, allow_remote_fetch=False,
+        allow_provisional_internal_gaps=False,
+    ))
+    np.testing.assert_array_equal(cm._cache[symbol], original)
+    assert requests == []
+
+    value = await cm.get_latest_ema_close(
+        symbol, 10.0, allow_remote_fetch=True,
+        allow_provisional_internal_gaps=False,
+    )
+    assert math.isfinite(value)
+    assert any(since <= 101 * minute for since in requests)
+    assert cm._cache[symbol]["ts"].tolist() == [i * minute for i in range(100, 110)]
+    assert cm._cache[symbol]["bv"].tolist() == [3.0] * 10
+    assert not cm._synthetic_timestamps.get(symbol)
+    assert cm._unverified_candle_gap_ranges(symbol, 100 * minute, 109 * minute) == []
+
+
+@pytest.mark.parametrize("defer_index", [False, True])
+def test_rest_minute_batch_commits_shards_and_metadata_once(tmp_path, monkeypatch, defer_index):
+    cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
+    symbol = "BATCH/USDT:USDT"
+    first_minute = 24 * 60 - 1
+    rows = _resolution_candles(first_minute, first_minute + 1)
+    first_ts, last_ts = map(int, rows["ts"])
+    refresh_ms = last_ts + ONE_MIN_MS
+    cm._set_authoritative_start_ts(
+        symbol, last_ts + ONE_MIN_MS, source="test"
+    )
+    cm._save_known_gaps_enhanced(symbol, [{
+        "start_ts": first_ts,
+        "end_ts": last_ts + ONE_MIN_MS,
+        "reason": "pre_inception",
+        "retry_count": _GAP_MAX_RETRIES,
+    }])
+    path = Path(cm._index_path(symbol))
+    prior = path.read_bytes()
+    saves = []
+    original = cm._save_index
+
+    def save(*args, **kwargs):
+        original(*args, **kwargs)
+        saves.append(json.loads(path.read_text()))
+
+    monkeypatch.setattr(cm, "_save_index", save)
+    cm._persist_batch(symbol, rows, last_refresh_ms=refresh_ms, defer_index=defer_index)
+    if defer_index:
+        assert saves == []
+        assert path.read_bytes() == prior
+        cm.flush_deferred_index(symbol)
+
+    [committed] = saves
+    assert len(committed["shards"]) == 2
+    assert committed["meta"]["last_refresh_ms"] == refresh_ms
+    assert committed["meta"]["last_final_ts"] == last_ts
+    assert committed["meta"]["observed_start_ts"] == first_ts
+    assert committed["meta"]["authoritative_start_ts"] == first_ts
+    assert committed["meta"]["known_gaps"] == []
+    fresh = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
+    np.testing.assert_array_equal(fresh._load_from_disk(symbol, first_ts, last_ts), rows)
+
+
+def test_rest_minute_batch_checks_contention_before_correcting_shard(tmp_path):
+    import portalocker
+
+    cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
+    symbol = "BATCH/USDT:USDT"
+    original = _resolution_candles(58, 59)
+    corrected = _resolution_candles(59, close_offset=100.0)
+    refresh_ms = 60 * ONE_MIN_MS
+    cm._persist_batch(symbol, original, last_refresh_ms=refresh_ms)
+    index_path = Path(cm._index_path(symbol))
+    old_index = index_path.read_bytes()
+    [shard] = json.loads(old_index)["shards"].values()
+    shard_path = Path(shard["path"])
+    old_shard = shard_path.read_bytes()
+
+    with portalocker.Lock(str(index_path) + ".lock", timeout=0, fail_when_locked=True):
+        with pytest.raises(portalocker.exceptions.LockException):
+            cm._persist_batch(symbol, corrected, last_refresh_ms=refresh_ms + ONE_MIN_MS)
+
+    assert index_path.read_bytes() == old_index
+    assert shard_path.read_bytes() == old_shard
+    assert cm.get_last_refresh_ms(symbol) == refresh_ms
+    np.testing.assert_array_equal(cm._cache[symbol], original)
+    fresh = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
+    np.testing.assert_array_equal(
+        fresh._load_from_disk(symbol, 58 * ONE_MIN_MS, 59 * ONE_MIN_MS), original
+    )
+
+
+def test_rest_minute_batch_commit_failure_keeps_published_metadata_and_cache(tmp_path, monkeypatch):
+    cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
+    symbol = "BATCH/USDT:USDT"
+    rows = _resolution_candles(24 * 60 - 1, 24 * 60)
+    original, new = rows[:1], rows[1:]
+    old_refresh = int(new[0]["ts"])
+    cm._persist_batch(symbol, original, last_refresh_ms=old_refresh)
+    path = Path(cm._index_path(symbol))
+    old_index = path.read_bytes()
+    observed = []
+    cm.set_persist_batch_observer(lambda *_args: observed.append(True))
+
+    def fail_commit(*_args, **_kwargs):
+        raise OSError("index publication failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cm, "_save_index", fail_commit)
+        with pytest.raises(OSError, match="index publication failed"):
+            cm._persist_batch(symbol, new, last_refresh_ms=old_refresh + ONE_MIN_MS)
+
+    assert path.read_bytes() == old_index
+    assert cm.get_last_refresh_ms(symbol) == old_refresh
+    np.testing.assert_array_equal(cm._cache[symbol], original)
+    assert not observed
+
+    # An independent reader can still recover the atomically persisted shard.
+    fresh = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
+    np.testing.assert_array_equal(
+        fresh._load_from_disk(symbol, int(original[0]["ts"]), int(new[0]["ts"])), rows
+    )
+
+    cm._persist_batch(symbol, new, last_refresh_ms=old_refresh + ONE_MIN_MS)
+    assert cm.get_last_refresh_ms(symbol) == old_refresh + ONE_MIN_MS
+    assert len(json.loads(path.read_text())["shards"]) == 2
+    np.testing.assert_array_equal(cm._cache[symbol], rows)
+    assert observed == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("new_day", "identity_error"), [(False, False), (True, False), (True, True)]
+)
+@pytest.mark.parametrize("timeframe", ["1m", "60s"])
+async def test_shared_projection_observes_shards_when_batch_index_commit_fails(
+    tmp_path, monkeypatch, new_day, identity_error, timeframe
+):
+    def manager():
+        return CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path))
+
+    writer, reader = manager(), manager()
+    symbol = "BATCH/USDT:USDT"
+    last_minute = 24 * 60 - 1 if new_day else 59
+    last_ts = last_minute * ONE_MIN_MS
+    projected_ts = last_ts + ONE_MIN_MS
+    for cm in (writer, reader):
+        cm._now_ms_callback = lambda: projected_ts + ONE_MIN_MS
+    original = _resolution_candles(last_minute - 1, last_minute)
+    writer._persist_batch(symbol, original, last_refresh_ms=last_ts)
+
+    async def project(cm):
+        return (await cm.get_projected_open_tail_ema_metrics(
+            symbol, {"close": [1.0]}, latest_expected_ts=projected_ts,
+            last_cached_ts=last_ts, max_tail_gap_ms=ONE_MIN_MS, timeframe=timeframe,
+        ))["close"][1.0]
+
+    get_candles = reader.get_candles
+    reads = 0
+
+    async def counted_read(*args, **kwargs):
+        nonlocal reads
+        reads += 1
+        return await get_candles(*args, **kwargs)
+
+    monkeypatch.setattr(reader, "get_candles", counted_read)
+    before = await project(reader)
+    assert reads == 1
+    writer._set_last_refresh_meta(symbol, last_ts + 1)
+    assert await project(reader) == before
+    assert reads == 1
+
+    changed = _resolution_candles(
+        last_minute + int(new_day), close_offset=100.0
+    )
+
+    def fail_index(*_args, **_kwargs):
+        raise OSError("index publication failed")
+
+    old_index = Path(writer._index_path(symbol)).read_bytes()
+    monkeypatch.setattr(writer, "_atomic_write_bytes", fail_index)
+    with pytest.raises(OSError, match="index publication failed"):
+        writer._persist_batch(symbol, changed, last_refresh_ms=projected_ts)
+    assert Path(writer._index_path(symbol)).read_bytes() == old_index
+
+    if identity_error:
+        earlier_shard = writer._shard_path(symbol, writer._date_key(last_ts), tf="1m")
+        file_identity = reader._disk_file_identity
+
+        def fail_earlier_identity(path):
+            if path == earlier_shard:
+                raise PermissionError("shard identity unavailable")
+            return file_identity(path)
+
+        monkeypatch.setattr(reader, "_disk_file_identity", fail_earlier_identity)
+
+    fresh = manager()
+    fresh._now_ms_callback = lambda: projected_ts + ONE_MIN_MS
+    assert await project(reader) == await project(fresh) == float(changed[0]["c"])
+    assert reads == 2
+
+
+def test_failed_deferred_rest_page_keeps_previous_page_and_inception(tmp_path, monkeypatch):
+    cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
+    symbol = "BATCH/USDT:USDT"
+    late_minute = 24 * 60
+    late_ts = late_minute * ONE_MIN_MS
+    cm._set_authoritative_start_ts(symbol, late_ts, source="test")
+    late = _resolution_candles(late_minute)
+    cm._persist_batch(symbol, late, last_refresh_ms=late_ts + ONE_MIN_MS, defer_index=True)
+    early = _resolution_candles(late_minute - 1)
+
+    def fail_shard(*_args, **_kwargs):
+        raise OSError("shard publication failed")
+
+    monkeypatch.setattr(cm, "_save_shard", fail_shard)
+    with pytest.raises(OSError, match="shard publication failed"):
+        cm._persist_batch(
+            symbol, early, last_refresh_ms=late_ts + 2 * ONE_MIN_MS, defer_index=True
+        )
+    cm.flush_deferred_index(symbol)
+    committed = json.loads(Path(cm._index_path(symbol)).read_text())
+    assert len(committed["shards"]) == 1
+    assert committed["meta"]["observed_start_ts"] == late_ts
+    assert committed["meta"]["authoritative_start_ts"] == late_ts
+    assert committed["meta"]["last_refresh_ms"] == late_ts + ONE_MIN_MS
+    np.testing.assert_array_equal(cm._cache[symbol], late)
+
+
+def test_candle_index_write_fails_promptly_under_contention(tmp_path):
+    import time
+    from pathlib import Path
+
+    import portalocker
+
+    cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches"))
+    symbol = "TEST/USDT"
+    index = cm._ensure_symbol_index(symbol)
+    cm._save_index(symbol)
+    path = Path(cm._index_path(symbol))
+    original = path.read_bytes()
+    index["meta"]["last_refresh_ms"] = 1234
+
+    with portalocker.Lock(str(path) + ".lock", timeout=0, fail_when_locked=True):
+        started = time.monotonic()
+        with pytest.raises(portalocker.exceptions.LockException):
+            cm._save_index(symbol)
+        assert time.monotonic() - started < 1.0
+        assert path.read_bytes() == original
+
+    cm._save_index(symbol)
+    assert path.read_bytes() != original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial_page", [False, True])
+async def test_failed_refresh_coalesces_retries_and_preserves_successful_pages(
+    tmp_path, monkeypatch, partial_page
+):
+    from ccxt.base.errors import NetworkError
+
+    symbol = "BTC"
+    start = 100 * ONE_MIN_MS
+    first_page = _resolution_candles(100, 101).tolist() if partial_page else []
+    connector_calls = []
+    clock = [0.0]
+
+    class Exchange:
+        id = "demo"
+
+        async def fetch_ohlcv(self, symbol, *, since, **kwargs):
+            connector_calls.append(since)
+            if partial_page and len(connector_calls) == 1:
+                return first_page
+            raise NetworkError("unavailable")
+
+    cm = CandlestickManager(
+        exchange=Exchange(), cache_dir=str(tmp_path), default_window_candles=4
+    )
+    cm._now_ms_callback = lambda: start + 4 * ONE_MIN_MS
+    cm._ccxt_limit_default = 2
+    monkeypatch.setattr(candlestick_manager.time, "monotonic", lambda: clock[0])
+
+    async def no_retry_wait(*args, **kwargs):
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(cm, "_sleep_interruptible", no_retry_wait)
+    results = await asyncio.gather(*(cm.refresh(symbol) for _ in range(3)), return_exceptions=True)
+    assert sum(type(result) is OhlcvFetchError for result in results) == 1
+    assert sum(isinstance(result, candlestick_manager.OhlcvFetchCooldown) for result in results) == 2
+    expected_calls = [start] + [start + 2 * ONE_MIN_MS] * 5 if partial_page else [start] * 5
+    assert connector_calls == expected_calls
+    with pytest.raises(candlestick_manager.OhlcvFetchCooldown):
+        await cm.get_latest_ema_close(symbol, span=2, max_age_ms=0)
+    assert connector_calls == expected_calls
+    stored = await cm.get_candles(
+        symbol, start_ts=start, end_ts=start + ONE_MIN_MS,
+        allow_remote_fetch=False, standardize=False,
+    )
+    assert stored.tolist() == first_page
+
+    clock[0] += 16
+    with pytest.raises(OhlcvFetchError) as failure:
+        await cm.refresh(symbol)
+    assert type(failure.value) is OhlcvFetchError
+    assert len(connector_calls) == len(expected_calls) + 5
+
+
+@pytest.mark.asyncio
+async def test_kucoin_contextual_transport_failure_cools_current_refresh(tmp_path):
+    from ccxt.base.errors import NetworkError
+
+    class Exchange:
+        id = "kucoinfutures"
+        calls = 0
+
+        async def fetch_ohlcv(self, *args, **kwargs):
+            self.calls += 1
+            raise NetworkError("unavailable")
+
+    exchange = Exchange()
+    cm = CandlestickManager(exchange=exchange, cache_dir=str(tmp_path))
+    cm._now_ms_callback = lambda: 101 * ONE_MIN_MS
+    cm._persist_batch("BTC", _resolution_candles(98, 100), timeframe="1m")
+
+    with pytest.raises(OhlcvFetchError) as failure:
+        await cm.repair_completed_minute_page("BTC", 99 * ONE_MIN_MS, 99 * ONE_MIN_MS)
+    assert isinstance(failure.value.__cause__, NetworkError)
+    with pytest.raises(candlestick_manager.OhlcvFetchCooldown):
+        await cm.refresh("BTC", force_overlap=True)
+    assert exchange.calls == 1
+    assert not cm._get_known_gaps_enhanced("BTC")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("hint", "expected_delay"), [(0, 5), (22, 22), (400, 60)])
+async def test_typed_rate_limit_and_retry_after_survive_budget_expiry(
+    tmp_path, monkeypatch, hint, expected_delay
+):
+    from ccxt.base.errors import RateLimitExceeded
+
+    clock = [100.0]
+    monkeypatch.setattr(candlestick_manager.time, "monotonic", lambda: clock[0])
+
+    class Exchange:
+        id = "demo"
+
+        async def fetch_ohlcv(self, *args, **kwargs):
+            clock[0] += 2
+            exc = RateLimitExceeded("opaque quota code")
+            exc.retry_after_seconds = hint
+            raise exc
+
+    cm = CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path))
+    with cm.remote_fetch_budget(1.0):
+        with pytest.raises(TimeoutError, match="budget expired"):
+            await cm.refresh("BTC")
+    assert cm.is_rate_limited()
+    assert cm._rate_limit_until - clock[0] == expected_delay
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeframe", ["1m", "1h"])
+async def test_kucoin_malformed_rest_rows_are_unavailable(tmp_path, timeframe):
+    period = ONE_MIN_MS if timeframe == "1m" else 60 * ONE_MIN_MS
+    start = 100 * period
+    end = start + 5 * period
+
+    class Exchange:
+        id = "kucoinfutures"
+
+        async def fetch_ohlcv(self, *args, **kwargs):
+            return [
+                [start, 100, 101, 99, 100, 1],
+                [start + period + 30_000, 100, 101, 99, 100, 1],
+                [start + 2 * period, 100, 98, 102, 100, 1],
+                [start + 3 * period, 100, 101, 99, 100],
+                [start + 4 * period, 100, 101, 99, 100, 1e100],
+                [end, 100, 101, 99, 100, 1],
+            ]
+
+    cm = CandlestickManager(
+        exchange=Exchange(), cache_dir=str(tmp_path), gap_tolerance_ohlcvs_minutes=600
+    )
+    cm._now_ms_callback = lambda: end + period
+    if timeframe == "1m":
+        cm._record_verified_gap("BTC", start + period, end - period)
+        await cm.refresh("BTC", force_overlap=True)
+    rows = await cm.get_candles(
+        "BTC", start_ts=start, end_ts=end, timeframe=timeframe,
+        allow_remote_fetch=timeframe == "1h",
+    )
+    assert rows["ts"].tolist() == [start, end]
+    assert not any(gap["reason"] == GAP_REASON_NO_TRADES for gap in cm._get_known_gaps_enhanced("BTC"))
+    disk = cm._load_from_disk("BTC", start, end, timeframe=timeframe, merge_memory_cache=False)
+    assert disk["ts"].tolist() == [start, end]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publish_index", [False, True])
+async def test_native_range_and_ema_follow_sibling_correction_and_detach_rows(tmp_path, publish_index):
+    period = 60 * ONE_MIN_MS
+    end = 100 * period
+    symbol = "BTC"
+    reader, writer = [
+        CandlestickManager(exchange=object(), exchange_name="demo", cache_dir=str(tmp_path))
+        for _ in range(2)
+    ]
+    reader._now_ms_callback = lambda: end + period
+    rows = np.array([(end, 101, 101, 101, 101, 1)], dtype=CANDLE_DTYPE)
+    writer._persist_batch(symbol, rows, timeframe="1h")
+
+    async def read():
+        return await reader.get_candles(symbol, start_ts=end, end_ts=end, timeframe="1h")
+
+    first = await read()
+    assert first["c"].tolist() == [101]
+    first["c"] = 999
+    assert (await read())["c"].tolist() == [101]
+    assert await reader.get_latest_ema_close(symbol, 1, timeframe="1h") == 101
+    previous = reader._ema_cache[symbol].copy()
+
+    for field in ("o", "h", "l", "c"):
+        rows[field] = 201
+    writer._save_shard(
+        symbol, writer._date_key(end), rows, timeframe="1h", defer_index=not publish_index
+    )
+    assert (await read())["c"].tolist() == [201]
+    assert not any(key in reader._ema_cache.get(symbol, {}) for key in previous)
+    assert await reader.get_latest_ema_close(symbol, 1, timeframe="1h") == 201
+
+
+@pytest.mark.asyncio
+async def test_disk_merge_caps_memory_and_returns_detached_full_history(tmp_path):
+    symbol = "BTC"
+    rows = _resolution_candles(*range(100, 111))
+    for cap in (0, 3):
+        cm = CandlestickManager(
+            exchange=None, exchange_name="demo", cache_dir=str(tmp_path),
+            max_memory_candles_per_symbol=cap,
+        )
+        cm._now_ms_callback = lambda: 111 * ONE_MIN_MS
+        if cap == 0:
+            cm._persist_batch(symbol, rows, timeframe="1m")
+            continue
+        for _ in range(2):  # First decode and parsed-row reuse.
+            result = await cm.get_candles(
+                symbol, start_ts=100 * ONE_MIN_MS, end_ts=110 * ONE_MIN_MS, standardize=False
+            )
+            np.testing.assert_array_equal(result, rows)
+            np.testing.assert_array_equal(cm._cache[symbol], rows[-3:])
+            assert cm._cache[symbol].base is None
+            result["c"] = 0
+            np.testing.assert_array_equal(cm._cache[symbol], rows[-3:])
+
+
+def test_sanitize_ohlc_envelope_repairs_benign_drift_and_drops_corrupt():
+    from candlestick_manager import sanitize_ohlc_envelope
+
+    # Valid row unchanged
+    assert sanitize_ohlc_envelope(100.0, 102.0, 99.0, 101.0, 5.0) == (
+        100.0,
+        102.0,
+        99.0,
+        101.0,
+        5.0,
+        False,
+        0.0,
+    )
+    # Bitunix-style open[t] = close[t-1] slightly below intra-minute low
+    repaired = sanitize_ohlc_envelope(94.17, 94.22, 94.18, 94.22, 3.5)
+    assert repaired is not None
+    o, h, l, c, bv, was_repaired, rel_diff = repaired
+    assert (o, h, l, c, bv) == (94.17, 94.22, 94.17, 94.22, 3.5)
+    assert was_repaired is True
+    assert rel_diff == pytest.approx((94.18 - 94.17) / 94.18)
+
+    # Open slightly above intra-minute high
+    repaired_hi = sanitize_ohlc_envelope(94.49, 94.46, 94.36, 94.40, 2.0)
+    assert repaired_hi is not None
+    assert repaired_hi[:5] == (94.49, 94.49, 94.36, 94.40, 2.0)
+    assert repaired_hi[5] is True
+
+    # Hard-drop genuinely corrupt rows
+    assert sanitize_ohlc_envelope(100.0, 99.0, 101.0, 100.0, 1.0) is None  # l > h
+    assert sanitize_ohlc_envelope(100.0, 90.0, 89.0, 90.0, 1.0) is None  # > 5% drift
+    assert sanitize_ohlc_envelope(0.0, 100.0, 99.0, 100.0, 1.0) is None  # non-positive
+    assert sanitize_ohlc_envelope(100.0, 101.0, 99.0, 100.0, -0.1) is None  # neg vol
+    assert sanitize_ohlc_envelope(float("nan"), 101.0, 99.0, 100.0, 1.0) is None
+    assert sanitize_ohlc_envelope(float("inf"), 101.0, 99.0, 100.0, 1.0) is None
+
+    # Exact inclusive 5% decimal boundaries (upper and lower) accepted; just past rejected
+    exact_hi = sanitize_ohlc_envelope(1.05, 1.0, 1.0, 1.0, 2.0)
+    assert exact_hi is not None and exact_hi[:5] == (1.05, 1.05, 1.0, 1.0, 2.0)
+    assert sanitize_ohlc_envelope(1.0501, 1.0, 1.0, 1.0, 2.0) is None
+    exact_lo = sanitize_ohlc_envelope(0.95, 1.0, 1.0, 1.0, 2.0)
+    assert exact_lo is not None and exact_lo[:5] == (0.95, 1.0, 0.95, 1.0, 2.0)
+    assert sanitize_ohlc_envelope(0.9499, 1.0, 1.0, 1.0, 2.0) is None
+    # Decimal prices whose binary-float product rounds inward at exactly 5%
+    exact_hi_dec = sanitize_ohlc_envelope(0.5985, 0.57, 0.57, 0.57, 2.0)
+    assert exact_hi_dec is not None and exact_hi_dec[:5] == (0.5985, 0.5985, 0.57, 0.57, 2.0)
+    assert sanitize_ohlc_envelope(0.5986, 0.57, 0.57, 0.57, 2.0) is None
+    exact_lo_dec = sanitize_ohlc_envelope(2.3465, 2.47, 2.47, 2.47, 2.0)
+    assert exact_lo_dec is not None and exact_lo_dec[:5] == (2.3465, 2.47, 2.3465, 2.47, 2.0)
+    assert sanitize_ohlc_envelope(2.3464, 2.47, 2.47, 2.47, 2.0) is None
+    # Close outside [l, h] within 5% is also repaired
+    close_hi = sanitize_ohlc_envelope(100.0, 100.0, 99.0, 102.0, 1.0)
+    assert close_hi is not None and close_hi[:5] == (100.0, 102.0, 99.0, 102.0, 1.0)
+
+
+def test_normalize_ccxt_ohlcv_repairs_benign_envelope_and_emits_event(tmp_path):
+    from live.event_bus import EventTypes
+    from live.event_emitters import emit_candle_ohlc_envelope_repaired_event
+
+    cm = CandlestickManager(
+        exchange=None,
+        exchange_name="bitunix",
+        cache_dir=str(tmp_path / "caches"),
+    )
+    emitted = []
+
+    class _Bot:
+        def _emit_live_event(self, event_type, **kwargs):
+            emitted.append((event_type, kwargs))
+
+    cm.set_ohlc_repair_observer(
+        lambda payload: emit_candle_ohlc_envelope_repaired_event(_Bot(), payload)
+    )
+    ts0 = 100 * ONE_MIN_MS
+    ts1 = 101 * ONE_MIN_MS
+    ts2 = 102 * ONE_MIN_MS
+    rows = [
+        [ts0, 94.17, 94.22, 94.18, 94.22, 3.5],  # benign drift -> repaired
+        [ts1, 100.0, 99.0, 101.0, 100.0, 1.0],  # l > h -> dropped
+        [ts2, 100.0, 90.0, 89.0, 90.0, 1.0],  # > 5% drift -> dropped
+    ]
+    arr = cm._normalize_ccxt_ohlcv(rows, symbol="AAVE/USDT:USDT")
+    assert arr["ts"].tolist() == [ts0]
+    assert float(arr[0]["o"]) == pytest.approx(94.17, rel=1e-5)
+    assert float(arr[0]["l"]) == pytest.approx(94.17, rel=1e-5)
+    assert float(arr[0]["h"]) == pytest.approx(94.22, rel=1e-5)
+    assert float(arr[0]["c"]) == pytest.approx(94.22, rel=1e-5)
+    assert float(arr[0]["bv"]) == pytest.approx(3.5, rel=1e-5)
+    assert len(emitted) == 1
+    ev_type, ev_kwargs = emitted[0]
+    assert ev_type == EventTypes.CANDLE_OHLC_ENVELOPE_REPAIRED
+    assert ev_kwargs["data"]["source"] == "rest"
+    assert ev_kwargs["data"]["count"] == 1
+    assert ev_kwargs["data"]["sample_symbols"] == ["AAVE/USDT:USDT"]
+    assert ev_kwargs["data"]["max_rel_diff"] == pytest.approx((94.18 - 94.17) / 94.18)
+
+
+def test_ohlc_repair_telemetry_isolates_rest_and_ws_sources(tmp_path, monkeypatch):
+    cm = CandlestickManager(
+        exchange=None,
+        exchange_name="bitunix",
+        cache_dir=str(tmp_path / "caches"),
+    )
+    now = 100.0
+    monkeypatch.setattr("candlestick_manager.time.monotonic", lambda: now)
+    observed = []
+    cm.set_ohlc_repair_observer(observed.append)
+
+    # First WS repair flushes immediately (count=1), then 4 more WS repairs accumulate.
+    cm._log_ohlc_envelope_repaired(1, 0.001, symbol="BTC/USDT:USDT", source="ws")
+    cm._log_ohlc_envelope_repaired(4, 0.002, symbol="ETH/USDT:USDT", source="ws")
+    # Interleaved REST repair must emit only its own count=1 with source="rest".
+    cm._log_ohlc_envelope_repaired(1, 0.003, symbol="SOL/USDT:USDT", source="rest")
+    assert len(observed) == 2
+    assert observed[0]["source"] == "ws" and observed[0]["count"] == 1
+    assert observed[1]["source"] == "rest" and observed[1]["count"] == 1
+    assert observed[1]["sample_symbols"] == ["SOL/USDT:USDT"]
+
+    # After interval elapses, next WS repair flushes the accumulated 4 + 1 = 5 WS repairs.
+    now = 450.0
+    cm._log_ohlc_envelope_repaired(1, 0.004, symbol="ADA/USDT:USDT", source="ws")
+    assert len(observed) == 3
+    assert observed[2]["source"] == "ws" and observed[2]["count"] == 5
+
+
+@pytest.mark.asyncio
+async def test_ema_1m_enforces_five_percent_unverified_missing_cap(
+    monkeypatch, tmp_path
+):
+    now = 201 * ONE_MIN_MS
+    monkeypatch.setattr("time.time", lambda: now / 1000.0)
+    symbol = "CAP/USDT:USDT"
+    # Build 200 minutes of candles (ts=1..200m), span=100.0 -> required window=100m (101..200m).
+    # 5% of 100m = 5 missing minutes allowed; 6 missing minutes must fail closed (NaN).
+    for missing_minutes, should_succeed in ((5, True), (6, False)):
+        cm = CandlestickManager(
+            exchange=None,
+            exchange_name="bitunix",
+            cache_dir=str(tmp_path / f"caches_{missing_minutes}"),
+            provisional_internal_gap_tolerance_minutes=10,
+        )
+        cm._now_ms_callback = lambda: now
+        gap_set = {110 + i * 10 for i in range(missing_minutes)}
+        rows = [
+            (m * ONE_MIN_MS, 100.0, 101.0, 99.0, 100.0, 2.0)
+            for m in range(1, 201)
+            if m not in gap_set
+        ]
+        cm._persist_batch(
+            symbol,
+            np.array(rows, dtype=CANDLE_DTYPE),
+            timeframe="1m",
+            merge_cache=True,
+            last_refresh_ms=now,
+        )
+        for m in sorted(gap_set):
+            cm._add_known_gap(
+                symbol,
+                m * ONE_MIN_MS,
+                m * ONE_MIN_MS,
+                reason=GAP_REASON_FETCH_FAILED,
+            )
+        qv = await cm.get_latest_ema_quote_volume(
+            symbol, 100.0, allow_remote_fetch=False
+        )
+        if should_succeed:
+            assert math.isfinite(qv)
+            assert qv == pytest.approx(200.0, rel=1e-4)
+        else:
+            assert math.isnan(qv)
+
+
+@pytest.mark.asyncio
+async def test_verified_no_trades_gap_keeps_zero_while_unverified_gap_is_skipped(
+    monkeypatch, tmp_path
+):
+    now = 11 * ONE_MIN_MS
+    monkeypatch.setattr("time.time", lambda: now / 1000.0)
+    symbol = "NOTRADE/USDT:USDT"
+    start, missing, end = 8 * ONE_MIN_MS, 9 * ONE_MIN_MS, 10 * ONE_MIN_MS
+    cm = CandlestickManager(
+        exchange=None,
+        exchange_name="kucoinfutures",
+        cache_dir=str(tmp_path / "caches"),
+        provisional_internal_gap_tolerance_minutes=10,
+    )
+    cm._now_ms_callback = lambda: now
+    cm._cache[symbol] = np.array(
+        [
+            (start, 100.0, 101.0, 99.0, 100.0, 1.0),
+            (end, 120.0, 121.0, 119.0, 120.0, 1.0),
+        ],
+        dtype=CANDLE_DTYPE,
+    )
+    cm._add_known_gap(symbol, missing, missing, reason=GAP_REASON_NO_TRADES)
+    qv = await cm.get_latest_ema_quote_volume(symbol, 3.0, allow_remote_fetch=False)
+    expected_with_zero = cm._ema(np.asarray([100.0, 0.0, 120.0]), 3.0)
+    assert qv == pytest.approx(expected_with_zero)
+
+
+@pytest.mark.asyncio
+async def test_cached_ema_metric_spans_tolerates_bounded_internal_gap(
+    monkeypatch, tmp_path
+):
+    now = 11 * ONE_MIN_MS
+    monkeypatch.setattr("time.time", lambda: now / 1000.0)
+    symbol = "CACHEDGAP/USDT:USDT"
+    start, missing, end = 8 * ONE_MIN_MS, 9 * ONE_MIN_MS, 10 * ONE_MIN_MS
+    cm = CandlestickManager(
+        exchange=None,
+        exchange_name="bitunix",
+        cache_dir=str(tmp_path / "caches"),
+        provisional_internal_gap_tolerance_minutes=10,
+    )
+    cm._now_ms_callback = lambda: now
+    cm._persist_batch(
+        symbol,
+        np.array(
+            [
+                (start, 100.0, 101.0, 99.0, 100.0, 1.0),
+                (end, 120.0, 121.0, 119.0, 120.0, 1.0),
+            ],
+            dtype=CANDLE_DTYPE,
+        ),
+        timeframe="1m",
+        merge_cache=True,
+        last_refresh_ms=now,
+    )
+    cm._add_known_gap(symbol, missing, missing, reason=GAP_REASON_FETCH_FAILED)
+    out = await cm.get_latest_cached_ema_metric_spans(
+        symbol,
+        {"qv": [3.0], "forager_log_range": [3.0]},
+        max_staleness_ms=0,
+    )
+    assert out["qv"][3.0] == pytest.approx(
+        cm._ema(np.asarray([100.0, np.nan, 120.0]), 3.0)
+    )
+    assert out["forager_log_range"][3.0] == pytest.approx(
+        cm._ema(
+            np.asarray([math.log(101.0 / 99.0), np.nan, math.log(121.0 / 119.0)]),
+            3.0,
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_shared_cache_disk_repair_clears_synthetic_provenance_and_restores_real_volume(
+    monkeypatch, tmp_path
+):
+    now = 11 * ONE_MIN_MS
+    monkeypatch.setattr("time.time", lambda: now / 1000.0)
+    symbol = "SHARED/USDT:USDT"
+    start, missing, end = 8 * ONE_MIN_MS, 9 * ONE_MIN_MS, 10 * ONE_MIN_MS
+    cache_dir = str(tmp_path / "caches")
+
+    reader = CandlestickManager(
+        exchange=None,
+        exchange_name="bitunix",
+        cache_dir=cache_dir,
+        provisional_internal_gap_tolerance_minutes=10,
+    )
+    reader._now_ms_callback = lambda: now
+    reader._persist_batch(
+        symbol,
+        np.array(
+            [
+                (start, 100.0, 101.0, 99.0, 100.0, 1.0),
+                (end, 100.0, 101.0, 99.0, 100.0, 1.0),
+            ],
+            dtype=CANDLE_DTYPE,
+        ),
+        timeframe="1m",
+        merge_cache=True,
+        last_refresh_ms=now,
+    )
+    reader._add_known_gap(symbol, missing, missing, reason=GAP_REASON_FETCH_FAILED)
+    before = await reader.get_latest_ema_quote_volume(symbol, 3.0, allow_remote_fetch=False)
+    assert before == pytest.approx(100.0)
+    assert missing in reader._synthetic_timestamps.get(symbol, set())
+
+    # Second manager repairs the missing minute on disk with a high-volume candle.
+    writer = CandlestickManager(
+        exchange=None,
+        exchange_name="bitunix",
+        cache_dir=cache_dir,
+        provisional_internal_gap_tolerance_minutes=10,
+    )
+    writer._now_ms_callback = lambda: now
+    writer._persist_batch(
+        symbol,
+        np.array(
+            [(missing, 100.0, 101.0, 99.0, 100.0, 50.0)],
+            dtype=CANDLE_DTYPE,
+        ),
+        timeframe="1m",
+        merge_cache=True,
+        last_refresh_ms=now,
+    )
+    # Reader reloads from shared disk and must consume the repaired real volume.
+    after = await reader.get_latest_ema_quote_volume(symbol, 3.0, allow_remote_fetch=False)
+    expected = reader._ema(np.asarray([100.0, 5000.0, 100.0], dtype=np.float64), 3.0)
+    assert after == pytest.approx(expected)
+    assert missing not in reader._synthetic_timestamps.get(symbol, set())
+
+
+@pytest.mark.asyncio
+async def test_unverified_gap_older_than_seven_days_still_skipped_and_counted_against_cap(
+    monkeypatch, tmp_path
+):
+    # Window is 10 days before `now` so _track_synthetic_timestamps (>7d retention)
+    # drops the synthesized timestamp immediately; read-local provenance must still hold.
+    base_min = 100
+    now = (base_min + 10 * 24 * 60) * ONE_MIN_MS
+    monkeypatch.setattr("time.time", lambda: now / 1000.0)
+    symbol = "OLDGAP/USDT:USDT"
+    cm = CandlestickManager(
+        exchange=None,
+        exchange_name="bitunix",
+        cache_dir=str(tmp_path / "caches"),
+        provisional_internal_gap_tolerance_minutes=10,
+    )
+    cm._now_ms_callback = lambda: now
+    start = base_min * ONE_MIN_MS
+    missing = (base_min + 1) * ONE_MIN_MS
+    end = (base_min + 2) * ONE_MIN_MS
+    cm._persist_batch(
+        symbol,
+        np.array(
+            [
+                (start, 100.0, 101.0, 99.0, 100.0, 2.0),
+                (end, 100.0, 101.0, 99.0, 100.0, 2.0),
+            ],
+            dtype=CANDLE_DTYPE,
+        ),
+        timeframe="1m",
+        merge_cache=True,
+        last_refresh_ms=end,
+    )
+    cm._add_known_gap(symbol, missing, missing, reason=GAP_REASON_FETCH_FAILED)
+    out = await cm.get_latest_cached_ema_metric_spans(
+        symbol, {"qv": [3.0]}, max_staleness_ms=None
+    )
+    # Skipping the unverified gap yields 200.0 (not 142.86 from a zero-filled row).
+    assert out["qv"][3.0] == pytest.approx(200.0)
+
+
+@pytest.mark.asyncio
+async def test_projected_open_tail_ema_enforces_five_percent_internal_gap_cap(
+    monkeypatch, tmp_path
+):
+    # Candles cover minutes 1..199, latest_expected=200 (1m open tail), span=100.
+    # 5 internal gaps in [101..199] -> finite; 6 internal gaps -> NaN for close and qv.
+    latest_expected = 200 * ONE_MIN_MS
+    last_cached = 199 * ONE_MIN_MS
+    now = 201 * ONE_MIN_MS
+    monkeypatch.setattr("time.time", lambda: now / 1000.0)
+    symbol = "PROJCAP/USDT:USDT"
+    for missing_minutes, should_succeed in ((5, True), (6, False)):
+        cm = CandlestickManager(
+            exchange=None,
+            exchange_name="bitunix",
+            cache_dir=str(tmp_path / f"proj_{missing_minutes}"),
+            provisional_internal_gap_tolerance_minutes=10,
+        )
+        cm._now_ms_callback = lambda: now
+        gap_set = {110 + i * 10 for i in range(missing_minutes)}
+        rows = [
+            (m * ONE_MIN_MS, 100.0, 101.0, 99.0, 100.0, 2.0)
+            for m in range(1, 200)
+            if m not in gap_set
+        ]
+        cm._persist_batch(
+            symbol,
+            np.array(rows, dtype=CANDLE_DTYPE),
+            timeframe="1m",
+            merge_cache=True,
+            last_refresh_ms=last_cached,
+        )
+        for m in sorted(gap_set):
+            cm._add_known_gap(
+                symbol,
+                m * ONE_MIN_MS,
+                m * ONE_MIN_MS,
+                reason=GAP_REASON_FETCH_FAILED,
+            )
+        projected = await cm.get_projected_open_tail_ema_metrics(
+            symbol,
+            {"close": [100.0], "qv": [100.0]},
+            latest_expected_ts=latest_expected,
+            last_cached_ts=last_cached,
+            max_tail_gap_ms=5 * ONE_MIN_MS,
+        )
+        if should_succeed:
+            assert math.isfinite(projected["close"][100.0])
+            assert math.isfinite(projected["qv"][100.0])
+        else:
+            assert math.isnan(projected["close"][100.0])
+            assert math.isnan(projected["qv"][100.0])

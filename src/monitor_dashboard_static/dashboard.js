@@ -50,6 +50,11 @@
     return `${sign}${pct.toFixed(digits)}%`;
   }
 
+  function fmtEntryDistance(value) {
+    if (typeof value !== "number" || !Number.isFinite(value * 100)) return "-";
+    return value === 0 ? "0.00%" : fmtPctRatio(value);
+  }
+
   function fmtAgeMs(tsMs) {
     if (!tsMs) return "-";
     const delta = Math.max(0, Date.now() - Number(tsMs));
@@ -425,6 +430,7 @@
           ["size", fmtCompact(payload.new_size ?? payload.size, 4)],
           ["price", fmtCompact(payload.new_price ?? payload.price, 4)],
           ["upnl", fmtCompact(payload.upnl, 2)],
+          ["entry dist", fmtEntryDistance(payload.signed_entry_distance_fraction)],
         ])
           .map(([key, value]) => `${key} ${value}`)
           .join(" · ");
@@ -443,7 +449,7 @@
           ["tier", payload.tier],
           ["scopes", payload.scope_count],
           ["sample", Array.isArray(payload.scopes) ? payload.scopes.map((scope) =>
-            `${scope.symbol || scope.signal_mode || "portfolio"}/${scope.pside || "all"} ${scope.action || scope.availability || "inactive"} raw ${fmtCompact(scope.raw, 4)} ema ${fmtCompact(scope.ema, 4)}`
+            `${scope.symbol || scope.signal_mode || "portfolio"}/${scope.pside || "all"} ${scope.action || scope.availability || "inactive"} raw ${fmtCompact(scope.signal_raw_fraction, 4)} ema ${fmtCompact(scope.signal_ema_fraction, 4)}`
           ).join("; ") : null],
           ["omitted", payload.omitted_scopes],
         ]).map(([key, value]) => `${key} ${value}`).join(" · ");
@@ -472,6 +478,12 @@
     if (status === "triggered") return "is-ok";
     if (status === "waiting_threshold" || status === "waiting_retracement") return "is-warn";
     return "";
+  }
+
+  function trailingComparisonLabel(value) {
+    if (value === true) return "met";
+    if (value === false) return "wait";
+    return "unknown";
   }
 
   function positionCounts(payload) {
@@ -583,7 +595,7 @@
     if (Array.isArray(hsl.scopes)) {
       for (const scope of (hsl.scopes || []).slice(0, 3)) {
         const label = [scope.symbol, scope.pside].filter(Boolean).join(" ") || "portfolio";
-        rows.push([`HSL ${label}`, `${hslScopeStatus(scope)} · DD ${fmtCompact(scope.score, 4)} / ${fmtCompact(scope.threshold, 4)} · ${scope.estimated ? "estimated" : scope.availability}`]);
+        rows.push([`HSL ${label}`, `${hslScopeStatus(scope)} · DD ${fmtCompact(scope.trigger_signal_fraction, 4)} / ${fmtCompact(scope.drawdown_threshold_fraction, 4)} · ${scope.estimated ? "estimated" : scope.availability}`]);
       }
       if ((hsl.scope_count || 0) > 3) rows.push(["More HSL scopes", String(hsl.scope_count - 3)]);
     }
@@ -631,8 +643,8 @@
     const totalShort = rows
       .filter((row) => row.pside === "short")
       .reduce((acc, row) => acc + Number(row.side.wallet_exposure || 0), 0);
-    const twelLong = rows.find((row) => row.pside === "long")?.side.total_wallet_exposure_limit || 0;
-    const twelShort = rows.find((row) => row.pside === "short")?.side.total_wallet_exposure_limit || 0;
+    const twelLong = rows.find((row) => row.pside === "long")?.side.total_wallet_exposure_limit_ratio || 0;
+    const twelShort = rows.find((row) => row.pside === "short")?.side.total_wallet_exposure_limit_ratio || 0;
     els.positionsMeta.textContent = `TWE L ${fmtCompact(totalLong)}/${fmtCompact(twelLong)} | S ${fmtCompact(totalShort)}/${fmtCompact(twelShort)}`;
     els.positionsBody.innerHTML = "";
     if (!rows.length) {
@@ -656,7 +668,7 @@
         <td class="mono">${escapeHtml(`${fmtCompact(row.side.size)} @ ${fmtCompact(row.side.price)}`)}</td>
         <td class="mono">${escapeHtml(fmtCompact(row.side.wallet_exposure))}</td>
         <td class="mono">${escapeHtml(`${fmtPctRatio(row.side.wel_ratio)} / ${fmtPctRatio(row.side.wele_ratio)}`)}</td>
-        <td class="mono">${escapeHtml(fmtPctRatio(row.side.price_action_distance))}</td>
+        <td class="mono">${escapeHtml(fmtEntryDistance(row.side.signed_entry_distance_fraction))}</td>
         <td class="mono">${escapeHtml(fmtCompact(row.side.upnl, 2))}</td>
         <td class="mono">${escapeHtml(String(row.orderCount))}</td>
       `;
@@ -681,7 +693,7 @@
           <span class="pill ${trailingStatusTone(row.payload.status)}">${escapeHtml(row.payload.status)}</span>
         </p>
         <p class="subline mono">cur ${escapeHtml(fmtCompact(row.payload.current_price))} · thr ${escapeHtml(fmtCompact(row.payload.threshold_price))} · ret ${escapeHtml(fmtCompact(row.payload.retracement_price))}</p>
-        <p class="minor mono">thr ${escapeHtml(row.payload.threshold_met ? "met" : "wait")} · ret ${escapeHtml(row.payload.retracement_met ? "met" : "wait")} · qty ${escapeHtml(fmtCompact(row.payload.qty))} · px ${escapeHtml(fmtCompact(row.payload.price))}</p>
+        <p class="minor mono">thr ${escapeHtml(trailingComparisonLabel(row.payload.threshold_met))} · ret ${escapeHtml(trailingComparisonLabel(row.payload.retracement_met))} · qty ${escapeHtml(fmtCompact(row.payload.qty))} · px ${escapeHtml(fmtCompact(row.payload.price))}</p>
         <p class="minor mono">min_open ${escapeHtml(fmtCompact(row.payload.extrema?.min_since_open))} · max_min ${escapeHtml(fmtCompact(row.payload.extrema?.max_since_min))} · max_open ${escapeHtml(fmtCompact(row.payload.extrema?.max_since_open))} · min_max ${escapeHtml(fmtCompact(row.payload.extrema?.min_since_max))}</p>
       `;
       els.trailingList.appendChild(item);
@@ -699,7 +711,7 @@
       item.innerHTML = `
         <p class="headline"><span>${escapeHtml(pside)}</span><span class="pill ${side.enabled ? "is-ok" : "is-warn"}">${escapeHtml(side.enabled ? "enabled" : "off")}</span></p>
         <p class="subline">slots ${escapeHtml(String(side.slots?.current || 0))}/${escapeHtml(String(side.slots?.max || 0))} · open ${escapeHtml(String(side.slots?.open || 0))} · next ${escapeHtml(shortSymbol(side.next_symbol))}</p>
-        <p class="minor">rank total ${escapeHtml(rankingLabel(side.ranking?.top_total))} · vol ${escapeHtml(rankingLabel(side.ranking?.top_volume))} · vola ${escapeHtml(rankingLabel(side.ranking?.top_volatility))} · ema ${escapeHtml(rankingLabel(side.ranking?.top_ema_readiness))}</p>
+        <p class="minor">rank total ${escapeHtml(rankingLabel(side.ranking?.top_total))} · vol ${escapeHtml(rankingLabel(side.ranking?.top_volume))} · vola ${escapeHtml(rankingLabel(side.ranking?.top_log_range))} · ema ${escapeHtml(rankingLabel(side.ranking?.top_ema_readiness))}</p>
       `;
       els.foragerDetails.appendChild(item);
     }
@@ -717,7 +729,7 @@
       item.innerHTML = `
         <p class="headline"><span>${escapeHtml(pside)}</span><span class="pill ${side.status === "ok" ? "is-ok" : side.status === "disabled" ? "" : "is-warn"}">${escapeHtml(side.status || "-")}</span></p>
         <p class="subline">allowance ${escapeHtml(fmtCompact(side.allowance_live, 4))} · next ${escapeHtml(side.next_symbol || "-")}</p>
-        <p class="minor">target ${escapeHtml(fmtCompact(side.next_target_price))} · dist ${escapeHtml(fmtPctRatio(side.next_target_distance_ratio))} · ema ${escapeHtml(fmtPctRatio(side.next_unstuck_trigger_distance_ratio))}</p>
+        <p class="minor">target ${escapeHtml(fmtCompact(side.next_target_price))} · dist ${escapeHtml(fmtPctRatio(side.next_target_price_offset_fraction))} · ema ${escapeHtml(fmtPctRatio(side.next_unstuck_trigger_price_offset_fraction))}</p>
       `;
       els.unstuckDetails.appendChild(item);
     }

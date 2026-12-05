@@ -4,17 +4,20 @@ This is the recommended way to work with Passivbot configs on the current config
 
 ## Source Of Truth
 
-- The canonical hardcoded defaults live in `src/config/schema.py`.
-- The example config `configs/examples/default_trailing_martingale_long.json` provides the maintained default strategy profile.
-- New configs use top-level `config_version: "v8.6.0"`. Supported v8.0.0–v8.5.0 configs migrate
-  on load. Older configs with HSL enabled require explicit conversion with
-  [`passivbot tool migrate-hsl`](equity_hard_stop_loss.md#signals-and-scopes) before loading.
-  Review warnings and the normalized result before using a migrated config.
-  Config-schema versions are separate from [package versions and release tags](releases.md).
-  V7 and pre-v8 configs require explicit migration.
-- The legacy `pb_multi` root shape, identified by fields such as `TWE_long`, `TWE_short`, and `universal_live_config`, is not a supported V8 input or migration format. Residual flavor-detection and formatter code is stale internal compatibility code and must not be treated as an end-to-end or live-trading support contract. Start from a canonical V8 config; for a normalized V7 trailing-grid config, use the explicit migration helper below.
-- V7 trailing-grid configs can be converted explicitly with `passivbot tool migrate-config-v7 input_v7.json output_v8_trailing_grid_v7.json`. Clean migrations write deprecated compatibility strategy kind `trailing_grid_v7`; if the report contains manual-review or dropped unsupported fields, the command returns nonzero and does not write output unless `--allow-manual-review-output` is passed. The tool always writes a sibling JSON migration report and validates canonical output before writing the config. Follow [Migrating v7 trailing-grid configs to v8](v7_to_v8_migration.md) for the report, backtest comparison, and review workflow. New optimization work should use the canonical `trailing_martingale` strategy unless you intentionally need v7 behavior.
-- If you run `passivbot live`, `passivbot backtest`, or `passivbot optimize` without a config path, Passivbot starts from the in-code defaults in `src/config/schema.py`.
+- The canonical schema defaults hydrate omitted fields in explicit config files. An omitted
+  activation flag leaves its side disabled, an omitted approval source does not grant coin
+  approval, and an omitted optimizer bound fixes its effective parameter value.
+- The in-code starter in `src/config/schema.py` matches the
+  [shipped example](https://github.com/enarjord/passivbot/blob/master/configs/examples/default_trailing_martingale_long.json). It declares
+  activation, approval, and optimizer bounds explicitly.
+- New configs use the final `config_version: "v9.0.0"` layout. Normal loading rejects
+  unknown/retired fields and never migrates policy implicitly. Use the explicit
+  [v8 converter](v8_to_v9_migration.md) for released v8 inputs, with the required semantic
+  choices and fresh backtests. Config schema and [package release versions](releases.md)
+  are separate. Unreleased intermediate schemas, `pb_multi` and pre-v8 layouts are unsupported.
+- Give coin lists the path to the intended file. A missing file leaves its source unavailable.
+- Retained strategies are `trailing_martingale` and `ema_anchor`. The v7 strategy and its
+  dedicated migration command have been removed.
 
 ## Recommended Workflow
 
@@ -36,63 +39,86 @@ passivbot optimize configs/private/my_config.json -s BTC -sd 2025 -c 4 --suite n
 passivbot live configs/private/my_config.json
 ```
 
+For EMA Anchor, copy
+[`ema_anchor_long.json`](https://github.com/enarjord/passivbot/blob/master/configs/examples/ema_anchor_long.json) instead.
+It enables longs with three position slots and its own 39-coin universe. Backtests use a
+rolling end date. Add `--suite y` to run the base case, three coin subsets, and a higher-cost
+scenario. The example includes EMA Anchor search bounds for the CPU `pymoo` optimizer.
+Set a local account alias in your private copy before using it live.
+
 ## Best Practices
 
 Use `passivbot tool clean-config input.json output.json` to produce a full schema-aligned config,
-or add `--mode live` for a lean live export. Formatting only is available with `--mode format`.
+or add `--mode live` for a lean live export. Use `--mode compact` for an editable authored view
+that preserves common defaults and explicit side/search/override pins, or `--mode resolved` to
+inline local coin files while retaining that source authority. Expanded effective values and
+origins are available in inspection output. Inspect a setting with
+`passivbot tool config-explain input.json PATH`.
+Formatting only is available with `--mode format`.
 Inputs stay untouched by default; replacement requires `--in-place`. See
 [Config cleanup and formatting](tools.md#config-cleanup-and-formatting) for bulk depth, HJSON,
 dry-run/check modes and migration boundaries.
 
+Backtests accept saved optimizer and backtest result files directly, including records
+with a nested `config` object and known result metadata. Only known result metadata is
+removed before strict validation. Recorded dataset membership is provenance;
+live/scenario coin settings still control data preparation.
+
 - Keep one normal JSON or HJSON config per strategy/account instead of relying on many CLI overrides.
 - Use CLI overrides for temporary experiments, not as your main configuration workflow.
 - Treat `bot`, `live`, `backtest`, and `optimize` as one config file with command-specific sections.
-- Keep shared execution/risk settings in `live`. Backtests inherit `market_orders_allowed`, `market_order_near_touch_threshold`, `pnls_max_lookback_days`, `fee_pct_fallback`, and `fee_pct_sanity_abs_max` directly from `live`; these fields are not accepted under `backtest`.
-- `live.pnls_max_lookback_days` uses one shared contract across live and backtest: `0` = minimal lookback at that path's native sampling resolution, positive numbers = that many rolling days, and `"all"` = full available history.
-- Keep new configs on the canonical schema. Do not author new configs using deprecated field names.
-- Do not paste old flat v7 trailing-grid fields into a v8 config. Run the migration helper so the fields land under `bot.<side>.strategy.trailing_grid_v7`.
+- Keep account-wide strategy selection, execution and warmup in `bot.portfolio`, shared approval sources and forager hysteresis in `bot.global`, and directional strategy/universe policy in `bot.<side>`. Backtests consume `bot.portfolio.execution.market_orders_allowed` and `market_order_near_touch_fraction`; live fee fallback/sanity settings retain their operational `live` ownership. These execution and fee fields are not accepted under `backtest`. The nullable `backtest.filter_by_min_effective_cost` override inherits each side's `bot.<side>.universe.filter_by_min_effective_cost` by default; an explicit boolean overrides both sides.
+- Risk policy belongs to its consumers: each HSL policy has its own slow and ratio-smoothing
+  spans. Unstuck and the loss gate share `bot.portfolio.risk.loss_realization.memory_ema_span_minutes`.
+  Acquisition uses the separately bounded
+  live bootstrap cap. A rolling window is not an equivalent EMA span.
+- Keep new configs on the canonical schema. Use nested active strategy paths and explicit
+  [migration reports](v8_to_v9_migration.md) for released-v8 changes.
 - Use `coin_overrides` for per-coin exceptions instead of cloning whole configs for minor differences.
 - Leave `logging.persist_to_file = true` for normal live operations so each bot run has a durable logfile under `logs/` and Passivbot's monitor tooling can follow the stable `logs/{user}.log` alias or Windows pointer.
 
 ## What The Default Profile Is
 
-The default profile mirrored by `configs/examples/default_trailing_martingale_long.json` is:
+The in-code starter and shipped example explicitly enable longs and disable shorts. The
+Trailing Martingale profile is shared through `bot.global` and inherited by each side.
 
-- trailing martingale style configuration
-- long enabled with `bot.long.risk.n_positions = 7`
-- short disabled with `bot.short.risk.total_wallet_exposure_limit = 0`
-- `bot.long.risk.total_wallet_exposure_limit = 1.5`
-- HSL present in config but disabled with `bot.{long,short}.hsl.enabled = false`
-- HSL signal mode set to per-coin slots with `live.hsl_signal_mode = "coin"`
-- approved-coin universe seeded to the current 41-coin default list
-- optimizer backend defaulting to `pymoo`
+- Each side has 10 slots and a total wallet exposure limit of `1.5`.
+- The 37-coin approval list, forager ranking, and adaptive entry cooldown are shared.
+- Coin-scope HSL is disabled.
+- Backtesting uses a rolling end date and venue market settings. The five-scenario suite is
+  available with `--suite`.
+- CPU `pymoo` optimization uses explicit search ranges, a budget of 2,048 evaluations, and a
+  population of 128. The enabled limit requires 100% backtest completion in every evaluated
+  scenario.
 
 ## When To Omit A Config Path
 
-Omitting `config_path` is useful for:
+`passivbot backtest` and `passivbot optimize` use the starter when you omit the config path.
+Use the full install and either cached or accessible public market data. CLI overrides can
+narrow the universe or dates for a shorter run.
 
-- fast smoke tests
-- CLI exploration
-- generating a config mentally from the canonical defaults
+To run `passivbot live` with the starter, provision the intended account in your local
+`api-keys.json` under `passivbot_default`. This opts that account into the starter's long
+entries. You can also select that alias explicitly. With no config path, choosing a different
+alias via `-u` uses the schema defaults and leaves new entries disabled unless the CLI
+explicitly supplies activation and coin approval.
 
-It is usually better to pass an explicit config file for normal backtest, optimize, and live workflows, because:
-
-- your exact settings are easier to reproduce
-- diffs are easier to review
-- you avoid depending on future default changes
+Use an explicit config file to keep your exact settings reviewable and reproducible across
+default changes. CLI overrides apply on top of the selected config.
 
 ## Command Examples
 
-Backtest from the canonical default:
+Backtest or optimize the starter:
 
 ```bash
-passivbot backtest -s BTC -sd 2025 --suite n
+passivbot backtest
+passivbot optimize
 ```
 
-Optimize from the canonical default:
+Run a narrower backtest with CLI overrides:
 
 ```bash
-passivbot optimize -s BTC -sd 2025 -c 4 --suite n
+passivbot backtest -s BTC -sd 2025
 ```
 
 Live from an explicit config:

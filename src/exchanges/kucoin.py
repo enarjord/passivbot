@@ -4,8 +4,10 @@ from exchanges.ipv4_transport import IPv4TransportMixin
 from passivbot import logging
 import ccxt.pro as ccxt_pro
 import ccxt.async_support as ccxt_async
-import asyncio
-import passivbot_rust as pbr
+from ccxt.base.errors import InvalidNonce, MarginModeAlreadySet
+from live.state_refresh import AuthoritativeSurfaceUnavailable
+import math
+from live.order_cap import trim_to_order_cap
 from utils import symbol_to_coin, ts_to_date, utc_ms
 from procedures import assert_correct_ccxt_version
 from collections import defaultdict
@@ -14,7 +16,6 @@ import hashlib
 import base64
 from urllib.parse import parse_qs, urlsplit
 
-calc_order_price_diff = pbr.calc_order_price_diff
 
 # ---------------------------------------------------------------------------
 # Broker mixin classes for injecting KC-BROKER-NAME on KuCoin futures requests.
@@ -50,7 +51,28 @@ def _add_kucoin_broker_name_header(signed: dict, options: dict) -> dict:
     return signed
 
 
-class AsyncKucoinBrokerFutures(IPv4TransportMixin, ccxt_async.kucoinfutures):
+class _KucoinFuturesReadRetry:
+    async def fetch2(
+        self, path, api="public", method="GET", params=None, headers=None, body=None, config=None
+    ):
+        params = {} if params is None else params
+        config = {} if config is None else config
+        fetch = super().fetch2
+        try:
+            return await fetch(path, api, method, params, headers, body, config)
+        except InvalidNonce:
+            # Pinned CCXT maps KuCoin 400002 (invalid request timestamp) to
+            # InvalidNonce. Repeat only signed Futures reads through CCXT's
+            # normal rate limiter and signer to get a fresh timestamp.
+            if api != "futuresPrivate" or method != "GET":
+                raise
+            logging.warning("[exchange] KuCoin Futures rejected read timestamp; retrying once")
+        return await fetch(path, api, method, params, headers, body, config)
+
+
+class AsyncKucoinBrokerFutures(
+    _KucoinFuturesReadRetry, IPv4TransportMixin, ccxt_async.kucoinfutures
+):
     """Asynchronous KuCoin futures exchange with broker tagging support."""
 
     def __init__(self, config=None):
@@ -68,7 +90,9 @@ class AsyncKucoinBrokerFutures(IPv4TransportMixin, ccxt_async.kucoinfutures):
         return signed
 
 
-class ProKucoinBrokerFutures(IPv4TransportMixin, ccxt_pro.kucoinfutures):
+class ProKucoinBrokerFutures(
+    _KucoinFuturesReadRetry, IPv4TransportMixin, ccxt_pro.kucoinfutures
+):
     """Websocket-enabled KuCoin futures exchange with broker tagging support."""
 
     def __init__(self, config=None):
@@ -115,12 +139,21 @@ assert_correct_ccxt_version(ccxt=ccxt_async)
 
 class KucoinBot(CCXTBot):
     MAX_OPEN_ORDERS = 150
+    MAX_OPEN_ORDER_PAGES = 10
 
     def __init__(self, config: dict):
         super().__init__(config)
         self.custom_id_max_length = 40
         self.quote = "USDT"
         self.hedge_mode = True
+
+    def _realized_close_exact_lookup_routes(self, symbol, exchange_order_id, client_order_id):
+        if not exchange_order_id and getattr(self.cca, "has", {}).get("fetchOrder") is True:
+            yield self.cca.fetch_contract_order, (None, symbol, {"clientOrderId": client_order_id}), False
+        else:
+            yield from super()._realized_close_exact_lookup_routes(
+                symbol, exchange_order_id, client_order_id
+            )
 
     def _get_partner_signature(self, timestamp: str) -> str:
         prehash = f"{timestamp}{self.partner}{self.api_key}"
@@ -192,7 +225,7 @@ class KucoinBot(CCXTBot):
         """KuCoin: normalize against the exchange account mode, not strategy mode.
 
         The connector keeps the KuCoin account in hedge mode even when
-        ``live.hedge_mode`` disables simultaneous strategy exposure.  KuCoin
+        ``bot.portfolio.hedge_mode`` disables simultaneous strategy exposure.  KuCoin
         websocket updates in that account mode carry ``positionSide`` but do
         not necessarily carry native ``reduceOnly``.  Treating the strategy
         flag as the exchange account mode therefore makes otherwise valid
@@ -267,24 +300,22 @@ class KucoinBot(CCXTBot):
             Exception: On API errors (caller handles via restart_bot_on_too_many_errors).
         """
         open_orders = []
+        order_ids = set()
         page_size = 100
-        current_page = 1
-        while True:
+        for current_page in range(1, self.MAX_OPEN_ORDER_PAGES + 1):
             params = {"pageSize": page_size, "currentPage": current_page}
             fetched = await self.cca.fetch_open_orders(symbol=symbol, params=params)
-            if not fetched:
-                break
+            if not isinstance(fetched, list):
+                raise AuthoritativeSurfaceUnavailable("open_orders", "invalid_kucoin_page")
             for order in fetched:
-                order["position_side"] = self.determine_pos_side(order)
-                order["qty"] = order["amount"]
-                self._record_live_margin_mode_from_payload(order)
+                order_id = order.get("id") if isinstance(order, dict) else None
+                if not isinstance(order_id, str) or not order_id or order_id in order_ids:
+                    raise AuthoritativeSurfaceUnavailable("open_orders", "invalid_kucoin_order_id")
+                order_ids.add(order_id)
             open_orders.extend(fetched)
             if len(fetched) < page_size:
-                break
-            if len(open_orders) >= self.MAX_OPEN_ORDERS:
-                break
-            current_page += 1
-        return open_orders
+                return open_orders
+        raise AuthoritativeSurfaceUnavailable("open_orders", "kucoin_pagination_limit_exceeded")
 
     def _normalize_open_orders(self, fetched: list) -> list:
         for order in fetched:
@@ -297,24 +328,31 @@ class KucoinBot(CCXTBot):
         fetched = await self._do_fetch_open_orders(symbol=symbol)
         return self._normalize_open_orders(fetched)
 
+    async def _do_fetch_tickers(self) -> dict:
+        # contracts/active is CCXT's default, but contains no top of book.
+        # This single bulk endpoint supplies real bid, ask and last trade.
+        return await self.cca.fetch_tickers(
+            params={"method": "futuresPublicGetAllTickers"}
+        )
+
+    async def _do_fetch_tickers_for_symbols(self, symbols: list[str]) -> dict:
+        return await self.cca.fetch_tickers(
+            symbols, params={"method": "futuresPublicGetAllTickers"}
+        )
+
     @staticmethod
     def _coerce_positive_ticker_price(value) -> float | None:
+        if isinstance(value, bool):
+            return None
         try:
             price = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
-        return price if price > 0.0 else None
+        return price if math.isfinite(price) and price > 0.0 else None
 
     def _normalize_tickers(self, fetched: dict) -> dict:
-        """Normalize KuCoin futures tickers with an explicit last-price fallback.
-
-        KuCoin futures CCXT ticker payloads commonly include `last`/`close` but no
-        bid/ask.  The staged market snapshot path requires bid/ask/last, so this
-        exchange-scoped fallback labels the synthetic top-of-book source instead
-        of letting the generic provider fabricate values silently.
-        """
+        """Require real futures book quotes and last trade from allTickers."""
         tickers = {}
-        fallback_symbols = []
         for symbol, data in fetched.items():
             if symbol not in self.markets_dict or not isinstance(data, dict):
                 continue
@@ -322,75 +360,54 @@ class KucoinBot(CCXTBot):
             last = (
                 self._coerce_positive_ticker_price(data.get("last"))
                 or self._coerce_positive_ticker_price(data.get("close"))
-                or self._coerce_positive_ticker_price(data.get("markPrice"))
+                or self._coerce_positive_ticker_price(info.get("price"))
                 or self._coerce_positive_ticker_price(info.get("lastTradePrice"))
-                or self._coerce_positive_ticker_price(info.get("markPrice"))
-                or self._coerce_positive_ticker_price(info.get("indexPrice"))
             )
-            bid = self._coerce_positive_ticker_price(data.get("bid"))
-            ask = self._coerce_positive_ticker_price(data.get("ask"))
-            source = "kucoin_ccxt_ticker"
-            if (bid is None or ask is None) and last is not None:
-                bid = last
-                ask = last
-                source = "kucoin_last_fallback"
-                fallback_symbols.append(symbol)
-            if last is None or bid is None or ask is None:
+            bid = (
+                self._coerce_positive_ticker_price(data.get("bid"))
+                or self._coerce_positive_ticker_price(info.get("bestBidPrice"))
+            )
+            ask = (
+                self._coerce_positive_ticker_price(data.get("ask"))
+                or self._coerce_positive_ticker_price(info.get("bestAskPrice"))
+            )
+            if last is None or bid is None or ask is None or bid > ask:
                 continue
             tickers[symbol] = {
                 "bid": bid,
                 "ask": ask,
                 "last": last,
                 "timestamp": data.get("timestamp"),
-                "source": source,
+                "source": "kucoin_futures_all_tickers",
             }
-        if fallback_symbols:
-            now_ms = utc_ms()
-            last_log_ms = int(getattr(self, "_kucoin_ticker_fallback_log_ms", 0) or 0)
-            if now_ms - last_log_ms >= 60 * 60 * 1000:
-                logging.warning(
-                    "[market] kucoin ticker bid/ask missing; using last as bid=ask | symbols=%s",
-                    ",".join(symbol_to_coin(symbol) for symbol in fallback_symbols[:12]),
-                )
-                self._kucoin_ticker_fallback_log_ms = now_ms
         return tickers
 
     def _get_balance(self, fetched: dict) -> float:
         """KuCoin uses marginBalance in info.data."""
-        return float(fetched["info"]["data"]["marginBalance"])
+        try:
+            value = fetched["info"]["data"]["marginBalance"]
+            balance = float(value)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise AuthoritativeSurfaceUnavailable("balance", "invalid_kucoin_margin_balance") from None
+        if isinstance(value, bool) or not math.isfinite(balance):
+            raise AuthoritativeSurfaceUnavailable("balance", "invalid_kucoin_margin_balance")
+        return balance
 
-    async def calc_ideal_orders(self):
-        # KuCoin enforces a 150 open-order cap; keep only the closest price targets.
-        ideal_orders = await super().calc_ideal_orders()
-        market_prices = await self._get_live_last_prices(
-            ideal_orders.keys(),
-            max_age_ms=10_000,
-            context="kucoin_order_cap_sort",
-            allow_completed_candle_fallback=True,
-        )
-        flattened = []
-        for symbol, orders in ideal_orders.items():
-            if not orders:
-                continue
-            market_price = market_prices[symbol]
-            for order in orders:
-                price_diff = calc_order_price_diff(order["side"], order["price"], market_price)
-                flattened.append((price_diff, symbol, order))
-        limit = getattr(self, "MAX_OPEN_ORDERS", 150)
-        flattened.sort(key=lambda x: x[0])
-        trimmed = flattened[:limit] if limit and limit > 0 else flattened
-        filtered: dict[str, list] = {symbol: [] for symbol in self.active_symbols}
-        for _, symbol, order in trimmed:
-            filtered.setdefault(symbol, []).append(order)
-        for symbol in ideal_orders:
-            filtered.setdefault(symbol, ideal_orders[symbol])
-        return filtered
+    async def _finalize_exchange_ideal_orders(self, ideal_orders, *, market_prices=None):
+        if market_prices is None:
+            market_prices = await self._get_live_last_prices(
+                ideal_orders.keys(),
+                max_age_ms=10_000,
+                context="kucoin_order_cap_sort",
+                allow_completed_candle_fallback=True,
+            )
+        return trim_to_order_cap(ideal_orders, market_prices, self.active_symbols, getattr(self, "MAX_OPEN_ORDERS", 150))
 
     async def fetch_fills(self, start_time=None, end_time=None, limit=None):
         if start_time is None:
             logging.warning(
                 "fetch_fills called without start_time; "
-                "consider setting pnls_max_lookback_days in config to limit fetch"
+                "fill acquisition requires an explicit start from the configured consumer horizons"
             )
         all_fills = []
         params = {}
@@ -441,7 +458,7 @@ class KucoinBot(CCXTBot):
         if start_time is None:
             logging.warning(
                 "fetch_positions_history called without start_time; "
-                "consider setting pnls_max_lookback_days in config to limit fetch"
+                "PnL acquisition requires an explicit start from the configured consumer horizons"
             )
         all_ph = []
         params = {}
@@ -568,6 +585,10 @@ class KucoinBot(CCXTBot):
             )
         return events
 
+    def _limit_orders_are_post_only(self) -> bool:
+        # Orders are always submitted GTC; see _build_order_params.
+        return False
+
     def _build_order_params(self, order: dict) -> dict:
         margin_mode = self._get_margin_mode_for_symbol(order["symbol"])
         return {
@@ -588,105 +609,69 @@ class KucoinBot(CCXTBot):
         except (KeyError, TypeError, AttributeError):
             return False
 
+    async def _fetch_exchange_hedge_mode(self) -> bool:
+        response = await self.cca.fetch_position_mode()
+        info = response.get("info") if isinstance(response, dict) else None
+        mode = info.get("positionMode") if isinstance(info, dict) else None
+        # CCXT normalizes absent and unknown modes to hedged=False.
+        if type(mode) not in (int, str) or mode not in (0, 1, "0", "1"):
+            raise ValueError("KuCoin position mode response must report one-way or hedge mode")
+        return mode in (1, "1")
+
     async def _prepare_protective_account(self):
-        current = await self.cca.fetch_position_mode()
-        if current.get("hedged") is not True:
+        if not await self._fetch_exchange_hedge_mode():
             raise RuntimeError("KuCoin protective startup requires existing hedge position mode")
 
     async def update_exchange_config(self):
-        """Ensure account-level settings (hedge mode) are applied."""
+        """Verify hedge mode and change it only when KuCoin reports one-way mode."""
         try:
-            # Hedge mode enabled so both long/short can coexist.
-            if hasattr(self.cca, "set_position_mode"):
-                res = await self.cca.set_position_mode(True)
-                logging.info(
-                    "[config] set_position_mode hedged=True result=%s",
-                    format_exchange_config_response(res),
-                )
-            else:
-                raise NotImplementedError("set_position_mode not supported by current KuCoin client")
+            if await self._fetch_exchange_hedge_mode():
+                return
+            res = await self.cca.set_position_mode(True)
+            if not await self._fetch_exchange_hedge_mode():
+                raise RuntimeError("KuCoin did not confirm hedge position mode")
+            logging.info(
+                "[config] set_position_mode hedged=True result=%s",
+                format_exchange_config_response(res),
+            )
         except Exception as e:
             logging.error(
-                "[config] set_position_mode hedged=True not applied | %s",
+                "[config] hedge mode setup failed | %s",
                 self._format_exchange_config_error(e),
             )
             raise
 
     async def update_exchange_config_by_symbols(self, symbols):
-        coros_to_call = []
         for symbol in symbols:
             log_symbol = symbol_to_coin(symbol, verbose=False) or symbol
+            margin_mode = self._get_margin_mode_for_symbol(symbol)
+            leverage = self._calc_leverage_for_symbol(symbol)
             try:
-                margin_mode = self._get_margin_mode_for_symbol(symbol)
-                params = {
-                    "marginMode": margin_mode,
-                    "symbol": symbol,
-                }
-                coros_to_call.append(
-                    (
-                        symbol,
-                        "set_margin_mode",
-                        asyncio.create_task(self.cca.set_margin_mode(**params)),
-                    )
-                )
+                response = await self.cca.set_margin_mode(marginMode=margin_mode, symbol=symbol)
+                margin_result = format_exchange_config_response(response)
+            except MarginModeAlreadySet:
+                margin_result = "ok (unchanged)"
             except Exception as e:
                 logging.warning(
-                    "[config] %s set_margin_mode task creation failed | %s",
+                    "[config] %s set_margin_mode failed | %s",
                     log_symbol,
                     self._format_exchange_config_error(e),
                 )
-        for symbol, task_name, task in coros_to_call:
-            log_symbol = symbol_to_coin(symbol, verbose=False) or symbol
-            res = None
-            to_print = ""
-            try:
-                res = await task
-                to_print += f"{task_name}={format_exchange_config_response(res)}"
-            except Exception as e:
-                logging.warning(
-                    "[config] %s %s failed | %s",
-                    log_symbol,
-                    task_name,
-                    self._format_exchange_config_error(e),
-                )
-            if to_print:
-                logging.info(f"{log_symbol}: {to_print}")
-
-        coros_to_call = []
-        for symbol in symbols:
-            log_symbol = symbol_to_coin(symbol, verbose=False) or symbol
-            try:
-                margin_mode = self._get_margin_mode_for_symbol(symbol)
-                leverage = self._calc_leverage_for_symbol(symbol)
-                params = {
-                    "leverage": leverage,
-                    "symbol": symbol,
-                    "params": {"marginMode": margin_mode},
-                }
-                coros_to_call.append(
-                    (symbol, "set_leverage", asyncio.create_task(self.cca.set_leverage(**params)))
-                )
-            except ValueError:
                 raise
-            except Exception as e:
-                logging.warning(
-                    "[config] %s set_leverage task creation failed | %s",
-                    log_symbol,
-                    self._format_exchange_config_error(e),
-                )
-        for symbol, task_name, task in coros_to_call:
-            log_symbol = symbol_to_coin(symbol, verbose=False) or symbol
-            res = None
-            to_print = ""
             try:
-                res = await task
-                to_print += f"{task_name}={format_exchange_config_response(res)}"
+                response = await self.cca.set_leverage(
+                    leverage=leverage, symbol=symbol, params={"marginMode": margin_mode}
+                )
             except Exception as e:
                 logging.warning(
-                    "[config] %s %s failed | %s",
+                    "[config] %s set_leverage failed | %s",
                     log_symbol,
-                    task_name,
                     self._format_exchange_config_error(e),
                 )
-            if to_print:
-                logging.info(f"{log_symbol}: {to_print}")
+                raise
+            logging.info(
+                "%s: set_margin_mode=%s set_leverage=%s",
+                log_symbol,
+                margin_result,
+                format_exchange_config_response(response),
+            )

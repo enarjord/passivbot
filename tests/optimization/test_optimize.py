@@ -4,6 +4,9 @@ Characterization tests for src/optimize.py
 These tests capture the current behavior of optimize.py functions and classes
 to enable safe refactoring. They document how the code actually works today.
 """
+from config.access import get_optional_config_value
+from config.universe import require_side_universe_sources
+from config.universe import set_side_universe_sources
 
 import logging
 import math
@@ -24,6 +27,7 @@ import numpy as np
 import pytest
 
 import optimize
+from passivbot_rust import NoEvaluatedIntervalError
 from opt_utils import load_results
 from optimize import (
     _apply_config_overrides,
@@ -43,7 +47,6 @@ from optimize import (
     _suite_config_implies_suite_mode,
     _format_objectives,
     add_starting_config_selection_options,
-    ea_mu_plus_lambda_stream,
     individual_to_config,
     config_to_individual,
     validate_array,
@@ -55,13 +58,13 @@ from optimize import (
     iter_anchored_fine_tune_seed_configs,
     configs_to_individuals,
     configs_to_individuals_streaming,
-    ConstraintAwareFitness,
     ResultRecorder,
     install_anchored_fine_tune_plan,
     preselect_starting_configs,
 )
 from multiprocessing_utils import ignore_sigint_in_worker
 from optimization.bounds import Bound
+from config_utils import strip_config_metadata
 from optimization.callback import build_pymoo_record_entry
 from optimization.config_adapter import extract_bounds_tuple_list_from_config
 from optimization.config_adapter import get_optimization_key_paths
@@ -71,16 +74,99 @@ from optimization.evaluation_payload import (
     unpack_evaluation_payload,
 )
 from optimization.fine_tune_anchors import ANCHOR_GENE_KEY, ANCHOR_PLAN_KEY
+from optimization.native_checkpoint import CHECKPOINT_VERSION
 from optimization.shape import build_optimization_shape
 from optimization.warmup import build_optimizer_max_config
 from optimize_suite import ScenarioEvalContext
-from config import load_prepared_config, prepare_config
+from config import CONFIG_SCHEMA_VERSION, load_prepared_config, prepare_config
 from config.parse import load_raw_config
-from config.schema import get_template_config
+from config.schema import get_expanded_config_prototype
+
+
+def _core_analysis(values, **metadata):
+    """A current native result fixture; quantities are supplied by each test."""
+    return {
+        **values,
+        "metric_metadata": {"definition_version": 2, **metadata},
+        "liquidated": False,
+    }
+
+
+def _bounds_from_flat(values, strategy_kind="trailing_martingale"):
+    """Build canonical fixture bounds from the optimizer's internal key names."""
+    from config.optimize_bounds import set_flat_optimize_bound
+
+    bounds = {}
+    for key, value in values.items():
+        set_flat_optimize_bound(bounds, strategy_kind, key, value)
+    return bounds
+
+
+def _flat_bounds(config):
+    from config.optimize_bounds import flatten_optimize_bounds
+
+    return flatten_optimize_bounds(
+        config["optimize"]["bounds"],
+        strategy_kind=get_optional_config_value(config, 'bot.portfolio.strategy_kind', "trailing_martingale"),
+    )
 
 
 def _toy_optimize_bounds(*keys):
-    return {"bounds": {key: [0.0, 1000.0] for key in keys}}
+    return {"bounds": _bounds_from_flat({key: [0.0, 1000.0] for key in keys})}
+
+
+def _ema_anchor_optimizer_config():
+    bounds = {
+        side: {
+            "entry_cooldown": {"base_duration_minutes": [0.0, 10.0]},
+            "strategy": {"ema_anchor": {"entry_qty_exposure_coefficient": [0.0, 1.0]}},
+        }
+        for side in ("long", "short")
+    }
+    sides = {
+        side: {
+            "enabled": True,
+            "risk": {
+                "max_positions": positions,
+                "hsl": {"enabled": False},
+                "unstuck": {"enabled": False},
+            },
+            "entry_cooldown": {"base_duration_minutes": 1.0},
+            "strategy": {"ema_anchor": {"entry_qty_exposure_coefficient": 0.5}},
+        }
+        for side, positions in (("long", 2), ("short", 1))
+    }
+    return prepare_config(
+        {
+            "config_version": CONFIG_SCHEMA_VERSION,
+            "bot": {
+                "portfolio": {"strategy_kind": "ema_anchor"},
+                **sides,
+            },
+            "optimize": {"bounds": bounds, "enable_overrides": ["mirror_short_from_long"]},
+        },
+        verbose=False,
+    )
+
+
+def _independent_close_fixture():
+    from config_utils import clean_config
+    config = load_prepared_config("configs/examples/default_trailing_martingale_long.json", verbose=False)
+    source = clean_config(config)
+    common = source["optimize"]["bounds"]["global"]["strategy"]["trailing_martingale"].pop("close")
+    for side in ("long", "short"):
+        source["bot"][side].setdefault("strategy", {}).setdefault("trailing_martingale", {})["close"] = deepcopy(config["bot"][side]["strategy"]["trailing_martingale"]["close"])
+        source["optimize"]["bounds"].setdefault(side, {}).setdefault("strategy", {}).setdefault("trailing_martingale", {})["close"] = deepcopy(common)
+    return source
+
+
+def _shape_indices_with_native_ids(config, shape):
+    from config.inherited_bounds import get_bound_plan
+    result = {key: index for index, (key, _path) in enumerate(shape.key_paths)}
+    for binding in get_bound_plan(config).bindings:
+        if binding.key in result:
+            result.update({native: result[binding.key] for native in binding.native_ids})
+    return result
 
 
 def test_worker_initializer_is_pickleable_for_spawn():
@@ -146,7 +232,7 @@ def test_missing_suite_config_does_not_imply_suite_mode():
 
 def test_suite_config_activation_enables_extracted_suite_config():
     args = argparse.Namespace(suite_config="suite.json", suite=None)
-    config = get_template_config()
+    config = get_expanded_config_prototype()
     suite_override = {"scenarios": [{"label": "stress"}]}
 
     if _suite_config_implies_suite_mode(args):
@@ -176,7 +262,7 @@ def test_candidate_metrics_sidecars_only_attach_to_objects():
     assert plain_vector == [1.0, 2.0]
 
 
-def test_deap_evaluation_payload_applies_evaluated_vector_to_parent_individual():
+def test_evaluation_payload_applies_evaluated_vector_to_parent_individual():
     class Fitness:
         values = ()
         constraint_violation = None
@@ -203,7 +289,7 @@ def test_deap_evaluation_payload_applies_evaluated_vector_to_parent_individual()
     assert metrics == {"liquidated": False}
 
 
-def test_deap_evaluation_payload_accepts_legacy_tuple_payload_without_mutating_vector():
+def test_evaluation_payload_accepts_legacy_tuple_payload_without_mutating_vector():
     class Fitness:
         values = ()
         constraint_violation = None
@@ -224,65 +310,6 @@ def test_deap_evaluation_payload_accepts_legacy_tuple_payload_without_mutating_v
     assert metrics is None
 
 
-def test_deap_evolution_forwards_max_pending_to_stream(monkeypatch):
-    class Fitness:
-        def __init__(self):
-            self.values = ()
-            self.constraint_violation = 0.0
-
-        @property
-        def valid(self):
-            return bool(self.values)
-
-    class Candidate(list):
-        def __init__(self, values):
-            super().__init__(values)
-            self.fitness = Fitness()
-
-    captured = {}
-
-    def fake_stream(items, *, submit, on_result, max_pending=None, **_kwargs):
-        captured["max_pending"] = max_pending
-        for idx, individual in items:
-            on_result(
-                idx,
-                build_evaluation_payload(
-                    (0.1,),
-                    0.0,
-                    {"liquidated": False},
-                    individual,
-                ),
-            )
-        return 1
-
-    monkeypatch.setattr(optimize, "stream_async_results", fake_stream)
-    monkeypatch.setattr(
-        optimize, "_record_individual_result", lambda *args, **kwargs: None
-    )
-    population = [Candidate([1.0])]
-
-    ea_mu_plus_lambda_stream(
-        population,
-        toolbox=object(),
-        mu=1,
-        lambda_=1,
-        cxpb=0.0,
-        mutpb=0.0,
-        ngen=1,
-        stats=None,
-        halloffame=None,
-        verbose=False,
-        recorder=MagicMock(),
-        evaluator_config={"bot": {}, "backtest": {}, "optimize": {}},
-        overrides_list=[],
-        pool=object(),
-        duplicate_counter=defaultdict(int),
-        pool_state={"terminated": False},
-        max_pending_evals=3,
-    )
-
-    assert captured["max_pending"] == 3
-    assert population[0].fitness.valid
 
 
 class TestApplyConfigOverrides:
@@ -330,59 +357,32 @@ class TestApplyConfigOverrides:
         with pytest.raises(KeyError, match="bot.long is not a mapping"):
             _apply_config_overrides(config, {"bot.long.value": 3.0})
 
-    def test_bot_shared_paths_update_grouped_value_and_runtime_alias(self):
-        config = {
-            "bot": {
-                "long": {
-                    "hsl": {"cooldown_minutes_after_red": 0.3},
-                    "hsl_cooldown_minutes_after_red": 0.3,
-                    "entry_cooldown": {"base_duration_minutes": 0.0},
-                    "risk_entry_cooldown_minutes": 9.0,
-                }
-            }
-        }
+    def test_bot_shared_paths_update_canonical_values(self):
+        config = get_expanded_config_prototype()
+        _apply_config_overrides(config, {
+            "bot.long.risk.hsl.cooldown_after_red_minutes": 1.0,
+            "bot.long.entry_cooldown.base_duration_minutes": 2.5,
+        })
+        assert config["bot"]["long"]["risk"]["hsl"]["cooldown_after_red_minutes"] == pytest.approx(1.0)
+        assert config["bot"]["long"]["entry_cooldown"]["base_duration_minutes"] == pytest.approx(2.5)
+        assert "risk_entry_cooldown_minutes" not in config["bot"]["long"]
+        with pytest.raises(KeyError, match="missing"):
+            _apply_config_overrides(config, {"bot.long.risk.entry_cooldown_minutes": 9.0})
 
-        _apply_config_overrides(
-            config,
-            {
-                "bot.long.hsl_cooldown_minutes_after_red": 1.0,
-                "bot.long.risk.entry_cooldown_minutes": 2.5,
-            },
-        )
-
-        assert config["bot"]["long"]["hsl"][
-            "cooldown_minutes_after_red"
-        ] == pytest.approx(1.0)
-        assert config["bot"]["long"]["hsl_cooldown_minutes_after_red"] == pytest.approx(
-            1.0
-        )
-        assert config["bot"]["long"]["entry_cooldown"]["base_duration_minutes"] == pytest.approx(
-            2.5
-        )
-        assert config["bot"]["long"]["risk_entry_cooldown_minutes"] == pytest.approx(
-            2.5
-        )
-
-    def test_strategy_flat_override_uses_active_strategy_optimizer_key_path(self):
-        config = {
-            "live": {"strategy_kind": "trailing_martingale"},
-            "bot": {
-                "long": {
-                    "strategy": {
-                        "trailing_martingale": {"entry": {"threshold_base_pct": 0.1}},
-                    }
-                }
-            },
-        }
-
-        _apply_config_overrides(config, {"bot.long.entry_threshold_base_pct": 0.25})
-
+    def test_strategy_override_uses_canonical_active_strategy_path(self):
+        config = get_expanded_config_prototype()
+        config['bot']["portfolio"]['strategy_kind'] = "trailing_martingale"
+        with pytest.raises(KeyError, match="missing"):
+            _apply_config_overrides(config, {"bot.long.entry_threshold_base": 0.25})
+        _apply_config_overrides(config, {
+            "bot.long.strategy.trailing_martingale.entry.threshold_base": 0.25,
+        })
         assert config["bot"]["long"]["strategy"]["trailing_martingale"]["entry"][
-            "threshold_base_pct"
+            "threshold_base"
         ] == pytest.approx(0.25)
 
     def test_typo_override_path_raises_without_creating_key(self):
-        config = get_template_config()
+        config = get_expanded_config_prototype()
 
         with pytest.raises(KeyError, match="n_positons"):
             _apply_config_overrides(config, {"bot.long.risk.n_positons": 7})
@@ -392,18 +392,23 @@ class TestApplyConfigOverrides:
 
 class TestLiquidationHelpers:
     def test_analysis_indicates_liquidation_uses_explicit_flag(self):
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
-        config = get_template_config()
-        config["backtest"]["liquidation_threshold"] = 0.05
+        config = get_expanded_config_prototype()
         assert _analysis_indicates_liquidation({"liquidated": True}, config) is True
         assert _analysis_indicates_liquidation({"liquidated": False}, config) is False
         assert (
             _analysis_indicates_liquidation(
-                {"drawdown_worst": 0.999, "liquidated": False}, config
+                {"drawdown_max_fraction_strategy_equity": 0.999, "liquidated": False}, config
             )
             is False
         )
+
+    @pytest.mark.parametrize("analysis", [{}, {"liquidated": None}, {"liquidated": 0}, {"liquidated": 1}, {"liquidated": "false"}])
+    def test_analysis_indicates_liquidation_rejects_missing_or_malformed_support(self, analysis):
+        config = get_expanded_config_prototype()
+        with pytest.raises(ValueError, match="liquidat"):
+            _analysis_indicates_liquidation(analysis, config)
 
 
 class TestLooksLikeBoolToken:
@@ -492,16 +497,16 @@ class TestNormalizeOptionalBoolFlag:
     "flags,expected",
     [
         (["--clear-limits"], []),
-        (["--limit", "adg > 0.0008"], ["drawdown_worst_usd", "adg_usd"]),
-        (["--clear-limits", "--limit", "adg > 0.0008"], ["adg_usd"]),
+        (["--limit", "cagr_fraction_strategy_equity > 0.0008"], ["drawdown_max_fraction_strategy_equity", "cagr_fraction_strategy_equity"]),
+        (["--clear-limits", "--limit", "cagr_fraction_strategy_equity > 0.0008"], ["cagr_fraction_strategy_equity"]),
     ],
 )
 async def test_optimizer_cli_applies_special_limits_before_preparation(
     tmp_path, monkeypatch, wrapped, flags, expected
 ):
-    config = optimize.get_template_config()
+    config = get_expanded_config_prototype()
     config["optimize"]["limits"] = [
-        {"metric": "drawdown_worst", "penalize_if": "greater_than", "value": 0.3}
+        {"metric": "drawdown_max_fraction_strategy_equity", "penalize_if": "greater_than", "value": 0.3}
     ]
     path = tmp_path / "input.json"
     path.write_text(json.dumps({"config": config} if wrapped else config))
@@ -517,8 +522,12 @@ async def test_optimizer_cli_applies_special_limits_before_preparation(
 
     monkeypatch.setattr(optimize, "prepare_config", capture_prepared)
     monkeypatch.setattr(optimize.sys, "argv", ["passivbot optimize", str(path), *flags])
-    with pytest.raises(PreparedOnly):
-        await optimize.main()
+    if wrapped:
+        with pytest.raises(ValueError, match="config_version.*explicit migration"):
+            await optimize.main()
+    else:
+        with pytest.raises(PreparedOnly):
+            await optimize.main()
 
 
 class TestResolveCliLimitsOverride:
@@ -532,7 +541,7 @@ class TestResolveCliLimitsOverride:
         args = argparse.Namespace(
             **{
                 "optimize.limits": None,
-                "limit_entries": ["adg > 0.0008"],
+                "limit_entries": ["cagr_fraction_strategy_equity > 0.0008"],
                 "clear_limits": False,
             }
         )
@@ -540,18 +549,18 @@ class TestResolveCliLimitsOverride:
         result = _resolve_cli_limits_override(
             args,
             existing_limits=[
-                {"metric": "drawdown_worst", "penalize_if": ">", "value": 0.35}
+                {"metric": "drawdown_max_fraction_strategy_equity", "penalize_if": ">", "value": 0.35}
             ],
         )
 
         assert result == [
             {
-                "metric": "drawdown_worst_usd",
+                "metric": "drawdown_max_fraction_strategy_equity",
                 "penalize_if": "greater_than",
                 "value": 0.35,
             },
             {
-                "metric": "adg_usd",
+                "metric": "cagr_fraction_strategy_equity",
                 "penalize_if": "less_than_or_equal",
                 "value": 0.0008,
             },
@@ -560,8 +569,8 @@ class TestResolveCliLimitsOverride:
     def test_combines_limits_payload_and_repeatable_limit_entries(self):
         args = argparse.Namespace(
             **{
-                "optimize.limits": '[{"metric":"drawdown_worst","penalize_if":">","value":0.35}]',
-                "limit_entries": ["adg > 0.0008 stat=mean"],
+                "optimize.limits": '[{"metric":"drawdown_max_fraction_strategy_equity","penalize_if":">","value":0.35}]',
+                "limit_entries": ["cagr_fraction_strategy_equity > 0.0008 reducer=mean"],
                 "clear_limits": False,
             }
         )
@@ -570,12 +579,12 @@ class TestResolveCliLimitsOverride:
 
         assert result == [
             {
-                "metric": "drawdown_worst_usd",
+                "metric": "drawdown_max_fraction_strategy_equity",
                 "penalize_if": "greater_than",
                 "value": 0.35,
             },
             {
-                "metric": "adg_usd",
+                "metric": "cagr_fraction_strategy_equity",
                 "penalize_if": "less_than_or_equal",
                 "value": 0.0008,
                 "reducer": "mean",
@@ -586,7 +595,7 @@ class TestResolveCliLimitsOverride:
         args = argparse.Namespace(
             **{
                 "optimize.limits": None,
-                "limit_entries": ["fills_gap_p99_hours<72 stat=max"],
+                "limit_entries": ["fills_gap_max_days<72 reducer=max"],
                 "clear_limits": False,
             }
         )
@@ -595,7 +604,7 @@ class TestResolveCliLimitsOverride:
 
         assert result == [
             {
-                "metric": "fills_gap_p99_hours",
+                "metric": "fills_gap_max_days",
                 "penalize_if": "greater_than_or_equal",
                 "value": 72.0,
                 "reducer": "max",
@@ -605,8 +614,8 @@ class TestResolveCliLimitsOverride:
     def test_limits_payload_replaces_existing_config_limits_before_appending(self):
         args = argparse.Namespace(
             **{
-                "optimize.limits": '[{"metric":"backtest_completion_ratio","penalize_if":"<","value":1.0}]',
-                "limit_entries": ["adg > 0.0008"],
+                "optimize.limits": '[{"metric":"backtest_completion_fraction","penalize_if":"<","value":1.0}]',
+                "limit_entries": ["cagr_fraction_strategy_equity > 0.0008"],
                 "clear_limits": False,
             }
         )
@@ -614,18 +623,18 @@ class TestResolveCliLimitsOverride:
         result = _resolve_cli_limits_override(
             args,
             existing_limits=[
-                {"metric": "drawdown_worst", "penalize_if": ">", "value": 0.35}
+                {"metric": "drawdown_max_fraction_strategy_equity", "penalize_if": ">", "value": 0.35}
             ],
         )
 
         assert result == [
             {
-                "metric": "backtest_completion_ratio",
+                "metric": "backtest_completion_fraction",
                 "penalize_if": "less_than",
                 "value": 1.0,
             },
             {
-                "metric": "adg_usd",
+                "metric": "cagr_fraction_strategy_equity",
                 "penalize_if": "less_than_or_equal",
                 "value": 0.0008,
             },
@@ -641,7 +650,7 @@ class TestResolveCliLimitsOverride:
         args = argparse.Namespace(
             **{
                 "optimize.limits": None,
-                "limit_entries": ["adg > 0.0008"],
+                "limit_entries": ["cagr_fraction_strategy_equity > 0.0008"],
                 "clear_limits": True,
             }
         )
@@ -649,13 +658,13 @@ class TestResolveCliLimitsOverride:
         result = _resolve_cli_limits_override(
             args,
             existing_limits=[
-                {"metric": "drawdown_worst", "penalize_if": ">", "value": 0.35}
+                {"metric": "drawdown_max_fraction_strategy_equity", "penalize_if": ">", "value": 0.35}
             ],
         )
 
         assert result == [
             {
-                "metric": "adg_usd",
+                "metric": "cagr_fraction_strategy_equity",
                 "penalize_if": "less_than_or_equal",
                 "value": 0.0008,
             }
@@ -715,36 +724,37 @@ class TestStartingConfigSelectionArgs:
 
 
 def test_preselect_starting_configs_extracts_selected_pareto_configs(tmp_path):
-    config = get_template_config()
+    config = get_expanded_config_prototype()
     config["optimize"]["scoring"] = [
-        {"metric": "adg_strategy_eq", "goal": "max"},
-        {"metric": "drawdown_worst_strategy_eq", "goal": "min"},
+        {"metric": "cagr_fraction_strategy_equity", "goal": "max"},
+        {"metric": "drawdown_max_fraction_strategy_equity", "goal": "min"},
     ]
     config["optimize"]["limits"] = [
         {
-            "metric": "adg_strategy_eq",
+            "metric": "cagr_fraction_strategy_equity",
             "penalize_if": "less_than_or_equal",
             "value": 0.0015,
         }
     ]
     pareto_dir = tmp_path / "pareto"
     pareto_dir.mkdir()
-    for idx, adg in enumerate((0.001, 0.002)):
+    for idx, cagr_fraction_strategy_equity in enumerate((0.001, 0.002)):
         artifact = deepcopy(config)
         artifact["metrics"] = {
+            "definition_version": 2,
             "objectives": {
-                "adg_strategy_eq": adg,
-                "drawdown_worst_strategy_eq": 0.3 - idx * 0.1,
+                "cagr_fraction_strategy_equity": cagr_fraction_strategy_equity,
+                "drawdown_max_fraction_strategy_equity": 0.3 - idx * 0.1,
             },
             "stats": {
-                "adg_strategy_eq": {
-                    "mean": adg,
-                    "min": adg,
-                    "max": adg,
+                "cagr_fraction_strategy_equity": {
+                    "mean": cagr_fraction_strategy_equity,
+                    "min": cagr_fraction_strategy_equity,
+                    "max": cagr_fraction_strategy_equity,
                     "std": 0.0,
-                    "median": adg,
+                    "median": cagr_fraction_strategy_equity,
                 },
-                "drawdown_worst_strategy_eq": {
+                "drawdown_max_fraction_strategy_equity": {
                     "mean": 0.3 - idx * 0.1,
                     "min": 0.3 - idx * 0.1,
                     "max": 0.3 - idx * 0.1,
@@ -753,7 +763,7 @@ def test_preselect_starting_configs_extracts_selected_pareto_configs(tmp_path):
                 },
             },
         }
-        artifact["bot"]["long"]["risk"]["total_wallet_exposure_limit"] = 1.0 + adg
+        artifact["bot"]["long"]["risk"]["total_wallet_exposure_limit_ratio"] = 1.0 + cagr_fraction_strategy_equity
         (pareto_dir / f"candidate_{idx}.json").write_text(
             json.dumps(artifact),
             encoding="utf-8",
@@ -770,39 +780,40 @@ def test_preselect_starting_configs_extracts_selected_pareto_configs(tmp_path):
     assert len(selected) == 1
     assert selected[0]["_starting_config_source"].endswith("candidate_1.json")
     assert selected[0]["bot"]["long"]["risk"][
-        "total_wallet_exposure_limit"
+        "total_wallet_exposure_limit_ratio"
     ] == pytest.approx(1.002)
 
 
 def test_preselect_starting_configs_uses_effective_reducer_basis(tmp_path):
-    config = get_template_config()
+    config = get_expanded_config_prototype()
     config["backtest"]["reducer"] = {"default": "max"}
     config["optimize"]["scoring"] = [
-        {"metric": "adg_strategy_eq", "goal": "max"},
-        {"metric": "drawdown_worst_strategy_eq", "goal": "min"},
+        {"metric": "cagr_fraction_strategy_equity", "goal": "max"},
+        {"metric": "drawdown_max_fraction_strategy_equity", "goal": "min"},
     ]
     config["optimize"]["limits"] = [
         {
-            "metric": "drawdown_worst_strategy_eq",
+            "metric": "drawdown_max_fraction_strategy_equity",
             "penalize_if": "greater_than",
             "value": 0.5,
         }
     ]
     artifact = deepcopy(config)
     artifact["metrics"] = {
+        "definition_version": 2,
         "objectives": {
-            "adg_strategy_eq": 0.002,
-            "drawdown_worst_strategy_eq": 0.8,
+            "cagr_fraction_strategy_equity": 0.002,
+            "drawdown_max_fraction_strategy_equity": 0.8,
         },
         "stats": {
-            "adg_strategy_eq": {
+            "cagr_fraction_strategy_equity": {
                 "mean": 0.002,
                 "min": 0.002,
                 "max": 0.002,
                 "std": 0.0,
                 "median": 0.002,
             },
-            "drawdown_worst_strategy_eq": {
+            "drawdown_max_fraction_strategy_equity": {
                 "mean": 0.2,
                 "min": 0.2,
                 "max": 0.8,
@@ -812,14 +823,18 @@ def test_preselect_starting_configs_uses_effective_reducer_basis(tmp_path):
         },
     }
     artifact["suite_metrics"] = {
+        "definition_version": 2,
+        "scenario_labels": ["base", "stress"],
         "metrics": {
-            "adg_strategy_eq": {
+            "cagr_fraction_strategy_equity": {
                 "aggregated": 0.002,
-                "stats": artifact["metrics"]["stats"]["adg_strategy_eq"],
+                "stats": artifact["metrics"]["stats"]["cagr_fraction_strategy_equity"],
+                "scenarios": {"base": 0.002, "stress": 0.002},
             },
-            "drawdown_worst_strategy_eq": {
+            "drawdown_max_fraction_strategy_equity": {
                 "aggregated": 0.8,
-                "stats": artifact["metrics"]["stats"]["drawdown_worst_strategy_eq"],
+                "stats": artifact["metrics"]["stats"]["drawdown_max_fraction_strategy_equity"],
+                "scenarios": {"base": 0.2, "stress": 0.8},
             },
         }
     }
@@ -866,9 +881,9 @@ def test_active_suite_scenario_labels_use_canonical_fallbacks():
     )
 
 
-@pytest.mark.parametrize("backend", ["deap", "pymoo", "gpu"])
+@pytest.mark.parametrize("backend", ["pymoo", "gpu"])
 def test_materialize_suite_run_contract_persists_external_and_filtered_suite(backend):
-    config = optimize.get_template_config()
+    config = get_expanded_config_prototype()
     config["optimize"]["backend"] = backend
     config["backtest"]["suite_enabled"] = False
     suite_cfg = {
@@ -891,7 +906,7 @@ def test_materialize_suite_run_contract_persists_external_and_filtered_suite(bac
 
 
 def test_materialize_suite_run_contract_updates_cpu_config():
-    config = optimize.get_template_config()
+    config = get_expanded_config_prototype()
     config["optimize"]["backend"] = "pymoo"
     optimize._materialize_suite_run_contract(
         config,
@@ -910,10 +925,10 @@ def test_materialize_suite_run_contract_updates_cpu_config():
 
 
 def test_gpu_preparation_preflight_is_additive_to_cpu_backends(monkeypatch):
-    config = optimize.get_template_config()
+    config = get_expanded_config_prototype()
     config["optimize"]["backend"] = "pymoo"
-    config["live"]["strategy_kind"] = "trailing_grid_v7"
-    config["backtest"]["btc_collateral_cap"] = 1.0
+    config['bot']["portfolio"]['strategy_kind'] = "trailing_grid_v7"
+    config["backtest"]["btc_collateral_target_ratio"] = 1.0
 
     original_import = builtins.__import__
 
@@ -934,10 +949,10 @@ def test_gpu_preparation_preflight_is_additive_to_cpu_backends(monkeypatch):
 
 
 def test_gpu_preparation_preflight_delegates_effective_suite(monkeypatch):
-    config = optimize.get_template_config()
+    config = get_expanded_config_prototype()
     config["optimize"]["backend"] = "gpu"
     config["optimize"]["fixed_runtime_overrides"] = {
-        "backtest.btc_collateral_cap": 0.5,
+        "backtest.starting_balance": 1500.0,
     }
     suite_cfg = {
         "enabled": True,
@@ -946,72 +961,69 @@ def test_gpu_preparation_preflight_delegates_effective_suite(monkeypatch):
                 "label": "stress",
                 "overrides": {
                     "backtest": {"starting_balance": 2_000.0},
-                    "bot": {"long": {"risk": {"n_positions": 1}}},
+                    "bot": {"long": {"risk": {"max_positions": 1}}},
                 },
             }
         ],
     }
     calls = []
 
-    monkeypatch.setattr(
-        "optimization.backends.gpu_backend.validate_gpu_preparation_scope",
-        lambda actual_config, actual_suite: calls.append((actual_config, actual_suite)),
-    )
+    def record_validation(actual_config, *, check_realized_close_policies=True, target_vendor=None):
+        calls.append((actual_config, check_realized_close_policies, target_vendor))
 
-    optimize._run_gpu_preparation_preflight(config, suite_cfg)
+    monkeypatch.setattr("config.gpu.validate_gpu_backtest_config", record_validation)
 
-    assert len(calls) == 1
-    effective_config, effective_suite = calls[0]
+    optimize._run_gpu_preparation_preflight(config, suite_cfg, target_vendor="nvidia")
+
+    assert len(calls) == 2
+    (effective_config, check_base_policy, base_vendor), (
+        scenario_config, check_scenario_policy, scenario_vendor
+    ) = calls
+    assert check_base_policy is False
+    assert check_scenario_policy is True
+    assert base_vendor == scenario_vendor == "nvidia"
     assert effective_config is not config
-    assert effective_config["backtest"]["btc_collateral_cap"] == 0.5
-    assert config["backtest"]["btc_collateral_cap"] == 0.0
-    assert effective_suite is not suite_cfg
-    assert effective_suite["scenarios"] == [
-        {
-            "label": "stress",
-            "overrides": {
-                "backtest.starting_balance": 2_000.0,
-                "bot.long.risk.n_positions": 1,
-            },
-        }
-    ]
+    assert effective_config["backtest"]["starting_balance"] == 1500.0
+    assert config["backtest"]["starting_balance"] != 1500.0
+    assert scenario_config["backtest"]["starting_balance"] == 2000.0
+    assert scenario_config["bot"]["long"]["risk"]["max_positions"] == 1
 
 
 def test_gpu_preparation_preflight_rejects_effective_fixed_runtime_limitation():
-    config = optimize.get_template_config()
+    config = get_expanded_config_prototype()
     config["optimize"]["backend"] = "gpu"
     config["optimize"]["fixed_runtime_overrides"] = {
-        "backtest.btc_collateral_cap": 0.5,
+        "backtest.btc_collateral_target_ratio": 0.5,
     }
 
     with pytest.raises(
         ValueError,
-        match=r"btc_collateral_cap=0\.0.*got 0\.5.*pymoo",
+        match=r"btc_collateral_target_ratio=0.*CPU",
     ):
         optimize._run_gpu_preparation_preflight(config, {"enabled": False})
 
 
 def test_gpu_preparation_preflight_rejects_fixed_strategy_switch():
-    config = optimize.get_template_config()
+    config = get_expanded_config_prototype()
     config["optimize"]["backend"] = "gpu"
-    source_strategy = config["live"]["strategy_kind"]
+    source_strategy = config['bot']["portfolio"]['strategy_kind']
     target_strategy = (
         "trailing_martingale" if source_strategy == "ema_anchor" else "ema_anchor"
     )
     config["optimize"]["fixed_runtime_overrides"] = {
-        "live.strategy_kind": target_strategy,
+        'bot.portfolio.strategy_kind': target_strategy,
     }
 
     with pytest.raises(
         ValueError,
-        match=r"fixed_runtime_overrides may not change live\.strategy_kind",
+        match=r"fixed_runtime_overrides may not change bot\.portfolio\.strategy_kind",
     ):
         optimize._run_gpu_preparation_preflight(config, {"enabled": False})
 
 
-@pytest.mark.parametrize("backend", ["deap", "pymoo", "gpu"])
+@pytest.mark.parametrize("backend", ["pymoo", "gpu"])
 def test_materialize_resolved_suite_dates_replaces_dynamic_tokens(backend):
-    config = optimize.get_template_config()
+    config = get_expanded_config_prototype()
     config["optimize"]["backend"] = backend
     config["backtest"]["suite_enabled"] = True
     config["backtest"]["scenarios"] = [
@@ -1047,7 +1059,7 @@ def test_materialize_resolved_suite_dates_replaces_dynamic_tokens(backend):
 
 
 def test_materialize_resolved_suite_dates_rejects_inconsistent_prepared_dates():
-    config = optimize.get_template_config()
+    config = get_expanded_config_prototype()
     config["optimize"]["backend"] = "gpu"
     config["backtest"]["suite_enabled"] = True
     config["backtest"]["scenarios"] = [{"label": "rolling"}]
@@ -1075,9 +1087,9 @@ def test_materialize_resolved_suite_dates_rejects_inconsistent_prepared_dates():
         optimize._materialize_resolved_suite_dates(config, [context])
 
 
-@pytest.mark.parametrize("backend", ["deap", "pymoo", "gpu"])
+@pytest.mark.parametrize("backend", ["pymoo", "gpu"])
 def test_materialized_suite_dates_make_rollover_resume_incompatible(backend):
-    previous = optimize.get_template_config()
+    previous = get_expanded_config_prototype()
     previous["optimize"]["backend"] = backend
     previous["backtest"]["suite_enabled"] = True
     previous["backtest"]["scenarios"] = [
@@ -1112,7 +1124,7 @@ def test_materialized_suite_dates_make_rollover_resume_incompatible(backend):
 
 
 def test_materialize_resolved_suite_dates_rejects_context_count_mismatch():
-    config = optimize.get_template_config()
+    config = get_expanded_config_prototype()
     config["optimize"]["backend"] = "gpu"
     config["backtest"]["suite_enabled"] = True
     config["backtest"]["scenarios"] = [{"label": "base"}]
@@ -1122,10 +1134,10 @@ def test_materialize_resolved_suite_dates_rejects_context_count_mismatch():
 
 
 def test_validate_optimizer_limit_suite_mode_rejects_named_scenario_early():
-    config = optimize.get_template_config()
+    config = get_expanded_config_prototype()
     config["optimize"]["limits"] = [
         {
-            "metric": "drawdown_worst_strategy_eq",
+            "metric": "drawdown_max_fraction_strategy_equity",
             "penalize_if": "greater_than",
             "scenario": "base",
             "value": 0.50,
@@ -1152,10 +1164,10 @@ def test_validate_optimizer_limit_suite_mode_rejects_named_scenario_early():
 
 
 def test_validate_optimizer_limit_suite_mode_rejects_unknown_scenario_early():
-    config = optimize.get_template_config()
+    config = get_expanded_config_prototype()
     config["optimize"]["limits"] = [
         {
-            "metric": "drawdown_worst_strategy_eq",
+            "metric": "drawdown_max_fraction_strategy_equity",
             "penalize_if": "greater_than",
             "scenario": "stres",
             "value": 0.50,
@@ -1173,6 +1185,33 @@ def test_validate_optimizer_limit_suite_mode_rejects_unknown_scenario_early():
         )
 
 
+def test_shipped_example_configs_pass_optimizer_limit_suite_mode_validation():
+    from config.load import load_prepared_config
+
+    examples_dir = Path(__file__).resolve().parents[2] / "configs" / "examples"
+    example_paths = sorted(examples_dir.glob("*.json"))
+    assert example_paths
+    for example_path in example_paths:
+        config = load_prepared_config(str(example_path), live_only=False)
+        suite_enabled = bool(config["backtest"]["suite_enabled"])
+        scenario_labels = [
+            sc["label"]
+            for sc in config["backtest"].get("scenarios", [])
+            if isinstance(sc, dict) and sc.get("label")
+        ]
+        optimize._validate_optimizer_limit_suite_mode(
+            config,
+            suite_enabled=suite_enabled,
+            scenario_labels=scenario_labels or None,
+        )
+        if scenario_labels:
+            optimize._validate_optimizer_limit_suite_mode(
+                config,
+                suite_enabled=True,
+                scenario_labels=scenario_labels,
+            )
+
+
 def test_optimize_parser_accepts_short_limit_alias():
     parser = optimize.build_command_parser(
         prog="passivbot optimize",
@@ -1180,7 +1219,7 @@ def test_optimize_parser_accepts_short_limit_alias():
         usage="%(prog)s [config_path] [options]",
         epilog="",
     )
-    template_config = optimize.get_template_config()
+    template_config = get_expanded_config_prototype()
     del template_config["bot"]
     keep_live_keys = {"approved_coins", "minimum_coin_age_days"}
     for key in sorted(template_config["live"]):
@@ -1195,7 +1234,6 @@ def test_optimize_parser_accepts_short_limit_alias():
         "Backtest Runtime": parser.add_argument_group("Backtest Runtime"),
         "Optimize Common": parser.add_argument_group("Optimize Common"),
         "Optimize Bounds": parser.add_argument_group("Optimize Bounds"),
-        "Optimize DEAP": parser.add_argument_group("Optimize DEAP"),
         "Optimize Pymoo": parser.add_argument_group("Optimize Pymoo"),
         "Advanced Overrides": parser.add_argument_group("Advanced Overrides"),
     }
@@ -1220,23 +1258,28 @@ def test_optimize_parser_accepts_short_limit_alias():
         dest="clear_limits",
     )
 
-    args = parser.parse_args(["-l", "adg_strategy_pnl_rebased > 0.0"])
+    args = parser.parse_args(["-l", "cagr_fraction_strategy_equity > 0.0"])
 
-    assert args.limit_entries == ["adg_strategy_pnl_rebased > 0.0"]
+    assert args.limit_entries == ["cagr_fraction_strategy_equity > 0.0"]
 
 
-@pytest.mark.parametrize(
-    "flag",
-    ["--compress-starting-configs", "--starting-configs-max"],
-)
-def test_optimize_parser_accepts_starting_config_preselection_options(flag):
+def test_optimize_parser_accepts_starting_config_preselection_options():
     parser = argparse.ArgumentParser()
     add_starting_config_selection_options(parser)
 
-    args = parser.parse_args(["--filter-starting-configs", flag, "60"])
+    args = parser.parse_args(["--filter-starting-configs", "--compress-starting-configs", "60"])
 
     assert args.filter_starting_configs is True
     assert args.starting_configs_max == 60
+
+
+def test_optimize_parser_rejects_retired_starting_config_flag(capsys):
+    parser = argparse.ArgumentParser()
+    add_starting_config_selection_options(parser)
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["--starting-configs-max", "60"])
+    assert exc.value.code == 2
+    assert "unrecognized arguments: --starting-configs-max" in capsys.readouterr().err
 
 
 def test_optimize_parser_accepts_nested_bound_flags_alongside_limit_alias():
@@ -1246,7 +1289,7 @@ def test_optimize_parser_accepts_nested_bound_flags_alongside_limit_alias():
         usage="%(prog)s [config_path] [options]",
         epilog="",
     )
-    template_config = optimize.get_template_config()
+    template_config = get_expanded_config_prototype()
     del template_config["bot"]
     keep_live_keys = {"approved_coins", "minimum_coin_age_days"}
     for key in sorted(template_config["live"]):
@@ -1261,7 +1304,6 @@ def test_optimize_parser_accepts_nested_bound_flags_alongside_limit_alias():
         "Backtest Runtime": parser.add_argument_group("Backtest Runtime"),
         "Optimize Common": parser.add_argument_group("Optimize Common"),
         "Optimize Bounds": parser.add_argument_group("Optimize Bounds"),
-        "Optimize DEAP": parser.add_argument_group("Optimize DEAP"),
         "Optimize Pymoo": parser.add_argument_group("Optimize Pymoo"),
         "Advanced Overrides": parser.add_argument_group("Advanced Overrides"),
     }
@@ -1288,15 +1330,15 @@ def test_optimize_parser_accepts_nested_bound_flags_alongside_limit_alias():
 
     args = parser.parse_args(
         [
-            "--optimize.bounds.long.risk.total_wallet_exposure_limit",
+            "--optimize.bounds.long.risk.total_wallet_exposure_limit_ratio",
             "0",
             "-l",
-            "adg_strategy_pnl_rebased>0.0",
+            "cagr_fraction_strategy_equity>0.0",
         ]
     )
 
-    assert args.limit_entries == ["adg_strategy_pnl_rebased>0.0"]
-    assert getattr(args, "optimize.bounds.long.risk.total_wallet_exposure_limit") == [
+    assert args.limit_entries == ["cagr_fraction_strategy_equity>0.0"]
+    assert getattr(args, "optimize.bounds.long.risk.total_wallet_exposure_limit_ratio") == [
         0.0
     ]
 
@@ -1308,7 +1350,7 @@ def test_optimize_parser_candle_interval_short_flag_parses_as_int():
         usage="%(prog)s [config_path] [options]",
         epilog="",
     )
-    template_config = optimize.get_template_config()
+    template_config = get_expanded_config_prototype()
     del template_config["bot"]
     keep_live_keys = {"approved_coins", "minimum_coin_age_days"}
     for key in sorted(template_config["live"]):
@@ -1323,7 +1365,6 @@ def test_optimize_parser_candle_interval_short_flag_parses_as_int():
         "Backtest Runtime": parser.add_argument_group("Backtest Runtime"),
         "Optimize Common": parser.add_argument_group("Optimize Common"),
         "Optimize Bounds": parser.add_argument_group("Optimize Bounds"),
-        "Optimize DEAP": parser.add_argument_group("Optimize DEAP"),
         "Optimize Pymoo": parser.add_argument_group("Optimize Pymoo"),
         "Advanced Overrides": parser.add_argument_group("Advanced Overrides"),
     }
@@ -1352,11 +1393,21 @@ def test_optimize_parser_accepts_polish_bounds_mode():
     optimize.add_extra_options(advanced_group, help_all=True)
 
     args = parser.parse_args(
-        ["--polish-pct", "0.2", "--polish-bounds-mode", "override-all"]
+        ["--polish-bounds-fraction", "0.2", "--polish-bounds-mode", "override-all"]
     )
 
-    assert args.polish_bounds_pct == 0.2
+    assert args.polish_bounds_fraction == 0.2
     assert args.polish_bounds_mode == "override-all"
+    assert "0.1 means plus/minus 10 percent" in " ".join(parser.format_help().split())
+
+
+@pytest.mark.parametrize("retired_flag", ["--polish-pct", "--polish-bounds-pct"])
+def test_optimize_parser_rejects_retired_percentage_polish_flags(retired_flag):
+    parser = argparse.ArgumentParser()
+    optimize.add_extra_options(parser, help_all=True)
+
+    with pytest.raises(SystemExit):
+        parser.parse_args([retired_flag, "0.2"])
 
 
 def test_starting_configs_option_is_visible_in_default_help():
@@ -1399,19 +1450,19 @@ class TestFormatObjectives:
         result = _format_objectives([1000, 0.001, 10])
         assert result == "[1e+03, 0.001, 10]"
 
-    def test_dict_uses_scoring_keys_for_weighted_suite_objectives(self):
+    def test_dict_displays_canonical_raw_suite_objectives(self):
         result = _format_objectives(
-            {"w_0": -0.00123, "w_1": 58.0},
-            scoring_keys=["adg_strategy_eq", "peak_recovery_days_strategy_eq"],
+            {"cagr_fraction_strategy_equity": -0.00123, "peak_recovery_max_days_strategy_equity": 58.0},
+            scoring_keys=["cagr_fraction_strategy_equity", "peak_recovery_max_days_strategy_equity"],
         )
-        assert result == "[adg_strategy_eq=-0.00123, peak_recovery_days_strategy_eq=58]"
+        assert result == "[cagr_fraction_strategy_equity=-0.00123, peak_recovery_max_days_strategy_equity=58]"
 
-    def test_dict_uses_named_objectives_before_weighted_suite_fallback(self):
+    def test_dict_displays_only_selected_named_objectives(self):
         result = _format_objectives(
-            {"adg_strategy_eq": 0.00123, "w_0": -999.0},
-            scoring_keys=["adg_strategy_eq"],
+            {"cagr_fraction_strategy_equity": 0.00123, "pain_index_fraction_strategy_equity": 999.0},
+            scoring_keys=["cagr_fraction_strategy_equity"],
         )
-        assert result == "[adg_strategy_eq=0.00123]"
+        assert result == "[cagr_fraction_strategy_equity=0.00123]"
 
 
 class TestIndividualToConfig:
@@ -1421,14 +1472,22 @@ class TestIndividualToConfig:
         individual = [1.0, 2.0, 3.0, 4.0]
         template = {
             "bot": {
-                "long": {"param1": 0.0, "param2": 0.0},
-                "short": {"param1": 0.0, "param2": 0.0},
+                "long": {
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 0.0, "threshold_exposure_ratio_slope": 0.0}},
+                    },
+                },
+                "short": {
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 0.0, "threshold_exposure_ratio_slope": 0.0}},
+                    },
+                },
             },
             "optimize": _toy_optimize_bounds(
-                "long_param1",
-                "long_param2",
-                "short_param1",
-                "short_param2",
+                "long_entry_initial_qty_fraction",
+                "long_entry_threshold_exposure_ratio_slope",
+                "short_entry_initial_qty_fraction",
+                "short_entry_threshold_exposure_ratio_slope",
             ),
         }
         overrides_list = []
@@ -1438,24 +1497,32 @@ class TestIndividualToConfig:
             individual, mock_overrides, overrides_list, template
         )
 
-        assert result["bot"]["long"]["param1"] == 1.0
-        assert result["bot"]["long"]["param2"] == 2.0
-        assert result["bot"]["short"]["param1"] == 3.0
-        assert result["bot"]["short"]["param2"] == 4.0
+        assert result["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]["initial_qty_fraction"] == 1.0
+        assert result["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]["threshold_exposure_ratio_slope"] == 2.0
+        assert result["bot"]["short"]["strategy"]["trailing_martingale"]["entry"]["initial_qty_fraction"] == 3.0
+        assert result["bot"]["short"]["strategy"]["trailing_martingale"]["entry"]["threshold_exposure_ratio_slope"] == 4.0
 
     def test_sorted_keys(self):
         # Keys should be sorted alphabetically
         individual = [10.0, 20.0, 30.0, 40.0]
         template = {
             "bot": {
-                "long": {"z_param": 0.0, "a_param": 0.0},
-                "short": {"z_param": 0.0, "a_param": 0.0},
+                "long": {
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"threshold_exposure_ratio_slope": 0.0, "initial_qty_fraction": 0.0}},
+                    },
+                },
+                "short": {
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"threshold_exposure_ratio_slope": 0.0, "initial_qty_fraction": 0.0}},
+                    },
+                },
             },
             "optimize": _toy_optimize_bounds(
-                "long_a_param",
-                "long_z_param",
-                "short_a_param",
-                "short_z_param",
+                "long_entry_initial_qty_fraction",
+                "long_entry_threshold_exposure_ratio_slope",
+                "short_entry_initial_qty_fraction",
+                "short_entry_threshold_exposure_ratio_slope",
             ),
         }
         overrides_list = []
@@ -1465,24 +1532,32 @@ class TestIndividualToConfig:
             individual, mock_overrides, overrides_list, template
         )
 
-        # sorted: long.a_param, long.z_param, short.a_param, short.z_param
-        assert result["bot"]["long"]["a_param"] == 10.0
-        assert result["bot"]["long"]["z_param"] == 20.0
-        assert result["bot"]["short"]["a_param"] == 30.0
-        assert result["bot"]["short"]["z_param"] == 40.0
+        # sorted: long.strategy.trailing_martingale.entry.initial_qty_fraction, long.strategy.trailing_martingale.entry.threshold_exposure_ratio_slope, short.strategy.trailing_martingale.entry.initial_qty_fraction, short.strategy.trailing_martingale.entry.threshold_exposure_ratio_slope
+        assert result["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]["initial_qty_fraction"] == 10.0
+        assert result["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]["threshold_exposure_ratio_slope"] == 20.0
+        assert result["bot"]["short"]["strategy"]["trailing_martingale"]["entry"]["initial_qty_fraction"] == 30.0
+        assert result["bot"]["short"]["strategy"]["trailing_martingale"]["entry"]["threshold_exposure_ratio_slope"] == 40.0
 
     def test_does_not_modify_template(self):
         individual = [1.0, 2.0, 3.0, 4.0]
         template = {
             "bot": {
-                "long": {"param1": 99.0, "param2": 99.0},
-                "short": {"param1": 99.0, "param2": 99.0},
+                "long": {
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 99.0, "threshold_exposure_ratio_slope": 99.0}},
+                    },
+                },
+                "short": {
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 99.0, "threshold_exposure_ratio_slope": 99.0}},
+                    },
+                },
             },
             "optimize": _toy_optimize_bounds(
-                "long_param1",
-                "long_param2",
-                "short_param1",
-                "short_param2",
+                "long_entry_initial_qty_fraction",
+                "long_entry_threshold_exposure_ratio_slope",
+                "short_entry_initial_qty_fraction",
+                "short_entry_threshold_exposure_ratio_slope",
             ),
         }
         original_template = deepcopy(template)
@@ -1494,30 +1569,34 @@ class TestIndividualToConfig:
         # Template should be unchanged
         assert template == original_template
 
-    def test_includes_live_hsl_values_when_present_in_bounds(self):
-        individual = [60.0, 1.0, 2.0, 0.22, 3.0, 4.0]
+    def test_includes_hsl_memory_values_when_present_in_bounds(self):
+        individual = [1.0, 2.0, 60.0, 3.0, 4.0, 0.22]
         template = {
             "bot": {
                 "long": {
-                    "param1": 0.0,
-                    "param2": 0.0,
-                    "hsl_ema_span_minutes": 120.0,
+                    "risk": {"hsl": {"memory_ema_span_minutes": 120.0}},
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 0.0, "threshold_exposure_ratio_slope": 0.0}},
+                    },
                 },
                 "short": {
-                    "param1": 0.0,
-                    "param2": 0.0,
-                    "hsl_red_threshold": 0.25,
+                    "risk": {"hsl": {"drawdown_threshold_fraction": 0.25}},
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 0.0, "threshold_exposure_ratio_slope": 0.0}},
+                    },
                 },
             },
             "optimize": {
-                "bounds": {
-                    "long_param1": [0.0, 10.0],
-                    "long_param2": [0.0, 10.0],
-                    "short_param1": [0.0, 10.0],
-                    "short_param2": [0.0, 10.0],
-                    "long_hsl_ema_span_minutes": [30.0, 180.0, 5.0],
-                    "short_hsl_red_threshold": [0.15, 0.35, 0.01],
-                }
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_entry_initial_qty_fraction": [0.0, 10.0],
+                        "long_entry_threshold_exposure_ratio_slope": [0.0, 10.0],
+                        "short_entry_initial_qty_fraction": [0.0, 10.0],
+                        "short_entry_threshold_exposure_ratio_slope": [0.0, 10.0],
+                        "long_hsl_memory_ema_span_minutes": [30.0, 180.0, 5.0],
+                        "short_hsl_drawdown_threshold_fraction": [0.15, 0.35, 0.01],
+                    },
+                ),
             },
         }
         overrides_list = []
@@ -1527,48 +1606,49 @@ class TestIndividualToConfig:
             individual, mock_overrides, overrides_list, template
         )
 
-        assert result["bot"]["long"]["hsl"]["ema_span_minutes"] == pytest.approx(60.0)
-        assert result["bot"]["short"]["hsl"]["red_threshold"] == pytest.approx(0.22)
+        assert result["bot"]["long"]["risk"]["hsl"]["memory_ema_span_minutes"] == pytest.approx(60.0)
+        assert result["bot"]["short"]["risk"]["hsl"]["drawdown_threshold_fraction"] == pytest.approx(0.22)
 
     def test_applies_optimize_fixed_runtime_overrides_without_mutating_template(self):
-        individual = [0.25, 1.0, 2.0, 3.0, 4.0]
+        individual = [1.0, 2.0, 0.25, 3.0, 4.0]
         template = {
             "bot": {
                 "long": {
-                    "param1": 0.0,
-                    "param2": 0.0,
-                    "hsl": {
-                        "red_threshold": 0.20,
-                        "cooldown_minutes_after_red": 0.30,
+                    "risk": {"hsl": {"drawdown_threshold_fraction": 0.2, "cooldown_after_red_minutes": 0.3}},
+                    "hsl_cooldown_minutes_after_red": 0.3,
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 0.0, "threshold_exposure_ratio_slope": 0.0}},
                     },
-                    "hsl_red_threshold": 0.20,
-                    "hsl_cooldown_minutes_after_red": 0.30,
                 },
-                "short": {"param1": 0.0, "param2": 0.0},
+                "short": {
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 0.0, "threshold_exposure_ratio_slope": 0.0}},
+                    },
+                },
             },
             "optimize": {
-                "bounds": {
-                    "long_param1": [0.0, 10.0],
-                    "long_param2": [0.0, 10.0],
-                    "short_param1": [0.0, 10.0],
-                    "short_param2": [0.0, 10.0],
-                    "long_hsl_red_threshold": [0.15, 0.35, 0.01],
-                },
-                "fixed_runtime_overrides": {
-                    "bot.long.hsl_cooldown_minutes_after_red": 1.0
-                },
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_entry_initial_qty_fraction": [0.0, 10.0],
+                        "long_entry_threshold_exposure_ratio_slope": [0.0, 10.0],
+                        "short_entry_initial_qty_fraction": [0.0, 10.0],
+                        "short_entry_threshold_exposure_ratio_slope": [0.0, 10.0],
+                        "long_hsl_drawdown_threshold_fraction": [0.15, 0.35, 0.01],
+                    },
+                ),
+                "fixed_runtime_overrides": {"bot.long.risk.hsl.cooldown_after_red_minutes": 1.0},
             },
         }
         original_template = deepcopy(template)
         result = individual_to_config(individual, lambda x, y, z: y, [], template)
 
-        assert result["bot"]["long"]["hsl"]["red_threshold"] == pytest.approx(0.25)
-        assert result["bot"]["long"]["hsl"][
-            "cooldown_minutes_after_red"
+        assert result["bot"]["long"]["risk"]["hsl"]["drawdown_threshold_fraction"] == pytest.approx(0.25)
+        assert result["bot"]["long"]["risk"]["hsl"][
+            "cooldown_after_red_minutes"
         ] == pytest.approx(1.0)
-        assert result["bot"]["long"]["hsl"]["red_threshold"] == pytest.approx(0.25)
-        assert result["bot"]["long"]["hsl"][
-            "cooldown_minutes_after_red"
+        assert result["bot"]["long"]["risk"]["hsl"]["drawdown_threshold_fraction"] == pytest.approx(0.25)
+        assert result["bot"]["long"]["risk"]["hsl"][
+            "cooldown_after_red_minutes"
         ] == pytest.approx(1.0)
         assert template == original_template
 
@@ -1588,123 +1668,108 @@ class TestIndividualToConfig:
             0.19,
         ]
         template = {
-            "live": {"strategy_kind": "ema_anchor"},
+            "live": {},
             "bot": {
                 "long": {
                     "risk": {
-                        "n_positions": 1,
-                        "total_wallet_exposure_limit": 0.55,
+                        "max_positions": 1,
+                        "total_wallet_exposure_limit_ratio": 0.55,
+                        "hsl": {"enabled": False, "drawdown_threshold_fraction": 0.2},
+                        "unstuck": {"loss_allowance_fraction": 0.05, "ema_distance_fraction": -0.05},
                     },
                     "forager": {
-                        "volume_ema_span_1m": 520,
-                        "volatility_ema_span_1m": 225,
+                        "volume_ema_span_minutes": 520,
+                        "log_range_ema_span_minutes": 225,
                         "volume_drop_pct": 0.57,
                         "score_weights": {
-                            "unilateralness": 0.0,
+                            "rms_directionality": 0.0,
                             "volume": 0.0,
                             "ema_readiness": 0.0,
-                            "volatility": 1.0,
+                            "log_range": 1.0,
                         },
-                    },
-                    "hsl": {
-                        "enabled": False,
-                        "red_threshold": 0.2,
-                    },
-                    "unstuck": {
-                        "close_pct": 0.05,
-                        "ema_dist": -0.05,
                     },
                     "strategy": {
                         "ema_anchor": {
-                            "base_qty_pct": 0.012,
-                            "ema_span_0": 72.0,
-                            "ema_span_1": 432.0,
-                            "offset": 0.009,
-                            "offset_psize_weight": 0.4,
+                            "base_qty_fraction": 0.012,
+                            "ema_span_0_minutes": 72.0,
+                            "ema_span_1_minutes": 432.0,
+                            "offset_base": 0.009,
+                            "inventory_offset_exposure_coefficient": 0.4,
                         }
                     },
                 },
                 "short": {
-                    "n_positions": 7,
-                    "total_wallet_exposure_limit": 0.12,
                     "forager_score_weights": {
                         "volume": 0.9,
                         "ema_readiness": 0.05,
                         "volatility": 0.05,
                     },
                     "risk": {
-                        "n_positions": 3,
-                        "total_wallet_exposure_limit": 0.25,
+                        "max_positions": 3,
+                        "total_wallet_exposure_limit_ratio": 0.25,
+                        "hsl": {"enabled": True, "drawdown_threshold_fraction": 0.1},
+                        "unstuck": {"loss_allowance_fraction": 0.11, "ema_distance_fraction": -0.11},
                     },
                     "forager": {
-                        "volume_ema_span_1m": 360,
-                        "volatility_ema_span_1m": 10,
+                        "volume_ema_span_minutes": 360,
+                        "log_range_ema_span_minutes": 10,
                         "volume_drop_pct": 0.5,
                         "score_weights": {
-                            "unilateralness": 0.0,
+                            "rms_directionality": 0.0,
                             "volume": 0.2,
                             "ema_readiness": 0.3,
-                            "volatility": 0.5,
+                            "log_range": 0.5,
                         },
-                    },
-                    "hsl": {
-                        "enabled": True,
-                        "red_threshold": 0.1,
-                    },
-                    "unstuck": {
-                        "close_pct": 0.11,
-                        "ema_dist": -0.11,
                     },
                     "strategy": {
                         "ema_anchor": {
-                            "base_qty_pct": 0.004,
-                            "ema_span_0": 48.0,
-                            "ema_span_1": 288.0,
-                            "offset": 0.02,
-                            "offset_psize_weight": 0.2,
+                            "base_qty_fraction": 0.004,
+                            "ema_span_0_minutes": 48.0,
+                            "ema_span_1_minutes": 288.0,
+                            "offset_base": 0.02,
+                            "inventory_offset_exposure_coefficient": 0.2,
                         }
                     },
                 },
+                "portfolio": {"strategy_kind": "ema_anchor"},
             },
             "optimize": {
                 "enable_overrides": ["mirror_short_from_long"],
                 "bounds": {
                     "long": {
-                        "risk": {
-                            "total_wallet_exposure_limit": [0.35, 0.8, 0.01],
-                        },
+                        "risk": {"total_wallet_exposure_limit_ratio": [0.35, 0.8, 0.01]},
                         "strategy": {
                             "ema_anchor": {
-                                "base_qty_pct": [0.006, 0.03, 0.0005],
-                                "ema_span_0": [48, 120, 1],
-                                "ema_span_1": [288, 720, 1],
-                                "offset": [0.006, 0.02, 0.0005],
-                                "offset_psize_weight": [0.2, 0.8, 0.01],
+                                "base_qty_fraction": [0.006, 0.03, 0.0005],
+                                "ema_span_0_minutes": [48, 120, 1],
+                                "ema_span_1_minutes": [288, 720, 1],
+                                "offset_base": [0.006, 0.02, 0.0005],
+                                "inventory_offset_exposure_coefficient": [0.2, 0.8, 0.01],
                             }
                         },
                     },
                     "short": {
-                        "risk": {
-                            "total_wallet_exposure_limit": [0.15, 0.5, 0.01],
-                        },
+                        "risk": {"total_wallet_exposure_limit_ratio": [0.15, 0.5, 0.01]},
                         "strategy": {
                             "ema_anchor": {
-                                "base_qty_pct": [0.004, 0.02, 0.0005],
-                                "ema_span_0": [48, 120, 1],
-                                "ema_span_1": [288, 720, 1],
-                                "offset": [0.007, 0.02, 0.0005],
-                                "offset_psize_weight": [0.2, 0.8, 0.01],
+                                "base_qty_fraction": [0.004, 0.02, 0.0005],
+                                "ema_span_0_minutes": [48, 120, 1],
+                                "ema_span_1_minutes": [288, 720, 1],
+                                "offset_base": [0.007, 0.02, 0.0005],
+                                "inventory_offset_exposure_coefficient": [0.2, 0.8, 0.01],
                             }
                         },
                     },
                 },
             },
         }
+        template["bot"]["long"]["enabled"] = True
+        template["bot"]["short"]["enabled"] = True
 
         for side in ("long", "short"):
-            template["bot"][side]["hsl"] = {
-                **get_template_config()["bot"][side]["hsl"],
-                **template["bot"][side]["hsl"],
+            template["bot"][side]["risk"]["hsl"] = {
+                **get_expanded_config_prototype()["bot"][side]["risk"]["hsl"],
+                **template["bot"][side]["risk"]["hsl"],
             }
         result = individual_to_config(
             individual,
@@ -1715,19 +1780,19 @@ class TestIndividualToConfig:
 
         assert result["bot"]["short"]["risk"] == result["bot"]["long"]["risk"]
         assert result["bot"]["short"]["forager"] == result["bot"]["long"]["forager"]
-        assert result["bot"]["short"]["hsl"] == result["bot"]["long"]["hsl"]
-        assert result["bot"]["short"]["unstuck"] == result["bot"]["long"]["unstuck"]
+        assert result["bot"]["short"]["risk"]["hsl"] == result["bot"]["long"]["risk"]["hsl"]
+        assert result["bot"]["short"]["risk"]["unstuck"] == result["bot"]["long"]["risk"]["unstuck"]
         assert (
             result["bot"]["short"]["strategy"]["ema_anchor"]
             == result["bot"]["long"]["strategy"]["ema_anchor"]
         )
         assert (
-            result["bot"]["short"]["risk"]["n_positions"]
-            == result["bot"]["long"]["risk"]["n_positions"]
+            result["bot"]["short"]["risk"]["max_positions"]
+            == result["bot"]["long"]["risk"]["max_positions"]
         )
         assert (
-            result["bot"]["short"]["risk"]["total_wallet_exposure_limit"]
-            == result["bot"]["long"]["risk"]["total_wallet_exposure_limit"]
+            result["bot"]["short"]["risk"]["total_wallet_exposure_limit_ratio"]
+            == result["bot"]["long"]["risk"]["total_wallet_exposure_limit_ratio"]
         )
         assert (
             result["bot"]["short"]["forager"]["score_weights"]
@@ -1736,40 +1801,41 @@ class TestIndividualToConfig:
 
     def test_mirror_short_from_long_override_supports_trailing_martingale(self):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "live": {},
             "bot": {
                 "long": {
-                    "risk": {"n_positions": 1, "total_wallet_exposure_limit": 0.9},
+                    "risk": {"max_positions": 1, "total_wallet_exposure_limit_ratio": 0.9},
                     "forager": {
-                        "volume_ema_span_1m": 520,
-                        "volatility_ema_span_1m": 225,
+                        "volume_ema_span_minutes": 520,
+                        "log_range_ema_span_minutes": 225,
                         "score_weights": {
                             "volume": 0.0,
                             "ema_readiness": 0.0,
-                            "volatility": 1.0,
+                            "log_range": 1.0,
                         },
                     },
                     "strategy": {
-                        "trailing_martingale": {"ema_span_0": 100.0},
-                        "ema_anchor": {"ema_span_0": 999.0},
+                        "trailing_martingale": {"ema_span_0_minutes": 100.0},
+                        "ema_anchor": {"ema_span_0_minutes": 999.0},
                     },
                 },
                 "short": {
-                    "risk": {"n_positions": 2, "total_wallet_exposure_limit": 0.1},
+                    "risk": {"max_positions": 2, "total_wallet_exposure_limit_ratio": 0.1},
                     "forager": {
-                        "volume_ema_span_1m": 10,
-                        "volatility_ema_span_1m": 20,
+                        "volume_ema_span_minutes": 10,
+                        "log_range_ema_span_minutes": 20,
                         "score_weights": {
                             "volume": 0.1,
                             "ema_readiness": 0.2,
-                            "volatility": 0.7,
+                            "log_range": 0.7,
                         },
                     },
                     "strategy": {
-                        "trailing_martingale": {"ema_span_0": 200.0},
-                        "ema_anchor": {"ema_span_0": 123.0},
+                        "trailing_martingale": {"ema_span_0_minutes": 200.0},
+                        "ema_anchor": {"ema_span_0_minutes": 123.0},
                     },
                 },
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
         }
 
@@ -1783,28 +1849,28 @@ class TestIndividualToConfig:
             result["bot"]["short"]["strategy"]["trailing_martingale"]
             == result["bot"]["long"]["strategy"]["trailing_martingale"]
         )
-        assert result["bot"]["short"]["strategy"]["ema_anchor"] == {"ema_span_0": 123.0}
+        assert result["bot"]["short"]["strategy"]["ema_anchor"] == {"ema_span_0_minutes": 123.0}
 
     @pytest.mark.parametrize(
         ("strategy_kind", "bound_key", "expected_path", "new_value"),
         [
             (
                 "trailing_martingale",
-                "long_entry_threshold_base_pct",
+                "long_entry_threshold_base",
                 (
                     "bot",
                     "long",
                     "strategy",
                     "trailing_martingale",
                     "entry",
-                    "threshold_base_pct",
+                    "threshold_base",
                 ),
                 0.0123,
             ),
             (
                 "ema_anchor",
-                "long_offset",
-                ("bot", "long", "strategy", "ema_anchor", "offset"),
+                "long_offset_base",
+                ("bot", "long", "strategy", "ema_anchor", "offset_base"),
                 0.0045,
             ),
         ],
@@ -1813,26 +1879,28 @@ class TestIndividualToConfig:
         self, strategy_kind, bound_key, expected_path, new_value
     ):
         template = {
-            "live": {"strategy_kind": strategy_kind},
+            "config_version": get_expanded_config_prototype()["config_version"],
+            "live": {},
             "bot": {
                 "long": {
-                    "risk": {"n_positions": 1, "total_wallet_exposure_limit": 1.0},
+                    "risk": {"max_positions": 1, "total_wallet_exposure_limit_ratio": 1.0},
                     "strategy": {strategy_kind: {}},
                 },
                 "short": {
-                    "risk": {"n_positions": 0, "total_wallet_exposure_limit": 0.0},
+                    "risk": {"max_positions": 0, "total_wallet_exposure_limit_ratio": 0.0},
                     "strategy": {strategy_kind: {}},
                 },
+                "portfolio": {"strategy_kind": strategy_kind},
             },
-            "optimize": {"bounds": {bound_key: [new_value, new_value]}},
+            "optimize": {
+                "bounds": _bounds_from_flat({bound_key: [new_value, new_value]}, strategy_kind)
+            },
         }
         prepared = prepare_config(
             template, verbose=False, target="canonical", runtime=None
         )
         key_paths = get_optimization_key_paths(prepared)
-        target_idx = next(
-            idx for idx, (key, _) in enumerate(key_paths) if key == bound_key
-        )
+        target_idx = next(idx for idx, (_, path) in enumerate(key_paths) if path == expected_path)
         individual = []
         for _, path in key_paths:
             target = prepared
@@ -1857,16 +1925,16 @@ class TestIndividualToConfig:
             verbose=False,
         )
         long_strategy = config["bot"]["long"]["strategy"]["trailing_martingale"]
-        long_strategy["close"]["threshold_base_pct"] = 0.001
-        long_strategy["close"]["retracement_base_pct"] = 0.004
+        long_strategy["close"]["threshold_base"] = 0.001
+        long_strategy["close"]["retracement_base"] = 0.004
 
         result = optimize.optimizer_overrides(
             ["lossless_close_trailing"], deepcopy(config), "long"
         )
         strategy = result["bot"]["long"]["strategy"]["trailing_martingale"]
 
-        assert strategy["close"]["threshold_base_pct"] == pytest.approx(0.004)
-        assert strategy["close"]["retracement_base_pct"] == pytest.approx(0.004)
+        assert strategy["close"]["threshold_base"] == pytest.approx(0.004)
+        assert strategy["close"]["retracement_base"] == pytest.approx(0.004)
 
     def test_optimizer_overrides_reject_unknown_names(self):
         with pytest.raises(ValueError, match="Unknown optimize.enable_overrides value"):
@@ -1874,56 +1942,32 @@ class TestIndividualToConfig:
                 ["mirror_short_from_long", "typo_override"]
             )
 
-    @pytest.mark.parametrize(
-        ("override", "expected_start", "expected_end"),
-        [
-            ("forward_tp_grid", 0.001, 0.01),
-            ("backward_tp_grid", 0.01, 0.001),
-        ],
-    )
-    def test_trailing_grid_v7_tp_grid_overrides_reorder_close_markup(
-        self, override, expected_start, expected_end
-    ):
-        config = {
-            "live": {"strategy_kind": "trailing_grid_v7"},
-            "bot": {
-                "long": {
-                    "strategy": {
-                        "trailing_grid_v7": {
-                            "close": {
-                                "grid_markup_start": 0.01,
-                                "grid_markup_end": 0.001,
-                            }
-                        }
-                    }
-                }
-            },
-        }
-
-        result = optimize.optimizer_overrides([override], deepcopy(config), "long")
-        close = result["bot"]["long"]["strategy"]["trailing_grid_v7"]["close"]
-
-        assert close["grid_markup_start"] == pytest.approx(expected_start)
-        assert close["grid_markup_end"] == pytest.approx(expected_end)
-
-    def test_trailing_grid_v7_tp_grid_overrides_reject_other_strategies(self):
-        config = load_prepared_config("configs/examples/ema_anchor.json", verbose=False)
-
-        with pytest.raises(ValueError, match="live.strategy_kind = 'trailing_grid_v7'"):
-            optimize.optimizer_overrides(["forward_tp_grid"], deepcopy(config), "long")
+    @pytest.mark.parametrize("override", ["forward_tp_grid", "backward_tp_grid"])
+    def test_removed_v7_optimizer_overrides_are_rejected(self, override):
+        config = get_expanded_config_prototype()
+        with pytest.raises(ValueError, match="Unknown optimize.enable_overrides value"):
+            optimize.optimizer_overrides([override], config, "long")
 
     def test_accepts_precomputed_key_paths(self):
         individual = [10.0, 20.0, 30.0, 40.0]
         template = {
             "bot": {
-                "long": {"z_param": 0.0, "a_param": 0.0},
-                "short": {"z_param": 0.0, "a_param": 0.0},
+                "long": {
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"threshold_exposure_ratio_slope": 0.0, "initial_qty_fraction": 0.0}},
+                    },
+                },
+                "short": {
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"threshold_exposure_ratio_slope": 0.0, "initial_qty_fraction": 0.0}},
+                    },
+                },
             },
             "optimize": _toy_optimize_bounds(
-                "long_a_param",
-                "long_z_param",
-                "short_a_param",
-                "short_z_param",
+                "long_entry_initial_qty_fraction",
+                "long_entry_threshold_exposure_ratio_slope",
+                "short_entry_initial_qty_fraction",
+                "short_entry_threshold_exposure_ratio_slope",
             ),
         }
         key_paths = get_optimization_key_paths(template)
@@ -1936,27 +1980,25 @@ class TestIndividualToConfig:
             key_paths=key_paths,
         )
 
-        assert result["bot"]["long"]["a_param"] == 10.0
-        assert result["bot"]["long"]["z_param"] == 20.0
-        assert result["bot"]["short"]["a_param"] == 30.0
-        assert result["bot"]["short"]["z_param"] == 40.0
+        assert result["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]["initial_qty_fraction"] == 10.0
+        assert result["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]["threshold_exposure_ratio_slope"] == 20.0
+        assert result["bot"]["short"]["strategy"]["trailing_martingale"]["entry"]["initial_qty_fraction"] == 30.0
+        assert result["bot"]["short"]["strategy"]["trailing_martingale"]["entry"]["threshold_exposure_ratio_slope"] == 40.0
 
-    def test_canonicalizes_disabled_close_retracement_params_in_config(self):
-        template = load_prepared_config(
-            "configs/examples/default_trailing_martingale_long.json",
-            verbose=False,
-        )
+    def test_preserves_zero_base_close_retracement_params_in_config(self):
+        template = _independent_close_fixture()
         template["optimize"]["bounds"]["long"]["strategy"]["trailing_martingale"][
             "close"
-        ]["retracement_base_pct"] = [-0.001, 0.01, 0.00001]
+        ]["retracement_base"] = [0.0, 0.01, 0.00001]
+        template = prepare_config(template, verbose=False)
         shape = build_optimization_shape(template)
         vector = config_to_individual(template, shape.bounds, optimization_shape=shape)
-        key_to_idx = {key: idx for idx, (key, _path) in enumerate(shape.key_paths)}
+        key_to_idx = _shape_indices_with_native_ids(template, shape)
 
-        vector[key_to_idx["long_close_retracement_base_pct"]] = -0.0005
-        vector[key_to_idx["long_close_retracement_volatility_1h_weight"]] = 37.0
-        vector[key_to_idx["long_close_retracement_volatility_1m_weight"]] = 38.0
-        vector[key_to_idx["long_close_threshold_volatility_1h_weight"]] = 39.0
+        vector[key_to_idx["long_close_retracement_base"]] = 0.0
+        vector[key_to_idx["long_close_retracement_log_range_1h_slope"]] = 0.37
+        vector[key_to_idx["long_close_retracement_log_range_1m_slope"]] = 0.38
+        vector[key_to_idx["long_close_threshold_log_range_1h_slope"]] = 9.0
 
         result = individual_to_config(
             vector,
@@ -1967,38 +2009,40 @@ class TestIndividualToConfig:
         )
         close = result["bot"]["long"]["strategy"]["trailing_martingale"]["close"]
 
-        assert close["retracement_base_pct"] == pytest.approx(0.0)
-        assert close["retracement_volatility_1h_weight"] == pytest.approx(0.01)
-        assert close["retracement_volatility_1m_weight"] == pytest.approx(0.01)
-        assert close["threshold_volatility_1h_weight"] == pytest.approx(39.0)
+        assert close["retracement_base"] == pytest.approx(0.0)
+        assert close["retracement_log_range_1h_slope"] == pytest.approx(0.37)
+        assert close["retracement_log_range_1m_slope"] == pytest.approx(0.38)
+        assert close["threshold_log_range_1h_slope"] == pytest.approx(9.0)
 
-    def test_canonicalizes_disabled_close_retracement_params_in_vector_for_dedupe(self):
-        template = load_prepared_config(
-            "configs/examples/default_trailing_martingale_long.json",
-            verbose=False,
-        )
+    def test_preserves_zero_base_close_retracement_params_in_vector_for_dedupe(self):
+        template = _independent_close_fixture()
         template["optimize"]["bounds"]["long"]["strategy"]["trailing_martingale"][
             "close"
-        ]["retracement_base_pct"] = [-0.001, 0.01, 0.00001]
-        template["bot"]["short"]["risk"]["n_positions"] = 1.0
-        template["bot"]["short"]["risk"]["total_wallet_exposure_limit"] = 1.0
-        template["optimize"]["bounds"]["short"]["risk"]["n_positions"] = [1.0, 1.0]
+        ]["retracement_base"] = [0.0, 0.01, 0.00001]
+        template["bot"]["short"].setdefault("risk", {})["max_positions"] = 1.0
+        template["bot"]["short"]["risk"]["total_wallet_exposure_limit_ratio"] = 1.0
+        template["bot"]["short"]["enabled"] = True
+        template["optimize"]["bounds"]["short"]["strategy"]["trailing_martingale"][
+            "close"
+        ]["retracement_log_range_1h_slope"] = [0.01, 70.0, 0.01]
+        template["optimize"]["bounds"]["short"].setdefault("risk", {})["max_positions"] = [1.0, 1.0]
         template["optimize"]["bounds"]["short"]["risk"][
-            "total_wallet_exposure_limit"
+            "total_wallet_exposure_limit_ratio"
         ] = [
             1.0,
             3.0,
             0.01,
         ]
+        template = prepare_config(template, verbose=False)
         shape = build_optimization_shape(template)
         vector = config_to_individual(template, shape.bounds, optimization_shape=shape)
-        key_to_idx = {key: idx for idx, (key, _path) in enumerate(shape.key_paths)}
+        key_to_idx = _shape_indices_with_native_ids(template, shape)
 
-        vector[key_to_idx["long_close_retracement_base_pct"]] = -0.0005
-        vector[key_to_idx["long_close_retracement_volatility_1h_weight"]] = 37.0
-        vector[key_to_idx["long_close_retracement_volatility_1m_weight"]] = 38.0
-        vector[key_to_idx["short_close_retracement_base_pct"]] = 0.002
-        vector[key_to_idx["short_close_retracement_volatility_1h_weight"]] = 71.0
+        vector[key_to_idx["long_close_retracement_base"]] = 0.0
+        vector[key_to_idx["long_close_retracement_log_range_1h_slope"]] = 0.37
+        vector[key_to_idx["long_close_retracement_log_range_1m_slope"]] = 0.38
+        vector[key_to_idx["short_close_retracement_base"]] = 0.002
+        vector[key_to_idx["short_close_retracement_log_range_1h_slope"]] = 71.0
 
         config = _canonicalize_optimizer_individual(
             vector,
@@ -2011,54 +2055,94 @@ class TestIndividualToConfig:
         long_close = config["bot"]["long"]["strategy"]["trailing_martingale"]["close"]
         short_close = config["bot"]["short"]["strategy"]["trailing_martingale"]["close"]
 
-        assert vector[key_to_idx["long_close_retracement_base_pct"]] == pytest.approx(
+        assert vector[key_to_idx["long_close_retracement_base"]] == pytest.approx(
             0.0
         )
         assert vector[
-            key_to_idx["long_close_retracement_volatility_1h_weight"]
-        ] == pytest.approx(0.01)
+            key_to_idx["long_close_retracement_log_range_1h_slope"]
+        ] == pytest.approx(0.37)
         assert vector[
-            key_to_idx["long_close_retracement_volatility_1m_weight"]
-        ] == pytest.approx(0.01)
-        assert vector[key_to_idx["short_close_retracement_base_pct"]] == pytest.approx(
+            key_to_idx["long_close_retracement_log_range_1m_slope"]
+        ] == pytest.approx(0.38)
+        assert vector[key_to_idx["short_close_retracement_base"]] == pytest.approx(
             0.002
         )
         assert vector[
-            key_to_idx["short_close_retracement_volatility_1h_weight"]
+            key_to_idx["short_close_retracement_log_range_1h_slope"]
         ] == pytest.approx(70.0)
-        assert long_close["retracement_base_pct"] == pytest.approx(0.0)
-        assert short_close["retracement_volatility_1h_weight"] == pytest.approx(70.0)
+        assert long_close["retracement_base"] == pytest.approx(0.0)
+        assert short_close["retracement_log_range_1h_slope"] == pytest.approx(70.0)
 
     def test_anchored_fine_tune_materializes_fixed_values_from_anchor(self):
         template = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "live": {},
             "bot": {
-                "long": {"param1": 0.1, "param2": 0.2},
-                "short": {"param1": 0.3, "param2": 0.4},
+                "long": {
+                    "strategy": {
+                        "trailing_martingale": {
+                            "entry": {"initial_qty_fraction": 0.1, "threshold_exposure_ratio_slope": 0.2}
+                        }
+                    }
+                },
+                "short": {
+                    "strategy": {
+                        "trailing_martingale": {
+                            "entry": {"initial_qty_fraction": 0.3, "threshold_exposure_ratio_slope": 0.4}
+                        }
+                    }
+                },
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
             "backtest": {"start_date": "2024-01-01"},
             "optimize": {
-                "bounds": {
-                    "long_n_positions": [1.0, 1.0],
-                    "long_param1": [0.0, 1.0],
-                    "long_param2": [0.0, 1.0],
-                    "long_total_wallet_exposure_limit": [1.0, 1.0],
-                    "short_n_positions": [0.0, 0.0],
-                    "short_total_wallet_exposure_limit": [0.0, 0.0],
-                }
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_n_positions": [1.0, 1.0],
+                        "long_entry_initial_qty_fraction": [0.0, 1.0],
+                        "long_entry_threshold_exposure_ratio_slope": [0.0, 1.0],
+                        "long_total_wallet_exposure_limit_ratio": [1.0, 1.0],
+                        "short_n_positions": [0.0, 0.0],
+                        "short_total_wallet_exposure_limit_ratio": [0.0, 0.0],
+                    }
+                )
             },
             ANCHOR_PLAN_KEY: {
                 "anchors": [
                     {
                         "source": "anchor0.json",
                         "seed_bot": {
-                            "long": {"param1": 0.11, "param2": 0.22},
-                            "short": {"param1": 0.33, "param2": 0.44},
+                            "long": {
+                                "strategy": {
+                                    "trailing_martingale": {
+                                        "entry": {
+                                            "initial_qty_fraction": 0.11,
+                                            "threshold_exposure_ratio_slope": 0.22,
+                                        }
+                                    }
+                                }
+                            },
+                            "short": {
+                                "strategy": {
+                                    "trailing_martingale": {
+                                        "entry": {
+                                            "initial_qty_fraction": 0.33,
+                                            "threshold_exposure_ratio_slope": 0.44,
+                                        }
+                                    }
+                                }
+                            },
                         },
                         "fixed_values": [
                             {
-                                "key": "long_param2",
-                                "path": ["bot", "long", "param2"],
+                                "key": "long_entry_threshold_exposure_ratio_slope",
+                                "path": [
+                                    "bot",
+                                    "long",
+                                    "strategy",
+                                    "trailing_martingale",
+                                    "entry",
+                                    "threshold_exposure_ratio_slope",
+                                ],
                                 "value": 0.22,
                             }
                         ],
@@ -2066,29 +2150,63 @@ class TestIndividualToConfig:
                     {
                         "source": "anchor1.json",
                         "seed_bot": {
-                            "long": {"param1": 0.55, "param2": 0.66},
-                            "short": {"param1": 0.77, "param2": 0.88},
+                            "long": {
+                                "strategy": {
+                                    "trailing_martingale": {
+                                        "entry": {
+                                            "initial_qty_fraction": 0.55,
+                                            "threshold_exposure_ratio_slope": 0.66,
+                                        }
+                                    }
+                                }
+                            },
+                            "short": {
+                                "strategy": {
+                                    "trailing_martingale": {
+                                        "entry": {
+                                            "initial_qty_fraction": 0.77,
+                                            "threshold_exposure_ratio_slope": 0.88,
+                                        }
+                                    }
+                                }
+                            },
                         },
                         "fixed_values": [
                             {
-                                "key": "long_param2",
-                                "path": ["bot", "long", "param2"],
+                                "key": "long_entry_threshold_exposure_ratio_slope",
+                                "path": [
+                                    "bot",
+                                    "long",
+                                    "strategy",
+                                    "trailing_martingale",
+                                    "entry",
+                                    "threshold_exposure_ratio_slope",
+                                ],
                                 "value": 0.66,
                             }
                         ],
                     },
                 ],
-                "fixed_keys": ["long_param2"],
-                "key_paths": [["bot", "long", "param1"]],
-                "tunable_keys": ["long_param1"],
+                "fixed_keys": ["long_entry_threshold_exposure_ratio_slope"],
+                "key_paths": [
+                    [
+                        "bot",
+                        "long",
+                        "strategy",
+                        "trailing_martingale",
+                        "entry",
+                        "initial_qty_fraction",
+                    ]
+                ],
+                "tunable_keys": ["long_entry_initial_qty_fraction"],
             },
         }
 
         result = individual_to_config([1.0, 0.9], lambda x, y, z: y, [], template)
 
-        assert result["bot"]["long"]["param1"] == pytest.approx(0.9)
-        assert result["bot"]["long"]["param2"] == pytest.approx(0.66)
-        assert result["bot"]["short"]["param1"] == pytest.approx(0.3)
+        assert result["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]["initial_qty_fraction"] == pytest.approx(0.9)
+        assert result["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]["threshold_exposure_ratio_slope"] == pytest.approx(0.66)
+        assert result["bot"]["short"]["strategy"]["trailing_martingale"]["entry"]["initial_qty_fraction"] == pytest.approx(0.3)
         assert result["backtest"]["start_date"] == "2024-01-01"
         assert result["_optimizer_anchor"]["id"] == 1
         assert result["_optimizer_anchor"]["source"] == "anchor1.json"
@@ -2098,22 +2216,24 @@ class TestIndividualToConfig:
         template = {
             "bot": {
                 "long": {
-                    "n_positions": 1.0,
-                    "param1": 0.25,
-                    "param2": 0.75,
-                    "total_wallet_exposure_limit": 1.0,
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 0.25, "threshold_exposure_ratio_slope": 0.75}},
+                    },
+                    "risk": {"max_positions": 1.0, "total_wallet_exposure_limit_ratio": 1.0},
                 },
-                "short": {"n_positions": 0.0, "total_wallet_exposure_limit": 0.0},
+                "short": {"risk": {"max_positions": 0.0, "total_wallet_exposure_limit_ratio": 0.0}},
             },
             "optimize": {
-                "bounds": {
-                    "long_n_positions": [1.0, 1.0],
-                    "long_param1": [0.0, 1.0],
-                    "long_param2": [0.0, 1.0],
-                    "long_total_wallet_exposure_limit": [1.0, 1.0],
-                    "short_n_positions": [0.0, 0.0],
-                    "short_total_wallet_exposure_limit": [0.0, 0.0],
-                }
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_n_positions": [1.0, 1.0],
+                        "long_entry_initial_qty_fraction": [0.0, 1.0],
+                        "long_entry_threshold_exposure_ratio_slope": [0.0, 1.0],
+                        "long_total_wallet_exposure_limit_ratio": [1.0, 1.0],
+                        "short_n_positions": [0.0, 0.0],
+                        "short_total_wallet_exposure_limit_ratio": [0.0, 0.0],
+                    },
+                ),
             },
             ANCHOR_PLAN_KEY: {
                 "anchors": [
@@ -2121,57 +2241,67 @@ class TestIndividualToConfig:
                         "source": "anchor0.json",
                         "seed_bot": {
                             "long": {
-                                "n_positions": 1.0,
-                                "param1": 0.1,
-                                "param2": 0.2,
-                                "total_wallet_exposure_limit": 1.0,
+                                "strategy": {
+                                    "trailing_martingale": {"entry": {"initial_qty_fraction": 0.1, "threshold_exposure_ratio_slope": 0.2}},
+                                },
+                                "risk": {"max_positions": 1.0, "total_wallet_exposure_limit_ratio": 1.0},
                             },
-                            "short": {
-                                "n_positions": 0.0,
-                                "total_wallet_exposure_limit": 0.0,
-                            },
+                            "short": {"risk": {"max_positions": 0.0, "total_wallet_exposure_limit_ratio": 0.0}},
                         },
                         "fixed_values": [
                             {
-                                "key": "long_param2",
-                                "path": ["bot", "long", "param2"],
+                                "key": "long_entry_threshold_exposure_ratio_slope",
+                                "path": [
+                                    "bot",
+                                    "long",
+                                    "strategy",
+                                    "trailing_martingale",
+                                    "entry",
+                                    "threshold_exposure_ratio_slope",
+                                ],
                                 "value": 0.2,
-                            }
+                            },
                         ],
                     },
                     {
                         "source": "anchor1.json",
                         "seed_bot": {
                             "long": {
-                                "n_positions": 1.0,
-                                "param1": 0.3,
-                                "param2": 0.4,
-                                "total_wallet_exposure_limit": 1.0,
+                                "strategy": {
+                                    "trailing_martingale": {"entry": {"initial_qty_fraction": 0.3, "threshold_exposure_ratio_slope": 0.4}},
+                                },
+                                "risk": {"max_positions": 1.0, "total_wallet_exposure_limit_ratio": 1.0},
                             },
-                            "short": {
-                                "n_positions": 0.0,
-                                "total_wallet_exposure_limit": 0.0,
-                            },
+                            "short": {"risk": {"max_positions": 0.0, "total_wallet_exposure_limit_ratio": 0.0}},
                         },
                         "fixed_values": [
                             {
-                                "key": "long_param2",
-                                "path": ["bot", "long", "param2"],
+                                "key": "long_entry_threshold_exposure_ratio_slope",
+                                "path": [
+                                    "bot",
+                                    "long",
+                                    "strategy",
+                                    "trailing_martingale",
+                                    "entry",
+                                    "threshold_exposure_ratio_slope",
+                                ],
                                 "value": 0.4,
-                            }
+                            },
                         ],
                     },
                 ],
-                "fixed_keys": ["long_param2"],
-                "key_paths": [["bot", "long", "param1"]],
-                "tunable_keys": ["long_param1"],
+                "fixed_keys": ["long_entry_threshold_exposure_ratio_slope"],
+                "key_paths": [["bot", "long", "strategy", "trailing_martingale", "entry", "initial_qty_fraction"]],
+                "tunable_keys": ["long_entry_initial_qty_fraction"],
             },
         }
+        template["bot"]["long"]["enabled"] = True
+        template["bot"]["short"]["enabled"] = True
 
         result = build_optimizer_max_config(template)
 
-        assert result["bot"]["long"]["param1"] == pytest.approx(1.0)
-        assert result["bot"]["long"]["param2"] == pytest.approx(0.4)
+        assert result["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]["initial_qty_fraction"] == pytest.approx(1.0)
+        assert result["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]["threshold_exposure_ratio_slope"] == pytest.approx(0.4)
         assert result["_optimizer_anchor"]["id"] == 1
 
 
@@ -2181,14 +2311,22 @@ class TestConfigToIndividual:
     def test_basic_conversion(self):
         config = {
             "bot": {
-                "long": {"param1": 1.5, "param2": 2.5},
-                "short": {"param1": 3.5, "param2": 4.5},
+                "long": {
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 1.5, "threshold_exposure_ratio_slope": 2.5}},
+                    },
+                },
+                "short": {
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 3.5, "threshold_exposure_ratio_slope": 4.5}},
+                    },
+                },
             },
             "optimize": _toy_optimize_bounds(
-                "long_param1",
-                "long_param2",
-                "short_param1",
-                "short_param2",
+                "long_entry_initial_qty_fraction",
+                "long_entry_threshold_exposure_ratio_slope",
+                "short_entry_initial_qty_fraction",
+                "short_entry_threshold_exposure_ratio_slope",
             ),
         }
         bounds = [Bound(0.0, 10.0) for _ in range(4)]
@@ -2206,14 +2344,22 @@ class TestConfigToIndividual:
     def test_sorted_key_order(self):
         config = {
             "bot": {
-                "long": {"z_param": 100.0, "a_param": 200.0},
-                "short": {"z_param": 300.0, "a_param": 400.0},
+                "long": {
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"threshold_exposure_ratio_slope": 100.0, "initial_qty_fraction": 200.0}},
+                    },
+                },
+                "short": {
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"threshold_exposure_ratio_slope": 300.0, "initial_qty_fraction": 400.0}},
+                    },
+                },
             },
             "optimize": _toy_optimize_bounds(
-                "long_a_param",
-                "long_z_param",
-                "short_a_param",
-                "short_z_param",
+                "long_entry_initial_qty_fraction",
+                "long_entry_threshold_exposure_ratio_slope",
+                "short_entry_initial_qty_fraction",
+                "short_entry_threshold_exposure_ratio_slope",
             ),
         }
         bounds = [Bound(0.0, 1000.0)] * 4
@@ -2221,27 +2367,39 @@ class TestConfigToIndividual:
 
         result = config_to_individual(config, bounds, sig_digits)
 
-        # Order: long.a_param, long.z_param, short.a_param, short.z_param
+        # Order: long.strategy.trailing_martingale.entry.initial_qty_fraction, long.strategy.trailing_martingale.entry.threshold_exposure_ratio_slope, short.strategy.trailing_martingale.entry.initial_qty_fraction, short.strategy.trailing_martingale.entry.threshold_exposure_ratio_slope
         assert result[0] == pytest.approx(200.0)
         assert result[1] == pytest.approx(100.0)
         assert result[2] == pytest.approx(400.0)
         assert result[3] == pytest.approx(300.0)
 
-    def test_appends_live_hsl_values_when_present_in_bounds(self):
+    def test_appends_hsl_memory_values_when_present_in_bounds(self):
         config = {
             "bot": {
-                "long": {"a_param": 1.0, "z_param": 2.0, "hsl_ema_span_minutes": 60.0},
-                "short": {"a_param": 3.0, "z_param": 4.0, "hsl_red_threshold": 0.22},
+                "long": {
+                    "risk": {"hsl": {"memory_ema_span_minutes": 60.0}},
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 1.0, "threshold_exposure_ratio_slope": 2.0}},
+                    },
+                },
+                "short": {
+                    "risk": {"hsl": {"drawdown_threshold_fraction": 0.22}},
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 3.0, "threshold_exposure_ratio_slope": 4.0}},
+                    },
+                },
             },
             "optimize": {
-                "bounds": {
-                    "long_a_param": [0.0, 1000.0],
-                    "long_z_param": [0.0, 1000.0],
-                    "short_a_param": [0.0, 1000.0],
-                    "short_z_param": [0.0, 1000.0],
-                    "long_hsl_ema_span_minutes": [30.0, 180.0, 5.0],
-                    "short_hsl_red_threshold": [0.15, 0.35, 0.01],
-                }
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_entry_initial_qty_fraction": [0.0, 1000.0],
+                        "long_entry_threshold_exposure_ratio_slope": [0.0, 1000.0],
+                        "short_entry_initial_qty_fraction": [0.0, 1000.0],
+                        "short_entry_threshold_exposure_ratio_slope": [0.0, 1000.0],
+                        "long_hsl_memory_ema_span_minutes": [30.0, 180.0, 5.0],
+                        "short_hsl_drawdown_threshold_fraction": [0.15, 0.35, 0.01],
+                    },
+                ),
             },
         }
         bounds = [Bound(0.0, 1000.0)] * 6
@@ -2249,21 +2407,41 @@ class TestConfigToIndividual:
 
         result = config_to_individual(config, bounds, sig_digits)
 
-        assert result == pytest.approx([1.0, 60.0, 2.0, 3.0, 0.22, 4.0])
+        assert result == pytest.approx([1.0, 2.0, 60.0, 3.0, 4.0, 0.22])
 
     def test_uses_precomputed_key_paths(self):
         config = {
             "bot": {
-                "long": {"param1": 1.5, "param2": 2.5},
-                "short": {"param1": 3.5, "param2": 4.5},
-            }
+                "long": {
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 1.5, "threshold_exposure_ratio_slope": 2.5}},
+                    },
+                },
+                "short": {
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 3.5, "threshold_exposure_ratio_slope": 4.5}},
+                    },
+                },
+            },
         }
         bounds = [Bound(0.0, 10.0) for _ in range(4)]
         key_paths = [
-            ("long_param2", ("bot", "long", "param2")),
-            ("long_param1", ("bot", "long", "param1")),
-            ("short_param2", ("bot", "short", "param2")),
-            ("short_param1", ("bot", "short", "param1")),
+            (
+                "long_entry_threshold_exposure_ratio_slope",
+                ("bot", "long", "strategy", "trailing_martingale", "entry", "threshold_exposure_ratio_slope"),
+            ),
+            (
+                "long_entry_initial_qty_fraction",
+                ("bot", "long", "strategy", "trailing_martingale", "entry", "initial_qty_fraction"),
+            ),
+            (
+                "short_entry_threshold_exposure_ratio_slope",
+                ("bot", "short", "strategy", "trailing_martingale", "entry", "threshold_exposure_ratio_slope"),
+            ),
+            (
+                "short_entry_initial_qty_fraction",
+                ("bot", "short", "strategy", "trailing_martingale", "entry", "initial_qty_fraction"),
+            ),
         ]
 
         result = config_to_individual(config, bounds, sig_digits=6, key_paths=key_paths)
@@ -2271,7 +2449,7 @@ class TestConfigToIndividual:
         assert result == pytest.approx([2.5, 1.5, 4.5, 3.5])
 
     def test_uses_optimization_shape(self):
-        config = load_prepared_config("configs/examples/ema_anchor.json", verbose=False)
+        config = _ema_anchor_optimizer_config()
         shape = build_optimization_shape(config)
 
         result = config_to_individual(config, shape.bounds, optimization_shape=shape)
@@ -2282,45 +2460,46 @@ class TestConfigToIndividual:
         config = {
             "bot": {
                 "long": {
-                    "n_positions": 1.0,
-                    "param1": 0.25,
-                    "param2": 0.75,
-                    "total_wallet_exposure_limit": 1.0,
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 0.25, "threshold_exposure_ratio_slope": 0.75}},
+                    },
+                    "risk": {"max_positions": 1.0, "total_wallet_exposure_limit_ratio": 1.0},
                 },
-                "short": {"n_positions": 0.0, "total_wallet_exposure_limit": 0.0},
+                "short": {"risk": {"max_positions": 0.0, "total_wallet_exposure_limit_ratio": 0.0}},
             },
             "optimize": {
-                "bounds": {
-                    "long_n_positions": [1.0, 1.0],
-                    "long_param1": [0.0, 1.0],
-                    "long_param2": [0.0, 1.0],
-                    "long_total_wallet_exposure_limit": [1.0, 1.0],
-                    "short_n_positions": [0.0, 0.0],
-                    "short_total_wallet_exposure_limit": [0.0, 0.0],
-                }
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_n_positions": [1.0, 1.0],
+                        "long_entry_initial_qty_fraction": [0.0, 1.0],
+                        "long_entry_threshold_exposure_ratio_slope": [0.0, 1.0],
+                        "long_total_wallet_exposure_limit_ratio": [1.0, 1.0],
+                        "short_n_positions": [0.0, 0.0],
+                        "short_total_wallet_exposure_limit_ratio": [0.0, 0.0],
+                    },
+                ),
             },
             ANCHOR_PLAN_KEY: {
                 "anchors": [
                     {
                         "bot": {
                             "long": {
-                                "n_positions": 1.0,
-                                "param1": 0.1,
-                                "param2": 0.2,
-                                "total_wallet_exposure_limit": 1.0,
+                                "strategy": {
+                                    "trailing_martingale": {"entry": {"initial_qty_fraction": 0.1, "threshold_exposure_ratio_slope": 0.2}},
+                                },
+                                "risk": {"max_positions": 1.0, "total_wallet_exposure_limit_ratio": 1.0},
                             },
-                            "short": {
-                                "n_positions": 0.0,
-                                "total_wallet_exposure_limit": 0.0,
-                            },
-                        }
-                    }
+                            "short": {"risk": {"max_positions": 0.0, "total_wallet_exposure_limit_ratio": 0.0}},
+                        },
+                    },
                 ],
-                "fixed_keys": ["long_param2"],
-                "key_paths": [["bot", "long", "param1"]],
-                "tunable_keys": ["long_param1"],
+                "fixed_keys": ["long_entry_threshold_exposure_ratio_slope"],
+                "key_paths": [["bot", "long", "strategy", "trailing_martingale", "entry", "initial_qty_fraction"]],
+                "tunable_keys": ["long_entry_initial_qty_fraction"],
             },
         }
+        config["bot"]["long"]["enabled"] = True
+        config["bot"]["short"]["enabled"] = True
         shape = build_optimization_shape(config)
 
         result = config_to_individual(
@@ -2328,7 +2507,7 @@ class TestConfigToIndividual:
         )
 
         assert shape.key_paths[0][0] == ANCHOR_GENE_KEY
-        assert [key for key, _ in shape.key_paths] == [ANCHOR_GENE_KEY, "long_param1"]
+        assert [key for key, _ in shape.key_paths] == [ANCHOR_GENE_KEY, "long_entry_initial_qty_fraction"]
         assert result == pytest.approx([0.0, 0.25])
 
 
@@ -2477,8 +2656,8 @@ class TestValidateArray:
             "__meta__": override_meta,
         }
         original_bot = {
-            "long": {"n_positions": 0, "total_wallet_exposure_limit": 0.0},
-            "short": {"n_positions": 1, "total_wallet_exposure_limit": 1.0},
+            "long": {"risk": {"max_positions": 0, "total_wallet_exposure_limit_ratio": 0.0}},
+            "short": {"risk": {"max_positions": 1, "total_wallet_exposure_limit_ratio": 1.0}},
         }
         config = {
             "backtest": {
@@ -2489,7 +2668,7 @@ class TestValidateArray:
                 "start_date": "2024-01-01",
             },
             "bot": deepcopy(original_bot),
-            "live": {"approved_coins": {"long": ["BTC"], "short": []}},
+            "live": {},
         }
         cache_dir = Path("/prepared/dataset")
 
@@ -2514,7 +2693,7 @@ class TestValidateArray:
             )
 
         assert (
-            config["live"]["approved_coins"]
+            require_side_universe_sources(config, 'approved_coins')
             == override_meta["effective_side_membership"]
         )
         assert config["backtest"]["start_date"] == "2025-01-02T00:00:00"
@@ -2523,7 +2702,9 @@ class TestValidateArray:
         assert config["backtest"]["coins"]["binance"] == ["BTC", "ETH"]
         assert config["_hlcvs_dataset_override_meta"] == override_meta
         assert config["_hlcvs_dataset_override_meta"] is not override_meta
-        assert config["bot"] == original_bot
+        assert {side: config["bot"][side]["risk"] for side in ("long", "short")} == {
+            side: original_bot[side]["risk"] for side in ("long", "short")
+        }
 
 
 class TestApplyPolishBounds:
@@ -2531,14 +2712,14 @@ class TestApplyPolishBounds:
 
     def test_nested_bounds_center_on_current_config_values(self):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "live": {},
             "optimize": {
                 "bounds": {
                     "long": {
                         "strategy": {
                             "trailing_martingale": {
-                                "entry": {"threshold_base_pct": [0.01, 0.1, 0.001]},
-                                "close": {"threshold_we_weight": [-1.0, 1.0]},
+                                "entry": {"threshold_base": [0.01, 0.1, 0.001]},
+                                "close": {"threshold_exposure_ratio_slope": [-1.0, 1.0]},
                             }
                         }
                     }
@@ -2548,11 +2729,12 @@ class TestApplyPolishBounds:
                 "long": {
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_pct": 0.05},
-                            "close": {"threshold_we_weight": -0.0796},
+                            "entry": {"threshold_base": 0.05},
+                            "close": {"threshold_exposure_ratio_slope": -0.0796},
                         }
                     }
-                }
+                },
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
         }
 
@@ -2561,228 +2743,233 @@ class TestApplyPolishBounds:
         long_tm_bounds = config["optimize"]["bounds"]["long"]["strategy"][
             "trailing_martingale"
         ]
-        assert long_tm_bounds["entry"]["threshold_base_pct"] == pytest.approx(
+        assert long_tm_bounds["entry"]["threshold_base"] == pytest.approx(
             [0.04, 0.06, 0.001]
         )
-        assert long_tm_bounds["close"]["threshold_we_weight"] == pytest.approx(
+        assert long_tm_bounds["close"]["threshold_exposure_ratio_slope"] == pytest.approx(
             [-0.09552, -0.06368]
         )
 
-    def test_flat_bounds_keep_flat_shape_and_positive_step(self):
+    def test_canonical_bounds_keep_shape_and_positive_step(self):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "live": {},
             "optimize": {
-                "bounds": {
-                    "long_entry_threshold_base_pct": [0.01, 0.1, 0.001],
-                    "long_close_threshold_we_weight": [-1.0, 1.0],
-                }
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_entry_threshold_base": [0.01, 0.1, 0.001],
+                        "long_close_threshold_exposure_ratio_slope": [-1.0, 1.0],
+                    }
+                )
             },
             "bot": {
                 "long": {
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_pct": 0.05},
-                            "close": {"threshold_we_weight": -0.0796},
+                            "entry": {"threshold_base": 0.05},
+                            "close": {"threshold_exposure_ratio_slope": -0.0796},
                         }
                     }
-                }
+                },
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
         }
 
         apply_polish_bounds(config, 0.2)
 
-        assert config["optimize"]["bounds"][
-            "long_entry_threshold_base_pct"
+        assert _flat_bounds(config)[
+            "long_entry_threshold_base"
         ] == pytest.approx([0.04, 0.06, 0.001])
-        assert config["optimize"]["bounds"][
-            "long_close_threshold_we_weight"
+        assert _flat_bounds(config)[
+            "long_close_threshold_exposure_ratio_slope"
         ] == pytest.approx([-0.09552, -0.06368])
 
     def test_fixed_bounds_stay_fixed(self):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "live": {},
             "optimize": {
-                "bounds": {
-                    "long_entry_threshold_base_pct": 0.05,
-                    "long_close_threshold_we_weight": [-0.07, -0.07],
-                }
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_entry_threshold_base": 0.05,
+                        "long_close_threshold_exposure_ratio_slope": [-0.07, -0.07],
+                    }
+                )
             },
             "bot": {
                 "long": {
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_pct": 0.05},
-                            "close": {"threshold_we_weight": -0.07},
+                            "entry": {"threshold_base": 0.05},
+                            "close": {"threshold_exposure_ratio_slope": -0.07},
                         }
                     }
-                }
+                },
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
         }
 
         apply_polish_bounds(config, 0.2)
 
-        assert config["optimize"]["bounds"]["long_entry_threshold_base_pct"] == 0.05
-        assert config["optimize"]["bounds"]["long_close_threshold_we_weight"] == [
+        assert _flat_bounds(config)["long_entry_threshold_base"] == 0.05
+        assert _flat_bounds(config)["long_close_threshold_exposure_ratio_slope"] == [
             -0.07,
             -0.07,
         ]
 
     def test_polish_bounds_stay_inside_existing_domain(self):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
-            "optimize": {"bounds": {"long_entry_threshold_base_pct": [0.01, 0.1]}},
+            "live": {},
+            "optimize": {
+                "bounds": _bounds_from_flat({"long_entry_threshold_base": [0.01, 0.1]})
+            },
             "bot": {
                 "long": {
-                    "strategy": {
-                        "trailing_martingale": {
-                            "entry": {"threshold_base_pct": 1.0},
-                        }
-                    }
-                }
+                    "strategy": {"trailing_martingale": {"entry": {"threshold_base": 1.0}}}
+                },
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
         }
 
         apply_polish_bounds(config, 0.2)
 
-        assert config["optimize"]["bounds"][
-            "long_entry_threshold_base_pct"
+        assert _flat_bounds(config)[
+            "long_entry_threshold_base"
         ] == pytest.approx([0.08, 0.1])
 
     def test_override_tunable_allows_tunable_bounds_outside_existing_domain(self):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
-            "optimize": {"bounds": {"long_entry_threshold_base_pct": [0.01, 0.1]}},
+            "live": {},
+            "optimize": {
+                "bounds": _bounds_from_flat({"long_entry_threshold_base": [0.01, 0.1]})
+            },
             "bot": {
                 "long": {
-                    "strategy": {
-                        "trailing_martingale": {
-                            "entry": {"threshold_base_pct": 0.09},
-                        }
-                    }
-                }
+                    "strategy": {"trailing_martingale": {"entry": {"threshold_base": 0.09}}}
+                },
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
         }
 
         apply_polish_bounds(config, 0.5, bounds_mode="override-tunable")
 
-        assert config["optimize"]["bounds"][
-            "long_entry_threshold_base_pct"
+        assert _flat_bounds(config)[
+            "long_entry_threshold_base"
         ] == pytest.approx([0.045, 0.135])
 
     def test_override_tunable_uses_current_value_outside_existing_domain(self):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
-            "optimize": {"bounds": {"long_entry_threshold_base_pct": [0.01, 0.1]}},
+            "live": {},
+            "optimize": {
+                "bounds": _bounds_from_flat({"long_entry_threshold_base": [0.01, 0.1]})
+            },
             "bot": {
                 "long": {
-                    "strategy": {
-                        "trailing_martingale": {
-                            "entry": {"threshold_base_pct": 1.0},
-                        }
-                    }
-                }
+                    "strategy": {"trailing_martingale": {"entry": {"threshold_base": 1.0}}}
+                },
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
         }
 
         apply_polish_bounds(config, 0.2, bounds_mode="override-tunable")
 
-        assert config["optimize"]["bounds"][
-            "long_entry_threshold_base_pct"
+        assert _flat_bounds(config)[
+            "long_entry_threshold_base"
         ] == pytest.approx([0.8, 1.2])
 
     def test_override_tunable_keeps_fixed_bounds_fixed(self):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "live": {},
             "optimize": {
-                "bounds": {
-                    "long_entry_threshold_base_pct": 0.05,
-                    "long_close_threshold_we_weight": [-0.07, -0.07],
-                }
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_entry_threshold_base": 0.05,
+                        "long_close_threshold_exposure_ratio_slope": [-0.07, -0.07],
+                    }
+                )
             },
             "bot": {
                 "long": {
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_pct": 0.05},
-                            "close": {"threshold_we_weight": -0.07},
+                            "entry": {"threshold_base": 0.05},
+                            "close": {"threshold_exposure_ratio_slope": -0.07},
                         }
                     }
-                }
+                },
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
         }
 
         apply_polish_bounds(config, 0.2, bounds_mode="override-tunable")
 
-        assert config["optimize"]["bounds"]["long_entry_threshold_base_pct"] == 0.05
-        assert config["optimize"]["bounds"]["long_close_threshold_we_weight"] == [
+        assert _flat_bounds(config)["long_entry_threshold_base"] == 0.05
+        assert _flat_bounds(config)["long_close_threshold_exposure_ratio_slope"] == [
             -0.07,
             -0.07,
         ]
 
     def test_override_all_expands_fixed_bounds(self):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "live": {},
             "optimize": {
-                "bounds": {
-                    "long_entry_threshold_base_pct": 0.05,
-                    "long_close_threshold_we_weight": [-0.07, -0.07],
-                }
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_entry_threshold_base": 0.05,
+                        "long_close_threshold_exposure_ratio_slope": [-0.07, -0.07],
+                    }
+                )
             },
             "bot": {
                 "long": {
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_pct": 0.05},
-                            "close": {"threshold_we_weight": -0.07},
+                            "entry": {"threshold_base": 0.05},
+                            "close": {"threshold_exposure_ratio_slope": -0.07},
                         }
                     }
-                }
+                },
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
         }
 
         apply_polish_bounds(config, 0.2, bounds_mode="override-all")
 
-        assert config["optimize"]["bounds"][
-            "long_entry_threshold_base_pct"
+        assert _flat_bounds(config)[
+            "long_entry_threshold_base"
         ] == pytest.approx([0.04, 0.06])
-        assert config["optimize"]["bounds"][
-            "long_close_threshold_we_weight"
+        assert _flat_bounds(config)[
+            "long_close_threshold_exposure_ratio_slope"
         ] == pytest.approx([-0.084, -0.056])
 
     def test_fixed_params_collapse_after_override_all_polish(self):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "live": {},
             "optimize": {
                 "bounds": {
                     "long": {
                         "risk": {
-                            "n_positions": [1.0, 10.0, 1.0],
-                            "total_wallet_exposure_limit": [0.1, 3.0, 0.1],
+                            "max_positions": [1.0, 10.0, 1.0],
+                            "total_wallet_exposure_limit_ratio": [0.1, 3.0, 0.1],
                         },
                         "strategy": {
                             "trailing_martingale": {
-                                "entry": {"threshold_base_pct": [0.01, 0.1, 0.001]}
+                                "entry": {"threshold_base": [0.01, 0.1, 0.001]}
                             }
                         },
                     }
                 },
                 "fixed_params": [
-                    "bot.long.risk.n_positions",
-                    "bot.long.risk.total_wallet_exposure_limit",
+                    "bot.long.risk.max_positions",
+                    "bot.long.risk.total_wallet_exposure_limit_ratio",
                 ],
             },
             "bot": {
                 "long": {
-                    "risk": {
-                        "n_positions": 3,
-                        "total_wallet_exposure_limit": 1.5,
-                    },
+                    "risk": {"max_positions": 3, "total_wallet_exposure_limit_ratio": 1.5},
                     "strategy": {
-                        "trailing_martingale": {
-                            "entry": {"threshold_base_pct": 0.05},
-                        }
+                        "trailing_martingale": {"entry": {"threshold_base": 0.05}}
                     },
-                }
+                },
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
         }
 
@@ -2790,38 +2977,35 @@ class TestApplyPolishBounds:
         apply_fine_tune_bounds(config, [], set())
 
         long_bounds = config["optimize"]["bounds"]["long"]
-        assert long_bounds["risk"]["n_positions"] == [3.0, 3.0]
-        assert long_bounds["risk"]["total_wallet_exposure_limit"] == [1.5, 1.5]
+        assert long_bounds["risk"]["max_positions"] == [3.0, 3.0]
+        assert long_bounds["risk"]["total_wallet_exposure_limit_ratio"] == [1.5, 1.5]
         assert long_bounds["strategy"]["trailing_martingale"]["entry"][
-            "threshold_base_pct"
+            "threshold_base"
         ] == pytest.approx([0.0375, 0.0625, 0.001])
 
     def test_step_dropped_when_polished_range_cannot_support_it(self):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "live": {},
             "optimize": {
-                "bounds": {
-                    "long_entry_threshold_base_pct": [0.01, 0.1, 0.05],
-                }
+                "bounds": _bounds_from_flat(
+                    {"long_entry_threshold_base": [0.01, 0.1, 0.05]}
+                )
             },
             "bot": {
                 "long": {
-                    "strategy": {
-                        "trailing_martingale": {
-                            "entry": {"threshold_base_pct": 0.05},
-                        }
-                    }
-                }
+                    "strategy": {"trailing_martingale": {"entry": {"threshold_base": 0.05}}}
+                },
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
         }
 
         apply_polish_bounds(config, 0.2)
 
-        assert config["optimize"]["bounds"][
-            "long_entry_threshold_base_pct"
+        assert _flat_bounds(config)[
+            "long_entry_threshold_base"
         ] == pytest.approx([0.04, 0.06])
 
-    def test_invalid_percentage_raises(self):
+    def test_invalid_fraction_raises(self):
         with pytest.raises(ValueError, match="finite non-negative"):
             apply_polish_bounds({"optimize": {"bounds": {}}}, -0.1)
 
@@ -2836,14 +3020,16 @@ class TestApplyFineTuneBounds:
     def test_no_fine_tune_params_no_change(self):
         config = {
             "optimize": {
-                "bounds": {
-                    "long_param1": [0.0, 1.0],
-                    "short_param1": [0.0, 1.0],
-                }
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_entry_initial_qty_fraction": [0.0, 1.0],
+                        "short_entry_initial_qty_fraction": [0.0, 1.0],
+                    },
+                ),
             },
             "bot": {
-                "long": {"param1": 0.5},
-                "short": {"param1": 0.5},
+                "long": {"strategy": {"trailing_martingale": {"entry": {"initial_qty_fraction": 0.5}}}},
+                "short": {"strategy": {"trailing_martingale": {"entry": {"initial_qty_fraction": 0.5}}}},
             },
         }
         original = deepcopy(config)
@@ -2853,50 +3039,57 @@ class TestApplyFineTuneBounds:
     def test_fix_non_tuned_params(self):
         config = {
             "optimize": {
-                "bounds": {
-                    "long_param1": [0.0, 1.0],
-                    "long_param2": [0.0, 1.0],
-                }
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_entry_initial_qty_fraction": [0.0, 1.0],
+                        "long_entry_threshold_exposure_ratio_slope": [0.0, 1.0],
+                    },
+                ),
             },
             "bot": {
-                "long": {"param1": 0.5, "param2": 0.7},
+                "long": {
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 0.5, "threshold_exposure_ratio_slope": 0.7}},
+                    },
+                },
             },
         }
         # Only tune param1, param2 should be fixed
-        apply_fine_tune_bounds(config, ["bot.long.param1"], set())
+        apply_fine_tune_bounds(config, ["bot.long.strategy.trailing_martingale.entry.initial_qty_fraction"], set())
 
-        assert config["optimize"]["bounds"]["long_param1"] == [0.0, 1.0]
-        assert config["optimize"]["bounds"]["long_param2"] == [0.7, 0.7]
+        assert _flat_bounds(config)["long_entry_initial_qty_fraction"] == [0.0, 1.0]
+        assert _flat_bounds(config)["long_entry_threshold_exposure_ratio_slope"] == [0.7, 0.7]
 
     def test_fine_tune_params_accept_dotted_path_selectors(self):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "live": {},
             "optimize": {
                 "bounds": {
                     "long": {
+                        "risk": {"unstuck": {"exposure_trigger_ratio": [0.0, 1.0]}},
                         "strategy": {
                             "trailing_martingale": {
-                                "entry": {"threshold_base_pct": [0.0, 1.0]},
+                                "entry": {"threshold_base": [0.0, 1.0]},
                                 "close": {
-                                    "qty_pct": [0.0, 1.0],
-                                    "threshold_base_pct": [0.0, 1.0],
+                                    "qty_fraction": [0.0, 1.0],
+                                    "threshold_base": [0.0, 1.0],
                                 },
                             }
                         },
-                        "unstuck": {"threshold": [0.0, 1.0]},
                     }
                 }
             },
             "bot": {
                 "long": {
+                    "risk": {"unstuck": {"exposure_trigger_ratio": 0.44}},
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_pct": 0.33},
-                            "close": {"qty_pct": 0.22, "threshold_base_pct": 0.11},
+                            "entry": {"threshold_base": 0.33},
+                            "close": {"qty_fraction": 0.22, "threshold_base": 0.11},
                         }
                     },
-                    "unstuck": {"threshold": 0.44},
                 },
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
         }
 
@@ -2905,13 +3098,10 @@ class TestApplyFineTuneBounds:
         tm_bounds = config["optimize"]["bounds"]["long"]["strategy"][
             "trailing_martingale"
         ]
-        assert tm_bounds["close"]["qty_pct"] == [0.0, 1.0]
-        assert tm_bounds["close"]["threshold_base_pct"] == [0.0, 1.0]
-        assert tm_bounds["entry"]["threshold_base_pct"] == [0.33, 0.33]
-        assert config["optimize"]["bounds"]["long"]["unstuck"]["threshold"] == [
-            0.44,
-            0.44,
-        ]
+        assert tm_bounds["close"]["qty_fraction"] == [0.0, 1.0]
+        assert tm_bounds["close"]["threshold_base"] == [0.0, 1.0]
+        assert tm_bounds["entry"]["threshold_base"] == [0.33, 0.33]
+        assert config["optimize"]["bounds"]["long"]["risk"]["unstuck"]["exposure_trigger_ratio"] == [0.44, 0.44]
 
     def test_fine_tune_params_accept_leaf_suffix_selectors(self, caplog):
         caplog.set_level(logging.INFO)
@@ -2920,95 +3110,81 @@ class TestApplyFineTuneBounds:
                 "bounds": {
                     "long": {
                         "risk": {
-                            "we_excess_allowance_pct": [0.0, 0.1],
-                            "total_wallet_exposure_limit": [0.3, 0.8],
+                            "we_excess_allowance_fraction": [0.0, 0.1],
+                            "total_wallet_exposure_limit_ratio": [0.3, 0.8],
                         }
                     },
-                    "short": {"risk": {"we_excess_allowance_pct": [0.0, 0.1]}},
+                    "short": {"risk": {"we_excess_allowance_fraction": [0.0, 0.1]}},
                 }
             },
             "bot": {
                 "long": {
                     "risk": {
-                        "we_excess_allowance_pct": 0.04,
-                        "total_wallet_exposure_limit": 0.55,
+                        "we_excess_allowance_fraction": 0.04,
+                        "total_wallet_exposure_limit_ratio": 0.55,
                     }
                 },
-                "short": {"risk": {"we_excess_allowance_pct": 0.05}},
+                "short": {"risk": {"we_excess_allowance_fraction": 0.05}},
             },
         }
 
-        apply_fine_tune_bounds(config, ["we_excess_allowance_pct"], set())
+        apply_fine_tune_bounds(config, ["we_excess_allowance_fraction"], set())
 
         assert config["optimize"]["bounds"]["long"]["risk"][
-            "we_excess_allowance_pct"
+            "we_excess_allowance_fraction"
         ] == [
             0.0,
             0.1,
         ]
         assert config["optimize"]["bounds"]["short"]["risk"][
-            "we_excess_allowance_pct"
+            "we_excess_allowance_fraction"
         ] == [
             0.0,
             0.1,
         ]
         assert config["optimize"]["bounds"]["long"]["risk"][
-            "total_wallet_exposure_limit"
+            "total_wallet_exposure_limit_ratio"
         ] == [
             0.55,
             0.55,
         ]
         assert (
-            "    long.risk.we_excess_allowance_pct "
-            "(bot.long.risk.we_excess_allowance_pct)"
+            "    long.risk.we_excess_allowance_fraction "
+            "(bot.long.risk.we_excess_allowance_fraction)"
         ) in caplog.text
-        assert "  long.risk.we_excess_allowance_pct" in caplog.text
-        assert "  long.risk.total_wallet_exposure_limit" in caplog.text
-        assert "long_risk_we_excess_allowance_pct" not in caplog.text
+        assert "  long.risk.we_excess_allowance_fraction" in caplog.text
+        assert "  long.risk.total_wallet_exposure_limit_ratio" in caplog.text
+        assert "long_risk_we_excess_allowance_fraction" not in caplog.text
 
     def test_cli_override_single_value_becomes_fixed(self):
         config = {
-            "optimize": {
-                "bounds": {
-                    "long_param1": [5.0],  # Single value
-                }
-            },
-            "bot": {
-                "long": {"param1": 0.5},
-            },
+            "optimize": {"bounds": _bounds_from_flat({"long_entry_initial_qty_fraction": [5.0]})},
+            "bot": {"long": {"strategy": {"trailing_martingale": {"entry": {"initial_qty_fraction": 0.5}}}}},
         }
-        apply_fine_tune_bounds(config, [], {"long_param1"})
+        apply_fine_tune_bounds(config, [], {"long_entry_initial_qty_fraction"})
 
-        assert config["optimize"]["bounds"]["long_param1"] == [5.0, 5.0]
+        assert _flat_bounds(config)["long_entry_initial_qty_fraction"] == [5.0, 5.0]
 
     def test_cli_override_scalar_becomes_fixed(self):
         config = {
-            "optimize": {
-                "bounds": {
-                    "long_param1": 5.0,  # Scalar
-                }
-            },
-            "bot": {
-                "long": {"param1": 0.5},
-            },
+            "optimize": {"bounds": _bounds_from_flat({"long_entry_initial_qty_fraction": 5.0})},
+            "bot": {"long": {"strategy": {"trailing_martingale": {"entry": {"initial_qty_fraction": 0.5}}}}},
         }
-        apply_fine_tune_bounds(config, [], {"long_param1"})
+        apply_fine_tune_bounds(config, [], {"long_entry_initial_qty_fraction"})
 
-        assert config["optimize"]["bounds"]["long_param1"] == [5.0, 5.0]
+        assert _flat_bounds(config)["long_entry_initial_qty_fraction"] == [5.0, 5.0]
 
     def test_nested_bounds_fix_non_tuned_params(self):
         config = {
-            "live": {"strategy_kind": "ema_anchor"},
+            "live": {},
             "optimize": {
                 "bounds": {
                     "long": {
-                        "risk": {
-                            "total_wallet_exposure_limit": [0.35, 0.8, 0.01],
-                        },
+                        "risk": {"total_wallet_exposure_limit_ratio": [0.35, 0.8, 0.01]},
                         "strategy": {
                             "ema_anchor": {
-                                "base_qty_pct": [0.006, 0.03, 0.0005],
-                                "offset": [0.006, 0.02, 0.0005],
+                                "base_qty_fraction": [0.006, 0.03, 0.0005],
+                                "offset_base": [0.006, 0.02, 0.0005],
                             }
                         },
                     }
@@ -3016,31 +3192,30 @@ class TestApplyFineTuneBounds:
             },
             "bot": {
                 "long": {
-                    "risk": {"total_wallet_exposure_limit": 0.55},
-                    "strategy": {
-                        "ema_anchor": {"base_qty_pct": 0.012, "offset": 0.009}
-                    },
-                }
+                    "risk": {"total_wallet_exposure_limit_ratio": 0.55},
+                    "strategy": {"ema_anchor": {"base_qty_fraction": 0.012, "offset_base": 0.009}},
+                },
+                "portfolio": {"strategy_kind": "ema_anchor"},
             },
         }
 
-        apply_fine_tune_bounds(config, ["long.strategy.ema_anchor.offset"], set())
+        apply_fine_tune_bounds(config, ["long.strategy.ema_anchor.offset_base"], set())
 
         assert config["optimize"]["bounds"]["long"]["strategy"]["ema_anchor"][
-            "offset"
+            "offset_base"
         ] == [
             0.006,
             0.02,
             0.0005,
         ]
         assert config["optimize"]["bounds"]["long"]["strategy"]["ema_anchor"][
-            "base_qty_pct"
+            "base_qty_fraction"
         ] == [
             0.012,
             0.012,
         ]
         assert config["optimize"]["bounds"]["long"]["risk"][
-            "total_wallet_exposure_limit"
+            "total_wallet_exposure_limit_ratio"
         ] == [
             0.55,
             0.55,
@@ -3050,9 +3225,9 @@ class TestApplyFineTuneBounds:
         # When bot value is missing for a non-tuned param, it should log warning
         config = {
             "optimize": {
-                "bounds": {
-                    "long_param1": [0.0, 1.0],
-                }
+                "bounds": _bounds_from_flat({
+                    "long_entry_initial_qty_fraction": [0.0, 1.0],
+                })
             },
             "bot": {
                 "long": {},  # Missing param1
@@ -3062,7 +3237,7 @@ class TestApplyFineTuneBounds:
         apply_fine_tune_bounds(config, [], set())
 
         # Bound should remain unchanged
-        assert config["optimize"]["bounds"]["long_param1"] == [0.0, 1.0]
+        assert _flat_bounds(config)["long_entry_initial_qty_fraction"] == [0.0, 1.0]
 
     def test_unparseable_key_keeps_bound(self):
         # Keys without underscore can't be parsed as pside_param
@@ -3081,53 +3256,55 @@ class TestApplyFineTuneBounds:
 
     def test_fine_tune_missing_key_logs(self):
         config = {
-            "optimize": {"bounds": {"long_param1": [0.0, 1.0]}},
-            "bot": {
-                "long": {"param1": 0.5},
-            },
+            "optimize": {"bounds": _bounds_from_flat({"long_entry_initial_qty_fraction": [0.0, 1.0]})},
+            "bot": {"long": {"strategy": {"trailing_martingale": {"entry": {"initial_qty_fraction": 0.5}}}}},
         }
         apply_fine_tune_bounds(config, ["long.nonexistent"], set())
 
-        assert config["optimize"]["bounds"]["long_param1"] == [0.5, 0.5]
+        assert _flat_bounds(config)["long_entry_initial_qty_fraction"] == [0.5, 0.5]
 
     def test_config_fixed_params_fix_only_listed_bounds(self):
         config = {
             "optimize": {
-                "bounds": {
-                    "long_param1": [0.0, 1.0],
-                    "long_param2": [0.0, 1.0],
-                },
-                "fixed_params": ["bot.long.param2"],
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_entry_initial_qty_fraction": [0.0, 1.0],
+                        "long_entry_threshold_exposure_ratio_slope": [0.0, 1.0],
+                    },
+                ),
+                "fixed_params": ["bot.long.strategy.trailing_martingale.entry.threshold_exposure_ratio_slope"],
             },
             "bot": {
-                "long": {"param1": 0.5, "param2": 0.7},
+                "long": {
+                    "strategy": {
+                        "trailing_martingale": {"entry": {"initial_qty_fraction": 0.5, "threshold_exposure_ratio_slope": 0.7}},
+                    },
+                },
             },
         }
         apply_fine_tune_bounds(config, [], set())
 
-        assert config["optimize"]["bounds"]["long_param1"] == [0.0, 1.0]
-        assert config["optimize"]["bounds"]["long_param2"] == [0.7, 0.7]
+        assert _flat_bounds(config)["long_entry_initial_qty_fraction"] == [0.0, 1.0]
+        assert _flat_bounds(config)["long_entry_threshold_exposure_ratio_slope"] == [0.7, 0.7]
 
     def test_config_fixed_params_accept_dotted_path_prefix_selectors(self, caplog):
         caplog.set_level(logging.INFO)
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "live": {},
             "optimize": {
                 "bounds": {
                     "long": {
+                        "risk": {"unstuck": {"loss_allowance_fraction": [0.0, 1.0]}},
                         "strategy": {
                             "trailing_martingale": {
-                                "entry": {"threshold_base_pct": [0.0, 1.0]},
-                                "close": {"qty_pct": [0.0, 1.0]},
+                                "entry": {"threshold_base": [0.0, 1.0]},
+                                "close": {"qty_fraction": [0.0, 1.0]},
                             }
                         },
-                        "unstuck": {"close_pct": [0.0, 1.0]},
                     },
                     "short": {
                         "strategy": {
-                            "trailing_martingale": {
-                                "entry": {"threshold_base_pct": [0.0, 1.0]},
-                            }
+                            "trailing_martingale": {"entry": {"threshold_base": [0.0, 1.0]}}
                         }
                     },
                 },
@@ -3135,21 +3312,18 @@ class TestApplyFineTuneBounds:
             },
             "bot": {
                 "long": {
+                    "risk": {"unstuck": {"loss_allowance_fraction": 0.4}},
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_pct": 0.1},
-                            "close": {"qty_pct": 0.3},
+                            "entry": {"threshold_base": 0.1},
+                            "close": {"qty_fraction": 0.3},
                         }
                     },
-                    "unstuck": {"close_pct": 0.4},
                 },
                 "short": {
-                    "strategy": {
-                        "trailing_martingale": {
-                            "entry": {"threshold_base_pct": 0.5},
-                        }
-                    }
+                    "strategy": {"trailing_martingale": {"entry": {"threshold_base": 0.5}}}
                 },
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
         }
 
@@ -3161,35 +3335,35 @@ class TestApplyFineTuneBounds:
         short_tm_bounds = config["optimize"]["bounds"]["short"]["strategy"][
             "trailing_martingale"
         ]
-        assert long_tm_bounds["entry"]["threshold_base_pct"] == [0.1, 0.1]
-        assert long_tm_bounds["close"]["qty_pct"] == [0.3, 0.3]
-        assert short_tm_bounds["entry"]["threshold_base_pct"] == [0.0, 1.0]
-        assert config["optimize"]["bounds"]["long"]["unstuck"]["close_pct"] == [
+        assert long_tm_bounds["entry"]["threshold_base"] == [0.1, 0.1]
+        assert long_tm_bounds["close"]["qty_fraction"] == [0.3, 0.3]
+        assert short_tm_bounds["entry"]["threshold_base"] == [0.0, 1.0]
+        assert config["optimize"]["bounds"]["long"]["risk"]["unstuck"]["loss_allowance_fraction"] == [
             0.0,
             1.0,
         ]
         assert "  long.strategy ->" in caplog.text
         assert (
-            "    long.entry.threshold_base_pct "
-            "(bot.long.strategy.trailing_martingale.entry.threshold_base_pct)"
+            "    long.entry.threshold_base "
+            "(bot.long.strategy.trailing_martingale.entry.threshold_base)"
         ) in caplog.text
         assert (
-            "    long.close.qty_pct "
-            "(bot.long.strategy.trailing_martingale.close.qty_pct)"
+            "    long.close.qty_fraction "
+            "(bot.long.strategy.trailing_martingale.close.qty_fraction)"
         ) in caplog.text
 
     def test_config_fixed_params_warn_for_unmatched_selectors(self, caplog):
         config = {
             "optimize": {
-                "bounds": {"long_param1": [0.0, 1.0]},
+                "bounds": _bounds_from_flat({"long_entry_initial_qty_fraction": [0.0, 1.0]}),
                 "fixed_params": ["long.missing"],
             },
-            "bot": {"long": {"param1": 0.5}},
+            "bot": {"long": {"strategy": {"trailing_martingale": {"entry": {"initial_qty_fraction": 0.5}}}}},
         }
 
         apply_fine_tune_bounds(config, [], set())
 
-        assert config["optimize"]["bounds"]["long_param1"] == [0.0, 1.0]
+        assert _flat_bounds(config)["long_entry_initial_qty_fraction"] == [0.0, 1.0]
         assert (
             "optimize.fixed_params selector matched no optimize bounds: long.missing"
             in caplog.text
@@ -3199,20 +3373,18 @@ class TestApplyFineTuneBounds:
         config = {
             "optimize": {
                 "bounds": {
-                    "long": {"hsl": {"red_threshold": [0.1, 0.3]}},
+                    "long": {"risk": {"hsl": {"drawdown_threshold_fraction": [0.1, 0.3]}}},
                 },
-                "fixed_params": ["long.hsl.red_threshold"],
+                "fixed_params": ["long.risk.hsl.drawdown_threshold_fraction"],
             },
             "bot": {
-                "long": {
-                    "hsl": {"red_threshold": 0.22},
-                },
+                "long": {"risk": {"hsl": {"drawdown_threshold_fraction": 0.22}}},
                 "short": {},
             },
         }
         apply_fine_tune_bounds(config, [], set())
 
-        assert config["optimize"]["bounds"]["long"]["hsl"]["red_threshold"] == [
+        assert config["optimize"]["bounds"]["long"]["risk"]["hsl"]["drawdown_threshold_fraction"] == [
             0.22,
             0.22,
         ]
@@ -3223,41 +3395,41 @@ class TestApplyFineTuneBounds:
                 "bounds": {
                     "long": {
                         "risk": {
-                            "we_excess_allowance_pct": [0.0, 0.1],
-                            "total_wallet_exposure_limit": [0.3, 0.8],
+                            "we_excess_allowance_fraction": [0.0, 0.1],
+                            "total_wallet_exposure_limit_ratio": [0.3, 0.8],
                         }
                     },
-                    "short": {"risk": {"we_excess_allowance_pct": [0.0, 0.1]}},
+                    "short": {"risk": {"we_excess_allowance_fraction": [0.0, 0.1]}},
                 },
-                "fixed_params": ["we_excess_allowance_pct"],
+                "fixed_params": ["we_excess_allowance_fraction"],
             },
             "bot": {
                 "long": {
                     "risk": {
-                        "we_excess_allowance_pct": 0.04,
-                        "total_wallet_exposure_limit": 0.55,
+                        "we_excess_allowance_fraction": 0.04,
+                        "total_wallet_exposure_limit_ratio": 0.55,
                     }
                 },
-                "short": {"risk": {"we_excess_allowance_pct": 0.05}},
+                "short": {"risk": {"we_excess_allowance_fraction": 0.05}},
             },
         }
 
         apply_fine_tune_bounds(config, [], set())
 
         assert config["optimize"]["bounds"]["long"]["risk"][
-            "we_excess_allowance_pct"
+            "we_excess_allowance_fraction"
         ] == [
             0.04,
             0.04,
         ]
         assert config["optimize"]["bounds"]["short"]["risk"][
-            "we_excess_allowance_pct"
+            "we_excess_allowance_fraction"
         ] == [
             0.05,
             0.05,
         ]
         assert config["optimize"]["bounds"]["long"]["risk"][
-            "total_wallet_exposure_limit"
+            "total_wallet_exposure_limit_ratio"
         ] == [
             0.3,
             0.8,
@@ -3265,22 +3437,20 @@ class TestApplyFineTuneBounds:
 
     def test_fixed_params_support_side_wildcard_path_segment(self):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "live": {},
             "optimize": {
                 "bounds": {
                     "long": {
                         "strategy": {
                             "trailing_martingale": {
-                                "entry": {"threshold_base_pct": [0.0, 1.0]},
-                                "close": {"qty_pct": [0.0, 1.0]},
+                                "entry": {"threshold_base": [0.0, 1.0]},
+                                "close": {"qty_fraction": [0.0, 1.0]},
                             }
                         }
                     },
                     "short": {
                         "strategy": {
-                            "trailing_martingale": {
-                                "entry": {"threshold_base_pct": [0.0, 1.0]},
-                            }
+                            "trailing_martingale": {"entry": {"threshold_base": [0.0, 1.0]}}
                         }
                     },
                 },
@@ -3290,18 +3460,15 @@ class TestApplyFineTuneBounds:
                 "long": {
                     "strategy": {
                         "trailing_martingale": {
-                            "entry": {"threshold_base_pct": 0.1},
-                            "close": {"qty_pct": 0.3},
-                        }
-                    },
-                },
-                "short": {
-                    "strategy": {
-                        "trailing_martingale": {
-                            "entry": {"threshold_base_pct": 0.5},
+                            "entry": {"threshold_base": 0.1},
+                            "close": {"qty_fraction": 0.3},
                         }
                     }
                 },
+                "short": {
+                    "strategy": {"trailing_martingale": {"entry": {"threshold_base": 0.5}}}
+                },
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
         }
 
@@ -3313,22 +3480,22 @@ class TestApplyFineTuneBounds:
         short_tm_bounds = config["optimize"]["bounds"]["short"]["strategy"][
             "trailing_martingale"
         ]
-        assert long_tm_bounds["entry"]["threshold_base_pct"] == [0.1, 0.1]
-        assert short_tm_bounds["entry"]["threshold_base_pct"] == [0.5, 0.5]
-        assert long_tm_bounds["close"]["qty_pct"] == [0.0, 1.0]
+        assert long_tm_bounds["entry"]["threshold_base"] == [0.1, 0.1]
+        assert short_tm_bounds["entry"]["threshold_base"] == [0.5, 0.5]
+        assert long_tm_bounds["close"]["qty_fraction"] == [0.0, 1.0]
 
     def test_dotted_selector_does_not_match_by_substring(self, caplog):
         caplog.set_level(logging.WARNING)
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "live": {},
             "optimize": {
                 "bounds": {
                     "long": {
                         "strategy": {
                             "trailing_martingale": {
                                 "close": {
-                                    "qty_pct": [0.0, 1.0],
-                                    "threshold_base_pct": [0.0, 1.0],
+                                    "qty_fraction": [0.0, 1.0],
+                                    "threshold_base": [0.0, 1.0],
                                 }
                             }
                         }
@@ -3340,10 +3507,11 @@ class TestApplyFineTuneBounds:
                 "long": {
                     "strategy": {
                         "trailing_martingale": {
-                            "close": {"qty_pct": 0.3, "threshold_base_pct": 0.1},
+                            "close": {"qty_fraction": 0.3, "threshold_base": 0.1}
                         }
                     }
-                }
+                },
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
         }
 
@@ -3352,97 +3520,120 @@ class TestApplyFineTuneBounds:
         close_bounds = config["optimize"]["bounds"]["long"]["strategy"][
             "trailing_martingale"
         ]["close"]
-        assert close_bounds["qty_pct"] == [0.0, 1.0]
-        assert close_bounds["threshold_base_pct"] == [0.0, 1.0]
+        assert close_bounds["qty_fraction"] == [0.0, 1.0]
+        assert close_bounds["threshold_base"] == [0.0, 1.0]
         assert "selector matched no optimize bounds: long.strategy.cl" in caplog.text
 
     def test_fine_tune_and_fixed_params_share_single_effective_fixing_path(self):
         config = {
             "optimize": {
-                "bounds": {
-                    "long_n_positions": [1.0, 1.0],
-                    "long_param1": [0.0, 1.0],
-                    "long_param2": [0.0, 1.0],
-                    "long_param3": [0.0, 1.0],
-                    "long_total_wallet_exposure_limit": [1.0, 1.0],
-                    "short_n_positions": [0.0, 0.0],
-                    "short_total_wallet_exposure_limit": [0.0, 0.0],
-                },
-                "fixed_params": ["bot.long.param3"],
-            },
-            "bot": {
-                "long": {"param1": 0.5, "param2": 0.7, "param3": 0.9},
-            },
-        }
-        apply_fine_tune_bounds(config, ["bot.long.param1", "bot.long.param3"], set())
-
-        assert config["optimize"]["bounds"]["long_param1"] == [0.0, 1.0]
-        assert config["optimize"]["bounds"]["long_param2"] == [0.7, 0.7]
-        assert config["optimize"]["bounds"]["long_param3"] == [0.9, 0.9]
-
-    def test_starting_configs_become_anchors_when_fine_tuning(self, tmp_path, caplog):
-        config = {
-            "live": {"strategy_kind": "trailing_martingale"},
-            "optimize": {
-                "bounds": {
-                    "long_n_positions": [1.0, 1.0],
-                    "long_param1": [0.0, 1.0],
-                    "long_param2": [0.0, 1.0],
-                    "long_param3": [0.0, 1.0],
-                    "long_total_wallet_exposure_limit": [1.0, 1.0],
-                    "short_n_positions": [0.0, 0.0],
-                    "short_total_wallet_exposure_limit": [0.0, 0.0],
-                },
-                "fixed_params": ["long.param3"],
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_n_positions": [1.0, 1.0],
+                        "long_entry_initial_qty_fraction": [0.0, 1.0],
+                        "long_entry_threshold_exposure_ratio_slope": [0.0, 1.0],
+                        "long_close_qty_fraction": [0.0, 1.0],
+                        "long_total_wallet_exposure_limit_ratio": [1.0, 1.0],
+                        "short_n_positions": [0.0, 0.0],
+                        "short_total_wallet_exposure_limit_ratio": [0.0, 0.0],
+                    },
+                ),
+                "fixed_params": ["bot.long.strategy.trailing_martingale.close.qty_fraction"],
             },
             "bot": {
                 "long": {
-                    "hsl": {"enabled": True, "restart_after_red_policy": "always"},
-                    "n_positions": 1.0,
-                    "param1": 0.1,
-                    "param2": 0.2,
-                    "param3": 0.3,
-                    "total_wallet_exposure_limit": 1.0,
+                    "strategy": {
+                        "trailing_martingale": {
+                            "entry": {"initial_qty_fraction": 0.5, "threshold_exposure_ratio_slope": 0.7},
+                            "close": {"qty_fraction": 0.9},
+                        },
+                    },
                 },
-                "short": {"n_positions": 0.0, "total_wallet_exposure_limit": 0.0},
             },
         }
+        apply_fine_tune_bounds(config, ["bot.long.strategy.trailing_martingale.entry.initial_qty_fraction", "bot.long.strategy.trailing_martingale.close.qty_fraction"], set())
+
+        assert _flat_bounds(config)["long_entry_initial_qty_fraction"] == [0.0, 1.0]
+        assert _flat_bounds(config)["long_entry_threshold_exposure_ratio_slope"] == [0.7, 0.7]
+        assert _flat_bounds(config)["long_close_qty_fraction"] == [0.9, 0.9]
+
+    def test_starting_configs_become_anchors_when_fine_tuning(self, tmp_path, caplog):
+        config = {
+            "config_version": get_expanded_config_prototype()["config_version"],
+            "live": {},
+            "optimize": {
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_n_positions": [1.0, 1.0],
+                        "long_entry_initial_qty_fraction": [0.0, 1.0],
+                        "long_entry_threshold_exposure_ratio_slope": [0.0, 1.0],
+                        "long_close_qty_fraction": [0.0, 1.0],
+                        "long_total_wallet_exposure_limit_ratio": [1.0, 1.0],
+                        "short_n_positions": [0.0, 0.0],
+                        "short_total_wallet_exposure_limit_ratio": [0.0, 0.0],
+                    }
+                ),
+                "fixed_params": ["long.strategy.trailing_martingale.close.qty_fraction"],
+            },
+            "bot": {
+                "long": {
+                    "strategy": {
+                        "trailing_martingale": {
+                            "entry": {"initial_qty_fraction": 0.1, "threshold_exposure_ratio_slope": 0.2},
+                            "close": {"qty_fraction": 0.3},
+                        }
+                    },
+                    "risk": {
+                        "max_positions": 1.0,
+                        "total_wallet_exposure_limit_ratio": 1.0,
+                        "hsl": {"enabled": True, "cooldown_after_red_minutes": 3.0},
+                    },
+                },
+                "short": {"risk": {"max_positions": 0.0, "total_wallet_exposure_limit_ratio": 0.0}},
+                "portfolio": {"strategy_kind": "trailing_martingale"},
+            },
+        }
+        config["bot"]["long"]["enabled"] = True
+        config["bot"]["short"]["enabled"] = True
         anchors_dir = tmp_path / "anchors"
         anchors_dir.mkdir()
         for idx, values in enumerate(((0.11, 8.0, 0.33), (0.44, 9.0, 0.66))):
-            (anchors_dir / f"anchor_{idx}.json").write_text(
-                json.dumps(
-                    {
-                        "live": {"strategy_kind": "trailing_martingale"},
-                        "bot": {
-                            "long": {
-                                "hsl": {"enabled": False},
-                                "n_positions": 1.0,
-                                "param1": values[0],
-                                "param2": values[1],
-                                "param3": values[2],
-                                "total_wallet_exposure_limit": 1.0,
-                            },
-                            "short": {
-                                "n_positions": 0.0,
-                                "total_wallet_exposure_limit": 0.0,
-                            },
+            (anchors_dir / f'anchor_{idx}.json').write_text(json.dumps({
+                "config_version": config["config_version"],
+                "live": {},
+                "bot": {
+                    "long": {
+                        "strategy": {
+                            "trailing_martingale": {
+                                "entry": {
+                                    "initial_qty_fraction": values[0],
+                                    "threshold_exposure_ratio_slope": values[1],
+                                },
+                                "close": {"qty_fraction": values[2]},
+                            }
                         },
-                    }
-                )
-            )
+                        "risk": {
+                            "max_positions": 1.0,
+                            "total_wallet_exposure_limit_ratio": 1.0,
+                            "hsl": {"enabled": False},
+                        },
+                    },
+                    "short": {"risk": {"max_positions": 0.0, "total_wallet_exposure_limit_ratio": 0.0}},
+                    "portfolio": {"strategy_kind": "trailing_martingale"},
+                },
+            }))
 
         caplog.set_level(logging.DEBUG)
-        install_anchored_fine_tune_plan(config, ["long.param1", "long.param3"], str(anchors_dir))
+        install_anchored_fine_tune_plan(config, ["long.strategy.trailing_martingale.entry.initial_qty_fraction", "long.strategy.trailing_martingale.close.qty_fraction"], str(anchors_dir))
         shape = build_optimization_shape(config)
         result = individual_to_config([1.0, 0.9], lambda x, y, z: y, [], config)
 
-        assert config["optimize"]["bounds"]["long_param2"] == [0.0, 1.0]
-        assert [key for key, _ in shape.key_paths] == [ANCHOR_GENE_KEY, "long_param1"]
-        assert result["bot"]["long"]["param1"] == pytest.approx(0.9)
-        assert result["bot"]["long"]["param2"] == pytest.approx(1.0)
-        assert result["bot"]["long"]["param3"] == pytest.approx(0.66)
-        assert result["bot"]["long"]["hsl"]["enabled"] is True
+        assert _flat_bounds(config)["long_entry_threshold_exposure_ratio_slope"] == [0.0, 1.0]
+        assert [key for key, _ in shape.key_paths] == [ANCHOR_GENE_KEY, "long_entry_initial_qty_fraction"]
+        assert result["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]["initial_qty_fraction"] == pytest.approx(0.9)
+        assert result["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]["threshold_exposure_ratio_slope"] == pytest.approx(1.0)
+        assert result["bot"]["long"]["strategy"]["trailing_martingale"]["close"]["qty_fraction"] == pytest.approx(0.66)
+        assert result["bot"]["long"]["risk"]["hsl"]["enabled"] is True
         assert result["_optimizer_anchor"]["id"] == 1
         assert (
             "optimizer anchor fixed values clamped to optimize bounds | count=2"
@@ -3450,44 +3641,47 @@ class TestApplyFineTuneBounds:
         )
         assert "anchor_0.json" in caplog.text
         assert "anchor_1.json" in caplog.text
-        assert "key=long_param2" in caplog.text
+        assert "key=long_entry_threshold_exposure_ratio_slope" in caplog.text
 
     def test_anchored_seed_stream_uses_validated_anchors_only(self, tmp_path):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "config_version": get_expanded_config_prototype()["config_version"],
+            "live": {},
             "optimize": {
-                "bounds": {
-                    "long_n_positions": [1.0, 1.0],
-                    "long_param1": [0.0, 1.0],
-                    "long_param2": [0.0, 1.0],
-                    "long_total_wallet_exposure_limit": [1.0, 1.0],
-                    "short_n_positions": [0.0, 0.0],
-                    "short_total_wallet_exposure_limit": [0.0, 0.0],
-                },
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_n_positions": [1.0, 1.0],
+                        "long_entry_initial_qty_fraction": [0.0, 1.0],
+                        "long_entry_threshold_exposure_ratio_slope": [0.0, 1.0],
+                        "long_total_wallet_exposure_limit_ratio": [1.0, 1.0],
+                        "short_n_positions": [0.0, 0.0],
+                        "short_total_wallet_exposure_limit_ratio": [0.0, 0.0],
+                    }
+                )
             },
             "bot": {
                 "long": {
-                    "n_positions": 1.0,
-                    "param1": 0.1,
-                    "param2": 0.2,
-                    "total_wallet_exposure_limit": 1.0,
+                    "strategy": {
+                        "trailing_martingale": {
+                            "entry": {"initial_qty_fraction": 0.1, "threshold_exposure_ratio_slope": 0.2}
+                        }
+                    },
+                    "risk": {"max_positions": 1.0, "total_wallet_exposure_limit_ratio": 1.0},
                 },
-                "short": {"n_positions": 0.0, "total_wallet_exposure_limit": 0.0},
+                "short": {"risk": {"max_positions": 0.0, "total_wallet_exposure_limit_ratio": 0.0}},
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
         }
+        config["bot"]["long"]["enabled"] = True
+        config["bot"]["short"]["enabled"] = True
         anchors_dir = tmp_path / "anchors"
         anchors_dir.mkdir()
-        for idx, strategy_kind in enumerate(
-            ("trailing_martingale", "ema_anchor", "trailing_martingale")
-        ):
+        for idx, strategy_kind in enumerate(("trailing_martingale", "ema_anchor", "trailing_martingale")):
             anchor = deepcopy(config)
-            anchor["live"]["strategy_kind"] = strategy_kind
-            anchor["bot"]["long"]["param1"] = 0.1 + idx * 0.1
-            (anchors_dir / f"anchor_{idx}.json").write_text(
-                json.dumps(anchor),
-                encoding="utf-8",
-            )
-        install_anchored_fine_tune_plan(config, ["long.param1"], str(anchors_dir))
+            anchor['bot']["portfolio"]['strategy_kind'] = strategy_kind
+            anchor["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]["initial_qty_fraction"] = 0.1 + idx * 0.1
+            (anchors_dir / f'anchor_{idx}.json').write_text(json.dumps(anchor), encoding="utf-8")
+        install_anchored_fine_tune_plan(config, ["long.strategy.trailing_martingale.entry.initial_qty_fraction"], str(anchors_dir))
         shape = build_optimization_shape(config)
 
         streamed, raw_count = configs_to_individuals_streaming(
@@ -3502,24 +3696,26 @@ class TestApplyFineTuneBounds:
 
     def test_anchored_seed_stream_preserves_anchor_ids_after_failed_seed(self, caplog):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "live": {},
             "optimize": {
-                "bounds": {
-                    "long_n_positions": [1.0, 1.0],
-                    "long_param1": [0.0, 1.0],
-                    "long_total_wallet_exposure_limit": [1.0, 1.0],
-                    "short_n_positions": [0.0, 0.0],
-                    "short_total_wallet_exposure_limit": [0.0, 0.0],
-                },
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_n_positions": [1.0, 1.0],
+                        "long_entry_initial_qty_fraction": [0.0, 1.0],
+                        "long_total_wallet_exposure_limit_ratio": [1.0, 1.0],
+                        "short_n_positions": [0.0, 0.0],
+                        "short_total_wallet_exposure_limit_ratio": [0.0, 0.0],
+                    }
+                ),
                 "round_to_n_significant_digits": 6,
             },
             "bot": {
                 "long": {
-                    "n_positions": 1.0,
-                    "param1": 0.1,
-                    "total_wallet_exposure_limit": 1.0,
+                    "strategy": {"trailing_martingale": {"entry": {"initial_qty_fraction": 0.1}}},
+                    "risk": {"max_positions": 1.0, "total_wallet_exposure_limit_ratio": 1.0},
                 },
-                "short": {"n_positions": 0.0, "total_wallet_exposure_limit": 0.0},
+                "short": {"risk": {"max_positions": 0.0, "total_wallet_exposure_limit_ratio": 0.0}},
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
             ANCHOR_PLAN_KEY: {
                 "anchors": [
@@ -3528,30 +3724,34 @@ class TestApplyFineTuneBounds:
                     {"source": "anchor_2.json", "fixed_values": []},
                 ],
                 "fixed_keys": [],
-                "key_paths": [["bot", "long", "param1"]],
-                "tunable_keys": ["long_param1"],
+                "key_paths": [
+                    [
+                        "bot",
+                        "long",
+                        "strategy",
+                        "trailing_martingale",
+                        "entry",
+                        "initial_qty_fraction",
+                    ]
+                ],
+                "tunable_keys": ["long_entry_initial_qty_fraction"],
             },
         }
+        config["bot"]["long"]["enabled"] = True
+        config["bot"]["short"]["enabled"] = True
         shape = build_optimization_shape(config)
 
         streamed, raw_count = configs_to_individuals_streaming(
             [
                 None,
-                {
-                    "bot": deepcopy(config["bot"]),
-                    "_starting_config_source": "anchor_1.json",
-                },
+                {"bot": deepcopy(config["bot"]), "_starting_config_source": "anchor_1.json"},
                 {
                     "bot": {
                         "long": {
-                            "n_positions": 1.0,
-                            "param1": 0.3,
-                            "total_wallet_exposure_limit": 1.0,
+                            "strategy": {"trailing_martingale": {"entry": {"initial_qty_fraction": 0.3}}},
+                            "risk": {"max_positions": 1.0, "total_wallet_exposure_limit_ratio": 1.0},
                         },
-                        "short": {
-                            "n_positions": 0.0,
-                            "total_wallet_exposure_limit": 0.0,
-                        },
+                        "short": {"risk": {"max_positions": 0.0, "total_wallet_exposure_limit_ratio": 0.0}},
                     },
                     "_starting_config_source": "anchor_2.json",
                 },
@@ -3565,25 +3765,28 @@ class TestApplyFineTuneBounds:
         assert sorted(individual[0] for individual in streamed) == [1, 2]
         assert "failed to use starting config as optimizer seed" in caplog.text
 
-    def test_anchored_seed_stream_preserves_persisted_result_anchor_id(self):
+    @pytest.mark.parametrize("versioned", [False, True])
+    def test_anchored_seed_stream_preserves_persisted_result_anchor_id(self, versioned):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "live": {},
             "optimize": {
-                "bounds": {
-                    "long_n_positions": [1.0, 1.0],
-                    "long_param1": [0.0, 1.0],
-                    "long_total_wallet_exposure_limit": [1.0, 1.0],
-                    "short_n_positions": [0.0, 0.0],
-                    "short_total_wallet_exposure_limit": [0.0, 0.0],
-                },
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_n_positions": [1.0, 1.0],
+                        "long_entry_initial_qty_fraction": [0.0, 1.0],
+                        "long_total_wallet_exposure_limit_ratio": [1.0, 1.0],
+                        "short_n_positions": [0.0, 0.0],
+                        "short_total_wallet_exposure_limit_ratio": [0.0, 0.0],
+                    }
+                )
             },
             "bot": {
                 "long": {
-                    "n_positions": 1.0,
-                    "param1": 0.1,
-                    "total_wallet_exposure_limit": 1.0,
+                    "strategy": {"trailing_martingale": {"entry": {"initial_qty_fraction": 0.1}}},
+                    "risk": {"max_positions": 1.0, "total_wallet_exposure_limit_ratio": 1.0},
                 },
-                "short": {"n_positions": 0.0, "total_wallet_exposure_limit": 0.0},
+                "short": {"risk": {"max_positions": 0.0, "total_wallet_exposure_limit_ratio": 0.0}},
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
             ANCHOR_PLAN_KEY: {
                 "anchors": [
@@ -3591,10 +3794,21 @@ class TestApplyFineTuneBounds:
                     {"source": "anchor_1.json", "fixed_values": []},
                 ],
                 "fixed_keys": [],
-                "key_paths": [["bot", "long", "param1"]],
-                "tunable_keys": ["long_param1"],
+                "key_paths": [
+                    [
+                        "bot",
+                        "long",
+                        "strategy",
+                        "trailing_martingale",
+                        "entry",
+                        "initial_qty_fraction",
+                    ]
+                ],
+                "tunable_keys": ["long_entry_initial_qty_fraction"],
             },
         }
+        config["bot"]["long"]["enabled"] = True
+        config["bot"]["short"]["enabled"] = True
         shape = build_optimization_shape(config)
         durable_result = deepcopy(config)
         durable_result.pop(ANCHOR_PLAN_KEY)
@@ -3602,6 +3816,14 @@ class TestApplyFineTuneBounds:
             "id": 1,
             "source": "anchor_1.json",
         }
+        if versioned:
+            from config.result_records import build_result_record
+
+            durable_result["config_version"] = "v9.0.0"
+            anchor = durable_result.pop("optimizer_anchor")
+            durable_result = build_result_record(
+                durable_result, provenance={"optimizer_anchor": anchor}
+            )
 
         streamed, raw_count = configs_to_individuals_streaming(
             [durable_result],
@@ -3615,27 +3837,30 @@ class TestApplyFineTuneBounds:
         assert streamed[0][0] == 1
 
     @pytest.mark.parametrize("anchor_id", [2, 1.9, True, "1"])
+    @pytest.mark.parametrize("versioned", [False, True])
     def test_anchored_seed_stream_rejects_invalid_persisted_anchor_id(
-        self, caplog, anchor_id
+        self, caplog, anchor_id, versioned
     ):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "live": {},
             "optimize": {
-                "bounds": {
-                    "long_n_positions": [1.0, 1.0],
-                    "long_param1": [0.0, 1.0],
-                    "long_total_wallet_exposure_limit": [1.0, 1.0],
-                    "short_n_positions": [0.0, 0.0],
-                    "short_total_wallet_exposure_limit": [0.0, 0.0],
-                },
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_n_positions": [1.0, 1.0],
+                        "long_entry_initial_qty_fraction": [0.0, 1.0],
+                        "long_total_wallet_exposure_limit_ratio": [1.0, 1.0],
+                        "short_n_positions": [0.0, 0.0],
+                        "short_total_wallet_exposure_limit_ratio": [0.0, 0.0],
+                    }
+                )
             },
             "bot": {
                 "long": {
-                    "n_positions": 1.0,
-                    "param1": 0.1,
-                    "total_wallet_exposure_limit": 1.0,
+                    "strategy": {"trailing_martingale": {"entry": {"initial_qty_fraction": 0.1}}},
+                    "risk": {"max_positions": 1.0, "total_wallet_exposure_limit_ratio": 1.0},
                 },
-                "short": {"n_positions": 0.0, "total_wallet_exposure_limit": 0.0},
+                "short": {"risk": {"max_positions": 0.0, "total_wallet_exposure_limit_ratio": 0.0}},
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
             ANCHOR_PLAN_KEY: {
                 "anchors": [
@@ -3643,14 +3868,33 @@ class TestApplyFineTuneBounds:
                     {"source": "anchor_1.json", "fixed_values": []},
                 ],
                 "fixed_keys": [],
-                "key_paths": [["bot", "long", "param1"]],
-                "tunable_keys": ["long_param1"],
+                "key_paths": [
+                    [
+                        "bot",
+                        "long",
+                        "strategy",
+                        "trailing_martingale",
+                        "entry",
+                        "initial_qty_fraction",
+                    ]
+                ],
+                "tunable_keys": ["long_entry_initial_qty_fraction"],
             },
         }
+        config["bot"]["long"]["enabled"] = True
+        config["bot"]["short"]["enabled"] = True
         shape = build_optimization_shape(config)
         durable_result = deepcopy(config)
         durable_result.pop(ANCHOR_PLAN_KEY)
         durable_result["optimizer_anchor"] = {"id": anchor_id}
+        if versioned:
+            from config.result_records import build_result_record
+
+            durable_result["config_version"] = "v9.0.0"
+            anchor = durable_result.pop("optimizer_anchor")
+            durable_result = build_result_record(
+                durable_result, provenance={"optimizer_anchor": anchor}
+            )
 
         caplog.set_level(logging.WARNING)
         streamed, raw_count = configs_to_individuals_streaming(
@@ -3666,27 +3910,31 @@ class TestApplyFineTuneBounds:
 
     def test_starting_seed_values_are_clamped_to_base_bounds_with_logging(self, caplog):
         config = {
-            "live": {"strategy_kind": "trailing_martingale"},
+            "live": {},
             "optimize": {
-                "bounds": {
-                    "long_n_positions": [1.0, 1.0],
-                    "long_param1": [0.0, 1.0],
-                    "long_total_wallet_exposure_limit": [1.0, 1.0],
-                    "short_n_positions": [0.0, 0.0],
-                    "short_total_wallet_exposure_limit": [0.0, 0.0],
-                },
+                "bounds": _bounds_from_flat(
+                    {
+                        "long_n_positions": [1.0, 1.0],
+                        "long_entry_initial_qty_fraction": [0.0, 1.0],
+                        "long_total_wallet_exposure_limit_ratio": [1.0, 1.0],
+                        "short_n_positions": [0.0, 0.0],
+                        "short_total_wallet_exposure_limit_ratio": [0.0, 0.0],
+                    }
+                )
             },
             "bot": {
                 "long": {
-                    "n_positions": 1.0,
-                    "param1": 0.2,
-                    "total_wallet_exposure_limit": 1.0,
+                    "strategy": {"trailing_martingale": {"entry": {"initial_qty_fraction": 0.2}}},
+                    "risk": {"max_positions": 1.0, "total_wallet_exposure_limit_ratio": 1.0},
                 },
-                "short": {"n_positions": 0.0, "total_wallet_exposure_limit": 0.0},
+                "short": {"risk": {"max_positions": 0.0, "total_wallet_exposure_limit_ratio": 0.0}},
+                "portfolio": {"strategy_kind": "trailing_martingale"},
             },
         }
+        config["bot"]["long"]["enabled"] = True
+        config["bot"]["short"]["enabled"] = True
         seed = deepcopy(config)
-        seed["bot"]["long"]["param1"] = 4.2
+        seed["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]["initial_qty_fraction"] = 4.2
         seed["_starting_config_source"] = "seed.json"
         shape = build_optimization_shape(config)
 
@@ -3698,7 +3946,7 @@ class TestApplyFineTuneBounds:
             optimization_shape=shape,
         )
 
-        idx = [key for key, _ in shape.key_paths].index("long_param1")
+        idx = [key for key, _ in shape.key_paths].index("long_entry_initial_qty_fraction")
         assert raw_count == 1
         assert len(individuals) == 1
         assert individuals[0][idx] == pytest.approx(1.0)
@@ -3707,7 +3955,7 @@ class TestApplyFineTuneBounds:
             in caplog.text
         )
         assert "source=seed.json" in caplog.text
-        assert "key=long_param1" in caplog.text
+        assert "key=long_entry_initial_qty_fraction" in caplog.text
 
 
 class TestExtractConfigs:
@@ -3718,11 +3966,11 @@ class TestExtractConfigs:
         assert result == []
 
     def test_json_file_loaded(self):
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
             # Write a minimal valid config
-            template = get_template_config()
+            template = get_expanded_config_prototype()
             import json
 
             f.write(json.dumps(template))
@@ -3731,19 +3979,22 @@ class TestExtractConfigs:
             result = extract_configs(path)
             assert len(result) == 1
             assert "bot" in result[0]
-            assert "live" not in result[0]
+            assert (
+                result[0]["bot"]["portfolio"]["risk"]["loss_realization"]
+                == template["bot"]["portfolio"]["risk"]["loss_realization"]
+            )
         finally:
             os.unlink(path)
 
     def test_json_file_with_malformed_optimize_limits_still_loads_bot(self):
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-            template = get_template_config()
+            template = get_expanded_config_prototype()
             import json
 
             template["optimize"]["limits"] = [
-                {"metric": "drawdown_worst_hsl", "enabled": False}
+                {"metric": "drawdown_max_fraction_strategy_equity", "enabled": False}
             ]
             f.write(json.dumps(template))
             path = f.name
@@ -3751,11 +4002,10 @@ class TestExtractConfigs:
             result = extract_configs(path)
             assert len(result) == 1
             assert "bot" in result[0]
+            weights = template["bot"]["long"]["forager"]["score_weights"]
             assert result[0]["bot"]["long"]["forager"]["score_weights"][
-                "volatility"
-            ] == pytest.approx(
-                template["bot"]["long"]["forager"]["score_weights"]["volatility"]
-            )
+                "log_range"
+            ] == pytest.approx(weights["log_range"] / sum(weights.values()))
         finally:
             os.unlink(path)
 
@@ -3770,13 +4020,13 @@ class TestExtractConfigs:
             os.unlink(path)
 
     def test_pareto_txt_file(self):
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
         import json
 
         with tempfile.NamedTemporaryFile(
             mode="w", suffix="_pareto.txt", delete=False
         ) as f:
-            template = get_template_config()
+            template = get_expanded_config_prototype()
             f.write(json.dumps(template) + "\n")
             f.write(json.dumps(template) + "\n")
             path = f.name
@@ -3795,11 +4045,11 @@ class TestGetStartingConfigs:
         assert result == []
 
     def test_single_file(self):
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
         import json
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-            template = get_template_config()
+            template = get_expanded_config_prototype()
             f.write(json.dumps(template))
             path = f.name
         try:
@@ -3810,12 +4060,12 @@ class TestGetStartingConfigs:
             os.unlink(path)
 
     def test_directory(self):
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
         import json
 
         with tempfile.TemporaryDirectory() as tmpdir:
             # Create two JSON files
-            template = get_template_config()
+            template = get_expanded_config_prototype()
             with open(os.path.join(tmpdir, "config1.json"), "w") as f:
                 f.write(json.dumps(template))
             with open(os.path.join(tmpdir, "config2.json"), "w") as f:
@@ -3825,11 +4075,11 @@ class TestGetStartingConfigs:
             assert len(result) == 2
 
     def test_iter_directory(self):
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
         import json
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            template = get_template_config()
+            template = get_expanded_config_prototype()
             with open(os.path.join(tmpdir, "config1.json"), "w") as f:
                 f.write(json.dumps(template))
             with open(os.path.join(tmpdir, "config2.json"), "w") as f:
@@ -3847,9 +4097,9 @@ class TestConfigsToIndividuals:
         assert result == []
 
     def test_single_config(self):
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
-        config = get_template_config()
+        config = get_expanded_config_prototype()
         # Use actual bounds from the template
         from optimization.config_adapter import extract_bounds_tuple_list_from_config
 
@@ -3862,9 +4112,9 @@ class TestConfigsToIndividuals:
         assert len(result[0]) == len(bounds)
 
     def test_streaming_matches_eager(self):
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
-        config = get_template_config()
+        config = get_expanded_config_prototype()
         bounds = extract_bounds_tuple_list_from_config(config)
 
         eager = configs_to_individuals([config, config], bounds, 6)
@@ -3876,9 +4126,9 @@ class TestConfigsToIndividuals:
         assert sorted(map(tuple, streamed)) == sorted(map(tuple, eager))
 
     def test_bot_only_config(self):
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
-        config = get_template_config()
+        config = get_expanded_config_prototype()
         from optimization.config_adapter import extract_bounds_tuple_list_from_config
 
         bounds = extract_bounds_tuple_list_from_config(config)
@@ -3888,9 +4138,9 @@ class TestConfigsToIndividuals:
         assert len(result[0]) == len(bounds)
 
     def test_deduplicates_quantized_seed_individuals(self):
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
-        config = get_template_config()
+        config = get_expanded_config_prototype()
         from optimization.config_adapter import extract_bounds_tuple_list_from_config
 
         bounds = extract_bounds_tuple_list_from_config(config)
@@ -3907,7 +4157,7 @@ class TestConfigsToIndividuals:
         assert len(result) == 0
 
     def test_full_config_seed_preserves_strategy_kind(self):
-        config = load_prepared_config("configs/examples/ema_anchor.json", verbose=False)
+        config = _ema_anchor_optimizer_config()
         from optimization.config_adapter import extract_bounds_tuple_list_from_config
 
         bounds = extract_bounds_tuple_list_from_config(config)
@@ -3918,22 +4168,22 @@ class TestConfigsToIndividuals:
         assert len(result[0]) == len(bounds)
 
     def test_old_starting_seed_inherits_current_template_bounds_and_defaults(self):
-        config = load_prepared_config("configs/examples/ema_anchor.json", verbose=False)
+        config = _ema_anchor_optimizer_config()
         shape = build_optimization_shape(config)
 
         stale_seed = deepcopy(config)
         stale_seed["optimize"]["bounds"]["long"]["entry_cooldown"].pop("base_duration_minutes")
         stale_seed["optimize"]["bounds"]["short"]["entry_cooldown"].pop("base_duration_minutes")
         stale_seed["optimize"]["bounds"]["long"]["strategy"]["ema_anchor"].pop(
-            "entry_double_down_factor"
+            "entry_qty_exposure_coefficient"
         )
         stale_seed["optimize"]["bounds"]["short"]["strategy"]["ema_anchor"].pop(
-            "entry_double_down_factor"
+            "entry_qty_exposure_coefficient"
         )
         stale_seed["bot"]["long"]["entry_cooldown"].pop("base_duration_minutes")
         stale_seed["bot"]["short"]["entry_cooldown"].pop("base_duration_minutes")
-        stale_seed["bot"]["long"]["strategy"]["ema_anchor"].pop("entry_double_down_factor")
-        stale_seed["bot"]["short"]["strategy"]["ema_anchor"].pop("entry_double_down_factor")
+        stale_seed["bot"]["long"]["strategy"]["ema_anchor"].pop("entry_qty_exposure_coefficient")
+        stale_seed["bot"]["short"]["strategy"]["ema_anchor"].pop("entry_qty_exposure_coefficient")
 
         result = configs_to_individuals(
             [stale_seed],
@@ -3959,83 +4209,32 @@ class TestConfigsToIndividuals:
         )
 
 
-class TestConstraintAwareFitness:
-    """Test ConstraintAwareFitness class."""
-
-    def test_lower_violation_dominates(self):
-        # Create a concrete fitness class from ConstraintAwareFitness
-        # This is how deap requires it to be created
-        pytest.importorskip("deap")
-        from deap import creator, base
-
-        # Clean up if it exists from previous test
-        if hasattr(creator, "TestFitness1"):
-            del creator.TestFitness1
-
-        creator.create("TestFitness1", ConstraintAwareFitness, weights=(-1.0, -1.0))
-
-        fit1 = creator.TestFitness1((10.0, 10.0))
-        fit1.constraint_violation = 0.5
-
-        fit2 = creator.TestFitness1((1.0, 1.0))
-        fit2.constraint_violation = 1.0
-
-        # Lower violation dominates regardless of objective values
-        assert fit1.dominates(fit2)
-        assert not fit2.dominates(fit1)
-
-        # Cleanup
-        del creator.TestFitness1
-
-    def test_dominates_with_same_violation(self):
-        # With same constraint violation, regular dominance applies
-        pytest.importorskip("deap")
-        from deap import creator, base
-
-        # Clean up if it exists
-        if hasattr(creator, "TestFitness2"):
-            del creator.TestFitness2
-
-        creator.create("TestFitness2", ConstraintAwareFitness, weights=(-1.0, -1.0))
-
-        fit1 = creator.TestFitness2((1.0, 2.0))
-        fit1.constraint_violation = 0.0
-
-        fit2 = creator.TestFitness2((2.0, 3.0))
-        fit2.constraint_violation = 0.0
-
-        # With minimization weights, lower values dominate
-        assert fit1.dominates(fit2)
-        assert not fit2.dominates(fit1)
-
-        # Cleanup
-        del creator.TestFitness2
 
 
 class TestResultRecorder:
     """Test ResultRecorder class."""
 
     def test_pymoo_record_entry_is_canonical_and_mirrored(self):
-        template = load_prepared_config(
-            "configs/examples/ema_anchor.json", verbose=False
-        )
+        template = _ema_anchor_optimizer_config()
         bounds = extract_bounds_tuple_list_from_config(template)
         vector = config_to_individual(template, bounds, sig_digits=6)
 
         entry = build_pymoo_record_entry(
             vector=vector,
-            metrics={"objectives": {"metric1": 0.5}, "constraint_violation": 0.0},
+            metrics={"definition_version": 2, "objectives": {"cagr_fraction_strategy_equity": 0.5}, "constraint_violation": 0.0},
             template=template,
             build_config_fn=individual_to_config,
             overrides_fn=optimize.optimizer_overrides,
             overrides_list=["mirror_short_from_long"],
         )
-        strategy_kind = entry["live"]["strategy_kind"]
+        entry = entry['config']
+        strategy_kind = entry['bot']["portfolio"]['strategy_kind']
 
         assert entry["bot"]["long"]["risk"] == entry["bot"]["short"]["risk"]
-        assert entry["bot"]["long"]["forager"] == entry["bot"]["short"]["forager"]
-        assert entry["bot"]["long"]["hsl"] == entry["bot"]["short"]["hsl"]
-        assert entry["bot"]["long"]["unstuck"] == entry["bot"]["short"]["unstuck"]
+        replay = prepare_config(entry, verbose=False)
+        assert replay["bot"]["long"]["forager"] == replay["bot"]["short"]["forager"]
+        assert entry["bot"]["long"]["risk"]["hsl"] == entry["bot"]["short"]["risk"]["hsl"]
+        assert entry["bot"]["long"]["risk"]["unstuck"] == entry["bot"]["short"]["risk"]["unstuck"]
         assert (
             entry["bot"]["long"]["strategy"][strategy_kind]
             == entry["bot"]["short"]["strategy"][strategy_kind]
@@ -4047,7 +4246,7 @@ class TestResultRecorder:
         class Candidate(list):
             pass
 
-        config = load_prepared_config("configs/examples/ema_anchor.json", verbose=False)
+        config = _ema_anchor_optimizer_config()
         bounds = extract_bounds_tuple_list_from_config(config)
         individual = Candidate(config_to_individual(config, bounds, sig_digits=6))
         scoring_keys = config["optimize"]["scoring"]
@@ -4057,6 +4256,7 @@ class TestResultRecorder:
         }
 
         individual.evaluation_metrics = {
+            "definition_version": 2,
             "effective_start_date": "2024-01-02T00:00:00Z",
             "effective_end_date": "2024-01-03T00:00:00Z",
             "objectives": objectives,
@@ -4085,12 +4285,14 @@ class TestResultRecorder:
             assert len(pareto_files) == 1
             saved = json.loads(pareto_files[0].read_text())
             assert saved["metrics"]["effective_start_date"] == "2024-01-02T00:00:00Z"
-            strategy_kind = saved["live"]["strategy_kind"]
+            saved = saved['config']
+            strategy_kind = saved['bot']["portfolio"]['strategy_kind']
 
             assert saved["bot"]["long"]["risk"] == saved["bot"]["short"]["risk"]
-            assert saved["bot"]["long"]["forager"] == saved["bot"]["short"]["forager"]
-            assert saved["bot"]["long"]["hsl"] == saved["bot"]["short"]["hsl"]
-            assert saved["bot"]["long"]["unstuck"] == saved["bot"]["short"]["unstuck"]
+            replay = prepare_config(saved, verbose=False)
+            assert replay["bot"]["long"]["forager"] == replay["bot"]["short"]["forager"]
+            assert saved["bot"]["long"]["risk"]["hsl"] == saved["bot"]["short"]["risk"]["hsl"]
+            assert saved["bot"]["long"]["risk"]["unstuck"] == saved["bot"]["short"]["risk"]["unstuck"]
             assert (
                 saved["bot"]["long"]["strategy"][strategy_kind]
                 == saved["bot"]["short"]["strategy"][strategy_kind]
@@ -4099,9 +4301,7 @@ class TestResultRecorder:
             assert sorted(saved["bot"]["short"]["strategy"]) == [strategy_kind]
 
     def test_recorded_pareto_entry_with_bounds_preserves_mirror_override(self):
-        template = load_prepared_config(
-            "configs/examples/ema_anchor.json", verbose=False
-        )
+        template = _ema_anchor_optimizer_config()
         bounds = extract_bounds_tuple_list_from_config(template)
         vector = config_to_individual(template, bounds, sig_digits=6)
         scoring_keys = template["optimize"]["scoring"]
@@ -4112,7 +4312,7 @@ class TestResultRecorder:
 
         entry = build_pymoo_record_entry(
             vector=vector,
-            metrics={"objectives": objectives, "constraint_violation": 0.0},
+            metrics={"definition_version": 2, "objectives": objectives, "constraint_violation": 0.0},
             template=template,
             build_config_fn=individual_to_config,
             overrides_fn=optimize.optimizer_overrides,
@@ -4134,12 +4334,14 @@ class TestResultRecorder:
             pareto_files = list((Path(tmpdir) / "pareto").glob("*.json"))
             assert len(pareto_files) == 1
             saved = json.loads(pareto_files[0].read_text())
-            strategy_kind = saved["live"]["strategy_kind"]
+            saved = saved['config']
+            strategy_kind = saved['bot']["portfolio"]['strategy_kind']
 
             assert saved["bot"]["long"]["risk"] == saved["bot"]["short"]["risk"]
-            assert saved["bot"]["long"]["forager"] == saved["bot"]["short"]["forager"]
-            assert saved["bot"]["long"]["hsl"] == saved["bot"]["short"]["hsl"]
-            assert saved["bot"]["long"]["unstuck"] == saved["bot"]["short"]["unstuck"]
+            replay = prepare_config(saved, verbose=False)
+            assert replay["bot"]["long"]["forager"] == replay["bot"]["short"]["forager"]
+            assert saved["bot"]["long"]["risk"]["hsl"] == saved["bot"]["short"]["risk"]["hsl"]
+            assert saved["bot"]["long"]["risk"]["unstuck"] == saved["bot"]["short"]["risk"]["unstuck"]
             assert (
                 saved["bot"]["long"]["strategy"][strategy_kind]
                 == saved["bot"]["short"]["strategy"][strategy_kind]
@@ -4152,7 +4354,7 @@ class TestResultRecorder:
                 results_dir=tmpdir,
                 sig_digits=6,
                 flush_interval=60,
-                scoring_keys=["metric1", "metric2"],
+                scoring_keys=["cagr_fraction_strategy_equity", "pain_index_fraction_strategy_equity"],
                 compress=False,
                 write_all_results=False,
                 pareto_max_size=300,
@@ -4161,7 +4363,7 @@ class TestResultRecorder:
 
             assert recorder.write_all is False
             assert recorder.compress is False
-            assert recorder.scoring_keys == ["metric1", "metric2"]
+            assert recorder.scoring_keys == ["cagr_fraction_strategy_equity", "pain_index_fraction_strategy_equity"]
             assert recorder.results_file is None
 
     def test_initialization_with_write_all(self):
@@ -4171,7 +4373,7 @@ class TestResultRecorder:
                 results_dir=tmpdir,
                 sig_digits=6,
                 flush_interval=60,
-                scoring_keys=["metric1"],
+                scoring_keys=["cagr_fraction_strategy_equity"],
                 compress=False,
                 write_all_results=True,
                 bounds=bounds,
@@ -4190,7 +4392,7 @@ class TestResultRecorder:
                 results_dir=tmpdir,
                 sig_digits=6,
                 flush_interval=60,
-                scoring_keys=["metric1"],
+                scoring_keys=["cagr_fraction_strategy_equity"],
                 compress=False,
                 write_all_results=False,
                 bounds=bounds,
@@ -4199,7 +4401,8 @@ class TestResultRecorder:
             data = {
                 "bot": {"long": {}, "short": {}},
                 "metrics": {
-                    "objectives": {"metric1": 0.5},
+                    "definition_version": 2,
+                    "objectives": {"cagr_fraction_strategy_equity": 0.5},
                     "constraint_violation": 0.0,
                 },
             }
@@ -4215,7 +4418,7 @@ class TestResultRecorder:
                 results_dir=tmpdir,
                 sig_digits=6,
                 flush_interval=60,
-                scoring_keys=["metric1"],
+                scoring_keys=["cagr_fraction_strategy_equity"],
                 compress=False,
                 write_all_results=False,
                 bounds=bounds,
@@ -4224,7 +4427,8 @@ class TestResultRecorder:
             data = {
                 "bot": {"long": {"param": 0.5}, "short": {"param": 0.5}},
                 "metrics": {
-                    "objectives": {"metric1": 0.5},
+                    "definition_version": 2,
+                    "objectives": {"cagr_fraction_strategy_equity": 0.5},
                     "constraint_violation": 0.0,
                 },
             }
@@ -4242,7 +4446,7 @@ class TestResultRecorder:
                 results_dir=tmpdir,
                 sig_digits=6,
                 flush_interval=60,
-                scoring_keys=["metric1"],
+                scoring_keys=["cagr_fraction_strategy_equity"],
                 compress=False,
                 write_all_results=False,
                 bounds=None,
@@ -4250,7 +4454,8 @@ class TestResultRecorder:
             data = {
                 "bot": {"long": {}, "short": {}},
                 "metrics": {
-                    "objectives": {"metric1": None},
+                    "definition_version": 2,
+                    "objectives": {"cagr_fraction_strategy_equity": None},
                     "constraint_violation": 0.0,
                 },
             }
@@ -4267,7 +4472,7 @@ class TestResultRecorder:
                 results_dir=tmpdir,
                 sig_digits=6,
                 flush_interval=60,
-                scoring_keys=["metric1"],
+                scoring_keys=["cagr_fraction_strategy_equity"],
                 compress=False,
                 write_all_results=True,
                 bounds=bounds,
@@ -4276,7 +4481,8 @@ class TestResultRecorder:
             data = {
                 "bot": {"long": {"param": 0.5}, "short": {"param": 0.5}},
                 "metrics": {
-                    "objectives": {"metric1": 0.5},
+                    "definition_version": 2,
+                    "objectives": {"cagr_fraction_strategy_equity": 0.5},
                     "constraint_violation": 0.0,
                 },
             }
@@ -4293,12 +4499,12 @@ class TestEvaluator:
     """Test Evaluator class initialization and basic methods."""
 
     def test_perturb_step_digits(self):
-        """Test perturbation with different change probabilities."""
+        """Test perturbation with probabilities of keeping values unchanged."""
         from optimize import Evaluator
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
         # Create minimal evaluator for testing perturbation methods
-        mock_config = get_template_config()
+        mock_config = get_expanded_config_prototype()
         # Make sure limits is a list, not a string
         mock_config["optimize"]["limits"] = []
 
@@ -4311,17 +4517,17 @@ class TestEvaluator:
 
         # Use a simple individual matching bounds length
         individual = [1.0] * len(evaluator.bounds)
-        perturbed = evaluator.perturb_step_digits(individual, change_chance=0.5)
+        perturbed = evaluator.perturb_step_digits(individual, keep_value_probability=0.5)
 
         # Should have same length
         assert len(perturbed) == len(individual)
 
-    def test_perturb_x_pct(self):
-        """Test percentage-based perturbation."""
+    def test_perturb_relative_fraction(self):
+        """Test relative-fraction perturbation."""
         from optimize import Evaluator
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
-        mock_config = get_template_config()
+        mock_config = get_expanded_config_prototype()
         # Make sure limits is a list, not a string
         mock_config["optimize"]["limits"] = []
 
@@ -4333,16 +4539,48 @@ class TestEvaluator:
         )
 
         individual = [5.0] * len(evaluator.bounds)
-        perturbed = evaluator.perturb_x_pct(individual, magnitude=0.01)
+        perturbed = evaluator.perturb_relative_fraction(individual, magnitude_fraction=0.01)
 
         assert len(perturbed) == len(individual)
+
+    @pytest.mark.parametrize("keep_value_probability,expected", [(1.0, 5.0), (0.0, 6.0)])
+    def test_step_perturbation_probability_describes_unchanged_values(
+        self, monkeypatch, keep_value_probability, expected
+    ):
+        from types import SimpleNamespace
+
+        evaluator = SimpleNamespace(
+            bounds=[SimpleNamespace(low=0.0, high=10.0, is_stepped=True, step=1.0)]
+        )
+        monkeypatch.setattr(np.random, "random", lambda: 0.5)
+        monkeypatch.setattr(np.random, "choice", lambda values: 1.0)
+
+        assert optimize.Evaluator.perturb_step_digits(
+            evaluator, [5.0], keep_value_probability=keep_value_probability
+        ) == [expected]
+
+    def test_relative_perturbation_fraction_preserves_scale_one_magnitude(self, monkeypatch):
+        from types import SimpleNamespace
+
+        evaluator = SimpleNamespace(
+            bounds=[SimpleNamespace(low=0.0, high=10.0, is_stepped=True)]
+        )
+
+        def positive_edge(low, high):
+            assert (low, high) == (-0.01, 0.01)
+            return high
+
+        monkeypatch.setattr(np.random, "uniform", positive_edge)
+        assert optimize.Evaluator.perturb_relative_fraction(
+            evaluator, [5.0], magnitude_fraction=0.01
+        ) == pytest.approx([5.05])
 
     def test_perturb_random_subset(self):
         """Test random subset perturbation."""
         from optimize import Evaluator
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
-        mock_config = get_template_config()
+        mock_config = get_expanded_config_prototype()
         # Make sure limits is a list, not a string
         mock_config["optimize"]["limits"] = []
 
@@ -4361,12 +4599,12 @@ class TestEvaluator:
     def test_build_limit_checks(self):
         """Test limit checks building."""
         from optimize import Evaluator
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
-        mock_config = get_template_config()
+        mock_config = get_expanded_config_prototype()
         mock_config["optimize"]["limits"] = [
             {
-                "metric": "drawdown_worst_usd",
+                "metric": "drawdown_max_fraction_strategy_equity",
                 "penalize_if": "greater_than",
                 "value": 0.3,
             }
@@ -4381,94 +4619,21 @@ class TestEvaluator:
 
         assert len(evaluator.limit_checks) > 0
         # Check that metric key is created (could be max, mean, etc.)
-        assert "drawdown_worst_usd" in evaluator.limit_checks[0]["metric_key"]
-
-    def test_optimizer_can_skip_btc_analysis_when_no_btc_metrics_are_needed(self):
-        from optimize import Evaluator, _optimizer_can_skip_btc_analysis
-        from config_utils import get_template_config
-
-        mock_config = get_template_config()
-        mock_config["backtest"]["btc_collateral_cap"] = 0.0
-        mock_config["optimize"]["scoring"] = ["adg_strategy_eq", "fills_gap_p95_hours"]
-        mock_config["optimize"]["limits"] = [
-            {
-                "metric": "drawdown_worst_strategy_eq",
-                "penalize_if": "greater_than",
-                "value": 0.3,
-            }
-        ]
-
-        evaluator = Evaluator(
-            hlcvs_specs={},
-            btc_usd_specs={},
-            msss={},
-            config=mock_config,
-        )
-
-        assert _optimizer_can_skip_btc_analysis(
-            mock_config,
-            evaluator.scoring_specs,
-            evaluator.limit_checks,
-        )
-
-    def test_optimizer_keeps_btc_analysis_for_btc_scoring_limits_or_collateral(self):
-        from optimize import Evaluator, _optimizer_can_skip_btc_analysis
-        from config_utils import get_template_config
-
-        mock_config = get_template_config()
-        mock_config["backtest"]["btc_collateral_cap"] = 0.0
-        mock_config["optimize"]["scoring"] = ["adg_btc"]
-        mock_config["optimize"]["limits"] = []
-        evaluator = Evaluator(
-            hlcvs_specs={}, btc_usd_specs={}, msss={}, config=mock_config
-        )
-        assert not _optimizer_can_skip_btc_analysis(
-            mock_config,
-            evaluator.scoring_specs,
-            evaluator.limit_checks,
-        )
-
-        mock_config["optimize"]["scoring"] = ["adg_strategy_eq"]
-        mock_config["optimize"]["limits"] = [
-            {
-                "metric": "drawdown_worst_btc",
-                "penalize_if": "greater_than",
-                "value": 0.3,
-            }
-        ]
-        evaluator = Evaluator(
-            hlcvs_specs={}, btc_usd_specs={}, msss={}, config=mock_config
-        )
-        assert not _optimizer_can_skip_btc_analysis(
-            mock_config,
-            evaluator.scoring_specs,
-            evaluator.limit_checks,
-        )
-
-        mock_config["backtest"]["btc_collateral_cap"] = 1.0
-        mock_config["optimize"]["limits"] = []
-        evaluator = Evaluator(
-            hlcvs_specs={}, btc_usd_specs={}, msss={}, config=mock_config
-        )
-        assert not _optimizer_can_skip_btc_analysis(
-            mock_config,
-            evaluator.scoring_specs,
-            evaluator.limit_checks,
-        )
+        assert "drawdown_max_fraction_strategy_equity" in evaluator.limit_checks[0]["metric_key"]
 
     def test_build_limit_checks_uses_suite_aggregate_defaults(self):
         from optimize import Evaluator, SuiteEvaluator
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
-        mock_config = get_template_config()
+        mock_config = get_expanded_config_prototype()
         mock_config["optimize"]["limits"] = [
             {
-                "metric": "adg_strategy_pnl_rebased",
+                "metric": "cagr_fraction_strategy_equity",
                 "penalize_if": "less_than_or_equal",
                 "value": 0.0,
             },
             {
-                "metric": "peak_recovery_hours_hsl",
+                "metric": "peak_recovery_max_days_strategy_equity",
                 "penalize_if": "greater_than_or_equal",
                 "value": 5000,
             },
@@ -4482,32 +4647,32 @@ class TestEvaluator:
         )
 
         assert [check["metric_key"] for check in base.limit_checks] == [
-            "adg_strategy_eq_mean",
-            "peak_recovery_hours_strategy_eq_mean",
+            "cagr_fraction_strategy_equity_mean",
+            "peak_recovery_max_days_strategy_equity_mean",
         ]
 
         _suite = SuiteEvaluator(
-            base, [], {"default": "mean", "peak_recovery_hours_hsl": "mean"}
+            base, [], {"default": "mean", "peak_recovery_max_days_strategy_equity": "mean"}
         )
         assert [check["metric_key"] for check in base.limit_checks] == [
-            "adg_strategy_eq_mean",
-            "peak_recovery_hours_strategy_eq_mean",
+            "cagr_fraction_strategy_equity_mean",
+            "peak_recovery_max_days_strategy_equity_mean",
         ]
 
     def test_suite_limit_checks_keep_explicit_stat_override(self):
         from optimize import Evaluator, SuiteEvaluator
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
-        mock_config = get_template_config()
+        mock_config = get_expanded_config_prototype()
         mock_config["optimize"]["limits"] = [
             {
-                "metric": "adg_strategy_pnl_rebased",
+                "metric": "cagr_fraction_strategy_equity",
                 "penalize_if": "less_than_or_equal",
                 "value": 0.0,
                 "reducer": "min",
             },
             {
-                "metric": "drawdown_worst_hsl",
+                "metric": "drawdown_max_fraction_strategy_equity",
                 "penalize_if": "greater_than",
                 "value": 0.8,
             },
@@ -4520,20 +4685,23 @@ class TestEvaluator:
             config=mock_config,
         )
         _suite = SuiteEvaluator(
-            base, [], {"default": "mean", "drawdown_worst_hsl": "max"}
+            base, [], {"default": "mean", "drawdown_max_fraction_strategy_equity": "max"}
         )
 
         assert [check["metric_key"] for check in base.limit_checks] == [
-            "adg_strategy_eq_min",
-            "drawdown_worst_strategy_eq_max",
+            "cagr_fraction_strategy_equity_min",
+            "drawdown_max_fraction_strategy_equity_max",
         ]
 
     def test_suite_objective_scenario_must_match_context_label(self):
         from optimize import Evaluator, SuiteEvaluator
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
-        mock_config = get_template_config()
+        mock_config = get_expanded_config_prototype()
         mock_config["optimize"]["objective_scenario"] = "base"
+        mock_config["optimize"]["scoring"] = [
+            {"metric": "cagr_fraction_strategy_equity", "goal": "max"},
+        ]
         base = Evaluator(
             hlcvs_specs={},
             btc_usd_specs={},
@@ -4549,12 +4717,12 @@ class TestEvaluator:
 
     def test_suite_limit_scenario_must_match_context_label(self):
         from optimize import Evaluator, SuiteEvaluator
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
-        mock_config = get_template_config()
+        mock_config = get_expanded_config_prototype()
         mock_config["optimize"]["limits"] = [
             {
-                "metric": "drawdown_worst_strategy_eq",
+                "metric": "drawdown_max_fraction_strategy_equity",
                 "penalize_if": "greater_than",
                 "scenario": "base",
                 "value": 0.5,
@@ -4575,29 +4743,29 @@ class TestEvaluator:
 
     def test_suite_scoring_resolves_mixed_scenario_and_aggregate_bases(self):
         from optimize import Evaluator, SuiteEvaluator
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
         class DummyIndividual(list):
             pass
 
-        mock_config = get_template_config()
+        mock_config = get_expanded_config_prototype()
         mock_config["optimize"]["limits"] = []
         mock_config["optimize"]["objective_scenario"] = "base"
         mock_config["optimize"]["scoring"] = [
-            {"metric": "adg_strategy_eq", "goal": "max"},
+            {"metric": "cagr_fraction_strategy_equity", "goal": "max"},
             {
-                "metric": "strategy_eq_underwater_pct_mean",
+                "metric": "pain_index_fraction_strategy_equity",
                 "goal": "min",
                 "scenario": None,
             },
             {
-                "metric": "strategy_eq_recovery_days_max",
+                "metric": "peak_recovery_max_days_strategy_equity",
                 "goal": "min",
                 "scenario": None,
                 "aggregate": "max",
             },
             {
-                "metric": "position_held_days_max",
+                "metric": "position_held_max_days",
                 "goal": "min",
                 "scenario": "stress",
             },
@@ -4605,8 +4773,8 @@ class TestEvaluator:
         mock_config["backtest"]["start_date"] = "2023-01-01"
         mock_config["backtest"]["end_date"] = "2023-01-02"
         mock_config["backtest"]["coins"] = {"binance": ["BTC/USDT:USDT"]}
-        mock_config["live"]["approved_coins"] = {"long": ["BTC"], "short": []}
-        mock_config["live"]["ignored_coins"] = {"long": [], "short": []}
+        set_side_universe_sources(mock_config, 'approved_coins', {"long": ["BTC"], "short": []})
+        set_side_universe_sources(mock_config, 'ignored_coins', {"long": [], "short": []})
 
         base = Evaluator(
             hlcvs_specs={},
@@ -4640,68 +4808,64 @@ class TestEvaluator:
             config_to_individual(mock_config, base.bounds, base.sig_digits)
         )
 
-        def metric_stats(value):
-            return {
-                "mean": value,
-                "min": value,
-                "max": value,
-                "std": 0.0,
-                "median": value,
-            }
-
-        scenario_metric_payloads = [
-            {
-                "stats": {
-                    "adg_strategy_eq": metric_stats(0.01),
-                    "strategy_eq_underwater_pct_mean": metric_stats(0.1),
-                    "strategy_eq_recovery_days_max": metric_stats(10.0),
-                    "position_held_days_max": metric_stats(5.0),
-                }
-            },
-            {
-                "stats": {
-                    "adg_strategy_eq": metric_stats(0.002),
-                    "strategy_eq_underwater_pct_mean": metric_stats(0.5),
-                    "strategy_eq_recovery_days_max": metric_stats(50.0),
-                    "position_held_days_max": metric_stats(20.0),
-                }
-            },
+        scenario_analyses = [
+            _core_analysis({
+                "cagr_fraction_strategy_equity": 0.01,
+                "pain_index_fraction_strategy_equity": 0.1,
+                "peak_recovery_max_days_strategy_equity": 10.0,
+                "position_held_max_days": 5.0,
+            }),
+            _core_analysis({
+                "cagr_fraction_strategy_equity": 0.002,
+                "pain_index_fraction_strategy_equity": 0.5,
+                "peak_recovery_max_days_strategy_equity": 50.0,
+                "position_held_max_days": 20.0,
+            }),
         ]
 
         with patch("optimize.build_backtest_payload", return_value=object()), patch(
             "optimize.execute_backtest",
-            return_value=(None, None, {"liquidated": False}),
-        ), patch(
-            "tools.iterative_backtester.combine_analyses",
-            side_effect=scenario_metric_payloads,
+            side_effect=[(None, None, row) for row in scenario_analyses],
         ):
             objectives, penalty, metrics, _ = unpack_evaluation_payload(
                 evaluator.evaluate(individual, [])
             )
 
-        assert objectives == pytest.approx((-0.01, 0.3, 50.0, 20.0))
+        assert objectives == pytest.approx(tuple(
+            2.0 / math.pi * math.atan(value)
+            for value in (-0.01, 0.3, 50.0, 20.0)
+        ))
         assert penalty == 0.0
         assert metrics["objectives"] == pytest.approx(
-            {"w_0": -0.01, "w_1": 0.3, "w_2": 50.0, "w_3": 20.0}
+            {
+                "cagr_fraction_strategy_equity": 0.01,
+                "pain_index_fraction_strategy_equity": 0.3,
+                "peak_recovery_max_days_strategy_equity": 50.0,
+                "position_held_max_days": 20.0,
+            }
         )
-        assert metrics["suite_metrics"]["metrics"]["adg_strategy_eq"]["scenarios"] == {
+        # A scenario-specific objective requests only its selected population.
+        assert metrics["suite_metrics"]["metrics"]["cagr_fraction_strategy_equity"]["scenarios"] == {
             "base": 0.01,
-            "stress": 0.002,
+        }
+        assert metrics["suite_metrics"]["metrics"]["pain_index_fraction_strategy_equity"]["scenarios"] == {
+            "base": 0.1,
+            "stress": 0.5,
         }
 
-    def test_evaluate_converts_recoverable_backtest_panic_to_penalty(self):
+    def test_evaluate_converts_missing_evaluated_interval_to_penalty(self):
         from optimize import Evaluator, INVALID_BACKTEST_CANDIDATE_PENALTY
-        from config_utils import get_template_config
-
-        class PanicException(Exception):
-            pass
+        from config.schema import get_expanded_config_prototype
 
         class DummyIndividual(list):
             pass
 
-        mock_config = get_template_config()
+        mock_config = get_expanded_config_prototype()
         mock_config["optimize"]["limits"] = []
-        mock_config["optimize"]["scoring"] = ["adg_pnl_w", "drawdown_worst_usd"]
+        mock_config["optimize"]["scoring"] = [
+            {"metric": "cagr_fraction_strategy_equity", "goal": "max"},
+            {"metric": "drawdown_max_fraction_strategy_equity", "goal": "min"},
+        ]
 
         evaluator = Evaluator(
             hlcvs_specs={"binance": object()},
@@ -4721,9 +4885,7 @@ class TestEvaluator:
             "optimize.build_backtest_payload", return_value=object()
         ) as build_payload, patch(
             "optimize.execute_backtest",
-            side_effect=PanicException(
-                "hard-stop evaluation failed at k 1 ts 2 equity -1 peak_strategy_equity 10: equity must be finite and > 0"
-            ),
+            side_effect=NoEvaluatedIntervalError("no scored interval"),
         ):
             objectives, penalty, metrics, _ = unpack_evaluation_payload(
                 evaluator.evaluate(individual, [])
@@ -4732,66 +4894,32 @@ class TestEvaluator:
         assert objectives == (0.0, 0.0)
         assert penalty == INVALID_BACKTEST_CANDIDATE_PENALTY
         assert metrics["constraint_violation"] == INVALID_BACKTEST_CANDIDATE_PENALTY
-        assert "PanicException" in metrics["error"]
+        assert "NoEvaluatedIntervalError" in metrics["error"]
         assert metrics["stats"] == {}
         assert build_payload.call_args.kwargs["metrics_only"] is True
 
-    def test_evaluate_converts_recoverable_backtest_value_error_to_penalty(self):
-        from optimize import Evaluator, INVALID_BACKTEST_CANDIDATE_PENALTY
-        from config_utils import get_template_config
+    class PanicException(BaseException):
+        """Stand in for the PyO3 panic type without panicking in Rust."""
 
-        class DummyIndividual(list):
-            pass
-
-        mock_config = get_template_config()
-        mock_config["optimize"]["limits"] = []
-        mock_config["optimize"]["scoring"] = ["adg_pnl_w", "drawdown_worst_usd"]
-
-        evaluator = Evaluator(
-            hlcvs_specs={"binance": object()},
-            btc_usd_specs={},
-            msss={"binance": {}},
-            config=mock_config,
-            timestamps={"binance": None},
-        )
-        evaluator.shared_hlcvs_np["binance"] = np.zeros((1, 1, 5))
-        evaluator.shared_btc_np["binance"] = None
-
-        individual = DummyIndividual(
-            config_to_individual(mock_config, evaluator.bounds, evaluator.sig_digits)
-        )
-
-        with patch(
-            "optimize.build_backtest_payload", return_value=object()
-        ) as build_payload, patch(
-            "optimize.execute_backtest",
-            side_effect=ValueError(
-                "pside hard-stop evaluation failed at k 277412 ts 1765207920000 "
-                "strategy_equity -0.1245573841258647 peak_strategy_equity 0.4814953389800394 "
-                "pside 1: equity must be finite and > 0"
-            ),
-        ):
-            objectives, penalty, metrics, _ = unpack_evaluation_payload(
-                evaluator.evaluate(individual, [])
-            )
-
-        assert objectives == (0.0, 0.0)
-        assert penalty == INVALID_BACKTEST_CANDIDATE_PENALTY
-        assert metrics["constraint_violation"] == INVALID_BACKTEST_CANDIDATE_PENALTY
-        assert "ValueError" in metrics["error"]
-        assert metrics["stats"] == {}
-        assert build_payload.call_args.kwargs["metrics_only"] is True
-
-    def test_evaluate_keeps_unrelated_value_errors_fatal(self):
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ValueError("optimizer scoring metric is missing"),
+            ValueError("replay has no positive evaluated interval after declared warmup"),
+            ValueError("hard-stop evaluation failed: equity must be finite and > 0"),
+            PanicException("hard-stop evaluation failed: equity must be finite and > 0"),
+        ],
+    )
+    def test_evaluate_propagates_unexpected_native_errors(self, error):
         from optimize import Evaluator
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
         class DummyIndividual(list):
             pass
 
-        mock_config = get_template_config()
+        mock_config = get_expanded_config_prototype()
         mock_config["optimize"]["limits"] = []
-        mock_config["optimize"]["scoring"] = ["adg_pnl_w"]
+        mock_config["optimize"]["scoring"] = ["cagr_fraction_strategy_equity"]
 
         evaluator = Evaluator(
             hlcvs_specs={"binance": object()},
@@ -4808,17 +4936,17 @@ class TestEvaluator:
         )
 
         with patch("optimize.build_backtest_payload", return_value=object()), patch(
-            "optimize.execute_backtest",
-            side_effect=ValueError("optimizer scoring metric is missing"),
+            "optimize.execute_backtest", side_effect=error
         ):
-            with pytest.raises(ValueError, match="optimizer scoring metric is missing"):
+            with pytest.raises(type(error)) as exc:
                 evaluator.evaluate(individual, [])
+        assert exc.value is error
 
-    def test_pymoo_async_runner_returns_penalty_for_recoverable_backtest_value_error(
+    def test_pymoo_async_runner_returns_penalty_for_missing_evaluated_interval(
         self,
     ):
         from optimize import Evaluator, INVALID_BACKTEST_CANDIDATE_PENALTY
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
         from optimization.problem import PymooAsyncRecordingRunner
 
         class FakeAsyncResult:
@@ -4841,9 +4969,12 @@ class TestEvaluator:
                 except BaseException as exc:
                     return FakeAsyncResult(exc=exc)
 
-        mock_config = get_template_config()
+        mock_config = get_expanded_config_prototype()
         mock_config["optimize"]["limits"] = []
-        mock_config["optimize"]["scoring"] = ["adg_pnl_w", "drawdown_worst_usd"]
+        mock_config["optimize"]["scoring"] = [
+            {"metric": "cagr_fraction_strategy_equity", "goal": "max"},
+            {"metric": "drawdown_max_fraction_strategy_equity", "goal": "min"},
+        ]
 
         evaluator = Evaluator(
             hlcvs_specs={"binance": object()},
@@ -4861,13 +4992,9 @@ class TestEvaluator:
             n_obj=2,
             pool=FakeAsyncPool(),
             recorder=recorder,
-            template={"optimize": {"backend": "pymoo"}},
-            build_config_fn=lambda vector, overrides_fn, overrides_list, template: {
-                "bot": {"long": {"a": float(vector[0])}},
-                "backtest": {"coins": {"binance": ["BTC/USDT:USDT"]}},
-                **template,
-            },
-            overrides_fn=object(),
+            template=mock_config,
+            build_config_fn=individual_to_config,
+            overrides_fn=optimize.optimizer_overrides,
         )
         individual = np.asarray(
             config_to_individual(mock_config, evaluator.bounds, evaluator.sig_digits),
@@ -4876,11 +5003,7 @@ class TestEvaluator:
 
         with patch("optimize.build_backtest_payload", return_value=object()), patch(
             "optimize.execute_backtest",
-            side_effect=ValueError(
-                "pside hard-stop evaluation failed at k 277412 ts 1765207920000 "
-                "strategy_equity -0.1245573841258647 peak_strategy_equity 0.4814953389800394 "
-                "pside 1: equity must be finite and > 0"
-            ),
+            side_effect=NoEvaluatedIntervalError("no scored interval"),
         ):
             results = runner(object(), [individual])
 
@@ -4893,25 +5016,22 @@ class TestEvaluator:
             recorded["metrics"]["constraint_violation"]
             == INVALID_BACKTEST_CANDIDATE_PENALTY
         )
-        assert "ValueError" in recorded["metrics"]["error"]
+        assert "NoEvaluatedIntervalError" in recorded["metrics"]["error"]
 
-    def test_suite_evaluate_converts_recoverable_backtest_panic_to_penalty(self):
+    def test_suite_evaluate_converts_missing_evaluated_interval_to_penalty(self):
         from optimize import (
             Evaluator,
             SuiteEvaluator,
             INVALID_BACKTEST_CANDIDATE_PENALTY,
         )
-        from config_utils import get_template_config
-
-        class PanicException(Exception):
-            pass
+        from config.schema import get_expanded_config_prototype
 
         class DummyIndividual(list):
             pass
 
-        mock_config = get_template_config()
+        mock_config = get_expanded_config_prototype()
         mock_config["optimize"]["limits"] = []
-        mock_config["optimize"]["scoring"] = ["adg_pnl_w"]
+        mock_config["optimize"]["scoring"] = ["cagr_fraction_strategy_equity"]
 
         base = Evaluator(
             hlcvs_specs={},
@@ -4943,9 +5063,7 @@ class TestEvaluator:
             "optimize.build_backtest_payload", return_value=object()
         ) as build_payload, patch(
             "optimize.execute_backtest",
-            side_effect=PanicException(
-                "hard-stop evaluation failed at k 1 ts 2 equity -1 peak_strategy_equity 10: equity must be finite and > 0"
-            ),
+            side_effect=NoEvaluatedIntervalError("no scored interval"),
         ):
             objectives, penalty, metrics, _ = unpack_evaluation_payload(
                 evaluator.evaluate(individual, [])
@@ -4954,28 +5072,28 @@ class TestEvaluator:
         assert objectives == (0.0,)
         assert penalty == INVALID_BACKTEST_CANDIDATE_PENALTY
         assert metrics["constraint_violation"] == INVALID_BACKTEST_CANDIDATE_PENALTY
-        assert "PanicException" in metrics["error"]
+        assert "NoEvaluatedIntervalError" in metrics["error"]
         assert metrics["suite_metrics"] == {}
         assert build_payload.call_args.kwargs["metrics_only"] is True
 
     def test_suite_evaluate_reuses_compiled_runtime_config_per_scenario(self):
         from optimize import Evaluator, SuiteEvaluator
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
         class DummyIndividual(list):
             pass
 
-        mock_config = get_template_config()
+        mock_config = get_expanded_config_prototype()
         mock_config["optimize"]["limits"] = []
-        mock_config["optimize"]["scoring"] = ["adg_pnl_w"]
+        mock_config["optimize"]["scoring"] = ["cagr_fraction_strategy_equity"]
         mock_config["backtest"]["start_date"] = "2023-01-01"
         mock_config["backtest"]["end_date"] = "2023-01-02"
         mock_config["backtest"]["coins"] = {
             "binance": ["BTC/USDT:USDT"],
             "bybit": ["BTC/USDT:USDT"],
         }
-        mock_config["live"]["approved_coins"] = {"long": ["BTC"], "short": []}
-        mock_config["live"]["ignored_coins"] = {"long": [], "short": []}
+        set_side_universe_sources(mock_config, 'approved_coins', {"long": ["BTC"], "short": []})
+        set_side_universe_sources(mock_config, 'ignored_coins', {"long": [], "short": []})
 
         base = Evaluator(
             hlcvs_specs={},
@@ -5016,25 +5134,25 @@ class TestEvaluator:
             "optimize.build_backtest_payload", return_value=object()
         ) as build_payload, patch(
             "optimize.execute_backtest",
-            return_value=(None, None, {"liquidated": False}),
-        ), patch(
-            "tools.iterative_backtester.combine_analyses",
-            return_value={
-                "stats": {"adg_pnl_w": {"mean": 0.1}},
-                "exchanges": {
-                    "binance": {"effective_start_date": "2024-01-01T00:00:00Z"},
-                    "bybit": {"effective_start_date": "2024-01-02T00:00:00Z"},
-                },
-            },
+            side_effect=[
+                (None, None, _core_analysis(
+                    {"cagr_fraction_strategy_equity": 0.1},
+                    start_timestamp_ms=1704067200000,
+                )),
+                (None, None, _core_analysis(
+                    {"cagr_fraction_strategy_equity": 0.1},
+                    start_timestamp_ms=1704153600000,
+                )),
+            ],
         ):
             objectives, penalty, metrics, _ = unpack_evaluation_payload(
                 evaluator.evaluate(individual, [])
             )
 
-        assert objectives == (-0.1,)
-        assert metrics["suite_metrics"]["scenarios"]["test"]["exchanges"] == {
-            "binance": {"effective_start_date": "2024-01-01T00:00:00Z"},
-            "bybit": {"effective_start_date": "2024-01-02T00:00:00Z"},
+        assert objectives == pytest.approx((2.0 / math.pi * math.atan(-0.1),))
+        assert metrics["suite_metrics"]["sources"]["test"] == {
+            "binance": {"definition_version": 2, "start_timestamp_ms": 1704067200000},
+            "bybit": {"definition_version": 2, "start_timestamp_ms": 1704153600000},
         }
         assert penalty == 0.0
         assert metrics["constraint_violation"] == 0.0
@@ -5048,20 +5166,20 @@ class TestEvaluator:
 
     def test_suite_evaluate_profile_payload_when_enabled(self, monkeypatch, caplog):
         from optimize import Evaluator, SuiteEvaluator
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
         class DummyIndividual(list):
             pass
 
         monkeypatch.setenv("PASSIVBOT_OPTIMIZE_PROFILE", "1")
-        mock_config = get_template_config()
+        mock_config = get_expanded_config_prototype()
         mock_config["optimize"]["limits"] = []
-        mock_config["optimize"]["scoring"] = ["adg_pnl_w"]
+        mock_config["optimize"]["scoring"] = ["cagr_fraction_strategy_equity"]
         mock_config["backtest"]["start_date"] = "2023-01-01"
         mock_config["backtest"]["end_date"] = "2023-01-02"
         mock_config["backtest"]["coins"] = {"combined": ["BTC/USDT:USDT"]}
-        mock_config["live"]["approved_coins"] = {"long": ["BTC"], "short": []}
-        mock_config["live"]["ignored_coins"] = {"long": [], "short": []}
+        set_side_universe_sources(mock_config, 'approved_coins', {"long": ["BTC"], "short": []})
+        set_side_universe_sources(mock_config, 'ignored_coins', {"long": [], "short": []})
 
         base = Evaluator(
             hlcvs_specs={},
@@ -5093,7 +5211,7 @@ class TestEvaluator:
             {
                 "rust_profile": {
                     "rust_simulation_ms": 12.5,
-                    "rust_analysis_pair_ms": 3.25,
+                    "rust_core_metrics_finalize_ms": 3.25,
                 }
             },
         )()
@@ -5102,38 +5220,35 @@ class TestEvaluator:
             "optimize.build_backtest_payload", return_value=payload
         ), patch(
             "optimize.execute_backtest",
-            return_value=(None, None, {"liquidated": False}),
-        ), patch(
-            "tools.iterative_backtester.combine_analyses",
-            return_value={"stats": {"adg_pnl_w": {"mean": 0.1}}},
+            return_value=(None, None, _core_analysis({"cagr_fraction_strategy_equity": 0.1})),
         ):
             objectives, penalty, metrics, _ = unpack_evaluation_payload(
                 evaluator.evaluate(individual, [])
             )
 
-        assert objectives == (-0.1,)
+        assert objectives == pytest.approx((2.0 / math.pi * math.atan(-0.1),))
         assert penalty == 0.0
         assert metrics["profile"]["scenarios"] == 1
         assert metrics["profile"]["exchange_evals"] == 1
         assert metrics["profile"]["total_ms"] >= 0.0
         assert "rust_backtest_ms" in metrics["profile"]
         assert metrics["profile"]["rust_simulation_ms"] == 12.5
-        assert metrics["profile"]["rust_analysis_pair_ms"] == 3.25
+        assert metrics["profile"]["rust_core_metrics_finalize_ms"] == 3.25
         assert any(
             "[opt-profile] suite_eval" in record.message for record in caplog.records
         )
 
     def test_suite_scenario_config_overrides_are_isolated_from_candidate_config(self):
         from optimize import Evaluator, SuiteEvaluator
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
 
-        mock_config = get_template_config()
-        mock_config["bot"]["long"]["risk"]["n_positions"] = 2
+        mock_config = get_expanded_config_prototype()
+        mock_config["bot"]["long"]["risk"]["max_positions"] = 2
         mock_config["backtest"]["start_date"] = "2023-01-01"
         mock_config["backtest"]["end_date"] = "2023-01-02"
         mock_config["backtest"]["coins"] = {"combined": ["BTC/USDT:USDT"]}
-        mock_config["live"]["approved_coins"] = {"long": ["BTC"], "short": []}
-        mock_config["live"]["ignored_coins"] = {"long": [], "short": []}
+        set_side_universe_sources(mock_config, 'approved_coins', {"long": ["BTC"], "short": []})
+        set_side_universe_sources(mock_config, 'ignored_coins', {"long": [], "short": []})
 
         base = Evaluator(
             hlcvs_specs={},
@@ -5144,7 +5259,7 @@ class TestEvaluator:
         ctx_config = deepcopy(mock_config)
         ctx_config["backtest"]["start_date"] = "2023-01-03"
         ctx_config["backtest"]["coins"] = {"combined": ["ETH/USDT:USDT"]}
-        ctx_config["live"]["approved_coins"] = {"long": ["ETH"], "short": []}
+        set_side_universe_sources(ctx_config, 'approved_coins', {"long": ["ETH"], "short": []})
         ctx = ScenarioEvalContext(
             label="test",
             config=ctx_config,
@@ -5157,7 +5272,7 @@ class TestEvaluator:
             shared_btc_np={},
             attachments={"hlcvs": {}, "btc": {}},
             coin_indices={"combined": None},
-            overrides={"bot.long.risk.n_positions": 7},
+            overrides={"bot.long.risk.max_positions": 7},
         )
         evaluator = SuiteEvaluator(base, [ctx], {})
 
@@ -5165,33 +5280,34 @@ class TestEvaluator:
 
         assert scenario_config["backtest"]["start_date"] == "2023-01-03"
         assert scenario_config["backtest"]["coins"] == {"combined": ["ETH/USDT:USDT"]}
-        assert scenario_config["live"]["approved_coins"] == {
+        assert require_side_universe_sources(scenario_config, 'approved_coins') == {
             "long": ["ETH"],
             "short": [],
         }
-        assert scenario_config["bot"]["long"]["risk"]["n_positions"] == 7
-        assert mock_config["bot"]["long"]["risk"]["n_positions"] == 2
+        assert scenario_config["bot"]["long"]["risk"]["max_positions"] == 7
+        assert mock_config["bot"]["long"]["risk"]["max_positions"] == 2
         assert mock_config["backtest"]["start_date"] == "2023-01-01"
-        assert mock_config["live"]["approved_coins"] == {"long": ["BTC"], "short": []}
+        assert require_side_universe_sources(mock_config, 'approved_coins') == {"long": ["BTC"], "short": []}
 
     def test_suite_scenario_nested_overrides_preserve_candidate_config_sections(self):
         from optimize import Evaluator, SuiteEvaluator
-        from config_utils import get_template_config
+        from config.schema import get_expanded_config_prototype
         from suite_runner import build_scenarios
 
-        candidate_config = get_template_config()
-        candidate_config["bot"]["long"]["risk"]["n_positions"] = 7
-        candidate_config["live"]["approved_coins"] = {"long": ["ETH"], "short": ["ETH"]}
-        candidate_config["live"]["ignored_coins"] = {"long": [], "short": []}
+        candidate_config = get_expanded_config_prototype()
+        candidate_config["bot"]["long"]["risk"]["max_positions"] = 7
+        set_side_universe_sources(candidate_config, 'approved_coins', {"long": ["ETH"], "short": ["ETH"]})
+        set_side_universe_sources(candidate_config, 'ignored_coins', {"long": [], "short": []})
         scenario = build_scenarios(
             {
                 "scenarios": [
                     {
                         "label": "nested",
                         "overrides": {
-                            "live": {"hedge_mode": True},
+                            "live": {},
                             "bot": {
-                                "short": {"risk": {"total_wallet_exposure_limit": 0.0}}
+                                "short": {"risk": {"total_wallet_exposure_limit_ratio": 0.0}},
+                                "portfolio": {"hedge_mode": True},
                             },
                         },
                     }
@@ -5224,14 +5340,14 @@ class TestEvaluator:
             candidate_config, ctx
         )
 
-        assert scenario_config["live"]["approved_coins"] == {
+        assert require_side_universe_sources(scenario_config, 'approved_coins') == {
             "long": ["ETH"],
             "short": ["ETH"],
         }
-        assert scenario_config["live"]["hedge_mode"] is True
-        assert scenario_config["bot"]["long"]["risk"]["n_positions"] == 7
+        assert scenario_config['bot']["portfolio"]['hedge_mode'] is True
+        assert scenario_config["bot"]["long"]["risk"]["max_positions"] == 7
         assert (
-            scenario_config["bot"]["short"]["risk"]["total_wallet_exposure_limit"]
+            scenario_config["bot"]["short"]["risk"]["total_wallet_exposure_limit_ratio"]
             == 0.0
         )
 
@@ -5293,28 +5409,36 @@ def test_build_pymoo_record_entry_strips_metadata():
         overrides_list=[],
     )
 
-    assert "_config_path" not in entry
+    assert "_config_path" not in entry["config"]
     assert "suite_metrics" in entry
 
 
 def test_resume_config_mismatches_allows_suite_result_without_top_level_coins():
     entry = {
+        "config_version": "v9.0.0",
         "backtest": {
             "start_date": "2024-01-01",
             "end_date": "2024-01-10",
             "exchanges": ["binance"],
-            "scenarios": [
-                {"label": "base", "coins": ["XMR"], "exchanges": ["binance"]}
-            ],
+            "scenarios": [{"label": "base", "coins": ["XMR"], "exchanges": ["binance"]}],
         },
-        "bot": {"long": {"enabled": True}, "short": {"enabled": False}},
-        "live": {
-            "approved_coins": {"long": ["XMR"], "short": []},
-            "ignored_coins": {"long": [], "short": []},
+        "bot": {
+            "long": {
+                "enabled": True,
+                "universe": {"approved_coins": ["XMR"], "ignored_coins": []},
+            },
+            "short": {
+                "enabled": False,
+                "universe": {"approved_coins": [], "ignored_coins": []},
+            },
         },
-        "optimize": {"scoring": [{"metric": "adg_strategy_eq", "goal": "max"}]},
+        "live": {},
+        "optimize": {"scoring": [{"metric": "cagr_fraction_strategy_equity", "goal": "max"}]},
         "suite_metrics": {"scenario_labels": ["base"]},
     }
+    metrics = entry.pop("suite_metrics")
+    entry = prepare_config(entry, verbose=False)
+    entry["suite_metrics"] = metrics
     entry[optimize.CONTRACT_KEY] = optimize.build_evaluation_contract(entry)
     config = deepcopy(entry)
     config["backtest"]["coins"] = {"binance": ["XMR"]}
@@ -5324,10 +5448,11 @@ def test_resume_config_mismatches_allows_suite_result_without_top_level_coins():
 
 def test_resume_config_mismatches_treats_reducer_aliases_as_equivalent():
     entry = _resume_validation_entry()
+    entry["backtest"].pop("reducer", None)
     entry["backtest"]["aggregate"] = {"default": "max"}
     entry["optimize"]["scoring"] = [
         {
-            "metric": "adg_strategy_eq",
+            "metric": "cagr_fraction_strategy_equity",
             "goal": "max",
             "scenario": None,
             "aggregate": "max",
@@ -5335,7 +5460,7 @@ def test_resume_config_mismatches_treats_reducer_aliases_as_equivalent():
     ]
     entry["optimize"]["limits"] = [
         {
-            "metric": "strategy_eq_recovery_days_max",
+            "metric": "peak_recovery_max_days_strategy_equity",
             "penalize_if": "greater_than",
             "stat": "max",
             "value": 100,
@@ -5359,13 +5484,11 @@ def test_resume_config_mismatches_rejects_changed_suite_scenarios():
             "start_date": "2024-01-01",
             "end_date": "2024-01-10",
             "exchanges": ["binance"],
-            "scenarios": [
-                {"label": "base", "coins": ["XMR"], "exchanges": ["binance"]}
-            ],
+            "scenarios": [{"label": "base", "coins": ["XMR"], "exchanges": ["binance"]}],
         },
         "bot": {},
-        "live": {"approved_coins": {}, "ignored_coins": {}},
-        "optimize": {"scoring": [{"metric": "adg_strategy_eq", "goal": "max"}]},
+        "live": {},
+        "optimize": {"scoring": [{"metric": "cagr_fraction_strategy_equity", "goal": "max"}]},
         "suite_metrics": {"scenario_labels": ["base"]},
     }
     config = deepcopy(entry)
@@ -5385,7 +5508,7 @@ def test_resume_config_mismatches_plain_result_still_rejects_coin_change():
             "coins": {"binance": ["XMR"]},
         },
         "bot": {},
-        "live": {"approved_coins": {}, "ignored_coins": {}},
+        "live": {},
         "optimize": {},
     }
     config = deepcopy(entry)
@@ -5398,41 +5521,50 @@ def test_resume_config_mismatches_plain_result_still_rejects_coin_change():
 
 def _resume_validation_entry():
     entry = {
+        "config_version": "v9.0.0",
         "backtest": {
             "start_date": "2024-01-01",
             "end_date": "2024-01-10",
             "exchanges": ["binance"],
-            "coins": {"binance": ["XMR"]},
         },
-        "bot": {"long": {"enabled": True}, "short": {"enabled": False}},
-        "live": {
-            "approved_coins": {"long": ["XMR"], "short": []},
-            "ignored_coins": {"long": [], "short": []},
+        "bot": {
+            "long": {
+                "enabled": True,
+                "universe": {"approved_coins": ["XMR"], "ignored_coins": []},
+            },
+            "short": {
+                "enabled": False,
+                "universe": {"approved_coins": [], "ignored_coins": []},
+            },
         },
+        "live": {},
         "optimize": {
             "backend": "pymoo",
-            "bounds": {"long_close_grid_markup_range": [0.001, 0.01]},
+            "bounds": _bounds_from_flat({"long_entry_initial_qty_fraction": [0.001, 0.01]}),
             "iters": 2,
             "population_size": 2,
-            "scoring": [{"metric": "adg_strategy_eq", "goal": "max"}],
+            "scoring": [{"metric": "cagr_fraction_strategy_equity", "goal": "max"}],
         },
     }
 
+    entry = prepare_config(entry, verbose=False)
+    entry["backtest"]["coins"] = {"binance": ["XMR"]}
     entry[optimize.CONTRACT_KEY] = optimize.build_evaluation_contract(entry)
     return entry
 
 
 def _write_msgpack_entries(path: Path, entries: list[dict]) -> None:
+    from config_utils import strip_config_metadata
     packer = optimize.msgpack.Packer(use_bin_type=True)
     with open(path, "wb") as f:
         for entry in entries:
-            f.write(packer.pack(entry))
+            f.write(packer.pack(strip_config_metadata(entry) if isinstance(entry, dict) else entry))
 
 
 def test_resume_config_mismatches_rejects_changed_optimize_bounds():
     entry = _resume_validation_entry()
     config = deepcopy(entry)
-    config["optimize"]["bounds"]["long_close_grid_markup_range"] = [0.002, 0.02]
+    _apply_config_overrides(config, {"optimize.bounds.long.strategy.trailing_martingale.entry.initial_qty_fraction": [0.002, 0.02]})
 
     mismatches = optimize._resume_config_mismatches(entry, config)
 
@@ -5442,11 +5574,26 @@ def test_resume_config_mismatches_rejects_changed_optimize_bounds():
 def test_resume_config_mismatches_rejects_changed_backend():
     entry = _resume_validation_entry()
     config = deepcopy(entry)
-    config["optimize"]["backend"] = "deap"
+    config["optimize"]["backend"] = "gpu"
 
     mismatches = optimize._resume_config_mismatches(entry, config)
 
     assert any("optimize.backend" in mismatch for mismatch in mismatches)
+
+
+def test_resume_config_mismatches_treats_gpu_auto_and_conservative_as_equivalent():
+    entry = _resume_validation_entry()
+    entry["optimize"]["backend"] = "gpu"
+    entry["optimize"]["gpu"]["tuning_mode"] = "auto"
+    entry[optimize.CONTRACT_KEY] = optimize.build_evaluation_contract(entry)
+    config = deepcopy(entry)
+    config["optimize"]["gpu"]["tuning_mode"] = "conservative"
+
+    assert optimize._resume_config_mismatches(entry, config) == []
+
+    config["optimize"]["gpu"]["tuning_mode"] = "max"
+    assert any("optimize.gpu" in mismatch
+               for mismatch in optimize._resume_config_mismatches(entry, config))
 
 
 def test_resume_config_mismatches_rejects_adding_objective_scenario_to_old_result():
@@ -5469,14 +5616,12 @@ def test_resume_config_mismatches_allows_machine_local_optimizer_settings():
     entry["optimize"]["write_all_results"] = True
     entry["backtest"]["base_dir"] = "/old/backtests"
     entry["backtest"]["ohlcv_source_dir"] = "/input/ohlcvs"
-    entry["backtest"]["visible_metrics"] = ["adg_strategy_eq"]
     config = deepcopy(entry)
     config["optimize"]["n_cpus"] = 8
     config["optimize"]["pareto_max_size"] = 250
     config["optimize"]["write_all_results"] = False
     config["backtest"]["base_dir"] = "/new/backtests"
     # Input dataset selectors remain unchanged; they are validated separately.
-    config["backtest"]["visible_metrics"] = ["drawdown_worst_strategy_eq"]
 
     assert optimize._resume_config_mismatches(entry, config) == []
 
@@ -5527,13 +5672,12 @@ def test_validate_resume_results_allows_empty_gpu_seed_bootstrap_checkpoint(
     checkpoint_path = tmp_path / "checkpoint.pkl"
     checkpoint = {
         optimize.CONTRACT_KEY: optimize.build_evaluation_contract(config),
-        "seed_bootstrap_complete": False,
-        "seed_exact_done": 0,
-        "exact_done": 0,
-        "seed_bootstrap_contract": {"version": 1},
-        "seed_bootstrap_plan": {
-            "effective_mode": "screened",
-            "starting_vectors": [[0.1]],
+        "backend": "gpu", "version": CHECKPOINT_VERSION, "completed": 0,
+        "screened": 0, "sequence": 0, "phase": "idle",
+        "algorithm": object(),
+        "resume_config": {
+            **{section: deepcopy(config[section]) for section in ("bot", "backtest", "optimize")},
+            optimize.CONTRACT_KEY: optimize.build_evaluation_contract(config),
         },
     }
     with open(checkpoint_path, "wb") as file:
@@ -5559,9 +5703,13 @@ def test_validate_resume_results_rejects_empty_completed_gpu_checkpoint(
     with open(checkpoint_path, "wb") as file:
         pickle.dump(
             {
-                "seed_bootstrap_complete": True,
-                "seed_exact_done": 0,
-                "exact_done": 0,
+                "backend": "gpu", "version": CHECKPOINT_VERSION, "completed": 1,
+                "screened": 0, "sequence": 1, "phase": "idle", "algorithm": object(),
+                optimize.CONTRACT_KEY: optimize.build_evaluation_contract(config),
+                "resume_config": {
+                    **{section: deepcopy(config[section]) for section in ("bot", "backtest", "optimize")},
+                    optimize.CONTRACT_KEY: optimize.build_evaluation_contract(config),
+                },
             },
             file,
         )
@@ -5596,7 +5744,9 @@ def test_validate_resume_results_rejects_non_config_first_entry(tmp_path: Path):
 def test_validate_resume_results_rejects_non_dict_second_entry(tmp_path: Path):
     entry = _resume_validation_entry()
     packer = optimize.msgpack.Packer(use_bin_type=True)
-    (tmp_path / "all_results.bin").write_bytes(packer.pack(entry) + packer.pack(1))
+    (tmp_path / "all_results.bin").write_bytes(
+        packer.pack(strip_config_metadata(entry)) + packer.pack(1)
+    )
 
     with pytest.raises(ValueError, match="entry 2 is not a result object"):
         optimize._validate_resume_results(str(tmp_path), deepcopy(entry))
@@ -5605,7 +5755,7 @@ def test_validate_resume_results_rejects_non_dict_second_entry(tmp_path: Path):
 def test_validate_resume_results_rejects_truncated_trailing_msgpack(tmp_path: Path):
     entry = _resume_validation_entry()
     packer = optimize.msgpack.Packer(use_bin_type=True)
-    (tmp_path / "all_results.bin").write_bytes(packer.pack(entry) + b"\x81\xa1x")
+    (tmp_path / "all_results.bin").write_bytes(packer.pack(strip_config_metadata(entry)) + b"\x81\xa1x")
 
     with pytest.raises(ValueError, match="truncated msgpack data"):
         optimize._validate_resume_results(str(tmp_path), deepcopy(entry))
@@ -5614,11 +5764,58 @@ def test_validate_resume_results_rejects_truncated_trailing_msgpack(tmp_path: Pa
 def test_validate_resume_results_rejects_changed_search_domain(tmp_path: Path):
     entry = _resume_validation_entry()
     config = deepcopy(entry)
-    config["optimize"]["bounds"]["long_close_grid_markup_range"] = [0.002, 0.02]
+    _apply_config_overrides(config, {"optimize.bounds.long.strategy.trailing_martingale.entry.initial_qty_fraction": [0.002, 0.02]})
     _write_msgpack_entries(tmp_path / "all_results.bin", [entry])
 
     with pytest.raises(ValueError, match="critical parameters have changed"):
         optimize._validate_resume_results(str(tmp_path), config)
+
+
+@pytest.mark.parametrize("compress", [False, True])
+def test_validate_resume_results_preserves_auto_population_size(tmp_path: Path, compress):
+    config = _resume_validation_entry()
+    config["optimize"]["population_size"] = None
+    config["optimize"]["compress_results_file"] = compress
+    entry = build_pymoo_record_entry(
+        vector=[],
+        metrics={
+            "definition_version": optimize.CORE_METRIC_DEFINITION_VERSION,
+            "objectives": {"cagr_fraction_strategy_equity": 0.1},
+        },
+        template=config,
+        build_config_fn=None,
+        overrides_fn=None,
+        prepared_config=config,
+    )
+    assert entry["config"]["optimize"]["population_size"] is None
+
+    next_entry = deepcopy(entry)
+    next_entry["metrics"]["objectives"]["cagr_fraction_strategy_equity"] = 0.2
+    recorder = ResultRecorder(
+        results_dir=str(tmp_path), sig_digits=6, flush_interval=60,
+        scoring_keys=["cagr_fraction_strategy_equity"], compress=compress,
+        write_all_results=True,
+    )
+    try:
+        recorder.record(entry)
+        recorder.record(next_entry)
+    finally:
+        recorder.close()
+
+    assert optimize._validate_resume_results(str(tmp_path), config) == 2
+
+
+@pytest.mark.parametrize("stored,current", [(128, None), (None, 128), (128, 64)])
+def test_resume_config_mismatches_rejects_population_size_change(stored, current):
+    entry = _resume_validation_entry()
+    entry["optimize"]["population_size"] = stored
+    config = deepcopy(entry)
+    config["optimize"]["population_size"] = current
+
+    assert any(
+        "optimize.population_size" in diff
+        for diff in optimize._resume_config_mismatches(entry, config)
+    )
 
 
 def test_validate_resume_results_counts_entries(tmp_path: Path):
@@ -5628,10 +5825,58 @@ def test_validate_resume_results_counts_entries(tmp_path: Path):
     assert optimize._validate_resume_results(str(tmp_path), deepcopy(entry)) == 2
 
 
+@pytest.mark.parametrize("compress", [False, True])
+def test_resume_appends_versioned_results_without_leaking_previous_fields(tmp_path, compress):
+    from config.result_records import build_result_record, extract_result_config
+
+    legacy = _resume_validation_entry()
+    metrics = {
+        "definition_version": 2,
+        "objectives": {"cagr_fraction_strategy_equity": 0.1},
+        "gpu_seed_bootstrap": {"source_index": 0},
+    }
+    legacy["metrics"] = deepcopy(metrics)
+    stream = tmp_path / "all_results.bin"
+    _write_msgpack_entries(stream, [legacy])
+    state = {}
+    assert optimize._validate_resume_results(str(tmp_path), legacy, resume_state=state) == 1
+
+    provenance = {
+        "backtest_coins": legacy["backtest"]["coins"],
+        optimize.CONTRACT_KEY: legacy[optimize.CONTRACT_KEY],
+    }
+    authored = extract_result_config(state["previous_data"])
+    first = build_result_record(authored, provenance=provenance, metrics=metrics)
+    second = deepcopy(first)
+    second["metrics"].pop("gpu_seed_bootstrap")
+    second["metrics"]["objectives"]["cagr_fraction_strategy_equity"] = 0.2
+    recorder = ResultRecorder(
+        results_dir=str(tmp_path), sig_digits=6, flush_interval=60,
+        scoring_keys=["cagr_fraction_strategy_equity"], compress=compress,
+        write_all_results=True, starting_iters=1, previous_data=state["previous_data"],
+    )
+    try:
+        recorder.record(first)
+        recorder.record(second)
+    finally:
+        recorder.close()
+
+    assert list(load_results(stream)) == [state["previous_data"], first, second]
+    assert optimize._validate_resume_results(str(tmp_path), legacy) == 3
+
+    changed = deepcopy(legacy)
+    changed["backtest"]["coins"]["binance"].append("BTC")
+    assert any(
+        "backtest.coins" in diff
+        for diff in optimize._resume_config_mismatches(second, changed)
+    )
+
+
 def test_compressed_result_resume_clears_seed_bootstrap_metadata(tmp_path: Path):
     seed_entry = _resume_validation_entry()
     seed_entry["metrics"] = {
-        "objectives": {"adg_strategy_eq": 0.1},
+        "definition_version": 2,
+        "objectives": {"cagr_fraction_strategy_equity": 0.1},
         "constraint_violation": 0.0,
         "gpu_seed_bootstrap": {"mode": "exact", "source_index": 0},
     }
@@ -5649,7 +5894,7 @@ def test_compressed_result_resume_clears_seed_bootstrap_metadata(tmp_path: Path)
         results_dir=str(tmp_path),
         sig_digits=6,
         flush_interval=60,
-        scoring_keys=["adg_strategy_eq"],
+        scoring_keys=["cagr_fraction_strategy_equity"],
         compress=True,
         write_all_results=True,
         starting_iters=1,
@@ -5658,7 +5903,7 @@ def test_compressed_result_resume_clears_seed_bootstrap_metadata(tmp_path: Path)
     recorder.store.add_entry = Mock(return_value=False)
     evolution_entry = deepcopy(seed_entry)
     evolution_entry["metrics"].pop("gpu_seed_bootstrap")
-    evolution_entry["metrics"]["objectives"]["adg_strategy_eq"] = 0.2
+    evolution_entry["metrics"]["objectives"]["cagr_fraction_strategy_equity"] = 0.2
     recorder.record(evolution_entry)
     recorder.close()
 
@@ -5670,7 +5915,8 @@ def test_compressed_result_resume_clears_seed_bootstrap_metadata(tmp_path: Path)
 def test_compressed_result_boundary_clears_seed_bootstrap_metadata(tmp_path: Path):
     seed_entry = _resume_validation_entry()
     seed_entry["metrics"] = {
-        "objectives": {"adg_strategy_eq": 0.1},
+        "definition_version": 2,
+        "objectives": {"cagr_fraction_strategy_equity": 0.1},
         "constraint_violation": 0.0,
         "gpu_seed_bootstrap": {"mode": "exact", "source_index": 99},
     }
@@ -5679,7 +5925,7 @@ def test_compressed_result_boundary_clears_seed_bootstrap_metadata(tmp_path: Pat
         results_dir=str(tmp_path),
         sig_digits=6,
         flush_interval=60,
-        scoring_keys=["adg_strategy_eq"],
+        scoring_keys=["cagr_fraction_strategy_equity"],
         compress=True,
         write_all_results=True,
         starting_iters=100,
@@ -5688,7 +5934,7 @@ def test_compressed_result_boundary_clears_seed_bootstrap_metadata(tmp_path: Pat
     recorder.store.add_entry = Mock(return_value=False)
     evolution_entry = deepcopy(seed_entry)
     evolution_entry["metrics"].pop("gpu_seed_bootstrap")
-    evolution_entry["metrics"]["objectives"]["adg_strategy_eq"] = 0.2
+    evolution_entry["metrics"]["objectives"]["cagr_fraction_strategy_equity"] = 0.2
     recorder.record(evolution_entry)
     recorder.close()
 
@@ -5697,20 +5943,22 @@ def test_compressed_result_boundary_clears_seed_bootstrap_metadata(tmp_path: Pat
     assert "gpu_seed_bootstrap" not in results[1]["metrics"]
 
 
-def test_restore_gpu_resume_anchor_plan_before_shape_build(tmp_path: Path):
+@pytest.mark.parametrize("backend", ["gpu"])
+def test_restore_gpu_resume_anchor_plan_before_shape_build(tmp_path: Path, backend):
     checkpoint_path = tmp_path / "checkpoint.pkl"
     anchor_plan = {
         "anchors": [{"seed_bot": {}, "fixed_values": [], "source": "checkpoint"}],
-        "fixed_keys": ["long_base_qty_pct"],
-        "key_paths": [["bot", "long", "base_qty_pct"]],
+        "fixed_keys": ["long_base_qty_fraction"],
+        "key_paths": [["bot", "long", "base_qty_fraction"]],
         "strategy_kind": "trailing_martingale",
-        "tunable_keys": ["long_base_qty_pct"],
+        "tunable_keys": ["long_base_qty_fraction"],
     }
     with open(checkpoint_path, "wb") as file:
         pickle.dump({"anchor_plan": anchor_plan}, file)
     config = {
-        "live": {"strategy_kind": "trailing_martingale"},
-        "optimize": {"backend": "gpu"},
+        "live": {},
+        "optimize": {"backend": backend},
+        "bot": {"portfolio": {"strategy_kind": "trailing_martingale"}},
     }
 
     assert optimize._restore_gpu_resume_anchor_plan(config, str(checkpoint_path))
@@ -5744,7 +5992,7 @@ def test_result_recorder_all_results_write_failure_is_fatal():
             results_dir=tmpdir,
             sig_digits=6,
             flush_interval=60,
-            scoring_keys=["metric1"],
+            scoring_keys=["cagr_fraction_strategy_equity"],
             compress=False,
             write_all_results=True,
             bounds=[(0.0, 1.0, 0.0)] * 4,
@@ -5756,7 +6004,8 @@ def test_result_recorder_all_results_write_failure_is_fatal():
                 {
                     "bot": {"long": {}, "short": {}},
                     "metrics": {
-                        "objectives": {"metric1": 0.5},
+                        "definition_version": 2,
+                        "objectives": {"cagr_fraction_strategy_equity": 0.5},
                         "constraint_violation": 0.0,
                     },
                 }
@@ -5776,15 +6025,15 @@ def test_result_recorder_preserves_unquantized_saved_param_values():
         target = target[part]
     original = float(target[path[-1]])
     target[path[-1]] = original + 0.000321
-    entry["metrics"] = {"adg": 0.1}
-    entry["optimize"]["scoring"] = ["adg"]
+    entry["metrics"] = {"definition_version": 2, "objectives": {"cagr_fraction_strategy_equity": 0.1}}
+    entry["optimize"]["scoring"] = ["cagr_fraction_strategy_equity"]
 
     with tempfile.TemporaryDirectory() as tmpdir:
         recorder = ResultRecorder(
             results_dir=tmpdir,
             sig_digits=6,
             flush_interval=60,
-            scoring_keys=["adg"],
+            scoring_keys=["cagr_fraction_strategy_equity"],
             compress=False,
             write_all_results=False,
             bounds=bounds,

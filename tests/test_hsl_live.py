@@ -1,4 +1,7 @@
 """Offline integration of the staged hsl owner with the real bot and Rust."""
+from config.universe import require_side_universe_sources
+
+from hsl_fixture import set_risk_memory_spans, mutable_runtime_fixture
 
 import argparse
 import json
@@ -11,6 +14,7 @@ from config_utils import load_config
 from config import prepare_config
 from config.hsl import generated_template
 from live import hsl_live
+from live.hsl_continuity import ScopeReplay
 import tools.run_fake_live as runner
 
 
@@ -31,7 +35,7 @@ import tools.run_fake_live as runner
         "flat_order_reason_gap",
     ],
 )
-@pytest.mark.parametrize("mode", ["coin", "pside", "unified"])
+@pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])
 async def test_hsl_protective_wave_uses_actual_executor_without_history(
     tmp_path, monkeypatch, mode, path, side
 ):
@@ -43,24 +47,25 @@ async def test_hsl_protective_wave_uses_actual_executor_without_history(
     legacy = prepare_config(
         load_fake_hsl_config(), target="canonical", runtime=None, verbose=False
     )
-    cfg = generated_template(legacy, mode)
+    cfg = generated_template(mutable_runtime_fixture(legacy), mode)
     if side == "short":
         from copy import deepcopy
 
         cfg["bot"]["short"] = deepcopy(cfg["bot"]["long"])
-        cfg["bot"]["long"]["hsl"]["enabled"] = False
+        cfg["bot"]["long"]["risk"]["hsl"]["enabled"] = False
         cfg["bot"]["long"]["risk"].update(
-            n_positions=0, total_wallet_exposure_limit=0.0
+            max_positions=0, total_wallet_exposure_limit_ratio=0.0
         )
-    blocks = [cfg["bot"]["hsl"]] if mode == "unified" else [cfg["bot"][side]["hsl"]]
+    blocks = [cfg["bot"]["portfolio"]["risk"]["hsl"]] if mode == "portfolio" else [cfg["bot"][side]["risk"]["hsl"]]
     for block in blocks:
         block.update(
             enabled=True,
-            red_threshold=0.06,
-            ema_span_minutes=1000.0,
+            drawdown_threshold_fraction=0.06,
+            # Execution/admission fixtures isolate the connector from EMA warmup.
+            drawdown_fraction_ema_span_minutes=1.0,
             panic_close_order_type="market",
         )
-    cfg["live"]["pnls_max_lookback_days"] = 1.0
+    set_risk_memory_spans(cfg, 288.0)
     cfg = {key: value for key, value in cfg.items() if not key.startswith("_")}
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps(cfg))
@@ -116,10 +121,10 @@ async def test_hsl_protective_wave_uses_actual_executor_without_history(
 
             original_quotes = bot._get_orchestrator_market_snapshots
 
-            async def scoped_quote_gap(symbols):
+            async def scoped_quote_gap(symbols, **kwargs):
                 if "RETIRED/USDT:USDT" in symbols:
                     raise NetworkError("flat market unavailable")
-                return await original_quotes(symbols)
+                return await original_quotes(symbols, **kwargs)
 
             bot._get_orchestrator_market_snapshots = scoped_quote_gap
             if path == "flat_order_reason_gap":
@@ -136,7 +141,7 @@ async def test_hsl_protective_wave_uses_actual_executor_without_history(
             from live.hsl_runtime import InvalidHslOutput
 
             original_filter = market_data.filter_fresh_market_snapshot_creations
-            native = pbr.hsl_evaluate_grids
+            native = ScopeReplay.evaluate_decoded_grids
             boundary_reached = []
 
             async def change_at_boundary(current_bot, orders, **kwargs):
@@ -147,9 +152,9 @@ async def test_hsl_protective_wave_uses_actual_executor_without_history(
                 result = await original_filter(current_bot, orders, **kwargs)
                 if path == "malformed_before_write":
                     monkeypatch.setattr(
-                        pbr,
-                        "hsl_evaluate_grids",
-                        lambda value, grids: '{"decision": null}',
+                        ScopeReplay,
+                        "evaluate_decoded_grids",
+                        lambda _self, value, grids, **kwargs: {"decision": None},
                     )
                 return result
 
@@ -165,7 +170,7 @@ async def test_hsl_protective_wave_uses_actual_executor_without_history(
                 else:
                     await instance.protect()
             finally:
-                monkeypatch.setattr(pbr, "hsl_evaluate_grids", native)
+                monkeypatch.setattr(ScopeReplay, "evaluate_decoded_grids", native)
                 monkeypatch.setattr(
                     market_data,
                     "filter_fresh_market_snapshot_creations",
@@ -253,7 +258,7 @@ async def test_hsl_protective_wave_uses_actual_executor_without_history(
             assert diagnostics["engine"] == "hsl"
             assert diagnostics["signal_mode"] == mode
             assert diagnostics["counts"]["red"] >= 1
-            if mode == "unified":
+            if mode == "portfolio":
                 assert diagnostics["scope_count"] == 1
                 assert diagnostics["scopes"][0]["pside"] is None
         elif path == "cancel_first":
@@ -404,9 +409,9 @@ def test_hsl_wave_is_not_execution_authority_after_inputs_change(monkeypatch, ch
     elif change == "stale_quote":
         instance.quotes[SYMBOL] = replace(quotes()[SYMBOL], fetched_ms=NOW - 10_001)
     elif change == "policy":
-        bot.config["bot"]["long"]["hsl"]["red_threshold"] = 0.99
+        bot.config["bot"]["long"]["risk"]["hsl"]["drawdown_threshold_fraction"] = 0.99
     elif change == "disabled":
-        bot.config["bot"]["long"]["hsl"]["enabled"] = False
+        bot.config["bot"]["long"]["risk"]["hsl"]["enabled"] = False
     elif change == "generation":
         bot._account_invalidation_generation = 1
     else:
@@ -415,21 +420,29 @@ def test_hsl_wave_is_not_execution_authority_after_inputs_change(monkeypatch, ch
     assert not instance.admit(order)
 
 
-async def _run_fake_entry_case(tmp_path, monkeypatch, mode, hsl_enabled, exercise):
-    user = f"fake_entry_{tmp_path.name}"
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])
+@pytest.mark.parametrize("raw_balance_drift", [False, True])
+@pytest.mark.parametrize("execution", ["direct", "owner_refresh_drift"])
+async def test_hsl_green_can_plan_entries_without_hsl_history(
+    tmp_path, monkeypatch, mode, raw_balance_drift, execution
+):
+    import asyncio
+
+    user = f"fake_hsl_green_{tmp_path.name}"
     _cleanup_fake_user_state(user)
     legacy = prepare_config(
         load_fake_hsl_config(), target="canonical", runtime=None, verbose=False
     )
-    cfg = generated_template(legacy, mode)
+    cfg = generated_template(mutable_runtime_fixture(legacy), mode)
     for side in ("long", "short"):
-        cfg["bot"][side]["unstuck"]["enabled"] = False
+        cfg["bot"][side]["risk"]["unstuck"]["enabled"] = False
         cfg["bot"][side]["entry_cooldown"]["base_duration_minutes"] = 0.0
-    cfg["live"]["max_realized_loss_pct"] = 1.0
-    cfg["live"]["approved_coins"]["long"] = ["BTC"]
-    cfg["live"]["pnls_max_lookback_days"] = 1.0
-    policy = cfg["bot"]["hsl"] if mode == "unified" else cfg["bot"]["long"]["hsl"]
-    policy.update(enabled=hsl_enabled, ema_span_minutes=1.0, red_threshold=0.5)
+    cfg["bot"]["portfolio"]["risk"]["loss_realization"]["loss_gate"]["enabled"] = False
+    cfg['bot']["long"]['universe']['approved_coins'] = ["BTC"]
+    set_risk_memory_spans(cfg, 288.0)
+    policy = cfg["bot"]["portfolio"]["risk"]["hsl"] if mode == "portfolio" else cfg["bot"]["long"]["risk"]["hsl"]
+    policy.update(enabled=True, drawdown_fraction_ema_span_minutes=1.0, drawdown_threshold_fraction=0.5)
     cfg = {key: value for key, value in cfg.items() if not key.startswith("_")}
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps(cfg))
@@ -441,31 +454,6 @@ async def _run_fake_entry_case(tmp_path, monkeypatch, mode, hsl_enabled, exercis
     scenario["run_initial_cycle"] = True
     scenario_path = tmp_path / "scenario.hjson"
     scenario_path.write_text(hjson.dumps(scenario))
-    monkeypatch.setattr(runner, "_run_fake_cycle", exercise)
-    try:
-        args = argparse.Namespace(
-            config=str(config_path),
-            scenario=str(scenario_path),
-            user=user,
-            max_steps=1,
-            output_dir=str(tmp_path),
-            log_level=1,
-            snapshot_each_step=False,
-        )
-        assert await runner._async_main(args) == 0
-    finally:
-        _cleanup_fake_user_state(user)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["coin", "pside", "unified"])
-@pytest.mark.parametrize("raw_balance_drift", [False, True])
-@pytest.mark.parametrize("execution", ["direct", "owner_refresh_drift"])
-async def test_hsl_green_can_plan_entries_without_hsl_history(
-    tmp_path, monkeypatch, mode, raw_balance_drift, execution
-):
-    import asyncio
-
     completed = []
 
     async def exercise(bot):
@@ -483,7 +471,7 @@ async def test_hsl_green_can_plan_entries_without_hsl_history(
         assert bot.active_symbols, (
             bot.approved_coins,
             bot.approved_coins_minus_ignored_coins,
-            bot.config["live"]["approved_coins"],
+            require_side_universe_sources(bot.config, 'approved_coins'),
         )
         cancels, creates, snapshot, wave = plan
         assert any(not order["reduce_only"] for order in creates)
@@ -523,8 +511,21 @@ async def test_hsl_green_can_plan_entries_without_hsl_history(
         completed.append(True)
         return {"green_entries": True}
 
-    await _run_fake_entry_case(tmp_path, monkeypatch, mode, True, exercise)
-    assert completed
+    monkeypatch.setattr(runner, "_run_fake_cycle", exercise)
+    try:
+        args = argparse.Namespace(
+            config=str(config_path),
+            scenario=str(scenario_path),
+            user=user,
+            max_steps=1,
+            output_dir=str(tmp_path),
+            log_level=1,
+            snapshot_each_step=False,
+        )
+        assert await runner._async_main(args) == 0
+        assert completed
+    finally:
+        _cleanup_fake_user_state(user)
 
 
 @pytest.mark.asyncio
@@ -532,28 +533,61 @@ async def test_hsl_green_can_plan_entries_without_hsl_history(
     "case",
     [
         "expired",
+        "during_refresh",
         "balance_changed",
         "position_changed",
         "refresh_failed",
         "pending_before_refresh",
-        "during_refresh",
         "expired_again",
     ],
 )
 async def test_disabled_hsl_ordinary_plan_handoff(tmp_path, monkeypatch, case):
+    """A plan whose account receipts age out between cycles survives one refresh.
+
+    With HSL disabled the owner prepares ordinary plans ahead of the cycle that
+    submits them. A ready plan that waited longer than the account freshness bound
+    must be rechecked after the scheduled refresh instead of being discarded, while
+    any changed or unconfirmed account fact still rejects it.
+    """
     import asyncio
 
+    user = f"fake_disabled_hsl_{tmp_path.name}"
+    _cleanup_fake_user_state(user)
+    legacy = prepare_config(
+        load_fake_hsl_config(), target="canonical", runtime=None, verbose=False
+    )
+    cfg = generated_template(mutable_runtime_fixture(legacy), "coin")
+    for side in ("long", "short"):
+        cfg["bot"][side]["risk"]["unstuck"]["enabled"] = False
+        cfg["bot"][side]["entry_cooldown"]["base_duration_minutes"] = 0.0
+        cfg["bot"][side]["risk"]["hsl"]["enabled"] = False
+    cfg["bot"]["portfolio"]["risk"]["loss_realization"]["loss_gate"]["enabled"] = False
+    cfg["bot"]["long"]["universe"]["approved_coins"] = ["BTC"]
+    set_risk_memory_spans(cfg, 288.0)
+    cfg = {key: value for key, value in cfg.items() if not key.startswith("_")}
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(cfg))
+    scenario = hjson.loads(
+        (REPO_ROOT / "scenarios/fake_live/hsl_long_red_restart.hjson").read_text()
+    )
+    scenario.pop("assertions", None)
+    scenario["account"].update(positions=[], fills=[])
+    scenario["run_initial_cycle"] = True
+    scenario_path = tmp_path / "scenario.hjson"
+    scenario_path.write_text(hjson.dumps(scenario))
     observed = []
 
     async def exercise(bot):
         instance = hsl_live.owner(bot)
         assert not hsl_live.runtime.enabled(bot)
+        instance.poll_inputs()
         assert await bot.refresh_protective_authoritative_state(require_balance=True)
         plan = await instance._ordinary_plan()
-        assert plan is not None and plan[1]
+        assert plan is not None and plan[1], "expected ordinary entries to submit"
         ledger = bot._ensure_freshness_ledger()
+        max_age = bot._live_market_snapshot_max_age_ms()
         for surface in ("balance", "positions", "open_orders"):
-            ledger.surfaces[surface].updated_ms -= 24_000
+            ledger.surfaces[surface].updated_ms -= max_age + 14_000
         pending = instance._ordinary = asyncio.get_running_loop().create_future()
         if case != "during_refresh":
             pending.set_result(plan)
@@ -570,7 +604,7 @@ async def test_disabled_hsl_ordinary_plan_handoff(tmp_path, monkeypatch, case):
             if case == "position_changed":
                 bot.positions[bot.active_symbols[0]]["long"]["size"] = 1.0
             if case == "expired_again":
-                ledger.surfaces["balance"].updated_ms -= 24_000
+                ledger.surfaces["balance"].updated_ms -= max_age + 14_000
             if case == "during_refresh":
                 pending.set_result(plan)
             return updated
@@ -587,33 +621,110 @@ async def test_disabled_hsl_ordinary_plan_handoff(tmp_path, monkeypatch, case):
         ]
         assert len(writes) == int(expected_write)
         observed.append(result)
-        return result
+        return {"disabled_hsl_handoff": case}
 
-    await _run_fake_entry_case(tmp_path, monkeypatch, "coin", False, exercise)
+    monkeypatch.setattr(runner, "_run_fake_cycle", exercise)
+    try:
+        args = argparse.Namespace(
+            config=str(config_path),
+            scenario=str(scenario_path),
+            user=user,
+            max_steps=1,
+            output_dir=str(tmp_path),
+            log_level=1,
+            snapshot_each_step=False,
+        )
+        assert await runner._async_main(args) == 0
+    finally:
+        _cleanup_fake_user_state(user)
     assert len(observed) == 1
-    artifact = next(tmp_path.rglob("live_events.json"))
-    events = json.loads(artifact.read_text())
-    if observed[0]["updated"]:
-        cycles = [row["data"] for row in events if row["event_type"] == "cycle.completed"]
-        assert cycles[-1]["ordinary_executed"] is observed[0]["ordinary_executed"]
-    if not observed[0]["ordinary_executed"]:
-        expected_reason = {
-            "expired_again": "account_surface_expired",
-            "balance_changed": "raw_balance_changed",
-            "position_changed": "positions_changed",
-            "refresh_failed": "current_account_refresh_unavailable",
-            "pending_before_refresh": "current_account_inputs_unavailable",
-        }[case]
-        discards = [row["data"] for row in events if row["event_type"] == "planning.unavailable"
-                    and row["data"].get("defer_reason") == expected_reason]
-        assert len(discards) == 1
-        console = artifact.with_name("fake_live.log").read_text()
-        assert f"ordinary after_protection: {expected_reason}" in console
-        if case == "expired_again":
-            surface = discards[0]["invalid"]["balance"][0]
-            assert surface["age_ms"] >= 24_000
-            assert surface["max_age_ms"] == 10_000
+    events = json.loads(next(tmp_path.rglob("live_events.json")).read_text())
+    ordinary_discards = [
+        row["data"] for row in events
+        if row["event_type"] == "planning.unavailable"
+        and row["data"].get("context", "").startswith("ordinary after_protection: ")
+    ]
+    if observed[0]["ordinary_executed"]:
+        assert ordinary_discards == []
+        if case == "expired":
+            [cycle] = [row["data"] for row in events if row["event_type"] == "cycle.completed"]
+            assert cycle["ordinary_executed"] is True
+            assert cycle["ordinary_admission"]["handoff"] == "ready_at_entry"
+            assert cycle["ordinary_admission"]["reason"] == "current_account_inputs_unavailable"
+        return
+    expected_reason = {
+        "balance_changed": "raw_balance_changed",
+        "position_changed": "account_facts_changed",
+        "refresh_failed": "current_account_inputs_unavailable",
+        "pending_before_refresh": "current_account_inputs_unavailable",
+        "expired_again": "current_account_inputs_unavailable",
+    }[case]
+    [discard] = ordinary_discards
+    assert discard["defer_reason"] == expected_reason
 
+
+@pytest.mark.asyncio
+async def test_ordinary_discards_survive_staged_readiness_throttle(monkeypatch, caplog):
+    import asyncio
+
+    import passivbot
+    from live.event_bus import EventTypes, ListEventSink, LiveEventPipeline
+    from live.planning_gates import StagedPlannerInputsUnavailable
+
+    now = 10_000
+    monkeypatch.setattr(passivbot, "utc_ms", lambda: now)
+    bot = passivbot.Passivbot.__new__(passivbot.Passivbot)
+    instance = hsl_live.owner(bot)
+    sink = ListEventSink()
+    console = ListEventSink()
+    pipeline = bot._live_event_pipeline = LiveEventPipeline(
+        structured_sinks=[sink], console_sink=console,
+    )
+    caplog.set_level("DEBUG")
+
+    def discard_staged(epoch):
+        surface = "market_snapshot"
+        task = instance._ordinary = asyncio.get_running_loop().create_future()
+        task.set_exception(StagedPlannerInputsUnavailable(
+            "test precondition failure",
+            context="rust order calculation",
+            details={
+                "epoch": epoch,
+                "required": [surface],
+                "min_epochs": {surface: epoch},
+                "missing": [surface],
+                "invalid": {surface: [{"reason": "stale", "age_ms": epoch * 10_000}] * 9},
+            },
+        ))
+        assert instance._collect_completed_ordinary(now) == (None, None)
+
+    generic = {"context": "protective panic order calculation", "missing": ["market_snapshot"]}
+    try:
+        for now in (10_000, 11_000):
+            bot._log_staged_execution_defer(generic)
+        # The second discard crosses the console sink's 60-second boundary.
+        for now in (69_000, 70_000):
+            instance._defer_ordinary("market_inputs_unavailable", phase="preparation")
+        for now, epoch in ((71_000, 7), (72_000, 8)):
+            discard_staged(epoch)
+        assert pipeline.flush()
+    finally:
+        pipeline.close()
+
+    records = [event for event in sink.events if event.event_type == EventTypes.PLANNING_UNAVAILABLE]
+    assert [event.ts_ms for event in records] == [10_000, 69_000, 70_000, 71_000, 72_000]
+    assert [event.ts_ms for event in console.events] == [10_000, 71_000]
+    assert [event.data["defer_reason"] for event in records] == [
+        None, "market_inputs_unavailable", "market_inputs_unavailable",
+        "staged_planner_inputs_not_fresh", "staged_planner_inputs_not_fresh",
+    ]
+    for event, epoch in zip(records[-2:], (7, 8)):
+        assert event.data["min_epochs"] == {"market_snapshot": epoch}
+        assert event.data["invalid_counts"] == {"market_snapshot": 9}
+        details = event.data["invalid"]["market_snapshot"]
+        assert len(details) == 8
+        assert details[0]["age_ms"] == epoch * 10_000
+    assert caplog.text.count("staged planning deferred | context=") == 3
 
 
 @pytest.mark.asyncio
@@ -629,14 +740,14 @@ async def test_hsl_other_coin_closes_while_first_coin_is_pending(
     legacy = prepare_config(
         load_fake_hsl_config(), target="canonical", runtime=None, verbose=False
     )
-    cfg = generated_template(legacy, "coin")
-    cfg["bot"]["long"]["hsl"].update(
+    cfg = generated_template(mutable_runtime_fixture(legacy), "coin")
+    cfg["bot"]["long"]["risk"]["hsl"].update(
         enabled=True,
-        ema_span_minutes=1.0,
-        red_threshold=0.06,
+        drawdown_fraction_ema_span_minutes=1.0,
+        drawdown_threshold_fraction=0.06,
         panic_close_order_type="limit",
     )
-    cfg["live"]["pnls_max_lookback_days"] = 1.0
+    set_risk_memory_spans(cfg, 288.0)
     cfg = {key: value for key, value in cfg.items() if not key.startswith("_")}
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps(cfg))
@@ -664,7 +775,7 @@ async def test_hsl_other_coin_closes_while_first_coin_is_pending(
         instance.sources.clear()
         bot._pnls_manager = None
         bot.coin_overrides[second] = {
-            "bot": {"long": {"hsl": {"panic_close_order_type": "market"}}}
+            "bot": {"long": {"risk": {"hsl": {"panic_close_order_type": "market"}}}}
         }
         crossed = bot.cca._limit_crossed_now
         # Model a venue leaving the aggressive limit unfilled. The fake client
@@ -683,10 +794,10 @@ async def test_hsl_other_coin_closes_while_first_coin_is_pending(
         if obstacle == "missing_quote":
             original_quotes = bot._get_orchestrator_market_snapshots
 
-            async def quotes(symbols):
+            async def quotes(symbols, **kwargs):
                 if first in symbols:
                     raise MarketSnapshotUnavailable("offline quote outage")
-                return await original_quotes(symbols)
+                return await original_quotes(symbols, **kwargs)
 
             bot._get_orchestrator_market_snapshots = quotes
         bot.cca.get_current_step()["prices"][second] = 80.0
@@ -725,7 +836,8 @@ async def test_resistant_quote_read_is_bounded_and_does_not_suspend_peer():
     release = asyncio.Event()
     calls = Counter()
 
-    async def read(symbols):
+    async def read(symbols, *, record_surface):
+        assert record_surface is False
         (symbol,) = symbols
         calls[symbol] += 1
         if symbol == "blocked":
@@ -759,7 +871,8 @@ async def test_quote_read_can_finish_after_the_wave_time_slice():
     release = asyncio.Event()
     started = 0
 
-    async def read(symbols):
+    async def read(symbols, *, record_surface):
+        assert record_surface is False
         nonlocal started
         started += 1
         await release.wait()
@@ -775,62 +888,72 @@ async def test_quote_read_can_finish_after_the_wave_time_slice():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["position_side", "portfolio"])
 @pytest.mark.parametrize("network_error", [False, True], ids=["unavailable", "network"])
-async def test_hsl_quote_refresh_failure_keeps_original_expiry(monkeypatch, network_error):
+async def test_hsl_reuses_held_quote_after_transient_refresh_failure_until_expiry(
+    monkeypatch, mode, network_error
+):
     from dataclasses import replace
     from ccxt.base.errors import NetworkError
     from live.market_snapshot import MarketSnapshotUnavailable
     from test_hsl_runtime import bot as make_bot, quotes, NOW, SYMBOL
     import utils
 
+    peer = "PEER/USDT:USDT"
+    symbols = {SYMBOL, peer}
     max_age_ms = 10_000
     now = NOW
+    error = NetworkError if network_error else MarketSnapshotUnavailable
     refresh_failed = False
-    failure = NetworkError if network_error else MarketSnapshotUnavailable
     sample = quotes()[SYMBOL]
 
-    async def read(symbols):
-        assert symbols == [SYMBOL]
-        if refresh_failed:
-            raise failure("offline quote outage")
-        return {SYMBOL: replace(sample, fetched_ms=now - 100)}
+    async def read(symbols, *, record_surface):
+        assert record_surface is False
+        (symbol,) = symbols
+        if symbol == SYMBOL and refresh_failed:
+            raise error("offline quote outage")
+        return {symbol: replace(sample, symbol=symbol, fetched_ms=now - 100)}
 
     monkeypatch.setattr(utils, "utc_ms", lambda: now)
-    bot = make_bot()
+    bot = make_bot(mode)
     bot.get_exchange_time = lambda: now
-    bot.approved_coins_minus_ignored_coins = {"long": {SYMBOL}, "short": set()}
+    bot.approved_coins_minus_ignored_coins = {"long": symbols, "short": set()}
     bot._live_market_snapshot_max_age_ms = lambda: max_age_ms
     bot._get_orchestrator_market_snapshots = read
+    bot.positions[peer] = {"long": dict(size=1.0, price=100.0)}
+    bot.c_mults[peer] = 1.0
+    bot.qty_steps[peer] = 0.1
     ledger = bot._ensure_freshness_ledger()
-    owner = hsl_live.owner(bot)
+    instance = hsl_live.owner(bot)
 
     async def capture():
         for surface in ("balance", "positions", "open_orders"):
             ledger.stamp(surface, now_ms=now - 200)
-        return owner.capture(await owner.acquire_quotes({SYMBOL}))
+        return instance.capture(await instance.acquire_quotes(symbols))
 
     assert (await capture()).permission(SYMBOL, "long")[0] == "panic"
-    old_quote = owner.quotes[SYMBOL]
+    old_quote = instance.quotes[SYMBOL]
 
     refresh_failed = True
     now = old_quote.fetched_ms + max_age_ms
     wave = await capture()
-    assert owner.quotes[SYMBOL] is old_quote
-    assert wave.permission(SYMBOL, "long")[0] == "panic"
-    order = {"symbol": SYMBOL, "position_side": "long"}
-    owner.bind(wave, (), (order,))
-    assert owner.admit(order)
+    assert instance.quotes[SYMBOL] is old_quote
+    assert old_quote.fetched_ms in wave.mark_observed_ms
+    assert wave.permission(peer, "long")[0] == "panic"
+    order = {"symbol": peer, "position_side": "long"}
+    instance.bind(wave, (), (order,))
+    assert instance.admit(order)
 
     now += 1
-    assert not owner.admit(order)
+    assert not instance.admit(order)
     wave = await capture()
-    assert wave.permission(SYMBOL, "long")[0] == "unavailable"
+    assert wave.permission(peer, "long")[0] == "unavailable"
     assert [item.reason for item in wave.unavailable] == ["current_mark_unavailable"]
 
     refresh_failed = False
     wave = await capture()
-    assert owner.quotes[SYMBOL].fetched_ms > old_quote.fetched_ms
-    assert wave.permission(SYMBOL, "long")[0] == "panic"
+    assert instance.quotes[SYMBOL].fetched_ms > old_quote.fetched_ms
+    assert wave.permission(peer, "long")[0] == "panic"
 
 
 def test_planner_flat_padding_does_not_invalidate_an_unchanged_protective_position(
@@ -928,11 +1051,11 @@ def test_fill_receipt_is_atomic_and_clipped_before_first_consumer(change):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["coin", "pside", "unified"])
-@pytest.mark.parametrize("restart", ["always", "never"])
+@pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])
+@pytest.mark.parametrize("cooldown_minutes", [2.0, 4.0])
 @pytest.mark.parametrize("partial", [False, True])
 async def test_hsl_real_close_reconstructs_halt_on_fresh_bot_then_expires(
-    tmp_path, monkeypatch, mode, restart, partial
+    tmp_path, monkeypatch, mode, cooldown_minutes, partial
 ):
     import asyncio
     from copy import deepcopy
@@ -941,20 +1064,19 @@ async def test_hsl_real_close_reconstructs_halt_on_fresh_bot_then_expires(
     legacy = prepare_config(
         load_fake_hsl_config(), target="canonical", runtime=None, verbose=False
     )
-    cfg = generated_template(legacy, mode)
-    cfg["live"]["pnls_max_lookback_days"] = 1.0
-    cfg["live"]["max_realized_loss_pct"] = 1.0
+    cfg = generated_template(mutable_runtime_fixture(legacy), mode)
+    set_risk_memory_spans(cfg, 288.0)
+    cfg["bot"]["portfolio"]["risk"]["loss_realization"]["loss_gate"]["enabled"] = False
     for side in ("long", "short"):
-        cfg["bot"][side]["unstuck"]["enabled"] = False
+        cfg["bot"][side]["risk"]["unstuck"]["enabled"] = False
         cfg["bot"][side]["entry_cooldown"]["base_duration_minutes"] = 0.0
-    block = cfg["bot"]["hsl"] if mode == "unified" else cfg["bot"]["long"]["hsl"]
+    block = cfg["bot"]["portfolio"]["risk"]["hsl"] if mode == "portfolio" else cfg["bot"]["long"]["risk"]["hsl"]
     block.update(
         enabled=True,
-        red_threshold=0.06,
-        ema_span_minutes=1.0,
+        drawdown_threshold_fraction=0.06,
+        drawdown_fraction_ema_span_minutes=1.0,
         panic_close_order_type="market",
-        restart_after_red_policy=restart,
-        cooldown_minutes_after_red=2.0,
+        cooldown_after_red_minutes=cooldown_minutes,
     )
     config_path = tmp_path / "config.json"
     config_path.write_text(
@@ -1046,7 +1168,7 @@ async def test_hsl_real_close_reconstructs_halt_on_fresh_bot_then_expires(
             assert await hsl_live.owner(bot).protect()
         wave = await settled_wave(bot)
         assert not wave.unavailable
-        assert wave.permission(symbol, "long")[0] == "halted", wave
+        assert wave.permission(symbol, "long")[0] == "halted", [json.loads(d.payload) for d in wave.decisions]
         (decision,) = [
             d for d in wave.decisions if hsl_live.matches(d.scope, symbol, "long")
         ]
@@ -1062,9 +1184,8 @@ async def test_hsl_real_close_reconstructs_halt_on_fresh_bot_then_expires(
                 c["amount"] == 2.5 and c["reduce_only"] for c in creates
             )
             assert bot.cca.balance_total == 175.0
-        # The same running bot forgets expired policy evidence without a local
-        # flag. A normal cooldown needs minutes; never needs the configured day.
-        bot.cca.now_ms = flat_at + (86_400_001 if restart == "never" else 120_001)
+        # The authored finite deadline expires from the actual flatten fact.
+        bot.cca.now_ms = flat_at + int(cooldown_minutes * 60_000) + 1
         bot.market_snapshot_provider._cache.clear()
         wave = await settled_wave(bot)
         assert not wave.unavailable
@@ -1116,7 +1237,7 @@ async def test_hsl_real_close_reconstructs_halt_on_fresh_bot_then_expires(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["coin", "pside", "unified"])
+@pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])
 @pytest.mark.parametrize(
     "stage",
     [
@@ -1137,13 +1258,13 @@ async def test_hsl_startup_services_new_red_during_stalled_warmup(
     legacy = prepare_config(
         load_fake_hsl_config(), target="canonical", runtime=None, verbose=False
     )
-    cfg = generated_template(legacy, mode)
-    cfg["live"]["pnls_max_lookback_days"] = 1.0
-    block = cfg["bot"]["hsl"] if mode == "unified" else cfg["bot"]["long"]["hsl"]
+    cfg = generated_template(mutable_runtime_fixture(legacy), mode)
+    set_risk_memory_spans(cfg, 288.0)
+    block = cfg["bot"]["portfolio"]["risk"]["hsl"] if mode == "portfolio" else cfg["bot"]["long"]["risk"]["hsl"]
     block.update(
         enabled=True,
-        red_threshold=0.06,
-        ema_span_minutes=1.0,
+        drawdown_threshold_fraction=0.06,
+        drawdown_fraction_ema_span_minutes=1.0,
         panic_close_order_type="market",
     )
     config_path = tmp_path / "config.json"
@@ -1409,7 +1530,17 @@ async def test_hsl_batch_waits_for_write_then_requires_new_account(
     import utils
 
     monkeypatch.setattr(utils, "utc_ms", lambda: NOW)
-    bot = make_bot("unified")
+    bot = make_bot("portfolio")
+    for method_name in (
+        "_orchestrator_uses_realized_pnl",
+        "_loss_gate_enabled",
+        "_unstuck_uses_realized_pnl",
+        "did_create_order",
+        "did_cancel_order",
+        "_cancel_result_requires_full_authoritative_confirmation",
+    ):
+        setattr(bot, method_name, getattr(Passivbot, method_name).__get__(bot))
+    bot._is_market_execution_order = Passivbot._is_market_execution_order
     bot.get_exchange_time = lambda: NOW
     bot.approved_coins_minus_ignored_coins = {"long": {SYMBOL}, "short": set()}
     bot._live_market_snapshot_max_age_ms = lambda: 10_000
@@ -1444,7 +1575,8 @@ async def test_hsl_batch_waits_for_write_then_requires_new_account(
         await release.wait()
         if outcome == "ambiguous":
             raise OSError("offline transport failure")
-        return {"id": "ack"}
+        # A cancel acknowledgment names the order it cancelled.
+        return {"id": args[0] if args else "ack"}
 
     bot.cca = SimpleNamespace(create_order=connector, cancel_order=connector)
     bot._build_order_params = lambda order: {}
@@ -1483,11 +1615,13 @@ async def test_hsl_batch_waits_for_write_then_requires_new_account(
     )
     assert isinstance(results[1], deferred)
     assert records == ["0"]
-    assert set(bot._authoritative_pending_confirmations) == {
-        "balance",
-        "positions",
-        "open_orders",
-    }
+    # A clean cancel proves an open-order change; market fills and uncertain
+    # outcomes require the complete account and fill cohort.
+    assert set(bot._authoritative_pending_confirmations) == (
+        {"open_orders"}
+        if action == "cancel" and outcome == "ok"
+        else {"balance", "positions", "open_orders", "fills"}
+    )
     # The next confirmed cohort may admit a new plan; no permanent write latch.
     ledger.begin_epoch(now_ms=NOW)
     for surface in ("balance", "positions", "open_orders"):
@@ -1577,7 +1711,7 @@ async def test_pending_planner_requires_unchanged_account_facts(stage, change):
         return True
 
     bot.prepare_planning_universe = lambda: step("universe")
-    bot.refresh_market_state_if_needed = lambda: step("market")
+    bot.refresh_market_state_if_needed = lambda **kwargs: step("market")
     bot._staged_execution_ready_state = lambda **kwargs: (True, {})
     bot._current_planning_snapshot = object()
 
@@ -1586,7 +1720,8 @@ async def test_pending_planner_requires_unchanged_account_facts(stage, change):
         from types import SimpleNamespace
 
         bot._hsl_planning_wave = hsl_live.Wave(
-            NOW, NOW, (), (), (), "", (), bot.get_raw_balance(), 0
+            NOW, NOW, (), (), (), "", (), bot.get_raw_balance(), 0,
+            ordinary_receipts=instance.ordinary_receipts(),
         )
         await step("after_rust")
         return [], []
@@ -1650,7 +1785,9 @@ async def test_next_planner_cannot_run_while_previous_plan_is_writing():
 
     async def plan():
         plans.append(True)
-        return [], [dict(symbol="TEST/USDT:USDT")], object(), object()
+        return [], [dict(symbol="TEST/USDT:USDT")], object(), hsl_live.Wave(
+            0, 0, (), (), (), "", (), 0.0, 0
+        )
 
     async def write(*args):
         assert len(plans) == 1
@@ -1806,9 +1943,11 @@ async def test_stalled_startup_retries_completed_sources_with_bounded_cadence():
         stop_signal_received=False,
         refresh_protective_authoritative_state=refresh,
         cm=object(),
+        positions={},
+        _pnls_manager=None,
         config={
-            "live": {"hsl_signal_mode": "unified"},
-            "bot": {"hsl": {"enabled": True}},
+            "live": {},
+            "bot": {"portfolio": {"risk": {'hsl': {'scope': 'portfolio', 'enabled': True}}}},
         },
     )
     instance = hsl_live.Owner(bot)
@@ -1816,7 +1955,8 @@ async def test_stalled_startup_retries_completed_sources_with_bounded_cadence():
     instance.schedule_history = lambda: None
     reads = []
 
-    async def read_sources():
+    async def read_sources(symbols):
+        assert symbols == ()
         reads.append(True)
         # A transient source failure is a completed factual result, not an
         # exception: the real reader records it and the next acquisition repairs.
@@ -1851,16 +1991,19 @@ async def test_source_retry_does_not_replace_resistant_task_or_hide_late_failure
     instance = hsl_live.Owner(
         SimpleNamespace(
             cm=object(),
+            positions={},
+            _pnls_manager=None,
             config={
-                "live": {"hsl_signal_mode": "unified"},
-                "bot": {"hsl": {"enabled": True}},
+                "live": {},
+                "bot": {"portfolio": {"risk": {'hsl': {'scope': 'portfolio', 'enabled': True}}}},
             },
         )
     )
     entered, release = asyncio.Event(), asyncio.Event()
     reads = []
 
-    async def read_sources():
+    async def read_sources(symbols):
+        assert symbols == ()
         reads.append(True)
         entered.set()
         await release.wait()
@@ -1986,7 +2129,7 @@ async def test_failed_fill_refresh_revokes_only_required_consumers_until_repaire
     assert instance.admit(protective)
 
 
-@pytest.mark.parametrize("mode", ["coin", "pside", "unified"])
+@pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])
 def test_write_admission_evaluates_only_its_authorizing_scope(monkeypatch, mode):
     import utils
     import passivbot_rust as pbr
@@ -2008,14 +2151,14 @@ def test_write_admission_evaluates_only_its_authorizing_scope(monkeypatch, mode)
     owner.bind(wave, (), (order,))
     diagnostic_before = object()
     bot._hsl_diagnostic_observation = diagnostic_before
-    native = pbr.hsl_evaluate_grids
+    native = ScopeReplay.evaluate_decoded_grids
     calls = []
 
-    def evaluate(metadata, grids):
+    def evaluate(replay, metadata, grids, **kwargs):
         calls.append(json.loads(metadata)["snapshot"])
-        return native(metadata, grids)
+        return native(replay, metadata, grids, **kwargs)
 
-    monkeypatch.setattr(pbr, "hsl_evaluate_grids", evaluate)
+    monkeypatch.setattr(ScopeReplay, "evaluate_decoded_grids", evaluate)
     assert owner.admit(order)
     assert len(calls) == 1
     assert bot._hsl_diagnostic_observation is diagnostic_before
@@ -2028,7 +2171,7 @@ def test_write_admission_evaluates_only_its_authorizing_scope(monkeypatch, mode)
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("mode", ["coin", "pside", "unified"])
+@pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])
 @pytest.mark.parametrize("side", ["long", "short"])
 @pytest.mark.parametrize(
     "change",
@@ -2043,11 +2186,11 @@ def test_ordinary_admission_rejects_changed_risk_inputs(
     monkeypatch.setattr(utils, "utc_ms", lambda: NOW)
     bot = make_bot(mode, side=side)
     block = (
-        bot.config["bot"]["hsl"]
-        if mode == "unified"
-        else bot.config["bot"][side]["hsl"]
+        bot.config["bot"]["portfolio"]["risk"]["hsl"]
+        if mode == "portfolio"
+        else bot.config["bot"][side]["risk"]["hsl"]
     )
-    block["red_threshold"] = 0.2
+    block["drawdown_threshold_fraction"] = 0.2
     bot.get_exchange_time = lambda: NOW
     bot.approved_coins_minus_ignored_coins = {
         s: {SYMBOL} if s == side else set() for s in ("long", "short")
@@ -2099,6 +2242,7 @@ async def test_completed_plan_invalidated_by_fill_confirmation_is_replanned(
     ledger = bot._ensure_freshness_ledger()
     ledger.begin_epoch()
     ledger.stamp("open_orders", now_ms=NOW)
+    ledger.stamp("fills", now_ms=NOW)
     instance = hsl_live.owner(bot)
     wave = instance.capture(quotes())
     order = dict(symbol=SYMBOL, position_side="long", reduce_only=True)
@@ -2303,7 +2447,7 @@ async def test_hsl_run_exits_on_each_canonical_shutdown_flag(flag):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["coin", "pside", "unified"])
+@pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])
 @pytest.mark.parametrize("fresh_owner", [False, True])
 async def test_partial_panic_recovery_retires_resting_close_without_ordinary_planning(
     tmp_path, monkeypatch, mode, fresh_owner
@@ -2316,15 +2460,14 @@ async def test_partial_panic_recovery_retires_resting_close_without_ordinary_pla
     legacy = prepare_config(
         load_fake_hsl_config(), target="canonical", runtime=None, verbose=False
     )
-    cfg = generated_template(legacy, mode)
-    cfg["live"]["pnls_max_lookback_days"] = 1.0
-    block = cfg["bot"]["hsl"] if mode == "unified" else cfg["bot"]["long"]["hsl"]
+    cfg = generated_template(mutable_runtime_fixture(legacy), mode)
+    set_risk_memory_spans(cfg, 288.0)
+    block = cfg["bot"]["portfolio"]["risk"]["hsl"] if mode == "portfolio" else cfg["bot"]["long"]["risk"]["hsl"]
     block.update(
         enabled=True,
-        red_threshold=0.06,
-        ema_span_minutes=1.0,
+        drawdown_threshold_fraction=0.06,
+        drawdown_fraction_ema_span_minutes=1.0,
         panic_close_order_type="market",
-        restart_after_red_policy="always",
     )
     config_path = tmp_path / "config.json"
     config_path.write_text(
@@ -2419,10 +2562,10 @@ async def test_partial_panic_recovery_retires_resting_close_without_ordinary_pla
             for o in bot.open_orders[symbol]
         ), bot.open_orders
         for mode_override in ("panic", "manual"):
-            bot.config["live"]["forced_mode_long"] = mode_override
+            bot.config["live"]["modes"]["long"] = mode_override
             assert not await hsl_live.owner(bot).protect()
             assert "resting-panic" in bot.cca.open_orders
-        bot.config["live"]["forced_mode_long"] = ""
+        bot.config["live"]["modes"]["long"] = None
         assert await hsl_live.owner(bot).protect()
         assert "resting-panic" not in bot.cca.open_orders
         assert (
@@ -2451,7 +2594,8 @@ async def test_partial_panic_recovery_retires_resting_close_without_ordinary_pla
 
 
 @pytest.mark.asyncio
-async def test_hsl_trailing_console_failure_does_not_stop_execution():
+@pytest.mark.parametrize("broken", ["trailing", "unstuck"])
+async def test_hsl_status_console_failure_does_not_stop_execution(broken):
     from types import SimpleNamespace
 
     bot = SimpleNamespace(stop_signal_received=False)
@@ -2471,27 +2615,37 @@ async def test_hsl_trailing_console_failure_does_not_stop_execution():
 
     instance.cycle = cycle
     bot._maybe_log_health_summary = lambda: None
-    bot._maybe_log_trailing_status = broken_console
+    bot._maybe_log_trailing_status = (
+        broken_console if broken == "trailing" else lambda: calls.append("trailing")
+    )
+    bot._maybe_log_unstuck_status = (
+        broken_console if broken == "unstuck" else lambda: calls.append("unstuck")
+    )
     bot._sleep_unless_shutdown = sleep
     bot.live_value = lambda key: 0.05
     await instance.run()
-    assert calls == ["cycle", "console"] and not instance._running
+    assert calls == (
+        ["cycle", "console", "unstuck"]
+        if broken == "trailing"
+        else ["cycle", "trailing", "console"]
+    )
+    assert not instance._running
 
 
 from hsl_fixture import load_fake_hsl_config
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lookback", ["all", 0])
+@pytest.mark.parametrize("span", [1.0, 43200.0])
 async def test_disabled_hsl_owner_keeps_ordinary_fill_refresh_without_hsl_window(
-    lookback,
+    span,
 ):
     from test_hsl_runtime import bot
 
     value = bot()
     for side in ("long", "short"):
-        value.config["bot"][side]["hsl"]["enabled"] = False
-    value.config["live"]["pnls_max_lookback_days"] = lookback
+        value.config["bot"][side]["risk"]["hsl"]["enabled"] = False
+    set_risk_memory_spans(value.config, span)
     owner = hsl_live.Owner(value)
     calls = []
 
@@ -2509,15 +2663,15 @@ async def test_disabled_hsl_owner_keeps_ordinary_fill_refresh_without_hsl_window
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["coin", "pside", "unified"])
+@pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])
 async def test_disabled_hsl_protection_does_not_acquire_quotes(mode):
     from test_hsl_runtime import bot, SYMBOL
 
     value = bot(mode)
     for side in ("long", "short"):
-        value.config["bot"][side]["hsl"]["enabled"] = False
-    if mode == "unified":
-        value.config["bot"]["hsl"]["enabled"] = False
+        value.config["bot"][side]["risk"]["hsl"]["enabled"] = False
+    if mode == "portfolio":
+        value.config["bot"]["portfolio"]["risk"]["hsl"]["enabled"] = False
     value.open_orders = {SYMBOL: [{"id": "resting"}]}
     instance = hsl_live.Owner(value)
 
@@ -2534,8 +2688,8 @@ async def test_coin_override_keeps_protective_quote_acquisition_enabled():
 
     value = bot()
     for side in ("long", "short"):
-        value.config["bot"][side]["hsl"]["enabled"] = False
-    value.coin_overrides[SYMBOL] = {"bot": {"long": {"hsl": {"enabled": True}}}}
+        value.config["bot"][side]["risk"]["hsl"]["enabled"] = False
+    value.coin_overrides[SYMBOL] = {"bot": {"long": {"risk": {"hsl": {"enabled": True}}}}}
     instance = hsl_live.Owner(value)
 
     class QuotesRequested(Exception):
@@ -2642,14 +2796,14 @@ async def test_flat_unselected_order_only_panic_is_retired_by_protective_executo
     symbol = "BTC/USDT:USDT"
     user = f"fake_hsl_order_only_{tmp_path.name}"
     _cleanup_fake_user_state(user)
-    cfg = generated_template(load_fake_hsl_config())
+    cfg = generated_template(mutable_runtime_fixture(load_fake_hsl_config()))
     if side == "short":
         cfg["bot"]["short"] = deepcopy(cfg["bot"]["long"])
-        cfg["bot"]["long"]["hsl"]["enabled"] = False
+        cfg["bot"]["long"]["risk"]["hsl"]["enabled"] = False
         cfg["bot"]["long"]["risk"].update(
-            n_positions=0, total_wallet_exposure_limit=0.0
+            max_positions=0, total_wallet_exposure_limit_ratio=0.0
         )
-    cfg["bot"][side]["hsl"].update(enabled=True, restart_after_red_policy="always")
+    cfg["bot"][side]["risk"]["hsl"].update(enabled=True)
     config_path = tmp_path / "config.json"
     config_path.write_text(
         json.dumps({k: v for k, v in cfg.items() if not k.startswith("_")})
@@ -2747,3 +2901,310 @@ async def test_flat_unselected_order_only_panic_is_retired_by_protective_executo
         assert completed
     finally:
         _cleanup_fake_user_state(user)
+
+
+def _ordinary_churn_fixture(monkeypatch, *, hsl_enabled=False):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from live.freshness import FreshnessLedger
+    from live.market_snapshot import MarketSnapshot
+
+    now = 100_000
+    monkeypatch.setattr("utils.utc_ms", lambda: now)
+    monkeypatch.setattr(hsl_live.runtime, "enabled", lambda bot: hsl_enabled)
+    ledger = FreshnessLedger()
+    ledger.begin_epoch()
+    for surface in ("balance", "positions", "open_orders", "fills"):
+        ledger.stamp(surface, now_ms=now)
+    events = []
+    bot = SimpleNamespace(
+        positions={
+            symbol: {"long": {"size": 2, "price": 100}} for symbol in ("A", "B")
+        },
+        open_orders={},
+        _ensure_freshness_ledger=lambda: ledger,
+        _live_market_snapshot_max_age_ms=lambda: 10_000,
+        _staged_planner_required_surfaces=lambda **_: set(),
+        _loss_gate_enabled=lambda: False,
+        get_forced_PB_mode=lambda *_: "normal",
+        _emit_live_event=lambda name, **event: events.append((name, event)),
+        _log_staged_execution_defer=lambda *_args, **_kwargs: None,
+        get_raw_balance=lambda: 1000,
+        get_hysteresis_snapped_balance=lambda: 1000,
+        debug_mode=False,
+    )
+    instance = hsl_live.Owner(bot)
+    instance.quotes = {
+        symbol: MarketSnapshot(symbol, 100, 101, 100.5, now, "test")
+        for symbol in ("A", "B")
+    }
+    receipt = instance.ordinary_receipts()
+    wave = hsl_live.Wave(
+        now,
+        now,
+        (),
+        (),
+        (),
+        hsl_live.runtime.observe_positions(bot).payload,
+        (),
+        1000,
+        0,
+        ordinary_receipts=receipt,
+        ordinary=True,
+        snapped_balance=1000,
+        plan_symbols=frozenset({"A", "B"}),
+    )
+    instance.capture = lambda *args, **kwargs: replace(wave, ordinary_receipts=None)
+    closes = [
+        dict(
+            symbol=symbol,
+            position_side="long",
+            side="sell",
+            type="limit",
+            reduce_only=True,
+            qty=1,
+            price=102,
+            pb_order_type="close_grid_long",
+        )
+        for symbol in ("A", "B")
+    ]
+    return instance, wave, closes, now, events
+
+
+@pytest.mark.asyncio
+async def test_raw_balance_ticks_keep_unchanged_reduce_only_closes(monkeypatch):
+    from types import SimpleNamespace
+
+    instance, wave, closes, now, events = _ordinary_churn_fixture(monkeypatch)
+    bot = instance.bot
+    writes = []
+
+    async def execute(cancels, creates):
+        assert not cancels
+        for order in creates:
+            assert instance.admit(order, "create")
+            writes.append(order["symbol"])
+
+    bot.execute_order_plan_to_exchange = execute
+    entry = dict(closes[0], side="buy", reduce_only=False)
+    for balance in (999.999, 1000.001, 999.998):
+        bot.get_raw_balance = lambda: balance
+        plan = ([], [*closes, entry], SimpleNamespace(exchange="test", user=""), wave)
+        assert (
+            await instance._service_ordinary(plan, {"ordinary_execute": 0}, now=now)
+            is None
+        )
+    assert writes == ["A", "B"] * 3
+    assert instance._ordinary_deferral_count == 3
+
+
+@pytest.mark.asyncio
+async def test_ordinary_starvation_handoff_keeps_only_unchanged_scope(monkeypatch):
+    from types import SimpleNamespace
+    from live.event_bus import EventTypes, LiveEvent, format_console_event
+
+    instance, wave, closes, now, events = _ordinary_churn_fixture(monkeypatch)
+    bot = instance.bot
+    writes = []
+
+    async def execute(cancels, creates):
+        assert not cancels
+        assert creates == [closes[1]]
+        assert instance.admit(creates[0], "create")
+        bot.open_orders["B"] = [dict(id="new", symbol="B", qty=0.1)]
+        assert not instance.admit(creates[0], "create")
+        writes.extend(creates)
+
+    bot.execute_order_plan_to_exchange = execute
+    bot.positions["A"]["long"]["size"] = 1.5
+    plan = ([], closes, SimpleNamespace(exchange="test", user=""), wave)
+    for _ in range(2):
+        reason = await instance._service_ordinary(
+            plan, {"ordinary_execute": 0}, now=now
+        )
+        assert reason == "account_facts_changed"
+        instance._defer_ordinary(reason, phase="after_protection")
+    assert (
+        await instance._service_ordinary(plan, {"ordinary_execute": 0}, now=now) is None
+    )
+    assert len(writes) == 1
+    [(name, alarm)] = events
+    assert name == EventTypes.ORDINARY_PLANNING_STARVED
+    assert alarm["level"] == "warning"
+    assert alarm["data"]["deferral_count"] == 3
+    assert "ordinary planning starved" in format_console_event(LiveEvent(name, **alarm))
+
+
+@pytest.mark.parametrize("receipt_source", ["fills", "candles"])
+def test_replaced_hsl_receipts_use_the_new_decision(monkeypatch, receipt_source):
+    from dataclasses import replace
+
+    instance, wave, closes, now, _ = _ordinary_churn_fixture(
+        monkeypatch, hsl_enabled=True
+    )
+    if receipt_source == "fills":
+        instance.bot._hsl_fill_observation = object()
+    else:
+        instance.sources["A"] = object()
+    assert instance._account_mismatch_reason(wave, now) is None
+
+    scope = hsl_live.runtime.Scope("coin", "long", "A")
+    decision = hsl_live.runtime.Decision(0.1, scope, "panic", "market", "", ())
+    instance.capture = lambda *args, **kwargs: replace(wave, decisions=(decision,))
+    assert instance._account_mismatch_reason(wave, now) == (
+        "hsl_fill_receipt_replaced"
+        if receipt_source == "fills"
+        else "hsl_candle_receipt_replaced"
+    )
+
+
+def test_unavailable_hsl_allows_close_and_entry_cancellation_only(monkeypatch):
+    from dataclasses import replace
+    from live.reconciler import extract_order_reduce_only
+
+    instance, wave, closes, now, _ = _ordinary_churn_fixture(
+        monkeypatch, hsl_enabled=True
+    )
+    scope = hsl_live.runtime.Scope("coin", "long", "A")
+    wave = replace(wave, unavailable=(hsl_live.runtime.Unavailable(scope, "missing"),))
+    instance.capture = lambda *args, **kwargs: wave
+    bot = instance.bot
+    bot._canonical_open_order_reduce_only = extract_order_reduce_only
+    bot.get_forced_PB_mode = lambda *_: "normal"
+    close = closes[0]
+    entry = dict(close, side="buy", reduce_only=False)
+    instance.bind(wave, (entry,), (close,), ordinary=True)
+    assert instance.admit(close, "create")
+    assert instance.admit(entry, "cancel")
+    assert not instance.admit(entry, "create")
+    assert not instance.admit(close, "cancel")
+    bot.get_forced_PB_mode = lambda *_: "manual"
+    assert not instance.admit(close, "create")
+    assert not instance.admit(entry, "cancel")
+
+
+def test_fill_dependent_write_rechecks_even_without_global_requirement(monkeypatch):
+    from dataclasses import replace
+
+    instance, wave, closes, now, _ = _ordinary_churn_fixture(monkeypatch)
+    bot = instance.bot
+    bot._entry_cooldown_horizon = lambda *_: 5
+    bot._loss_gate_enabled = lambda: True
+    bot.live_value = lambda _: "post_only"
+    from passivbot import Passivbot
+
+    bot._limit_orders_are_post_only = Passivbot._limit_orders_are_post_only.__get__(bot)
+    bot._create_order_is_post_only = Passivbot._create_order_is_post_only.__get__(bot)
+    bot._get_exchange_fee_fractions = lambda _: (0.001, 0.002)
+    bot.price_steps = {"A": 0.1, "B": 0.1}
+    tp = closes[0]
+    losing = dict(closes[1], price=99.0)
+    entry = dict(tp, side="buy", reduce_only=False)
+    wave = replace(wave, fill_write_facts=instance._fill_write_facts())
+    instance.bind(wave, (), (tp, losing, entry), ordinary=True)
+    assert all(instance.admit(order, "create") for order in (tp, losing, entry))
+    ledger = bot._ensure_freshness_ledger()
+    bot._authoritative_pending_confirmations = {"fills": ledger.epoch + 1}
+    assert instance.admit(tp, "create")
+    assert not instance.admit(losing, "create")
+    assert not instance.admit(entry, "create")
+    ledger.begin_epoch()
+    ledger.stamp("fills", ("new fill",), now_ms=now)
+    assert instance.admit(tp, "create")
+    assert not instance.admit(losing, "create")
+    assert not instance.admit(entry, "create")
+
+
+@pytest.mark.asyncio
+async def test_partial_quotes_can_omit_flat_symbol_but_require_resting_order_scope(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    instance, _, _, _, _ = _ordinary_churn_fixture(monkeypatch)
+    bot = instance.bot
+    bot.exchange = "test"
+    # Consumption follows the fixture's 10s safety TTL, not this fetch TTL.
+    bot._live_market_snapshot_fetch_max_age_ms = lambda: 5_000
+    bot.market_snapshot_provider = SimpleNamespace(
+        get_cached_snapshots=lambda *a, **k: None
+    )
+    calls = []
+
+    async def get_quotes(symbols, *, refresh, record_surface):
+        calls.append((symbols, refresh, record_surface))
+        return instance.quotes
+
+    bot._get_ordinary_market_snapshots = get_quotes
+    symbols = ["A", "B", "FLAT"]
+    quotes = await instance._acquire_ordinary_quotes(symbols, refresh=True)
+    preparation = SimpleNamespace(
+        strategy=SimpleNamespace(symbols=symbols), quotes=quotes
+    )
+    assert instance._ready_ordinary_quotes(preparation) == quotes
+    assert calls == [(symbols, True, False)]
+    bot.open_orders["FLAT"] = [dict(id="resting", symbol="FLAT")]
+    assert instance._ready_ordinary_quotes(preparation) is None
+
+
+@pytest.mark.asyncio
+async def test_starved_late_calculation_reuses_strategy_for_unchanged_close(
+    monkeypatch,
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    instance, wave, closes, now, events = _ordinary_churn_fixture(monkeypatch)
+    bot = instance.bot
+    before = instance.account_facts()
+    bot.active_symbols = ["A", "B"]
+    bot._completed_candle_health_now_ms = lambda: now
+    bot._staged_execution_ready_state = lambda **_: (True, {})
+
+    async def prepare_universe():
+        bot.positions["A"]["long"]["size"] = 1.5
+
+    async def prepare_strategy(symbols):
+        return SimpleNamespace(symbols=symbols)
+
+    async def refresh_market(**kwargs):
+        return True
+
+    async def acquire_quotes(symbols, **kwargs):
+        return instance.quotes
+
+    bot.prepare_planning_universe = prepare_universe
+    bot.refresh_market_state_if_needed = refresh_market
+    bot._prepare_orchestrator_inputs = prepare_strategy
+    bot._get_ordinary_market_snapshots = acquire_quotes
+    bot._orchestrator_preparation_is_current = lambda _: True
+    bot._get_last_position_change_anchors = dict
+    bot._record_market_snapshot_surface = lambda *_: None
+    instance._require_ordinary_quotes = lambda _: instance.quotes
+    bot._current_planning_snapshot = SimpleNamespace(exchange="test", user="")
+
+    async def consume(**kwargs):
+        return None
+
+    async def reconcile(strategy, quotes, receipts):
+        assert strategy is preparation.strategy
+        assert bot.positions["A"]["long"]["size"] == 1.5
+        bot._hsl_planning_wave = replace(
+            wave,
+            positions=hsl_live.runtime.observe_positions(bot).payload,
+            ordinary_receipts=receipts,
+        )
+        return [], closes
+
+    bot.update_trailing_data = consume
+    bot._reconcile_prepared_ordinary = reconcile
+    for _ in range(2):
+        instance._record_ordinary_deferral("account_facts_changed_during_preparation")
+    preparation = await instance._acquire_ordinary_inputs()
+    assert preparation.account == before
+    result = await instance._plan_with_current_account(
+        preparation, instance._ordinary_account_cohort()
+    )
+    assert result[:2] == ([], [closes[1]])
+    assert result[3].close_only
+    assert events[0][1]["reason_code"] == "account_facts_changed_during_preparation"

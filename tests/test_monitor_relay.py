@@ -313,6 +313,234 @@ async def test_monitor_relay_publishes_first_entries_for_new_current_files_after
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("queue_size", [1, 4])
+async def test_monitor_relay_mixed_burst_yields_to_ready_subscriber(tmp_path, queue_size):
+    keys = [("bitget", "user01"), ("bybit", "user02")]
+    monitor_root = _make_monitor_root(tmp_path, *keys[0])
+    _make_monitor_root(tmp_path, *keys[1])
+    relay = create_monitor_relay_app(
+        monitor_root=str(monitor_root), subscriber_queue_size=queue_size
+    )[RELAY_APP_KEY]
+    relay._prime_offsets()
+    relay._initial_prime_completed = True
+    fast = relay.subscribe()
+    stalled = relay.subscribe()
+    expected = []
+    for exchange, user in keys:
+        bot = monitor_root / exchange / user
+        for kind, path in [
+            ("event", bot / "events/current.ndjson"),
+            ("history", bot / "history/price_ticks.current.ndjson"),
+        ]:
+            for number in range(7):
+                _append_json_line(
+                    path,
+                    {
+                        "exchange": exchange,
+                        "user": user,
+                        "seq": number,
+                        "ts": number,
+                        "payload": {"number": number},
+                    },
+                )
+                expected.append((kind, exchange, user, number))
+
+    received = []
+
+    async def consume():
+        while True:
+            received.append(await fast.get())
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await relay.poll_once()
+        await asyncio.sleep(0)
+    finally:
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+        relay.unsubscribe(fast)
+        relay.unsubscribe(stalled)
+
+    assert [row["type"] for row in received].count("resync_required") == 0
+    assert [
+        (row["type"], row["exchange"], row["user"], row["payload"]["number"])
+        for row in received
+    ] == expected
+    assert stalled.get_nowait() == {
+        "type": "resync_required",
+        "reason": "subscriber_queue_overflow",
+    }
+
+
+@pytest.mark.parametrize("stream", ["events", "history"])
+@pytest.mark.parametrize("split_at", ["json", "utf8", "newline"])
+def test_monitor_relay_retries_unfinished_current_rows(tmp_path, stream, split_at, caplog):
+    monitor_root = _make_monitor_root(tmp_path)
+    relay = create_monitor_relay_app(monitor_root=str(monitor_root))[RELAY_APP_KEY]
+    relay._initial_prime_completed = True
+    filename = "current.ndjson" if stream == "events" else "price_ticks.current.ndjson"
+    path = monitor_root / "bybit" / "user01" / stream / filename
+
+    def row(number):
+        payload = {
+            "seq": number,
+            "ts": number * 1000,
+            "kind": "test.event",
+            "stream": "price_ticks",
+            "exchange": "bybit",
+            "user": "user01",
+            "payload": {"number": number, "label": "€"},
+        }
+        return (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+
+    first, second, third = row(1), row(2), row(3)
+    path.write_bytes(first)
+    assert [message["payload"]["number"] for message in relay._read_updates(path)] == [1]
+    split = {
+        "json": len(second) // 2,
+        "utf8": second.index("€".encode("utf-8")) + 1,
+        "newline": len(second) - 1,
+    }[split_at]
+    with path.open("ab") as file:
+        file.write(second[:split])
+
+    initial = relay._read_updates(path)
+    expected = [2] if split_at == "newline" else []
+    assert [message["payload"]["number"] for message in initial] == expected
+    expected_offset = path.stat().st_size if split_at == "newline" else len(first)
+    assert relay._path_states[path].offset == expected_offset
+    replay = relay._read_recent_entries(path, 2)
+    expected = [1, 2] if split_at == "newline" else [1]
+    assert [entry["payload"]["number"] for entry in replay] == expected
+    assert not caplog.records
+
+    with path.open("ab") as file:
+        file.write(second[split:] + third)
+    expected = [3] if split_at == "newline" else [2, 3]
+    assert [message["payload"]["number"] for message in relay._read_updates(path)] == expected
+    assert relay._read_updates(path) == []
+    assert relay._path_states[path].offset == path.stat().st_size
+    replay = relay._read_recent_entries(path, 2)
+    assert [entry["payload"]["number"] for entry in replay] == [2, 3]
+
+
+def test_monitor_relay_skips_malformed_terminated_rows(tmp_path, caplog):
+    monitor_root = _make_monitor_root(tmp_path)
+    relay = create_monitor_relay_app(monitor_root=str(monitor_root))[RELAY_APP_KEY]
+    relay._initial_prime_completed = True
+    path = monitor_root / "bybit" / "user01" / "events" / "current.ndjson"
+    path.write_bytes(b'{"seq":1}\ninvalid\n\xff\n{"seq":2}\n')
+
+    assert [message["seq"] for message in relay._read_updates(path)] == [1, 2]
+    assert relay._read_updates(path) == []
+    assert relay._path_states[path].offset == path.stat().st_size
+    assert [entry["seq"] for entry in relay._read_recent_entries(path, 4)] == [1, 2]
+    assert len(caplog.records) == 4
+
+
+@pytest.mark.parametrize("replacement", ["rotate", "truncate"])
+def test_monitor_relay_resets_unfinished_row_after_file_replacement(tmp_path, replacement):
+    monitor_root = _make_monitor_root(tmp_path)
+    relay = create_monitor_relay_app(monitor_root=str(monitor_root))[RELAY_APP_KEY]
+    relay._initial_prime_completed = True
+    path = monitor_root / "bybit" / "user01" / "events" / "current.ndjson"
+    path.write_bytes(b'{"seq":1,"payload":{"label":"a longer first row"}}\n{"seq":')
+    assert [message["seq"] for message in relay._read_updates(path)] == [1]
+
+    if replacement == "rotate":
+        path.rename(path.with_name("rotated.ndjson"))
+    path.write_bytes(b'{"seq":2}\n')
+    assert [message["seq"] for message in relay._read_updates(path)] == [2]
+    assert relay._read_updates(path) == []
+
+
+@pytest.mark.parametrize("stream", ["events", "history"])
+@pytest.mark.parametrize("complete", [False, True])
+def test_monitor_relay_primes_at_start_of_unfinished_row(tmp_path, stream, complete, caplog):
+    monitor_root = _make_monitor_root(tmp_path)
+    relay = create_monitor_relay_app(monitor_root=str(monitor_root))[RELAY_APP_KEY]
+    filename = "current.ndjson" if stream == "events" else "price_ticks.current.ndjson"
+    path = monitor_root / "bybit" / "user01" / stream / filename
+    first = b'{"ts":1}\n'
+    second = b'{"ts":2,"payload":{"label":"' + b"a" * (80 * 1024) + b'"}}'
+    split = len(second) if complete else len(second) - 3
+    path.write_bytes(first + second[:split])
+
+    relay._prime_offsets()
+    assert relay._path_states[path].offset == (len(first) + len(second) if complete else len(first))
+    assert relay._read_updates(path) == []
+
+    with path.open("ab") as file:
+        file.write(second[split:] + b'\n{"ts":3}\n')
+
+    expected = [3] if complete else [2, 3]
+    assert [message["ts"] for message in relay._read_updates(path)] == expected
+    assert relay._read_updates(path) == []
+    assert not caplog.records
+
+
+def test_monitor_relay_reads_rotation_from_new_file_start(tmp_path, monkeypatch, caplog):
+    monitor_root = _make_monitor_root(tmp_path)
+    relay = create_monitor_relay_app(monitor_root=str(monitor_root))[RELAY_APP_KEY]
+    relay._initial_prime_completed = True
+    path = monitor_root / "bybit" / "user01" / "events" / "current.ndjson"
+    path.write_bytes(b'{"seq":1}\n')
+    assert [message["seq"] for message in relay._read_updates(path)] == [1]
+
+    # Make the prior inode appear to have pending rows. Rotate it at the
+    # same point the relay opens the stream after checking for updates.
+    with path.open("ab") as file:
+        file.write(b'{"seq":2}\n')
+    replacement = path.with_name("replacement")
+    replacement.write_bytes(b'{"seq":3,"payload":{"label":"new inode"}}\n{"seq":4}\n')
+    original_open = open
+
+    def open_after_rotation(candidate, *args, **kwargs):
+        if candidate == path and replacement.exists():
+            path.rename(path.with_name("rotated.ndjson"))
+            replacement.rename(path)
+        return original_open(candidate, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", open_after_rotation)
+
+    assert [message["seq"] for message in relay._read_updates(path)] == [3, 4]
+    assert relay._read_updates(path) == []
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("growth", [0, 80])
+@pytest.mark.parametrize("prime", [False, True])
+def test_monitor_relay_resets_cursor_on_reused_file_identity(tmp_path, growth, prime, caplog):
+    monitor_root = _make_monitor_root(tmp_path)
+    relay = create_monitor_relay_app(monitor_root=str(monitor_root))[RELAY_APP_KEY]
+    path = monitor_root / "bybit" / "user01" / "events" / "current.ndjson"
+
+    def row(seq, payload_length):
+        return (json.dumps({"payload": {"label": "a" * payload_length}, "seq": seq}) + "\n").encode()
+
+    first = row(1, 300)
+    path.write_bytes(first)
+    os.utime(path, (1, 1))
+    if prime:
+        relay._prime_offsets()
+    relay._initial_prime_completed = True
+    assert [message["seq"] for message in relay._read_updates(path)] == ([] if prime else [1])
+    assert relay._path_states[path].offset == len(first)
+    before = path.stat()
+
+    # Overwrite in place to reproduce inode reuse without depending on the
+    # filesystem's allocation policy. The first 256 bytes are identical.
+    path.write_bytes(row(2, 300 + growth))
+    after = path.stat()
+    assert (before.st_dev, before.st_ino) == (after.st_dev, after.st_ino)
+    assert after.st_size == len(first) + growth
+
+    assert [message["seq"] for message in relay._read_updates(path)] == [2]
+    assert relay._read_updates(path) == []
+    assert not caplog.records
+
+
+@pytest.mark.asyncio
 async def test_monitor_relay_responds_to_ping_and_releases_idle_subscription(tmp_path, monkeypatch):
     monitor_root = _make_monitor_root(tmp_path)
     app = create_monitor_relay_app(monitor_root=str(monitor_root))
@@ -344,83 +572,6 @@ async def test_monitor_relay_responds_to_ping_and_releases_idle_subscription(tmp
         assert not relay._subscribers
 
 
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("filtered", [False, True])
-@pytest.mark.parametrize("queue_size", [1, 1000])
-async def test_monitor_relay_keeps_live_events_published_during_replay(
-    tmp_path, monkeypatch, filtered, queue_size
-):
-    monitor_root = _make_monitor_root(tmp_path)
-    _make_monitor_root(tmp_path, exchange="bitget", user="user02")
-    path = monitor_root / "bybit" / "user01" / "events" / "current.ndjson"
-    event = {
-        "ts": 2000,
-        "seq": 6,
-        "kind": "bot.ready",
-        "exchange": "bybit",
-        "user": "user01",
-        "payload": {},
-    }
-    _append_json_line(path, event)
-    app = create_monitor_relay_app(
-        monitor_root=str(monitor_root), subscriber_queue_size=queue_size
-    )
-    relay = app[RELAY_APP_KEY]
-    snapshots = 1 if filtered else 2
-    fake_ws = FakeWebSocket(close_after_messages=snapshots + 2)
-    original_send = fake_ws.send_json
-
-    async def send_json(message):
-        await original_send(message)
-        if message.get("type") == "event" and message.get("seq") == 6:
-            last = 8 if queue_size == 1 else 7
-            for seq in range(7, last + 1):
-                _append_json_line(path, {**event, "seq": seq, "ts": seq * 1000})
-                await relay.poll_once()
-
-    fake_ws.send_json = send_json
-    monkeypatch.setattr(monitor_relay.web, "WebSocketResponse", lambda **_: fake_ws)
-    await relay.start()
-    try:
-        url = "/ws?exchange=bybit&user=user01" if filtered else "/ws"
-        await asyncio.wait_for(_handle_ws(_make_request(app, url)), timeout=1.0)
-        assert [message["type"] for message in fake_ws.messages[:snapshots]] == ["snapshot"] * snapshots
-        assert fake_ws.messages[snapshots]["seq"] == 6
-        if queue_size == 1:
-            assert fake_ws.messages[-1] == {
-                "type": "resync_required", "reason": "subscriber_queue_overflow"
-            }
-        else:
-            assert fake_ws.messages[-1]["seq"] == 7
-        assert not relay._subscribers
-    finally:
-        await relay.stop()
-
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [ConnectionResetError, asyncio.CancelledError])
-async def test_monitor_relay_unsubscribes_after_initial_send_failure(tmp_path, monkeypatch, failure):
-    monitor_root = _make_monitor_root(tmp_path)
-    app = create_monitor_relay_app(monitor_root=str(monitor_root))
-    relay = app[RELAY_APP_KEY]
-    fake_ws = FakeWebSocket(close_after_messages=1)
-
-    async def send_json(message):
-        raise failure()
-
-    fake_ws.send_json = send_json
-    monkeypatch.setattr(monitor_relay.web, "WebSocketResponse", lambda **_: fake_ws)
-    if failure is asyncio.CancelledError:
-        with pytest.raises(asyncio.CancelledError):
-            await _handle_ws(_make_request(app, "/ws"))
-    else:
-        assert await _handle_ws(_make_request(app, "/ws")) is fake_ws
-    assert not relay._subscribers
-    assert fake_ws.closed
-
-
 @pytest.mark.asyncio
 async def test_monitor_relay_websocket_sends_snapshot_then_live_updates(tmp_path, monkeypatch):
     monitor_root = _make_monitor_root(tmp_path)
@@ -433,7 +584,7 @@ async def test_monitor_relay_websocket_sends_snapshot_then_live_updates(tmp_path
 
     await relay.start()
     try:
-        task = asyncio.create_task(_handle_ws(_make_request(app, "/ws")))
+        task = asyncio.create_task(_handle_ws(_make_request(app, "/ws?exchange=bybit&user=user01")))
 
         for _ in range(50):
             if len(fake_ws.messages) >= 1 and any(
@@ -548,6 +699,38 @@ async def test_monitor_relay_websocket_without_filter_streams_all_active_bots(tm
 
 
 @pytest.mark.asyncio
+async def test_aggregate_websocket_receives_events_from_later_bot(tmp_path, monkeypatch):
+    root = _make_monitor_root(tmp_path, exchange="bybit", user="user01")
+    app = create_monitor_relay_app(monitor_root=str(root))
+    relay = app[RELAY_APP_KEY]
+    fake_ws = FakeWebSocket(close_after_messages=2)
+    monkeypatch.setattr(monitor_relay.web, "WebSocketResponse", lambda **_kwargs: fake_ws)
+    await relay.start()
+    task = asyncio.create_task(_handle_ws(_make_request(app, "/ws")))
+    try:
+        for _ in range(50):
+            if fake_ws.messages:
+                break
+            await asyncio.sleep(0.01)
+        assert fake_ws.messages[0]["type"] == "snapshot"
+
+        _make_monitor_root(tmp_path, exchange="bitget", user="user02")
+        _append_json_line(root / "bitget" / "user02" / "events" / "current.ndjson", {
+            "ts": 2100, "seq": 6, "kind": "bot.ready", "tags": ["bot"],
+            "exchange": "bitget", "user": "user02", "payload": {},
+        })
+        await relay.poll_once()
+        await asyncio.wait_for(task, timeout=1.0)
+        assert fake_ws.messages[1]["type"] == "event"
+        assert fake_ws.messages[1]["exchange"] == "bitget"
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await relay.stop()
+
+
+@pytest.mark.asyncio
 async def test_monitor_relay_websocket_replays_recent_current_file_messages_on_connect(
     tmp_path, monkeypatch
 ):
@@ -597,6 +780,81 @@ async def test_monitor_relay_websocket_replays_recent_current_file_messages_on_c
         await relay.stop()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("queue_size", [1, 1000])
+async def test_monitor_relay_keeps_live_events_published_during_replay(
+    tmp_path, monkeypatch, filtered, queue_size
+):
+    monitor_root = _make_monitor_root(tmp_path)
+    _make_monitor_root(tmp_path, exchange="bitget", user="user02")
+    path = monitor_root / "bybit" / "user01" / "events" / "current.ndjson"
+    event = {
+        "ts": 2000,
+        "seq": 6,
+        "kind": "bot.ready",
+        "exchange": "bybit",
+        "user": "user01",
+        "payload": {},
+    }
+    _append_json_line(path, event)
+    app = create_monitor_relay_app(
+        monitor_root=str(monitor_root), subscriber_queue_size=queue_size
+    )
+    relay = app[RELAY_APP_KEY]
+    snapshots = 1 if filtered else 2
+    fake_ws = FakeWebSocket(close_after_messages=snapshots + 2)
+    original_send = fake_ws.send_json
+
+    async def send_json(message):
+        await original_send(message)
+        if message.get("type") == "event" and message.get("seq") == 6:
+            last = 8 if queue_size == 1 else 7
+            for seq in range(7, last + 1):
+                _append_json_line(path, {**event, "seq": seq, "ts": seq * 1000})
+                await relay.poll_once()
+
+    fake_ws.send_json = send_json
+    monkeypatch.setattr(monitor_relay.web, "WebSocketResponse", lambda **_: fake_ws)
+    await relay.start()
+    try:
+        url = "/ws?exchange=bybit&user=user01" if filtered else "/ws"
+        await asyncio.wait_for(_handle_ws(_make_request(app, url)), timeout=1.0)
+        assert [message["type"] for message in fake_ws.messages[:snapshots]] == ["snapshot"] * snapshots
+        assert fake_ws.messages[snapshots]["seq"] == 6
+        if queue_size == 1:
+            assert fake_ws.messages[-1] == {
+                "type": "resync_required", "reason": "subscriber_queue_overflow"
+            }
+        else:
+            assert fake_ws.messages[-1]["seq"] == 7
+        assert not relay._subscribers
+    finally:
+        await relay.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [ConnectionResetError, asyncio.CancelledError])
+async def test_monitor_relay_unsubscribes_after_initial_send_failure(tmp_path, monkeypatch, failure):
+    monitor_root = _make_monitor_root(tmp_path)
+    app = create_monitor_relay_app(monitor_root=str(monitor_root))
+    relay = app[RELAY_APP_KEY]
+    fake_ws = FakeWebSocket(close_after_messages=1)
+
+    async def send_json(message):
+        raise failure()
+
+    fake_ws.send_json = send_json
+    monkeypatch.setattr(monitor_relay.web, "WebSocketResponse", lambda **_: fake_ws)
+    if failure is asyncio.CancelledError:
+        with pytest.raises(asyncio.CancelledError):
+            await _handle_ws(_make_request(app, "/ws"))
+    else:
+        assert await _handle_ws(_make_request(app, "/ws")) is fake_ws
+    assert not relay._subscribers
+    assert fake_ws.closed
+
+
 def test_monitor_relay_tool_help_runs_without_import_errors():
     result = subprocess.run(
         [sys.executable, "src/tools/monitor_relay.py", "--help"],
@@ -614,7 +872,7 @@ def test_monitor_relay_keeps_stale_bots_visible_before_pruning(tmp_path, monkeyp
     relay = monitor_relay.MonitorRelay(monitor_root=str(monitor_root), poll_interval_ms=10)
     key = ("bybit", "user01")
 
-    monkeypatch.setattr(relay, "_key_last_activity_ts_ms", lambda current_key: 1000)
+    monkeypatch.setattr(relay, "_path_mtime_ms", lambda _path: 1000)
     monkeypatch.setattr(relay, "_key_stale_after_ms", lambda current_key: 1000)
     monkeypatch.setattr(relay, "_key_prune_after_ms", lambda current_key: 5000)
     monkeypatch.setattr(monitor_relay.time, "time", lambda: 1.0)
@@ -655,3 +913,56 @@ def test_monitor_relay_uses_current_event_activity_when_manifest_is_stale(tmp_pa
 
     assert relay.active_keys() == [("bybit", "user01")]
     assert relay.build_health_payload()["bots"][0]["status"] == "active"
+
+
+
+def test_relay_presence_reuses_json_until_file_identity_changes(tmp_path, monkeypatch):
+    root = _make_monitor_root(tmp_path)
+    relay = create_monitor_relay_app(monitor_root=str(root))[RELAY_APP_KEY]
+    reads = []
+    path_class = type(root)
+    original = path_class.read_text
+
+    def count_reads(path, *args, **kwargs):
+        reads.append(path.name)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(path_class, "read_text", count_reads)
+    relay._refresh_presence()
+    relay._refresh_presence()
+    assert relay.load_snapshot(("bybit", "user01"))["meta"]["seq"] == 5
+    assert reads == ["manifest.json", "state.latest.json"]
+    manifest = root / "bybit" / "user01" / "manifest.json"
+    replacement = manifest.with_suffix(".tmp")
+    replacement.write_bytes(manifest.read_bytes())
+    previous = manifest.stat()
+    os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    replacement.replace(manifest)
+    relay._refresh_presence()
+    assert reads == ["manifest.json", "state.latest.json", "manifest.json"]
+
+
+def test_relay_tail_matches_binary_line_iteration_across_utf8_chunks(tmp_path):
+    root = _make_monitor_root(tmp_path)
+    relay = create_monitor_relay_app(monitor_root=str(root))[RELAY_APP_KEY]
+    tail = tmp_path / "tail.ndjson"
+    large_row = {"payload": "é" * 65_536}
+    rows = [{"payload": "old"}, large_row, {"payload": "final"}]
+    tail.write_bytes(b"\n".join(json.dumps(row, ensure_ascii=False).encode() for row in rows))
+    assert relay._read_recent_entries(tail, 2) == rows[-2:]
+    with tail.open("ab") as handle:
+        handle.write(b"\n" + b'{"partial"')
+    assert relay._read_recent_entries(tail, 2) == rows[-1:]
+
+
+def test_presence_refresh_evicts_json_for_vanished_bot(tmp_path):
+    root = _make_monitor_root(tmp_path)
+    relay = create_monitor_relay_app(monitor_root=str(root))[RELAY_APP_KEY]
+    key = ("bybit", "user01")
+    relay._refresh_presence()
+    assert set(relay._json_cache) == {relay._manifest_path(key), relay._snapshot_path(key)}
+
+    relay._manifest_path(key).unlink()
+    relay._refresh_presence()
+
+    assert not relay._json_cache

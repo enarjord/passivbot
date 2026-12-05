@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
+from numbers import Real
 from typing import Any, Sequence
 
 import numpy as np
@@ -64,6 +66,28 @@ def initialize_pymoo_worker(
     _set_pymoo_worker_globals(evaluator, overrides_list, n_obj, has_constraints)
 
 
+def validated_objectives(values, n_obj: int | None = None) -> np.ndarray:
+    if not isinstance(values, (tuple, list, np.ndarray)) or (
+        isinstance(values, np.ndarray) and values.ndim != 1
+    ):
+        raise ValueError("optimizer objectives must be a vector")
+    if n_obj is not None and len(values) != n_obj:
+        raise ValueError(f"optimizer objective length mismatch: expected {n_obj}, got {len(values)}")
+    if any(isinstance(value, bool) or not isinstance(value, Real) for value in values):
+        raise ValueError("optimizer objectives must contain real numbers")
+    objectives = np.asarray(values, dtype=np.float64)
+    if np.isnan(objectives).any():
+        raise ValueError("optimizer objectives contain NaN")
+    return objectives
+
+
+def validated_constraint_violation(value) -> float:
+    if (isinstance(value, bool) or not isinstance(value, Real)
+            or not math.isfinite(value) or value < 0):
+        raise ValueError("optimizer constraint violation must be a finite non-negative real number")
+    return float(value)
+
+
 def _evaluate_pymoo_worker(
     evaluator,
     vector: Sequence[float],
@@ -80,18 +104,14 @@ def _evaluate_pymoo_worker(
     )
     if payload_vector is not None:
         evaluated_vector = list(float(v) for v in payload_vector)
-    objectives_arr = np.asarray(objectives, dtype=np.float64)
-    if len(objectives_arr) != int(n_obj):
-        raise ValueError(
-            f"pymoo objective length mismatch: expected {int(n_obj)}, got {len(objectives_arr)}"
-        )
+    objectives_arr = validated_objectives(objectives, n_obj)
+    violation = validated_constraint_violation(constraint_violation)
     payload = {
         "F": objectives_arr,
         "metrics": metrics or {},
         "evaluation_vector": np.asarray(evaluated_vector, dtype=np.float64),
     }
     if has_constraints:
-        violation = float(constraint_violation)
         payload["G"] = np.asarray([violation if violation > 0.0 else -1.0], dtype=np.float64)
     return payload
 
@@ -123,10 +143,9 @@ class PymooEvaluatorAdapter:
 
     @property
     def has_constraints(self) -> bool:
-        if hasattr(self.evaluator, "limit_checks"):
-            return bool(getattr(self.evaluator, "limit_checks"))
-        base = getattr(self.evaluator, "base", None)
-        return bool(getattr(base, "limit_checks", []))
+        # Selected metric availability is always a feasibility condition, even
+        # when the user has not configured a numeric limit or prefilter.
+        return True
 
     def evaluate(self, vector: Sequence[float]) -> dict[str, Any]:
         evaluated_vector = list(float(v) for v in vector)
@@ -139,8 +158,8 @@ class PymooEvaluatorAdapter:
         if payload_vector is not None:
             evaluated_vector = list(float(v) for v in payload_vector)
         return {
-            "objectives": list(objectives),
-            "constraint_violation": float(constraint_violation),
+            "objectives": validated_objectives(objectives).tolist(),
+            "constraint_violation": validated_constraint_violation(constraint_violation),
             "metrics": metrics or {},
             "evaluation_vector": np.asarray(evaluated_vector, dtype=np.float64),
         }
@@ -289,14 +308,10 @@ class PassivbotProblem(ElementwiseProblem):
 
     def _evaluate(self, x, out, *args, **kwargs):
         payload = self.evaluator_adapter.evaluate(x)
-        objectives = np.asarray(payload["objectives"], dtype=np.float64)
-        if len(objectives) != self.n_obj:
-            raise ValueError(
-                f"pymoo objective length mismatch: expected {self.n_obj}, got {len(objectives)}"
-            )
+        objectives = validated_objectives(payload["objectives"], self.n_obj)
         out["F"] = objectives
         if self.n_ieq_constr:
-            violation = float(payload["constraint_violation"])
+            violation = validated_constraint_violation(payload["constraint_violation"])
             out["G"] = np.asarray([violation if violation > 0.0 else -1.0], dtype=np.float64)
         out["metrics"] = payload["metrics"]
         out["evaluation_vector"] = payload["evaluation_vector"]

@@ -1,6 +1,7 @@
 """Offline console replay: scope transitions survive while detail churn stays durable."""
 
 from dataclasses import replace
+import logging
 
 import pytest
 
@@ -40,6 +41,7 @@ def event(**overrides):
         account_unavailable=[],
         console_state="a" * 64,
         counts=dict(green=2, red=0, inactive=0, unavailable=0, estimated=2),
+        candle_sources=dict(failure_count=0),
         scopes=[
             dict(symbol="BTC/USDT:USDT", pside="long", estimates=["snapshot_skew"])
         ],
@@ -227,8 +229,9 @@ def test_replaced_observation_is_durable_and_does_not_fake_current_outage():
     clock, logger, durable = Clock(), Logger(), ListEventSink()
     sink = ConsoleSummarySink(logger, admission=ConsoleAdmission(clock=clock))
     pipeline = LiveEventPipeline(console_sink=sink, structured_sinks=[durable])
+    current = event(level="info")
     try:
-        pipeline.emit(event())
+        pipeline.emit(current)
         for n in range(1, 101):
             clock.now = n * 3
             pipeline.emit(
@@ -236,141 +239,67 @@ def test_replaced_observation_is_durable_and_does_not_fake_current_outage():
                     level="warning",
                     data=dict(
                         observation_status="stale",
-                        stale_reasons=["input_expired"],
-                        candle_sources={"failure_count": 0},
                         console_replaced_observation=True,
+                        stale_reasons=["input_expired"],
                         age_ms=12000,
                     ),
                 )
             )
-            pipeline.emit(event())
+            pipeline.emit(current)
             assert pipeline.flush()
         visible = [line for level, line in logger.lines if level >= 20]
         assert len(durable.events) == 201
-        assert not any("HSL stale" in line for line in visible)
-        assert not any("prior observations replaced" in line for line in visible)
+        assert all(
+            prior.level == "warning" and prior.status == "degraded"
+            for prior in durable.events[1::2]
+        )
+        assert len(visible) == 2
+        assert all("observation=current" in line for line in visible)
+        assert all("unavailable_scopes=0" in line for line in visible)
         assert any("count=100 max_sample_age=12.0s" in line for _, line in logger.lines)
-        # Current staleness and recovery are still immediate, irrespective of the reminder.
-        pipeline.emit(event(level="warning", data=dict(observation_status="stale")))
-        pipeline.emit(event())
+        # Current staleness and recovery are still immediate.
+        pipeline.emit(
+            event(
+                level="warning",
+                data=dict(
+                    observation_status="stale", stale_reasons=["input_expired"]
+                ),
+            )
+        )
+        pipeline.emit(current)
         assert pipeline.flush()
         visible = [line for level, line in logger.lines if level >= 20]
-        assert any("HSL stale" in line for line in visible)
-        assert "HSL current" in visible[-1]
+        assert any("observation=stale" in line for line in visible)
+        assert "observation=current" in visible[-1]
     finally:
         pipeline.close()
 
 
 @pytest.mark.parametrize(
-    "counts", [dict(red=1, unavailable=0), dict(red=0, unavailable=1)]
-)
-def test_replacement_marker_cannot_hide_red_or_unavailable(counts):
-    logger = Logger()
-    ConsoleSummarySink(logger).write(
-        event(
-            level="warning",
-            data=dict(
-                observation_status="stale",
-                console_replaced_observation=True,
-                counts=counts,
-            ),
-        )
-    )
-    assert logger.lines[0][0] == 30
-
-
-def expiry_event(**data):
-    return event(
-        level="warning",
-        data={
-            "observation_status": "stale",
-            "stale_reasons": ["input_expired"],
-            "candle_sources": {"failure_count": 0},
-            **data,
-        },
-    )
-
-
-def test_repeated_expiry_flaps_keep_durable_events_and_bound_console_repeats():
-    clock, logger, durable = Clock(), Logger(), ListEventSink()
-    sink = ConsoleSummarySink(logger, admission=ConsoleAdmission(clock=clock))
-    pipeline = LiveEventPipeline(console_sink=sink, structured_sinks=[durable])
-    try:
-        pipeline.emit(event())
-        for timestamp in (0, 10, 20, 299.999, 300):
-            clock.now = timestamp
-            pipeline.emit(expiry_event())
-            pipeline.emit(event())
-            assert pipeline.flush()
-        warnings = [line for level, line in logger.lines if level == 30]
-        current = [line for level, line in logger.lines if level == 20]
-        assert len(durable.events) == 11
-        assert len(warnings) == 2
-        assert all("stale_reason=input_expired" in line for line in warnings)
-        assert "repeats=4 over=300s" in warnings[1]
-        assert len(current) == 3
-        assert "HSL current" in logger.lines[-1][1]
-    finally:
-        pipeline.close()
-
-
-@pytest.mark.parametrize(
-    "data",
+    "change, expected_level",
     [
-        {"counts": {"red": 1, "unavailable": 0}},
-        {"counts": {"red": 0, "unavailable": 1}},
-        {"account_unavailable": ["positions"]},
-        {"candle_sources": {"failure_count": 1}},
-        {"candle_sources": {}},
-        {"stale_reasons": ["input_expired", "account_generation_changed"]},
+        ({}, logging.DEBUG),
+        (dict(counts=dict(red=1, unavailable=0)), logging.WARNING),
+        (dict(account_unavailable=["positions"]), logging.WARNING),
+        (dict(stale_reasons=["clock_before_capture"]), logging.WARNING),
+        (
+            dict(stale_reasons=["input_expired", "account_generation_changed"]),
+            logging.WARNING,
+        ),
+        (dict(counts=dict(red=0, unavailable=1)), logging.WARNING),
+        (dict(candle_sources=dict(failure_count=1)), logging.WARNING),
     ],
 )
-def test_expiry_reminder_never_hides_other_hsl_warning(data):
-    clock, logger = Clock(), Logger()
-    sink = ConsoleSummarySink(logger, admission=ConsoleAdmission(clock=clock))
-    assert sink.write(expiry_event())
-    assert sink.write(event())
-    clock.now = 1
-    assert sink.write(expiry_event(console_replaced_observation=True, **data))
-    assert logger.lines[-1][0] == 30
-    assert sink.write(event())
-
-
-def test_expiry_lane_resets_for_a_visible_substantive_warning():
-    clock, logger = Clock(), Logger()
-    sink = ConsoleSummarySink(logger, admission=ConsoleAdmission(clock=clock))
-    missing_positions = expiry_event(account_unavailable=["positions"])
-    assert sink.write(expiry_event())
-    assert sink.write(event())
-    clock.now = 1
-    logger.fail = True
-    with pytest.raises(OSError):
-        sink.write(missing_positions)
-    logger.fail = False
-    assert sink.write(expiry_event()) is None
-    assert sink.write(missing_positions)
-    assert sink.write(expiry_event())
-    clock.now = 2
-    assert sink.write(missing_positions)
-    assert sink.write(event())
-
-
-def test_expiry_reminder_preserves_material_scope_transition_and_failed_delivery():
-    clock, logger = Clock(), Logger()
-    sink = ConsoleSummarySink(logger, admission=ConsoleAdmission(clock=clock))
-    sink.write(event())
-    logger.fail = True
-    with pytest.raises(OSError):
-        sink.write(expiry_event())
-    logger.fail = False
-    assert sink.write(event()) is None
-    assert sink.write(expiry_event())
-    assert sink.write(event())
-    clock.now = 1
-    assert sink.write(expiry_event()) is None
-    assert sink.write(event(data={"console_state": "b" * 64}))
-    assert sink.write(expiry_event(console_state="b" * 64))
-    assert sink.write(event(data={"console_state": "b" * 64}))
+def test_replacement_marker_only_compacts_pure_expiry(change, expected_level):
+    logger = Logger()
+    data = dict(
+        observation_status="stale",
+        console_replaced_observation=True,
+        stale_reasons=["input_expired"],
+    )
+    data.update(change)
+    ConsoleSummarySink(logger).write(event(level="warning", data=data))
+    assert logger.lines[0][0] == expected_level
 
 
 def test_routine_refresh_summary_moves_only_console_to_debug():
@@ -433,9 +362,9 @@ def test_long_trailing_records_fit_exchange_user_prefix_without_losing_fields():
                 selected_mode="trailing",
                 threshold_met=False,
                 retracement_met=True,
-                threshold_pct=0.01,
+                threshold_fraction=0.01,
                 threshold_price=0.000012345,
-                retracement_pct=0.005,
+                retracement_fraction=0.005,
                 retracement_price=0.000012,
                 current_price=0.0000123,
             ),
@@ -449,3 +378,18 @@ def test_long_trailing_records_fit_exchange_user_prefix_without_losing_fields():
     assert "pside=long" in " ".join(line for _, line in logger.lines)
     assert not any(line == "[trailing] pside=long" for _, line in logger.lines)
     assert len(logger.lines) == 1
+
+
+def test_replaced_samples_do_not_trigger_healthy_reminder():
+    clock, logger = Clock(), Logger()
+    sink = ConsoleSummarySink(logger, admission=ConsoleAdmission(clock=clock))
+    current = replace(event(), status="succeeded")
+    stale = event(level="warning", data={
+        "observation_status": "stale", "stale_reasons": ["input_expired"],
+        "console_replaced_observation": True,
+    })
+    sink.write(current)
+    clock.now = 301
+    sink.write(stale)
+    sink.write(current)
+    assert [level for level, _ in logger.lines] == [logging.INFO, logging.DEBUG]

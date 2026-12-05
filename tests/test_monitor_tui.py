@@ -165,11 +165,11 @@ def test_monitor_tui_prefers_focus_symbol_in_rendering():
                             "price": 70000.0,
                             "wallet_exposure": 0.7,
                             "total_wallet_exposure": 0.7,
-                            "total_wallet_exposure_limit": 1.7,
+                            "total_wallet_exposure_limit_ratio": 1.7,
                             "wel_ratio": 3.5,
                             "wele_ratio": 2.8,
                             "twel_ratio": 0.41,
-                            "price_action_distance": 0.0071,
+                            "signed_entry_distance_fraction": 0.0071,
                             "upnl": 5.0,
                         },
                         "short": {"size": 0.0, "price": 0.0},
@@ -180,11 +180,11 @@ def test_monitor_tui_prefers_focus_symbol_in_rendering():
                             "price": 3500.0,
                             "wallet_exposure": 1.75,
                             "total_wallet_exposure": 1.75,
-                            "total_wallet_exposure_limit": 1.7,
+                            "total_wallet_exposure_limit_ratio": 1.7,
                             "wel_ratio": 8.75,
                             "wele_ratio": 7.0,
                             "twel_ratio": 1.03,
-                            "price_action_distance": 0.0143,
+                            "signed_entry_distance_fraction": 0.0143,
                             "upnl": 25.0,
                         },
                         "short": {"size": 0.0, "price": 0.0},
@@ -401,11 +401,11 @@ def test_monitor_tui_render_screen_includes_core_panels():
                             "price": 70000.0,
                             "wallet_exposure": 0.7,
                             "total_wallet_exposure": 0.7,
-                            "total_wallet_exposure_limit": 1.7,
+                            "total_wallet_exposure_limit_ratio": 1.7,
                             "wel_ratio": 3.5,
                             "wele_ratio": 2.8,
                             "twel_ratio": 0.41,
-                            "price_action_distance": 0.0071,
+                            "signed_entry_distance_fraction": 0.0071,
                             "upnl": 5.0,
                         },
                         "short": {"size": 0.0, "price": 0.0},
@@ -427,12 +427,12 @@ def test_monitor_tui_render_screen_includes_core_panels():
                         "pending_symbols": ["ETH/USDT:USDT"],
                         "next_symbol": "ETH/USDT:USDT",
                         "next_entry_trigger_price": 3500.0,
-                        "next_entry_distance_ratio": -0.0125,
+                        "next_entry_price_gap_fraction": -0.0125,
                         "candidate_universe": ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"],
                         "ranking": {
                             "top_total": {"symbol": "ETH/USDT:USDT", "total_score": 1.25},
                             "top_volume": {"symbol": "SOL/USDT:USDT", "raw_score": 120.0},
-                            "top_volatility": {"symbol": "BTC/USDT:USDT", "raw_score": 0.08},
+                            "top_log_range": {"symbol": "BTC/USDT:USDT", "raw_score": 0.08},
                             "top_ema_readiness": {"symbol": "ETH/USDT:USDT", "raw_score": -0.0125},
                         },
                     },
@@ -454,8 +454,8 @@ def test_monitor_tui_render_screen_includes_core_panels():
                             "allowance_live": 0.0,
                             "next_symbol": "BTC/USDT:USDT",
                             "next_target_price": 71000.0,
-                            "next_target_distance_ratio": 0.007,
-                            "next_unstuck_trigger_distance_ratio": 0.003,
+                            "next_target_price_offset_fraction": 0.007,
+                            "next_unstuck_trigger_price_offset_fraction": 0.003,
                             "ema_bands": {
                                 "lower": 70000.0,
                                 "upper": 70600.0,
@@ -553,7 +553,11 @@ def test_monitor_tui_render_screen_includes_core_panels():
     assert "TWE total | long=0.7000/1.7000 ( 41%) | short=0.0000/- (-)" in rendered
     assert "BTC/USDT" in rendered
     assert "WE=   0.7" in rendered
-    assert "PA= 0.0071" in rendered
+    assert "Entry Distance %" in rendered
+    assert "+0.71%" in rendered
+    panel_heading = next(line for line in rendered.splitlines() if "Entry Distance %" in line)
+    position = next(line for line in rendered.splitlines() if "+0.71%" in line)
+    assert panel_heading.index("Entry Distance %") == position.index("+0.71%")
     assert "TWEL" not in rendered
     assert "| Forager" in rendered
     assert "pend=1" in rendered

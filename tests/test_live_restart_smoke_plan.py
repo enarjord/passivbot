@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -25,7 +26,7 @@ def _write_supervisor(path, lines):
 
 
 def test_live_restart_smoke_plan_builds_plan_from_supervisor_config(tmp_path):
-    supervisor_config = tmp_path / "bots_vps5.yaml"
+    supervisor_config = tmp_path / "bots.yaml"
     _write_supervisor(
         supervisor_config,
         [
@@ -254,7 +255,7 @@ def test_live_restart_smoke_plan_validates_target_preflight_bounds(kwargs, messa
 
 
 def test_live_restart_smoke_plan_can_focus_smoke_sections(tmp_path):
-    supervisor_config = tmp_path / "bots_vps5.yaml"
+    supervisor_config = tmp_path / "bots.yaml"
     _write_supervisor(
         supervisor_config,
         [
@@ -280,7 +281,7 @@ def test_live_restart_smoke_plan_can_focus_smoke_sections(tmp_path):
 
 
 def test_live_restart_smoke_plan_can_focus_performance_sections(tmp_path):
-    supervisor_config = tmp_path / "bots_vps5.yaml"
+    supervisor_config = tmp_path / "bots.yaml"
     _write_supervisor(
         supervisor_config,
         [
@@ -312,7 +313,7 @@ def test_live_restart_smoke_plan_can_focus_performance_sections(tmp_path):
 
 
 def test_live_restart_smoke_plan_deduplicates_config_preflight_commands(tmp_path):
-    supervisor_config = tmp_path / "bots_vps5.yaml"
+    supervisor_config = tmp_path / "bots.yaml"
     _write_supervisor(
         supervisor_config,
         [
@@ -341,7 +342,7 @@ def test_live_restart_smoke_plan_deduplicates_config_preflight_commands(tmp_path
 
 
 def test_live_restart_smoke_plan_reports_config_preflight_skips(tmp_path):
-    supervisor_config = tmp_path / "bots_vps5.yaml"
+    supervisor_config = tmp_path / "bots.yaml"
     _write_supervisor(
         supervisor_config,
         [
@@ -365,7 +366,7 @@ def test_live_restart_smoke_plan_reports_config_preflight_skips(tmp_path):
 
 
 def test_live_restart_smoke_plan_can_set_log_window_unparsed_policy(tmp_path):
-    supervisor_config = tmp_path / "bots_vps5.yaml"
+    supervisor_config = tmp_path / "bots.yaml"
     _write_supervisor(
         supervisor_config,
         [
@@ -416,7 +417,7 @@ def test_live_restart_smoke_plan_redacts_and_bounds_configured_commands(tmp_path
 
 
 def test_live_restart_smoke_plan_display_path_collapses_user_prefixes():
-    assert _display_path("/root/bots_vps5.yaml") == "~/bots_vps5.yaml"
+    assert _display_path("/root/bots.yaml") == "~/bots.yaml"
     assert _display_path("/Users/alice/passivbot/monitor") == "~/passivbot/monitor"
     assert _display_path(None) is None
 
@@ -640,8 +641,8 @@ def test_live_restart_smoke_plan_can_override_incident_bundle_output(tmp_path, c
     )
 
     report = json.loads(capsys.readouterr().out)
-    assert report["inputs"]["incident_bundle_output"] == str(output_path)
-    assert report["incident_bundle"]["output_path"] == str(output_path)
+    assert Path(report["inputs"]["incident_bundle_output"]).expanduser() == output_path
+    assert Path(report["incident_bundle"]["output_path"]).expanduser() == output_path
     assert f"--output {output_path}" in report["incident_bundle"]["command"]
 
 

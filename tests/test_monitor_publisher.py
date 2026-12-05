@@ -1,10 +1,16 @@
+import asyncio
 import errno
+import gzip
 import json
 import logging
 import os
 import stat
 import threading
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
 
 from monitor_publisher import MonitorPublisher
 import monitor_publisher as monitor_publisher_module
@@ -17,7 +23,7 @@ def _make_publisher(tmp_path, **overrides):
         "root_dir": str(tmp_path),
         "snapshot_interval_seconds": 1.0,
         "checkpoint_interval_minutes": 10.0,
-        "event_rotation_mb": 128.0,
+        "event_rotation_mib": 128.0,
         "event_rotation_minutes": 60.0,
         "retain_days": 7.0,
         "max_total_bytes": 1_000_000,
@@ -35,7 +41,7 @@ def _make_publisher(tmp_path, **overrides):
 
 def test_monitor_publisher_writes_manifest_events_and_snapshot(tmp_path):
     runtime = {"schema_version": 1, "run_id": "run-123"}
-    publisher = _make_publisher(tmp_path, runtime_identity=runtime)
+    publisher = _make_publisher(tmp_path, runtime_identity=runtime, event_rotation_mib=2.5)
 
     event = publisher.record_event("bot.start", ("bot", "lifecycle"), {"status": "starting"}, ts=1000)
     assert event["seq"] == 1
@@ -50,6 +56,8 @@ def test_monitor_publisher_writes_manifest_events_and_snapshot(tmp_path):
     assert manifest["capabilities"]["history"] is True
     assert manifest["capabilities"]["history_streams"]["fills"] is True
     assert manifest["runtime"] == runtime
+    assert publisher.event_rotation_bytes == 2_621_440
+    assert manifest["config"]["event_rotation_mb"] == 2.5
 
     events = [json.loads(line) for line in (root / "events" / "current.ndjson").read_text().splitlines()]
     assert [event["kind"] for event in events] == ["bot.start", "error.bot"]
@@ -195,8 +203,9 @@ def test_monitor_publisher_record_error_contains_hostile_type_metadata(tmp_path)
     assert secret not in publisher.current_events_path.read_text()
 
 
-def test_monitor_publisher_records_fills_ticks_and_completed_candles(tmp_path):
+def test_monitor_publisher_records_fills_ticks_and_completed_candles(tmp_path, monkeypatch):
     publisher = _make_publisher(tmp_path, price_tick_min_interval_ms=500)
+    monkeypatch.setattr(publisher, "_now_ms", lambda: 300_000)
 
     publisher.record_fill(
         {"id": "fill-1", "qty": 0.01, "price": 100000.0},
@@ -246,6 +255,31 @@ def test_monitor_publisher_records_fills_ticks_and_completed_candles(tmp_path):
     assert [entry["payload"]["ts"] for entry in candles] == [180_000, 240_000, 300_000]
 
 
+def test_monitor_hour_rollup_preserves_delayed_native_hours(tmp_path, monkeypatch):
+    publisher = _make_publisher(tmp_path, event_rotation_minutes=240.0)
+    monkeypatch.setattr(publisher, "_now_ms", lambda: 4 * 3_600_000)
+    symbol = "BTC/USDT:USDT"
+    earlier, missing, latest = (
+        {"ts": hour * 3_600_000, "o": 1.0, "h": 2.0, "l": 0.5, "c": 1.5, "bv": 3.0}
+        for hour in (1, 2, 3)
+    )
+    publisher.record_completed_candles(symbol, "1h", [earlier])
+    assert publisher.record_completed_hour_rollup(symbol, latest) is not None
+    assert publisher.record_completed_hour_rollup(symbol, latest) is None
+    publisher.record_completed_candles(symbol, "1h", [missing, latest])
+    assert publisher.record_completed_candles(symbol, "1h", [missing]) == []
+    assert publisher.record_completed_candles(symbol, "1h", [latest]) == []
+
+    path = publisher.history_dir / "candles_1h.current.ndjson"
+    observations = [json.loads(line)["payload"] for line in path.read_text().splitlines()]
+    assert observations == [
+        earlier,
+        {**latest, "source": "minute_rollup"},
+        missing,
+        latest,
+    ]
+
+
 def test_monitor_publisher_includes_raw_fill_payload_when_enabled(tmp_path):
     publisher = _make_publisher(tmp_path, include_raw_fill_payloads=True)
 
@@ -265,7 +299,7 @@ def test_monitor_publisher_includes_raw_fill_payload_when_enabled(tmp_path):
 def test_monitor_publisher_rotates_event_segments(tmp_path):
     publisher = _make_publisher(
         tmp_path,
-        event_rotation_mb=0.00001,
+        event_rotation_mib=0.00001,
         event_rotation_minutes=60.0,
     )
 
@@ -283,10 +317,55 @@ def test_monitor_publisher_rotates_event_segments(tmp_path):
     assert json.loads(current_lines[0])["kind"] == "two"
 
 
+@pytest.mark.parametrize("stream", ["events", "fills"])
+def test_monitor_publisher_creates_current_segment_before_gzip(tmp_path, monkeypatch, stream):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.00001,
+        compress_rotated_segments=True,
+    )
+    if stream == "events":
+        current = publisher.current_events_path
+
+        def record(kind, ts):
+            return publisher.record_event(kind, ("test",), {"label": kind}, ts=ts)
+    else:
+        current = publisher.history_dir / "fills.current.ndjson"
+
+        def record(kind, ts):
+            return publisher.record_history_entry(stream, kind, {"label": kind}, ts=ts)
+
+    assert record("one", 1000) is not None
+    old_inode = current.stat().st_ino
+    gzip_file = publisher._gzip_file
+    archived = []
+
+    def gzip_after_current_exists(rotated):
+        assert rotated.stat().st_ino == old_inode
+        current_stat = current.stat()
+        assert current_stat.st_ino != old_inode
+        assert not publisher._lock._is_owned()
+        assert json.loads(current.read_bytes())["kind"] == "two"
+        started_ms = (
+            publisher.current_segment_started_ms
+            if stream == "events"
+            else publisher.history_segment_started_ms[stream]
+        )
+        assert started_ms == 2000
+        archived.append(gzip_file(rotated))
+
+    monkeypatch.setattr(publisher, "_gzip_file", gzip_after_current_exists)
+
+    assert record("two", 2000) is not None
+    (archive,) = archived
+    assert json.loads(gzip.decompress(archive.read_bytes()))["kind"] == "one"
+    assert json.loads(current.read_bytes())["kind"] == "two"
+
+
 def test_monitor_publisher_concurrent_event_writes_keep_seq_and_manifest(tmp_path):
     publisher = _make_publisher(
         tmp_path,
-        event_rotation_mb=0.00001,
+        event_rotation_mib=0.00001,
         event_rotation_minutes=60.0,
     )
     n_threads = 4
@@ -646,7 +725,7 @@ def test_monitor_recovery_uses_envelope_seq_after_nested_payload_seq(tmp_path):
 
 
 def test_monitor_event_rotation_forces_pre_and_post_manifest_checkpoints(tmp_path, monkeypatch):
-    publisher = _make_publisher(tmp_path, event_rotation_mb=0.00001)
+    publisher = _make_publisher(tmp_path, event_rotation_mib=0.00001)
     publisher._last_manifest_write_monotonic_ms = publisher._monotonic_ms()
     assert publisher.record_event("one", ("test",), ts=1_001)
     original_write_manifest = publisher._write_manifest
@@ -670,7 +749,7 @@ def test_monitor_event_rotation_forces_pre_and_post_manifest_checkpoints(tmp_pat
 def test_monitor_event_rotation_waits_for_successful_pre_rotation_checkpoint(
     tmp_path, monkeypatch
 ):
-    publisher = _make_publisher(tmp_path, event_rotation_mb=0.00001)
+    publisher = _make_publisher(tmp_path, event_rotation_mib=0.00001)
     publisher._last_manifest_write_monotonic_ms = publisher._monotonic_ms()
     assert publisher.record_event("one", ("test",), ts=1_001)
     current_before = publisher.current_events_path.read_text()
@@ -713,7 +792,7 @@ def test_monitor_event_rotation_waits_for_successful_pre_rotation_checkpoint(
 def test_monitor_history_rotation_snapshot_and_close_force_manifest_checkpoints(
     tmp_path, monkeypatch
 ):
-    publisher = _make_publisher(tmp_path, event_rotation_mb=0.00001)
+    publisher = _make_publisher(tmp_path, event_rotation_mib=0.00001)
     publisher._last_manifest_write_monotonic_ms = publisher._monotonic_ms()
     original_write_manifest = publisher._write_manifest
     checkpoints = []
@@ -860,14 +939,16 @@ def test_monitor_publisher_event_failure_retains_reached_phase_timing(tmp_path, 
         "_rotate_events_if_needed",
         lambda **_kwargs: clock.__setitem__("ns", clock["ns"] + 2_000_000),
     )
-    monkeypatch.setattr(monitor_publisher_module.json, "dumps", fail_dumps)
-
-    event, timing = publisher._record_event_timed("test.event", ("test",), {"value": 1})
+    # json is shared with pytest/reporting plugins. Restore the failing serializer
+    # before the call-phase report, which runs before fixture teardown.
+    with monkeypatch.context() as patch:
+        patch.setattr(monitor_publisher_module.json, "dumps", fail_dumps)
+        event, timing = publisher._record_event_timed("test.event", ("test",), {"value": 1})
 
     assert event is None
     assert timing == {
         "lock_wait_ns": 0,
-        "rotation_ns": 2_000_000,
+        "rotation_ns": 0,
         "persist_ns": 3_000_000,
         "maintenance_ns": 0,
         "manifest_checkpoint_count": 0,
@@ -1139,7 +1220,7 @@ def test_monitor_publisher_event_timing_retains_cpu_attribution_after_retention_
 def test_monitor_publisher_event_timing_includes_due_rotation_retention(
     tmp_path, monkeypatch
 ):
-    publisher = _make_publisher(tmp_path, event_rotation_mb=0.000001)
+    publisher = _make_publisher(tmp_path, event_rotation_mib=0.000001)
     publisher.current_events_path.write_text("rotated event\n")
     clocks = {"wall_ns": 10_000, "thread_cpu_ns": 1_000}
 
@@ -1424,7 +1505,6 @@ def test_monitor_retention_counts_nested_unknown_files_but_never_deletes_them(tm
     nested_unknown = publisher.root / "unknown" / "nested" / "keep.bin"
     _write_retention_file(direct_candidate, size=10, mtime_ms=1)
     _write_retention_file(nested_unknown, size=40, mtime_ms=2)
-    total_bytes = sum(path.stat().st_size for path in publisher.root.rglob("*") if path.is_file())
     publisher.max_total_bytes = 0
 
     publisher._prune_retention(now_ms=100_000)
@@ -1746,3 +1826,156 @@ def test_monitor_retention_uses_one_recursive_traversal_when_over_byte_cap(tmp_p
     assert len(scanned_directories) == len(expected_directories)
     assert set(entry_stat_counts.values()) == {1}
     assert not candidate.exists()
+
+
+@pytest.mark.asyncio
+async def test_live_snapshot_disk_write_does_not_block_event_publication(tmp_path, monkeypatch):
+    from passivbot_monitor import _monitor_flush_snapshot
+
+    publisher = _make_publisher(tmp_path, checkpoint_interval_minutes=0.0)
+    bot = SimpleNamespace(
+        monitor_publisher=publisher,
+        _build_monitor_snapshot=AsyncMock(return_value={"account": {"balance_raw": 100.0}}),
+    )
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    original = monitor_publisher_module._atomic_write_json
+
+    def slow_snapshot(path, payload, **kwargs):
+        if path == publisher.state_latest_path:
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(3), "the snapshot write blocked event publication"
+        original(path, payload, **kwargs)
+
+    monkeypatch.setattr(monitor_publisher_module, "_atomic_write_json", slow_snapshot)
+    task = asyncio.create_task(_monitor_flush_snapshot(bot, force=True))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        event = publisher.record_event("bot.start", ("bot",), {"status": "starting"})
+        assert event["seq"] == 1
+    finally:
+        release.set()
+        assert await task
+
+    snapshot = json.loads(publisher.state_latest_path.read_text())
+    manifest = json.loads(publisher.manifest_path.read_text())
+    assert snapshot["meta"]["seq"] == 0
+    assert manifest["last_seq"] == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_snapshot_worker_cannot_publish_into_replacement_root(
+    tmp_path, monkeypatch
+):
+    from passivbot_monitor import _monitor_flush_snapshot
+
+    old = _make_publisher(tmp_path, checkpoint_interval_minutes=0.0)
+    bot = SimpleNamespace(
+        monitor_publisher=old,
+        _build_monitor_snapshot=AsyncMock(return_value={"account": {"balance_raw": 10.0}}),
+    )
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    release = threading.Event()
+    original = monitor_publisher_module._atomic_write_json
+
+    def slow_snapshot(path, payload, **kwargs):
+        if path == old.state_latest_path and payload["account"]["balance_raw"] == 10.0:
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(3)
+            original(path, payload, **kwargs)
+            loop.call_soon_threadsafe(finished.set)
+        else:
+            original(path, payload, **kwargs)
+
+    monkeypatch.setattr(monitor_publisher_module, "_atomic_write_json", slow_snapshot)
+    flush = asyncio.create_task(_monitor_flush_snapshot(bot, force=True))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        flush.cancel()
+        await asyncio.sleep(0)
+        flush.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await flush
+        old.close()
+        new = _make_publisher(tmp_path, checkpoint_interval_minutes=0.0)
+        assert new.record_event("bot.start", ("bot",), {"status": "starting"})["seq"] == 1
+        assert new.write_snapshot({"account": {"balance_raw": 20.0}}, force=True)
+    finally:
+        release.set()
+    await asyncio.wait_for(finished.wait(), 2)
+
+    snapshot = json.loads(new.state_latest_path.read_text())
+    manifest = json.loads(new.manifest_path.read_text())
+    assert snapshot["account"]["balance_raw"] == 20.0
+    assert snapshot["meta"]["seq"] == manifest["last_seq"] == 1
+
+
+
+def test_monitor_candle_replay_bounds_cold_start_and_catch_up(tmp_path):
+    publisher = _make_publisher(tmp_path)
+    hour = 3_600_000
+    last_hour = 187 * 24
+    candles = [{"ts": index * hour} for index in range(1, last_hour + 1)]
+
+    cold = publisher.record_completed_candles("BTC", "1h", [{"ts": 60_000}])
+    assert [entry["ts"] for entry in cold] == [60_000]
+
+    warm = publisher.record_completed_candles("BTC", "1h", reversed(candles))
+    assert [entry["ts"] for entry in warm] == [
+        index * hour for index in range(last_hour - 48, last_hour + 1)
+    ]
+
+
+def test_monitor_retention_cap_continues_after_candidate_disappears(tmp_path, monkeypatch):
+    publisher = _make_publisher(tmp_path, retain_days=-1.0)
+    oldest = publisher.events_dir / "oldest.ndjson"
+    newer = publisher.events_dir / "newer.ndjson"
+    _write_retention_file(oldest, size=10, mtime_ms=1)
+    _write_retention_file(newer, size=10, mtime_ms=2)
+    total_bytes, _ = publisher._retention_inventory()
+    publisher.max_total_bytes = total_bytes - 20
+    unlink = publisher._unlink_retention_candidate
+
+    def unlink_after_compression(path):
+        if path == oldest:
+            path.unlink()
+        return unlink(path)
+
+    monkeypatch.setattr(publisher, "_unlink_retention_candidate", unlink_after_compression)
+    publisher._prune_retention(now_ms=100_000)
+
+    assert not oldest.exists()
+    assert not newer.exists()
+
+
+def test_monitor_retention_removes_only_abandoned_compression_temps(tmp_path):
+    publisher = _make_publisher(tmp_path, retain_days=-1.0)
+    orphan = publisher.root / ".compression-orphan.tmp"
+    active = publisher.root / ".compression-active.tmp"
+    recent = publisher.root / ".compression-recent.tmp"
+    _write_retention_file(orphan, size=10, mtime_ms=1)
+    _write_retention_file(active, size=10, mtime_ms=1)
+    recent.write_bytes(b"recent")
+    publisher._compression_temp_paths.add(active)
+    publisher._prune_retention(now_ms=100_000)
+
+    assert not orphan.exists()
+    assert active.exists()
+    assert recent.exists()
+
+
+def test_monitor_event_retention_scans_outside_publisher_lock(tmp_path, monkeypatch):
+    publisher = _make_publisher(tmp_path)
+    inventory = publisher._retention_inventory
+    scanned = []
+
+    def check_inventory(**kwargs):
+        scanned.append(publisher._lock._is_owned())
+        return inventory(**kwargs)
+
+    monkeypatch.setattr(publisher, "_retention_inventory", check_inventory)
+    assert publisher.record_event("test.event", ("test",)) is not None
+    assert scanned == [False]

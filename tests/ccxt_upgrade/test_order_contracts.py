@@ -8,10 +8,10 @@ from bitget_normalization import deduce_uta_side_pside
 from exchanges.bitget import BitgetBot
 from exchanges.binance import BinanceBot
 from exchanges.bybit import BybitBot
-from exchanges.defx import DefxBot
 from exchanges.gateio import GateIOBot
 from exchanges.hyperliquid import HyperliquidBot
 from exchanges.okx import OKXBot
+from live.state_refresh import AuthoritativeSurfaceUnavailable
 from passivbot import custom_id_has_explicit_passivbot_marker, custom_id_to_snake
 from passivbot_exceptions import FatalBotException
 from pure_funcs import determine_pos_side_ccxt
@@ -151,7 +151,8 @@ async def test_binance_staged_snapshot_uses_fresh_positions_for_open_order_symbo
         return result
 
     async def update_pnls(**_kwargs):
-        seen_fill_scope.append(list(bot._fill_symbol_scope))
+        assert fetched_symbols == ["SOL/USDT:USDT", None]
+        seen_fill_scope.append(sorted(await bot._await_staged_fill_symbols()))
         return True
 
     fetched_symbols = []
@@ -202,7 +203,7 @@ async def test_binance_staged_snapshot_uses_fresh_positions_for_open_order_symbo
     assert snapshot["open_orders"][0]["symbol"] == "SOL/USDT:USDT"
     assert snapshot["open_orders"][0]["position_side"] == "long"
     assert seen_fill_scope == [["SOL/USDT:USDT"]]
-    assert not hasattr(bot, "_fill_symbol_scope")
+    assert await bot._await_staged_fill_symbols() == set()
 
 
 @pytest.mark.asyncio
@@ -414,8 +415,9 @@ async def test_bitget_legacy_fill_events_keep_multiple_fills_per_order():
         async def private_mix_get_v2_mix_order_fill_history(self, params):
             self.history_calls += 1
             if self.history_calls > 1:
-                return {"data": {"fillList": []}}
+                return {"code": "00000", "data": {"fillList": []}}
             return {
+                "code": "00000",
                 "data": {
                     "fillList": [
                         {
@@ -499,7 +501,7 @@ def test_bitget_uta_custom_id_respects_v3_client_oid_contract():
 
 def test_bitget_uta_order_params_use_hedge_mode_side_posside_contract():
     bot = BitgetBot.__new__(BitgetBot)
-    bot.config = {"live": {"time_in_force": "post_only"}}
+    bot.config = {"live": {"execution": {"time_in_force": "post_only"}}}
     bot.is_uta = True
     order = {
         "position_side": "short",
@@ -515,7 +517,7 @@ def test_bitget_uta_order_params_use_hedge_mode_side_posside_contract():
     assert "reduceOnly" not in post_only_params
     assert post_only_params["clientOid"] == "0x0007abcdef"
 
-    bot.config = {"live": {"time_in_force": "gtc"}}
+    bot.config = {"live": {"execution": {"time_in_force": "gtc"}}}
     gtc_params = bot._build_order_params(order)
 
     assert gtc_params["timeInForce"] == "gtc"
@@ -526,7 +528,7 @@ def test_bitget_uta_order_params_use_hedge_mode_side_posside_contract():
 
 def test_bitget_uta_order_params_survive_ccxt_v3_request_construction():
     bot = BitgetBot.__new__(BitgetBot)
-    bot.config = {"live": {"time_in_force": "gtc"}}
+    bot.config = {"live": {"execution": {"time_in_force": "gtc"}}}
     bot.is_uta = True
     params = bot._build_order_params(
         {
@@ -566,7 +568,7 @@ def test_bitget_uta_order_params_survive_ccxt_v3_request_construction():
 
 def test_bitget_classic_order_params_keep_reduce_only_contract():
     bot = BitgetBot.__new__(BitgetBot)
-    bot.config = {"live": {"time_in_force": "post_only"}}
+    bot.config = {"live": {"execution": {"time_in_force": "post_only"}}}
     bot.is_uta = False
 
     params = bot._build_order_params(
@@ -634,7 +636,7 @@ def test_bitget_uta_balance_rejects_missing_account_equity_fields():
     bot.is_uta = True
     bot.quote = "USDT"
 
-    with pytest.raises(ValueError, match="account equity/upnl"):
+    with pytest.raises(AuthoritativeSurfaceUnavailable, match="invalid_bitget_accountEquity"):
         bot._get_balance(
             {
                 "data": {
@@ -746,14 +748,16 @@ def test_bitget_uta_fill_side_pside_uses_trade_side_when_pos_side_absent():
 async def test_bitget_fetch_fill_events_uta_uses_exec_id_and_trade_side():
     bot = BitgetBot.__new__(BitgetBot)
     bot.is_uta = True
+    bot.get_exchange_time = lambda: 2000
     bot.get_symbol_id_inv = lambda symbol: "BTC/USDT:USDT" if symbol == "BTCUSDT" else symbol
     calls = []
 
     async def private_uta_get_v3_trade_fills(params):
         calls.append(dict(params))
         if len(calls) > 1:
-            return {"data": {"list": []}}
+            return {"code": "00000", "data": {"list": []}}
         return {
+            "code": "00000",
             "data": {
                 "list": [
                     {
@@ -790,10 +794,12 @@ async def test_bitget_fetch_fill_events_uta_uses_exec_id_and_trade_side():
 async def test_bitget_fetch_fill_events_uta_rejects_malformed_rows():
     bot = BitgetBot.__new__(BitgetBot)
     bot.is_uta = True
+    bot.get_exchange_time = lambda: 2000
     bot.get_symbol_id_inv = lambda symbol: symbol
 
     async def private_uta_get_v3_trade_fills(params):
         return {
+            "code": "00000",
             "data": {
                 "list": [
                     {
@@ -820,14 +826,16 @@ async def test_bitget_fetch_fill_events_uta_rejects_malformed_rows():
 async def test_bitget_fetch_closed_orders_routes_uta_to_v3_fills():
     bot = BitgetBot.__new__(BitgetBot)
     bot.is_uta = True
+    bot.get_exchange_time = lambda: 2000
     bot.get_symbol_id_inv = lambda symbol: "BTC/USDT:USDT" if symbol == "BTCUSDT" else symbol
     calls = []
 
     async def private_uta_get_v3_trade_fills(params):
         calls.append(dict(params))
         if len(calls) > 1:
-            return {"data": {"list": []}}
+            return {"code": "00000", "data": {"list": []}}
         return {
+            "code": "00000",
             "data": {
                 "list": [
                     {
@@ -904,7 +912,7 @@ def test_gateio_order_side_contract_depends_on_reduce_only_flag():
 
 def test_gateio_order_params_use_client_order_id_for_ccxt_text_prefix():
     bot = GateIOBot.__new__(GateIOBot)
-    bot.config = {"live": {"time_in_force": "post_only"}}
+    bot.config = {"live": {"execution": {"time_in_force": "post_only"}}}
     params = bot._build_order_params(
         {
             "type": "limit",
@@ -918,7 +926,12 @@ def test_gateio_order_params_use_client_order_id_for_ccxt_text_prefix():
     assert params["reduce_only"] is False
     assert params["timeInForce"] == "poc"
 
+    from live.event_emitters import _event_client_order_id
+
+    bot.exchange = "gateio"
     gateio_text = "t-" + params["clientOrderId"]
+    assert _event_client_order_id(bot, {"custom_id": params["clientOrderId"]}) == gateio_text
+    assert _event_client_order_id(bot, {"info": {"text": gateio_text}}) == gateio_text
     assert custom_id_has_explicit_passivbot_marker(gateio_text)
     assert custom_id_to_snake(gateio_text) == "entry_grid_normal_long"
 
@@ -1510,102 +1523,6 @@ def test_okx_order_params_refuse_net_mode():
                 "custom_id": "0x0007-okx",
             }
         )
-
-
-def test_okx_get_balance_includes_multi_asset_collateral_excluding_upl():
-    bot = OKXBot.__new__(OKXBot)
-    bot.exchange = "okx"
-    bot.quote = "USDT"
-
-    balance = bot._get_balance(
-        {
-            "total": {"BTC": 0.0028398211190601, "USDT": 68.18073094671803},
-            "info": {
-                "data": [
-                    {
-                        "totalEq": "285.6112921470932",
-                        "details": [
-                            {
-                                "ccy": "BTC",
-                                "cashBal": "0.0028398211190601",
-                                "eqUsd": "217.4360156588509",
-                                "upl": "0",
-                                "collateralEnabled": True,
-                            },
-                            {
-                                "ccy": "USDT",
-                                "cashBal": "76.92702623479187",
-                                "eqUsd": "68.17527648824229",
-                                "upl": "-8.746295288073837",
-                                "collateralEnabled": True,
-                            },
-                        ],
-                    }
-                ]
-            },
-        }
-    )
-
-    assert balance == pytest.approx(294.35758743516704)
-
-
-@pytest.mark.asyncio
-async def test_okx_legacy_and_staged_balance_snapshot_use_same_collateral_value():
-    bot = OKXBot.__new__(OKXBot)
-    bot.exchange = "okx"
-    bot.quote = "USDT"
-
-    fetched = {
-        "total": {"BTC": 0.0028398211190601, "USDT": 68.18073094671803},
-        "info": {
-            "data": [
-                {
-                    "totalEq": "285.6112921470932",
-                    "details": [
-                        {
-                            "ccy": "BTC",
-                            "cashBal": "0.0028398211190601",
-                            "eqUsd": "217.4360156588509",
-                            "upl": "0",
-                            "collateralEnabled": True,
-                        },
-                        {
-                            "ccy": "USDT",
-                            "cashBal": "76.92702623479187",
-                            "eqUsd": "68.17527648824229",
-                            "upl": "-8.746295288073837",
-                            "collateralEnabled": True,
-                        },
-                    ],
-                }
-            ]
-        },
-    }
-
-    async def _fetch_balance():
-        return fetched
-
-    bot.cca = SimpleNamespace(fetch_balance=_fetch_balance)
-
-    legacy_balance = await bot.fetch_balance()
-    _raw_snapshot, staged_balance = await bot.capture_balance_snapshot()
-
-    assert legacy_balance == pytest.approx(294.35758743516704)
-    assert staged_balance == pytest.approx(legacy_balance)
-
-
-def test_legacy_defx_prefers_existing_position_state_over_side():
-    bot = DefxBot.__new__(DefxBot)
-    bot.positions = {
-        "BTC/USDT:USDT": {
-            "long": {"size": 1.0},
-            "short": {"size": 0.0},
-        }
-    }
-    bot.has_position = lambda pside, symbol: abs(
-        float(bot.positions.get(symbol, {}).get(pside, {}).get("size", 0.0) or 0.0)
-    ) > 0.0
-    assert bot.determine_pos_side({"symbol": "BTC/USDT:USDT", "side": "sell"}) == "long"
 
 
 @pytest.mark.asyncio

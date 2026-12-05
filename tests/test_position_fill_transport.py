@@ -12,8 +12,9 @@ from test_fake_exchange import _scenario
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["create", "cancel"])
 @pytest.mark.parametrize("transport", ["ccxt", "fake", "bitunix"])
+@pytest.mark.parametrize("blocker", ["position_fill_settling", "stale_plan"])
 async def test_change_during_connector_queue_defers_at_transport(
-    action, transport, monkeypatch
+    action, transport, blocker, monkeypatch
 ):
     key = ("BTC/USDT:USDT", "long")
     sync = syncmod.PositionFillSync(lambda: 0.0)
@@ -79,13 +80,19 @@ async def test_change_during_connector_queue_defers_at_transport(
 
     guard = CreateFailureGuard()
     bot = SimpleNamespace(
-        cca=client, _position_fill_sync=sync, config={"live": {}},
+        cca=client, _position_fill_sync=sync,
+        config={"bot": {"portfolio": {"risk": {"hsl": {"scope": "coin"}}}}},
         _create_failure_guard=guard,
+        _orchestrator_uses_realized_pnl=lambda: False,
     )
 
-    owner = SimpleNamespace(_write_lock=asyncio.Lock(), admit=lambda order: True)
+    plan_is_current = True
+    owner = SimpleNamespace(
+        _write_lock=asyncio.Lock(), admit=lambda order, action=None: plan_is_current
+    )
     monkeypatch.setattr(hsl_live, "owner", lambda bot: owner)
-    bot._request_authoritative_confirmation = lambda scopes: None
+    confirmations = []
+    bot._request_authoritative_confirmation = confirmations.append
     ownership, cancellations, events = [], [], []
     bot.add_to_recent_order_cancellations = cancellations.append
     bot.log_order_action = lambda *a, **kw: None
@@ -107,7 +114,10 @@ async def test_change_during_connector_queue_defers_at_transport(
 
     task = asyncio.create_task(write(bot, dict(symbol=key[0], position_side=key[1])))
     await asyncio.wait_for(entered.wait(), 1.0)
-    sync.observe({key: (1.0, 100.0)})
+    if blocker == "position_fill_settling":
+        sync.observe({key: (1.0, 100.0)})
+    else:
+        plan_is_current = False
     if transport == "ccxt":
         # The ContextVar must not gate unrelated reads on the same client.
         await client.fetch("offline read")
@@ -125,6 +135,7 @@ async def test_change_during_connector_queue_defers_at_transport(
     )
     assert not sent
     assert not ownership and not cancellations and not events
+    assert not confirmations
     assert not guard.in_flight and guard.failures == 0
     assert syncmod._write_context.get() is None
     if transport == "fake":
@@ -145,6 +156,9 @@ async def test_fake_runner_settles_without_waiting_on_frozen_market_clock():
     class Bot:
         config = {"live": {}}
         cca = FakeCCXTClient(_scenario(), quote="USDT")
+
+        def _record_authoritative_surface(self, *args):
+            raise AssertionError("clock-only fixture must not acquire account snapshots")
 
         async def update_pnls(self, **kwargs):
             calls.append(syncmod.state(self).clock())
@@ -172,7 +186,7 @@ def test_submission_bookkeeping_waits_for_write_and_survives_ambiguous_retry():
     bot = SimpleNamespace(
         cca=SimpleNamespace(_position_fill_transport_guard=True),
         _position_fill_sync=gate,
-        config={},
+        config={"bot": {"portfolio": {"risk": {"hsl": {"scope": "coin"}}}}},
     )
     calls = []
     with syncmod.connector_context(bot, dict(symbol=key[0], position_side=key[1])):

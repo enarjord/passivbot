@@ -1039,8 +1039,8 @@ def test_live_smoke_report_summarizes_monitor_events_and_log_attention(tmp_path)
         "succeeded": 0,
         "failed": 1,
         "throttled": 0,
-        "failure_pct": 100,
-        "throttled_pct": 0,
+        "failure_percent": 100,
+        "throttled_percent": 0,
         "failed_reason_codes": {"request_timeout": 1},
         "failed_error_types": {"RequestTimeout": 1},
         "failed_surfaces": {"balance": 1},
@@ -1054,8 +1054,8 @@ def test_live_smoke_report_summarizes_monitor_events_and_log_attention(tmp_path)
                 "succeeded": 0,
                 "failed": 1,
                 "throttled": 0,
-                "failure_pct": 100,
-                "throttled_pct": 0,
+                "failure_percent": 100,
+                "throttled_percent": 0,
                 "statuses": {"failed": 1},
                 "reason_codes": {"request_timeout": 1},
                 "error_types": {"RequestTimeout": 1},
@@ -1185,8 +1185,8 @@ def test_live_smoke_report_summarizes_remote_call_timings(tmp_path):
         "succeeded": 3,
         "failed": 0,
         "throttled": 0,
-        "failure_pct": 0,
-        "throttled_pct": 0,
+        "failure_percent": 0,
+        "throttled_percent": 0,
         "groups_truncated": False,
         "groups": [
             {
@@ -1198,8 +1198,8 @@ def test_live_smoke_report_summarizes_remote_call_timings(tmp_path):
                 "succeeded": 1,
                 "failed": 0,
                 "throttled": 0,
-                "failure_pct": 0,
-                "throttled_pct": 0,
+                "failure_percent": 0,
+                "throttled_percent": 0,
                 "statuses": {"succeeded": 1},
                 "reason_codes": {"authoritative_open_orders": 1},
                 "elapsed_ms": {
@@ -1227,8 +1227,8 @@ def test_live_smoke_report_summarizes_remote_call_timings(tmp_path):
                 "succeeded": 2,
                 "failed": 0,
                 "throttled": 0,
-                "failure_pct": 0,
-                "throttled_pct": 0,
+                "failure_percent": 0,
+                "throttled_percent": 0,
                 "statuses": {"succeeded": 2},
                 "reason_codes": {"authoritative_balance": 2},
                 "elapsed_ms": {
@@ -1393,8 +1393,8 @@ def test_live_smoke_report_remote_call_health_totals_mixed_groups(tmp_path):
     assert health["succeeded"] == 8
     assert health["failed"] == 2
     assert health["throttled"] == 1
-    assert health["failure_pct"] == 18
-    assert health["throttled_pct"] == 9
+    assert health["failure_percent"] == 18
+    assert health["throttled_percent"] == 9
     assert health["failed_reason_codes"] == {"authoritative_balance": 2}
     assert health["failed_error_types"] == {"RequestTimeout": 2}
     assert health["failed_kinds"] == {"authoritative_state_fetch": 2}
@@ -1517,8 +1517,8 @@ def test_live_smoke_report_account_critical_remote_call_health_subset(tmp_path):
     assert account_health["succeeded"] == 2
     assert account_health["failed"] == 1
     assert account_health["throttled"] == 0
-    assert account_health["failure_pct"] == 33
-    assert account_health["throttled_pct"] == 0
+    assert account_health["failure_percent"] == 33
+    assert account_health["throttled_percent"] == 0
     assert account_health["failed_reason_codes"] == {"authoritative_balance": 1}
     assert account_health["failed_error_types"] == {"RequestTimeout": 1}
     assert account_health["failed_kinds"] == {"authoritative_state_fetch": 1}
@@ -2034,7 +2034,7 @@ def test_live_smoke_report_brief_summary_projects_top_level_counters(tmp_path):
         "bots": 0,
         "succeeded": 0,
         "failed": 0,
-        "failure_pct": 0,
+        "failure_percent": 0,
         "failed_bots": 0,
         "latest_failed_bots": 0,
         "recovered_bots": 0,
@@ -2175,8 +2175,8 @@ def test_live_smoke_report_remote_call_health_counts_throttled_events(tmp_path):
         "succeeded": 0,
         "failed": 0,
         "throttled": 1,
-        "failure_pct": 0,
-        "throttled_pct": 100,
+        "failure_percent": 0,
+        "throttled_percent": 100,
         "groups_truncated": False,
         "groups": [
             {
@@ -2187,8 +2187,8 @@ def test_live_smoke_report_remote_call_health_counts_throttled_events(tmp_path):
                 "succeeded": 0,
                 "failed": 0,
                 "throttled": 1,
-                "failure_pct": 0,
-                "throttled_pct": 100,
+                "failure_percent": 0,
+                "throttled_percent": 100,
                 "statuses": {"throttled": 1},
                 "raw_statuses": {"deferred": 1},
                 "reason_codes": {"rate_limited": 1},
@@ -2309,7 +2309,7 @@ def test_live_smoke_report_summarizes_fill_refresh_health(tmp_path):
     assert health["total"] == 3
     assert health["bots"] == 2
     assert health["failed"] == 1
-    assert health["failure_pct"] == 33
+    assert health["failure_percent"] == 33
     assert health["failed_bots"] == 1
     assert health["latest_failed_bots"] == 0
     assert health["recovered_groups"] == 1
@@ -2336,7 +2336,7 @@ def test_live_smoke_report_summarizes_fill_refresh_health(tmp_path):
         "total": 3,
         "bots": 2,
         "failed": 1,
-        "failure_pct": 33,
+        "failure_percent": 33,
         "failed_bots": 1,
         "latest_failed_bots": 0,
         "recovered_groups": 1,
@@ -2345,7 +2345,7 @@ def test_live_smoke_report_summarizes_fill_refresh_health(tmp_path):
 
 
 def test_live_smoke_report_problem_events_include_allowlisted_ema_data(tmp_path):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -3104,7 +3104,7 @@ def test_live_smoke_report_summarizes_exchange_config_refresh_health(tmp_path):
     assert health["total"] == 2
     assert health["succeeded"] == 1
     assert health["failed"] == 1
-    assert health["failure_pct"] == 50.0
+    assert health["failure_percent"] == 50.0
     assert health["bots"] == 1
     assert health["failed_bots"] == 1
     assert health["latest_failed_bots"] == 1
@@ -3135,7 +3135,7 @@ def test_live_smoke_report_summarizes_exchange_config_refresh_health(tmp_path):
         "bots": 1,
         "succeeded": 1,
         "failed": 1,
-        "failure_pct": 50.0,
+        "failure_percent": 50.0,
         "failed_bots": 1,
         "latest_failed_bots": 1,
         "recovered_bots": 0,
@@ -5467,7 +5467,7 @@ def test_live_smoke_report_summarizes_startup_phase_baselines(tmp_path):
                         "latest_ms": 3000,
                         "budget_ms": 2000,
                         "baseline_samples": 1,
-                        "usage_pct": 150,
+                        "usage_percent": 150,
                         "over_budget_by_ms": 1000,
                         "source": "prior_p95_ms",
                     },
@@ -5476,12 +5476,12 @@ def test_live_smoke_report_summarizes_startup_phase_baselines(tmp_path):
                         "latest_ms": 3000,
                         "budget_ms": 2000,
                         "baseline_samples": 1,
-                        "usage_pct": 150,
+                        "usage_percent": 150,
                         "over_budget_by_ms": 1000,
                         "source": "prior_p95_ms",
                     },
-                    "latest_elapsed_vs_p95_pct": 100,
-                    "latest_phase_vs_p95_pct": 100,
+                    "latest_elapsed_vs_p95_percent": 100,
+                    "latest_phase_vs_p95_percent": 100,
                     "readiness_scope": "account_critical",
                     "trading_impact": "protective_blocker",
                 },
@@ -5507,7 +5507,7 @@ def test_live_smoke_report_summarizes_startup_phase_baselines(tmp_path):
                         "latest_ms": 10000,
                         "budget_ms": 8000,
                         "baseline_samples": 1,
-                        "usage_pct": 125,
+                        "usage_percent": 125,
                         "over_budget_by_ms": 2000,
                         "source": "prior_p95_ms",
                     },
@@ -5516,12 +5516,12 @@ def test_live_smoke_report_summarizes_startup_phase_baselines(tmp_path):
                         "latest_ms": 7000,
                         "budget_ms": 6000,
                         "baseline_samples": 1,
-                        "usage_pct": 117,
+                        "usage_percent": 117,
                         "over_budget_by_ms": 1000,
                         "source": "prior_p95_ms",
                     },
-                    "latest_elapsed_vs_p95_pct": 100,
-                    "latest_phase_vs_p95_pct": 100,
+                    "latest_elapsed_vs_p95_percent": 100,
+                    "latest_phase_vs_p95_percent": 100,
                     "readiness_scope": "execution_loop",
                     "trading_impact": "protective_blocker",
                     "latest_details": (
@@ -5593,7 +5593,7 @@ def test_live_smoke_report_startup_budget_no_baseline(tmp_path):
         "latest_ms": 2000,
         "budget_ms": None,
         "baseline_samples": 0,
-        "usage_pct": None,
+        "usage_percent": None,
         "over_budget_by_ms": None,
         "source": "prior_p95_ms",
     }
@@ -5651,7 +5651,7 @@ def test_live_smoke_report_prefers_event_configured_startup_budgets(tmp_path):
         "latest_ms": 3_000,
         "budget_ms": 2_500,
         "baseline_samples": 1,
-        "usage_pct": 120,
+        "usage_percent": 120,
         "over_budget_by_ms": 500,
         "source": "config",
     }
@@ -5660,7 +5660,7 @@ def test_live_smoke_report_prefers_event_configured_startup_budgets(tmp_path):
         "latest_ms": 3_000,
         "budget_ms": 5_000,
         "baseline_samples": 1,
-        "usage_pct": 60,
+        "usage_percent": 60,
         "over_budget_by_ms": 0,
         "source": "config",
     }
@@ -5875,7 +5875,7 @@ def test_live_smoke_report_startup_budget_keeps_prior_restart_samples(tmp_path):
         "latest_ms": 2000,
         "budget_ms": 1000,
         "baseline_samples": 1,
-        "usage_pct": 200,
+        "usage_percent": 200,
         "over_budget_by_ms": 1000,
         "source": "prior_p95_ms",
     }
@@ -6377,7 +6377,7 @@ def test_live_smoke_report_summarizes_recent_risk_events(tmp_path):
                 ids={"cycle_id": "cy_risk_5"},
                 data={
                     "allowance": -12.3,
-                    "price_diff_pct": 10.0,
+                    "signed_entry_distance_fraction": 0.1,
                     "changed": True,
                 },
             ),
@@ -6394,7 +6394,7 @@ def test_live_smoke_report_summarizes_recent_risk_events(tmp_path):
                     "sides": {
                         "long": {
                             "allowance": -0.6064111797120435,
-                            "loss_allowance_pct": 0.01,
+                            "loss_allowance_fraction": 0.01,
                             "over_budget": True,
                         },
                     },
@@ -6427,7 +6427,7 @@ def test_live_smoke_report_summarizes_recent_risk_events(tmp_path):
             "total": 1,
             "source_counts": {"current_time_fallback": 1},
             "fallback_used": 1,
-            "fallback_used_pct": 100.0,
+            "fallback_used_percent": 100.0,
             "bots": 1,
             "symbols": {
                 "count": 1,
@@ -6452,9 +6452,9 @@ def test_live_smoke_report_summarizes_recent_risk_events(tmp_path):
                     "pside": "long",
                     "tier": "yellow",
                     "signal_mode": "coin",
-                    "dist_to_red": 0.02,
-                    "red_threshold": 0.1,
-                    "red_proximity_pct": 80.0,
+                    "red_threshold_gap_fraction": 0.02,
+                    "drawdown_threshold_fraction": 0.1,
+                    "red_threshold_proximity_percent": 80.0,
                     "latest_ts": 3000,
                 },
             ],
@@ -6536,7 +6536,7 @@ def test_live_smoke_report_summarizes_recent_risk_events(tmp_path):
                 "latest_ts": 5000,
                 "latest_data": {
                     "changed": True,
-                    "price_diff_pct": 10.0,
+                    "signed_entry_distance_fraction": 0.1,
                 },
                 "latest_ids": {"cycle_id": "cy_risk_5"},
             },
@@ -6615,12 +6615,12 @@ def test_live_smoke_report_summarizes_recent_risk_events(tmp_path):
     summary = summarize_live_smoke_report(report)
     summary_risk_json = json.dumps(summary["risk_events"], sort_keys=True)
     assert "drawdown_raw" not in summary_risk_json
-    assert "price_diff_pct" not in summary_risk_json
+    assert "signed_entry_distance_fraction" not in summary_risk_json
     assert summary["risk_events"]["hsl_flat_finalization_anchors"] == {
         "total": 1,
         "source_counts": {"current_time_fallback": 1},
         "fallback_used": 1,
-        "fallback_used_pct": 100.0,
+        "fallback_used_percent": 100.0,
         "bots": 1,
         "symbols": {
             "count": 1,
@@ -6635,7 +6635,7 @@ def test_live_smoke_report_summarizes_recent_risk_events(tmp_path):
             "pside": "long",
             "tier": "yellow",
             "signal_mode": "coin",
-            "red_proximity_pct": 80.0,
+            "red_threshold_proximity_percent": 80.0,
             "latest_ts": 3000,
         }
     ]
@@ -6644,7 +6644,7 @@ def test_live_smoke_report_summarizes_recent_risk_events(tmp_path):
         "total": 1,
         "source_counts": {"current_time_fallback": 1},
         "fallback_used": 1,
-        "fallback_used_pct": 100.0,
+        "fallback_used_percent": 100.0,
         "bots": 1,
         "symbols": {
             "count": 1,
@@ -6669,7 +6669,7 @@ def test_live_smoke_report_summarizes_recent_risk_events(tmp_path):
                 "pside": "long",
                 "tier": "yellow",
                 "signal_mode": "coin",
-                "red_proximity_pct": 80.0,
+                "red_threshold_proximity_percent": 80.0,
                 "latest_ts": 3000,
             }
         ],
@@ -6811,17 +6811,19 @@ def test_live_smoke_report_summarizes_recent_risk_events(tmp_path):
         },
     ]
     assert brief["risk_events"]["attention_groups_truncated"] is False
-    assert "red_proximity_pct" in json.dumps(summary["risk_events"]["hsl_status"])
+    assert "red_threshold_proximity_percent" in json.dumps(summary["risk_events"]["hsl_status"])
     assert "dist_to_red" not in json.dumps(summary["risk_events"]["hsl_status"])
-    assert "red_threshold" not in json.dumps(brief["risk_events"]["hsl_status"])
+    assert '"red_threshold":' not in json.dumps(brief["risk_events"]["hsl_status"])
+    assert "drawdown_threshold_fraction" not in json.dumps(brief["risk_events"]["hsl_status"])
     assert "drawdown_raw" not in json.dumps(brief["risk_events"]["hsl_status"])
     brief_risk_json = json.dumps(brief["risk_events"], sort_keys=True)
     assert "latest_data" in brief_risk_json
     assert "allowance" not in brief_risk_json
     assert '"sides":' not in brief_risk_json
-    assert "price_diff_pct" not in brief_risk_json
+    assert "signed_entry_distance_fraction" not in brief_risk_json
     assert "drawdown_raw" not in brief_risk_json
-    assert "red_threshold" not in brief_risk_json
+    assert '"red_threshold":' not in brief_risk_json
+    assert "drawdown_threshold_fraction" not in brief_risk_json
     assert "balance" not in brief_risk_json
     assert "flat-secret" not in brief_risk_json
     assert "unstuck-secret" not in brief_risk_json
@@ -6862,7 +6864,7 @@ def test_live_smoke_report_summarizes_hsl_cooldown_active_status(tmp_path):
                     "tier": "green",
                     "dist_to_red": 0.02,
                     "drawdown_score": 0.08,
-                    "red_threshold": 0.10,
+                    "drawdown_threshold_fraction": 0.10,
                 },
             ),
         ],
@@ -7009,8 +7011,8 @@ def test_live_smoke_report_summarizes_hsl_raw_red_pending(tmp_path):
                 "pside": "long",
                 "tier": "red",
                 "signal_mode": "coin",
-                "red_proximity_pct": 95.0,
-                "ema_gap_to_red_pct": 5.0,
+                "red_threshold_proximity_percent": 95.0,
+                "ema_red_threshold_gap_percent": 5.0,
                 "elapsed_minutes": 8,
                 "latest_ts": 2000,
             }
@@ -7034,8 +7036,8 @@ def test_live_smoke_report_summarizes_hsl_raw_red_pending(tmp_path):
                 "pside": "long",
                 "tier": "red",
                 "signal_mode": "coin",
-                "red_proximity_pct": 95.0,
-                "ema_gap_to_red_pct": 5.0,
+                "red_threshold_proximity_percent": 95.0,
+                "ema_red_threshold_gap_percent": 5.0,
                 "elapsed_minutes": 8,
                 "latest_ts": 2000,
             }
@@ -7050,7 +7052,8 @@ def test_live_smoke_report_summarizes_hsl_raw_red_pending(tmp_path):
     assert "drawdown_raw" not in rendered
     assert "drawdown_ema" not in rendered
     assert "dist_to_red" not in rendered
-    assert "red_threshold" not in rendered
+    assert '"red_threshold":' not in rendered
+    assert "drawdown_threshold_fraction" not in rendered
     assert "raw_excess" not in rendered
     assert "12345.67" not in rendered
     assert "98765.43" not in rendered
@@ -7474,7 +7477,7 @@ def test_live_smoke_report_projects_zero_bound_hard_problem_evidence(tmp_path):
 
 
 def test_live_smoke_report_summarizes_problem_event_groups(tmp_path):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -7663,8 +7666,8 @@ def test_live_smoke_report_time_window_filters_structured_problem_events(tmp_pat
         "succeeded": 0,
         "failed": 0,
         "throttled": 0,
-        "failure_pct": None,
-        "throttled_pct": None,
+        "failure_percent": None,
+        "throttled_percent": None,
         "groups_truncated": False,
         "groups": [],
     }
@@ -7678,7 +7681,7 @@ def test_live_smoke_report_time_window_filters_structured_problem_events(tmp_pat
 def test_live_smoke_report_log_scan_deduplicates_aliases_and_matches_levels(
     tmp_path,
 ):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -7709,7 +7712,7 @@ def test_live_smoke_report_log_scan_deduplicates_aliases_and_matches_levels(
         + "\n",
         encoding="utf-8",
     )
-    (logs_dir / "okx_faisal.log").symlink_to(log_file)
+    (logs_dir / "okx_account.log").symlink_to(log_file)
 
     report = build_live_smoke_report(
         tmp_path / "monitor",
@@ -7828,7 +7831,7 @@ def test_live_smoke_report_log_scan_classifies_risk_matches(tmp_path):
 
 
 def test_live_smoke_report_log_window_filters_parseable_timestamps(tmp_path):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -7842,7 +7845,7 @@ def test_live_smoke_report_log_window_filters_parseable_timestamps(tmp_path):
     )
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
-    (logs_dir / "okx_faisal.log").write_text(
+    (logs_dir / "okx_account.log").write_text(
         "\n".join(
             [
                 "1970-01-01T00:00:01Z ERROR stale before window",
@@ -7921,7 +7924,7 @@ def test_live_smoke_report_log_window_filters_parseable_timestamps(tmp_path):
 
 
 def test_live_smoke_report_log_window_drop_preserves_unparseable_hard_signal(tmp_path):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -7935,7 +7938,7 @@ def test_live_smoke_report_log_window_drop_preserves_unparseable_hard_signal(tmp
     )
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
-    (logs_dir / "okx_faisal.log").write_text(
+    (logs_dir / "okx_account.log").write_text(
         "\n".join(
             [
                 "1970-01-01T00:00:03Z ERROR exchange call failed",
@@ -8210,7 +8213,7 @@ def test_live_smoke_report_default_logs_root_follows_monitor_root(tmp_path, caps
 
 
 def test_live_smoke_report_cli_outputs_json_and_can_skip_logs(tmp_path, capsys):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -8258,7 +8261,7 @@ def test_live_smoke_report_cli_outputs_json_and_can_skip_logs(tmp_path, capsys):
 
 
 def test_live_smoke_report_cli_can_emit_concise_summary(tmp_path, capsys):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -8272,7 +8275,7 @@ def test_live_smoke_report_cli_can_emit_concise_summary(tmp_path, capsys):
     )
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
-    (logs_dir / "okx_faisal.log").write_text(
+    (logs_dir / "okx_account.log").write_text(
         "2026-06-25T00:00:00Z ERROR exchange timeout\n",
         encoding="utf-8",
     )
@@ -8310,7 +8313,7 @@ def test_live_smoke_report_cli_can_emit_concise_summary(tmp_path, capsys):
 
 
 def test_live_smoke_report_cli_can_emit_brief_summary(tmp_path, capsys):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -8331,7 +8334,7 @@ def test_live_smoke_report_cli_can_emit_brief_summary(tmp_path, capsys):
     )
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
-    (logs_dir / "okx_faisal.log").write_text(
+    (logs_dir / "okx_account.log").write_text(
         "2026-06-25T00:00:00Z ERROR exchange timeout\n",
         encoding="utf-8",
     )
@@ -8609,7 +8612,7 @@ def test_live_smoke_report_cli_rejects_unknown_section(capsys):
 
 
 def test_live_smoke_report_cli_brief_projects_event_tail_metadata(tmp_path, capsys):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -8663,7 +8666,7 @@ def test_live_smoke_report_cli_can_drop_unparseable_window_log_lines(
     tmp_path,
     capsys,
 ):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -8677,7 +8680,7 @@ def test_live_smoke_report_cli_can_drop_unparseable_window_log_lines(
     )
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
-    (logs_dir / "okx_faisal.log").write_text(
+    (logs_dir / "okx_account.log").write_text(
         "\n".join(
             [
                 "1970-01-01T00:00:03Z ERROR fresh in window",
@@ -8777,7 +8780,7 @@ def test_live_smoke_report_process_status_matches_supervisor_config(
             )
         ],
     )
-    supervisor_config = tmp_path / "bots_vps5.yaml"
+    supervisor_config = tmp_path / "bots.yaml"
     supervisor_config.write_text(
         "\n".join(
             [
@@ -8991,11 +8994,11 @@ def test_live_smoke_report_summarizes_current_process_pressure(
         "rss_kb_total": 225000,
         "rss_kb_max": 150000,
         "rss_reporting_processes": 3,
-        "cpu_pct_total": 19.75,
-        "cpu_pct_max": 10.25,
+        "cpu_total_percent": 19.75,
+        "cpu_max_percent": 10.25,
         "cpu_reporting_processes": 2,
-        "mem_pct_total": 20.5,
-        "mem_pct_max": 15.0,
+        "memory_total_percent": 20.5,
+        "memory_max_percent": 15.0,
         "mem_reporting_processes": 2,
     }
 
@@ -9252,8 +9255,8 @@ def test_live_smoke_report_process_status_reports_duplicates_and_extra_live_proc
             "ppid": 1,
             "age_s": 46,
             "stat": "S",
-            "cpu_pct": 0.1,
-            "mem_pct": 1.0,
+            "cpu_percent": 0.1,
+            "memory_percent": 1.0,
             "rss_kb": 70000,
             "account": "okx_old",
             "config_path": "configs/old.json",
@@ -9280,7 +9283,7 @@ def test_live_smoke_report_process_scan_without_config_is_observational(
     tmp_path,
     monkeypatch,
 ):
-    events_dir = tmp_path / "monitor" / "okx" / "okx_faisal" / "events"
+    events_dir = tmp_path / "monitor" / "okx" / "okx_account" / "events"
     _write_ndjson(
         events_dir / "current.ndjson",
         [
@@ -9300,7 +9303,7 @@ def test_live_smoke_report_process_scan_without_config_is_observational(
                 (
                     "321 1 S 0.5 2.0 "
                     "/root/passivbot/venv/bin/passivbot live "
-                    "configs/v8.json -u okx_faisal"
+                    "configs/v8.json -u okx_account"
                 )
             ],
             None,
@@ -9319,7 +9322,7 @@ def test_live_smoke_report_process_scan_without_config_is_observational(
     assert report["processes"]["running_live_total"] == 1
     assert report["processes"]["unexpected_running"] == []
     assert report["processes"]["running"][0]["command_key"] == (
-        "passivbot live configs/v8.json -u okx_faisal"
+        "passivbot live configs/v8.json -u okx_account"
     )
 
 
@@ -9333,11 +9336,11 @@ def test_live_smoke_report_flags_account_hsl_with_launch_balance_override(
     config_path.write_text(
         json.dumps(
             {
-                "live": {"hsl_signal_mode": "unified"},
+                "live": {},
                 "bot": {
-                    "hsl": {"enabled": True},
-                    "long": {"hsl": {"enabled": True}},
-                    "short": {"hsl": {"enabled": False}},
+                    "portfolio": {
+                        "risk": {"hsl": {"scope": "portfolio", "enabled": True}},
+                    },
                 },
             }
         ),
@@ -9376,6 +9379,7 @@ def test_live_smoke_report_flags_account_hsl_with_launch_balance_override(
     report = build_live_smoke_report(
         tmp_path / "monitor",
         logs_root=None,
+        repo_root=tmp_path,
         supervisor_config=supervisor_config,
     )
     summary = summarize_live_smoke_report(report)
@@ -9400,7 +9404,7 @@ def test_live_smoke_report_flags_account_hsl_with_launch_balance_override(
     assert issue["code"] == "hsl_balance_override_account_level_replay_unsafe"
     assert issue["severity"] == "error"
     assert issue["account"] == "ebybitsub03"
-    assert issue["hsl_signal_mode"] == "unified"
+    assert issue["hsl_signal_mode"] == "portfolio"
     assert issue["enabled_scopes"] == ["portfolio"]
     assert issue["balance_override_active"] is True
     assert issue["balance_override_source"] == "argument"
@@ -9422,13 +9426,11 @@ def test_live_smoke_report_allows_coin_hsl_with_balance_override(
     config_path.write_text(
         json.dumps(
             {
-                "live": {
-                    "hsl_signal_mode": "coin",
-                    "balance_override": 1000,
-                },
+                "live": {"account": {"balance_override": 1000}},
                 "bot": {
-                    "long": {"hsl": {"enabled": True}},
-                    "short": {"hsl": {"enabled": True}},
+                    "portfolio": {"risk": {"hsl": {"scope": "coin"}}},
+                    "long": {"risk": {"hsl": {"enabled": True}}},
+                    "short": {"risk": {"hsl": {"enabled": True}}},
                 },
             }
         ),
@@ -9453,6 +9455,7 @@ def test_live_smoke_report_allows_coin_hsl_with_balance_override(
     report = build_live_smoke_report(
         tmp_path / "monitor",
         logs_root=None,
+        repo_root=tmp_path,
         include_processes=True,
     )
 
@@ -9477,10 +9480,10 @@ def test_live_smoke_report_uses_coin_default_for_missing_hsl_signal_mode_with_ba
     config_path.write_text(
         json.dumps(
             {
-                "live": {"balance_override": 1000},
+                "live": {"account": {"balance_override": 1000}},
                 "bot": {
-                    "long": {"hsl": {"enabled": True}},
-                    "short": {"hsl": {"enabled": False}},
+                    "long": {"risk": {"hsl": {"enabled": True}}},
+                    "short": {"risk": {"hsl": {"enabled": False}}},
                 },
             }
         ),
@@ -9505,6 +9508,7 @@ def test_live_smoke_report_uses_coin_default_for_missing_hsl_signal_mode_with_ba
     report = build_live_smoke_report(
         tmp_path / "monitor",
         logs_root=None,
+        repo_root=tmp_path,
         include_processes=True,
     )
 
@@ -9547,7 +9551,7 @@ def test_live_smoke_report_includes_repository_metadata(tmp_path, monkeypatch):
 
     repository = report["repository"]
     assert report["ok"] is True
-    assert repository == {
+    assert {**repository, "root": str(Path(repository["root"]).expanduser())} == {
         "root": str(tmp_path.resolve()),
         "is_git_repo": True,
         "branch": "v8",
@@ -9634,7 +9638,7 @@ def test_live_smoke_report_discovers_repository_from_monitor_root(
     report = build_live_smoke_report(repo_root / "monitor", logs_root=None)
 
     assert set(roots) == {repo_root.resolve()}
-    assert report["repository"]["root"] == str(repo_root.resolve())
+    assert Path(report["repository"]["root"]).expanduser() == repo_root.resolve()
     assert report["repository"]["dirty"] is False
 
 
@@ -9657,7 +9661,8 @@ def test_live_smoke_report_repository_metadata_is_observational_on_git_error(
 
     assert report["ok"] is True
     assert report["hard_failures"] == 0
-    assert report["repository"] == {
+    repository = report["repository"]
+    assert {**repository, "root": str(Path(repository["root"]).expanduser())} == {
         "root": str(tmp_path.resolve()),
         "is_git_repo": False,
         "branch": None,

@@ -1,5 +1,3 @@
-import json
-import re
 import os
 from typing import Callable, Optional, Dict
 
@@ -13,27 +11,9 @@ except ImportError:  # pragma: no cover
     Figure = object
 import pandas as pd
 import numpy as np
-import time
 
-try:  # pragma: no cover - optional
-    from colorama import init, Fore
-except ImportError:  # pragma: no cover
-
-    def init():
-        return None
-
-    class _Dummy:
-        def __getattr__(self, _):
-            return ""
-
-    Fore = _Dummy()
-from prettytable import PrettyTable
-from config.shared_bot import flatten_shared_bot_side
-from config.pnl_lookback import parse_pnls_max_lookback_days
-from config_utils import dump_config
+from live.diagnostic_valuation import observe_signed_entry_distance_fraction
 from utils import make_get_filepath
-from pure_funcs import denumpyize, ts_to_date
-import passivbot_rust as pbr
 
 plt.rcParams["figure.figsize"] = [21, 13]
 
@@ -67,325 +47,6 @@ def plot_two_series(series1: pd.Series, series2: pd.Series, *, title: str = ""):
         fig.suptitle(title)
     fig.tight_layout()
     return fig
-
-
-def make_table(result_):
-    result = result_.copy()
-    if "result" not in result:
-        result["result"] = result
-    table = PrettyTable(["Metric", "Value"])
-    table.align["Metric"] = "l"
-    table.align["Value"] = "l"
-    table.title = "Summary"
-
-    table.add_row(
-        ["Exchange", result["exchange"] if "exchange" in result else "unknown"]
-    )
-    table.add_row(
-        ["Market type", result["market_type"] if "market_type" in result else "unknown"]
-    )
-    table.add_row(["Symbol", result["symbol"] if "symbol" in result else "unknown"])
-    table.add_row(
-        [
-            "Passivbot mode",
-            result["passivbot_mode"] if "passivbot_mode" in result else "unknown",
-        ]
-    )
-    table.add_row(
-        [
-            "ADG n subdivisions",
-            (
-                result["adg_n_subdivisions"]
-                if "adg_n_subdivisions" in result
-                else "unknown"
-            ),
-        ]
-    )
-    table.add_row(["No. days", pbr.round_dynamic(result["result"]["n_days"], 2)])
-    table.add_row(
-        ["Starting balance", pbr.round_dynamic(result["result"]["starting_balance"], 6)]
-    )
-    for title, key, precision, mul, suffix in [
-        ("Win rate", "win_rate", 4, 100, "%"),
-        ("Worst trade loss", "trade_loss_max", 4, 100, "%"),
-    ]:
-        if key in result["result"]:
-            table.add_row(
-                [
-                    title,
-                    f"{pbr.round_dynamic(result['result'][key] * mul, precision)}{suffix}",
-                ]
-            )
-    for side in ["long", "short"]:
-        if side not in result:
-            result[side] = {"enabled": result[f"do_{side}"]}
-        if result[side]["enabled"]:
-            table.add_row([" ", " "])
-            table.add_row([side.capitalize(), True])
-            profit_color = (
-                Fore.RED
-                if f"final_balance_{side}" in result["result"]
-                and result["result"][f"final_balance_{side}"]
-                < result["result"]["starting_balance"]
-                else Fore.RESET
-            )
-            for title, key, precision, mul, suffix in [
-                ("ADG per exposure", f"adg_per_exposure_{side}", 3, 100, "%"),
-                (
-                    "ADG weighted per exposure",
-                    f"adg_weighted_per_exposure_{side}",
-                    3,
-                    100,
-                    "%",
-                ),
-                ("Max drawdown", f"drawdown_max_{side}", 5, 100, "%"),
-                (
-                    "Drawdown mean of 1% worst (hourly)",
-                    f"drawdown_1pct_worst_mean_{side}",
-                    5,
-                    100,
-                    "%",
-                ),
-                ("Sharpe Ratio (daily)", f"sharpe_ratio_{side}", 6, 1, ""),
-                ("Loss to profit ratio", f"loss_profit_ratio_{side}", 4, 1, ""),
-                (
-                    "P.A. distance mean of 1% worst (hourly)",
-                    f"pa_distance_1pct_worst_mean_{side}",
-                    6,
-                    1,
-                    "",
-                ),
-                ("#newline", "", 0, 0, ""),
-                ("Final balance", f"final_balance_{side}", 6, 1, ""),
-                ("Final equity", f"final_equity_{side}", 6, 1, ""),
-                ("Net PNL + fees", f"net_pnl_plus_fees_{side}", 6, 1, ""),
-                ("Net Total gain", f"gain_{side}", 4, 100, "%"),
-                ("Average daily gain", f"adg_{side}", 3, 100, "%"),
-                ("Average daily gain weighted", f"adg_weighted_{side}", 3, 100, "%"),
-                ("Exposure ratios mean", f"exposure_ratios_mean_{side}", 5, 1, ""),
-                ("Price action distance mean", f"pa_distance_mean_{side}", 6, 1, ""),
-                ("Price action distance std", f"pa_distance_std_{side}", 6, 1, ""),
-                ("Price action distance max", f"pa_distance_max_{side}", 6, 1, ""),
-                ("Closest bankruptcy", f"closest_bkr_{side}", 4, 100, "%"),
-                ("Lowest equity/balance ratio", f"eqbal_ratio_min_{side}", 4, 1, ""),
-                (
-                    "Mean of 10 worst eq/bal ratios (hourly)",
-                    f"eqbal_ratio_mean_of_10_worst_{side}",
-                    4,
-                    1,
-                    "",
-                ),
-                (
-                    "Equity/balance ratio std",
-                    f"equity_balance_ratio_std_{side}",
-                    4,
-                    1,
-                    "",
-                ),
-                (
-                    "Ratio of time spent at max exposure",
-                    f"time_at_max_exposure_{side}",
-                    4,
-                    1,
-                    "",
-                ),
-            ]:
-                if key in result["result"]:
-                    val = pbr.round_dynamic(result["result"][key] * mul, precision)
-                    table.add_row(
-                        [
-                            title,
-                            f"{profit_color}{val}{suffix}{Fore.RESET}",
-                        ]
-                    )
-                elif title == "#newline":
-                    table.add_row([" ", " "])
-            for title, key in [
-                ("No. fills", f"n_fills_{side}"),
-                ("No. entries", f"n_entries_{side}"),
-                ("No. closes", f"n_closes_{side}"),
-                ("No. initial entries", f"n_ientries_{side}"),
-                ("No. reentries", f"n_rentries_{side}"),
-                ("No. unstuck/EMA entries", f"n_unstuck_entries_{side}"),
-                ("No. unstuck/EMA closes", f"n_unstuck_closes_{side}"),
-                ("No. normal closes", f"n_normal_closes_{side}"),
-            ]:
-                if key in result["result"]:
-                    table.add_row([title, result["result"][key]])
-            for title, key, precision in [
-                ("Average n fills per day", f"avg_fills_per_day_{side}", 3),
-                ("Mean hours stuck", f"hrs_stuck_avg_{side}", 6),
-                ("Max hours stuck", f"hrs_stuck_max_{side}", 6),
-            ]:
-                if key in result["result"]:
-                    table.add_row(
-                        [title, pbr.round_dynamic(result["result"][key], precision)]
-                    )
-
-            if f"pnl_sum_{side}" in result["result"]:
-                profit_color = (
-                    Fore.RED if result["result"][f"pnl_sum_{side}"] < 0 else Fore.RESET
-                )
-
-                table.add_row(
-                    [
-                        "PNL sum",
-                        f"{profit_color}{pbr.round_dynamic(result['result'][f'pnl_sum_{side}'], 4)}{Fore.RESET}",
-                    ]
-                )
-            for title, key, precision in [
-                ("Profit sum", f"profit_sum_{side}", 4),
-                ("Loss sum", f"loss_sum_{side}", 4),
-                ("Fee sum", f"fee_sum_{side}", 4),
-                ("Biggest pos cost", f"biggest_psize_quote_{side}", 4),
-                ("Volume quote", f"volume_quote_{side}", 6),
-                ("Biggest pos size", f"biggest_psize_{side}", 3),
-            ]:
-                if key in result["result"]:
-                    table.add_row(
-                        [title, pbr.round_dynamic(result["result"][key], precision)]
-                    )
-    return table
-
-
-def dump_plots(
-    result: dict,
-    longs: pd.DataFrame,
-    shorts: pd.DataFrame,
-    sdf: pd.DataFrame,
-    df: pd.DataFrame,
-    n_parts: int = None,
-    disable_plotting: bool = False,
-):
-    init(autoreset=True)
-    plt.rcParams["figure.figsize"] = [21, 13]
-    try:
-        pd.set_option("display.precision", 10)
-    except Exception as e:
-        print("error setting pandas precision", e)
-
-    result["plots_dirpath"] = make_get_filepath(
-        os.path.join(
-            result["plots_dirpath"],
-            f"{ts_to_date(time.time())[:19].replace(':', '')}",
-            "",
-        )
-    )
-    # sdf = sdf.set_index(pd.to_datetime(pd.to_datetime(sdf.timestamp * 1000 * 1000)))
-    # longs = longs.set_index(pd.to_datetime(pd.to_datetime(sdf.timestamp * 1000 * 1000)))
-    # shorts = shorts.set_index(pd.to_datetime(pd.to_datetime(sdf.timestamp * 1000 * 1000)))
-    longs.to_csv(result["plots_dirpath"] + "fills_long.csv")
-    shorts.to_csv(result["plots_dirpath"] + "fills_short.csv")
-    sdf.to_csv(result["plots_dirpath"] + "stats.csv")
-    table = make_table(result)
-
-    dump_config(result, result["plots_dirpath"] + "live_config.json")
-    json.dump(
-        denumpyize(result), open(result["plots_dirpath"] + "result.json", "w"), indent=4
-    )
-
-    print("writing backtest_result.txt...\n")
-    with open(f"{result['plots_dirpath']}backtest_result.txt", "w") as f:
-        output = table.get_string(border=True, padding_width=1)
-        print(output)
-        f.write(re.sub("\033\\[([0-9]+)(;[0-9]+)*m", "", output))
-
-    if disable_plotting:
-        return
-    n_parts = (
-        n_parts
-        if n_parts is not None
-        else min(12, max(3, int(pbr.round_up(result["n_days"] / 14, 1.0))))
-    )
-    for side, fdf in [("long", longs), ("short", shorts)]:
-        if result[side]["enabled"]:
-            plt.clf()
-            fig = plot_fills(
-                df, fdf, plot_whole_df=True, title=f"Overview Fills {side.capitalize()}"
-            )
-            if not fig:
-                continue
-            fig.savefig(f"{result['plots_dirpath']}whole_backtest_{side}.png")
-            print(f"\nplotting balance and equity {side} {result['plots_dirpath']}...")
-            plt.clf()
-            sdf[f"balance_{side}"].plot()
-            sdf[f"equity_{side}"].plot(
-                title=f"Balance and equity {side.capitalize()}",
-                xlabel="Time",
-                ylabel="Balance",
-            )
-            plt.savefig(
-                f"{result['plots_dirpath']}balance_and_equity_sampled_{side}.png"
-            )
-
-            if result["passivbot_mode"] == "clock":
-                spans = sorted(
-                    [
-                        result[side]["ema_span_0"],
-                        (result[side]["ema_span_0"] * result[side]["ema_span_1"])
-                        ** 0.5,
-                        result[side]["ema_span_1"],
-                    ]
-                )
-                emas = pd.DataFrame(
-                    {
-                        f"ema_{span}": df.price.ewm(span=span, adjust=False).mean()
-                        for span in spans
-                    },
-                    index=df.index,
-                )
-                ema_dist_lower = result[side][
-                    "ema_dist_entry" if side == "long" else "ema_dist_close"
-                ]
-                ema_dist_upper = result[side][
-                    "ema_dist_entry" if side == "short" else "ema_dist_close"
-                ]
-                if abs(ema_dist_lower) < 0.1:
-                    df = df.join(
-                        pd.DataFrame(
-                            {"ema_band_lower": emas.min(axis=1) * (1 - ema_dist_lower)},
-                            index=df.index,
-                        )
-                    )
-                if abs(ema_dist_upper) < 0.1:
-                    df = df.join(
-                        pd.DataFrame(
-                            {"ema_band_upper": emas.max(axis=1) * (1 + ema_dist_upper)},
-                            index=df.index,
-                        )
-                    )
-            for z in range(n_parts):
-                start_ = z / n_parts
-                end_ = (z + 1) / n_parts
-                print(
-                    f"{side} {z} of {n_parts} {start_ * 100:.2f}% to {end_ * 100:.2f}%"
-                )
-                fig = plot_fills(
-                    df,
-                    fdf.iloc[int(len(fdf) * start_) : int(len(fdf) * end_)],
-                    title=f"Fills {side} {z+1} of {n_parts}",
-                )
-                if fig is not None:
-                    fig.savefig(
-                        f"{result['plots_dirpath']}backtest_{side}{z + 1}of{n_parts}.png"
-                    )
-                else:
-                    print(f"no {side} fills...")
-            if result["passivbot_mode"] == "clock":
-                if "ema_band_lower" in df.columns:
-                    df = df.drop(["ema_band_lower"], axis=1)
-                if "ema_band_upper" in df.columns:
-                    df = df.drop(["ema_band_upper"], axis=1)
-
-    print("plotting wallet exposures...")
-    plt.clf()
-    sdf.wallet_exposure_short = sdf.wallet_exposure_short.abs() * -1
-    sdf[["wallet_exposure_long", "wallet_exposure_short"]].plot(
-        title="Wallet exposures: +long, -short",
-        xlabel="Time",
-        ylabel="Wallet Exposure",
-    )
-    plt.savefig(f"{result['plots_dirpath']}wallet_exposures_plot.png")
 
 
 def plot_fills(df, fdf_, side: int = 0, plot_whole_df: bool = False, title=""):
@@ -545,9 +206,9 @@ def scale_array(xs, bottom, top):
     return scaled_xs
 
 
-def plot_fills_long(hlcvs, fdf, coins, coin, start_pct=0.0, end_pct=1.0):
-    start_idx = int(round(len(hlcvs) * start_pct))
-    end_idx = int(round(len(hlcvs) * end_pct))
+def plot_fills_long(hlcvs, fdf, coins, coin, start_fraction=0.0, end_fraction=1.0):
+    start_idx = int(round(len(hlcvs) * start_fraction))
+    end_idx = int(round(len(hlcvs) * end_fraction))
     coin_idx = coins.index(coin)
     cdf = pd.DataFrame(hlcvs[:, coin_idx, 2]).loc[start_idx:end_idx]
     fdfc = fdf[fdf.coin == coin].set_index("index").loc[start_idx:end_idx]
@@ -563,10 +224,10 @@ def plot_fills_long(hlcvs, fdf, coins, coin, start_pct=0.0, end_pct=1.0):
     return cdf, fdfc
 
 
-def plot_fills_multi(symbol, sdf, fdf, start_pct=0.0, end_pct=1.0):
+def plot_fills_multi(symbol, sdf, fdf, start_fraction=0.0, end_fraction=1.0):
     plt.clf()
-    start_minute = int(sdf.index[-1] * start_pct)
-    end_minute = int(sdf.index[-1] * end_pct)
+    start_minute = int(sdf.index[-1] * start_fraction)
+    end_minute = int(sdf.index[-1] * end_fraction)
     sdfc = sdf.loc[start_minute:end_minute]
     fdfc = fdf.loc[start_minute:end_minute]
     fdfc = fdfc[fdfc.symbol == symbol]
@@ -597,10 +258,10 @@ def plot_fills_multi(symbol, sdf, fdf, start_pct=0.0, end_pct=1.0):
     return plt
 
 
-def plot_pnls_long_short(sdf, fdf, start_pct=0.0, end_pct=1.0, symbol=None):
+def plot_pnls_long_short(sdf, fdf, start_fraction=0.0, end_fraction=1.0, symbol=None):
     plt.clf()
-    start_minute = int(sdf.index[-1] * start_pct)
-    end_minute = int(sdf.index[-1] * end_pct)
+    start_minute = int(sdf.index[-1] * start_fraction)
+    end_minute = int(sdf.index[-1] * end_fraction)
     fdfc = fdf.loc[start_minute:end_minute]
     if symbol is not None:
         fdfc = fdfc[fdfc.symbol == symbol]
@@ -613,15 +274,15 @@ def plot_pnls_long_short(sdf, fdf, start_pct=0.0, end_pct=1.0, symbol=None):
     return plt
 
 
-def plot_pnls_separate(sdf, fdf, start_pct=0.0, end_pct=1.0, symbols=None):
+def plot_pnls_separate(sdf, fdf, start_fraction=0.0, end_fraction=1.0, symbols=None):
     plt.clf()
     if symbols is None:
         symbols = [c[: c.find("_price")] for c in sdf.columns if "_price" in c]
     elif isinstance(symbols, str):
         symbols = [symbols]
     plt.clf()
-    start_minute = int(sdf.index[-1] * start_pct)
-    end_minute = int(sdf.index[-1] * end_pct)
+    start_minute = int(sdf.index[-1] * start_fraction)
+    end_minute = int(sdf.index[-1] * end_fraction)
     fdfc = fdf.loc[start_minute:end_minute]
     for symbol in symbols:
         ax = fdfc[fdfc.symbol == symbol].pnl.cumsum().plot()
@@ -630,12 +291,12 @@ def plot_pnls_separate(sdf, fdf, start_pct=0.0, end_pct=1.0, symbols=None):
 
 
 def plot_pnls_stuck(
-    sdf, fdf, symbol=None, start_pct=0.0, end_pct=1.0, unstuck_threshold=0.9
+    sdf, fdf, symbol=None, start_fraction=0.0, end_fraction=1.0, unstuck_threshold=0.9
 ):
     plt.clf()
     symbols = [c[: c.find("_price")] for c in sdf.columns if "_price" in c]
-    start_minute = int(sdf.index[-1] * start_pct)
-    end_minute = int(sdf.index[-1] * end_pct)
+    start_minute = int(sdf.index[-1] * start_fraction)
+    end_minute = int(sdf.index[-1] * end_fraction)
     sdfc = sdf.loc[start_minute:end_minute]
     fdfc = fdf.loc[start_minute:end_minute]
     any_stuck = np.zeros(len(sdfc))
@@ -668,8 +329,8 @@ def plot_pnls_stuck(
 def plot_fills_forager(
     fdf: pd.DataFrame,
     hlcvs_df: pd.DataFrame,
-    start_pct=0.0,
-    end_pct=1.0,
+    start_fraction=0.0,
+    end_fraction=1.0,
     whole=False,
     clear: bool = True,
     *,
@@ -689,8 +350,8 @@ def plot_fills_forager(
         hlcc = hlcvs_df[source_cols].loc[fdf.iloc[0].minute : fdf.iloc[-1].minute]
     fdfc = fdf.set_index(fdf.minute.astype(int))
 
-    start_minute = int(hlcc.index[0] + hlcc.index[-1] * start_pct)
-    end_minute = int(hlcc.index[0] + hlcc.index[-1] * end_pct)
+    start_minute = int(hlcc.index[0] + hlcc.index[-1] * start_fraction)
+    end_minute = int(hlcc.index[0] + hlcc.index[-1] * end_fraction)
     hlcc = hlcc[(hlcc.index >= start_minute) & (hlcc.index <= end_minute)]
     fdfc = fdfc[(fdfc.index >= start_minute) & (fdfc.index <= end_minute)]
 
@@ -836,7 +497,7 @@ def plot_fills_forager(
                 "pprices_short",
             ]
         )
-    ax.legend(legend)
+    ax.legend(legend, loc="upper left")
     ax.set_xlabel("datetime" if minute_to_datetime is not None else "minute")
     return plt
 
@@ -1165,6 +826,7 @@ def create_forager_hard_stop_drawdown_figure(
         autoplot=autoplot,
         return_figures=(not autoplot) if return_figures is None else return_figures,
         display=_ipy_display,
+        trace=(hard_stop_plot_data.get("hsl_trace") if hard_stop_plot_data else None),
     )
 
 
@@ -1173,8 +835,8 @@ def create_forager_coin_figures(
     fdf: pd.DataFrame,
     hlcvs: np.ndarray,
     figsize=(21, 13),
-    start_pct=0.0,
-    end_pct=1.0,
+    start_fraction=0.0,
+    end_fraction=1.0,
     coin=None,
     on_figure: Optional[Callable[[str, Figure], None]] = None,
     close_after_callback: bool = True,
@@ -1200,7 +862,8 @@ def create_forager_coin_figures(
                 hlcvs_df["timestamp"] = ts_arr[: len(hlcvs_df)]
         plt.figure(figsize=figsize)
         plot_fills_forager(
-            fdfc, hlcvs_df, clear=False, start_pct=start_pct, end_pct=end_pct
+            fdfc, hlcvs_df, clear=False,
+            start_fraction=start_fraction, end_fraction=end_fraction,
         )
         fig = plt.gcf()
         ax = fig.axes[0] if fig.axes else fig.add_subplot(111)
@@ -1326,9 +989,9 @@ def plot_pareto_front(df, metrics, minimize=(True, True)):
 def add_metrics_to_fdf(fdf):
     # Signed wallet exposure: long positive, short negative.
     fdf.loc[:, "wallet_exposure"] = fdf.psize * fdf.pprice / fdf.balance
-    fdf.loc[:, "pprice_dist"] = fdf.apply(
-        lambda x: pbr.calc_pprice_diff_int(
-            0 if "long" in x.type else 1, x.pprice, x.price
+    fdf.loc[:, "signed_entry_distance_fraction"] = fdf.apply(
+        lambda x: observe_signed_entry_distance_fraction(
+            "long" if "long" in x.type else "short", x.pprice, x.price
         ),
         axis=1,
     )

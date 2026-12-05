@@ -4,17 +4,15 @@
 
 :warning: **Used at one's own risk** :warning:
 
-Latest tagged release: **[v8.2.1](docs/release_notes_v8.2.1.md)**.
-A clone of `master` includes subsequent changes listed under
-[Unreleased](CHANGELOG.md#unreleased). See [release status and version meanings](docs/releases.md)
-before choosing a revision; these docs describe the revision you are viewing.
+Latest tagged release: **[v9.0.0](docs/release_notes_v9.0.0.md)** (2026-12-05).
+See [release selection](docs/releases.md) for pinned tags and
+[Unreleased](CHANGELOG.md#unreleased) for development changes.
 
-> **Upgrading from v7:** v8 is a breaking config and strategy release. Do not
-> start v8 live with an unreviewed v7 config. Read the
-> [v8.0.0 upgrade notes](docs/release_notes_v8.0.0.md) and use the explicit
-> `passivbot tool migrate-config-v7` helper when preserving v7 trailing-grid
-> behavior.
-
+> **V9 configuration transition:** this revision accepts the final canonical v9 layout.
+> Use the [explicit released-v8 converter](docs/v8_to_v9_migration.md), review semantic
+> choices and backtest the result. For rollback, see the
+> [v8.2.1 reference](docs/releases.md#v8-rollback-reference). The v7 strategy and its
+> migration command are removed.
 
 ## Overview
 
@@ -25,7 +23,6 @@ It operates on perpetual futures derivatives markets, automatically creating and
 Order planning is computed by a shared Rust orchestrator used by both live trading and backtesting for speed and consistency. Also included is an optimizer, which finds better configurations by iterating thousands of backtests with different candidates, converging on the optimal ones with an evolutionary algorithm.  
 
 Lighter users: see [signer setup and exchange-specific behavior](docs/exchanges/lighter.md).
-Binance Portfolio Margin users: see [setup and supported collateral](docs/exchanges/binance_portfolio_margin.md).
 
 ## Strategy
 
@@ -34,8 +31,7 @@ as price moves against it, subject to configured exposure and risk limits. Re-en
 average entry price, while closes seek a configured profit margin or use trailing confirmation.
 Entry sizes, distances, and trailing behavior are configurable.
 
-The `ema_anchor` strategy is also available. `trailing_grid_v7` is a deprecated compatibility
-strategy for explicit v7 migrations. See the [bot configuration guide](docs/config.bot.md) for
+The `ema_anchor` strategy is also available. See the [bot configuration guide](docs/config.bot.md) for
 strategy-specific parameters.
 
 ### Trailing Orders
@@ -43,13 +39,13 @@ In addition to grid-based entries and closes, Passivbot may be configured to uti
 
 For trailing entries, the bot waits for the price to move beyond a specified threshold and then retrace by a defined percentage before placing a re-entry order. Similarly, for trailing closes, the bot waits before placing its closing orders until after the price has moved favorably by a threshold percentage and then retraced by a specified percentage. This may result in the bot locking in profits more effectively by exiting positions when the market shows signs of reversing instead of at a fixed distance from average entry price.
 
-Grid and trailing orders may be combined, such that the robot enters or closes a whole or a part of the position as grid orders and/or as trailing orders.
+In `trailing_martingale`, entries and closes each independently act as passive recursive limit orders when their effective retracement is `<= 0`, or as trailing-confirmation orders when their effective retracement is `> 0`.
 
 ### Forager
-The Forager feature dynamically chooses which approved markets may open positions. It first prunes low relative-volume candidates, then ranks the remaining markets with configurable weights for quote volume, EMA readiness, 1m log-range volatility, and optional [unilateralness](docs/forager.md#unilateralness).
+The Forager feature dynamically chooses which approved markets may open positions. It ranks eligible markets with configurable weights for quote volume, EMA readiness, 1m log-range volatility and RMS directionality.
 
 ### Unstucking Mechanism
-Passivbot manages underperforming, or "stuck", positions by realizing small losses over time. If multiple positions are stuck, the bot prioritizes positions with the smallest gap between the entry price and current market price for "unstucking". Losses are limited by ensuring that the account balance does not fall under a set percentage below the past peak balance.  
+Passivbot manages underperforming, or "stuck", positions by realizing small losses over time. If multiple positions are stuck, the bot prioritizes positions with the smallest gap between the entry price and current market price for "unstucking". A continuous net-realized loss memory limits its allowance, with a separate account-wide loss gate for non-panic closes.
 
 ## Installation
 
@@ -58,26 +54,13 @@ To install Passivbot and its dependencies, follow the steps below.
 Passivbot supports **Python 3.12 and Python 3.14**. Python 3.13 is not supported by the pinned
 dependency set.
 
-### Upgrading a v7 config
+### Configuration upgrades
 
-V8 does not silently reinterpret v7 strategy fields. To preserve v7
-trailing-grid behavior while moving the config into canonical v8 shape, run:
-
-```sh
-passivbot tool migrate-config-v7 \
-  path/to/config_v7.json \
-  path/to/config_v8_trailing_grid_v7.json \
-  --report path/to/v7_migration_report.json
-```
-
-The helper writes the deprecated compatibility strategy `trailing_grid_v7`;
-it does not translate the config into the new `trailing_martingale` strategy.
-If unsupported or ambiguous fields require manual review, the command returns
-nonzero and does not write the output config unless
-`--allow-manual-review-output` is explicitly supplied. Review the report and
-backtest the result before considering a live run. New configs and new
-optimization work should start from
-`configs/examples/default_trailing_martingale_long.json`.
+Copy the [maintained template](configs/examples/default_trailing_martingale_long.json) to a
+private file and review the strategy, market universe, and exposure before use. Follow the
+[v8 migration guide](docs/v8_to_v9_migration.md) for supported source versions, explicit spans,
+metric formulas, and search-policy acknowledgments. Preserve the original config and matching
+checkout for rollback. Normal loading requires a v9 config.
 
 ### Step 1: Clone the Repository
 
@@ -88,7 +71,8 @@ git clone https://github.com/enarjord/passivbot.git
 cd passivbot
 ```
 
-This checks out `master`. For a fixed tagged version, follow [release selection](docs/releases.md).
+This checks out `master`, the released v9 line. Follow
+[release selection](docs/releases.md) for a fixed tag and use the docs from that revision.
 
 
 ### Step 2: Install Rust
@@ -150,15 +134,8 @@ python3 -m pip install -e .
 
 ### Step 5 (optional): Build Rust Extensions
 
-Passivbot will attempt to build the necessary Rust extensions automatically, but they can also be built manually by navigating to the `passivbot-rust` directory and using `maturin`:
-
-```sh
-cd passivbot-rust
-maturin develop --release
-cd ..
-```
-
-If changes in the Rust source are detected, recompilation is needed, which Passivbot will attempt to do automatically when starting. To manually recompile, use the commands given above.
+Editable installation builds the Rust extension. To rebuild after a Rust change and verify the
+loaded artifact against the checkout, follow the [Rust extension runbook](docs/ai/runbooks/rust_extension.md#rebuild-and-verify).
 
 ### Step 6: Add API keys
 
@@ -168,7 +145,8 @@ Make a copy of the api-keys template file:
 cp api-keys.json.example api-keys.json
 ```
 
-Add your keys to api-keys.json.
+Add your keys to `api-keys.json` and restrict access to that file. Keep the file, private configs,
+and runtime logs out of commits, public issues, and Docker build contexts.
 
 ### Step 7: Run Passivbot
 
@@ -176,25 +154,30 @@ Add your keys to api-keys.json.
 > To ensure cache folder names are Windows-compatible (even outside Windows), set the environment variable `WINDOWS_COMPATIBILITY=1`.   
 > This is only required in certain scenarios, e.g., running under Docker (Linux) while mounting the `caches` folder to a Windows host.
 
-To start the bot with the default settings, run:
+Use a reviewed private config with the intended `live.account.user`, explicit side activation,
+and an approved coin universe. Inspect it offline with
+[`live-config-preflight`](docs/tools.md#monitor-tooling) and backtest it before starting live.
 
 ```sh
-passivbot live -u {account_name_from_api-keys.json}
+passivbot live configs/private/live.json
 ```
 
-or make a new configuration file, using `configs/examples/default_trailing_martingale_long.json` as a starting point, and start the bot with:
+To opt into the built-in starter for live trading, add the intended exchange account to your
+local `api-keys.json` under the alias `passivbot_default`, then run `passivbot live`. This
+starter enables long entries. A live launch can contact the exchange, change account settings,
+and place or cancel orders. Use the [offline fake harness](docs/fake_live.md) to test without
+an exchange.
 
+With the full install, `passivbot backtest` and `passivbot optimize` also run from the built-in
+starter. They use cached market data where available and public data sources otherwise. Suite mode
+is opt-in with `--suite`.
 
-```sh
-passivbot live path/to/config.json
-```
+The direct-script entrypoints `python3 src/main.py ...`, `python3 src/backtest.py ...`,
+and `python3 src/optimize.py ...` also accept the current configuration.
 
-Legacy direct-script entrypoints such as `python3 src/main.py ...`, `python3 src/backtest.py ...`,
-and `python3 src/optimize.py ...` still work unchanged for backwards compatibility.
-
-The canonical hardcoded defaults live in `src/config/schema.py`. The example config
-`configs/examples/default_trailing_martingale_long.json` provides the maintained default strategy profile, so
-copying it is the recommended starting point for new configs.
+The built-in starter matches the [shipped example](configs/examples/default_trailing_martingale_long.json).
+Copy the example to customize it. See [Config Workflow](docs/config_workflow.md) for how bare
+commands, explicit config files, and CLI overrides select their settings.
 
 ### Logging
 

@@ -1,49 +1,145 @@
-use crate::analysis::{
-    analyze_backtest_pair, analyze_backtest_pair_with_profile, analyze_backtest_usd_with_profile,
-    FillActivityMetrics,
-};
-use crate::backtest::Backtest;
+use crate::backtest::{BacktestEngine, CoreMetricsSetupError};
 use crate::closes::{
     calc_closes_long, calc_closes_short, calc_next_close_long, calc_next_close_short,
     calc_trailing_martingale_close_diagnostic,
 };
 use crate::constants::{LONG, SHORT};
+use crate::core_metrics::{CoreMetricsResult, Metric, MetricRequest, MetricStatus};
 use crate::entries::{
     calc_entries_long, calc_entries_short, calc_next_entry_long, calc_next_entry_short,
 };
 use crate::risk::{
-    calc_twel_enforcer_actions, calc_unstucking_action, gate_entries_by_twel, GateEntriesCandidate,
-    GateEntriesDecision, GateEntriesPosition, TwelEnforcerInputPosition, UnstuckPositionInput,
+    calc_twel_enforcer_actions, gate_entries_by_twel, GateEntriesCandidate,
+    GateEntriesDecision, GateEntriesPosition, TwelEnforcerInputPosition,
 };
 use crate::strategies::ema_anchor::calc_quote_prices as calc_ema_anchor_quote_prices;
 use crate::strategies::registry::{strategy_kind_from_name, strategy_kind_names, strategy_spec};
-use crate::strategies::trailing_grid_v7::calc_trailing_grid_v7_diagnostics;
 use crate::strategies::{
-    EmaAnchorParams, EmaGateMode, StrategySide, TrailingGridV7Params,
-    TrailingMartingaleCloseParams, TrailingMartingaleEntryParams,
+    EmaAnchorParams, EmaGateMode, StrategySide, TrailingMartingaleCloseParams,
+    TrailingMartingaleEntryParams,
 };
 use crate::trailing::{
     trailing_bundle_to_tuple, tuple_to_trailing_bundle, update_trailing_bundle_sequence,
 };
-use crate::types::{Analysis, OrderType};
+use crate::types::OrderType;
 use crate::types::{
-    BacktestParams, BotParams, BotParamsPair, CoinMeta, EMABands, Equities,
+    validate_hlcvs_shape, BacktestParams, BotParams, BotParamsPair, CoinMeta, EMABands,
     EquityHardStopLossConfig, ExchangeParams, ForagerScoreWeights, HlcvsBundle, HlcvsMeta,
     OrderBook, Position, RuntimeOrderContext, StateParams, StrategyParamsPairValue,
     TrailingPriceBundle, TwelEnforcerPolicy,
 };
-use ndarray::Array2;
-use numpy::{IntoPyArray, PyArray1, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray3};
-use pyo3::exceptions::PyValueError;
+use crate::utils::GpuMarketPriceStep;
+use ndarray::{Array2, Array3};
+use numpy::{
+    IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyReadonlyArray3,
+};
+use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyList};
+use pyo3::types::{PyAny, PyBool, PyDict, PyList};
 use pyo3::PyObject;
 use serde::Serialize;
 use serde_json::{self, Value};
 use std::str::FromStr;
 use std::time::Instant;
 
-type BacktestPyResult = (PyObject, PyObject, Py<PyDict>, Py<PyDict>, PyObject);
+pyo3::create_exception!(passivbot_rust, MissingEmaError, PyValueError);
+pyo3::create_exception!(passivbot_rust, NoEvaluatedIntervalError, PyValueError);
+
+type BacktestPyResult = (PyObject, PyObject, Py<PyDict>, PyObject);
+
+/// Native CPU market execution counts, SELL lane0 and BUY lane1.
+///
+/// The borrowed f64 input may be strided. Windows use global inclusive row
+/// indices; only cells outside a declared window receive the zero sentinel.
+#[pyfunction]
+#[pyo3(signature = (closes_f64_2d_strided, price_steps_f64_list, slippage_f64, first_valid_indices_list, last_valid_indices_list, row_offset_int=0))]
+pub fn prepare_gpu_market_execution_ticks<'py>(
+    py: Python<'py>,
+    closes_f64_2d_strided: PyReadonlyArray2<'py, f64>,
+    price_steps_f64_list: Vec<f64>,
+    slippage_f64: f64,
+    first_valid_indices_list: Vec<i64>,
+    last_valid_indices_list: Vec<i64>,
+    row_offset_int: i64,
+) -> PyResult<Bound<'py, PyArray3<i32>>> {
+    let closes = closes_f64_2d_strided.as_array();
+    let (rows, coins) = closes.dim();
+    if coins == 0
+        || price_steps_f64_list.len() != coins
+        || first_valid_indices_list.len() != coins
+        || last_valid_indices_list.len() != coins
+    {
+        return Err(PyValueError::new_err(
+            "GPU market closes require a nonempty coin axis and one step/window per coin",
+        ));
+    }
+    if !slippage_f64.is_finite() || slippage_f64 < 0.0 {
+        return Err(PyValueError::new_err(
+            "GPU market slippage must be finite and nonnegative",
+        ));
+    }
+    let row_count = i64::try_from(rows)
+        .map_err(|_| PyValueError::new_err("GPU market row count exceeds int64"))?;
+    if row_offset_int < 0 || row_offset_int.checked_add(row_count).is_none() {
+        return Err(PyValueError::new_err(
+            "GPU market row offset must be nonnegative and its chunk end must fit int64",
+        ));
+    }
+    let mut price_steps = Vec::new();
+    price_steps
+        .try_reserve_exact(coins)
+        .map_err(|_| PyMemoryError::new_err("Unable to allocate GPU market price steps"))?;
+    for (coin, step) in price_steps_f64_list.into_iter().enumerate() {
+        let step = GpuMarketPriceStep::new(step).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "GPU market price step must be finite and nonnegative for coin {coin}"
+            ))
+        })?;
+        price_steps.push(step);
+        let first = first_valid_indices_list[coin];
+        let last = last_valid_indices_list[coin];
+        if first <= last && first < 0 {
+            return Err(PyValueError::new_err(format!(
+                "Active GPU market window must use nonnegative indices for coin {coin}"
+            )));
+        }
+    }
+    let count = rows
+        .checked_mul(coins)
+        .and_then(|cells| cells.checked_mul(2))
+        .filter(|count| *count <= isize::MAX as usize / std::mem::size_of::<i32>())
+        .ok_or_else(|| {
+            PyValueError::new_err("GPU market output shape overflows addressable size")
+        })?;
+    let mut values = Vec::<i32>::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| PyMemoryError::new_err("Unable to allocate GPU market tick output"))?;
+    values.resize(count, 0);
+    for row in 0..rows {
+        let global_row = row_offset_int + row as i64;
+        for coin in 0..coins {
+            if global_row < first_valid_indices_list[coin]
+                || global_row > last_valid_indices_list[coin]
+            {
+                continue;
+            }
+            let ticks = price_steps[coin]
+                .execution_ticks(closes[(row, coin)], slippage_f64)
+                .map_err(|message| {
+                    PyValueError::new_err(format!(
+                        "{message}; global row {global_row}, coin {coin}"
+                    ))
+                })?;
+            let start = (row * coins + coin) * 2;
+            values[start..start + 2].copy_from_slice(&ticks);
+        }
+    }
+    let output = Array3::from_shape_vec((rows, coins, 2), values)
+        .map_err(|_| PyValueError::new_err("Invalid GPU market tick output shape"))?;
+    Ok(output.into_pyarray_bound(py))
+}
 
 const OPTIMIZE_PROFILE_ENV: &str = "PASSIVBOT_OPTIMIZE_PROFILE";
 const RUST_PROFILE_KEY: &str = "_rust_profile";
@@ -91,67 +187,156 @@ fn profile_to_py_dict(
     Ok(py_profile.unbind())
 }
 
-fn apply_fill_activity_metrics(analysis: &mut Analysis, metrics: FillActivityMetrics) {
-    analysis.fills_active_days_count = metrics.fills_active_days_count;
-    analysis.fills_active_days_ratio = metrics.fills_active_days_ratio;
-    analysis.fills_active_symbols_count = metrics.fills_active_symbols_count;
-    analysis.fills_analysis_duration_days = metrics.fills_analysis_duration_days;
-    analysis.fills_count = metrics.fills_count;
-    analysis.fills_count_close = metrics.fills_count_close;
-    analysis.fills_count_entry = metrics.fills_count_entry;
-    analysis.fills_count_long = metrics.fills_count_long;
-    analysis.fills_count_short = metrics.fills_count_short;
-    analysis.fills_entry_per_close = metrics.fills_entry_per_close;
-    analysis.fills_gap_longest_days = metrics.fills_gap_longest_days;
-    analysis.fills_gap_mean_hours = metrics.fills_gap_mean_hours;
-    analysis.fills_gap_median_hours = metrics.fills_gap_median_hours;
-    analysis.fills_gap_p95_hours = metrics.fills_gap_p95_hours;
-    analysis.fills_gap_p99_hours = metrics.fills_gap_p99_hours;
-    analysis.fills_gap_time_weighted_mean_hours = metrics.fills_gap_time_weighted_mean_hours;
-    analysis.fills_per_day = metrics.fills_per_day;
-    analysis.fills_per_day_close = metrics.fills_per_day_close;
-    analysis.fills_per_day_entry = metrics.fills_per_day_entry;
-    analysis.fills_per_day_long = metrics.fills_per_day_long;
-    analysis.fills_per_day_per_position_slot = metrics.fills_per_day_per_position_slot;
-    analysis.fills_per_day_per_position_slot_long = metrics.fills_per_day_per_position_slot_long;
-    analysis.fills_per_day_per_position_slot_short = metrics.fills_per_day_per_position_slot_short;
-    analysis.fills_per_day_short = metrics.fills_per_day_short;
-    analysis.fills_top_symbol_share = metrics.fills_top_symbol_share;
+/// One source-owned catalog for configuration, capability checks and result versions.
+#[pyfunction]
+pub fn get_core_metric_catalog(py: Python<'_>) -> PyResult<PyObject> {
+    let catalog = PyDict::new_bound(py);
+    catalog.set_item("definition_version", crate::core_metrics::CORE_METRIC_DEFINITION_VERSION)?;
+    catalog.set_item("year_days", crate::core_metrics::YEAR_DAYS)?;
+    catalog.set_item("default_ew_half_life_days", crate::core_metrics::DEFAULT_EW_HALF_LIFE_DAYS)?;
+    let definitions = PyList::empty_bound(py);
+    for definition in &crate::core_metrics::METRIC_CATALOG {
+        definitions.append(struct_to_py_dict(py, definition)?)?;
+    }
+    catalog.set_item("metrics", definitions)?;
+    Ok(catalog.into_py(py))
 }
 
-fn calc_backtest_completion_ratio(
-    equities: &Equities,
-    backtest_params: &BacktestParams,
-    n_timesteps: usize,
-) -> f64 {
-    let interval_ms = backtest_params
-        .candle_interval_minutes
-        .max(1)
-        .saturating_mul(60_000);
-    let requested_start_ts = backtest_params.requested_start_timestamp_ms;
-    let requested_end_ts = backtest_params
-        .first_timestamp_ms
-        .saturating_add((n_timesteps as u64).saturating_mul(interval_ms));
-    if requested_end_ts <= requested_start_ts {
-        return 1.0;
-    }
-    let Some(&first_equity_ts) = equities.timestamps_ms.first() else {
-        return 0.0;
+#[pyfunction]
+pub fn get_core_gpu_observation_catalog(py: Python<'_>) -> PyResult<PyObject> {
+    json_value_to_py(py, &crate::core_metrics_gpu::observation_catalog())
+}
+
+#[pyfunction]
+#[pyo3(signature = (values, metric_names, origin_timestamp_ms, observation_interval_ms, intended_end_timestamp_ms, ew_half_life_days=None, hsl_effective_policy_enabled=None))]
+pub fn core_metrics_from_gpu_observations(
+    py: Python<'_>,
+    values: PyReadonlyArray2<'_, f32>,
+    metric_names: Vec<String>,
+    origin_timestamp_ms: u64,
+    observation_interval_ms: u64,
+    intended_end_timestamp_ms: u64,
+    ew_half_life_days: Option<&Bound<'_, PyAny>>,
+    hsl_effective_policy_enabled: Option<Vec<bool>>,
+) -> PyResult<PyObject> {
+    let half_life = match ew_half_life_days {
+        Some(item) if !item.is_none() => {
+            if item.is_instance_of::<PyBool>() {
+                return Err(PyValueError::new_err("ew_half_life_days must be a finite positive number"));
+            }
+            let value = item.extract::<f64>()?;
+            if !value.is_finite() || value <= 0.0 {
+                return Err(PyValueError::new_err("ew_half_life_days must be finite and positive"));
+            }
+            value
+        }
+        _ => crate::core_metrics::DEFAULT_EW_HALF_LIFE_DAYS,
     };
-    let Some(&last_equity_ts) = equities.timestamps_ms.last() else {
-        return 0.0;
-    };
-    if last_equity_ts < first_equity_ts {
-        return 0.0;
+    let array = values.as_array();
+    if array.ncols() != crate::core_metrics_gpu::OBSERVATION_FIELDS.len() {
+        return Err(PyValueError::new_err("GPU core observation packet width mismatch"));
     }
-    let final_covered_ts = last_equity_ts.saturating_add(interval_ms);
-    let covered_end_ts = requested_end_ts.min(final_covered_ts);
-    let covered_span = covered_end_ts.saturating_sub(requested_start_ts);
-    let requested_span = requested_end_ts.saturating_sub(requested_start_ts);
-    if requested_span == 0 {
-        return 1.0;
+    let rows = array.as_slice().ok_or_else(|| {
+        PyValueError::new_err("GPU core observations must be a contiguous float32 matrix")
+    })?;
+    // The replay owns this host packet and keeps it immutable during finalization.
+    let batch_size = array.nrows();
+    let (request, results) = py
+        .allow_threads(|| {
+            crate::core_metrics_gpu::finalize_observations(
+                rows,
+                batch_size,
+                &metric_names,
+                origin_timestamp_ms,
+                observation_interval_ms,
+                intended_end_timestamp_ms,
+                Some(half_life),
+                hsl_effective_policy_enabled.as_deref(),
+            )
+        })
+        .map_err(PyValueError::new_err)?;
+    let output = PyList::empty_bound(py);
+    for (result, liquidated) in results {
+        output.append(core_metrics_to_py(py, &result, liquidated, request)?)?;
     }
-    ((covered_span as f64) / (requested_span as f64)).clamp(0.0, 1.0)
+    Ok(output.into_py(py))
+}
+
+/// Keep raw mathematical status separate from standard-JSON-safe scalar values.
+fn core_metrics_to_py(
+    py: Python<'_>,
+    result: &CoreMetricsResult,
+    liquidated: bool,
+    request: MetricRequest,
+) -> PyResult<Py<PyDict>> {
+    let analysis = PyDict::new_bound(py);
+    let statuses = PyDict::new_bound(py);
+    for (name, value) in &result.metrics {
+        let status_name = match value.status {
+            MetricStatus::Finite => {
+                let numeric = value.value.filter(|x| x.is_finite()).ok_or_else(|| {
+                    PyValueError::new_err(format!("finite core metric {name} has no finite value"))
+                })?;
+                analysis.set_item(*name, numeric)?;
+                continue;
+            }
+            MetricStatus::PositiveInfinity => "positive_infinity",
+            MetricStatus::NegativeInfinity => "negative_infinity",
+            MetricStatus::Undefined => "undefined",
+            MetricStatus::Invalid => "invalid",
+        };
+        analysis.set_item(*name, py.None())?;
+        let status = PyDict::new_bound(py);
+        if let Some(reason) = value.reason {
+            status.set_item(pyo3::intern!(py, "reason"), reason)?;
+        }
+        status.set_item(pyo3::intern!(py, "status"), status_name)?;
+        statuses.set_item(*name, status)?;
+    }
+    analysis.set_item(pyo3::intern!(py, "metric_status"), statuses)?;
+
+    let metadata = PyDict::new_bound(py);
+    let facts = &result.metadata;
+    macro_rules! field {
+        ($name:ident) => {
+            metadata.set_item(pyo3::intern!(py, stringify!($name)), facts.$name)?
+        };
+    }
+    // Keep the same key order and nulls as the serialized representation.
+    field!(actual_end_timestamp_ms);
+    if request.needs_daily_returns() {
+        field!(daily_first_close_timestamp_ms);
+        field!(daily_last_close_timestamp_ms);
+        field!(daily_return_count);
+    }
+    field!(definition_version);
+    field!(equity_observation_count);
+    if request.contains(Metric::CagrEw) {
+        metadata.set_item(
+            pyo3::intern!(py, "ew_half_life_days"),
+            facts.ew_half_life_days.filter(|value| value.is_finite()),
+        )?;
+    }
+    field!(fill_count);
+    if request.needs_holding() {
+        field!(holding_episode_count);
+    }
+    field!(hsl_enabled);
+    field!(hsl_execution_episode_count);
+    field!(hsl_trigger_count);
+    field!(intended_end_timestamp_ms);
+    field!(observation_interval_ms);
+    if request.contains(Metric::PeakRecoveryMax) {
+        field!(peak_recovery_tail_censored);
+    }
+    field!(start_timestamp_ms);
+    metadata.set_item(
+        pyo3::intern!(py, "year_days"),
+        facts.year_days.is_finite().then_some(facts.year_days),
+    )?;
+    analysis.set_item(pyo3::intern!(py, "metric_metadata"), metadata)?;
+    analysis.set_item(pyo3::intern!(py, "liquidated"), liquidated)?;
+    Ok(analysis.unbind())
 }
 
 #[pyclass(name = "HlcvsBundle", module = "passivbot_rust", unsendable)]
@@ -162,12 +347,14 @@ pub struct HlcvsBundlePy {
 #[pymethods]
 impl HlcvsBundlePy {
     #[new]
-    #[pyo3(signature = (hlcvs, btc_usd, timestamps, meta))]
+    #[pyo3(signature = (hlcvs, btc_usd, timestamps, meta, eligibility=None, eligibility_rows=None))]
     pub fn new(
         hlcvs: Py<PyArray3<f64>>,
         btc_usd: Py<PyArray1<f64>>,
         timestamps: Py<PyArray1<i64>>,
         meta: &Bound<'_, PyAny>,
+        eligibility: Option<Py<PyArray2<u8>>>,
+        eligibility_rows: Option<Py<PyArray1<i32>>>,
     ) -> PyResult<Self> {
         let parsed_meta = hlcvs_meta_from_py(meta)?;
         let bundle = HlcvsBundle {
@@ -175,6 +362,8 @@ impl HlcvsBundlePy {
             btc_usd,
             timestamps,
             meta: parsed_meta,
+            eligibility,
+            eligibility_rows,
         };
         Python::with_gil(|py| bundle.validate_shapes(py))?;
         Ok(Self { inner: bundle })
@@ -193,6 +382,21 @@ impl HlcvsBundlePy {
     #[getter]
     pub fn timestamps<'py>(&self, py: Python<'py>) -> PyObject {
         self.inner.timestamps.clone_ref(py).into_py(py)
+    }
+
+    #[getter]
+    pub fn eligibility(&self, py: Python<'_>) -> Option<PyObject> {
+        self.inner
+            .eligibility
+            .as_ref()
+            .map(|a| a.clone_ref(py).into_py(py))
+    }
+    #[getter]
+    pub fn eligibility_rows(&self, py: Python<'_>) -> Option<PyObject> {
+        self.inner
+            .eligibility_rows
+            .as_ref()
+            .map(|a| a.clone_ref(py).into_py(py))
     }
 
     #[getter]
@@ -259,6 +463,13 @@ fn get_u64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<u64> {
 }
 
 fn parse_coin_meta(dict: &Bound<'_, PyDict>, default_index: usize) -> PyResult<CoinMeta> {
+    for retired in ["maker_fee", "taker_fee"] {
+        if dict.get_item(retired)?.is_some() {
+            return Err(PyValueError::new_err(format!(
+                "unsupported retired native coin metadata field '{retired}'; rebuild the current metadata"
+            )));
+        }
+    }
     let index = dict
         .get_item("index")?
         .map(|val| val.extract::<usize>())
@@ -320,8 +531,8 @@ fn parse_coin_meta(dict: &Bound<'_, PyDict>, default_index: usize) -> PyResult<C
         min_qty: fval!("min_qty"),
         min_cost: fval!("min_cost"),
         c_mult: fval!("c_mult"),
-        maker_fee: fval!("maker_fee"),
-        taker_fee: fval!("taker_fee"),
+        maker_fee_fraction: fval!("maker_fee_fraction"),
+        taker_fee_fraction: fval!("taker_fee_fraction"),
         first_valid_index: usize_val!("first_valid_index"),
         last_valid_index: usize_val!("last_valid_index"),
         warmup_minutes: usize_val!("warmup_minutes"),
@@ -342,8 +553,8 @@ fn coin_meta_to_dict<'py>(py: Python<'py>, meta: &CoinMeta) -> PyResult<Bound<'p
     dict.set_item("min_qty", meta.min_qty)?;
     dict.set_item("min_cost", meta.min_cost)?;
     dict.set_item("c_mult", meta.c_mult)?;
-    dict.set_item("maker_fee", meta.maker_fee)?;
-    dict.set_item("taker_fee", meta.taker_fee)?;
+    dict.set_item("maker_fee_fraction", meta.maker_fee_fraction)?;
+    dict.set_item("taker_fee_fraction", meta.taker_fee_fraction)?;
     dict.set_item("first_valid_index", meta.first_valid_index)?;
     dict.set_item("last_valid_index", meta.last_valid_index)?;
     dict.set_item("warmup_minutes", meta.warmup_minutes)?;
@@ -510,6 +721,12 @@ fn validate_ema_anchor_series_inputs(
                 "lows[{i}] must be finite and > 0"
             )));
         }
+        if highs[i] < lows[i] {
+            return Err(PyValueError::new_err(format!(
+                "highs[{i}] ({}) must be >= lows[{i}] ({})",
+                highs[i], lows[i]
+            )));
+        }
         if !closes[i].is_finite() || closes[i] <= 0.0 {
             return Err(PyValueError::new_err(format!(
                 "closes[{i}] must be finite and > 0"
@@ -555,16 +772,16 @@ fn calc_ema_anchor_quote_series(
         ..Default::default()
     };
 
-    let ema_alpha_0 = clamp_alpha(2.0 / (params.ema_span_0 + 1.0));
-    let ema_alpha_1 = clamp_alpha(2.0 / (params.ema_span_1 + 1.0));
-    let ema_alpha_2 = clamp_alpha(2.0 / ((params.ema_span_0 * params.ema_span_1).sqrt() + 1.0));
-    let vol_1m_alpha = if params.offset_volatility_ema_span_1m > 0.0 {
-        clamp_alpha(2.0 / (params.offset_volatility_ema_span_1m + 1.0))
+    let ema_alpha_0 = clamp_alpha(2.0 / (params.ema_span_0_minutes + 1.0));
+    let ema_alpha_1 = clamp_alpha(2.0 / (params.ema_span_1_minutes + 1.0));
+    let ema_alpha_2 = clamp_alpha(2.0 / ((params.ema_span_0_minutes * params.ema_span_1_minutes).sqrt() + 1.0));
+    let vol_1m_alpha = if params.offset_log_range_ema_span_minutes > 0.0 {
+        clamp_alpha(2.0 / (params.offset_log_range_ema_span_minutes + 1.0))
     } else {
         0.0
     };
-    let vol_1h_alpha = if params.offset_volatility_ema_span_1h > 0.0 {
-        clamp_alpha(2.0 / (params.offset_volatility_ema_span_1h + 1.0))
+    let vol_1h_alpha = if params.offset_log_range_ema_span_1h_candles > 0.0 {
+        clamp_alpha(2.0 / (params.offset_log_range_ema_span_1h_candles + 1.0))
     } else {
         0.0
     };
@@ -577,12 +794,15 @@ fn calc_ema_anchor_quote_series(
     let mut ema_1_den = 1.0;
     let mut ema_2_den = 1.0;
 
+    let mut vol_1m = 0.0;
     let mut vol_1m_num = 0.0;
-    let mut vol_1m_den = 1.0;
+    let mut vol_1m_den = 0.0;
 
     let mut vol_1h = 0.0;
     let mut vol_1h_num = 0.0;
-    let mut vol_1h_den = 1.0;
+    let mut vol_1h_den = 0.0;
+    let need_1h = vol_1h_alpha > 0.0 && params.offset_log_range_1h_slope != 0.0;
+    let need_1m = vol_1m_alpha > 0.0 && params.offset_log_range_1m_slope != 0.0;
 
     let first_ts_ms = timestamps[0] as u64;
     let mut current_hour_boundary = (first_ts_ms / 3_600_000u64) * 3_600_000u64;
@@ -600,14 +820,16 @@ fn calc_ema_anchor_quote_series(
         let close = closes[i];
         let hour_boundary = (current_ts / 3_600_000u64) * 3_600_000u64;
         if hour_boundary > current_hour_boundary {
-            if bucket_seen && bucket_high > 0.0 && bucket_low > 0.0 {
+            if bucket_seen && bucket_high > 0.0 && bucket_low > 0.0 && bucket_high >= bucket_low {
                 let hour_log_range = (bucket_high / bucket_low).ln();
-                vol_1h = update_adjusted_ema_py(
-                    hour_log_range,
-                    vol_1h_alpha,
-                    &mut vol_1h_num,
-                    &mut vol_1h_den,
-                );
+                if vol_1h_alpha > 0.0 {
+                    vol_1h = crate::utils::update_bias_corrected_ema(
+                        hour_log_range,
+                        vol_1h_alpha,
+                        &mut vol_1h_num,
+                        &mut vol_1h_den,
+                    );
+                }
             }
             current_hour_boundary = hour_boundary;
             bucket_high = f64::MIN;
@@ -618,26 +840,51 @@ fn calc_ema_anchor_quote_series(
         let ema_1 = update_adjusted_ema_py(close, ema_alpha_1, &mut ema_1_num, &mut ema_1_den);
         let ema_2 = update_adjusted_ema_py(close, ema_alpha_2, &mut ema_2_num, &mut ema_2_den);
 
-        let log_range = (high / low).ln();
-        let vol_1m =
-            update_adjusted_ema_py(log_range, vol_1m_alpha, &mut vol_1m_num, &mut vol_1m_den);
+        if vol_1m_alpha > 0.0 {
+            let log_range = (high / low).ln();
+            vol_1m = crate::utils::update_bias_corrected_ema(
+                log_range,
+                vol_1m_alpha,
+                &mut vol_1m_num,
+                &mut vol_1m_den,
+            );
+        }
 
-        let lower = ema_0.min(ema_1).min(ema_2);
-        let upper = ema_0.max(ema_1).max(ema_2);
-        let state = StateParams {
-            balance: balances[i],
-            order_book: OrderBook {
-                bid: close,
-                ask: close,
-            },
-            ema_bands: EMABands { upper, lower },
-            volatility_ema_1m: vol_1m,
-            volatility_ema_1h: vol_1h,
-        };
-        let (bid, ask) =
-            calc_ema_anchor_quote_prices(&state, &exchange, &params, position_sizes[i], 1.0);
-        bids.push(bid);
-        asks.push(ask);
+        let eff_1h = if vol_1h_den > 0.0 { vol_1h } else { 0.0 };
+        let eff_1m = if vol_1m_den > 0.0 { vol_1m } else { 0.0 };
+        let effective_offset = crate::dynamic::calc_dynamic_distance(crate::dynamic::DynamicDistanceInputs {
+            log_range_ema_1h: eff_1h,
+            log_range_ema_1m: eff_1m,
+            log_range_1h_slope: if vol_1h_alpha > 0.0 { params.offset_log_range_1h_slope } else { 0.0 },
+            log_range_1m_slope: if vol_1m_alpha > 0.0 { params.offset_log_range_1m_slope } else { 0.0 },
+            wallet_exposure_ratio: 0.0,
+            exposure_ratio_slope: 0.0,
+            base: params.offset_base,
+        });
+        if (need_1h && vol_1h_den <= 0.0)
+            || (need_1m && vol_1m_den <= 0.0)
+            || params.offset_deferred(effective_offset, eff_1h, eff_1m)
+        {
+            bids.push(f64::NAN);
+            asks.push(f64::NAN);
+        } else {
+            let lower = ema_0.min(ema_1).min(ema_2);
+            let upper = ema_0.max(ema_1).max(ema_2);
+            let state = StateParams {
+                balance: balances[i],
+                order_book: OrderBook {
+                    bid: close,
+                    ask: close,
+                },
+                ema_bands: EMABands { upper, lower },
+                log_range_ema_1m: eff_1m,
+                log_range_ema_1h: eff_1h,
+            };
+            let (bid, ask) =
+                calc_ema_anchor_quote_prices(&state, &exchange, &params, position_sizes[i], 1.0);
+            bids.push(bid);
+            asks.push(ask);
+        }
 
         if high > bucket_high {
             bucket_high = high;
@@ -663,14 +910,14 @@ fn calc_ema_anchor_quote_series(
     position_sizes,
     *,
     price_step,
-    ema_span_0,
-    ema_span_1,
-    offset,
-    offset_volatility_ema_span_1m,
-    offset_volatility_1m_weight,
-    offset_volatility_ema_span_1h,
-    offset_volatility_1h_weight,
-    offset_psize_weight
+    ema_span_0_minutes,
+    ema_span_1_minutes,
+    offset_base,
+    offset_log_range_ema_span_minutes,
+    offset_log_range_1m_slope,
+    offset_log_range_ema_span_1h_candles,
+    offset_log_range_1h_slope,
+    inventory_offset_exposure_coefficient
 ))]
 pub fn calc_ema_anchor_quote_series_py<'py>(
     py: Python<'py>,
@@ -682,27 +929,27 @@ pub fn calc_ema_anchor_quote_series_py<'py>(
     balances: PyReadonlyArray1<'_, f64>,
     position_sizes: PyReadonlyArray1<'_, f64>,
     price_step: f64,
-    ema_span_0: f64,
-    ema_span_1: f64,
-    offset: f64,
-    offset_volatility_ema_span_1m: f64,
-    offset_volatility_1m_weight: f64,
-    offset_volatility_ema_span_1h: f64,
-    offset_volatility_1h_weight: f64,
-    offset_psize_weight: f64,
+    ema_span_0_minutes: f64,
+    ema_span_1_minutes: f64,
+    offset_base: f64,
+    offset_log_range_ema_span_minutes: f64,
+    offset_log_range_1m_slope: f64,
+    offset_log_range_ema_span_1h_candles: f64,
+    offset_log_range_1h_slope: f64,
+    inventory_offset_exposure_coefficient: f64,
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
     let side = parse_strategy_side_str(side)?;
     let params = EmaAnchorParams {
-        base_qty_pct: 0.0,
-        ema_span_0,
-        ema_span_1,
-        entry_double_down_factor: 0.0,
-        offset,
-        offset_volatility_ema_span_1m,
-        offset_volatility_1m_weight,
-        offset_volatility_ema_span_1h,
-        offset_volatility_1h_weight,
-        offset_psize_weight,
+        base_qty_fraction: 0.0,
+        ema_span_0_minutes,
+        ema_span_1_minutes,
+        entry_qty_exposure_coefficient: 0.0,
+        offset_base,
+        offset_log_range_ema_span_minutes,
+        offset_log_range_1m_slope,
+        offset_log_range_ema_span_1h_candles,
+        offset_log_range_1h_slope,
+        inventory_offset_exposure_coefficient,
     };
     let (bids, asks) = calc_ema_anchor_quote_series(
         side,
@@ -725,7 +972,7 @@ pub fn calc_ema_anchor_quote_series_py<'py>(
 pub fn gate_entries_by_twel_py(
     side: &str,
     balance: f64,
-    total_wallet_exposure_limit: f64,
+    total_wallet_exposure_limit_ratio: f64,
     positions: &Bound<'_, PyList>,
     entries: &Bound<'_, PyList>,
 ) -> PyResult<Vec<(usize, f64, f64, u16)>> {
@@ -740,7 +987,7 @@ pub fn gate_entries_by_twel_py(
             ))
         }
     };
-    if balance <= 0.0 || total_wallet_exposure_limit <= 0.0 {
+    if balance <= 0.0 || total_wallet_exposure_limit_ratio <= 0.0 {
         return Ok(vec![]);
     }
 
@@ -833,7 +1080,7 @@ pub fn gate_entries_by_twel_py(
     let gated = gate_entries_by_twel(
         side_code,
         balance,
-        total_wallet_exposure_limit,
+        total_wallet_exposure_limit_ratio,
         &positions_vec,
         &entries_vec,
     );
@@ -853,134 +1100,14 @@ pub fn gate_entries_by_twel_py(
 }
 
 #[pyfunction]
-pub fn calc_unstucking_close_py(
-    balance: f64,
-    allowance_long: f64,
-    allowance_short: f64,
-    positions: &Bound<'_, PyList>,
-) -> PyResult<Option<(usize, usize, f64, f64, u16)>> {
-    let positions = positions.as_ref();
-    let positions_len = positions.len()?;
-    let mut inputs: Vec<UnstuckPositionInput> = Vec::with_capacity(positions_len);
-    for item in positions.iter()? {
-        let item = item?;
-        let dict = item.downcast::<PyDict>()?;
-        let idx = dict
-            .get_item("idx")?
-            .ok_or_else(|| PyValueError::new_err("position missing 'idx'"))?
-            .extract::<usize>()?;
-        let side_str: String = dict
-            .get_item("side")?
-            .ok_or_else(|| PyValueError::new_err("position missing 'side'"))?
-            .extract::<String>()?;
-        let side = match side_str.as_str() {
-            "long" => LONG,
-            "short" => SHORT,
-            _ => {
-                return Err(PyValueError::new_err(
-                    "position side must be 'long' or 'short'",
-                ))
-            }
-        };
-        let position_size = dict
-            .get_item("position_size")?
-            .ok_or_else(|| PyValueError::new_err("position missing 'position_size'"))?
-            .extract::<f64>()?;
-        let position_price = dict
-            .get_item("position_price")?
-            .ok_or_else(|| PyValueError::new_err("position missing 'position_price'"))?
-            .extract::<f64>()?;
-        let wallet_exposure_limit = dict
-            .get_item("wallet_exposure_limit")?
-            .ok_or_else(|| PyValueError::new_err("position missing 'wallet_exposure_limit'"))?
-            .extract::<f64>()?;
-        let effective_we_excess_allowance_pct =
-            if let Some(value) = dict.get_item("effective_we_excess_allowance_pct")? {
-                value.extract::<f64>()?
-            } else {
-                dict.get_item("risk_we_excess_allowance_pct")?
-                    .ok_or_else(|| {
-                        PyValueError::new_err("position missing 'risk_we_excess_allowance_pct'")
-                    })?
-                    .extract::<f64>()?
-            };
-        let unstuck_threshold = dict
-            .get_item("unstuck_threshold")?
-            .ok_or_else(|| PyValueError::new_err("position missing 'unstuck_threshold'"))?
-            .extract::<f64>()?;
-        let unstuck_close_pct = dict
-            .get_item("unstuck_close_pct")?
-            .ok_or_else(|| PyValueError::new_err("position missing 'unstuck_close_pct'"))?
-            .extract::<f64>()?;
-        let unstuck_ema_gating_enabled =
-            if let Some(value) = dict.get_item("unstuck_ema_gating_enabled")? {
-                value.extract::<bool>()?
-            } else {
-                true
-            };
-        let unstuck_ema_dist = dict
-            .get_item("unstuck_ema_dist")?
-            .ok_or_else(|| PyValueError::new_err("position missing 'unstuck_ema_dist'"))?
-            .extract::<f64>()?;
-        let ema_band_upper = dict
-            .get_item("ema_band_upper")?
-            .ok_or_else(|| PyValueError::new_err("position missing 'ema_band_upper'"))?
-            .extract::<f64>()?;
-        let ema_band_lower = dict
-            .get_item("ema_band_lower")?
-            .ok_or_else(|| PyValueError::new_err("position missing 'ema_band_lower'"))?
-            .extract::<f64>()?;
-        let current_price = dict
-            .get_item("current_price")?
-            .ok_or_else(|| PyValueError::new_err("position missing 'current_price'"))?
-            .extract::<f64>()?;
-        let price_step = dict
-            .get_item("price_step")?
-            .ok_or_else(|| PyValueError::new_err("position missing 'price_step'"))?
-            .extract::<f64>()?;
-        let qty_step = dict
-            .get_item("qty_step")?
-            .ok_or_else(|| PyValueError::new_err("position missing 'qty_step'"))?
-            .extract::<f64>()?;
-        let min_qty = dict
-            .get_item("min_qty")?
-            .ok_or_else(|| PyValueError::new_err("position missing 'min_qty'"))?
-            .extract::<f64>()?;
-        let min_cost = dict
-            .get_item("min_cost")?
-            .ok_or_else(|| PyValueError::new_err("position missing 'min_cost'"))?
-            .extract::<f64>()?;
-        let c_mult = dict
-            .get_item("c_mult")?
-            .ok_or_else(|| PyValueError::new_err("position missing 'c_mult'"))?
-            .extract::<f64>()?;
-
-        inputs.push(UnstuckPositionInput {
-            idx,
-            side,
-            position_size,
-            position_price,
-            wallet_exposure_limit,
-            effective_we_excess_allowance_pct,
-            unstuck_threshold,
-            unstuck_close_pct,
-            unstuck_ema_gating_enabled,
-            unstuck_ema_dist,
-            unstuck_loss_allowance_pct: 0.0,
-            total_wallet_exposure_limit: 0.0,
-            ema_band_upper,
-            ema_band_lower,
-            current_price,
-            price_step,
-            qty_step,
-            min_qty,
-            min_cost,
-            c_mult,
-        });
-    }
-
-    let result = calc_unstucking_action(balance, allowance_long, allowance_short, &inputs);
-    Ok(result.map(|(idx, side, order)| (idx, side, order.qty, order.price, order.order_type.id())))
+pub fn calc_unstucking_close_py(input_json: &str) -> PyResult<Option<(usize, usize, f64, f64, u16)>> {
+    let input: crate::risk::StandaloneUnstuckInput =
+        serde_json::from_str(input_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    input.evaluate()
+        .map(|result| result.map(|(idx, side, order)| {
+            (idx, side, order.qty, order.price, order.order_type.id())
+        }))
+        .map_err(PyValueError::new_err)
 }
 
 #[cfg(test)]
@@ -988,6 +1115,245 @@ mod tests {
     use super::*;
     use pyo3::prepare_freethreaded_python;
     use pyo3::types::{PyDict, PyList};
+
+    #[test]
+    fn native_side_activation_requires_exact_boolean_pair() {
+        prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            assert!(side_activation_from_dict(PyDict::new_bound(py).as_gil_ref()).is_err());
+            for value in [
+                serde_json::json!({}),
+                serde_json::json!({"long": true}),
+                serde_json::json!({"long": true, "short": false, "extra": true}),
+                serde_json::json!({"long": 1, "short": false}),
+                serde_json::json!({"long": "false", "short": false}),
+                serde_json::json!({"long": null, "short": false}),
+            ] {
+                let dict = PyDict::new_bound(py);
+                dict.set_item("side_activation", json_value_to_py(py, &value).unwrap())
+                    .unwrap();
+                assert!(side_activation_from_dict(dict.as_gil_ref()).is_err());
+            }
+            let dict = PyDict::new_bound(py);
+            let pair = PyDict::new_bound(py);
+            pair.set_item("long", true).unwrap();
+            pair.set_item("short", false).unwrap();
+            dict.set_item("side_activation", pair).unwrap();
+            assert_eq!(
+                side_activation_from_dict(dict.as_gil_ref()).unwrap(),
+                crate::types::SideActivation {
+                    long: true,
+                    short: false,
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn strategy_bindings_reject_unknown_and_non_string_keys_before_projection() {
+        prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            for kind in ["trailing_martingale", "ema_anchor"] {
+                let value = if kind == "trailing_martingale" {
+                    serde_json::to_value(crate::strategies::TrailingMartingaleParams::default())
+                        .unwrap()
+                } else {
+                    serde_json::to_value(EmaAnchorParams::default()).unwrap()
+                };
+                let mut paths = vec![vec![], vec!["long"], vec!["short"]];
+                if kind == "trailing_martingale" {
+                    paths.extend([
+                        vec!["long", "entry"],
+                        vec!["long", "close"],
+                        vec!["short", "entry"],
+                        vec!["short", "close"],
+                    ]);
+                }
+                for path in paths {
+                    for non_string in [false, true] {
+                        let raw = serde_json::json!({"long":value,"short":value});
+                        let object = json_value_to_py(py, &raw).unwrap();
+                        let dict = object.bind(py).downcast::<PyDict>().unwrap();
+                        let mut target = dict.as_gil_ref();
+                        for part in &path {
+                            target = target
+                                .get_item(part)
+                                .unwrap()
+                                .unwrap()
+                                .downcast::<PyDict>()
+                                .unwrap();
+                        }
+                        if non_string {
+                            target.set_item(7, 1.0).unwrap();
+                        } else {
+                            target.set_item("typo_unknown_key", 1.0).unwrap();
+                        }
+                        let error = strategy_params_pair_from_dict(dict.as_gil_ref(), kind)
+                            .expect_err(&format!("{kind} {path:?} non_string={non_string}"));
+                        let expected = if non_string {
+                            "non-string key"
+                        } else {
+                            "typo_unknown_key"
+                        };
+                        assert!(error.to_string().contains(expected), "{error}");
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn strategy_binding_optional_defaults_remain_unchanged() {
+        prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let value = crate::strategies::TrailingMartingaleParams::default();
+            let object = struct_to_py_dict(py, &value).unwrap();
+            let dict = object.bind(py);
+            dict.get_item("entry")
+                .unwrap()
+                .unwrap()
+                .downcast::<PyDict>()
+                .unwrap()
+                .del_item("ema_gate_mode")
+                .unwrap();
+            let parsed = trailing_martingale_strategy_params_from_dict(dict.as_gil_ref()).unwrap();
+            assert_eq!(parsed["entry"]["ema_gate_mode"], "initial");
+
+            let object = struct_to_py_dict(py, &EmaAnchorParams::default()).unwrap();
+            let dict = object.bind(py);
+            let optional = [
+                "entry_qty_exposure_coefficient",
+                "offset_log_range_ema_span_minutes",
+                "offset_log_range_1m_slope",
+                "offset_log_range_ema_span_1h_candles",
+                "offset_log_range_1h_slope",
+            ];
+            for key in optional {
+                dict.del_item(key).unwrap();
+            }
+            let parsed = ema_anchor_strategy_params_from_dict(dict.as_gil_ref()).unwrap();
+            for key in optional {
+                assert_eq!(parsed[key], 0.0, "{key}");
+            }
+        });
+    }
+
+    #[test]
+    fn strategy_bindings_reject_nonfinite_values_before_json_null_reaches_backtest() {
+        prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            for kind in ["trailing_martingale", "ema_anchor"] {
+                let value = if kind == "trailing_martingale" {
+                    serde_json::to_value(crate::strategies::TrailingMartingaleParams::default())
+                        .unwrap()
+                } else {
+                    serde_json::to_value(EmaAnchorParams::default()).unwrap()
+                };
+                let fields = if kind == "trailing_martingale" {
+                    vec![
+                        (None, "log_range_ema_span_minutes"),
+                        (Some("entry"), "reentry_qty_multiplier"),
+                        (Some("close"), "qty_fraction"),
+                    ]
+                } else {
+                    vec![(None, "offset_base")]
+                };
+                for pside in ["long", "short"] {
+                    for (section, field) in &fields {
+                        for nonfinite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                            let raw = serde_json::json!({"long":value,"short":value});
+                            let object = json_value_to_py(py, &raw).unwrap();
+                            let dict = object.bind(py).downcast::<PyDict>().unwrap();
+                            let mut target = dict
+                                .get_item(pside)
+                                .unwrap()
+                                .unwrap()
+                                .downcast_into::<PyDict>()
+                                .unwrap();
+                            if let Some(section) = section {
+                                target = target
+                                    .get_item(section)
+                                    .unwrap()
+                                    .unwrap()
+                                    .downcast_into::<PyDict>()
+                                    .unwrap();
+                            }
+                            target.set_item(field, nonfinite).unwrap();
+                            let error = strategy_params_pair_from_dict(dict.as_gil_ref(), kind)
+                                .expect_err("nonfinite input must fail at the Python binding");
+                            assert!(error.to_string().contains(field), "{error}");
+                            assert!(error.to_string().contains("must be finite"), "{error}");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn native_backtest_rejects_retired_rolling_gate_horizon() {
+        prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            for horizon in [-1.0, 0.0, 43_200.0] {
+                let input = PyDict::new_bound(py);
+                input
+                    .set_item("realized_loss_gate_lookback_minutes", horizon)
+                    .unwrap();
+                let error = backtest_params_from_dict(input.as_gil_ref()).unwrap_err();
+                assert!(error
+                    .to_string()
+                    .contains("realized_loss_gate_lookback_minutes is retired"));
+            }
+        });
+    }
+
+    #[test]
+    fn martingale_close_diagnostic_keeps_its_shared_bot_input_reader() {
+        let exchange = ExchangeParams::default();
+        let state = StateParams {
+            balance: 1000.0,
+            order_book: OrderBook {
+                bid: 110.0,
+                ask: 110.1,
+            },
+            ..Default::default()
+        };
+        let bot = BotParams {
+            wallet_exposure_limit_ratio: 1.0,
+            total_wallet_exposure_limit_ratio: 1.0,
+            n_positions: 1,
+            ..Default::default()
+        };
+        let close = TrailingMartingaleCloseParams {
+            qty_fraction: 0.25,
+            threshold_base: 0.01,
+            ..Default::default()
+        };
+        let trailing = TrailingPriceBundle::default();
+        let runtime = RuntimeOrderContext {
+            effective_wallet_exposure_limit_ratio: 1.0,
+        };
+        for (side, name, size) in [
+            (StrategySide::Long, "long", 5.0),
+            (StrategySide::Short, "short", -5.0),
+        ] {
+            let position = Position { size, price: 100.0 };
+            let input = serde_json::json!({
+                "pside": name, "exchange": exchange, "state": state,
+                "position": position, "trailing": trailing, "close_params": close,
+                "bot_params": {"wallet_exposure_limit_ratio":1.0,"total_wallet_exposure_limit_ratio":1.0,"n_positions":1},
+                "runtime": {"effective_wallet_exposure_limit_ratio":1.0},
+            });
+            let actual: Value = serde_json::from_str(
+                &calc_trailing_martingale_close_diagnostic_py(&input.to_string()).unwrap(),
+            )
+            .unwrap();
+            let expected = calc_trailing_martingale_close_diagnostic(
+                side, &exchange, &state, &bot, &runtime, &close, &position, &trailing,
+            );
+            assert_eq!(actual, serde_json::to_value(expected).unwrap());
+        }
+    }
 
     #[test]
     fn test_gate_entries_blocks_when_twe_if_filled_exceeds() {
@@ -1069,13 +1435,16 @@ pub fn run_backtest(
     exchange_params_list: &Bound<'_, PyAny>,
     backtest_params_dict: &Bound<'_, PyDict>,
 ) -> PyResult<BacktestPyResult> {
-    run_backtest_core(
+    run_backtest_core::<false>(
         hlcvs,
         btc_usd,
         bot_params,
         strategy_params,
         exchange_params_list,
         backtest_params_dict,
+        None,
+        None,
+        None,
     )
 }
 
@@ -1090,38 +1459,56 @@ pub fn run_backtest_bundle(
     let py = bot_params.py();
     let hlcvs = bundle.inner.hlcvs.bind(py).readonly();
     let btc = bundle.inner.btc_usd.bind(py).readonly();
-    run_backtest_core(
-        hlcvs,
-        btc,
-        bot_params,
-        strategy_params,
-        exchange_params_list,
-        backtest_params_dict,
-    )
+    if let (Some(values), Some(rows)) = (&bundle.inner.eligibility, &bundle.inner.eligibility_rows)
+    {
+        let values = values.bind(py).readonly();
+        let rows = rows.bind(py).readonly();
+        run_backtest_core::<true>(
+            hlcvs,
+            btc,
+            bot_params,
+            strategy_params,
+            exchange_params_list,
+            backtest_params_dict,
+            Some(&bundle.inner.meta),
+            Some(values),
+            Some(rows),
+        )
+    } else {
+        run_backtest_core::<false>(
+            hlcvs,
+            btc,
+            bot_params,
+            strategy_params,
+            exchange_params_list,
+            backtest_params_dict,
+            Some(&bundle.inner.meta),
+            None,
+            None,
+        )
+    }
 }
 
-fn run_backtest_core<'py>(
+fn run_backtest_core<'py, const ORGANILLO: bool>(
     hlcvs: PyReadonlyArray3<'py, f64>,
     btc_usd: PyReadonlyArray1<'py, f64>,
     bot_params: &Bound<'py, PyAny>,
     strategy_params: &Bound<'py, PyAny>,
     exchange_params_list: &Bound<'py, PyAny>,
     backtest_params_dict: &Bound<'py, PyDict>,
+    bundle_meta: Option<&HlcvsMeta>,
+    eligibility: Option<PyReadonlyArray2<'py, u8>>,
+    eligibility_rows: Option<PyReadonlyArray1<'py, i32>>,
 ) -> PyResult<BacktestPyResult> {
-    let profile_enabled = rust_profile_enabled();
+    let profile_enabled = rust_profile_enabled() || backtest_params_dict
+        .get_item("profile")?.map(|value| value.extract::<bool>()).transpose()?.unwrap_or(false);
     let profile_total_start = profile_start(profile_enabled);
     let mut rust_profile = Vec::new();
     let input_parse_start = profile_start(profile_enabled);
     let hlcvs_rust = hlcvs.as_array();
     let btc_usd_rust = btc_usd.as_array();
 
-    if hlcvs_rust.ndim() != 3 {
-        return Err(PyValueError::new_err(format!(
-            "Expected 3D HLCV array, got ndim={}",
-            hlcvs_rust.ndim()
-        )));
-    }
-
+    validate_hlcvs_shape(hlcvs_rust.shape())?;
     let n_timesteps = hlcvs_rust.shape()[0];
     if btc_usd_rust.len() != n_timesteps {
         return Err(PyValueError::new_err(format!(
@@ -1142,7 +1529,7 @@ fn run_backtest_core<'py>(
             strategy_kind_name
         ))
     })?;
-    let backtest_params = backtest_params_from_dict(backtest_params_dict.as_gil_ref())?;
+    let mut backtest_params = backtest_params_from_dict(backtest_params_dict.as_gil_ref())?;
 
     let bot_params_py_list_bound = bot_params
         .downcast::<PyList>()
@@ -1150,6 +1537,58 @@ fn run_backtest_core<'py>(
     let bot_params_py_list = bot_params_py_list_bound.as_gil_ref();
 
     let bot_params_len = bot_params_py_list.len();
+    if bot_params_len == 0 {
+        return Err(PyValueError::new_err("bot_params must contain at least one coin"));
+    }
+    if backtest_params.coins.len() != bot_params_len {
+        return Err(PyValueError::new_err(format!(
+            "backtest_params.coins length ({}) does not match bot_params length ({bot_params_len})",
+            backtest_params.coins.len()
+        )));
+    }
+    let total_cols = hlcvs_rust.shape()[1];
+    if let Some(meta) = bundle_meta {
+        if bot_params_len != meta.coins.len() {
+            return Err(PyValueError::new_err(format!(
+                "bot_params length ({bot_params_len}) does not match bundle coin count ({})",
+                meta.coins.len()
+            )));
+        }
+        let expected = meta.active_coin_indices.clone()
+            .unwrap_or_else(|| (0..bot_params_len).collect());
+        if let Some(indices) = &backtest_params.active_coin_indices {
+            if *indices != expected {
+                return Err(PyValueError::new_err(format!(
+                    "active_coin_indices {indices:?} conflicts with bundle mapping {expected:?}"
+                )));
+            }
+        }
+        backtest_params.active_coin_indices = Some(expected);
+    } else if let Some(indices) = &backtest_params.active_coin_indices {
+        if indices.len() != bot_params_len {
+            return Err(PyValueError::new_err(format!(
+                "active_coin_indices length ({}) does not match bot_params length ({bot_params_len})",
+                indices.len()
+            )));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(indices.len());
+        for &col in indices {
+            if col >= total_cols {
+                return Err(PyValueError::new_err(format!(
+                    "active_coin_indices contains column {col} outside HLCV coin dimension {total_cols}"
+                )));
+            }
+            if !seen.insert(col) {
+                return Err(PyValueError::new_err(format!(
+                    "active_coin_indices contains duplicate column {col}"
+                )));
+            }
+        }
+    } else if bot_params_len > total_cols {
+        return Err(PyValueError::new_err(format!(
+            "bot_params length ({bot_params_len}) exceeds HLCV coin dimension {total_cols}"
+        )));
+    }
     let mut bot_params_vec = Vec::with_capacity(bot_params_len);
     for item in bot_params_py_list.iter() {
         let dict = item
@@ -1161,12 +1600,17 @@ fn run_backtest_core<'py>(
         )?);
     }
     if backtest_params.candle_interval_minutes != 1
-        && crate::unilateralness::backtest_enabled_sides(
-            &bot_params_vec, backtest_params.dynamic_wel_by_tradability,
-        ).iter().flatten().any(|enabled| *enabled)
+        && crate::rms_directionality::backtest_enabled_sides(
+            &bot_params_vec,
+            backtest_params.dynamic_wel_by_tradability,
+            backtest_params.side_activation,
+        )
+        .iter()
+        .flatten()
+        .any(|enabled| *enabled)
     {
         return Err(PyValueError::new_err(
-            "RMS unilateralness requires completed one-minute candles",
+            "RMS directionality requires completed one-minute candles",
         ));
     }
 
@@ -1194,6 +1638,11 @@ fn run_backtest_core<'py>(
         .map_err(|_| PyValueError::new_err("Unsupported data type for exchange_params_list"))?;
     let exchange_params_list = exchange_params_list_bound.as_gil_ref();
     let list_len = exchange_params_list.len();
+    if list_len != bot_params_len {
+        return Err(PyValueError::new_err(format!(
+            "exchange_params_list length ({list_len}) does not match bot_params length ({bot_params_len})"
+        )));
+    }
     let mut exchange_params = Vec::with_capacity(list_len);
     for item in exchange_params_list.iter() {
         let dict = item
@@ -1204,11 +1653,22 @@ fn run_backtest_core<'py>(
     profile_add(&mut rust_profile, "rust_input_parse_ms", input_parse_start);
 
     let metrics_only = backtest_params.metrics_only;
-    let skip_btc_analysis = metrics_only
-        && backtest_params.skip_btc_analysis
-        && backtest_params.btc_collateral_cap <= 0.0;
+    let metric_requests = match backtest_params_dict.get_item("metric_requests")? {
+        Some(value) if !value.is_none() => {
+            let values = value.downcast::<PyList>().map_err(|_| {
+                PyValueError::new_err("metric_requests must be a list of canonical core metric names")
+            })?;
+            let names = values.iter().map(|name| name.extract::<String>())
+                .collect::<PyResult<Vec<_>>>()?;
+            crate::core_metrics::MetricRequest::from_names(names.iter().map(String::as_str))
+                .map_err(PyValueError::new_err)?
+        }
+        _ => crate::core_metrics::MetricRequest::all(),
+    };
+    let ew_half_life_days = backtest_params.ew_half_life_days
+        .unwrap_or(crate::core_metrics::DEFAULT_EW_HALF_LIFE_DAYS);
     let init_start = profile_start(profile_enabled);
-    let mut backtest = Backtest::new_with_strategy_params(
+    let mut backtest = BacktestEngine::<ORGANILLO>::new_with_strategy_params(
         hlcvs_rust,
         btc_usd_rust,
         strategy_kind,
@@ -1217,6 +1677,16 @@ fn run_backtest_core<'py>(
         exchange_params,
         &backtest_params,
     );
+    backtest.eligibility = eligibility.as_ref().map(|a| a.as_array());
+    backtest.eligibility_rows = eligibility_rows.as_ref().map(|a| a.as_array());
+    backtest
+        .configure_core_metrics(metric_requests, ew_half_life_days)
+        .map_err(|err| match err {
+            CoreMetricsSetupError::NoEvaluatedInterval => NoEvaluatedIntervalError::new_err(
+                "replay has no positive evaluated interval after declared warmup",
+            ),
+            CoreMetricsSetupError::InvalidSetup(message) => PyValueError::new_err(message),
+        })?;
     profile_add(&mut rust_profile, "rust_backtest_init_ms", init_start);
 
     // Run the backtest and process results
@@ -1237,342 +1707,34 @@ fn run_backtest_core<'py>(
         }
         let (fills, equities) = run_result.map_err(PyValueError::new_err)?;
         profile_add(&mut rust_profile, "rust_simulation_ms", simulation_start);
-        let (entry_pct_long, entry_pct_short) = backtest.initial_entry_balance_pct();
-        let (mut analysis_usd, mut analysis_btc) = if skip_btc_analysis {
-            let (analysis_usd, analysis_profile) = analyze_backtest_usd_with_profile(
-                &fills,
-                &equities,
-                &backtest.total_wallet_exposures,
-                backtest.liquidated(),
-                profile_enabled,
-            );
-            if profile_enabled {
-                rust_profile.push(("rust_analysis_usd_ms", analysis_profile.analysis_usd_ms));
-                rust_profile.push(("rust_analysis_btc_ms", 0.0));
-                rust_profile.push(("rust_btc_fill_prepare_ms", 0.0));
-                rust_profile.push(("rust_analysis_pair_ms", analysis_profile.total_ms));
-                rust_profile.push(("rust_btc_analysis_skipped", 1.0));
-            }
-            (analysis_usd, Analysis::default())
-        } else if profile_enabled {
-            let ((analysis_usd, analysis_btc), analysis_profile) =
-                analyze_backtest_pair_with_profile(
-                    &fills,
-                    &equities,
-                    backtest.balance.use_btc_collateral,
-                    &backtest.total_wallet_exposures,
-                    backtest.liquidated(),
-                );
-            rust_profile.push(("rust_analysis_usd_ms", analysis_profile.analysis_usd_ms));
-            rust_profile.push((
-                "rust_btc_fill_prepare_ms",
-                analysis_profile.btc_fill_prepare_ms,
-            ));
-            rust_profile.push(("rust_analysis_btc_ms", analysis_profile.analysis_btc_ms));
-            rust_profile.push(("rust_analysis_pair_ms", analysis_profile.total_ms));
-            (analysis_usd, analysis_btc)
-        } else {
-            analyze_backtest_pair(
-                &fills,
-                &equities,
-                backtest.balance.use_btc_collateral,
-                &backtest.total_wallet_exposures,
-                backtest.liquidated(),
-            )
-        };
-        analysis_usd.entry_initial_balance_pct_long = entry_pct_long;
-        analysis_usd.entry_initial_balance_pct_short = entry_pct_short;
-        analysis_btc.entry_initial_balance_pct_long = entry_pct_long;
-        analysis_btc.entry_initial_balance_pct_short = entry_pct_short;
-        let completion_start = profile_start(profile_enabled);
-        let completion_ratio =
-            calc_backtest_completion_ratio(&equities, &backtest_params, n_timesteps);
-        analysis_usd.backtest_completion_ratio = completion_ratio;
-        analysis_btc.backtest_completion_ratio = completion_ratio;
-        profile_add(
-            &mut rust_profile,
-            "rust_completion_ratio_ms",
-            completion_start,
-        );
-        let fill_activity_start = profile_start(profile_enabled);
-        let fill_activity = backtest.fill_activity_metrics_for_analysis(&fills, &equities);
-        apply_fill_activity_metrics(&mut analysis_usd, fill_activity);
-        apply_fill_activity_metrics(&mut analysis_btc, fill_activity);
-        profile_add(
-            &mut rust_profile,
-            "rust_fill_activity_ms",
-            fill_activity_start,
-        );
-
-        let hard_stop_metrics_start = profile_start(profile_enabled);
-        let hs = backtest.hard_stop_metrics();
-        profile_add(
-            &mut rust_profile,
-            "rust_hard_stop_metrics_ms",
-            hard_stop_metrics_start,
-        );
-        let strategy_metrics_start = profile_start(profile_enabled);
-        let strategy = backtest.strategy_equity_metrics_for_analysis();
-        profile_add(
-            &mut rust_profile,
-            "rust_strategy_equity_metrics_ms",
-            strategy_metrics_start,
-        );
-        analysis_usd.hard_stop_triggers = hs.triggers;
-        analysis_usd.hard_stop_triggers_per_year = hs.triggers_per_year;
-        analysis_usd.hard_stop_triggers_long = hs.triggers_long;
-        analysis_usd.hard_stop_triggers_short = hs.triggers_short;
-        analysis_usd.hard_stop_halt_to_restart_equity_loss_pct = hs.halt_to_restart_equity_loss_pct;
-        analysis_usd.hard_stop_restarts = hs.restarts;
-        analysis_usd.hard_stop_restarts_per_year = hs.restarts_per_year;
-        analysis_usd.hard_stop_restarts_per_year_long = hs.restarts_per_year_long;
-        analysis_usd.hard_stop_restarts_per_year_short = hs.restarts_per_year_short;
-        analysis_usd.hard_stop_restarts_long = hs.restarts_long;
-        analysis_usd.hard_stop_restarts_short = hs.restarts_short;
-        analysis_usd.hard_stop_time_in_red_pct = hs.time_in_red_pct;
-        analysis_usd.hard_stop_duration_minutes_mean = hs.duration_minutes_mean;
-        analysis_usd.hard_stop_duration_minutes_max = hs.duration_minutes_max;
-        analysis_usd.hard_stop_trigger_drawdown_mean = hs.trigger_drawdown_mean;
-        analysis_usd.hard_stop_panic_close_loss_sum = hs.panic_close_loss_sum;
-        analysis_usd.hard_stop_panic_close_loss_max = hs.panic_close_loss_max;
-        analysis_usd.hard_stop_panic_close_loss_drawdown_pct_min =
-            hs.panic_close_loss_drawdown_pct_min;
-        analysis_usd.hard_stop_panic_close_loss_drawdown_pct_mean =
-            hs.panic_close_loss_drawdown_pct_mean;
-        analysis_usd.hard_stop_panic_close_loss_drawdown_pct_max =
-            hs.panic_close_loss_drawdown_pct_max;
-        analysis_usd.hard_stop_flatten_time_minutes_mean = hs.flatten_time_minutes_mean;
-        analysis_usd.hard_stop_post_restart_retrigger_pct = hs.post_restart_retrigger_pct;
-        analysis_usd.drawdown_worst_strategy_eq = strategy.overall.drawdown_worst_strategy_eq;
-        analysis_usd.drawdown_worst_strategy_eq_long = strategy.long.drawdown_worst_strategy_eq;
-        analysis_usd.drawdown_worst_strategy_eq_short = strategy.short.drawdown_worst_strategy_eq;
-        analysis_usd.drawdown_worst_ema_strategy_eq = strategy
-            .long
-            .drawdown_worst_ema_strategy_eq
-            .max(strategy.short.drawdown_worst_ema_strategy_eq);
-        analysis_usd.drawdown_worst_ema_strategy_eq_long =
-            strategy.long.drawdown_worst_ema_strategy_eq;
-        analysis_usd.drawdown_worst_ema_strategy_eq_short =
-            strategy.short.drawdown_worst_ema_strategy_eq;
-        analysis_usd.drawdown_worst_mean_1pct_strategy_eq =
-            strategy.overall.drawdown_worst_mean_1pct_strategy_eq;
-        analysis_usd.drawdown_worst_mean_1pct_strategy_eq_long =
-            strategy.long.drawdown_worst_mean_1pct_strategy_eq;
-        analysis_usd.drawdown_worst_mean_1pct_strategy_eq_short =
-            strategy.short.drawdown_worst_mean_1pct_strategy_eq;
-        analysis_usd.drawdown_worst_mean_1pct_ema_strategy_eq = strategy
-            .long
-            .drawdown_worst_mean_1pct_ema_strategy_eq
-            .max(strategy.short.drawdown_worst_mean_1pct_ema_strategy_eq);
-        analysis_usd.drawdown_worst_mean_1pct_ema_strategy_eq_long =
-            strategy.long.drawdown_worst_mean_1pct_ema_strategy_eq;
-        analysis_usd.drawdown_worst_mean_1pct_ema_strategy_eq_short =
-            strategy.short.drawdown_worst_mean_1pct_ema_strategy_eq;
-        analysis_usd.strategy_eq_underwater_pct_mean =
-            strategy.overall.strategy_eq_underwater_pct_mean;
-        analysis_usd.strategy_eq_underwater_pct_median =
-            strategy.overall.strategy_eq_underwater_pct_median;
-        analysis_usd.strategy_eq_recovery_days_mean =
-            strategy.overall.strategy_eq_recovery_days_mean;
-        analysis_usd.strategy_eq_recovery_days_median =
-            strategy.overall.strategy_eq_recovery_days_median;
-        analysis_usd.strategy_eq_recovery_days_p95 = strategy.overall.strategy_eq_recovery_days_p95;
-        analysis_usd.strategy_eq_recovery_days_p99 = strategy.overall.strategy_eq_recovery_days_p99;
-        analysis_usd.strategy_eq_recovery_days_mean_worst_5pct =
-            strategy.overall.strategy_eq_recovery_days_mean_worst_5pct;
-        analysis_usd.strategy_eq_recovery_days_mean_worst_1pct =
-            strategy.overall.strategy_eq_recovery_days_mean_worst_1pct;
-        analysis_usd.strategy_eq_recovery_days_max = strategy.overall.strategy_eq_recovery_days_max;
-        analysis_usd.peak_recovery_hours_strategy_eq =
-            strategy.overall.peak_recovery_hours_strategy_eq;
-        analysis_usd.peak_recovery_hours_strategy_eq_long =
-            strategy.long.peak_recovery_hours_strategy_eq;
-        analysis_usd.peak_recovery_hours_strategy_eq_short =
-            strategy.short.peak_recovery_hours_strategy_eq;
-        analysis_usd.peak_recovery_days_strategy_eq =
-            strategy.overall.peak_recovery_days_strategy_eq;
-        analysis_usd.peak_recovery_days_strategy_eq_long =
-            strategy.long.peak_recovery_days_strategy_eq;
-        analysis_usd.peak_recovery_days_strategy_eq_short =
-            strategy.short.peak_recovery_days_strategy_eq;
-        analysis_usd.gain_strategy_eq = strategy.overall.gain_strategy_eq;
-        analysis_usd.adg_strategy_eq = strategy.overall.adg_strategy_eq;
-        analysis_usd.adg_rolling_hmean_strategy_eq = strategy.overall.adg_rolling_hmean_strategy_eq;
-        analysis_usd.adg_time_integrated_strategy_eq =
-            strategy.overall.adg_time_integrated_strategy_eq;
-        analysis_usd.positive_gain_participation_strategy_eq =
-            strategy.overall.positive_gain_participation_strategy_eq;
-        analysis_usd.mdg_strategy_eq = strategy.overall.mdg_strategy_eq;
-        analysis_usd.sharpe_ratio_strategy_eq = strategy.overall.sharpe_ratio_strategy_eq;
-        analysis_usd.sortino_ratio_strategy_eq = strategy.overall.sortino_ratio_strategy_eq;
-        analysis_usd.omega_ratio_strategy_eq = strategy.overall.omega_ratio_strategy_eq;
-        analysis_usd.expected_shortfall_1pct_strategy_eq =
-            strategy.overall.expected_shortfall_1pct_strategy_eq;
-        analysis_usd.calmar_ratio_strategy_eq = strategy.overall.calmar_ratio_strategy_eq;
-        analysis_usd.sterling_ratio_strategy_eq = strategy.overall.sterling_ratio_strategy_eq;
-        analysis_usd.adg_strategy_eq_w = strategy.overall.adg_strategy_eq_w;
-        analysis_usd.mdg_strategy_eq_w = strategy.overall.mdg_strategy_eq_w;
-        analysis_usd.sharpe_ratio_strategy_eq_w = strategy.overall.sharpe_ratio_strategy_eq_w;
-        analysis_usd.sortino_ratio_strategy_eq_w = strategy.overall.sortino_ratio_strategy_eq_w;
-        analysis_usd.omega_ratio_strategy_eq_w = strategy.overall.omega_ratio_strategy_eq_w;
-        analysis_usd.calmar_ratio_strategy_eq_w = strategy.overall.calmar_ratio_strategy_eq_w;
-        analysis_usd.sterling_ratio_strategy_eq_w = strategy.overall.sterling_ratio_strategy_eq_w;
-        analysis_btc.hard_stop_triggers = hs.triggers;
-        analysis_btc.hard_stop_triggers_per_year = hs.triggers_per_year;
-        analysis_btc.hard_stop_triggers_long = hs.triggers_long;
-        analysis_btc.hard_stop_triggers_short = hs.triggers_short;
-        analysis_btc.hard_stop_halt_to_restart_equity_loss_pct = hs.halt_to_restart_equity_loss_pct;
-        analysis_btc.hard_stop_restarts = hs.restarts;
-        analysis_btc.hard_stop_restarts_per_year = hs.restarts_per_year;
-        analysis_btc.hard_stop_restarts_per_year_long = hs.restarts_per_year_long;
-        analysis_btc.hard_stop_restarts_per_year_short = hs.restarts_per_year_short;
-        analysis_btc.hard_stop_restarts_long = hs.restarts_long;
-        analysis_btc.hard_stop_restarts_short = hs.restarts_short;
-        analysis_btc.hard_stop_time_in_red_pct = hs.time_in_red_pct;
-        analysis_btc.hard_stop_duration_minutes_mean = hs.duration_minutes_mean;
-        analysis_btc.hard_stop_duration_minutes_max = hs.duration_minutes_max;
-        analysis_btc.hard_stop_trigger_drawdown_mean = hs.trigger_drawdown_mean;
-        analysis_btc.hard_stop_panic_close_loss_sum = hs.panic_close_loss_sum;
-        analysis_btc.hard_stop_panic_close_loss_max = hs.panic_close_loss_max;
-        analysis_btc.hard_stop_panic_close_loss_drawdown_pct_min =
-            hs.panic_close_loss_drawdown_pct_min;
-        analysis_btc.hard_stop_panic_close_loss_drawdown_pct_mean =
-            hs.panic_close_loss_drawdown_pct_mean;
-        analysis_btc.hard_stop_panic_close_loss_drawdown_pct_max =
-            hs.panic_close_loss_drawdown_pct_max;
-        analysis_btc.hard_stop_flatten_time_minutes_mean = hs.flatten_time_minutes_mean;
-        analysis_btc.hard_stop_post_restart_retrigger_pct = hs.post_restart_retrigger_pct;
-        analysis_btc.drawdown_worst_strategy_eq = strategy.overall.drawdown_worst_strategy_eq;
-        analysis_btc.drawdown_worst_strategy_eq_long = strategy.long.drawdown_worst_strategy_eq;
-        analysis_btc.drawdown_worst_strategy_eq_short = strategy.short.drawdown_worst_strategy_eq;
-        analysis_btc.drawdown_worst_ema_strategy_eq = strategy
-            .long
-            .drawdown_worst_ema_strategy_eq
-            .max(strategy.short.drawdown_worst_ema_strategy_eq);
-        analysis_btc.drawdown_worst_ema_strategy_eq_long =
-            strategy.long.drawdown_worst_ema_strategy_eq;
-        analysis_btc.drawdown_worst_ema_strategy_eq_short =
-            strategy.short.drawdown_worst_ema_strategy_eq;
-        analysis_btc.drawdown_worst_mean_1pct_strategy_eq =
-            strategy.overall.drawdown_worst_mean_1pct_strategy_eq;
-        analysis_btc.drawdown_worst_mean_1pct_strategy_eq_long =
-            strategy.long.drawdown_worst_mean_1pct_strategy_eq;
-        analysis_btc.drawdown_worst_mean_1pct_strategy_eq_short =
-            strategy.short.drawdown_worst_mean_1pct_strategy_eq;
-        analysis_btc.drawdown_worst_mean_1pct_ema_strategy_eq = strategy
-            .long
-            .drawdown_worst_mean_1pct_ema_strategy_eq
-            .max(strategy.short.drawdown_worst_mean_1pct_ema_strategy_eq);
-        analysis_btc.drawdown_worst_mean_1pct_ema_strategy_eq_long =
-            strategy.long.drawdown_worst_mean_1pct_ema_strategy_eq;
-        analysis_btc.drawdown_worst_mean_1pct_ema_strategy_eq_short =
-            strategy.short.drawdown_worst_mean_1pct_ema_strategy_eq;
-        analysis_btc.strategy_eq_underwater_pct_mean =
-            strategy.overall.strategy_eq_underwater_pct_mean;
-        analysis_btc.strategy_eq_underwater_pct_median =
-            strategy.overall.strategy_eq_underwater_pct_median;
-        analysis_btc.strategy_eq_recovery_days_mean =
-            strategy.overall.strategy_eq_recovery_days_mean;
-        analysis_btc.strategy_eq_recovery_days_median =
-            strategy.overall.strategy_eq_recovery_days_median;
-        analysis_btc.strategy_eq_recovery_days_p95 = strategy.overall.strategy_eq_recovery_days_p95;
-        analysis_btc.strategy_eq_recovery_days_p99 = strategy.overall.strategy_eq_recovery_days_p99;
-        analysis_btc.strategy_eq_recovery_days_mean_worst_5pct =
-            strategy.overall.strategy_eq_recovery_days_mean_worst_5pct;
-        analysis_btc.strategy_eq_recovery_days_mean_worst_1pct =
-            strategy.overall.strategy_eq_recovery_days_mean_worst_1pct;
-        analysis_btc.strategy_eq_recovery_days_max = strategy.overall.strategy_eq_recovery_days_max;
-        analysis_btc.peak_recovery_hours_strategy_eq =
-            strategy.overall.peak_recovery_hours_strategy_eq;
-        analysis_btc.peak_recovery_hours_strategy_eq_long =
-            strategy.long.peak_recovery_hours_strategy_eq;
-        analysis_btc.peak_recovery_hours_strategy_eq_short =
-            strategy.short.peak_recovery_hours_strategy_eq;
-        analysis_btc.peak_recovery_days_strategy_eq =
-            strategy.overall.peak_recovery_days_strategy_eq;
-        analysis_btc.peak_recovery_days_strategy_eq_long =
-            strategy.long.peak_recovery_days_strategy_eq;
-        analysis_btc.peak_recovery_days_strategy_eq_short =
-            strategy.short.peak_recovery_days_strategy_eq;
-        analysis_btc.gain_strategy_eq = strategy.overall.gain_strategy_eq;
-        analysis_btc.adg_strategy_eq = strategy.overall.adg_strategy_eq;
-        analysis_btc.adg_rolling_hmean_strategy_eq = strategy.overall.adg_rolling_hmean_strategy_eq;
-        analysis_btc.adg_time_integrated_strategy_eq =
-            strategy.overall.adg_time_integrated_strategy_eq;
-        analysis_btc.positive_gain_participation_strategy_eq =
-            strategy.overall.positive_gain_participation_strategy_eq;
-        analysis_btc.mdg_strategy_eq = strategy.overall.mdg_strategy_eq;
-        analysis_btc.sharpe_ratio_strategy_eq = strategy.overall.sharpe_ratio_strategy_eq;
-        analysis_btc.sortino_ratio_strategy_eq = strategy.overall.sortino_ratio_strategy_eq;
-        analysis_btc.omega_ratio_strategy_eq = strategy.overall.omega_ratio_strategy_eq;
-        analysis_btc.expected_shortfall_1pct_strategy_eq =
-            strategy.overall.expected_shortfall_1pct_strategy_eq;
-        analysis_btc.calmar_ratio_strategy_eq = strategy.overall.calmar_ratio_strategy_eq;
-        analysis_btc.sterling_ratio_strategy_eq = strategy.overall.sterling_ratio_strategy_eq;
-        analysis_btc.adg_strategy_eq_w = strategy.overall.adg_strategy_eq_w;
-        analysis_btc.mdg_strategy_eq_w = strategy.overall.mdg_strategy_eq_w;
-        analysis_btc.sharpe_ratio_strategy_eq_w = strategy.overall.sharpe_ratio_strategy_eq_w;
-        analysis_btc.sortino_ratio_strategy_eq_w = strategy.overall.sortino_ratio_strategy_eq_w;
-        analysis_btc.omega_ratio_strategy_eq_w = strategy.overall.omega_ratio_strategy_eq_w;
-        analysis_btc.calmar_ratio_strategy_eq_w = strategy.overall.calmar_ratio_strategy_eq_w;
-        analysis_btc.sterling_ratio_strategy_eq_w = strategy.overall.sterling_ratio_strategy_eq_w;
-
-        if backtest_params.equity_hard_stop_loss.hsl.is_some() {
-            for analysis in [&mut analysis_usd, &mut analysis_btc] {
-                analysis.drawdown_worst_ema_strategy_eq =
-                    strategy.overall.drawdown_worst_ema_strategy_eq;
-                analysis.drawdown_worst_mean_1pct_ema_strategy_eq =
-                    strategy.overall.drawdown_worst_mean_1pct_ema_strategy_eq;
-            }
+        let analysis_start = profile_start(profile_enabled);
+        let core_result = backtest.core_metrics_result().map_err(PyValueError::new_err)?;
+        let request = MetricRequest::from_names(core_result.metrics.keys().copied())
+            .map_err(PyValueError::new_err)?;
+        let py_analysis = core_metrics_to_py(py, core_result, backtest.liquidated(), request)?;
+        profile_add(&mut rust_profile, "rust_core_metrics_finalize_ms", analysis_start);
+        let py_extra = PyDict::new_bound(py);
+        if backtest.strategy_input_unavailable_count > 0 {
+            py_extra.set_item(
+                "strategy_input_unavailable_count",
+                backtest.strategy_input_unavailable_count,
+            )?;
         }
-        let analysis_dict_start = profile_start(profile_enabled);
-        let py_analysis_usd = struct_to_py_dict(py, &analysis_usd)?;
-        let py_analysis_btc = if skip_btc_analysis {
-            PyDict::new_bound(py).unbind()
-        } else {
-            struct_to_py_dict(py, &analysis_btc)?
-        };
-        let hsl_report = hsl_report_to_py(py, &backtest)?;
-        profile_add(
-            &mut rust_profile,
-            "rust_analysis_py_dict_ms",
-            analysis_dict_start,
-        );
         if metrics_only {
-            let py_extra = if profile_enabled || hsl_report.is_some() {
-                let py_extra = PyDict::new_bound(py);
-                if profile_enabled {
-                    py_extra.set_item(
-                        RUST_PROFILE_KEY,
-                        profile_to_py_dict(py, &rust_profile, profile_total_start)?,
-                    )?;
-                }
-                if let Some(report) = &hsl_report {
-                    py_extra.set_item("hsl", report)?;
-                }
-                py_extra.into_py(py)
-            } else {
-                py.None().into_py(py)
-            };
-            let equities_timestamps_array =
-                Array2::from_shape_fn((equities.timestamps_ms.len(), 1), |(i, _)| {
-                    equities.timestamps_ms[i] as f64
-                })
-                .into_pyarray_bound(py)
-                .unbind();
-            return Ok((
-                py.None().into_py(py),
-                equities_timestamps_array.into_py(py),
-                py_analysis_usd,
-                py_analysis_btc,
-                py_extra,
-            ));
+            if profile_enabled {
+                py_extra.set_item(RUST_PROFILE_KEY,
+                    profile_to_py_dict(py, &rust_profile, profile_total_start)?)?;
+            }
+            return Ok((py.None().into_py(py), py.None().into_py(py),
+                py_analysis, py_extra.into_py(py)));
         }
+        let hsl_conversion_start = profile_start(profile_enabled);
+        if let Some(report) = hsl_report_to_py(py, &backtest)? {
+            py_extra.set_item("hsl", report)?;
+            py_extra.set_item("hsl_trace", hsl_trace_to_py(py, &backtest)?)?;
+        }
+        profile_add(&mut rust_profile, "rust_hsl_conversion_ms", hsl_conversion_start);
         let artifact_conversion_start = profile_start(profile_enabled);
-        let py_hard_stop_plot = PyDict::new_bound(py);
-        if let Some(report) = hsl_report {
-            py_hard_stop_plot.set_item("hsl", report)?;
-        }
         let mut py_fills = Array2::from_elem((fills.len(), 19), py.None());
         for (i, fill) in fills.iter().enumerate() {
             py_fills[(i, 0)] = fill.index.into_py(py);
@@ -1619,7 +1781,7 @@ fn run_backtest_core<'py>(
             artifact_conversion_start,
         );
         if profile_enabled {
-            py_hard_stop_plot.set_item(
+            py_extra.set_item(
                 RUST_PROFILE_KEY,
                 profile_to_py_dict(py, &rust_profile, profile_total_start)?,
             )?;
@@ -1627,18 +1789,17 @@ fn run_backtest_core<'py>(
         Ok((
             fills_array.into_py(py),
             equities_array.into_py(py),
-            py_analysis_usd,
-            py_analysis_btc,
-            py_hard_stop_plot.into_py(py),
+            py_analysis,
+            py_extra.into_py(py),
         ))
     })
 }
 
 /// Preserve the public report schema while avoiding a huge intermediate JSON tree.
 /// Static field names and enum strings are shared; each row/list remains independent.
-pub(crate) fn hsl_report_to_py(
+pub(crate) fn hsl_report_to_py<const ORGANILLO: bool>(
     py: Python<'_>,
-    backtest: &Backtest<'_>,
+    backtest: &BacktestEngine<'_, ORGANILLO>,
 ) -> PyResult<Option<PyObject>> {
     let Some(metadata) = backtest
         .hsl_report_metadata()
@@ -1656,15 +1817,27 @@ pub(crate) fn hsl_report_to_py(
     let samples = PyList::empty_bound(py);
     for row in backtest.hsl_samples() {
         let dict = PyDict::new_bound(py);
-        fields!(dict, row, sequence, timestamp, side, coin, raw, ema, red_at, flat_at, reasons);
+        fields!(
+            dict,
+            row,
+            sequence,
+            timestamp,
+            side,
+            coin,
+            signal_raw_fraction,
+            signal_ema_fraction,
+            red_at,
+            flat_at,
+            reasons
+        );
         dict.set_item(
             pyo3::intern!(py, "phase"),
             pyo3::types::PyString::intern_bound(py, row.phase),
         )?;
         let action = row.action.map(|action| match action {
-            crate::hsl_controller::Action::Normal => pyo3::intern!(py, "normal"),
-            crate::hsl_controller::Action::Panic => pyo3::intern!(py, "panic"),
-            crate::hsl_controller::Action::Halted => pyo3::intern!(py, "halted"),
+            crate::hsl_intent::Action::Normal => pyo3::intern!(py, "normal"),
+            crate::hsl_intent::Action::Panic => pyo3::intern!(py, "panic"),
+            crate::hsl_intent::Action::Halted => pyo3::intern!(py, "halted"),
         });
         dict.set_item(pyo3::intern!(py, "action"), action)?;
         samples.append(dict)?;
@@ -1688,6 +1861,26 @@ pub(crate) fn hsl_report_to_py(
     report_dict.set_item(pyo3::intern!(py, "samples"), samples)?;
     report_dict.set_item(pyo3::intern!(py, "events"), events)?;
     Ok(Some(report))
+}
+
+fn hsl_trace_to_py<const ORGANILLO: bool>(
+    py: Python<'_>, backtest: &BacktestEngine<'_, ORGANILLO>,
+) -> PyResult<PyObject> {
+    let trace = PyDict::new_bound(py);
+    trace.set_item("schema_version", 1)?;
+    let rows = backtest.hsl_plot_trace();
+    macro_rules! column {
+        ($field:ident) => {
+            trace.set_item(stringify!($field), rows.iter().map(|row| row.$field)
+                .collect::<Vec<_>>().into_pyarray_bound(py))?;
+        };
+    }
+    column!(sequence); column!(timestamp); column!(side); column!(coin);
+    column!(phase); column!(action); column!(exposed);
+    column!(signal_raw_fraction); column!(signal_ema_fraction);
+    column!(trigger_signal_fraction); column!(nonpositive_equity);
+    column!(drawdown_memory_usd); column!(budget_usd); column!(upnl_usd);
+    Ok(trace.into_py(py))
 }
 
 fn struct_to_py_dict<T: Serialize + ?Sized>(py: Python<'_>, obj: &T) -> PyResult<Py<PyDict>> {
@@ -1758,10 +1951,10 @@ fn hsl_from_dict(dict: &PyDict) -> PyResult<crate::backtest::hsl_runtime::Config
             &[
                 "enabled",
                 "scale_budget_with_excess_allowance",
-                "red_threshold",
-                "ema_span_minutes",
+                "drawdown_threshold_fraction",
+                "memory_ema_span_minutes",
+                "drawdown_fraction_ema_span_minutes",
                 "cooldown_minutes_after_red",
-                "restart_after_red_policy",
                 "panic_close_order_type",
             ],
         )?;
@@ -1773,10 +1966,13 @@ fn hsl_from_dict(dict: &PyDict) -> PyResult<crate::backtest::hsl_runtime::Config
                 Some(value) => value.extract::<bool>()?,
                 None => false,
             },
-            red_threshold: extract_value(dict, "red_threshold")?,
-            ema_span_minutes: extract_value(dict, "ema_span_minutes")?,
+            drawdown_threshold_fraction: extract_value(dict, "drawdown_threshold_fraction")?,
+            memory_ema_span_minutes: extract_value(dict, "memory_ema_span_minutes")?,
+            drawdown_fraction_ema_span_minutes: extract_value(
+                dict,
+                "drawdown_fraction_ema_span_minutes",
+            )?,
             cooldown_minutes_after_red: extract_value(dict, "cooldown_minutes_after_red")?,
-            restart_after_red_policy: extract_value(dict, "restart_after_red_policy")?,
             panic_close_order_type: extract_value(dict, "panic_close_order_type")?,
         })
     }
@@ -1804,7 +2000,147 @@ fn hsl_from_dict(dict: &PyDict) -> PyResult<crate::backtest::hsl_runtime::Config
     })
 }
 
+pub(crate) fn age_timestamp_from_py(value: &Bound<'_, PyAny>) -> PyResult<u64> {
+    if value.is_instance_of::<pyo3::types::PyBool>()
+        || !value.is_instance_of::<pyo3::types::PyLong>()
+    {
+        return Err(PyValueError::new_err(
+            "age admission timestamps must be nonnegative integers",
+        ));
+    }
+    value.extract::<u64>()
+}
+
+pub(crate) fn minimum_age_days_from_py(value: &Bound<'_, PyAny>) -> PyResult<f64> {
+    if value.is_instance_of::<pyo3::types::PyBool>() {
+        return Err(PyValueError::new_err(
+            "minimum_coin_age_days must be a finite nonnegative number",
+        ));
+    }
+    let days = value.extract::<f64>()?;
+    crate::age_admission::validate_minimum_days(days).map_err(PyValueError::new_err)?;
+    Ok(days)
+}
+
+fn minimum_age_pair_from_dict(dict: &PyDict) -> PyResult<[f64; 2]> {
+    let values: Vec<Bound<'_, PyAny>> = extract_value(dict, "minimum_coin_age_days")?;
+    if values.len() != 2 {
+        return Err(PyValueError::new_err(
+            "minimum_coin_age_days requires long/short values",
+        ));
+    }
+    Ok([
+        minimum_age_days_from_py(&values[0])?,
+        minimum_age_days_from_py(&values[1])?,
+    ])
+}
+
+fn side_activation_from_dict(dict: &PyDict) -> PyResult<crate::types::SideActivation> {
+    let value = dict
+        .get_item("side_activation")?
+        .ok_or_else(|| PyValueError::new_err("missing side_activation"))?;
+    let pair = value.downcast::<PyDict>().map_err(|_| {
+        PyValueError::new_err("side_activation must contain long and short booleans")
+    })?;
+    if pair.len() != 2 {
+        return Err(PyValueError::new_err(
+            "side_activation must contain exactly long and short",
+        ));
+    }
+    let flag = |side: &str| -> PyResult<bool> {
+        let value = pair
+            .get_item(side)?
+            .ok_or_else(|| PyValueError::new_err(format!("missing side_activation.{side}")))?;
+        if !value.is_instance_of::<PyBool>() {
+            return Err(PyValueError::new_err(format!(
+                "side_activation.{side} must be a boolean"
+            )));
+        }
+        value.extract::<bool>()
+    };
+    Ok(crate::types::SideActivation {
+        long: flag("long")?,
+        short: flag("short")?,
+    })
+}
+
+fn forager_score_hysteresis_from_dict(
+    dict: &PyDict,
+) -> PyResult<crate::types::ForagerScoreHysteresis> {
+    let value = dict
+        .get_item("forager_score_hysteresis")?
+        .ok_or_else(|| PyValueError::new_err("missing forager_score_hysteresis"))?;
+    let pair = value.downcast::<PyDict>().map_err(|_| {
+        PyValueError::new_err("forager_score_hysteresis must contain long and short numbers")
+    })?;
+    if pair.len() != 2 {
+        return Err(PyValueError::new_err(
+            "forager_score_hysteresis must contain exactly long and short",
+        ));
+    }
+    let margin = |side: &str| -> PyResult<f64> {
+        let value = pair.get_item(side)?.ok_or_else(|| {
+            PyValueError::new_err(format!("missing forager_score_hysteresis.{side}"))
+        })?;
+        if value.is_instance_of::<PyBool>() {
+            return Err(PyValueError::new_err(format!(
+                "forager_score_hysteresis.{side} must be a number"
+            )));
+        }
+        let number = value.extract::<f64>()?;
+        if !number.is_finite() || number < 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "forager_score_hysteresis.{side} must be finite and non-negative"
+            )));
+        }
+        Ok(number)
+    };
+    Ok(crate::types::ForagerScoreHysteresis {
+        long: margin("long")?,
+        short: margin("short")?,
+    })
+}
+
 fn backtest_params_from_dict(dict: &PyDict) -> PyResult<BacktestParams> {
+    // Missing optional policy retains its default. An obsolete authored key
+    // must not disappear into that default, including when its new key exists.
+    for retired in [
+        "liquidation_threshold",
+        "market_order_near_touch_threshold",
+        "market_order_slippage_pct",
+        "limit_order_fill_buffer_pct",
+        "max_realized_loss_pct",
+        "maker_fee",
+        "taker_fee",
+        "btc_collateral_cap",
+        "btc_collateral_ltv_cap",
+        "max_usd_debt_to_equity_ratio",
+        "skip_btc_analysis",
+    ] {
+        if dict.get_item(retired)?.is_some() {
+            return Err(PyValueError::new_err(format!(
+                "unsupported retired native backtest field '{retired}'; rebuild the current backtest payload"
+            )));
+        }
+    }
+    if dict.contains("calculate_legacy_w")? {
+        return Err(PyValueError::new_err(
+            "calculate_legacy_w is retired; only ordinary and explicit _ew metrics remain",
+        ));
+    }
+
+    for retired in [
+        "lookback_ema_span_minutes",
+        "realized_loss_gate_lookback_minutes",
+        "unstuck_memory_ema_span_minutes",
+        "loss_gate_memory_ema_span_minutes",
+    ] {
+        if dict.contains(retired)? {
+            return Err(PyValueError::new_err(format!(
+                "{retired} is retired; use realized_loss_memory_ema_span_minutes"
+            )));
+        }
+    }
     let parse_hsl_cfg = |parent: &PyDict, key: &str| -> PyResult<EquityHardStopLossConfig> {
         let item = parent
             .get_item(key)?
@@ -1828,11 +2164,13 @@ fn backtest_params_from_dict(dict: &PyDict) -> PyResult<BacktestParams> {
 
     let params = BacktestParams {
         starting_balance: extract_value(dict, "starting_balance")?,
-        maker_fee: extract_value(dict, "maker_fee")?,
-        taker_fee: extract_value(dict, "taker_fee")?,
+        maker_fee_fraction: extract_value(dict, "maker_fee_fraction")?,
+        taker_fee_fraction: extract_value(dict, "taker_fee_fraction")?,
         coins: extract_value(dict, "coins")?,
         active_coin_indices: match dict.get_item("active_coin_indices")? {
-            Some(item) if !item.is_none() => Some(item.extract::<Vec<usize>>()?),
+            Some(item) if !item.is_none() => Some(item.extract::<Vec<usize>>().map_err(|_| {
+                PyValueError::new_err("active_coin_indices must be a sequence of nonnegative column indices")
+            })?),
             _ => None,
         },
         first_timestamp_ms: extract_value(dict, "first_timestamp_ms")?,
@@ -1842,8 +2180,10 @@ fn backtest_params_from_dict(dict: &PyDict) -> PyResult<BacktestParams> {
         warmup_minutes: extract_value(dict, "warmup_minutes")?,
         trade_start_indices: extract_value(dict, "trade_start_indices")?,
         global_warmup_bars: extract_value(dict, "global_warmup_bars")?,
-        btc_collateral_cap: extract_value(dict, "btc_collateral_cap")?,
-        btc_collateral_ltv_cap: match dict.get_item("btc_collateral_ltv_cap")? {
+        btc_collateral_target_ratio: extract_value(dict, "btc_collateral_target_ratio")?,
+        max_usd_debt_to_wallet_value_ratio: match dict
+            .get_item("max_usd_debt_to_wallet_value_ratio")?
+        {
             Some(item) if !item.is_none() => Some(item.extract::<f64>()?),
             _ => None,
         },
@@ -1852,35 +2192,77 @@ fn backtest_params_from_dict(dict: &PyDict) -> PyResult<BacktestParams> {
             .map(|item| item.extract::<bool>())
             .transpose()?
             .unwrap_or(false),
+        ew_half_life_days: match dict.get_item("ew_half_life_days")? {
+            Some(item) if !item.is_none() => {
+                if item.is_instance_of::<PyBool>() {
+                    return Err(PyValueError::new_err("ew_half_life_days must be a finite positive number"));
+                }
+                let value = item.extract::<f64>()?;
+                if !value.is_finite() || value <= 0.0 {
+                    return Err(PyValueError::new_err(
+                        "ew_half_life_days must be finite and positive",
+                    ));
+                }
+                Some(value)
+            }
+            _ => None,
+        },
         hsl_detailed_report: dict
             .get_item("hsl_detailed_report")?
             .map(|item| item.extract::<bool>())
             .transpose()?
             .unwrap_or(false),
-        skip_btc_analysis: dict
-            .get_item("skip_btc_analysis")?
-            .map(|item| item.extract::<bool>())
-            .transpose()?
-            .unwrap_or(false),
-        filter_by_min_effective_cost: dict
-            .get_item("filter_by_min_effective_cost")?
-            .map(|item| item.extract::<bool>())
-            .transpose()?
-            .unwrap_or(false),
+        side_activation: side_activation_from_dict(dict)?,
+        minimum_coin_age_days: minimum_age_pair_from_dict(dict)?,
+        inception_timestamps_ms: match dict.get_item("inception_timestamps_ms")? {
+            Some(item) => item
+                .extract::<Vec<Option<Bound<'_, PyAny>>>>()?
+                .into_iter()
+                .map(|value| value.as_ref().map(age_timestamp_from_py).transpose())
+                .collect::<PyResult<_>>()?,
+            None => Vec::new(),
+        },
+        filter_by_min_effective_cost: {
+            let pair = dict
+                .get_item("filter_by_min_effective_cost")?
+                .ok_or_else(|| PyValueError::new_err("missing filter_by_min_effective_cost"))?;
+            let pair = pair.downcast::<PyDict>().map_err(|_| {
+                PyValueError::new_err(
+                    "filter_by_min_effective_cost must contain long and short booleans",
+                )
+            })?;
+            if pair.len() != 2 {
+                return Err(PyValueError::new_err(
+                    "filter_by_min_effective_cost must contain exactly long and short",
+                ));
+            }
+            let flag = |side: &str| -> PyResult<bool> {
+                let value = pair.get_item(side)?.ok_or_else(|| {
+                    PyValueError::new_err(format!("missing filter_by_min_effective_cost.{side}"))
+                })?;
+                if !value.is_instance_of::<PyBool>() {
+                    return Err(PyValueError::new_err(format!(
+                        "filter_by_min_effective_cost.{side} must be a boolean"
+                    )));
+                }
+                value.extract::<bool>()
+            };
+            crate::types::MinimumCostFilter {
+                long: flag("long")?,
+                short: flag("short")?,
+            }
+        },
         dynamic_wel_by_tradability: extract_value(dict, "dynamic_wel_by_tradability")?,
         hedge_mode: dict
             .get_item("hedge_mode")?
             .map(|item| item.extract::<bool>())
             .transpose()?
             .unwrap_or(true),
-        max_realized_loss_pct: dict
-            .get_item("max_realized_loss_pct")?
-            .map(|item| item.extract::<f64>())
-            .transpose()?
-            .unwrap_or(1.0),
-        pnls_max_lookback_days: extract_value(dict, "pnls_max_lookback_days")?,
-        liquidation_threshold: dict
-            .get_item("liquidation_threshold")?
+        loss_gate_enabled: extract_required_bool(dict, "loss_gate_enabled")?,
+        loss_gate_max_drawdown_fraction: extract_value(dict, "loss_gate_max_drawdown_fraction")?,
+        realized_loss_memory_ema_span_minutes: extract_value(dict, "realized_loss_memory_ema_span_minutes")?,
+        equity_floor_fraction: dict
+            .get_item("equity_floor_fraction")?
             .map(|item| item.extract::<f64>())
             .transpose()?
             .unwrap_or(0.05),
@@ -1890,56 +2272,81 @@ fn backtest_params_from_dict(dict: &PyDict) -> PyResult<BacktestParams> {
             .map(|item| item.extract::<bool>())
             .transpose()?
             .unwrap_or(false),
-        market_order_near_touch_threshold: dict
-            .get_item("market_order_near_touch_threshold")?
+        market_order_near_touch_fraction: dict
+            .get_item("market_order_near_touch_fraction")?
             .map(|item| item.extract::<f64>())
             .transpose()?
             .unwrap_or(0.001),
-        // Legacy native payloads predate this optional simulation setting.
+        // Native packets may omit this optional simulation setting.
         // Default only absence; explicit malformed values still fail below.
-        limit_order_fill_buffer_pct: dict
-            .get_item("limit_order_fill_buffer_pct")?
+        limit_order_fill_buffer_fraction: dict
+            .get_item("limit_order_fill_buffer_fraction")?
             .map(|item| item.extract::<f64>())
             .transpose()?
             .unwrap_or(0.0),
-        market_order_slippage_pct: dict
-            .get_item("market_order_slippage_pct")?
+        market_order_slippage_fraction: dict
+            .get_item("market_order_slippage_fraction")?
             .map(|item| item.extract::<f64>())
             .transpose()?
             .unwrap_or(0.0005),
-        forager_score_hysteresis_pct: dict
-            .get_item("forager_score_hysteresis_pct")?
-            .map(|item| item.extract::<f64>())
-            .transpose()?
-            .unwrap_or(0.02),
+        forager_score_hysteresis: forager_score_hysteresis_from_dict(dict)?,
         candle_interval_minutes: dict
             .get_item("candle_interval_minutes")?
             .map(|item| item.extract::<u64>())
             .transpose()?
             .unwrap_or(1), // default to 1m candles
     };
-    crate::limit_fills::validate_buffer(params.limit_order_fill_buffer_pct)
+    for (field, fee) in [
+        ("maker_fee_fraction", params.maker_fee_fraction),
+        ("taker_fee_fraction", params.taker_fee_fraction),
+    ] {
+        if !fee.is_finite() {
+            return Err(PyValueError::new_err(format!("backtest {field} must be finite")));
+        }
+    }
+    crate::close_risk::active_gate_cap(
+        params.loss_gate_enabled, params.loss_gate_max_drawdown_fraction,
+    ).map_err(PyValueError::new_err)?;
+    crate::hsl_decay::RealizedMemory::new(
+        params.realized_loss_memory_ema_span_minutes,
+        i64::try_from(params.first_timestamp_ms)
+            .map_err(|_| PyValueError::new_err("risk timestamp exceeds i64"))?,
+    ).map_err(PyValueError::new_err)?;
+    for days in params.minimum_coin_age_days {
+        crate::age_admission::validate_minimum_days(days).map_err(PyValueError::new_err)?;
+    }
+    if !params.inception_timestamps_ms.is_empty()
+        && params.inception_timestamps_ms.len() != params.coins.len()
+    {
+        return Err(PyValueError::new_err(
+            "inception_timestamps_ms must match coins",
+        ));
+    }
+    crate::limit_fills::validate_buffer(params.limit_order_fill_buffer_fraction)
         .map_err(PyValueError::new_err)?;
     if let Some(hsl) = &params.equity_hard_stop_loss.hsl {
-        hsl.validate(
-            &params.coins,
-            params.pnls_max_lookback_days,
-            params.candle_interval_minutes,
-        )
-        .map_err(PyValueError::new_err)?;
+        hsl.validate(&params.coins, params.candle_interval_minutes)
+            .map_err(PyValueError::new_err)?;
     }
     Ok(params)
 }
 
 fn exchange_params_from_dict(dict: &PyDict) -> PyResult<ExchangeParams> {
+    for retired in ["maker_fee", "taker_fee"] {
+        if dict.get_item(retired)?.is_some() {
+            return Err(PyValueError::new_err(format!(
+                "unsupported retired native exchange field '{retired}'; rebuild the current exchange payload"
+            )));
+        }
+    }
     let params = ExchangeParams {
         qty_step: extract_value(dict, "qty_step")?,
         price_step: extract_value(dict, "price_step")?,
         min_qty: extract_value(dict, "min_qty")?,
         min_cost: extract_value(dict, "min_cost")?,
         c_mult: extract_value(dict, "c_mult")?,
-        maker_fee: extract_value(dict, "maker_fee")?,
-        taker_fee: extract_value(dict, "taker_fee")?,
+        maker_fee_fraction: extract_value(dict, "maker_fee_fraction")?,
+        taker_fee_fraction: extract_value(dict, "taker_fee_fraction")?,
     };
     params.validate_required().map_err(PyValueError::new_err)?;
     Ok(params)
@@ -1955,52 +2362,55 @@ fn bot_params_pair_from_dict(dict: &PyDict, hsl: bool) -> PyResult<BotParamsPair
 fn trailing_martingale_strategy_params_from_dict(dict: &PyDict) -> PyResult<Value> {
     let entry = extract_value::<&PyDict>(dict, "entry")?;
     let close = extract_value::<&PyDict>(dict, "close")?;
-    Ok(serde_json::json!({
-
-        "volatility_ema_span_1h": extract_value::<f64>(dict, "volatility_ema_span_1h")?,
-        "volatility_ema_span_1m": extract_value::<f64>(dict, "volatility_ema_span_1m")?,
+    let params = serde_json::json!({
+        "log_range_ema_span_1h_candles": extract_value::<f64>(dict, "log_range_ema_span_1h_candles")?,
+        "log_range_ema_span_minutes": extract_value::<f64>(dict, "log_range_ema_span_minutes")?,
         "entry": {
-            "ema_span_0": extract_value::<f64>(entry, "ema_span_0")?,
-            "ema_span_1": extract_value::<f64>(entry, "ema_span_1")?,
-            "double_down_factor": extract_value::<f64>(entry, "double_down_factor")?,
+            "ema_span_0_minutes": extract_value::<f64>(entry, "ema_span_0_minutes")?,
+            "ema_span_1_minutes": extract_value::<f64>(entry, "ema_span_1_minutes")?,
+            "reentry_qty_multiplier": extract_value::<f64>(entry, "reentry_qty_multiplier")?,
             "ema_gate_mode": extract_optional_string(entry, "ema_gate_mode", "initial")?,
-            "initial_ema_dist": extract_value::<f64>(entry, "initial_ema_dist")?,
-            "initial_qty_pct": extract_value::<f64>(entry, "initial_qty_pct")?,
-            "threshold_base_pct": extract_value::<f64>(entry, "threshold_base_pct")?,
-            "threshold_we_weight": extract_value::<f64>(entry, "threshold_we_weight")?,
-            "threshold_volatility_1h_weight": extract_value::<f64>(entry, "threshold_volatility_1h_weight")?,
-            "threshold_volatility_1m_weight": extract_value::<f64>(entry, "threshold_volatility_1m_weight")?,
-            "retracement_base_pct": extract_value::<f64>(entry, "retracement_base_pct")?,
-            "retracement_we_weight": extract_value::<f64>(entry, "retracement_we_weight")?,
-            "retracement_volatility_1h_weight": extract_value::<f64>(entry, "retracement_volatility_1h_weight")?,
-            "retracement_volatility_1m_weight": extract_value::<f64>(entry, "retracement_volatility_1m_weight")?,
+            "initial_ema_distance_fraction": extract_value::<f64>(entry, "initial_ema_distance_fraction")?,
+            "initial_qty_fraction": extract_value::<f64>(entry, "initial_qty_fraction")?,
+            "threshold_base": extract_value::<f64>(entry, "threshold_base")?,
+            "threshold_exposure_ratio_slope": extract_value::<f64>(entry, "threshold_exposure_ratio_slope")?,
+            "threshold_log_range_1h_slope": extract_value::<f64>(entry, "threshold_log_range_1h_slope")?,
+            "threshold_log_range_1m_slope": extract_value::<f64>(entry, "threshold_log_range_1m_slope")?,
+            "retracement_base": extract_value::<f64>(entry, "retracement_base")?,
+            "retracement_exposure_ratio_slope": extract_value::<f64>(entry, "retracement_exposure_ratio_slope")?,
+            "retracement_log_range_1h_slope": extract_value::<f64>(entry, "retracement_log_range_1h_slope")?,
+            "retracement_log_range_1m_slope": extract_value::<f64>(entry, "retracement_log_range_1m_slope")?,
         },
         "close": {
-            "qty_pct": extract_value::<f64>(close, "qty_pct")?,
-            "threshold_base_pct": extract_value::<f64>(close, "threshold_base_pct")?,
-            "threshold_we_weight": extract_value::<f64>(close, "threshold_we_weight")?,
-            "threshold_volatility_1h_weight": extract_value::<f64>(close, "threshold_volatility_1h_weight")?,
-            "threshold_volatility_1m_weight": extract_value::<f64>(close, "threshold_volatility_1m_weight")?,
-            "retracement_base_pct": extract_value::<f64>(close, "retracement_base_pct")?,
-            "retracement_volatility_1h_weight": extract_value::<f64>(close, "retracement_volatility_1h_weight")?,
-            "retracement_volatility_1m_weight": extract_value::<f64>(close, "retracement_volatility_1m_weight")?,
+            "qty_fraction": extract_value::<f64>(close, "qty_fraction")?,
+            "threshold_base": extract_value::<f64>(close, "threshold_base")?,
+            "threshold_exposure_ratio_slope": extract_value::<f64>(close, "threshold_exposure_ratio_slope")?,
+            "threshold_log_range_1h_slope": extract_value::<f64>(close, "threshold_log_range_1h_slope")?,
+            "threshold_log_range_1m_slope": extract_value::<f64>(close, "threshold_log_range_1m_slope")?,
+            "retracement_base": extract_value::<f64>(close, "retracement_base")?,
+            "retracement_log_range_1h_slope": extract_value::<f64>(close, "retracement_log_range_1h_slope")?,
+            "retracement_log_range_1m_slope": extract_value::<f64>(close, "retracement_log_range_1m_slope")?,
         },
-    }))
+    });
+    validate_strategy_py_dict_keys(dict, "strategy_params.trailing_martingale", &params)?;
+    Ok(params)
 }
 
 fn ema_anchor_strategy_params_from_dict(dict: &PyDict) -> PyResult<Value> {
-    Ok(serde_json::json!({
-        "base_qty_pct": extract_value::<f64>(dict, "base_qty_pct")?,
-        "ema_span_0": extract_value::<f64>(dict, "ema_span_0")?,
-        "ema_span_1": extract_value::<f64>(dict, "ema_span_1")?,
-        "entry_double_down_factor": extract_optional_f64(dict, "entry_double_down_factor")?,
-        "offset": extract_value::<f64>(dict, "offset")?,
-        "offset_volatility_ema_span_1m": extract_optional_f64(dict, "offset_volatility_ema_span_1m")?,
-        "offset_volatility_1m_weight": extract_optional_f64(dict, "offset_volatility_1m_weight")?,
-        "offset_volatility_ema_span_1h": extract_optional_f64(dict, "offset_volatility_ema_span_1h")?,
-        "offset_volatility_1h_weight": extract_optional_f64(dict, "offset_volatility_1h_weight")?,
-        "offset_psize_weight": extract_value::<f64>(dict, "offset_psize_weight")?,
-    }))
+    let params = serde_json::json!({
+        "base_qty_fraction": extract_value::<f64>(dict, "base_qty_fraction")?,
+        "ema_span_0_minutes": extract_value::<f64>(dict, "ema_span_0_minutes")?,
+        "ema_span_1_minutes": extract_value::<f64>(dict, "ema_span_1_minutes")?,
+        "entry_qty_exposure_coefficient": extract_optional_f64(dict, "entry_qty_exposure_coefficient")?,
+        "offset_base": extract_value::<f64>(dict, "offset_base")?,
+        "offset_log_range_ema_span_minutes": extract_optional_f64(dict, "offset_log_range_ema_span_minutes")?,
+        "offset_log_range_1m_slope": extract_optional_f64(dict, "offset_log_range_1m_slope")?,
+        "offset_log_range_ema_span_1h_candles": extract_optional_f64(dict, "offset_log_range_ema_span_1h_candles")?,
+        "offset_log_range_1h_slope": extract_optional_f64(dict, "offset_log_range_1h_slope")?,
+        "inventory_offset_exposure_coefficient": extract_value::<f64>(dict, "inventory_offset_exposure_coefficient")?,
+    });
+    validate_strategy_py_dict_keys(dict, "strategy_params.ema_anchor", &params)?;
+    Ok(params)
 }
 
 fn validate_py_dict_keys(dict: &PyDict, context: &str, allowed: &[&str]) -> PyResult<()> {
@@ -2018,84 +2428,41 @@ fn validate_py_dict_keys(dict: &PyDict, context: &str, allowed: &[&str]) -> PyRe
     Ok(())
 }
 
-fn trailing_grid_v7_strategy_params_from_dict(dict: &PyDict) -> PyResult<Value> {
-    validate_py_dict_keys(
-        dict,
-        "trailing_grid_v7 strategy params",
-        &["ema_span_0", "ema_span_1", "entry", "close"],
-    )?;
-    let entry = extract_value::<&PyDict>(dict, "entry")?;
-    let close = extract_value::<&PyDict>(dict, "close")?;
-    validate_py_dict_keys(
-        entry,
-        "trailing_grid_v7 entry params",
-        &[
-            "grid_double_down_factor",
-            "grid_spacing_pct",
-            "grid_spacing_we_weight",
-            "grid_spacing_volatility_weight",
-            "initial_ema_dist",
-            "initial_qty_pct",
-            "trailing_double_down_factor",
-            "trailing_grid_ratio",
-            "trailing_retracement_pct",
-            "trailing_retracement_we_weight",
-            "trailing_retracement_volatility_weight",
-            "trailing_threshold_pct",
-            "trailing_threshold_we_weight",
-            "trailing_threshold_volatility_weight",
-            "volatility_ema_span_hours",
-        ],
-    )?;
-    validate_py_dict_keys(
-        close,
-        "trailing_grid_v7 close params",
-        &[
-            "grid_markup_start",
-            "grid_markup_end",
-            "grid_qty_pct",
-            "trailing_grid_ratio",
-            "trailing_qty_pct",
-            "trailing_retracement_pct",
-            "trailing_threshold_pct",
-        ],
-    )?;
-    Ok(serde_json::json!({
-        "ema_span_0": extract_value::<f64>(dict, "ema_span_0")?,
-        "ema_span_1": extract_value::<f64>(dict, "ema_span_1")?,
-        "entry": {
-            "grid_double_down_factor": extract_value::<f64>(entry, "grid_double_down_factor")?,
-            "grid_spacing_pct": extract_value::<f64>(entry, "grid_spacing_pct")?,
-            "grid_spacing_we_weight": extract_value::<f64>(entry, "grid_spacing_we_weight")?,
-            "grid_spacing_volatility_weight": extract_value::<f64>(entry, "grid_spacing_volatility_weight")?,
-            "initial_ema_dist": extract_value::<f64>(entry, "initial_ema_dist")?,
-            "initial_qty_pct": extract_value::<f64>(entry, "initial_qty_pct")?,
-            "trailing_double_down_factor": extract_value::<f64>(entry, "trailing_double_down_factor")?,
-            "trailing_grid_ratio": extract_value::<f64>(entry, "trailing_grid_ratio")?,
-            "trailing_retracement_pct": extract_value::<f64>(entry, "trailing_retracement_pct")?,
-            "trailing_retracement_we_weight": extract_value::<f64>(entry, "trailing_retracement_we_weight")?,
-            "trailing_retracement_volatility_weight": extract_value::<f64>(entry, "trailing_retracement_volatility_weight")?,
-            "trailing_threshold_pct": extract_value::<f64>(entry, "trailing_threshold_pct")?,
-            "trailing_threshold_we_weight": extract_value::<f64>(entry, "trailing_threshold_we_weight")?,
-            "trailing_threshold_volatility_weight": extract_value::<f64>(entry, "trailing_threshold_volatility_weight")?,
-            "volatility_ema_span_hours": extract_value::<f64>(entry, "volatility_ema_span_hours")?,
-        },
-        "close": {
-            "grid_markup_start": extract_value::<f64>(close, "grid_markup_start")?,
-            "grid_markup_end": extract_value::<f64>(close, "grid_markup_end")?,
-            "grid_qty_pct": extract_value::<f64>(close, "grid_qty_pct")?,
-            "trailing_grid_ratio": extract_value::<f64>(close, "trailing_grid_ratio")?,
-            "trailing_qty_pct": extract_value::<f64>(close, "trailing_qty_pct")?,
-            "trailing_retracement_pct": extract_value::<f64>(close, "trailing_retracement_pct")?,
-            "trailing_threshold_pct": extract_value::<f64>(close, "trailing_threshold_pct")?,
-        },
-    }))
+fn validate_strategy_py_dict_keys(
+    dict: &PyDict,
+    context: &str,
+    recognized: &Value,
+) -> PyResult<()> {
+    // Compare the original input with the fields this binding actually
+    // transports. Do not let projection erase a typo before strict Rust serde.
+    let object = recognized
+        .as_object()
+        .ok_or_else(|| PyValueError::new_err("strategy binding must construct an object"))?;
+    let allowed: Vec<&str> = object.keys().map(String::as_str).collect();
+    validate_py_dict_keys(dict, context, &allowed)?;
+    for (key, child) in object {
+        if child.is_object() {
+            validate_strategy_py_dict_keys(
+                extract_value::<&PyDict>(dict, key)?,
+                &format!("{context}.{key}"),
+                child,
+            )?;
+        } else if child.is_null() {
+            // All numeric fields were extracted as f64 above. json! maps
+            // NaN/infinity to null; reject it before backtest serde can panic.
+            return Err(PyValueError::new_err(format!(
+                "{context}.{key} must be finite"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn strategy_params_pair_from_dict(
     dict: &PyDict,
     strategy_kind: &str,
 ) -> PyResult<StrategyParamsPairValue> {
+    validate_py_dict_keys(dict, "strategy_params", &["long", "short"])?;
     let long_dict = dict
         .get_item("long")?
         .ok_or_else(|| PyValueError::new_err("missing required key: long"))?
@@ -2114,10 +2481,6 @@ fn strategy_params_pair_from_dict(
         "ema_anchor" => (
             ema_anchor_strategy_params_from_dict(long_dict)?,
             ema_anchor_strategy_params_from_dict(short_dict)?,
-        ),
-        "trailing_grid_v7" => (
-            trailing_grid_v7_strategy_params_from_dict(long_dict)?,
-            trailing_grid_v7_strategy_params_from_dict(short_dict)?,
         ),
         _ => {
             return Err(PyValueError::new_err(format!(
@@ -2170,6 +2533,24 @@ fn extract_optional_twel_enforcer_policy(dict: &PyDict) -> PyResult<TwelEnforcer
 }
 
 fn bot_params_from_dict(dict: &PyDict, hsl: bool) -> PyResult<BotParams> {
+    if dict.contains("unstuck_close_fraction")? {
+        return Err(PyValueError::new_err(
+            "unstuck_close_fraction is retired; use unstuck_exposure_trigger_ratio",
+        ));
+    }
+    for key in [
+        "forager_volume_drop_pct",
+        "filter_volume_drop_pct",
+        "risk_twel_entry_gate_enabled",
+        "unilateralness_ema_span_1m",
+        "unilateralness_ema_span_minutes",
+    ] {
+        if dict.contains(key)? {
+            return Err(PyValueError::new_err(format!(
+                "{key} is retired in canonical v9 inputs"
+            )));
+        }
+    }
     // Retired producer fields must not silently change native risk semantics.
     for key in ["risk_we_excess_allowance_mode", "we_excess_allowance_mode"] {
         if dict.contains(key)? {
@@ -2180,13 +2561,23 @@ fn bot_params_from_dict(dict: &PyDict, hsl: bool) -> PyResult<BotParams> {
             )));
         }
     }
-    let risk_wel_enforcer_threshold: f64 = extract_value(dict, "risk_wel_enforcer_threshold")?;
-    let risk_twel_enforcer_threshold: f64 = extract_value(dict, "risk_twel_enforcer_threshold")?;
-    let risk_we_excess_allowance_pct: f64 = extract_value(dict, "risk_we_excess_allowance_pct")?;
-    let total_wallet_exposure_limit: f64 = extract_value(dict, "total_wallet_exposure_limit")?;
-    let wallet_exposure_limit_raw: f64 = extract_value(dict, "wallet_exposure_limit")?;
+    let risk_wel_enforcer_threshold_ratio: f64 = extract_value(dict, "risk_wel_enforcer_threshold_ratio")?;
+    let risk_twel_enforcer_threshold_ratio: f64 = extract_value(dict, "risk_twel_enforcer_threshold_ratio")?;
+    let risk_we_excess_allowance_fraction: f64 = extract_value(dict, "risk_we_excess_allowance_fraction")?;
+    let total_wallet_exposure_limit_ratio: f64 = extract_value(dict, "total_wallet_exposure_limit_ratio")?;
+    let wallet_exposure_limit_ratio_raw: f64 = extract_value(dict, "wallet_exposure_limit_ratio")?;
     let n_positions_float: f64 = extract_value(dict, "n_positions")?;
-    let n_positions = n_positions_float.round() as usize;
+    let rounded = n_positions_float.round();
+    // The exclusive upper bound is exact even when usize::MAX rounds up as f64.
+    if !n_positions_float.is_finite()
+        || n_positions_float < 0.0
+        || rounded >= 2.0_f64.powi(usize::BITS as i32)
+    {
+        return Err(PyValueError::new_err(
+            "n_positions must be finite, nonnegative, and round to a value that fits in usize",
+        ));
+    }
+    let n_positions = rounded as usize;
     let hsl = if hsl {
         for key in dict.keys().iter() {
             if key.extract::<String>()?.starts_with("hsl_") {
@@ -2203,65 +2594,44 @@ fn bot_params_from_dict(dict: &PyDict, hsl: bool) -> PyResult<BotParams> {
     };
     // Callers resolve live fixed denominators before building orchestrator input.
     // Preserve zero here: per-symbol zero is the explicit side-disable sentinel.
-    let wallet_exposure_limit = wallet_exposure_limit_raw;
+    let wallet_exposure_limit_ratio = wallet_exposure_limit_ratio_raw;
 
     let params = BotParams {
-        close_grid_qty_pct: extract_optional_f64(dict, "close_grid_qty_pct")?,
-        close_trailing_retracement_pct: extract_optional_f64(
+        close_grid_qty_fraction: extract_optional_f64(dict, "close_grid_qty_fraction")?,
+        close_trailing_retracement_base: extract_optional_f64(
             dict,
-            "close_trailing_retracement_pct",
+            "close_trailing_retracement_base",
         )?,
-        close_trailing_qty_pct: extract_optional_f64(dict, "close_trailing_qty_pct")?,
-        close_trailing_threshold_pct: extract_optional_f64(dict, "close_trailing_threshold_pct")?,
-        close_weight_volatility_1h: extract_optional_f64(dict, "close_weight_volatility_1h")?,
-        close_weight_volatility_1m: extract_optional_f64(dict, "close_weight_volatility_1m")?,
-        entry_grid_double_down_factor: extract_optional_f64(dict, "entry_grid_double_down_factor")?,
-        entry_grid_spacing_pct: extract_optional_f64(dict, "entry_grid_spacing_pct")?,
-        entry_volatility_ema_span_1h: match dict.get_item("entry_volatility_ema_span_1h")? {
+        close_trailing_qty_fraction: extract_optional_f64(dict, "close_trailing_qty_fraction")?,
+        close_trailing_threshold_base: extract_optional_f64(dict, "close_trailing_threshold_base")?,
+        close_log_range_1h_slope: extract_optional_f64(dict, "close_log_range_1h_slope")?,
+        close_log_range_1m_slope: extract_optional_f64(dict, "close_log_range_1m_slope")?,
+        entry_grid_reentry_qty_multiplier: extract_optional_f64(dict, "entry_grid_reentry_qty_multiplier")?,
+        entry_grid_threshold_base: extract_optional_f64(dict, "entry_grid_threshold_base")?,
+        entry_log_range_ema_span_1h_candles: match dict.get_item("entry_log_range_ema_span_1h_candles")? {
             Some(item) => item.extract::<f64>()?,
             None => match dict.get_item("entry_log_range_ema_span_hours")? {
                 Some(item) => item.extract::<f64>()?,
                 None => 0.0,
             },
         },
-        entry_volatility_ema_span_1m: extract_optional_f64(dict, "entry_volatility_ema_span_1m")?,
-        entry_weight_volatility_1h: extract_optional_f64(dict, "entry_weight_volatility_1h")?,
-        entry_weight_volatility_1m: extract_optional_f64(dict, "entry_weight_volatility_1m")?,
-        entry_we_weight: extract_optional_f64(dict, "entry_we_weight")?,
-        entry_initial_ema_dist: extract_optional_f64(dict, "entry_initial_ema_dist")?,
-        entry_initial_qty_pct: extract_optional_f64(dict, "entry_initial_qty_pct")?,
-        entry_trailing_double_down_factor: extract_optional_f64(
+        entry_log_range_ema_span_minutes: extract_optional_f64(dict, "entry_log_range_ema_span_minutes")?,
+        entry_log_range_1h_slope: extract_optional_f64(dict, "entry_log_range_1h_slope")?,
+        entry_log_range_1m_slope: extract_optional_f64(dict, "entry_log_range_1m_slope")?,
+        entry_exposure_ratio_slope: extract_optional_f64(dict, "entry_exposure_ratio_slope")?,
+        entry_initial_ema_distance_fraction: extract_optional_f64(dict, "entry_initial_ema_distance_fraction")?,
+        entry_initial_qty_fraction: extract_optional_f64(dict, "entry_initial_qty_fraction")?,
+        entry_trailing_reentry_qty_multiplier: extract_optional_f64(
             dict,
-            "entry_trailing_double_down_factor",
+            "entry_trailing_reentry_qty_multiplier",
         )?,
-        entry_trailing_retracement_pct: extract_optional_f64(
+        entry_trailing_retracement_base: extract_optional_f64(
             dict,
-            "entry_trailing_retracement_pct",
+            "entry_trailing_retracement_base",
         )?,
-        entry_trailing_threshold_pct: extract_optional_f64(dict, "entry_trailing_threshold_pct")?,
-        filter_volatility_ema_span_1m: extract_value_with_fallback(
-            dict,
-            "forager_volatility_ema_span_1m",
-            "filter_volatility_ema_span_1m",
-        )
-        .or_else(|_| {
-            extract_value_with_fallback(
-                dict,
-                "filter_volatility_ema_span_1m",
-                "filter_log_range_ema_span",
-            )
-        })?,
-        filter_volume_ema_span_1m: extract_value_with_fallback(
-            dict,
-            "forager_volume_ema_span_1m",
-            "filter_volume_ema_span_1m",
-        )?,
-        _legacy_filter_volatility_drop_pct: 0.0,
-        forager_volume_drop_pct: extract_value_with_fallback(
-            dict,
-            "forager_volume_drop_pct",
-            "filter_volume_drop_pct",
-        )?,
+        entry_trailing_threshold_base: extract_optional_f64(dict, "entry_trailing_threshold_base")?,
+        forager_log_range_ema_span_minutes: extract_value(dict, "forager_log_range_ema_span_minutes")?,
+        forager_volume_ema_span_minutes: extract_value(dict, "forager_volume_ema_span_minutes")?,
         forager_score_weights: dict
             .get_item("forager_score_weights")
             .ok()
@@ -2271,8 +2641,8 @@ fn bot_params_from_dict(dict: &PyDict, hsl: bool) -> PyResult<BotParams> {
             .unwrap_or_default(),
         is_forced_active: extract_optional_bool(dict, "is_forced_active", false)?,
         entry_eligible: extract_optional_bool(dict, "entry_eligible", true)?,
-        ema_span_0: extract_optional_f64(dict, "ema_span_0")?,
-        ema_span_1: extract_optional_f64(dict, "ema_span_1")?,
+        ema_span_0_minutes: extract_optional_f64(dict, "ema_span_0_minutes")?,
+        ema_span_1_minutes: extract_optional_f64(dict, "ema_span_1_minutes")?,
         hsl_enabled: hsl.hsl_enabled,
         hsl_panic_close_order_type: hsl.hsl_panic_close_order_type,
         entry_cooldown_min_duration_minutes: extract_optional_f64(
@@ -2295,44 +2665,38 @@ fn bot_params_from_dict(dict: &PyDict, hsl: bool) -> PyResult<BotParams> {
             }
             None => Default::default(),
         },
-        unilateralness_ema_span_1m: match dict.get_item("unilateralness_ema_span_1m")? {
+        rms_directionality_ema_span_minutes: match dict.get_item("rms_directionality_ema_span_minutes")? {
             Some(v) => v.extract()?,
             None => 60.0,
         },
         risk_entry_cooldown_minutes: extract_optional_f64(dict, "risk_entry_cooldown_minutes")?,
         n_positions,
-        total_wallet_exposure_limit,
-        wallet_exposure_limit,
+        total_wallet_exposure_limit_ratio,
+        wallet_exposure_limit_ratio,
         risk_wel_enforcer_enabled: extract_optional_bool(dict, "risk_wel_enforcer_enabled", true)?,
-        risk_wel_enforcer_threshold,
-        risk_twel_entry_gate_enabled: extract_optional_bool(
-            dict,
-            "risk_twel_entry_gate_enabled",
-            true,
-        )?,
+        risk_wel_enforcer_threshold_ratio,
         risk_twel_enforcer_enabled: extract_optional_bool(
             dict,
             "risk_twel_enforcer_enabled",
             true,
         )?,
         risk_twel_enforcer_policy: extract_optional_twel_enforcer_policy(dict)?,
-        risk_twel_enforcer_threshold,
-        risk_we_excess_allowance_pct,
+        risk_twel_enforcer_threshold_ratio,
+        risk_we_excess_allowance_fraction,
         unstuck_enabled: extract_optional_bool(dict, "unstuck_enabled", true)?,
         unstuck_ema_gating_enabled: extract_optional_bool(
             dict,
             "unstuck_ema_gating_enabled",
             true,
         )?,
-        unstuck_close_pct: extract_value(dict, "unstuck_close_pct")?,
-        unstuck_ema_dist: extract_value(dict, "unstuck_ema_dist")?,
-        unstuck_ema_span_0: extract_value(dict, "unstuck_ema_span_0")?,
-        unstuck_ema_span_1: extract_value(dict, "unstuck_ema_span_1")?,
-        unstuck_loss_allowance_pct: extract_value(dict, "unstuck_loss_allowance_pct")?,
-        unstuck_threshold: extract_value(dict, "unstuck_threshold")?,
+        unstuck_ema_distance_fraction: extract_value(dict, "unstuck_ema_distance_fraction")?,
+        unstuck_ema_span_0_minutes: extract_value(dict, "unstuck_ema_span_0_minutes")?,
+        unstuck_ema_span_1_minutes: extract_value(dict, "unstuck_ema_span_1_minutes")?,
+        unstuck_loss_allowance_fraction: extract_value(dict, "unstuck_loss_allowance_fraction")?,
+        unstuck_exposure_trigger_ratio: extract_value(dict, "unstuck_exposure_trigger_ratio")?,
     };
     crate::entry_cooldown::validate(&params).map_err(PyValueError::new_err)?;
-    crate::unilateralness::warmup_returns(params.unilateralness_ema_span_1m)
+    crate::rms_directionality::warmup_returns(params.rms_directionality_ema_span_minutes)
         .map_err(PyValueError::new_err)?;
     Ok(params)
 }
@@ -2352,8 +2716,8 @@ fn extract_forager_score_weights(dict: &PyDict) -> PyResult<ForagerScoreWeights>
     let weights = ForagerScoreWeights {
         volume: extract_value(weights_dict, "volume")?,
         ema_readiness: extract_value(weights_dict, "ema_readiness")?,
-        volatility: extract_value(weights_dict, "volatility")?,
-        unilateralness: extract_optional_f64(weights_dict, "unilateralness")?,
+        log_range: extract_value(weights_dict, "log_range")?,
+        rms_directionality: crate::coin_selection::extract_rms_directionality_weight(weights_dict)?,
     };
     weights.canonicalize().map_err(PyValueError::new_err)
 }
@@ -2435,64 +2799,63 @@ fn validate_hsl_risk_unstuck_bot_params(
         true,
     )?;
     validate_finite_range(
-        &format!("{path_prefix}.total_wallet_exposure_limit"),
-        params.total_wallet_exposure_limit,
+        &format!("{path_prefix}.total_wallet_exposure_limit_ratio"),
+        params.total_wallet_exposure_limit_ratio,
         0.0,
         None,
         true,
     )?;
     validate_finite_range(
-        &format!("{path_prefix}.wallet_exposure_limit"),
-        params.wallet_exposure_limit,
+        &format!("{path_prefix}.wallet_exposure_limit_ratio"),
+        params.wallet_exposure_limit_ratio,
         0.0,
         None,
         true,
     )?;
     validate_finite_range(
-        &format!("{path_prefix}.risk_wel_enforcer_threshold"),
-        params.risk_wel_enforcer_threshold,
+        &format!("{path_prefix}.risk_wel_enforcer_threshold_ratio"),
+        params.risk_wel_enforcer_threshold_ratio,
         0.0,
         None,
         true,
     )?;
     validate_finite_range(
-        &format!("{path_prefix}.risk_twel_enforcer_threshold"),
-        params.risk_twel_enforcer_threshold,
+        &format!("{path_prefix}.risk_twel_enforcer_threshold_ratio"),
+        params.risk_twel_enforcer_threshold_ratio,
         0.0,
         None,
         true,
     )?;
     validate_finite_range(
-        &format!("{path_prefix}.risk_we_excess_allowance_pct"),
-        params.risk_we_excess_allowance_pct,
+        &format!("{path_prefix}.risk_we_excess_allowance_fraction"),
+        params.risk_we_excess_allowance_fraction,
         0.0,
         None,
         true,
     )?;
     validate_finite_range(
-        &format!("{path_prefix}.unstuck_close_pct"),
-        params.unstuck_close_pct,
-        0.0,
-        Some(1.0),
-        true,
-    )?;
-    validate_finite_range(
-        &format!("{path_prefix}.unstuck_loss_allowance_pct"),
-        params.unstuck_loss_allowance_pct,
+        &format!("{path_prefix}.unstuck_loss_allowance_fraction"),
+        params.unstuck_loss_allowance_fraction,
         0.0,
         None,
         true,
     )?;
     validate_finite_range(
-        &format!("{path_prefix}.unstuck_threshold"),
-        params.unstuck_threshold,
+        &format!("{path_prefix}.unstuck_exposure_trigger_ratio"),
+        params.unstuck_exposure_trigger_ratio,
         0.0,
         None,
         true,
     )?;
     for (key, span) in [
-        ("unstuck_ema_span_0", params.unstuck_ema_span_0),
-        ("unstuck_ema_span_1", params.unstuck_ema_span_1),
+        (
+            "unstuck_ema_span_0_minutes",
+            params.unstuck_ema_span_0_minutes,
+        ),
+        (
+            "unstuck_ema_span_1_minutes",
+            params.unstuck_ema_span_1_minutes,
+        ),
     ] {
         if !span.is_finite() || span <= 0.0 {
             return Err(PyValueError::new_err(format!(
@@ -2500,19 +2863,19 @@ fn validate_hsl_risk_unstuck_bot_params(
             )));
         }
     }
-    if !params.unstuck_ema_dist.is_finite() {
+    if !params.unstuck_ema_distance_fraction.is_finite() {
         return Err(PyValueError::new_err(format!(
-            "{path_prefix}.unstuck_ema_dist must be finite"
+            "{path_prefix}.unstuck_ema_distance_fraction must be finite"
         )));
     }
-    if pside == "long" && params.unstuck_ema_dist <= -1.0 {
+    if pside == "long" && params.unstuck_ema_distance_fraction <= -1.0 {
         return Err(PyValueError::new_err(format!(
-            "{path_prefix}.unstuck_ema_dist must be > -1.0"
+            "{path_prefix}.unstuck_ema_distance_fraction must be > -1.0"
         )));
     }
-    if pside == "short" && params.unstuck_ema_dist >= 1.0 {
+    if pside == "short" && params.unstuck_ema_distance_fraction >= 1.0 {
         return Err(PyValueError::new_err(format!(
-            "{path_prefix}.unstuck_ema_dist must be < 1.0"
+            "{path_prefix}.unstuck_ema_distance_fraction must be < 1.0"
         )));
     }
     Ok(())
@@ -2552,32 +2915,9 @@ fn validate_orchestrator_account_risk_inputs(
         input.balance
     };
     validate_finite_range("balance_raw", balance_raw, 0.0, None, false)?;
-    validate_finite_range(
-        "global.max_realized_loss_pct",
-        input.global.max_realized_loss_pct,
-        0.0,
-        None,
-        true,
-    )?;
-    for (path, value) in [
-        (
-            "global.realized_pnl_cumsum_max",
-            input.global.realized_pnl_cumsum_max,
-        ),
-        (
-            "global.realized_pnl_cumsum_last",
-            input.global.realized_pnl_cumsum_last,
-        ),
-    ] {
-        if !value.is_finite() {
-            return Err(PyValueError::new_err(format!("{path} must be finite")));
-        }
-    }
-    if input.global.realized_pnl_cumsum_max < input.global.realized_pnl_cumsum_last {
-        return Err(PyValueError::new_err(
-            "global.realized_pnl_cumsum_max must be >= global.realized_pnl_cumsum_last",
-        ));
-    }
+    crate::close_risk::active_gate_cap(
+        input.global.loss_gate_enabled, input.global.loss_gate_max_drawdown_fraction,
+    ).map_err(PyValueError::new_err)?;
     validate_finite_range(
         "global.unstuck_allowance_long",
         input.global.unstuck_allowance_long,
@@ -2595,6 +2935,14 @@ fn validate_orchestrator_account_risk_inputs(
     Ok(())
 }
 
+fn extract_required_bool(dict: &PyDict, key: &str) -> PyResult<bool> {
+    let value = dict.get_item(key)?
+        .ok_or_else(|| PyValueError::new_err(format!("missing required key: {key}")))?;
+    value.downcast::<pyo3::types::PyBool>()
+        .map(|flag| flag.is_true())
+        .map_err(|_| PyValueError::new_err(format!("{key} must be a boolean")))
+}
+
 fn extract_value<'a, T: pyo3::FromPyObject<'a>>(dict: &'a PyDict, key: &str) -> PyResult<T> {
     dict.get_item(key)
         .map_err(|_| {
@@ -2609,79 +2957,62 @@ fn extract_value<'a, T: pyo3::FromPyObject<'a>>(dict: &'a PyDict, key: &str) -> 
         .and_then(pyo3::FromPyObject::extract)
 }
 
-fn extract_value_with_fallback<'a, T: pyo3::FromPyObject<'a>>(
-    dict: &'a PyDict,
-    primary: &str,
-    fallback: &str,
-) -> PyResult<T> {
-    if let Some(item) = dict.get_item(primary)? {
-        return item.extract::<T>();
-    }
-    if let Some(item) = dict.get_item(fallback)? {
-        return item.extract::<T>();
-    }
-    Err(PyErr::new::<pyo3::exceptions::PyKeyError, _>(format!(
-        "Keys '{}' or '{}' not found",
-        primary, fallback
-    )))
-}
-
 fn make_trailing_martingale_entry_params(
-    entry_grid_double_down_factor: f64,
-    entry_grid_spacing_pct: f64,
-    entry_initial_ema_dist: f64,
-    entry_initial_qty_pct: f64,
-    entry_trailing_double_down_factor: f64,
-    entry_trailing_retracement_pct: f64,
-    entry_trailing_threshold_pct: f64,
-    entry_weight_volatility_1h: f64,
-    entry_weight_volatility_1m: f64,
-    entry_we_weight: f64,
+    entry_grid_reentry_qty_multiplier: f64,
+    entry_grid_threshold_base: f64,
+    entry_initial_ema_distance_fraction: f64,
+    entry_initial_qty_fraction: f64,
+    entry_trailing_reentry_qty_multiplier: f64,
+    entry_trailing_retracement_base: f64,
+    entry_trailing_threshold_base: f64,
+    entry_log_range_1h_slope: f64,
+    entry_log_range_1m_slope: f64,
+    entry_exposure_ratio_slope: f64,
 ) -> TrailingMartingaleEntryParams {
     let _ = (
-        entry_trailing_double_down_factor,
-        entry_trailing_threshold_pct,
+        entry_trailing_reentry_qty_multiplier,
+        entry_trailing_threshold_base,
     );
     TrailingMartingaleEntryParams {
-        ema_span_0: 0.0,
-        ema_span_1: 0.0,
-        double_down_factor: entry_grid_double_down_factor,
+        ema_span_0_minutes: 0.0,
+        ema_span_1_minutes: 0.0,
+        reentry_qty_multiplier: entry_grid_reentry_qty_multiplier,
         ema_gate_mode: EmaGateMode::Initial,
-        initial_ema_dist: entry_initial_ema_dist,
-        initial_qty_pct: entry_initial_qty_pct,
-        threshold_base_pct: entry_grid_spacing_pct,
-        threshold_we_weight: entry_we_weight,
-        threshold_volatility_1h_weight: entry_weight_volatility_1h,
-        threshold_volatility_1m_weight: entry_weight_volatility_1m,
-        retracement_base_pct: entry_trailing_retracement_pct,
-        retracement_we_weight: entry_we_weight,
-        retracement_volatility_1h_weight: entry_weight_volatility_1h,
-        retracement_volatility_1m_weight: entry_weight_volatility_1m,
+        initial_ema_distance_fraction: entry_initial_ema_distance_fraction,
+        initial_qty_fraction: entry_initial_qty_fraction,
+        threshold_base: entry_grid_threshold_base,
+        threshold_exposure_ratio_slope: entry_exposure_ratio_slope,
+        threshold_log_range_1h_slope: entry_log_range_1h_slope,
+        threshold_log_range_1m_slope: entry_log_range_1m_slope,
+        retracement_base: entry_trailing_retracement_base,
+        retracement_exposure_ratio_slope: entry_exposure_ratio_slope,
+        retracement_log_range_1h_slope: entry_log_range_1h_slope,
+        retracement_log_range_1m_slope: entry_log_range_1m_slope,
     }
 }
 
 fn make_trailing_martingale_close_params(
-    close_grid_qty_pct: f64,
-    close_trailing_retracement_pct: f64,
-    close_trailing_threshold_pct: f64,
-    close_weight_volatility_1h: f64,
-    close_weight_volatility_1m: f64,
+    close_grid_qty_fraction: f64,
+    close_trailing_retracement_base: f64,
+    close_trailing_threshold_base: f64,
+    close_log_range_1h_slope: f64,
+    close_log_range_1m_slope: f64,
 ) -> TrailingMartingaleCloseParams {
     TrailingMartingaleCloseParams {
-        qty_pct: close_grid_qty_pct,
-        threshold_base_pct: close_trailing_threshold_pct,
-        threshold_we_weight: 0.0,
-        threshold_volatility_1h_weight: close_weight_volatility_1h,
-        threshold_volatility_1m_weight: close_weight_volatility_1m,
-        retracement_base_pct: close_trailing_retracement_pct,
-        retracement_volatility_1h_weight: close_weight_volatility_1h,
-        retracement_volatility_1m_weight: close_weight_volatility_1m,
+        qty_fraction: close_grid_qty_fraction,
+        threshold_base: close_trailing_threshold_base,
+        threshold_exposure_ratio_slope: 0.0,
+        threshold_log_range_1h_slope: close_log_range_1h_slope,
+        threshold_log_range_1m_slope: close_log_range_1m_slope,
+        retracement_base: close_trailing_retracement_base,
+        retracement_log_range_1h_slope: close_log_range_1h_slope,
+        retracement_log_range_1m_slope: close_log_range_1m_slope,
     }
 }
 
-fn make_runtime_order_context(wallet_exposure_limit: f64) -> RuntimeOrderContext {
+fn make_runtime_order_context(wallet_exposure_limit_ratio: f64) -> RuntimeOrderContext {
     RuntimeOrderContext {
-        effective_wallet_exposure_limit: wallet_exposure_limit,
+        effective_wallet_exposure_limit_ratio: wallet_exposure_limit_ratio,
     }
 }
 
@@ -2701,83 +3032,15 @@ fn json_bool(value: &Value, key: &str, default: bool) -> bool {
     value.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
 
-fn bot_params_from_trailing_grid_v7_diagnostic_json(value: &Value) -> PyResult<BotParams> {
+fn bot_params_for_close_diagnostic_json(value: &Value) -> PyResult<BotParams> {
     let mut bot = BotParams::default();
-    bot.wallet_exposure_limit = json_f64(value, "wallet_exposure_limit", 0.0);
-    bot.total_wallet_exposure_limit = json_f64(value, "total_wallet_exposure_limit", 0.0);
+    bot.wallet_exposure_limit_ratio = json_f64(value, "wallet_exposure_limit_ratio", 0.0);
+    bot.total_wallet_exposure_limit_ratio = json_f64(value, "total_wallet_exposure_limit_ratio", 0.0);
     bot.n_positions = json_usize(value, "n_positions", 1);
-    bot.risk_we_excess_allowance_pct = json_f64(value, "risk_we_excess_allowance_pct", 0.0);
+    bot.risk_we_excess_allowance_fraction = json_f64(value, "risk_we_excess_allowance_fraction", 0.0);
     bot.risk_wel_enforcer_enabled = json_bool(value, "risk_wel_enforcer_enabled", true);
-    bot.risk_wel_enforcer_threshold = json_f64(value, "risk_wel_enforcer_threshold", 0.0);
+    bot.risk_wel_enforcer_threshold_ratio = json_f64(value, "risk_wel_enforcer_threshold_ratio", 0.0);
     Ok(bot)
-}
-
-#[pyfunction]
-pub fn calc_trailing_grid_v7_diagnostic_py(input_json: &str) -> PyResult<String> {
-    let input: Value = serde_json::from_str(input_json).map_err(|err| {
-        PyValueError::new_err(format!("invalid trailing_grid_v7 diagnostic json: {err}"))
-    })?;
-    let side = match input.get("pside").and_then(Value::as_str).unwrap_or("long") {
-        "long" => StrategySide::Long,
-        "short" => StrategySide::Short,
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "pside must be long or short; got {other:?}"
-            )))
-        }
-    };
-    let exchange: ExchangeParams = serde_json::from_value(
-        input
-            .get("exchange")
-            .cloned()
-            .ok_or_else(|| PyValueError::new_err("missing exchange"))?,
-    )
-    .map_err(|err| PyValueError::new_err(format!("invalid exchange: {err}")))?;
-    let state: StateParams = serde_json::from_value(
-        input
-            .get("state")
-            .cloned()
-            .ok_or_else(|| PyValueError::new_err("missing state"))?,
-    )
-    .map_err(|err| PyValueError::new_err(format!("invalid state: {err}")))?;
-    let position: Position = serde_json::from_value(
-        input
-            .get("position")
-            .cloned()
-            .ok_or_else(|| PyValueError::new_err("missing position"))?,
-    )
-    .map_err(|err| PyValueError::new_err(format!("invalid position: {err}")))?;
-    let trailing: TrailingPriceBundle = serde_json::from_value(
-        input
-            .get("trailing")
-            .cloned()
-            .ok_or_else(|| PyValueError::new_err("missing trailing"))?,
-    )
-    .map_err(|err| PyValueError::new_err(format!("invalid trailing: {err}")))?;
-    let params: TrailingGridV7Params = serde_json::from_value(
-        input
-            .get("strategy_params")
-            .cloned()
-            .ok_or_else(|| PyValueError::new_err("missing strategy_params"))?,
-    )
-    .map_err(|err| PyValueError::new_err(format!("invalid strategy_params: {err}")))?;
-    let bot = bot_params_from_trailing_grid_v7_diagnostic_json(
-        input
-            .get("bot_params")
-            .ok_or_else(|| PyValueError::new_err("missing bot_params"))?,
-    )?;
-    let runtime = RuntimeOrderContext {
-        effective_wallet_exposure_limit: input
-            .get("runtime")
-            .and_then(|runtime| runtime.get("effective_wallet_exposure_limit"))
-            .and_then(Value::as_f64)
-            .unwrap_or(bot.wallet_exposure_limit),
-    };
-    let out = calc_trailing_grid_v7_diagnostics(
-        side, &exchange, &state, &bot, &runtime, &params, &position, &trailing,
-    );
-    serde_json::to_string(&out)
-        .map_err(|err| PyValueError::new_err(format!("failed to serialize diagnostic: {err}")))
 }
 
 #[pyfunction]
@@ -2831,17 +3094,17 @@ pub fn calc_trailing_martingale_close_diagnostic_py(input_json: &str) -> PyResul
             .ok_or_else(|| PyValueError::new_err("missing close_params"))?,
     )
     .map_err(|err| PyValueError::new_err(format!("invalid close_params: {err}")))?;
-    let bot = bot_params_from_trailing_grid_v7_diagnostic_json(
+    let bot = bot_params_for_close_diagnostic_json(
         input
             .get("bot_params")
             .ok_or_else(|| PyValueError::new_err("missing bot_params"))?,
     )?;
     let runtime = RuntimeOrderContext {
-        effective_wallet_exposure_limit: input
+        effective_wallet_exposure_limit_ratio: input
             .get("runtime")
-            .and_then(|runtime| runtime.get("effective_wallet_exposure_limit"))
+            .and_then(|runtime| runtime.get("effective_wallet_exposure_limit_ratio"))
             .and_then(Value::as_f64)
-            .unwrap_or(bot.wallet_exposure_limit),
+            .unwrap_or(bot.wallet_exposure_limit_ratio),
     };
     let out = calc_trailing_martingale_close_diagnostic(
         side,
@@ -2857,25 +3120,57 @@ pub fn calc_trailing_martingale_close_diagnostic_py(input_json: &str) -> PyResul
         .map_err(|err| PyValueError::new_err(format!("failed to serialize diagnostic: {err}")))
 }
 
-#[pyfunction]
+#[pyfunction(signature = (
+    qty_step,
+    price_step,
+    min_qty,
+    min_cost,
+    c_mult,
+    entry_grid_reentry_qty_multiplier,
+    entry_grid_threshold_base,
+    entry_initial_ema_distance_fraction,
+    entry_initial_qty_fraction,
+    entry_trailing_reentry_qty_multiplier,
+    entry_trailing_retracement_base,
+    entry_trailing_threshold_base,
+    entry_log_range_1h_slope,
+    entry_log_range_1m_slope,
+    entry_exposure_ratio_slope,
+    wallet_exposure_limit_ratio,
+    risk_we_excess_allowance_fraction,
+    balance,
+    position_size,
+    position_price,
+    min_since_open,
+    max_since_min,
+    max_since_open,
+    min_since_max,
+    ema_bands_lower,
+    log_range_ema_1h,
+    log_range_ema_1m,
+    order_book_bid,
+    entry_retracement_log_range_1h_slope = None,
+    entry_retracement_log_range_1m_slope = None,
+    entry_retracement_exposure_ratio_slope = None
+))]
 pub fn calc_next_entry_long_py(
     qty_step: f64,
     price_step: f64,
     min_qty: f64,
     min_cost: f64,
     c_mult: f64,
-    entry_grid_double_down_factor: f64,
-    entry_grid_spacing_pct: f64,
-    entry_initial_ema_dist: f64,
-    entry_initial_qty_pct: f64,
-    entry_trailing_double_down_factor: f64,
-    entry_trailing_retracement_pct: f64,
-    entry_trailing_threshold_pct: f64,
-    entry_weight_volatility_1h: f64,
-    entry_weight_volatility_1m: f64,
-    entry_we_weight: f64,
-    wallet_exposure_limit: f64,
-    risk_we_excess_allowance_pct: f64,
+    entry_grid_reentry_qty_multiplier: f64,
+    entry_grid_threshold_base: f64,
+    entry_initial_ema_distance_fraction: f64,
+    entry_initial_qty_fraction: f64,
+    entry_trailing_reentry_qty_multiplier: f64,
+    entry_trailing_retracement_base: f64,
+    entry_trailing_threshold_base: f64,
+    entry_log_range_1h_slope: f64,
+    entry_log_range_1m_slope: f64,
+    entry_exposure_ratio_slope: f64,
+    wallet_exposure_limit_ratio: f64,
+    risk_we_excess_allowance_fraction: f64,
     balance: f64,
     position_size: f64,
     position_price: f64,
@@ -2884,9 +3179,12 @@ pub fn calc_next_entry_long_py(
     max_since_open: f64,
     min_since_max: f64,
     ema_bands_lower: f64,
-    volatility_ema_1h: f64,
-    volatility_ema_1m: f64,
+    log_range_ema_1h: f64,
+    log_range_ema_1m: f64,
     order_book_bid: f64,
+    entry_retracement_log_range_1h_slope: Option<f64>,
+    entry_retracement_log_range_1m_slope: Option<f64>,
+    entry_retracement_exposure_ratio_slope: Option<f64>,
 ) -> (f64, f64, String) {
     let exchange_params = ExchangeParams {
         qty_step,
@@ -2906,42 +3204,51 @@ pub fn calc_next_entry_long_py(
             lower: ema_bands_lower,
             ..Default::default()
         },
-        volatility_ema_1h,
-        volatility_ema_1m: volatility_ema_1m,
+        log_range_ema_1h,
+        log_range_ema_1m: log_range_ema_1m,
         ..Default::default()
     };
     let bot_params = BotParams {
-        entry_grid_double_down_factor,
-        entry_grid_spacing_pct,
-        entry_initial_ema_dist,
-        entry_initial_qty_pct,
-        entry_trailing_double_down_factor,
-        entry_trailing_retracement_pct,
-        entry_trailing_threshold_pct,
-        entry_weight_volatility_1h,
-        entry_weight_volatility_1m,
-        entry_we_weight,
-        wallet_exposure_limit,
-        risk_we_excess_allowance_pct,
+        entry_grid_reentry_qty_multiplier,
+        entry_grid_threshold_base,
+        entry_initial_ema_distance_fraction,
+        entry_initial_qty_fraction,
+        entry_trailing_reentry_qty_multiplier,
+        entry_trailing_retracement_base,
+        entry_trailing_threshold_base,
+        entry_log_range_1h_slope,
+        entry_log_range_1m_slope,
+        entry_exposure_ratio_slope,
+        wallet_exposure_limit_ratio,
+        risk_we_excess_allowance_fraction,
         ..Default::default()
     };
-    let entry_params = make_trailing_martingale_entry_params(
-        entry_grid_double_down_factor,
-        entry_grid_spacing_pct,
-        entry_initial_ema_dist,
-        entry_initial_qty_pct,
-        entry_trailing_double_down_factor,
-        entry_trailing_retracement_pct,
-        entry_trailing_threshold_pct,
-        entry_weight_volatility_1h,
-        entry_weight_volatility_1m,
-        entry_we_weight,
+    let mut entry_params = make_trailing_martingale_entry_params(
+        entry_grid_reentry_qty_multiplier,
+        entry_grid_threshold_base,
+        entry_initial_ema_distance_fraction,
+        entry_initial_qty_fraction,
+        entry_trailing_reentry_qty_multiplier,
+        entry_trailing_retracement_base,
+        entry_trailing_threshold_base,
+        entry_log_range_1h_slope,
+        entry_log_range_1m_slope,
+        entry_exposure_ratio_slope,
     );
+    if let Some(v) = entry_retracement_log_range_1h_slope {
+        entry_params.retracement_log_range_1h_slope = v;
+    }
+    if let Some(v) = entry_retracement_log_range_1m_slope {
+        entry_params.retracement_log_range_1m_slope = v;
+    }
+    if let Some(v) = entry_retracement_exposure_ratio_slope {
+        entry_params.retracement_exposure_ratio_slope = v;
+    }
     let position = Position {
         size: position_size,
         price: position_price,
     };
-    let runtime_context = make_runtime_order_context(wallet_exposure_limit);
+    let runtime_context = make_runtime_order_context(wallet_exposure_limit_ratio);
     let trailing_price_bundle = TrailingPriceBundle {
         min_since_open: min_since_open,
         max_since_min: max_since_min,
@@ -2971,13 +3278,13 @@ pub fn calc_next_entry_long_py(
     min_qty,
     min_cost,
     c_mult,
-    close_grid_qty_pct,
-    close_trailing_qty_pct,
-    close_trailing_retracement_pct,
-    close_trailing_threshold_pct,
-    wallet_exposure_limit,
-    risk_we_excess_allowance_pct,
-    risk_wel_enforcer_threshold,
+    close_grid_qty_fraction,
+    close_trailing_qty_fraction,
+    close_trailing_retracement_base,
+    close_trailing_threshold_base,
+    wallet_exposure_limit_ratio,
+    risk_we_excess_allowance_fraction,
+    risk_wel_enforcer_threshold_ratio,
     balance,
     position_size,
     position_price,
@@ -2987,10 +3294,13 @@ pub fn calc_next_entry_long_py(
     min_since_max,
     order_book_ask,
     ema_bands_upper = 0.0,
-    volatility_ema_1h = 0.0,
-    volatility_ema_1m = 0.0,
-    close_weight_volatility_1h = 0.0,
-    close_weight_volatility_1m = 0.0
+    log_range_ema_1h = 0.0,
+    log_range_ema_1m = 0.0,
+    close_log_range_1h_slope = 0.0,
+    close_log_range_1m_slope = 0.0,
+    close_retracement_log_range_1h_slope = None,
+    close_retracement_log_range_1m_slope = None,
+    close_threshold_exposure_ratio_slope = 0.0
 ))]
 pub fn calc_next_close_long_py(
     qty_step: f64,
@@ -2998,13 +3308,13 @@ pub fn calc_next_close_long_py(
     min_qty: f64,
     min_cost: f64,
     c_mult: f64,
-    close_grid_qty_pct: f64,
-    close_trailing_qty_pct: f64,
-    close_trailing_retracement_pct: f64,
-    close_trailing_threshold_pct: f64,
-    wallet_exposure_limit: f64,
-    risk_we_excess_allowance_pct: f64,
-    risk_wel_enforcer_threshold: f64,
+    close_grid_qty_fraction: f64,
+    close_trailing_qty_fraction: f64,
+    close_trailing_retracement_base: f64,
+    close_trailing_threshold_base: f64,
+    wallet_exposure_limit_ratio: f64,
+    risk_we_excess_allowance_fraction: f64,
+    risk_wel_enforcer_threshold_ratio: f64,
     balance: f64,
     position_size: f64,
     position_price: f64,
@@ -3014,10 +3324,13 @@ pub fn calc_next_close_long_py(
     min_since_max: f64,
     order_book_ask: f64,
     ema_bands_upper: f64,
-    volatility_ema_1h: f64,
-    volatility_ema_1m: f64,
-    close_weight_volatility_1h: f64,
-    close_weight_volatility_1m: f64,
+    log_range_ema_1h: f64,
+    log_range_ema_1m: f64,
+    close_log_range_1h_slope: f64,
+    close_log_range_1m_slope: f64,
+    close_retracement_log_range_1h_slope: Option<f64>,
+    close_retracement_log_range_1m_slope: Option<f64>,
+    close_threshold_exposure_ratio_slope: f64,
 ) -> PyResult<(f64, f64, String)> {
     let exchange_params = ExchangeParams {
         qty_step,
@@ -3037,30 +3350,37 @@ pub fn calc_next_close_long_py(
             upper: ema_bands_upper,
             ..Default::default()
         },
-        volatility_ema_1h,
-        volatility_ema_1m: volatility_ema_1m,
+        log_range_ema_1h,
+        log_range_ema_1m: log_range_ema_1m,
         ..Default::default()
     };
     let bot_params = BotParams {
-        close_grid_qty_pct,
-        close_trailing_qty_pct,
-        close_trailing_retracement_pct,
-        close_trailing_threshold_pct,
-        close_weight_volatility_1h,
-        close_weight_volatility_1m,
-        wallet_exposure_limit,
-        risk_we_excess_allowance_pct,
-        risk_wel_enforcer_threshold,
+        close_grid_qty_fraction,
+        close_trailing_qty_fraction,
+        close_trailing_retracement_base,
+        close_trailing_threshold_base,
+        close_log_range_1h_slope,
+        close_log_range_1m_slope,
+        wallet_exposure_limit_ratio,
+        risk_we_excess_allowance_fraction,
+        risk_wel_enforcer_threshold_ratio,
         ..Default::default()
     };
-    let close_params = make_trailing_martingale_close_params(
-        close_grid_qty_pct,
-        close_trailing_retracement_pct,
-        close_trailing_threshold_pct,
-        close_weight_volatility_1h,
-        close_weight_volatility_1m,
+    let mut close_params = make_trailing_martingale_close_params(
+        close_grid_qty_fraction,
+        close_trailing_retracement_base,
+        close_trailing_threshold_base,
+        close_log_range_1h_slope,
+        close_log_range_1m_slope,
     );
-    let runtime_context = make_runtime_order_context(wallet_exposure_limit);
+    close_params.threshold_exposure_ratio_slope = close_threshold_exposure_ratio_slope;
+    if let Some(v) = close_retracement_log_range_1h_slope {
+        close_params.retracement_log_range_1h_slope = v;
+    }
+    if let Some(v) = close_retracement_log_range_1m_slope {
+        close_params.retracement_log_range_1m_slope = v;
+    }
+    let runtime_context = make_runtime_order_context(wallet_exposure_limit_ratio);
     let position = Position {
         size: position_size,
         price: position_price,
@@ -3087,25 +3407,57 @@ pub fn calc_next_close_long_py(
     ))
 }
 
-#[pyfunction]
+#[pyfunction(signature = (
+    qty_step,
+    price_step,
+    min_qty,
+    min_cost,
+    c_mult,
+    entry_grid_reentry_qty_multiplier,
+    entry_grid_threshold_base,
+    entry_initial_ema_distance_fraction,
+    entry_initial_qty_fraction,
+    entry_trailing_reentry_qty_multiplier,
+    entry_trailing_retracement_base,
+    entry_trailing_threshold_base,
+    entry_log_range_1h_slope,
+    entry_log_range_1m_slope,
+    entry_exposure_ratio_slope,
+    wallet_exposure_limit_ratio,
+    risk_we_excess_allowance_fraction,
+    balance,
+    position_size,
+    position_price,
+    min_since_open,
+    max_since_min,
+    max_since_open,
+    min_since_max,
+    ema_bands_upper,
+    log_range_ema_1h,
+    log_range_ema_1m,
+    order_book_ask,
+    entry_retracement_log_range_1h_slope = None,
+    entry_retracement_log_range_1m_slope = None,
+    entry_retracement_exposure_ratio_slope = None
+))]
 pub fn calc_next_entry_short_py(
     qty_step: f64,
     price_step: f64,
     min_qty: f64,
     min_cost: f64,
     c_mult: f64,
-    entry_grid_double_down_factor: f64,
-    entry_grid_spacing_pct: f64,
-    entry_initial_ema_dist: f64,
-    entry_initial_qty_pct: f64,
-    entry_trailing_double_down_factor: f64,
-    entry_trailing_retracement_pct: f64,
-    entry_trailing_threshold_pct: f64,
-    entry_weight_volatility_1h: f64,
-    entry_weight_volatility_1m: f64,
-    entry_we_weight: f64,
-    wallet_exposure_limit: f64,
-    risk_we_excess_allowance_pct: f64,
+    entry_grid_reentry_qty_multiplier: f64,
+    entry_grid_threshold_base: f64,
+    entry_initial_ema_distance_fraction: f64,
+    entry_initial_qty_fraction: f64,
+    entry_trailing_reentry_qty_multiplier: f64,
+    entry_trailing_retracement_base: f64,
+    entry_trailing_threshold_base: f64,
+    entry_log_range_1h_slope: f64,
+    entry_log_range_1m_slope: f64,
+    entry_exposure_ratio_slope: f64,
+    wallet_exposure_limit_ratio: f64,
+    risk_we_excess_allowance_fraction: f64,
     balance: f64,
     position_size: f64,
     position_price: f64,
@@ -3114,9 +3466,12 @@ pub fn calc_next_entry_short_py(
     max_since_open: f64,
     min_since_max: f64,
     ema_bands_upper: f64,
-    volatility_ema_1h: f64,
-    volatility_ema_1m: f64,
+    log_range_ema_1h: f64,
+    log_range_ema_1m: f64,
     order_book_ask: f64,
+    entry_retracement_log_range_1h_slope: Option<f64>,
+    entry_retracement_log_range_1m_slope: Option<f64>,
+    entry_retracement_exposure_ratio_slope: Option<f64>,
 ) -> (f64, f64, String) {
     let exchange_params = ExchangeParams {
         qty_step,
@@ -3136,42 +3491,51 @@ pub fn calc_next_entry_short_py(
             upper: ema_bands_upper,
             ..Default::default()
         },
-        volatility_ema_1h,
-        volatility_ema_1m: volatility_ema_1m,
+        log_range_ema_1h,
+        log_range_ema_1m: log_range_ema_1m,
         ..Default::default()
     };
     let bot_params = BotParams {
-        entry_grid_double_down_factor,
-        entry_grid_spacing_pct,
-        entry_initial_ema_dist,
-        entry_initial_qty_pct,
-        entry_trailing_double_down_factor,
-        entry_trailing_retracement_pct,
-        entry_trailing_threshold_pct,
-        entry_weight_volatility_1h,
-        entry_weight_volatility_1m,
-        entry_we_weight,
-        wallet_exposure_limit,
-        risk_we_excess_allowance_pct,
+        entry_grid_reentry_qty_multiplier,
+        entry_grid_threshold_base,
+        entry_initial_ema_distance_fraction,
+        entry_initial_qty_fraction,
+        entry_trailing_reentry_qty_multiplier,
+        entry_trailing_retracement_base,
+        entry_trailing_threshold_base,
+        entry_log_range_1h_slope,
+        entry_log_range_1m_slope,
+        entry_exposure_ratio_slope,
+        wallet_exposure_limit_ratio,
+        risk_we_excess_allowance_fraction,
         ..Default::default()
     };
-    let entry_params = make_trailing_martingale_entry_params(
-        entry_grid_double_down_factor,
-        entry_grid_spacing_pct,
-        entry_initial_ema_dist,
-        entry_initial_qty_pct,
-        entry_trailing_double_down_factor,
-        entry_trailing_retracement_pct,
-        entry_trailing_threshold_pct,
-        entry_weight_volatility_1h,
-        entry_weight_volatility_1m,
-        entry_we_weight,
+    let mut entry_params = make_trailing_martingale_entry_params(
+        entry_grid_reentry_qty_multiplier,
+        entry_grid_threshold_base,
+        entry_initial_ema_distance_fraction,
+        entry_initial_qty_fraction,
+        entry_trailing_reentry_qty_multiplier,
+        entry_trailing_retracement_base,
+        entry_trailing_threshold_base,
+        entry_log_range_1h_slope,
+        entry_log_range_1m_slope,
+        entry_exposure_ratio_slope,
     );
+    if let Some(v) = entry_retracement_log_range_1h_slope {
+        entry_params.retracement_log_range_1h_slope = v;
+    }
+    if let Some(v) = entry_retracement_log_range_1m_slope {
+        entry_params.retracement_log_range_1m_slope = v;
+    }
+    if let Some(v) = entry_retracement_exposure_ratio_slope {
+        entry_params.retracement_exposure_ratio_slope = v;
+    }
     let position = Position {
         size: position_size,
         price: position_price,
     };
-    let runtime_context = make_runtime_order_context(wallet_exposure_limit);
+    let runtime_context = make_runtime_order_context(wallet_exposure_limit_ratio);
     let trailing_price_bundle = TrailingPriceBundle {
         min_since_open: min_since_open,
         max_since_min: max_since_min,
@@ -3201,13 +3565,13 @@ pub fn calc_next_entry_short_py(
     min_qty,
     min_cost,
     c_mult,
-    close_grid_qty_pct,
-    close_trailing_qty_pct,
-    close_trailing_retracement_pct,
-    close_trailing_threshold_pct,
-    wallet_exposure_limit,
-    risk_we_excess_allowance_pct,
-    risk_wel_enforcer_threshold,
+    close_grid_qty_fraction,
+    close_trailing_qty_fraction,
+    close_trailing_retracement_base,
+    close_trailing_threshold_base,
+    wallet_exposure_limit_ratio,
+    risk_we_excess_allowance_fraction,
+    risk_wel_enforcer_threshold_ratio,
     balance,
     position_size,
     position_price,
@@ -3217,10 +3581,13 @@ pub fn calc_next_entry_short_py(
     min_since_max,
     order_book_bid,
     ema_bands_lower = 0.0,
-    volatility_ema_1h = 0.0,
-    volatility_ema_1m = 0.0,
-    close_weight_volatility_1h = 0.0,
-    close_weight_volatility_1m = 0.0
+    log_range_ema_1h = 0.0,
+    log_range_ema_1m = 0.0,
+    close_log_range_1h_slope = 0.0,
+    close_log_range_1m_slope = 0.0,
+    close_retracement_log_range_1h_slope = None,
+    close_retracement_log_range_1m_slope = None,
+    close_threshold_exposure_ratio_slope = 0.0
 ))]
 pub fn calc_next_close_short_py(
     qty_step: f64,
@@ -3228,13 +3595,13 @@ pub fn calc_next_close_short_py(
     min_qty: f64,
     min_cost: f64,
     c_mult: f64,
-    close_grid_qty_pct: f64,
-    close_trailing_qty_pct: f64,
-    close_trailing_retracement_pct: f64,
-    close_trailing_threshold_pct: f64,
-    wallet_exposure_limit: f64,
-    risk_we_excess_allowance_pct: f64,
-    risk_wel_enforcer_threshold: f64,
+    close_grid_qty_fraction: f64,
+    close_trailing_qty_fraction: f64,
+    close_trailing_retracement_base: f64,
+    close_trailing_threshold_base: f64,
+    wallet_exposure_limit_ratio: f64,
+    risk_we_excess_allowance_fraction: f64,
+    risk_wel_enforcer_threshold_ratio: f64,
     balance: f64,
     position_size: f64,
     position_price: f64,
@@ -3244,10 +3611,13 @@ pub fn calc_next_close_short_py(
     min_since_max: f64,
     order_book_bid: f64,
     ema_bands_lower: f64,
-    volatility_ema_1h: f64,
-    volatility_ema_1m: f64,
-    close_weight_volatility_1h: f64,
-    close_weight_volatility_1m: f64,
+    log_range_ema_1h: f64,
+    log_range_ema_1m: f64,
+    close_log_range_1h_slope: f64,
+    close_log_range_1m_slope: f64,
+    close_retracement_log_range_1h_slope: Option<f64>,
+    close_retracement_log_range_1m_slope: Option<f64>,
+    close_threshold_exposure_ratio_slope: f64,
 ) -> PyResult<(f64, f64, String)> {
     let exchange_params = ExchangeParams {
         qty_step,
@@ -3267,34 +3637,41 @@ pub fn calc_next_close_short_py(
             lower: ema_bands_lower,
             ..Default::default()
         },
-        volatility_ema_1h,
-        volatility_ema_1m: volatility_ema_1m,
+        log_range_ema_1h,
+        log_range_ema_1m: log_range_ema_1m,
         ..Default::default()
     };
     let bot_params = BotParams {
-        close_grid_qty_pct,
-        close_trailing_qty_pct,
-        close_trailing_retracement_pct,
-        close_trailing_threshold_pct,
-        close_weight_volatility_1h,
-        close_weight_volatility_1m,
-        wallet_exposure_limit,
-        risk_we_excess_allowance_pct,
-        risk_wel_enforcer_threshold,
+        close_grid_qty_fraction,
+        close_trailing_qty_fraction,
+        close_trailing_retracement_base,
+        close_trailing_threshold_base,
+        close_log_range_1h_slope,
+        close_log_range_1m_slope,
+        wallet_exposure_limit_ratio,
+        risk_we_excess_allowance_fraction,
+        risk_wel_enforcer_threshold_ratio,
         ..Default::default()
     };
-    let close_params = make_trailing_martingale_close_params(
-        close_grid_qty_pct,
-        close_trailing_retracement_pct,
-        close_trailing_threshold_pct,
-        close_weight_volatility_1h,
-        close_weight_volatility_1m,
+    let mut close_params = make_trailing_martingale_close_params(
+        close_grid_qty_fraction,
+        close_trailing_retracement_base,
+        close_trailing_threshold_base,
+        close_log_range_1h_slope,
+        close_log_range_1m_slope,
     );
+    close_params.threshold_exposure_ratio_slope = close_threshold_exposure_ratio_slope;
+    if let Some(v) = close_retracement_log_range_1h_slope {
+        close_params.retracement_log_range_1h_slope = v;
+    }
+    if let Some(v) = close_retracement_log_range_1m_slope {
+        close_params.retracement_log_range_1m_slope = v;
+    }
     let position = Position {
         size: position_size,
         price: position_price,
     };
-    let runtime_context = make_runtime_order_context(wallet_exposure_limit);
+    let runtime_context = make_runtime_order_context(wallet_exposure_limit_ratio);
     let trailing_price_bundle = TrailingPriceBundle {
         min_since_open: min_since_open,
         max_since_min: max_since_min,
@@ -3324,18 +3701,18 @@ pub fn calc_entries_long_py(
     min_qty: f64,
     min_cost: f64,
     c_mult: f64,
-    entry_grid_double_down_factor: f64,
-    entry_grid_spacing_pct: f64,
-    entry_initial_ema_dist: f64,
-    entry_initial_qty_pct: f64,
-    entry_trailing_double_down_factor: f64,
-    entry_trailing_retracement_pct: f64,
-    entry_trailing_threshold_pct: f64,
-    entry_weight_volatility_1h: f64,
-    entry_weight_volatility_1m: f64,
-    entry_we_weight: f64,
-    wallet_exposure_limit: f64,
-    risk_we_excess_allowance_pct: f64,
+    entry_grid_reentry_qty_multiplier: f64,
+    entry_grid_threshold_base: f64,
+    entry_initial_ema_distance_fraction: f64,
+    entry_initial_qty_fraction: f64,
+    entry_trailing_reentry_qty_multiplier: f64,
+    entry_trailing_retracement_base: f64,
+    entry_trailing_threshold_base: f64,
+    entry_log_range_1h_slope: f64,
+    entry_log_range_1m_slope: f64,
+    entry_exposure_ratio_slope: f64,
+    wallet_exposure_limit_ratio: f64,
+    risk_we_excess_allowance_fraction: f64,
     balance: f64,
     position_size: f64,
     position_price: f64,
@@ -3344,8 +3721,8 @@ pub fn calc_entries_long_py(
     max_since_open: f64,
     min_since_max: f64,
     ema_bands_lower: f64,
-    volatility_ema_1h: f64,
-    volatility_ema_1m: f64,
+    log_range_ema_1h: f64,
+    log_range_ema_1m: f64,
     order_book_bid: f64,
 ) -> Vec<(f64, f64, u16)> {
     let exchange_params = ExchangeParams {
@@ -3367,44 +3744,44 @@ pub fn calc_entries_long_py(
             lower: ema_bands_lower,
             ..Default::default()
         },
-        volatility_ema_1h,
-        volatility_ema_1m: volatility_ema_1m,
+        log_range_ema_1h,
+        log_range_ema_1m: log_range_ema_1m,
         ..Default::default()
     };
 
     let bot_params = BotParams {
-        entry_grid_double_down_factor,
-        entry_grid_spacing_pct,
-        entry_initial_ema_dist,
-        entry_initial_qty_pct,
-        entry_trailing_double_down_factor,
-        entry_trailing_retracement_pct,
-        entry_trailing_threshold_pct,
-        entry_weight_volatility_1h,
-        entry_weight_volatility_1m,
-        entry_we_weight,
-        wallet_exposure_limit,
-        risk_we_excess_allowance_pct,
+        entry_grid_reentry_qty_multiplier,
+        entry_grid_threshold_base,
+        entry_initial_ema_distance_fraction,
+        entry_initial_qty_fraction,
+        entry_trailing_reentry_qty_multiplier,
+        entry_trailing_retracement_base,
+        entry_trailing_threshold_base,
+        entry_log_range_1h_slope,
+        entry_log_range_1m_slope,
+        entry_exposure_ratio_slope,
+        wallet_exposure_limit_ratio,
+        risk_we_excess_allowance_fraction,
         ..Default::default()
     };
     let entry_params = make_trailing_martingale_entry_params(
-        entry_grid_double_down_factor,
-        entry_grid_spacing_pct,
-        entry_initial_ema_dist,
-        entry_initial_qty_pct,
-        entry_trailing_double_down_factor,
-        entry_trailing_retracement_pct,
-        entry_trailing_threshold_pct,
-        entry_weight_volatility_1h,
-        entry_weight_volatility_1m,
-        entry_we_weight,
+        entry_grid_reentry_qty_multiplier,
+        entry_grid_threshold_base,
+        entry_initial_ema_distance_fraction,
+        entry_initial_qty_fraction,
+        entry_trailing_reentry_qty_multiplier,
+        entry_trailing_retracement_base,
+        entry_trailing_threshold_base,
+        entry_log_range_1h_slope,
+        entry_log_range_1m_slope,
+        entry_exposure_ratio_slope,
     );
 
     let position = Position {
         size: position_size,
         price: position_price,
     };
-    let runtime_context = make_runtime_order_context(wallet_exposure_limit);
+    let runtime_context = make_runtime_order_context(wallet_exposure_limit_ratio);
     let trailing_price_bundle = TrailingPriceBundle {
         min_since_open: min_since_open,
         max_since_min: max_since_min,
@@ -3435,18 +3812,18 @@ pub fn calc_entries_short_py(
     min_qty: f64,
     min_cost: f64,
     c_mult: f64,
-    entry_grid_double_down_factor: f64,
-    entry_grid_spacing_pct: f64,
-    entry_initial_ema_dist: f64,
-    entry_initial_qty_pct: f64,
-    entry_trailing_double_down_factor: f64,
-    entry_trailing_retracement_pct: f64,
-    entry_trailing_threshold_pct: f64,
-    entry_weight_volatility_1h: f64,
-    entry_weight_volatility_1m: f64,
-    entry_we_weight: f64,
-    wallet_exposure_limit: f64,
-    risk_we_excess_allowance_pct: f64,
+    entry_grid_reentry_qty_multiplier: f64,
+    entry_grid_threshold_base: f64,
+    entry_initial_ema_distance_fraction: f64,
+    entry_initial_qty_fraction: f64,
+    entry_trailing_reentry_qty_multiplier: f64,
+    entry_trailing_retracement_base: f64,
+    entry_trailing_threshold_base: f64,
+    entry_log_range_1h_slope: f64,
+    entry_log_range_1m_slope: f64,
+    entry_exposure_ratio_slope: f64,
+    wallet_exposure_limit_ratio: f64,
+    risk_we_excess_allowance_fraction: f64,
     balance: f64,
     position_size: f64,
     position_price: f64,
@@ -3455,8 +3832,8 @@ pub fn calc_entries_short_py(
     max_since_open: f64,
     min_since_max: f64,
     ema_bands_upper: f64,
-    volatility_ema_1h: f64,
-    volatility_ema_1m: f64,
+    log_range_ema_1h: f64,
+    log_range_ema_1m: f64,
     order_book_ask: f64,
 ) -> Vec<(f64, f64, u16)> {
     let exchange_params = ExchangeParams {
@@ -3478,44 +3855,44 @@ pub fn calc_entries_short_py(
             upper: ema_bands_upper,
             ..Default::default()
         },
-        volatility_ema_1h,
-        volatility_ema_1m: volatility_ema_1m,
+        log_range_ema_1h,
+        log_range_ema_1m: log_range_ema_1m,
         ..Default::default()
     };
 
     let bot_params = BotParams {
-        entry_grid_double_down_factor,
-        entry_grid_spacing_pct,
-        entry_initial_ema_dist,
-        entry_initial_qty_pct,
-        entry_trailing_double_down_factor,
-        entry_trailing_retracement_pct,
-        entry_trailing_threshold_pct,
-        entry_weight_volatility_1h,
-        entry_weight_volatility_1m,
-        entry_we_weight,
-        wallet_exposure_limit,
-        risk_we_excess_allowance_pct,
+        entry_grid_reentry_qty_multiplier,
+        entry_grid_threshold_base,
+        entry_initial_ema_distance_fraction,
+        entry_initial_qty_fraction,
+        entry_trailing_reentry_qty_multiplier,
+        entry_trailing_retracement_base,
+        entry_trailing_threshold_base,
+        entry_log_range_1h_slope,
+        entry_log_range_1m_slope,
+        entry_exposure_ratio_slope,
+        wallet_exposure_limit_ratio,
+        risk_we_excess_allowance_fraction,
         ..Default::default()
     };
     let entry_params = make_trailing_martingale_entry_params(
-        entry_grid_double_down_factor,
-        entry_grid_spacing_pct,
-        entry_initial_ema_dist,
-        entry_initial_qty_pct,
-        entry_trailing_double_down_factor,
-        entry_trailing_retracement_pct,
-        entry_trailing_threshold_pct,
-        entry_weight_volatility_1h,
-        entry_weight_volatility_1m,
-        entry_we_weight,
+        entry_grid_reentry_qty_multiplier,
+        entry_grid_threshold_base,
+        entry_initial_ema_distance_fraction,
+        entry_initial_qty_fraction,
+        entry_trailing_reentry_qty_multiplier,
+        entry_trailing_retracement_base,
+        entry_trailing_threshold_base,
+        entry_log_range_1h_slope,
+        entry_log_range_1m_slope,
+        entry_exposure_ratio_slope,
     );
 
     let position = Position {
         size: position_size,
         price: position_price,
     };
-    let runtime_context = make_runtime_order_context(wallet_exposure_limit);
+    let runtime_context = make_runtime_order_context(wallet_exposure_limit_ratio);
     let trailing_price_bundle = TrailingPriceBundle {
         min_since_open: min_since_open,
         max_since_min: max_since_min,
@@ -3537,6 +3914,17 @@ pub fn calc_entries_short_py(
         .into_iter()
         .map(|order| (order.qty, order.price, order.order_type.id()))
         .collect()
+}
+
+#[pyfunction]
+pub fn panic_limit_price_py(pside: &str, bid: f64, ask: f64, price_step: f64) -> PyResult<f64> {
+    use crate::orchestrator::PositionSide;
+    let side = match pside {
+        "long" => PositionSide::Long,
+        "short" => PositionSide::Short,
+        _ => return Err(PyValueError::new_err("expected long or short position side")),
+    };
+    Ok(crate::orchestrator::panic_limit_price(side, &OrderBook { bid, ask }, price_step))
 }
 
 #[pyfunction]
@@ -3564,13 +3952,13 @@ pub fn calc_min_entry_qty_py(
     min_qty,
     min_cost,
     c_mult,
-    close_grid_qty_pct,
-    close_trailing_qty_pct,
-    close_trailing_retracement_pct,
-    close_trailing_threshold_pct,
-    wallet_exposure_limit,
-    risk_we_excess_allowance_pct,
-    risk_wel_enforcer_threshold,
+    close_grid_qty_fraction,
+    close_trailing_qty_fraction,
+    close_trailing_retracement_base,
+    close_trailing_threshold_base,
+    wallet_exposure_limit_ratio,
+    risk_we_excess_allowance_fraction,
+    risk_wel_enforcer_threshold_ratio,
     balance,
     position_size,
     position_price,
@@ -3580,10 +3968,10 @@ pub fn calc_min_entry_qty_py(
     min_since_max,
     order_book_ask,
     ema_bands_upper = 0.0,
-    volatility_ema_1h = 0.0,
-    volatility_ema_1m = 0.0,
-    close_weight_volatility_1h = 0.0,
-    close_weight_volatility_1m = 0.0
+    log_range_ema_1h = 0.0,
+    log_range_ema_1m = 0.0,
+    close_log_range_1h_slope = 0.0,
+    close_log_range_1m_slope = 0.0
 ))]
 pub fn calc_closes_long_py(
     qty_step: f64,
@@ -3591,13 +3979,13 @@ pub fn calc_closes_long_py(
     min_qty: f64,
     min_cost: f64,
     c_mult: f64,
-    close_grid_qty_pct: f64,
-    close_trailing_qty_pct: f64,
-    close_trailing_retracement_pct: f64,
-    close_trailing_threshold_pct: f64,
-    wallet_exposure_limit: f64,
-    risk_we_excess_allowance_pct: f64,
-    risk_wel_enforcer_threshold: f64,
+    close_grid_qty_fraction: f64,
+    close_trailing_qty_fraction: f64,
+    close_trailing_retracement_base: f64,
+    close_trailing_threshold_base: f64,
+    wallet_exposure_limit_ratio: f64,
+    risk_we_excess_allowance_fraction: f64,
+    risk_wel_enforcer_threshold_ratio: f64,
     balance: f64,
     position_size: f64,
     position_price: f64,
@@ -3607,10 +3995,10 @@ pub fn calc_closes_long_py(
     min_since_max: f64,
     order_book_ask: f64,
     ema_bands_upper: f64,
-    volatility_ema_1h: f64,
-    volatility_ema_1m: f64,
-    close_weight_volatility_1h: f64,
-    close_weight_volatility_1m: f64,
+    log_range_ema_1h: f64,
+    log_range_ema_1m: f64,
+    close_log_range_1h_slope: f64,
+    close_log_range_1m_slope: f64,
 ) -> PyResult<Vec<(f64, f64, u16)>> {
     let exchange_params = ExchangeParams {
         qty_step,
@@ -3631,31 +4019,31 @@ pub fn calc_closes_long_py(
             upper: ema_bands_upper,
             ..Default::default()
         },
-        volatility_ema_1h,
-        volatility_ema_1m: volatility_ema_1m,
+        log_range_ema_1h,
+        log_range_ema_1m: log_range_ema_1m,
         ..Default::default()
     };
 
     let bot_params = BotParams {
-        close_grid_qty_pct,
-        close_trailing_qty_pct,
-        close_trailing_retracement_pct,
-        close_trailing_threshold_pct,
-        close_weight_volatility_1h,
-        close_weight_volatility_1m,
-        wallet_exposure_limit,
-        risk_we_excess_allowance_pct,
-        risk_wel_enforcer_threshold,
+        close_grid_qty_fraction,
+        close_trailing_qty_fraction,
+        close_trailing_retracement_base,
+        close_trailing_threshold_base,
+        close_log_range_1h_slope,
+        close_log_range_1m_slope,
+        wallet_exposure_limit_ratio,
+        risk_we_excess_allowance_fraction,
+        risk_wel_enforcer_threshold_ratio,
         ..Default::default()
     };
     let close_params = make_trailing_martingale_close_params(
-        close_grid_qty_pct,
-        close_trailing_retracement_pct,
-        close_trailing_threshold_pct,
-        close_weight_volatility_1h,
-        close_weight_volatility_1m,
+        close_grid_qty_fraction,
+        close_trailing_retracement_base,
+        close_trailing_threshold_base,
+        close_log_range_1h_slope,
+        close_log_range_1m_slope,
     );
-    let runtime_context = make_runtime_order_context(wallet_exposure_limit);
+    let runtime_context = make_runtime_order_context(wallet_exposure_limit_ratio);
 
     let position = Position {
         size: position_size,
@@ -3690,13 +4078,13 @@ pub fn calc_closes_long_py(
     min_qty,
     min_cost,
     c_mult,
-    close_grid_qty_pct,
-    close_trailing_qty_pct,
-    close_trailing_retracement_pct,
-    close_trailing_threshold_pct,
-    wallet_exposure_limit,
-    risk_we_excess_allowance_pct,
-    risk_wel_enforcer_threshold,
+    close_grid_qty_fraction,
+    close_trailing_qty_fraction,
+    close_trailing_retracement_base,
+    close_trailing_threshold_base,
+    wallet_exposure_limit_ratio,
+    risk_we_excess_allowance_fraction,
+    risk_wel_enforcer_threshold_ratio,
     balance,
     position_size,
     position_price,
@@ -3706,10 +4094,10 @@ pub fn calc_closes_long_py(
     min_since_max,
     order_book_bid,
     ema_bands_lower = 0.0,
-    volatility_ema_1h = 0.0,
-    volatility_ema_1m = 0.0,
-    close_weight_volatility_1h = 0.0,
-    close_weight_volatility_1m = 0.0
+    log_range_ema_1h = 0.0,
+    log_range_ema_1m = 0.0,
+    close_log_range_1h_slope = 0.0,
+    close_log_range_1m_slope = 0.0
 ))]
 pub fn calc_closes_short_py(
     qty_step: f64,
@@ -3717,13 +4105,13 @@ pub fn calc_closes_short_py(
     min_qty: f64,
     min_cost: f64,
     c_mult: f64,
-    close_grid_qty_pct: f64,
-    close_trailing_qty_pct: f64,
-    close_trailing_retracement_pct: f64,
-    close_trailing_threshold_pct: f64,
-    wallet_exposure_limit: f64,
-    risk_we_excess_allowance_pct: f64,
-    risk_wel_enforcer_threshold: f64,
+    close_grid_qty_fraction: f64,
+    close_trailing_qty_fraction: f64,
+    close_trailing_retracement_base: f64,
+    close_trailing_threshold_base: f64,
+    wallet_exposure_limit_ratio: f64,
+    risk_we_excess_allowance_fraction: f64,
+    risk_wel_enforcer_threshold_ratio: f64,
     balance: f64,
     position_size: f64,
     position_price: f64,
@@ -3733,10 +4121,10 @@ pub fn calc_closes_short_py(
     min_since_max: f64,
     order_book_bid: f64,
     ema_bands_lower: f64,
-    volatility_ema_1h: f64,
-    volatility_ema_1m: f64,
-    close_weight_volatility_1h: f64,
-    close_weight_volatility_1m: f64,
+    log_range_ema_1h: f64,
+    log_range_ema_1m: f64,
+    close_log_range_1h_slope: f64,
+    close_log_range_1m_slope: f64,
 ) -> PyResult<Vec<(f64, f64, u16)>> {
     let exchange_params = ExchangeParams {
         qty_step,
@@ -3757,31 +4145,31 @@ pub fn calc_closes_short_py(
             lower: ema_bands_lower,
             ..Default::default()
         },
-        volatility_ema_1h,
-        volatility_ema_1m: volatility_ema_1m,
+        log_range_ema_1h,
+        log_range_ema_1m: log_range_ema_1m,
         ..Default::default()
     };
 
     let bot_params = BotParams {
-        close_grid_qty_pct,
-        close_trailing_qty_pct,
-        close_trailing_retracement_pct,
-        close_trailing_threshold_pct,
-        close_weight_volatility_1h,
-        close_weight_volatility_1m,
-        wallet_exposure_limit,
-        risk_we_excess_allowance_pct,
-        risk_wel_enforcer_threshold,
+        close_grid_qty_fraction,
+        close_trailing_qty_fraction,
+        close_trailing_retracement_base,
+        close_trailing_threshold_base,
+        close_log_range_1h_slope,
+        close_log_range_1m_slope,
+        wallet_exposure_limit_ratio,
+        risk_we_excess_allowance_fraction,
+        risk_wel_enforcer_threshold_ratio,
         ..Default::default()
     };
     let close_params = make_trailing_martingale_close_params(
-        close_grid_qty_pct,
-        close_trailing_retracement_pct,
-        close_trailing_threshold_pct,
-        close_weight_volatility_1h,
-        close_weight_volatility_1m,
+        close_grid_qty_fraction,
+        close_trailing_retracement_base,
+        close_trailing_threshold_base,
+        close_log_range_1h_slope,
+        close_log_range_1m_slope,
     );
-    let runtime_context = make_runtime_order_context(wallet_exposure_limit);
+    let runtime_context = make_runtime_order_context(wallet_exposure_limit_ratio);
     let position = Position {
         size: position_size,
         price: position_price,
@@ -3812,8 +4200,8 @@ pub fn calc_closes_short_py(
 #[pyfunction]
 #[pyo3(signature = (
     side,
-    red_threshold,
-    total_wallet_exposure_limit,
+    exposure_threshold_ratio,
+    total_wallet_exposure_limit_ratio,
     effective_n_positions,
     balance,
     positions,
@@ -3822,8 +4210,8 @@ pub fn calc_closes_short_py(
 ))]
 pub fn calc_twel_enforcer_orders_py(
     side: &str,
-    red_threshold: f64,
-    total_wallet_exposure_limit: f64,
+    exposure_threshold_ratio: f64,
+    total_wallet_exposure_limit_ratio: f64,
     effective_n_positions: usize,
     balance: f64,
     positions: &Bound<'_, PyList>,
@@ -3909,8 +4297,8 @@ pub fn calc_twel_enforcer_orders_py(
 
     let actions = calc_twel_enforcer_actions(
         side_code,
-        red_threshold,
-        total_wallet_exposure_limit,
+        exposure_threshold_ratio,
+        total_wallet_exposure_limit_ratio,
         effective_n_positions,
         balance,
         &parsed_positions,
@@ -3967,6 +4355,31 @@ pub fn compute_protective_closes_json(input_json: &str) -> PyResult<String> {
 }
 
 #[pyfunction]
+pub fn project_close_reservation_json(input_json: &str) -> PyResult<String> {
+    let input: crate::close_risk::ReservationInput =
+        serde_json::from_str(input_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let output = input.evaluate().map_err(PyValueError::new_err)?;
+    serde_json::to_string(&output).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (balance, loss_gate_enabled, loss_gate_max_drawdown_fraction, drawdown))]
+pub fn calc_loss_gate_headroom_v9(
+    balance: f64,
+    loss_gate_enabled: &Bound<'_, PyAny>,
+    loss_gate_max_drawdown_fraction: Option<f64>,
+    drawdown: f64,
+) -> PyResult<Option<f64>> {
+    let enabled = loss_gate_enabled
+        .downcast::<pyo3::types::PyBool>()
+        .map_err(|_| PyValueError::new_err("loss_gate_enabled must be a boolean"))?
+        .is_true();
+    crate::close_risk::active_gate_cap(enabled, loss_gate_max_drawdown_fraction)
+        .and_then(|cap| cap.map(|cap| crate::hsl_decay::allowance(balance, cap, drawdown)).transpose())
+        .map_err(PyValueError::new_err)
+}
+
+#[pyfunction]
 pub fn compute_ideal_orders_json(input_json: &str) -> PyResult<String> {
     let input: crate::orchestrator::OrchestratorInput =
         serde_json::from_str(input_json).map_err(|e| {
@@ -3980,18 +4393,21 @@ pub fn compute_ideal_orders_json(input_json: &str) -> PyResult<String> {
     for symbol in &input.symbols {
         for side in [&symbol.long, &symbol.short] {
             crate::entry_cooldown::validate(&side.bot_params).map_err(PyValueError::new_err)?;
-            crate::unilateralness::warmup_returns(side.bot_params.unilateralness_ema_span_1m)
+            crate::rms_directionality::warmup_returns(side.bot_params.rms_directionality_ema_span_minutes)
                 .map_err(PyValueError::new_err)?;
         }
     }
     validate_hsl_panic_close_order_type_pair(&input.global.global_bot_params)?;
     validate_hsl_risk_unstuck_orchestrator_input(&input)?;
 
-    let out = crate::orchestrator::compute_ideal_orders(&input).map_err(|e| {
-        pyo3::exceptions::PyValueError::new_err(format!(
-            "orchestrator compute_ideal_orders failed: {:?}",
-            e
-        ))
+    let out = crate::orchestrator::compute_ideal_orders(&input).map_err(|error| {
+        let message = format!("orchestrator compute_ideal_orders failed: {:?}", error);
+        match error {
+            crate::orchestrator::OrchestratorError::MissingEma { symbol_idx } => {
+                MissingEmaError::new_err((message, symbol_idx))
+            }
+            _ => PyValueError::new_err(message),
+        }
     })?;
 
     serde_json::to_string(&out).map_err(|e| {

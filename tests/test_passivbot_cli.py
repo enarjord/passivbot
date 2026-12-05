@@ -110,7 +110,7 @@ def test_help_subcommand_forwards_to_command_help(monkeypatch):
         return True, 0
 
     monkeypatch.setattr(cli_main, "_invoke_module_main", fake_invoke_module_main)
-    monkeypatch.setattr(cli_main, "_missing_full_install_markers", lambda: ["deap"])
+    monkeypatch.setattr(cli_main, "_missing_full_install_markers", lambda: ["pymoo"])
 
     assert cli_main.main(["help", "backtest"]) == 0
 
@@ -140,10 +140,10 @@ def test_tool_help_lists_supported_tools(capsys):
 
     out = capsys.readouterr().out
     assert "crash-finder" in out
-    assert "hyperliquid-abstraction-probe" in out
-    assert "hyperliquid-balance-probe" in out
-    assert "hyperliquid-order-margin-probe" in out
-    assert "hyperliquid-position-probe" in out
+    assert "hyperliquid-abstraction-probe" not in out
+    assert "hyperliquid-balance-probe" not in out
+    assert "hyperliquid-order-margin-probe" not in out
+    assert "hyperliquid-position-probe" not in out
     assert "inspect-ohlcvs" in out
     assert "live-event-query" in out
     assert "log-secret-inventory" in out
@@ -155,13 +155,24 @@ def test_tool_help_lists_supported_tools(capsys):
     assert "monitor-tui" in out
     assert "pareto" in out
     assert "pareto-dash" in out
-    assert "pareto-explorer" in out
+    assert "pareto-explorer" not in out
+    assert "pareto-analysis" not in out
+    assert "ticker-probe" not in out
+    assert "ticker-endpoint-probe" not in out
     assert "streamline-json" in out
     assert "trailing-inspect" in out
     assert "compare-backtests" in out
     assert "compose-coin-overrides" in out
     assert "verify-hlcvs-data" in out
     assert "requires full install" in out
+
+
+@pytest.mark.parametrize("alias", ["pareto-explorer", "pareto-analysis"])
+def test_duplicate_pareto_tool_routes_are_removed(alias, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli_main.main(["tool", alias, "--help"])
+    assert exc.value.code == 2
+    assert "unknown tool" in capsys.readouterr().err
 
 
 def test_trailing_inspect_tool_dispatch_forwards_module_and_prog(monkeypatch):
@@ -840,36 +851,16 @@ def test_ticker_endpoint_probe_dispatch_forwards_module_and_prog(monkeypatch):
     assert captured["prog_env"] == "passivbot tool ticker-endpoint-probe"
 
 
-def test_gpu_proxy_benchmark_owns_its_gpu_dependency_gate(monkeypatch):
-    captured = {}
-
-    def fake_invoke_module_main(module_name):
-        captured["module_name"] = module_name
-        captured["argv"] = sys.argv[:]
-        captured["prog_env"] = os.environ.get("PASSIVBOT_CLI_PROG")
-        return True, 0
-
-    monkeypatch.setattr(cli_main, "_invoke_module_main", fake_invoke_module_main)
-    monkeypatch.setattr(
-        cli_main, "_missing_full_install_markers", lambda: ["aiohttp"]
-    )
-
-    assert (
-        cli_main.main(
-            ["tool", "gpu-proxy-benchmark", "--case", "ema-single-long"]
-        )
-        == 0
-    )
-
-    assert captured == {
-        "module_name": "tools.gpu_proxy_benchmark",
-        "argv": [
-            "passivbot tool gpu-proxy-benchmark",
-            "--case",
-            "ema-single-long",
-        ],
-        "prog_env": "passivbot tool gpu-proxy-benchmark",
-    }
+@pytest.mark.parametrize("tool", ["gpu-proxy-benchmark", "gpu-suite-benchmark", "migrate-hsl",
+                                  "migrate-config-v7", "migrate-historical-data"])
+def test_removed_tools_are_rejected_before_module_dispatch(monkeypatch, tool, capsys):
+    def forbidden(*args, **kwargs):
+        pytest.fail("removed tool reached a module")
+    monkeypatch.setattr(cli_main, "_invoke_module_main", forbidden)
+    with pytest.raises(SystemExit) as error:
+        cli_main.main(["tool", tool])
+    assert error.value.code == 2
+    assert "unknown tool" in capsys.readouterr().err
 
 
 def test_unknown_command_exits_with_error():
@@ -880,8 +871,8 @@ def test_unknown_command_exits_with_error():
 
 
 def test_full_install_hint_is_shown_for_missing_optional_dependency(monkeypatch, capsys):
-    error = ModuleNotFoundError("No module named 'deap'")
-    error.name = "deap"
+    error = ModuleNotFoundError("No module named 'pymoo'")
+    error.name = "pymoo"
 
     def fake_invoke_module_main(module_name):
         raise error
@@ -908,6 +899,22 @@ def test_requires_full_command_fails_immediately_without_full_install(monkeypatc
     captured = capsys.readouterr()
     assert 'python3 -m pip install -e ".[full]"' in captured.err
     assert "passivbot backtest requires the full Passivbot install." in captured.err
+
+
+def test_requires_full_command_runs_without_removed_dependencies(monkeypatch):
+    removed_dependencies = {"colorama", "dictdiffer", "pyecharts", "websockets"}
+
+    def find_spec(name):
+        return None if name in removed_dependencies else object()
+
+    def invoke_module_main(module_name):
+        assert module_name == "backtest"
+        return True, 0
+
+    monkeypatch.setattr(cli_main.importlib.util, "find_spec", find_spec)
+    monkeypatch.setattr(cli_main, "_invoke_module_main", invoke_module_main)
+
+    assert cli_main.main(["backtest", "-s", "XMR"]) == 0
 
 
 def test_run_module_falls_back_to_runpy_when_module_has_no_main(monkeypatch):
@@ -1014,17 +1021,17 @@ def _configure_real_cli_module_test(monkeypatch, tmp_path: Path) -> None:
         (
             [
                 "live",
-                "--live.approved_coins",
+                "--bot.long.universe.approved_coins",
                 "BTC,ETH",
-                "--live_ignored_coins",
+                "--bot.short.universe.ignored_coins",
                 "DOGE",
-                "--live.minimum_coin_age_days",
+                "--bot.long.universe.minimum_coin_age_days",
                 "5",
-                "--live.filter_by_min_effective_cost",
+                "--bot.long.universe.filter_by_min_effective_cost",
                 "y",
-                "--live.hedge_mode",
+                "--bot.portfolio.hedge_mode",
                 "n",
-                "--live_leverage",
+                "--live_account_leverage",
                 "3",
                 "-h",
             ],
@@ -1041,7 +1048,7 @@ def _configure_real_cli_module_test(monkeypatch, tmp_path: Path) -> None:
                 "now",
                 "--backtest_starting_balance",
                 "1000",
-                "--live.approved_coins",
+                "--bot.long.universe.approved_coins",
                 "BTC",
                 "-h",
             ],
@@ -1055,18 +1062,18 @@ def _configure_real_cli_module_test(monkeypatch, tmp_path: Path) -> None:
                 "--optimize_n_cpus",
                 "2",
                 "--optimize.scoring",
-                "adg_pnl",
+                "cagr_fraction_strategy_equity",
                 "--backtest_start_date",
                 "2025",
                 "--optimizer-backend",
-                "deap",
+                "pymoo",
                 "-h",
             ],
             "usage: passivbot optimize [config_path] [options]",
         ),
     ],
 )
-def test_legacy_aliases_still_work_through_real_command_modules(
+def test_canonical_and_unchanged_aliases_work_through_real_command_modules(
     monkeypatch, tmp_path, capsys, argv, expected_text
 ):
     _configure_real_cli_module_test(monkeypatch, tmp_path)
