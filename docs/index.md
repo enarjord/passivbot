@@ -5,7 +5,7 @@ Passivbot is a Python and Rust trading bot for perpetual futures markets. Start 
 [Configuration](configuration.md) when creating or updating configs.
 
 These guides describe the code at the revision you are viewing. The latest tagged v8 release is
-[v8.2.0](release_notes_v8.2.0.md). See [Releases and development versions](releases.md) for
+[v8.2.1](release_notes_v8.2.1.md). See [Releases and development versions](releases.md) for
 installation revisions and upgrade notes.
 
 Common workflows:
