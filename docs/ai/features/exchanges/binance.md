@@ -32,6 +32,18 @@ Preserve Binance broker fields, hedge position sides, and required configuration
 failure propagation at the actual CCXT request boundary. See the
 [PM guide](../../../exchanges/binance_portfolio_margin.md) for validation and limitations.
 
+## Staged account reads
+
+The startup sweep reads positions before discovering open orders. Later staged
+reads overlap balance, positions, and orders for known symbols. A newly held
+symbol within the order market scope gets a targeted order read if the first
+batch did not cover it. The open-order packet spans from the first batch through
+completion of the symbol scope and any follow-up order batch.
+
+Scheduled fills can overlap the account reads. Resolve newly observed position
+and order symbols through the fill symbol resolver and fetch omitted trade
+symbols within the original time window before publishing the fill batch.
+
 ## Fill history
 
 USD-M income and user-trade history certify coverage only for a proven page. A

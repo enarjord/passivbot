@@ -151,7 +151,8 @@ async def test_binance_staged_snapshot_uses_fresh_positions_for_open_order_symbo
         return result
 
     async def update_pnls(**_kwargs):
-        seen_fill_scope.append(list(bot._fill_symbol_scope))
+        assert fetched_symbols == ["SOL/USDT:USDT", None]
+        seen_fill_scope.append(sorted(await bot._await_staged_fill_symbols()))
         return True
 
     fetched_symbols = []
@@ -202,7 +203,7 @@ async def test_binance_staged_snapshot_uses_fresh_positions_for_open_order_symbo
     assert snapshot["open_orders"][0]["symbol"] == "SOL/USDT:USDT"
     assert snapshot["open_orders"][0]["position_side"] == "long"
     assert seen_fill_scope == [["SOL/USDT:USDT"]]
-    assert not hasattr(bot, "_fill_symbol_scope")
+    assert await bot._await_staged_fill_symbols() == set()
 
 
 @pytest.mark.asyncio
