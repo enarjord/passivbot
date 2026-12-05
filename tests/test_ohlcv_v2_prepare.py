@@ -1921,6 +1921,19 @@ async def test_resolve_v2_store_range_accepts_confirmed_boundary_with_trailing_u
         next_retry_at=4102444800000,
         note="verified_source_history_boundary_v2",
     )
+    catalog.mark_gap(
+        exchange="bybit",
+        timeframe="1m",
+        symbol=symbol,
+        start_ts=int(last + 60_000),
+        end_ts=int(end),
+        reason="trailing_unavailable",
+        persistent=True,
+        retry_count=3,
+        last_attempt_at=0,
+        next_retry_at=4102444800000,
+        note="confirmed_trailing_unavailable_fixture",
+    )
 
     class FakeManager:
         gap_tolerance_ohlcvs_minutes = 120.0
@@ -1948,11 +1961,10 @@ async def test_resolve_v2_store_range_accepts_confirmed_boundary_with_trailing_u
     )
 
     assert rng is not None
-    np.testing.assert_array_equal(rng.timestamps, timestamps)
-    assert rng.valid.all()
+    np.testing.assert_array_equal(rng.timestamps[rng.valid], timestamps)
     assert manager.fetch_calls == 0
     assert any(
-        "[bybit] using confirmed v2 pre-inception boundary for OKB" in rec.message
+        "[bybit] using verified partial v2 coverage for OKB despite known gap(s)" in rec.message
         for rec in caplog.records
     )
 
@@ -3587,3 +3599,245 @@ async def test_stalled_corrected_pages_preserve_usable_v2_partial_progress(tmp_p
     saved = store.read_range("kucoin", "1m", symbol, start, end)
     assert list(saved.valid) == [True, True, True, False, False, False]
     assert np.all(saved.values[:3, 2] == 98)
+
+
+def test_uncovered_invalid_windows_subtracts_persistent_gaps_only():
+    from hlcv_preparation import _uncovered_invalid_windows
+
+    start, m = month_start_ts(2026, 4), 60_000
+    gaps = [
+        SimpleNamespace(start_ts=start, end_ts=start + 4 * m, persistent=True),
+        SimpleNamespace(start_ts=start + 8 * m, end_ts=start + 9 * m, persistent=False),
+        SimpleNamespace(start_ts=start + 12 * m, end_ts=start + 14 * m, persistent=True),
+    ]
+    windows = [(start, start + 6 * m), (start + 8 * m, start + 16 * m), (start + 20 * m, start + 25 * m)]
+    assert _uncovered_invalid_windows(gaps, windows) == [
+        (start + 5 * m, start + 6 * m),
+        (start + 8 * m, start + 11 * m),
+        (start + 15 * m, start + 16 * m),
+        (start + 20 * m, start + 25 * m),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resolve_v2_store_range_fetches_uncovered_trailing_window_without_refetching_prefix(tmp_path):
+    catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
+    store = OhlcvStore(tmp_path / "caches" / "ohlcvs", catalog)
+    symbol = "ONDO/USDT:USDT"
+    start = month_start_ts(2026, 4)
+    first, end = start + 200 * 60_000, start + 214 * 60_000
+    full_ts = np.arange(first, end + 1, 60_000, dtype=np.int64)
+    full_vals = np.column_stack([np.full(len(full_ts), v, dtype=np.float32) for v in (101.0, 99.0, 100.0, 10.0)])
+    store.write_rows("binance", "1m", symbol, full_ts[:5], full_vals[:5])
+    catalog.mark_gap(
+        exchange="binance", timeframe="1m", symbol=symbol,
+        start_ts=int(start), end_ts=int(first - 60_000), reason="pre_inception",
+        persistent=True, retry_count=0, last_attempt_at=0, next_retry_at=4102444800000,
+        note="corroborated_source_history_boundary_v2",
+    )
+
+    calls = []
+
+    class FakeManager:
+        gap_tolerance_ohlcvs_minutes = 120.0
+        cm = None
+
+        def update_timestamp_range(self, new_start_ts, new_end_ts):
+            self.start_ts, self.end_ts = int(new_start_ts), int(new_end_ts)
+
+        async def fetch_ohlcvs_for_v2_store(self, coin, *, start_ts, end_ts):
+            calls.append((int(start_ts), int(end_ts)))
+            mask = (full_ts >= int(start_ts)) & (full_ts <= int(end_ts))
+            return pd.DataFrame({
+                "timestamp": full_ts[mask], "high": full_vals[mask, 0],
+                "low": full_vals[mask, 1], "close": full_vals[mask, 2], "volume": full_vals[mask, 3],
+            })
+
+    rng = await _resolve_v2_store_range(
+        om=FakeManager(), catalog=catalog, store=store, exchange="binance", coin="ONDO", symbol=symbol,
+        start_ts=int(start), end_ts=int(end), allow_remote_fetch=True, allow_partial_window=True,
+        local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+    )
+    assert rng is not None and rng.valid.all()
+    np.testing.assert_array_equal(rng.timestamps, full_ts)
+    assert len(calls) == 1 and calls[0][0] >= int(first) and calls[0][1] == int(end)
+
+
+@pytest.mark.asyncio
+async def test_resolve_v2_store_range_offline_rejects_uncovered_trailing_window_with_confirmed_prefix(tmp_path):
+    from simulation_data import OfflineDataError, simulation_data_policy
+
+    catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
+    store = OhlcvStore(tmp_path / "caches" / "ohlcvs", catalog)
+    symbol = "ONDO/USDT:USDT"
+    start = month_start_ts(2026, 4)
+    first = start + 200 * 60_000
+    end = first + 184 * 60_000
+    ts = np.array([first + i * 60_000 for i in range(5)], dtype=np.int64)
+    vals = np.column_stack([np.full(5, v, dtype=np.float32) for v in (101.0, 99.0, 100.0, 10.0)])
+    store.write_rows("binance", "1m", symbol, ts, vals)
+    catalog.mark_gap(
+        exchange="binance", timeframe="1m", symbol=symbol,
+        start_ts=int(start), end_ts=int(first - 60_000), reason="pre_inception",
+        persistent=True, retry_count=0, last_attempt_at=0, next_retry_at=4102444800000,
+        note="corroborated_source_history_boundary_v2",
+    )
+    om = SimpleNamespace(gap_tolerance_ohlcvs_minutes=120.0, cm=None)
+    assert await _resolve_v2_store_range(
+        om=om, catalog=catalog, store=store, exchange="binance", coin="ONDO", symbol=symbol,
+        start_ts=int(start), end_ts=int(end), allow_remote_fetch=False, allow_partial_window=True,
+        local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+    ) is None
+    with simulation_data_policy({"backtest": {"offline": True}}):
+        with pytest.raises(OfflineDataError):
+            await _resolve_v2_store_range(
+                om=om, catalog=catalog, store=store, exchange="binance", coin="ONDO", symbol=symbol,
+                start_ts=int(start), end_ts=int(end), allow_remote_fetch=False, allow_partial_window=True,
+                local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+            )
+
+
+@pytest.mark.asyncio
+async def test_resolve_v2_store_range_persists_confirmed_short_gaps_and_continues_after_empty_window(tmp_path):
+    from simulation_data import simulation_data_policy
+
+    catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
+    store = OhlcvStore(tmp_path / "caches" / "ohlcvs", catalog)
+    symbol = "BTC/USDT:USDT"
+    start = month_start_ts(2026, 4)
+    full_ts = np.arange(start, start + 100 * 60_000, 60_000, dtype=np.int64)
+    end = int(full_ts[-1])
+    full_vals = np.column_stack([np.full(100, v, dtype=np.float32) for v in (101.0, 99.0, 100.0, 10.0)])
+
+    # Local cache has bars 0..9 and 20..90; bars 10..19 are a due internal gap that stays empty,
+    # bars 91..97 are repairable, and bars 98..99 stay empty (short trailing gap <= tolerance).
+    store.write_rows("okx", "1m", symbol, np.concatenate([full_ts[:10], full_ts[20:91]]),
+                     np.vstack([full_vals[:10], full_vals[20:91]]))
+    catalog.mark_gap(
+        exchange="okx", timeframe="1m", symbol=symbol,
+        start_ts=int(full_ts[10]), end_ts=int(full_ts[19]), reason="internal_gap",
+        persistent=True, retry_count=1, last_attempt_at=0, next_retry_at=1,
+        note="earlier_internal_gap",
+    )
+
+    calls = []
+
+    class FakeManager:
+        gap_tolerance_ohlcvs_minutes = 120.0
+        cm = None
+
+        def update_timestamp_range(self, new_start_ts, new_end_ts):
+            self.start_ts, self.end_ts = int(new_start_ts), int(new_end_ts)
+
+        async def fetch_ohlcvs_for_v2_store(self, coin, *, start_ts, end_ts):
+            calls.append((int(start_ts), int(end_ts)))
+            if int(end_ts) <= int(full_ts[90]):
+                return pd.DataFrame(columns=["timestamp", "high", "low", "close", "volume"])
+            mask = (full_ts >= int(start_ts)) & (full_ts <= int(full_ts[97]))
+            return pd.DataFrame({
+                "timestamp": full_ts[mask], "high": full_vals[mask, 0],
+                "low": full_vals[mask, 1], "close": full_vals[mask, 2], "volume": full_vals[mask, 3],
+            })
+
+    online_rng = await _resolve_v2_store_range(
+        om=FakeManager(), catalog=catalog, store=store, exchange="okx", coin="BTC", symbol=symbol,
+        start_ts=int(start), end_ts=int(end), allow_remote_fetch=True, allow_partial_window=True,
+        local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+    )
+    assert online_rng is not None
+    assert len(calls) == 2  # continued past empty first window to repair trailing window
+    assert int(online_rng.timestamps[int(np.flatnonzero(online_rng.valid)[-1])]) == int(full_ts[97])
+
+    # Short leftover tail (98..99) was persisted so offline mode reproduces the cache.
+    tail_gaps = [g for g in catalog.get_persistent_gaps("okx", "1m", symbol, int(full_ts[98]), int(end))
+                 if str(g.reason) == "trailing_unavailable"]
+    assert tail_gaps and int(tail_gaps[0].start_ts) == int(full_ts[98]) and int(tail_gaps[0].end_ts) == int(end)
+    with simulation_data_policy({"backtest": {"offline": True}}):
+        offline_rng = await _resolve_v2_store_range(
+            om=FakeManager(), catalog=catalog, store=store, exchange="okx", coin="BTC", symbol=symbol,
+            start_ts=int(start), end_ts=int(end), allow_remote_fetch=False, allow_partial_window=True,
+            local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+        )
+    assert offline_rng is not None
+    assert int(offline_rng.timestamps[int(np.flatnonzero(offline_rng.valid)[-1])]) == int(full_ts[97])
+
+
+@pytest.mark.asyncio
+async def test_resolve_v2_store_range_fails_loudly_on_malformed_targeted_fetch(monkeypatch, tmp_path):
+    from hlcv_preparation import V2FetchResult
+
+    catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
+    store = OhlcvStore(tmp_path / "caches" / "ohlcvs", catalog)
+    symbol = "ONDO/USDT:USDT"
+    start = month_start_ts(2026, 4)
+    first, end = start + 200 * 60_000, start + 214 * 60_000
+    ts = np.arange(first, first + 5 * 60_000, 60_000, dtype=np.int64)
+    vals = np.column_stack([np.full(5, v, dtype=np.float32) for v in (101.0, 99.0, 100.0, 10.0)])
+    store.write_rows("binance", "1m", symbol, ts, vals)
+    catalog.mark_gap(
+        exchange="binance", timeframe="1m", symbol=symbol,
+        start_ts=int(start), end_ts=int(first - 60_000), reason="pre_inception",
+        persistent=True, retry_count=0, last_attempt_at=0, next_retry_at=4102444800000,
+        note="corroborated_source_history_boundary_v2",
+    )
+
+    async def malformed_repair(**kwargs):
+        return [V2FetchResult(False, "malformed_payload")]
+
+    monkeypatch.setattr("hlcv_preparation._fetch_invalid_windows_into_v2_store_results", malformed_repair)
+    with pytest.raises(ValueError, match="malformed response.*malformed_payload"):
+        await _resolve_v2_store_range(
+            om=SimpleNamespace(gap_tolerance_ohlcvs_minutes=120.0, cm=None),
+            catalog=catalog, store=store, exchange="binance", coin="ONDO", symbol=symbol,
+            start_ts=int(start), end_ts=int(end), allow_remote_fetch=True, allow_partial_window=True,
+            local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+        )
+
+
+@pytest.mark.asyncio
+async def test_resolve_v2_store_range_empty_tail_fetch_does_not_certify_offline_boundary(tmp_path):
+    from simulation_data import OfflineDataError, simulation_data_policy
+
+    catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
+    store = OhlcvStore(tmp_path / "caches" / "ohlcvs", catalog)
+    symbol = "ONDO/USDT:USDT"
+    start = month_start_ts(2026, 4)
+    first, end = start + 200 * 60_000, start + 214 * 60_000
+    ts = np.arange(first, first + 5 * 60_000, 60_000, dtype=np.int64)
+    vals = np.column_stack([np.full(5, v, dtype=np.float32) for v in (101.0, 99.0, 100.0, 10.0)])
+    store.write_rows("okx", "1m", symbol, ts, vals)
+    catalog.mark_gap(
+        exchange="okx", timeframe="1m", symbol=symbol,
+        start_ts=int(start), end_ts=int(first - 60_000), reason="pre_inception",
+        persistent=True, retry_count=0, last_attempt_at=0, next_retry_at=4102444800000,
+        note="corroborated_source_history_boundary_v2",
+    )
+
+    class EmptyFetchManager:
+        gap_tolerance_ohlcvs_minutes = 120.0
+        cm = None
+
+        def update_timestamp_range(self, new_start_ts, new_end_ts):
+            self.start_ts, self.end_ts = int(new_start_ts), int(new_end_ts)
+
+        async def fetch_ohlcvs_for_v2_store(self, coin, *, start_ts, end_ts):
+            return pd.DataFrame(columns=["timestamp", "high", "low", "close", "volume"])
+
+    om = EmptyFetchManager()
+    await _resolve_v2_store_range(
+        om=om, catalog=catalog, store=store, exchange="okx", coin="ONDO", symbol=symbol,
+        start_ts=int(start), end_ts=int(end), allow_remote_fetch=True, allow_partial_window=True,
+        local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+    )
+    tail_gaps = [
+        g for g in catalog.get_persistent_gaps("okx", "1m", symbol, int(first + 5 * 60_000), int(end))
+        if str(g.reason) == "trailing_unavailable"
+    ]
+    assert not tail_gaps
+    with simulation_data_policy({"backtest": {"offline": True}}):
+        with pytest.raises(OfflineDataError):
+            await _resolve_v2_store_range(
+                om=om, catalog=catalog, store=store, exchange="okx", coin="ONDO", symbol=symbol,
+                start_ts=int(start), end_ts=int(end), allow_remote_fetch=False, allow_partial_window=True,
+                local_hit_log_label="v2 local hit", remote_fetch_log_label="v2 fetching missing range",
+            )

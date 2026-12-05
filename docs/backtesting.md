@@ -39,8 +39,9 @@ For `.npz` files, the archive must contain a `candles` key with a structured Num
 
 If a symbol's final valid candle is more than 24 hours before the dataset ends, the backtest
 treats that tail as a delisting and closes any remaining position on the final valid candle.
-Shorter missing tails still require a valuation candle while a position is held. An internal
-candle gap is an input error.
+Shorter missing tails still require a valuation candle while a position is held, and GPU
+optimization preflight rejects tradable exposure-eligible symbols with unclosed `<= 24h`
+trailing gaps before replay starts. An internal candle gap is an input error.
 
 ## BTC benchmark source
 
