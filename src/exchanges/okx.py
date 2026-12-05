@@ -6,6 +6,7 @@ from passivbot import logging
 from live import hsl_live
 from live.order_cap import trim_to_order_cap
 
+from decimal import Decimal, InvalidOperation
 import math
 from ccxt.base.errors import MarginModeAlreadySet
 from urllib.parse import urlsplit, urlunsplit
@@ -362,23 +363,70 @@ class OKXBot(CCXTBot):
                 bounded_exception_type(exc),
             )
 
+    @staticmethod
+    def _parse_exact_leverage_decimal(value: object) -> Decimal | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, Decimal):
+            parsed = value
+        elif isinstance(value, int):
+            parsed = Decimal(value)
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                return None
+            parsed = Decimal(value)
+        elif isinstance(value, str):
+            if not value or not value.isascii() or value.strip() != value or "_" in value:
+                return None
+            try:
+                parsed = Decimal(value)
+            except InvalidOperation:
+                return None
+        else:
+            return None
+        return parsed if parsed.is_finite() else None
+
     async def _configured_leverage_matches(self, symbol: str, margin_mode: str, leverage: int) -> bool:
         try:
-            fetched = await self.cca.fetch_leverage(symbol, params={"marginMode": margin_mode})
-            market_id = self.cca.market(symbol)["id"]
-            rows = fetched["info"]
-            expected_sides = {"long", "short"} if self._okx_hedge_orders() else {"net"}
-            return (
-                isinstance(rows, list)
-                and len(rows) == len(expected_sides)
-                and all(
-                    row["instId"] == market_id
-                    and row["mgnMode"] == margin_mode
-                    and not isinstance(row["lever"], bool)
-                    and float(row["lever"]) == leverage
-                    for row in rows
+            expected_leverage = self._parse_exact_leverage_decimal(leverage)
+            if expected_leverage is None:
+                return False
+            hedge_orders = bool(self._okx_hedge_orders())
+            if margin_mode == "cross":
+                allowed_side_sets = (
+                    ({""}, {"long", "short"}) if hedge_orders else ({"net"}, {""})
                 )
-                and {row["posSide"] for row in rows} == expected_sides
+            elif margin_mode == "isolated":
+                allowed_side_sets = ({"long", "short"},) if hedge_orders else ({"net"},)
+            else:
+                return False
+
+            fetched = await self.cca.fetch_leverage(symbol, params={"marginMode": margin_mode})
+            market = self.cca.market(symbol)
+            market_id = market.get("id") if isinstance(market, dict) else None
+            if not isinstance(market_id, str) or not market_id:
+                return False
+            rows = fetched.get("info") if isinstance(fetched, dict) else None
+            if not isinstance(rows, list) or not rows:
+                return False
+
+            pos_sides = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    return False
+                if row.get("instId") != market_id or row.get("mgnMode") != margin_mode:
+                    return False
+                parsed_lever = self._parse_exact_leverage_decimal(row.get("lever"))
+                if parsed_lever is None or parsed_lever != expected_leverage:
+                    return False
+                pos_side = row.get("posSide")
+                if not isinstance(pos_side, str):
+                    return False
+                pos_sides.append(pos_side)
+
+            unique_sides = set(pos_sides)
+            return len(unique_sides) == len(pos_sides) and any(
+                unique_sides == expected for expected in allowed_side_sets
             )
         except Exception as exc:
             logging.debug(
