@@ -4,6 +4,7 @@ import math
 import random
 import time
 from copy import deepcopy
+from urllib.parse import urlsplit
 
 import ccxt.pro as ccxt_pro
 import ccxt.async_support as ccxt_async
@@ -53,6 +54,10 @@ assert_correct_ccxt_version(ccxt=ccxt_async)
 # Hyperliquid reports USDC wallet totals with up to 8 decimals and perp uPNL with
 # fewer. The derived balance is therefore an exact decimal at this precision.
 _HL_BALANCE_DECIMALS = 8
+
+# Hyperliquid /exchange actions that are CCXT preflight/account-setup calls rather
+# than order mutations. Unknown /exchange actions fail safe to write=True.
+_HL_NON_ORDER_EXCHANGE_ACTION_TYPES = frozenset({"approveBuilderFee", "setReferrer"})
 
 
 class HyperliquidBot(CCXTBot):
@@ -222,6 +227,49 @@ class HyperliquidBot(CCXTBot):
         self.cca.options["defaultType"] = "swap"
         self.cca.options["fetchMarkets"] = fetch_markets_config
         self._apply_endpoint_override(self.cca)
+
+    def _is_transport_write_request(
+        self, *, url=None, method="GET", headers=None, body=None
+    ) -> bool:
+        """Classify whether a Hyperliquid HTTP request is an order-mutating write.
+
+        Hyperliquid routes read-only /info queries and CCXT preflight /exchange
+        actions (approveBuilderFee, setReferrer) over POST. Only order-mutating
+        /exchange actions—and any unknown or unparseable POSTs (fail-safe)—count
+        as transport writes for submission/admission bookkeeping.
+        """
+        if str(method or "GET").upper() == "GET":
+            return False
+        try:
+            path = urlsplit(str(url or "")).path.rstrip("/").lower()
+        except ValueError:
+            return True
+        endpoint = path.rsplit("/", 1)[-1] if path else ""
+        if endpoint == "info":
+            return False
+        if endpoint == "exchange":
+            if isinstance(body, dict):
+                payload = body
+            elif isinstance(body, (str, bytes, bytearray)):
+                try:
+                    payload = json.loads(body)
+                except (ValueError, TypeError):
+                    return True
+            else:
+                return True
+            if not isinstance(payload, dict):
+                return True
+            action = payload.get("action")
+            if not isinstance(action, dict):
+                return True
+            action_type = action.get("type")
+            if (
+                isinstance(action_type, str)
+                and action_type in _HL_NON_ORDER_EXCHANGE_ACTION_TYPES
+            ):
+                return False
+            return True
+        return True
 
     def set_market_specific_settings(self):
         super().set_market_specific_settings()

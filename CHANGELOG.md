@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Classify Hyperliquid read-only `POST /info` requests and CCXT preflight `POST /exchange` actions (`approveBuilderFee`, `setReferrer`) as non-order transport requests so they do not prematurely trip `position_fill_sync` / `realized_close_admission` before the actual order `POST`, while failing safe on unknown or unparseable `/exchange` writes.
+
 ## v9.0.0 - 2026-12-05
 
 - Derive close post-only policy from each exchange connector's actual submission semantics so KuCoin GTC limit closes reserve taker fees when crossing and cannot bypass realized-loss admission when `live.execution.time_in_force` is `post_only`.
