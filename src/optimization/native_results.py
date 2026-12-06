@@ -15,7 +15,11 @@ from config.metrics import (
     metric_base_name,
     CORE_METRIC_DEFINITION_VERSION,
 )
-from config.scoring import objective_keys, to_engine_value
+from config.scoring import (
+    objective_keys,
+    require_suite_for_scenario_objectives,
+    to_engine_value,
+)
 from metrics_schema import (
     MetricAggregationError,
     build_scenario_metrics,
@@ -79,6 +83,7 @@ class CanonicalResultScorer:
             if len(self.coverage) != len(evaluator.contexts):
                 raise ValueError("suite scenario labels must be unique")
         else:
+            require_suite_for_scenario_objectives(self.base.scoring_specs)
             self.coverage = {"base": frozenset(evaluator.exchanges)}
         if not self.coverage or any(
             not exchanges for exchanges in self.coverage.values()

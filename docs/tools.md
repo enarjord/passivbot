@@ -157,15 +157,22 @@ their canonical keys: `metric.reducer` (for example `cagr_fraction_strategy_equi
 `--weight cagr_fraction_strategy_equity.min=2`. A metric scored once keeps its bare name. A bare
 name for a repeated metric is ambiguous and is rejected with the available keys. A qualified key
 for a metric that is not scored on that basis resolves from the saved suite statistic for that
-reducer or the saved scenario value. In `--weight`, `--target` and `--scale`, the value follows the
-last `=`, so scenario labels may contain `=`. JSON selection records include each objective's `key`.
+reducer or the saved scenario value. Reducer suffixes are case-insensitive (`.MIN` means `.min`).
+A qualified key that names the same basis as a metric's single saved objective keeps that
+objective's saved goal. Other qualified keys use the metric's default direction, except that an
+unscored `metric.std` has no default direction and is rejected. In `--weight`, `--target` and
+`--scale`, the value follows the last `=`, so scenario labels may contain `=`. JSON selection
+records include each objective's `key`.
 
-With `--scenario LABEL`, one scenario has one value per metric, so a metric scored from several
-bases is collapsed: `std` objectives are dropped, since cross-scenario spread is undefined on one
-scenario, and the remaining objectives for that metric collapse to a single objective when their
-goals agree. Messages on stderr report what was dropped or collapsed. Conflicting `min` and `max`
-goals for the same metric are an error unless you choose objectives explicitly with
-`--objectives`. `--list-metrics` and `pareto-plot --list-metrics` apply the same projection.
+With `--scenario LABEL`, one scenario has one value per metric. `std` objectives are dropped,
+including a metric scored once with `reducer: std`, since cross-scenario spread is undefined on one
+scenario. The remaining objectives for a metric scored from several bases collapse to a single
+objective when their goals agree. Messages on stderr report what was dropped or collapsed.
+Conflicting `min` and `max` goals for the same metric are an error unless you choose objectives
+explicitly with `--objectives` or `--priority`; that metric is then left out of the default set, and
+`--scenario LABEL --objectives METRIC` still selects on it. `--list-metrics` and
+`pareto-plot --list-metrics` apply the same projection and also work when no default objective
+remains.
 
 `-o` / `--objectives` is not limited to the original `optimize.scoring` list. You can also name
 other stored metrics such as `sharpe_ratio_strategy_equity` as long as the Pareto JSON
@@ -297,7 +304,9 @@ over aggregates, which take precedence over means. Current definition-version me
 is required; stale engine-space records need fresh evaluation. Infinite and unavailable
 facts retain explicit export statuses and have no plot coordinates. Off-axis filters
 compare genuine infinite endpoints normally; missing or undefined values fail a filter.
-Per-scenario values are not exported as separate metrics. No full configs are embedded.
+Per-scenario values are not exported as separate metrics, except saved or active objectives keyed
+`metric@scenario` (and active `metric.reducer` objectives), which get their own columns. No full
+configs are embedded.
 
 The **CLI selection** uses the same Python selector, objectives, and selection arguments as
 `passivbot tool pareto`. It embeds the versioned record in the export, including ranking,
@@ -481,6 +490,10 @@ passivbot tool iterative-history-plot backtests/iterative/SESSION/history.jsonl
 Pass either the session directory or its `history.jsonl` file to the plotter.
 Choose stored scoring or limit metrics with `--x-metric` and `--y-metric` when the
 session did not collect the defaults.
+
+The iterative backtester ranks runs feasibility first: the best run and the Pareto view compare
+total limit violation before objective values, as the optimizer does. It has no suite, so scoring
+objectives and limits with a named `scenario` are rejected.
 
 Iterative sessions use the [shared session naming format](backtesting.md#backtest-results)
 under `backtests/iterative/`. The setup fingerprint describes the initial configuration,

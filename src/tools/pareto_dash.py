@@ -491,7 +491,8 @@ def _projection_notice(df):
 def _looks_like_stat_column(
     name: str, aggregated_metric_names: Iterable[str] = ()
 ) -> bool:
-    if name in aggregated_metric_names:
+    if name in aggregated_metric_names or name.startswith(OBJECTIVE_PREFIX):
+        # Objective keys such as ``metric@bull_max`` may end in a reducer-like suffix.
         return False
     lowered = name.lower()
     return lowered.endswith(("_mean", "_min", "_max", "_std", "_median"))
@@ -570,7 +571,9 @@ def _metric_goal(df: pd.DataFrame, metric: str) -> str | None:
     if metric in goals:
         return goals[metric]
     if metric.startswith(OBJECTIVE_PREFIX):
-        metric = metric.removeprefix(OBJECTIVE_PREFIX)
+        base, reducer, _scenario = parse_objective_key(metric.removeprefix(OBJECTIVE_PREFIX))
+        # A cross-scenario spread has no default direction.
+        return None if reducer == "std" else default_pareto_goal(base)
     elif "__" in metric:
         metric = metric.rsplit("__", 1)[-1]
     return default_pareto_goal(metric)
@@ -1330,7 +1333,9 @@ def serve_dash(data_root: str, host: str = "127.0.0.1", port: int = 8050):
             scenario_metrics_set.update(metrics)
         scenario_metric_options = _metric_options(run_data, sorted(scenario_metrics_set))
         scoring_metric_names = [
-            _metric_label(run_data, metric) for metric in run_data.scoring_metrics if metric is not None
+            parse_objective_key(_metric_label(run_data, metric))[0]
+            for metric in run_data.scoring_metrics
+            if metric is not None
         ]
         scenario_metric_value = next(
             (metric for metric in scoring_metric_names if metric in scenario_metrics_set),
@@ -2085,10 +2090,11 @@ def serve_dash(data_root: str, host: str = "127.0.0.1", port: int = 8050):
                 col_min = float(df[metric].min()) if pd.notna(df[metric].min()) else 0
                 col_max = float(df[metric].max()) if pd.notna(df[metric].max()) else 1
                 # Only add if slider has been moved from defaults
+                term = _encode_limit_key(metric)
                 if low > col_min + 1e-9:
-                    slider_exprs.append(f"{metric} >= {low:.6g}")
+                    slider_exprs.append(f"{term} >= {low:.6g}")
                 if high < col_max - 1e-9:
-                    slider_exprs.append(f"{metric} <= {high:.6g}")
+                    slider_exprs.append(f"{term} <= {high:.6g}")
 
         # Remove old slider-based expressions from current expressions
         if current_exprs:
@@ -2098,7 +2104,8 @@ def serve_dash(data_root: str, host: str = "127.0.0.1", port: int = 8050):
             for line in lines:
                 is_slider_expr = False
                 for metric in slider_metrics:
-                    if line.startswith(f"{metric} >=") or line.startswith(f"{metric} <="):
+                    term = _encode_limit_key(metric)
+                    if line.startswith(f"{term} >=") or line.startswith(f"{term} <="):
                         is_slider_expr = True
                         break
                 if not is_slider_expr and line:

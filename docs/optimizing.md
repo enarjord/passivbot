@@ -801,7 +801,9 @@ and explicit `null` selects suite reduction. A reduced objective without its own
 uses the metric-specific `backtest.reducer` rule and then its `default`; an explicit `reducer`
 may be `mean`, `min`, `max`, `std`, or `median`. A named scenario and `reducer` are mutually
 exclusive. This permits representative base-period performance objectives alongside mean or
-worst-case stress objectives while limits retain their independent suite-wide contract.
+worst-case stress objectives while limits retain their independent suite-wide contract. A named
+`scenario` requires suite optimization; without a suite it is rejected before replay, as it is by
+`passivbot tool iterative-backtester`.
 
 The same metric may appear more than once in `optimize.scoring` when each entry selects a distinct
 basis. Every entry for a repeated metric must set its basis explicitly: either a named `scenario`

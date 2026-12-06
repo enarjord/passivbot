@@ -12,12 +12,70 @@ _BOUNDARY_VIOLATION_EPSILON = 1e-12
 _KNOWN_LIMIT_METRICS = KNOWN_METRICS
 
 
+ObjectiveBasisTuple = Tuple[str, Optional[str], Optional[str]]
+
+
+def _basis_matches(
+    objective_basis: ObjectiveBasisTuple, scenario: Optional[str], reducer: Optional[str]
+) -> bool:
+    _metric, obj_scenario, obj_reducer = objective_basis
+    return obj_scenario == scenario and (scenario is not None or obj_reducer == reducer)
+
+
+def _auto_limit_goal(
+    entry: Dict[str, Any],
+    metric: str,
+    objective_bases: Sequence[ObjectiveBasisTuple],
+    objective_goals: Sequence[str],
+    reducer_cfg: Optional[Dict[str, Any]],
+) -> Optional[str]:
+    """Return the scoring goal an ``auto`` limit inherits, or None when ``metric`` is unscored.
+
+    Objectives on the limit's exact basis decide first; otherwise every objective scoring the
+    metric must agree on one goal.
+    """
+    scored = [
+        (basis, goal)
+        for basis, goal in zip(objective_bases, objective_goals)
+        if basis[0] == metric
+    ]
+    if not scored:
+        return None
+    basis = resolve_limit_basis(entry, reducer_cfg=reducer_cfg)
+    exact = {
+        goal for objective_basis, goal in scored
+        if _basis_matches(objective_basis, basis.scenario, basis.reducer)
+    }
+    goals = exact or {goal for _basis, goal in scored}
+    if len(goals) > 1:
+        raise ValueError(
+            f"limit metric {metric!r} uses penalize_if 'auto', but its scoring objectives "
+            "have conflicting goals; set an explicit penalty direction"
+        )
+    return goals.pop()
+
+
 def resolve_auto_limit_entries(
     limits: Iterable[Dict[str, Any]],
     scoring_weights: Dict[str, float],
+    *,
+    objective_bases: Optional[Sequence[ObjectiveBasisTuple]] = None,
+    objective_goals: Optional[Sequence[str]] = None,
+    reducer_cfg: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """Resolve legacy ``penalize_if=auto`` entries using optimizer scoring directions."""
+    """Resolve legacy ``penalize_if=auto`` entries using optimizer scoring directions.
+
+    When ``objective_bases`` and aligned ``objective_goals`` describe the scoring objectives,
+    a scored metric inherits the goal of the objective on the limit's own basis (or the shared
+    goal of all objectives scoring it). Catalog ``scoring_weights`` apply to unscored metrics.
+    """
     weights = scoring_weights or {}
+    if objective_bases is not None and objective_goals is not None:
+        if len(objective_bases) != len(objective_goals):
+            raise ValueError("objective_bases and objective_goals must align")
+        scoring = (list(objective_bases), list(objective_goals))
+    else:
+        scoring = None
     resolved: List[Dict[str, Any]] = []
     for raw_entry in limits:
         entry = deepcopy(raw_entry)
@@ -31,10 +89,20 @@ def resolve_auto_limit_entries(
                 continue
             canonical_metric = canonical_metric_name(str(metric))
             _validate_limit_metric(canonical_metric, raw_entry)
-            weight = weights.get(canonical_metric)
-            if weight is None:
-                raise ValueError(f"limit metric {canonical_metric!r} requires an explicit penalty direction")
-            entry["penalize_if"] = "less_than" if weight < 0 else "greater_than"
+            goal = (
+                _auto_limit_goal(entry, canonical_metric, *scoring, reducer_cfg)
+                if scoring is not None
+                else None
+            )
+            if goal is not None:
+                entry["penalize_if"] = "less_than" if goal == "max" else "greater_than"
+            else:
+                weight = weights.get(canonical_metric)
+                if weight is None:
+                    raise ValueError(
+                        f"limit metric {canonical_metric!r} requires an explicit penalty direction"
+                    )
+                entry["penalize_if"] = "less_than" if weight < 0 else "greater_than"
         resolved.append(entry)
     return resolved
 
@@ -47,6 +115,7 @@ def expand_limit_checks(
     objective_index_map: Optional[Dict[str, List[int]]] = None,
     reducer_cfg: Optional[Dict[str, Any]] = None,
     objective_bases: Optional[Sequence[Tuple[str, Optional[str], Optional[str]]]] = None,
+    objective_goals: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Transform normalized limit entries into executable checks.
@@ -54,13 +123,20 @@ def expand_limit_checks(
     ``objective_bases`` lists each scoring objective's resolved ``(metric, scenario, reducer)``
     in objective order. A violated limit targets the objectives whose basis matches its own
     exactly; without an exact match it targets every objective scoring the same metric, and a
-    limit on a metric that is not scored applies globally.
+    limit on a metric that is not scored applies globally. ``objective_goals`` (aligned with
+    ``objective_bases``) lets ``penalize_if=auto`` follow the authored scoring goals.
     """
     if not limits:
         return []
     weights = scoring_weights or {}
     checks: List[Dict[str, Any]] = []
-    for entry in resolve_auto_limit_entries(limits, weights):
+    for entry in resolve_auto_limit_entries(
+        limits,
+        weights,
+        objective_bases=objective_bases,
+        objective_goals=objective_goals,
+        reducer_cfg=reducer_cfg,
+    ):
         raw_entry = entry
         if isinstance(entry, dict) and not bool(entry.get("enabled", True)):
             continue
@@ -196,10 +272,9 @@ def _limit_objective_indexes(
     if objective_bases:
         exact = [
             idx
-            for idx, (obj_metric, obj_scenario, obj_reducer) in enumerate(objective_bases)
-            if obj_metric == metric
-            and obj_scenario == basis.scenario
-            and (basis.scenario is not None or obj_reducer == basis.reducer)
+            for idx, objective_basis in enumerate(objective_bases)
+            if objective_basis[0] == metric
+            and _basis_matches(objective_basis, basis.scenario, basis.reducer)
         ]
         if exact:
             return exact

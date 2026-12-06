@@ -391,3 +391,23 @@ def test_keyed_specs_preserve_qualified_keys_for_subsets():
     assert objective_keys(keyed[1:]) == [f"{CAGR}.min"]
     assert spec_objective_key(keyed[0]) == f"{CAGR}.mean"
     assert spec_objective_key(specs[0]) == CAGR
+
+
+def test_objective_keys_honor_carried_keys_in_mixed_lists():
+    from config.scoring import KeyedObjectiveSpec, ObjectiveSpec, objective_keys
+
+    metric = "cagr_fraction_strategy_equity"
+    keyed = KeyedObjectiveSpec(metric=metric, goal="max", reducer="min", key=f"{metric}.min")
+    plain = ObjectiveSpec(metric="drawdown_max_fraction_strategy_equity", goal="min")
+    assert objective_keys([keyed, plain]) == [f"{metric}.min", plain.metric]
+    assert objective_keys([plain, keyed]) == [plain.metric, f"{metric}.min"]
+
+
+def test_canonical_objective_key_normalizes_reducer_spelling():
+    from config.scoring import canonical_objective_key
+
+    metric = "cagr_fraction_strategy_equity"
+    assert canonical_objective_key(f"{metric}.MIN") == f"{metric}.min"
+    assert canonical_objective_key(f" {metric}@Bull ") == f"{metric}@Bull"
+    assert canonical_objective_key(metric) == metric
+    assert canonical_objective_key("unknown.MIN") == "unknown.MIN"

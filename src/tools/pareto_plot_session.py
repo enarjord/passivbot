@@ -15,7 +15,7 @@ from threading import Lock
 from typing import Callable
 from uuid import uuid4
 
-from config.scoring import objective_keys, parse_objective_key
+from config.scoring import objective_keys, objective_spec_by_key, parse_objective_key
 from pareto_explorer import (
     evaluate_selection,
     export_selection_seeds,
@@ -37,6 +37,13 @@ class PlotSelection:
         self.output = output
         self.rows = {candidate.filename: index for index, candidate in enumerate(candidates)}
         self.limit_basis = {}
+        # Outside a scenario projection, a metric scored once under its bare key may still
+        # carry an explicit basis; its limit must filter that basis, not the suite aggregate.
+        saved_specs = (
+            objective_spec_by_key(list(initial.scoring_specs or specs))
+            if initial.scenario is None
+            else {}
+        )
         for item in metrics:
             key = item["key"]
             if key.startswith("stats."):
@@ -44,6 +51,12 @@ class PlotSelection:
                 self.limit_basis[key] = {"metric": metric, "reducer": reducer}
                 continue
             metric, reducer, scenario = parse_objective_key(key)
+            saved = saved_specs.get(key)
+            if reducer is None and scenario is None and saved is not None:
+                if isinstance(saved.scenario, str):
+                    scenario = saved.scenario
+                else:
+                    reducer = saved.reducer
             if reducer is not None:
                 self.limit_basis[key] = {"metric": metric, "reducer": reducer}
             elif scenario is not None:

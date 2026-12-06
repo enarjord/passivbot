@@ -247,14 +247,35 @@ def _validate_objective_bases(specs: Sequence[ObjectiveSpec]) -> None:
             continue
         if not isinstance(spec.scenario, str) and spec.reducer is None:
             raise ValueError(
-                f"config.optimize.scoring[{idx}] repeats metric {spec.metric!r} without an "
-                "explicit basis; when a metric is scored more than once, every entry for it "
-                "must set either a named scenario or a reducer"
+                f"config.optimize.scoring[{idx}] conflicts with another objective for "
+                f"{spec.metric!r}: it repeats the metric without an explicit basis; when a "
+                "metric is scored more than once, every entry for it must set either a named "
+                "scenario or a reducer"
             )
         if isinstance(spec.scenario, str) and "," in spec.scenario:
             raise ValueError(
                 f"config.optimize.scoring[{idx}].scenario {spec.scenario!r} for repeated "
                 f"metric {spec.metric!r} must not contain ','"
+            )
+
+
+def require_suite_for_scenario_objectives(
+    specs: Sequence[ObjectiveSpec],
+    *,
+    remedy: str = "enable the optimizer suite or remove the scenario selector",
+) -> None:
+    """Reject objectives that select a named scenario outside suite evaluation.
+
+    Without a suite there is one scenario-less result, so a named-scenario objective would
+    silently score the exchange reduction under a scenario label.
+    """
+
+    for idx, spec in enumerate(specs):
+        if isinstance(spec.scenario, str):
+            raise ValueError(
+                f"scenario-specific scoring objective on {spec.metric!r} requires suite "
+                f"mode (config.optimize.scoring[{idx}] selects scenario "
+                f"{spec.scenario!r}); {remedy}."
             )
 
 
@@ -381,12 +402,13 @@ def objective_keys(specs: Sequence[ObjectiveSpec]) -> list[str]:
     """Return canonical objective keys, in scoring order."""
 
     specs = list(specs)
-    if specs and all(getattr(spec, "key", "") for spec in specs):
-        return [spec.key for spec in specs]
     repeated = _repeated_metrics(specs)
     keys: list[str] = []
     for spec in specs:
-        if spec.metric not in repeated:
+        carried = getattr(spec, "key", "")
+        if carried:
+            keys.append(carried)
+        elif spec.metric not in repeated:
             keys.append(spec.metric)
         else:
             keys.append(objective_key(spec, specs))
@@ -456,6 +478,21 @@ def parse_objective_key(key: str) -> tuple[str, str | None, str | None]:
         if base in KNOWN_METRICS and reducer in SUPPORTED_REDUCERS:
             return base, reducer, None
     return name, None, None
+
+
+def canonical_objective_key(key: str) -> str:
+    """Return the canonical spelling of an objective key (lowercase reducer suffix).
+
+    ``metric.MIN`` and ``metric.min`` name the same objective; unrecognized keys are
+    returned stripped and otherwise unchanged.
+    """
+
+    base, reducer, scenario = parse_objective_key(key)
+    if scenario is not None:
+        return f"{base}@{scenario}"
+    if reducer is not None:
+        return f"{base}.{reducer}"
+    return base
 
 
 def resolve_objective_basis(

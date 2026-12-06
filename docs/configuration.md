@@ -993,7 +993,9 @@ Each limit entry is a dictionary with:
   then `backtest.reducer.default`, then `mean`.
 
 The `auto` alias derives its penalty direction from a scoring objective for the
-same metric. Without that objective, the limit is rejected; choose an explicit
+same metric: the objective on the limit's own basis (scenario or reducer) decides; without one,
+every objective scoring that metric must share one goal. Conflicting `min` and `max` goals require
+an explicit direction. Without a scoring objective, the limit is rejected; choose an explicit
 `penalize_if` direction for a quantity used only as a limit.
 
 #### Format

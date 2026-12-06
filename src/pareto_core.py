@@ -60,15 +60,11 @@ def extract_objectives(
         values: list[float] = []
         keys = objective_keys(specs)
         for spec, key in zip(specs, keys):
-            if key in objectives_map:
-                value = resolve_metric_value(objectives_map, key)
-            elif key == spec.metric:
-                value = resolve_metric_value(objectives_map, spec.metric)
-            else:
+            if key not in objectives_map and key != spec.metric:
                 raise MetricAggregationError(
                     f"stored objectives are missing multi-basis objective {key!r}"
                 )
-            values.append(value)
+            values.append(resolve_metric_value(objectives_map, key))
         return tuple(values), keys
 
     keys = sorted(

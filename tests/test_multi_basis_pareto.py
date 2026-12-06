@@ -411,3 +411,228 @@ def test_merge_paretos_anchor_selectors_use_qualified_keys(front):
     by_key = {spec.key: spec for spec in loaded.scoring_specs}
     assert _best_candidate_for_metric(loaded.candidates, by_key[f"{CAGR}@bull"]).filename == "a.json"
     assert _best_candidate_for_metric(loaded.candidates, by_key[f"{CAGR}.min"]).filename == "d.json"
+
+
+# --- scenario projection edge cases --------------------------------------------------
+
+OPPOSING_SCORING = [
+    {"metric": CAGR, "goal": "max", "scenario": None, "reducer": "mean"},
+    {"metric": CAGR, "goal": "min", "scenario": None, "reducer": "min"},
+]
+
+
+def test_scenario_projection_drops_single_occurrence_std_objective():
+    from config.scoring import extract_objective_specs
+
+    specs = extract_objective_specs(
+        [
+            {"metric": CAGR, "goal": "max"},
+            {"metric": DD, "goal": "min", "scenario": None, "reducer": "std"},
+        ]
+    )
+    messages = []
+    projected = scenario_objective_specs(specs, "bear", notify=messages.append)
+    assert [spec.key for spec in projected] == [CAGR]
+    assert any("dropped" in message and DD in message for message in messages)
+    quiet = []
+    scenario_objective_specs(specs, "bear", notify=quiet.append, emit_notices=False)
+    assert quiet == []
+
+
+def test_scenario_projection_allows_empty_default_set_for_explicit_selection(tmp_path, capsys):
+    pareto_dir = write_front(tmp_path, OPPOSING_SCORING)
+    with pytest.raises(ValueError, match="--objectives"):
+        run_from_args(build_parser().parse_args([str(pareto_dir), "--scenario", "bear"]))
+    capsys.readouterr()
+    payload = run_json([str(pareto_dir), "--scenario", "bear", "--objectives", CAGR], capsys)
+    assert payload["objectives"] == [
+        {"key": CAGR, "metric": CAGR, "goal": "max", "scenario": "bear"}
+    ]
+    assert payload["selected"]["file"] == "d.json"
+    payload = run_json(
+        [str(pareto_dir), "--scenario", "bear", "--method", "lexicographic", "--priority", CAGR],
+        capsys,
+    )
+    assert [item["key"] for item in payload["objectives"]] == [CAGR]
+    run_from_args(
+        build_parser().parse_args([str(pareto_dir), "--scenario", "bear", "--list-metrics"])
+    )
+    out = capsys.readouterr().out
+    assert "Scenario: bear" in out and CAGR in out
+
+
+def test_pareto_plot_list_metrics_with_empty_scenario_projection(tmp_path, capsys):
+    from tools import pareto_plot
+
+    pareto_dir = write_front(tmp_path, OPPOSING_SCORING)
+    assert pareto_plot.main([str(pareto_dir), "--list-metrics", "--scenario", "bear"]) == 0
+    listed = [line.split(" (")[0] for line in capsys.readouterr().out.splitlines()]
+    assert CAGR in listed
+    assert f"{CAGR}.mean" not in listed and f"{CAGR}.min" not in listed
+
+
+def test_pareto_plot_empty_scenario_projection_does_not_reuse_multi_basis_specs(
+    tmp_path, monkeypatch
+):
+    from tools import pareto_plot
+
+    pareto_dir = write_front(tmp_path, OPPOSING_SCORING)
+    captured = {}
+    original = pareto_plot.build_dataset
+
+    def capture(candidates, specs, active_specs=()):
+        captured["specs"] = list(specs)
+        captured["active"] = [spec.key for spec in active_specs]
+        return original(candidates, specs, active_specs)
+
+    monkeypatch.setattr(pareto_plot, "build_dataset", capture)
+    output = tmp_path / "plot.html"
+    assert pareto_plot.main(
+        [str(pareto_dir), "--scenario", "bear", "--objectives", CAGR, "-o", str(output)]
+    ) == 0
+    assert captured["specs"] == []
+    assert captured["active"] == [CAGR]
+
+
+def test_build_scenario_front_projects_multi_basis_specs(front):
+    from pareto_explorer import build_scenario_front
+
+    _, candidates, specs = load_candidates(front)
+    bear = build_scenario_front(project_candidates_to_scenario(candidates, specs, "bear"), specs)
+    # On bear, d has the highest CAGR and the lowest drawdown.
+    assert [candidate.filename for candidate in bear] == ["d.json"]
+
+
+# --- selector spelling and saved goals -------------------------------------------------
+
+CUSTOM_GOAL_SCORING = [
+    {"metric": CAGR, "goal": "max", "scenario": None, "reducer": "mean"},
+    {"metric": CAGR, "goal": "min", "scenario": None, "reducer": "min"},
+    {"metric": DD, "goal": "min", "scenario": None, "reducer": "max"},
+]
+
+
+def test_uppercase_reducer_selector_keeps_saved_goal(tmp_path, capsys):
+    pareto_dir = write_front(tmp_path, CUSTOM_GOAL_SCORING)
+    payload = run_json([str(pareto_dir), "--objectives", f"{CAGR}.MIN"], capsys)
+    objective = payload["objectives"][0]
+    assert len(payload["objectives"]) == 1
+    assert (objective["key"], objective["goal"], objective["reducer"]) == (
+        f"{CAGR}.min", "min", "min"
+    )
+    lower = run_json([str(pareto_dir), "--objectives", f"{CAGR}.min"], capsys)
+    assert lower["selected"] == payload["selected"]
+
+
+def test_qualified_selector_inherits_single_saved_custom_goal(tmp_path, capsys):
+    scoring = [
+        {"metric": CAGR, "goal": "min", "scenario": None, "reducer": "min"},
+        {"metric": DD, "goal": "min", "scenario": None, "reducer": "max"},
+    ]
+    pareto_dir = write_front(tmp_path, scoring)
+    for selector in (f"{CAGR}.min", f"{CAGR}.MIN"):
+        payload = run_json([str(pareto_dir), "--objectives", selector], capsys)
+        assert payload["objectives"][0]["goal"] == "min"
+        assert payload["objectives"][0]["key"] == f"{CAGR}.min"
+    # A different basis is a different objective and keeps the catalog direction.
+    payload = run_json([str(pareto_dir), "--objectives", f"{CAGR}.max"], capsys)
+    assert payload["objectives"][0]["goal"] == "max"
+
+
+def test_qualified_selector_inherits_saved_goal_of_implicit_suite_basis(tmp_path, capsys):
+    scoring = [
+        {"metric": CAGR, "goal": "min", "scenario": None, "reducer": "mean"},
+        {"metric": DD, "goal": "min", "scenario": None, "reducer": "max"},
+    ]
+    pareto_dir = write_front(tmp_path, scoring)
+    # Save the CAGR objective without an explicit basis: it resolved to the suite mean.
+    for path in pareto_dir.glob("*.json"):
+        entry = json.loads(path.read_text())
+        entry["optimize"]["scoring"][0] = {"metric": CAGR, "goal": "min"}
+        path.write_text(json.dumps(entry))
+    payload = run_json([str(pareto_dir), "--objectives", f"{CAGR}.mean"], capsys)
+    assert payload["objectives"][0]["goal"] == "min"
+
+
+def test_unscored_std_selector_has_no_default_direction(front, tmp_path, capsys):
+    pareto_dir = write_front(tmp_path / "custom", CUSTOM_GOAL_SCORING)
+    with pytest.raises(ValueError, match=f"{CAGR}.std"):
+        run_from_args(build_parser().parse_args([str(pareto_dir), "--objectives", f"{CAGR}.std"]))
+    # A scored std objective keeps its saved goal.
+    payload = run_json([str(front), "--objectives", f"{DD}.STD"], capsys)
+    assert payload["objectives"][0]["key"] == f"{DD}.std"
+    assert payload["objectives"][0]["goal"] == "min"
+
+
+# --- downstream tools ------------------------------------------------------------------
+
+
+def test_pareto_plot_materializes_active_unscored_objective_columns(front):
+    from tools import pareto_plot
+
+    _, candidates, specs = load_candidates(front)
+    args = pareto_plot.build_parser().parse_args(
+        [str(front), "--objectives", f"{CAGR}@bear,{CAGR}.max"]
+    )
+    evaluation = evaluate_selection(candidates, specs, args)
+    data = pareto_plot.build_dataset(
+        evaluation.selection_candidates, specs, evaluation.active_specs
+    )
+    metrics = {item["key"]: item for item in data["metrics"]}
+    bear = metrics[f"{CAGR}@bear"]
+    assert bear["group"] == "Objectives" and bear["goal"] == "max"
+    assert bear["count"] == len(candidates)
+    assert bear["values"] == pytest.approx(
+        [VALUES[candidate.filename[0]]["bear"][CAGR] for candidate in candidates]
+    )
+    top = metrics[f"{CAGR}.max"]
+    assert (top["label"], top["goal"], top["group"]) == (f"{CAGR} [max]", "max", "Objectives")
+    assert top["values"] == pytest.approx(
+        [max(VALUES[candidate.filename[0]][label][CAGR] for label in LABELS) for candidate in candidates]
+    )
+
+
+def test_pareto_plot_session_limits_single_explicit_basis_objective(tmp_path):
+    from tools import pareto_plot
+    from tools.pareto_plot_session import PlotSelection
+
+    scoring = [
+        {"metric": CAGR, "goal": "max", "scenario": None, "reducer": "min"},
+        {"metric": DD, "goal": "min", "scenario": "bull"},
+    ]
+    pareto_dir = write_front(tmp_path, scoring)
+    _, candidates, specs = load_candidates(pareto_dir)
+    data = pareto_plot.build_dataset(candidates, specs)
+    args = pareto_plot.build_parser().parse_args([str(pareto_dir)])
+    initial = evaluate_selection(candidates, specs, args)
+    session = PlotSelection(
+        pareto_dir, candidates, specs, args, initial, data["metrics"], tmp_path / "v.html"
+    )
+    assert session.limit_basis[CAGR] == {"metric": CAGR, "reducer": "min"}
+    assert session.limit_basis[DD] == {"metric": DD, "scenario": "bull"}
+
+
+def test_pareto_compress_text_output_uses_qualified_keys(front, capsys):
+    from pareto_compress import main
+
+    assert main([str(front), "2"]) == 0
+    out = capsys.readouterr().out
+    for key in KEYS:
+        assert key in out
+
+
+def test_pareto_dash_objective_columns_and_goals():
+    import pandas as pd
+    from tools import pareto_dash
+
+    assert not pareto_dash._looks_like_stat_column(f"objective.{CAGR}@stress_max")
+    assert pareto_dash._looks_like_stat_column(f"{CAGR}_max")
+    frame = pd.DataFrame()
+    assert pareto_dash._metric_goal(frame, f"objective.{DD}.std") is None
+    assert pareto_dash._metric_goal(frame, f"objective.{CAGR}.min") == "max"
+    assert pareto_dash._metric_goal(frame, f"objective.{CAGR}@bull") == "max"
+
+    column = f"objective.{CAGR}@stress||base"
+    term = pareto_dash._encode_limit_key(column)
+    mask = pareto_dash._apply_limits(pd.DataFrame({column: [0.1, 0.9]}), f"{term} >= 0.5")
+    assert mask.tolist() == [False, True]

@@ -449,7 +449,7 @@ def format_compression(payload: Mapping[str, Any]) -> str:
 
     objective_rows = [
         [
-            str(item["metric"]),
+            str(item.get("key") or item["metric"]),
             str(item["goal"]),
             _format_metric_value(item["min"]),
             _format_metric_value(item["max"]),

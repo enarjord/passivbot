@@ -483,9 +483,7 @@ def test_conflicting_repeated_objectives_are_never_silently_discarded(changed):
     source = get_template_config()
     objective = {"metric": "cagr_fraction_strategy_equity", "goal": "max"}
     source["optimize"]["scoring"] = [objective, {**objective, **changed}]
-    with pytest.raises(
-        ValueError, match="conflicts with another objective|without an explicit basis"
-    ):
+    with pytest.raises(ValueError, match="conflicts with another objective"):
         prepare_config(source, verbose=False)
 
 

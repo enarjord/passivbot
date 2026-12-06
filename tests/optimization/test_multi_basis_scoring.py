@@ -368,3 +368,194 @@ def test_iterative_backtester_scores_reducers_and_counts_limit_once():
     assert no_penalty == 0.0
     assert math.isclose(no_limit_scores[0], to_engine_value(specs[0], 0.3))
     assert math.isclose(no_limit_scores[1], to_engine_value(specs[1], 0.2))
+
+
+# --- named-scenario objectives outside suite mode ---------------------------------------
+
+NAMED_SCENARIO_SCORINGS = {
+    "single": [{"metric": CAGR, "goal": "max", "scenario": "missing"}],
+    "repeated": [
+        {"metric": CAGR, "goal": "max", "reducer": "mean"},
+        {"metric": CAGR, "goal": "max", "scenario": "missing"},
+    ],
+}
+
+
+@pytest.mark.parametrize("scoring", NAMED_SCENARIO_SCORINGS.values(), ids=NAMED_SCENARIO_SCORINGS)
+def test_non_suite_evaluator_rejects_named_scenario_objective_before_replay(scoring):
+    base = make_evaluator(scoring)
+    with pytest.raises(ValueError, match="requires suite mode.*'missing'"):
+        base.evaluate([0.5], [])
+
+
+@pytest.mark.parametrize("scoring", NAMED_SCENARIO_SCORINGS.values(), ids=NAMED_SCENARIO_SCORINGS)
+def test_non_suite_canonical_scorer_rejects_named_scenario_objective(scoring):
+    with pytest.raises(ValueError, match="requires suite mode.*'missing'"):
+        CanonicalResultScorer(make_evaluator(scoring))
+
+
+@pytest.mark.parametrize("scoring", NAMED_SCENARIO_SCORINGS.values(), ids=NAMED_SCENARIO_SCORINGS)
+def test_optimizer_entrypoint_rejects_named_scenario_objective_without_suite(scoring):
+    from optimize import _validate_optimizer_objective_suite_mode
+
+    config = {"optimize": {"scoring": scoring}}
+    with pytest.raises(ValueError, match="requires suite mode"):
+        _validate_optimizer_objective_suite_mode(config, suite_enabled=False)
+    with pytest.raises(ValueError, match="not present in backtest.scenarios"):
+        _validate_optimizer_objective_suite_mode(
+            config, suite_enabled=True, scenario_labels=["bull", "bear"]
+        )
+    _validate_optimizer_objective_suite_mode(
+        config, suite_enabled=True, scenario_labels=["missing"]
+    )
+
+
+def test_suite_evaluator_still_wraps_base_with_named_scenario_objectives():
+    # SuiteEvaluator wraps a base Evaluator constructed from the same config.
+    base = make_evaluator(NAMED_SCENARIO_SCORINGS["repeated"])
+    suite = make_suite(base, labels=("missing", "other"))
+    scorer = CanonicalResultScorer(suite)
+    payload = scorer.score(
+        [1.0],
+        {
+            "missing": {"venue": source({CAGR: 0.6})},
+            "other": {"venue": source({CAGR: 0.2})},
+        },
+    )
+    assert payload["metrics"]["objectives"][f"{CAGR}@missing"] == pytest.approx(0.6)
+    assert payload["metrics"]["objectives"][f"{CAGR}.mean"] == pytest.approx(0.4)
+
+
+# --- penalize_if: auto follows the authored scoring goal ---------------------------------
+
+OPPOSING = [
+    {"metric": CAGR, "goal": "max", "reducer": "mean"},
+    {"metric": CAGR, "goal": "min", "reducer": "min"},
+]
+
+
+def _auto(**basis):
+    return {"metric": CAGR, "penalize_if": "auto", "value": 0.1, **basis}
+
+
+def test_auto_limit_follows_goal_of_exact_basis_objective():
+    base = make_evaluator(OPPOSING, [_auto(reducer="min"), _auto(reducer="mean")])
+    assert [check["mode"] for check in base.limit_checks] == ["greater_than", "less_than"]
+    assert [check["objective_indexes"] for check in base.limit_checks] == [[1], [0]]
+
+
+def test_auto_limit_with_conflicting_goals_requires_explicit_direction():
+    with pytest.raises(ValueError, match="conflicting goals"):
+        make_evaluator(OPPOSING, [_auto(reducer="max")])
+
+
+def test_auto_limit_without_exact_basis_uses_shared_goal():
+    scoring = [
+        {"metric": CAGR, "goal": "min", "reducer": "mean"},
+        {"metric": CAGR, "goal": "min", "reducer": "min"},
+    ]
+    base = make_evaluator(scoring, [_auto(reducer="max")])
+    assert base.limit_checks[0]["mode"] == "greater_than"
+
+
+def test_auto_limit_on_unscored_metric_uses_catalog_direction():
+    base = make_evaluator(OPPOSING, [{"metric": OMEGA, "penalize_if": "auto", "value": 1.5}])
+    assert base.limit_checks[0]["mode"] == "less_than"
+    with pytest.raises(ValueError, match="explicit penalty direction"):
+        make_evaluator(OPPOSING, [{"metric": DRAWDOWN, "penalize_if": "auto", "value": 0.5}])
+
+
+def test_auto_limit_follows_single_custom_goal():
+    base = make_evaluator([{"metric": CAGR, "goal": "min"}], [_auto()])
+    assert base.limit_checks[0]["mode"] == "greater_than"
+
+
+def test_suite_auto_limit_follows_scenario_objective_goal():
+    scoring = [
+        {"metric": CAGR, "goal": "min", "scenario": "bull"},
+        {"metric": CAGR, "goal": "max", "scenario": None, "reducer": "mean"},
+    ]
+    # The provisional base build must not reject a limit that the suite resolves exactly.
+    base = make_evaluator(scoring, [_auto(scenario="bull")], suite_enabled=True)
+    suite = make_suite(base)
+    assert base.limit_checks[0]["mode"] == "greater_than"
+    assert base.limit_checks[0]["objective_indexes"] == [0]
+    assert suite.base is base
+
+
+def test_expand_limit_checks_keeps_catalog_auto_without_goals():
+    checks = expand_limit_checks(
+        normalize_limit_entries([_auto(reducer="min")]),
+        default_scoring_weights(),
+        penalty_weight=1.0,
+        objective_bases=[(CAGR, None, "mean"), (CAGR, None, "min")],
+    )
+    assert checks[0]["mode"] == "less_than"
+
+
+def test_iterative_backtester_auto_limit_follows_scoring_goals():
+    from tools.iterative_backtester import build_limit_checks, objective_bases
+    from config.scoring import objective_index_map
+
+    specs = normalize_scoring_entries(OPPOSING)[0]
+    args = (
+        default_scoring_weights(),
+        objective_index_map(specs),
+        objective_bases(specs),
+        [spec.goal for spec in specs],
+    )
+    checks = build_limit_checks([_auto(reducer="min")], *args)
+    assert checks[0]["mode"] == "greater_than"
+    with pytest.raises(ValueError, match="conflicting goals"):
+        build_limit_checks([_auto(reducer="max")], *args)
+
+
+# --- iterative backtester: feasibility first ---------------------------------------------
+
+
+def _run(index, objectives, modifier, specs):
+    from tools.iterative_backtester import RunSummary
+
+    return RunSummary(
+        index=index,
+        timestamp=0.0,
+        score_vector=tuple(
+            modifier if modifier and idx == 1 else to_engine_value(spec, value)
+            for idx, (spec, value) in enumerate(zip(specs, objectives))
+        ),
+        modifier=modifier,
+        combined_analysis={},
+        analyses_per_exchange={},
+        scoring_metrics={},
+        limit_metrics=[],
+        results_path=None,
+        config_hash=str(index),
+        objective_vector=tuple(objectives),
+    )
+
+
+def test_iterative_backtester_ranks_feasible_run_before_better_infeasible_run(tmp_path):
+    from tools.iterative_backtester import IterativeBacktestSession
+
+    specs = normalize_scoring_entries(MULTI_REDUCER[:2])[0]
+    session = IterativeBacktestSession(tmp_path / "cfg.json", None, False)
+    session.scoring_specs = specs
+    session.scoring_keys = [f"{CAGR}.mean", f"{CAGR}.min"]
+    # The limit targets CAGR.min only; the infeasible run wins CAGR.mean.
+    feasible = _run(1, (0.3, 0.2), 0.0, specs)
+    infeasible = _run(2, (0.9, 0.05), 5.0, specs)
+    for run in (feasible, infeasible):
+        session.history.append(run)
+        session._update_best_run(run)
+        session._update_pareto_front()
+    assert session.best_run_index == 0
+    assert session.pareto_front_indices == [1]
+    assert session._run_dominates(feasible, infeasible)
+    assert not session._run_dominates(infeasible, feasible)
+
+    better = _run(3, (0.4, 0.25), 0.0, specs)
+    session.history.append(better)
+    session._update_best_run(better)
+    session._update_pareto_front()
+    assert session.best_run_index == 2
+    assert session.pareto_front_indices == [3]

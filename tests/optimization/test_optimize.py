@@ -6047,3 +6047,39 @@ def test_result_recorder_preserves_unquantized_saved_param_values():
         for part in path[:-1]:
             saved_target = saved_target[part]
         assert saved_target[path[-1]] == pytest.approx(original + 0.000321)
+
+
+def test_preselect_starting_configs_treats_keyed_and_plain_specs_as_equal(
+    monkeypatch, caplog
+):
+    import logging
+    from types import SimpleNamespace
+
+    import optimize as optimize_module
+    from config.scoring import extract_objective_specs, keyed_objective_specs
+
+    config = get_expanded_config_prototype()
+    config["optimize"]["scoring"] = [
+        {"metric": "cagr_fraction_strategy_equity", "goal": "max", "reducer": "mean"},
+        {"metric": "cagr_fraction_strategy_equity", "goal": "max", "reducer": "min"},
+    ]
+    stored = keyed_objective_specs(extract_objective_specs(config))
+
+    def fake_selection(*_args, **_kwargs):
+        return SimpleNamespace(
+            candidates=(), scoring_specs=tuple(stored), selected_count=1, filtered_count=2
+        )
+
+    monkeypatch.setattr(optimize_module, "select_starting_config_artifacts", fake_selection)
+    with caplog.at_level(logging.WARNING):
+        assert preselect_starting_configs(
+            "unused", config, filter_by_limits=False, max_count=1, reducer_cfg=None
+        ) == []
+    assert "differs from this optimization run" not in caplog.text
+
+    config["optimize"]["scoring"][1]["goal"] = "min"
+    with caplog.at_level(logging.WARNING):
+        preselect_starting_configs(
+            "unused", config, filter_by_limits=False, max_count=1, reducer_cfg=None
+        )
+    assert "differs from this optimization run" in caplog.text

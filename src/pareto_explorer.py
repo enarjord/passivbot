@@ -32,8 +32,10 @@ from config.metrics import (
 from config.result_records import result_config_view
 from config.scoring import (
     KeyedObjectiveSpec,
+    ObjectiveBasis,
     ObjectiveSpec,
     ScenarioSelection,
+    canonical_objective_key,
     default_objective_goal,
     default_scoring_weights,
     dominates_objectives,
@@ -699,15 +701,19 @@ def scenario_objective_specs(
     *,
     allow_conflicts: bool = False,
     notify=None,
+    emit_notices: bool = True,
 ) -> List[KeyedObjectiveSpec]:
     """Project scoring objectives onto one scenario, which has one value per metric.
 
-    A metric scored from several bases is collapsed: cross-scenario ``std`` objectives are
-    dropped because spread is undefined on one scenario, and the remaining entries collapse
-    to one ``(metric, goal)`` objective when their goals agree. Conflicting goals raise
-    unless ``allow_conflicts`` is set (explicit ``--objectives``), in which case that
-    metric is left out of the default objective set.
+    Cross-scenario ``std`` objectives are dropped, even when scored once, because spread is
+    undefined on one scenario. The remaining entries of a metric collapse to one
+    ``(metric, goal)`` objective when their goals agree. Conflicting goals raise unless
+    ``allow_conflicts`` is set (explicit ``--objectives``/``--priority`` or
+    ``--list-metrics``), in which case that metric is left out of the default objective set
+    and an empty projection is allowed.
     """
+    if not emit_notices:
+        notify = lambda _message: None  # noqa: E731
     notify = notify or (lambda message: print(f"[info] {message}", file=sys.stderr))
     keyed = keyed_objective_specs(scoring_specs)
     groups: Dict[str, List[KeyedObjectiveSpec]] = {}
@@ -721,11 +727,6 @@ def scenario_objective_specs(
             continue
         emitted.add(metric)
         group = groups[metric]
-        if len(group) == 1:
-            projected.append(
-                KeyedObjectiveSpec(metric=metric, goal=spec.goal, key=metric)
-            )
-            continue
         dropped = [item.key for item in group if item.reducer == "std"]
         retained = [item for item in group if item.reducer != "std"]
         if dropped:
@@ -756,7 +757,7 @@ def scenario_objective_specs(
         projected.append(
             KeyedObjectiveSpec(metric=metric, goal=retained[0].goal, key=metric)
         )
-    if not projected:
+    if not projected and not allow_conflicts:
         raise ValueError(
             f"--scenario {scenario}: no scoring objective applies to a single scenario. "
             "Pass --objectives to choose the objectives explicitly."
@@ -768,6 +769,19 @@ def build_scenario_front(
     candidates: Sequence[ParetoCandidate],
     scoring_specs: Sequence[ObjectiveSpec],
 ) -> List[ParetoCandidate]:
+    """Nondominated front of scenario-projected candidates.
+
+    Scoring specs are projected onto the candidates' scenario (idempotent for specs that
+    are already projected), so qualified multi-basis keys never address a projection.
+    """
+    scenarios = {candidate.scenario for candidate in candidates}
+    if len(scenarios) > 1:
+        raise ValueError("build_scenario_front requires candidates from one scenario.")
+    scenario = next(iter(scenarios), None)
+    if scenario is not None:
+        scoring_specs = scenario_objective_specs(
+            scoring_specs, scenario, emit_notices=False
+        )
     return build_objective_front(candidates, scoring_specs)
 
 
@@ -945,6 +959,58 @@ def default_pareto_goal(metric: str) -> str | None:
     return default_objective_goal(metric)
 
 
+def _saved_objective_basis(
+    spec: ObjectiveSpec, candidates: Sequence[ParetoCandidate]
+) -> ObjectiveBasis | None:
+    """Return the basis a saved single-occurrence objective was scored from."""
+    if isinstance(spec.scenario, str):
+        return ObjectiveBasis(scenario=spec.scenario, reducer=None)
+    if spec.reducer is not None:
+        return ObjectiveBasis(scenario=None, reducer=spec.reducer)
+    if not candidates:
+        return None
+    first = candidates[0]
+    if first.scenario is not None:
+        # Scenario-projected specs carry no basis; their value is the projected scenario.
+        return ObjectiveBasis(scenario=first.scenario, reducer=None)
+    if not isinstance(first.entry.get("suite_metrics"), Mapping):
+        return ObjectiveBasis(scenario=None, reducer="mean")
+    config = result_config_view(first.entry)
+    raw_scenario = config.get("optimize", {}).get("objective_scenario")
+    objective_scenario = str(raw_scenario).strip() if raw_scenario is not None else ""
+    if spec.scenario is ScenarioSelection.INHERIT and objective_scenario:
+        return ObjectiveBasis(scenario=objective_scenario, reducer=None)
+    return ObjectiveBasis(
+        scenario=None,
+        reducer=resolve_reducer_mode(spec.metric, config.get("backtest", {}).get("reducer")),
+    )
+
+
+def _requested_objective_goal(
+    base: str,
+    reducer: str | None,
+    scenario: str | None,
+    saved: ObjectiveSpec | None,
+    candidates: Sequence[ParetoCandidate],
+) -> str | None:
+    """Goal for a requested objective that is not itself a saved objective key.
+
+    A qualified key naming the same basis as a metric's single saved objective inherits
+    that objective's authored goal. Otherwise the catalog default applies, except that a
+    spread (``std``) has no default direction.
+    """
+    if saved is not None and (reducer is not None or scenario is not None):
+        basis = _saved_objective_basis(saved, candidates)
+        if basis is not None and (
+            (scenario is not None and basis.scenario == scenario)
+            or (reducer is not None and basis.scenario is None and basis.reducer == reducer)
+        ):
+            return saved.goal
+    if reducer == "std":
+        return None
+    return default_pareto_goal(base)
+
+
 def _resolve_active_objective_metrics(
     scoring_specs: Sequence[ObjectiveSpec],
     candidates: Sequence[ParetoCandidate],
@@ -957,13 +1023,16 @@ def _resolve_active_objective_metrics(
     keyed_specs = keyed_objective_specs(scoring_specs)
     available_specs = {spec.key: spec for spec in keyed_specs}
     available = list(available_specs)
-    metric_counts: Dict[str, int] = {}
+    metric_specs: Dict[str, List[KeyedObjectiveSpec]] = {}
     for spec in keyed_specs:
-        metric_counts[spec.metric] = metric_counts.get(spec.metric, 0) + 1
+        metric_specs.setdefault(spec.metric, []).append(spec)
     repeated = {
-        metric: [spec.key for spec in keyed_specs if spec.metric == metric]
-        for metric, count in metric_counts.items()
-        if count > 1
+        metric: [spec.key for spec in items]
+        for metric, items in metric_specs.items()
+        if len(items) > 1
+    }
+    saved_single = {
+        metric: items[0] for metric, items in metric_specs.items() if len(items) == 1
     }
     if priority_arg:
         requested = [item.strip() for item in priority_arg.split(",") if item.strip()]
@@ -983,17 +1052,24 @@ def _resolve_active_objective_metrics(
         if metric in available_specs:
             resolved.append(available_specs[metric])
             continue
-        if metric in repeated:
+        # Normalize spelling (e.g. ``.MIN``) so a selector never bypasses its saved goal.
+        key = canonical_objective_key(metric)
+        if key in available_specs:
+            resolved.append(available_specs[key])
+            continue
+        if key in repeated:
             raise ValueError(
                 f"Objective {metric!r} is scored from several bases; choose one of: "
-                f"{', '.join(repeated[metric])}"
+                f"{', '.join(repeated[key])}"
             )
-        base, reducer, scenario = parse_objective_key(metric)
-        goal = default_pareto_goal(base)
+        base, reducer, scenario = parse_objective_key(key)
+        goal = _requested_objective_goal(
+            base, reducer, scenario, saved_single.get(base), candidates
+        )
         if goal is None:
             invalid.append(metric)
             continue
-        if any(_resolve_candidate_metric_value(candidate, metric) is None for candidate in candidates):
+        if any(_resolve_candidate_metric_value(candidate, key) is None for candidate in candidates):
             invalid.append(metric)
             continue
         resolved.append(
@@ -1002,7 +1078,7 @@ def _resolve_active_objective_metrics(
                 goal=goal,
                 scenario=scenario if scenario is not None else ScenarioSelection.INHERIT,
                 reducer=reducer,
-                key=metric,
+                key=key,
             )
         )
 

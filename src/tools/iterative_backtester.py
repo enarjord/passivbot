@@ -57,10 +57,10 @@ from config_utils import (  # noqa: E402
 from config.scoring import (  # noqa: E402
     ObjectiveSpec,
     default_scoring_weights,
-    dominates_objectives,
     extract_objective_specs,
     objective_index_map,
     objective_keys,
+    require_suite_for_scenario_objectives,
     to_engine_value,
 )
 from logging_setup import configure_logging, resolve_log_level  # noqa: E402
@@ -74,6 +74,7 @@ from utils import (  # noqa: E402
 )
 from metrics_schema import build_scenario_metrics, flatten_metric_stats  # noqa: E402
 from limit_utils import expand_limit_checks, compute_limit_violation  # noqa: E402
+from pareto_core import dominates_with_violation  # noqa: E402
 from warmup_utils import compute_backtest_warmup_minutes, compute_per_coin_warmup_minutes  # noqa: E402
 from json_utils import dump_json_streamlined
 
@@ -315,11 +316,26 @@ def objective_bases(objective_specs: Iterable[ObjectiveSpec]) -> List[Tuple[str,
     return [(spec.metric, None, spec.reducer or "mean") for spec in objective_specs]
 
 
+def iterative_objective_specs(config: Dict[str, Any]) -> List[ObjectiveSpec]:
+    """Scoring objectives the iterative backtester can resolve without a suite."""
+
+    specs = extract_objective_specs(config)
+    require_suite_for_scenario_objectives(
+        specs,
+        remedy=(
+            "iterative-backtester has no suite and cannot resolve scenario labels; "
+            "remove the scenario selector"
+        ),
+    )
+    return specs
+
+
 def build_limit_checks(
     limits: Any,
     scoring_weights: Dict[str, float],
     scoring_index_map: Optional[Dict[str, List[int]]] = None,
     scoring_bases: Optional[List[Tuple[str, Optional[str], Optional[str]]]] = None,
+    scoring_goals: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     normalized_limits = normalize_limit_entries(limits)
     checks = expand_limit_checks(
@@ -328,6 +344,7 @@ def build_limit_checks(
         penalty_weight=PENALTY_WEIGHT,
         objective_index_map=scoring_index_map,
         objective_bases=scoring_bases,
+        objective_goals=scoring_goals,
     )
     scenario_checks = [check for check in checks if check.get("scenario") is not None]
     if scenario_checks:
@@ -644,12 +661,13 @@ class IterativeBacktestSession:
         configure_logging(debug=level)
         config.setdefault("logging", {})
         config["logging"]["level"] = level
-        objective_specs = extract_objective_specs(config)
+        objective_specs = iterative_objective_specs(config)
         build_limit_checks(
             config.get("optimize", {}).get("limits", []),
             self.scoring_weights,
             objective_index_map(objective_specs),
             objective_bases(objective_specs),
+            [spec.goal for spec in objective_specs],
         )
         # Ensure exchanges have markets loaded and live coin lists expanded
         for ex in require_config_value(config, "backtest.exchanges"):
@@ -788,7 +806,7 @@ class IterativeBacktestSession:
                     await progress_task
                 self._clear_progress_line()
 
-        objective_specs = extract_objective_specs(config)
+        objective_specs = iterative_objective_specs(config)
         scoring_keys = objective_keys(objective_specs)
         self.scoring_keys = scoring_keys
         self.scoring_specs = objective_specs
@@ -798,6 +816,7 @@ class IterativeBacktestSession:
             self.scoring_weights,
             objective_index_map(objective_specs),
             objective_bases(objective_specs),
+            [spec.goal for spec in objective_specs],
         )
         combined = combine_analyses(
             analyses, objective_specs=objective_specs, limit_checks=limit_checks
@@ -929,7 +948,9 @@ class IterativeBacktestSession:
             self.best_run_index = run.index - 1
             return
         current_best = self.history[self.best_run_index]
-        if run.score_vector < current_best.score_vector:
+        # Feasibility first: a lower total constraint violation always ranks higher, so an
+        # infeasible run cannot win on an untargeted objective.
+        if (run.modifier, run.score_vector) < (current_best.modifier, current_best.score_vector):
             self.best_run_index = run.index - 1
 
     # ------------------------------------------------------------------
@@ -939,9 +960,8 @@ class IterativeBacktestSession:
             return
 
         front: List[int] = []
-        objective_map = {run.index: run.objective_vector for run in self.history}
         for candidate in self.history:
-            vec_candidate = objective_map.get(candidate.index)
+            vec_candidate = candidate.objective_vector
             if vec_candidate is None or len(vec_candidate) == 0:
                 front.append(candidate.index)
                 continue
@@ -949,26 +969,41 @@ class IterativeBacktestSession:
             for other in self.history:
                 if other.index == candidate.index:
                     continue
-                vec_other = objective_map.get(other.index)
-                if vec_other is None or len(vec_other) == 0:
-                    continue
-                if self._dominates(vec_other, vec_candidate, self.scoring_specs):
+                if self._run_dominates(other, candidate):
                     dominated = True
                     break
             if not dominated:
                 front.append(candidate.index)
         self.pareto_front_indices = sorted(front)
 
+    def _run_dominates(self, run_a: RunSummary, run_b: RunSummary) -> bool:
+        """Constraint-aware dominance, matching the optimizer's Pareto front."""
+
+        return self._dominates(
+            run_a.objective_vector,
+            run_b.objective_vector,
+            self.scoring_specs,
+            violation_a=run_a.modifier,
+            violation_b=run_b.modifier,
+        )
+
     # ------------------------------------------------------------------
     @staticmethod
     def _dominates(
-        vector_a: Tuple[float, ...], vector_b: Tuple[float, ...], specs: Sequence[ObjectiveSpec]
+        vector_a: Tuple[float, ...],
+        vector_b: Tuple[float, ...],
+        specs: Sequence[ObjectiveSpec],
+        *,
+        violation_a: float = 0.0,
+        violation_b: float = 0.0,
     ) -> bool:
         if not vector_a or not vector_b or not specs:
             return False
         if len(vector_a) != len(vector_b):
             return False
-        return dominates_objectives(vector_a, vector_b, specs)
+        return dominates_with_violation(
+            vector_a, float(violation_a), vector_b, float(violation_b), specs
+        )
 
     # ------------------------------------------------------------------
     def _goal_symbol(self, metric: str, info: MetricInfo) -> str:
@@ -1130,7 +1165,7 @@ class IterativeBacktestSession:
                     r.index
                     for r in pareto_runs
                     if r.index != run.index
-                    and self._dominates(r.objective_vector, run.objective_vector, self.scoring_specs)
+                    and self._run_dominates(r, run)
                 ]
                 if dominators:
                     print(f"Dominated by: {', '.join('#' + str(idx) for idx in dominators)}")
