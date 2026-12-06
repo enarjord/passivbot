@@ -30,6 +30,8 @@ from config.scoring import (
     default_scoring_weights,
     dominates_objectives,
     extract_objective_specs,
+    objective_keys,
+    parse_objective_key,
 )
 from limit_utils import resolve_auto_limit_entries
 from config.metrics import STAT_SUFFIXES, reject_retired_metric
@@ -160,10 +162,10 @@ def _extract_objectives(entry, *, statuses=None, specs=None):
         raise ValueError("current dashboard requires named raw objectives")
     names = [name for name in objectives if name != "metric_status"]
     for name in names:
-        reject_retired_metric(name, path="dashboard objective")
+        reject_retired_metric(parse_objective_key(name)[0], path="dashboard objective")
     if specs is None:
         specs = extract_objective_specs(result_config_view(entry))
-    ordered = [spec.metric for spec in specs] if specs else sorted(names)
+    ordered = objective_keys(specs) if specs else sorted(names)
     values, labels = {}, {}
     for name in ordered:
         column = f"{OBJECTIVE_PREFIX}{name}"
@@ -248,10 +250,10 @@ def load_pareto_dataframe(run_dir: str) -> RunData:
         objective_values, objective_labels, objective_cols = _extract_objectives(
             entry, statuses=statuses, specs=specs
         )
-        for spec in specs:
-            column = f"{OBJECTIVE_PREFIX}{spec.metric}"
+        for spec, key in zip(specs, objective_keys(specs)):
+            column = f"{OBJECTIVE_PREFIX}{key}"
             if column in objective_values and objective_goals.setdefault(column, spec.goal) != spec.goal:
-                raise ValueError(f"Inconsistent scoring goal for {spec.metric!r} in {path}")
+                raise ValueError(f"Inconsistent scoring goal for {key!r} in {path}")
         if statuses:
             source_statuses[config_id] = statuses
         params = _flatten_numeric(config.get("bot", {}), prefix="bot")

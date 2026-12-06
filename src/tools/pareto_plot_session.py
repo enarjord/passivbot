@@ -15,6 +15,7 @@ from threading import Lock
 from typing import Callable
 from uuid import uuid4
 
+from config.scoring import objective_keys, parse_objective_key
 from pareto_explorer import (
     evaluate_selection,
     export_selection_seeds,
@@ -32,7 +33,7 @@ class PlotSelection:
         self.specs = specs
         self.args = args
         self.initial = initial
-        self.objective_metrics = tuple(spec.metric for spec in initial.active_specs)
+        self.objective_metrics = tuple(objective_keys(initial.active_specs))
         self.output = output
         self.rows = {candidate.filename: index for index, candidate in enumerate(candidates)}
         self.limit_basis = {}
@@ -41,6 +42,12 @@ class PlotSelection:
             if key.startswith("stats."):
                 _, metric, reducer = key.split(".")
                 self.limit_basis[key] = {"metric": metric, "reducer": reducer}
+                continue
+            metric, reducer, scenario = parse_objective_key(key)
+            if reducer is not None:
+                self.limit_basis[key] = {"metric": metric, "reducer": reducer}
+            elif scenario is not None:
+                self.limit_basis[key] = {"metric": metric, "scenario": scenario}
             else:
                 self.limit_basis[key] = {"metric": key}
         if args.path and Path(args.path).expanduser().is_file():
@@ -108,7 +115,7 @@ class PlotSelection:
             for option in ("weight", "target", "scale"):
                 pairs = getattr(args, option) or []
                 setattr(args, option, [
-                    pair for pair in pairs if pair.partition("=")[0].strip() in objectives
+                    pair for pair in pairs if pair.rpartition("=")[0].strip() in objectives
                 ])
         evaluation = evaluate_selection(self.candidates, self.specs, args) if entries or subset else self.initial
         return args, evaluation
@@ -122,7 +129,7 @@ class PlotSelection:
             "retained": [self.rows[item.filename] for item in evaluation.filtered_candidates],
             "method": evaluation.result.method,
             "objective_count": len(evaluation.active_specs),
-            "objectives": [spec.metric for spec in evaluation.active_specs],
+            "objectives": list(objective_keys(evaluation.active_specs)),
             "selection_command": shlex.join([
                 "passivbot", "tool", "pareto", str(self.source), *selection_cli_args(args)
             ]),

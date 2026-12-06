@@ -7,7 +7,13 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from config.scoring import ObjectiveSpec, dominates_objectives, extract_objective_specs
+from config.scoring import (
+    ObjectiveSpec,
+    dominates_objectives,
+    extract_objective_specs,
+    objective_keys,
+    parse_objective_key,
+)
 from config.metrics import resolve_metric_value, reject_retired_metric
 from config.result_records import result_config_view
 from metrics_schema import require_metric_definition, MetricAggregationError
@@ -45,17 +51,24 @@ def extract_objectives(
         raise MetricAggregationError("missing current named raw objective mapping")
     for name in objectives_map:
         if name != "metric_status":
-            reject_retired_metric(name, path="stored objective")
+            base_metric, _reducer, _scenario = parse_objective_key(name)
+            reject_retired_metric(base_metric, path="stored objective")
     specs = extract_objective_specs(
         scoring_keys or result_config_view(entry).get("optimize", {}).get("scoring", [])
     )
     if specs:
         values: list[float] = []
-        keys: list[str] = []
-        for idx, spec in enumerate(specs):
-            value = resolve_metric_value(objectives_map, spec.metric)
+        keys = objective_keys(specs)
+        for spec, key in zip(specs, keys):
+            if key in objectives_map:
+                value = resolve_metric_value(objectives_map, key)
+            elif key == spec.metric:
+                value = resolve_metric_value(objectives_map, spec.metric)
+            else:
+                raise MetricAggregationError(
+                    f"stored objectives are missing multi-basis objective {key!r}"
+                )
             values.append(value)
-            keys.append(spec.metric)
         return tuple(values), keys
 
     keys = sorted(

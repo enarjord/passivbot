@@ -45,6 +45,7 @@ if str(SRC_ROOT) not in sys.path:
 from backtest import prepare_hlcvs_mss, run_backtest  # noqa: E402
 from config.access import get_optional_config_value, require_config_value  # noqa: E402
 from config.limits import normalize_limit_entries  # noqa: E402
+from config.metrics import metric_base_name, metric_stat_key  # noqa: E402
 from config.metrics import resolve_metric_value as resolve_stored_metric_value  # noqa: E402
 from config.overrides import parse_overrides  # noqa: E402
 from config.schema import get_template_config  # noqa: E402
@@ -59,6 +60,7 @@ from config.scoring import (  # noqa: E402
     dominates_objectives,
     extract_objective_specs,
     objective_index_map,
+    objective_keys,
     to_engine_value,
 )
 from logging_setup import configure_logging, resolve_log_level  # noqa: E402
@@ -285,16 +287,39 @@ def format_param_value(value: Any) -> str:
     return str(value)
 
 
-def combine_analyses(analyses: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
-    """Build structured stats for a scenario."""
+def combine_analyses(
+    analyses: Dict[str, Dict[str, Any]],
+    *,
+    objective_specs: Optional[Iterable[ObjectiveSpec]] = None,
+    limit_checks: Optional[Iterable[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Build structured stats for a scenario.
 
-    return build_scenario_metrics(analyses)
+    Every available metric gets its mean; scoring objectives and limits additionally request
+    their explicit cross-exchange reducers.
+    """
+
+    reducers: Dict[str, set] = {}
+    for spec in objective_specs or ():
+        reducers.setdefault(metric_base_name(spec.metric), {"mean"}).add(spec.reducer or "mean")
+    for check in limit_checks or ():
+        reducers.setdefault(metric_base_name(check["metric"]), {"mean"}).add(
+            check.get("reducer") or "mean"
+        )
+    return build_scenario_metrics(analyses, reducers=reducers or None)
+
+
+def objective_bases(objective_specs: Iterable[ObjectiveSpec]) -> List[Tuple[str, None, str]]:
+    """Resolved per-exchange objective bases (the iterative backtester has no suite)."""
+
+    return [(spec.metric, None, spec.reducer or "mean") for spec in objective_specs]
 
 
 def build_limit_checks(
     limits: Any,
     scoring_weights: Dict[str, float],
     scoring_index_map: Optional[Dict[str, List[int]]] = None,
+    scoring_bases: Optional[List[Tuple[str, Optional[str], Optional[str]]]] = None,
 ) -> List[Dict[str, Any]]:
     normalized_limits = normalize_limit_entries(limits)
     checks = expand_limit_checks(
@@ -302,6 +327,7 @@ def build_limit_checks(
         scoring_weights,
         penalty_weight=PENALTY_WEIGHT,
         objective_index_map=scoring_index_map,
+        objective_bases=scoring_bases,
     )
     scenario_checks = [check for check in checks if check.get("scenario") is not None]
     if scenario_checks:
@@ -361,34 +387,57 @@ def calc_score_vector(
     scoring_weights: Dict[str, float],
     limit_checks: List[Dict[str, Any]],
 ) -> Tuple[Tuple[float, ...], float]:
+    """Return engine scores and the total limit penalty.
+
+    Each violated limit contributes its penalty once to the returned total, however many
+    objectives it targets, matching the optimizer's constraint violation.
+    """
     objective_specs = list(objective_specs)
     per_objective_modifier = [0.0] * len(objective_specs)
-    modifier = 0.0
+    global_modifier = 0.0
+    total_penalty = 0.0
     for check in limit_checks:
         val = ensure_float(resolve_stored_metric_value(combined, check["metric_key"]))
         penalty = compute_limit_violation(check, val)
         if not penalty:
             continue
-        targets = check.get("objective_indexes") or []
+        total_penalty += penalty
+        targets = [
+            idx
+            for idx in (check.get("objective_indexes") or [])
+            if 0 <= idx < len(per_objective_modifier)
+        ]
         if targets:
             for idx in targets:
-                if 0 <= idx < len(per_objective_modifier):
-                    per_objective_modifier[idx] += penalty
+                per_objective_modifier[idx] += penalty
         else:
-            modifier += penalty
+            global_modifier += penalty
 
     scores: List[float] = []
     for idx, spec in enumerate(objective_specs):
-        penalty_total = modifier + per_objective_modifier[idx]
+        penalty_total = global_modifier + per_objective_modifier[idx]
         if penalty_total:
             scores.append(penalty_total)
             continue
-        value, resolved = resolve_metric_value(spec.metric, combined)
+        value, _resolved = resolve_objective_value(spec, combined)
         if value is None:
             scores.append(float("inf"))
             continue
         scores.append(to_engine_value(spec, float(value)))
-    return tuple(scores), modifier
+    return tuple(scores), total_penalty
+
+
+def resolve_objective_value(
+    spec: ObjectiveSpec, combined: Dict[str, Any]
+) -> Tuple[Optional[float], Optional[str]]:
+    """Resolve one objective from flattened per-exchange stats using its reducer."""
+
+    if spec.reducer is None:
+        return resolve_metric_value(spec.metric, combined)
+    key = metric_stat_key(spec.metric, spec.reducer)
+    if key not in combined:
+        return None, None
+    return ensure_float(resolve_stored_metric_value(combined, key)), key[: -len("_" + spec.reducer)]
 
 
 def _config_hash_payload(config: Dict[str, Any]) -> Dict[str, Any]:
@@ -600,6 +649,7 @@ class IterativeBacktestSession:
             config.get("optimize", {}).get("limits", []),
             self.scoring_weights,
             objective_index_map(objective_specs),
+            objective_bases(objective_specs),
         )
         # Ensure exchanges have markets loaded and live coin lists expanded
         for ex in require_config_value(config, "backtest.exchanges"):
@@ -738,10 +788,8 @@ class IterativeBacktestSession:
                     await progress_task
                 self._clear_progress_line()
 
-        combined = combine_analyses(analyses)
-        combined_flat = flatten_metric_stats(combined.get("stats", {}))
         objective_specs = extract_objective_specs(config)
-        scoring_keys = [spec.metric for spec in objective_specs]
+        scoring_keys = objective_keys(objective_specs)
         self.scoring_keys = scoring_keys
         self.scoring_specs = objective_specs
         limits_cfg = config.get("optimize", {}).get("limits", [])
@@ -749,16 +797,20 @@ class IterativeBacktestSession:
             limits_cfg,
             self.scoring_weights,
             objective_index_map(objective_specs),
+            objective_bases(objective_specs),
         )
+        combined = combine_analyses(
+            analyses, objective_specs=objective_specs, limit_checks=limit_checks
+        )
+        combined_flat = flatten_metric_stats(combined.get("stats", {}))
         score_vector, modifier = calc_score_vector(
             objective_specs, combined_flat, self.scoring_weights, limit_checks
         )
 
         scoring_metrics: Dict[str, MetricInfo] = {}
-        for spec in objective_specs:
-            key = spec.metric
-            value, resolved = resolve_metric_value(key, combined_flat)
-            weight = self.scoring_weights.get(resolved or key)
+        for spec, key in zip(objective_specs, scoring_keys):
+            value, resolved = resolve_objective_value(spec, combined_flat)
+            weight = self.scoring_weights.get(resolved or spec.metric)
             scoring_metrics[key] = MetricInfo(
                 value=ensure_float(value),
                 resolved_key=resolved,
@@ -793,8 +845,7 @@ class IterativeBacktestSession:
                     param_deltas[key] = (prev_val, new_val)
 
         objectives: List[float] = []
-        for spec in objective_specs:
-            key = spec.metric
+        for key in scoring_keys:
             info = scoring_metrics.get(key)
             if info is None or info.value is None:
                 objectives.append(float("inf"))

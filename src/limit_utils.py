@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from difflib import get_close_matches
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from config.limits import resolve_limit_basis
 from config.metrics import KNOWN_METRICS, canonical_metric_name, metric_base_name, metric_stat_key
@@ -46,9 +46,15 @@ def expand_limit_checks(
     penalty_weight: float,
     objective_index_map: Optional[Dict[str, List[int]]] = None,
     reducer_cfg: Optional[Dict[str, Any]] = None,
+    objective_bases: Optional[Sequence[Tuple[str, Optional[str], Optional[str]]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Transform normalized limit entries into executable checks.
+
+    ``objective_bases`` lists each scoring objective's resolved ``(metric, scenario, reducer)``
+    in objective order. A violated limit targets the objectives whose basis matches its own
+    exactly; without an exact match it targets every objective scoring the same metric, and a
+    limit on a metric that is not scored applies globally.
     """
     if not limits:
         return []
@@ -79,6 +85,7 @@ def expand_limit_checks(
                 penalty_weight,
                 objective_index_map,
                 reducer_cfg,
+                objective_bases,
             )
             if check:
                 checks.append(check)
@@ -90,6 +97,7 @@ def expand_limit_checks(
                 mode,
                 objective_index_map,
                 reducer_cfg,
+                objective_bases,
             )
             if check:
                 checks.append(check)
@@ -101,6 +109,7 @@ def expand_limit_checks(
                 mode,
                 objective_index_map,
                 reducer_cfg,
+                objective_bases,
             )
             if check:
                 checks.append(check)
@@ -178,6 +187,25 @@ def compute_limit_violation(check: Dict[str, Any], value: Optional[float]) -> fl
     return 0.0
 
 
+def _limit_objective_indexes(
+    metric: str,
+    basis: Any,
+    objective_index_map: Optional[Dict[str, List[int]]],
+    objective_bases: Optional[Sequence[Tuple[str, Optional[str], Optional[str]]]],
+) -> List[int]:
+    if objective_bases:
+        exact = [
+            idx
+            for idx, (obj_metric, obj_scenario, obj_reducer) in enumerate(objective_bases)
+            if obj_metric == metric
+            and obj_scenario == basis.scenario
+            and (basis.scenario is not None or obj_reducer == basis.reducer)
+        ]
+        if exact:
+            return exact
+    return list(objective_index_map.get(metric, [])) if objective_index_map else []
+
+
 def _ensure_float(value: Any) -> Optional[float]:
     if isinstance(value, (int, float)):
         return float(value)
@@ -194,6 +222,7 @@ def _build_single_bound_check(
     penalty_weight: float,
     objective_index_map: Optional[Dict[str, List[int]]],
     reducer_cfg: Optional[Dict[str, Any]],
+    objective_bases: Optional[Sequence[Tuple[str, Optional[str], Optional[str]]]] = None,
 ) -> Optional[Dict[str, Any]]:
     bound = entry.get("value")
     numeric_bound = _ensure_float(bound)
@@ -209,7 +238,9 @@ def _build_single_bound_check(
         "penalty_weight": penalty_weight,
         "reducer": basis.reducer,
         "scenario": basis.scenario,
-        "objective_indexes": list(objective_index_map.get(metric, [])) if objective_index_map else [],
+        "objective_indexes": _limit_objective_indexes(
+            metric, basis, objective_index_map, objective_bases
+        ),
     }
 
 
@@ -220,6 +251,7 @@ def _build_range_check(
     mode: str,
     objective_index_map: Optional[Dict[str, List[int]]],
     reducer_cfg: Optional[Dict[str, Any]],
+    objective_bases: Optional[Sequence[Tuple[str, Optional[str], Optional[str]]]] = None,
 ) -> Optional[Dict[str, Any]]:
     rng = entry.get("range")
     if not isinstance(rng, (list, tuple)) or len(rng) != 2:
@@ -240,5 +272,7 @@ def _build_range_check(
         "penalty_weight": penalty_weight,
         "reducer": basis.reducer,
         "scenario": basis.scenario,
-        "objective_indexes": list(objective_index_map.get(metric, [])) if objective_index_map else [],
+        "objective_indexes": _limit_objective_indexes(
+            metric, basis, objective_index_map, objective_bases
+        ),
     }

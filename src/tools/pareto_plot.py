@@ -19,7 +19,7 @@ from config.metrics import (
     reject_retired_metric,
     split_metric_stat_suffix,
 )
-from config.scoring import ObjectiveSpec
+from config.scoring import ObjectiveSpec, objective_keys, parse_objective_key
 from metrics_schema import (
     encode_metric_values,
     copy_metric_value,
@@ -33,6 +33,7 @@ from pareto_explorer import (
     evaluate_selection,
     load_selection_candidates,
     project_candidates_to_scenario,
+    scenario_objective_specs,
 )
 from tools.pareto_plot_correlations import build_parameter_columns
 from tools.pareto_plot_page import PAGE, SCRIPT
@@ -95,10 +96,15 @@ def _plot_value(payload: dict, key: str) -> tuple[float | None, dict | None]:
 def build_dataset(
     candidates: Sequence[ParetoCandidate], specs: Sequence[ObjectiveSpec]
 ) -> dict:
-    """Export current raw facts with objective > aggregate > mean precedence."""
+    """Export current raw facts with objective > aggregate > mean precedence.
+
+    Objective columns use canonical objective keys; a metric scored from several bases has
+    one qualified column per basis (``metric.reducer`` or ``metric@scenario``).
+    """
     if not candidates:
         raise ValueError("No Pareto candidates to plot.")
-    goals = {spec.metric: spec.goal for spec in specs}
+    spec_keys = objective_keys(specs)
+    goals = {key: spec.goal for key, spec in zip(spec_keys, specs)}
     columns, statuses, metadata = {}, {}, {}
     for row, candidate in enumerate(candidates):
         require_metric_definition(
@@ -134,9 +140,18 @@ def build_dataset(
             reject_retired_metric(metric, path="plot aggregate")
             values[metric] = _plot_value(candidate.aggregated_values, metric)
         # Explorer objective values are already decoded raw facts, including infinities.
-        for metric, value in candidate.objectives.items():
-            reject_retired_metric(metric, path="plot objective")
-            values[metric] = _plot_value(encode_metric_values({metric: value}), metric)
+        for key, value in candidate.objectives.items():
+            base, reducer, scenario = parse_objective_key(key)
+            reject_retired_metric(base, path="plot objective")
+            values[key] = _plot_value(encode_metric_values({key: value}), key)
+            if key != base and key not in metadata:
+                label = f"{base} [{reducer}]" if reducer else f"{base} @{scenario}"
+                metadata[key] = (
+                    base,
+                    label,
+                    goals.get(key, default_pareto_goal(base)),
+                    "Objectives",
+                )
         for key, (value, status) in values.items():
             if key not in columns:
                 columns[key], statuses[key] = [None] * len(candidates), [None] * len(
@@ -150,7 +165,8 @@ def build_dataset(
                     goals.get(key, default_pareto_goal(key)),
                     "Objectives" if key in goals else "Metrics",
                 )
-    order = [spec.metric for spec in specs] + sorted(set(columns) - set(goals))
+    leading = [key for key in spec_keys if key in columns]
+    order = leading + sorted(set(columns) - set(leading))
     metrics = []
     for key in order:
         values = columns[key]
@@ -223,17 +239,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         pareto_dir, candidates, scoring_specs = load_selection_candidates(args.path)
         if args.list_metrics:
+            listed_specs = scoring_specs
             if args.scenario is not None:
+                listed_specs = scenario_objective_specs(
+                    scoring_specs, args.scenario, allow_conflicts=True
+                )
                 candidates = project_candidates_to_scenario(
                     candidates, scoring_specs, args.scenario
                 )
-            for metric in build_dataset(candidates, scoring_specs)["metrics"]:
+            for metric in build_dataset(candidates, listed_specs)["metrics"]:
                 print(
                     f"{metric['key']} ({metric['goal'] or 'choose direction in HTML'}; {metric['count']}/{len(candidates)} values)"
                 )
             return 0
         evaluation = evaluate_selection(candidates, scoring_specs, args)
-        dataset = build_dataset(evaluation.selection_candidates, scoring_specs)
+        dataset = build_dataset(
+            evaluation.selection_candidates, evaluation.scoring_specs or scoring_specs
+        )
         dataset["parameters"] = build_parameter_columns(evaluation.selection_candidates)
         dataset["selection"] = build_selection_record(evaluation, args)
         selected = select_metrics(args.metrics, dataset)

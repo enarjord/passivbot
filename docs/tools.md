@@ -150,6 +150,23 @@ exclusive.
 Destinations must not overlap the source Pareto directory and must not already exist. Writes are
 staged before installation. Concurrent destination mutation is outside the tool's contract.
 
+When `optimize.scoring` scores the same metric from several bases, objectives are addressed by
+their canonical keys: `metric.reducer` (for example `cagr_fraction_strategy_equity.min`) or
+`metric@scenario` (for example `cagr_fraction_strategy_equity@base`). Use these keys in
+`--objectives`, `--priority`, `--weight`, `--target` and `--scale`; for example
+`--weight cagr_fraction_strategy_equity.min=2`. A metric scored once keeps its bare name. A bare
+name for a repeated metric is ambiguous and is rejected with the available keys. A qualified key
+for a metric that is not scored on that basis resolves from the saved suite statistic for that
+reducer or the saved scenario value. In `--weight`, `--target` and `--scale`, the value follows the
+last `=`, so scenario labels may contain `=`. JSON selection records include each objective's `key`.
+
+With `--scenario LABEL`, one scenario has one value per metric, so a metric scored from several
+bases is collapsed: `std` objectives are dropped, since cross-scenario spread is undefined on one
+scenario, and the remaining objectives for that metric collapse to a single objective when their
+goals agree. Messages on stderr report what was dropped or collapsed. Conflicting `min` and `max`
+goals for the same metric are an error unless you choose objectives explicitly with
+`--objectives`. `--list-metrics` and `pareto-plot --list-metrics` apply the same projection.
+
 `-o` / `--objectives` is not limited to the original `optimize.scoring` list. You can also name
 other stored metrics such as `sharpe_ratio_strategy_equity` as long as the Pareto JSON
 members contain that metric and Passivbot knows whether higher or lower is better.

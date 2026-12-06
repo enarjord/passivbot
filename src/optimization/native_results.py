@@ -15,7 +15,7 @@ from config.metrics import (
     metric_base_name,
     CORE_METRIC_DEFINITION_VERSION,
 )
-from config.scoring import to_engine_value
+from config.scoring import objective_keys, to_engine_value
 from metrics_schema import (
     MetricAggregationError,
     build_scenario_metrics,
@@ -187,8 +187,11 @@ class CanonicalResultScorer:
                     objectives=encode_metric_values(raw),
                     constraint_violation=penalty,
                     unpenalized_objectives=tuple(
-                        to_engine_value(spec, raw[spec.metric])
-                        for spec in self.base.scoring_specs
+                        to_engine_value(spec, raw[key])
+                        for spec, key in zip(
+                            self.base.scoring_specs,
+                            objective_keys(self.base.scoring_specs),
+                        )
                     ),
                 )
         except MetricAggregationError as error:

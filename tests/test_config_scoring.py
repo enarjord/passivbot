@@ -243,3 +243,151 @@ def test_recommended_roles_come_from_native_catalog_without_limiting_explicit_go
         assert default_objective_goal(name)==expected
         for goal in ("min","max"):
             assert normalize_scoring_entries([{"metric":name,"goal":goal}])[0][0].goal==goal
+
+
+CAGR = "cagr_fraction_strategy_equity"
+
+
+def test_same_metric_with_distinct_reducers_is_accepted_and_keyed():
+    from config.scoring import objective_keys, objective_spec_by_key
+
+    specs, _ = normalize_scoring_entries(
+        [
+            {"metric": CAGR, "goal": "max", "reducer": "mean"},
+            {"metric": CAGR, "goal": "max", "reducer": "min"},
+            "ulcer_index_fraction_strategy_equity",
+        ]
+    )
+    assert objective_keys(specs) == [
+        f"{CAGR}.mean",
+        f"{CAGR}.min",
+        "ulcer_index_fraction_strategy_equity",
+    ]
+    assert objective_spec_by_key(specs)[f"{CAGR}.min"].reducer == "min"
+
+
+def test_same_metric_with_distinct_scenarios_and_mixed_reducer():
+    from config.scoring import objective_keys
+
+    specs, _ = normalize_scoring_entries(
+        [
+            {"metric": CAGR, "goal": "max", "scenario": "base"},
+            {"metric": CAGR, "goal": "max", "scenario": "stress"},
+            {"metric": CAGR, "goal": "max", "scenario": None, "reducer": "min"},
+        ]
+    )
+    assert objective_keys(specs) == [f"{CAGR}@base", f"{CAGR}@stress", f"{CAGR}.min"]
+
+
+def test_single_occurrence_keys_stay_bare_with_explicit_basis():
+    from config.scoring import objective_key, objective_keys
+
+    specs, _ = normalize_scoring_entries(
+        [
+            {"metric": CAGR, "goal": "max", "reducer": "min"},
+            {"metric": "omega_ratio_strategy_equity", "goal": "max", "scenario": "base"},
+        ]
+    )
+    assert objective_keys(specs) == [CAGR, "omega_ratio_strategy_equity"]
+    assert objective_key(specs[0], specs) == CAGR
+
+
+@pytest.mark.parametrize(
+    "ambiguous",
+    [
+        {"metric": CAGR, "goal": "max"},
+        {"metric": CAGR, "goal": "max", "scenario": None},
+    ],
+)
+def test_repeated_metric_requires_explicit_basis_on_every_entry(ambiguous):
+    with pytest.raises(ValueError, match="without an explicit basis"):
+        normalize_scoring_entries(
+            [{"metric": CAGR, "goal": "max", "reducer": "min"}, ambiguous]
+        )
+
+
+def test_repeated_metric_conflicting_goal_on_same_basis_is_rejected():
+    with pytest.raises(ValueError, match="conflicts with another objective"):
+        normalize_scoring_entries(
+            [
+                {"metric": CAGR, "goal": "max", "reducer": "min"},
+                {"metric": CAGR, "goal": "min", "reducer": "min"},
+            ]
+        )
+
+
+def test_inherited_and_null_scenario_share_a_reducer_basis():
+    with pytest.raises(ValueError, match="same basis"):
+        normalize_scoring_entries(
+            [
+                {"metric": CAGR, "goal": "max", "reducer": "min"},
+                {"metric": CAGR, "goal": "max", "reducer": "min", "scenario": None},
+            ]
+        )
+
+
+def test_exact_duplicates_are_deduplicated():
+    entry = {"metric": CAGR, "goal": "max", "reducer": "min"}
+    specs, _ = normalize_scoring_entries(
+        [entry, dict(entry), {"metric": CAGR, "goal": "max", "reducer": "mean"}]
+    )
+    assert [spec.reducer for spec in specs] == ["min", "mean"]
+    retained, _ = normalize_scoring_entries([entry, dict(entry)], dedupe=False)
+    assert len(retained) == 2
+
+
+def test_repeated_metric_scenario_labels_reject_commas():
+    with pytest.raises(ValueError, match="must not contain ','"):
+        normalize_scoring_entries(
+            [
+                {"metric": CAGR, "goal": "max", "scenario": "a,b"},
+                {"metric": CAGR, "goal": "max", "reducer": "min"},
+            ]
+        )
+    # A single-occurrence label keeps its existing behavior.
+    normalize_scoring_entries([{"metric": CAGR, "goal": "max", "scenario": "a,b"}])
+
+
+@pytest.mark.parametrize(
+    "key, parsed",
+    [
+        (CAGR, (CAGR, None, None)),
+        (f"{CAGR}.min", (CAGR, "min", None)),
+        (f"{CAGR}@base", (CAGR, None, "base")),
+        (f"{CAGR}@bull.2024=x", (CAGR, None, "bull.2024=x")),
+        (f"{CAGR}.unknown", (f"{CAGR}.unknown", None, None)),
+        ("not_a_metric.min", ("not_a_metric.min", None, None)),
+        (f"{CAGR}@", (f"{CAGR}@", None, None)),
+    ],
+)
+def test_parse_objective_key(key, parsed):
+    from config.scoring import parse_objective_key
+
+    assert parse_objective_key(key) == parsed
+
+
+def test_objective_spec_by_metric_rejects_multi_basis_scoring():
+    from config.scoring import objective_spec_by_metric
+
+    scoring = [
+        {"metric": CAGR, "goal": "max", "reducer": "mean"},
+        {"metric": CAGR, "goal": "max", "reducer": "min"},
+    ]
+    with pytest.raises(ValueError, match="objective_spec_by_key"):
+        objective_spec_by_metric(scoring)
+    assert set(objective_spec_by_metric([scoring[0]])) == {CAGR}
+
+
+def test_keyed_specs_preserve_qualified_keys_for_subsets():
+    from config.scoring import keyed_objective_specs, objective_keys, spec_objective_key
+
+    specs, _ = normalize_scoring_entries(
+        [
+            {"metric": CAGR, "goal": "max", "reducer": "mean"},
+            {"metric": CAGR, "goal": "max", "reducer": "min"},
+        ]
+    )
+    keyed = keyed_objective_specs(specs)
+    assert objective_keys(keyed[1:]) == [f"{CAGR}.min"]
+    assert spec_objective_key(keyed[0]) == f"{CAGR}.mean"
+    assert spec_objective_key(specs[0]) == CAGR

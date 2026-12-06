@@ -97,11 +97,12 @@ from config.shared_bot import (
 from config.optimize_bounds import flatten_optimize_bounds, set_flat_optimize_bound
 from config.metrics import resolve_metric_value, metric_base_name, metric_stat_key, CORE_METRIC_DEFINITION_VERSION, validate_core_metric_requests
 from config.scoring import (
+    ObjectiveBasis,
     ObjectiveSpec,
     default_scoring_weights,
     extract_objective_specs,
     objective_index_map,
-    objective_metric_names,
+    objective_keys,
     resolve_objective_basis,
     to_engine_value,
 )
@@ -519,7 +520,7 @@ class ResultRecorder:
         previous_data: dict | None = None,
     ):
         self.scoring_specs = extract_objective_specs(scoring_keys)
-        self.scoring_keys = [spec.metric for spec in self.scoring_specs]
+        self.scoring_keys = objective_keys(self.scoring_specs)
         self.store = ParetoStore(
             directory=results_dir,
             sig_digits=sig_digits,
@@ -1189,6 +1190,32 @@ def validate_array(arr, name, allow_nan=True):
         raise ValueError(f"{name} is entirely NaN")
 
 
+def _validate_resolved_objective_bases(
+    specs: Sequence[ObjectiveSpec], bases: Sequence[ObjectiveBasis]
+) -> None:
+    """Reject objectives that resolve to the same ``(metric, scenario, reducer)`` basis."""
+
+    seen: dict[tuple[str, str | None, str | None], int] = {}
+    for idx, (spec, basis) in enumerate(zip(specs, bases)):
+        identity = (
+            spec.metric,
+            basis.scenario,
+            None if basis.scenario is not None else basis.reducer,
+        )
+        previous = seen.setdefault(identity, idx)
+        if previous != idx:
+            where = (
+                f"scenario {basis.scenario!r}"
+                if basis.scenario is not None
+                else f"suite reducer {basis.reducer!r}"
+            )
+            raise ValueError(
+                f"optimize.scoring[{previous}] and optimize.scoring[{idx}] both resolve "
+                f"objective {spec.metric!r} to {where}; give each repeated objective a "
+                "distinct explicit scenario or reducer"
+            )
+
+
 class Evaluator:
     def __init__(
         self,
@@ -1243,7 +1270,12 @@ class Evaluator:
         self.sig_digits = self.optimization_shape.sig_digits
         self.use_duplicate_guard = True
         self.scoring_specs = extract_objective_specs(self.config)
+        self.scoring_objective_keys = objective_keys(self.scoring_specs)
         self.scoring_weights = default_scoring_weights()
+        if not self.config.get("backtest", {}).get("suite_enabled"):
+            _validate_resolved_objective_bases(
+                self.scoring_specs, self._default_objective_bases()
+            )
 
         self.build_limit_checks()
         validate_core_metric_requests(self.config, self._required_metrics())
@@ -1552,8 +1584,8 @@ class Evaluator:
             "definition_version": CORE_METRIC_DEFINITION_VERSION,
             "objectives": encode_metric_values(raw_objectives),
             "unpenalized_objectives": tuple(
-                to_engine_value(spec, raw_objectives[spec.metric])
-                for spec in self.scoring_specs
+                to_engine_value(spec, raw_objectives[key])
+                for spec, key in zip(self.scoring_specs, Evaluator._objective_keys(self))
             ),
             "constraint_violation": total_penalty,
             "liquidated": liquidated,
@@ -1566,14 +1598,42 @@ class Evaluator:
             objectives, total_penalty, metrics_payload, individual
         )
 
-    def build_limit_checks(self, reducer_cfg: Dict[str, Any] | None = None):
+    def _objective_keys(self) -> list[str]:
+        keys = getattr(self, "scoring_objective_keys", None)
+        if keys is None or len(keys) != len(self.scoring_specs):
+            keys = objective_keys(self.scoring_specs)
+            self.scoring_objective_keys = keys
+        return keys
+
+    def _default_objective_bases(self) -> list[ObjectiveBasis]:
+        """Resolved objective bases outside suite mode: per-exchange reduction only."""
+
+        return [
+            ObjectiveBasis(scenario=None, reducer=spec.reducer or "mean")
+            for spec in self.scoring_specs
+        ]
+
+    def build_limit_checks(
+        self,
+        reducer_cfg: Dict[str, Any] | None = None,
+        objective_bases: Sequence[ObjectiveBasis] | None = None,
+    ):
         limits = self.config["optimize"].get("limits", [])
+        bases = (
+            self._default_objective_bases()
+            if objective_bases is None
+            else list(objective_bases)
+        )
         self.limit_checks = expand_limit_checks(
             limits,
             self.scoring_weights,
             penalty_weight=1e6,
             objective_index_map=objective_index_map(self.scoring_specs),
             reducer_cfg=reducer_cfg,
+            objective_bases=[
+                (spec.metric, basis.scenario, basis.reducer)
+                for spec, basis in zip(self.scoring_specs, bases)
+            ],
         )
 
     def calc_fitness(
@@ -1595,6 +1655,7 @@ class Evaluator:
             )
         per_objective_modifier = [0.0] * len(self.scoring_specs)
         global_modifier = 0.0
+        total_penalty = 0.0
         for check in self.limit_checks:
             scenario = check.get("scenario")
             check_metrics = limit_metrics
@@ -1629,35 +1690,41 @@ class Evaluator:
                 raise MetricAggregationError("selected limit has an infinite violation")
             if not penalty:
                 continue
-            targets = check.get("objective_indexes") or []
+            # One violated check contributes its penalty to the constraint violation
+            # exactly once, however many objectives it targets.
+            total_penalty += penalty
+            targets = [
+                idx
+                for idx in (check.get("objective_indexes") or [])
+                if 0 <= idx < len(per_objective_modifier)
+            ]
             if targets:
                 for idx in targets:
-                    if 0 <= idx < len(per_objective_modifier):
-                        per_objective_modifier[idx] += penalty
+                    per_objective_modifier[idx] += penalty
             else:
                 global_modifier += penalty
 
-        total_penalty = global_modifier + sum(per_objective_modifier)
         if not math.isfinite(total_penalty):
             raise MetricAggregationError("optimizer limit penalty overflow")
         engine_scores = []
         raw_objectives: Dict[str, float] = {}
-        for idx, spec in enumerate(self.scoring_specs):
+        for idx, (spec, key) in enumerate(zip(self.scoring_specs, Evaluator._objective_keys(self))):
+            stat_key = metric_stat_key(spec.metric, spec.reducer or "mean")
             if objective_values is None:
-                val = resolve_metric_value(analyses_combined, metric_stat_key(spec.metric, spec.reducer or "mean"))
+                val = resolve_metric_value(analyses_combined, stat_key)
             else:
                 val = objective_values[idx]
 
             if val is None:
                 raise MetricAggregationError(
                     "missing optimizer scoring metric "
-                    f"{spec.metric!r} (expected {spec.metric}_mean); "
+                    f"{spec.metric!r} (expected {stat_key}); "
                     f"available metrics: {_format_available_metric_keys(analyses_combined)}"
                 )
             raw_value = float(val)
             if math.isnan(raw_value):
                 raise MetricAggregationError("undefined selected objective")
-            raw_objectives[spec.metric] = raw_value
+            raw_objectives[key] = raw_value
             penalty_total = global_modifier + per_objective_modifier[idx]
             if penalty_total:
                 engine_scores.append(penalty_total)
@@ -1732,7 +1799,8 @@ class SuiteEvaluator:
                     f"{basis.scenario!r}, which is not present in backtest.scenarios; "
                     f"available labels: {', '.join(labels)}"
                 )
-        self.base.build_limit_checks(self.reducer_cfg)
+        _validate_resolved_objective_bases(self.base.scoring_specs, self.objective_bases)
+        self.base.build_limit_checks(self.reducer_cfg, self.objective_bases)
         for check in self.base.limit_checks:
             scenario = check.get("scenario")
             if scenario is not None and scenario not in labels:
@@ -1979,7 +2047,7 @@ class SuiteEvaluator:
             scenario_limit_metrics=scenario_flat, objective_values=values)
         return {"definition_version": CORE_METRIC_DEFINITION_VERSION,
                 "objectives": tuple(objectives),
-                "raw_objectives": encode_metric_values({spec.metric: value for spec, value in zip(self.base.scoring_specs, values)}),
+                "raw_objectives": encode_metric_values(dict(zip(Evaluator._objective_keys(self.base), values))),
                 "unpenalized_objectives": tuple(to_engine_value(spec, value) for spec, value in zip(self.base.scoring_specs, values)),
                 "constraint_violation": penalty,
                 "suite_metrics": build_suite_metrics_payload(scenario_results, summary),
@@ -3633,7 +3701,7 @@ async def main():
     logging.info(
         "Config normalized for optimization | schema=%s | scoring=%s",
         config["config_version"],
-        ",".join(objective_metric_names(config)),
+        ",".join(objective_keys(extract_objective_specs(config))),
     )
     if _suite_config_implies_suite_mode(args):
         recursive_config_update(
