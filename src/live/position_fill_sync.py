@@ -12,6 +12,7 @@ from functools import wraps
 import logging
 import time
 from typing import Callable
+from urllib.parse import urlsplit
 
 SETTLE_SECONDS = 5.0
 MAX_WAIT_SECONDS = 15.0
@@ -48,7 +49,24 @@ def defer_submission(callback):
     return True
 
 
-def check_transport_admission(*, is_write=True, prepare_write=None):
+def _format_transport_request(url, method) -> str:
+    verb = str(method or "GET").upper()
+    if not url:
+        return verb
+    path = urlsplit(str(url)).path or "/"
+    return f"{verb} {path}"
+
+
+def _is_transport_write(
+    bot, *, url=None, method="GET", headers=None, body=None
+) -> bool:
+    classifier = getattr(bot, "_is_transport_write_request", None)
+    if callable(classifier):
+        return bool(classifier(url=url, method=method, headers=headers, body=body))
+    return str(method or "GET").upper() != "GET"
+
+
+def check_transport_admission(*, is_write=True, prepare_write=None, request_summary=None):
     """Check admission and finish any synchronous transport preparation."""
     context = _write_context.get()
     if context is None:
@@ -65,6 +83,15 @@ def check_transport_admission(*, is_write=True, prepare_write=None):
             from ccxt.base.errors import NetworkError
 
             reason = "position/fill settling" if settling else "current write admission"
+            logging.warning(
+                "[order] transport write retry deferred after submission | "
+                "reason=%s action=%s symbol=%s pside=%s request=%s",
+                reason,
+                context.action,
+                context.order.get("symbol"),
+                context.order.get("position_side", context.order.get("pside")),
+                request_summary or "unknown",
+            )
             raise NetworkError(f"{reason} deferred a submitted request retry")
         raise WriteDeferred()
     if is_write and context.submitted and prepare_write is not None:
@@ -98,8 +125,26 @@ def connector_context(bot, order, action=None, *, recheck=None):
 
         @wraps(fetch)
         async def guarded_fetch(*args, **kwargs):
+            url = kwargs.get("url", args[0] if len(args) > 0 else None)
             method = kwargs.get("method", args[1] if len(args) > 1 else "GET")
-            check_transport_admission(is_write=method.upper() != "GET")
+            headers = kwargs.get("headers", args[2] if len(args) > 2 else None)
+            body = kwargs.get("body", args[3] if len(args) > 3 else None)
+            context = _write_context.get()
+            is_write = (
+                _is_transport_write(
+                    context.bot,
+                    url=url,
+                    method=method,
+                    headers=headers,
+                    body=body,
+                )
+                if context is not None
+                else str(method or "GET").upper() != "GET"
+            )
+            check_transport_admission(
+                is_write=is_write,
+                request_summary=_format_transport_request(url, method),
+            )
             return await fetch(*args, **kwargs)
 
         client.fetch = guarded_fetch

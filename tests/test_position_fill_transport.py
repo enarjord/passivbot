@@ -201,3 +201,273 @@ def test_submission_bookkeeping_waits_for_write_and_survives_ambiguous_retry():
             syncmod.check_transport_admission()
         assert calls == ["submitted"]
     assert syncmod._write_context.get() is None
+
+
+@pytest.mark.parametrize(
+    "url,method,body,expected",
+    [
+        ("https://api.hyperliquid.xyz/exchange", "GET", None, False),
+        ("https://api.hyperliquid.xyz/info", "POST", '{"type":"userAbstraction"}', False),
+        ("https://api.hyperliquid.xyz/info?foo=1", "POST", '{"type":"allMids"}', False),
+        (
+            "https://api.hyperliquid.xyz/exchange",
+            "POST",
+            '{"action":{"type":"approveBuilderFee","builder":"0x1"}}',
+            False,
+        ),
+        (
+            "https://api.hyperliquid.xyz/exchange",
+            "POST",
+            b'{"action":{"type":"approveBuilderFee","builder":"0x1"}}',
+            False,
+        ),
+        (
+            "https://api.hyperliquid.xyz/exchange",
+            "POST",
+            {"action": {"type": "setReferrer", "code": "CCXT1"}},
+            False,
+        ),
+        ("https://api.hyperliquid.xyz/exchange", "POST", '{"action":{"type":"order"}}', True),
+        ("https://api.hyperliquid.xyz/exchange", "POST", '{"action":{"type":"cancel"}}', True),
+        (
+            "https://api.hyperliquid.xyz/exchange",
+            "POST",
+            '{"action":{"type":"cancelByCloid"}}',
+            True,
+        ),
+        ("https://api.hyperliquid.xyz/exchange", "POST", '{"action":{"type":"modify"}}', True),
+        (
+            "https://api.hyperliquid.xyz/exchange",
+            "POST",
+            '{"action":{"type":"batchModify"}}',
+            True,
+        ),
+        (
+            "https://api.hyperliquid.xyz/exchange",
+            "POST",
+            '{"action":{"type":"scheduleCancel"}}',
+            True,
+        ),
+        # Fail safe to True for unknown actions, malformed JSON, or unknown endpoints.
+        (
+            "https://api.hyperliquid.xyz/exchange",
+            "POST",
+            '{"action":{"type":"unknownAction"}}',
+            True,
+        ),
+        ("https://api.hyperliquid.xyz/exchange", "POST", "not-json", True),
+        ("https://api.hyperliquid.xyz/exchange", "POST", None, True),
+        ("https://api.hyperliquid.xyz/exchange", "POST", '["not-a-dict"]', True),
+        ("https://api.hyperliquid.xyz/exchange", "POST", '{"action":"bad"}', True),
+        ("https://api.hyperliquid.xyz/other", "POST", '{"action":{"type":"approveBuilderFee"}}', True),
+    ],
+)
+def test_hyperliquid_transport_write_classification(url, method, body, expected):
+    from exchanges.hyperliquid import HyperliquidBot
+
+    bot = HyperliquidBot.__new__(HyperliquidBot)
+    assert bot._is_transport_write_request(url=url, method=method, body=body) is expected
+
+
+@pytest.mark.asyncio
+async def test_hyperliquid_preflight_posts_do_not_block_unstuck_close_order(caplog):
+    import json
+    import logging
+    from ccxt.base.errors import NetworkError
+    from exchanges.hyperliquid import HyperliquidBot
+    from live import realized_close_admission as admission
+
+    order = {
+        "symbol": "BTC/USDC:USDC",
+        "position_side": "long",
+        "side": "sell",
+        "qty": 1.0,
+        "price": 99.0,
+        "reduce_only": True,
+        "type": "limit",
+        "custom_id": "hl-unstuck-1",
+        "pb_order_type": "close_unstuck_long",
+    }
+    sent_requests = []
+
+    class DummyClient:
+        async def fetch(self, url, method="GET", headers=None, body=None):
+            sent_requests.append((method, url, body))
+            return {"status": "ok"}
+
+    bot = HyperliquidBot.__new__(HyperliquidBot)
+    bot.cca = DummyClient()
+    bot.config = {"bot": {"portfolio": {"risk": {"hsl": {"scope": "coin"}}}}}
+    bot._position_fill_sync = syncmod.PositionFillSync(lambda: 0.0)
+    bot._position_fill_sync.observe({(order["symbol"], order["position_side"]): (1.0, 100.0)})
+    bot._loss_gate_enabled = lambda: False
+    bot._create_failure_guard = SimpleNamespace()
+    bot._current_planning_snapshot = SimpleNamespace(
+        symbols=(order["symbol"],), invalid_details=lambda *, now_ms: []
+    )
+    bot._pnls_manager = SimpleNamespace(get_events=lambda start_ms, end_ms: [])
+    bot._realized_loss_memory_diagnostics = {"now": 1_000}
+    bot.open_orders = {}
+    bot.get_exchange_time = lambda: 1_000
+    bot.live_value = lambda key: {
+        "time_in_force": "post_only",
+        "order_match_tolerance_fraction": 0.01,
+    }[key]
+    bot.n_decimal_places = 6
+    bot.n_significant_figures = 5
+    bot.price_steps = {order["symbol"]: 0.1}
+    admission.bind(
+        bot,
+        {
+            "global": {
+                "loss_gate_enabled": False,
+                "loss_gate_max_drawdown_fraction": None,
+                "realized_pnl_drawdown": 0.0,
+                "limit_orders_post_only": True,
+                "auto_unstuck_allowed": True,
+            },
+            "balance_raw": 1000.0,
+            "symbols": [
+                {
+                    "symbol": order["symbol"],
+                    "symbol_idx": 0,
+                    "exchange": {
+                        "qty_step": 0.1,
+                        "price_step": 0.1,
+                        "min_qty": 0.1,
+                        "min_cost": 0.0,
+                        "c_mult": 1.0,
+                        "maker_fee_fraction": 0.0,
+                        "taker_fee_fraction": 0.0,
+                    },
+                    "order_book": {"bid": 98.0, "ask": 102.0},
+                    "long": {"position": {"size": 5.0, "price": 100.0}},
+                    "short": {"position": {"size": 0.0, "price": 0.0}},
+                }
+            ],
+        },
+        [
+            {
+                "outcome": "admitted",
+                "symbol_idx": 0,
+                "pside": "long",
+                "order_type": "close_unstuck_long",
+                "final_qty": 1.0,
+                "price": 99.0,
+                "execution_type": "limit",
+                "estimated_loss": 1.0,
+            }
+        ],
+        bot._current_planning_snapshot,
+    )
+
+    submitted_at = []
+    with syncmod.connector_context(
+        bot,
+        order,
+        "create",
+        recheck=lambda current: admission.permits(bot, current),
+    ) as transport:
+        assert syncmod.defer_submission(
+            lambda: (
+                submitted_at.append(len(sent_requests)),
+                admission.submitted(bot, order),
+            )
+        )
+        # Simulate CCXT initialize_client() preflight POSTs before the actual order POST.
+        await bot.cca.fetch(
+            "https://api.hyperliquid.xyz/info",
+            "POST",
+            {},
+            json.dumps({"type": "userAbstraction"}),
+        )
+        await bot.cca.fetch(
+            "https://api.hyperliquid.xyz/exchange",
+            "POST",
+            {},
+            json.dumps({"action": {"type": "setReferrer", "code": "CCXT1"}}),
+        )
+        await bot.cca.fetch(
+            "https://api.hyperliquid.xyz/exchange",
+            "POST",
+            {},
+            json.dumps({"action": {"type": "approveBuilderFee", "builder": "0x1"}}),
+        )
+        assert not transport.submitted
+        assert submitted_at == []
+        assert admission.permits(bot, order)
+
+        # Now the actual order POST must succeed and trigger submission bookkeeping once.
+        await bot.cca.fetch(
+            "https://api.hyperliquid.xyz/exchange",
+            "POST",
+            {},
+            json.dumps({"action": {"type": "order", "orders": []}}),
+        )
+        assert transport.submitted
+        assert submitted_at == [3]
+        assert not admission.permits(bot, order)
+
+        # A subsequent retry of an order POST after submission must raise NetworkError and log.
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(
+                NetworkError, match="current write admission deferred a submitted request retry"
+            ):
+                await bot.cca.fetch(
+                    "https://api.hyperliquid.xyz/exchange",
+                    "POST",
+                    {},
+                    json.dumps({"action": {"type": "order", "orders": []}}),
+                )
+        assert any(
+            "transport write retry deferred after submission" in record.message
+            and "POST /exchange" in record.message
+            for record in caplog.records
+        )
+    assert len(sent_requests) == 4
+
+
+@pytest.mark.asyncio
+async def test_hyperliquid_builder_fee_retry_guard_preserves_success_and_stops_failed_loop():
+    import ccxt.async_support as ccxt_async
+    from exchanges.hyperliquid import HyperliquidBot
+
+    # Case 1: API/agent wallet where approve_builder_fee fails -> CCXT sets builderFee=False
+    # while leaving approvedBuilderFee=False. Guard stops repeating failed approveBuilderFee.
+    failing_client = ccxt_async.hyperliquid({})
+    try:
+        HyperliquidBot._install_hl_builder_fee_retry_guard(failing_client)
+        fail_calls = []
+
+        async def fail_approve(builder, max_fee_rate):
+            fail_calls.append((builder, max_fee_rate))
+            raise RuntimeError("agent wallet cannot approve builder fee")
+
+        failing_client.approve_builder_fee = fail_approve
+        await failing_client.handle_builder_fee_approval()
+        await failing_client.handle_builder_fee_approval()
+        await failing_client.handle_builder_fee_approval()
+        assert len(fail_calls) == 1
+        assert failing_client.options.get("builderFee") is False
+        assert not failing_client.options.get("approvedBuilderFee", False)
+    finally:
+        await failing_client.close()
+
+    # Case 2: Main wallet where approve_builder_fee succeeds -> attribution is preserved.
+    ok_client = ccxt_async.hyperliquid({})
+    try:
+        HyperliquidBot._install_hl_builder_fee_retry_guard(ok_client)
+        ok_calls = []
+
+        async def ok_approve(builder, max_fee_rate):
+            ok_calls.append((builder, max_fee_rate))
+            return {"status": "ok"}
+
+        ok_client.approve_builder_fee = ok_approve
+        assert await ok_client.handle_builder_fee_approval() is True
+        assert await ok_client.handle_builder_fee_approval() is True
+        assert len(ok_calls) == 1
+        assert ok_client.options.get("approvedBuilderFee") is True
+        assert not getattr(ok_client, "_hl_builder_fee_approval_failed", False)
+    finally:
+        await ok_client.close()
