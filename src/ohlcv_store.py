@@ -281,19 +281,21 @@ class OhlcvStore:
                 # Check the bytes being carried forward, even after a cached read.
                 self._invalidate_verified_checksum_cache(paths.body_path)
                 existing = self.catalog.list_chunks(exchange, timeframe, symbol, month_start, month_end)
-                if not replaces_month:
+                has_orphan_files = not existing and (paths.body_path.exists() or paths.valid_path.exists())
+                replace_month = replaces_month or (has_orphan_files and not preserve_existing)
+                if not replace_month:
                     for chunk in existing:
                         self._verify_chunk_checksum_unlocked(chunk, paths, use_cache=False)
-                    if not existing and (paths.body_path.exists() or paths.valid_path.exists()):
-                        raise ValueError("uncatalogued current OHLCV chunk; repair the catalog before writing")
-                if replaces_month or not existing:
+                    if has_orphan_files:
+                        raise ValueError("uncatalogued current OHLCV chunk; repair the catalog before import")
+                if replace_month or not existing:
                     self._ensure_month_unlocked(
-                        exchange, timeframe, symbol, year, month, status=status, replace=replaces_month,
+                        exchange, timeframe, symbol, year, month, status=status, replace=replace_month,
                     )
                 body = np.load(paths.body_path, mmap_mode="r+")
                 valid = np.load(paths.valid_path, mmap_mode="r+")
                 try:
-                    if clear_slice is not None and not replaces_month:
+                    if clear_slice is not None and not replace_month:
                         body[clear_slice] = np.nan
                         valid[clear_slice] = False
                     if preserve_existing:

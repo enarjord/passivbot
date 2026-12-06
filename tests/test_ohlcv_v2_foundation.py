@@ -230,6 +230,45 @@ def test_fresh_write_and_full_replacement_of_corrupt_month(tmp_path, clear_month
     np.testing.assert_array_equal(repaired.values[repaired.valid], values[repaired.valid])
 
 
+@pytest.mark.parametrize("orphan_kind", ["both", "body_only"])
+def test_partial_write_reinitializes_uncatalogued_orphan_month_files(tmp_path, orphan_kind):
+    catalog = OhlcvCatalog(tmp_path / "catalog.sqlite")
+    store = OhlcvStore(tmp_path, catalog)
+    key = ("binance", "1h", "BTC/USDT")
+    start = month_start_ts(2026, 4)
+    next_hour = start + 3_600_000
+    n_rows = rows_in_month(2026, 4, "1h")
+    paths = store.month_paths(*key, 2026, 4)
+
+    # Simulate orphan uncatalogued files left behind with junk/unverified data at row 0.
+    body = np.lib.format.open_memmap(paths.body_path, mode="w+", dtype=np.float32, shape=(n_rows, 4))
+    body[:] = np.nan
+    body[0] = np.array([999.0, 998.0, 997.0, 99.0], dtype=np.float32)
+    body.flush()
+    del body
+    if orphan_kind == "both":
+        valid = np.lib.format.open_memmap(paths.valid_path, mode="w+", dtype=np.bool_, shape=(n_rows,))
+        valid[:] = False
+        valid[0] = True
+        valid.flush()
+        del valid
+
+    # Explicit preserve_existing import still rejects uncatalogued orphan files.
+    values = np.array([[102.0, 98.0, 101.0, 5.0]], dtype=np.float32)
+    with pytest.raises(ValueError, match="uncatalogued current OHLCV chunk"):
+        store.write_rows(*key, np.array([next_hour]), values, preserve_existing=True)
+
+    # Normal partial write discards orphan bytes, writes authoritative rows, and registers checksum.
+    assert store.write_rows(*key, np.array([next_hour]), values, preserve_existing=False) == 1
+    out = store.read_range(*key, start, next_hour)
+    assert list(out.valid) == [False, True]
+    assert np.isnan(out.values[0]).all()
+    np.testing.assert_array_equal(out.values[1], values[0])
+    (chunk,) = catalog.list_chunks(*key, start, next_hour)
+    assert chunk.checksum
+    store.verify_chunk_checksum(chunk)
+
+
 def test_open_month_patch_extends_existing_chunk_and_symbol_bounds(tmp_path):
     catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
     store = OhlcvStore(tmp_path / "caches" / "ohlcvs", catalog)
