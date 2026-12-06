@@ -107,7 +107,13 @@ def launch_relay_subprocess(
             text=True,
         )
     except BaseException:
-        log_handle.close()
+        try:
+            log_handle.close()
+        except Exception as close_exc:
+            logging.warning(
+                "[monitor-dev] failed to close relay log handle after spawn error: %s",
+                close_exc,
+            )
         raise
     process._passivbot_log_handle = log_handle  # type: ignore[attr-defined]
     return process
@@ -116,16 +122,31 @@ def launch_relay_subprocess(
 def stop_relay_subprocess(process: Optional[subprocess.Popen]) -> None:
     if process is None:
         return
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5.0)
-    log_handle = getattr(process, "_passivbot_log_handle", None)
-    if log_handle is not None:
-        log_handle.close()
+    stop_error: Optional[BaseException] = None
+    try:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5.0)
+    except BaseException as exc:
+        stop_error = exc
+        raise
+    finally:
+        log_handle = getattr(process, "_passivbot_log_handle", None)
+        if log_handle is not None:
+            try:
+                log_handle.close()
+            except Exception as close_exc:
+                if stop_error is not None:
+                    logging.warning(
+                        "[monitor-dev] failed to close relay log handle after stop error: %s",
+                        close_exc,
+                    )
+                else:
+                    raise
 
 
 async def wait_for_relay(
@@ -174,6 +195,7 @@ async def run_monitor_dev(
     if log_file:
         logging.info("[monitor-dev] following bot log %s", log_file)
     relay_process: Optional[subprocess.Popen] = None
+    active_error: Optional[BaseException] = None
     try:
         if relay_healthcheck(relay_url):
             logging.info("[monitor-dev] using existing relay at %s", relay_url)
@@ -209,5 +231,18 @@ async def run_monitor_dev(
             log_bootstrap_lines=log_bootstrap_lines,
         )
         await client.run()
+    except BaseException as exc:
+        active_error = exc
+        raise
     finally:
-        stop_relay_subprocess(relay_process)
+        if relay_process is not None:
+            try:
+                stop_relay_subprocess(relay_process)
+            except Exception as stop_exc:
+                if active_error is not None:
+                    logging.warning(
+                        "[monitor-dev] failed to stop relay during cleanup: %s",
+                        stop_exc,
+                    )
+                else:
+                    raise

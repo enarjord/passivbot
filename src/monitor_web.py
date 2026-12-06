@@ -60,6 +60,7 @@ async def run_monitor_web(
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     relay_process: Optional[subprocess.Popen] = None
+    active_error: Optional[BaseException] = None
 
     try:
         if relay_healthcheck(relay_url):
@@ -100,5 +101,18 @@ async def run_monitor_web(
 
         while True:
             await asyncio.sleep(3600.0)
+    except BaseException as exc:
+        active_error = exc
+        raise
     finally:
-        stop_relay_subprocess(relay_process)
+        if relay_process is not None:
+            try:
+                stop_relay_subprocess(relay_process)
+            except Exception as stop_exc:
+                if active_error is not None:
+                    logging.warning(
+                        "[monitor-web] failed to stop relay during cleanup: %s",
+                        stop_exc,
+                    )
+                else:
+                    raise

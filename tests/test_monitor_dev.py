@@ -301,3 +301,132 @@ async def test_run_monitor_dev_stops_relay_when_client_construction_fails(monkey
         await monitor_dev.run_monitor_dev(relay_url="http://127.0.0.1:8765")
 
     assert stopped == [sentinel]
+
+
+def test_launch_relay_subprocess_preserves_spawn_error_when_log_close_fails(
+    tmp_path, monkeypatch, caplog
+):
+    import monitor_dev
+
+    class BrokenCloseHandle:
+        def __init__(self):
+            self.close_called = False
+
+        def close(self):
+            self.close_called = True
+            raise OSError("close failed")
+
+    handle = BrokenCloseHandle()
+
+    def failing_popen(*args, **kwargs):
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr("builtins.open", lambda *args, **kwargs: handle)
+    monkeypatch.setattr(monitor_dev.subprocess, "Popen", failing_popen)
+
+    with caplog.at_level("WARNING"):
+        with pytest.raises(OSError, match="spawn failed"):
+            monitor_dev.launch_relay_subprocess(
+                repo_root=str(tmp_path),
+                monitor_root=str(tmp_path / "monitor"),
+                host="127.0.0.1",
+                port=8765,
+                poll_interval_ms=250,
+                queue_size=10,
+                relay_log_file=str(tmp_path / "relay.log"),
+            )
+
+    assert handle.close_called
+    assert any("failed to close relay log handle after spawn error" in r.getMessage() for r in caplog.records)
+
+
+class _StubbornRelayProcess:
+    def __init__(self, log_handle):
+        self._passivbot_log_handle = log_handle
+        self.terminated = False
+        self.killed = False
+        self.wait_calls = 0
+
+    def poll(self):
+        return None
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.killed = True
+
+    def wait(self, timeout=None):
+        self.wait_calls += 1
+        raise subprocess.TimeoutExpired(cmd="relay", timeout=timeout)
+
+
+def test_stop_relay_subprocess_closes_log_handle_even_when_wait_times_out(tmp_path):
+    import monitor_dev
+
+    log_handle = open(tmp_path / "relay.log", "a", encoding="utf-8")
+    proc = _StubbornRelayProcess(log_handle)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        monitor_dev.stop_relay_subprocess(proc)
+
+    assert proc.terminated
+    assert proc.killed
+    assert proc.wait_calls == 2
+    assert log_handle.closed
+
+
+@pytest.mark.asyncio
+async def test_run_monitor_dev_preserves_cancellation_and_closes_log_when_stop_times_out(
+    tmp_path, monkeypatch, caplog
+):
+    import monitor_dev
+
+    log_handle = open(tmp_path / "relay.log", "a", encoding="utf-8")
+    proc = _StubbornRelayProcess(log_handle)
+    monkeypatch.setattr(monitor_dev, "resolve_latest_log_file", lambda **kwargs: None)
+    monkeypatch.setattr(monitor_dev, "relay_healthcheck", lambda relay_url: False)
+    monkeypatch.setattr(monitor_dev, "launch_relay_subprocess", lambda **kwargs: proc)
+
+    async def cancelling_wait(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(monitor_dev, "wait_for_relay", cancelling_wait)
+
+    with caplog.at_level("WARNING"):
+        with pytest.raises(asyncio.CancelledError):
+            await monitor_dev.run_monitor_dev(relay_url="http://127.0.0.1:8765")
+
+    assert proc.terminated
+    assert proc.killed
+    assert log_handle.closed
+    assert any("failed to stop relay during cleanup" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_run_monitor_dev_surfaces_stop_error_on_normal_exit(tmp_path, monkeypatch):
+    import monitor_dev
+
+    log_handle = open(tmp_path / "relay.log", "a", encoding="utf-8")
+    proc = _StubbornRelayProcess(log_handle)
+    monkeypatch.setattr(monitor_dev, "resolve_latest_log_file", lambda **kwargs: None)
+    monkeypatch.setattr(monitor_dev, "relay_healthcheck", lambda relay_url: False)
+    monkeypatch.setattr(monitor_dev, "launch_relay_subprocess", lambda **kwargs: proc)
+
+    async def ok_wait(*args, **kwargs):
+        return None
+
+    class OkClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run(self):
+            return None
+
+    monkeypatch.setattr(monitor_dev, "wait_for_relay", ok_wait)
+    monkeypatch.setattr(monitor_dev, "MonitorTuiClient", OkClient)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        await monitor_dev.run_monitor_dev(relay_url="http://127.0.0.1:8765")
+
+    assert log_handle.closed

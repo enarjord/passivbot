@@ -116,3 +116,46 @@ async def test_run_monitor_web_stops_relay_when_print_fails(monkeypatch):
         await run_monitor_web(relay_url="http://127.0.0.1:8765")
 
     assert stopped == [sentinel]
+
+
+@pytest.mark.asyncio
+async def test_run_monitor_web_preserves_cancellation_and_closes_log_when_stop_times_out(
+    tmp_path, monkeypatch, caplog
+):
+    log_handle = open(tmp_path / "relay.log", "a", encoding="utf-8")
+
+    class StubbornProcess:
+        def __init__(self):
+            self._passivbot_log_handle = log_handle
+            self.terminated = False
+            self.killed = False
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired(cmd="relay", timeout=timeout)
+
+    proc = StubbornProcess()
+    monkeypatch.setattr("monitor_web.relay_healthcheck", lambda relay_url: False)
+    monkeypatch.setattr("monitor_web.launch_relay_subprocess", lambda **kwargs: proc)
+
+    async def cancelling_wait(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr("monitor_web.wait_for_relay", cancelling_wait)
+
+    with caplog.at_level("WARNING"):
+        with pytest.raises(asyncio.CancelledError):
+            await run_monitor_web(relay_url="http://127.0.0.1:8765")
+
+    assert proc.terminated
+    assert proc.killed
+    assert log_handle.closed
+    assert any("failed to stop relay during cleanup" in r.getMessage() for r in caplog.records)
