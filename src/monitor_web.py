@@ -61,47 +61,43 @@ async def run_monitor_web(
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     relay_process: Optional[subprocess.Popen] = None
 
-    if relay_healthcheck(relay_url):
-        logging.info("[monitor-web] using existing relay at %s", relay_url)
-    else:
-        if host not in {"127.0.0.1", "localhost", "0.0.0.0"}:
-            raise ValueError(
-                f"cannot auto-launch relay for non-local relay host {host}; start it manually or use a local relay URL"
+    try:
+        if relay_healthcheck(relay_url):
+            logging.info("[monitor-web] using existing relay at %s", relay_url)
+        else:
+            if host not in {"127.0.0.1", "localhost", "0.0.0.0"}:
+                raise ValueError(
+                    f"cannot auto-launch relay for non-local relay host {host}; start it manually or use a local relay URL"
+                )
+            logging.info("[monitor-web] launching relay at %s", relay_url)
+            relay_process = launch_relay_subprocess(
+                repo_root=repo_root,
+                monitor_root=monitor_root,
+                host=host,
+                port=port,
+                poll_interval_ms=relay_poll_interval_ms,
+                queue_size=relay_queue_size,
+                relay_log_file=relay_log_file,
             )
-        logging.info("[monitor-web] launching relay at %s", relay_url)
-        relay_process = launch_relay_subprocess(
-            repo_root=repo_root,
-            monitor_root=monitor_root,
-            host=host,
-            port=port,
-            poll_interval_ms=relay_poll_interval_ms,
-            queue_size=relay_queue_size,
-            relay_log_file=relay_log_file,
-        )
-        try:
             await wait_for_relay(
                 relay_url,
                 process=relay_process,
                 relay_log_file=relay_log_file,
             )
-        except (OSError, RuntimeError):
-            stop_relay_subprocess(relay_process)
-            raise
 
-    dashboard_url = build_dashboard_url(
-        relay_url,
-        exchange=exchange,
-        user=user,
-        focus_symbol=focus_symbol,
-    )
-    logging.info("[monitor-web] dashboard available at %s", dashboard_url)
-    print(dashboard_url, flush=True)
+        dashboard_url = build_dashboard_url(
+            relay_url,
+            exchange=exchange,
+            user=user,
+            focus_symbol=focus_symbol,
+        )
+        logging.info("[monitor-web] dashboard available at %s", dashboard_url)
+        print(dashboard_url, flush=True)
 
-    if open_browser:
-        logging.info("[monitor-web] opening default browser")
-        webbrowser.open(dashboard_url, new=2)
+        if open_browser:
+            logging.info("[monitor-web] opening default browser")
+            webbrowser.open(dashboard_url, new=2)
 
-    try:
         while True:
             await asyncio.sleep(3600.0)
     finally:

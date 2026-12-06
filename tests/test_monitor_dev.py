@@ -1,3 +1,4 @@
+import asyncio
 import os
 import subprocess
 import sys
@@ -220,3 +221,83 @@ def test_monitor_dev_tool_help_runs_without_import_errors():
     assert result.returncode == 0
     assert "--relay-url" in result.stdout
     assert "--log-file" in result.stdout
+
+
+def test_launch_relay_subprocess_closes_log_handle_when_popen_raises(tmp_path, monkeypatch):
+    import monitor_dev
+
+    handles = []
+    real_open = open
+
+    def tracking_open(*args, **kwargs):
+        handle = real_open(*args, **kwargs)
+        handles.append(handle)
+        return handle
+
+    def failing_popen(*args, **kwargs):
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr("builtins.open", tracking_open)
+    monkeypatch.setattr(monitor_dev.subprocess, "Popen", failing_popen)
+
+    with pytest.raises(OSError, match="spawn failed"):
+        monitor_dev.launch_relay_subprocess(
+            repo_root=str(tmp_path),
+            monitor_root=str(tmp_path / "monitor"),
+            host="127.0.0.1",
+            port=8765,
+            poll_interval_ms=250,
+            queue_size=10,
+            relay_log_file=str(tmp_path / "relay.log"),
+        )
+
+    assert len(handles) == 1
+    assert handles[0].closed
+
+
+def _patch_dev_with_launched_relay(monkeypatch, stopped):
+    import monitor_dev
+
+    sentinel = object()
+    monkeypatch.setattr(monitor_dev, "resolve_latest_log_file", lambda **kwargs: None)
+    monkeypatch.setattr(monitor_dev, "relay_healthcheck", lambda relay_url: False)
+    monkeypatch.setattr(monitor_dev, "launch_relay_subprocess", lambda **kwargs: sentinel)
+    monkeypatch.setattr(monitor_dev, "stop_relay_subprocess", lambda process: stopped.append(process))
+    return monitor_dev, sentinel
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc_type", [asyncio.CancelledError, KeyboardInterrupt, ValueError])
+async def test_run_monitor_dev_stops_relay_when_wait_for_relay_aborts(monkeypatch, exc_type):
+    stopped = []
+    monitor_dev, sentinel = _patch_dev_with_launched_relay(monkeypatch, stopped)
+
+    async def aborting_wait(*args, **kwargs):
+        raise exc_type()
+
+    monkeypatch.setattr(monitor_dev, "wait_for_relay", aborting_wait)
+
+    with pytest.raises(exc_type):
+        await monitor_dev.run_monitor_dev(relay_url="http://127.0.0.1:8765")
+
+    assert stopped == [sentinel]
+
+
+@pytest.mark.asyncio
+async def test_run_monitor_dev_stops_relay_when_client_construction_fails(monkeypatch):
+    stopped = []
+    monitor_dev, sentinel = _patch_dev_with_launched_relay(monkeypatch, stopped)
+
+    async def ok_wait(*args, **kwargs):
+        return None
+
+    def failing_client(**kwargs):
+        raise RuntimeError("client boom")
+
+    monkeypatch.setattr(monitor_dev, "wait_for_relay", ok_wait)
+    monkeypatch.setattr(monitor_dev, "MonitorTuiClient", failing_client)
+
+    with pytest.raises(RuntimeError, match="client boom"):
+        await monitor_dev.run_monitor_dev(relay_url="http://127.0.0.1:8765")
+
+    assert stopped == [sentinel]

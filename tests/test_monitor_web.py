@@ -54,3 +54,65 @@ def test_monitor_web_tool_help_runs_without_import_errors():
     assert result.returncode == 0
     assert "--relay-url" in result.stdout
     assert "--open-browser" in result.stdout
+
+
+def _patch_web_with_launched_relay(monkeypatch, stopped):
+    sentinel = object()
+    monkeypatch.setattr("monitor_web.relay_healthcheck", lambda relay_url: False)
+    monkeypatch.setattr("monitor_web.launch_relay_subprocess", lambda **kwargs: sentinel)
+    monkeypatch.setattr("monitor_web.stop_relay_subprocess", lambda process: stopped.append(process))
+
+    async def ok_wait(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("monitor_web.wait_for_relay", ok_wait)
+    return sentinel
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc_type", [asyncio.CancelledError, KeyboardInterrupt, ValueError])
+async def test_run_monitor_web_stops_relay_when_wait_for_relay_aborts(monkeypatch, exc_type):
+    stopped = []
+    sentinel = _patch_web_with_launched_relay(monkeypatch, stopped)
+
+    async def aborting_wait(*args, **kwargs):
+        raise exc_type()
+
+    monkeypatch.setattr("monitor_web.wait_for_relay", aborting_wait)
+
+    with pytest.raises(exc_type):
+        await run_monitor_web(relay_url="http://127.0.0.1:8765")
+
+    assert stopped == [sentinel]
+
+
+@pytest.mark.asyncio
+async def test_run_monitor_web_stops_relay_when_browser_launch_fails(monkeypatch):
+    stopped = []
+    sentinel = _patch_web_with_launched_relay(monkeypatch, stopped)
+
+    def failing_open(*args, **kwargs):
+        raise RuntimeError("browser boom")
+
+    monkeypatch.setattr("monitor_web.webbrowser.open", failing_open)
+
+    with pytest.raises(RuntimeError, match="browser boom"):
+        await run_monitor_web(relay_url="http://127.0.0.1:8765", open_browser=True)
+
+    assert stopped == [sentinel]
+
+
+@pytest.mark.asyncio
+async def test_run_monitor_web_stops_relay_when_print_fails(monkeypatch):
+    stopped = []
+    sentinel = _patch_web_with_launched_relay(monkeypatch, stopped)
+
+    def failing_print(*args, **kwargs):
+        raise BrokenPipeError("stdout closed")
+
+    monkeypatch.setattr("builtins.print", failing_print)
+
+    with pytest.raises(BrokenPipeError):
+        await run_monitor_web(relay_url="http://127.0.0.1:8765")
+
+    assert stopped == [sentinel]
