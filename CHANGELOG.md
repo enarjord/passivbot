@@ -5,7 +5,11 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+<<<<<<< HEAD
 - Allow `optimize.scoring` to score the same metric from several bases, such as different suite reducers, named scenarios or a mix of both. Every entry for a repeated metric must set a named `scenario` or a `reducer`. Repeated objectives are keyed `metric.reducer` or `metric@scenario` in result records, optimizer logs and the Pareto tools (`pareto`, `pareto-plot`, compress, analyze, merge, dash and transform), while metrics scored once keep their bare names. `pareto --scenario` collapses such objectives to one per metric and drops `std` objectives. Limits now target the objective whose basis matches exactly, and each violated limit counts once in the constraint violation, even when it targets several objectives. A `penalize_if: auto` limit follows the goal of the scoring objective on its own basis, and conflicting goals require an explicit direction. Scoring objectives with a named `scenario` require suite optimization and are rejected before replay otherwise, including by the iterative backtester, which now also ranks runs by limit violation before objective values.
+=======
+- Fix the monitor relay dropping a whole poll batch when an events or history line is valid JSON but not an object (it is now skipped with a warning), and ensure `monitor_web` / `monitor_dev` attempt relay shutdown and close the relay log handle on startup, browser-launch, TUI, spawn, or cancellation failures while reporting cleanup errors without masking the active launcher error.
+>>>>>>> origin/master
 - Classify Hyperliquid read-only `POST /info` requests and CCXT preflight `POST /exchange` actions (`approveBuilderFee`, `setReferrer`) as non-order transport requests so they do not prematurely trip `position_fill_sync` / `realized_close_admission` before the actual order `POST`, while failing safe on unknown or unparseable `/exchange` writes.
 
 ## v9.0.0 - 2026-12-05

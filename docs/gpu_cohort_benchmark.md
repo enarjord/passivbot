@@ -101,9 +101,10 @@ passivbot tool gpu-cohort-benchmark --seeds 7 43 --widths 16 auto \
 raw metrics without constraint penalties or survivor selection. `gpu_best_candidates`
 identifies each GPU-selected axis extreme, with the first candidate selected on ties.
 `cpu_regret_at_gpu_best` measures its CPU disadvantage against the best CPU value
-on that axis. These axis diagnostics do not certify whole-search quality. The existing
-ADG regret/selection fields remain when maximizing CAGR is an objective. Missing or
-non-finite values on any requested axis leave ranking unassessed.
+on that axis. These axis diagnostics do not certify whole-search quality.
+`gpu_max_cagr_candidate` and `cpu_cagr_regret_of_gpu_max` are also emitted when
+maximizing CAGR is an objective. Missing or non-finite values on any requested axis
+leave ranking unassessed.
 
 Native service results must retain the direct GPU metric keys and liquidation status
 exactly. Finite metric differences may be at most eight float64 rounding units, using
@@ -178,7 +179,7 @@ To isolate first-use CuPy compilation from an existing on-disk compiler cache:
 
 ```sh
 CUPY_CACHE_DIR="$(mktemp -d)" passivbot tool gpu-cohort-benchmark \
-  --seeds 43 --widths 16 auto --adg-floor 0 --drawdown-ceiling 0.01
+  --seeds 43 --widths 16 auto --cagr-floor 0 --drawdown-ceiling 0.01
 ```
 
 In a fresh process with that empty CuPy cache, seed-43 direct first replay takes
@@ -198,7 +199,7 @@ results match the earlier cohorts exactly.
 
 ```sh
 passivbot tool gpu-cohort-benchmark --seeds 7 43 --widths 16 auto \
-  --warm-runs 3 --adg-floor 0 --drawdown-ceiling 0.01 --report cohort.json
+  --warm-runs 3 --cagr-floor 0 --drawdown-ceiling 0.01 --report cohort.json
 ```
 
 Median warm cohort seconds on the same GPU/runtime:

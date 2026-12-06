@@ -444,10 +444,14 @@ async def fetch_and_cache(self, start_ms: int, end_ms: int):
 
 ## 14. Exchanges on Hold
 
+Both previously held exchanges were retired in v9. Runtime routing (`src/passivbot.py`) and offline
+connector inspection (`src/ccxt_contracts.py`) reject these identifiers explicitly, and no adapter
+implementation remains; see [Exchange Integration Contracts](ai/features/exchange_integrations.md#supported-live-exchange-boundary).
+
 | Exchange | Status | Reason |
 |----------|--------|--------|
-| Defx | Paused | Not fully supported yet |
-| Paradex | Pending | Awaiting testing before implementation |
+| Defx | Retired (v9) | Removed in v9; no adapter implementation remains |
+| Paradex | Retired (v9) | Removed in v9; no adapter implementation remains |
 
 ---
 
