@@ -60,19 +60,70 @@ def _format_transport_request(url, method) -> str:
     return f"{verb} {path}"
 
 
+def _emit_transport_diagnostic(
+    bot,
+    *,
+    reason_code: str,
+    status: str,
+    action,
+    data: dict,
+    fallback_fmt: str,
+    fallback_args: tuple,
+) -> None:
+    emit = getattr(bot, "_emit_live_event", None)
+    if callable(emit):
+        try:
+            from live.event_bus import EventTags, EventTypes
+
+            tags = [EventTags.EXECUTION, EventTags.ORDER]
+            if isinstance(action, str) and action:
+                tags.append(action)
+            emitted = emit(
+                EventTypes.EXECUTION_AMBIGUOUS,
+                level="warning",
+                component="execution.order_write",
+                tags=tuple(tags),
+                status=status,
+                reason_code=reason_code,
+                data=data,
+            )
+            if emitted is not None:
+                return
+        except Exception:
+            pass
+    try:
+        logging.warning(fallback_fmt, *fallback_args)
+    except Exception:
+        pass
+
+
 def _is_transport_write(
-    bot, *, url=None, method="GET", headers=None, body=None
+    bot, *, url=None, method="GET", headers=None, body=None, action=None
 ) -> bool:
     classifier = getattr(bot, "_is_transport_write_request", None)
     if callable(classifier):
         try:
             result = classifier(url=url, method=method, headers=headers, body=body)
         except Exception as exc:
-            logging.warning(
-                "[order] transport write classifier failed; treating request as write | "
-                "error_type=%s request=%s",
-                type(exc).__name__,
-                _format_transport_request(url, method),
+            from live.event_bus import ReasonCodes
+
+            req = _format_transport_request(url, method)
+            err_type = type(exc).__name__
+            _emit_transport_diagnostic(
+                bot,
+                reason_code=ReasonCodes.TRANSPORT_WRITE_CLASSIFIER_FAILED,
+                status="degraded",
+                action=action,
+                data={
+                    "error_type": err_type,
+                    "request": req,
+                    "fallback": "treat_as_write",
+                },
+                fallback_fmt=(
+                    "[order] transport write classifier failed; treating request as write | "
+                    "error_type=%s request=%s"
+                ),
+                fallback_args=(err_type, req),
             )
             return True
         return True if result is None else bool(result)
@@ -94,17 +145,29 @@ def check_transport_admission(*, is_write=True, prepare_write=None, request_summ
             # A prior attempt may already exist at the exchange. Preserve its
             # ambiguous submission provenance instead of reporting "never sent".
             from ccxt.base.errors import NetworkError
+            from live.event_bus import ReasonCodes
 
             reason = "position/fill settling" if settling else "current write admission"
-            summary = request_summary() if callable(request_summary) else request_summary
-            logging.warning(
-                "[order] transport write retry deferred after submission | "
-                "reason=%s action=%s symbol=%s pside=%s request=%s",
-                reason,
-                context.action,
-                context.order.get("symbol"),
-                context.order.get("position_side") or context.order.get("pside"),
-                summary or "unknown",
+            summary = (request_summary() if callable(request_summary) else request_summary) or "unknown"
+            symbol = context.order.get("symbol")
+            pside = context.order.get("position_side") or context.order.get("pside")
+            _emit_transport_diagnostic(
+                context.bot,
+                reason_code=ReasonCodes.TRANSPORT_WRITE_RETRY_DEFERRED,
+                status="deferred",
+                action=context.action,
+                data={
+                    "defer_reason": reason,
+                    "action": context.action,
+                    "symbol": symbol,
+                    "position_side": pside,
+                    "request": summary,
+                },
+                fallback_fmt=(
+                    "[order] transport write retry deferred after submission | "
+                    "reason=%s action=%s symbol=%s pside=%s request=%s"
+                ),
+                fallback_args=(reason, context.action, symbol, pside, summary),
             )
             raise NetworkError(f"{reason} deferred a submitted request retry")
         raise WriteDeferred()
@@ -152,6 +215,7 @@ def connector_context(bot, order, action=None, *, recheck=None):
                 method=method,
                 headers=headers,
                 body=body,
+                action=context.action,
             )
             check_transport_admission(
                 is_write=is_write,

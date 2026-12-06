@@ -419,6 +419,8 @@ class ReasonCodes:
     SUBMITTED_TO_EXCHANGE = "submitted_to_exchange"
     CREATE_FAILURE_STREAK = "create_failure_streak"
     ORDER_WRITE_SIGNER_REJECTED = "order_write_signer_rejected"
+    TRANSPORT_WRITE_RETRY_DEFERRED = "transport_write_retry_deferred"
+    TRANSPORT_WRITE_CLASSIFIER_FAILED = "transport_write_classifier_failed"
     REALIZED_LOSS_GATE_BLOCKED = "realized_loss_gate_blocked"
     REALIZED_CLOSE_ADMISSION_DEFERRED = "realized_close_admission_deferred"
     REALIZED_CLOSE_ORDER_EVIDENCE_UNAVAILABLE = "realized_close_order_evidence_unavailable"

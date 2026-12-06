@@ -421,22 +421,33 @@ async def test_hyperliquid_preflight_posts_do_not_block_unstuck_close_order(capl
         assert submitted_at == [3]
         assert not admission.permits(bot, order)
 
-        # A subsequent retry of an order POST after submission must raise NetworkError and log.
-        with caplog.at_level(logging.WARNING):
-            with pytest.raises(
-                NetworkError, match="current write admission deferred a submitted request retry"
-            ):
-                await bot.cca.fetch(
-                    "https://api.hyperliquid.xyz/exchange",
-                    "POST",
-                    {},
-                    json.dumps({"action": {"type": "order", "orders": []}}),
-                )
-        assert any(
-            "transport write retry deferred after submission" in record.message
-            and "POST /exchange" in record.message
-            for record in caplog.records
-        )
+        # A subsequent retry of an order POST after submission must emit a structured event
+        # and raise NetworkError.
+        emitted_events = []
+
+        def fake_emit(event_type, **kwargs):
+            emitted_events.append((event_type, kwargs))
+            return {"event_type": event_type, **kwargs}
+
+        bot._emit_live_event = fake_emit
+        with pytest.raises(
+            NetworkError, match="current write admission deferred a submitted request retry"
+        ):
+            await bot.cca.fetch(
+                "https://api.hyperliquid.xyz/exchange",
+                "POST",
+                {},
+                json.dumps({"action": {"type": "order", "orders": []}}),
+            )
+        assert len(emitted_events) == 1
+        ev_type, ev_kwargs = emitted_events[0]
+        assert ev_type == "execution.ambiguous"
+        assert ev_kwargs["reason_code"] == "transport_write_retry_deferred"
+        assert ev_kwargs["status"] == "deferred"
+        assert ev_kwargs["data"]["request"] == "POST /exchange"
+        assert ev_kwargs["data"]["symbol"] == order["symbol"]
+        assert ev_kwargs["data"]["position_side"] == "long"
+        assert ev_kwargs["data"]["action"] == "create"
     assert len(sent_requests) == 4
 
 
@@ -484,21 +495,27 @@ async def test_guarded_fetch_malformed_url_and_classifier_fail_safe(caplog):
         for rec in caplog.records
     )
 
-    # A classifier raising or returning None fails safe to is_write=True.
+    # A classifier raising fails safe to is_write=True and emits a structured live event.
+    classifier_events = []
     bot_raising = SimpleNamespace(
         cca=DummyClient(),
         config=cfg,
         _position_fill_sync=syncmod.PositionFillSync(lambda: 0.0),
         _is_transport_write_request=lambda **kwargs: (_ for _ in ()).throw(RuntimeError("boom")),
+        _emit_live_event=lambda event_type, **kwargs: (
+            classifier_events.append((event_type, kwargs)) or {"event_type": event_type}
+        ),
     )
-    with caplog.at_level(logging.WARNING):
-        with syncmod.connector_context(bot_raising, order, "create") as transport:
-            await bot_raising.cca.fetch("https://api.example.com/info", "POST")
-            assert transport.submitted
-    assert any(
-        "transport write classifier failed; treating request as write" in rec.message
-        for rec in caplog.records
-    )
+    with syncmod.connector_context(bot_raising, order, "create") as transport:
+        await bot_raising.cca.fetch("https://api.example.com/info", "POST")
+        assert transport.submitted
+    assert len(classifier_events) == 1
+    ev_type, ev_kwargs = classifier_events[0]
+    assert ev_type == "execution.ambiguous"
+    assert ev_kwargs["reason_code"] == "transport_write_classifier_failed"
+    assert ev_kwargs["data"]["error_type"] == "RuntimeError"
+    assert ev_kwargs["data"]["request"] == "POST /info"
+    assert ev_kwargs["data"]["fallback"] == "treat_as_write"
 
     bot_none = SimpleNamespace(
         cca=DummyClient(),

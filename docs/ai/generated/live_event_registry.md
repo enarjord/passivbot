@@ -267,6 +267,8 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `state_change_detected`
 - `submitted_to_exchange`
 - `trailing_status`
+- `transport_write_classifier_failed`
+- `transport_write_retry_deferred`
 - `unresolved_create_attempt`
 - `unstuck_selection`
 - `unstuck_status`
