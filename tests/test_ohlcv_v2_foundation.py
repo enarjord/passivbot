@@ -1,4 +1,6 @@
+import os
 import sqlite3
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -155,6 +157,77 @@ def test_store_rejects_missing_chunk_checksum_on_read(tmp_path):
         store.read_range("binance", "1m", "BTC/USDT", int(ts[0]), int(ts[-1]))
     chunk_after = catalog.list_chunks("binance", "1m", "BTC/USDT", int(ts[0]), int(ts[-1]))[0]
     assert chunk_after.checksum is None
+
+
+@pytest.mark.parametrize("partial_clear", [False, True])
+def test_partial_write_rejects_corruption_before_modifying_month(tmp_path, partial_clear):
+    catalog = OhlcvCatalog(tmp_path / "catalog.sqlite")
+    store = OhlcvStore(tmp_path, catalog)
+    key = ("binance", "1h", "BTC/USDT")
+    start = month_start_ts(2026, 4)
+    next_hour = start + 3_600_000
+    values = np.array([[101, 99, 100, 10]], dtype=np.float32)
+    store.write_rows(*key, np.array([start]), values)
+    (chunk,) = catalog.list_chunks(*key, start, next_hour)
+    assert chunk.checksum
+    store.verify_chunk_checksum(chunk)
+
+    # A prior verified read can have the same size and mtime as the damaged file.
+    path = Path(chunk.body_path)
+    stat = path.stat()
+    body = np.load(path, mmap_mode="r+")
+    body[0, 0] = 999
+    body.flush()
+    del body
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    damaged_body = path.read_bytes()
+    original_valid = Path(chunk.valid_path).read_bytes()
+
+    # Even a month-sized batch retains row zero when its timestamps repeat.
+    ts = np.full(rows_in_month(2026, 4, "1h"), next_hour) if partial_clear else np.array([next_hour])
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        store.write_rows(
+            *key, ts, np.repeat(values, len(ts), axis=0), preserve_existing=False,
+            clear_valid_range_ms=(next_hour, next_hour) if partial_clear else None,
+        )
+    assert path.read_bytes() == damaged_body
+    assert Path(chunk.valid_path).read_bytes() == original_valid
+    assert catalog.list_chunks(*key, start, next_hour) == [chunk]
+
+
+@pytest.mark.parametrize("clear_month", [False, True])
+def test_fresh_write_and_full_replacement_of_corrupt_month(tmp_path, clear_month):
+    catalog = OhlcvCatalog(tmp_path / "catalog.sqlite")
+    store = OhlcvStore(tmp_path, catalog)
+    key = ("binance", "1h", "BTC/USDT")
+    start = month_start_ts(2026, 4)
+    ts = start + np.arange(rows_in_month(2026, 4, "1h")) * 3_600_000
+    values = np.tile(np.array([[102, 98, 101, 5]], dtype=np.float32), (len(ts), 1))
+    if clear_month:
+        store.ensure_month(*key, 2026, 4)
+    assert store.write_rows(*key, ts[:1], values[:1]) == 1
+    initial = store.read_range(*key, start, start)
+    assert initial.valid.all()
+    np.testing.assert_array_equal(initial.values, values[:1])
+
+    (chunk,) = catalog.list_chunks(*key, start, start)
+    body = np.load(chunk.body_path, mmap_mode="r+")
+    body[0, 0] = 999
+    body.flush()
+    del body
+    if clear_month:
+        written = store.write_rows(*key, ts[-1:], values[-1:], clear_valid_range_ms=(start, ts[-1]))
+        assert written == 1
+    else:
+        assert store.write_rows(*key, ts, values) == len(ts)
+    repaired = store.read_range(*key, start, ts[-1])
+    if clear_month:
+        assert not repaired.valid[:-1].any()
+        assert np.isnan(repaired.values[:-1]).all()
+    else:
+        assert repaired.valid.all()
+    assert repaired.valid[-1]
+    np.testing.assert_array_equal(repaired.values[repaired.valid], values[repaired.valid])
 
 
 def test_open_month_patch_extends_existing_chunk_and_symbol_bounds(tmp_path):
