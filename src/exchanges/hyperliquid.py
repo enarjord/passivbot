@@ -4,7 +4,6 @@ import math
 import random
 import time
 from copy import deepcopy
-from functools import wraps
 from urllib.parse import urlsplit
 
 import ccxt.pro as ccxt_pro
@@ -219,7 +218,6 @@ class HyperliquidBot(CCXTBot):
             self.ccp.options["defaultType"] = "swap"
             self.ccp.options["fetchMarkets"] = fetch_markets_config
             self._apply_endpoint_override(self.ccp)
-            self._install_hl_builder_fee_retry_guard(self.ccp)
         elif self.endpoint_override:
             logging.info(
                 "Skipping Hyperliquid websocket session due to custom endpoint override."
@@ -229,39 +227,6 @@ class HyperliquidBot(CCXTBot):
         self.cca.options["defaultType"] = "swap"
         self.cca.options["fetchMarkets"] = fetch_markets_config
         self._apply_endpoint_override(self.cca)
-        self._install_hl_builder_fee_retry_guard(self.cca)
-
-    @staticmethod
-    def _install_hl_builder_fee_retry_guard(client) -> None:
-        """Stop CCXT from repeating approveBuilderFee after CCXT itself disabled builderFee.
-
-        CCXT 4.5.66 catches approve_builder_fee errors, sets options['builderFee'] = False,
-        and leaves options['approvedBuilderFee'] = False, causing every subsequent
-        create_orders() call to re-post a failing approveBuilderFee request.
-        Valid approval on wallets that support it is preserved unchanged.
-        """
-        handle_approval = getattr(client, "handle_builder_fee_approval", None)
-        if not callable(handle_approval) or getattr(
-            client, "_hl_builder_fee_retry_guard", False
-        ):
-            return
-
-        @wraps(handle_approval)
-        async def guarded_handle_builder_fee_approval(*args, **kwargs):
-            if getattr(client, "_hl_builder_fee_approval_failed", False):
-                return False
-            result = await handle_approval(*args, **kwargs)
-            options = getattr(client, "options", None)
-            if (
-                isinstance(options, dict)
-                and not options.get("approvedBuilderFee", False)
-                and options.get("builderFee") is False
-            ):
-                client._hl_builder_fee_approval_failed = True
-            return result
-
-        client.handle_builder_fee_approval = guarded_handle_builder_fee_approval
-        client._hl_builder_fee_retry_guard = True
 
     def _is_transport_write_request(
         self, *, url=None, method="GET", headers=None, body=None
@@ -275,7 +240,10 @@ class HyperliquidBot(CCXTBot):
         """
         if str(method or "GET").upper() == "GET":
             return False
-        path = urlsplit(str(url or "")).path.rstrip("/").lower()
+        try:
+            path = urlsplit(str(url or "")).path.rstrip("/").lower()
+        except ValueError:
+            return True
         endpoint = path.rsplit("/", 1)[-1] if path else ""
         if endpoint == "info":
             return False

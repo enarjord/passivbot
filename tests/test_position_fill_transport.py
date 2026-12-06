@@ -207,7 +207,10 @@ def test_submission_bookkeeping_waits_for_write_and_survives_ambiguous_retry():
     "url,method,body,expected",
     [
         ("https://api.hyperliquid.xyz/exchange", "GET", None, False),
+        ("https://api.hyperliquid.xyz/exchange", None, None, False),
         ("https://api.hyperliquid.xyz/info", "POST", '{"type":"userAbstraction"}', False),
+        ("https://api.hyperliquid.xyz/info/", "post", '{"type":"userAbstraction"}', False),
+        ("https://proxy.example.com/hl/info/", "POST", '{"type":"allMids"}', False),
         ("https://api.hyperliquid.xyz/info?foo=1", "POST", '{"type":"allMids"}', False),
         (
             "https://api.hyperliquid.xyz/exchange",
@@ -224,10 +227,17 @@ def test_submission_bookkeeping_waits_for_write_and_survives_ambiguous_retry():
         (
             "https://api.hyperliquid.xyz/exchange",
             "POST",
+            bytearray(b'{"action":{"type":"approveBuilderFee","builder":"0x1"}}'),
+            False,
+        ),
+        (
+            "https://api.hyperliquid.xyz/exchange",
+            "POST",
             {"action": {"type": "setReferrer", "code": "CCXT1"}},
             False,
         ),
         ("https://api.hyperliquid.xyz/exchange", "POST", '{"action":{"type":"order"}}', True),
+        ("https://proxy.example.com/hl/exchange/", "post", '{"action":{"type":"order"}}', True),
         ("https://api.hyperliquid.xyz/exchange", "POST", '{"action":{"type":"cancel"}}', True),
         (
             "https://api.hyperliquid.xyz/exchange",
@@ -248,7 +258,7 @@ def test_submission_bookkeeping_waits_for_write_and_survives_ambiguous_retry():
             '{"action":{"type":"scheduleCancel"}}',
             True,
         ),
-        # Fail safe to True for unknown actions, malformed JSON, or unknown endpoints.
+        # Fail safe to True for unknown actions, malformed JSON/UTF-8/URLs, or unknown endpoints.
         (
             "https://api.hyperliquid.xyz/exchange",
             "POST",
@@ -256,10 +266,13 @@ def test_submission_bookkeeping_waits_for_write_and_survives_ambiguous_retry():
             True,
         ),
         ("https://api.hyperliquid.xyz/exchange", "POST", "not-json", True),
+        ("https://api.hyperliquid.xyz/exchange", "POST", b"\xff\xfe", True),
         ("https://api.hyperliquid.xyz/exchange", "POST", None, True),
         ("https://api.hyperliquid.xyz/exchange", "POST", '["not-a-dict"]', True),
         ("https://api.hyperliquid.xyz/exchange", "POST", '{"action":"bad"}', True),
         ("https://api.hyperliquid.xyz/other", "POST", '{"action":{"type":"approveBuilderFee"}}', True),
+        ("https://[::1", "POST", '{"action":{"type":"approveBuilderFee"}}', True),
+        ("https://[::1", "GET", None, False),
     ],
 )
 def test_hyperliquid_transport_write_classification(url, method, body, expected):
@@ -428,46 +441,71 @@ async def test_hyperliquid_preflight_posts_do_not_block_unstuck_close_order(capl
 
 
 @pytest.mark.asyncio
-async def test_hyperliquid_builder_fee_retry_guard_preserves_success_and_stops_failed_loop():
-    import ccxt.async_support as ccxt_async
-    from exchanges.hyperliquid import HyperliquidBot
+async def test_guarded_fetch_malformed_url_and_classifier_fail_safe(caplog):
+    import logging
+    from ccxt.base.errors import NetworkError
 
-    # Case 1: API/agent wallet where approve_builder_fee fails -> CCXT sets builderFee=False
-    # while leaving approvedBuilderFee=False. Guard stops repeating failed approveBuilderFee.
-    failing_client = ccxt_async.hyperliquid({})
-    try:
-        HyperliquidBot._install_hl_builder_fee_retry_guard(failing_client)
-        fail_calls = []
+    seen = []
 
-        async def fail_approve(builder, max_fee_rate):
-            fail_calls.append((builder, max_fee_rate))
-            raise RuntimeError("agent wallet cannot approve builder fee")
+    class DummyClient:
+        async def fetch(self, url, method="GET", headers=None, body=None):
+            seen.append((method, url))
+            return {"ok": True}
 
-        failing_client.approve_builder_fee = fail_approve
-        await failing_client.handle_builder_fee_approval()
-        await failing_client.handle_builder_fee_approval()
-        await failing_client.handle_builder_fee_approval()
-        assert len(fail_calls) == 1
-        assert failing_client.options.get("builderFee") is False
-        assert not failing_client.options.get("approvedBuilderFee", False)
-    finally:
-        await failing_client.close()
+    cfg = {"bot": {"portfolio": {"risk": {"hsl": {"scope": "coin"}}}}}
+    order = {"symbol": "BTC/USDT:USDT", "position_side": "long"}
+    bot = SimpleNamespace(
+        cca=DummyClient(),
+        config=cfg,
+        _position_fill_sync=syncmod.PositionFillSync(lambda: 0.0),
+    )
 
-    # Case 2: Main wallet where approve_builder_fee succeeds -> attribution is preserved.
-    ok_client = ccxt_async.hyperliquid({})
-    try:
-        HyperliquidBot._install_hl_builder_fee_retry_guard(ok_client)
-        ok_calls = []
+    # Default bot (no custom classifier): POST counts as a write.
+    with syncmod.connector_context(bot, order, "create") as transport:
+        await bot.cca.fetch("https://api.example.com/order", "POST", {}, "{}")
+        assert transport.submitted
 
-        async def ok_approve(builder, max_fee_rate):
-            ok_calls.append((builder, max_fee_rate))
-            return {"status": "ok"}
+    # Outside a write context, malformed URLs pass straight through without raising.
+    await bot.cca.fetch("https://[::1", "GET")
+    assert seen[-1] == ("GET", "https://[::1")
 
-        ok_client.approve_builder_fee = ok_approve
-        assert await ok_client.handle_builder_fee_approval() is True
-        assert await ok_client.handle_builder_fee_approval() is True
-        assert len(ok_calls) == 1
-        assert ok_client.options.get("approvedBuilderFee") is True
-        assert not getattr(ok_client, "_hl_builder_fee_approval_failed", False)
-    finally:
-        await ok_client.close()
+    # Inside a write context, a malformed URL fails safe to write and logs verb-only summary.
+    allow = [True]
+    with syncmod.connector_context(bot, order, "create", recheck=lambda _: allow[0]) as transport:
+        await bot.cca.fetch("https://[::1", "POST")
+        assert transport.submitted
+        allow[0] = False
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(NetworkError, match="submitted request retry"):
+                await bot.cca.fetch("https://[::1", "POST")
+    assert any(
+        "transport write retry deferred after submission" in rec.message
+        and "request=POST" in rec.message
+        for rec in caplog.records
+    )
+
+    # A classifier raising or returning None fails safe to is_write=True.
+    bot_raising = SimpleNamespace(
+        cca=DummyClient(),
+        config=cfg,
+        _position_fill_sync=syncmod.PositionFillSync(lambda: 0.0),
+        _is_transport_write_request=lambda **kwargs: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    with caplog.at_level(logging.WARNING):
+        with syncmod.connector_context(bot_raising, order, "create") as transport:
+            await bot_raising.cca.fetch("https://api.example.com/info", "POST")
+            assert transport.submitted
+    assert any(
+        "transport write classifier failed; treating request as write" in rec.message
+        for rec in caplog.records
+    )
+
+    bot_none = SimpleNamespace(
+        cca=DummyClient(),
+        config=cfg,
+        _position_fill_sync=syncmod.PositionFillSync(lambda: 0.0),
+        _is_transport_write_request=lambda **kwargs: None,
+    )
+    with syncmod.connector_context(bot_none, order, "create") as transport:
+        await bot_none.cca.fetch("https://api.example.com/info", "POST")
+        assert transport.submitted
