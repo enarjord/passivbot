@@ -156,14 +156,34 @@ def _sample_order(key):
     return scope != "current", symbol, span
 
 
-def _record_degraded_inputs(bot, degraded, failures_by_symbol):
+def _record_degraded_inputs(
+    bot, degraded, failures_by_symbol, *, complete=(), unavailable=()
+):
     """Report best-effort RMS windows on transition, with a bounded reminder."""
     state = getattr(bot, "_rms_degraded_input_state", None) or {}
     previous = state.get("kinds", {})
     warned_at = state.get("warned_at")
     current = {key: _degradation_kinds(quality) for key, quality in degraded.items()}
+    complete_set = set(complete)
+    unavailable_set = set(unavailable)
     entered = sorted((key for key in current if previous.get(key) != current[key]), key=_sample_order)
-    cleared = sorted((key for key in previous if key not in current), key=_sample_order)
+    recovered = sorted(
+        (key for key in previous if key not in current and key in complete_set),
+        key=_sample_order,
+    )
+    lost_availability = sorted(
+        (key for key in previous if key not in current and key in unavailable_set),
+        key=_sample_order,
+    )
+    dropped = sorted(
+        (
+            key
+            for key in previous
+            if key not in current and key not in complete_set and key not in unavailable_set
+        ),
+        key=_sample_order,
+    )
+    cleared = sorted(recovered + lost_availability + dropped, key=_sample_order)
     now = time.monotonic()
     reminder_due = bool(current) and (
         warned_at is None or now - warned_at >= DEGRADED_REMINDER_SECONDS
@@ -183,32 +203,56 @@ def _record_degraded_inputs(bot, degraded, failures_by_symbol):
         )
         for key in sample_keys[:_DEGRADED_SAMPLE_LIMIT]
     ]
+    if current:
+        transition = "entered" if entered else "cleared" if cleared else "reminder"
+        level = "warning"
+        status = "degraded"
+        cleared_sample_keys = cleared
+    elif lost_availability:
+        # Never claim inputs are complete again when a previously degraded
+        # window became stale or unavailable instead of recovering to exact 1m.
+        transition = "unavailable"
+        level = "warning"
+        status = "unavailable"
+        cleared_sample_keys = lost_availability
+    elif recovered:
+        transition = "cleared"
+        level = "info"
+        status = "recovered"
+        cleared_sample_keys = recovered
+    else:
+        transition = "dropped"
+        level = "info"
+        status = "cleared"
+        cleared_sample_keys = dropped
     data = {
-        "transition": "entered" if entered else "cleared" if cleared else "reminder",
+        "transition": transition,
         "degraded_windows": len(current),
         "entered_windows": len(entered),
         "cleared_windows": len(cleared),
+        "recovered_windows": len(recovered),
+        "unavailable_windows": len(lost_availability),
+        "dropped_windows": len(dropped),
         "kinds": sorted({kind for kinds in current.values() for kind in kinds}),
         "samples": samples,
         "more_windows": max(0, len(current) - len(samples)),
         "cleared_samples": [
             {"symbol": token(symbol, 32), "scope": scope, "span_minutes": float(span)}
-            for symbol, scope, span in cleared[:_DEGRADED_SAMPLE_LIMIT]
+            for symbol, scope, span in cleared_sample_keys[:_DEGRADED_SAMPLE_LIMIT]
         ],
     }
-    level = "warning" if current else "info"
     event = emit_event(bot, {
         "event_type": EventTypes.EMA_RMS_DEGRADED_INPUTS,
         "level": level,
         "component": "ema.rms",
         "tags": [EventTags.EMA, EventTags.FALLBACK],
-        "status": "degraded" if current else "recovered",
+        "status": status,
         "data": data,
     })
     console = getattr(bot, "_live_event_console_available", None)
     if event is None or not (callable(console) and console()):
         logging.log(
-            logging.WARNING if current else logging.INFO,
+            logging.WARNING if level == "warning" else logging.INFO,
             format_rms_degraded_inputs_console(data),
         )
 
@@ -261,10 +305,14 @@ async def read_required(bot, symbols, cache_only_symbols, forager_age_by_symbol=
 
     final_end = int(bot.get_exchange_time()) // ONE_MIN_MS * ONE_MIN_MS - ONE_MIN_MS
     # Values were computed for `end`. A single minute boundary crossed while
-    # reading must not discard them; a longer read is checked at its final end.
-    reference_end = end if 0 <= final_end - end <= ONE_MIN_MS else final_end
+    # reading must not discard current-scope values, while a longer read is
+    # checked at its final end. Forager scope is always checked against
+    # `final_end` so scores never exceed their configured `forager_max_age_ms`.
+    current_reference_end = end if 0 <= final_end - end <= ONE_MIN_MS else final_end
     quality_of = getattr(bot.cm, "rms_input_quality", None)
     degraded = {}
+    complete_windows = set()
+    unavailable_windows = set()
     missing = {}
     provisional_windows = {"current": 0, "forager": 0}
     max_missing_minutes = 0
@@ -272,6 +320,7 @@ async def read_required(bot, symbols, cache_only_symbols, forager_age_by_symbol=
         for scope, values in observations.get(symbol, {}).items():
             output = current[symbol] if scope == "current" else ranking[symbol]
             age_ms = 0 if scope == "current" else ages[symbol]
+            reference_end = current_reference_end if scope == "current" else final_end
             for span, observation in values.items():
                 value, source_end = observation
                 # Earlier symbols may have been corrected during a later read.
@@ -286,10 +335,15 @@ async def read_required(bot, symbols, cache_only_symbols, forager_age_by_symbol=
                     quality = quality_of(symbol, scope, span) if callable(quality_of) else None
                     if quality is not None:
                         degraded[(symbol, scope, span)] = quality
+                    else:
+                        complete_windows.add((symbol, scope, span))
         unavailable = {
             "current": sorted(spans["current"] - current[symbol].keys()),
             "forager": sorted(spans["forager"] - ranking[symbol].keys()),
         }
+        for scope, missing_spans in unavailable.items():
+            for span in missing_spans:
+                unavailable_windows.add((symbol, scope, span))
         if any(unavailable.values()):
             missing[symbol] = unavailable
     if max_missing_minutes:
@@ -304,6 +358,12 @@ async def read_required(bot, symbols, cache_only_symbols, forager_age_by_symbol=
     }
     run_diagnostic_step(
         "record degraded RMS inputs",
-        lambda: _record_degraded_inputs(bot, degraded, failures_by_symbol),
+        lambda: _record_degraded_inputs(
+            bot,
+            degraded,
+            failures_by_symbol,
+            complete=complete_windows,
+            unavailable=unavailable_windows,
+        ),
     )
     return current, ranking, missing

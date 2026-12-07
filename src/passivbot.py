@@ -18773,9 +18773,12 @@ class Passivbot:
         # Historical repair shares the fetch budget without delaying tail refreshes.
         target_age_ms = self._forager_target_staleness_ms(len(surface_specs), max_calls)
 
-        # Historical repair uses 1m rows but has an independent scheduling key
-        # and shares the fetch budget without changing the tail-age allowance.
+        # Historical repair uses 1m rows; coarse supplementation warms native
+        # 15m/1h shards for cache-only planning when 1m history is incomplete or
+        # venue-bounded. Both have independent scheduling keys and share the
+        # fetch budget without changing the tail-age allowance.
         history_job = "1m_history"
+        rms_coarse_job = "rms_coarse"
         rms_spans: dict[str, float] = {}
         required_by_side = {
             side: {
@@ -18818,6 +18821,10 @@ class Passivbot:
             (history_job, symbol, self.cm.rms_history_candle_count(span))
             for symbol, span in rms_spans.items()
         )
+        surface_specs.extend(
+            (rms_coarse_job, symbol, self.cm.rms_history_candle_count(span))
+            for symbol, span in rms_spans.items()
+        )
         attempted_surfaces: set[tuple[str, str]] = set()
         Passivbot._record_forager_startup_refresh(self, required_by_side, attempted_surfaces)
         if not surface_specs:
@@ -18852,7 +18859,7 @@ class Passivbot:
             key=lambda item: (
                 int(surface_checks.get((item[1], item[0]), 0) or 0),
                 str(item[1]),
-                0 if item[0] == "1m" else 1,
+                0 if item[0] == "1m" else 1 if item[0] == "1h" else 2 if item[0] == history_job else 3,
             )
         )
         health_scan_budget = min(len(surface_specs), max(8, int(budget) * 4))
@@ -18886,6 +18893,21 @@ class Passivbot:
                         int(surface_attempts.get(surface_key, 0)), 1, 2, 0, f"{sym}:{job_kind}"
                     )
                     stale.append((priority, sym, job_kind, required_candles, {"repair_page": page}))
+                continue
+            if job_kind == rms_coarse_job:
+                supplement = self.cm.plan_rms_coarse_supplement(
+                    sym, rms_spans[sym], now_ms=history_now,
+                )
+                surface_checks[surface_key] = int(utc_ms())
+                if supplement is None:
+                    attempted_surfaces.add(surface_key)
+                else:
+                    priority = (
+                        int(surface_attempts.get(surface_key, 0)), 1, 3, 0, f"{sym}:{job_kind}"
+                    )
+                    stale.append(
+                        (priority, sym, job_kind, required_candles, {"coarse_supplement": supplement})
+                    )
                 continue
             timeframe = job_kind
             surface_health = Passivbot._candidate_candle_surface_health(
@@ -19027,7 +19049,12 @@ class Passivbot:
         ):
             surface_time_slice_expired = False
             repair_history = job_kind == history_job
-            timeframe = "1m" if repair_history else job_kind
+            supplement_coarse = job_kind == rms_coarse_job
+            timeframe = (
+                pre_health["coarse_supplement"][0]
+                if supplement_coarse
+                else ("1m" if repair_history else job_kind)
+            )
             surface_key = (sym, job_kind)
             if Passivbot._shutdown_requested(self):
                 logging.debug("[shutdown] aborting forager candle refresh")
@@ -19054,18 +19081,25 @@ class Passivbot:
             if attempt_budget <= 0:
                 break
             try:
-                period_ms = ONE_MIN_MS if timeframe != "1h" else 60 * ONE_MIN_MS
-                end_ts = int(end_ts_by_timeframe[timeframe])
-                start_ts = end_ts - period_ms * max(1, int(required_candles))
-                if repair_history:
+                if supplement_coarse:
+                    timeframe, start_ts, end_ts = pre_health["coarse_supplement"]
+                elif repair_history:
                     start_ts, end_ts = pre_health["repair_page"]
+                else:
+                    period_ms = ONE_MIN_MS if timeframe != "1h" else 60 * ONE_MIN_MS
+                    end_ts = int(end_ts_by_timeframe[timeframe])
+                    start_ts = end_ts - period_ms * max(1, int(required_candles))
                 surface_checks[surface_key] = int(utc_ms())
                 self._forager_surface_check_ms = surface_checks
                 surface_attempts[surface_key] = int(utc_ms())
                 self._forager_surface_attempt_ms = surface_attempts
                 attempted_surfaces.add(surface_key)
                 Passivbot._record_forager_startup_refresh(self, required_by_side, attempted_surfaces)
-                if repair_history:
+                if supplement_coarse:
+                    candle_task = self.cm.supplement_rms_coarse_history(
+                        sym, timeframe, start_ts, end_ts
+                    )
+                elif repair_history:
                     candle_task = self.cm.repair_completed_minute_page(sym, start_ts, end_ts)
                 elif Passivbot._forager_ws_rest_audit_due(
                     self,
@@ -19127,13 +19161,26 @@ class Passivbot:
                     refreshed = candle_fetch_task.result()
                 else:
                     refreshed = await candle_task
-                if repair_history:
+                if supplement_coarse:
                     if not refreshed:
                         surface_failure_retry_after[surface_key] = (
                             int(utc_ms()) + _FORAGER_TERMINAL_EMPTY_RETRY_MS
                         )
                     else:
                         surface_failure_retry_after.pop(surface_key, None)
+                    self._forager_surface_failure_retry_after_ms = surface_failure_retry_after
+                    logging.debug(
+                        "[candle] RMS coarse supplement | symbol=%s tf=%s start=%d end=%d rows=%d required=%d",
+                        Passivbot._log_symbol(sym), timeframe, start_ts, end_ts, refreshed, required_candles,
+                    )
+                elif repair_history:
+                    if not refreshed:
+                        surface_failure_retry_after[surface_key] = (
+                            int(utc_ms()) + _FORAGER_TERMINAL_EMPTY_RETRY_MS
+                        )
+                    else:
+                        surface_failure_retry_after.pop(surface_key, None)
+                    self._forager_surface_failure_retry_after_ms = surface_failure_retry_after
                     logging.debug(
                         "[candle] RMS history repair | symbol=%s start=%d end=%d rows=%d required=%d",
                         Passivbot._log_symbol(sym), start_ts, end_ts, refreshed, required_candles,

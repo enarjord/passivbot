@@ -125,8 +125,10 @@ synthetic 15m or 1h minutes, bridged unverified minutes, or a lookback shorter t
 samples (current scope first) carries the symbol, scope, span, exact 1m, synthetic 15m and 1h,
 bridged and lookback minutes, the ideal lookback, and bounded coarse-read failure types;
 `more_windows` counts the rest. A window entering or changing its kinds emits a warning, an
-unchanged set repeats at most every 15 minutes, and clearing every window emits one info record.
-Both levels project to the console and text log.
+unchanged set repeats at most every 15 minutes, recovery to complete exact-1m inputs emits one info
+record (`status=recovered`), loss of availability emits a warning (`status=unavailable`), and scope
+removal emits info (`transition=dropped`) without claiming complete inputs. Both levels project to
+the console and text log.
 
 ## EMA Preparation Timings
 

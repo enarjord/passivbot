@@ -327,12 +327,11 @@ async def test_candidate_rms_repairs_history_in_pages_with_fresh_ws_tail_and_res
 
 
 def _best_effort_rms(closes, span):
-    """Replay a short close suffix as get_rms_emas does: zero leading returns."""
-    import passivbot_rust as pbr
+    """Replay a short close suffix with the same closed-form bias correction as get_rms_emas."""
+    from candlestick_manager import _rms_directionality_score
 
     count = CandlestickManager.rms_history_candle_count(span)
-    closes = [float(close) for close in closes]
-    return pbr.calc_signed_rms_directionality([closes[0]] * (count - len(closes)) + closes, span)
+    return _rms_directionality_score([float(close) for close in closes], span, count)
 
 
 @pytest.mark.asyncio

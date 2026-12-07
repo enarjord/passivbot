@@ -245,16 +245,20 @@ contexts or consecutive-use counters.
 
 Live RMS directionality uses the same per-gap and missing-minute limits over each full RMS
 replay window. A bounded internal gap repeats the previous close on the minute grid. Unverified
-trailing gaps supply no RMS basis: a score needs an exact newest minute within its scope's age.
-When no complete exact window exists, live RMS is best-effort rather than unavailable. Missing
-history before that newest minute, including leading history and internal gaps beyond the
+trailing gaps and synthetic-only windows supply no RMS basis: every selected window must end on an
+authoritative 1m minute within its scope's age (checked against the final cutoff for Forager
+scope). When no complete exact window exists, live RMS is best-effort rather than unavailable.
+Missing history before that newest minute, including leading history and internal gaps beyond the
 bounded-gap limits, is supplemented in memory from complete 15m and then 1h candles; exact 1m
-rows always win and synthetic rows are never persisted. If the supplemented series is still
-short, its newest contiguous run (at least two closes, starting after any over-budget bridged
-minute) is replayed as if the missing prefix carried no returns. Healthy complete 1m windows read
-no coarse tier. Rust receives an ordinary finite score; backtests are unchanged. Best-effort and
-provisional scores leave background repair eligible, canonical 1m repair invalidates affected
-scores, and the event stream reports each degraded window's source breakdown and lookback.
+rows always win and synthetic rows are never persisted. If the supplemented series is still short,
+its newest contiguous run ending on an authoritative 1m minute (at least two closes, starting after
+any over-budget bridged minute) is replayed with front-padding and closed-form short-window bias
+correction `1 / sqrt(1 - (1 - alpha)^k)` clamped to `[-1, 1]` so short histories do not gain an
+attenuation advantage in Forager ranking. Healthy complete 1m windows read no coarse tier and remain
+bit-identical to Rust. Backtests are unchanged. Best-effort and provisional scores leave background
+1m repair and coarse supplementation eligible, canonical 1m and coarse updates invalidate affected
+degraded scores (and concurrent 1m repairs prevent publishing stale pre-await snapshots), and the
+event stream reports each degraded window's source breakdown and lookback.
 
 Protective panic and reduce-only actions may proceed when their own account-critical and
 symbol-scoped requirements are fresh, even if unrelated strategy surfaces are unavailable.

@@ -3375,9 +3375,23 @@ def format_rms_degraded_inputs_console(data: Mapping[str, Any]) -> str:
             else {}
         )
         symbol = _bounded_ema_console_text(str(first.get("symbol") or "unknown"), limit=32)
+        transition = data.get("transition")
+        unavailable_windows = _data_int(data, "unavailable_windows") or 0
+        recovered_windows = _data_int(data, "recovered_windows") or 0
+        dropped_windows = _data_int(data, "dropped_windows") or 0
+        if transition == "unavailable" or (unavailable_windows > 0 and recovered_windows == 0):
+            return (
+                f"[ema] RMS directionality best-effort windows now unavailable | "
+                f"unavailable={unavailable_windows or cleared} sample={symbol}"
+            )
+        if transition == "dropped":
+            return (
+                f"[ema] RMS directionality best-effort tracking cleared | "
+                f"dropped={dropped_windows or cleared} sample={symbol}"
+            )
         return (
-            f"[ema] RMS directionality inputs complete again | cleared={cleared} "
-            f"sample={symbol}"
+            f"[ema] RMS directionality inputs complete again | "
+            f"cleared={recovered_windows or cleared} sample={symbol}"
         )
 
     def count(name: str) -> int:
@@ -3418,6 +3432,8 @@ def format_held_entry_availability_console(
     if data.get("status") == "resumed":
         return f"{prefix} held entries resumed after suppression{duration}"
     if data.get("status") != "suppressed":
+        if data.get("transition") == "entries_disabled":
+            return f"{prefix} held entry suppression cleared (entries disabled){duration}"
         return f"{prefix} held entry suppression cleared (position closed){duration}"
     spans = data.get("rms_current_unavailable_spans")
     cause = (

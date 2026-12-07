@@ -124,6 +124,7 @@ class _RmsEmaMemo(NamedTuple):
     ideal_closes: int = 0
     synthetic_15m_minutes: int = 0
     synthetic_1h_minutes: int = 0
+    remote_attempted: bool = False
 
     @property
     def degraded(self) -> bool:
@@ -151,10 +152,40 @@ class _RmsSeries(NamedTuple):
 
 # Coarse tiers used to supplement missing RMS history, finest first.
 _RMS_SUPPLEMENT_TIMEFRAMES = frozenset({"1m", "15m", "1h"})
+_RMS_SUPPLEMENT_COARSE_TIERS = (("15m", 15), ("1h", 60))
+_RMS_SUPPLEMENT_COARSE_TF_MS = frozenset({15 * ONE_MIN_MS, 60 * ONE_MIN_MS})
 # Coarse supplement buckets are historical; refetch them remotely at most this often.
 _RMS_SUPPLEMENT_REMOTE_INTERVAL_MS = 15 * ONE_MIN_MS
+_RMS_SUPPLEMENT_ATTEMPT_CACHE_CAP = 2048
 # A replay needs at least one return.
 _RMS_MIN_BEST_EFFORT_CLOSES = 2
+
+
+def _rms_directionality_score(closes: list[float], span: float, count: int) -> float:
+    """Replay closes through Rust's RMS estimator with short-window bias correction.
+
+    Unpadded full windows (``len(closes) == count``) return Rust's result
+    bit-identically. When front-padding with the first close is required
+    (``len(closes) < count``), the zero-seeded EMA weight sum over ``k``
+    available returns is ``1 - (1 - alpha)^k``, which attenuates ``abs(score)``
+    by ``sqrt(1 - (1 - alpha)^k)``. Dividing by that exact closed-form factor
+    restores scale parity with full windows (e.g. a 2-close constant trend
+    scores ±1.0 just like a full-window constant trend) while keeping flat
+    closes at 0.0 and clamping to ``[-1.0, 1.0]``.
+    """
+    available = len(closes)
+    padded = [closes[0]] * (count - available) + closes if available < count else closes
+    raw = pbr.calc_signed_rms_directionality(padded, span)
+    if available >= count or raw == 0.0:
+        return raw
+    k = available - 1
+    alpha = 2.0 / (span + 1.0)
+    if alpha >= 1.0:
+        return raw
+    weight_sum = -math.expm1(k * math.log1p(-alpha))
+    if weight_sum <= 0.0:
+        return raw
+    return max(-1.0, min(1.0, raw / math.sqrt(weight_sum)))
 
 
 # High-volume storage and fetch diagnostics are emitted at TRACE.
@@ -826,10 +857,19 @@ def _synthesize_1m_vectorized(arr: np.ndarray, minutes: int) -> np.ndarray:
         and np.isfinite(bv).all()
     ):
         raise ValueError("all OHLCV values must be finite")
+    # Python's scalar max(a, b) / min(a, b) return the first operand on ties
+    # (including +0.0 vs -0.0), whereas np.maximum / np.minimum normalize zero
+    # sign bits. Use np.where so vectorized output stays byte-identical.
+    def _py_max(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        return np.where(a >= b, a, b)
+
+    def _py_min(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        return np.where(a <= b, a, b)
+
     swapped = h < l
     h, l = np.where(swapped, l, h), np.where(swapped, h, l)
-    o = np.minimum(np.maximum(o, l), h)
-    c = np.minimum(np.maximum(c, l), h)
+    o = _py_min(_py_max(o, l), h)
+    c = _py_min(_py_max(c, l), h)
 
     last_idx = minutes - 1
     pivot_a = min(last_idx, max(1, minutes // 3))
@@ -850,18 +890,18 @@ def _synthesize_1m_vectorized(arr: np.ndarray, minutes: int) -> np.ndarray:
         cols = minute_idx[i0:stop]
         ratio = (cols - i0) / max(1, i1 - i0)
         values = v0[:, None] + (v1 - v0)[:, None] * ratio[None, :]
-        path[:, i0:stop] = np.minimum(np.maximum(values, l[:, None]), h[:, None])
+        path[:, i0:stop] = _py_min(_py_max(values, l[:, None]), h[:, None])
 
     opens = np.empty_like(path)
     opens[:, 0] = o
     opens[:, 1:] = path[:, :-1]
-    highs = np.maximum(opens, path)
-    lows = np.minimum(opens, path)
+    highs = _py_max(opens, path)
+    lows = _py_min(opens, path)
     high_idx = np.where(up, pivot_b, pivot_a)
     low_idx = np.where(up, pivot_a, pivot_b)
     rows = np.arange(arr.size)
-    highs[rows, high_idx] = np.maximum(highs[rows, high_idx], h)
-    lows[rows, low_idx] = np.minimum(lows[rows, low_idx], l)
+    highs[rows, high_idx] = _py_max(highs[rows, high_idx], h)
+    lows[rows, low_idx] = _py_min(lows[rows, low_idx], l)
 
     out = np.empty(arr.size * minutes, dtype=CANDLE_DTYPE)
     out["ts"] = (
@@ -1615,6 +1655,7 @@ class CandlestickManager:
         self._ema_cache: Dict[
             str, Dict[Tuple[str, float, str], Tuple[float, int, int] | _RmsEmaMemo]
         ] = {}
+        self._ema_invalidation_gen: Dict[Tuple[str, int], int] = {}
         self._ema_inputs: Dict[str, Dict[Tuple[str, float, str], np.ndarray]] = {}
         # Compatibility attribute retained for older monitor/tool code.  The
         # candlestick manager no longer owns current in-progress prices.
@@ -2649,6 +2690,8 @@ class CandlestickManager:
             if existing is not None and self._ema_index_content(existing) != self._ema_index_content(idx):
                 # Another writer changed or removed historical source content.
                 # Its continuation cannot be proven from our bounded EMA window.
+                self._invalidate_ema_cache(symbol, timeframe=tf_norm)
+            elif existing is None and idx.get("shards") and symbol in self._ema_cache:
                 self._invalidate_ema_cache(symbol, timeframe=tf_norm)
             self._index[key] = idx
             self._index_mtime[key] = current_mtime
@@ -3827,12 +3870,39 @@ class CandlestickManager:
             self._check_synthetic_replacement(symbol, arr)
 
         if tf_norm != "1m":
+            existing_tf = self._load_from_disk(
+                symbol,
+                int(arr[0]["ts"]),
+                int(arr[-1]["ts"]),
+                timeframe=tf_norm,
+                merge_memory_cache=False,
+            )
+            incoming_unique = self._merge_overwrite(np.empty((0,), dtype=CANDLE_DTYPE), arr)
+            changed = np.ones(incoming_unique.size, dtype=bool)
+            if existing_tf is not None and existing_tf.size and incoming_unique.size:
+                positions = np.searchsorted(existing_tf["ts"], incoming_unique["ts"])
+                inside = positions < existing_tf.size
+                changed[inside] = existing_tf[positions[inside]] != incoming_unique[inside]
+            tf_changed = bool(np.any(changed))
+            tf_changed_from_ts = (
+                int(incoming_unique["ts"][changed][0]) if tf_changed else None
+            )
             self._save_range_incremental(
                 symbol,
                 arr,
                 timeframe=tf_norm,
                 defer_index=defer_index,
             )
+            if tf_changed and tf_changed_from_ts is not None:
+                self._invalidate_ema_cache(
+                    symbol, timeframe=tf_norm, changed_from_ts=tf_changed_from_ts
+                )
+                self._invalidate_tf_range_cache(
+                    symbol,
+                    timeframe=tf_norm,
+                    start_ts=tf_changed_from_ts,
+                    end_ts=int(incoming_unique["ts"][changed][-1]),
+                )
         if persist_before_cache:
             idx = self._ensure_symbol_index(symbol, tf="1m")
             meta = idx.setdefault("meta", {})
@@ -3917,21 +3987,58 @@ class CandlestickManager:
         )
         return 0
 
+    def _ema_generation(self, symbol: str, timeframe: str) -> int:
+        gens = self.__dict__.get("_ema_invalidation_gen")
+        if not gens:
+            return 0
+        return int(gens.get((symbol, _tf_to_ms(timeframe)), 0))
+
+    def _bump_ema_generation(self, symbol: str, timeframe: Optional[str] = None) -> None:
+        gens = self.__dict__.setdefault("_ema_invalidation_gen", {})
+        if timeframe is None:
+            tf_ms_values = {ONE_MIN_MS, *_RMS_SUPPLEMENT_COARSE_TF_MS}
+            for sym, tf_ms in list(gens):
+                if sym == symbol:
+                    tf_ms_values.add(tf_ms)
+            for tf_ms in tf_ms_values:
+                key = (symbol, tf_ms)
+                gens[key] = gens.get(key, 0) + 1
+        else:
+            key = (symbol, _tf_to_ms(timeframe))
+            gens[key] = gens.get(key, 0) + 1
+
     def _invalidate_ema_cache(
         self, symbol: str, *, timeframe: Optional[str] = None, changed_from_ts: Optional[int] = None
     ) -> None:
         """Discard affected history, while retaining scalars across pure appends."""
+        self._bump_ema_generation(symbol, timeframe)
         cache = self._ema_cache.get(symbol, {})
-        tf_key = str(_tf_to_ms(timeframe)) if timeframe is not None else None
-        retained = {
-            key: value for key, value in cache.items()
-            if (tf_key is not None and (len(key) < 3 or str(key[2]) != tf_key))
-            or (
+        tf_ms = _tf_to_ms(timeframe) if timeframe is not None else None
+        tf_key = str(tf_ms) if tf_ms is not None else None
+        is_rms_coarse = tf_ms in _RMS_SUPPLEMENT_COARSE_TF_MS
+        retained = {}
+        for key, value in cache.items():
+            # Degraded RMS memos (whether already supplemented or still short)
+            # depend on native 15m/1h availability and corrections.
+            is_degraded_rms = (
+                is_rms_coarse
+                and isinstance(value, _RmsEmaMemo)
+                and value.degraded
+            )
+            tf_matches = (
+                tf_key is None
+                or (len(key) >= 3 and str(key[2]) == tf_key)
+                or is_degraded_rms
+            )
+            if not tf_matches:
+                retained[key] = value
+                continue
+            if (
                 changed_from_ts is not None
                 and int(value[2 if key[0] == _RMS_EMA_METRICS["forager"] else 1])
                 < int(changed_from_ts)
-            )
-        }
+            ):
+                retained[key] = value
         bias_state = getattr(self, "_ema_bias_state", None)
         if bias_state is not None:
             for key in cache.keys() - retained.keys():
@@ -11616,6 +11723,70 @@ class CandlestickManager:
     def _rms_ema_key(scope: str, span: float) -> Tuple[str, float, str]:
         return _RMS_EMA_METRICS[scope], span, str(ONE_MIN_MS)
 
+    def _rms_supported_coarse_tiers(self) -> list[Tuple[str, int]]:
+        exchange_timeframes = getattr(getattr(self, "exchange", None), "timeframes", None)
+        if isinstance(exchange_timeframes, dict) and exchange_timeframes:
+            supported = {str(tf).lower() for tf in exchange_timeframes}
+            return [
+                (tf, mins) for tf, mins in _RMS_SUPPLEMENT_COARSE_TIERS if tf in supported
+            ]
+        return list(_RMS_SUPPLEMENT_COARSE_TIERS)
+
+    def _prune_rms_supplement_attempts(self, now_ms: int) -> OrderedDict:
+        attempts = self.__dict__.get("_rms_supplement_remote_attempts")
+        if not isinstance(attempts, OrderedDict):
+            attempts = OrderedDict(attempts or ())
+            self._rms_supplement_remote_attempts = attempts
+        for key in [
+            key
+            for key, attempted_at in attempts.items()
+            if not 0 <= now_ms - attempted_at < _RMS_SUPPLEMENT_REMOTE_INTERVAL_MS
+        ]:
+            del attempts[key]
+        while len(attempts) > _RMS_SUPPLEMENT_ATTEMPT_CACHE_CAP:
+            attempts.popitem(last=False)
+        return attempts
+
+    def _rms_supplement_remote_due(self, symbol: str, timeframe: str, now_ms: int) -> bool:
+        attempts = self._prune_rms_supplement_attempts(now_ms)
+        last_attempt = attempts.get((symbol, timeframe))
+        return last_attempt is None or not (
+            0 <= now_ms - last_attempt < _RMS_SUPPLEMENT_REMOTE_INTERVAL_MS
+        )
+
+    def _record_rms_supplement_attempt(self, symbol: str, timeframe: str, now_ms: int) -> None:
+        attempts = self._prune_rms_supplement_attempts(now_ms)
+        key = (symbol, timeframe)
+        attempts[key] = now_ms
+        attempts.move_to_end(key)
+        while len(attempts) > _RMS_SUPPLEMENT_ATTEMPT_CACHE_CAP:
+            attempts.popitem(last=False)
+
+    @staticmethod
+    def _subtract_minute_spans(
+        spans: list[Tuple[int, int]], covered: list[Tuple[int, int]]
+    ) -> list[Tuple[int, int]]:
+        if not spans or not covered:
+            return list(spans)
+        out: list[Tuple[int, int]] = []
+        j = 0
+        for lo, hi in spans:
+            cur = lo
+            while j < len(covered) and covered[j][1] < cur:
+                j += 1
+            k = j
+            while k < len(covered) and covered[k][0] <= hi:
+                c_lo, c_hi = covered[k]
+                if c_lo > cur:
+                    out.append((cur, c_lo - ONE_MIN_MS))
+                cur = max(cur, c_hi + ONE_MIN_MS)
+                if cur > hi:
+                    break
+                k += 1
+            if cur <= hi:
+                out.append((cur, hi))
+        return out
+
     def prune_rms_emas(self, spans_by_symbol: dict[str, dict[str, set[float]]]) -> None:
         """Bound RMS memoization to the current universe and requested scopes."""
         for symbol, cached in self._ema_cache.items():
@@ -11627,10 +11798,9 @@ class CandlestickManager:
             for key in list(cached):
                 if key[0] in _RMS_EMA_METRICS.values() and key not in wanted:
                     del cached[key]
-        attempts = self.__dict__.get("_rms_supplement_remote_attempts")
-        if attempts:
-            for attempt_key in [key for key in attempts if key[0] not in spans_by_symbol]:
-                del attempts[attempt_key]
+        # Keep coarse remote-attempt cooldowns across symbol removals until TTL
+        # expiry (bounded by LRU cap) so remove/re-add does not repeat fetches.
+        self._prune_rms_supplement_attempts(self._now_ms())
         failures = self.__dict__.get("_rms_supplement_failures")
         if failures:
             for symbol in [symbol for symbol in failures if symbol not in spans_by_symbol]:
@@ -11666,6 +11836,119 @@ class CandlestickManager:
             "lookback_minutes": memo.window_closes,
             "ideal_lookback_minutes": memo.ideal_closes,
         }
+
+    def plan_rms_coarse_supplement(
+        self, symbol: str, span: float, *, now_ms: int
+    ) -> Optional[Tuple[str, int, int]]:
+        """Plan one missing 15m/1h supplement range when 1m history is incomplete."""
+        if self.exchange is None:
+            return None
+        history_end = _floor_minute(now_ms) - 2 * ONE_MIN_MS
+        cached = self._ema_cache.get(symbol, {})
+        for scope in _RMS_EMA_METRICS:
+            memo = cached.get(self._rms_ema_key(scope, span))
+            if (
+                isinstance(memo, _RmsEmaMemo)
+                and not memo.degraded
+                and history_end <= memo.source_end <= history_end + ONE_MIN_MS
+            ):
+                return None
+        count = self.rms_history_candle_count(span)
+        report = self.get_completed_candle_health(
+            symbol, {"1m": count}, now_ms=now_ms, exclude_verified_no_trade_from_repair=True
+        )["timeframes"]["1m"]
+        last_exact = report.get("last_cached_ts")
+        if last_exact is None or report.get("coverage_ok") or not report.get("missing_spans"):
+            return None
+        last_exact = int(last_exact)
+        remaining: list[Tuple[int, int]] = []
+        for lo, hi in report["missing_spans"]:
+            clipped_hi = min(int(hi), last_exact)
+            if int(lo) <= clipped_hi:
+                remaining.append((int(lo), clipped_hi))
+        if not remaining:
+            return None
+        remaining = self._subtract_minute_spans(remaining, self._rms_no_trade_spans(symbol))
+        if not remaining:
+            return None
+        for timeframe, tf_minutes in self._rms_supported_coarse_tiers():
+            period_ms = tf_minutes * ONE_MIN_MS
+            finalized_end = (int(now_ms) // period_ms) * period_ms - period_ms
+            max_usable_bucket = min(
+                finalized_end,
+                ((last_exact + ONE_MIN_MS) // period_ms - 1) * period_ms,
+            )
+            bucket_chunks = []
+            for lo, hi in remaining:
+                b0 = (lo // period_ms) * period_ms
+                b1 = min((hi // period_ms) * period_ms, max_usable_bucket)
+                if b0 <= b1:
+                    bucket_chunks.append(np.arange(b0, b1 + 1, period_ms, dtype=np.int64))
+            if not bucket_chunks:
+                continue
+            needed = np.unique(np.concatenate(bucket_chunks))
+            disk = self._load_from_disk(
+                symbol, int(needed[0]), int(needed[-1]), timeframe=timeframe
+            )
+            if disk is not None and disk.size:
+                usable = (
+                    (disk["ts"] % period_ms == 0)
+                    & np.isfinite(disk["o"])
+                    & np.isfinite(disk["h"])
+                    & np.isfinite(disk["l"])
+                    & np.isfinite(disk["c"])
+                    & np.isfinite(disk["bv"])
+                )
+                have_buckets = disk["ts"][usable].astype(np.int64, copy=False)
+            else:
+                have_buckets = np.empty((0,), dtype=np.int64)
+            present_mask = np.isin(needed, have_buckets)
+            missing_buckets = needed[~present_mask]
+            if missing_buckets.size and self._rms_supplement_remote_due(
+                symbol, timeframe, now_ms
+            ):
+                return timeframe, int(missing_buckets[0]), int(missing_buckets[-1])
+            if np.any(present_mask):
+                present = needed[present_mask]
+                breaks = np.flatnonzero(np.diff(present) != period_ms) + 1
+                starts = np.r_[0, breaks]
+                ends = np.r_[breaks, present.size] - 1
+                covered = [
+                    (int(present[s]), int(present[e]) + period_ms - ONE_MIN_MS)
+                    for s, e in zip(starts, ends)
+                ]
+                remaining = self._subtract_minute_spans(remaining, covered)
+                if not remaining:
+                    return None
+        return None
+
+    async def supplement_rms_coarse_history(
+        self, symbol: str, timeframe: str, start_ts: int, end_ts: int
+    ) -> int:
+        """Fetch one planned native 15m/1h RMS supplement range in the background."""
+        if self.exchange is None:
+            return 0
+        now_ms = self._now_ms()
+        self._record_rms_supplement_attempt(symbol, timeframe, now_ms)
+        failures = self.__dict__.setdefault("_rms_supplement_failures", {})
+        try:
+            rows = await self.get_candles(
+                symbol,
+                start_ts=start_ts,
+                end_ts=end_ts,
+                timeframe=timeframe,
+                strict=False,
+                allow_remote_fetch=True,
+                standardize=False,
+            )
+        except Exception as exc:
+            failures.setdefault(symbol, {})[timeframe] = type(exc).__name__[:64]
+            raise
+        if symbol in failures:
+            failures[symbol].pop(timeframe, None)
+            if not failures[symbol]:
+                failures.pop(symbol, None)
+        return int(rows.size)
 
     def plan_rms_history_repair(
         self, symbol: str, span: float, *, now_ms: int
@@ -11869,7 +12152,13 @@ class CandlestickManager:
         ), synthesized_ts
 
     def _rms_ranking_cutoff_has_no_new_evidence(
-        self, symbol: str, index: dict, previous_end: int, end_ts: int
+        self,
+        symbol: str,
+        index: dict,
+        previous_end: int,
+        end_ts: int,
+        *,
+        degraded: bool = False,
     ) -> bool:
         """Check whether advancing the cutoff can reveal a better complete window."""
         shards = index.get("shards")
@@ -11886,6 +12175,14 @@ class CandlestickManager:
         # timestamp represented by index metadata. Use a full read in that case.
         if self._iter_shard_paths(symbol, tf="1m").keys() - shards.keys():
             return False
+        if degraded:
+            for coarse_tf, _ in _RMS_SUPPLEMENT_COARSE_TIERS:
+                coarse_index = self._ensure_symbol_index(symbol, tf=coarse_tf)
+                coarse_shards = coarse_index.get("shards") or {}
+                if self._get_legacy_shard_paths(symbol, coarse_tf):
+                    return False
+                if self._iter_shard_paths(symbol, tf=coarse_tf).keys() - coarse_shards.keys():
+                    return False
         return not any(
             gap["reason"] == GAP_REASON_NO_TRADES
             and int(gap["start_ts"]) <= end_ts
@@ -11913,25 +12210,41 @@ class CandlestickManager:
         if not requests:
             return result
         # Reload index metadata when another writer changes the candle store.
-        # A change to authoritative history invalidates the affected memos.
-        index = self._ensure_symbol_index(symbol) if symbol in self._ema_cache else None
+        # A change to authoritative 1m or coarse history invalidates affected memos.
+        if symbol in self._ema_cache:
+            index = self._ensure_symbol_index(symbol)
+            if any(
+                isinstance(memo, _RmsEmaMemo) and memo.degraded
+                for memo in self._ema_cache.get(symbol, {}).values()
+            ):
+                for coarse_tf, _ in _RMS_SUPPLEMENT_COARSE_TIERS:
+                    self._ensure_symbol_index(symbol, tf=coarse_tf)
+        else:
+            index = None
         cached = self._ema_cache.get(symbol, {})
-        unchanged_at_cutoff: dict[int, bool] = {}
+        unchanged_at_cutoff: dict[Tuple[int, bool], bool] = {}
         for scope, span in requests:
             memo = cached.get(self._rms_ema_key(scope, span))
             if memo is None or not 0 <= end_ts - memo[1] <= (
                 0 if allow_remote_fetch else ages[scope]
             ):
                 continue
+            is_degraded = isinstance(memo, _RmsEmaMemo) and memo.degraded
+            if allow_remote_fetch and is_degraded and not memo.remote_attempted:
+                # Let a remote-enabled caller upgrade a cache-only degraded memo.
+                continue
             previous_end = memo[2]
             if previous_end == end_ts:
                 result[scope][span] = memo[:2]
             elif scope == "forager" and not allow_remote_fetch and previous_end < end_ts:
-                if previous_end not in unchanged_at_cutoff:
-                    unchanged_at_cutoff[previous_end] = self._rms_ranking_cutoff_has_no_new_evidence(
-                        symbol, index, previous_end, end_ts
+                cache_check_key = (previous_end, is_degraded)
+                if cache_check_key not in unchanged_at_cutoff:
+                    unchanged_at_cutoff[cache_check_key] = (
+                        self._rms_ranking_cutoff_has_no_new_evidence(
+                            symbol, index, previous_end, end_ts, degraded=is_degraded
+                        )
                     )
-                if unchanged_at_cutoff[previous_end]:
+                if unchanged_at_cutoff[cache_check_key]:
                     result[scope][span] = memo[:2]
         if all(span in result[scope] for scope, span in requests):
             return result
@@ -11939,44 +12252,85 @@ class CandlestickManager:
         lookback = math.ceil(forager_max_age_ms / ONE_MIN_MS)
         start_ts = end_ts - (max(counts.values()) - 1 + lookback) * ONE_MIN_MS
         read_args = dict(start_ts=start_ts, end_ts=end_ts, timeframe="1m", standardize=False)
-        try:
-            rows = await self.get_candles(symbol, allow_remote_fetch=allow_remote_fetch, **read_args)
-        except TimeoutError:
-            if not allow_remote_fetch:
-                raise
-            # The deadline may have left enough completed history on disk.
-            rows = await self.get_candles(symbol, allow_remote_fetch=False, **read_args)
-        series = self._rms_series(symbol, rows, start_ts, end_ts)
-        scores: dict = {}
-        pending = []
-        for scope, span in requests:
-            result[scope].pop(span, None)
-            window = self._complete_rms_window(series, counts[span], ages[scope], end_ts)
-            if window is None:
-                pending.append((scope, span))
-                continue
-            self._store_rms_window(
-                symbol, scope, span, series, window, counts[span], end_ts, result, scores
+        for attempt in range(3):
+            attempt_remote = allow_remote_fetch and attempt == 0
+            try:
+                rows = await self.get_candles(
+                    symbol, allow_remote_fetch=attempt_remote, **read_args
+                )
+            except TimeoutError:
+                if not attempt_remote:
+                    raise
+                # The deadline may have left enough completed history on disk.
+                rows = await self.get_candles(symbol, allow_remote_fetch=False, **read_args)
+            gen_1m = self._ema_generation(symbol, "1m")
+            series = self._rms_series(symbol, rows, start_ts, end_ts)
+            scores: dict = {}
+            pending = []
+            for scope, span in requests:
+                result[scope].pop(span, None)
+                window = self._complete_rms_window(series, counts[span], ages[scope], end_ts)
+                if window is None:
+                    pending.append((scope, span))
+                    continue
+                self._store_rms_window(
+                    symbol,
+                    scope,
+                    span,
+                    series,
+                    window,
+                    counts[span],
+                    end_ts,
+                    result,
+                    scores,
+                    remote_attempted=allow_remote_fetch,
+                )
+            # Supplementing history cannot freshen a stale exact tail, so only a
+            # fresh but short or over-bridged series pays for coarse reads.
+            if not any(
+                self._newest_fresh_rms_run(series, ages[scope]) is not None for scope, _ in pending
+            ):
+                return result
+            supplemented, coarse_gens = await self._rms_supplemented_series(
+                symbol, series, start_ts, end_ts, allow_remote_fetch=attempt_remote
             )
-        # Supplementing history cannot freshen a stale exact tail, so only a
-        # fresh but short or over-bridged series pays for coarse reads.
-        if not any(
-            self._newest_fresh_rms_run(series, ages[scope]) is not None for scope, _ in pending
-        ):
+            # Recheck indexes and source generations after awaiting coarse I/O so
+            # a concurrent 1m repair or coarse correction is never overwritten by
+            # a stale pre-await snapshot.
+            self._ensure_symbol_index(symbol)
+            for coarse_tf in coarse_gens:
+                self._ensure_symbol_index(symbol, tf=coarse_tf)
+            stale_1m = self._ema_generation(symbol, "1m") != gen_1m
+            stale_coarse = any(
+                self._ema_generation(symbol, coarse_tf) != gen
+                for coarse_tf, gen in coarse_gens.items()
+            )
+            if (stale_1m or stale_coarse) and attempt < 2:
+                continue
+            publish_memo = not (stale_1m or stale_coarse)
+            for scope, span in pending:
+                count = counts[span]
+                window = self._complete_rms_window(supplemented, count, ages[scope], end_ts)
+                if window is None:
+                    window = self._best_effort_rms_window(
+                        supplemented, count, ages[scope], end_ts
+                    )
+                if window is None:
+                    continue
+                self._store_rms_window(
+                    symbol,
+                    scope,
+                    span,
+                    supplemented,
+                    window,
+                    count,
+                    end_ts,
+                    result,
+                    scores,
+                    remote_attempted=allow_remote_fetch,
+                    publish_memo=publish_memo,
+                )
             return result
-        series = await self._rms_supplemented_series(
-            symbol, series, start_ts, end_ts, allow_remote_fetch=allow_remote_fetch
-        )
-        for scope, span in pending:
-            count = counts[span]
-            window = self._complete_rms_window(series, count, ages[scope], end_ts)
-            if window is None:
-                window = self._best_effort_rms_window(series, count, ages[scope])
-            if window is None:
-                continue
-            self._store_rms_window(
-                symbol, scope, span, series, window, count, end_ts, result, scores
-            )
         return result
 
     def _rms_series(
@@ -12023,24 +12377,44 @@ class CandlestickManager:
     def _complete_rms_window(
         self, series: "_RmsSeries", count: int, age_ms: int, end_ts: int
     ) -> Optional[Tuple[int, int, int]]:
-        """Return the newest full-length window within the bridged-gap budget."""
-        lengths = series.stops - series.run_starts
-        complete = series.stops[(series.stop_ages <= age_ms) & (lengths >= count)]
-        if not complete.size:
+        """Return the newest full-length window within the bridged-gap budget.
+
+        Every selected window must end on an authoritative 1m minute within
+        ``age_ms`` of ``end_ts`` (never on a synthetic coarse or bridged row).
+        """
+        if not series.ts.size or count <= 0:
             return None
-        stop = int(complete[-1])
         unverified = series.unverified
-        if unverified is None:
+        has_coarse = bool(np.any(series.sources != 1))
+        if unverified is None and not has_coarse:
+            lengths = series.stops - series.run_starts
+            complete = series.stops[(series.stop_ages <= age_ms) & (lengths >= count)]
+            if not complete.size:
+                return None
+            stop = int(complete[-1])
             return stop - count, stop, 0
-        # An earlier endpoint inside a run may meet the budget even when the
-        # run's newest window exceeds it.
+        # An earlier endpoint inside a run may meet the bridged-gap budget or
+        # provide the newest authoritative 1m endpoint within the scope age.
         first_stop = int(np.searchsorted(series.ts, end_ts - age_ms)) + 1
-        candidates = np.arange(first_stop, stop + 1)
+        last_stop = int(np.searchsorted(series.ts, end_ts, side="right"))
+        if first_stop > last_stop:
+            return None
+        candidates = np.arange(first_stop, last_stop + 1)
         starts = series.run_starts[np.searchsorted(series.stops, candidates)]
         candidates = candidates[candidates - starts >= count]
-        candidates = candidates[
-            ~unverified[candidates - 1] & ~unverified[candidates - count]
-        ]
+        if not candidates.size:
+            return None
+        valid_end = series.sources[candidates - 1] == 1
+        if unverified is not None:
+            valid_end = (
+                valid_end & ~unverified[candidates - 1] & ~unverified[candidates - count]
+            )
+        candidates = candidates[valid_end]
+        if not candidates.size:
+            return None
+        if unverified is None:
+            stop = int(candidates[-1])
+            return stop - count, stop, 0
         missing = (
             series.missing_prefix[candidates] - series.missing_prefix[candidates - count]
         )
@@ -12051,27 +12425,42 @@ class CandlestickManager:
         return stop - count, stop, int(missing[admissible[-1]])
 
     def _best_effort_rms_window(
-        self, series: "_RmsSeries", count: int, age_ms: int
+        self, series: "_RmsSeries", count: int, age_ms: int, end_ts: int
     ) -> Optional[Tuple[int, int, int]]:
-        """Use the newest fresh run's available suffix, up to the ideal length."""
-        run = self._newest_fresh_rms_run(series, age_ms)
-        if run is None:
+        """Use the newest fresh authoritative-ending run's suffix, up to ideal length."""
+        if not series.ts.size or count <= 0:
             return None
-        stop = int(series.stops[run])
-        start = max(int(series.run_starts[run]), stop - count)
-        missing = 0
+        first_idx = int(np.searchsorted(series.ts, end_ts - age_ms))
+        last_idx = int(np.searchsorted(series.ts, end_ts, side="right"))
+        if first_idx >= last_idx:
+            return None
+        valid_end = series.sources[first_idx:last_idx] == 1
         if series.unverified is not None:
-            prefix = series.missing_prefix
-            if prefix[stop] - prefix[start] > self._max_unverified_gap_minutes(count):
-                # Keep the bridged budget: start after the newest bridged minute.
-                start += int(np.flatnonzero(series.unverified[start:stop])[-1]) + 1
-            # Like a complete window, never start on a bridged minute.
-            verified = np.flatnonzero(~series.unverified[start:stop])
-            start += int(verified[0]) if verified.size else stop - start
-            missing = int(prefix[stop] - prefix[start])
-        if stop - start < _RMS_MIN_BEST_EFFORT_CLOSES:
+            valid_end = valid_end & ~series.unverified[first_idx:last_idx]
+        endpoints = np.flatnonzero(valid_end) + first_idx
+        if not endpoints.size:
             return None
-        return start, stop, missing
+        seen_runs: set[int] = set()
+        for endpoint in endpoints[::-1]:
+            stop = int(endpoint) + 1
+            run = int(np.searchsorted(series.stops, stop))
+            if run in seen_runs:
+                continue
+            seen_runs.add(run)
+            start = max(int(series.run_starts[run]), stop - count)
+            missing = 0
+            if series.unverified is not None:
+                prefix = series.missing_prefix
+                if prefix[stop] - prefix[start] > self._max_unverified_gap_minutes(count):
+                    # Keep the bridged budget: start after the newest bridged minute.
+                    start += int(np.flatnonzero(series.unverified[start:stop])[-1]) + 1
+                # Like a complete window, never start on a bridged minute.
+                verified = np.flatnonzero(~series.unverified[start:stop])
+                start += int(verified[0]) if verified.size else stop - start
+                missing = int(prefix[stop] - prefix[start])
+            if stop - start >= _RMS_MIN_BEST_EFFORT_CLOSES:
+                return start, stop, missing
+        return None
 
     def _store_rms_window(
         self,
@@ -12084,15 +12473,19 @@ class CandlestickManager:
         end_ts: int,
         result: dict,
         scores: dict,
+        *,
+        remote_attempted: bool = False,
+        publish_memo: bool = True,
     ) -> None:
         start, stop, missing_count = window
+        window_closes = stop - start
         source_end = int(series.ts[stop - 1])
         window_sources = series.sources[start:stop]
         synthetic_15m = int(np.count_nonzero(window_sources == 15))
         synthetic_1h = int(np.count_nonzero(window_sources == 60))
         observation = _RmsEmaMemo(
             float("nan"), source_end, end_ts, missing_count,
-            stop - start, count, synthetic_15m, synthetic_1h,
+            window_closes, count, synthetic_15m, synthetic_1h, remote_attempted,
         )
         # I/O can invalidate a memo when candles or gap proofs change.
         cached = self._ema_cache.setdefault(symbol, {})
@@ -12102,21 +12495,23 @@ class CandlestickManager:
             isinstance(memo, _RmsEmaMemo)
             and not synthetic_15m
             and not synthetic_1h
-            and memo[1:2] + memo[3:] == observation[1:2] + observation[3:]
+            and memo.source_end == source_end
+            and memo.unverified_minutes == missing_count
+            and memo.window_closes == window_closes
+            and memo.ideal_closes == count
+            and memo.synthetic_15m_minutes == 0
+            and memo.synthetic_1h_minutes == 0
         ):
             value = memo.value
         else:
             score_key = (id(series), span, start, stop)
             if score_key not in scores:
                 closes = series.rows["c"][start:stop].tolist()
-                # Leading flat closes add zero returns, which leave the
-                # zero-initialized EMA state unchanged: replaying this padded
-                # series equals replaying the available returns alone.
-                closes = [closes[0]] * (count - len(closes)) + closes
-                scores[score_key] = pbr.calc_signed_rms_directionality(closes, span)
+                scores[score_key] = _rms_directionality_score(closes, span, count)
             value = scores[score_key]
         result[scope][span] = (value, source_end)
-        cached[key] = observation._replace(value=value)
+        if publish_memo:
+            cached[key] = observation._replace(value=value)
 
     async def _rms_supplemented_series(
         self,
@@ -12126,7 +12521,7 @@ class CandlestickManager:
         end_ts: int,
         *,
         allow_remote_fetch: bool,
-    ) -> "_RmsSeries":
+    ) -> Tuple["_RmsSeries", Dict[str, int]]:
         """Fill missing history before the newest exact minute from 15m, then 1h.
 
         Exact and verified no-trade 1m rows stay authoritative. Synthetic
@@ -12138,23 +12533,20 @@ class CandlestickManager:
             else series.rows[~series.unverified]
         )
         if not authoritative.size:
-            return series
+            return series, {}
         last_exact = int(authoritative["ts"][-1])
         now_ms = self._now_ms()
-        attempts = self.__dict__.setdefault("_rms_supplement_remote_attempts", {})
+        coarse_gens: Dict[str, int] = {}
 
         async def fetch(*, timeframe: str, start_ts: int, end_ts: int) -> np.ndarray:
             if timeframe == "1m":
                 return self._slice_ts_range(authoritative, start_ts, end_ts)
-            attempt_key = (symbol, timeframe)
-            last_attempt = attempts.get(attempt_key)
-            remote = allow_remote_fetch and (
-                last_attempt is None
-                or not 0 <= now_ms - last_attempt < _RMS_SUPPLEMENT_REMOTE_INTERVAL_MS
+            remote = allow_remote_fetch and self._rms_supplement_remote_due(
+                symbol, timeframe, now_ms
             )
             if remote:
-                attempts[attempt_key] = now_ms
-            return await self.get_candles(
+                self._record_rms_supplement_attempt(symbol, timeframe, now_ms)
+            rows = await self.get_candles(
                 symbol,
                 start_ts=start_ts,
                 end_ts=end_ts,
@@ -12163,13 +12555,10 @@ class CandlestickManager:
                 allow_remote_fetch=remote,
                 standardize=False,
             )
+            coarse_gens[timeframe] = self._ema_generation(symbol, timeframe)
+            return rows
 
-        exchange_timeframes = getattr(getattr(self, "exchange", None), "timeframes", None)
-        supported = (
-            _RMS_SUPPLEMENT_TIMEFRAMES & set(exchange_timeframes) | {"1m"}
-            if isinstance(exchange_timeframes, dict) and exchange_timeframes
-            else _RMS_SUPPLEMENT_TIMEFRAMES
-        )
+        supported = {tf for tf, _ in self._rms_supported_coarse_tiers()} | {"1m"}
         ladder = await fetch_candles_with_resolution_ladder(
             fetch,
             start_ts=start_ts,
@@ -12182,10 +12571,10 @@ class CandlestickManager:
             timeframe: type(exc).__name__[:64] for timeframe, exc in ladder.failures.items()
         }
         if not (ladder.source_counts.get("15m") or ladder.source_counts.get("1h")):
-            return series
+            return series, coarse_gens
         return self._rms_series(
             symbol, ladder.candles, start_ts, end_ts, source_minutes=ladder.source_minutes
-        )
+        ), coarse_gens
 
     async def get_latest_ema_metric_spans(
         self,

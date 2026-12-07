@@ -245,24 +245,31 @@ this acquisition optimization does not relax full-coverage EMA readiness or fabr
    gap tolerance (`backtest.gap_tolerance_ohlcvs_minutes`).
    Only when no complete window qualifies, and the newest exact minute is within the scope's
    age, live RMS calls the resolution ladder with `fill_internal_gaps`: exact and verified
-   no-trade 1m rows are authoritative, and missing minutes before the newest exact minute come
+   no-trade 1m rows are authoritative, every selected window must end on an authoritative 1m
+   minute within its scope's age, and missing minutes before the newest exact minute come
    from complete 15m, then 1h, buckets expanded in memory. Remote coarse reads are spaced at
-   most once per 15 minutes per symbol and timeframe; between them the persisted native rows are
-   reused, and coarse failures leave the exact series unchanged. A still-short series replays its
-   newest contiguous run best-effort (see the [error contract](../error_contract.md)). Memos
-   record the window's exact, 15m, 1h and bridged minutes and its lookback, so a degraded memo
-   keeps history repair eligible.
-   Forager ranking uses the newest complete window that meets the gap limits and the
-   candidate staleness allowance. A cache-only ranking read can carry it to a later
-   cutoff without loading the window again when the shared index, runtime
+   most once per 15 minutes per symbol and timeframe (retained across symbol removals until TTL
+   expiry under an LRU bound); between them the persisted native rows are reused, and coarse
+   failures leave the exact series unchanged. A still-short series replays its newest
+   authoritative-ending contiguous run best-effort with closed-form bias correction (see the
+   [error contract](../error_contract.md)). Memos record the window's exact, 15m, 1h and bridged
+   minutes and its lookback, so a degraded memo keeps history repair eligible, allows a
+   remote-enabled caller to upgrade a cache-only observation at the same cutoff, is invalidated by
+   both 1m and coarse 15m/1h updates, and rebuilds rather than caching a stale pre-await snapshot
+   if a concurrent 1m repair lands during coarse I/O.
+   Forager ranking uses the newest complete authoritative-ending window that meets the gap limits
+   and the candidate staleness allowance checked at the final cutoff. A cache-only ranking read can
+   carry it to a later cutoff without loading the window again when the shared index, runtime
    tail and gap proofs show that no new minute is available.
    Current-scope cooldown requires a window through the
    latest completed minute and has its own cache namespace, even at the same
    cutoff. Canonical candle and gap corrections invalidate both namespaces.
-   RMS ranking history and the ordinary 1m tail have independent scheduling
-   under the candidate fetch budget. Each history attempt uses a single page
+   RMS ranking history, coarse 15m/1h supplementation, and the ordinary 1m tail have independent
+   scheduling under the candidate fetch budget. Each 1m history attempt uses a single page
    sized to the venue and persists through the canonical store without advancing
-   the tail refresh clock. Repair can fetch the missing price seed immediately
+   the tail refresh clock; when 1m history remains incomplete or venue-bounded, background coarse
+   supplementation warms native 15m/1h shards within the same fetch budget and 15-minute cooldown
+   so cache-only planning reads them locally. Repair can fetch the missing price seed immediately
    preceding a verified no-trade run that overlaps the start of the window,
    even when the seed lies outside the window. With the background candidate maintainer enabled,
    approved forager candidates read RMS from that store without deep repair

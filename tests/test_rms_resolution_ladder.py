@@ -1,6 +1,10 @@
 """Best-effort live RMS directionality from the 1m -> 15m -> 1h resolution ladder."""
 
+import asyncio
+import itertools
+import json
 import logging
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -10,6 +14,7 @@ from candlestick_manager import (
     CANDLE_DTYPE,
     ONE_MIN_MS,
     CandlestickManager,
+    _rms_directionality_score,
     fetch_candles_with_resolution_ladder,
     ohlcv_xm_to_1m,
     synthesize_1m_from_higher_tf,
@@ -229,8 +234,6 @@ async def test_internal_unrepairable_gap_is_bridged_from_15m_then_1h(tmp_path, m
 
 @pytest.mark.asyncio
 async def test_short_total_history_replays_best_effort_and_warns(tmp_path, caplog):
-    import passivbot_rust as pbr
-
     exact = range(COUNT - 60, COUNT)
     manager = _manager(tmp_path, exact_minutes=exact)
     bot, pipeline, sink = _bot(manager)
@@ -243,7 +246,7 @@ async def test_short_total_history_replays_best_effort_and_warns(tmp_path, caplo
         pipeline.close()
         manager.close()
     closes = _one_minute(exact)["c"].tolist()
-    expected = pbr.calc_signed_rms_directionality([closes[0]] * (COUNT - 60) + closes, SPAN)
+    expected = _rms_directionality_score(closes, SPAN, COUNT)
     assert current == ranking == {SYMBOL: {SPAN: expected}}
     assert not missing
     assert manager.rms_input_quality(SYMBOL, "forager", SPAN)["lookback_minutes"] == 60
@@ -294,8 +297,14 @@ async def test_minute_boundary_straddle_keeps_current_values(tmp_path, elapsed_m
     finally:
         pipeline.close()
         manager.close()
-    if kept:
+    if elapsed_minutes == 0:
         assert set(current[SYMBOL]) == set(ranking[SYMBOL]) == {SPAN} and not missing
+    elif kept:
+        # One-minute rollover grace keeps current scope, while Forager with
+        # max_age_ms=0 strictly enforces its final-cutoff age bound.
+        assert set(current[SYMBOL]) == {SPAN}
+        assert ranking[SYMBOL] == {}
+        assert missing == {SYMBOL: {"current": [], "forager": [SPAN]}}
     else:
         # A read lasting more than one boundary is checked at its final minute.
         assert current[SYMBOL] == {} and missing[SYMBOL]["current"] == [SPAN]
@@ -378,7 +387,9 @@ def test_degraded_inputs_report_transitions_with_bounded_reminder(monkeypatch):
     rms_directionality._record_degraded_inputs(bot, degraded, failures)
     clock[0] = rms_directionality.DEGRADED_REMINDER_SECONDS
     rms_directionality._record_degraded_inputs(bot, degraded, failures)
-    rms_directionality._record_degraded_inputs(bot, {}, {})
+    rms_directionality._record_degraded_inputs(
+        bot, {}, {}, complete=set(degraded)
+    )
     assert [(e["level"], e["data"]["transition"]) for e in events] == [
         ("warning", "entered"), ("warning", "reminder"), ("info", "cleared"),
     ]
@@ -475,3 +486,587 @@ def test_held_entry_event_reaches_console_projection(caplog):
     assert any(
         "AAA/USDT:USDT long held entries suppressed" in message for message in caplog.messages
     )
+
+
+# ---------------------------------------------------------------------------
+# Review-finding regressions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_coarse_addition_and_correction_invalidate_degraded_rms_memos(tmp_path):
+    exact = range(COUNT - 30, COUNT)
+    manager = _manager(tmp_path, exact_minutes=exact)
+    options = dict(end_ts=END, forager_max_age_ms=0, allow_remote_fetch=False)
+    requests = {"current": {SPAN}, "forager": {SPAN}}
+    try:
+        # Short exact suffix memo (degraded with synthetic_15m_minutes == 0).
+        short = await manager.get_rms_emas(SYMBOL, requests, **options)
+        assert manager.rms_input_quality(SYMBOL, "current", SPAN)["synthetic_15m_minutes"] == 0
+        assert manager.rms_input_quality(SYMBOL, "current", SPAN)["lookback_minutes"] == 30
+
+        # Persisting 15m history must invalidate the degraded same-cutoff memo.
+        coarse = _coarse(0, COUNT - 15, 15)
+        manager._persist_batch(SYMBOL, coarse, timeframe="15m")
+        supplemented = await manager.get_rms_emas(SYMBOL, requests, **options)
+        assert supplemented["current"][SPAN][0] != short["current"][SPAN][0]
+        assert manager.rms_input_quality(SYMBOL, "current", SPAN) == {
+            "exact_1m_minutes": 30, "synthetic_15m_minutes": COUNT - 30,
+            "synthetic_1h_minutes": 0, "bridged_minutes": 0,
+            "lookback_minutes": COUNT, "ideal_lookback_minutes": COUNT,
+        }
+
+        # Correcting an existing 15m bucket must invalidate the supplemented memo
+        # (both via direct _persist_batch and via another manager sharing disk).
+        corrected = coarse.copy()
+        corrected["c"][-5:] = corrected["c"][-5:] * 0.85
+        corrected["l"][-5:] = np.minimum(corrected["l"][-5:], corrected["c"][-5:])
+        with CandlestickManager(exchange_name="fixture", cache_dir=str(tmp_path)) as writer:
+            writer._now_ms_callback = manager._now_ms_callback
+            writer._persist_batch(SYMBOL, corrected[-5:], timeframe="15m")
+        after_correction = await manager.get_rms_emas(SYMBOL, requests, **options)
+        assert after_correction["current"][SPAN][0] != supplemented["current"][SPAN][0]
+        manager._ema_cache.clear()
+        reloaded = await manager.get_rms_emas(SYMBOL, requests, **options)
+        assert after_correction == reloaded
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_complete_exact_rms_memo_is_retained_across_coarse_writes(tmp_path):
+    manager = _manager(tmp_path, exact_minutes=range(COUNT))
+    options = dict(end_ts=END, forager_max_age_ms=0, allow_remote_fetch=False)
+    try:
+        initial = await manager.get_rms_emas(SYMBOL, {"current": {SPAN}}, **options)
+        assert manager.rms_input_quality(SYMBOL, "current", SPAN) is None
+        key = manager._rms_ema_key("current", SPAN)
+        memo_before = manager._ema_cache[SYMBOL][key]
+        manager._persist_batch(SYMBOL, _coarse(0, COUNT - 15, 15), timeframe="15m")
+        assert manager._ema_cache[SYMBOL][key] == memo_before
+        assert await manager.get_rms_emas(SYMBOL, {"current": {SPAN}}, **options) == initial
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_one_minute_repair_during_coarse_await_rebuilds_exact_score(
+    tmp_path, monkeypatch
+):
+    import passivbot_rust as pbr
+
+    exact_tail = range(COUNT - 60, COUNT)
+    manager = _manager(
+        tmp_path, exact_minutes=exact_tail, coarse=[(0, COUNT - 15, 15)],
+    )
+    original_get_candles = manager.get_candles
+    repair_started = asyncio.Event()
+    release_coarse = asyncio.Event()
+
+    async def delayed_coarse_get_candles(symbol, **kwargs):
+        if kwargs.get("timeframe") == "15m":
+            repair_started.set()
+            await release_coarse.wait()
+        return await original_get_candles(symbol, **kwargs)
+
+    monkeypatch.setattr(manager, "get_candles", delayed_coarse_get_candles)
+    options = dict(end_ts=END, forager_max_age_ms=0, allow_remote_fetch=False)
+    requests = {"current": {SPAN}, "forager": {SPAN}}
+    try:
+        in_flight = asyncio.create_task(manager.get_rms_emas(SYMBOL, requests, **options))
+        await asyncio.wait_for(repair_started.wait(), timeout=2.0)
+        # Complete canonical 1m prefix lands while 15m coarse I/O is awaiting.
+        manager._persist_batch(SYMBOL, _one_minute(range(COUNT - 60)), timeframe="1m")
+        release_coarse.set()
+        observed = await asyncio.wait_for(in_flight, timeout=2.0)
+        # Both the in-flight call and the next same-cutoff read must serve the
+        # exact complete 1m score, never a stale pre-await supplemented memo.
+        expected = pbr.calc_signed_rms_directionality(_one_minute(range(COUNT))["c"].tolist(), SPAN)
+        assert observed == {"current": {SPAN: (expected, END)}, "forager": {SPAN: (expected, END)}}
+        assert manager.rms_input_quality(SYMBOL, "current", SPAN) is None
+        assert manager.rms_input_quality(SYMBOL, "forager", SPAN) is None
+        assert await manager.get_rms_emas(SYMBOL, requests, **options) == observed
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_remote_enabled_caller_upgrades_cache_only_degraded_memo_at_same_cutoff(
+    tmp_path, monkeypatch
+):
+    exact = range(COUNT - 60, COUNT)
+    coarse_15m = _coarse(0, COUNT - 15, 15)
+
+    class RemoteCoarseExchange:
+        id = "fixture"
+        timeframes = {"1m": "1m", "15m": "15m", "1h": "1h"}
+
+        def __init__(self):
+            self.calls = []
+
+        async def fetch_ohlcv(self, symbol, timeframe="1m", since=None, limit=None, params=None):
+            self.calls.append(timeframe)
+            if timeframe == "15m":
+                rows = coarse_15m[coarse_15m["ts"] >= int(since)]
+                return [
+                    [int(r["ts"]), float(r["o"]), float(r["h"]), float(r["l"]), float(r["c"]), float(r["bv"])]
+                    for r in rows[:limit]
+                ]
+            return []
+
+    exchange = RemoteCoarseExchange()
+    manager = CandlestickManager(exchange=exchange, exchange_name="fixture", cache_dir=str(tmp_path))
+    manager._now_ms_callback = lambda: END + ONE_MIN_MS + 30_000
+    manager._persist_batch(SYMBOL, _one_minute(exact), timeframe="1m")
+    try:
+        # Cache-only read produces a short degraded memo at END.
+        cache_only = await manager.get_rms_emas(
+            SYMBOL, {"forager": {SPAN}}, end_ts=END, forager_max_age_ms=0, allow_remote_fetch=False,
+        )
+        assert manager.rms_input_quality(SYMBOL, "forager", SPAN)["lookback_minutes"] == 60
+        assert not exchange.calls
+
+        # Remote-enabled caller at the SAME cutoff must upgrade instead of returning
+        # the cache-only degraded memo.
+        upgraded = await manager.get_rms_emas(
+            SYMBOL, {"forager": {SPAN}}, end_ts=END, forager_max_age_ms=0, allow_remote_fetch=True,
+        )
+        assert "15m" in exchange.calls
+        assert upgraded["forager"][SPAN][0] != cache_only["forager"][SPAN][0]
+        assert manager.rms_input_quality(SYMBOL, "forager", SPAN)["lookback_minutes"] == COUNT
+        assert manager.rms_input_quality(SYMBOL, "forager", SPAN)["synthetic_15m_minutes"] == COUNT - 60
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_forager_rejects_synthetic_only_window_and_synthetic_endpoint(tmp_path):
+    span = 1.0
+    end_ts = BASE + 60 * ONE_MIN_MS
+    manager = CandlestickManager(exchange_name="fixture", cache_dir=str(tmp_path))
+    manager._now_ms_callback = lambda: end_ts + ONE_MIN_MS
+    try:
+        # Exact 1m candle ONLY at minute 60; 15m buckets cover minutes 15..44.
+        # Within a 20m age allowance, minutes 15..44 have 30 synthetic rows and
+        # zero exact 1m rows — Forager must NOT accept that synthetic-only window.
+        manager._persist_batch(SYMBOL, _one_minute([60]), timeframe="1m")
+        manager._persist_batch(SYMBOL, _coarse(15, 45, 15), timeframe="15m")
+        scores = await manager.get_rms_emas(
+            SYMBOL,
+            {"current": {span}, "forager": {span}},
+            end_ts=end_ts,
+            forager_max_age_ms=20 * ONE_MIN_MS,
+            allow_remote_fetch=False,
+        )
+        assert scores == {"current": {}, "forager": {}}
+
+        # Once minute 44 is an authoritative exact 1m candle, the window ending
+        # at minute 44 has an exact endpoint inside the 20m age allowance.
+        manager._persist_batch(SYMBOL, _one_minute([44]), timeframe="1m")
+        scores = await manager.get_rms_emas(
+            SYMBOL,
+            {"current": {span}, "forager": {span}},
+            end_ts=end_ts,
+            forager_max_age_ms=20 * ONE_MIN_MS,
+            allow_remote_fetch=False,
+        )
+        assert scores["current"] == {}
+        assert scores["forager"][span][1] == BASE + 44 * ONE_MIN_MS
+        assert manager.rms_input_quality(SYMBOL, "forager", span)["exact_1m_minutes"] == 1
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_minute_rollover_grace_does_not_exceed_forager_max_age_ms(tmp_path):
+    # Exact 1m ends 2 minutes before END (at END - 2m), with Forager max age = 2m.
+    # Crossing one minute boundary makes it 3 minutes old at final_end -> must be rejected.
+    manager = _manager(tmp_path, exact_minutes=range(COUNT - 2))
+    first = END + ONE_MIN_MS + 30_000
+    clock = iter([first, first + ONE_MIN_MS])
+    bot, pipeline, _ = _bot(manager, clock=lambda: next(clock))
+    try:
+        _, ranking, missing = await read_required(
+            bot, [SYMBOL], {SYMBOL}, {SYMBOL: 2 * ONE_MIN_MS}
+        )
+        assert pipeline.flush()
+        assert ranking[SYMBOL] == {}
+        assert missing[SYMBOL]["forager"] == [SPAN]
+
+        # With a 3-minute allowance, the same 2m-at-read / 3m-at-final window is accepted.
+        clock2 = iter([first, first + ONE_MIN_MS])
+        bot.get_exchange_time = lambda: next(clock2)
+        _, ranking_3m, missing_3m = await read_required(
+            bot, [SYMBOL], {SYMBOL}, {SYMBOL: 3 * ONE_MIN_MS}
+        )
+        assert pipeline.flush()
+        assert SPAN in ranking_3m[SYMBOL]
+        assert SPAN not in missing_3m.get(SYMBOL, {}).get("forager", [])
+    finally:
+        pipeline.close()
+        manager.close()
+
+
+@pytest.mark.parametrize("span", [1.0, 50.0, 2160.0])
+def test_short_history_bias_correction_eliminates_length_attenuation(span):
+    import passivbot_rust as pbr
+
+    count = CandlestickManager.rms_history_candle_count(span)
+    # Constant upward and downward log-return trends: length 2 and full window both score ±1.0.
+    up_full = [100.0 * math.exp(0.001 * i) for i in range(count)]
+    down_full = [100.0 * math.exp(-0.001 * i) for i in range(count)]
+    assert _rms_directionality_score(up_full, span, count) == pbr.calc_signed_rms_directionality(
+        up_full, span
+    )
+    assert _rms_directionality_score(up_full[:2], span, count) == pytest.approx(1.0, abs=1e-12)
+    assert _rms_directionality_score(up_full[:10], span, count) == pytest.approx(1.0, abs=1e-12)
+    assert _rms_directionality_score(down_full[:2], span, count) == pytest.approx(-1.0, abs=1e-12)
+    assert _rms_directionality_score(down_full, span, count) == pytest.approx(-1.0, abs=1e-12)
+
+    # Flat closes always score exact 0.0 regardless of lookback length.
+    assert _rms_directionality_score([100.0, 100.0], span, count) == 0.0
+    assert _rms_directionality_score([100.0] * 15, span, count) == 0.0
+    assert _rms_directionality_score([100.0] * count, span, count) == 0.0
+
+    # Alternating returns remain strictly inside (-1, 1) and match normalized EMA moments.
+    alt = [100.0 * math.exp(0.002 * (1 if i % 2 else -1)) for i in range(12)]
+    alpha = 2.0 / (span + 1.0)
+    mean = square = 0.0
+    for prev, cur in zip(alt, alt[1:]):
+        r = math.log(cur) - math.log(prev)
+        mean += alpha * (r - mean)
+        square += alpha * (r * r - square)
+    w = 1.0 if alpha >= 1.0 else -math.expm1((len(alt) - 1) * math.log1p(-alpha))
+    expected_alt = (mean / w) / math.sqrt(square / w)
+    observed_alt = _rms_directionality_score(alt, span, count)
+    assert -1.0 <= observed_alt <= 1.0
+    assert observed_alt == pytest.approx(expected_alt, rel=1e-12)
+
+
+@pytest.mark.asyncio
+async def test_forager_two_close_trend_does_not_outrank_full_window_choppy_coin(tmp_path):
+    import passivbot_rust as pbr
+    from test_orchestrator_json_api import bot_params_pair, compute, make_input, make_symbol
+
+    short_sym = "SHORT/USDT:USDT"
+    choppy_sym = "CHOPPY/USDT:USDT"
+    manager = CandlestickManager(exchange_name="fixture", cache_dir=str(tmp_path))
+    manager._now_ms_callback = lambda: END + ONE_MIN_MS
+    try:
+        # SHORT has only 2 exact closes with a strong constant trend (previously
+        # attenuated to ~0.198 at span 50, beating a full-window coin!).
+        two_closes = np.zeros(2, dtype=CANDLE_DTYPE)
+        two_closes["ts"] = [END - ONE_MIN_MS, END]
+        two_closes["o"] = two_closes["h"] = two_closes["l"] = two_closes["c"] = [100.0, 101.0]
+        two_closes["bv"] = 1.0
+        manager._persist_batch(short_sym, two_closes, timeframe="1m")
+
+        # CHOPPY has a full exact 1m window with alternating returns (genuinely
+        # non-directional, abs(RMS) << 1.0).
+        choppy = np.zeros(COUNT, dtype=CANDLE_DTYPE)
+        choppy["ts"] = BASE + np.arange(COUNT, dtype=np.int64) * ONE_MIN_MS
+        choppy_c = 100.0 * np.exp(0.002 * np.where(np.arange(COUNT) % 2 == 0, 1.0, -1.0))
+        choppy["o"] = choppy["h"] = choppy["l"] = choppy["c"] = choppy_c
+        choppy["bv"] = 1.0
+        manager._persist_batch(choppy_sym, choppy, timeframe="1m")
+
+        short_score = (
+            await manager.get_rms_emas(
+                short_sym, {"forager": {SPAN}}, end_ts=END, forager_max_age_ms=0, allow_remote_fetch=False
+            )
+        )["forager"][SPAN][0]
+        choppy_score = (
+            await manager.get_rms_emas(
+                choppy_sym, {"forager": {SPAN}}, end_ts=END, forager_max_age_ms=0, allow_remote_fetch=False
+            )
+        )["forager"][SPAN][0]
+        assert abs(short_score) == pytest.approx(1.0, abs=1e-12)
+        assert abs(choppy_score) < 0.2
+
+        # Real Rust 1-slot RMS-only Forager selects CHOPPY, not the 2-close trend.
+        bp = {
+            "n_positions": 1,
+            "rms_directionality_ema_span_minutes": SPAN,
+            "forager_score_weights": {
+                "volume": 0.0,
+                "log_range": 0.0,
+                "ema_readiness": 0.0,
+                "rms_directionality": 1.0,
+            },
+        }
+        symbols = [make_symbol(i, bid=100.0, ask=100.0, long_bp=bp) for i in range(2)]
+        for sym_dict, score in zip(symbols, (short_score, choppy_score)):
+            sym_dict["long"]["mode"] = None
+            sym_dict["emas"]["m1"]["signed_rms_directionality"] = [[SPAN, score]]
+        inp = make_input(balance=1000.0, global_bp=bot_params_pair(long_overrides=bp), symbols=symbols)
+        out = compute(pbr, inp)
+        selection = next(
+            s for s in out["diagnostics"]["forager_selections"] if s["pside"] == "long"
+        )
+        assert selection["selected_symbol_indices"] == [1]  # CHOPPY (idx 1), not SHORT (idx 0)
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_prune_rms_emas_retains_coarse_attempt_cooldown_across_remove_and_readd(
+    tmp_path, monkeypatch
+):
+    now = [END + ONE_MIN_MS + 30_000]
+    manager = _manager(tmp_path, exact_minutes=range(COUNT - 60, COUNT))
+    manager._now_ms_callback = lambda: now[0]
+    calls = _record_timeframes(manager, monkeypatch)
+    options = dict(end_ts=END, forager_max_age_ms=0, allow_remote_fetch=True)
+    try:
+        await manager.get_rms_emas(SYMBOL, {"forager": {SPAN}}, **options)
+        assert [c for c in calls if c[0] != "1m"] == [("15m", True), ("1h", True)]
+
+        # Remove SYMBOL from active universe via prune_rms_emas, then re-add it
+        # at the same clock time: remote coarse reads must stay on cooldown.
+        manager.prune_rms_emas({})
+        calls.clear()
+        await manager.get_rms_emas(SYMBOL, {"forager": {SPAN}}, **options)
+        assert [c for c in calls if c[0] != "1m"] == [("15m", False), ("1h", False)]
+
+        # After 15 minutes pass, the cooldown expires and remote coarse reads resume.
+        now[0] += 15 * ONE_MIN_MS
+        manager.prune_rms_emas({})
+        calls.clear()
+        await manager.get_rms_emas(SYMBOL, {"forager": {SPAN}}, **options)
+        assert [c for c in calls if c[0] != "1m"] == [("15m", True), ("1h", True)]
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_managed_forager_background_refresher_warms_coarse_rms_history(
+    tmp_path, monkeypatch
+):
+    import passivbot as pb
+    from config.schema import get_expanded_config_prototype
+
+    # Simulate a 5,000-candle venue (Hyperliquid) with a span whose ideal
+    # lookback (6,001m) exceeds the 1m cap: plan_rms_history_repair returns None
+    # once the recent 5,000 1m candles exist, while native 15m covers the rest.
+    long_span = 300.0
+    long_count = CandlestickManager.rms_history_candle_count(long_span)  # 6,001
+    long_end = BASE + (long_count - 1) * ONE_MIN_MS
+    now = long_end + ONE_MIN_MS
+    exact = range(long_count - 5000, long_count)
+    coarse_15m = _coarse(0, long_count - 15, 15)
+
+    class BoundedVenueExchange:
+        id = "hyperliquid"
+        timeframes = {"1m": "1m", "15m": "15m", "1h": "1h"}
+
+        def __init__(self):
+            self.calls = []
+
+        async def fetch_ohlcv(self, symbol, timeframe="1m", since=None, limit=None, params=None):
+            self.calls.append(timeframe)
+            if timeframe == "15m":
+                rows = coarse_15m[coarse_15m["ts"] >= int(since)]
+                return [
+                    [int(r["ts"]), float(r["o"]), float(r["h"]), float(r["l"]), float(r["c"]), float(r["bv"])]
+                    for r in rows[:limit]
+                ]
+            return []
+
+    exchange = BoundedVenueExchange()
+    monkeypatch.setattr(pb, "utc_ms", lambda: now)
+    monkeypatch.setattr(pb, "compute_live_warmup_windows", lambda *a, **k: ({SYMBOL: 6}, {}, {}))
+
+    bot = pb.Passivbot.__new__(pb.Passivbot)
+    bot.config = get_expanded_config_prototype()
+    bot.config["live"]["candles"].update(
+        max_ohlcv_fetches_per_minute=4, max_forager_candle_refresh_seconds=0
+    )
+    bot.config["bot"]["long"]["forager"]["score_weights"]["rms_directionality"] = 1.0
+    bot.cm = CandlestickManager(
+        exchange=exchange, exchange_name="hyperliquid", cache_dir=str(tmp_path), default_window_candles=6
+    )
+    bot.cm._now_ms_callback = lambda: now
+    bot.stop_signal_received = bot._shutdown_in_progress = False
+    bot.approved_coins_minus_ignored_coins = {"long": {SYMBOL}, "short": set()}
+    bot.positions = bot.open_orders = {}
+    bot.is_forager_mode = lambda side=None: side in (None, "long")
+    bot.is_pside_enabled = lambda side: side == "long"
+    bot.is_approved = lambda side, coin: side == "long"
+    bot.get_max_n_positions = lambda side: 1
+    bot.get_current_n_positions = lambda side: 0
+    bot.get_exchange_time = lambda: now
+    bot.bot_value = lambda side, key: (
+        {"rms_directionality": 1.0} if key == "forager_score_weights" else long_span
+    )
+    bot.bp = lambda side, key, coin: (
+        {"adverse_directionality": 0.0}
+        if key == "entry_cooldown_weights_minutes"
+        else 0.0
+    )
+    bot._get_fetch_delay_seconds = lambda: 0.0
+    bot._forager_target_staleness_ms = lambda surface_count, max_calls: 0
+    bot._forager_refresh_budget = lambda *a, **k: 1
+    try:
+        bot.cm._persist_batch(SYMBOL, _one_minute(exact), timeframe="1m", last_refresh_ms=now)
+        assert bot.cm.plan_rms_history_repair(SYMBOL, long_span, now_ms=now) is None
+        # Cache-only planning initially gets only the 5,000-minute short lookback.
+        _, ranking_before, _ = await read_required(bot, [SYMBOL], {SYMBOL})
+        assert bot.cm.rms_input_quality(SYMBOL, "forager", long_span)["lookback_minutes"] == 5000
+        assert not exchange.calls
+
+        # Background candidate refresh warms 15m coarse shards on its own budget.
+        await bot._refresh_forager_candidate_candles()
+        assert exchange.calls == ["15m"]
+
+        # Next cache-only planning read immediately gets full lookback with zero
+        # remote fetches during planning, and 1m shards remain untouched.
+        exchange.calls.clear()
+        _, ranking_after, missing = await read_required(bot, [SYMBOL], {SYMBOL})
+        assert not missing and not exchange.calls
+        assert ranking_after[SYMBOL][long_span] != ranking_before[SYMBOL][long_span]
+        assert bot.cm.rms_input_quality(SYMBOL, "forager", long_span) == {
+            "exact_1m_minutes": 5000, "synthetic_15m_minutes": long_count - 5000,
+            "synthetic_1h_minutes": 0, "bridged_minutes": 0,
+            "lookback_minutes": long_count, "ideal_lookback_minutes": long_count,
+        }
+        raw = await bot.cm.get_candles(
+            SYMBOL, start_ts=BASE - 100 * ONE_MIN_MS, end_ts=long_end, timeframe="1m",
+            allow_remote_fetch=False, standardize=False,
+        )
+        np.testing.assert_array_equal(raw, _one_minute(exact))
+
+        # A subsequent background refresh sees 15m already covers the missing prefix.
+        await bot._refresh_forager_candidate_candles()
+        assert not exchange.calls
+    finally:
+        bot.cm.close()
+
+
+def test_degraded_inputs_distinguishes_unavailable_and_dropped_from_recovery(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(rms_directionality.time, "monotonic", lambda: clock[0])
+    events = []
+    bot = SimpleNamespace(
+        _live_event_pipeline=SimpleNamespace(emit=lambda event, **kwargs: events.append(event) or event),
+        _live_event_console_available=lambda: True,
+    )
+    quality = {
+        "exact_1m_minutes": 60, "synthetic_15m_minutes": 0, "synthetic_1h_minutes": 0,
+        "bridged_minutes": 0, "lookback_minutes": 60, "ideal_lookback_minutes": COUNT,
+    }
+    key = (SYMBOL, "forager", SPAN)
+
+    # degraded -> unavailable -> degraded -> complete -> degraded -> dropped
+    rms_directionality._record_degraded_inputs(bot, {key: quality}, {})
+    rms_directionality._record_degraded_inputs(bot, {}, {}, unavailable={key})
+    rms_directionality._record_degraded_inputs(bot, {key: quality}, {})
+    rms_directionality._record_degraded_inputs(bot, {}, {}, complete={key})
+    rms_directionality._record_degraded_inputs(bot, {key: quality}, {})
+    rms_directionality._record_degraded_inputs(bot, {}, {})
+
+    assert [(e["level"], e["status"], e["data"]["transition"]) for e in events] == [
+        ("warning", "degraded", "entered"),
+        ("warning", "unavailable", "unavailable"),
+        ("warning", "degraded", "entered"),
+        ("info", "recovered", "cleared"),
+        ("warning", "degraded", "entered"),
+        ("info", "cleared", "dropped"),
+    ]
+    unavail_line = format_rms_degraded_inputs_console(events[1]["data"])
+    assert "inputs complete again" not in unavail_line
+    assert "now unavailable" in unavail_line
+    recovered_line = format_rms_degraded_inputs_console(events[3]["data"])
+    assert "inputs complete again" in recovered_line
+    dropped_line = format_rms_degraded_inputs_console(events[5]["data"])
+    assert "inputs complete again" not in dropped_line
+    assert "tracking cleared" in dropped_line
+
+
+def test_held_entry_availability_ignores_tp_only_and_close_only_warnings():
+    import passivbot_rust as pbr
+    from test_orchestrator_json_api import bot_params_pair, compute, make_input, make_symbol
+
+    events = []
+    bot = SimpleNamespace(_emit_live_event=lambda event_type, **kwargs: events.append(
+        LiveEvent(event_type, **kwargs)
+    ))
+    names = {0: "AAA/USDT:USDT"}
+
+    def held_missing_close_ema(mode):
+        close_bp = {"close_log_range_1m_slope": 0.5}
+        sym = make_symbol(
+            0, bid=100.0, ask=100.0, long_pos_size=1.0, long_pos_price=100.0,
+            long_mode=mode, long_bp=close_bp,
+        )
+        sym["allow_missing_strategy_inputs"] = True
+        sym["emas"]["m1"]["log_range"] = []
+        inp = make_input(balance=1000.0, global_bp=bot_params_pair(long_overrides=close_bp), symbols=[sym])
+        return inp, compute(pbr, inp)
+
+    # Real Rust output: held tp_only side with missing close EMA produces a
+    # strategy_orders warning and close_unavailable (entries_suppressed=False).
+    # Entries were never requested, so held_entry_availability must stay silent.
+    inp, out = held_missing_close_ema("tp_only")
+    assert any(
+        w.get("strategy_input_unavailable", {}).get("scope") == "strategy_orders"
+        for w in out["diagnostics"]["warnings"]
+    )
+    assert held_entry_availability.observe(bot, out, inp, names, now=0.0) == frozenset()
+    assert events == []
+
+    # Held normal side with a close-only failure (no unavailable current RMS) is
+    # owned by strategy.close_availability, not misattributed to held entries.
+    inp_normal_close_fail, out_normal_close_fail = held_missing_close_ema("normal")
+    assert any(
+        r["status"] == "close_unavailable" and r["entries_suppressed"]
+        for r in out_normal_close_fail["diagnostics"]["close_availability"]
+    )
+    assert (
+        held_entry_availability.observe(
+            bot, out_normal_close_fail, inp_normal_close_fail, names, now=10.0
+        )
+        == frozenset()
+    )
+    assert events == []
+
+    # Suppressing on a held normal side then switching to tp_only clears with
+    # transition="entries_disabled" rather than claiming entries resumed.
+    out_suppressed, inp_suppressed = _orchestrator({(0, "long"): 1.0}, [(0, "long")])
+    assert held_entry_availability.observe(
+        bot, out_suppressed, inp_suppressed, names, now=20.0
+    ) == {("AAA/USDT:USDT", "long")}
+    inp_tp = {
+        "symbols": [
+            {
+                **inp_suppressed["symbols"][0],
+                "long": {"position": {"size": 1.0}, "mode": "tp_only"},
+            }
+        ]
+    }
+    assert held_entry_availability.observe(
+        bot, out_suppressed, inp_tp, names, now=80.0
+    ) == frozenset()
+    assert [(e.data["status"], e.data["transition"]) for e in events] == [
+        ("suppressed", "entered"),
+        ("cleared", "entries_disabled"),
+    ]
+    assert "entries disabled" in format_held_entry_availability_console(
+        events[-1].symbol, events[-1].pside, events[-1].data
+    )
+
+
+@pytest.mark.parametrize("tf_minutes", [4, 5, 15, 60])
+def test_vectorized_coarse_synthesis_matches_scalar_on_signed_zeros(tf_minutes):
+    combos = list(itertools.product((-0.0, 0.0), repeat=5))
+    rows = np.zeros(len(combos), dtype=CANDLE_DTYPE)
+    rows["ts"] = np.arange(len(combos), dtype=np.int64) * tf_minutes * ONE_MIN_MS
+    for idx, (o, h, l, c, bv) in enumerate(combos):
+        rows[idx]["o"] = o
+        rows[idx]["h"] = h
+        rows[idx]["l"] = l
+        rows[idx]["c"] = c
+        rows[idx]["bv"] = bv
+    scalar = np.sort(
+        np.concatenate([ohlcv_xm_to_1m(row, tf_minutes) for row in rows]), order="ts"
+    )
+    assert synthesize_1m_from_higher_tf(rows, tf_minutes).tobytes() == scalar.tobytes()
