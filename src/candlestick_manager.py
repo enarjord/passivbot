@@ -11990,6 +11990,7 @@ class CandlestickManager:
                 else:
                     lo, hi = missing[-1]
                     page_start = max(int(lo), int(hi) - (capacity - 1) * period_ms)
+                    self._record_rms_supplement_attempt(symbol, timeframe, now_ms)
                     fetched = await self._fetch_ohlcv_paginated(
                         symbol,
                         page_start,
@@ -12013,10 +12014,6 @@ class CandlestickManager:
                                 timeframe=timeframe,
                                 changed_from_ts=int(np.min(rows["ts"][changed])),
                             )
-                    if not self._candle_range_has_full_coverage(
-                        rows, page_start, int(hi), period_ms
-                    ):
-                        self._record_rms_supplement_attempt(symbol, timeframe, now_ms)
         except Exception as exc:
             self._record_rms_supplement_attempt(symbol, timeframe, now_ms)
             failures.setdefault(symbol, {})[timeframe] = type(exc).__name__[:64]

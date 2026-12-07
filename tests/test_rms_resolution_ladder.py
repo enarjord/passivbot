@@ -1500,3 +1500,231 @@ def test_held_entry_availability_real_rust_side_attribution_and_close_gating():
     assert "close availability still suppresses entries" in format_held_entry_availability_console(
         events_b[-1].symbol, events_b[-1].pside, events_b[-1].data
     )
+
+
+@pytest.mark.asyncio
+async def test_rms_coarse_wall_time_cap_isolation_and_15m_spacing(tmp_path, monkeypatch):
+    import asyncio
+    import passivbot as pb
+    from config.schema import get_expanded_config_prototype
+
+    long_span = 2000.0
+    long_count = CandlestickManager.rms_history_candle_count(long_span)  # 40,001
+    long_end = BASE + (long_count - 1) * ONE_MIN_MS
+    clock = [long_end + ONE_MIN_MS]
+    exact = range(long_count - 5000, long_count)
+    coarse_15m = _coarse(0, long_count - 15, 15)
+
+    class TwoSurfaceExchange:
+        id = "hyperliquid"
+        timeframes = {"1m": "1m", "15m": "15m", "1h": "1h"}
+
+        def __init__(self):
+            self.calls = []
+
+        async def fetch_ohlcv(self, symbol, timeframe="1m", since=None, limit=None, params=None):
+            self.calls.append((symbol, timeframe, int(since), int(limit or 0)))
+            if timeframe == "15m":
+                rows = coarse_15m[coarse_15m["ts"] >= int(since)]
+                return [
+                    [int(r["ts"]), float(r["o"]), float(r["h"]), float(r["l"]), float(r["c"]), float(r["bv"])]
+                    for r in rows[: min(int(limit or 1000), 1000)]
+                ]
+            rows = _one_minute(range(long_count - 20, long_count))
+            return [
+                [int(r["ts"]), float(r["o"]), float(r["h"]), float(r["l"]), float(r["c"]), float(r["bv"])]
+                for r in rows
+            ]
+
+    sym_req = "AAA/USDT:USDT"
+    sym_opt = "BBB/USDT:USDT"
+    symbols = [sym_req, sym_opt]
+    monkeypatch.setattr(pb, "utc_ms", lambda: clock[0])
+    monkeypatch.setattr(
+        pb, "compute_live_warmup_windows", lambda *a, **k: ({s: 6 for s in symbols}, {}, {})
+    )
+
+    ex = TwoSurfaceExchange()
+    bot = pb.Passivbot.__new__(pb.Passivbot)
+    bot.config = get_expanded_config_prototype()
+    bot.config["live"]["candles"].update(
+        max_ohlcv_fetches_per_minute=8, max_forager_candle_refresh_seconds=10
+    )
+    bot.config["bot"]["long"]["forager"]["score_weights"]["rms_directionality"] = 1.0
+    bot.config["bot"]["short"]["forager"]["score_weights"]["rms_directionality"] = 0.0
+    bot.cm = CandlestickManager(
+        exchange=ex,
+        exchange_name="hyperliquid",
+        cache_dir=str(tmp_path / "wall_time"),
+        default_window_candles=6,
+    )
+    bot.cm._now_ms_callback = lambda: clock[0]
+    bot.stop_signal_received = bot._shutdown_in_progress = False
+    bot.approved_coins_minus_ignored_coins = {"long": {sym_opt}, "short": {sym_req}}
+    bot.positions = bot.open_orders = {}
+    bot.is_forager_mode = lambda side=None: side in (None, "long", "short")
+    bot.is_pside_enabled = lambda side: side in ("long", "short")
+    bot.is_approved = lambda side, coin: (
+        (side == "long" and coin == sym_opt) or (side == "short" and coin == sym_req)
+    )
+    bot.get_max_n_positions = lambda side: 1
+    bot.get_current_n_positions = lambda side: 0
+    bot.get_exchange_time = lambda: clock[0]
+    bot.bot_value = lambda side, key: (
+        {"rms_directionality": 1.0 if side == "long" else 0.0}
+        if key == "forager_score_weights"
+        else long_span
+    )
+    bot.bp = lambda side, key, coin: (
+        {"adverse_directionality": 0.0}
+        if key == "entry_cooldown_weights_minutes"
+        else 0.0
+    )
+    bot._get_fetch_delay_seconds = lambda: 0.0
+    bot._forager_target_staleness_ms = lambda surface_count, max_calls: 5 * ONE_MIN_MS
+    bot._forager_startup_ready_sides = {"long", "short"}
+
+    tokens_left = [2]
+
+    def fake_budget(max_calls, *, max_cycle_budget, initial_tokens=None, consume=True):
+        grant = min(tokens_left[0], int(max_cycle_budget))
+        if consume:
+            tokens_left[0] -= grant
+        return grant
+
+    bot._forager_refresh_budget = fake_budget
+
+    events = []
+    timeouts = []
+    real_wait = asyncio.wait
+    real_plan = bot.cm.plan_rms_coarse_supplement
+    real_get_candles = bot.cm.get_candles
+
+    async def tracked_wait(fs, *, timeout=None, **kwargs):
+        timeouts.append(timeout)
+        return await real_wait(fs, timeout=timeout, **kwargs)
+
+    async def tracked_get_candles(sym, *args, **kwargs):
+        events.append(("required_fetch", sym, kwargs.get("timeframe")))
+        return await real_get_candles(sym, *args, **kwargs)
+
+    def tracked_plan(sym, span, *, now_ms=None):
+        events.append(("optional_plan", sym))
+        return real_plan(sym, span, now_ms=now_ms)
+
+    monkeypatch.setattr(pb.asyncio, "wait", tracked_wait)
+    monkeypatch.setattr(bot.cm, "get_candles", tracked_get_candles)
+    monkeypatch.setattr(bot.cm, "plan_rms_coarse_supplement", tracked_plan)
+
+    try:
+        # sym_req is stale on required 1m; sym_opt is fresh on 1m and needs 15m coarse history.
+        bot.cm._persist_batch(
+            sym_req,
+            _one_minute(range(long_count - 5000, long_count - 10)),
+            timeframe="1m",
+            last_refresh_ms=clock[0] - 10 * ONE_MIN_MS,
+        )
+        bot.cm._persist_batch(
+            sym_opt,
+            _one_minute(exact),
+            timeframe="1m",
+            last_refresh_ms=clock[0],
+        )
+        await bot._refresh_forager_candidate_candles()
+
+        # Required 1m ran BEFORE optional coarse planning and received the full 10s slice.
+        assert events[0] == ("required_fetch", sym_req, "1m")
+        assert any(ev[0] == "optional_plan" for ev in events[1:])
+        assert timeouts[0] == pytest.approx(10.0)
+        assert [(s, tf) for s, tf, _, _ in ex.calls] == [(sym_req, "1m"), (sym_opt, "15m")]
+
+        # 15-minute spacing applies to successful full background 15m pages too:
+        # 1 minute later, sym_opt must NOT plan a second 15m page (falls through
+        # to 1h); after 1h is also attempted, nothing is planned until 15 minutes pass.
+        clock[0] += ONE_MIN_MS
+        plan_1m = real_plan(sym_opt, long_span, now_ms=clock[0])
+        assert plan_1m is not None and plan_1m[0] == "1h"
+        await bot.cm.supplement_rms_coarse_history(sym_opt, *plan_1m)
+        assert real_plan(sym_opt, long_span, now_ms=clock[0]) is None
+        clock[0] += 14 * ONE_MIN_MS
+        plan_15m = real_plan(sym_opt, long_span, now_ms=clock[0])
+        assert plan_15m is not None and plan_15m[0] == "15m"
+    finally:
+        bot.cm.close()
+
+    # When optional planning consumes the remaining wall-time cap, a due required
+    # 1m fetch must still have completed first (never blocked by optional scanning).
+    ex2 = TwoSurfaceExchange()
+    clock2 = [long_end + ONE_MIN_MS]
+    monkeypatch.setattr(pb, "utc_ms", lambda: clock2[0])
+    bot2 = pb.Passivbot.__new__(pb.Passivbot)
+    bot2.config = get_expanded_config_prototype()
+    bot2.config["live"]["candles"].update(
+        max_ohlcv_fetches_per_minute=8, max_forager_candle_refresh_seconds=10
+    )
+    bot2.config["bot"]["long"]["forager"]["score_weights"]["rms_directionality"] = 1.0
+    bot2.config["bot"]["short"]["forager"]["score_weights"]["rms_directionality"] = 0.0
+    bot2.cm = CandlestickManager(
+        exchange=ex2,
+        exchange_name="hyperliquid",
+        cache_dir=str(tmp_path / "wall_time_exhaust"),
+        default_window_candles=6,
+    )
+    bot2.cm._now_ms_callback = lambda: clock2[0]
+    bot2.stop_signal_received = bot2._shutdown_in_progress = False
+    bot2.approved_coins_minus_ignored_coins = {"long": {sym_opt}, "short": {sym_req}}
+    bot2.positions = bot2.open_orders = {}
+    bot2.is_forager_mode = lambda side=None: side in (None, "long", "short")
+    bot2.is_pside_enabled = lambda side: side in ("long", "short")
+    bot2.is_approved = lambda side, coin: (
+        (side == "long" and coin == sym_opt) or (side == "short" and coin == sym_req)
+    )
+    bot2.get_max_n_positions = lambda side: 1
+    bot2.get_current_n_positions = lambda side: 0
+    bot2.get_exchange_time = lambda: clock2[0]
+    bot2.bot_value = lambda side, key: (
+        {"rms_directionality": 1.0 if side == "long" else 0.0}
+        if key == "forager_score_weights"
+        else long_span
+    )
+    bot2.bp = lambda side, key, coin: (
+        {"adverse_directionality": 0.0}
+        if key == "entry_cooldown_weights_minutes"
+        else 0.0
+    )
+    bot2._get_fetch_delay_seconds = lambda: 0.0
+    bot2._forager_target_staleness_ms = lambda surface_count, max_calls: 5 * ONE_MIN_MS
+    bot2._forager_startup_ready_sides = {"long", "short"}
+    tokens2 = [2]
+
+    def fake_budget2(max_calls, *, max_cycle_budget, initial_tokens=None, consume=True):
+        grant = min(tokens2[0], int(max_cycle_budget))
+        if consume:
+            tokens2[0] -= grant
+        return grant
+
+    bot2._forager_refresh_budget = fake_budget2
+    real_plan2 = bot2.cm.plan_rms_coarse_supplement
+
+    def slow_plan(sym, span, *, now_ms=None):
+        clock2[0] += 11_000  # Exceeds the 10s wall-time cap during optional scan.
+        return real_plan2(sym, span, now_ms=now_ms)
+
+    monkeypatch.setattr(bot2.cm, "plan_rms_coarse_supplement", slow_plan)
+    try:
+        bot2.cm._persist_batch(
+            sym_req,
+            _one_minute(range(long_count - 5000, long_count - 10)),
+            timeframe="1m",
+            last_refresh_ms=clock2[0] - 10 * ONE_MIN_MS,
+        )
+        bot2.cm._persist_batch(
+            sym_opt,
+            _one_minute(exact),
+            timeframe="1m",
+            last_refresh_ms=clock2[0],
+        )
+        await bot2._refresh_forager_candidate_candles()
+        assert [(s, tf) for s, tf, _, _ in ex2.calls] == [(sym_req, "1m")]
+    finally:
+        bot2.cm.close()
