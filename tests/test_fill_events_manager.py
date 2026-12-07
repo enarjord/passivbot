@@ -1007,6 +1007,33 @@ async def test_binance_empty_object_page_does_not_certify_coverage(tmp_path, end
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint", "bad_row"),
+    [
+        (
+            "fapiprivate_get_income",
+            {"tranId": "no-ts", "symbol": "BTCUSDT", "incomeType": "REALIZED_PNL", "income": "1.0"},
+        ),
+        (
+            "fetch_my_trades",
+            {"id": "t-no-ts", "symbol": "BTC/USDT:USDT", "side": "sell", "amount": 1.0, "price": 100.0},
+        ),
+    ],
+)
+async def test_binance_short_page_missing_timestamp_does_not_certify_coverage(
+    tmp_path, endpoint, bad_row
+):
+    api = _ScriptedBinanceHistoryAPI([], [])
+    setattr(api, endpoint, AsyncMock(return_value=[bad_row]))
+    manager = _binance_coverage_manager(tmp_path, _binance_coverage_fetcher(api))
+
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="lacks a valid timestamp"):
+        await manager.refresh_for_lookback(start_ms=_BINANCE_COVERAGE_START_MS)
+
+    _assert_binance_coverage_unproven(manager)
+
+
+@pytest.mark.asyncio
 async def test_binance_multipage_history_proves_lookback_coverage(tmp_path: Path):
     start = _BINANCE_COVERAGE_START_MS
     api = _ScriptedBinanceHistoryAPI(

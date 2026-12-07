@@ -4316,6 +4316,26 @@ class BinanceFetcher(BaseFetcher):
             payload = await income_method(params=params)
             if not isinstance(payload, list):
                 raise AuthoritativeSurfaceUnavailable("fills", "Binance income page is not a list")
+            for raw in payload:
+                if not isinstance(raw, dict):
+                    raise AuthoritativeSurfaceUnavailable(
+                        "fills", "Binance income row is not an object"
+                    )
+                raw_ts = _binance_income_timestamp(raw)
+                if isinstance(raw_ts, bool) or raw_ts in (None, ""):
+                    raise AuthoritativeSurfaceUnavailable(
+                        "fills", "Binance income row lacks a valid timestamp"
+                    )
+                try:
+                    ts_val = int(raw_ts)
+                except (TypeError, ValueError) as exc:
+                    raise AuthoritativeSurfaceUnavailable(
+                        "fills", "Binance income row lacks a valid timestamp"
+                    ) from exc
+                if ts_val <= 0:
+                    raise AuthoritativeSurfaceUnavailable(
+                        "fills", "Binance income row lacks a valid timestamp"
+                    )
             if fetch_count > 1:
                 payload_size = len(payload) if payload else 0
                 # Only log at INFO when there's actual data; DEBUG otherwise
@@ -4428,23 +4448,32 @@ class BinanceFetcher(BaseFetcher):
                         _format_ms(params["endTime"]),
                         batch_size,
                     )
+                timestamps: List[int] = []
                 for trade in batch:
+                    if not isinstance(trade, dict):
+                        raise AuthoritativeSurfaceUnavailable(
+                            "fills", "Binance trade row is not an object"
+                        )
+                    raw_ts = _binance_trade_timestamp(trade)
+                    if isinstance(raw_ts, bool) or raw_ts in (None, ""):
+                        raise AuthoritativeSurfaceUnavailable(
+                            "fills", "Binance trade page lacks a valid timestamp"
+                        )
+                    try:
+                        ts_val = int(raw_ts)
+                    except (TypeError, ValueError) as exc:
+                        raise AuthoritativeSurfaceUnavailable(
+                            "fills", "Binance trade page lacks a valid timestamp"
+                        ) from exc
+                    if ts_val <= 0:
+                        raise AuthoritativeSurfaceUnavailable(
+                            "fills", "Binance trade page lacks a valid timestamp"
+                        )
+                    timestamps.append(ts_val)
                     fetched[_binance_trade_id(trade)] = trade
                 if len(batch) < limit:
                     cursor = window_end + 1
                     continue
-                timestamps: List[int] = []
-                for trade in batch:
-                    raw_ts = trade.get("timestamp")
-                    if raw_ts in (None, ""):
-                        raw_ts = (trade.get("info") or {}).get("time")
-                    if raw_ts not in (None, ""):
-                        timestamps.append(int(raw_ts))
-                if len(timestamps) != len(batch):
-                    raise AuthoritativeSurfaceUnavailable(
-                        "fills",
-                        "Binance trade full page lacks a timestamp",
-                    )
                 max_ts = max(timestamps)
                 cursor = self._binance_full_page_cursor(
                     surface="trade",
