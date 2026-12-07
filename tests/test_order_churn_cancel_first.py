@@ -137,6 +137,7 @@ def execution_shell(monkeypatch):
         ("capped", ["close-1", "close-2"], ["close-1", "close-2"]),
         ("ambiguous", ["close-1"], []),
         ("contradictory_ack", ["close-1", "close-2"], ["close-1"]),
+        ("fill_bearing_ack", ["close-1", "close-2"], ["close-1"]),
         ("invalidated_in_limiter", ["close-1"], ["close-1"]),
         ("position_fill_settling", ["close-1"], ["close-1"]),
         ("queued_past_deadline", ["close-1"], ["close-1"]),
@@ -357,12 +358,16 @@ async def test_bitunix_ordinary_cancel_wave(
             return result
 
         client.cancel_order = cancel_twice
-    if scenario == "response_count_mismatch":
+    if scenario in {"response_count_mismatch", "fill_bearing_ack"}:
         execute_cancellations = bot.execute_cancellations
 
         async def invalidate_response(orders):
             result = await execute_cancellations(orders)
-            return [] if orders[0]["id"] == "close-2" else result
+            if orders[0]["id"] == "close-2":
+                if scenario == "response_count_mismatch":
+                    return []
+                result[0]["filled"] = 0.1
+            return result
 
         bot.execute_cancellations = invalidate_response
 
@@ -391,7 +396,10 @@ async def test_bitunix_ordinary_cancel_wave(
         assert bot.created == creates
         assert admissions == [False]
         expected = {"open_orders"}
-        if scenario in {"ambiguous", "contradictory_ack", "response_count_mismatch", "denied_submitted_retry"}:
+        if scenario in {
+            "ambiguous", "contradictory_ack", "fill_bearing_ack",
+            "response_count_mismatch", "denied_submitted_retry",
+        }:
             expected = {"balance", "positions", "open_orders", "fills"}
         assert bot.confirmations == [expected]
     if scenario == "response_count_mismatch":

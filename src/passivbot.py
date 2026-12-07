@@ -10825,6 +10825,7 @@ class Passivbot:
         if not upd_list or hsl_live.active_ordinary_create_wave(self) is not None:
             return False
         cancel_wave = hsl_live.active_ordinary_cancel_wave(self)
+        scope_wave = hsl_live.active_ordinary_scope_wave(self)
         recognized = 0
         for order in upd_list:
             if not isinstance(order, dict):
@@ -10834,6 +10835,8 @@ class Passivbot:
             # A self-echo cannot report a fill; one with fill evidence needs
             # full account and fill confirmation.
             if self._cancel_result_requires_full_authoritative_confirmation(order):
+                return False
+            if scope_wave is not None and executor.write_reply_reports_fill_or_conflict(order):
                 return False
             status = str(order.get("status") or "").lower()
             if getattr(self, "exchange", None) == "weex" and status in {"pending", "canceling"}:
@@ -10854,7 +10857,12 @@ class Passivbot:
                 recognized += 1
                 continue
             if status == "open":
-                if cancel_wave is not None or not (
+                if scope_wave is not None:
+                    if scope_wave.action != "create" or not reconciler.order_matches_inflight_create(
+                        self, order
+                    ):
+                        return False
+                elif cancel_wave is not None or not (
                     self.order_matches_recent_execution(order)
                     or reconciler.order_matches_inflight_create(self, order)
                 ):
@@ -10862,6 +10870,16 @@ class Passivbot:
                 recognized += 1
                 continue
             if status in ("canceled", "cancelled"):
+                if scope_wave is not None and (
+                    scope_wave.action != "cancel"
+                    or not any(
+                        order.get("symbol") == submitted["symbol"]
+                        and reconciler.extract_order_exchange_id(order) == str(submitted["id"])
+                        and not reconciler.write_reply_conflicts_with_target(submitted, order)
+                        for submitted in scope_wave.submitted
+                    )
+                ):
+                    return False
                 if cancel_wave is not None and (
                     not cancel_wave.matches_submission(order)
                     or not self.cca.ordinary_cancel_echo_has_no_fill(order)
