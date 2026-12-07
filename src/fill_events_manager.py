@@ -27,6 +27,7 @@ import shutil
 import sys
 import tempfile
 import time
+import zlib
 from collections import defaultdict, deque
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
@@ -36,6 +37,7 @@ from functools import lru_cache
 from importlib import import_module
 from operator import attrgetter
 from pathlib import Path
+from threading import Lock
 from typing import Awaitable, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypedDict
 
 import passivbot_rust as pbr
@@ -2277,6 +2279,44 @@ def _copy_fill_provenance(provenance: object) -> object:
     return deepcopy(provenance)
 
 
+@dataclass(frozen=True, slots=True, init=False)
+class _CompactFillRaw:
+    """Process-local compressed marshal v2, built only from Python values."""
+
+    _compressed: bytes
+
+    def __init__(self, raw: list):
+        object.__setattr__(self, "_compressed", zlib.compress(marshal.dumps(raw, 2), 1))
+
+    def expand(self) -> list:
+        return marshal.loads(zlib.decompress(self._compressed))
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("compact fill evidence cannot be pickled")
+
+    def __setstate__(self, state):
+        raise TypeError("compact fill evidence cannot be unpickled")
+
+
+_EMPTY_FILL_RAW = _CompactFillRaw([])
+
+
+def _compact_fill_raw(raw: list, fees: object) -> list | _CompactFillRaw:
+    if not raw:
+        return _EMPTY_FILL_RAW
+    try:
+        seen: set[int] = set()
+        # A normalized trade may also supply the event's fee containers.
+        if _encodable_fill_evidence(raw, seen=seen) and _encodable_fill_evidence(
+            fees, seen=seen
+        ):
+            return _CompactFillRaw(raw)
+    except (TypeError, ValueError, OverflowError, RecursionError, zlib.error):
+        # Compaction is optional. Retain the original evidence on codec failure.
+        return raw
+    return raw
+
+
 @dataclass(frozen=True, slots=True)
 class FillEvent:
     """Canonical representation of a single fill event."""
@@ -2321,11 +2361,13 @@ class FillEvent:
         return NotImplemented
 
     def __getstate__(self):
-        # A fallback proof can deep-copy the tape without expanding its source.
+        # Pickle and deepcopy see plain raw values without materializing the source slot.
         return _fill_event_fields(self), _stored_fill_provenance(self)
 
     def __setstate__(self, state):
         values, provenance = state
+        if type(values[_FILL_RAW_INDEX]) is _CompactFillRaw:
+            raise TypeError("fill event state must contain expanded raw evidence")
         for name, value in zip(_fill_event_field_names, values):
             object.__setattr__(self, name, value)
         _fill_provenance_slot.__set__(self, provenance)
@@ -2334,6 +2376,7 @@ class FillEvent:
         return self._to_dict()
 
     def _to_dict(self, *, for_replay: bool = False) -> Dict[str, object]:
+        raw = _expand_fill_raw(_stored_fill_raw(self))
         payload = {
             "id": self.id,
             "source_ids": list(self.source_ids) if self.source_ids is not None else [],
@@ -2362,7 +2405,7 @@ class FillEvent:
             "psize": self.psize,
             "pprice": self.pprice,
             "c_mult": self.c_mult,
-            "raw": self.raw if self.raw is not None else [],
+            "raw": raw if raw is not None else [],
         }
         provenance = _stored_fill_provenance(self)
         if provenance:
@@ -2399,6 +2442,7 @@ class FillEvent:
         )
         pnl_status = sys.intern(str(data.get("pnl_status") or "complete").lower())
         provenance = data.get("provenance")
+        fees = data.get("fees")
         return cls(
             id=str(data["id"]),
             source_ids=(
@@ -2442,14 +2486,14 @@ class FillEvent:
             ),
             fee_notional=_fill_float(fee_meta.get("fee_notional") or 0.0),
             fee_ratio=_fill_float(fee_meta.get("fee_ratio") or 0.0),
-            fees=data.get("fees"),
+            fees=fees,
             pb_order_type=sys.intern(str(data["pb_order_type"])),
             position_side=sys.intern(position_side),
             client_order_id=str(data["client_order_id"]),
             psize=_fill_float(data.get("psize", 0.0)),
             pprice=_fill_float(data.get("pprice", 0.0)),
             c_mult=_payload_contract_multiplier(data),
-            raw=_normalize_raw_field(data.get("raw")),
+            raw=_compact_fill_raw(_normalize_raw_field(data.get("raw")), fees),
             provenance=provenance if isinstance(provenance, dict) else {},
         )
 
@@ -2487,15 +2531,59 @@ def _set_fill_provenance(event: FillEvent, provenance: object) -> None:
 FillEvent.provenance = property(_get_fill_provenance, _set_fill_provenance)
 
 
+_fill_raw_slot = FillEvent.raw
+_stored_fill_raw = _fill_raw_slot.__get__
+_fill_raw_expansion_lock = Lock()
+
+
+def _expand_fill_raw(raw):
+    return raw.expand() if type(raw) is _CompactFillRaw else raw
+
+
+def _read_fill_raw(event):
+    """Read evidence without materializing it on a published event."""
+    if type(event) is FillEvent:
+        return _expand_fill_raw(_stored_fill_raw(event))
+    return getattr(event, "raw", None)
+
+
+def _get_fill_raw(event: FillEvent):
+    stored = _stored_fill_raw(event)
+    if type(stored) is not _CompactFillRaw:
+        return stored
+    with _fill_raw_expansion_lock:
+        stored = _stored_fill_raw(event)
+        if type(stored) is _CompactFillRaw:
+            stored = stored.expand()
+            _fill_raw_slot.__set__(event, stored)
+        return stored
+
+
+# Direct construction and dataclasses.replace keep their supplied list. Only
+# ingestion of normalized evidence opts into compaction.
+FillEvent.raw = property(_get_fill_raw, _fill_raw_slot.__set__)
+
+
 _fill_event_field_names = tuple(
     member.name for member in fields(FillEvent) if member.name != "provenance"
 )
-_fill_event_fields = attrgetter(*_fill_event_field_names)
+_FILL_RAW_INDEX = _fill_event_field_names.index("raw")
+_fill_event_other_fields = attrgetter(
+    *(name for name in _fill_event_field_names if name != "raw")
+)
 
 
-def _fill_event_values(event: FillEvent) -> tuple:
+def _fill_event_fields(event: FillEvent, *, expand_raw: bool = True) -> tuple:
+    values = _fill_event_other_fields(event)
+    raw = _stored_fill_raw(event)
+    if expand_raw:
+        raw = _expand_fill_raw(raw)
+    return (*values[:_FILL_RAW_INDEX], raw, *values[_FILL_RAW_INDEX:])
+
+
+def _fill_event_values(event: FillEvent, *, expand_raw: bool = True) -> tuple:
     return (
-        *_fill_event_fields(event),
+        *_fill_event_fields(event, expand_raw=expand_raw),
         _expand_fill_provenance(_stored_fill_provenance(event)),
     )
 
@@ -2520,7 +2608,7 @@ def _same_nested_fill_evidence(left: object, right: object) -> bool:
 
 def _same_fill_payload(left: FillEvent, right: FillEvent) -> bool:
     return (
-        _same_nested_fill_evidence(left.raw, right.raw)
+        _same_nested_fill_evidence(_read_fill_raw(left), _read_fill_raw(right))
         and _same_nested_fill_evidence(left.fees, right.fees)
         and _same_nested_fill_evidence(
             _expand_fill_provenance(_stored_fill_provenance(left)),
@@ -2538,15 +2626,26 @@ def _same_fill_tape(left: list[FillEvent], right: list[FillEvent]) -> bool:
     )
 
 
-def _encodable_fill_evidence(value: object) -> bool:
+def _encodable_fill_evidence(
+    value: object, seen: set[int] | None = None, depth: int = 0
+) -> bool:
     value_type = type(value)
+    if seen is not None:
+        # Marshal v2 encodes trees. A repeated mutable container must retain
+        # its aliasing behavior, including cycles. Bound compaction depth.
+        if depth > 64:
+            return False
+        if value_type is dict or value_type is list:
+            if id(value) in seen:
+                return False
+            seen.add(id(value))
     if value_type is dict:
         return all(
-            type(key) is str and _encodable_fill_evidence(item)
+            type(key) is str and _encodable_fill_evidence(item, seen, depth + 1)
             for key, item in value.items()
         )
     if value_type is list or value_type is tuple:
-        return all(_encodable_fill_evidence(item) for item in value)
+        return all(_encodable_fill_evidence(item, seen, depth + 1) for item in value)
     if value_type is float:
         return not math.isnan(value)
     return value_type is str or value_type is bool or value_type is int or value is None
@@ -2559,8 +2658,14 @@ def _fill_tape_digest(tape: list[FillEvent], *, validate: bool = True) -> bytes 
         for event in tape:
             if type(event) is not FillEvent:
                 return None
-            values = _fill_event_values(event)
-            if validate and not _encodable_fill_evidence(values):
+            values = _fill_event_values(event, expand_raw=False)
+            raw = values[_FILL_RAW_INDEX]
+            if type(raw) is _CompactFillRaw:
+                prefix, suffix = values[:_FILL_RAW_INDEX], values[_FILL_RAW_INDEX + 1 :]
+                if validate and not _encodable_fill_evidence(prefix + suffix):
+                    return None
+                values = (*prefix, raw.expand(), *suffix)
+            elif validate and not _encodable_fill_evidence(values):
                 return None
             # Format 2 preserves scalar types and signed zero without encoding
             # object sharing. Each frame contains exactly one event.
@@ -4878,7 +4983,7 @@ class FillEventsManager:
     ) -> tuple[list[FillEvent], int]:
         cached = self.cache.load(allow_legacy_contract=allow_legacy_contract)
         events = sorted(
-            (ev for ev in cached if getattr(ev, "raw", None) is not None),
+            (ev for ev in cached if _stored_fill_raw(ev) is not None),
             key=lambda ev: ev.timestamp,
         )
         return events, len(cached) - len(events)
@@ -4929,7 +5034,7 @@ class FillEventsManager:
                 normalized_days = {_day_key(ev.timestamp) for ev in events}
                 if self.exchange.lower() == "kucoin":
                     for index, ev in enumerate(events):
-                        for item in ev.raw:
+                        for item in _read_fill_raw(ev):
                             if item.get("source") != "fetch_my_trades":
                                 continue
                             trade = item.get("data") or {}
@@ -4938,6 +5043,7 @@ class FillEventsManager:
                                 close = (ev.side, side) in {("buy", "short"), ("sell", "long")}
                                 events[index] = replace(
                                     ev,
+                                    raw=_stored_fill_raw(ev),
                                     provenance=_stored_fill_provenance(ev),
                                     position_side=side,
                                     pnl=0.0,
@@ -5313,7 +5419,7 @@ class FillEventsManager:
     @staticmethod
     def _bybit_event_trade_rows(event: FillEvent) -> List[Dict[str, object]]:
         rows: List[Dict[str, object]] = []
-        for item in _normalize_raw_field(getattr(event, "raw", None)):
+        for item in _normalize_raw_field(_read_fill_raw(event)):
             if not isinstance(item, dict):
                 continue
             if item.get("source") != "fetch_my_trades":
@@ -5326,7 +5432,7 @@ class FillEventsManager:
     @staticmethod
     def _bybit_event_non_trade_raw(event: FillEvent) -> List[Dict[str, object]]:
         rows: List[Dict[str, object]] = []
-        for item in _normalize_raw_field(getattr(event, "raw", None)):
+        for item in _normalize_raw_field(_read_fill_raw(event)):
             if not isinstance(item, dict):
                 continue
             if item.get("source") == "fetch_my_trades":
@@ -5606,7 +5712,7 @@ class FillEventsManager:
             psize=float(best_event.psize),
             pprice=float(best_event.pprice),
             c_mult=float(best_event.c_mult),
-            raw=raw_payload,
+            raw=_compact_fill_raw(raw_payload, fees_out),
             provenance=_stored_fill_provenance(best_event),
         )
 
@@ -5766,7 +5872,7 @@ class FillEventsManager:
                 has_positions_history = any(
                     isinstance(row, dict) and str(row.get("source")) == "positions_history"
                     for ev in group
-                    for row in _normalize_raw_field(ev.raw)
+                    for row in _normalize_raw_field(_read_fill_raw(ev))
                 )
                 if not has_duplicate_rows or not has_positions_history:
                     unrepairable.extend(ev.id for ev in group)
@@ -6036,9 +6142,10 @@ class FillEventsManager:
             if before_digest is None:
                 before_replay = deepcopy(events)
 
-        # Replay changes the new accounting dictionaries. Raw and fee evidence is
-        # shared read-only with readers of the published tape. Serialization reads
-        # the stored provenance slot without materializing it on the published event.
+        # Replay changes only the new accounting dictionaries; fees remains
+        # shared read-only with concurrent readers of the published tape, while
+        # raw and provenance are read without materializing either on the
+        # published event.
         payload = [event._to_dict(for_replay=True) for event in events]
         self._replay_fill_payload(payload, flat_replay_start_ms=flat_replay_start_ms)
         replay_days = (
@@ -6259,19 +6366,24 @@ class FillEventsManager:
                     {},
                 )
                 if existing_events:
-                    event = replace(event, provenance=preserved_provenance)
+                    event = replace(
+                        event, raw=_stored_fill_raw(event), provenance=preserved_provenance
+                    )
                 elif self._fill_provenance:
                     first_ingested = dict(self._fill_provenance)
                     first_ingested["first_ingested_at_ms"] = int(
                         datetime.now(tz=timezone.utc).timestamp() * 1000
                     )
-                    event = replace(event, provenance=first_ingested)
+                    event = replace(
+                        event, raw=_stored_fill_raw(event), provenance=first_ingested
+                    )
                 if prev is not None and not replaced_ids:
                     # These optional annotations are derived again by a full
                     # replay. Explicitly supplied values and all factual fields,
                     # including raw after-state data, still have to match.
                     candidate = replace(
                         event,
+                        raw=_stored_fill_raw(event),
                         provenance=_stored_fill_provenance(event),
                         psize=event.psize if "psize" in raw else prev.psize,
                         pprice=event.pprice if "pprice" in raw else prev.pprice,

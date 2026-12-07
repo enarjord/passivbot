@@ -141,6 +141,13 @@ Readers can still read the last published tape during replay. Cancellation drain
 before releasing the lock. The refresh owner publishes the tape and its proof after
 persistence and metadata updates succeed.
 
+Cache ingestion and replay store supported raw payloads as compressed, process-local
+marshal v2 data. Cache files and pickled fill records carry expanded values. Unsupported
+evidence, including aliased mutable containers, stays expanded. Internal comparisons,
+serialization, and replay can read the stored raw evidence without changing the event.
+Public `event.raw` access materializes and retains a mutable plain list on that event.
+Its in-place changes are visible to later replay proof checks.
+
 A successful empty or exact-duplicate-only fetch may skip reconstruction after a full replay proves
 the complete ordered history is unchanged under the same fee policy and Hyperliquid replay suffix. Check duplicate rows after
 normalization, fee enrichment, source-ID replacement, and provenance handling. Only omitted
