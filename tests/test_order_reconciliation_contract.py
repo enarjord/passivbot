@@ -1780,3 +1780,175 @@ async def test_calc_orders_to_cancel_and_create_preserves_degraded_close_without
         bot, calculate_ideal_orders=calc_ideal, sort_prices={symbol: 95.0}
     )
     assert len(cancels) == 1 and cancels[0]["id"] == "close-1" and creates == []
+
+
+def test_combined_close_unavailable_and_degraded_loss_gate_share_held_size_budget():
+    symbol = "BTC/USDT:USDT"
+    keys = (
+        "symbol", "side", "position_side", "reduce_only", "type", "pb_order_type", "qty", "price",
+    )
+
+    # Case 1: close_unavailable keeps 5-unit grid close on a 6-unit long; degraded-cap
+    # pass shares the remaining 1-unit budget and MUST cancel the 2.01-unit WEL close
+    # instead of keeping 7.01 units against a 6-unit position.
+    grid_close = _degraded_resting_close(
+        symbol, order_id="grid-5", qty=5.0, price=94.0, pb_order_type="close_grid_long"
+    )
+    wel_close = _degraded_resting_close(
+        symbol,
+        order_id="wel-201",
+        qty=2.01,
+        price=95.0,
+        pb_order_type="close_auto_reduce_wel_long",
+    )
+    bot = _SnapshotBot([grid_close, wel_close])
+    bot._loss_gate_enabled = lambda: True
+    bot.positions = {symbol: {"long": {"size": 6.0}}}
+    bot.PB_modes = {"long": {symbol: "normal"}}
+    bot.live_value = lambda key: {"order_match_tolerance_fraction": 0.0}[key]
+
+    blocked = reconciler.observe_degraded_loss_gate_blocked_closes(
+        bot,
+        _degraded_loss_gate_out(
+            order_type="close_auto_reduce_wel_long", price=95.0, qty=-2.01
+        ),
+        {0: symbol},
+        realized_loss_budget_degraded=True,
+    )
+    to_cancel, to_create = reconciler.reconcile_symbol_orders(
+        bot,
+        symbol,
+        [grid_close, wel_close],
+        [],
+        keys,
+        apply_mode_filters=False,
+        close_unavailable_psides={"long"},
+        degraded_loss_gate_blocked_closes=blocked[symbol],
+    )
+    assert to_create == []
+    assert to_cancel == [wel_close]
+    kept = [order for order in (grid_close, wel_close) if order not in to_cancel]
+    assert sum(order["qty"] for order in kept) == pytest.approx(5.0)
+    assert sum(order["qty"] for order in kept) <= 6.0
+
+    # Case 2: normal reconciliation keeps a resting close whose actual remaining qty (3.1)
+    # exceeds its matched ideal qty (3.0) within tolerance. The shared budget must charge
+    # the actual remaining 3.1 (leaving 2.9), cancelling a 3.0 blocked WEL close so total
+    # kept closes never exceed 6.0.
+    kept_actual = _degraded_resting_close(
+        symbol, order_id="kept-31", qty=3.1, price=105.0, pb_order_type="close_grid_long"
+    )
+    blocked_wel = _degraded_resting_close(
+        symbol,
+        order_id="wel-30",
+        qty=3.0,
+        price=95.0,
+        pb_order_type="close_auto_reduce_wel_long",
+    )
+    matched_ideal = dict(kept_actual, qty=3.0)
+    bot2 = _SnapshotBot([kept_actual, blocked_wel])
+    bot2._loss_gate_enabled = lambda: True
+    bot2.positions = {symbol: {"long": {"size": 6.0}}}
+    bot2.PB_modes = {"long": {symbol: "normal"}}
+    bot2.live_value = lambda key: {"order_match_tolerance_fraction": 0.05}[key]
+    blocked2 = reconciler.observe_degraded_loss_gate_blocked_closes(
+        bot2,
+        _degraded_loss_gate_out(
+            order_type="close_auto_reduce_wel_long", price=95.0, qty=-3.0
+        ),
+        {0: symbol},
+        realized_loss_budget_degraded=True,
+    )
+    # Match kept_actual against matched_ideal using the non-exact keys (price/side/pside),
+    # simulating a kept resting close whose remaining qty exceeds ideal qty.
+    to_cancel2, to_create2 = reconciler.reconcile_symbol_orders(
+        bot2,
+        symbol,
+        [kept_actual, blocked_wel],
+        [matched_ideal],
+        ("symbol", "side", "position_side", "reduce_only", "type", "pb_order_type", "price"),
+        apply_mode_filters=False,
+        degraded_loss_gate_blocked_closes=blocked2[symbol],
+    )
+    assert to_create2 == []
+    assert to_cancel2 == [blocked_wel]
+
+
+def test_degraded_loss_gate_does_not_preserve_blocked_reducer_when_another_reducer_admitted():
+    symbol = "BTC/USDT:USDT"
+    keys = (
+        "symbol", "side", "position_side", "reduce_only", "type", "pb_order_type", "qty", "price",
+    )
+    twel_admitted = _degraded_resting_close(
+        symbol,
+        order_id="twel-1",
+        qty=1.0,
+        price=105.0,
+        pb_order_type="close_auto_reduce_twel_long",
+    )
+    wel_resting = _degraded_resting_close(
+        symbol,
+        order_id="wel-2",
+        qty=2.0,
+        price=95.0,
+        pb_order_type="close_auto_reduce_wel_long",
+    )
+    bot = _SnapshotBot([twel_admitted, wel_resting])
+    bot._loss_gate_enabled = lambda: True
+    bot.positions = {symbol: {"long": {"size": 6.0}}}
+    bot.PB_modes = {"long": {symbol: "normal"}}
+    bot.live_value = lambda key: {"order_match_tolerance_fraction": 0.0}[key]
+
+    out = {
+        "orders": [
+            {
+                "symbol_idx": 0,
+                "pside": "long",
+                "order_type": "close_auto_reduce_twel_long",
+                "qty": -1.0,
+                "price": 105.0,
+                "execution_type": "limit",
+            }
+        ],
+        "diagnostics": {
+            "close_allocations": [
+                {
+                    "symbol_idx": 0,
+                    "pside": "long",
+                    "order_type": "close_auto_reduce_wel_long",
+                    "execution_type": "limit",
+                    "proposed_qty": -2.0,
+                    "final_qty": 0.0,
+                    "price": 95.0,
+                    "outcome": "blocked",
+                    "reason": "loss_gate_exhausted",
+                },
+                {
+                    "symbol_idx": 0,
+                    "pside": "long",
+                    "order_type": "close_auto_reduce_twel_long",
+                    "execution_type": "limit",
+                    "proposed_qty": -1.0,
+                    "final_qty": -1.0,
+                    "price": 105.0,
+                    "outcome": "admitted",
+                    "reason": "within_bounds",
+                },
+            ]
+        },
+    }
+    blocked = reconciler.observe_degraded_loss_gate_blocked_closes(
+        bot, out, {0: symbol}, realized_loss_budget_degraded=True
+    )
+    assert blocked == {}
+    to_cancel, to_create = reconciler.reconcile_symbol_orders(
+        bot,
+        symbol,
+        [twel_admitted, wel_resting],
+        [twel_admitted],
+        keys,
+        apply_mode_filters=False,
+        degraded_loss_gate_blocked_closes=blocked.get(symbol, ()),
+    )
+    assert to_create == []
+    assert to_cancel == [wel_resting]

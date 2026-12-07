@@ -5573,3 +5573,136 @@ def test_missing_availability_cannot_cancel_held_side_closes():
     out["diagnostics"].pop("close_availability")
     with pytest.raises(FatalBotException, match="missing held-side close_availability"):
         reconciler.validate_rust_orchestrator_output(out, {0: "BTC/USDT:USDT"}, inp)
+
+
+@pytest.mark.parametrize(
+    "wel_ratio, twel_ratio, expected_winner, expected_loser",
+    [
+        pytest.param(
+            0.4,
+            0.5,
+            "close_auto_reduce_wel_long",
+            "close_auto_reduce_twel_long",
+            id="wel-wins-over-twel",
+        ),
+        pytest.param(
+            0.5,
+            0.35,
+            "close_auto_reduce_twel_long",
+            "close_auto_reduce_wel_long",
+            id="twel-wins-over-wel",
+        ),
+    ],
+)
+def test_zero_cap_native_wel_and_twel_preserves_only_single_rust_preferred_reducer(
+    wel_ratio, twel_ratio, expected_winner, expected_loser
+):
+    from types import SimpleNamespace
+    import passivbot_rust as pbr
+
+    symbol_name = "BTC/USDT:USDT"
+    long_bp = {
+        "wallet_exposure_limit_ratio": wel_ratio,
+        "risk_wel_enforcer_threshold_ratio": 1.0,
+        "total_wallet_exposure_limit_ratio": twel_ratio,
+        "risk_twel_enforcer_threshold_ratio": 1.0,
+        "n_positions": 1,
+    }
+    global_bp = bot_params_pair(long_overrides=long_bp)
+    sym = make_symbol(
+        0,
+        bid=90.0,
+        ask=90.0,
+        long_pos_size=6.0,
+        long_pos_price=100.0,
+        long_bp=long_bp,
+    )
+    sym["exchange"].update(
+        {"qty_step": 0.01, "price_step": 0.1, "min_qty": 0.01, "min_cost": 1.0, "maker_fee_fraction": 0.0}
+    )
+
+    # First check what Rust selects when headroom is available.
+    headroom_inp = make_input(balance=1_000.0, global_bp=global_bp, symbols=[copy.deepcopy(sym)])
+    headroom_inp["global"]["loss_gate_enabled"] = True
+    headroom_inp["global"]["loss_gate_max_drawdown_fraction"] = 0.5
+    headroom_out = compute(pbr, headroom_inp)
+    reconciler.validate_rust_orchestrator_output(headroom_out, {0: symbol_name}, headroom_inp)
+    headroom_reducers = [
+        o for o in headroom_out["orders"] if o["order_type"].startswith("close_auto_reduce_")
+    ]
+    assert [o["order_type"] for o in headroom_reducers] == [expected_winner]
+    assert any(
+        row["order_type"] == expected_loser and row["reason"] == "superseded"
+        for row in headroom_out["diagnostics"]["close_allocations"]
+    )
+
+    # Now run the exact same inputs at zero cap (degraded realized-loss memory).
+    zero_inp = make_input(balance=1_000.0, global_bp=global_bp, symbols=[copy.deepcopy(sym)])
+    zero_inp["global"]["loss_gate_enabled"] = True
+    zero_inp["global"]["loss_gate_max_drawdown_fraction"] = 0.0
+    zero_out = compute(pbr, zero_inp)
+    reconciler.validate_rust_orchestrator_output(zero_out, {0: symbol_name}, zero_inp)
+    assert not any(
+        o["order_type"].startswith("close_auto_reduce_") for o in zero_out["orders"]
+    )
+
+    allocations = zero_out["diagnostics"]["close_allocations"]
+    exhausted_reducers = [
+        row
+        for row in allocations
+        if row["order_type"].startswith("close_auto_reduce_")
+        and row["outcome"] == "blocked"
+        and row["reason"] == "loss_gate_exhausted"
+    ]
+    superseded_reducers = [
+        row
+        for row in allocations
+        if row["order_type"].startswith("close_auto_reduce_")
+        and row["outcome"] == "blocked"
+        and row["reason"] == "superseded"
+    ]
+    assert [row["order_type"] for row in exhausted_reducers] == [expected_winner]
+    assert [row["order_type"] for row in superseded_reducers] == [expected_loser]
+
+    # Build exact resting matches for BOTH WEL and TWEL and run live reconciliation.
+    resting_orders = [
+        {
+            "id": f"resting-{row['order_type']}",
+            "symbol": symbol_name,
+            "side": "sell",
+            "position_side": "long",
+            "qty": abs(float(row["proposed_qty"])),
+            "price": float(row["price"]),
+            "reduce_only": True,
+            "type": "limit",
+            "pb_order_type": row["order_type"],
+            "custom_id": f"pb-{row['order_type']}",
+        }
+        for row in (exhausted_reducers[0], superseded_reducers[0])
+    ]
+    bot = SimpleNamespace(
+        positions={symbol_name: {"long": {"size": 6.0}}},
+        PB_modes={"long": {symbol_name: "normal"}},
+        live_value=lambda key: {"order_match_tolerance_fraction": 0.0}[key],
+        _loss_gate_enabled=lambda: True,
+        _emit_live_event=lambda *a, **kw: None,
+    )
+    blocked = reconciler.observe_degraded_loss_gate_blocked_closes(
+        bot, zero_out, {0: symbol_name}, realized_loss_budget_degraded=True
+    )
+    keys = (
+        "symbol", "side", "position_side", "reduce_only", "type", "pb_order_type", "qty", "price",
+    )
+    to_cancel, to_create = reconciler.reconcile_symbol_orders(
+        bot,
+        symbol_name,
+        resting_orders,
+        [],
+        keys,
+        apply_mode_filters=False,
+        degraded_loss_gate_blocked_closes=blocked[symbol_name],
+    )
+    assert to_create == []
+    assert [order["pb_order_type"] for order in to_cancel] == [expected_loser]
+    kept = [order for order in resting_orders if order not in to_cancel]
+    assert [order["pb_order_type"] for order in kept] == [expected_winner]

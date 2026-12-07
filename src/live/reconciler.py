@@ -450,29 +450,59 @@ def _write_identity(order: dict, result, action: str) -> tuple[str, str]:
     return exchange_id, canonical_passivbot_custom_id(client_id) if client_id else ""
 
 
-def write_reply_conflicts_with_target(order: dict, result) -> bool:
-    """Return whether a reply names a different venue or client order than the target."""
+def write_reply_conflicts_with_target(
+    order: dict, result, *, check_exchange_id: bool = True
+) -> bool:
+    """Return whether a reply names a different symbol, venue id, or client order than the target."""
     if not isinstance(result, dict):
         return False
-    for extract, canonical in (
-        (extract_order_exchange_id, str),
-        (extract_order_custom_id, canonical_passivbot_custom_id),
-    ):
+    target_symbol = str(order.get("symbol") or "").strip() if isinstance(order, dict) else ""
+    replied_symbol = result.get("symbol")
+    if isinstance(replied_symbol, str):
+        replied_symbol = replied_symbol.strip()
+    elif replied_symbol is not None:
+        return True
+    if target_symbol and replied_symbol and replied_symbol != target_symbol:
+        return True
+    checks = (
+        (
+            (extract_order_exchange_id, str),
+            (extract_order_custom_id, canonical_passivbot_custom_id),
+        )
+        if check_exchange_id
+        else ((extract_order_custom_id, canonical_passivbot_custom_id),)
+    )
+    for extract, canonical in checks:
         target, replied = extract(order), extract(result)
         if target and replied and canonical(target) != canonical(replied):
             return True
     return False
 
 
-def _row_has_identity(identity: tuple[str, str], row: dict) -> bool:
+def _row_identity_state(identity: tuple[str, str], row: dict) -> str:
+    """Classify an open-order row against one write's (exchange_id, client_id).
+
+    Returns ``"exact"`` when at least one identifier matches and neither conflicts,
+    ``"conflict"`` when one matches while the other contradicts, and ``"none"``
+    when neither matches.
+    """
     exchange_id, client_id = identity
     row_id = extract_order_exchange_id(row)
-    if exchange_id and row_id:
-        return exchange_id == row_id
-    row_client = extract_order_custom_id(row)
-    if client_id and row_client:
-        return client_id == canonical_passivbot_custom_id(row_client)
-    return False
+    raw_row_client = extract_order_custom_id(row)
+    row_client = canonical_passivbot_custom_id(raw_row_client) if raw_row_client else ""
+    id_match = bool(exchange_id and row_id and exchange_id == row_id)
+    id_conflict = bool(exchange_id and row_id and exchange_id != row_id)
+    client_match = bool(client_id and row_client and client_id == row_client)
+    client_conflict = bool(client_id and row_client and client_id != row_client)
+    if (id_match and client_conflict) or (client_match and id_conflict):
+        return "conflict"
+    if id_match or client_match:
+        return "exact"
+    return "none"
+
+
+def _row_has_identity(identity: tuple[str, str], row: dict) -> bool:
+    return _row_identity_state(identity, row) == "exact"
 
 
 def record_write_fill_proof(bot, order: dict, action: str, result) -> None:
@@ -527,7 +557,17 @@ def local_writes_lack_fill_proof(bot) -> bool:
             continue
         # Venue order ids are unique only within a symbol on some exchanges.
         rows = bot.open_orders.get(obligation["symbol"], []) if obligation["symbol"] else []
-        matches = [row for row in rows if _row_has_identity(obligation["identity"], row)]
+        matches = []
+        identity_conflict = False
+        for row in rows:
+            state = _row_identity_state(obligation["identity"], row)
+            if state == "conflict":
+                identity_conflict = True
+            elif state == "exact":
+                matches.append(row)
+        if identity_conflict:
+            unproven = True
+            continue
         if obligation["action"] == "cancel":
             unproven = (
                 unproven
@@ -2333,6 +2373,14 @@ def degraded_loss_gate_blocked_closes_from_rust_output(
 ) -> dict[str, tuple[dict, ...]]:
     """Return venue-priced blocked limit close candidates from Rust diagnostics."""
     rows = out.get("diagnostics", {}).get("close_allocations", [])
+    admitted_reducer_pairs = {
+        (order["symbol_idx"], order["pside"])
+        for order in out.get("orders", ())
+        if isinstance(order, dict)
+        and isinstance(order.get("symbol_idx"), int)
+        and order.get("pside") in ("long", "short")
+        and _rust_order_requires_risk_critical_priority(str(order.get("order_type") or ""))
+    }
     venue_price = getattr(bot, "_venue_executable_price", None)
     grouped: dict[str, list[dict]] = {}
     for row in rows:
@@ -2351,7 +2399,13 @@ def degraded_loss_gate_blocked_closes_from_rust_output(
         pside = str(row.get("pside") or "")
         if pside not in ("long", "short"):
             continue
-        symbol = idx_to_symbol[row["symbol_idx"]]
+        symbol_idx = row["symbol_idx"]
+        if (
+            _rust_order_requires_risk_critical_priority(order_type)
+            and (symbol_idx, pside) in admitted_reducer_pairs
+        ):
+            continue
+        symbol = idx_to_symbol[symbol_idx]
         side = "sell" if pside == "long" else "buy"
         raw_price = float(row["price"])
         price = (
@@ -4236,17 +4290,32 @@ def reconcile_symbol_orders(
         ineligible_ids = {id(order) for order in ineligible}
         matchable = [order for order in actual_orders if id(order) not in ineligible_ids]
         to_cancel, to_create = filter_orders(matchable, ideal_orders, keys)
-        to_cancel = preserve_close_unavailable_resting_closes(
-            bot, symbol, ideal_orders, to_cancel, close_unavailable_psides
-        )
         cancel_ids = ineligible_ids | {id(order) for order in to_cancel}
         to_cancel = [order for order in actual_orders if id(order) in cancel_ids]
     else:
         to_cancel, to_create = filter_orders(actual_orders, ideal_orders, keys)
-    if degraded_loss_gate_blocked_closes:
-        to_cancel = preserve_degraded_loss_gate_resting_closes(
-            bot, symbol, ideal_orders, to_cancel, degraded_loss_gate_blocked_closes
+    if close_unavailable_psides or degraded_loss_gate_blocked_closes:
+        remaining_budgets = _init_close_preservation_budgets(
+            bot, symbol, actual_orders, to_cancel, to_create
         )
+        if close_unavailable_psides:
+            to_cancel = preserve_close_unavailable_resting_closes(
+                bot,
+                symbol,
+                ideal_orders,
+                to_cancel,
+                close_unavailable_psides,
+                remaining_budgets=remaining_budgets,
+            )
+        if degraded_loss_gate_blocked_closes:
+            to_cancel = preserve_degraded_loss_gate_resting_closes(
+                bot,
+                symbol,
+                ideal_orders,
+                to_cancel,
+                degraded_loss_gate_blocked_closes,
+                remaining_budgets=remaining_budgets,
+            )
     raw_create = list(to_create)
     if apply_mode_filters:
         to_cancel, to_create = bot._apply_mode_filters(symbol, to_cancel, to_create)
@@ -4273,12 +4342,64 @@ def _held_position_size(bot, symbol: str, pside: str) -> Optional[float]:
     return size if math.isfinite(size) else None
 
 
+def _init_close_preservation_budgets(
+    bot,
+    symbol: str,
+    actual_orders: list[dict],
+    to_cancel: list[dict],
+    to_create: list[dict],
+) -> dict[str, Decimal]:
+    """Compute one shared per-side remaining held-size close budget.
+
+    Charges the actual remaining quantity of every resting close kept by normal
+    reconciliation plus the planned quantity of every reduce-only close to be
+    created, capped at the held position size.
+    """
+    cancel_ids = {id(order) for order in to_cancel}
+    budgets: dict[str, Decimal] = {}
+    for pside in ("long", "short"):
+        size = _held_position_size(bot, symbol, pside)
+        if size is None or size == 0.0 or (size > 0.0) != (pside == "long"):
+            continue
+        budget = Decimal(str(abs(size)))
+        valid = True
+        for order in actual_orders:
+            if id(order) in cancel_ids:
+                continue
+            if order.get("position_side") != pside or not _order_is_reduce_only(order):
+                continue
+            remaining = extract_order_remaining_qty(order)
+            if remaining is None:
+                valid = False
+                break
+            budget -= Decimal(str(abs(remaining)))
+        if not valid:
+            budgets[pside] = Decimal("0")
+            continue
+        for order in to_create:
+            if order.get("position_side") != pside or not _order_is_reduce_only(order):
+                continue
+            try:
+                qty = abs(float(order["qty"]))
+            except (KeyError, TypeError, ValueError):
+                valid = False
+                break
+            if not math.isfinite(qty):
+                valid = False
+                break
+            budget -= Decimal(str(qty))
+        budgets[pside] = budget if valid and budget > 0 else Decimal("0")
+    return budgets
+
+
 def preserve_close_unavailable_resting_closes(
     bot,
     symbol: str,
     ideal_orders: list[dict],
     to_cancel: list[dict],
     close_unavailable_psides: Iterable[str],
+    *,
+    remaining_budgets: Optional[dict[str, Decimal]] = None,
 ) -> list[dict]:
     """Keep valid resting reduce-only closes for sides whose Rust close branch is unavailable.
 
@@ -4305,13 +4426,16 @@ def preserve_close_unavailable_resting_closes(
         if size is None or size == 0.0 or (size > 0.0) != (pside == "long"):
             continue
         close_side = "sell" if pside == "long" else "buy"
-        budget = Decimal(str(abs(size)))
-        # Exact matches and planned replacements already consume their ideal quantity.
-        budget -= sum(
-            Decimal(str(order["qty"]))
-            for order in ideal_orders
-            if order.get("position_side") == pside and order.get("reduce_only") is True
-        )
+        if remaining_budgets is not None:
+            budget = remaining_budgets.get(pside, Decimal("0"))
+        else:
+            budget = Decimal(str(abs(size)))
+            # Exact matches and planned replacements already consume their ideal quantity.
+            budget -= sum(
+                Decimal(str(order["qty"]))
+                for order in ideal_orders
+                if order.get("position_side") == pside and order.get("reduce_only") is True
+            )
         candidates = [
             order
             for order in to_cancel
@@ -4326,11 +4450,16 @@ def preserve_close_unavailable_resting_closes(
         candidates.sort(key=lambda order: float(order["price"]), reverse=pside == "short")
         kept = []
         for order in candidates:
-            qty = Decimal(str(order["qty"]))
+            remaining = extract_order_remaining_qty(order)
+            if remaining is None:
+                continue
+            qty = Decimal(str(abs(remaining)))
             if 0 < qty <= budget:
                 preserved.add(id(order))
                 kept.append(order)
                 budget -= qty
+        if remaining_budgets is not None:
+            remaining_budgets[pside] = budget
         if kept:
             log_key = (symbol, pside)
             log_value = (abs(size), tuple(
@@ -4356,6 +4485,8 @@ def preserve_degraded_loss_gate_resting_closes(
     ideal_orders: list[dict],
     to_cancel: list[dict],
     blocked_closes: Iterable[dict],
+    *,
+    remaining_budgets: Optional[dict[str, Decimal]] = None,
 ) -> list[dict]:
     """Keep resting reduce-only limit closes matching Rust-blocked closes during degraded PnL.
 
@@ -4367,9 +4498,9 @@ def preserve_degraded_loss_gate_resting_closes(
     manual mode, Rust planned no panic close for it, the position is still held
     with matching sign, the resting order matches a blocked Rust close one-to-one
     in cohort and within ``order_match_tolerance_fraction``, and cumulative
-    preserved plus planned close quantity stays within the held position size.
-    Any resting close whose price or quantity drifted outside tolerance is
-    cancelled normally.
+    preserved plus planned/already-kept close quantity stays within the shared
+    held-size budget. Any resting close whose price or quantity drifted outside
+    tolerance is cancelled normally.
     """
     blocked_by_pside: dict[str, list[dict]] = {}
     for candidate in blocked_closes:
@@ -4404,16 +4535,31 @@ def preserve_degraded_loss_gate_resting_closes(
             for order in ideal_orders
         ):
             continue
+        if any(
+            order.get("position_side") == pside and _order_is_protective_reducer(order)
+            for order in ideal_orders
+        ):
+            side_blocked = [
+                candidate
+                for candidate in side_blocked
+                if not _order_is_protective_reducer(candidate)
+            ]
+            if not side_blocked:
+                getattr(bot, "_degraded_loss_gate_preserved_log", {}).pop((symbol, pside), None)
+                continue
         size = _held_position_size(bot, symbol, pside)
         if size is None or size == 0.0 or (size > 0.0) != (pside == "long"):
             continue
         close_side = "sell" if pside == "long" else "buy"
-        budget = Decimal(str(abs(size)))
-        budget -= sum(
-            Decimal(str(order["qty"]))
-            for order in ideal_orders
-            if order.get("position_side") == pside and order.get("reduce_only") is True
-        )
+        if remaining_budgets is not None:
+            budget = remaining_budgets.get(pside, Decimal("0"))
+        else:
+            budget = Decimal(str(abs(size)))
+            budget -= sum(
+                Decimal(str(order["qty"]))
+                for order in ideal_orders
+                if order.get("position_side") == pside and order.get("reduce_only") is True
+            )
         if budget <= 0:
             getattr(bot, "_degraded_loss_gate_preserved_log", {}).pop((symbol, pside), None)
             continue
@@ -4455,11 +4601,16 @@ def preserve_degraded_loss_gate_resting_closes(
         )
         kept = []
         for order in matched_orders:
-            qty = Decimal(str(order["qty"]))
+            remaining = extract_order_remaining_qty(order)
+            if remaining is None:
+                continue
+            qty = Decimal(str(abs(remaining)))
             if 0 < qty <= budget:
                 preserved.add(id(order))
                 kept.append(order)
                 budget -= qty
+        if remaining_budgets is not None:
+            remaining_budgets[pside] = budget
         if kept:
             log_key = (symbol, pside)
             log_value = (

@@ -88,9 +88,9 @@ An acknowledged limit create or a clean cancel with no fill evidence requires fr
 not fresh fills. A reported filled quantity is authoritative; without one, remaining different
 from amount is fill evidence. These outcomes require balance, positions, open orders and fills:
 - unacknowledged, raised or fill-bearing outcomes
-- replies that carry an ID but report a failed, filled or contradictory state
+- replies that carry an ID but report a failed, filled, or contradictory state or symbol/identity
 - market, panic and risk-critical creates
-- creates of closes that can spend realized-loss headroom, and unstuck close creates
+- creates or cancels of closes that can spend realized-loss headroom, and unstuck closes
 - every write in a dedicated HSL protection batch
 
 The protective account read and panic admission do not wait for that fill confirmation.
@@ -102,7 +102,7 @@ that snapshot takes:
 - A created order's row must report zero fill.
 - A row without fill fields counts only for a create the connector submitted post-only.
 
-A shape-matched order or a different write cannot discharge it. An unproven write requests full
+A shape-matched order, a partial identity match with a conflicting venue or client ID, or a different write cannot discharge it. An unproven write requests full
 confirmation, as do positions that changed without a fill refresh. A WebSocket order update counts as a self-echo only without fill evidence; any other
 order or account update requires full confirmation. An exact echo of a create still awaiting its
 reply or batch record is a self-echo; a conflicting client ID or an unacknowledged reply ends that. While only an open-order confirmation is
@@ -140,9 +140,9 @@ recorded. The planned order keeps its price until that exchange finalization, wh
 rounding once. A later order that differs in symbol, position side, order type, quantity, price, or
 execution type fails closed. A standalone post-only strategy close can bypass the allocation when
 the current exchange position basis and a
-conservative fee and tick calculation prove the limit profitable. A loss-spending create rechecks its allocation under the connector write lock. A conflicting
-replacement waits for cancellation, account confirmation (escalating to fill confirmation on any
-fill evidence, unproven absence, or position change), and a new plan. An already satisfied ideal and its working exchange
+conservative fee and tick calculation prove the limit profitable. A loss-spending create rechecks
+its allocation under the connector write lock. A conflicting replacement waits for cancellation,
+account and fill confirmation, and a new plan. An already satisfied ideal and its working exchange
 order use one reservation. Exact working, terminal or fill evidence can reconcile a reservation.
 Terminal evidence requires subsequent authoritative account and fill confirmation. An unresolved
 reservation with no matching order or fill may expire after 600 seconds and three distinct clean
@@ -322,12 +322,15 @@ Ordinary planning requires current balance, positions, and open orders. An uncon
 surface or unproven cooldown horizon pauses new entries on the affected symbol and position side
 in take-profit-only mode. Resting entries admitted with proven cooldown history are not cancelled.
 Pending, degraded, or uncovered realized PnL disables auto-unstuck and sets an enabled
-realized-loss gate's loss budget to zero. Rust continues to evaluate non-loss-making closes. While
-a positive configured loss-gate cap is temporarily degraded to zero by unavailable realized PnL,
-reconciliation preserves already-resting reduce-only limit closes that match Rust's
-`loss_gate_exhausted` close candidates one-to-one in cohort within
-`order_match_tolerance_fraction` and within the held position size (excluding panic, manual, flat,
-and unstuck scopes); resting closes whose price or quantity drifted outside tolerance are cancelled
+realized-loss gate's loss budget to zero. Rust continues to evaluate non-loss-making closes. While a positive configured loss-gate cap is temporarily degraded to zero by unavailable realized
+PnL, Rust marks at most one preferred protective reducer per position side as
+`loss_gate_exhausted` (superseding competing reducers with the same precedence used when headroom
+is available), and reconciliation preserves already-resting reduce-only limit closes that match
+Rust's `loss_gate_exhausted` candidates one-to-one in cohort within
+`order_match_tolerance_fraction` (excluding panic, manual, flat, and unstuck scopes). Both
+`close_unavailable` and degraded-cap preservation share one per-side remaining held-size budget
+that charges kept actual closes and planned creates so combined resting closes never exceed
+`abs(pos_size)`; resting closes whose price or quantity drifted outside tolerance are cancelled
 normally. A contradictory cache or invalid native result remains a contract failure.
 
 Unavailable HSL permission selects take-profit-only planning with active entry cancellation.

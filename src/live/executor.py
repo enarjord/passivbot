@@ -210,13 +210,13 @@ def write_confirmation_surfaces(
 ) -> set[str]:
     """Choose the post-write confirmation cohort for one connector write outcome.
 
-    An acknowledged limit create or clean zero-fill cancel proves only an
-    open-order change. The next open-order refresh must then prove absence for
-    cancels or zero fill for creates by exact identity, or it escalates to full
-    confirmation (see ``reconciler.local_writes_lack_fill_proof``). Fill
-    evidence, failed or contradictory replies, uncertainty, market, panic and
-    risk-critical execution, and loss-spending or unstuck close creates require
-    fills directly.
+    An acknowledged limit create or clean zero-fill cancel of a non-loss-spending
+    order proves only an open-order change. The next open-order refresh must then
+    prove absence for cancels or zero fill for creates by exact identity, or it
+    escalates to full confirmation (see ``reconciler.local_writes_lack_fill_proof``).
+    Fill evidence, failed or contradictory replies, uncertainty, market, panic and
+    risk-critical execution, and creates or cancels of loss-spending or unstuck
+    closes require fills directly.
     """
     if isinstance(result, list) and len(result) == 1:
         # Connectors may return the supported singleton-list reply shape.
@@ -233,6 +233,9 @@ def write_confirmation_surfaces(
     if action == "create":
         clean = (
             bot.did_create_order(result)
+            and not reconciler.write_reply_conflicts_with_target(
+                order, result, check_exchange_id=False
+            )
             and not _write_result_contradicts_action(result, action)
             and not bot._cancel_result_requires_full_authoritative_confirmation(result)
             and not bot._is_market_execution_order(order)
@@ -246,6 +249,7 @@ def write_confirmation_surfaces(
             and not reconciler.write_reply_conflicts_with_target(order, result)
             and not _write_result_contradicts_action(result, action)
             and not bot._cancel_result_requires_full_authoritative_confirmation(result)
+            and not write_fill_may_spend_loss_headroom(bot, order, resting=True)
         )
     else:
         raise ValueError(f"unsupported write action {action!r}")
@@ -1281,6 +1285,11 @@ async def execute_order_plan(
                 if (
                     res is None or (postponed_cancels and len(res) != len(to_cancel))
                     or not configure_creations
+                    or account_close_barrier
+                    or any(
+                        write_fill_may_spend_loss_headroom(bot, order, resting=True)
+                        for order in to_cancel
+                    )
                     or bot.state_change_detected_by_symbol
                 ):
                     surfaces = set(ACCOUNT_SURFACES)
