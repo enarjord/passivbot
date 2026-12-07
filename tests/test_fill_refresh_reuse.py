@@ -2,7 +2,7 @@
 import json
 import math
 from copy import deepcopy
-from dataclasses import fields, replace
+from dataclasses import asdict, fields, replace
 from types import SimpleNamespace
 
 import pytest
@@ -154,6 +154,195 @@ def test_digest_includes_every_fill_field(field_name):
     assert before != after
 
 
+def test_slotted_fill_supports_dataclass_copy_helpers():
+    payload = {**Fetcher().events[0], "provenance": {"runtime": {"run_id": "test-run"}}}
+    original = fem.FillEvent.from_dict(payload)
+    snapshot = fem._stored_fill_provenance(original)["runtime"]
+    copied = deepcopy(original)
+    assert not hasattr(original, "__dict__")
+    assert copied == original and copied is not original
+    assert fem._stored_fill_provenance(copied)["runtime"] is snapshot
+    assert fem._stored_fill_provenance(original)["runtime"] is snapshot
+    assert asdict(copied)["provenance"] == payload["provenance"]
+
+    changed = replace(original, id="replacement-fill")
+    assert changed.id == "replacement-fill"
+    changed.provenance["runtime"]["run_id"] = "changed"
+    assert original.provenance == payload["provenance"]
+    assert copied.provenance == payload["provenance"]
+
+
+def test_fill_event_interns_only_categorical_fields():
+    payload = {
+        **Fetcher().events[0],
+        "datetime": "2023-11-14T22:13:20",
+        "source_ids": ["trade-001"],
+        "pnl_status": "COMPLETE",
+        "pnl_source": "AUTHORITATIVE",
+        "pnl_synthetic_reason": "example_reason",
+        "pnl_contract": fem.PNL_CONTRACT_CURRENT,
+        "fees": [{"cost": 0.02, "currency": "USDT"}],
+    }
+    encoded = json.dumps(payload)
+    first, second = (fem.FillEvent.from_dict(json.loads(encoded)) for _ in range(2))
+    for field in (
+        "symbol",
+        "side",
+        "pnl_status",
+        "pnl_source",
+        "pnl_synthetic_reason",
+        "pnl_contract",
+        "fee_source",
+        "fee_quality",
+        "fee_currency",
+        "fee_conversion_source",
+        "pb_order_type",
+        "position_side",
+    ):
+        assert getattr(first, field) is getattr(second, field), field
+    for field in ("id", "client_order_id", "datetime"):
+        assert getattr(first, field) == getattr(second, field)
+        assert getattr(first, field) is not getattr(second, field), field
+    assert first.source_ids == second.source_ids
+    assert first.source_ids[0] is not second.source_ids[0]
+
+
+def test_compact_runtime_preserves_exact_evidence_and_mutation_isolation():
+    def parse(value, order_reversed=False):
+        runtime = {"run_id": "example-runtime", "value": value}
+        if order_reversed:
+            runtime = dict(reversed(list(runtime.items())))
+        payload = {
+            **Fetcher().events[0],
+            "provenance": {
+                "attribution": "first_ingested_by_runtime",
+                "runtime": runtime,
+            },
+        }
+        return fem.FillEvent.from_dict(json.loads(json.dumps(payload)))
+
+    values = (True, 1, 1.0, -0.0, 0.0)
+    events = [parse(value) for value in values]
+    snapshots = [fem._stored_fill_provenance(event)["runtime"] for event in events]
+    assert len({id(snapshot) for snapshot in snapshots}) == len(values)
+    assert len({fem._fill_tape_digest([event]) for event in events}) == len(values)
+    for value, event in zip(values, events):
+        serialized = event.to_dict()["provenance"]
+        assert type(serialized) is dict and type(serialized["runtime"]) is dict
+        result = serialized["runtime"]["value"]
+        assert type(result) is type(value)
+        if type(value) is float:
+            assert math.copysign(1, result) == math.copysign(1, value)
+
+    first = events[0]
+    second = parse(True)
+    reordered = parse(True, order_reversed=True)
+    assert fem._stored_fill_provenance(second)["runtime"] is snapshots[0]
+    assert list(reordered.to_dict()["provenance"]["runtime"]) == ["value", "run_id"]
+    assert fem._fill_tape_digest([reordered]) != fem._fill_tape_digest([first])
+    assert (
+        fem._stored_fill_provenance(first)["attribution"]
+        is fem._stored_fill_provenance(second)["attribution"]
+    )
+
+    digest = fem._fill_tape_digest([first])
+    policy = (0.0002, 0.001)
+    proof = fem._FillReplayProof(policy, 0, digest, None)
+    first.to_dict()["provenance"]["runtime"]["value"] = 1
+    assert proof.matches([first], policy, 0)
+    first.provenance["runtime"]["value"] = 1
+    assert not proof.matches([first], policy, 0)
+    assert proof.matches([second], policy, 0)
+    assert proof.matches([parse(True)], policy, 0)
+
+
+def test_compact_runtime_cache_is_bounded():
+    cache = fem._intern_runtime_snapshot
+    maxsize = cache.cache_info().maxsize
+    assert maxsize == 256
+    payload = Fetcher().events[0]
+    first = fem.FillEvent.from_dict(
+        {**payload, "provenance": {"runtime": {"run_id": "old-run"}}}
+    )
+    old_snapshot = fem._stored_fill_provenance(first)["runtime"]
+    for index in range(maxsize):
+        fem.FillEvent.from_dict(
+            {**payload, "provenance": {"runtime": {"run_id": f"run-{index}"}}}
+        )
+    assert cache.cache_info().currsize == maxsize
+    second = fem.FillEvent.from_dict({**payload, **first.to_dict()})
+    assert fem._stored_fill_provenance(second)["runtime"] is not old_snapshot
+    assert first.provenance == second.provenance == {"runtime": {"run_id": "old-run"}}
+
+
+def test_unusual_runtime_evidence_remains_uncached_and_detached():
+    class DictSubclass(dict):
+        pass
+
+    class IntSubclass(int):
+        pass
+
+    payload = Fetcher().events[0]
+    for runtime in (
+        {"nested": [1]},
+        {"nested": {"flag": True}},
+        DictSubclass(flag=True),
+        {"value": IntSubclass(1)},
+        {"value": float("nan")},
+    ):
+        provenance = {"runtime": runtime}
+        first = fem.FillEvent.from_dict({**payload, "provenance": provenance})
+        second = fem.FillEvent.from_dict({**payload, "provenance": provenance})
+        stored = fem._stored_fill_provenance(first)
+        assert type(stored["runtime"]) is type(runtime)
+        first.provenance["runtime"]["changed"] = True
+        assert "changed" not in second.provenance["runtime"]
+        assert "changed" not in runtime
+
+    runtime = {"run_id": "aliased"}
+    original = fem.FillEvent.from_dict(
+        {**payload, "provenance": {"runtime": runtime, "alias": runtime}}
+    )
+    assert original.provenance["runtime"] is original.provenance["alias"]
+    original.provenance["event"] = original
+    copied = deepcopy(original)
+    assert copied.provenance["event"] is copied
+
+
+@pytest.mark.asyncio
+async def test_cached_runtime_survives_full_replay_and_invalidates_on_mutation(
+    tmp_path,
+):
+    fetcher = Fetcher()
+    runtime = {"run_id": "test-runtime", "flag": True}
+    manager = fem.FillEventsManager(
+        exchange="example",
+        user="test",
+        fetcher=fetcher,
+        cache_path=tmp_path,
+        runtime_identity=runtime,
+    )
+    await manager.refresh()
+    (cached,) = manager.cache.load()
+    snapshot = fem._stored_fill_provenance(cached)["runtime"]
+    (event,) = manager.get_events()
+    assert fem._stored_fill_provenance(event)["runtime"] is snapshot
+    registered_provenance = event.to_dict()["provenance"]
+
+    fetcher.events = []
+    assert not (await manager.refresh()).replay_reused
+    assert (await manager.refresh()).replay_reused
+    (event,) = manager.get_events()
+    assert fem._stored_fill_provenance(event)["runtime"] is snapshot
+    assert event.to_dict()["provenance"] == registered_provenance
+
+    event.provenance["runtime"]["flag"] = 1
+    assert not (await manager.refresh()).replay_reused
+    assert type(manager.get_events()[0].provenance["runtime"]["flag"]) is int
+    assert cached.provenance["runtime"]["flag"] is True
+    assert runtime["flag"] is True
+
+
 def test_digest_serializes_one_event_at_a_time_in_tape_order(monkeypatch):
     first = fem.FillEvent.from_dict(Fetcher().events[0])
     second = replace(first, id="second", source_ids=["second"])
@@ -185,7 +374,9 @@ def test_in_place_evidence_mutation_invalidates_digest_proof(field_name, old, ne
         fee_policy=policy, flat_replay_start_ms=0, digest=digest, fallback_tape=None
     )
     assert proof.matches(tape, policy, 0)
-    nested["fact"][0] = new
+    event_evidence = getattr(tape[0], field_name)
+    event_nested = event_evidence if field_name == "provenance" else event_evidence[0]
+    event_nested["fact"][0] = new
     assert not proof.matches(tape, policy, 0)
 
 
