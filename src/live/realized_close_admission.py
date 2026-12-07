@@ -21,6 +21,7 @@ from ccxt.base.errors import (
 )
 import passivbot_rust as native
 
+from fill_events_manager import _read_fill_raw
 from live import event_emitters, reconciler
 from live.event_bus import EventTags, EventTypes, ReasonCodes
 from live.events import run_diagnostic_step
@@ -524,7 +525,7 @@ def _matches_attempt(attempt, order):
 
 def fill_exchange_order_ids(fill):
     # A trade's id is its execution identity, separate from its order identity.
-    for source in getattr(fill, "raw", ()) or ():
+    for source in _read_fill_raw(fill) or ():
         if not isinstance(source, dict):
             continue
         data = source.get("data") or {}

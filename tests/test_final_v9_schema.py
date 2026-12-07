@@ -487,6 +487,24 @@ def test_conflicting_repeated_objectives_are_never_silently_discarded(changed):
         prepare_config(source, verbose=False)
 
 
+def test_repeated_objectives_with_distinct_explicit_bases_are_retained():
+    source = get_template_config()
+    metric = "cagr_fraction_strategy_equity"
+    source["optimize"]["objective_scenario"] = None
+    source["optimize"]["scoring"] = [
+        {"metric": metric, "goal": "max", "reducer": "mean"},
+        {"metric": metric, "goal": "max", "reducer": "min"},
+        {"metric": metric, "goal": "max", "scenario": "base"},
+        {"metric": metric, "goal": "max", "reducer": "min"},
+    ]
+    prepared = prepare_config(source, verbose=False)
+    assert prepared["optimize"]["scoring"] == [
+        {"metric": metric, "goal": "max", "reducer": "mean"},
+        {"metric": metric, "goal": "max", "reducer": "min"},
+        {"metric": metric, "goal": "max", "scenario": "base"},
+    ]
+
+
 @pytest.mark.parametrize("scoring", [
     ["cagr_fraction_strategy_equity", "ulcer_index_fraction_strategy_equity"],
     ["cagr_fraction_strategy_equity", {"metric": "ulcer_index_fraction_strategy_equity", "goal": "min"}],

@@ -53,6 +53,7 @@ from fill_events_manager import (
     _build_fetcher_for_bot,
     _extract_symbol_pool,
     _hyperliquid_fill_position_chain,
+    _read_fill_raw,
     _unique_position_chain_order,
     compute_psize_pprice,
     fee_policy_kwargs_from_config,
@@ -112,6 +113,7 @@ from live.event_bus import (
     format_market_snapshot_diagnostic_console,
     format_memory_snapshot_console,
     format_periodic_health_summary,
+    format_startup_side_activity_summary,
     split_health_console,
     LIVE_EVENT_CONSOLE_ENV,
     LIVE_EVENT_DEBUG_PROFILE_ENV,
@@ -138,7 +140,7 @@ from live.planning_snapshot import PlanningSnapshot, PlanningSnapshotUnavailable
 from passivbot_exceptions import RestartBotException, FatalBotException
 from live import exchange_params, planner_inputs
 import passivbot_monitor as pb_monitor
-from typing import Dict, Iterable, Tuple, List, Optional, Any, Callable
+from typing import Dict, Iterable, Mapping, Tuple, List, Optional, Any, Callable
 from config import get_template_config, load_input_config, prepare_config
 from config.schema import STARTER_LIVE_USER
 from config.policy import minimum_cost_filter
@@ -2520,6 +2522,85 @@ class Passivbot:
         )
         return bool(synced_clients)
 
+    def _build_startup_side_activity(self) -> dict[str, Any]:
+        """Build the bounded per-side permission and effective entry activity observation."""
+        activation = side_activation(self.config)
+        sides: dict[str, dict[str, Any]] = {}
+        for side in ("long", "short"):
+            if not activation[side]:
+                sides[side] = {
+                    "enabled": False,
+                    "active": False,
+                    "max_positions": None,
+                    "total_wallet_exposure_limit_ratio": None,
+                    "inactive_reasons": ["side_disabled"],
+                }
+                continue
+
+            raw_max_positions = float(self.bot_value(side, "n_positions") or 0.0)
+            max_positions_finite = math.isfinite(raw_max_positions)
+            max_positions = int(round(raw_max_positions)) if max_positions_finite else None
+            raw_twel = float(self.bot_value(side, "total_wallet_exposure_limit_ratio") or 0.0)
+            twel_finite = math.isfinite(raw_twel)
+            twel = raw_twel if twel_finite else None
+
+            has_positions = max_positions is not None and max_positions > 0
+            has_twel = twel is not None and twel > 0.0
+            is_active = has_positions and has_twel
+            inactive_reasons: list[str] = []
+            if not has_positions:
+                if not max_positions_finite:
+                    inactive_reasons.append("max_positions_non_finite")
+                elif max_positions == 0:
+                    inactive_reasons.append("max_positions_zero")
+                else:
+                    inactive_reasons.append("max_positions_non_positive")
+            if not has_twel:
+                if not twel_finite:
+                    inactive_reasons.append("twel_non_finite")
+                elif twel == 0.0:
+                    inactive_reasons.append("twel_zero")
+                else:
+                    inactive_reasons.append("twel_non_positive")
+
+            sides[side] = {
+                "enabled": True,
+                "active": is_active,
+                "max_positions": max_positions,
+                "total_wallet_exposure_limit_ratio": twel,
+                "inactive_reasons": inactive_reasons,
+            }
+
+        long_active = bool(sides["long"]["active"])
+        short_active = bool(sides["short"]["active"])
+        if long_active and short_active:
+            mode = "LONG + SHORT"
+        elif long_active:
+            mode = "LONG only"
+        elif short_active:
+            mode = "SHORT only"
+        else:
+            mode = "DISABLED"
+        return {
+            "mode": mode,
+            "entries_active": long_active or short_active,
+            "sides": sides,
+        }
+
+    def _try_build_startup_side_activity(self) -> dict[str, Any] | None:
+        """Build startup side activity when prepared bot activation flags are present."""
+        config = getattr(self, "config", None)
+        bot_cfg = config.get("bot") if isinstance(config, Mapping) else None
+        if not (
+            isinstance(bot_cfg, Mapping)
+            and isinstance(bot_cfg.get("long"), Mapping)
+            and isinstance(bot_cfg.get("short"), Mapping)
+            and "enabled" in bot_cfg["long"]
+            and "enabled" in bot_cfg["short"]
+        ):
+            return None
+        return Passivbot._build_startup_side_activity(self)
+
     def _log_startup_banner(self) -> None:
         """Log a startup banner with key configuration info."""
         from datetime import datetime, timezone
@@ -2528,29 +2609,27 @@ class Passivbot:
         user = self.user
         exchange = self.exchange
 
-        activation = side_activation(self.config)
-        long_enabled = activation["long"]
-        short_enabled = activation["short"]
-        if long_enabled and short_enabled:
-            mode = "LONG + SHORT"
-        elif long_enabled:
-            mode = "LONG only"
-        elif short_enabled:
-            mode = "SHORT only"
-        else:
-            mode = "DISABLED"
+        side_activity = getattr(self, "_startup_side_activity", None)
+        if not isinstance(side_activity, Mapping):
+            side_activity = Passivbot._build_startup_side_activity(self)
+        mode = str(side_activity["mode"])
+        sides = side_activity["sides"]
 
         position_limits = []
         exposure_limits = []
         for side, label in (("long", "L"), ("short", "S")):
-            if activation[side]:
-                max_positions = int(self.bot_value(side, "n_positions") or 0)
-                twel = float(self.bot_value(side, "total_wallet_exposure_limit_ratio") or 0.0)
-                position_limits.append(f"{label}:{max_positions}")
-                exposure_limits.append(f"{label}:{twel:.0%}")
-            else:
+            entry = sides[side]
+            if not entry["enabled"]:
                 position_limits.append(f"{label}:disabled")
                 exposure_limits.append(f"{label}:disabled")
+            elif entry["active"]:
+                position_limits.append(f"{label}:{int(entry['max_positions'])}")
+                exposure_limits.append(
+                    f"{label}:{float(entry['total_wallet_exposure_limit_ratio']):.0%}"
+                )
+            else:
+                position_limits.append(f"{label}:inactive")
+                exposure_limits.append(f"{label}:inactive")
 
         # Build content lines and calculate width dynamically
         line1 = f"  PASSIVBOT  │  {exchange}:{user}  │  {now}  "
@@ -2570,15 +2649,14 @@ class Passivbot:
         logging.info("╠%s╣", border)
         logging.info("║%s║", line2)
         logging.info("╚%s╝", border)
-        logging.info(
-            "[boot] side activation | Long: %s; Short: %s",
-            "enabled" if long_enabled else "disabled",
-            "enabled" if short_enabled else "disabled",
-        )
-        if not any(activation.values()):
-            logging.info(
-                "[boot] entries disabled on both sides; held-position management follows configured modes"
-            )
+        if not getattr(self, "_startup_side_activity_projected", False):
+            summary = format_startup_side_activity_summary(side_activity)
+            if summary:
+                logging.info("[boot] side activation | %s", summary)
+            if not side_activity["entries_active"]:
+                logging.info(
+                    "[boot] entries disabled on both sides; held-position management follows configured modes"
+                )
         runtime = self.runtime_identity
         dirty_suffix = "+dirty" if runtime.python_git_dirty else ""
         logging.info(
@@ -3066,7 +3144,9 @@ class Passivbot:
         """Initialise state, warm cached data, and launch background loops."""
         Passivbot._install_asyncio_runtime_exception_handler(self)
         Passivbot._startup_timing_begin(self)
-        self._log_startup_banner()
+        side_activity = Passivbot._try_build_startup_side_activity(self)
+        self._startup_side_activity = side_activity
+        self._startup_side_activity_projected = False
         runtime_data = self.runtime_identity.to_dict()
         if not self._runtime_manifest_written:
             try:
@@ -3093,6 +3173,8 @@ class Passivbot:
                 "start_time_ms": int(self.start_time_ms),
                 "runtime": runtime_data,
             }
+            if side_activity is not None:
+                bot_started_data["side_activity"] = side_activity
             if live_event_debug_profiles:
                 bot_started_data["live_event_debug_profiles"] = (
                     live_event_debug_profiles
@@ -3107,6 +3189,11 @@ class Passivbot:
                     "quote": self.quote,
                     "start_time_ms": int(self.start_time_ms),
                     "runtime": runtime_data,
+                    **(
+                        {"side_activity": side_activity}
+                        if side_activity is not None
+                        else {}
+                    ),
                     **(
                         {"live_event_debug_profiles": live_event_debug_profiles}
                         if live_event_debug_profiles
@@ -3123,7 +3210,7 @@ class Passivbot:
                 status="started",
                 data=runtime_data,
             )
-            self._emit_live_event(
+            bot_started_event = self._emit_live_event(
                 EventTypes.BOT_STARTED,
                 level="info",
                 component="lifecycle",
@@ -3131,6 +3218,16 @@ class Passivbot:
                 status="started",
                 data=bot_started_data,
             )
+            pipeline = getattr(self, "_live_event_pipeline", None)
+            was_delivered = getattr(pipeline, "was_delivered_to_console", None)
+            self._startup_side_activity_projected = bool(
+                bot_started_event is not None
+                and side_activity is not None
+                and Passivbot._live_event_console_available(self)
+                and callable(was_delivered)
+                and was_delivered(bot_started_event)
+            )
+            self._log_startup_banner()
 
             # Random boot stagger to spread API load when multiple bots start simultaneously.
             # Applies BEFORE init_markets() so even the first API calls are staggered.
@@ -8183,7 +8280,7 @@ class Passivbot:
     @staticmethod
     def _fill_position_size_chain(event) -> tuple[float, float] | None:
         """Return one fill event's unambiguous before/after position sizes."""
-        raw = getattr(event, "raw", None)
+        raw = _read_fill_raw(event)
         if raw:
             chain = _hyperliquid_fill_position_chain(
                 {
@@ -9521,9 +9618,16 @@ class Passivbot:
     def is_pside_enabled(self, pside):
         """Return whether explicit activation and capacity permit side entries."""
         from config.activation import side_enabled
-        return side_enabled(self.config, pside) and (
-            self.bot_value(pside, "total_wallet_exposure_limit_ratio") > 0.0
-            and self.bot_value(pside, "n_positions") > 0.0
+
+        if not side_enabled(self.config, pside):
+            return False
+        twel = float(self.bot_value(pside, "total_wallet_exposure_limit_ratio") or 0.0)
+        raw_n_positions = float(self.bot_value(pside, "n_positions") or 0.0)
+        return (
+            math.isfinite(twel)
+            and twel > 0.0
+            and math.isfinite(raw_n_positions)
+            and int(round(raw_n_positions)) > 0
         )
 
     def _strategy_initial_sizing_fraction(
@@ -11390,24 +11494,6 @@ class Passivbot:
                 pnl_start_ms=pnl_age_limit,
             )
 
-            # Get existing event IDs and source IDs before refresh
-            existing_ids: set[str] = set()
-            existing_source_ids: set[str] = set()
-            existing_by_id: dict[str, object] = {}
-            existing_by_source_id: dict[str, object] = {}
-            for ev in self._pnls_manager.get_events():
-                if getattr(ev, "id", None):
-                    existing_ids.add(ev.id)
-                    existing_by_id[str(ev.id)] = ev
-                src_ids = getattr(ev, "source_ids", None)
-                if src_ids:
-                    for src_id in (str(x) for x in src_ids if x):
-                        existing_source_ids.add(src_id)
-                        existing_by_source_id[src_id] = ev
-                elif getattr(ev, "id", None):
-                    existing_source_ids.add(ev.id)
-                    existing_by_source_id[str(ev.id)] = ev
-
             handled_enrichment_keys: set[str] = set()
 
             def event_identity_keys(event: object) -> set[str]:
@@ -11449,34 +11535,52 @@ class Passivbot:
                     getattr(event, field, None) for field in structural_fields
                 )
 
+            def index_existing_fills(events: list):
+                by_id: dict[str, tuple[tuple[object, ...], object | None]] = {}
+                by_source_id: dict[str, tuple[tuple[object, ...], object | None]] = {}
+                existing_source_ids: set[str] = set()
+                for event in events:
+                    needs_enrichment = fill_event_pnl_pending(
+                        event
+                    ) or bool(FillEventsManager.synthetic_pnl_events([event]))
+                    summary = (event_structure(event), event if needs_enrichment else None)
+                    event_id = getattr(event, "id", None)
+                    if event_id:
+                        by_id[str(event_id)] = summary
+                    source_ids = getattr(event, "source_ids", None)
+                    if source_ids:
+                        for source_id in (str(value) for value in source_ids if value):
+                            existing_source_ids.add(source_id)
+                            by_source_id[source_id] = summary
+                    elif event_id:
+                        existing_source_ids.add(event_id)
+                        by_source_id[str(event_id)] = summary
+                return by_id, by_source_id, existing_source_ids
+
             def collect_enriched_events() -> list[tuple[object, object]]:
                 transitions: list[tuple[object, object]] = []
                 structural_transition = False
                 for current in self._pnls_manager.get_events():
                     current_keys = event_identity_keys(current)
-                    previous = existing_by_id.get(str(getattr(current, "id", "") or ""))
-                    if previous is None:
+                    summary = existing_by_id.get(str(getattr(current, "id", "") or ""))
+                    if summary is None:
                         for source_id in getattr(current, "source_ids", None) or ():
-                            previous = existing_by_source_id.get(str(source_id))
-                            if previous is not None:
+                            summary = existing_by_source_id.get(str(source_id))
+                            if summary is not None:
                                 break
-                    if previous is None:
+                    if summary is None:
                         continue
+                    previous_structure, previous = summary
                     # Completed rows can also be corrected under the same
                     # identity. Their changed structure requires a new account
                     # observation before optional HSL evidence can consume it.
-                    if event_structure(previous) != event_structure(current):
+                    if previous_structure != event_structure(current):
                         structural_transition = True
-                    previous_needs_enrichment = fill_event_pnl_pending(
-                        previous
-                    ) or bool(FillEventsManager.synthetic_pnl_events([previous]))
-                    current_is_authoritative = not fill_event_pnl_pending(
-                        current
-                    ) and not FillEventsManager.synthetic_pnl_events([current])
                     if (
-                        previous_needs_enrichment
-                        and current_is_authoritative
+                        previous is not None
                         and not current_keys & handled_enrichment_keys
+                        and not fill_event_pnl_pending(current)
+                        and not FillEventsManager.synthetic_pnl_events([current])
                     ):
                         transitions.append((previous, current))
                         handled_enrichment_keys.update(current_keys)
@@ -11486,8 +11590,6 @@ class Passivbot:
                 if structural_transition:
                     request_account_confirmation()
                 return transitions
-
-            flush_enriched_events = collect_enriched_events
 
             def collect_new_fill_events() -> list[object]:
                 batch_new_events: list[object] = []
@@ -11524,12 +11626,23 @@ class Passivbot:
                     request_account_confirmation()
                 return batch_new_events
 
-            flush_new_fill_events = collect_new_fill_events
-
             # Check whether the cache proves the configured fill-history
             # lookback before fill-dependent planning.
             events = self._pnls_manager.get_events()
             before_events_count = len(events)
+            existing_by_id, existing_by_source_id, existing_source_ids = index_existing_fills(
+                events
+            )
+            flush_enriched_events = collect_enriched_events
+            flush_new_fill_events = collect_new_fill_events
+            has_degraded_pnl = bool(
+                FillEventsManager.degraded_pnl_events(
+                    scoped_pnl_events(
+                        events, exchange_time_ms, pnl_required, required_pnl_start_ms
+                    )
+                )
+            )
+            del events
             if coverage_required:
                 coverage_status = self._fill_history_coverage_status(
                     start_ms=age_limit,
@@ -11554,20 +11667,13 @@ class Passivbot:
             fill_fetch_completed = False
             degraded_repair_attempted = False
             history_scope = str(coverage_status.get("history_scope", "unknown"))
-            pnl_events_before = scoped_pnl_events(
-                events,
-                exchange_time_ms,
-                pnl_required,
-                required_pnl_start_ms,
-            )
-            degraded_before = FillEventsManager.degraded_pnl_events(pnl_events_before)
             repair_degraded = getattr(
                 self._pnls_manager, "refresh_degraded_pnl_events", None
             )
             if (
                 pnl_required
                 and coverage_ready
-                and degraded_before
+                and has_degraded_pnl
                 and callable(repair_degraded)
             ):
                 degraded_repair_attempted = True

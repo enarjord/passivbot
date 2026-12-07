@@ -15,8 +15,15 @@ from threading import Lock
 from typing import Callable
 from uuid import uuid4
 
+from config.scoring import (
+    canonical_objective_key,
+    objective_keys,
+    objective_spec_by_key,
+    parse_objective_key,
+)
 from pareto_explorer import (
     evaluate_selection,
+    saved_objective_basis,
     export_selection_seeds,
     selection_backtest_command,
     selection_cli_args,
@@ -32,15 +39,36 @@ class PlotSelection:
         self.specs = specs
         self.args = args
         self.initial = initial
-        self.objective_metrics = tuple(spec.metric for spec in initial.active_specs)
+        self.objective_metrics = tuple(objective_keys(initial.active_specs))
         self.output = output
         self.rows = {candidate.filename: index for index, candidate in enumerate(candidates)}
         self.limit_basis = {}
+        # Outside a scenario projection, a metric scored once under its bare key may still
+        # carry an explicit basis or inherit optimize.objective_scenario; its limit must
+        # filter that basis, not the suite aggregate.
+        saved_specs = (
+            objective_spec_by_key(list(initial.scoring_specs or specs))
+            if initial.scenario is None
+            else {}
+        )
         for item in metrics:
             key = item["key"]
             if key.startswith("stats."):
                 _, metric, reducer = key.split(".")
                 self.limit_basis[key] = {"metric": metric, "reducer": reducer}
+                continue
+            metric, reducer, scenario = parse_objective_key(key)
+            saved = saved_specs.get(key)
+            if reducer is None and scenario is None and saved is not None:
+                basis = saved_objective_basis(saved, candidates)
+                if basis is not None and basis.scenario is not None:
+                    scenario = basis.scenario
+                else:
+                    reducer = saved.reducer
+            if reducer is not None:
+                self.limit_basis[key] = {"metric": metric, "reducer": reducer}
+            elif scenario is not None:
+                self.limit_basis[key] = {"metric": metric, "scenario": scenario}
             else:
                 self.limit_basis[key] = {"metric": key}
         if args.path and Path(args.path).expanduser().is_file():
@@ -108,7 +136,9 @@ class PlotSelection:
             for option in ("weight", "target", "scale"):
                 pairs = getattr(args, option) or []
                 setattr(args, option, [
-                    pair for pair in pairs if pair.partition("=")[0].strip() in objectives
+                    pair
+                    for pair in pairs
+                    if canonical_objective_key(pair.rpartition("=")[0]) in objectives
                 ])
         evaluation = evaluate_selection(self.candidates, self.specs, args) if entries or subset else self.initial
         return args, evaluation
@@ -122,7 +152,7 @@ class PlotSelection:
             "retained": [self.rows[item.filename] for item in evaluation.filtered_candidates],
             "method": evaluation.result.method,
             "objective_count": len(evaluation.active_specs),
-            "objectives": [spec.metric for spec in evaluation.active_specs],
+            "objectives": list(objective_keys(evaluation.active_specs)),
             "selection_command": shlex.join([
                 "passivbot", "tool", "pareto", str(self.source), *selection_cli_args(args)
             ]),

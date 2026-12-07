@@ -13,6 +13,7 @@ import numpy as np
 import passivbot_rust as pbr
 
 from candlestick_manager import ONE_MIN_MS
+from fill_events_manager import _read_fill_raw
 from live.diagnostic_safety import bounded_exception_type
 from live.diagnostic_valuation import observe_signed_entry_distance_fraction
 from live.event_bus import EventTypes, ReasonCodes
@@ -392,7 +393,7 @@ def _monitor_record_fill_history(self, event) -> Optional[dict]:
         symbol=getattr(event, "symbol", None),
         pside=str(getattr(event, "position_side", "") or "").lower() or None,
         ts=int(getattr(event, "timestamp", 0) or 0) or None,
-        raw_payload=getattr(event, "raw", None),
+        raw_payload=_read_fill_raw(event),
     )
 
 

@@ -1460,5 +1460,7 @@ def test_scenario_selection_record_replaces_original_objective_basis(scenario_pa
 
     run_from_args(build_parser().parse_args([str(scenario_pareto_dir), "--scenario", "bear", "--json"]))
     payload = json.loads(capsys.readouterr().out)
-    assert payload["objectives"] == [{"metric": metric, "goal": "max", "scenario": "bear"}]
+    assert payload["objectives"] == [
+        {"key": metric, "metric": metric, "goal": "max", "scenario": "bear"}
+    ]
     assert payload["selected"]["objectives"][metric] == pytest.approx(0.9)
