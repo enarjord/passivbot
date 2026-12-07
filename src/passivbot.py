@@ -2587,6 +2587,17 @@ class Passivbot:
             "sides": sides,
         }
 
+    @staticmethod
+    def _console_sink_error_count(pipeline: Any) -> int:
+        counters = getattr(pipeline, "sink_error_counters", None)
+        if not isinstance(counters, Mapping):
+            return 0
+        lock = getattr(pipeline, "_state_lock", None)
+        if lock is not None:
+            with lock:
+                return int(counters.get("console", 0) or 0)
+        return int(counters.get("console", 0) or 0)
+
     def _try_build_startup_side_activity(self) -> dict[str, Any] | None:
         """Build startup side activity when prepared bot activation flags are present."""
         config = getattr(self, "config", None)
@@ -3210,6 +3221,8 @@ class Passivbot:
                 status="started",
                 data=runtime_data,
             )
+            pipeline = getattr(self, "_live_event_pipeline", None)
+            console_errors_before = Passivbot._console_sink_error_count(pipeline)
             bot_started_event = self._emit_live_event(
                 EventTypes.BOT_STARTED,
                 level="info",
@@ -3218,12 +3231,25 @@ class Passivbot:
                 status="started",
                 data=bot_started_data,
             )
-            pipeline = getattr(self, "_live_event_pipeline", None)
+            console_errors_after = Passivbot._console_sink_error_count(pipeline)
+            routes = getattr(pipeline, "routes", None)
+            bot_started_route = (
+                routes.get(EventTypes.BOT_STARTED)
+                if isinstance(routes, Mapping)
+                else None
+            )
+            console_routed = (
+                True
+                if bot_started_route is None
+                else bool(getattr(bot_started_route, "console", False))
+            )
             self._startup_side_activity_projected = bool(
                 bot_started_event is not None
                 and side_activity is not None
                 and Passivbot._live_event_console_available(self)
                 and getattr(pipeline, "console_sink", None) is not None
+                and console_routed
+                and console_errors_after == console_errors_before
             )
             self._log_startup_banner()
 

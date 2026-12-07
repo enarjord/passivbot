@@ -506,3 +506,49 @@ async def test_start_bot_projects_side_activity_via_console_sink_without_duplica
     assert "TWEL: L:135% S:inactive" in caplog.text
     # No duplicate legacy fallback alongside the healthy structured console projection.
     assert "[boot] side activation |" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_start_bot_preserves_fallback_when_console_sink_throws(
+    monkeypatch, caplog
+):
+    class FailingConsoleSink:
+        def write(self, event):
+            raise RuntimeError("console sink boom")
+
+    bot, list_sink, _ = _make_start_bot_instance(
+        long_enabled=True,
+        short_enabled=False,
+        long_positions=1,
+        short_positions=0,
+        long_twel=0.0,
+        short_twel=0.0,
+        console_sink=FailingConsoleSink(),
+        live_event_console_enabled=True,
+    )
+
+    async def stop_after_start(*args, **kwargs):
+        bot.stop_signal_received = True
+
+    monkeypatch.setattr(passivbot_module, "format_approved_ignored_coins", stop_after_start)
+
+    try:
+        with caplog.at_level(logging.INFO):
+            await bot.start_bot()
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+    finally:
+        bot._live_event_pipeline.close()
+
+    bot_started_events = [
+        ev for ev in list_sink.events if ev.event_type == EventTypes.BOT_STARTED
+    ]
+    assert len(bot_started_events) == 1
+    assert bot_started_events[0].data["side_activity"]["sides"]["long"][
+        "inactive_reasons"
+    ] == ["twel_zero"]
+    assert "Mode: DISABLED " in caplog.text
+    assert (
+        "[boot] side activation | Long: enabled (inactive: TWEL=0%); Short: disabled"
+        in caplog.text
+    )
+    assert "held-position management follows configured modes" in caplog.text
