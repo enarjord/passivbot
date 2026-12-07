@@ -2212,6 +2212,76 @@ def _format_console_balance_changed(event: LiveEvent) -> str:
     return f"{rendered} assets={sample}" if sample else rendered
 
 
+def _format_startup_inactive_reason(reason: str, side_data: Mapping[str, Any]) -> str:
+    if reason == "max_positions_zero":
+        return "max_positions=0"
+    if reason == "max_positions_non_positive":
+        max_positions = _data_int(side_data, "max_positions")
+        return (
+            f"max_positions={max_positions}"
+            if max_positions is not None
+            else "max_positions<=0"
+        )
+    if reason == "max_positions_non_finite":
+        return "max_positions=non-finite"
+    if reason == "twel_zero":
+        return "TWEL=0%"
+    if reason == "twel_non_positive":
+        twel = _data_number(side_data, "total_wallet_exposure_limit_ratio")
+        return f"TWEL={twel:.0%}" if twel is not None and math.isfinite(twel) else "TWEL<=0%"
+    if reason == "twel_non_finite":
+        return "TWEL=non-finite"
+    return _format_console_label(reason)
+
+
+def format_startup_side_activity_summary(side_activity: Mapping[str, Any]) -> str | None:
+    """Format a bounded startup side-activity observation for console/text projection."""
+    sides = side_activity.get("sides")
+    if not isinstance(sides, Mapping):
+        return None
+    parts = []
+    for side, title in (("long", "Long"), ("short", "Short")):
+        entry = sides.get(side)
+        if not isinstance(entry, Mapping):
+            return None
+        enabled = entry.get("enabled")
+        active = entry.get("active")
+        if type(enabled) is not bool or type(active) is not bool:
+            return None
+        if not enabled:
+            parts.append(f"{title}: disabled")
+        elif active:
+            parts.append(f"{title}: enabled")
+        else:
+            raw_reasons = entry.get("inactive_reasons")
+            reasons = [
+                _format_startup_inactive_reason(str(reason), entry)
+                for reason in (
+                    raw_reasons if isinstance(raw_reasons, (list, tuple)) else ()
+                )
+                if str(reason) != "side_disabled"
+            ]
+            if reasons:
+                parts.append(f"{title}: enabled (inactive: {', '.join(reasons)})")
+            else:
+                parts.append(f"{title}: enabled (inactive)")
+    return "; ".join(parts)
+
+
+def format_bot_started_console(data: Mapping[str, Any]) -> str:
+    """Project `bot.started` with optional bounded side-activity summary."""
+    side_activity = data.get("side_activity")
+    if not isinstance(side_activity, Mapping):
+        return "[bot] started"
+    summary = format_startup_side_activity_summary(side_activity)
+    if not summary:
+        return "[bot] started"
+    rendered = f"[bot] started | {summary}"
+    if side_activity.get("entries_active") is False:
+        rendered += "; entries disabled on both sides; held-position management follows configured modes"
+    return rendered
+
+
 def format_memory_snapshot_console(data: Mapping[str, Any]) -> str:
     """Project a bounded memory snapshot without retaining diagnostic samples."""
     rss_bytes = _data_int(data, "rss_bytes")
@@ -3590,6 +3660,8 @@ def format_console_event(event: LiveEvent) -> str:
         and event.reason_code == ReasonCodes.PERIODIC_HEALTH_SUMMARY
     ):
         return format_periodic_health_summary(event.data)
+    if event.event_type == EventTypes.BOT_STARTED:
+        return format_bot_started_console(event.data)
     if event.event_type == EventTypes.BOT_READY:
         return "[boot] startup checks complete"
     if event.event_type == EventTypes.FILL_INGESTED:
@@ -4019,6 +4091,7 @@ class LiveEventPipeline:
         self.drop_counters: Counter[str] = Counter()
         self.sink_error_counters: Counter[str] = Counter()
         self.degraded_events: deque[LiveEvent] = deque(maxlen=1_000)
+        self._console_delivery_by_event_id: OrderedDict[str, bool] = OrderedDict()
         self._throttle_last_emit_ms: dict[tuple[str, str], int] = {}
         self._queue: queue.Queue[_QueuedLiveEvent | None] = queue.Queue(
             maxsize=queue_maxsize
@@ -4622,14 +4695,31 @@ class LiveEventPipeline:
             self._emit_sync_sinks(live_event, route)
         return live_event
 
+    def _record_console_delivery(self, event_id: str, delivered: bool) -> None:
+        with self._state_lock:
+            self._console_delivery_by_event_id[event_id] = bool(delivered)
+            self._console_delivery_by_event_id.move_to_end(event_id)
+            while len(self._console_delivery_by_event_id) > 256:
+                self._console_delivery_by_event_id.popitem(last=False)
+
+    def was_delivered_to_console(self, event: LiveEvent | str | None) -> bool:
+        """Return whether a specific emitted event reached the console sink."""
+        if event is None:
+            return False
+        event_id = event.event_id if isinstance(event, LiveEvent) else str(event)
+        with self._state_lock:
+            return bool(self._console_delivery_by_event_id.get(event_id, False))
+
     def _emit_sync_sinks(self, live_event: LiveEvent, route: EventRoute) -> None:
+        console_delivered = False
         if (
             route.console
             and self.console_sink is not None
             and _console_sink_event_visible(live_event)
             and self._should_emit_throttled_sink("console", live_event, route)
         ):
-            self._write_sink("console", self.console_sink, live_event)
+            console_delivered = self._write_console_sink(live_event)
+        self._record_console_delivery(live_event.event_id, console_delivered)
         if (
             route.text
             and self.text_sink is not None
@@ -4852,6 +4942,22 @@ class LiveEventPipeline:
                                 ),
                             )
                 self._queue.task_done()
+
+    def _write_console_sink(self, event: LiveEvent) -> bool:
+        if self.console_sink is None:
+            return False
+        try:
+            result = self.console_sink.write(event)
+        except Exception as exc:
+            self._handle_sink_failure("console", exc)
+            if event.event_type == EventTypes.RISK_INPUT_STATUS:
+                # Finite recovery attempts must remain visible even when the
+                # configured sink fails internally and emit() still succeeds.
+                logging.log(_logging_level(event.level), format_console_event(event))
+            return False
+        if isinstance(self.console_sink, ConsoleSummarySink):
+            return result is not None
+        return True
 
     def _write_sink(self, name: str, sink: LiveEventSink, event: LiveEvent) -> Any:
         try:
