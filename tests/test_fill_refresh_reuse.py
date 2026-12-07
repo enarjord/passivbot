@@ -1,5 +1,5 @@
-import asyncio
 """Fill-refresh replay equivalence and invalidation, without exchange access."""
+import asyncio
 import json
 import math
 from copy import deepcopy

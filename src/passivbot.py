@@ -11487,8 +11487,6 @@ class Passivbot:
                     request_account_confirmation()
                 return transitions
 
-            flush_enriched_events = collect_enriched_events
-
             def collect_new_fill_events() -> list[object]:
                 batch_new_events: list[object] = []
                 batch_mixed_source_confirmation = False
@@ -11524,8 +11522,6 @@ class Passivbot:
                     request_account_confirmation()
                 return batch_new_events
 
-            flush_new_fill_events = collect_new_fill_events
-
             # Check whether the cache proves the configured fill-history
             # lookback before fill-dependent planning.
             events = self._pnls_manager.get_events()
@@ -11533,6 +11529,8 @@ class Passivbot:
             existing_by_id, existing_by_source_id, existing_source_ids = index_existing_fills(
                 events
             )
+            flush_enriched_events = collect_enriched_events
+            flush_new_fill_events = collect_new_fill_events
             has_degraded_pnl = bool(
                 FillEventsManager.degraded_pnl_events(
                     scoped_pnl_events(
