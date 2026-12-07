@@ -1952,3 +1952,281 @@ def test_degraded_loss_gate_does_not_preserve_blocked_reducer_when_another_reduc
     )
     assert to_create == []
     assert to_cancel == [wel_resting]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("churn_gate_enabled", [False, True])
+async def test_tolerance_matching_enforces_shared_held_size_budget_after_preservation(
+    churn_gate_enabled,
+):
+    from passivbot import Passivbot
+
+    symbol = "BTC/USDT:USDT"
+    resting_grid = {
+        "id": "grid-409",
+        "symbol": symbol,
+        "side": "sell",
+        "position_side": "long",
+        "qty": 5.0,
+        "amount": 5.0,
+        "filled": 0.91,
+        "remaining": 4.09,
+        "price": 105.0,
+        "reduce_only": True,
+        "reduceOnly": True,
+        "type": "limit",
+        "pb_order_type": "close_grid_long",
+        "custom_id": "0x0002grid",
+    }
+    resting_wel = {
+        "id": "wel-201",
+        "symbol": symbol,
+        "side": "sell",
+        "position_side": "long",
+        "qty": 2.01,
+        "remaining": 2.01,
+        "price": 90.0,
+        "reduce_only": True,
+        "reduceOnly": True,
+        "type": "limit",
+        "pb_order_type": "close_auto_reduce_wel_long",
+        "custom_id": "0x0009wel",
+    }
+    planned_grid = {
+        "symbol": symbol,
+        "side": "sell",
+        "position_side": "long",
+        "qty": 3.99,
+        "price": 105.0,
+        "reduce_only": True,
+        "type": "limit",
+        "pb_order_type": "close_grid_long",
+        "custom_id": "0x0002ideal",
+    }
+
+    def make_bot(open_orders):
+        from live import realized_close_admission as admission
+
+        bot = _SnapshotBot(open_orders)
+        bot._loss_gate_enabled = lambda: True
+        bot._order_churn_gate_enabled_for_connector = churn_gate_enabled
+        bot.active_symbols = [symbol]
+        bot.positions = {symbol: {"long": {"size": 6.0, "price": 100.0}}}
+        bot.PB_modes = {"long": {symbol: "normal"}}
+        bot.live_value = lambda key: {"order_match_tolerance_fraction": 0.05}[key]
+        bot._reconcile_symbol_orders = Passivbot._reconcile_symbol_orders.__get__(bot)
+        bot._apply_mode_filters = lambda sym, c, cr: (c, cr)
+        bot._annotate_order_deltas = Passivbot._annotate_order_deltas.__get__(bot)
+        bot._apply_order_match_tolerance = Passivbot._apply_order_match_tolerance.__get__(bot)
+        bot._sort_orders_at_market_prices = lambda orders, *_a, **_kw: orders
+        bot._snapshot_actual_orders = lambda *a, **kw: {
+            symbol: [
+                dict(order, qty=float(order["remaining"]))
+                for order in open_orders
+            ]
+        }
+        bot.live_realized_loss_gate_config = lambda: {"enabled": True}
+        bot._venue_executable_price = lambda sym, side, price: float(price)
+        bot._maker_fee_for_symbol = lambda sym: 0.0
+        bot.price_steps = {symbol: 0.1}
+        bot.qty_steps = {symbol: 0.01}
+        bot.c_mults = {symbol: 1.0}
+        snapshot = SimpleNamespace(symbols=(symbol,), invalid_details=lambda *, now_ms: [])
+        bot._current_planning_snapshot = snapshot
+        bot._realized_loss_memory_diagnostics = {"drawdown": None, "now": 1_000}
+        admission.bind(
+            bot,
+            {
+                "global": {
+                    "loss_gate_enabled": True,
+                    "loss_gate_max_drawdown_fraction": 0.0,
+                    "realized_pnl_drawdown": 0.0,
+                    "limit_orders_post_only": True,
+                    "auto_unstuck_allowed": False,
+                },
+                "balance_raw": 1_000.0,
+                "symbols": [
+                    {
+                        "symbol": symbol,
+                        "symbol_idx": 0,
+                        "exchange": {
+                            "qty_step": 0.01,
+                            "price_step": 0.1,
+                            "min_qty": 0.01,
+                            "min_cost": 1.0,
+                            "c_mult": 1.0,
+                            "maker_fee_fraction": 0.0,
+                            "taker_fee_fraction": 0.0,
+                        },
+                        "order_book": {"bid": 90.0, "ask": 90.0},
+                        "long": {"position": {"size": 6.0, "price": 100.0}},
+                        "short": {"position": {"size": 0.0, "price": 0.0}},
+                    }
+                ],
+            },
+            [
+                {
+                    "outcome": "admitted",
+                    "symbol_idx": 0,
+                    "pside": "long",
+                    "order_type": "close_grid_long",
+                    "final_qty": -3.99,
+                    "price": 105.0,
+                    "execution_type": "limit",
+                    "estimated_loss": 0.0,
+                }
+            ],
+            snapshot,
+        )
+        assert not admission.spends_headroom(bot, planned_grid)
+        assert not admission.spends_headroom(bot, resting_grid, resting=True)
+        return bot
+
+    # 4.09 resting grid + 2.01 preserved WEL would keep 6.10 > 6.00 under 5% tolerance.
+    # Tolerance matching must reject the expanding 4.09->3.99 substitution so final kept + created <= 6.00.
+    bot = make_bot([resting_grid, resting_wel])
+    blocked = reconciler.observe_degraded_loss_gate_blocked_closes(
+        bot,
+        _degraded_loss_gate_out(
+            order_type="close_auto_reduce_wel_long", price=90.0, qty=-2.01
+        ),
+        {0: symbol},
+        realized_loss_budget_degraded=True,
+    )
+    to_cancel, to_create = await reconciler.calc_orders_to_cancel_and_create_from_ideal(
+        bot,
+        {symbol: [dict(planned_grid)]},
+        apply_mode_filters=False,
+        collect_fresh_entry_eligibility=False,
+        sort_prices={symbol: 90.0},
+        degraded_loss_gate_blocked_closes=blocked,
+    )
+    assert [o["id"] for o in to_cancel] == ["grid-409"]
+    assert len(to_create) == 1 and to_create[0]["qty"] == pytest.approx(3.99)
+    cancel_ids = {o["id"] for o in to_cancel}
+    kept_qty = sum(
+        o["remaining"] for o in (resting_grid, resting_wel) if o["id"] not in cancel_ids
+    )
+    created_qty = sum(o["qty"] for o in to_create)
+    assert kept_qty == pytest.approx(2.01)
+    assert kept_qty + created_qty == pytest.approx(6.0)
+    assert kept_qty + created_qty <= 6.0
+
+    # When resting WEL is 1.91 (still within 5% of 2.01), remaining budget is 0.10 so
+    # 1.91 + 4.09 = 6.00 fits exactly and tolerance matching keeps both orders without churn.
+    resting_wel_fits = dict(resting_wel, id="wel-191", qty=1.91, remaining=1.91)
+    bot_fits = make_bot([resting_grid, resting_wel_fits])
+    blocked_fits = reconciler.observe_degraded_loss_gate_blocked_closes(
+        bot_fits,
+        _degraded_loss_gate_out(
+            order_type="close_auto_reduce_wel_long", price=90.0, qty=-2.01
+        ),
+        {0: symbol},
+        realized_loss_budget_degraded=True,
+    )
+    to_cancel_fits, to_create_fits = await reconciler.calc_orders_to_cancel_and_create_from_ideal(
+        bot_fits,
+        {symbol: [dict(planned_grid)]},
+        apply_mode_filters=False,
+        collect_fresh_entry_eligibility=False,
+        sort_prices={symbol: 90.0},
+        degraded_loss_gate_blocked_closes=blocked_fits,
+    )
+    assert to_cancel_fits == []
+    assert to_create_fits == []
+    assert resting_grid["remaining"] + resting_wel_fits["remaining"] == pytest.approx(6.0)
+
+
+def test_close_unavailable_excludes_protective_reducers_and_enforces_single_reducer_exclusion():
+    symbol = "BTC/USDT:USDT"
+    keys = (
+        "symbol", "side", "position_side", "reduce_only", "type", "pb_order_type", "qty", "price",
+    )
+    grid_resting = _degraded_resting_close(
+        symbol, order_id="grid-1", qty=1.5, price=105.0, pb_order_type="close_grid_long"
+    )
+    wel_resting = _degraded_resting_close(
+        symbol, order_id="wel-1", qty=2.01, price=90.0, pb_order_type="close_auto_reduce_wel_long"
+    )
+    twel_resting = _degraded_resting_close(
+        symbol, order_id="twel-1", qty=1.0, price=90.0, pb_order_type="close_auto_reduce_twel_long"
+    )
+    unstuck_resting = _degraded_resting_close(
+        symbol, order_id="unstuck-1", qty=0.5, price=92.0, pb_order_type="close_unstuck_long"
+    )
+    bot = _SnapshotBot([grid_resting, wel_resting, twel_resting, unstuck_resting])
+    bot._loss_gate_enabled = lambda: True
+    bot.positions = {symbol: {"long": {"size": 6.0}}}
+    bot.PB_modes = {"long": {symbol: "normal"}}
+    bot.live_value = lambda key: {"order_match_tolerance_fraction": 0.0}[key]
+
+    # Simultaneous close_unavailable + degraded_loss_gate where Rust marked WEL
+    # loss_gate_exhausted and TWEL superseded: close_unavailable preserves only the
+    # strategy grid close; degraded_loss_gate preserves only WEL; TWEL and unstuck cancel.
+    out = {
+        "orders": [],
+        "diagnostics": {
+            "close_allocations": [
+                {
+                    "symbol_idx": 0,
+                    "pside": "long",
+                    "order_type": "close_auto_reduce_wel_long",
+                    "execution_type": "limit",
+                    "proposed_qty": -2.01,
+                    "final_qty": 0.0,
+                    "price": 90.0,
+                    "outcome": "blocked",
+                    "reason": "loss_gate_exhausted",
+                },
+                {
+                    "symbol_idx": 0,
+                    "pside": "long",
+                    "order_type": "close_auto_reduce_twel_long",
+                    "execution_type": "limit",
+                    "proposed_qty": -1.0,
+                    "final_qty": 0.0,
+                    "price": 90.0,
+                    "outcome": "blocked",
+                    "reason": "superseded",
+                },
+            ]
+        },
+    }
+    blocked = reconciler.observe_degraded_loss_gate_blocked_closes(
+        bot, out, {0: symbol}, realized_loss_budget_degraded=True
+    )
+    to_cancel, to_create = reconciler.reconcile_symbol_orders(
+        bot,
+        symbol,
+        [grid_resting, wel_resting, twel_resting, unstuck_resting],
+        [],
+        keys,
+        apply_mode_filters=False,
+        close_unavailable_psides={"long"},
+        degraded_loss_gate_blocked_closes=blocked[symbol],
+    )
+    assert to_create == []
+    assert {o["id"] for o in to_cancel} == {"twel-1", "unstuck-1"}
+    kept = [o for o in (grid_resting, wel_resting, twel_resting, unstuck_resting) if o not in to_cancel]
+    assert {o["id"] for o in kept} == {"grid-1", "wel-1"}
+    assert sum(1 for o in kept if reconciler._order_is_protective_reducer(o)) == 1
+
+    # Direct defensive check: even if two protective reducers were somehow passed as
+    # blocked candidates on one side, at most one protective reducer is preserved.
+    synthetic_blocked = [
+        dict(wel_resting),
+        dict(twel_resting),
+    ]
+    to_cancel_dup, to_create_dup = reconciler.reconcile_symbol_orders(
+        bot,
+        symbol,
+        [wel_resting, twel_resting],
+        [],
+        keys,
+        apply_mode_filters=False,
+        degraded_loss_gate_blocked_closes=synthetic_blocked,
+    )
+    assert to_create_dup == []
+    kept_dup = [o for o in (wel_resting, twel_resting) if o not in to_cancel_dup]
+    assert len(kept_dup) == 1
+    assert len(to_cancel_dup) == 1

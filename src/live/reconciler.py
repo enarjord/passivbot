@@ -3954,7 +3954,28 @@ async def calc_orders_to_cancel_and_create_from_ideal(
             psides = close_unavailable_psides[symbol]
             forced = [order for order in cancel_ if order["position_side"] in psides]
             cancel_ = [order for order in cancel_ if order["position_side"] not in psides]
-        cancel_, create_, skipped = bot._apply_order_match_tolerance(cancel_, create_)
+        preserved_psides = set(close_unavailable_psides.get(symbol, ()))
+        for candidate in degraded_blocked_by_symbol.get(symbol, ()):
+            if isinstance(candidate, dict):
+                pside = str(candidate.get("position_side") or "")
+                if pside in ("long", "short"):
+                    preserved_psides.add(pside)
+        if preserved_psides:
+            remaining_close_budgets = _remaining_close_budgets_by_pair(
+                bot,
+                symbol,
+                symbol_orders,
+                [*cancel_, *forced],
+                create_,
+                psides=preserved_psides,
+            )
+            cancel_, create_, skipped = bot._apply_order_match_tolerance(
+                cancel_,
+                create_,
+                remaining_close_budgets=remaining_close_budgets,
+            )
+        else:
+            cancel_, create_, skipped = bot._apply_order_match_tolerance(cancel_, create_)
         if forced:
             cancel_ = [*cancel_, *forced]
         trace = _trace_record(
@@ -4308,6 +4329,16 @@ def reconcile_symbol_orders(
                 remaining_budgets=remaining_budgets,
             )
         if degraded_loss_gate_blocked_closes:
+            cancel_ids = {id(order) for order in to_cancel}
+            kept_protective_psides = {
+                str(order.get("position_side") or "")
+                for order in actual_orders
+                if id(order) not in cancel_ids and _order_is_protective_reducer(order)
+            } | {
+                str(order.get("position_side") or "")
+                for order in ideal_orders
+                if _order_is_protective_reducer(order)
+            }
             to_cancel = preserve_degraded_loss_gate_resting_closes(
                 bot,
                 symbol,
@@ -4315,6 +4346,7 @@ def reconcile_symbol_orders(
                 to_cancel,
                 degraded_loss_gate_blocked_closes,
                 remaining_budgets=remaining_budgets,
+                kept_protective_psides=kept_protective_psides,
             )
     raw_create = list(to_create)
     if apply_mode_filters:
@@ -4342,6 +4374,61 @@ def _held_position_size(bot, symbol: str, pside: str) -> Optional[float]:
     return size if math.isfinite(size) else None
 
 
+def _signed_close_preservation_budget(
+    bot,
+    symbol: str,
+    pside: str,
+    actual_orders: list[dict],
+    cancel_ids: set[int],
+    to_create: list[dict],
+) -> Optional[Decimal]:
+    """Return signed remaining held-size close budget for one side, or None if unproven."""
+    size = _held_position_size(bot, symbol, pside)
+    if size is None or size == 0.0 or (size > 0.0) != (pside == "long"):
+        return None
+    budget = Decimal(str(abs(size)))
+    for order in actual_orders:
+        if id(order) in cancel_ids:
+            continue
+        if order.get("position_side") != pside or not _order_is_reduce_only(order):
+            continue
+        remaining = extract_order_remaining_qty(order)
+        if remaining is None:
+            return None
+        budget -= Decimal(str(abs(remaining)))
+    for order in to_create:
+        if order.get("position_side") != pside or not _order_is_reduce_only(order):
+            continue
+        try:
+            qty = abs(float(order["qty"]))
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not math.isfinite(qty):
+            return None
+        budget -= Decimal(str(qty))
+    return budget
+
+
+def _remaining_close_budgets_by_pair(
+    bot,
+    symbol: str,
+    actual_orders: list[dict],
+    to_cancel: list[dict],
+    to_create: list[dict],
+    *,
+    psides: Iterable[str] = ("long", "short"),
+) -> dict[tuple[str, str], Optional[Decimal]]:
+    """Return signed remaining held-size close budgets keyed by ``(symbol, pside)``."""
+    cancel_ids = {id(order) for order in to_cancel}
+    return {
+        (symbol, pside): _signed_close_preservation_budget(
+            bot, symbol, pside, actual_orders, cancel_ids, to_create
+        )
+        for pside in sorted(set(psides))
+        if pside in ("long", "short")
+    }
+
+
 def _init_close_preservation_budgets(
     bot,
     symbol: str,
@@ -4361,34 +4448,10 @@ def _init_close_preservation_budgets(
         size = _held_position_size(bot, symbol, pside)
         if size is None or size == 0.0 or (size > 0.0) != (pside == "long"):
             continue
-        budget = Decimal(str(abs(size)))
-        valid = True
-        for order in actual_orders:
-            if id(order) in cancel_ids:
-                continue
-            if order.get("position_side") != pside or not _order_is_reduce_only(order):
-                continue
-            remaining = extract_order_remaining_qty(order)
-            if remaining is None:
-                valid = False
-                break
-            budget -= Decimal(str(abs(remaining)))
-        if not valid:
-            budgets[pside] = Decimal("0")
-            continue
-        for order in to_create:
-            if order.get("position_side") != pside or not _order_is_reduce_only(order):
-                continue
-            try:
-                qty = abs(float(order["qty"]))
-            except (KeyError, TypeError, ValueError):
-                valid = False
-                break
-            if not math.isfinite(qty):
-                valid = False
-                break
-            budget -= Decimal(str(qty))
-        budgets[pside] = budget if valid and budget > 0 else Decimal("0")
+        budget = _signed_close_preservation_budget(
+            bot, symbol, pside, actual_orders, cancel_ids, to_create
+        )
+        budgets[pside] = budget if budget is not None and budget > 0 else Decimal("0")
     return budgets
 
 
@@ -4436,6 +4499,9 @@ def preserve_close_unavailable_resting_closes(
                 for order in ideal_orders
                 if order.get("position_side") == pside and order.get("reduce_only") is True
             )
+        # Close-input unavailability applies only to strategy closes; independent
+        # protective reducers (WEL, TWEL, unstuck, panic) remain under current
+        # Rust authority across both preservation passes.
         candidates = [
             order
             for order in to_cancel
@@ -4444,6 +4510,7 @@ def preserve_close_unavailable_resting_closes(
             and order.get("side") == close_side
             and str(order.get("type") or "").lower() != "market"
             and not _order_is_panic(order)
+            and not _order_is_protective_reducer(order)
             and not str(order.get("pb_order_type", "")).startswith("entry_")
         ]
         # Nearest-to-touch first: lowest sell above a long, highest buy below a short.
@@ -4487,6 +4554,7 @@ def preserve_degraded_loss_gate_resting_closes(
     blocked_closes: Iterable[dict],
     *,
     remaining_budgets: Optional[dict[str, Decimal]] = None,
+    kept_protective_psides: Optional[Iterable[str]] = None,
 ) -> list[dict]:
     """Keep resting reduce-only limit closes matching Rust-blocked closes during degraded PnL.
 
@@ -4526,6 +4594,7 @@ def preserve_degraded_loss_gate_resting_closes(
 
     preserved: set[int] = set()
     modes = getattr(bot, "PB_modes", None) or {}
+    existing_protective_psides = set(kept_protective_psides or ())
     for pside, side_blocked in sorted(blocked_by_pside.items()):
         mode = (modes.get(pside) or {}).get(symbol)
         if mode in {"panic", "manual"}:
@@ -4535,7 +4604,7 @@ def preserve_degraded_loss_gate_resting_closes(
             for order in ideal_orders
         ):
             continue
-        if any(
+        if pside in existing_protective_psides or any(
             order.get("position_side") == pside and _order_is_protective_reducer(order)
             for order in ideal_orders
         ):
@@ -4600,7 +4669,11 @@ def preserve_degraded_loss_gate_resting_closes(
             key=lambda order: float(order["price"]), reverse=pside == "short"
         )
         kept = []
+        preserved_protective_reducer = False
         for order in matched_orders:
+            is_protective = _order_is_protective_reducer(order)
+            if is_protective and preserved_protective_reducer:
+                continue
             remaining = extract_order_remaining_qty(order)
             if remaining is None:
                 continue
@@ -4609,6 +4682,8 @@ def preserve_degraded_loss_gate_resting_closes(
                 preserved.add(id(order))
                 kept.append(order)
                 budget -= qty
+                if is_protective:
+                    preserved_protective_reducer = True
         if remaining_budgets is not None:
             remaining_budgets[pside] = budget
         if kept:
@@ -4709,14 +4784,14 @@ def _symbol_position_state(bot, symbol: str) -> str:
 def _order_pb_type(order: dict) -> str:
     if not isinstance(order, dict):
         return ""
-    pb_type = str(order.get("pb_order_type") or "")
+    pb_type = str(order.get("pb_order_type") or "").strip().lower()
     if pb_type:
         return pb_type
     custom_id = str(order.get("custom_id") or "")
     if not custom_id:
         return ""
     try:
-        return str(_pb_attr("custom_id_to_snake")(custom_id))
+        return str(_pb_attr("custom_id_to_snake")(custom_id)).strip().lower()
     except Exception:
         return ""
 
@@ -4830,9 +4905,18 @@ def annotate_order_deltas(
 
 
 def apply_order_match_tolerance(
-    bot, to_cancel: list[dict], to_create: list[dict]
+    bot,
+    to_cancel: list[dict],
+    to_create: list[dict],
+    *,
+    remaining_close_budgets: Optional[dict[tuple[str, str], Optional[Decimal]]] = None,
 ) -> tuple[list[dict], list[dict], int]:
     """Drop cancel/create pairs that are within tolerance to avoid churn.
+
+    When ``remaining_close_budgets`` is supplied for preserved sides, any
+    tolerance substitution whose actual resting remaining quantity would expand
+    kept + created close quantity past the remaining held-size budget is
+    rejected so combined resting + created closes never exceed ``abs(pos_size)``.
 
     Returns (remaining_cancel, remaining_create, skipped_pairs)
     """
@@ -4842,6 +4926,42 @@ def apply_order_match_tolerance(
 
     gate_enabled = bot._loss_gate_enabled()
     from live import realized_close_admission
+    close_budgets = (
+        dict(remaining_close_budgets) if remaining_close_budgets is not None else None
+    )
+
+    def close_budget_delta(
+        create_order: dict, resting_order: dict
+    ) -> Optional[tuple[tuple[str, str], Decimal]]:
+        if close_budgets is None:
+            return None
+        if not (_order_is_reduce_only(create_order) or _order_is_reduce_only(resting_order)):
+            return None
+        symbol = str(create_order.get("symbol") or resting_order.get("symbol") or "")
+        pside = str(
+            create_order.get("position_side") or resting_order.get("position_side") or ""
+        )
+        pair = (symbol, pside)
+        if pair not in close_budgets:
+            return None
+        if _order_is_reduce_only(resting_order):
+            resting_remaining = extract_order_remaining_qty(resting_order)
+            if resting_remaining is None:
+                return pair, Decimal("Infinity")
+            resting_qty = Decimal(str(abs(resting_remaining)))
+        else:
+            resting_qty = Decimal("0")
+        if _order_is_reduce_only(create_order):
+            try:
+                planned = abs(float(create_order["qty"]))
+            except (KeyError, TypeError, ValueError):
+                return pair, Decimal("Infinity")
+            if not math.isfinite(planned):
+                return pair, Decimal("Infinity")
+            create_qty = Decimal(str(planned))
+        else:
+            create_qty = Decimal("0")
+        return pair, resting_qty - create_qty
 
     def exact_close(order, *, resting=False):
         if not _order_is_reduce_only(order):
@@ -4864,6 +4984,7 @@ def apply_order_match_tolerance(
         skipped = 0
         for order in to_create:
             match_idx = None
+            match_budget_update = None
             if exact_close(order):
                 kept_create.append(order)
                 continue
@@ -4881,6 +5002,15 @@ def apply_order_match_tolerance(
                         tolerance_qty=tolerance,
                         tolerance_price=tolerance,
                     ):
+                        budget_check = close_budget_delta(order, existing)
+                        if budget_check is not None:
+                            pair, delta = budget_check
+                            budget = close_budgets[pair]
+                            if not delta.is_finite() or (
+                                delta > 0 and (budget is None or delta > budget)
+                            ):
+                                continue
+                            match_budget_update = (pair, delta)
                         match_idx = idx
                         break
                 except Exception:
@@ -4888,6 +5018,10 @@ def apply_order_match_tolerance(
             if match_idx is None:
                 kept_create.append(order)
                 continue
+            if match_budget_update is not None:
+                pair, delta = match_budget_update
+                if close_budgets[pair] is not None:
+                    close_budgets[pair] -= delta
             used_cancel.add(match_idx)
             skipped += 1
             try:
@@ -4936,6 +5070,33 @@ def apply_order_match_tolerance(
         matchable_cancel_indices.append(idx)
     previous = normalize_ideal_orders(matchable_cancel)
     matches = deterministic_one_to_one_matches(current, previous, tolerance)
+    if close_budgets is not None and matches:
+        accepted_matches: dict[int, int] = {}
+        expanding: list[tuple[int, int, tuple[str, str], Decimal]] = []
+        for current_idx, previous_idx in sorted(matches.items()):
+            create_idx = matchable_create_indices[current[current_idx].source_index]
+            match_idx = matchable_cancel_indices[previous[previous_idx].source_index]
+            budget_check = close_budget_delta(
+                to_create[create_idx], to_cancel[match_idx]
+            )
+            if budget_check is None:
+                accepted_matches[current_idx] = previous_idx
+                continue
+            pair, delta = budget_check
+            if not delta.is_finite():
+                continue
+            if delta <= 0:
+                if close_budgets[pair] is not None:
+                    close_budgets[pair] -= delta
+                accepted_matches[current_idx] = previous_idx
+            else:
+                expanding.append((current_idx, previous_idx, pair, delta))
+        for current_idx, previous_idx, pair, delta in expanding:
+            budget = close_budgets[pair]
+            if budget is not None and delta <= budget:
+                close_budgets[pair] = budget - delta
+                accepted_matches[current_idx] = previous_idx
+        matches = accepted_matches
     used_cancel = {
         matchable_cancel_indices[previous[previous_idx].source_index]
         for previous_idx in matches.values()

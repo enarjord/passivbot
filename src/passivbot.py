@@ -18239,13 +18239,22 @@ class Passivbot:
         return reconciler.annotate_order_deltas(self, to_cancel, to_create)
 
     def _apply_order_match_tolerance(
-        self, to_cancel: list[dict], to_create: list[dict]
+        self,
+        to_cancel: list[dict],
+        to_create: list[dict],
+        *,
+        remaining_close_budgets=None,
     ) -> tuple[list[dict], list[dict], int]:
         """Drop cancel/create pairs that are within tolerance to avoid churn.
 
         Returns (remaining_cancel, remaining_create, skipped_pairs)
         """
-        return reconciler.apply_order_match_tolerance(self, to_cancel, to_create)
+        return reconciler.apply_order_match_tolerance(
+            self,
+            to_cancel,
+            to_create,
+            remaining_close_budgets=remaining_close_budgets,
+        )
 
     def _apply_mode_filters(
         self,

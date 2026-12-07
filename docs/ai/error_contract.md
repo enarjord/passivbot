@@ -329,8 +329,11 @@ is available), and reconciliation preserves already-resting reduce-only limit cl
 Rust's `loss_gate_exhausted` candidates one-to-one in cohort within
 `order_match_tolerance_fraction` (excluding panic, manual, flat, and unstuck scopes). Both
 `close_unavailable` and degraded-cap preservation share one per-side remaining held-size budget
-that charges kept actual closes and planned creates so combined resting closes never exceed
-`abs(pos_size)`; resting closes whose price or quantity drifted outside tolerance are cancelled
+that charges kept actual closes, planned creates, and post-reconciliation
+`order_match_tolerance_fraction` substitutions so combined resting and created closes never exceed
+`abs(pos_size)`. `close_unavailable` preserves resting strategy closes only; protective reducers
+(WEL, TWEL, unstuck, and panic) remain under current Rust single-reducer authority across both
+preservation passes. Resting closes whose price or quantity drifted outside tolerance are cancelled
 normally. A contradictory cache or invalid native result remains a contract failure.
 
 Unavailable HSL permission selects take-profit-only planning with active entry cancellation.
