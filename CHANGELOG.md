@@ -5,6 +5,7 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Speed up GPU optimizer age-admission preparation: compile per-coin/per-side first-eligible indices by validating the shared decision clock once and binary-searching Rust's `coin_age_eligible` predicate instead of rescanning the full clock for every coin and side. Indices and rejections are unchanged.
 - Verify the existing OHLCV v2 monthly checksum before a partial write so an update cannot certify corruption in untouched rows.
 - Report monitor queue overflow from the event worker and let event appends continue during snapshot checkpoint writes. Report stale trading cycles and uncovered held closes, signal relay stream gaps, and suppress immaterial balance updates.
 - Serve unchanged native higher-timeframe candle ranges from memory after checking file metadata, and space out REST retries for missing leading history while continuing to fetch newly finalized candles.
