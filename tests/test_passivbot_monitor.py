@@ -7512,6 +7512,9 @@ async def test_ema_anchor_monitor_snapshot_flush_skips_legacy_trailing_params():
     bot = FakeBot()
 
     assert await bot._monitor_flush_snapshot(force=True, ts=300_000) is True
+    meta = bot.monitor_publisher.snapshot["meta"]
+    assert meta["ts_ms"] == 300_000
+    assert meta["current_cycle_ts_ms"] is None
     assert bot.monitor_publisher.snapshot["trailing"] == {
         "_meta": {
             "diagnostics_supported": False,
@@ -7519,14 +7522,26 @@ async def test_ema_anchor_monitor_snapshot_flush_skips_legacy_trailing_params():
             "reason": "strategy_has_no_trailing_diagnostics",
         }
     }
+    from live.console_health import observe_ordinary_outer_cycle
+
+    observe_ordinary_outer_cycle(bot, 301_000, accepted=False)
+    for now in (302_000, 602_000):
+        assert await bot._monitor_flush_snapshot(force=True, ts=now)
+        meta = bot.monitor_publisher.snapshot["meta"]
+        assert meta["ts_ms"] == now
+        assert meta["current_cycle_ts_ms"] == 301_000
 
 
 @pytest.mark.asyncio
 async def test_monitor_snapshot_flushes_are_serialized():
     import passivbot as pb_mod
 
+    built = []
+    written = []
+
     class FakePublisher:
         def write_snapshot(self, snapshot, *, ts=None, force=False, cancelled=None):
+            written.append(snapshot)
             return True
 
     class FakeBot:
@@ -7542,7 +7557,9 @@ async def test_monitor_snapshot_flushes_are_serialized():
             self.max_active_builds = max(self.max_active_builds, self.active_builds)
             await asyncio.sleep(0)
             self.active_builds -= 1
-            return {}
+            snapshot = {"account": {}}
+            built.append(snapshot)
+            return snapshot
 
     bot = FakeBot()
 
@@ -7551,6 +7568,7 @@ async def test_monitor_snapshot_flushes_are_serialized():
         bot._monitor_flush_snapshot(force=True),
     ) == [True, True]
     assert bot.max_active_builds == 1
+    assert all(snapshot is captured for snapshot, captured in zip(written, built, strict=True))
 
 
 @pytest.mark.asyncio
@@ -7999,7 +8017,6 @@ def test_held_close_watchdog_reports_one_alarm_and_clears_on_recovery(unavailabl
         "resting_close_qty": 0.0,
         "close_available": not unavailable,
     }
-    bot._monitor_close_availability[scope] = "evaluated_with_orders"
     bot.fetched_open_orders = [
         dict(
             symbol=symbol,
@@ -8012,3 +8029,88 @@ def test_held_close_watchdog_reports_one_alarm_and_clears_on_recovery(unavailabl
     observe_held_close_liveness(bot, now=621)
     assert not bot._held_close_stalls
     assert len(events) == 1
+
+
+@pytest.mark.parametrize(
+    "status,should_alarm",
+    [(None, True), ("evaluated_with_orders", True), ("evaluated_none", False), ("waiting_threshold", False)],
+)
+def test_uncovered_held_close_watchdog_without_explicit_defer(status, should_alarm):
+    from passivbot_monitor import observe_held_close_liveness
+
+    pair = ("BTC/USDT:USDT", "long")
+    events = []
+    bot = SimpleNamespace(
+        positions={pair[0]: {pair[1]: {"size": 2}}},
+        fetched_open_orders=[],
+        _monitor_close_availability={} if status is None else {pair: status},
+        _emit_live_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+    observe_held_close_liveness(bot, now=10)
+    observe_held_close_liveness(bot, now=611)
+    assert bool(events) is should_alarm
+    assert bool(bot._held_close_stalls) is should_alarm
+    if should_alarm:
+        [(kind, fields)] = events
+        assert kind == EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED
+        assert fields["reason_code"] == "no_resting_close"
+        assert fields["data"]["resting_close_qty"] == 0.0
+        assert fields["data"]["close_available"] is (True if status else None)
+
+
+@pytest.mark.parametrize(
+    "mode_setup,should_alarm",
+    [
+        ({"PB_modes": {"long": {"BTC/USDT:USDT": "manual"}}}, False),
+        ({"_orchestrator_mode_override": lambda pside, sym: "manual"}, False),
+        ({"config_get": lambda path, sym: "m"}, False),
+        ({"PB_modes": {"long": {"BTC/USDT:USDT": "panic"}}}, True),
+        ({"PB_modes": {"long": {"BTC/USDT:USDT": "normal"}}}, True),
+    ],
+)
+def test_uncovered_held_close_watchdog_skips_manual_mode_but_alarms_panic(
+    mode_setup, should_alarm
+):
+    from passivbot_monitor import observe_held_close_liveness
+
+    pair = ("BTC/USDT:USDT", "long")
+    events = []
+    bot = SimpleNamespace(
+        positions={pair[0]: {pair[1]: {"size": 2}}},
+        fetched_open_orders=[],
+        _monitor_close_availability={},
+        _emit_live_event=lambda kind, **fields: events.append((kind, fields)),
+        **mode_setup,
+    )
+    observe_held_close_liveness(bot, now=10)
+    observe_held_close_liveness(bot, now=611)
+    assert bool(events) is should_alarm
+    assert bool(bot._held_close_stalls) is should_alarm
+
+
+def test_monitor_trailing_only_calls_native_builders_for_relevant_symbols(monkeypatch):
+    import passivbot_monitor as monitor
+
+    bot = SimpleNamespace(
+        positions={"HELD": {"long": {"size": 2}}, "FLAT": {"long": {"size": 0}}},
+        active_symbols={"ACTIVE", "FLAT", "UNTRACKED", "DEFAULT"},
+        _monitor_active_symbols={"ACTIVE"},
+        open_orders={"ORDER": [{}], "FLAT": []},
+    )
+    market = {
+        symbol: {"last_price": 100.0} for symbol in
+        ("HELD", "ACTIVE", "ORDER", "EXTREMA", "FLAT", "UNTRACKED", "DEFAULT")
+    }
+    market["EXTREMA"]["trailing"] = {"long": {"max_since_open": 100.0}}
+    market["DEFAULT"]["trailing"] = {"long": {"min_since_open": float("inf"), "max_since_open": 0.0}}
+    entry, close = MagicMock(return_value={}), MagicMock(return_value={})
+    monkeypatch.setattr(monitor, "_build_monitor_trailing_entry_payload", entry)
+    monkeypatch.setattr(monitor, "_build_monitor_trailing_close_payload", close)
+    monkeypatch.setattr(monitor, "_monitor_logrange_inputs", lambda *args, **kwargs: {})
+
+    trailing = monitor._build_monitor_trailing_section(bot, balance_raw=100.0, market=market)
+    assert set(trailing) == {"HELD", "ACTIVE", "ORDER", "EXTREMA"}
+    for builder in (entry, close):
+        assert {call.args[1] for call in builder.call_args_list} == set(trailing)
+        assert builder.call_count == len(trailing) * 2
+    assert len(market) == 7

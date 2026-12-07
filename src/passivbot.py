@@ -81,6 +81,8 @@ from live.order_churn_gate import (
 )
 from live.balance_composition import (
     balance_composition_signature,
+    balance_delta_is_material,
+    balance_observation_changed,
     format_balance_composition_sample,
     unavailable_balance_composition,
 )
@@ -1683,6 +1685,7 @@ class Passivbot:
             config, "enable_archive_candle_fetch", False
         )
         cm_kwargs["archive_enabled"] = bool(archive_enabled)
+        cm_kwargs["urgent_1m_symbols_provider"] = self._urgent_active_candle_symbols
         self.cm = CandlestickManager(**cm_kwargs)
         self.cm.set_stop_requested_callback(self._shutdown_requested)
         self.market_snapshot_provider = MarketSnapshotProvider(
@@ -10950,30 +10953,32 @@ class Passivbot:
         balance_raw = self.get_raw_balance()
         balance_snapped = self.get_hysteresis_snapped_balance()
         composition = getattr(self, "_balance_composition", None)
-        composition_signature = balance_composition_signature(composition)
-        previous_composition_signature = getattr(
-            self, "_previous_balance_composition_signature", None
-        )
-        composition_changed = (
-            composition_signature is not None
-            and composition_signature != previous_composition_signature
-        )
+        observation = (balance_raw, balance_snapped, balance_composition_signature(composition))
+        previous = getattr(self, "_balance_update_observation", None)
+        if previous is None:
+            previous = self._balance_update_observation = (
+                self._previous_balance_raw,
+                self._previous_balance_snapped,
+                None,
+            )
         balance_changed = (
             balance_raw != self._previous_balance_raw
             or balance_snapped != self._previous_balance_snapped
         )
-        if balance_changed or composition_changed:
-            snap_changed = balance_snapped != self._previous_balance_snapped
-            try:
+        try:
+            if balance_observation_changed(previous, observation):
                 equity = balance_raw + (await self.calc_upnl_sum())
                 self._monitor_last_equity = float(equity)
-                if snap_changed and not Passivbot._live_event_console_available(self):
+                if (
+                    balance_delta_is_material(previous[1], balance_snapped)
+                    and not Passivbot._live_event_console_available(self)
+                ):
                     composition_sample = format_balance_composition_sample(composition)
                     logging.info(
                         "[balance] raw %.6f -> %.6f | snap %.6f -> %.6f | equity: %.4f source: %s%s",
-                        self._previous_balance_raw,
+                        previous[0],
                         balance_raw,
-                        self._previous_balance_snapped,
+                        previous[1],
                         balance_snapped,
                         equity,
                         source,
@@ -10983,11 +10988,9 @@ class Passivbot:
                     "account.balance",
                     ("account", "balance"),
                     {
-                        "previous_balance_raw": float(self._previous_balance_raw),
+                        "previous_balance_raw": float(previous[0]),
                         "balance_raw": float(balance_raw),
-                        "previous_balance_snapped": float(
-                            self._previous_balance_snapped
-                        ),
+                        "previous_balance_snapped": float(previous[1]),
                         "balance_snapped": float(balance_snapped),
                         "equity": float(equity),
                         "source": str(source),
@@ -10998,32 +11001,27 @@ class Passivbot:
                 )
                 if callable(emit_balance_changed):
                     emit_balance_changed(
-                        previous_balance_raw=float(self._previous_balance_raw),
+                        previous_balance_raw=float(previous[0]),
                         balance_raw=float(balance_raw),
-                        previous_balance_snapped=float(self._previous_balance_snapped),
+                        previous_balance_snapped=float(previous[1]),
                         balance_snapped=float(balance_snapped),
                         equity=float(equity),
                         source=str(source),
                         balance_composition=composition,
                     )
-            except Exception as e:
-                if self._log_noncritical_market_snapshot_error(
-                    "balance equity diagnostics", e
-                ):
-                    pass
-                else:
-                    logging.error(
-                        "[balance] equity diagnostics failed | "
-                        "error_type=%s action=preserve_balance_anchors_and_schedule",
-                        bounded_exception_type(e),
-                    )
-            finally:
-                self._previous_balance_raw = balance_raw
-                self._previous_balance_snapped = balance_snapped
-                if composition_signature is not None:
-                    self._previous_balance_composition_signature = composition_signature
-                if balance_changed:
-                    self.execution_scheduled = True
+                self._balance_update_observation = observation
+        except Exception as e:
+            if not self._log_noncritical_market_snapshot_error("balance equity diagnostics", e):
+                logging.error(
+                    "[balance] equity diagnostics failed | "
+                    "error_type=%s action=preserve_balance_anchors_and_schedule",
+                    bounded_exception_type(e),
+                )
+        finally:
+            self._previous_balance_raw = balance_raw
+            self._previous_balance_snapped = balance_snapped
+            if balance_changed:
+                self.execution_scheduled = True
 
     @staticmethod
     def _is_market_snapshot_error(exc: Exception) -> bool:
@@ -19372,14 +19370,7 @@ class Passivbot:
                 await asyncio.gather(task, return_exceptions=True)
 
     async def update_ohlcvs_1m_for_actives(self) -> bool:
-        """Ensure active symbols have fresh 1m candles in CandlestickManager (<=60s old).
-
-        Uses CandlestickManager.get_candles with max_age_ms=60_000 so it refreshes
-        only when its internal last refresh is older than the TTL. Fetches a small
-        recent window ending at the latest finalized minute.
-        """
-        # 1m candles only finalize once per minute; refreshing more often wastes API budget.
-        # Use 60s TTL so each symbol is fetched at most once per minute.
+        """Refresh active symbols through the latest finalized 1m candle."""
         max_age_ms = 60_000
         try:
             now = Passivbot._completed_candle_health_now_ms(self)
@@ -19415,14 +19406,40 @@ class Passivbot:
                     )
                     break
                 try:
-                    await self.cm.get_candles(
-                        sym,
-                        start_ts=start_ts,
-                        end_ts=end_ts,
-                        max_age_ms=max_age_ms,
-                        strict=False,
-                        max_lookback_candles=window,
-                    )
+                    ws_audit_due = False
+                    if callable(getattr(self.cm, "refresh", None)) and callable(
+                        getattr(self.cm, "get_completed_candle_health", None)
+                    ):
+                        surface_health = Passivbot._candidate_candle_surface_health(
+                            self,
+                            sym,
+                            "1m",
+                            window,
+                            now_ms=now,
+                        )
+                        ws_audit_due = bool(
+                            surface_health.get("coverage_ok")
+                        ) and Passivbot._forager_ws_rest_audit_due(
+                            self,
+                            "1m",
+                            surface_health,
+                            now_ms=now,
+                        )
+                    if ws_audit_due:
+                        await self.cm.refresh(
+                            sym,
+                            through_ts=end_ts,
+                            force_overlap=True,
+                        )
+                    else:
+                        await self.cm.get_candles(
+                            sym,
+                            start_ts=start_ts,
+                            end_ts=end_ts,
+                            max_age_ms=max_age_ms,
+                            strict=False,
+                            max_lookback_candles=window,
+                        )
                     if fetch_delay_s > 0:
                         await Passivbot._sleep_unless_shutdown(
                             self, fetch_delay_s, stage="active_candle_refresh"

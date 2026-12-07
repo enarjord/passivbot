@@ -202,8 +202,12 @@ preconditions still apply across the batch. Candles and EMAs are required only f
 order classes whose strategy or risk decision consumes them. Stale flat-symbol candles must not
 block protective management of held symbols.
 
-A captured planning snapshot that fails its existing epoch, quote-presence, or quote-age checks
-is unavailable input, not a structural failure. The live owner defers before submitting that order
+Ordinary staged planning requires account surfaces to meet their pending confirmation epochs.
+The market snapshot must have a positive observation time and an epoch of at least one. Each
+required quote must be present, valid, and within the live quote safety TTL at capture and at
+subsequent snapshot checks. Advancing the account refresh epoch does not by itself expire quotes.
+A captured planning snapshot that fails its readiness checks becomes unavailable input.
+The live owner defers before submitting that order
 calculation to Rust or executing its exchange actions, then retries through normal scheduling.
 Preserve the rejected immutable cohort's readiness details even if a mutable provider has since
 refreshed. Direct protective planning scopes this known input failure to unavailable protective

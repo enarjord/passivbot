@@ -2883,7 +2883,7 @@ class Owner:
             ):
                 self._schedule_periodic_history(self._schedule_clock())
             if completed_cycle:
-                run_diagnostic_step(
+                ordinary_stall = run_diagnostic_step(
                     "record ordinary cycle progress",
                     lambda: observe_ordinary_outer_cycle(
                         bot, int(utc_ms()), accepted=ordinary_executed
@@ -2900,6 +2900,7 @@ class Owner:
                         execution_owner="hsl",
                         ordinary_executed=ordinary_executed,
                         ordinary_admission=ordinary_admission,
+                        ordinary_stall=ordinary_stall,
                         ordinary_pending=self._ordinary is not None
                         and not self._ordinary.done(),
                         ordinary_prepare_elapsed_ms=ordinary_elapsed_ms,
