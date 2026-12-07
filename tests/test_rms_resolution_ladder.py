@@ -1816,9 +1816,12 @@ async def test_rms_coarse_wall_time_cap_isolation_and_15m_spacing(tmp_path, monk
         )
 
         # Dispatching the already-planned 15m page after the cooldown started must
-        # recheck under the fetch lock and skip network I/O completely.
+        # recheck under the fetch lock, skip network I/O completely, and preserve
+        # any foreground failure tag until a real fetch succeeds.
+        bot3.cm._rms_supplement_failures = {sym_opt: {"15m": "NetworkError"}}
         calls_before = len(ex3.calls)
         assert await bot3.cm.supplement_rms_coarse_history(sym_opt, *preplanned) == 0
         assert len(ex3.calls) == calls_before
+        assert bot3.cm.rms_supplement_failures(sym_opt) == {"15m": "NetworkError"}
     finally:
         bot3.cm.close()

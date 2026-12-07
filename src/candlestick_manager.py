@@ -11987,10 +11987,10 @@ class CandlestickManager:
                     aligned, int(start_ts), int(end_ts), int(period_ms)
                 )
                 now_ms = self._now_ms()
-                if not missing or not self._rms_supplement_remote_due(
-                    symbol, timeframe, now_ms
-                ):
+                if not missing:
                     rows = np.empty((0,), dtype=CANDLE_DTYPE)
+                elif not self._rms_supplement_remote_due(symbol, timeframe, now_ms):
+                    return 0
                 else:
                     lo, hi = missing[-1]
                     page_start = max(int(lo), int(hi) - (capacity - 1) * period_ms)
