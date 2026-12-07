@@ -25,13 +25,38 @@ from live.freshness import FreshnessLedger
 from live.hsl_candles import Sources, Failure
 from live.hsl_continuity import ScopeReplay
 from live.hsl_inputs import capture_candles
-from live.hsl_runtime import capture, evaluate, InvalidHslOutput
+from live.hsl_runtime import capture, evaluate, InvalidHslOutput, observe_open_orders
 from live.hsl_runtime import history_start_ms
 from live.market_snapshot import MarketSnapshot
 from test_hsl_inputs import event
 
 NOW = 1_800_000_000_000
 SYMBOL = "TEST/USDT:USDT"
+
+
+def test_open_order_fingerprint_preserves_facts_and_ignores_row_order():
+    first = {
+        "id": 1, "qty": 1.0, "filled": -0.0, "timestamp": NOW,
+        "info": {"orderId": ["first", 1], "tradeQty": "0", "ignored": "old"},
+    }
+    second = {"id": "second", "reduce_only": True, "info": {}}
+    account = SimpleNamespace(open_orders={SYMBOL: [first, second, first.copy()]})
+    baseline = observe_open_orders(account)
+    reordered = {**first, "info": {"tradeQty": "0", "orderId": ["first", 1], "ignored": "new"}}
+    account.open_orders[SYMBOL] = [second, reordered, first.copy()]
+    assert observe_open_orders(account) == baseline
+    for changed in (
+        {**reordered, "qty": 1},
+        {**reordered, "filled": 0.0},
+        {**reordered, "info": {**reordered["info"], "tradeQty": "1"}},
+    ):
+        account.open_orders[SYMBOL][1] = changed
+        assert observe_open_orders(account) != baseline
+    account.open_orders[SYMBOL] = [second, reordered]
+    assert observe_open_orders(account) != baseline
+    account.open_orders[SYMBOL] = [{**first, "filled": float("nan")}]
+    with pytest.raises(ValueError):
+        observe_open_orders(account)
 
 
 def bot(mode="coin", *, side="long", events=()):

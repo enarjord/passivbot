@@ -64,20 +64,43 @@ _ORDER_FACT_FIELDS = frozenset((
 ).split())
 
 
+def _order_fact(value):
+    """Keep JSON's distinctions between scalar types and signed zero."""
+    kind = type(value)
+    if kind is str:
+        return 0, value
+    if kind is int:
+        return 1, value
+    if kind is float and math.isfinite(value):
+        return 2, repr(value)
+    if kind is bool:
+        return 3, value
+    if value is None:
+        return 4, None
+    # Keep unusual nested aliases canonical and reject non-finite numbers.
+    return 5, json.dumps(value, sort_keys=True, allow_nan=False)
+
+
+def _order_fact_items(row):
+    return tuple(
+        (key, _order_fact(row[key])) for key in sorted(_ORDER_FACT_FIELDS.intersection(row))
+    )
+
+
 def observe_open_orders(bot):
     """Compare normalized order facts and the raw aliases used by reconciliation."""
     def projection(order):
         info = order.get("info")
-        raw = (
-            {key: info[key] for key in _ORDER_FACT_FIELDS.intersection(info)}
-            if isinstance(info, dict) else {}
+        return (
+            _order_fact(order.get("timestamp")),
+            _order_fact_items(order),
+            isinstance(info, dict) and bool(info),
+            _order_fact_items(info) if isinstance(info, dict) else (),
         )
-        normalized = {key: order[key] for key in _ORDER_FACT_FIELDS.intersection(order)}
-        return order.get("timestamp"), normalized, isinstance(info, dict) and bool(info), raw
 
     return tuple(
         sorted(
-            (symbol, json.dumps(projection(order), sort_keys=True, allow_nan=False))
+            (symbol, projection(order))
             for symbol, orders in bot.open_orders.items()
             for order in orders
         )

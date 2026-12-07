@@ -5,6 +5,7 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Submit independent ordinary live cancels or limit creates together from one confirmed plan and confirm the submitted orders once per wave. Keep the cancel-before-replace barrier, risk and HSL admission, and Bitunix journal limits. Wake the next execution cycle when fresh order preparation completes while retaining the configured idle cadence.
 - Emit bounded per-side permission, effective entry activity, and inactive reasons on `bot.started` before rendering the live startup banner from the same observation, so an enabled side with zero `max_positions` or zero `total_wallet_exposure_limit_ratio` no longer displays as active in `Mode`, `Max positions`, or `TWEL` and its inactive reason is queryable in structured startup history as well as projected to the console.
 - Keep the live event loop responsive during fill-cache loading, full-history replay and replay proof checks. Reduce memory retained by pre-refresh fill comparisons.
 - Reduce memory used by cached and replayed fills with slotted records, shared categorical strings, bounded sharing of immutable runtime metadata, and compressed raw evidence expanded on demand.
