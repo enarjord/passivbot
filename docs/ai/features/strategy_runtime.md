@@ -528,12 +528,16 @@ using native loss projections. Conflicting replacements wait for confirmation an
 
 Rust owns signed RMS directionality, its use as a lower-is-better Forager component,
 and additive cooldown minutes. The shared side-level float span lives under
-`forager.rms_directionality_ema_span_minutes`. Both runtimes use the same last
-`ceil(20 * span) + 1` completed one-minute closes with zero-seeded exponential weights.
-Live replays the window. CPU uses rolling aggregate stacks with amortized constant
-work per candle, agreeing with replay within floating-point roundoff; all-flat windows
-are exactly zero. No RAM-only indicator state is needed for restart. Missing history is absent,
-never a neutral score. CPU candle intervals other than one minute are rejected
+`forager.rms_directionality_ema_span_minutes`. CPU backtests strictly require the last
+`ceil(20 * span) + 1` completed one-minute closes with zero-seeded exponential weights,
+using rolling aggregate stacks with amortized constant work per candle that agree with
+replay within floating-point roundoff; all-flat windows are exactly zero. Healthy complete
+live 1m windows replay the identical window (bit-identical to Rust), while incomplete live
+history uses the best-effort resolution-ladder and bias-corrected short-run policy in
+[the error contract](../error_contract.md) and
+[the candlestick manager contract](candlestick_manager.md). No RAM-only indicator state is
+needed for restart. Missing history without an authoritative basis is absent, never a
+neutral score. CPU candle intervals other than one minute are rejected
 when an RMS consumer is enabled. Dormant weights on a statically disabled side do
 not request RMS history, allocate CPU trackers, or restrict candle intervals. Optimizer
 dataset preflight checks finalized per-coin eligibility and overrides across reachable
@@ -570,11 +574,15 @@ Validate root and active scenario pin authority in application order before mark
 including scenarios supplied externally. A complete atomic weight-object pin freezes the group;
 an incomplete replacement fails rather than inheriting missing coordinates.
 
-Forager may carry a complete cached observation only within the existing candidate
-age budget, including when a symbol moves from cache-only to remote-enabled planning.
-After a remote candle timeout, try the canonical local window. Candle corrections
-invalidate affected observations and all ages are rechecked at the decision cutoff.
-Cooldown requires a current completed window. Their values remain separate in the input envelope. Missing
+Forager may carry a cached observation (exact or live best-effort, with remote-enabled
+reads upgrading cache-only degraded memos) only within the existing candidate age budget
+checked at the final cutoff, including when a symbol moves from cache-only to
+remote-enabled planning. After a remote candle timeout, try the canonical local window.
+Canonical 1m updates (and, for coarse-dependent degraded memos, 15m/1h updates) invalidate
+affected observations and all ages are rechecked at the final decision cutoff. Cooldown
+requires an authoritative-ending window at the latest completed minute (using the same live
+best-effort ladder when full 1m history is incomplete). Their values remain separate in the
+input envelope. Missing
 RMS is scoped to the consuming entry or ranking branch; closes remain independent.
 Live `rms_directionality_unavailable` carries separate `current` and `forager` span
 lists. RMS transport failures must not set the generic missing-strategy-input
@@ -601,10 +609,14 @@ CPU backtests mark exact spans still warming from known listing history in
 is required. Adverse cooldown still defers the specific entry branch that needs the score.
 The marker clears once enough closes exist. Closes and protective reducers remain independent.
 Unmarked missing RMS and malformed scores remain fatal. Backtest preparation may accept gaps
-up to `gap_tolerance_ohlcvs_minutes`. Live RMS requires a continuous completed-minute window
-and uses flat closes for verified no-trade minutes with a known prior close and for internal gaps
-within the shared [live EMA gap limits](../error_contract.md).
-Ranking may use a complete window whose end is within the existing forager age allowance.
+up to `gap_tolerance_ohlcvs_minutes`. Healthy live RMS replays a continuous completed-minute
+window (using flat closes for verified no-trade minutes with a known prior close and for
+internal gaps within the shared [live EMA gap limits](../error_contract.md)); when no
+complete exact window exists, live RMS falls back best-effort through in-memory 15m/1h
+supplementation and bias-corrected short-run replay per [the error contract](../error_contract.md)
+and [the candlestick manager contract](candlestick_manager.md), always requiring an
+authoritative 1m endpoint within scope age. Ranking uses an authoritative-ending window
+whose end is within the existing forager age allowance checked at the final cutoff.
 Current-scope cooldown requires the latest completed minute and reads a scope-specific cache.
 The Python output validator evaluates the submitted cooldown inputs through the
 same pure Rust policy, rather than trusting a producer-echoed duration.

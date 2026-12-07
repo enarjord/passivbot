@@ -38,10 +38,84 @@ def _close_availability_by_pair(out):
     return rows
 
 
-def _held_side_requests_entries(symbol_input, pside, orchestrator_input, disabled_pairs):
+def _symbol_states_by_idx(out):
+    rows = {}
+    for row in out["diagnostics"].get("symbol_states", []):
+        if isinstance(row, dict) and "symbol_idx" in row:
+            rows[row["symbol_idx"]] = row
+    return rows
+
+
+def _side_bot_params(symbol_input, pside, orchestrator_input):
+    side_input = symbol_input.get(pside)
+    if isinstance(side_input, dict) and isinstance(side_input.get("bot_params"), dict):
+        return side_input["bot_params"]
+    global_cfg = orchestrator_input.get("global")
+    if isinstance(global_cfg, dict):
+        global_bp = (global_cfg.get("global_bot_params") or {}).get(pside)
+        if isinstance(global_bp, dict):
+            return global_bp
+    return None
+
+
+def _side_uses_adverse_rms(bp):
+    weights = bp.get("entry_cooldown_weights_minutes")
+    if not isinstance(weights, dict):
+        return False
+    adverse = weights.get("adverse_directionality", 0.0)
+    if not isinstance(adverse, (int, float)) or adverse <= 0.0:
+        return False
+    max_duration = bp.get("entry_cooldown_max_duration_minutes")
+    if isinstance(max_duration, (int, float)):
+        base = float(bp.get("risk_entry_cooldown_minutes", 0.0) or 0.0)
+        floor = float(bp.get("entry_cooldown_min_duration_minutes", 0.0) or 0.0)
+        if max(base, floor) >= float(max_duration):
+            return False
+    return True
+
+
+def _side_unavailable_rms_spans(symbol_input, pside, orchestrator_input):
+    raw_spans = (symbol_input.get("rms_directionality_unavailable") or {}).get(
+        "current", []
+    )
+    if not raw_spans:
+        return ()
+    bp = _side_bot_params(symbol_input, pside, orchestrator_input)
+    if bp is None:
+        return tuple(sorted(float(span) for span in raw_spans))
+    if not _side_uses_adverse_rms(bp):
+        return ()
+    side_span = bp.get("rms_directionality_ema_span_minutes")
+    if not isinstance(side_span, (int, float)):
+        return ()
+    side_span = float(side_span)
+    matching = tuple(
+        sorted(float(span) for span in raw_spans if float(span) == side_span)
+    )
+    if not matching:
+        return ()
+    m1 = (symbol_input.get("emas") or {}).get("m1") or {}
+    present = {
+        float(entry[0])
+        for entry in (m1.get("signed_rms_directionality") or [])
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2
+    }
+    return tuple(span for span in matching if span not in present)
+
+
+def _held_side_requests_entries(
+    symbol_input, pside, orchestrator_input, disabled_pairs, symbol_states
+):
     idx = symbol_input["symbol_idx"]
     if (idx, pside) in disabled_pairs:
         return False
+    state_row = symbol_states.get(idx)
+    if isinstance(state_row, dict):
+        side_state = state_row.get(pside)
+        if isinstance(side_state, dict):
+            eff_mode = side_state.get("effective_mode")
+            if isinstance(eff_mode, str) and eff_mode.lower() in _NO_HELD_ENTRY_MODES:
+                return False
     side_input = symbol_input[pside]
     mode = side_input.get("mode")
     if isinstance(mode, str) and mode.lower() in _NO_HELD_ENTRY_MODES:
@@ -67,6 +141,7 @@ def observe(bot, out, orchestrator_input, idx_to_symbol, *, now=None):
     now = time.monotonic() if now is None else now
     unavailable, disabled_pairs = _warning_pairs(out)
     close_availability = _close_availability_by_pair(out)
+    symbol_states = _symbol_states_by_idx(out)
     planned_entries = {
         (order["symbol_idx"], order["pside"])
         for order in out["orders"]
@@ -75,6 +150,7 @@ def observe(bot, out, orchestrator_input, idx_to_symbol, *, now=None):
     current = {}
     held = set()
     entry_eligible_held = set()
+    close_suppressed_held = set()
     for symbol_input in orchestrator_input["symbols"]:
         idx = symbol_input["symbol_idx"]
         for pside in ("long", "short"):
@@ -83,21 +159,17 @@ def observe(bot, out, orchestrator_input, idx_to_symbol, *, now=None):
                 continue
             named_pair = (idx_to_symbol[idx], pside)
             held.add(named_pair)
+            close_row = close_availability.get(pair)
+            if close_row is not None and bool(close_row.get("entries_suppressed")):
+                close_suppressed_held.add(named_pair)
             if not _held_side_requests_entries(
-                symbol_input, pside, orchestrator_input, disabled_pairs
+                symbol_input, pside, orchestrator_input, disabled_pairs, symbol_states
             ):
                 continue
             entry_eligible_held.add(named_pair)
             if pair not in unavailable or pair in planned_entries:
                 continue
-            spans = tuple(
-                sorted(
-                    (symbol_input.get("rms_directionality_unavailable") or {}).get(
-                        "current", []
-                    )
-                )
-            )
-            close_row = close_availability.get(pair)
+            spans = _side_unavailable_rms_spans(symbol_input, pside, orchestrator_input)
             if close_row is not None:
                 close_status = close_row.get("status")
                 # Rust emits close_unavailable with entries_suppressed=False only
@@ -106,7 +178,7 @@ def observe(bot, out, orchestrator_input, idx_to_symbol, *, now=None):
                 # shared strategy_orders warning can come from the close branch
                 # alone (already owned by strategy.close_availability), so do
                 # not misattribute it to entry unavailability without explicit
-                # entry-branch evidence.
+                # side-specific entry-branch evidence.
                 if close_status == "close_unavailable" and not close_row.get(
                     "entries_suppressed"
                 ):
@@ -138,12 +210,14 @@ def observe(bot, out, orchestrator_input, idx_to_symbol, *, now=None):
             )
         state[pair] = {"spans": spans, "since": since, "warned_at": warned_at}
     for pair in sorted(previous.keys() - current.keys()):
-        if pair in entry_eligible_held:
-            status, transition = "resumed", "recovered"
-        elif pair in held:
-            status, transition = "cleared", "entries_disabled"
-        else:
+        if pair not in held:
             status, transition = "cleared", "position_closed"
+        elif pair not in entry_eligible_held:
+            status, transition = "cleared", "entries_disabled"
+        elif pair in close_suppressed_held:
+            status, transition = "cleared", "close_suppressed"
+        else:
+            status, transition = "resumed", "recovered"
         event_emitters.emit_held_entry_availability(
             bot, *pair,
             status=status,

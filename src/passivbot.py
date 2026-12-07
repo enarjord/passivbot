@@ -18821,10 +18821,10 @@ class Passivbot:
             (history_job, symbol, self.cm.rms_history_candle_count(span))
             for symbol, span in rms_spans.items()
         )
-        surface_specs.extend(
+        optional_coarse_specs: List[Tuple[str, str, int]] = [
             (rms_coarse_job, symbol, self.cm.rms_history_candle_count(span))
             for symbol, span in rms_spans.items()
-        )
+        ]
         attempted_surfaces: set[tuple[str, str]] = set()
         Passivbot._record_forager_startup_refresh(self, required_by_side, attempted_surfaces)
         if not surface_specs:
@@ -18832,7 +18832,7 @@ class Passivbot:
         required_surface_count = len(surface_specs)
         eligible_surface_keys = {
             (sym, timeframe) for timeframe, sym, _ in surface_specs
-        }
+        } | {(sym, timeframe) for timeframe, sym, _ in optional_coarse_specs}
         surface_attempts = {
             key: int(value)
             for key, value in surface_attempts.items()
@@ -18859,7 +18859,7 @@ class Passivbot:
             key=lambda item: (
                 int(surface_checks.get((item[1], item[0]), 0) or 0),
                 str(item[1]),
-                0 if item[0] == "1m" else 1 if item[0] == "1h" else 2 if item[0] == history_job else 3,
+                0 if item[0] == "1m" else 1 if item[0] == "1h" else 2,
             )
         )
         health_scan_budget = min(len(surface_specs), max(8, int(budget) * 4))
@@ -18893,21 +18893,6 @@ class Passivbot:
                         int(surface_attempts.get(surface_key, 0)), 1, 2, 0, f"{sym}:{job_kind}"
                     )
                     stale.append((priority, sym, job_kind, required_candles, {"repair_page": page}))
-                continue
-            if job_kind == rms_coarse_job:
-                supplement = self.cm.plan_rms_coarse_supplement(
-                    sym, rms_spans[sym], now_ms=history_now,
-                )
-                surface_checks[surface_key] = int(utc_ms())
-                if supplement is None:
-                    attempted_surfaces.add(surface_key)
-                else:
-                    priority = (
-                        int(surface_attempts.get(surface_key, 0)), 1, 3, 0, f"{sym}:{job_kind}"
-                    )
-                    stale.append(
-                        (priority, sym, job_kind, required_candles, {"coarse_supplement": supplement})
-                    )
                 continue
             timeframe = job_kind
             surface_health = Passivbot._candidate_candle_surface_health(
@@ -18970,21 +18955,78 @@ class Passivbot:
             )
             stale.append((priority, sym, timeframe, required_candles, surface_health))
         Passivbot._record_forager_startup_refresh(self, required_by_side, attempted_surfaces)
+        stale.sort(key=lambda item: item[0])
+        max_cycle_tokens = min(int(budget), int(cycle_cap))
+        spare_tokens = max(0, max_cycle_tokens - len(stale))
+        ready_sides = getattr(self, "_forager_startup_ready_sides", set())
+        startup_ready = all(
+            side in ready_sides for side, req in required_by_side.items() if req
+        )
+        stale_optional: List[
+            Tuple[Tuple[int, int, int, int, str], str, str, int, Dict[str, Any]]
+        ] = []
+        if optional_coarse_specs and startup_ready and spare_tokens > 0:
+            optional_coarse_specs.sort(
+                key=lambda item: (
+                    int(surface_checks.get((item[1], item[0]), 0) or 0),
+                    str(item[1]),
+                )
+            )
+            optional_scan_budget = min(
+                len(optional_coarse_specs), max(8, int(spare_tokens) * 4)
+            )
+            for job_kind, sym, required_candles in optional_coarse_specs[
+                :optional_scan_budget
+            ]:
+                if (
+                    max_refresh_ms > 0
+                    and utc_ms() - refresh_started_ms >= max_refresh_ms
+                ):
+                    break
+                surface_key = (sym, job_kind)
+                retry_after_ms = int(
+                    surface_failure_retry_after.get(surface_key, 0) or 0
+                )
+                if retry_after_ms > now:
+                    surface_checks[surface_key] = int(utc_ms())
+                    continue
+                supplement = self.cm.plan_rms_coarse_supplement(
+                    sym, rms_spans[sym], now_ms=history_now,
+                )
+                surface_checks[surface_key] = int(utc_ms())
+                if supplement is not None:
+                    priority = (
+                        int(surface_attempts.get(surface_key, 0)),
+                        1,
+                        3,
+                        0,
+                        f"{sym}:{job_kind}",
+                    )
+                    stale_optional.append(
+                        (
+                            priority,
+                            sym,
+                            job_kind,
+                            required_candles,
+                            {"coarse_supplement": supplement},
+                        )
+                    )
+            stale_optional.sort(key=lambda item: item[0])
         self._forager_surface_attempt_ms = surface_attempts
         self._forager_surface_success_ms = surface_successes
         self._forager_surface_check_ms = surface_checks
         self._forager_surface_failure_retry_after_ms = surface_failure_retry_after
+        stale.extend(stale_optional)
         if not stale:
             return
 
-        stale.sort(key=lambda item: item[0])
         if max_refresh_ms > 0 and utc_ms() - refresh_started_ms >= max_refresh_ms:
             return
         # The earlier non-consuming peek bounds this cycle. Consume one token
         # immediately before each actual REST attempt below. Reserving the
         # whole selected batch here lets one slow surface exhaust the wall-time
         # cap while charging unattempted surfaces against the account budget.
-        to_refresh = stale[: min(int(budget), int(cycle_cap), len(stale))]
+        to_refresh = stale[: min(max_cycle_tokens, len(stale))]
         if not to_refresh:
             return
         stale_by_surface = {

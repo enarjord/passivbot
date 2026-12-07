@@ -111,12 +111,14 @@ confirmation, reconciliation, and retry scheduling unchanged.
   handling, including the native branch status, threshold fallback and entry-suppression flags.
   `rust_orchestrator.returned` includes the close-availability row count and up to 12 rows per plan.
 - `strategy.held_entry_availability` records an entry-eligible held side whose Rust entry branch
-  reported `strategy_input_unavailable` (for example missing current RMS directionality for an
-  adverse entry cooldown) and planned no entry, excluding sides that did not request entries (such
-  as `tp_only`, `manual`, `panic`, or disabled sides) and close-only `strategy_orders` failures
-  already owned by `strategy.close_availability`. It warns on entry or a changed set of unavailable
-  current RMS spans, repeats at most every 15 minutes, and emits info when entries resume, are
-  disabled, or the position closes, with the suppressed duration. Observation never changes the plan.
+  reported `strategy_input_unavailable` (for example missing side-consumed current RMS
+  directionality for an adverse entry cooldown) and planned no entry, excluding sides that did not
+  request entries (such as `tp_only`, `manual`, `panic`, or disabled sides) and close-only
+  `strategy_orders` failures already owned by `strategy.close_availability`. It warns on entry or a
+  changed set of unavailable side-consumed current RMS spans, repeats at most every 15 minutes, and
+  emits info when entries resume, are disabled, remain suppressed by close availability
+  (`close_suppressed`), or the position closes, with the suppressed duration. Observation never
+  changes the plan.
 - `order.resting_close_preserved` reports a changed preservation decision per symbol and side.
   It includes held quantity, total remaining quantity, order count and up to 12 resting orders
   with exchange ID, remaining quantity and limit price. Both transitions and preservation decisions

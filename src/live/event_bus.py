@@ -3432,8 +3432,14 @@ def format_held_entry_availability_console(
     if data.get("status") == "resumed":
         return f"{prefix} held entries resumed after suppression{duration}"
     if data.get("status") != "suppressed":
-        if data.get("transition") == "entries_disabled":
+        transition = data.get("transition")
+        if transition == "entries_disabled":
             return f"{prefix} held entry suppression cleared (entries disabled){duration}"
+        if transition == "close_suppressed":
+            return (
+                f"{prefix} held entry suppression cleared "
+                f"(close availability still suppresses entries){duration}"
+            )
         return f"{prefix} held entry suppression cleared (position closed){duration}"
     spans = data.get("rms_current_unavailable_spans")
     cause = (
