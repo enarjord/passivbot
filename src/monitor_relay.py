@@ -581,6 +581,11 @@ class MonitorRelay:
             except Exception as exc:
                 logging.warning("[monitor-relay] invalid JSON in %s: %s", path, exc)
                 continue
+            if not isinstance(entry, dict):
+                logging.warning(
+                    "[monitor-relay] non-object JSON in %s: %s", path, type(entry).__name__
+                )
+                continue
             if path.parent.name == "events":
                 messages.append(self._build_event_message(entry))
             else:

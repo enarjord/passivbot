@@ -5,6 +5,9 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Fix the monitor relay dropping a whole poll batch when an events or history line is valid JSON but not an object (it is now skipped with a warning), and ensure `monitor_web` / `monitor_dev` attempt relay shutdown and close the relay log handle on startup, browser-launch, TUI, spawn, or cancellation failures while reporting cleanup errors without masking the active launcher error.
+- Classify Hyperliquid read-only `POST /info` requests and CCXT preflight `POST /exchange` actions (`approveBuilderFee`, `setReferrer`) as non-order transport requests so they do not prematurely trip `position_fill_sync` / `realized_close_admission` before the actual order `POST`, while failing safe on unknown or unparseable `/exchange` writes.
+
 ## v9.0.0 - 2026-12-05
 
 - Derive close post-only policy from each exchange connector's actual submission semantics so KuCoin GTC limit closes reserve taker fees when crossing and cannot bypass realized-loss admission when `live.execution.time_in_force` is `post_only`.

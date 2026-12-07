@@ -12,6 +12,7 @@ from functools import wraps
 import logging
 import time
 from typing import Callable
+from urllib.parse import urlsplit
 
 SETTLE_SECONDS = 5.0
 MAX_WAIT_SECONDS = 15.0
@@ -48,7 +49,88 @@ def defer_submission(callback):
     return True
 
 
-def check_transport_admission(*, is_write=True, prepare_write=None):
+def _format_transport_request(url, method) -> str:
+    verb = str(method or "GET").upper()
+    if not url:
+        return verb
+    try:
+        path = urlsplit(str(url)).path or "/"
+    except ValueError:
+        return verb
+    return f"{verb} {path}"
+
+
+def _emit_transport_diagnostic(
+    bot,
+    *,
+    reason_code: str,
+    status: str,
+    action,
+    data: dict,
+    fallback_fmt: str,
+    fallback_args: tuple,
+) -> None:
+    emit = getattr(bot, "_emit_live_event", None)
+    if callable(emit):
+        try:
+            from live.event_bus import EventTags, EventTypes
+
+            tags = [EventTags.EXECUTION, EventTags.ORDER]
+            if isinstance(action, str) and action:
+                tags.append(action)
+            emitted = emit(
+                EventTypes.EXECUTION_AMBIGUOUS,
+                level="warning",
+                component="execution.order_write",
+                tags=tuple(tags),
+                status=status,
+                reason_code=reason_code,
+                data=data,
+            )
+            if emitted is not None:
+                return
+        except Exception:
+            pass
+    try:
+        logging.warning(fallback_fmt, *fallback_args)
+    except Exception:
+        pass
+
+
+def _is_transport_write(
+    bot, *, url=None, method="GET", headers=None, body=None, action=None
+) -> bool:
+    classifier = getattr(bot, "_is_transport_write_request", None)
+    if callable(classifier):
+        try:
+            result = classifier(url=url, method=method, headers=headers, body=body)
+        except Exception as exc:
+            from live.event_bus import ReasonCodes
+
+            req = _format_transport_request(url, method)
+            err_type = type(exc).__name__
+            _emit_transport_diagnostic(
+                bot,
+                reason_code=ReasonCodes.TRANSPORT_WRITE_CLASSIFIER_FAILED,
+                status="degraded",
+                action=action,
+                data={
+                    "error_type": err_type,
+                    "request": req,
+                    "fallback": "treat_as_write",
+                },
+                fallback_fmt=(
+                    "[order] transport write classifier failed; treating request as write | "
+                    "error_type=%s request=%s"
+                ),
+                fallback_args=(err_type, req),
+            )
+            return True
+        return True if result is None else bool(result)
+    return str(method or "GET").upper() != "GET"
+
+
+def check_transport_admission(*, is_write=True, prepare_write=None, request_summary=None):
     """Check admission and finish any synchronous transport preparation."""
     context = _write_context.get()
     if context is None:
@@ -63,8 +145,30 @@ def check_transport_admission(*, is_write=True, prepare_write=None):
             # A prior attempt may already exist at the exchange. Preserve its
             # ambiguous submission provenance instead of reporting "never sent".
             from ccxt.base.errors import NetworkError
+            from live.event_bus import ReasonCodes
 
             reason = "position/fill settling" if settling else "current write admission"
+            summary = (request_summary() if callable(request_summary) else request_summary) or "unknown"
+            symbol = context.order.get("symbol")
+            pside = context.order.get("position_side") or context.order.get("pside")
+            _emit_transport_diagnostic(
+                context.bot,
+                reason_code=ReasonCodes.TRANSPORT_WRITE_RETRY_DEFERRED,
+                status="deferred",
+                action=context.action,
+                data={
+                    "defer_reason": reason,
+                    "action": context.action,
+                    "symbol": symbol,
+                    "position_side": pside,
+                    "request": summary,
+                },
+                fallback_fmt=(
+                    "[order] transport write retry deferred after submission | "
+                    "reason=%s action=%s symbol=%s pside=%s request=%s"
+                ),
+                fallback_args=(reason, context.action, symbol, pside, summary),
+            )
             raise NetworkError(f"{reason} deferred a submitted request retry")
         raise WriteDeferred()
     if is_write and context.submitted and prepare_write is not None:
@@ -98,8 +202,25 @@ def connector_context(bot, order, action=None, *, recheck=None):
 
         @wraps(fetch)
         async def guarded_fetch(*args, **kwargs):
+            context = _write_context.get()
+            if context is None:
+                return await fetch(*args, **kwargs)
+            url = kwargs.get("url", args[0] if len(args) > 0 else None)
             method = kwargs.get("method", args[1] if len(args) > 1 else "GET")
-            check_transport_admission(is_write=method.upper() != "GET")
+            headers = kwargs.get("headers", args[2] if len(args) > 2 else None)
+            body = kwargs.get("body", args[3] if len(args) > 3 else None)
+            is_write = _is_transport_write(
+                context.bot,
+                url=url,
+                method=method,
+                headers=headers,
+                body=body,
+                action=context.action,
+            )
+            check_transport_admission(
+                is_write=is_write,
+                request_summary=lambda: _format_transport_request(url, method),
+            )
             return await fetch(*args, **kwargs)
 
         client.fetch = guarded_fetch
