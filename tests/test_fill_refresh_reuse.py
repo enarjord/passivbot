@@ -1,8 +1,10 @@
 """Fill-refresh replay equivalence and invalidation, without exchange access."""
+import asyncio
 import json
 import math
 from copy import deepcopy
 from dataclasses import asdict, fields, replace
+from threading import Event, get_ident
 from types import SimpleNamespace
 
 import pytest
@@ -772,10 +774,198 @@ async def test_pnl_only_enrichment_after_cached_empty_refresh(tmp_path, monkeypa
 
 @pytest.mark.asyncio
 async def test_cancelled_fetch_preserves_checkpoint(tmp_path):
-    import asyncio
     manager = await ready(tmp_path)
     checkpoint = manager.cache.load_metadata()['last_refresh_ms']
     manager.fetcher.error = asyncio.CancelledError()
     with pytest.raises(asyncio.CancelledError):
         await manager.refresh()
     assert manager.cache.load_metadata()['last_refresh_ms'] == checkpoint
+
+
+class _WorkerPause:
+    def __init__(self):
+        self.loop = asyncio.get_running_loop()
+        self.loop_thread = get_ident()
+        self.entered = asyncio.Event()
+        self.release = Event()
+
+    def wait_in_worker(self):
+        assert get_ident() != self.loop_thread
+        self.loop.call_soon_threadsafe(self.entered.set)
+        assert self.release.wait(5), "worker never released"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["cache_load", "cache_replay", "proof_match", "proof_build"])
+async def test_fill_tape_work_leaves_event_loop_responsive(tmp_path, monkeypatch, stage):
+    manager = await ready(tmp_path)
+    if stage in {"cache_load", "cache_replay"}:
+        manager = fem.FillEventsManager(
+            exchange="example", user="test", fetcher=Fetcher(), cache_path=tmp_path
+        )
+        operation = manager.ensure_loaded
+    else:
+        operation = manager.refresh
+    if stage == "cache_load":
+        owner, attr = manager.cache, "load"
+    elif stage == "cache_replay":
+        owner, attr = fem, "compute_psize_pprice"
+    else:
+        owner, attr = fem, "_fill_tape_digest"
+        if stage == "proof_build":
+            manager._empty_refresh_proof = None
+
+    pause = _WorkerPause()
+    original = getattr(owner, attr)
+    calls = []
+
+    def paused(*args, **kwargs):
+        calls.append(1)
+        pause.wait_in_worker()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, attr, paused)
+    heartbeat_ticks = 0
+
+    async def heartbeat():
+        nonlocal heartbeat_ticks
+        while not pause.release.is_set():
+            await asyncio.sleep(0)
+            heartbeat_ticks += 1
+
+    pulse = asyncio.create_task(heartbeat())
+    work = asyncio.create_task(operation())
+    try:
+        await asyncio.wait_for(pause.entered.wait(), 2)
+        start_ticks = heartbeat_ticks
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert heartbeat_ticks > start_ticks
+        assert not work.done()
+    finally:
+        pause.release.set()
+        try:
+            result = await work
+        finally:
+            await pulse
+    assert len(calls) == (2 if stage == "proof_build" else 1)
+    if stage == "proof_match":
+        assert result.replay_reused
+    assert manager._empty_refresh_proof is not None or stage.startswith("cache_")
+
+
+@pytest.mark.asyncio
+async def test_cancelled_cache_load_drains_before_retry(tmp_path, monkeypatch):
+    await ready(tmp_path)
+    manager = fem.FillEventsManager(
+        exchange="example", user="test", fetcher=Fetcher(), cache_path=tmp_path
+    )
+    pause = _WorkerPause()
+    load = manager.cache.load
+    calls = []
+
+    def paused_load(**kwargs):
+        calls.append(1)
+        pause.wait_in_worker()
+        return load(**kwargs)
+
+    monkeypatch.setattr(manager.cache, "load", paused_load)
+    first = asyncio.create_task(manager.ensure_loaded())
+    retry = None
+    try:
+        await asyncio.wait_for(pause.entered.wait(), 2)
+        first.cancel()
+        retry = asyncio.create_task(manager.ensure_loaded())
+        await asyncio.sleep(0)
+        assert not first.done()
+        assert calls == [1]
+        assert not manager._loaded
+        assert manager.get_events() == []
+    finally:
+        pause.release.set()
+        try:
+            if first.cancelling():
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+            else:
+                await first
+        finally:
+            if retry is not None:
+                await retry
+
+    assert calls == [1, 1]
+    assert manager._loaded
+    assert len(manager.get_events()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_refresh_replay_keeps_published_tape_stable(tmp_path, monkeypatch, cancel):
+    fetcher = Fetcher()
+    fetcher.events[0].update(
+        raw=[{"source": "example", "data": {"details": [1, 2]}}],
+        fees=[{"currency": "USDT", "cost": 0.01}],
+    )
+    manager = fem.FillEventsManager(
+        exchange="hyperliquid", user="test", fetcher=fetcher, cache_path=tmp_path,
+        runtime_identity={"run_id": "test-run"},
+    )
+    await manager.refresh()
+    (before,) = manager.get_events()
+    before_payload = deepcopy(before.to_dict())
+    checkpoint = manager.cache.load_metadata()["last_refresh_ms"]
+    next_price = before.price + 1
+    fetcher.events = [
+        {**fetcher.events[0], "id": "next", "timestamp": before.timestamp + 1, "price": next_price}
+    ]
+    pause = _WorkerPause()
+    replay = fem.compute_psize_pprice
+
+    def paused(payload):
+        replay(payload)
+        assert payload[0]["raw"] == before_payload["raw"]
+        assert payload[0]["fees"] == before_payload["fees"]
+        assert payload[1]["pprice"] != before.pprice
+        pause.wait_in_worker()
+        if cancel:
+            raise ValueError("worker failed during cancellation")
+
+    monkeypatch.setattr(fem, "compute_psize_pprice", paused)
+    work = asyncio.create_task(manager.refresh())
+    try:
+        await asyncio.wait_for(pause.entered.wait(), 2)
+        assert manager._refresh_lock.locked()
+        assert manager.get_events()[0] is before
+        # This access may expand the public provenance while replay is suspended.
+        assert before.provenance == before_payload["provenance"]
+        assert before.to_dict() == before_payload
+        assert manager.cache.load_metadata()["last_refresh_ms"] == checkpoint
+        if cancel:
+            work.cancel()
+            await asyncio.sleep(0)
+            work.cancel()
+            await asyncio.sleep(0)
+            assert manager._refresh_lock.locked()
+            assert not work.done()
+    finally:
+        pause.release.set()
+        if cancel and work.cancelling():
+            with pytest.raises(asyncio.CancelledError):
+                await work
+        else:
+            await work
+
+    assert not manager._refresh_lock.locked()
+    assert before.to_dict() == before_payload
+    if cancel:
+        assert manager.get_events()[0] is before
+        assert not manager._loaded
+        assert manager.cache._metadata is None
+        assert manager._empty_refresh_proof is None
+        assert manager.cache.load_metadata()["last_refresh_ms"] == checkpoint
+        monkeypatch.setattr(fem, "compute_psize_pprice", replay)
+        await manager.refresh()
+        assert manager._loaded
+    first, second = manager.get_events()
+    assert first.to_dict() == before_payload
+    assert second.pprice == (before.price + next_price) / 2
