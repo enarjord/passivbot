@@ -2530,28 +2530,58 @@ class Passivbot:
         exchange = self.exchange
 
         activation = side_activation(self.config)
-        long_enabled = activation["long"]
-        short_enabled = activation["short"]
-        if long_enabled and short_enabled:
+        active_sides: dict[str, bool] = {}
+        position_limits = []
+        exposure_limits = []
+        activation_descriptions: dict[str, str] = {}
+        for side, label in (("long", "L"), ("short", "S")):
+            if not activation[side]:
+                active_sides[side] = False
+                position_limits.append(f"{label}:disabled")
+                exposure_limits.append(f"{label}:disabled")
+                activation_descriptions[side] = "disabled"
+                continue
+
+            raw_max_positions = float(self.bot_value(side, "n_positions") or 0.0)
+            max_positions = (
+                int(round(raw_max_positions)) if math.isfinite(raw_max_positions) else 0
+            )
+            twel = float(self.bot_value(side, "total_wallet_exposure_limit_ratio") or 0.0)
+            has_positions = math.isfinite(raw_max_positions) and max_positions > 0
+            has_twel = math.isfinite(twel) and twel > 0.0
+            is_active = has_positions and has_twel
+            active_sides[side] = is_active
+
+            if is_active:
+                position_limits.append(f"{label}:{max_positions}")
+                exposure_limits.append(f"{label}:{twel:.0%}")
+                activation_descriptions[side] = "enabled"
+            else:
+                position_limits.append(f"{label}:inactive")
+                exposure_limits.append(f"{label}:inactive")
+                reasons = []
+                if not has_positions:
+                    pos_label = (
+                        str(max_positions)
+                        if math.isfinite(raw_max_positions)
+                        else str(raw_max_positions)
+                    )
+                    reasons.append(f"max_positions={pos_label}")
+                if not has_twel:
+                    twel_label = f"{twel:.0%}" if math.isfinite(twel) else str(twel)
+                    reasons.append(f"TWEL={twel_label}")
+                activation_descriptions[side] = f"enabled (inactive: {', '.join(reasons)})"
+
+        long_active = active_sides["long"]
+        short_active = active_sides["short"]
+        if long_active and short_active:
             mode = "LONG + SHORT"
-        elif long_enabled:
+        elif long_active:
             mode = "LONG only"
-        elif short_enabled:
+        elif short_active:
             mode = "SHORT only"
         else:
             mode = "DISABLED"
-
-        position_limits = []
-        exposure_limits = []
-        for side, label in (("long", "L"), ("short", "S")):
-            if activation[side]:
-                max_positions = int(self.bot_value(side, "n_positions") or 0)
-                twel = float(self.bot_value(side, "total_wallet_exposure_limit_ratio") or 0.0)
-                position_limits.append(f"{label}:{max_positions}")
-                exposure_limits.append(f"{label}:{twel:.0%}")
-            else:
-                position_limits.append(f"{label}:disabled")
-                exposure_limits.append(f"{label}:disabled")
 
         # Build content lines and calculate width dynamically
         line1 = f"  PASSIVBOT  │  {exchange}:{user}  │  {now}  "
@@ -2573,10 +2603,10 @@ class Passivbot:
         logging.info("╚%s╝", border)
         logging.info(
             "[boot] side activation | Long: %s; Short: %s",
-            "enabled" if long_enabled else "disabled",
-            "enabled" if short_enabled else "disabled",
+            activation_descriptions["long"],
+            activation_descriptions["short"],
         )
-        if not any(activation.values()):
+        if not any(active_sides.values()):
             logging.info(
                 "[boot] entries disabled on both sides; held-position management follows configured modes"
             )
