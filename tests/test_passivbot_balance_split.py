@@ -11454,8 +11454,8 @@ async def test_composition_only_balance_change_is_durable_but_does_not_schedule_
     bot._previous_balance_raw = 100.0
     bot._previous_balance_snapped = 100.0
     bot._balance_composition = _balance_composition_fixture("2")
-    bot._previous_balance_composition_signature = balance_composition_signature(
-        _balance_composition_fixture("1")
+    bot._balance_update_observation = (
+        100.0, 100.0, balance_composition_signature(_balance_composition_fixture("1")),
     )
     bot.execution_scheduled = False
     bot.live_event_console_enabled = False
@@ -11480,6 +11480,31 @@ async def test_composition_only_balance_change_is_durable_but_does_not_schedule_
     await bot.handle_balance_update(source="REST")
 
     bot._emit_balance_changed_event.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_legacy_balance_jitter_keeps_scheduling_without_publishing_or_valuing():
+    bot = _unit_bot()
+    bot._previous_balance_raw = bot._previous_balance_snapped = 100.0
+    bot._monitor_record_event = MagicMock()
+    bot._emit_balance_changed_event = MagicMock()
+    bot.calc_upnl_sum = AsyncMock(return_value=4.0)
+    for raw in (100.004, 100.008, 100.006):
+        bot.execution_scheduled = False
+        bot.balance_raw = bot.balance = raw
+        await bot.handle_balance_update()
+        assert bot.execution_scheduled is True
+        assert bot._previous_balance_raw == raw
+    bot._monitor_record_event.assert_not_called()
+    bot._emit_balance_changed_event.assert_not_called()
+    bot.calc_upnl_sum.assert_not_awaited()
+
+    bot.balance_raw = bot.balance = 100.016
+    await bot.handle_balance_update()
+    bot.calc_upnl_sum.assert_awaited_once()
+    bot._monitor_record_event.assert_called_once()
+    bot._emit_balance_changed_event.assert_called_once()
+    assert bot._emit_balance_changed_event.call_args.kwargs["previous_balance_raw"] == 100.0
 
 
 def test_raw_only_balance_apply_replaces_stale_composition_with_unavailable():
