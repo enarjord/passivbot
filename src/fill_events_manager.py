@@ -15,6 +15,7 @@ from passivbot_exceptions import FillEventDataError
 import argparse
 import asyncio
 import errno
+import hashlib
 import inspect
 import json
 import logging
@@ -27,10 +28,11 @@ import tempfile
 import time
 from collections import defaultdict, deque
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from importlib import import_module
+from operator import attrgetter
 from pathlib import Path
 from typing import Awaitable, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypedDict
 
@@ -2352,10 +2354,16 @@ def _same_fill_payload(left: FillEvent, right: FillEvent) -> bool:
     )
 
 
+_fill_event_values = attrgetter(*(member.name for member in fields(FillEvent)))
+
+
 def _same_fill_tape(left: list[FillEvent], right: list[FillEvent]) -> bool:
-    # Dataclass equality checks all canonical fields, but Python equates nested
-    # True, 1, and 1.0. Preserve differences in raw evidence and provenance.
-    return left == right and all(_same_fill_payload(a, b) for a, b in zip(left, right))
+    # Check scalar types and signed zero, and reject NaN even if both rows
+    # reference the same float object.
+    return left == right and all(
+        _same_nested_fill_evidence(_fill_event_values(a), _fill_event_values(b))
+        for a, b in zip(left, right)
+    )
 
 
 def _encodable_fill_evidence(value: object) -> bool:
@@ -2367,41 +2375,46 @@ def _encodable_fill_evidence(value: object) -> bool:
         )
     if value_type is list or value_type is tuple:
         return all(_encodable_fill_evidence(item) for item in value)
-    return (
-        value_type is str or value_type is bool or value_type is int
-        or value_type is float or value is None
-    )
+    if value_type is float:
+        return not math.isnan(value)
+    return value_type is str or value_type is bool or value_type is int or value is None
 
 
-def _fill_tape_evidence_bytes(tape: list[FillEvent], *, validate: bool = False) -> bytes | None:
-    evidence = [(event.raw, event.fees, event.provenance) for event in tape]
+def _fill_tape_digest(tape: list[FillEvent], *, validate: bool = True) -> bytes | None:
+    digest = hashlib.sha256()
     try:
-        if validate and not _encodable_fill_evidence(evidence):
-            return None
-        # Format 2 preserves scalar types and signed zero without encoding
-        # object sharing. These bytes are process-local and are never decoded.
-        return marshal.dumps(evidence, 2)
+        digest.update(len(tape).to_bytes(8, "big"))
+        for event in tape:
+            if type(event) is not FillEvent:
+                return None
+            values = _fill_event_values(event)
+            if validate and not _encodable_fill_evidence(values):
+                return None
+            # Format 2 preserves scalar types and signed zero without encoding
+            # object sharing. Each frame contains exactly one event.
+            encoded = marshal.dumps(values, 2)
+            digest.update(len(encoded).to_bytes(8, "big"))
+            digest.update(encoded)
     except (TypeError, ValueError, OverflowError, RecursionError):
         return None
+    return digest.digest()
 
 
 @dataclass(frozen=True)
 class _FillReplayProof:
     fee_policy: tuple[float, float]
-    tape: list[FillEvent]
-    evidence_bytes: bytes | None
     flat_replay_start_ms: int
+    digest: bytes | None
+    fallback_tape: list[FillEvent] | None
 
     def matches(
         self, tape: list[FillEvent], fee_policy: tuple[float, float], flat_replay_start_ms: int
     ) -> bool:
         if fee_policy != self.fee_policy or flat_replay_start_ms != self.flat_replay_start_ms:
             return False
-        if self.evidence_bytes is None:
-            return _same_fill_tape(tape, self.tape)
-        # The saved evidence uses exact built-in types. Other encodable values
-        # have distinct tags or encode as bytes, which validation excludes.
-        return tape == self.tape and _fill_tape_evidence_bytes(tape) == self.evidence_bytes
+        if self.digest is not None:
+            return _fill_tape_digest(tape, validate=True) == self.digest
+        return self.fallback_tape is not None and _same_fill_tape(tape, self.fallback_tape)
 
 
 def fill_event_pnl_status(event: object) -> str:
@@ -6139,9 +6152,12 @@ class FillEventsManager:
                 and proof is not None
                 and proof.matches(new_events, fee_policy, flat_replay_start_ms)
             )
-            before_replay = (
-                deepcopy(new_events) if replay_candidate and new_events and not unchanged else None
-            )
+            before_digest = None
+            before_replay = None
+            if replay_candidate and new_events and not unchanged:
+                before_digest = _fill_tape_digest(new_events, validate=True)
+                if before_digest is None:
+                    before_replay = deepcopy(new_events)
 
             # Annotate psize/pprice for all events unless replay is proven redundant.
             if new_events and not unchanged:
@@ -6215,15 +6231,21 @@ class FillEventsManager:
         # Losing this cache (including restart) merely performs another full replay.
         if unchanged:
             self._empty_refresh_proof = proof
-        elif (
-            before_replay is not None
-            and not all_days_persisted
-            and _same_fill_tape(self._events, before_replay)
-        ):
-            self._empty_refresh_proof = _FillReplayProof(
-                fee_policy, before_replay, _fill_tape_evidence_bytes(before_replay, validate=True),
-                flat_replay_start_ms,
-            )
+        elif not all_days_persisted:
+            if before_digest is not None:
+                after_digest = _fill_tape_digest(self._events, validate=True)
+                replay_proven = before_digest == after_digest
+            else:
+                replay_proven = before_replay is not None and _same_fill_tape(
+                    self._events, before_replay
+                )
+            if replay_proven:
+                self._empty_refresh_proof = _FillReplayProof(
+                    fee_policy=fee_policy,
+                    flat_replay_start_ms=flat_replay_start_ms,
+                    digest=before_digest,
+                    fallback_tape=before_replay,
+                )
 
         # Consolidated refresh summary log
         # Only log at INFO when there are actually new fills; routine refreshes go to DEBUG

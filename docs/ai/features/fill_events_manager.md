@@ -140,9 +140,11 @@ the complete ordered history is unchanged under the same fee policy and Hyperliq
 normalization, fee enrichment, source-ID replacement, and provenance handling. Only omitted
 replay-derived position annotations may be copied from the matching cached row for comparison.
 Changes to facts, explicit annotations, raw evidence, fees, or any PnL observation take the full
-path. The disposable proof owns a deep copy and is restored only after successful publication.
-It compares canonical rows and process-local type-preserving bytes for their raw evidence, fees,
-and provenance. Evidence outside the supported encoding keeps the exact recursive comparison.
+path. For encodable fills, the disposable proof retains a 32-byte SHA-256 digest of all fields
+in replay order. It hashes the event count and one length-framed, type-preserving event at a
+time, including source IDs, raw evidence, fees, and provenance. The digest must match before and
+after replay. Evidence outside the supported encoding uses a deep copy and exact recursive
+comparison. NaN prevents proof reuse. The proof is saved only after successful publication.
 Duplicate days are verified once using final annotated rows, so a missing or partially published
 file can be repaired without rewriting unchanged data. Fetches, failure propagation, coverage repair,
 metadata, and refresh checkpoints still run. Restart or loss of the proof requires a full replay

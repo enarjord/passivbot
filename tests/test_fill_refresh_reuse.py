@@ -2,7 +2,7 @@
 import json
 import math
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import fields, replace
 from types import SimpleNamespace
 
 import pytest
@@ -60,12 +60,20 @@ async def test_empty_refresh_skips_replay_but_preserves_fetch_and_metadata(tmp_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_overlap", [False, True])
-async def test_encoded_proof_avoids_recursive_tape_comparison(tmp_path, monkeypatch, with_overlap):
+async def test_digest_proof_avoids_tape_copy_and_comparison(tmp_path, monkeypatch, with_overlap):
+    def copy_without_tape(value):
+        if isinstance(value, list) and any(isinstance(row, fem.FillEvent) for row in value):
+            pytest.fail("full fill tape deepcopy")
+        return deepcopy(value)
+
+    monkeypatch.setattr(fem, "deepcopy", copy_without_tape)
+    monkeypatch.setattr(fem, "_same_fill_tape", lambda *_: pytest.fail("recursive tape comparison"))
     manager = await ready(tmp_path)
-    assert manager._empty_refresh_proof.evidence_bytes is not None
+    proof = manager._empty_refresh_proof
+    assert isinstance(proof.digest, bytes) and len(proof.digest) == 32
+    assert proof.fallback_tape is None
     if with_overlap:
         manager.fetcher.events = [manager.get_events()[0].to_dict()]
-    monkeypatch.setattr(fem, "_same_fill_tape", lambda *_: pytest.fail("recursive tape comparison"))
     work = await manager.refresh()
     assert work.replay_reused
     assert work.duplicate_rows == int(with_overlap)
@@ -75,7 +83,7 @@ async def test_encoded_proof_avoids_recursive_tape_comparison(tmp_path, monkeypa
 @pytest.mark.asyncio
 async def test_encoding_failure_uses_exact_replay_and_recursive_fallback(tmp_path, monkeypatch):
     manager = await ready(tmp_path)
-    assert manager._empty_refresh_proof.evidence_bytes is not None
+    assert manager._empty_refresh_proof.digest is not None
 
     def unavailable(*_):
         raise ValueError("unsupported evidence encoding")
@@ -83,7 +91,10 @@ async def test_encoding_failure_uses_exact_replay_and_recursive_fallback(tmp_pat
     monkeypatch.setattr(fem, "marshal", SimpleNamespace(dumps=unavailable))
     work = await manager.refresh()
     assert not work.replay_reused
-    assert manager._empty_refresh_proof.evidence_bytes is None
+    proof = manager._empty_refresh_proof
+    assert proof.digest is None
+    assert proof.fallback_tape is not None
+    assert proof.fallback_tape[0] is not manager.get_events()[0]
     assert (await manager.refresh()).replay_reused
 
     manager.get_events()[0].raw.append({"changed": True})
@@ -112,7 +123,8 @@ async def test_unsupported_container_seed_keeps_recursive_tape_proof(tmp_path):
     manager = await ready(tmp_path)
     manager.get_events()[0].raw.append({"nested": _ListSubclass([True])})
     assert not (await manager.refresh()).replay_reused
-    assert manager._empty_refresh_proof.evidence_bytes is None
+    assert manager._empty_refresh_proof.digest is None
+    assert manager._empty_refresh_proof.fallback_tape is not None
     assert (await manager.refresh()).replay_reused
 
     manager.get_events()[0].raw[0]["nested"][0] = 1
@@ -125,10 +137,90 @@ async def test_encoded_tape_ignores_equivalent_evidence_sharing(tmp_path):
     shared = [1, False]
     manager.get_events()[0].raw.append({"first": shared, "second": shared})
     assert not (await manager.refresh()).replay_reused
-    assert manager._empty_refresh_proof.evidence_bytes is not None
+    assert manager._empty_refresh_proof.digest is not None
 
     manager.get_events()[0].raw[0]["second"] = list(shared)
     assert (await manager.refresh()).replay_reused
+
+
+@pytest.mark.parametrize("field_name", [member.name for member in fields(fem.FillEvent)])
+def test_digest_includes_every_fill_field(field_name):
+    original = fem.FillEvent.from_dict(Fetcher().events[0])
+    changed_value = [] if getattr(original, field_name) is None else None
+    changed = replace(original, **{field_name: changed_value})
+    before = fem._fill_tape_digest([original])
+    after = fem._fill_tape_digest([changed])
+    assert before is not None and after is not None
+    assert before != after
+
+
+def test_digest_serializes_one_event_at_a_time_in_tape_order(monkeypatch):
+    first = fem.FillEvent.from_dict(Fetcher().events[0])
+    second = replace(first, id="second", source_ids=["second"])
+    calls = []
+    dumps = fem.marshal.dumps
+
+    def record(values, version):
+        calls.append((values[0], version))
+        return dumps(values, version)
+
+    monkeypatch.setattr(fem, "marshal", SimpleNamespace(dumps=record))
+    digest = fem._fill_tape_digest([first, second])
+    assert calls == [(first.id, 2), (second.id, 2)]
+    assert digest != fem._fill_tape_digest([second, first])
+    assert digest != fem._fill_tape_digest([first])
+
+
+@pytest.mark.parametrize("field_name", ["raw", "fees", "provenance"])
+@pytest.mark.parametrize("old, new", [(True, 1), (True, 1.0), (1, 1.0), (-0.0, 0.0)])
+def test_in_place_evidence_mutation_invalidates_digest_proof(field_name, old, new):
+    nested = {"fact": [old]}
+    evidence = nested if field_name == "provenance" else [nested]
+    original = fem.FillEvent.from_dict(Fetcher().events[0])
+    tape = [replace(original, **{field_name: evidence})]
+    policy = (0.0002, 0.001)
+    digest = fem._fill_tape_digest(tape)
+    assert digest is not None
+    proof = fem._FillReplayProof(
+        fee_policy=policy, flat_replay_start_ms=0, digest=digest, fallback_tape=None
+    )
+    assert proof.matches(tape, policy, 0)
+    nested["fact"][0] = new
+    assert not proof.matches(tape, policy, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field_name", ["pnl", "raw"])
+async def test_nan_refuses_digest_and_fallback_proofs(tmp_path, field_name):
+    manager = await ready(tmp_path)
+    event, = manager.get_events()
+    nan = float("nan")
+    evidence = nan if field_name == "pnl" else [{"nested": [nan]}]
+    event = replace(event, **{field_name: evidence})
+    manager._events[0] = event
+    assert fem._fill_tape_digest([event]) is None
+    # Deepcopy preserves the identity of the float, which container equality can accept.
+    assert not fem._same_fill_tape([event], deepcopy([event]))
+
+    for _ in range(2):
+        assert not (await manager.refresh()).replay_reused
+        assert manager._empty_refresh_proof is None
+
+
+@pytest.mark.asyncio
+async def test_in_place_evidence_mutation_during_replay_prevents_proof(tmp_path, monkeypatch):
+    manager = await ready(tmp_path)
+    manager.get_events()[0].raw.append({"nested": [1]})
+    replay = fem.compute_psize_pprice
+
+    def mutate(payload):
+        replay(payload)
+        payload[0]["raw"][0]["nested"].append(2)
+
+    monkeypatch.setattr(fem, "compute_psize_pprice", mutate)
+    assert not (await manager.refresh()).replay_reused
+    assert manager.get_events()[0].raw == [{"nested": [1, 2]}]
+    assert manager._empty_refresh_proof is None
 
 
 @pytest.mark.asyncio
@@ -140,7 +232,7 @@ async def test_same_id_evidence_correction_replays_and_persists(tmp_path, old, n
     await manager.refresh()
     manager.fetcher.events = []
     await manager.refresh()
-    assert manager._empty_refresh_proof.evidence_bytes is not None
+    assert manager._empty_refresh_proof.digest is not None
 
     manager.fetcher.events = [{**event.to_dict(), "raw": [{"fact": new}]}]
     work = await manager.refresh()
@@ -404,7 +496,7 @@ async def test_nested_type_change_outside_overlap_invalidates_replay_proof(
     await manager.refresh()
     manager.fetcher.events = []
     await manager.refresh()
-    assert manager._empty_refresh_proof.evidence_bytes is not None
+    assert manager._empty_refresh_proof.digest is not None
 
     prior, later = manager.get_events()
     prior.raw[0]["raw_fact"] = after
