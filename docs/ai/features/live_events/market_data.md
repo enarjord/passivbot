@@ -117,6 +117,17 @@ bounded unverified internal gaps. It counts current and forager windows separate
 the largest unverified minute count in any accepted window. The structured event appears at
 most once every five minutes per runtime.
 
+## RMS Degraded Inputs
+
+`ema.rms_degraded_inputs` reports accepted live RMS windows replayed from degraded inputs:
+synthetic 15m or 1h minutes, bridged unverified minutes, or a lookback shorter than the ideal
+20-span window. `kinds` aggregates those causes across current windows. Each of at most three
+samples (current scope first) carries the symbol, scope, span, exact 1m, synthetic 15m and 1h,
+bridged and lookback minutes, the ideal lookback, and bounded coarse-read failure types;
+`more_windows` counts the rest. A window entering or changing its kinds emits a warning, an
+unchanged set repeats at most every 15 minutes, and clearing every window emits one info record.
+Both levels project to the console and text log.
+
 ## EMA Preparation Timings
 
 `ema.bundle.completed` includes an optional `timings` object, without changing its DEBUG,

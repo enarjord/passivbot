@@ -65,6 +65,7 @@ from live import (
     candle_ws,
     close_replacement_diagnostics,
     executor,
+    held_entry_availability,
     market_data,
     planning_gates,
     reconciler,
@@ -17796,6 +17797,10 @@ class Passivbot:
         run_diagnostic_step(
             "observe native unstuck decision",
             lambda: unstuck_diagnostics.observe(self, diagnostics, idx_to_symbol),
+        )
+        run_diagnostic_step(
+            "observe held entry availability",
+            lambda: held_entry_availability.observe(self, out, input_dict, idx_to_symbol),
         )
         self._log_realized_loss_gate_blocks(out, idx_to_symbol)
         if hasattr(self, "_log_min_effective_cost_blocks"):

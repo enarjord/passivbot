@@ -29,6 +29,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `ema.bundle.completed`
 - `ema.bundle.started`
 - `ema.fallback_used`
+- `ema.rms_degraded_inputs`
 - `ema.rms_provisional_gaps_used`
 - `ema.rms_read_failed`
 - `ema.unavailable`
@@ -105,6 +106,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `state.refresh_progress`
 - `state.refresh_timing`
 - `strategy.close_availability`
+- `strategy.held_entry_availability`
 - `trailing.status`
 - `unstuck.selection`
 - `unstuck.status`
@@ -265,6 +267,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `startup_phase_ready`
 - `startup_refresh_pending`
 - `state_change_detected`
+- `strategy_input_unavailable`
 - `submitted_to_exchange`
 - `trailing_status`
 - `transport_write_classifier_failed`

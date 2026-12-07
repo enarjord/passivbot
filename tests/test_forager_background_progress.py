@@ -286,7 +286,9 @@ async def test_candidate_rms_repairs_history_in_pages_with_fresh_ws_tail_and_res
         data = [row(ts) for ts in range(start, end, ONE_MIN_MS) if not gap_start <= ts <= gap_end]
         bot.cm._persist_batch(symbol, np.array([tuple(r) for r in data], dtype=CANDLE_DTYPE), last_refresh_ms=now)
         bot.cm._persist_batch(symbol, np.array([tuple(row(end))], dtype=CANDLE_DTYPE), source="ws")
-        assert not (await read_required(bot, [symbol], {symbol}))[1][symbol]
+        # Ranking replays the fresh post-gap run best-effort until history is repaired.
+        assert span in (await read_required(bot, [symbol], {symbol}))[1][symbol]
+        assert bot.cm.rms_input_quality(symbol, "forager", span)["lookback_minutes"] < count
 
         # Scanning can discover an unsatisfied history job before the worker
         # can reserve a fetch token. Ranking is still deferred in that case.
@@ -302,7 +304,8 @@ async def test_candidate_rms_repairs_history_in_pages_with_fresh_ws_tail_and_res
         assert health["missing_spans"] == [(gap_start, gap_end - 1000 * ONE_MIN_MS)]
         assert exchange.calls == [(gap_end - 999 * ONE_MIN_MS, 1000)]
         assert bot.cm.get_last_refresh_ms(symbol) == now
-        assert not (await read_required(bot, [symbol], {symbol}))[1][symbol]
+        assert span in (await read_required(bot, [symbol], {symbol}))[1][symbol]
+        assert bot.cm.rms_input_quality(symbol, "forager", span) is not None
     finally:
         bot.cm.close()
 
@@ -316,10 +319,20 @@ async def test_candidate_rms_repairs_history_in_pages_with_fresh_ws_tail_and_res
         assert set(current[symbol]) == ({adverse_span} if current_span_longer else set())
         assert ranking[symbol][span] > 0.99
         assert not missing
+        assert restarted.cm.rms_input_quality(symbol, "forager", span) is None
         await restarted._refresh_forager_candidate_candles()
         assert len(exchange.calls) == before
     finally:
         restarted.cm.close()
+
+
+def _best_effort_rms(closes, span):
+    """Replay a short close suffix as get_rms_emas does: zero leading returns."""
+    import passivbot_rust as pbr
+
+    count = CandlestickManager.rms_history_candle_count(span)
+    closes = [float(close) for close in closes]
+    return pbr.calc_signed_rms_directionality([closes[0]] * (count - len(closes)) + closes, span)
 
 
 @pytest.mark.asyncio
@@ -371,7 +384,12 @@ async def test_rms_uses_only_contiguous_verified_no_trade_minutes(tmp_path, gap_
             )
             assert len(raw) == len(data)
         else:
-            assert scores == {"forager": {}, "current": {}}
+            # Unverified gaps are not bridged; the fresh post-gap run is replayed best-effort.
+            tail = prices[missing_start + 2:]
+            expected = (_best_effort_rms(tail, span), end)
+            assert scores == {"forager": {span: expected}, "current": {span: expected}}
+            quality = manager.rms_input_quality(symbol, "current", span)
+            assert quality["lookback_minutes"] == len(tail) < quality["ideal_lookback_minutes"]
 
 
 @pytest.mark.asyncio
@@ -424,7 +442,15 @@ async def test_rms_uses_shared_internal_gap_limits(tmp_path, holes, accepted):
             )
             np.testing.assert_array_equal(raw, data)
         else:
-            assert scores == {"current": {}, "forager": {}}
+            # Beyond the gap limits only the clean suffix after the last hole is replayed.
+            tail = prices[holes[-1] + 1:]
+            expected = (_best_effort_rms(tail, span), end)
+            assert scores == {"current": {span: expected}, "forager": {span: expected}}
+            assert manager.rms_input_quality(symbol, "current", span) == {
+                "exact_1m_minutes": len(tail), "synthetic_15m_minutes": 0,
+                "synthetic_1h_minutes": 0, "bridged_minutes": 0,
+                "lookback_minutes": len(tail), "ideal_lookback_minutes": count,
+            }
 
 
 @pytest.mark.asyncio
@@ -474,15 +500,18 @@ async def test_rms_forager_uses_newest_older_window_within_gap_budget(tmp_path):
         closes = [float(100 + i) for i in range(26, 47)]
         closes[-2] = closes[-3]
         score = pbr.calc_signed_rms_directionality(closes, 1.0)
-        expected = {"current": {}, "forager": {1.0: (score, base + 46 * ONE_MIN_MS)}}
+        # Current has no complete window within budget; its clean suffix is best-effort.
+        current = {1.0: (_best_effort_rms([148, 149, 150], 1.0), end)}
+        expected = {"current": current, "forager": {1.0: (score, base + 46 * ONE_MIN_MS)}}
         for age in (10, 4):
             assert await manager.get_rms_emas(
                 symbol, requests, forager_max_age_ms=age * ONE_MIN_MS, **options,
             ) == expected
         assert manager.rms_unverified_gap_minutes(symbol, "forager", 1.0) == 1
+        assert manager.rms_input_quality(symbol, "current", 1.0)["lookback_minutes"] == 3
         assert await manager.get_rms_emas(
             symbol, requests, forager_max_age_ms=3 * ONE_MIN_MS, **options,
-        ) == {"current": {}, "forager": {}}
+        ) == {"current": current, "forager": current}
 
 
 @pytest.mark.asyncio
@@ -516,10 +545,13 @@ async def test_rms_forager_skips_window_starting_on_unverified_gap(tmp_path):
             forager_max_age_ms=ONE_MIN_MS,
             allow_remote_fetch=False,
         )
+        # The current best-effort window skips the bridged minute at its start.
+        current = (_best_effort_rms(prices[2:], span), end)
         # The older window starts on a real candle and bridges the gap internally.
         prices[1] = prices[0]
         score = pbr.calc_signed_rms_directionality(prices[:-1], span)
-        assert scores == {"current": {}, "forager": {span: (score, end - ONE_MIN_MS)}}
+        assert scores == {"current": {span: current}, "forager": {span: (score, end - ONE_MIN_MS)}}
+        assert manager.rms_input_quality(symbol, "current", span)["lookback_minutes"] == count - 1
 
 
 @pytest.mark.asyncio
@@ -603,8 +635,13 @@ async def test_rms_provisional_memos_replay_after_shared_disk_repair(tmp_path):
             assert pipeline.flush()
         finally:
             pipeline.close()
-        (telemetry,) = event_sink.events
+        telemetry, degraded = event_sink.events
         assert telemetry.event_type == EventTypes.EMA_RMS_PROVISIONAL_GAPS_USED
+        # Bridged windows are also degraded inputs, reported once on entry.
+        assert degraded.event_type == EventTypes.EMA_RMS_DEGRADED_INPUTS
+        assert degraded.level == "warning"
+        assert degraded.data["kinds"] == ["bridged"]
+        assert degraded.data["degraded_windows"] == 2
         assert telemetry.data == {
             "current_windows": 1, "forager_windows": 1, "max_unverified_minutes": 1,
             "source": "previous_completed_close",
@@ -781,10 +818,11 @@ async def test_rms_history_repair_fetches_missing_seed_outside_verified_window(t
         assert manager.plan_rms_history_repair(symbol, 1.0, now_ms=end + ONE_MIN_MS) == (
             seed_ts, seed_ts,
         )
+        # Before the seed is repaired, the priced suffix is replayed best-effort.
         assert await manager.get_rms_emas(
             symbol, {"current": {1.0}}, end_ts=end,
             forager_max_age_ms=0, allow_remote_fetch=False,
-        ) == {"current": {}}
+        ) == {"current": {1.0: (_best_effort_rms(prices[2:], 1.0), end)}}
 
         async def fetch_page(sym, start, end_exclusive, *, timeframe, single_page):
             assert (sym, start, end_exclusive, timeframe, single_page) == (

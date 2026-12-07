@@ -1130,16 +1130,20 @@ async def test_fake_live_forager_enforces_rms_window_gap_budget(
         )
         bridged = len(missing_offsets) == 1
         assert used_provisional_gaps == bridged
-        excluded = [] if bridged else [{
-            "symbol": missing, "feature": "rms_directionality", "reason": "missing_rms",
-        }]
-        assert selections[-1]["excluded_candidates"] == excluded
+        # Over the gap budget, the clean suffix is ranked best-effort, not excluded.
+        degraded = [
+            event["data"] for event in artifacts["live_events"]
+            if event.get("event_type") == EventTypes.EMA_RMS_DEGRADED_INPUTS
+        ]
+        assert degraded
+        assert degraded[0]["kinds"] == (["bridged"] if bridged else ["short_lookback"])
+        assert degraded[0]["samples"][0]["symbol"] == missing
+        assert selections[-1]["excluded_candidates"] == []
         assert selections[-1]["candidate_count"] == 3
-        assert selections[-1]["eligible_count"] == 3 - len(excluded)
+        assert selections[-1]["eligible_count"] == 3
         orders = json.loads((run_dir / "fake_exchange_state.json").read_text())["open_orders"]
         assert orders
-        eligible = symbols if bridged else healthy
-        assert all(order["symbol"] in eligible for order in orders)
+        assert all(order["symbol"] in symbols for order in orders)
     finally:
         _cleanup_fake_user_state(user)
 

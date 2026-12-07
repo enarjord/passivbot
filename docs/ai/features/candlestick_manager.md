@@ -122,6 +122,12 @@ requirements are unchanged. Positive integer and fractional caps are ceilings ra
 requests; only uncapped background candidate refresh retains its default minimum window. Direct
 live ranking readers pass floating EMA spans through to the candle manager without rounding them.
 
+The resolution ladder normally supplements only the leading prefix before the first exact 1m
+minute. With `fill_internal_gaps` it fills every missing minute from complete coarser buckets,
+requests a coarser tier only while minutes remain missing, and returns each row's source
+timeframe. Coarse-to-1m expansion is vectorized for buckets of four or more minutes and
+matches the scalar path row for row.
+
 Ordinary native higher-timeframe reads reuse verified persisted rows and fetch only missing spans,
 with one source bucket of overlap on each side. Overlapping requests are coalesced; the overlap
 retains within-response evidence for KuCoin's no-tick gaps. Pages persisted before a deadline or
@@ -237,6 +243,15 @@ this acquisition optimization does not relax full-coverage EMA readiness or fabr
    contiguous seed close and for internal gaps that meet the shared
    [live EMA gap limits](../error_contract.md). Backtest preparation has a separate, configured internal
    gap tolerance (`backtest.gap_tolerance_ohlcvs_minutes`).
+   Only when no complete window qualifies, and the newest exact minute is within the scope's
+   age, live RMS calls the resolution ladder with `fill_internal_gaps`: exact and verified
+   no-trade 1m rows are authoritative, and missing minutes before the newest exact minute come
+   from complete 15m, then 1h, buckets expanded in memory. Remote coarse reads are spaced at
+   most once per 15 minutes per symbol and timeframe; between them the persisted native rows are
+   reused, and coarse failures leave the exact series unchanged. A still-short series replays its
+   newest contiguous run best-effort (see the [error contract](../error_contract.md)). Memos
+   record the window's exact, 15m, 1h and bridged minutes and its lookback, so a degraded memo
+   keeps history repair eligible.
    Forager ranking uses the newest complete window that meets the gap limits and the
    candidate staleness allowance. A cache-only ranking read can carry it to a later
    cutoff without loading the window again when the shared index, runtime
