@@ -5,6 +5,7 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Verify the existing OHLCV v2 monthly checksum before a partial write so an update cannot certify corruption in untouched rows.
 - Report monitor queue overflow from the event worker and let event appends continue during snapshot checkpoint writes. Report stale trading cycles and uncovered held closes, signal relay stream gaps, and suppress immaterial balance updates.
 - Serve unchanged native higher-timeframe candle ranges from memory after checking file metadata, and space out REST retries for missing leading history while continuing to fetch newly finalized candles.
 - Emit bounded per-side permission, effective entry activity, and inactive reasons on `bot.started` before rendering the live startup banner from the same observation, so an enabled side with zero `max_positions` or zero `total_wallet_exposure_limit_ratio` no longer displays as active in `Mode`, `Max positions`, or `TWEL` and its inactive reason is queryable in structured startup history as well as projected to the console.
