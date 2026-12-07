@@ -3640,8 +3640,13 @@ def format_console_event(event: LiveEvent) -> str:
             return f"{prefix} close inputs unavailable{suffix}"
         return f"{prefix} degraded close handling ended"
     if event.event_type == EventTypes.RESTING_CLOSE_PRESERVED:
+        cause = (
+            "realized-loss budget degraded"
+            if event.reason_code == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+            else "close unavailable"
+        )
         return (
-            f"[order] {event.symbol} {event.pside} close unavailable; preserving "
+            f"[order] {event.symbol} {event.pside} {cause}; preserving "
             f"{event.data.get('order_count')} resting closes totaling "
             f"{event.data.get('remaining_qty')} of position {event.data.get('position_qty')}"
         )

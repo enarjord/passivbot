@@ -191,8 +191,17 @@ def write_fill_may_spend_loss_headroom(bot, order: dict, *, resting: bool) -> bo
         return False
     if "unstuck" in _order_pb_type(order):
         return True
-    return bot._loss_gate_enabled() and realized_close_admission.spends_headroom(
-        bot, order, resting=resting
+    if not bot._loss_gate_enabled():
+        return False
+    if not resting and realized_close_admission.proven_profitable_passive_close(bot, order):
+        return False
+    return realized_close_admission.spends_headroom(bot, order, resting=resting)
+
+
+def _close_spends_loss_headroom(bot, order: dict) -> bool:
+    """Return whether creating this close could spend realized-loss gate headroom."""
+    return bot._loss_gate_enabled() and write_fill_may_spend_loss_headroom(
+        bot, order, resting=False
     )
 
 
@@ -201,12 +210,13 @@ def write_confirmation_surfaces(
 ) -> set[str]:
     """Choose the post-write confirmation cohort for one connector write outcome.
 
-    An acknowledged limit write with no fill evidence proves only an
-    open-order change. The next open-order refresh must then prove zero fill
-    for each local create by exact identity, or it escalates to full
+    An acknowledged limit create or clean zero-fill cancel proves only an
+    open-order change. The next open-order refresh must then prove absence for
+    cancels or zero fill for creates by exact identity, or it escalates to full
     confirmation (see ``reconciler.local_writes_lack_fill_proof``). Fill
     evidence, failed or contradictory replies, uncertainty, market, panic and
-    risk-critical execution and loss-spending closes require fills directly.
+    risk-critical execution, and loss-spending or unstuck close creates require
+    fills directly.
     """
     if isinstance(result, list) and len(result) == 1:
         # Connectors may return the supported singleton-list reply shape.
@@ -236,7 +246,6 @@ def write_confirmation_surfaces(
             and not reconciler.write_reply_conflicts_with_target(order, result)
             and not _write_result_contradicts_action(result, action)
             and not bot._cancel_result_requires_full_authoritative_confirmation(result)
-            and not write_fill_may_spend_loss_headroom(bot, order, resting=True)
         )
     else:
         raise ValueError(f"unsupported write action {action!r}")
@@ -378,18 +387,33 @@ def _is_ordinary_limit_close(order: dict) -> bool:
 
 def _hyperliquid_close_priority(bot, orders: list[dict], snapshot) -> tuple[dict, dict]:
     """Return the account proof and per-order verdict used for capacity priority."""
-    if snapshot is not None and bot._loss_gate_enabled():
+    loss_spending = (
+        {id(order) for order in orders if _close_spends_loss_headroom(bot, order)}
+        if snapshot is not None and bot._loss_gate_enabled()
+        else set()
+    )
+    if loss_spending and len(loss_spending) == len(orders):
         # Keep the native order when Rust allocated the realized-loss budget.
         reason = "realized_loss_order_preserved"
         return {"reason": reason}, dict.fromkeys(map(id, orders), reason)
 
     groups, proof, resting_reasons = _confirmed_uncovered_close_groups(bot, orders, snapshot)
     if proof["reason"] != "account_snapshot_confirmed":
-        return proof, dict.fromkeys(map(id, orders), proof["reason"])
+        return proof, {
+            id(order): (
+                "realized_loss_order_preserved"
+                if id(order) in loss_spending
+                else proof["reason"]
+            )
+            for order in orders
+        }
 
     positions = getattr(bot, "positions", {})
     reasons = {}
     for order in orders:
+        if id(order) in loss_spending:
+            reasons[id(order)] = "realized_loss_order_preserved"
+            continue
         scope = _cancel_first_scope(bot, order)
         if scope is None:
             reason = "close_scope_unavailable"
@@ -443,15 +467,13 @@ def _apply_creation_batch_capacity(
         )
         uncovered.update(id(order) for order in orders if id(order) in candidates)
     if uncovered:
-        if bot._loss_gate_enabled():
-            uncovered.clear()
-        else:
-            uncovered = {
-                id(order)
-                for order in orders
-                if id(order) in uncovered
-                and position_fill_sync.permits(bot, order, "create")
-            }
+        uncovered = {
+            id(order)
+            for order in orders
+            if id(order) in uncovered
+            and not _close_spends_loss_headroom(bot, order)
+            and position_fill_sync.permits(bot, order, "create")
+        }
 
     proof, close_reasons = {}, {}
     if exchange == "hyperliquid":
@@ -634,13 +656,14 @@ def _close_first_creations(bot, cancels, creates, snapshot):
         return []
     scopes = {_cancel_first_scope(bot, order) for order in cancels}
     loss_gate = getattr(bot, "_loss_gate_enabled", None)
-    if None in scopes or not callable(loss_gate) or loss_gate():
+    if None in scopes or not callable(loss_gate):
         return []
     candidates = _uncovered_close_candidates(bot, creates, snapshot)
     return [
         order
         for order in creates
         if id(order) in candidates
+        and not _close_spends_loss_headroom(bot, order)
         and _cancel_first_scope(bot, order) not in scopes
         and not _ordinary_create_recovery_blocks(bot, order)
         and position_fill_sync.permits(bot, order, "create")
@@ -722,10 +745,16 @@ def _apply_order_churn_admission(
         churn_evidenced = bool(order.get("_churn_evidence"))
         admission_status, exempt = admission[id(order)]
         if admission_status != "ready":
-            deferred.append(order)
-            order["_churn_gate_reason"] = admission_status
-            continue
-        if (
+            if uncovered_close_candidates is None:
+                uncovered_close_candidates = _uncovered_close_candidates(
+                    bot, planned_creations, planning_snapshot
+                )
+            if id(order) not in uncovered_close_candidates:
+                deferred.append(order)
+                order["_churn_gate_reason"] = admission_status
+                continue
+            reason = "uncovered_close_exempt"
+        elif (
             activation_count > 0
             and churn_evidenced
             and not exempt
@@ -1252,7 +1281,6 @@ async def execute_order_plan(
                 if (
                     res is None or (postponed_cancels and len(res) != len(to_cancel))
                     or not configure_creations
-                    or account_close_barrier
                     or bot.state_change_detected_by_symbol
                 ):
                     surfaces = set(ACCOUNT_SURFACES)

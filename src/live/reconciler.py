@@ -1272,6 +1272,9 @@ def record_ordinary_planning_failure(bot, exc: BaseException | None = None):
 # Planning may await exchange-specific finalization before reconciliation.
 # Keep the diagnostic attached to the task performing this ordinary plan.
 _plan_close_unavailable = ContextVar("plan_close_unavailable", default=None)
+_plan_degraded_loss_gate_blocked_closes = ContextVar(
+    "plan_degraded_loss_gate_blocked_closes", default=None
+)
 
 
 async def calc_orders_to_cancel_and_create(
@@ -1281,9 +1284,11 @@ async def calc_orders_to_cancel_and_create(
     bot._fresh_entry_eligibility_trace = None
     connector_enabled = connector_supports_order_churn_gate(bot)
     state, generation = _begin_order_churn_generation(bot)
-    # The ordinary Rust plan records its close-unavailable pairs while it is
-    # calculated; never let a prior plan's set leak into this reconciliation.
+    # The ordinary Rust plan records its close-unavailable pairs and degraded
+    # loss-gate blocked closes while it is calculated; never let a prior plan's
+    # diagnostics leak into this reconciliation.
     token = _plan_close_unavailable.set(frozenset())
+    blocked_token = _plan_degraded_loss_gate_blocked_closes.set({})
     try:
         calculate = (
             bot.calc_ideal_orders
@@ -1292,12 +1297,14 @@ async def calc_orders_to_cancel_and_create(
         )
         ideal_orders = await calculate()
         close_unavailable = _plan_close_unavailable.get()
+        degraded_loss_gate_blocked_closes = _plan_degraded_loss_gate_blocked_closes.get()
     except Exception as exc:
         if connector_enabled and not _deferral_preserves_churn_history(exc):
             _record_ordinary_planning_failure(bot, state, generation)
         raise
     finally:
         _plan_close_unavailable.reset(token)
+        _plan_degraded_loss_gate_blocked_closes.reset(blocked_token)
     validate_rust_ideal_orders(ideal_orders)
     if connector_enabled:
         prepare_order_churn_evidence(bot, ideal_orders, generation=generation)
@@ -1307,7 +1314,11 @@ async def calc_orders_to_cancel_and_create(
 
     wave = bot._hsl_planning_wave
     snapshot = bot._current_planning_snapshot
-    extra = {"close_unavailable": close_unavailable} if close_unavailable else {}
+    extra = {}
+    if close_unavailable:
+        extra["close_unavailable"] = close_unavailable
+    if degraded_loss_gate_blocked_closes:
+        extra["degraded_loss_gate_blocked_closes"] = degraded_loss_gate_blocked_closes
     if sort_prices is None:
         cancels, creates = await calc_orders_to_cancel_and_create_from_ideal(
             bot, ideal_orders, **extra
@@ -2315,6 +2326,83 @@ def observe_close_availability(
     if _plan_close_unavailable.get() is not None:
         _plan_close_unavailable.set(unavailable)
     return unavailable
+
+
+def degraded_loss_gate_blocked_closes_from_rust_output(
+    bot, out: dict, idx_to_symbol: dict[int, str]
+) -> dict[str, tuple[dict, ...]]:
+    """Return venue-priced blocked limit close candidates from Rust diagnostics."""
+    rows = out.get("diagnostics", {}).get("close_allocations", [])
+    venue_price = getattr(bot, "_venue_executable_price", None)
+    grouped: dict[str, list[dict]] = {}
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or row.get("outcome") != "blocked"
+            or row.get("reason") != "loss_gate_exhausted"
+            or row.get("execution_type") != "limit"
+        ):
+            continue
+        order_type = str(row.get("order_type") or "")
+        if not order_type.startswith("close_") or order_type.startswith(
+            ("close_panic_", "close_unstuck_")
+        ):
+            continue
+        pside = str(row.get("pside") or "")
+        if pside not in ("long", "short"):
+            continue
+        symbol = idx_to_symbol[row["symbol_idx"]]
+        side = "sell" if pside == "long" else "buy"
+        raw_price = float(row["price"])
+        price = (
+            float(venue_price(symbol, side, raw_price))
+            if callable(venue_price)
+            else raw_price
+        )
+        qty = abs(float(row["proposed_qty"]))
+        if not (math.isfinite(price) and price > 0.0 and math.isfinite(qty) and qty > 0.0):
+            continue
+        grouped.setdefault(symbol, []).append(
+            {
+                "symbol": symbol,
+                "side": side,
+                "position_side": pside,
+                "reduce_only": True,
+                "type": "limit",
+                "pb_order_type": order_type,
+                "qty": qty,
+                "price": price,
+            }
+        )
+    return {symbol: tuple(items) for symbol, items in grouped.items()}
+
+
+def observe_degraded_loss_gate_blocked_closes(
+    bot,
+    out: dict,
+    idx_to_symbol: dict[int, str],
+    *,
+    realized_loss_budget_degraded: bool,
+) -> dict[str, tuple[dict, ...]]:
+    """Record Rust-blocked closes only while the realized-loss budget is degraded."""
+    blocked = (
+        degraded_loss_gate_blocked_closes_from_rust_output(bot, out, idx_to_symbol)
+        if realized_loss_budget_degraded
+        else {}
+    )
+    active_pairs = {
+        (symbol, order["position_side"])
+        for symbol, orders in blocked.items()
+        for order in orders
+    }
+    remembered = getattr(bot, "_degraded_loss_gate_preserved_log", {})
+    if isinstance(remembered, dict):
+        bot._degraded_loss_gate_preserved_log = {
+            pair: value for pair, value in remembered.items() if pair in active_pairs
+        }
+    if _plan_degraded_loss_gate_blocked_closes.get() is not None:
+        _plan_degraded_loss_gate_blocked_closes.set(blocked)
+    return blocked
 
 
 def validate_rust_orchestrator_output(
@@ -3675,16 +3763,25 @@ async def calc_orders_to_cancel_and_create_from_ideal(
     collect_fresh_entry_eligibility: bool = True,
     sort_prices=None,
     close_unavailable: Optional[Iterable[tuple[str, str]]] = None,
+    degraded_loss_gate_blocked_closes: Optional[dict[str, Iterable[dict]]] = None,
 ):
     """Reconcile exchange orders against a supplied ideal order map.
 
     ``close_unavailable`` holds Rust-reported (symbol, pside) pairs whose close
     branch could not be evaluated; their valid resting reduce-only closes are
     preserved instead of cancelled (see ``reconcile_symbol_orders``).
+    ``degraded_loss_gate_blocked_closes`` holds Rust-reported blocked limit
+    closes while realized-loss memory is transiently degraded; matching resting
+    reduce-only closes within tolerance are preserved instead of retired.
     """
     close_unavailable_psides: dict[str, set[str]] = {}
     for symbol, pside in close_unavailable or ():
         close_unavailable_psides.setdefault(symbol, set()).add(pside)
+    degraded_blocked_by_symbol: dict[str, tuple[dict, ...]] = {}
+    for symbol, items in (degraded_loss_gate_blocked_closes or {}).items():
+        blocked_items = tuple(items or ())
+        if blocked_items:
+            degraded_blocked_by_symbol[symbol] = blocked_items
     bot._fresh_entry_eligibility_trace = None
     if not hasattr(bot, "_last_plan_detail"):
         bot._last_plan_detail = {}
@@ -3756,11 +3853,11 @@ async def calc_orders_to_cancel_and_create_from_ideal(
                 )
             )
             continue
-        preserve = (
-            {"close_unavailable_psides": close_unavailable_psides[symbol]}
-            if symbol in close_unavailable_psides
-            else {}
-        )
+        preserve = {}
+        if symbol in close_unavailable_psides:
+            preserve["close_unavailable_psides"] = close_unavailable_psides[symbol]
+        if symbol in degraded_blocked_by_symbol:
+            preserve["degraded_loss_gate_blocked_closes"] = degraded_blocked_by_symbol[symbol]
         if trace is not None:
             cancel_, create_, raw_create = bot._reconcile_symbol_orders(
                 symbol,
@@ -4125,6 +4222,7 @@ def reconcile_symbol_orders(
     apply_mode_filters: bool = True,
     return_unfiltered_create: bool = False,
     close_unavailable_psides: Iterable[str] = (),
+    degraded_loss_gate_blocked_closes: Iterable[dict] = (),
 ) -> tuple[list[dict], list[dict]] | tuple[list[dict], list[dict], list[dict]]:
     """Return cancel/create lists for a single symbol after mode filtering."""
     if close_unavailable_psides:
@@ -4145,6 +4243,10 @@ def reconcile_symbol_orders(
         to_cancel = [order for order in actual_orders if id(order) in cancel_ids]
     else:
         to_cancel, to_create = filter_orders(actual_orders, ideal_orders, keys)
+    if degraded_loss_gate_blocked_closes:
+        to_cancel = preserve_degraded_loss_gate_resting_closes(
+            bot, symbol, ideal_orders, to_cancel, degraded_loss_gate_blocked_closes
+        )
     raw_create = list(to_create)
     if apply_mode_filters:
         to_cancel, to_create = bot._apply_mode_filters(symbol, to_cancel, to_create)
@@ -4243,6 +4345,148 @@ def preserve_close_unavailable_resting_closes(
                 event_emitters.emit_resting_close_preserved(bot, symbol, pside, kept, abs(size))
         else:
             getattr(bot, "_close_unavailable_preserved_log", {}).pop((symbol, pside), None)
+    if not preserved:
+        return to_cancel
+    return [order for order in to_cancel if id(order) not in preserved]
+
+
+def preserve_degraded_loss_gate_resting_closes(
+    bot,
+    symbol: str,
+    ideal_orders: list[dict],
+    to_cancel: list[dict],
+    blocked_closes: Iterable[dict],
+) -> list[dict]:
+    """Keep resting reduce-only limit closes matching Rust-blocked closes during degraded PnL.
+
+    When realized-loss memory is transiently unconfirmed or degraded so the
+    loss-gate cap temporarily drops to zero, Rust reports the exact strategy and
+    auto-reduce closes it would have placed in ``close_allocations`` with
+    ``outcome="blocked"`` and ``reason="loss_gate_exhausted"``. A resting
+    reduce-only limit close is preserved only when the side is not in panic or
+    manual mode, Rust planned no panic close for it, the position is still held
+    with matching sign, the resting order matches a blocked Rust close one-to-one
+    in cohort and within ``order_match_tolerance_fraction``, and cumulative
+    preserved plus planned close quantity stays within the held position size.
+    Any resting close whose price or quantity drifted outside tolerance is
+    cancelled normally.
+    """
+    blocked_by_pside: dict[str, list[dict]] = {}
+    for candidate in blocked_closes:
+        if not isinstance(candidate, dict):
+            continue
+        pside = str(candidate.get("position_side") or "")
+        if pside in ("long", "short"):
+            blocked_by_pside.setdefault(pside, []).append(candidate)
+    if not blocked_by_pside:
+        return to_cancel
+
+    live_value = getattr(bot, "live_value", None)
+    try:
+        tolerance = (
+            float(live_value("order_match_tolerance_fraction"))
+            if callable(live_value)
+            else 0.0
+        )
+    except (KeyError, TypeError, ValueError):
+        tolerance = 0.0
+    if not math.isfinite(tolerance) or tolerance < 0.0:
+        return to_cancel
+
+    preserved: set[int] = set()
+    modes = getattr(bot, "PB_modes", None) or {}
+    for pside, side_blocked in sorted(blocked_by_pside.items()):
+        mode = (modes.get(pside) or {}).get(symbol)
+        if mode in {"panic", "manual"}:
+            continue
+        if any(
+            order.get("position_side") == pside and _order_is_panic(order)
+            for order in ideal_orders
+        ):
+            continue
+        size = _held_position_size(bot, symbol, pside)
+        if size is None or size == 0.0 or (size > 0.0) != (pside == "long"):
+            continue
+        close_side = "sell" if pside == "long" else "buy"
+        budget = Decimal(str(abs(size)))
+        budget -= sum(
+            Decimal(str(order["qty"]))
+            for order in ideal_orders
+            if order.get("position_side") == pside and order.get("reduce_only") is True
+        )
+        if budget <= 0:
+            getattr(bot, "_degraded_loss_gate_preserved_log", {}).pop((symbol, pside), None)
+            continue
+        candidates = [
+            order
+            for order in to_cancel
+            if order.get("position_side") == pside
+            and order.get("reduce_only") is True
+            and order.get("side") == close_side
+            and str(order.get("type") or "").lower() == "limit"
+            and not _order_is_panic(order)
+            and not str(order.get("pb_order_type", "")).startswith(
+                ("entry_", "close_unstuck_")
+            )
+        ]
+        try:
+            current = normalize_ideal_orders(side_blocked)
+        except (KeyError, TypeError, ValueError):
+            continue
+        matchable_resting: list[dict] = []
+        for order in candidates:
+            try:
+                normalize_ideal_orders([order])
+            except (KeyError, TypeError, ValueError):
+                continue
+            matchable_resting.append(order)
+        if not matchable_resting:
+            getattr(bot, "_degraded_loss_gate_preserved_log", {}).pop((symbol, pside), None)
+            continue
+        previous = normalize_ideal_orders(matchable_resting)
+        matches = deterministic_one_to_one_matches(current, previous, tolerance)
+        matched_orders = [
+            matchable_resting[previous[prev_idx].source_index]
+            for prev_idx in matches.values()
+        ]
+        # Nearest-to-touch first: lowest sell above a long, highest buy below a short.
+        matched_orders.sort(
+            key=lambda order: float(order["price"]), reverse=pside == "short"
+        )
+        kept = []
+        for order in matched_orders:
+            qty = Decimal(str(order["qty"]))
+            if 0 < qty <= budget:
+                preserved.add(id(order))
+                kept.append(order)
+                budget -= qty
+        if kept:
+            log_key = (symbol, pside)
+            log_value = (
+                abs(size),
+                tuple(
+                    (order.get("id"), float(order["qty"]), float(order["price"]))
+                    for order in kept
+                ),
+            )
+            log_state = getattr(bot, "_degraded_loss_gate_preserved_log", None)
+            if not isinstance(log_state, dict):
+                log_state = {}
+                bot._degraded_loss_gate_preserved_log = log_state
+            if log_state.get(log_key) != log_value:
+                log_state[log_key] = log_value
+                from live.event_bus import ReasonCodes
+
+                event_emitters.emit_resting_close_preserved(
+                    bot,
+                    symbol,
+                    pside,
+                    kept,
+                    abs(size),
+                    reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+                )
+        else:
+            getattr(bot, "_degraded_loss_gate_preserved_log", {}).pop((symbol, pside), None)
     if not preserved:
         return to_cancel
     return [order for order in to_cancel if id(order) not in preserved]

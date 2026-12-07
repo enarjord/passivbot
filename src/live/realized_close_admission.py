@@ -504,7 +504,7 @@ def spends_headroom(bot, order, *, resting=False):
             remaining = reconciler.extract_order_remaining_qty(order)
             return remaining is None or bool(_project_resting(allocation, order, remaining))
         return bool(allocation.losses[_order_key(order)])
-    except (KeyError, TypeError, ValueError, OverflowError):
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         return True
 
 
@@ -850,11 +850,13 @@ def is_strategy_take_profit(order):
 
 def proven_profitable_passive_close(bot, order):
     """Prove profit against the current exchange basis and worst tick rounding."""
+    post_only = getattr(bot, "_create_order_is_post_only", None)
     if (
         order.get("reduce_only") is not True
         or order.get("type") != "limit"
         or not is_strategy_take_profit(order)
-        or not bot._create_order_is_post_only(order)
+        or not callable(post_only)
+        or not post_only(order)
     ):
         return False
     try:

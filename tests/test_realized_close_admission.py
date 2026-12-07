@@ -272,8 +272,9 @@ async def test_fake_connector_cancels_cross_symbol_reservation_before_replanning
     assert isinstance(await create(bot, replacement), DeferredOrderCreation)
     assert not any(row["method"] == "create_order" for row in bot.cca.request_log)
     await cancel(bot, bot.open_orders[a][0])
-    # A cancelled loss-spending close may have filled before cancellation.
-    assert confirmations == [{"balance", "positions", "open_orders", "fills"}]
+    # A clean zero-fill cancel requests open-order absence proof rather than fills,
+    # while still invalidating the planning snapshot so the replacement waits to replan.
+    assert confirmations == [{"open_orders"}]
     assert isinstance(await create(bot, replacement), DeferredOrderCreation)
     await observe_orders()
     _bind(bot, [replacement], symbols=(a, b))

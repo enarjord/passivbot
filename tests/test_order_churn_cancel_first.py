@@ -1054,6 +1054,58 @@ async def test_uncovered_close_precedes_unrelated_cancel(execution_shell, exchan
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["hyperliquid", "binance"])
+async def test_profitable_uncovered_close_retains_close_first_and_batch_priority_with_loss_gate(
+    execution_shell, exchange
+):
+    from fractions import Fraction
+
+    bot, ledger = _hyperliquid_capacity_bot(cap=1)
+    bot.exchange = exchange
+    bot._loss_gate_enabled = lambda: True
+    entry = dict(_order("entry"), symbol="ETH/USDT:USDT")
+    profitable_close = _limit_close("profitable-close")
+    lossy_close = dict(_limit_close("lossy-close"), symbol="SOL/USDT:USDT", price=95.0)
+    bot.positions[lossy_close["symbol"]] = {"long": {"size": 2.0}}
+    stale_entry = dict(_order("stale-entry"), symbol="LTC/USDT:USDT")
+    bot.fetched_open_orders = [stale_entry]
+    snapshot = _capture_close_capacity_snapshot(bot, ledger)
+    bot._realized_close_allocation = SimpleNamespace(
+        snapshot=snapshot,
+        headroom=Fraction(10),
+        losses={
+            realized_close_admission._order_key(profitable_close): Fraction(0),
+            realized_close_admission._order_key(lossy_close): Fraction(5),
+        },
+        priority={
+            realized_close_admission._order_key(lossy_close): 0,
+            realized_close_admission._order_key(profitable_close): 1,
+        },
+    )
+
+    # Profitable uncovered close takes close-first priority ahead of unrelated entry cancels.
+    await executor.execute_order_plan(bot, [stale_entry], [entry, profitable_close])
+    assert bot.cancelled == []
+    assert bot.created == [profitable_close]
+
+    # Loss-spending uncovered close does NOT bypass cancels via close-first priority.
+    bot.cancelled.clear()
+    bot.created.clear()
+    await executor.execute_order_plan(bot, [stale_entry], [entry, lossy_close])
+    assert bot.cancelled == [stale_entry]
+    assert bot.created == [lossy_close]
+
+    # With no cancels, profitable uncovered close beats entries and is not starved on Hyperliquid/Binance.
+    bot.cancelled.clear()
+    bot.created.clear()
+    bot._realized_close_allocation.priority = {
+        realized_close_admission._order_key(profitable_close): 1,
+    }
+    await executor.execute_order_plan(bot, [], [entry, profitable_close])
+    assert bot.created == [profitable_close]
+
+
+@pytest.mark.asyncio
 async def test_capacity_selects_later_admissible_order_after_churn_deferral(
     execution_shell,
 ):

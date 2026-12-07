@@ -153,7 +153,13 @@ def test_create_confirmation_scope(order, result, expected):
             id="already-gone",
         ),
         pytest.param(
-            _close(pb_order_type="close_unstuck_long"), {"id": "close"}, FULL, id="unstuck"
+            _close(pb_order_type="close_unstuck_long"), {"id": "close"}, OPEN_ORDERS, id="unstuck"
+        ),
+        pytest.param(
+            _close(pb_order_type="close_unstuck_long"),
+            {"id": "close", "filled": 0.1},
+            FULL,
+            id="unstuck-filled",
         ),
     ],
 )
@@ -163,20 +169,38 @@ def test_cancel_confirmation_scope(order, result, expected):
     ) == expected
 
 
-@pytest.mark.parametrize("action", ["create", "cancel"])
-def test_loss_spending_close_and_errors_request_fills(action):
+def test_loss_spending_close_and_errors_request_fills():
     bot = _WriteBot(loss_gate=True)
-    # Without a current allocation the close is treated as budget-consuming.
+    # Without a current allocation a close create is treated as budget-consuming.
     assert executor.write_confirmation_surfaces(
-        bot, _close(), action, result={"id": "close"}
+        bot, _close(), "create", result={"id": "close"}
     ) == FULL
+    # Clean, acknowledged zero-fill cancels rely on open-order absence proof.
     assert executor.write_confirmation_surfaces(
-        bot, _limit(), action, error=NetworkError("offline")
-    ) == FULL
-    # A loss gate does not escalate an entry.
-    assert executor.write_confirmation_surfaces(
-        bot, _limit(), action, result={"id": "entry"}
+        bot, _close(), "cancel", result={"id": "close", "status": "canceled", "filled": 0}
     ) == OPEN_ORDERS
+    # Fill-bearing, ambiguous, contradictory, rejected, or failed cancels still require fills.
+    for bad_result in (
+        {"id": "close", "status": "canceled", "filled": 0.25},
+        {"id": "close", "_passivbot_cancel_requires_full_authoritative_confirmation": True},
+        {"id": "close", "status": "open"},
+        {"id": "close", "status": "rejected"},
+        {"status": "ok"},
+    ):
+        assert executor.write_confirmation_surfaces(
+            bot, _close(), "cancel", result=bad_result
+        ) == FULL
+    for action in ("create", "cancel"):
+        assert executor.write_confirmation_surfaces(
+            bot, _limit(), action, error=NetworkError("offline")
+        ) == FULL
+        assert executor.write_confirmation_surfaces(
+            bot, _close(), action, error=NetworkError("offline")
+        ) == FULL
+        # A loss gate does not escalate an entry.
+        assert executor.write_confirmation_surfaces(
+            bot, _limit(), action, result={"id": "entry"}
+        ) == OPEN_ORDERS
 
 
 @pytest.mark.asyncio
@@ -590,15 +614,24 @@ async def test_ordinary_cancel_wave_defers_only_cancelled_scopes(execution_shell
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fill_bearing", [False, True])
 async def test_ordinary_cancel_wave_keeps_account_barrier_for_loss_spending_close(
-    execution_shell,
+    execution_shell, fill_bearing
 ):
     stale_close = _close("stale-close")
-    bot, _wave, observed = _cancel_wave_bot(stale_close, _limit("stale-entry"))
+    bot, wave, observed = _cancel_wave_bot(stale_close, _limit("stale-entry"))
     bot._loss_gate_enabled = lambda: True
+    if fill_bearing:
+        inner = bot.execute_cancellations_parent
+
+        async def filled_cancel(orders):
+            wave.confirmations.update(FULL)
+            return await inner(orders)
+
+        bot.execute_cancellations_parent = filled_cancel
     other_symbol = {**_order("other_symbol"), "symbol": "ETH/USDT:USDT"}
 
     await executor.execute_order_plan(bot, [stale_close, _limit("stale-entry")], [other_symbol])
 
     assert bot.created == [] and observed == []
-    assert bot.confirmations == [FULL]
+    assert bot.confirmations == [FULL if fill_bearing else OPEN_ORDERS]

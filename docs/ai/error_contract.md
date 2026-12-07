@@ -76,10 +76,13 @@ requirement.
 
 A confirmed uncovered held position can take the first ordinary write ahead of unrelated
 cancellations and entries. Priority applies only to an existing Rust reduce-only limit close.
-Same-scope cancellations, realized-loss allocation, protection and unresolved submission
-reservations retain precedence. Postponed cancellations may proceed from the same current plan
-when every priority close was withheld before submission or explicitly rejected. An acknowledged
-or uncertain submission retains the confirmation barrier.
+Same-scope cancellations, realized-loss allocation for loss-spending closes, protection and
+unresolved submission reservations retain precedence. Non-loss-spending uncovered closes retain
+close-first and batch-capacity priority when the realized-loss gate is enabled, and uncovered
+reduce-only limit closes are not deferred by missing churn-gate market distance. Postponed
+cancellations may proceed from the same current plan when every priority close was withheld before
+submission or explicitly rejected. An acknowledged or uncertain submission retains the confirmation
+barrier.
 
 An acknowledged limit create or a clean cancel with no fill evidence requires fresh open orders,
 not fresh fills. A reported filled quantity is authoritative; without one, remaining different
@@ -87,7 +90,7 @@ from amount is fill evidence. These outcomes require balance, positions, open or
 - unacknowledged, raised or fill-bearing outcomes
 - replies that carry an ID but report a failed, filled or contradictory state
 - market, panic and risk-critical creates
-- creates or cancels of closes that can spend realized-loss headroom, and unstuck closes
+- creates of closes that can spend realized-loss headroom, and unstuck close creates
 - every write in a dedicated HSL protection batch
 
 The protective account read and panic admission do not wait for that fill confirmation.
@@ -137,9 +140,9 @@ recorded. The planned order keeps its price until that exchange finalization, wh
 rounding once. A later order that differs in symbol, position side, order type, quantity, price, or
 execution type fails closed. A standalone post-only strategy close can bypass the allocation when
 the current exchange position basis and a
-conservative fee and tick calculation prove the limit profitable. A loss-spending create rechecks
-its allocation under the connector write lock. A conflicting replacement waits for cancellation,
-account and fill confirmation, and a new plan. An already satisfied ideal and its working exchange
+conservative fee and tick calculation prove the limit profitable. A loss-spending create rechecks its allocation under the connector write lock. A conflicting
+replacement waits for cancellation, account confirmation (escalating to fill confirmation on any
+fill evidence, unproven absence, or position change), and a new plan. An already satisfied ideal and its working exchange
 order use one reservation. Exact working, terminal or fill evidence can reconcile a reservation.
 Terminal evidence requires subsequent authoritative account and fill confirmation. An unresolved
 reservation with no matching order or fill may expire after 600 seconds and three distinct clean
@@ -317,9 +320,15 @@ refresh or deferral, never a neutral history.
 
 Ordinary planning requires current balance, positions, and open orders. An unconfirmed fill
 surface or unproven cooldown horizon pauses new entries on the affected symbol and position side
-in take-profit-only mode. Resting entries admitted with proven cooldown history are not cancelled. Pending, degraded, or uncovered realized PnL disables auto-unstuck and sets an enabled
-realized-loss gate's loss budget to zero. Rust continues to evaluate non-loss-making closes.
-A contradictory cache or invalid native result remains a contract failure.
+in take-profit-only mode. Resting entries admitted with proven cooldown history are not cancelled.
+Pending, degraded, or uncovered realized PnL disables auto-unstuck and sets an enabled
+realized-loss gate's loss budget to zero. Rust continues to evaluate non-loss-making closes. While
+a positive configured loss-gate cap is temporarily degraded to zero by unavailable realized PnL,
+reconciliation preserves already-resting reduce-only limit closes that match Rust's
+`loss_gate_exhausted` close candidates one-to-one in cohort within
+`order_match_tolerance_fraction` and within the held position size (excluding panic, manual, flat,
+and unstuck scopes); resting closes whose price or quantity drifted outside tolerance are cancelled
+normally. A contradictory cache or invalid native result remains a contract failure.
 
 Unavailable HSL permission selects take-profit-only planning with active entry cancellation.
 Explicit manual mode remains operator-owned. HSL uses its best-effort historical reconstruction
@@ -336,7 +345,7 @@ violate an explicit ownership or safety policy.
 | Rust ideal-order batch | Fatal before reconciliation | None | Producer-boundary regression test |
 | Exchange fetch methods | Propagate | None in fetch method | Caller policy tests |
 | Required EMA | Unavailable/raise | Previous EMA for the same symbol/span only when explicitly implemented | `[ema]` warning, source/age/count, regression tests |
-| Risk-gating input | Fail closed for orders that require the input | Unproven cooldown history restricts affected entries. Unavailable realized PnL disables auto-unstuck and sets an enabled realized-loss gate's loss budget to zero. Non-loss-making closes remain eligible. | `risk.input.status` events and regression tests |
+| Risk-gating input | Fail closed for orders that require the input | Unproven cooldown history restricts affected entries. Unavailable realized PnL disables auto-unstuck and sets an enabled realized-loss gate's loss budget to zero. Non-loss-making closes remain eligible, and matching resting reduce-only limit closes within tolerance are preserved while a positive loss-gate cap is transiently degraded to zero. | `risk.input.status`, `order.resting_close_preserved` events and regression tests |
 | Live fill fee normalization | Best-effort contract | Quote fee → fresh conversion → exchange rate → `live.fills.fallback_fee_fraction` | Per-fill metadata, warning summary, policy tests |
 | Legacy fill-event cache | Repair or rebuild | Safe metadata repair or known exchange repair; otherwise quarantine and exchange rebuild | Backup path, startup migration tests |
 | Other required trading input | Unavailable/raise | Only a documented, approved fallback | Visibility, bounds, regression tests |
