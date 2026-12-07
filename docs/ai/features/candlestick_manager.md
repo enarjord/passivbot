@@ -273,9 +273,9 @@ this acquisition optimization does not relax full-coverage EMA readiness or fabr
    warmup remains unavailable until enough real buckets exist; pre-listing hours are never
    synthesized. A zero OHLCV network budget disables candidate fetches even when entry slots are
    open.
-   When enabled and supported by CCXT Pro, proven-final public 1m WebSocket rows for flat forager
-   candidates are persisted through the same canonical candle path as REST rows. Because CCXT may
-   repeat a sliding cache, the first nonempty snapshot of each watcher session only primes
+   When enabled and supported by CCXT Pro, proven-final public 1m WebSocket rows for urgent symbols
+   and flat forager candidates are persisted through the same canonical candle path as REST rows.
+   Because CCXT may repeat a sliding cache, the first nonempty snapshot of each watcher session only primes
    provenance. A changed row may correct its existing canonical timestamp, but extending canonical
    history requires a fresh successor timestamp proving a trusted preceding bucket closed;
    processing time is not post-boundary transport provenance. The current in-progress minute is
@@ -292,10 +292,10 @@ this acquisition optimization does not relax full-coverage EMA readiness or fabr
    bounded REST overlap even while the persisted WebSocket tail is current; a successful REST
    omission alone does not disprove a validated WebSocket candle. Repeated stream or ingestion errors
    enter a bounded cooldown while REST continues, then retry automatically. The subscription
-   reconciler remains alive when the transport is configured but no side is yet in forager mode, so
-   runtime mode transitions are handled without restart. Dynamic subscriptions include only sides
-   currently using forager mode, follow their flat approved universe, and are removed when a symbol
-   enters the urgent active-candle universe. Removal requests the CCXT Pro unsubscribe while the
+   reconciler remains alive when no side is in forager mode. The 300-subscription cap gives held
+   positions and resting orders first priority, followed by other urgent symbols and approved
+   candidates on sides using forager mode. A watched symbol keeps its subscription when it moves
+   between these groups and remains selected. Removal requests the CCXT Pro unsubscribe while the
    watcher still owns its pending `watch_ohlcv` future, lets that watcher consume the transport's
    unsubscribe wake-up, and uses cancellation only as a bounded fallback. Restart cleanup awaits
    this owner-managed teardown before closing exchange clients. An internal restart request only
@@ -588,6 +588,12 @@ boundary must not be bridged by a projected candle; retrieval delay after finali
 is a separate availability problem.
 
 ## Live EMA preparation pacing
+
+Live urgent 1m reads with a regular refresh TTL can poll for a single missing newly finalized
+candle two seconds after the minute boundary, even when the previous REST checkpoint is within the
+TTL. A canonical WebSocket candle is available as soon as it is verified and persisted. Concurrent
+boundary polls recheck the checkpoint under the fetch lock. A completed poll with no new candle
+returns to the regular retry policy. Cache-only reads and older gaps retain their existing policy.
 
 Live EMA preparation keeps serial symbol loading when candle fetch pacing is positive and parallel
 loading when it is zero. Position symbols remain first in the ordered list. It does not add a sleep

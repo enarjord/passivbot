@@ -4184,36 +4184,22 @@ class BinanceFetcher(BaseFetcher):
             str(raw.get("symbol")),
         )
 
-    def _raise_if_binance_page_cannot_advance(
-        self,
+    @staticmethod
+    def _binance_full_page_cursor(
         *,
         surface: str,
-        full_page: bool,
         cursor: int,
         max_ts: int,
         boundary_count: int,
         limit: int,
     ) -> int:
-        """Return the next inclusive-or-exclusive time cursor for one Binance page.
-
-        A short page has exhausted its window, so the next query starts after the
-        page maximum. A full page may still have unseen rows on that maximum
-        millisecond. Resume there and let the caller deduplicate. A full page that
-        does not move past the current cursor, or that is filled by one
-        millisecond, cannot prove those rows were not truncated.
-        """
-        if full_page and (max_ts <= cursor or boundary_count >= limit):
+        """Overlap the newest millisecond of a full page to retain tied rows."""
+        if max_ts <= cursor or boundary_count >= limit:
             raise AuthoritativeSurfaceUnavailable(
                 "fills",
                 f"Binance {surface} full page cannot prove the boundary millisecond",
             )
-        next_cursor = max_ts if full_page else max_ts + 1
-        if next_cursor <= cursor:
-            raise AuthoritativeSurfaceUnavailable(
-                "fills",
-                f"Binance {surface} pagination cursor did not advance",
-            )
-        return next_cursor
+        return max_ts
 
     def _explicit_window_for_full_omitted_page(
         self,
@@ -4291,13 +4277,9 @@ class BinanceFetcher(BaseFetcher):
             since_ms = max(0, until_ms - _BINANCE_DEFAULT_LOOKBACK_MS)
         elif until_ms is None:
             until_ms = int(self._now_func()) + _BINANCE_OPEN_ENDED_MARGIN_MS
-        week_buffer_ms = 1000 * 60 * 60 * 24 * 6.95
-        params = {
-            "incomeType": income_type,
-            "limit": self.income_limit,
-            "startTime": int(since_ms),
-            "endTime": int(min(int(until_ms), int(since_ms) + week_buffer_ms)),
-        }
+        week_buffer_ms = int(1000 * 60 * 60 * 24 * 6.95)
+        cursor = int(since_ms)
+        end_bound = int(until_ms)
         events: List[Dict[str, object]] = []
         seen_ids: set[Tuple[object, ...]] = set()
         for raw in omitted_payload or []:
@@ -4309,9 +4291,16 @@ class BinanceFetcher(BaseFetcher):
             events.append(event)
         previous_key: Optional[Tuple[Tuple[str, object], ...]] = None
         fetch_count = 0
-        while True:
+        while cursor <= end_bound:
             if self._stop_requested():
                 raise asyncio.CancelledError("shutdown requested during Binance income fetch")
+            window_end = min(end_bound, cursor + week_buffer_ms)
+            params = {
+                "incomeType": income_type,
+                "limit": self.income_limit,
+                "startTime": cursor,
+                "endTime": window_end,
+            }
             key = _check_pagination_progress(
                 previous_key,
                 params,
@@ -4325,6 +4314,8 @@ class BinanceFetcher(BaseFetcher):
             previous_key = key
             fetch_count += 1
             payload = await income_method(params=params)
+            if not isinstance(payload, list):
+                raise AuthoritativeSurfaceUnavailable("fills", "Binance income page is not a list")
             if fetch_count > 1:
                 payload_size = len(payload) if payload else 0
                 # Only log at INFO when there's actual data; DEBUG otherwise
@@ -4336,12 +4327,6 @@ class BinanceFetcher(BaseFetcher):
                     _format_ms(params.get("endTime")),
                     payload_size,
                 )
-            if payload == []:
-                if params["startTime"] + week_buffer_ms >= until_ms:
-                    break
-                params["startTime"] = int(params["startTime"] + week_buffer_ms)
-                params["endTime"] = int(min(until_ms, params["startTime"] + week_buffer_ms))
-                continue
             page = sorted(
                 (
                     (raw, self._normalize_income(raw, income_type=income_type))
@@ -4349,27 +4334,23 @@ class BinanceFetcher(BaseFetcher):
                 ),
                 key=lambda item: int(item[1]["timestamp"]),
             )
-            max_ts = int(page[-1][1]["timestamp"])
-            boundary_count = sum(1 for _raw, event in page if int(event["timestamp"]) == max_ts)
             for raw, event in page:
                 identity = self._income_pagination_identity(raw, event)
                 if identity in seen_ids:
                     continue
                 seen_ids.add(identity)
                 events.append(event)
-            cursor = int(params["startTime"])
-            next_start = self._raise_if_binance_page_cannot_advance(
+            if len(payload) < self.income_limit:
+                cursor = window_end + 1
+                continue
+            max_ts = int(page[-1][1]["timestamp"])
+            cursor = self._binance_full_page_cursor(
                 surface="income",
-                full_page=len(payload) >= self.income_limit,
                 cursor=cursor,
                 max_ts=max_ts,
-                boundary_count=boundary_count,
+                boundary_count=sum(1 for _, event in page if int(event["timestamp"]) == max_ts),
                 limit=self.income_limit,
             )
-            params["startTime"] = int(next_start)
-            params["endTime"] = int(min(until_ms, params["startTime"] + week_buffer_ms))
-            if params["startTime"] > until_ms:
-                break
         return sorted(events, key=lambda event: int(event["timestamp"]))
 
     async def _fetch_symbol_trades(
@@ -4433,6 +4414,8 @@ class BinanceFetcher(BaseFetcher):
                     limit=limit,
                     params=dict(params),
                 )
+                if not isinstance(batch, list):
+                    raise AuthoritativeSurfaceUnavailable("fills", "Binance trade page is not a list")
                 if fetch_count > 1:
                     batch_size = len(batch) if batch else 0
                     # Only log at INFO when there's actual data; DEBUG otherwise
@@ -4445,39 +4428,31 @@ class BinanceFetcher(BaseFetcher):
                         _format_ms(params["endTime"]),
                         batch_size,
                     )
-                if not batch:
+                for trade in batch:
+                    fetched[_binance_trade_id(trade)] = trade
+                if len(batch) < limit:
                     cursor = window_end + 1
                     continue
                 timestamps: List[int] = []
                 for trade in batch:
-                    fetched[_binance_trade_id(trade)] = trade
                     raw_ts = trade.get("timestamp")
                     if raw_ts in (None, ""):
                         raw_ts = (trade.get("info") or {}).get("time")
                     if raw_ts not in (None, ""):
                         timestamps.append(int(raw_ts))
-                full_page = len(batch) >= limit
                 if len(timestamps) != len(batch):
-                    if full_page:
-                        raise AuthoritativeSurfaceUnavailable(
-                            "fills",
-                            "Binance trade full page lacks a timestamp",
-                        )
-                    # A short page has exhausted [cursor, window_end]. Advance
-                    # to the next window instead of trusting an unsorted tail.
-                    cursor = window_end + 1
-                    continue
+                    raise AuthoritativeSurfaceUnavailable(
+                        "fills",
+                        "Binance trade full page lacks a timestamp",
+                    )
                 max_ts = max(timestamps)
-                cursor = self._raise_if_binance_page_cannot_advance(
+                cursor = self._binance_full_page_cursor(
                     surface="trade",
-                    full_page=full_page,
                     cursor=cursor,
                     max_ts=max_ts,
                     boundary_count=sum(1 for ts in timestamps if ts == max_ts),
                     limit=limit,
                 )
-                if cursor > end_bound:
-                    break
 
             ordered = sorted(
                 fetched.values(),

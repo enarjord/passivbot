@@ -1683,6 +1683,7 @@ class Passivbot:
             config, "enable_archive_candle_fetch", False
         )
         cm_kwargs["archive_enabled"] = bool(archive_enabled)
+        cm_kwargs["urgent_1m_symbols_provider"] = self._urgent_active_candle_symbols
         self.cm = CandlestickManager(**cm_kwargs)
         self.cm.set_stop_requested_callback(self._shutdown_requested)
         self.market_snapshot_provider = MarketSnapshotProvider(
@@ -19354,14 +19355,7 @@ class Passivbot:
                 await asyncio.gather(task, return_exceptions=True)
 
     async def update_ohlcvs_1m_for_actives(self) -> bool:
-        """Ensure active symbols have fresh 1m candles in CandlestickManager (<=60s old).
-
-        Uses CandlestickManager.get_candles with max_age_ms=60_000 so it refreshes
-        only when its internal last refresh is older than the TTL. Fetches a small
-        recent window ending at the latest finalized minute.
-        """
-        # 1m candles only finalize once per minute; refreshing more often wastes API budget.
-        # Use 60s TTL so each symbol is fetched at most once per minute.
+        """Refresh active symbols through the latest finalized 1m candle."""
         max_age_ms = 60_000
         try:
             now = Passivbot._completed_candle_health_now_ms(self)
