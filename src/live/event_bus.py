@@ -2212,6 +2212,76 @@ def _format_console_balance_changed(event: LiveEvent) -> str:
     return f"{rendered} assets={sample}" if sample else rendered
 
 
+def _format_startup_inactive_reason(reason: str, side_data: Mapping[str, Any]) -> str:
+    if reason == "max_positions_zero":
+        return "max_positions=0"
+    if reason == "max_positions_non_positive":
+        max_positions = _data_int(side_data, "max_positions")
+        return (
+            f"max_positions={max_positions}"
+            if max_positions is not None
+            else "max_positions<=0"
+        )
+    if reason == "max_positions_non_finite":
+        return "max_positions=non-finite"
+    if reason == "twel_zero":
+        return "TWEL=0%"
+    if reason == "twel_non_positive":
+        twel = _data_number(side_data, "total_wallet_exposure_limit_ratio")
+        return f"TWEL={twel:.0%}" if twel is not None and math.isfinite(twel) else "TWEL<=0%"
+    if reason == "twel_non_finite":
+        return "TWEL=non-finite"
+    return _format_console_label(reason)
+
+
+def format_startup_side_activity_summary(side_activity: Mapping[str, Any]) -> str | None:
+    """Format a bounded startup side-activity observation for console/text projection."""
+    sides = side_activity.get("sides")
+    if not isinstance(sides, Mapping):
+        return None
+    parts = []
+    for side, title in (("long", "Long"), ("short", "Short")):
+        entry = sides.get(side)
+        if not isinstance(entry, Mapping):
+            return None
+        enabled = entry.get("enabled")
+        active = entry.get("active")
+        if type(enabled) is not bool or type(active) is not bool:
+            return None
+        if not enabled:
+            parts.append(f"{title}: disabled")
+        elif active:
+            parts.append(f"{title}: enabled")
+        else:
+            raw_reasons = entry.get("inactive_reasons")
+            reasons = [
+                _format_startup_inactive_reason(str(reason), entry)
+                for reason in (
+                    raw_reasons if isinstance(raw_reasons, (list, tuple)) else ()
+                )
+                if str(reason) != "side_disabled"
+            ]
+            if reasons:
+                parts.append(f"{title}: enabled (inactive: {', '.join(reasons)})")
+            else:
+                parts.append(f"{title}: enabled (inactive)")
+    return "; ".join(parts)
+
+
+def format_bot_started_console(data: Mapping[str, Any]) -> str:
+    """Project `bot.started` with optional bounded side-activity summary."""
+    side_activity = data.get("side_activity")
+    if not isinstance(side_activity, Mapping):
+        return "[bot] started"
+    summary = format_startup_side_activity_summary(side_activity)
+    if not summary:
+        return "[bot] started"
+    rendered = f"[bot] started | {summary}"
+    if side_activity.get("entries_active") is False:
+        rendered += "; entries disabled on both sides; held-position management follows configured modes"
+    return rendered
+
+
 def format_memory_snapshot_console(data: Mapping[str, Any]) -> str:
     """Project a bounded memory snapshot without retaining diagnostic samples."""
     rss_bytes = _data_int(data, "rss_bytes")
@@ -3590,6 +3660,8 @@ def format_console_event(event: LiveEvent) -> str:
         and event.reason_code == ReasonCodes.PERIODIC_HEALTH_SUMMARY
     ):
         return format_periodic_health_summary(event.data)
+    if event.event_type == EventTypes.BOT_STARTED:
+        return format_bot_started_console(event.data)
     if event.event_type == EventTypes.BOT_READY:
         return "[boot] startup checks complete"
     if event.event_type == EventTypes.FILL_INGESTED:

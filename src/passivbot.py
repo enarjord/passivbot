@@ -113,6 +113,7 @@ from live.event_bus import (
     format_market_snapshot_diagnostic_console,
     format_memory_snapshot_console,
     format_periodic_health_summary,
+    format_startup_side_activity_summary,
     split_health_console,
     LIVE_EVENT_CONSOLE_ENV,
     LIVE_EVENT_DEBUG_PROFILE_ENV,
@@ -139,7 +140,7 @@ from live.planning_snapshot import PlanningSnapshot, PlanningSnapshotUnavailable
 from passivbot_exceptions import RestartBotException, FatalBotException
 from live import exchange_params, planner_inputs
 import passivbot_monitor as pb_monitor
-from typing import Dict, Iterable, Tuple, List, Optional, Any, Callable
+from typing import Dict, Iterable, Mapping, Tuple, List, Optional, Any, Callable
 from config import get_template_config, load_input_config, prepare_config
 from config.schema import STARTER_LIVE_USER
 from config.policy import minimum_cost_filter
@@ -2521,59 +2522,57 @@ class Passivbot:
         )
         return bool(synced_clients)
 
-    def _log_startup_banner(self) -> None:
-        """Log a startup banner with key configuration info."""
-        from datetime import datetime, timezone
-
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        user = self.user
-        exchange = self.exchange
-
+    def _build_startup_side_activity(self) -> dict[str, Any]:
+        """Build the bounded per-side permission and effective entry activity observation."""
         activation = side_activation(self.config)
-        active_sides: dict[str, bool] = {}
-        position_limits = []
-        exposure_limits = []
-        activation_descriptions: dict[str, str] = {}
-        for side, label in (("long", "L"), ("short", "S")):
+        sides: dict[str, dict[str, Any]] = {}
+        for side in ("long", "short"):
             if not activation[side]:
-                active_sides[side] = False
-                position_limits.append(f"{label}:disabled")
-                exposure_limits.append(f"{label}:disabled")
-                activation_descriptions[side] = "disabled"
+                sides[side] = {
+                    "enabled": False,
+                    "active": False,
+                    "max_positions": None,
+                    "total_wallet_exposure_limit_ratio": None,
+                    "inactive_reasons": ["side_disabled"],
+                }
                 continue
 
             raw_max_positions = float(self.bot_value(side, "n_positions") or 0.0)
-            max_positions = (
-                int(round(raw_max_positions)) if math.isfinite(raw_max_positions) else 0
-            )
-            twel = float(self.bot_value(side, "total_wallet_exposure_limit_ratio") or 0.0)
-            has_positions = math.isfinite(raw_max_positions) and max_positions > 0
-            has_twel = math.isfinite(twel) and twel > 0.0
+            max_positions_finite = math.isfinite(raw_max_positions)
+            max_positions = int(round(raw_max_positions)) if max_positions_finite else None
+            raw_twel = float(self.bot_value(side, "total_wallet_exposure_limit_ratio") or 0.0)
+            twel_finite = math.isfinite(raw_twel)
+            twel = raw_twel if twel_finite else None
+
+            has_positions = max_positions is not None and max_positions > 0
+            has_twel = twel is not None and twel > 0.0
             is_active = has_positions and has_twel
-            active_sides[side] = is_active
+            inactive_reasons: list[str] = []
+            if not has_positions:
+                if not max_positions_finite:
+                    inactive_reasons.append("max_positions_non_finite")
+                elif max_positions == 0:
+                    inactive_reasons.append("max_positions_zero")
+                else:
+                    inactive_reasons.append("max_positions_non_positive")
+            if not has_twel:
+                if not twel_finite:
+                    inactive_reasons.append("twel_non_finite")
+                elif twel == 0.0:
+                    inactive_reasons.append("twel_zero")
+                else:
+                    inactive_reasons.append("twel_non_positive")
 
-            if is_active:
-                position_limits.append(f"{label}:{max_positions}")
-                exposure_limits.append(f"{label}:{twel:.0%}")
-                activation_descriptions[side] = "enabled"
-            else:
-                position_limits.append(f"{label}:inactive")
-                exposure_limits.append(f"{label}:inactive")
-                reasons = []
-                if not has_positions:
-                    pos_label = (
-                        str(max_positions)
-                        if math.isfinite(raw_max_positions)
-                        else str(raw_max_positions)
-                    )
-                    reasons.append(f"max_positions={pos_label}")
-                if not has_twel:
-                    twel_label = f"{twel:.0%}" if math.isfinite(twel) else str(twel)
-                    reasons.append(f"TWEL={twel_label}")
-                activation_descriptions[side] = f"enabled (inactive: {', '.join(reasons)})"
+            sides[side] = {
+                "enabled": True,
+                "active": is_active,
+                "max_positions": max_positions,
+                "total_wallet_exposure_limit_ratio": twel,
+                "inactive_reasons": inactive_reasons,
+            }
 
-        long_active = active_sides["long"]
-        short_active = active_sides["short"]
+        long_active = bool(sides["long"]["active"])
+        short_active = bool(sides["short"]["active"])
         if long_active and short_active:
             mode = "LONG + SHORT"
         elif long_active:
@@ -2582,6 +2581,55 @@ class Passivbot:
             mode = "SHORT only"
         else:
             mode = "DISABLED"
+        return {
+            "mode": mode,
+            "entries_active": long_active or short_active,
+            "sides": sides,
+        }
+
+    def _try_build_startup_side_activity(self) -> dict[str, Any] | None:
+        """Build startup side activity when prepared bot activation flags are present."""
+        config = getattr(self, "config", None)
+        bot_cfg = config.get("bot") if isinstance(config, Mapping) else None
+        if not (
+            isinstance(bot_cfg, Mapping)
+            and isinstance(bot_cfg.get("long"), Mapping)
+            and isinstance(bot_cfg.get("short"), Mapping)
+            and "enabled" in bot_cfg["long"]
+            and "enabled" in bot_cfg["short"]
+        ):
+            return None
+        return Passivbot._build_startup_side_activity(self)
+
+    def _log_startup_banner(self) -> None:
+        """Log a startup banner with key configuration info."""
+        from datetime import datetime, timezone
+
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        user = self.user
+        exchange = self.exchange
+
+        side_activity = getattr(self, "_startup_side_activity", None)
+        if not isinstance(side_activity, Mapping):
+            side_activity = Passivbot._build_startup_side_activity(self)
+        mode = str(side_activity["mode"])
+        sides = side_activity["sides"]
+
+        position_limits = []
+        exposure_limits = []
+        for side, label in (("long", "L"), ("short", "S")):
+            entry = sides[side]
+            if not entry["enabled"]:
+                position_limits.append(f"{label}:disabled")
+                exposure_limits.append(f"{label}:disabled")
+            elif entry["active"]:
+                position_limits.append(f"{label}:{int(entry['max_positions'])}")
+                exposure_limits.append(
+                    f"{label}:{float(entry['total_wallet_exposure_limit_ratio']):.0%}"
+                )
+            else:
+                position_limits.append(f"{label}:inactive")
+                exposure_limits.append(f"{label}:inactive")
 
         # Build content lines and calculate width dynamically
         line1 = f"  PASSIVBOT  │  {exchange}:{user}  │  {now}  "
@@ -2601,15 +2649,14 @@ class Passivbot:
         logging.info("╠%s╣", border)
         logging.info("║%s║", line2)
         logging.info("╚%s╝", border)
-        logging.info(
-            "[boot] side activation | Long: %s; Short: %s",
-            activation_descriptions["long"],
-            activation_descriptions["short"],
-        )
-        if not any(active_sides.values()):
-            logging.info(
-                "[boot] entries disabled on both sides; held-position management follows configured modes"
-            )
+        if not getattr(self, "_startup_side_activity_projected", False):
+            summary = format_startup_side_activity_summary(side_activity)
+            if summary:
+                logging.info("[boot] side activation | %s", summary)
+            if not side_activity["entries_active"]:
+                logging.info(
+                    "[boot] entries disabled on both sides; held-position management follows configured modes"
+                )
         runtime = self.runtime_identity
         dirty_suffix = "+dirty" if runtime.python_git_dirty else ""
         logging.info(
@@ -3097,7 +3144,9 @@ class Passivbot:
         """Initialise state, warm cached data, and launch background loops."""
         Passivbot._install_asyncio_runtime_exception_handler(self)
         Passivbot._startup_timing_begin(self)
-        self._log_startup_banner()
+        side_activity = Passivbot._try_build_startup_side_activity(self)
+        self._startup_side_activity = side_activity
+        self._startup_side_activity_projected = False
         runtime_data = self.runtime_identity.to_dict()
         if not self._runtime_manifest_written:
             try:
@@ -3124,6 +3173,8 @@ class Passivbot:
                 "start_time_ms": int(self.start_time_ms),
                 "runtime": runtime_data,
             }
+            if side_activity is not None:
+                bot_started_data["side_activity"] = side_activity
             if live_event_debug_profiles:
                 bot_started_data["live_event_debug_profiles"] = (
                     live_event_debug_profiles
@@ -3138,6 +3189,11 @@ class Passivbot:
                     "quote": self.quote,
                     "start_time_ms": int(self.start_time_ms),
                     "runtime": runtime_data,
+                    **(
+                        {"side_activity": side_activity}
+                        if side_activity is not None
+                        else {}
+                    ),
                     **(
                         {"live_event_debug_profiles": live_event_debug_profiles}
                         if live_event_debug_profiles
@@ -3154,7 +3210,7 @@ class Passivbot:
                 status="started",
                 data=runtime_data,
             )
-            self._emit_live_event(
+            bot_started_event = self._emit_live_event(
                 EventTypes.BOT_STARTED,
                 level="info",
                 component="lifecycle",
@@ -3162,6 +3218,14 @@ class Passivbot:
                 status="started",
                 data=bot_started_data,
             )
+            pipeline = getattr(self, "_live_event_pipeline", None)
+            self._startup_side_activity_projected = bool(
+                bot_started_event is not None
+                and side_activity is not None
+                and Passivbot._live_event_console_available(self)
+                and getattr(pipeline, "console_sink", None) is not None
+            )
+            self._log_startup_banner()
 
             # Random boot stagger to spread API load when multiple bots start simultaneously.
             # Applies BEFORE init_markets() so even the first API calls are staggered.
@@ -9552,9 +9616,16 @@ class Passivbot:
     def is_pside_enabled(self, pside):
         """Return whether explicit activation and capacity permit side entries."""
         from config.activation import side_enabled
-        return side_enabled(self.config, pside) and (
-            self.bot_value(pside, "total_wallet_exposure_limit_ratio") > 0.0
-            and self.bot_value(pside, "n_positions") > 0.0
+
+        if not side_enabled(self.config, pside):
+            return False
+        twel = float(self.bot_value(pside, "total_wallet_exposure_limit_ratio") or 0.0)
+        raw_n_positions = float(self.bot_value(pside, "n_positions") or 0.0)
+        return (
+            math.isfinite(twel)
+            and twel > 0.0
+            and math.isfinite(raw_n_positions)
+            and int(round(raw_n_positions)) > 0
         )
 
     def _strategy_initial_sizing_fraction(
