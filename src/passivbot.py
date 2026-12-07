@@ -19391,14 +19391,40 @@ class Passivbot:
                     )
                     break
                 try:
-                    await self.cm.get_candles(
-                        sym,
-                        start_ts=start_ts,
-                        end_ts=end_ts,
-                        max_age_ms=max_age_ms,
-                        strict=False,
-                        max_lookback_candles=window,
-                    )
+                    ws_audit_due = False
+                    if callable(getattr(self.cm, "refresh", None)) and callable(
+                        getattr(self.cm, "get_completed_candle_health", None)
+                    ):
+                        surface_health = Passivbot._candidate_candle_surface_health(
+                            self,
+                            sym,
+                            "1m",
+                            window,
+                            now_ms=now,
+                        )
+                        ws_audit_due = bool(
+                            surface_health.get("coverage_ok")
+                        ) and Passivbot._forager_ws_rest_audit_due(
+                            self,
+                            "1m",
+                            surface_health,
+                            now_ms=now,
+                        )
+                    if ws_audit_due:
+                        await self.cm.refresh(
+                            sym,
+                            through_ts=end_ts,
+                            force_overlap=True,
+                        )
+                    else:
+                        await self.cm.get_candles(
+                            sym,
+                            start_ts=start_ts,
+                            end_ts=end_ts,
+                            max_age_ms=max_age_ms,
+                            strict=False,
+                            max_lookback_candles=window,
+                        )
                     if fetch_delay_s > 0:
                         await Passivbot._sleep_unless_shutdown(
                             self, fetch_delay_s, stage="active_candle_refresh"

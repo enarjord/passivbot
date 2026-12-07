@@ -1856,6 +1856,96 @@ async def test_forager_due_ws_audit_forces_rest_overlap(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_active_refresh_due_ws_audit_forces_rest_overlap(monkeypatch):
+    import passivbot as passivbot_module
+
+    symbol = "BTC/USDT:USDT"
+    now_ms = 100 * ONE_MIN_MS
+    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: now_ms)
+    monkeypatch.setattr(
+        Passivbot,
+        "_urgent_active_candle_symbols",
+        lambda _bot: [symbol],
+    )
+    monkeypatch.setattr(
+        Passivbot,
+        "_completed_candle_freshness_signature",
+        lambda *_args, **_kwargs: ("sig", []),
+    )
+
+    class _AuditCM:
+        default_window_candles = 120
+
+        def __init__(self):
+            self.refresh_calls = []
+
+        def is_rate_limited(self):
+            return False
+
+        def get_completed_candle_health(self, *_args, **_kwargs):
+            return {}
+
+        async def refresh(self, called_symbol, **kwargs):
+            self.refresh_calls.append((called_symbol, kwargs))
+
+        async def get_candles(self, *_args, **_kwargs):
+            raise AssertionError("due WS audit on active symbol must force REST overlap")
+
+    class _Ledger:
+        def __init__(self):
+            self.stamped = []
+
+        def stamp(self, *args, **kwargs):
+            self.stamped.append((args, kwargs))
+
+    ledger = _Ledger()
+    bot = SimpleNamespace(
+        config={
+            "live": {
+                "candles": {
+                    "forager_ws_candle_rest_audit_minutes": 30,
+                }
+            }
+        },
+        stop_signal_received=False,
+        _shutdown_in_progress=False,
+        cm=_AuditCM(),
+        _get_fetch_delay_seconds=lambda: 0.0,
+        _maybe_log_candle_refresh=lambda *args, **kwargs: None,
+        _ensure_freshness_ledger=lambda: ledger,
+    )
+    health = {
+        "coverage_ok": True,
+        "age_ms": 0,
+        "last_cached_ts": now_ms - ONE_MIN_MS,
+        "missing_candles": 0,
+        "tail_gap_candles": 0,
+        "tail_only": False,
+        "leading_gap_only": False,
+        "no_basis": False,
+        "last_refresh_ms": now_ms - 31 * ONE_MIN_MS,
+        "last_ws_persist_ms": now_ms - ONE_MIN_MS,
+        "ws_persisted_contributed_to_tail": True,
+    }
+    monkeypatch.setattr(
+        Passivbot,
+        "_candidate_candle_surface_health",
+        lambda *_args, **_kwargs: dict(health),
+    )
+
+    assert await Passivbot.update_ohlcvs_1m_for_actives(bot) is True
+    assert bot.cm.refresh_calls == [
+        (
+            symbol,
+            {
+                "through_ts": now_ms - ONE_MIN_MS,
+                "force_overlap": True,
+            },
+        )
+    ]
+
+
+@pytest.mark.asyncio
 async def test_force_overlap_refresh_fetches_when_canonical_tail_is_fresh(
     tmp_path,
 ):
