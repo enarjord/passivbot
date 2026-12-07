@@ -2,8 +2,10 @@
 
 Normal loading accepts only the final canonical `config_version: "v9.0.0"` layout.
 It applies documented defaults and rejects unknown, conflicting and retired fields.
-Formatting does not migrate policy. Unreleased intermediate v9 layouts, `pb_multi`
-and pre-v8 layouts are not supported compatibility formats.
+Formatting does not migrate policy. Unreleased intermediate v9 layouts (except
+[pre-additive v9 configurations](#pre-additive-v9-configurations), which
+`migrate-config-v9` converts), `pb_multi` and pre-v8 layouts are not supported
+compatibility formats.
 
 The explicit offline converter writes config and a change report. It makes no exchange
 requests and starts no bot. Keep original source/config pairs and inspect the report
@@ -139,8 +141,9 @@ ranges as explicit side policy, including equal-valued pins; it does not replace
 profiles with the new common starter. By default, it explicitly writes `enabled: true` for both
 sides and reports the choice, preserving search reachability when a side starts with zero capacity.
 Zero capacity still prevents entries; it no longer implicitly sets held-position management
-to Manual. New v9 configs instead default to disabled sides. No intermediate dev-v9 migration
-is added.
+to Manual. New v9 configs instead default to disabled sides. No general intermediate dev-v9
+migration is added (see [Pre-additive v9 configurations](#pre-additive-v9-configurations)
+for converting pre-additive v9 configs).
 
 To deliberately refactor the migrated policy, use the same optional
 [`--disabled-sides` and `--bot-layout` flags](tools.md#optional-directional-refactoring)

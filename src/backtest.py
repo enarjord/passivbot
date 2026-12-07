@@ -145,6 +145,7 @@ from hlcvs_manifest import (
     manifest_has_required_schema,
     save_numpy_artifact_with_hash,
     verify_hlcvs_manifest,
+    verify_hlcvs_btc_artifacts,
     verify_hlcvs_manifest_metadata,
     write_hlcvs_manifest,
 )
@@ -712,6 +713,38 @@ def _build_hlcvs_bundle(
 _HLCVS_VALIDATION_TARGET_CHUNK_BYTES = 64 * 1024 * 1024
 
 
+def _aligned_interval_tail_geometry(
+    end: int,
+    n_rows: int,
+    *,
+    prepared_interval: int = 1,
+    data_interval: int = 1,
+    first_ts_ms: int | None = None,
+) -> tuple[int, int, int]:
+    """Return ``(offset_bars, total_bars, last_bar)`` matching ``align_and_aggregate_hlcvs``."""
+    interval = max(1, int(prepared_interval))
+    if int(data_interval) == interval or interval <= 1:
+        total_bars = int(n_rows)
+        last_bar = min(int(end), total_bars - 1) if total_bars > 0 else -1
+        return 0, total_bars, last_bar
+    offset_bars = 0
+    if first_ts_ms is not None:
+        interval_ms = interval * 60_000
+        remainder = int(first_ts_ms) % interval_ms
+        if remainder != 0:
+            offset_bars = int((interval_ms - remainder) // 60_000)
+    aligned_rows = max(0, int(n_rows) - offset_bars)
+    total_bars = aligned_rows // interval
+    if total_bars <= 0:
+        return offset_bars, 0, -1
+    last_idx_1m = int(end) - offset_bars
+    if last_idx_1m < 0:
+        return offset_bars, total_bars, -1
+    last_idx_1m = min(last_idx_1m, aligned_rows - 1)
+    last_bar = min(((last_idx_1m + 1) // interval) - 1, total_bars - 1)
+    return offset_bars, total_bars, last_bar
+
+
 def _validate_hlcvs_valid_windows(
     hlcvs,
     timestamps,
@@ -771,6 +804,16 @@ def _validate_hlcvs_valid_windows(
                 f"GPU gap validation, got {candle_interval_minutes!r}"
             )
         prepared_interval = int(prepared_interval_float)
+        data_interval = 1
+        first_ts_ms = (
+            int(timestamps_arr[0])
+            if timestamps_arr is not None and len(timestamps_arr) > 0
+            else None
+        )
+        if timestamps_arr is not None and len(timestamps_arr) >= 2:
+            if int(timestamps_arr[1]) - int(timestamps_arr[0]) == prepared_interval * 60_000:
+                data_interval = prepared_interval
+        one_day_bars = (24 * 60) // max(1, prepared_interval)
         for payload_idx, (col, start, end) in enumerate(valid_windows):
             if start <= end and bool(np.isnan(hlcvs_arr[start, col, :3]).all()):
                 raise ValueError(
@@ -778,17 +821,38 @@ def _validate_hlcvs_valid_windows(
                     f"coin={coins_order[payload_idx]} payload_index={payload_idx} "
                     f"source_column={col} first_valid_index={start} rows={n_rows}"
                 )
-            if (
-                start <= end
-                and end + 1400 * prepared_interval < n_rows
-                and bool(np.isnan(hlcvs_arr[end, col, :3]).all())
-            ):
-                raise ValueError(
-                    "all-NaN H/L/C is not allowed at a forced-delist endpoint: "
-                    f"coin={coins_order[payload_idx]} payload_index={payload_idx} "
-                    f"source_column={col} last_valid_index={end} rows={n_rows} "
-                    f"candle_interval_minutes={prepared_interval}"
+            if start <= end:
+                offset_bars, total_bars, last_bar = _aligned_interval_tail_geometry(
+                    end,
+                    n_rows,
+                    prepared_interval=prepared_interval,
+                    data_interval=data_interval,
+                    first_ts_ms=first_ts_ms,
                 )
+                if last_bar >= 0 and (total_bars - 1 - last_bar) > one_day_bars:
+                    if data_interval == prepared_interval or prepared_interval <= 1:
+                        endpoint_invalid = bool(np.isnan(hlcvs_arr[end, col, :3]).all())
+                    else:
+                        bar_start = offset_bars + last_bar * prepared_interval
+                        bucket_hlc = hlcvs_arr[bar_start : min(n_rows, bar_start + prepared_interval), col, :3]
+                        gap_rows = np.isnan(bucket_hlc).all(axis=1)
+                        float32_max = float(np.finfo(np.float32).max)
+                        zero_floor = (
+                            float(np.nextafter(np.float32(0.0), np.float32(1.0), dtype=np.float32)) / 2.0
+                        )
+                        malformed_rows = (
+                            ~np.isfinite(bucket_hlc)
+                            | (bucket_hlc <= zero_floor)
+                            | (bucket_hlc > float32_max)
+                        ).any(axis=1) & ~gap_rows
+                        endpoint_invalid = bool(gap_rows.all() or malformed_rows.any())
+                    if endpoint_invalid:
+                        raise ValueError(
+                            "all-NaN H/L/C is not allowed at a forced-delist endpoint: "
+                            f"coin={coins_order[payload_idx]} payload_index={payload_idx} "
+                            f"source_column={col} last_valid_index={end} rows={n_rows} "
+                            f"candle_interval_minutes={prepared_interval}"
+                        )
 
     column_events: dict[int, dict[int, int]] = {}
     for col, start, end in valid_windows:
@@ -2078,6 +2142,73 @@ def load_coins_hlcvs_from_cache(
     return None
 
 
+def _complete_cached_btc_benchmark(cache_dir, cache_hash, exchange, incoming_btc):
+    """Borrow only verified benchmark/clock evidence when the incoming denomination is wholly absent."""
+    incoming = np.asarray(incoming_btc)
+    if incoming.ndim != 1 or incoming.size == 0 or not np.isnan(incoming).all():
+        return None
+    try:
+        evidence = verify_hlcvs_btc_artifacts(
+            cache_dir, expected_cache_hash=cache_hash, expected_exchange=exchange,
+        )
+        _, prices, timestamps = evidence
+        if (prices.ndim == timestamps.ndim == 1 and prices.size > 0
+                and prices.size == timestamps.size and np.isfinite(prices).all()
+                and np.all(prices > 0.0) and np.isfinite(timestamps).all()
+                and np.all(timestamps[1:] > timestamps[:-1])):
+            return evidence
+    except (HlcvsManifestError, OSError, TypeError, ValueError) as exc:
+        logging.info("[hlcvs] cannot retain an unverified BTC benchmark in %s: %s", cache_dir, exc)
+    return None
+
+
+def _cached_btc_for_clock(prices, old_timestamps, timestamps):
+    """Reuse factual BTC prices only at exact timestamps; never fill or invent a prefix."""
+    requested = np.asarray(timestamps)
+    if requested.ndim != 1 or requested.size == 0:
+        return None
+    indices = np.searchsorted(old_timestamps, requested)
+    if np.any(indices >= old_timestamps.size) or not np.array_equal(old_timestamps[indices], requested):
+        return None
+    return prices[indices]
+
+
+def _replace_staged_btc_benchmark(cache_dir, config, exchange, cache_hash, coins, hlcvs,
+                                  mss, btc_prices, timestamps, warmup_minutes, compressed):
+    """Publish fresh candle/fact corrections with an independently verified, clock-aligned benchmark."""
+    manifest = load_hlcvs_manifest(cache_dir)
+    hashes = {name: manifest["files"][name]["sha256"] for name in ("hlcvs", "timestamps")}
+    target = cache_dir / ("btc_usd_prices.npy.gz" if compressed else "btc_usd_prices.npy")
+    with (gzip.open(target, "wb", compresslevel=1) if compressed else target.open("wb")) as stream:
+        hashes["btc_usd_prices"] = save_numpy_artifact_with_hash(stream, btc_prices)
+    with (cache_dir / "market_specific_settings.json").open("w") as stream:
+        json.dump(mss, stream)
+    manifest = build_hlcvs_manifest(
+        config=config, exchange=exchange, cache_hash=cache_hash, coins=list(coins),
+        hlcvs=hlcvs, mss=mss, btc_usd_prices=btc_prices, timestamps=timestamps,
+        warmup_minutes=warmup_minutes, compressed=compressed, precomputed_array_hashes=hashes,
+    )
+    offline_snapshot = mss.get("__meta__", {}).get("offline_snapshot")
+    if offline_snapshot is not None:
+        manifest.setdefault("preparation", {})["offline_snapshot"] = offline_snapshot
+    write_hlcvs_manifest(cache_dir, manifest)
+
+
+def _refreshed_retained_cache_facts(previous, incoming):
+    """Keep a retained clock's indexing while applying newer positive facts for matching markets."""
+    updated = deepcopy(previous)
+    for coin, old in previous.items():
+        if coin.startswith("__"):
+            continue
+        new = incoming.get(coin)
+        if (new is None or not _inception_market_identity_matches(old, new)
+                or _current_inception_timestamp(new) is None):
+            continue
+        updated[coin].update({key: value for key, value in new.items()
+                             if key.startswith("asset_inception_") or key == "inception_timestamp_ms"})
+    return updated
+
+
 def save_coins_hlcvs_to_cache(
     config,
     coins,
@@ -2196,10 +2327,41 @@ def save_coins_hlcvs_to_cache(
             is_compressed=is_compressed,
         )
         raise_if_backtest_cancel_requested("cache publish")
+        retained_facts = None
         with _hlcvs_cache_publish_lock(cache_dir):
+            benchmark = _complete_cached_btc_benchmark(cache_dir, cache_hash, exchange, btc_usd_prices)
             _assert_external_source_unchanged(config, exchange, source_revision)
-            _replace_hlcvs_cache_directory(cache_dir, tmp_cache_dir, backup_cache_dir)
-        published = True
+            if benchmark is not None:
+                metadata, previous_btc, previous_clock = benchmark
+                preserved_btc = _cached_btc_for_clock(previous_btc, previous_clock, timestamps)
+                if preserved_btc is not None:
+                    cached_mss = deepcopy(mss)
+                    btc_source = (metadata["market_specific_settings"].get("__meta__") or {}).get("btc_source_exchange")
+                    cached_mss["__meta__"] = {**(cached_mss.get("__meta__") or {}), "btc_source_exchange": btc_source}
+                    _replace_staged_btc_benchmark(
+                        tmp_cache_dir, config, exchange, cache_hash, coins, hlcvs, cached_mss,
+                        preserved_btc, timestamps, warmup_minutes, is_compressed,
+                    )
+                else:
+                    previous_mss = metadata["market_specific_settings"]
+                    retained_facts = (previous_mss, _refreshed_retained_cache_facts(previous_mss, mss))
+                    logging.info(
+                        "[hlcvs] retaining complete BTC cache: incoming clock exceeds verified benchmark; "
+                        "current USD replay remains uncached: %s", cache_dir,
+                    )
+            if retained_facts is None:
+                raise_if_backtest_cancel_requested("cache publish")
+                _assert_external_source_unchanged(config, exchange, source_revision)
+                _replace_hlcvs_cache_directory(cache_dir, tmp_cache_dir, backup_cache_dir)
+                published = True
+        if retained_facts is not None:
+            try:
+                _publish_refreshed_inception(cache_dir, *retained_facts)
+            except (OSError, HlcvsManifestError, portalocker.exceptions.LockException) as exc:
+                logging.warning(
+                    "[age] unable to publish retained inception metadata | error_type=%s",
+                    type(exc).__name__,
+                )
     finally:
         if not published and tmp_cache_dir.exists():
             shutil.rmtree(tmp_cache_dir, ignore_errors=True)

@@ -135,14 +135,29 @@ start. Failed writes propagate to the existing caller policy.
 
 ## Fill refresh replay reuse
 
+Cache loading, full-history reconstruction, and proof checks run in a worker thread.
+Replay writes to new accounting records and treats shared raw and fee evidence as read-only.
+Readers can still read the last published tape during replay. Cancellation drains the worker
+before releasing the lock. The refresh owner publishes the tape and its proof after
+persistence and metadata updates succeed.
+
+Cache ingestion and replay store supported raw payloads as compressed, process-local
+marshal v2 data. Cache files and pickled fill records carry expanded values. Unsupported
+evidence, including aliased mutable containers, stays expanded. Internal comparisons,
+serialization, and replay can read the stored raw evidence without changing the event.
+Public `event.raw` access materializes and retains a mutable plain list on that event.
+Its in-place changes are visible to later replay proof checks.
+
 A successful empty or exact-duplicate-only fetch may skip reconstruction after a full replay proves
 the complete ordered history is unchanged under the same fee policy and Hyperliquid replay suffix. Check duplicate rows after
 normalization, fee enrichment, source-ID replacement, and provenance handling. Only omitted
 replay-derived position annotations may be copied from the matching cached row for comparison.
 Changes to facts, explicit annotations, raw evidence, fees, or any PnL observation take the full
-path. The disposable proof owns a deep copy and is restored only after successful publication.
-It compares canonical rows and process-local type-preserving bytes for their raw evidence, fees,
-and provenance. Evidence outside the supported encoding keeps the exact recursive comparison.
+path. For encodable fills, the disposable proof retains a 32-byte SHA-256 digest of all fields
+in replay order. It hashes the event count and one length-framed, type-preserving event at a
+time, including source IDs, raw evidence, fees, and provenance. The digest must match before and
+after replay. Evidence outside the supported encoding uses a deep copy and exact recursive
+comparison. NaN prevents proof reuse. The proof is saved only after successful publication.
 Duplicate days are verified once using final annotated rows, so a missing or partially published
 file can be repaired without rewriting unchanged data. Fetches, failure propagation, coverage repair,
 metadata, and refresh checkpoints still run. Restart or loss of the proof requires a full replay
@@ -161,6 +176,12 @@ version, Python Git commit and tracked-dirty state, canonical config hash, Rust
 crate version, embedded Rust source fingerprint, loaded extension artifact hash,
 runtime start timestamp, and the local first-ingestion timestamp. It contains
 hashes rather than raw config, paths, commands, API payloads, or credentials.
+
+Fills can share an immutable in-memory snapshot of a small, flat runtime identity
+through a bounded cache. Public provenance access materializes a plain dictionary
+owned by that fill. Serialization returns detached provenance, and replay proofs
+still compare the original fields, scalar types, and signed zero. Unsupported
+runtime shapes retain their original structure and are copied independently.
 
 The runtime identity proves which local runtime first ingested a fill after this
 contract was introduced. Determining which historical runtime submitted an
@@ -263,9 +284,12 @@ logs, runtime windows, and immutable manifests.
    positions. Its interval half-width is Hyperliquid's fixed 1e-6 quote precision divided by
    the size, plus a relative slack of 1e-9. How the string spells trailing zeros does not
    change it. When the closing execution starts exactly at the proven size, the carried basis
-   is kept if it lies in the intersection of those intervals. Without a carried proof, or on
+   is kept if it lies in the intersection of those intervals. A reported zero confirms a
+   carried basis only at breakeven. When native PnL is absent or empty, explicit CCXT PnL
+   can price a flip or support replay within the same timestamp. Without a carried proof, or on
    disagreement, the basis comes from the exchange's `closedPnl`. That source requires every
-   component to report a nonzero value and the intervals to intersect. The quantity-weighted
+   component to report a nonzero value with a positive implied entry and the intervals
+   to intersect. The quantity-weighted
    implied entry is clamped into that intersection and must be positive. This also works when
    the cache starts mid-position. Component after-sizes use exact native arithmetic for
    component and same-millisecond chain ordering. The proof records the exact remaining
@@ -295,8 +319,8 @@ finite realized PnL. A full page that stalls on a timestamp cannot certify cover
 
 A flip yields two components of the same raw execution with distinct event and source IDs.
 Allocate gross realized PnL to the close and the reported fee in proportion to each leg's
-quantity at the common execution price. The native Hyperliquid fee already includes the
-builder fee. Missing fees continue through the existing best-effort fee policy. Retain raw
+quantity at the common execution price, assigning the fee remainder to the opening leg. The native
+Hyperliquid fee already includes the builder fee. Missing fees continue through the existing best-effort fee policy. Retain raw
 evidence and component roles for same-millisecond position replay. On cache load, reconstruct a
 legacy single-row flip only when its original execution reconciles to the retained identity,
 timestamp, market, side, price, total quantity and gross PnL. Missing or contradictory split

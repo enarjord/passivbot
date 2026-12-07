@@ -145,6 +145,18 @@ This payload boundary is observability-only. Exception propagation, retries, tim
 restart thresholds, fill-history refresh requests, cycle deferral, and trading behavior are
 unchanged.
 
+## Startup Side Activity
+
+`bot.started` carries a bounded `side_activity` object recording effective startup entry `mode`,
+`entries_active`, and per-side `long`/`short` permission (`enabled`), effective activity
+(`active`), finite `max_positions` and `total_wallet_exposure_limit_ratio` (null when disabled or
+non-finite), and bounded `inactive_reasons` (`side_disabled`, `max_positions_zero`,
+`max_positions_non_positive`, `max_positions_non_finite`, `twel_zero`, `twel_non_positive`,
+`twel_non_finite`). Startup emits `bot.started` before rendering the decorative startup banner from
+the same observation. When the structured console sink is active, `bot.started` owns the console
+side-activation summary and both-sides-inactive notice; the legacy `[boot] side activation` INFO
+lines run only as a fallback when structured console projection is unavailable.
+
 ## Memory Snapshots
 
 `resource.memory_snapshot` records the existing material memory diagnostic when it first becomes

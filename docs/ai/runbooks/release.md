@@ -27,7 +27,7 @@ control live processes merely because the threshold was crossed.
 
 `master` is the single active v9 release line. Apply the advisory trigger to its
 `Unreleased` entries and latest stable tag. Prepare release PRs against `master`.
-[`v8.2.0`](../../releases.md#v8-rollback-reference) is the final v8 tag.
+[`v8.2.1`](../../releases.md#v8-rollback-reference) is the final v8 tag.
 
 ## Choose The Version
 

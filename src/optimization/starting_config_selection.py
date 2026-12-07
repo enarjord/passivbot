@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from config.scoring import ObjectiveSpec, default_scoring_weights
+from config.scoring import ObjectiveBasis, ObjectiveSpec, default_scoring_weights
 from pareto_compress import compress_candidates
 from pareto_explorer import (
     ParetoCandidate,
@@ -65,7 +65,14 @@ def select_starting_config_artifacts(
     filter_by_limits: bool,
     max_count: int | None,
     scenario_labels: Sequence[str] | None = None,
+    objective_specs: Sequence[ObjectiveSpec] | None = None,
+    objective_bases: Sequence[ObjectiveBasis] | None = None,
 ) -> StartingConfigSelection:
+    """Load, limit-filter and optionally compress stored Pareto candidates.
+
+    ``objective_specs`` and their resolved ``objective_bases`` describe the current run's
+    scoring, so ``penalize_if: auto`` limits filter in the same direction as the optimizer.
+    """
     logging.warning(
         "Starting-config metric preselection trusts stored Pareto metrics and objectives "
         "without verifying that their coins, exchanges, date range, scenarios, or backtest "
@@ -92,6 +99,8 @@ def select_starting_config_artifacts(
             reducer_cfg=reducer_cfg,
             scenario_labels=scenario_labels,
             scoring_weights=default_scoring_weights(),
+            objective_specs=objective_specs,
+            objective_bases=objective_bases,
         )
         if not candidates:
             raise ValueError(

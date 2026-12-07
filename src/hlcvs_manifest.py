@@ -470,6 +470,20 @@ def verify_hlcvs_manifest_metadata(
     return metadata
 
 
+def verify_hlcvs_btc_artifacts(cache_dir, manifest=None, *, expected_cache_hash=None, expected_exchange=None):
+    """Verify cached benchmark/clock evidence without materializing the independent candle payload."""
+    manifest = load_hlcvs_manifest(cache_dir) if manifest is None else manifest
+    metadata = verify_hlcvs_manifest_metadata(
+        cache_dir, manifest, expected_cache_hash=expected_cache_hash, expected_exchange=expected_exchange,
+    )
+    files = manifest["files"]
+    return (
+        metadata,
+        _verify_array_artifact(cache_dir, "btc_usd_prices", files["btc_usd_prices"]),
+        _verify_array_artifact(cache_dir, "timestamps", files["timestamps"]),
+    )
+
+
 def verify_hlcvs_manifest(
     cache_dir: Path,
     manifest: dict[str, Any] | None = None,

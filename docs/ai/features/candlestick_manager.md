@@ -74,6 +74,16 @@
    caches without BTC may be reused for offline USD-only replay. Online or BTC-funded
    preparation retries BTC acquisition, and a complete newly acquired benchmark
    replaces a BTC-less cache without downgrading an existing complete benchmark.
+   This protection also applies to forced, offline, and larger-warmup refreshes.
+   Under the publication lock, verify only the cached BTC and timestamp artifacts,
+   not the independent large candle array. If that benchmark has an exact real row
+   for every incoming timestamp, publish fresh candles and metadata with those BTC
+   prices. Never interpolate or invent a missing prefix. Otherwise retain the prior
+   bundle and its warmup/clock, but apply newer positive inception facts for matching
+   markets. If that optional facts-only publication fails, warn and retain the existing
+   bundle; cancellation still propagates. The current USD replay still uses its newly prepared arrays; no cached
+   benchmark is substituted into its missing-denomination output. Normal cache loads
+   continue to verify the complete bundle.
    Retain internal-gap and offline-tail checks. An existing empty/unreadable daily file
    is an integrity error unless a healthy same-day variant can be loaded.
    Deduplicate external candle rows in memory without rewriting the source files.

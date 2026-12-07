@@ -614,15 +614,17 @@ class BybitBot(CCXTBot):
         return "long" if float(x["info"]["closedSize"]) != 0.0 else "short"
 
     def _build_order_params(self, order: dict) -> dict:
-        return {
+        params = {
             "positionIdx": 1 if order["position_side"] == "long" else 2,
-            "timeInForce": (
+        }
+        if order.get("type", "limit") == "limit":
+            params["timeInForce"] = (
                 "postOnly"
                 if require_live_value(self.config, "time_in_force") == "post_only"
                 else "GTC"
-            ),
-            "orderLinkId": order["custom_id"],
-        }
+            )
+        params["orderLinkId"] = order["custom_id"]
+        return params
 
     async def update_exchange_config_by_symbols(self, symbols):
         for symbol in symbols:

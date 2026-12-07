@@ -5,8 +5,21 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
-- Allow USD-only backtests and optimizations to replay historical coin data without a complete BTC/USD benchmark, including external HIP3 stock history. Preserve the full coin window and USD metrics; mark BTC denomination unavailable instead of inventing prices. BTC-collateral simulations still require complete BTC history. Apply the same coverage checks to v2 BTC candidates, causally align tolerated internal gaps, and refresh BTC-less prepared caches online or for BTC funding. A newly acquired complete benchmark replaces a BTC-less cache.
+- Allow USD-only backtests and optimizations to replay historical coin data without a complete BTC/USD benchmark, including external HIP3 stock history. Preserve the full coin window and USD metrics; mark BTC denomination unavailable instead of inventing prices. BTC-collateral simulations still require complete BTC history. Apply the same coverage checks to v2 BTC candidates, causally align tolerated internal gaps, and refresh BTC-less prepared caches online or for BTC funding. A newly acquired complete benchmark replaces a BTC-less cache. Preserve verified BTC references during forced, offline and warmup cache refreshes without discarding aligned fresh candles or positive inception corrections.
 
+- Emit bounded per-side permission, effective entry activity, and inactive reasons on `bot.started` before rendering the live startup banner from the same observation, so an enabled side with zero `max_positions` or zero `total_wallet_exposure_limit_ratio` no longer displays as active in `Mode`, `Max positions`, or `TWEL` and its inactive reason is queryable in structured startup history as well as projected to the console.
+- Keep the live event loop responsive during fill-cache loading, full-history replay and replay proof checks. Reduce memory retained by pre-refresh fill comparisons.
+- Reduce memory used by cached and replayed fills with slotted records, shared categorical strings, bounded sharing of immutable runtime metadata, and compressed raw evidence expanded on demand.
+- Allow `optimize.scoring` to score the same metric from several bases, such as different suite reducers, named scenarios or a mix of both. Every entry for a repeated metric must set a named `scenario` or a `reducer`. Repeated objectives are keyed `metric.reducer` or `metric@scenario` in result records, optimizer logs and the Pareto tools (`pareto`, `pareto-plot`, compress, analyze, merge, dash and transform), while metrics scored once keep their bare names. `pareto --scenario` collapses such objectives to one per metric and drops `std` objectives, including a `std` reducer inherited from `backtest.reducer`. Limits now target the objective whose basis matches exactly, and each violated limit counts once in the constraint violation, even when it targets several objectives. A `penalize_if: auto` limit follows the goal of the scoring objective on its own basis, resolved with the configured suite reducer, both in the optimizer and in `--filter-starting-configs` seed filtering, and conflicting goals require an explicit direction. Scoring objectives with a named `scenario` require suite optimization and are rejected before replay otherwise, including by the iterative backtester, which now also ranks runs by limit violation before objective values.
+- Reduce memory used by unchanged fill refreshes with a streaming SHA-256 replay proof. Fill histories with unsupported evidence still use exact comparison.
+- Fix the monitor relay dropping a whole poll batch when an events or history line is valid JSON but not an object (it is now skipped with a warning), and ensure `monitor_web` / `monitor_dev` attempt relay shutdown and close the relay log handle on startup, browser-launch, TUI, spawn, or cancellation failures while reporting cleanup errors without masking the active launcher error.
+- Classify Hyperliquid read-only `POST /info` requests and CCXT preflight `POST /exchange` actions (`approveBuilderFee`, `setReferrer`) as non-order transport requests so they do not prematurely trip `position_fill_sync` / `realized_close_admission` before the actual order `POST`, while failing safe on unknown or unparseable `/exchange` writes.
+
+## v9.0.0 - 2026-12-05
+
+- Derive close post-only policy from each exchange connector's actual submission semantics so KuCoin GTC limit closes reserve taker fees when crossing and cannot bypass realized-loss admission when `live.execution.time_in_force` is `post_only`.
+- Omit `postOnly` and `timeInForce` parameters on market orders for Bybit, Bitget (classic and UTA), OKX, and Hyperliquid so market closes and HSL panic market closes execute cleanly when `live.execution.time_in_force` is `post_only`, while preserving limit-order parameters and broker attribution.
+- Fix v2 OHLCV store resolution skipping unfetched trailing or uncovered invalid windows when another invalid window overlaps a confirmed `pre_inception` or cooldown persistent gap: online resolution now fetches only the uncovered sub-windows (without refetching confirmed `pre_inception` prefixes or cooldown gaps, continuing across window-local empty responses, failing loudly on malformed fetch results, and persisting confirmed short leftover internal/trailing gaps), and the `pre_inception` early-return path requires a contiguous valid suffix reaching the requested end timestamp. In combined-exchange selection, partial candidates are ranked by tail health (covering `end_ts` > clean `>24h` delisting tail > unclosed `<=24h` trailing hole) ahead of coverage count, candidate summaries derive `first_ts`/`last_ts` from observed `valid` rows, and `HLCV_PREPARATION_ALGORITHM_VERSION` is bumped to `14` so automatic prepared caches rebuild cleanly. Also add GPU optimization startup preflight rejecting tradable exposure-eligible symbols with unclosed `<=24h` trailing gaps before replay starts, and align raw HLCV forced-delist endpoint validation with the canonical 24-hour (`1440` minute) cutoff.
 - On Hyperliquid, reserve realized-close loss at the significant-figure price that will be submitted, and round the order only once, during exchange finalization. Unstuck and loss-gated closes stay admissible after that rounding. A reduce-only close trimmed to the open position reserves loss for the trimmed quantity. An order at any other price or size still fails closed.
 - Accept OKX's single instrument-scoped cross-margin leverage readback row (`posSide=""`) alongside explicit side-specific rows during `59107` / `MarginModeAlreadySet` confirmation while keeping strict side-specific validation for isolated margin, preventing resting cross orders from blocking entries when existing cross leverage already matches.
 - Include standalone Binance income and commission records in the account-wide realized-loss memory used by auto-unstuck and the realized-loss gate. Their realized PnL and signed fees count without attributing them to either position side.
@@ -14,7 +27,7 @@ its own version heading. See [release status](docs/releases.md).
 - Overlap Binance staged balance, position, open-order, and scheduled fill reads after the initial open-order sweep. Fetch orders for newly discovered positions in the bot's market scope and include newly discovered position or order symbols in the same fill-history window.
 - Confirm an acknowledged limit create or a clean cancel with no fill evidence through open orders only. These no longer mark fill history unconfirmed. The live owner waits at most one second before its next protective balance, position and open-order read. The first open-order read taken after the write must prove it by exact order identity, however long that read takes: a cancelled order must be gone, and a created order's row must report zero fill. A row without fill fields counts only for a create the connector submitted post-only. Otherwise a full account and fill confirmation is requested. These still require balance, positions, open orders and fills: unacknowledged, raised or fill-bearing replies (including remaining that differs from amount when no filled quantity is reported), and replies with an ID that report a failed, filled or contradictory state. So do market, panic and risk-critical creates, loss-spending or unstuck closes, every HSL protection batch write, and WebSocket order updates that report a fill. Unproven entry-cooldown history now pauses new entries in `tp_only` mode instead of cancelling resting entries. Unavailable HSL permission still cancels them. An ordinary cancellation wave withholds only creates in its cancelled symbol and position-side scopes, unless a cancellation spends realized-loss headroom.
 - Decouple hot-path live EMA bundle loading from flat forager candidate remote fetching: held positions and symbols with open orders are now fetched in a dedicated first phase ahead of flat targets (for both standard EMAs and RMS directionality, across serial and concurrent exchanges), while unselected flat forager candidates (including at startup before `PB_modes` is populated) are served cache-only (`allow_remote_fetch=False`), fail closed per candidate when unavailable, and trigger asynchronous background candle refresh instead of exhausting the 10-second hot-path `remote_fetch_budget`. Also stop `_urgent_active_candle_symbols()` from claiming flat forager candidates as urgent at startup so flat bots immediately populate candidates via background refresh.
-- Keep live RMS directionality available across bounded internal 1m candle gaps using the shared EMA gap limits and flat closes. Unresolved gaps remain eligible for repair, and ranking and cooldown enforce their existing completed-candle freshness limits.
+- Keep live RMS directionality available across bounded internal 1m candle gaps using the shared EMA gap limits and flat closes, while rejecting unverified internal gaps at the leading edge of live RMS EMA windows. Unresolved gaps remain eligible for repair, and ranking and cooldown enforce their existing completed-candle freshness limits.
 - Accept ordinary live quotes through the 10s market-snapshot safety limit. The 5s fetch limit remains only the proactive refresh used while acquiring quotes. Quotes still inside the safety limit are no longer rejected as unavailable, and benign pre-plan input deferrals no longer clear order-replacement churn history. Churn history still resets on exchange or order divergence, a planning failure, or restart.
 - Match Rust in Organillo GPU replay: symbols rotated out of the schedule run in graceful stop but still count toward the Forager active-set cap and the dynamic-WEL TWEL `reduce_overweight` target, so a newly allowed symbol can open while a disallowed one is still held.
 - Fail closed on incomplete Bybit open-order pagination instead of returning a truncated snapshot when a cursor is dropped, repeated, conflicting, or stalled, including a short page that still has another page.
@@ -32,13 +45,14 @@ its own version heading. See [release status](docs/releases.md).
 - Bound live trailing anchor confirmation to 15 seconds and keep trailing available across historical entry-price discrepancies and gaps in finalized candles.
 - Remove the unused legacy interactive HTML plotting module and its `pyecharts` requirement from
   the full and development install profiles and the CLI dependency checks.
-- Enable bounded AMD ROCm `max` replay with vendor-specific candidate limits,
-  scratch-pressure narrowing and streaming, and guarded four-lane gfx1030
-  single-side Trailing Martingale replay, while preserving conservative ROCm and
-  NVIDIA shared-state code generation. Use `-O1` for HIP whole-range native
-  replay shaders to prevent hipRTC illegal-address faults, and treat missing
-  PyTorch or accelerator availability probes as unavailable so CPU-only
-  installations and lightweight runtimes do not fail during runner construction.
+- Compile GPU optimizer replay on AMD ROCm with compatible PyTorch and CuPy builds,
+  defaulting to conservative tuning, and enable bounded opt-in AMD ROCm `max` replay
+  with vendor-specific candidate limits, scratch-pressure narrowing and streaming, and
+  guarded four-lane gfx1030 single-side Trailing Martingale replay, while preserving
+  conservative ROCm and NVIDIA shared-state code generation. Use `-O1` for HIP whole-range
+  native replay shaders to prevent hipRTC illegal-address faults, and treat missing PyTorch
+  or accelerator availability probes as unavailable so CPU-only installations and
+  lightweight runtimes do not fail during runner construction.
 - Make the legacy `src/pareto_store.py` inspector reject invalid `-l` expressions with exit 2 (including empty metric names and non-finite thresholds) instead of skipping them, and exit 1 when any entry file fails to load (naming the file) or no Pareto points remain, including for an empty directory or a fully filtered front.
 - Preserve coin-aligned `inception_timestamps_ms` when subsetting or reordering backtest payloads via `subset_backtest_payload()`, rejecting misaligned or non-sequence inception vectors so subset and permuted backtests apply each coin's actual minimum-age eligibility.
 - Keep Gate.io reducing close fills from storing missing finished-order PnL as authoritative zero. A reducing close is a nonzero `close_size` (long closes are negative; short closes are positive) or reduce-only. An incomplete closed-order scan is unavailable, and a matched order without an explicit finite PnL stays pending. Explicit zero remains authoritative. A reduce-only order still resting with a partial fill no longer blocks fill refreshes: a per-order lookup that proves it open and partially filled keeps its fills pending until it finishes, while a reducing order that is neither finished nor proven open, or whose lookup fails, still makes the refresh unavailable. Finished-order PnL is now split by the order's total filled quantity, so a refresh holding only some of its fills cannot over-attribute PnL.
@@ -72,9 +86,6 @@ its own version heading. See [release status](docs/releases.md).
   consumes them. Retain up to 32,768 rows and an estimated 64 MiB per cohort, prune to
   survivors at promotion, and release retained rows after full-stage evaluation. Promotion
   replays any missing rows. The two session caches each default to 1,024 entries.
-
-## v9.0.0 - 2026-11-29
-
 - Live console summaries show delayed fill refreshes, deferred close submissions and heartbeat anomalies. Routine order and startup diagnostics are quieter, and fill telemetry includes available exchange order IDs.
 - Reduce monitor probe, WebSocket replay, and archive maintenance overhead. Keep aggregate
   WebSockets subscribed as bots come online, and bound completed-candle catch-up to 48 hours.
@@ -120,7 +131,7 @@ its own version heading. See [release status](docs/releases.md).
   stall. Record each discarded ordinary attempt in diagnostics while keeping staged readiness
   reminders throttled.
 
-- Preserve Hyperliquid’s weighted entry price across fills when verified history connects them to a flat opening. Lookback and gap repairs also update affected later cache days. A verified partial close keeps that entry price for later additions. When the cache starts mid-position, the partial close's reported realized PnL can establish the entry price instead, so the bot no longer falls back to a drifted price.
+- Preserve Hyperliquid’s weighted entry price across fills when verified history connects them to a flat opening. Lookback and gap repairs also update affected later cache days. A verified partial close keeps that entry price for later additions (preserving proven `pprice` across tiny remainders), confirms reported zero native `closedPnl` only at breakeven, and falls back to explicit CCXT `pnl` when native `closedPnl` is empty. When the cache starts mid-position, the partial close's reported realized PnL can establish the entry price instead, so the bot no longer falls back to a drifted price. Split zero-crossing flips into separate close and opening legs with exact fee conservation (`open_fee = total - close_fee`), expand legacy coalesced flip rows from retained execution evidence, and automatically migrate exact legacy proportional split-leg cache fees on load.
 
 - When Hyperliquid candidates exceed the create batch cap, prioritize admitted limit
   closes for confirmed uncovered positions after risk-critical orders. The realized-loss
@@ -370,9 +381,6 @@ its own version heading. See [release status](docs/releases.md).
   It can prepare candidates in parallel when shared headroom permits.
   Metal users can set an explicit search cohort limit independently of dispatch sizing.
 
-- Compile GPU optimizer replay on AMD ROCm with compatible PyTorch and CuPy
-  builds. Select conservative tuning on ROCm.
-
 - Keep the second directional replay workspace thread-private on ROCm to avoid
   corrupted fused GPU optimizer metrics.
 
@@ -380,8 +388,8 @@ its own version heading. See [release status](docs/releases.md).
   candidate preparation when host memory allows. Use 16-thread blocks
   for intermediate single-sided EMA Anchor dispatches that can fill enough blocks.
 
-- Start automatic CUDA max optimization with wider demand for packed replay blocks and
-  adapt warmup chunk lengths separately from active trading.
+- Adapt GPU warmup chunk lengths separately from active trading during automatic
+  CUDA max optimization.
 
 - Use the earliest verified price history for the asset when applying minimum coin age in live
   trading, backtests, and optimization. Recognize reviewed token migrations and exclude pre-launch
@@ -1010,16 +1018,16 @@ its own version heading. See [release status](docs/releases.md).
   `_probability_per_variable`, and `_distribution_index`. Values, automatic defaults, and
   external pymoo arguments are unchanged; released-v8 conversion reports the final paths.
 
-- Name public candle-range indicators `log_range`: strategy horizons and forager ranking now
-  use that name, and strategy sensitivities end in `_coefficient`. The measurement remains the
-  EMA of `ln(high / low)`; values, normalization and trading formulas are unchanged. Released-v8
-  conversion emits the new public paths; earlier dev-v9 names are rejected.
+- Name public candle-range indicators `log_range` across strategy horizons, forager ranking,
+  and strategy distance sensitivities (using `_slope` under the additive volatility-distance
+  formula above). The indicator measures the bias-corrected EMA of `ln(high / low)`.
+  Released-v8 conversion emits the final public paths; earlier dev-v9 names are rejected.
 
 - Describe strategy sizing and exposure sensitivities explicitly: trailing-martingale uses
-  `reentry_qty_multiplier` and `_exposure_ratio_coefficient` leaves; EMA-anchor uses
-  `entry_qty_exposure_coefficient` and `inventory_offset_exposure_coefficient`. Values, bounds
-  and trading formulas are unchanged. Explicit v8 conversion emits the
-  new names; earlier development-v9 spellings are unsupported.
+  `reentry_qty_multiplier` and `_exposure_ratio_slope` leaves (under the additive distance
+  formula above); EMA-anchor uses `entry_qty_exposure_coefficient` and
+  `inventory_offset_exposure_coefficient`. Explicit v8 conversion emits the
+  final names; earlier development-v9 spellings are unsupported.
 
 - Make public risk units explicit: HSL uses `drawdown_threshold_fraction` and
   `drawdown_fraction_ema_span_minutes`, the loss gate uses `max_drawdown_fraction`, and wallet
@@ -2236,6 +2244,19 @@ The earlier incremental entries are preserved in the
 - Reuse available position-log prices for passive balance equity diagnostics, including
   the existing 60-second candle fallback. Label older/candle valuations as estimates and
   explain unavailable equity without changing trading or risk freshness requirements.
+
+## v8.2.1 - 2026-12-05
+
+Final v8 patch release on `master` before the v9.0.0 cutover. Package version is `8.2.1`;
+config schema remains `v8.6.0` (drop-in upgrade from `v8.2.0`). See the
+[v8.2.1 release notes](docs/release_notes_v8.2.1.md).
+
+- Fix Hyperliquid position replay after flips and partial closes. Reconcile partial-close
+  basis against explicit native `closedPnl` evidence (confirming reported zero only at
+  breakeven and falling back to CCXT `pnl` when native `closedPnl` is empty), split
+  zero-crossing flips into close and open legs with exact fee conservation, and restore
+  legacy flip rows from retained execution evidence. Incorrect entry prices could previously
+  keep close orders waiting for position confirmation.
 
 ## v8.2.0 - 2026-11-29
 

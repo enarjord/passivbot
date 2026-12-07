@@ -19,7 +19,7 @@ if __package__ in (None, "", "src.tools"):
 from config.bot_inheritance import get_side_field_catalog, resolve_bot_policy
 from config.migrations.v9 import V9_SCHEMA_VERSION
 from config.result_records import build_result_record, result_config_view
-from config.scoring import ObjectiveSpec
+from config.scoring import ObjectiveSpec, spec_objective_key
 from config.strategy import normalize_strategy_kind, prune_inactive_strategy_subtrees
 from pareto_explorer import (
     ParetoCandidate,
@@ -237,14 +237,15 @@ def _best_candidate_for_metric(
     candidates: Sequence[ParetoCandidate],
     spec: ObjectiveSpec,
 ) -> ParetoCandidate:
+    key = spec_objective_key(spec)
     values: list[tuple[float, ParetoCandidate]] = []
     for candidate in candidates:
-        value = _resolve_candidate_metric_value(candidate, spec.metric)
+        value = _resolve_candidate_metric_value(candidate, key)
         if value is None:
             continue
         values.append((float(value), candidate))
     if not values:
-        raise ValueError(f"No candidate has objective metric {spec.metric!r}")
+        raise ValueError(f"No candidate has objective metric {key!r}")
     if spec.goal == "max":
         return max(values, key=lambda item: item[0])[1]
     return min(values, key=lambda item: item[0])[1]
@@ -259,7 +260,7 @@ def _collect_core_components(fronts: Sequence[LoadedFront]) -> dict[str, dict[st
         for spec in front.scoring_specs:
             selected.append(
                 (
-                    f"front{front.index}:best:{spec.metric}",
+                    f"front{front.index}:best:{spec_objective_key(spec)}",
                     _best_candidate_for_metric(front.candidates, spec),
                 )
             )

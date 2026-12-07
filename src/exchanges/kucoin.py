@@ -585,7 +585,7 @@ class KucoinBot(CCXTBot):
             )
         return events
 
-    def _create_order_is_post_only(self, order) -> bool:
+    def _limit_orders_are_post_only(self) -> bool:
         # Orders are always submitted GTC; see _build_order_params.
         return False
 

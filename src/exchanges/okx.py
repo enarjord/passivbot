@@ -325,14 +325,14 @@ class OKXBot(CCXTBot):
                 "refusing to build net-mode order params"
             )
         margin_mode = self._get_margin_mode_for_symbol(order["symbol"])
-        params = {
-            "postOnly": require_live_value(self.config, "time_in_force") == "post_only",
-            "reduceOnly": order["reduce_only"],
-            "hedged": True,
-            "tag": self.broker_code,
-            "clOrdId": order["custom_id"],
-            "marginMode": margin_mode,
-        }
+        params = {}
+        if order.get("type", "limit") == "limit":
+            params["postOnly"] = require_live_value(self.config, "time_in_force") == "post_only"
+        params["reduceOnly"] = order["reduce_only"]
+        params["hedged"] = True
+        params["tag"] = self.broker_code
+        params["clOrdId"] = order["custom_id"]
+        params["marginMode"] = margin_mode
         params["positionSide"] = order["position_side"]
         return params
 

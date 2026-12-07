@@ -39,8 +39,9 @@ For `.npz` files, the archive must contain a `candles` key with a structured Num
 
 If a symbol's final valid candle is more than 24 hours before the dataset ends, the backtest
 treats that tail as a delisting and closes any remaining position on the final valid candle.
-Shorter missing tails still require a valuation candle while a position is held. An internal
-candle gap is an input error.
+Shorter missing tails still require a valuation candle while a position is held, and GPU
+optimization preflight rejects tradable exposure-eligible symbols with unclosed `<= 24h`
+trailing gaps before replay starts. An internal candle gap is an input error.
 
 ## BTC benchmark source
 
@@ -67,6 +68,13 @@ invented, future-backfilled, or used to truncate older coin history. This applie
 all instruments, including historical HIP3 stock-perp inputs. When a complete BTC
 source is available, conversion and source priority remain unchanged. Changing the
 selected BTC source can change BTC-denominated views and BTC-collateral simulations.
+
+Forced and offline cache refreshes do not erase an existing verified BTC benchmark.
+Where exact cached BTC timestamps cover the new data, the cache stores the fresh
+candles and listing facts with those real prices. If the new warmup extends beyond
+that benchmark, the prior cache and clock are retained instead; positive listing
+facts are refreshed independently. The current USD-only run still uses its fresh
+data and reports unavailable BTC denomination. No missing BTC prefix is filled.
 
 ## Public candle acquisition
 

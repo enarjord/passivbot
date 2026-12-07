@@ -1248,6 +1248,74 @@ def _require_supported_multicoin_valid_tails(
         del packed_hlc, invalid, candle_indices
 
 
+def require_no_unclosed_short_trailing_tails(
+    *,
+    coins,
+    candle_count: int,
+    first_valid_indices,
+    last_valid_indices,
+    trade_start_indices,
+    exposure_eligible_coins=None,
+    candle_interval_minutes: int = 1,
+    global_warmup_bars: int = 0,
+    requested_start_idx: int = 0,
+    scenario: str | None = None,
+    exchange: str | None = None,
+) -> None:
+    """Fail fast before GPU optimization when a tradable coin has a <=24h trailing gap."""
+    n_bars = int(candle_count)
+    interval = max(1, int(candle_interval_minutes))
+    one_day_bars = (24 * 60) // interval
+    min_order_bar = max(max(int(global_warmup_bars), 1) + 1, int(requested_start_idx))
+    coin_list = list(coins)
+    starts = [int(value) for value in first_valid_indices]
+    tails = [int(value) for value in last_valid_indices]
+    trade_starts = [int(value) for value in trade_start_indices]
+    if not (len(coin_list) == len(starts) == len(tails) == len(trade_starts)):
+        raise ValueError(
+            "GPU trailing-tail preflight requires matching coin and valid-index lengths"
+        )
+    if exposure_eligible_coins is not None and len(exposure_eligible_coins) != len(coin_list):
+        raise ValueError(
+            "GPU trailing-tail preflight requires matching exposure_eligible_coins length"
+        )
+    offenders = []
+    for idx, (coin, first_valid, last_valid, trade_start) in enumerate(
+        zip(coin_list, starts, tails, trade_starts)
+    ):
+        if exposure_eligible_coins is not None and not bool(exposure_eligible_coins[idx]):
+            continue
+        if first_valid < 0 or last_valid < 0 or first_valid >= n_bars:
+            continue
+        first_order_bar = max(trade_start, min_order_bar)
+        if not (first_valid <= first_order_bar < last_valid):
+            continue
+        if last_valid >= n_bars - 2:
+            continue
+        missing_tail_bars = (n_bars - 1) - last_valid
+        if missing_tail_bars > one_day_bars:
+            continue
+        offenders.append(
+            f"{coin}(last_valid_index={last_valid}, candle_count={n_bars}, "
+            f"missing_bars={missing_tail_bars}, missing_minutes={missing_tail_bars * interval})"
+        )
+    if offenders:
+        context_parts = []
+        if scenario:
+            context_parts.append(f"scenario={scenario!r}")
+        if exchange:
+            context_parts.append(f"exchange={exchange!r}")
+        context_parts.append(f"candle_interval_minutes={interval}")
+        raise ValueError(
+            "GPU optimization preflight rejected tradable coin(s) with an unclosed "
+            f"<=24h trailing candle gap ({', '.join(context_parts)}): {', '.join(offenders)}. "
+            "Positions held across a <=24h missing tail are not force-closed as "
+            "delisted and fail valuation on bar last_valid_index + 1. Refresh raw "
+            "caches (--force-refetch-gaps), shorten backtest.end_date, or exclude "
+            "the affected coin(s) via ignored_coins."
+        )
+
+
 def _require_no_internal_invalid_hsl_candles(
     high, low, close, *, first_valid_idx: int, last_valid_idx: int
 ) -> None:

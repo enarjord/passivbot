@@ -966,3 +966,19 @@ def test_presence_refresh_evicts_json_for_vanished_bot(tmp_path):
     relay._refresh_presence()
 
     assert not relay._json_cache
+
+
+def test_monitor_relay_skips_non_object_json_rows_without_losing_batch(tmp_path, caplog):
+    monitor_root = _make_monitor_root(tmp_path)
+    relay = create_monitor_relay_app(monitor_root=str(monitor_root))[RELAY_APP_KEY]
+    relay._initial_prime_completed = True
+    path = monitor_root / "bybit" / "user01" / "events" / "current.ndjson"
+    path.write_bytes(b'{"seq":1}\n[1, 2]\n"foo"\n123\nnull\n{"seq":2}\n')
+
+    with caplog.at_level("WARNING"):
+        messages = relay._read_updates(path)
+
+    assert [message["seq"] for message in messages] == [1, 2]
+    assert len([r for r in caplog.records if "non-object JSON" in r.getMessage()]) == 4
+    assert relay._read_updates(path) == []
+    assert relay._path_states[path].offset == path.stat().st_size

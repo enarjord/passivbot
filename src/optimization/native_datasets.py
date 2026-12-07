@@ -6,6 +6,7 @@ here and reused by content. Close the service before closing this registry.
 
 import json
 import logging
+import math
 import time
 from itertools import product
 
@@ -15,12 +16,15 @@ from optimization.gpu.datasets import PreparedGpuDataset
 from optimization.native_planning import NativeCandidatePlanner, ScenarioBinding, execution_key
 from optimization.fine_tune_anchors import ANCHOR_GENE_KEY
 from optimization.gpu.model import gpu_side_enabled
+from optimization.gpu.service import require_no_unclosed_short_trailing_tails
 from optimization.native_results import CanonicalResultScorer
 from config.project import project_config
 from config.gpu import validate_gpu_backtest_config
 from optimizer_overrides import unstuck_ema_spans_coupled
 from optimization.prepared_dataset_identity import _array_identity
-from shared_arrays import SharedArrayManager
+from shared_arrays import SharedArrayManager, attach_shared_array
+from utils import date_to_ts
+from warmup_utils import compute_backtest_warmup_minutes, compute_per_coin_warmup_minutes
 
 
 def _worker_config(config):
@@ -160,8 +164,254 @@ class NativeDatasetRegistry:
                 validate_gpu_backtest_config(effective, target_vendor=target_vendor)
                 identity = binding.dataset_id if index == 0 else f"{binding.dataset_id}:variant:{index}"
                 dataset = binding.dataset if index == 0 else binding.dataset.with_config(effective)
+                NativeDatasetRegistry._validate_binding_trailing_tails(
+                    binding.scenario, dataset
+                )
                 result.append(ScenarioBinding(binding.scenario, identity, dataset))
         return tuple(result)
+
+    @staticmethod
+    def _validate_binding_trailing_tails(scenario: str, dataset: PreparedGpuDataset) -> None:
+        from backtest import (
+            _get_backtest_coin_override,
+            effective_backtest_approved_coins_by_side,
+            normalize_backtest_coin,
+        )
+        from config.universe import approval_allows_coin, require_side_universe_sources
+
+        config = dataset.execution_config()
+        markets = json.loads(dataset.markets_json)
+        coins = list(config["backtest"]["coins"][dataset.exchange])
+        raw_candle_count = int(dataset.time_range[1] - dataset.time_range[0])
+        candle_interval = int(config.get("backtest", {}).get("candle_interval_minutes", 1) or 1)
+        meta = markets.get("__meta__", {}) if isinstance(markets, dict) else {}
+        data_interval = int(meta.get("data_interval_minutes", candle_interval) or 1)
+        offset_bars = int(meta.get("candle_interval_offset_bars", 0) or 0)
+
+        ts_attachment = attach_shared_array(dataset.timestamps)
+        try:
+            timestamps = np.asarray(ts_attachment.array[slice(*dataset.timestamp_range)]).copy()
+        finally:
+            ts_attachment.close()
+
+        if (
+            "data_interval_minutes" not in meta
+            and candle_interval > 1
+            and len(timestamps) >= 2
+            and (int(timestamps[1]) - int(timestamps[0])) == 60_000
+        ):
+            data_interval = 1
+
+        if candle_interval > 1 and data_interval == 1:
+            interval_ms = candle_interval * 60_000
+            if len(timestamps) > 0 and (remainder := int(timestamps[0]) % interval_ms) != 0:
+                offset_bars = int((interval_ms - remainder) // 60_000)
+                timestamps = timestamps[offset_bars:]
+            candle_count = max(0, (raw_candle_count - offset_bars) // candle_interval)
+            timestamps = timestamps[::candle_interval][:candle_count]
+            source_steps_1m = candle_count * candle_interval
+        else:
+            candle_count = raw_candle_count
+            source_steps_1m = candle_count * (candle_interval if candle_interval > 1 else 1)
+
+        candidate_start = meta.get(
+            "effective_requested_start_ts",
+            meta.get("requested_start_ts", config["backtest"].get("start_date")),
+        )
+        requested_start_idx = 0
+        if candidate_start is not None and len(timestamps) > 0:
+            req_ts = int(date_to_ts(candidate_start)) if isinstance(candidate_start, str) else int(candidate_start)
+            requested_start_idx = max(0, min(candle_count, int(np.searchsorted(timestamps, req_ts, side="left"))))
+
+        warmup_map = compute_per_coin_warmup_minutes(config, for_trade_activation=True, include_rms=False)
+        default_warm = int(warmup_map.get("__default__", 0))
+        global_warmup_minutes = compute_backtest_warmup_minutes(config, for_trade_activation=True, include_rms=False)
+
+        with dataset.attach_selection() as selection:
+            partial_initial_universe = False
+            if selection is not None and len(timestamps) > 0 and len(selection.rows) > 0:
+                initial_members = selection.values[selection.rows[min(requested_start_idx, len(selection.rows) - 1)]]
+                partial_initial_universe = not bool(np.all(initial_members))
+                if partial_initial_universe:
+                    global_warmup_minutes = max(
+                        (int(warmup_map.get(c, default_warm)) for i, c in enumerate(coins) if initial_members[i]),
+                        default=1,
+                    )
+
+            global_warmup_bars = (
+                int(math.ceil(global_warmup_minutes / candle_interval))
+                if candle_interval > 1
+                else int(global_warmup_minutes)
+            )
+            if global_warmup_bars == 0:
+                from backtest import prep_backtest_args
+                from config.entry_cooldown import uses_adverse_rms
+                from config.param_paths import active_strategy_kind
+                from optimization.gpu.service import (
+                    _rust_automatic_warmup_bars,
+                    _unstuck_spans_match_price_spans,
+                )
+
+                bot_params_list, strategy_params_list, _, _ = prep_backtest_args(config, markets, dataset.exchange)
+                if any(
+                    p["entry_eligible"] and p["n_positions"] > 0 and p["total_wallet_exposure_limit_ratio"] > 0
+                    and uses_adverse_rms(p)
+                    for pair in bot_params_list
+                    for p in pair.values()
+                ):
+                    global_warmup_bars = 1
+                else:
+                    strategy_kind = active_strategy_kind(config)
+                    coupled = bool(config.get("optimize", {}).get("couple_unstuck_emas", False))
+                    unstuck_mode = (
+                        "never"
+                        if coupled and _unstuck_spans_match_price_spans(bot_params_list, strategy_params_list, strategy_kind)
+                        else "gated"
+                    )
+                    global_warmup_bars = max(
+                        1,
+                        _rust_automatic_warmup_bars(
+                            bot_params_list, strategy_params_list, strategy_kind=strategy_kind, unstuck=unstuck_mode
+                        ),
+                    )
+
+            first_valid_indices: list[int] = []
+            last_valid_indices: list[int] = []
+            trade_start_indices: list[int] = []
+            for coin in coins:
+                coin_meta = markets.get(coin, {}) if isinstance(markets, dict) else {}
+                first_1m = max(0, min(source_steps_1m, int(coin_meta.get("first_valid_index", 0)) - offset_bars))
+                last_1m = max(
+                    0,
+                    min(source_steps_1m - 1, int(coin_meta.get("last_valid_index", source_steps_1m - 1)) - offset_bars),
+                )
+                first_idx = int(math.ceil(first_1m / candle_interval)) if candle_interval > 1 else first_1m
+                last_idx = int(((last_1m + 1) // candle_interval) - 1) if candle_interval > 1 else last_1m
+                first_idx, last_idx = min(first_idx, candle_count), min(last_idx, candle_count - 1)
+                if last_idx < 0:
+                    first_idx, last_idx = candle_count, 0
+                first_valid_indices.append(first_idx)
+                last_valid_indices.append(last_idx)
+
+                coin_global_warm = int(warmup_map.get(coin, default_warm)) if partial_initial_universe else int(global_warmup_minutes)
+                activation_warm = max(int(warmup_map.get(coin, default_warm)), coin_global_warm)
+                metadata_warm = (
+                    activation_warm
+                    if coin_meta.get("warmup_minutes_source") == "history"
+                    else int(coin_meta.get("warmup_minutes", warmup_map.get(coin, default_warm)))
+                )
+                warm = max(metadata_warm, coin_global_warm)
+                warm_bars = int(math.ceil(warm / candle_interval)) if candle_interval > 1 else warm
+                if first_idx > last_idx:
+                    trade_idx = max(first_idx, requested_start_idx)
+                elif requested_start_idx > last_idx:
+                    trade_idx = requested_start_idx
+                else:
+                    trade_idx = min(last_idx, max(first_idx + warm_bars, requested_start_idx))
+                trade_start_indices.append(trade_idx)
+
+            enabled_sides = [side for side in ("long", "short") if gpu_side_enabled(config, side)]
+            prepared_approvals = require_side_universe_sources(config, "approved_coins")
+            approved_by_side = {
+                pside: set(side_coins)
+                for pside, side_coins in effective_backtest_approved_coins_by_side(
+                    config, prepared_approvals=prepared_approvals
+                ).items()
+            }
+            min_order_bar = max(max(int(global_warmup_bars), 1) + 1, requested_start_idx)
+            one_day_bars = (24 * 60) // max(1, candle_interval)
+            eligible_sides_by_coin: list[list[str]] = []
+            exposure_eligible: list[bool] = []
+            effective_trade_starts = list(trade_start_indices)
+            for coin in coins:
+                coin_meta = markets.get(coin, {}) if isinstance(markets, dict) else {}
+                coin_override = _get_backtest_coin_override(config, markets, dataset.exchange, coin)
+                override_bot = coin_override.get("bot", {}) if isinstance(coin_override, dict) else {}
+                coin_key = normalize_backtest_coin(coin)
+                eligible_sides = []
+                for side in enabled_sides:
+                    if not approval_allows_coin(
+                        prepared_approvals[side], coin_key,
+                        exchange=coin_meta.get("exchange") or dataset.exchange,
+                        market_symbol=coin_meta.get("symbol"), members=approved_by_side[side],
+                    ):
+                        continue
+                    override_side = override_bot.get(side, {}) if isinstance(override_bot, dict) else {}
+                    fixed_wel = override_side.get("wallet_exposure_limit_ratio") if isinstance(override_side, dict) else None
+                    if isinstance(fixed_wel, (int, float)) and not isinstance(fixed_wel, bool) and float(fixed_wel) == 0.0:
+                        continue
+                    eligible_sides.append(side)
+                eligible_sides_by_coin.append(eligible_sides)
+                exposure_eligible.append(bool(eligible_sides))
+
+            def _organillo_can_open_and_fill(coin_idx: int, first_order_bar: int, last_idx: int) -> bool:
+                max_fill_bar = min(last_idx, candle_count - 2)
+                if first_order_bar >= max_fill_bar:
+                    return False
+                bars = selection.values[selection.rows[first_order_bar : max_fill_bar + 1], coin_idx]
+                return bool(np.any(bars[:-1] & bars[1:]))
+
+            if selection is not None:
+                for idx, (eligible, first_idx, last_idx, trade_idx) in enumerate(
+                    zip(exposure_eligible, first_valid_indices, last_valid_indices, effective_trade_starts)
+                ):
+                    first_order_bar = max(trade_idx, min_order_bar)
+                    if eligible and first_idx <= first_order_bar < last_idx:
+                        if not _organillo_can_open_and_fill(idx, first_order_bar, last_idx):
+                            exposure_eligible[idx] = False
+
+            suspect_indices = [
+                idx
+                for idx, (eligible, first_idx, last_idx, trade_idx) in enumerate(
+                    zip(exposure_eligible, first_valid_indices, last_valid_indices, effective_trade_starts)
+                )
+                if eligible and 0 <= first_idx < candle_count and last_idx >= 0
+                and first_idx <= max(trade_idx, min_order_bar) < last_idx
+                and last_idx < candle_count - 2 and ((candle_count - 1) - last_idx) <= one_day_bars
+            ]
+            if suspect_indices and len(timestamps) > 0:
+                from config.age_policy import inception_timestamp_ms, minimum_coin_age_days
+
+                age_days = [minimum_coin_age_days(config, side) for side in ("long", "short")]
+                age_check_indices = [
+                    idx for idx in suspect_indices
+                    if all(age_days[0 if s == "long" else 1] > 0.0 for s in eligible_sides_by_coin[idx])
+                ]
+                if age_check_indices:
+                    from optimization.gpu.model import native_age_admission_indices
+
+                    suspect_inceptions = [
+                        inception_timestamp_ms(
+                            (markets.get(coins[idx], {}) if isinstance(markets, dict) else {}).get("inception_timestamp_ms")
+                        )
+                        for idx in age_check_indices
+                    ]
+                    suspect_ages = native_age_admission_indices(
+                        timestamps,
+                        {
+                            "minimum_coin_age_days": age_days,
+                            "inception_timestamps_ms": suspect_inceptions,
+                            "candle_interval_minutes": candle_interval,
+                            "first_timestamp_ms": int(timestamps[0]),
+                        },
+                        len(age_check_indices),
+                    )
+                    for pos, idx in enumerate(age_check_indices):
+                        earliest_age = min(int(suspect_ages[pos][0 if s == "long" else 1]) for s in eligible_sides_by_coin[idx])
+                        effective_trade_starts[idx] = max(effective_trade_starts[idx], earliest_age)
+                        if selection is not None:
+                            first_order_bar = max(effective_trade_starts[idx], min_order_bar)
+                            if first_valid_indices[idx] <= first_order_bar < last_valid_indices[idx]:
+                                if not _organillo_can_open_and_fill(idx, first_order_bar, last_valid_indices[idx]):
+                                    exposure_eligible[idx] = False
+
+        require_no_unclosed_short_trailing_tails(
+            coins=coins, candle_count=candle_count, first_valid_indices=first_valid_indices,
+            last_valid_indices=last_valid_indices, trade_start_indices=effective_trade_starts,
+            exposure_eligible_coins=exposure_eligible, candle_interval_minutes=candle_interval,
+            global_warmup_bars=global_warmup_bars, requested_start_idx=requested_start_idx,
+            scenario=scenario, exchange=dataset.exchange,
+        )
 
     def _binding(self, label, exchange, config, markets, candles, btc, timestamps,
                  columns, span, indices, requested, index, shared_selection=None):

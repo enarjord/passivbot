@@ -852,6 +852,54 @@ async def test_live_orchestrator_passes_merged_entry_cooldown_delta_anchor(monke
     assert bot._live_event_pipeline.close(timeout=2.0) is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connector, post_only", [("default", True), ("kucoin", False)])
+async def test_live_orchestrator_post_only_policy_follows_connector_submission(
+    monkeypatch, connector, post_only
+):
+    import passivbot_rust as pbr
+
+    bot = _make_dummy_bot(_dummy_config())
+    bot._live_values["time_in_force"] = "post_only"
+    if connector == "kucoin":
+        from exchanges.kucoin import KucoinBot
+
+        # KuCoin submits every limit as GTC regardless of time_in_force.
+        bot._limit_orders_are_post_only = types.MethodType(
+            KucoinBot._limit_orders_are_post_only, bot
+        )
+    symbol = _set_basic_state(bot)
+    bot.get_exchange_time = lambda: 122_000
+    bot.markets_dict = {symbol: _active_market()}
+    bot.effective_min_cost = {symbol: 1.0}
+    captured = {}
+
+    async def fake_load_bundle(self, symbols, modes):
+        self._orchestrator_allow_missing_strategy_inputs_symbols = {symbol}
+        return (
+            {symbol: {1.0: 100.0, 2.0: 100.0}},
+            {symbol: {10.0: 1_000.0}},
+            {symbol: {10.0: 0.01}},
+            {symbol: {10.0: 0.01}},
+            {},
+            {},
+        )
+
+    def fake_compute(input_json: str) -> str:
+        captured["input"] = json.loads(input_json)
+        return _empty_orchestrator_output(input_json)
+
+    monkeypatch.setattr(
+        bot, "_load_orchestrator_ema_bundle", types.MethodType(fake_load_bundle, bot)
+    )
+    monkeypatch.setattr(pbr, "compute_ideal_orders_json", fake_compute)
+    _stamp_staged_account_and_candles(bot)
+
+    await bot.calc_ideal_orders_orchestrator()
+
+    assert captured["input"]["global"]["limit_orders_post_only"] is post_only
+
+
 def test_idless_fill_identity_is_prefix_stable_and_distinguishes_duplicate_fills():
     cfg = _dummy_config()
     bot = _make_dummy_bot(cfg)

@@ -11736,8 +11736,9 @@ class CandlestickManager:
                 first_stop = int(np.searchsorted(ts, end_ts - ages[scope])) + 1
                 candidates = np.arange(first_stop, stop + 1)
                 starts = run_starts[np.searchsorted(stops, candidates)]
+                candidates = candidates[candidates - starts >= count]
                 candidates = candidates[
-                    (candidates - starts >= count) & ~unverified[candidates - 1]
+                    ~unverified[candidates - 1] & ~unverified[candidates - count]
                 ]
                 missing = missing_prefix[candidates] - missing_prefix[candidates - count]
                 admissible = np.flatnonzero(missing <= self._max_unverified_gap_minutes(count))

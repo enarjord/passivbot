@@ -4,14 +4,14 @@
 
 :warning: **Used at one's own risk** :warning:
 
-Latest tagged release: **[v9.0.0](docs/release_notes_v9.0.0.md)** (2026-11-29).
+Latest tagged release: **[v9.0.0](docs/release_notes_v9.0.0.md)** (2026-12-05).
 See [release selection](docs/releases.md) for pinned tags and
 [Unreleased](CHANGELOG.md#unreleased) for development changes.
 
 > **V9 configuration transition:** this revision accepts the final canonical v9 layout.
 > Use the [explicit released-v8 converter](docs/v8_to_v9_migration.md), review semantic
 > choices and backtest the result. For rollback, see the
-> [v8.2.0 reference](docs/releases.md#v8-rollback-reference). The v7 strategy and its
+> [v8.2.1 reference](docs/releases.md#v8-rollback-reference). The v7 strategy and its
 > migration command are removed.
 
 ## Overview

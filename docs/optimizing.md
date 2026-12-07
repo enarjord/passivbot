@@ -801,9 +801,41 @@ and explicit `null` selects suite reduction. A reduced objective without its own
 uses the metric-specific `backtest.reducer` rule and then its `default`; an explicit `reducer`
 may be `mean`, `min`, `max`, `std`, or `median`. A named scenario and `reducer` are mutually
 exclusive. This permits representative base-period performance objectives alongside mean or
-worst-case stress objectives while limits retain their independent suite-wide contract.
-Each metric may still appear only once in `optimize.scoring`; scoring the same metric from multiple
-bases is not supported in this first version.
+worst-case stress objectives while limits retain their independent suite-wide contract. A named
+`scenario` requires suite optimization; without a suite it is rejected before replay, as it is by
+`passivbot tool iterative-backtester`.
+
+The same metric may appear more than once in `optimize.scoring` when each entry selects a distinct
+basis. Every entry for a repeated metric must set its basis explicitly: either a named `scenario`
+(without `reducer`) or a `reducer`. When `optimize.objective_scenario` is set, a reducer entry also
+needs `"scenario": null`, because an inherited named scenario cannot combine with a reducer. Mixing
+named scenarios and reducers is allowed:
+
+```json
+"objective_scenario": null,
+"scoring": [
+  {"metric": "cagr_fraction_strategy_equity", "goal": "max", "reducer": "mean"},
+  {"metric": "cagr_fraction_strategy_equity", "goal": "max", "reducer": "min"},
+  {"metric": "cagr_fraction_strategy_equity", "goal": "max", "scenario": "base"},
+  {"metric": "drawdown_max_fraction_strategy_equity", "goal": "min", "reducer": "max"}
+]
+```
+
+Exact duplicate entries are removed. Two entries for the same metric and basis with different
+goals are rejected, as is a repeated metric whose entry sets neither a named scenario nor a reducer.
+Scenario labels used by a repeated metric must not contain `,`, because comma-separated CLI flags
+such as `--objectives`, `--priority` and `--scenarios` split on it.
+
+Each objective has a canonical key. A metric scored once keeps its bare name, so existing results,
+configs and commands are unchanged. A repeated metric is keyed `metric.reducer` (for example
+`cagr_fraction_strategy_equity.min`) or `metric@scenario` (for example
+`cagr_fraction_strategy_equity@base`). These keys name the stored raw objectives in result records,
+optimizer Pareto logs and the Pareto tools.
+
+A limit targets the objectives whose metric and basis match its own exactly. Without an exact
+match it targets every objective scoring that metric, and a limit on an unscored metric penalizes
+all objectives. Each violated limit adds its penalty to the constraint violation once, however many
+objectives it targets.
 
 Limits may combine a scenario-specific threshold with a separate suite-wide threshold for the same
 metric:

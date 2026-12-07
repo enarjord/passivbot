@@ -770,33 +770,47 @@ def test_gpu_hlcvs_validation_rejects_nan_first_valid_boundary():
 
 
 def test_gpu_hlcvs_validation_rejects_nan_forced_delist_endpoint():
-    hlcvs = np.ones((1402, 1, 4), dtype=np.float64)
-    hlcvs[1, 0] = np.nan
+    # Exactly 24h (1440 elapsed minutes) is not a forced-delist tail.
+    non_delist = np.ones((1442, 1, 4), dtype=np.float64)
+    non_delist[1, 0] = np.nan
+    _validate_hlcvs_valid_windows(non_delist, None, ["BTC"], [0], [1], allow_internal_nan_gaps=True)
 
+    # One minute past 24h (1441 elapsed minutes) triggers forced-delist endpoint validation.
+    delist = np.ones((1443, 1, 4), dtype=np.float64)
+    delist[1, 0] = np.nan
     with pytest.raises(ValueError, match="all-NaN H/L/C.*forced-delist endpoint"):
-        _validate_hlcvs_valid_windows(
-            hlcvs,
-            None,
-            ["BTC"],
-            [0],
-            [1],
-            allow_internal_nan_gaps=True,
-        )
+        _validate_hlcvs_valid_windows(delist, None, ["BTC"], [0], [1], allow_internal_nan_gaps=True)
 
 
 def test_gpu_hlcvs_raw_delist_gate_scales_with_candle_interval():
-    hlcvs = np.ones((1502, 1, 4), dtype=np.float64)
-    hlcvs[1, 0, :3] = np.nan
-
+    # Raw 1m rows with candle_interval_minutes=5, end=9 (5m bar 1 = rows 5..9 all-NaN):
+    # 1450 rows = 290 5m bars -> 288 trailing bars (exact 24h); 1455 rows -> 289 (>24h -> forced delist).
+    exact_24h_1m = np.ones((1450, 1, 4), dtype=np.float64)
+    exact_24h_1m[5:10, 0, :3] = np.nan
     _validate_hlcvs_valid_windows(
-        hlcvs,
-        None,
-        ["BTC"],
-        [0],
-        [1],
-        allow_internal_nan_gaps=True,
-        candle_interval_minutes=5,
+        exact_24h_1m, None, ["BTC"], [0], [9], allow_internal_nan_gaps=True, candle_interval_minutes=5
     )
+
+    over_24h_1m = np.ones((1455, 1, 4), dtype=np.float64)
+    over_24h_1m[5:10, 0, :3] = np.nan
+    with pytest.raises(ValueError, match="all-NaN H/L/C.*forced-delist endpoint"):
+        _validate_hlcvs_valid_windows(
+            over_24h_1m, None, ["BTC"], [0], [9], allow_internal_nan_gaps=True, candle_interval_minutes=5
+        )
+
+    # Pre-aggregated 5m rows: 290 bars with end=1 -> 288 trailing (24h); 291 -> 289 (>24h).
+    ts_5m = np.arange(291, dtype=np.int64) * 5 * 60_000
+    exact_24h_5m = np.ones((290, 1, 4), dtype=np.float64)
+    exact_24h_5m[1, 0, :3] = np.nan
+    _validate_hlcvs_valid_windows(
+        exact_24h_5m, ts_5m[:290], ["BTC"], [0], [1], allow_internal_nan_gaps=True, candle_interval_minutes=5
+    )
+    over_24h_5m = np.ones((291, 1, 4), dtype=np.float64)
+    over_24h_5m[1, 0, :3] = np.nan
+    with pytest.raises(ValueError, match="all-NaN H/L/C.*forced-delist endpoint"):
+        _validate_hlcvs_valid_windows(
+            over_24h_5m, ts_5m, ["BTC"], [0], [1], allow_internal_nan_gaps=True, candle_interval_minutes=5
+        )
 
 
 def test_build_backtest_payload_allows_sparse_nan_outside_valid_window():
