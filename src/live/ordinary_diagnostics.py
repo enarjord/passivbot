@@ -150,6 +150,7 @@ def observe_plan(bot, diagnostics, idx_to_symbol, *, now_ms):
 
         wave = getattr(bot, "_hsl_planning_wave", None)
         rows, counts = [], {mode: 0 for mode in sorted(MODES)}
+        active_symbols = set()
         held = {(symbol, side) for symbol, sides in getattr(bot, "positions", {}).items()
                 for side in ("long", "short") if sides.get(side, {}).get("size", 0)}
         for state in (diagnostics or {}).get("symbol_states", []):
@@ -165,6 +166,8 @@ def observe_plan(bot, diagnostics, idx_to_symbol, *, now_ms):
                     raise ValueError("invalid diagnostic mode")
                 if type(native["active"]) is not bool or type(native["allow_initial"]) is not bool:
                     raise ValueError("invalid diagnostic flags")
+                if native["active"]:
+                    active_symbols.add(symbol)
                 counts[mode] += 1
                 action = wave.permission(symbol, side)[0] if wave is not None else None
                 if action not in {None, "normal", "panic", "halted", "unavailable"}:
@@ -195,9 +198,11 @@ def observe_plan(bot, diagnostics, idx_to_symbol, *, now_ms):
             omitted_scopes=max(0, len(rows) - ROW_LIMIT),
             restricted_held_count=sum(r["held"] and r["effective_mode"] != "normal" for r in rows),
         ) if rows else None
+        bot._monitor_active_symbols = active_symbols
         bot._monitor_ordinary_diagnostic_failed = False
     except Exception as exc:
         bot._monitor_ordinary_observation = None
+        bot._monitor_active_symbols = set()
         bot._monitor_ordinary_diagnostic_failed = True
         _failed("ordinary observation", exc)
 
@@ -257,8 +262,10 @@ def snapshot(bot, *, now_ms):
                             ("last_cancel_first_barrier", "_monitor_last_cancel_first_barrier")):
             record = getattr(bot, attr, None)
             if record is not None:
-                result[field] = dict(record, age_ms=max(0, now_ms - record["observed_at_ms"]),
-                                     status="last_observed_outcome")
+                result[field] = dict(
+                    deepcopy(record), age_ms=max(0, now_ms - record["observed_at_ms"]),
+                    status="last_observed_outcome",
+                )
         return result
     except Exception as exc:
         _failed("ordinary snapshot", exc)
