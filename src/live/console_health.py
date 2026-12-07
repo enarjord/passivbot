@@ -99,7 +99,6 @@ def observe_ordinary_acceptance(bot, now_ms):
     bot._console_ordinary_accepted_ms = now_ms
     bot._console_ordinary_wait_started_ms = None
     bot._console_ordinary_last_defer = None
-    bot._console_ordinary_slow_reported = False
     episode = getattr(bot, "_console_ordinary_defer_episode", None)
     bot._console_ordinary_defer_episode = None
     if getattr(bot, "_console_ordinary_stalled", False):
@@ -116,36 +115,28 @@ def observe_ordinary_acceptance(bot, now_ms):
 
 
 def observe_ordinary_outer_cycle(bot, now_ms, *, accepted):
-    """Require continuing outer-cycle completions before declaring a stall."""
+    """Track reconciliation progress across outer cycles and pending preparation."""
     previous = getattr(bot, "_console_ordinary_outer_completed_ms", None)
     bot._console_ordinary_outer_completed_ms = now_ms
     if accepted or getattr(bot, "_console_ordinary_stalled", False):
         return
     started = getattr(bot, "_console_ordinary_wait_started_ms", None)
-    if started is None or previous is None or not 0 <= now_ms - previous < _ORDINARY_STALL_MS:
-        bot._console_ordinary_wait_started_ms = now_ms
-        return
-    if now_ms - started < _ORDINARY_STALL_MS:
-        return
-    defer = getattr(bot, "_console_ordinary_last_defer", None) or {}
     pending_age = _ordinary_pending_age_ms(bot, now_ms)
-    if pending_age is not None and not defer:
-        if not getattr(bot, "_console_ordinary_slow_reported", False):
-            logging.warning(
-                "[health] ordinary preparation still running | pending_age=%.1fs",
-                pending_age / 1000.0,
-            )
-            bot._console_ordinary_slow_reported = True
+    pending_stalled = pending_age is not None and pending_age >= _ORDINARY_STALL_MS
+    if started is None or (previous is not None and now_ms < previous):
+        started = bot._console_ordinary_wait_started_ms = now_ms
+    defer = getattr(bot, "_console_ordinary_last_defer", None) or {}
+    if not pending_stalled and (
+        now_ms - started < _ORDINARY_STALL_MS or (pending_age is not None and not defer)
+    ):
         return
     bot._console_ordinary_stalled = True
-    logging.warning(
-        "[health] ordinary planning stalled | no_accepted_plan=%.1fs "
-        "last_defer_phase=%s reason=%s missing=%s",
-        (now_ms - started) / 1000.0,
-        defer.get("phase", "unknown"),
-        defer.get("reason", "unknown"),
-        ",".join(defer.get("missing_surfaces", ())) or "-",
-    )
+    return {
+        "without_acceptance_ms": now_ms - started,
+        "phase": defer.get("phase", "unknown"),
+        "reason": defer.get("reason", "preparation_pending" if pending_stalled else "unknown"),
+        "missing_surfaces": list(defer.get("missing_surfaces", ())),
+    }
 
 
 def ordinary_progress_payload(bot, now_ms):
@@ -154,6 +145,7 @@ def ordinary_progress_payload(bot, now_ms):
     started = getattr(bot, "_console_ordinary_wait_started_ms", None)
     if completed is None and accepted is None:
         return {}
+    last_defer = getattr(bot, "_console_ordinary_last_defer", None)
     return {
         "ordinary_progress": dict(
             last_accepted_age_ms=(
@@ -168,7 +160,10 @@ def ordinary_progress_payload(bot, now_ms):
                 else None
             ),
             stalled=getattr(bot, "_console_ordinary_stalled", False),
-            last_defer=getattr(bot, "_console_ordinary_last_defer", None),
+            last_defer=(
+                dict(last_defer, missing_surfaces=list(last_defer.get("missing_surfaces", ())))
+                if last_defer is not None else None
+            ),
         )
     }
 
