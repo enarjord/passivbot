@@ -109,7 +109,7 @@ def test_fractional_consumer_fields_are_declared_as_float(path):
         ("optimize.seed", int, None),
         ("optimize.population_size", int, 128),
         ("optimize.gpu.batch_size", int, None),
-        ("backtest.ew_half_life_days", float, 360.0),
+        ("backtest.ew_half_life_days", float, 900.0),
         ("bot.long.entry_cooldown.max_duration_minutes", float, 360.0),
     ],
 )

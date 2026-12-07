@@ -1089,7 +1089,7 @@ class TestPrepBacktestArgsMaxRealizedLossPct:
         _, _, _, bp = prep_backtest_args(config, self._make_mss(), "binance")
         assert bp["loss_gate_enabled"] is False
         assert bp["loss_gate_max_drawdown_fraction"] is None
-        assert bp["realized_loss_memory_ema_span_minutes"] == pytest.approx(85511.137)
+        assert bp["realized_loss_memory_ema_span_minutes"] == pytest.approx(97179.612)
         assert "lookback_ema_span_minutes" not in bp
         assert "realized_loss_gate_lookback_minutes" not in bp
 

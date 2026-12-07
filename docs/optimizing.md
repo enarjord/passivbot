@@ -428,6 +428,16 @@ Empty screening labels disable the partial stage. Selecting all scenarios or ret
 all offspring bypasses it. Screening reduces full evaluations within the configured
 budget. Single-scenario runs require empty screening labels.
 
+With the shipped `configs/examples/default_trailing_martingale_long.json` template (where
+`suite_enabled` is `false` and `screening.scenarios` is `[]` so single-scenario `-ob gpu`
+works out of the box), enable suite mode and screen on the bear/leverage stress slices with:
+
+```bash
+passivbot optimize configs/examples/default_trailing_martingale_long.json \
+  --optimizer-backend gpu --suite \
+  --optimize.gpu.screening.scenarios bear_2022,twel_stress
+```
+
 The [prepared service guide](gpu_backtest_service.md) documents the request boundary,
 residency, tuning and interruption contract. [Service benchmarks](gpu_service_benchmark.md)
 measure execution/resource behavior, while [cohort benchmarks](gpu_cohort_benchmark.md)

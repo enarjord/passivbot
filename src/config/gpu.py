@@ -5,7 +5,7 @@ import math
 
 GPU_TUNING_DEFAULT = "conservative"
 GPU_TUNING_INPUTS = (GPU_TUNING_DEFAULT, "max", "refresh", "off", "auto")
-GPU_SCREENING_DEFAULTS = {"scenarios": [], "survival_fraction": 0.1, "min_survivors": 64}
+GPU_SCREENING_DEFAULTS = {"scenarios": [], "survival_fraction": 0.2, "min_survivors": 64}
 
 
 def resolve_gpu_tuning_mode(value=GPU_TUNING_DEFAULT) -> str:

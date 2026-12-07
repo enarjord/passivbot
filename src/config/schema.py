@@ -59,7 +59,7 @@ def _build_template_config():
                 "organillo_csv": None,
                 "organillo_sha256": None,
                 "end_date": "now",
-                "ew_half_life_days": 360.0,
+                "ew_half_life_days": 900.0,
                 "exchanges": ["binance", "bybit"],
                 "filter_by_min_effective_cost": None,
                 "gap_tolerance_ohlcvs_minutes": 120,
@@ -98,10 +98,24 @@ def _build_template_config():
                         ],
                     },
                     {
-                        "label": "cost_stress",
+                        "label": "bear_2022",
+                        "start_date": "2022-01-01",
+                        "end_date": "2023-06-01",
+                    },
+                    {
+                        "label": "twel_stress",
+                        "start_date": "2022-01-01",
+                        "end_date": "2024-06-01",
+                        "overrides": {
+                            "bot.global.risk.total_wallet_exposure_limit_ratio": 2.0,
+                            "bot.global.risk.max_positions": 8,
+                        },
+                    },
+                    {
+                        "label": "cost_stress_2x",
                         "overrides": {
                             "backtest.limit_order_fill_buffer_fraction": 0.001,
-                            "backtest.maker_fee_override_fraction": 0.0006,
+                            "backtest.maker_fee_override_fraction": 0.0008,
                         },
                     },
                 ],
@@ -285,14 +299,28 @@ def _build_template_config():
                             "metric": "drawdown_max_fraction_strategy_equity",
                             "penalize_if": "greater_than",
                             "reducer": "max",
-                            "value": 0.50,
+                            "value": 0.75,
                         },
                         {
                             "enabled": False,
                             "metric": "peak_recovery_max_days_strategy_equity",
                             "penalize_if": "greater_than",
                             "reducer": "max",
-                            "value": 240,
+                            "value": 180.0,
+                        },
+                        {
+                            "enabled": False,
+                            "metric": "position_held_max_days",
+                            "penalize_if": "greater_than",
+                            "reducer": "max",
+                            "value": 80.0,
+                        },
+                        {
+                            "enabled": False,
+                            "metric": "fills_gap_max_days",
+                            "penalize_if": "greater_than",
+                            "reducer": "max",
+                            "value": 4.0,
                         },
                     ],
                     "scoring": [
@@ -303,6 +331,12 @@ def _build_template_config():
                             "scenario": None,
                         },
                         {
+                            "goal": "max",
+                            "metric": "cagr_fraction_strategy_equity_ew",
+                            "reducer": "min",
+                            "scenario": None,
+                        },
+                        {
                             "goal": "min",
                             "metric": "ulcer_index_fraction_strategy_equity",
                             "reducer": "max",
@@ -310,7 +344,7 @@ def _build_template_config():
                         },
                         {
                             "goal": "min",
-                            "metric": "peak_recovery_max_days_strategy_equity",
+                            "metric": "position_held_time_weighted_mean_hours",
                             "reducer": "max",
                             "scenario": None,
                         },
