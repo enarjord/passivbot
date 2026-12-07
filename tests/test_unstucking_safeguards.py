@@ -1797,6 +1797,11 @@ async def test_missing_ema_from_rust_defers_once_then_escalates_persistent_failu
     def missing_ema(_input_json: str) -> str:
         raise native_pbr.MissingEmaError("MissingEma", 0)
 
+    # Emit a recent debug succeeded return first; it must not throttle the
+    # warning defer or the subsequent error escalation.
+    await bot.calc_ideal_orders_orchestrator()
+    assert pipeline.flush()
+
     monkeypatch.setattr(pbr, "compute_ideal_orders_json", missing_ema)
 
     with caplog.at_level(logging.WARNING):
@@ -1812,9 +1817,13 @@ async def test_missing_ema_from_rust_defers_once_then_escalates_persistent_failu
     assert "TEST" in caplog.text
 
     # Repeating on the immediately following fresh preparation escalates rather
-    # than deferring unrelated ordinary orders indefinitely.
-    with pytest.raises(native_pbr.MissingEmaError):
-        await bot.calc_ideal_orders_orchestrator()
+    # than deferring unrelated ordinary orders indefinitely, and the error
+    # escalation must not be suppressed by the prior defer warning throttle.
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(native_pbr.MissingEmaError):
+            await bot.calc_ideal_orders_orchestrator()
+        assert pipeline.flush()
+    assert caplog.text.count("action=escalate") == 1
 
     # A successful plan resets the streak so a later transient error defers once again.
     monkeypatch.setattr(pbr, "compute_ideal_orders_json", _empty_orchestrator_output)
@@ -1825,9 +1834,9 @@ async def test_missing_ema_from_rust_defers_once_then_escalates_persistent_failu
     assert pipeline.close()
 
     returned = [e for e in structured.events if e.event_type == "rust_orchestrator.returned"]
-    assert returned[0].data["missing_ema_symbol"] == symbol
-    assert returned[0].data["action"] == "defer_ordinary_plan"
-    assert returned[1].data["action"] == "escalate"
+    assert returned[1].data["missing_ema_symbol"] == symbol
+    assert returned[1].data["action"] == "defer_ordinary_plan"
+    assert returned[2].data["action"] == "escalate"
 
 
 def _supply_known_empty_realized_risk(bot):

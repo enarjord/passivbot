@@ -4752,10 +4752,22 @@ class LiveEventPipeline:
             interval_ms = 900_000
         if interval_ms <= 0 or (
             event.event_type == EventTypes.FORAGER_SELECTION and event.level == "warning"
+        ) or (
+            event.event_type == EventTypes.RUST_ORCHESTRATOR_RETURNED
+            and event.level == "error"
         ):
-            # The forager observer rate-limits warnings per side and condition.
+            # The forager observer rate-limits warnings per side and condition,
+            # and error-level Rust orchestrator failures must never be hidden.
             return True
-        key = (str(sink_name), event.event_type)
+        if event.event_type == EventTypes.RUST_ORCHESTRATOR_RETURNED:
+            key = (
+                str(sink_name),
+                event.event_type,
+                event.level,
+                str(event.data.get("action") or ""),
+            )
+        else:
+            key = (str(sink_name), event.event_type)
         now_ms = int(event.ts_ms)
         with self._state_lock:
             last_ms = self._throttle_last_emit_ms.get(key)

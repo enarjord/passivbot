@@ -710,3 +710,38 @@ async def test_restart_releases_retired_bot_before_constructing_replacement(
 
     assert cancel_counts == [1]
     assert observed == {"global_bot": None, "bot_alive": False, "cm_alive": False}
+
+
+@pytest.mark.asyncio
+async def test_restart_cleanup_emits_structured_event_on_candle_archive_close_failure(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from candlestick_manager import CandlestickManager
+    from live.event_bus import ConsoleSummarySink, EventTypes, ListEventSink, LiveEventPipeline
+
+    structured = ListEventSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured], console_sink=ConsoleSummarySink()
+    )
+    bot = pb.Passivbot.__new__(pb.Passivbot)
+    bot.config = pb.get_template_config()
+    bot.stop_signal_received = False
+    bot._live_event_pipeline = pipeline
+    bot.cm = CandlestickManager(
+        exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches")
+    )
+    bot.cm.aclose = AsyncMock(side_effect=RuntimeError("archive close boom"))
+    try:
+        await bot.cleanup_for_restart()
+        assert pipeline.flush()
+    finally:
+        pipeline.close()
+
+    shutdown_events = [
+        e for e in structured.events if e.event_type == EventTypes.BOT_SHUTDOWN_STAGE
+    ]
+    assert any(
+        e.reason_code == "candle_archive_close_failed"
+        and e.data.get("error_type") == "RuntimeError"
+        for e in shutdown_events
+    )

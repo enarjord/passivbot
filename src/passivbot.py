@@ -8124,13 +8124,13 @@ class Passivbot:
                 if callable(emit_ev) and getattr(self, "_live_event_pipeline", None) is not None:
                     try:
                         emit_ev(
-                            EventTypes.BOT_SHUTDOWN,
+                            EventTypes.BOT_SHUTDOWN_STAGE,
                             level="warning",
                             component="restart.cleanup",
                             tags=("lifecycle", "shutdown"),
                             status="degraded",
                             reason_code="candle_archive_close_failed",
-                            data={"error_type": err_type, "action": "continue_cleanup"},
+                            data={"stage": "candle_archive_close", "error_type": err_type, "action": "continue_cleanup"},
                         )
                         emitted = True
                     except Exception:
