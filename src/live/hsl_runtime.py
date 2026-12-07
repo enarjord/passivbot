@@ -64,8 +64,54 @@ _ORDER_FACT_FIELDS = frozenset((
 ).split())
 
 
+def known_open_order_buckets(bot):
+    open_orders = getattr(bot, "open_orders", None)
+    if isinstance(open_orders, dict):
+        for symbol, orders in open_orders.items():
+            if isinstance(symbol, str) and symbol and symbol == symbol.strip():
+                yield symbol, orders
+
+
+def resting_open_order_symbols(bot):
+    return {
+        symbol for symbol, orders in known_open_order_buckets(bot)
+        if not isinstance(orders, list) or orders
+    }
+
+
+def _encode_open_order_fact(value):
+    def fallback(value, parents):
+        identity = id(value)
+        if identity in parents:
+            return ("reference", identity)
+        if isinstance(value, dict):
+            parents = parents | {identity}
+            entries = sorted(
+                (fallback(key, parents), fallback(item, parents)) for key, item in value.items()
+            )
+            return ("mapping", entries)
+        if isinstance(value, (list, tuple)):
+            parents = parents | {identity}
+            return ("sequence", [fallback(item, parents) for item in value])
+        try:
+            return ("json", json.dumps(value))
+        except (TypeError, ValueError, OverflowError):
+            return ("opaque", identity)
+
+    try:
+        return json.dumps(value, sort_keys=True)
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        # Preserve readable facts around malformed values without calling their
+        # string conversion. Opaque objects are comparable within this process.
+        try:
+            return "fallback:" + repr(fallback(value, set()))
+        except RecursionError:
+            return f"opaque:{id(value)}"
+
+
 def observe_open_orders(bot):
     """Compare normalized order facts and the raw aliases used by reconciliation."""
+
     def projection(order):
         if not isinstance(order, dict):
             return order
@@ -77,21 +123,20 @@ def observe_open_orders(bot):
         normalized = {key: order[key] for key in _ORDER_FACT_FIELDS.intersection(order)}
         return order.get("timestamp"), normalized, isinstance(info, dict) and bool(info), raw
 
-    return tuple(
-        sorted(
-            # This receipt compares facts. Non-finite values still need to reach
-            # the reconciler so it can reject the affected symbol.
-            (
-                symbol,
-                json.dumps(
-                    projection(order) if isinstance(orders, list) else {"invalid_bucket": orders},
-                    sort_keys=True,
-                ),
-            )
-            for symbol, orders in bot.open_orders.items()
-            for order in (orders if isinstance(orders, list) else (orders,))
-        )
-    )
+    open_orders = getattr(bot, "open_orders", {})
+    if not isinstance(open_orders, dict):
+        return ((None, _encode_open_order_fact({"invalid_container": open_orders})),)
+
+    facts = []
+    for symbol, orders in open_orders.items():
+        if not isinstance(symbol, str):
+            facts.append((None, _encode_open_order_fact({"invalid_key": (symbol, orders)})))
+        elif not isinstance(orders, list):
+            facts.append((symbol, _encode_open_order_fact({"invalid_bucket": orders})))
+        else:
+            # Non-finite values still reach the reconciler for validation.
+            facts.extend((symbol, _encode_open_order_fact(projection(order))) for order in orders)
+    return tuple(sorted(facts, key=lambda fact: (fact[0] is not None, fact[0], fact[1])))
 
 
 @dataclass(frozen=True)
@@ -453,9 +498,13 @@ def capture(
     # loses a now-flat pair. Capture it so current Rust permission can retire a
     # resting panic without waiting for ordinary planning.
     relevant.update(
-        (symbol, order["position_side"])
-        for symbol, orders in bot.open_orders.items()
+        (symbol, pside)
+        for symbol, orders in known_open_order_buckets(bot)
+        if isinstance(orders, list)
         for order in orders
+        if isinstance(order, dict)
+        and isinstance((pside := order.get("position_side")), str)
+        and pside in {"long", "short"}
     )
     global_reasons = set(tape.reasons)
     if truncated:

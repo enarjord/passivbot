@@ -25,7 +25,7 @@ from live.freshness import FreshnessLedger
 from live.hsl_candles import Sources, Failure
 from live.hsl_continuity import ScopeReplay
 from live.hsl_inputs import capture_candles
-from live.hsl_runtime import capture, evaluate, InvalidHslOutput
+from live.hsl_runtime import capture, evaluate, InvalidHslOutput, observe_open_orders
 from live.hsl_runtime import history_start_ms
 from live.market_snapshot import MarketSnapshot
 from test_hsl_inputs import event
@@ -174,6 +174,54 @@ def test_no_history_current_loss_is_evaluated_for_every_topology(mode, side):
     assert raw["decision"]["signal_ema_fraction"] == raw["decision"]["signal_raw_fraction"]
     assert "fill_capture_unknown" in decision.reasons
     assert decision.execution_type == ("market" if mode == "portfolio" else "limit")
+
+
+@pytest.mark.parametrize(
+    "bucket",
+    [
+        pytest.param([{}], id="missing-position-side"),
+        pytest.param([{"position_side": None}], id="null-position-side"),
+        pytest.param([{"position_side": "both"}], id="unknown-position-side"),
+        pytest.param([{"position_side": ["long"]}], id="non-string-position-side"),
+        pytest.param(["invalid row"], id="non-dict-row"),
+        pytest.param({"position_side": "long"}, id="non-list-bucket"),
+    ],
+)
+def test_malformed_open_order_scope_preserves_healthy_portfolio_panic(bucket):
+    value = bot("portfolio")
+    value.open_orders = {"OTHER/USDT:USDT": bucket}
+
+    decisions, unavailable = run(value)
+
+    assert not unavailable
+    [decision] = decisions
+    assert (decision.action, decision.execution_type) == ("panic", "market")
+
+
+def test_open_order_receipt_tracks_malformed_shapes_and_preserves_healthy_facts():
+    malformed = {
+        "symbol": "OTHER/USDT:USDT",
+        "price": object(),
+        "position_side": {None: "invalid", "side": "long"},
+    }
+    healthy = {"symbol": SYMBOL, "price": 90.0, "position_side": "long"}
+    value = SimpleNamespace(open_orders={None: [], SYMBOL: [healthy], "OTHER/USDT:USDT": [malformed]})
+    receipt = observe_open_orders(value)
+    value.open_orders = dict(reversed(list(value.open_orders.items())))
+    malformed["position_side"] = {"side": "long", None: "invalid"}
+    assert observe_open_orders(value) == receipt
+
+    healthy["price"] = 91.0
+    updated = observe_open_orders(value)
+    assert updated != receipt
+    malformed["position_side"][None] = "changed"
+    assert observe_open_orders(value) != updated
+
+    value.open_orders = []
+    invalid = observe_open_orders(value)
+    assert observe_open_orders(value) == invalid
+    value.open_orders = {}
+    assert observe_open_orders(value) != invalid
 
 
 @pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])

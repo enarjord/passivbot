@@ -3970,36 +3970,36 @@ def snapshot_actual_orders(
             pside_filter.get(symbol, set()) if pside_filter is not None else None
         )
         bucket_orders = open_orders_by_symbol.get(symbol, [])
-        if not isinstance(bucket_orders, list):
+        if not isinstance(bucket_orders, list) or symbol != symbol.strip():
             bucket_orders = []
         for order in bucket_orders:
+            # A bucket cannot establish scope when its row disagrees or carries no symbol.
+            order_symbol = order.get("symbol") if isinstance(order, dict) else None
+            if not isinstance(order_symbol, str) or not order_symbol or order_symbol != symbol:
+                malformed_counts[UNSCOPED_OPEN_ORDERS] = (
+                    malformed_counts.get(UNSCOPED_OPEN_ORDERS, 0) + 1
+                )
+                error_types.add("ValueError" if isinstance(order, dict) else "TypeError")
+                continue
             try:
-                if not isinstance(order, dict):
-                    raise TypeError(f"expected dict, got {type(order).__name__}")
                 exchange_order_id = extract_order_exchange_id(order)
                 if connector_enabled and not exchange_order_id:
                     raise ValueError("missing authoritative exchange order id")
                 missing = [
                     key
-                    for key in ("symbol", "side", "position_side", "price")
+                    for key in ("side", "position_side", "price")
                     if key not in order
                 ]
                 if missing:
                     raise ValueError(f"missing required fields {','.join(missing)}")
-                raw_symbol = order["symbol"]
                 raw_side = order["side"]
                 raw_position_side = order["position_side"]
-                if raw_symbol is None or raw_side is None or raw_position_side is None:
-                    raise ValueError("null symbol, side, or position_side")
-                order_symbol = str(raw_symbol).strip()
+                if raw_side is None or raw_position_side is None:
+                    raise ValueError("null side or position_side")
                 side = str(raw_side).strip().lower()
                 position_side = str(raw_position_side).strip().lower()
-                if not order_symbol or side not in {"buy", "sell"}:
-                    raise ValueError("empty symbol or invalid side")
-                if order_symbol != symbol:
-                    raise ValueError(
-                        "open-order symbol contradicts its authoritative snapshot bucket"
-                    )
+                if side not in {"buy", "sell"}:
+                    raise ValueError("invalid side")
                 if position_side not in {"long", "short"}:
                     raise ValueError("invalid position_side")
                 if connector_enabled:
@@ -4020,7 +4020,7 @@ def snapshot_actual_orders(
                 preserve_candidate = close_unavailable and position_side in close_unavailable.get(symbol, ())
                 if preserve_candidate and not connector_enabled:
                     resolver = getattr(bot, "_canonical_open_order_reduce_only", extract_order_reduce_only)
-                    reduce_only = resolver(order) is True and order_symbol == symbol
+                    reduce_only = resolver(order) is True
                 if connector_enabled or (preserve_candidate and reduce_only):
                     remaining_qty = extract_order_remaining_qty(order)
                 else:

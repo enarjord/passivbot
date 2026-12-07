@@ -21,7 +21,12 @@ import tools.run_fake_live as runner
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["portfolio", "position_side"])
 @pytest.mark.parametrize(
-    "interrupt", [None, "fill_hint", "ambiguous_cancel", "cancel_capacity", "malformed_order"]
+    "interrupt",
+    [
+        None, "fill_hint", "ambiguous_cancel", "cancel_capacity", "malformed_price",
+        "missing_position_side", "null_position_side", "unknown_position_side",
+        "non_list_bucket", "non_dict_row",
+    ],
 )
 async def test_aggregate_red_flattens_before_next_account_refresh(
     tmp_path, monkeypatch, mode, interrupt
@@ -112,18 +117,33 @@ async def test_aggregate_red_flattens_before_next_account_refresh(
 
             # Discovery of the second external fill invalidates the account
             # read that observed it. Confirm the same complete facts again.
-            if interrupt == "malformed_order":
+            if interrupt == "malformed_price":
                 fetch_open_orders = bot.cca.fetch_open_orders
 
-                async def fetch_with_malformed_order(*args, **kwargs):
+                async def fetch_with_malformed_price(*args, **kwargs):
                     orders = await fetch_open_orders(*args, **kwargs)
                     return [
                         dict(order, price=float("nan")) if order["symbol"] == first else order
                         for order in orders
                     ]
 
-                monkeypatch.setattr(bot.cca, "fetch_open_orders", fetch_with_malformed_order)
+                monkeypatch.setattr(bot.cca, "fetch_open_orders", fetch_with_malformed_price)
             assert await bot.refresh_protective_authoritative_state(require_balance=True)
+            scoped_damage = {
+                "missing_position_side", "null_position_side", "unknown_position_side",
+                "non_list_bucket",
+            }
+            if interrupt in scoped_damage | {"non_dict_row"}:
+                # Inject the malformed normalized snapshot at the HSL boundary.
+                [resting] = bot.open_orders[first]
+                row = dict(resting)
+                if interrupt == "missing_position_side":
+                    del row["position_side"]
+                elif interrupt in {"null_position_side", "unknown_position_side"}:
+                    row["position_side"] = None if interrupt == "null_position_side" else "both"
+                elif interrupt == "non_dict_row":
+                    row = "malformed row"
+                bot.open_orders[first] = row if interrupt == "non_list_bucket" else [row]
             bot.config["bot"][policy_group]["risk"]["hsl"]["drawdown_threshold_fraction"] = 0.06
             bot.cca.get_current_step()["prices"].update(
                 {symbol: 80.0 for symbol in symbols}
@@ -162,9 +182,10 @@ async def test_aggregate_red_flattens_before_next_account_refresh(
                     lambda key: 1 if key == "max_n_cancellations_per_batch" else live_value(key),
                 )
             reports = []
-            assert await asyncio.wait_for(
+            protected = await asyncio.wait_for(
                 owner.protect(deferred_reports=reports), 3.0
             )
+            assert protected is (interrupt != "non_dict_row")
             assert reports[0].permission(first, "long") == ("panic", "market")
             wave_requests = bot.cca.export_request_log()[before:]
             assert not any(
@@ -200,7 +221,7 @@ async def test_aggregate_red_flattens_before_next_account_refresh(
                 assert not bot.cca.open_orders
                 completed.append(True)
                 return {"queued_write_rechecks_account": True}
-            if interrupt == "malformed_order":
+            if interrupt in scoped_damage | {"malformed_price"}:
                 assert [(write["method"], write["symbol"]) for write in writes] == [
                     ("cancel_order", second), ("create_order", second)
                 ]
@@ -209,6 +230,14 @@ async def test_aggregate_red_flattens_before_next_account_refresh(
                 assert bot._held_close_deferrals[(first, "long")][1] == "malformed_open_order_snapshot"
                 completed.append(True)
                 return {"healthy_panic_closed_with_malformed_resting_order": True}
+            if interrupt == "non_dict_row":
+                assert writes == []
+                assert {position["symbol"] for position in bot.cca.export_positions()} == set(symbols)
+                assert {
+                    bot._held_close_deferrals[(symbol, "long")][1] for symbol in symbols
+                } == {"malformed_open_order_snapshot"}
+                completed.append(True)
+                return {"unattributed_open_order_deferred_both_panic_closes": True}
             assert [write["method"] for write in writes] == [
                 "cancel_order", "cancel_order", "create_order", "create_order"
             ]

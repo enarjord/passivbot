@@ -71,9 +71,10 @@ batches are fatal.
 When a malformed resting open order belongs to a known symbol, defer reconciliation
 writes only on that symbol. This includes panic on the affected symbol because an
 unidentified resting order may add exposure after the close or reserve close quantity.
-Healthy symbols retain ordinary and protective admission. A malformed account container
-or an order bucket without a trustworthy symbol makes the account open-order surface
-unavailable. Report bounded counts and symbols through `order.malformed_open_orders`
+Healthy symbols retain ordinary and protective admission. A malformed account container,
+an order bucket without a trustworthy symbol, or a row without an explicit symbol matching
+its bucket makes the account open-order surface unavailable. Report bounded counts and
+symbols through `order.malformed_open_orders`
 and record close deferral for each affected held side under bot management. The affected
 symbol remains blocked while the defect is present. The held-close watchdog escalates
 an uncovered side after ten minutes.

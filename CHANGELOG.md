@@ -5,7 +5,7 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
-- Defer reconciliation only on symbols with malformed resting open orders, so healthy symbols can still reconcile and submit HSL panic closes. Report affected symbols and track uncovered held closes.
+- Defer reconciliation for malformed resting open orders on their confirmed symbol while healthy symbols can still reconcile and submit HSL panic closes. Missing or contradictory row attribution requires a fresh account-wide open-order snapshot. Report affected symbols and track uncovered held closes.
 - Admit provably profitable post-only strategy closes without a realized-loss allocation. Expire unresolved close reservations and Bitunix create holds after their waiting windows and three clean authoritative refresh pairs. An ambiguous realized-close submission also has a 30-minute cap when fill coverage cannot prove absence. Bitunix holds preserve duplicate protection for the affected position while independent reduce-only closes can proceed.
 - Emit bounded per-side permission, effective entry activity, and inactive reasons on `bot.started` before rendering the live startup banner from the same observation, so an enabled side with zero `max_positions` or zero `total_wallet_exposure_limit_ratio` no longer displays as active in `Mode`, `Max positions`, or `TWEL` and its inactive reason is queryable in structured startup history as well as projected to the console.
 - Keep the live event loop responsive during fill-cache loading, full-history replay and replay proof checks. Reduce memory retained by pre-refresh fill comparisons.

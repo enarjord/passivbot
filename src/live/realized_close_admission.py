@@ -1004,9 +1004,10 @@ def permits(bot, order):
     try:
         reserved, resting_unstuck = _reservations(bot, allocation)
     except _ReservationEvidenceError as exc:
+        error = exc
         run_diagnostic_step(
             "emit close reservation evidence warning",
-            lambda: _report_reservation_evidence_error(bot, exc),
+            lambda: _report_reservation_evidence_error(bot, error),
         )
         return False
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
