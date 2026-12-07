@@ -15,6 +15,7 @@ from passivbot_exceptions import FillEventDataError
 import argparse
 import asyncio
 import errno
+import hashlib
 import inspect
 import json
 import logging
@@ -23,15 +24,20 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
+import zlib
 from collections import defaultdict, deque
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from importlib import import_module
+from operator import attrgetter
 from pathlib import Path
+from threading import Lock
 from typing import Awaitable, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypedDict
 
 import passivbot_rust as pbr
@@ -2177,7 +2183,141 @@ class PnlObservation:
     raw: Dict[str, object] = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
+_FILL_PROVENANCE_KEYS = frozenset(
+    ("schema_version", "attribution", "first_ingested_at_ms", "runtime")
+)
+_RUNTIME_VERSION_KEYS = frozenset(
+    (
+        "passivbot_version",
+        "python_git_commit",
+        "rust_crate_version",
+        "rust_source_sha256",
+    )
+)
+
+
+def _is_provenance_scalar(value: object) -> bool:
+    value_type = type(value)
+    return (
+        value_type is str
+        or value_type is bool
+        or value_type is int
+        or value_type is float
+        or value is None
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _FillRuntimeSnapshot:
+    items: tuple[tuple[str, object], ...]
+
+    def __deepcopy__(self, memo):
+        return self
+
+
+@lru_cache(maxsize=256)
+def _intern_runtime_snapshot(encoded: bytes) -> _FillRuntimeSnapshot:
+    return _FillRuntimeSnapshot(
+        tuple(
+            (
+                key,
+                (
+                    sys.intern(value)
+                    if key in _RUNTIME_VERSION_KEYS and type(value) is str
+                    else value
+                ),
+            )
+            for key, value in marshal.loads(encoded).items()
+        )
+    )
+
+
+def _runtime_snapshot(runtime: object) -> _FillRuntimeSnapshot | None:
+    # Runtime identities are small, flat mappings. Leave other evidence on the
+    # ordinary copy path, including dict subclasses and non-finite floats.
+    if type(runtime) is not dict or len(runtime) > 32:
+        return None
+    for key, value in runtime.items():
+        if type(key) is not str or len(key) > 128:
+            return None
+        value_type = type(value)
+        if (
+            not _is_provenance_scalar(value)
+            or (value_type is str and len(value) > 512)
+            or (value_type is int and value.bit_length() > 64)
+            or (value_type is float and not math.isfinite(value))
+        ):
+            return None
+    # Keep insertion order, exact scalar types, and the sign of floating zero.
+    return _intern_runtime_snapshot(marshal.dumps(runtime, 2))
+
+
+def _copy_fill_provenance(provenance: object) -> object:
+    if type(provenance) is dict:
+        if not provenance:
+            return {}
+        runtime = provenance.get("runtime")
+        if (type(runtime) is dict or type(runtime) is _FillRuntimeSnapshot) and all(
+            type(key) is str and (key == "runtime" or _is_provenance_scalar(value))
+            for key, value in provenance.items()
+        ):
+            snapshot = (
+                runtime
+                if type(runtime) is _FillRuntimeSnapshot
+                else _runtime_snapshot(runtime)
+            )
+            if snapshot is not None:
+                owned = {
+                    sys.intern(key) if key in _FILL_PROVENANCE_KEYS else key: value
+                    for key, value in provenance.items()
+                }
+                attribution = owned.get("attribution")
+                if type(attribution) is str and len(attribution) <= 128:
+                    owned["attribution"] = sys.intern(attribution)
+                owned["runtime"] = snapshot
+                return owned
+    return deepcopy(provenance)
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class _CompactFillRaw:
+    """Process-local compressed marshal v2, built only from Python values."""
+
+    _compressed: bytes
+
+    def __init__(self, raw: list):
+        object.__setattr__(self, "_compressed", zlib.compress(marshal.dumps(raw, 2), 1))
+
+    def expand(self) -> list:
+        return marshal.loads(zlib.decompress(self._compressed))
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("compact fill evidence cannot be pickled")
+
+    def __setstate__(self, state):
+        raise TypeError("compact fill evidence cannot be unpickled")
+
+
+_EMPTY_FILL_RAW = _CompactFillRaw([])
+
+
+def _compact_fill_raw(raw: list, fees: object) -> list | _CompactFillRaw:
+    if not raw:
+        return _EMPTY_FILL_RAW
+    try:
+        seen: set[int] = set()
+        # A normalized trade may also supply the event's fee containers.
+        if _encodable_fill_evidence(raw, seen=seen) and _encodable_fill_evidence(
+            fees, seen=seen
+        ):
+            return _CompactFillRaw(raw)
+    except (TypeError, ValueError, OverflowError, RecursionError, zlib.error):
+        # Compaction is optional. Retain the original evidence on codec failure.
+        return raw
+    return raw
+
+
+@dataclass(frozen=True, slots=True)
 class FillEvent:
     """Canonical representation of a single fill event."""
 
@@ -2215,7 +2355,28 @@ class FillEvent:
     def key(self) -> str:
         return self.id
 
+    def __eq__(self, other):
+        if other.__class__ is self.__class__:
+            return _fill_event_values(self) == _fill_event_values(other)
+        return NotImplemented
+
+    def __getstate__(self):
+        # Pickle and deepcopy see plain raw values without materializing the source slot.
+        return _fill_event_fields(self), _stored_fill_provenance(self)
+
+    def __setstate__(self, state):
+        values, provenance = state
+        if type(values[_FILL_RAW_INDEX]) is _CompactFillRaw:
+            raise TypeError("fill event state must contain expanded raw evidence")
+        for name, value in zip(_fill_event_field_names, values):
+            object.__setattr__(self, name, value)
+        _fill_provenance_slot.__set__(self, provenance)
+
     def to_dict(self) -> Dict[str, object]:
+        return self._to_dict()
+
+    def _to_dict(self, *, for_replay: bool = False) -> Dict[str, object]:
+        raw = _expand_fill_raw(_stored_fill_raw(self))
         payload = {
             "id": self.id,
             "source_ids": list(self.source_ids) if self.source_ids is not None else [],
@@ -2244,10 +2405,18 @@ class FillEvent:
             "psize": self.psize,
             "pprice": self.pprice,
             "c_mult": self.c_mult,
-            "raw": self.raw if self.raw is not None else [],
+            "raw": raw if raw is not None else [],
         }
-        if self.provenance:
-            payload["provenance"] = deepcopy(self.provenance)
+        provenance = _stored_fill_provenance(self)
+        if provenance:
+            if for_replay:
+                # The in-memory replay only changes accounting fields.
+                payload["provenance"] = _copy_fill_provenance(provenance)
+            else:
+                expanded = _expand_fill_provenance(provenance)
+                payload["provenance"] = (
+                    deepcopy(provenance) if expanded is provenance else expanded
+                )
         return payload
 
     @classmethod
@@ -2271,6 +2440,9 @@ class FillEvent:
             data,
             max_abs_fee_fraction=float("inf"),
         )
+        pnl_status = sys.intern(str(data.get("pnl_status") or "complete").lower())
+        provenance = data.get("provenance")
+        fees = data.get("fees")
         return cls(
             id=str(data["id"]),
             source_ids=(
@@ -2279,51 +2451,141 @@ class FillEvent:
                 else [str(x) for x in data.get("source_ids") if x]
             ),
             timestamp=_fill_int(data["timestamp"]),
-            datetime=str(data.get("datetime") or _fill_datetime(_fill_int(data["timestamp"]))),
-            symbol=str(data["symbol"]),
-            side=str(data["side"]).lower(),
+            datetime=str(
+                data.get("datetime") or _fill_datetime(_fill_int(data["timestamp"]))
+            ),
+            symbol=sys.intern(str(data["symbol"])),
+            side=sys.intern(str(data["side"]).lower()),
             qty=_fill_float(data["qty"]),
             price=_fill_float(data["price"]),
             pnl=_fill_float(data["pnl"]),
             fee_paid=fee_paid,
-            pnl_status=str(data.get("pnl_status") or "complete").lower(),
-            pnl_source=(
+            pnl_status=pnl_status,
+            pnl_source=sys.intern(
                 str(data.get("pnl_source") or "").lower()
                 or (
                     PNL_SOURCE_PENDING
-                    if str(data.get("pnl_status") or "complete").lower() == "pending"
+                    if pnl_status == "pending"
                     else PNL_SOURCE_AUTHORITATIVE
                 )
             ),
-            pnl_synthetic_reason=str(data.get("pnl_synthetic_reason") or ""),
-            pnl_contract=(
+            pnl_synthetic_reason=sys.intern(
+                str(data.get("pnl_synthetic_reason") or "")
+            ),
+            pnl_contract=sys.intern(
                 str(data.get("pnl_contract") or "")
                 or ("legacy" if data.get("__legacy_contract") else PNL_CONTRACT_CURRENT)
             ),
-            fee_source=str(fee_meta.get("fee_source") or FEE_SOURCE_NONE),
-            fee_quality=str(fee_meta.get("fee_quality") or FEE_QUALITY_FALLBACK),
-            fee_currency=str(fee_meta.get("fee_currency") or ""),
-            fee_conversion_source=str(fee_meta.get("fee_conversion_source") or "none"),
+            fee_source=sys.intern(str(fee_meta.get("fee_source") or FEE_SOURCE_NONE)),
+            fee_quality=sys.intern(
+                str(fee_meta.get("fee_quality") or FEE_QUALITY_FALLBACK)
+            ),
+            fee_currency=sys.intern(str(fee_meta.get("fee_currency") or "")),
+            fee_conversion_source=sys.intern(
+                str(fee_meta.get("fee_conversion_source") or "none")
+            ),
             fee_notional=_fill_float(fee_meta.get("fee_notional") or 0.0),
             fee_ratio=_fill_float(fee_meta.get("fee_ratio") or 0.0),
-            fees=data.get("fees"),
-            pb_order_type=str(data["pb_order_type"]),
-            position_side=position_side,
+            fees=fees,
+            pb_order_type=sys.intern(str(data["pb_order_type"])),
+            position_side=sys.intern(position_side),
             client_order_id=str(data["client_order_id"]),
             psize=_fill_float(data.get("psize", 0.0)),
             pprice=_fill_float(data.get("pprice", 0.0)),
             c_mult=_payload_contract_multiplier(data),
-            raw=_normalize_raw_field(data.get("raw")),
-            provenance=(
-                deepcopy(data.get("provenance"))
-                if isinstance(data.get("provenance"), dict)
-                else {}
-            ),
+            raw=_compact_fill_raw(_normalize_raw_field(data.get("raw")), fees),
+            provenance=provenance if isinstance(provenance, dict) else {},
         )
 
     @property
     def pnl_pending(self) -> bool:
         return str(self.pnl_status).lower() == "pending"
+
+
+# Keep provenance as a dataclass field and a plain, mutable dict on public
+# access. Only the private slot can contain a shared immutable snapshot.
+_fill_provenance_slot = FillEvent.provenance
+_stored_fill_provenance = _fill_provenance_slot.__get__
+
+
+def _expand_fill_provenance(provenance: object) -> object:
+    if type(provenance) is dict:
+        runtime = provenance.get("runtime")
+        if type(runtime) is _FillRuntimeSnapshot:
+            return {**provenance, "runtime": dict(runtime.items)}
+    return provenance
+
+
+def _get_fill_provenance(event: FillEvent) -> object:
+    stored = _stored_fill_provenance(event)
+    public = _expand_fill_provenance(stored)
+    if public is not stored:
+        _fill_provenance_slot.__set__(event, public)
+    return public
+
+
+def _set_fill_provenance(event: FillEvent, provenance: object) -> None:
+    _fill_provenance_slot.__set__(event, _copy_fill_provenance(provenance))
+
+
+FillEvent.provenance = property(_get_fill_provenance, _set_fill_provenance)
+
+
+_fill_raw_slot = FillEvent.raw
+_stored_fill_raw = _fill_raw_slot.__get__
+_fill_raw_expansion_lock = Lock()
+
+
+def _expand_fill_raw(raw):
+    return raw.expand() if type(raw) is _CompactFillRaw else raw
+
+
+def _read_fill_raw(event):
+    """Read evidence without materializing it on a published event."""
+    if type(event) is FillEvent:
+        return _expand_fill_raw(_stored_fill_raw(event))
+    return getattr(event, "raw", None)
+
+
+def _get_fill_raw(event: FillEvent):
+    stored = _stored_fill_raw(event)
+    if type(stored) is not _CompactFillRaw:
+        return stored
+    with _fill_raw_expansion_lock:
+        stored = _stored_fill_raw(event)
+        if type(stored) is _CompactFillRaw:
+            stored = stored.expand()
+            _fill_raw_slot.__set__(event, stored)
+        return stored
+
+
+# Direct construction and dataclasses.replace keep their supplied list. Only
+# ingestion of normalized evidence opts into compaction.
+FillEvent.raw = property(_get_fill_raw, _fill_raw_slot.__set__)
+
+
+_fill_event_field_names = tuple(
+    member.name for member in fields(FillEvent) if member.name != "provenance"
+)
+_FILL_RAW_INDEX = _fill_event_field_names.index("raw")
+_fill_event_other_fields = attrgetter(
+    *(name for name in _fill_event_field_names if name != "raw")
+)
+
+
+def _fill_event_fields(event: FillEvent, *, expand_raw: bool = True) -> tuple:
+    values = _fill_event_other_fields(event)
+    raw = _stored_fill_raw(event)
+    if expand_raw:
+        raw = _expand_fill_raw(raw)
+    return (*values[:_FILL_RAW_INDEX], raw, *values[_FILL_RAW_INDEX:])
+
+
+def _fill_event_values(event: FillEvent, *, expand_raw: bool = True) -> tuple:
+    return (
+        *_fill_event_fields(event, expand_raw=expand_raw),
+        _expand_fill_provenance(_stored_fill_provenance(event)),
+    )
 
 
 def _same_nested_fill_evidence(left: object, right: object) -> bool:
@@ -2346,62 +2608,90 @@ def _same_nested_fill_evidence(left: object, right: object) -> bool:
 
 def _same_fill_payload(left: FillEvent, right: FillEvent) -> bool:
     return (
-        _same_nested_fill_evidence(left.raw, right.raw)
+        _same_nested_fill_evidence(_read_fill_raw(left), _read_fill_raw(right))
         and _same_nested_fill_evidence(left.fees, right.fees)
-        and _same_nested_fill_evidence(left.provenance, right.provenance)
+        and _same_nested_fill_evidence(
+            _expand_fill_provenance(_stored_fill_provenance(left)),
+            _expand_fill_provenance(_stored_fill_provenance(right)),
+        )
     )
 
 
 def _same_fill_tape(left: list[FillEvent], right: list[FillEvent]) -> bool:
-    # Dataclass equality checks all canonical fields, but Python equates nested
-    # True, 1, and 1.0. Preserve differences in raw evidence and provenance.
-    return left == right and all(_same_fill_payload(a, b) for a, b in zip(left, right))
-
-
-def _encodable_fill_evidence(value: object) -> bool:
-    value_type = type(value)
-    if value_type is dict:
-        return all(
-            type(key) is str and _encodable_fill_evidence(item)
-            for key, item in value.items()
-        )
-    if value_type is list or value_type is tuple:
-        return all(_encodable_fill_evidence(item) for item in value)
-    return (
-        value_type is str or value_type is bool or value_type is int
-        or value_type is float or value is None
+    # Check scalar types and signed zero, and reject NaN even if both rows
+    # reference the same float object.
+    return left == right and all(
+        _same_nested_fill_evidence(_fill_event_values(a), _fill_event_values(b))
+        for a, b in zip(left, right)
     )
 
 
-def _fill_tape_evidence_bytes(tape: list[FillEvent], *, validate: bool = False) -> bytes | None:
-    evidence = [(event.raw, event.fees, event.provenance) for event in tape]
+def _encodable_fill_evidence(
+    value: object, seen: set[int] | None = None, depth: int = 0
+) -> bool:
+    value_type = type(value)
+    if seen is not None:
+        # Marshal v2 encodes trees. A repeated mutable container must retain
+        # its aliasing behavior, including cycles. Bound compaction depth.
+        if depth > 64:
+            return False
+        if value_type is dict or value_type is list:
+            if id(value) in seen:
+                return False
+            seen.add(id(value))
+    if value_type is dict:
+        return all(
+            type(key) is str and _encodable_fill_evidence(item, seen, depth + 1)
+            for key, item in value.items()
+        )
+    if value_type is list or value_type is tuple:
+        return all(_encodable_fill_evidence(item, seen, depth + 1) for item in value)
+    if value_type is float:
+        return not math.isnan(value)
+    return value_type is str or value_type is bool or value_type is int or value is None
+
+
+def _fill_tape_digest(tape: list[FillEvent], *, validate: bool = True) -> bytes | None:
+    digest = hashlib.sha256()
     try:
-        if validate and not _encodable_fill_evidence(evidence):
-            return None
-        # Format 2 preserves scalar types and signed zero without encoding
-        # object sharing. These bytes are process-local and are never decoded.
-        return marshal.dumps(evidence, 2)
+        digest.update(len(tape).to_bytes(8, "big"))
+        for event in tape:
+            if type(event) is not FillEvent:
+                return None
+            values = _fill_event_values(event, expand_raw=False)
+            raw = values[_FILL_RAW_INDEX]
+            if type(raw) is _CompactFillRaw:
+                prefix, suffix = values[:_FILL_RAW_INDEX], values[_FILL_RAW_INDEX + 1 :]
+                if validate and not _encodable_fill_evidence(prefix + suffix):
+                    return None
+                values = (*prefix, raw.expand(), *suffix)
+            elif validate and not _encodable_fill_evidence(values):
+                return None
+            # Format 2 preserves scalar types and signed zero without encoding
+            # object sharing. Each frame contains exactly one event.
+            encoded = marshal.dumps(values, 2)
+            digest.update(len(encoded).to_bytes(8, "big"))
+            digest.update(encoded)
     except (TypeError, ValueError, OverflowError, RecursionError):
         return None
+    return digest.digest()
 
 
 @dataclass(frozen=True)
 class _FillReplayProof:
     fee_policy: tuple[float, float]
-    tape: list[FillEvent]
-    evidence_bytes: bytes | None
     flat_replay_start_ms: int
+    digest: bytes | None
+    fallback_tape: list[FillEvent] | None
 
     def matches(
         self, tape: list[FillEvent], fee_policy: tuple[float, float], flat_replay_start_ms: int
     ) -> bool:
         if fee_policy != self.fee_policy or flat_replay_start_ms != self.flat_replay_start_ms:
             return False
-        if self.evidence_bytes is None:
-            return _same_fill_tape(tape, self.tape)
-        # The saved evidence uses exact built-in types. Other encodable values
-        # have distinct tags or encode as bytes, which validation excludes.
-        return tape == self.tape and _fill_tape_evidence_bytes(tape) == self.evidence_bytes
+        if self.digest is not None:
+            return _fill_tape_digest(tape, validate=True) == self.digest
+        return self.fallback_tape is not None and _same_fill_tape(tape, self.fallback_tape)
 
 
 def fill_event_pnl_status(event: object) -> str:
@@ -4378,6 +4668,25 @@ _BOUNDED_FILL_HISTORY_SCOPE_EXCHANGES = frozenset(
 )
 
 
+async def _run_fill_worker(function, *args, **kwargs):
+    """Keep the caller's lock held until a cancelled load or replay stops."""
+    worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        # A concurrent worker failure must not mask cancellation.
+        if not worker.cancelled():
+            worker.exception()
+        raise
+
+
 class FillEventsManager:
     """High-level interface around cached/fetched fill events."""
 
@@ -4412,11 +4721,13 @@ class FillEventsManager:
         self.fee_conversion_max_age_ms = int(fee_conversion_max_age_ms)
         self.runtime_identity = deepcopy(runtime_identity) if runtime_identity else {}
         self._fill_provenance = (
-            {
-                "schema_version": 1,
-                "attribution": "first_ingested_by_runtime",
-                "runtime": deepcopy(self.runtime_identity),
-            }
+            _copy_fill_provenance(
+                {
+                    "schema_version": 1,
+                    "attribution": "first_ingested_by_runtime",
+                    "runtime": self.runtime_identity,
+                }
+            )
             if self.runtime_identity
             else {}
         )
@@ -4667,29 +4978,63 @@ class FillEventsManager:
                 stats[FEE_QUALITY_SANITY_REPLACED],
             )
 
+    def _load_fill_tape(
+        self, *, allow_legacy_contract: bool
+    ) -> tuple[list[FillEvent], int]:
+        cached = self.cache.load(allow_legacy_contract=allow_legacy_contract)
+        events = sorted(
+            (ev for ev in cached if _stored_fill_raw(ev) is not None),
+            key=lambda ev: ev.timestamp,
+        )
+        return events, len(cached) - len(events)
+
+    def _replay_fill_payload(
+        self, payload: list[dict[str, object]], *, flat_replay_start_ms: int
+    ) -> None:
+        for raw in payload:
+            self._apply_fee_policy(raw)
+        ensure_qty_signage(payload)
+        order_same_timestamp_fills(payload)
+        compute_psize_pprice(payload)
+        apply_exchange_raw_position_overrides(
+            payload, hyperliquid_flat_replay_start_ms=flat_replay_start_ms
+        )
+
+    def _normalize_loaded_fill_tape(
+        self, events: list[FillEvent], *, flat_replay_start_ms: int
+    ) -> tuple[list[FillEvent], set[str]]:
+        # These events are local to the load. Readers only see the last published tape.
+        payload = [ev.to_dict() for ev in events]
+        exchange = self.exchange.lower()
+        if exchange == "hyperliquid":
+            payload = _expand_hyperliquid_coalesced_events(payload)
+        elif exchange == "bybit":
+            payload = BybitFetcher.expand_cached_executions(payload)
+        elif exchange == "bitget":
+            _restore_cached_bitget_fill_sides(payload)
+        elif exchange == "okx":
+            _restore_cached_okx_net_position_sides(payload)
+        self._replay_fill_payload(payload, flat_replay_start_ms=flat_replay_start_ms)
+        synthesized_days = self._synthesize_missing_pnls(payload)
+        return [FillEvent.from_dict(ev) for ev in payload], synthesized_days
+
     async def ensure_loaded(self, *, allow_legacy_contract: bool = False) -> None:
         if self._loaded:
             return
         async with self._lock:
             if self._loaded:
                 return
-            cached = self.cache.load(allow_legacy_contract=allow_legacy_contract)
-            filtered = []
-            dropped = 0
-            for ev in cached:
-                if getattr(ev, "raw", None) is None:
-                    dropped += 1
-                    continue
-                filtered.append(ev)
-            events = sorted(filtered, key=lambda ev: ev.timestamp)
+            events, dropped = await _run_fill_worker(
+                self._load_fill_tape, allow_legacy_contract=allow_legacy_contract
+            )
 
-            # Annotate psize/pprice for caches using the current accounting contract.
             # Doctor mode loads legacy caches read-only first so backup/repair can
             # operate on the original files.
             if events and not allow_legacy_contract:
+                normalized_days = {_day_key(ev.timestamp) for ev in events}
                 if self.exchange.lower() == "kucoin":
                     for index, ev in enumerate(events):
-                        for item in ev.raw:
+                        for item in _read_fill_raw(ev):
                             if item.get("source") != "fetch_my_trades":
                                 continue
                             trade = item.get("data") or {}
@@ -4698,41 +5043,24 @@ class FillEventsManager:
                                 close = (ev.side, side) in {("buy", "short"), ("sell", "long")}
                                 events[index] = replace(
                                     ev,
+                                    raw=_stored_fill_raw(ev),
+                                    provenance=_stored_fill_provenance(ev),
                                     position_side=side,
                                     pnl=0.0,
                                     pnl_status="pending" if close else "complete",
                                     pnl_source=PNL_SOURCE_PENDING if close else PNL_SOURCE_AUTHORITATIVE,
                                 )
-                    self._events = events
-                    self._run_kucoin_doctor({}, auto_repair=True)
-                    events = self._events
-                payload = [ev.to_dict() for ev in events]
-                is_hyperliquid = self.exchange.lower() == "hyperliquid"
-                if is_hyperliquid:
-                    payload = _expand_hyperliquid_coalesced_events(payload)
-                elif self.exchange.lower() == "bybit":
-                    payload = BybitFetcher.expand_cached_executions(payload)
-                elif self.exchange.lower() == "bitget":
-                    _restore_cached_bitget_fill_sides(payload)
-                elif self.exchange.lower() == "okx":
-                    _restore_cached_okx_net_position_sides(payload)
-                for raw in payload:
-                    self._apply_fee_policy(raw)
-                ensure_qty_signage(payload)
-                order_same_timestamp_fills(payload)
-                compute_psize_pprice(payload)
-                apply_exchange_raw_position_overrides(
-                    payload,
-                    hyperliquid_flat_replay_start_ms=(
+                    events = self._run_kucoin_doctor({}, events, auto_repair=True)
+                events, synthesized_days = await _run_fill_worker(
+                    self._normalize_loaded_fill_tape,
+                    events,
+                    flat_replay_start_ms=(
                         self._hyperliquid_flat_replay_start_ms() if not dropped else 0
                     ),
                 )
-                synthesized_days = self._synthesize_missing_pnls(payload)
-                events = [FillEvent.from_dict(ev) for ev in payload]
-                normalized_days = {_day_key(ev.timestamp) for ev in filtered}
                 if normalized_days:
-                    self.cache.save_days(self._events_for_days(events, normalized_days))
-                if is_hyperliquid and not events:
+                    await self._save_refresh_days(self._events_for_days(events, normalized_days))
+                if self.exchange.lower() == "hyperliquid" and not events:
                     # A spot-only legacy day was removed without making a
                     # remote observation or moving the refresh checkpoint.
                     metadata = self.cache.load_metadata()
@@ -5091,7 +5419,7 @@ class FillEventsManager:
     @staticmethod
     def _bybit_event_trade_rows(event: FillEvent) -> List[Dict[str, object]]:
         rows: List[Dict[str, object]] = []
-        for item in _normalize_raw_field(getattr(event, "raw", None)):
+        for item in _normalize_raw_field(_read_fill_raw(event)):
             if not isinstance(item, dict):
                 continue
             if item.get("source") != "fetch_my_trades":
@@ -5104,7 +5432,7 @@ class FillEventsManager:
     @staticmethod
     def _bybit_event_non_trade_raw(event: FillEvent) -> List[Dict[str, object]]:
         rows: List[Dict[str, object]] = []
-        for item in _normalize_raw_field(getattr(event, "raw", None)):
+        for item in _normalize_raw_field(_read_fill_raw(event)):
             if not isinstance(item, dict):
                 continue
             if item.get("source") == "fetch_my_trades":
@@ -5384,8 +5712,8 @@ class FillEventsManager:
             psize=float(best_event.psize),
             pprice=float(best_event.pprice),
             c_mult=float(best_event.c_mult),
-            raw=raw_payload,
-            provenance=deepcopy(best_event.provenance),
+            raw=_compact_fill_raw(raw_payload, fees_out),
+            provenance=_stored_fill_provenance(best_event),
         )
 
     async def run_doctor(self, *, auto_repair: bool = False) -> Dict[str, object]:
@@ -5505,7 +5833,8 @@ class FillEventsManager:
             logger.warning("[fills-doctor] %s", report["message"])
             return report
         if exchange == "kucoin":
-            return self._run_kucoin_doctor(report, auto_repair=auto_repair)
+            self._events = self._run_kucoin_doctor(report, self._events, auto_repair=auto_repair)
+            return report
         if exchange != "bybit":
             return report
 
@@ -5543,7 +5872,7 @@ class FillEventsManager:
                 has_positions_history = any(
                     isinstance(row, dict) and str(row.get("source")) == "positions_history"
                     for ev in group
-                    for row in _normalize_raw_field(ev.raw)
+                    for row in _normalize_raw_field(_read_fill_raw(ev))
                 )
                 if not has_duplicate_rows or not has_positions_history:
                     unrepairable.extend(ev.id for ev in group)
@@ -5690,30 +6019,30 @@ class FillEventsManager:
         return payload, degraded
 
     def _run_kucoin_doctor(
-        self, report: Dict[str, object], *, auto_repair: bool
-    ) -> Dict[str, object]:
+        self, report: Dict[str, object], events: list[FillEvent], *, auto_repair: bool
+    ) -> list[FillEvent]:
         legacy_events = [
             ev
-            for ev in self._events
+            for ev in events
             if ev.to_dict().get("pnl_contract") != PNL_CONTRACT_CURRENT
         ]
         legacy_contract = not self.cache._metadata_has_current_pnl_contract() and bool(
             self.cache._data_files()
         )
-        missing_fee_paid = [ev for ev in self._events if "fee_paid" not in ev.to_dict()]
+        missing_fee_paid = [ev for ev in events if "fee_paid" not in ev.to_dict()]
         trade_pnl_events = [
-            ev for ev in self._events if _kucoin_trade_pnl_needs_repair(ev.to_dict())
+            ev for ev in events if _kucoin_trade_pnl_needs_repair(ev.to_dict())
         ]
         contract_repair = bool(legacy_contract or legacy_events or missing_fee_paid)
         anomaly_count = (
-            len(self._events)
+            len(events)
             if legacy_contract
             else len({ev.id for ev in legacy_events + missing_fee_paid + trade_pnl_events})
         )
         report["legacy_contract"] = bool(legacy_contract or legacy_events)
         report["anomaly_events"] = anomaly_count
         if not anomaly_count:
-            return report
+            return events
         report["anomaly_examples"] = [
             {
                 "id": ev.id,
@@ -5725,13 +6054,13 @@ class FillEventsManager:
                     else "trade_pnl_mislabeled_authoritative"
                 ),
             }
-            for ev in (self._events if contract_repair else trade_pnl_events)[:5]
+            for ev in (events if contract_repair else trade_pnl_events)[:5]
         ]
         if not auto_repair:
-            return report
+            return events
 
         backup_path = self._backup_cache_for_repair()
-        payload = [ev.to_dict() for ev in self._events]
+        payload = [ev.to_dict() for ev in events]
         ensure_qty_signage(payload)
         order_same_timestamp_fills(payload)
         if contract_repair:
@@ -5749,10 +6078,10 @@ class FillEventsManager:
                 for ev in repaired_payload
             )
         compute_psize_pprice(repaired_payload)
-        self._events = [FillEvent.from_dict(ev) for ev in repaired_payload]
-        self.cache.save(self._events)
+        events = [FillEvent.from_dict(ev) for ev in repaired_payload]
+        self.cache.save(events)
         self.cache.update_metadata_from_events(
-            self._events, mark_refreshed=False
+            events, mark_refreshed=False
         )
         report["backup_path"] = backup_path
         report["degraded_events_after"] = degraded_count
@@ -5766,7 +6095,7 @@ class FillEventsManager:
             )
         else:
             logger.info("[fills-doctor] KuCoin repair complete; cache backed up at %s", backup_path)
-        return report
+        return events
 
     async def _save_refresh_days(self, day_payload) -> int:
         """Drain staging even on repeated cancellation. Only this task can publish."""
@@ -5779,10 +6108,71 @@ class FillEventsManager:
                     await asyncio.shield(write)
                 except asyncio.CancelledError:
                     continue
-            self.cache._discard_day_writes(write.result())
+                except Exception:
+                    break
+            # A failed staging worker already removed its temporary files.
+            if not write.cancelled() and write.exception() is None:
+                self.cache._discard_day_writes(write.result())
             raise
         self.cache._publish_day_writes(staged)
         return len(staged)
+
+    def _replay_refresh_tape(
+        self,
+        updated_map: dict[str, FillEvent],
+        pnl_observations: list[PnlObservation],
+        *,
+        replay_candidate: bool,
+        proof: _FillReplayProof | None,
+        flat_replay_start_ms: int,
+    ) -> tuple[list[FillEvent], set[str], _FillReplayProof | None, bool]:
+        events = sorted(updated_map.values(), key=lambda ev: ev.timestamp)
+        # Read policy only. The batch path owns fee conversion and warning state.
+        fee_policy = (self.fallback_fee_fraction, self.max_abs_fee_fraction)
+        if replay_candidate and proof is not None and proof.matches(
+            events, fee_policy, flat_replay_start_ms
+        ):
+            return events, set(), proof, True
+        if not events:
+            return events, set(), None, False
+
+        before_digest = before_replay = None
+        if replay_candidate:
+            before_digest = _fill_tape_digest(events, validate=True)
+            if before_digest is None:
+                before_replay = deepcopy(events)
+
+        # Replay changes only the new accounting dictionaries; fees remains
+        # shared read-only with concurrent readers of the published tape, while
+        # raw and provenance are read without materializing either on the
+        # published event.
+        payload = [event._to_dict(for_replay=True) for event in events]
+        self._replay_fill_payload(payload, flat_replay_start_ms=flat_replay_start_ms)
+        replay_days = (
+            self._synthesize_missing_pnls(payload)
+            if any(ev.pnl_pending for ev in events)
+            else set()
+        )
+        replay_days.update(self._reconcile_pnl_observations(payload, pnl_observations))
+        events = [FillEvent.from_dict(ev) for ev in payload]
+        if self.exchange.lower() == "hyperliquid":
+            replay_days.update(
+                _day_key(event.timestamp) for event in events
+                if event != updated_map[event.id]
+            )
+
+        replay_proven = False
+        if not replay_days:
+            if before_digest is not None:
+                replay_proven = before_digest == _fill_tape_digest(events, validate=True)
+            elif before_replay is not None:
+                replay_proven = _same_fill_tape(events, before_replay)
+        next_proof = (
+            _FillReplayProof(fee_policy, flat_replay_start_ms, before_digest, before_replay)
+            if replay_proven
+            else None
+        )
+        return events, replay_days, next_proof, False
 
     async def refresh(
         self,
@@ -5961,7 +6351,7 @@ class FillEventsManager:
                         == PNL_SOURCE_AUTHORITATIVE_CYCLE_RECONCILED
                     )
                 ):
-                    merged = event.to_dict()
+                    merged = event._to_dict(for_replay=True)
                     merged["pnl"] = prev.pnl
                     merged["pnl_status"] = prev.pnl_status
                     merged["pnl_source"] = prev.pnl_source
@@ -5969,26 +6359,32 @@ class FillEventsManager:
                     event = FillEvent.from_dict(merged)
                 preserved_provenance = next(
                     (
-                        deepcopy(existing.provenance)
+                        _stored_fill_provenance(existing)
                         for existing in existing_events
-                        if existing.provenance
+                        if _stored_fill_provenance(existing)
                     ),
                     {},
                 )
                 if existing_events:
-                    event = replace(event, provenance=preserved_provenance)
+                    event = replace(
+                        event, raw=_stored_fill_raw(event), provenance=preserved_provenance
+                    )
                 elif self._fill_provenance:
-                    first_ingested = deepcopy(self._fill_provenance)
+                    first_ingested = dict(self._fill_provenance)
                     first_ingested["first_ingested_at_ms"] = int(
                         datetime.now(tz=timezone.utc).timestamp() * 1000
                     )
-                    event = replace(event, provenance=first_ingested)
+                    event = replace(
+                        event, raw=_stored_fill_raw(event), provenance=first_ingested
+                    )
                 if prev is not None and not replaced_ids:
                     # These optional annotations are derived again by a full
                     # replay. Explicitly supplied values and all factual fields,
                     # including raw after-state data, still have to match.
                     candidate = replace(
                         event,
+                        raw=_stored_fill_raw(event),
+                        provenance=_stored_fill_provenance(event),
                         psize=event.psize if "psize" in raw else prev.psize,
                         pprice=event.pprice if "pprice" in raw else prev.pprice,
                     )
@@ -6116,7 +6512,6 @@ class FillEventsManager:
                 await self._apply_fee_policy_to_batch(batch)
                 await handle_batch(batch)
 
-            new_events = sorted(updated_map.values(), key=lambda ev: ev.timestamp)
             pnl_observations = list(getattr(self.fetcher, "pnl_observations", []) or [])
 
             # Reuse only after the complete normalized tape reached a replay fixed
@@ -6133,41 +6528,15 @@ class FillEventsManager:
                 covered_by_lookback=start_ms if prove_lookback else None,
                 repaired_range=(start_ms, end_ms) if bounded_repair else None,
             )
-            fee_policy = (self.fallback_fee_fraction, self.max_abs_fee_fraction)
-            unchanged = bool(
-                replay_candidate
-                and proof is not None
-                and proof.matches(new_events, fee_policy, flat_replay_start_ms)
+            new_events, replay_days, next_proof, unchanged = await _run_fill_worker(
+                self._replay_refresh_tape,
+                updated_map,
+                pnl_observations,
+                replay_candidate=replay_candidate,
+                proof=proof,
+                flat_replay_start_ms=flat_replay_start_ms,
             )
-            before_replay = (
-                deepcopy(new_events) if replay_candidate and new_events and not unchanged else None
-            )
-
-            # Annotate psize/pprice for all events unless replay is proven redundant.
-            if new_events and not unchanged:
-                payload = [ev.to_dict() for ev in new_events]
-                for raw in payload:
-                    self._apply_fee_policy(raw)
-                ensure_qty_signage(payload)
-                order_same_timestamp_fills(payload)
-                compute_psize_pprice(payload)
-                apply_exchange_raw_position_overrides(
-                    payload, hyperliquid_flat_replay_start_ms=flat_replay_start_ms
-                )
-                synthesized_days = (
-                    self._synthesize_missing_pnls(payload)
-                    if any(ev.pnl_pending for ev in new_events)
-                    else set()
-                )
-                cycle_reconciled_days = self._reconcile_pnl_observations(payload, pnl_observations)
-                new_events = [FillEvent.from_dict(ev) for ev in payload]
-                if self.exchange.lower() == "hyperliquid":
-                    all_days_persisted.update(
-                        _day_key(event.timestamp) for event in new_events
-                        if event != updated_map[event.id]
-                    )
-                all_days_persisted.update(synthesized_days)
-                all_days_persisted.update(cycle_reconciled_days)
+            all_days_persisted.update(replay_days)
 
             # Check duplicate days once against the final canonical rows. This
             # repairs missing files or a partial previous publication without
@@ -6211,19 +6580,9 @@ class FillEventsManager:
             raise
 
         self._events = new_events
-        # Retain proof only after all ordinary persistence/checkpoint work succeeds.
-        # Losing this cache (including restart) merely performs another full replay.
-        if unchanged:
-            self._empty_refresh_proof = proof
-        elif (
-            before_replay is not None
-            and not all_days_persisted
-            and _same_fill_tape(self._events, before_replay)
-        ):
-            self._empty_refresh_proof = _FillReplayProof(
-                fee_policy, before_replay, _fill_tape_evidence_bytes(before_replay, validate=True),
-                flat_replay_start_ms,
-            )
+        # Publish the proof only after persistence and checkpoint work succeeds.
+        if unchanged or not all_days_persisted:
+            self._empty_refresh_proof = next_proof
 
         # Consolidated refresh summary log
         # Only log at INFO when there are actually new fills; routine refreshes go to DEBUG
@@ -6858,7 +7217,8 @@ class FillEventsManager:
 
         Events are returned with pre-computed psize/pprice values based on full
         history (computed during ensure_loaded/refresh). The values reflect
-        position state after each fill in chronological order.
+        position state after each fill in chronological order. Treat returned
+        records and their nested evidence as read-only during load or refresh.
         """
         events = self._events
         if start_ms is not None:

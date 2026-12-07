@@ -157,7 +157,7 @@ function profileComparison(parent, dataset, profiles, selected, inspected) {
 
 function mountTradeoffs(dataset, fillOptions, onInspect) {
     const metrics = new Map(dataset.metrics.map(metric => [metric.key, metric]));
-    const preferred = [...(dataset.selection?.objectives || []).map(spec => spec.metric), ...dataset.selected];
+    const preferred = [...(dataset.selection?.objectives || []).map(spec => spec.key ?? spec.metric), ...dataset.selected];
     const keys = [...new Set(preferred)].filter(key => metrics.get(key)?.count).slice(0, 5);
     const add = document.getElementById("profile-add-metric");
     const candidate = document.getElementById("profile-inspect-candidate");

@@ -1384,6 +1384,7 @@ class MonitorPublisher:
 
                     _atomic_write_json(self.state_latest_path, payload, publish=publish)
                 rotated = None
+                checkpoint = None
                 with self._lock:
                     if cancelled is not None and cancelled.is_set():
                         return False
@@ -1397,12 +1398,22 @@ class MonitorPublisher:
                             f"state.{self._segment_label(now_ms)}",
                             ".json",
                         )
-                        _atomic_write_json(checkpoint, payload)
-                        if self.compress_rotated_segments:
-                            self._compressing_paths.add(checkpoint)
-                            rotated = checkpoint
-                        self.last_checkpoint_ms = now_ms
+                if checkpoint is not None:
+                    def publish_checkpoint(temp_path: Path, final_path: Path) -> None:
+                        nonlocal rotated
+                        with self._lock:
+                            if cancelled is not None and cancelled.is_set():
+                                return
+                            os.replace(temp_path, final_path)
+                            if self.compress_rotated_segments:
+                                self._compressing_paths.add(final_path)
+                                rotated = final_path
+                            self.last_checkpoint_ms = now_ms
+
+                    _atomic_write_json(checkpoint, payload, publish=publish_checkpoint)
                 self._compress_rotated(rotated)
+                if cancelled is not None and cancelled.is_set():
+                    return False
                 self._prune_retention(now_ms=now_ms)
                 return True
             except Exception as exc:

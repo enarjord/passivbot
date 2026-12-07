@@ -16,7 +16,7 @@ import passivbot_rust as pbr
 from config.limits import resolve_reducer_mode
 from config.metrics import resolve_metric_value
 from config.result_records import result_config_view
-from config.scoring import extract_objective_specs
+from config.scoring import extract_objective_specs, objective_keys, objective_spec_by_key
 from optimization.progress import duration, log_tokens
 from pure_funcs import calc_hash
 from utils import json_dumps_streamlined
@@ -231,7 +231,7 @@ class ParetoStore:
                     "start from a clean pareto directory or ensure all entries include scoring"
                 )
             self.scoring_specs = entry_specs
-            self.scoring_keys = [spec.metric for spec in entry_specs]
+            self.scoring_keys = objective_keys(entry_specs)
 
     def _apply_bootstrap_scoring_specs(self, entries: Sequence[tuple[str, dict[str, Any]]]) -> None:
         bootstrap_specs = None
@@ -252,7 +252,7 @@ class ParetoStore:
                 )
         if bootstrap_specs and not self.scoring_specs:
             self.scoring_specs = bootstrap_specs
-            self.scoring_keys = [spec.metric for spec in bootstrap_specs]
+            self.scoring_keys = objective_keys(bootstrap_specs)
 
     def add_entry(self, entry: dict, *, source_path: str | None = None) -> bool:
         """
@@ -772,8 +772,8 @@ def main():
             h = os.path.splitext(os.path.basename(entry_path))[0].split("_")[-1]
             if metric_names is None:
                 objective_specs = extract_objective_specs(result_config_view(entry))
-                metric_names = [spec.metric for spec in objective_specs]
-                metric_name_map = {spec.metric: spec.metric for spec in objective_specs}
+                metric_names = list(objective_spec_by_key(objective_specs))
+                metric_name_map = {key: key for key in metric_names}
             metrics_block = entry.get("metrics", {}) or {}
             objective_values, extracted_keys = extract_objectives(
                 entry,
@@ -859,9 +859,9 @@ def main():
         weights = tuple([weights[0]] * values_matrix.shape[1])
     selected_specs = None
     if objective_specs:
-        spec_by_metric = {spec.metric: spec for spec in objective_specs}
+        spec_by_key = objective_spec_by_key(objective_specs)
         selected_specs = [
-            spec_by_metric[key] for key in objective_keys if key in spec_by_metric
+            spec_by_key[key] for key in objective_keys if key in spec_by_key
         ] or None
 
     distance_matrix = (2.0 / np.pi) * np.arctan(values_matrix)

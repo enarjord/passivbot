@@ -83,28 +83,38 @@ def launch_relay_subprocess(
     relay_log_path = Path(relay_log_file)
     relay_log_path.parent.mkdir(parents=True, exist_ok=True)
     log_handle = open(relay_log_path, "a", encoding="utf-8")
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "tools.monitor_relay",
-            "--monitor-root",
-            monitor_root,
-            "--host",
-            host,
-            "--port",
-            str(port),
-            "--poll-interval-ms",
-            str(poll_interval_ms),
-            "--queue-size",
-            str(queue_size),
-        ],
-        cwd=repo_root,
-        env=_relay_launch_env(repo_root=repo_root),
-        stdout=log_handle,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+    try:
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "tools.monitor_relay",
+                "--monitor-root",
+                monitor_root,
+                "--host",
+                host,
+                "--port",
+                str(port),
+                "--poll-interval-ms",
+                str(poll_interval_ms),
+                "--queue-size",
+                str(queue_size),
+            ],
+            cwd=repo_root,
+            env=_relay_launch_env(repo_root=repo_root),
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    except BaseException:
+        try:
+            log_handle.close()
+        except Exception as close_exc:
+            logging.warning(
+                "[monitor-dev] failed to close relay log handle after spawn error: %s",
+                close_exc,
+            )
+        raise
     process._passivbot_log_handle = log_handle  # type: ignore[attr-defined]
     return process
 
@@ -112,16 +122,31 @@ def launch_relay_subprocess(
 def stop_relay_subprocess(process: Optional[subprocess.Popen]) -> None:
     if process is None:
         return
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5.0)
-    log_handle = getattr(process, "_passivbot_log_handle", None)
-    if log_handle is not None:
-        log_handle.close()
+    stop_error: Optional[BaseException] = None
+    try:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5.0)
+    except BaseException as exc:
+        stop_error = exc
+        raise
+    finally:
+        log_handle = getattr(process, "_passivbot_log_handle", None)
+        if log_handle is not None:
+            try:
+                log_handle.close()
+            except Exception as close_exc:
+                if stop_error is not None:
+                    logging.warning(
+                        "[monitor-dev] failed to close relay log handle after stop error: %s",
+                        close_exc,
+                    )
+                else:
+                    raise
 
 
 async def wait_for_relay(
@@ -170,33 +195,30 @@ async def run_monitor_dev(
     if log_file:
         logging.info("[monitor-dev] following bot log %s", log_file)
     relay_process: Optional[subprocess.Popen] = None
-    if relay_healthcheck(relay_url):
-        logging.info("[monitor-dev] using existing relay at %s", relay_url)
-    else:
-        if host not in {"127.0.0.1", "localhost", "0.0.0.0"}:
-            raise ValueError(
-                f"cannot auto-launch relay for non-local relay host {host}; start it manually or use a local relay URL"
+    active_error: Optional[BaseException] = None
+    try:
+        if relay_healthcheck(relay_url):
+            logging.info("[monitor-dev] using existing relay at %s", relay_url)
+        else:
+            if host not in {"127.0.0.1", "localhost", "0.0.0.0"}:
+                raise ValueError(
+                    f"cannot auto-launch relay for non-local relay host {host}; start it manually or use a local relay URL"
+                )
+            logging.info("[monitor-dev] launching relay at %s", relay_url)
+            relay_process = launch_relay_subprocess(
+                repo_root=repo_root,
+                monitor_root=monitor_root,
+                host=host,
+                port=port,
+                poll_interval_ms=relay_poll_interval_ms,
+                queue_size=relay_queue_size,
+                relay_log_file=relay_log_file,
             )
-        logging.info("[monitor-dev] launching relay at %s", relay_url)
-        relay_process = launch_relay_subprocess(
-            repo_root=repo_root,
-            monitor_root=monitor_root,
-            host=host,
-            port=port,
-            poll_interval_ms=relay_poll_interval_ms,
-            queue_size=relay_queue_size,
-            relay_log_file=relay_log_file,
-        )
-        try:
             await wait_for_relay(
                 relay_url,
                 process=relay_process,
                 relay_log_file=relay_log_file,
             )
-        except (OSError, RuntimeError):
-            stop_relay_subprocess(relay_process)
-            raise
-    try:
         client = MonitorTuiClient(
             relay_url=relay_url,
             exchange=exchange,
@@ -209,5 +231,18 @@ async def run_monitor_dev(
             log_bootstrap_lines=log_bootstrap_lines,
         )
         await client.run()
+    except BaseException as exc:
+        active_error = exc
+        raise
     finally:
-        stop_relay_subprocess(relay_process)
+        if relay_process is not None:
+            try:
+                stop_relay_subprocess(relay_process)
+            except Exception as stop_exc:
+                if active_error is not None:
+                    logging.warning(
+                        "[monitor-dev] failed to stop relay during cleanup: %s",
+                        stop_exc,
+                    )
+                else:
+                    raise

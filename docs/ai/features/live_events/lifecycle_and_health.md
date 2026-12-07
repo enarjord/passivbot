@@ -97,6 +97,15 @@ helper apply the same type-only boundary.
 
 ## Execution-Loop Incidents
 
+`cycle.completed` reports `ordinary_stalled` on HSL-owned outer cycles. The first stalled cycle
+also carries `ordinary_stall` with the wait duration, phase, reason, and missing surfaces.
+A preparation task pending for five minutes can establish a stall without a preceding
+deferral. Longer gaps between completed outer cycles carry forward the ordinary wait.
+`health.held_position_uncovered_close_stalled` reports a held side without a resting
+reduce-only close for more than ten minutes, unless the last evaluated branch omitted a close
+legitimately. Explicit deferrals and unavailable close inputs keep their blocking reasons.
+Otherwise the alarm uses `no_resting_close`.
+
 An execution-loop or startup failure publishes a bounded `error.bot` record and an equivalent
 operator signature. The stable diagnostic fields are incident id, operation/source, exception
 type, optional bounded status/code and endpoint, stage, innermost origin, action, and cycle. A
@@ -144,6 +153,18 @@ remains the bounded source for safe status, code, endpoint, and action classific
 This payload boundary is observability-only. Exception propagation, retries, time-sync recovery,
 restart thresholds, fill-history refresh requests, cycle deferral, and trading behavior are
 unchanged.
+
+## Startup Side Activity
+
+`bot.started` carries a bounded `side_activity` object recording effective startup entry `mode`,
+`entries_active`, and per-side `long`/`short` permission (`enabled`), effective activity
+(`active`), finite `max_positions` and `total_wallet_exposure_limit_ratio` (null when disabled or
+non-finite), and bounded `inactive_reasons` (`side_disabled`, `max_positions_zero`,
+`max_positions_non_positive`, `max_positions_non_finite`, `twel_zero`, `twel_non_positive`,
+`twel_non_finite`). Startup emits `bot.started` before rendering the decorative startup banner from
+the same observation. When the structured console sink is active, `bot.started` owns the console
+side-activation summary and both-sides-inactive notice; the legacy `[boot] side activation` INFO
+lines run only as a fallback when structured console projection is unavailable.
 
 ## Memory Snapshots
 

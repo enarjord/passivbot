@@ -10,6 +10,7 @@ import types
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
+from weakref import ref
 
 import numpy as np
 import pytest
@@ -3458,33 +3459,36 @@ async def test_update_pnls_confirms_only_structural_enrichment(
 ):
     bot = _unit_bot()
     bot._live_risk_uses_authoritative_pnl = lambda: True
-    previous = SimpleNamespace(
-        timestamp=1_700_000_000_000,
-        id="fill-a",
-        source_ids=["fill-a"],
-        symbol="BTC/USDT:USDT",
-        side="sell",
-        qty=-1.0,
-        price=100.0,
-        fee_paid=-0.01,
-        pb_order_type="close",
-        position_side="long",
-        client_order_id="pb-close",
-        pnl=0.0,
-        pnl_status="pending" if previous_status == "pending" else "complete",
-        pnl_source=(
-            fem.PNL_SOURCE_PENDING
-            if previous_status == "pending"
-            else (
-                "synthetic_fill_reconstruction_degraded"
-                if previous_status == "two_phase"
-                else fem.PNL_SOURCE_AUTHORITATIVE
-            )
-        ),
+    class WeakFillEvent(fem.FillEvent):
+        __slots__ = ("__weakref__",)
+
+    previous = WeakFillEvent.from_dict(
+        {
+            "timestamp": 1_700_000_000_000,
+            "id": "fill-a",
+            "source_ids": ["fill-a"],
+            "symbol": "BTC/USDT:USDT",
+            "side": "sell",
+            "qty": -1.0,
+            "price": 100.0,
+            "fee_paid": -0.01,
+            "pb_order_type": "close",
+            "position_side": "long",
+            "client_order_id": "pb-close",
+            "pnl": 0.0,
+            "pnl_status": "pending" if previous_status == "pending" else "complete",
+            "pnl_source": {
+                "pending": fem.PNL_SOURCE_PENDING,
+                "complete": fem.PNL_SOURCE_AUTHORITATIVE,
+                "two_phase": fem.PNL_SOURCE_SYNTHETIC_DEGRADED,
+            }[previous_status],
+        }
     )
-    current = SimpleNamespace(
-        **{
-            **vars(previous),
+    previous_ref = ref(previous)
+    previous_payload = previous.to_dict()
+    current = fem.FillEvent.from_dict(
+        {
+            **previous_payload,
             "id": current_id,
             "source_ids": current_source_ids,
             "qty": current_qty,
@@ -3494,20 +3498,21 @@ async def test_update_pnls_confirms_only_structural_enrichment(
             "pnl_source": fem.PNL_SOURCE_AUTHORITATIVE,
         }
     )
+    repaired = fem.FillEvent.from_dict(
+        {**previous_payload, "pnl_source": fem.PNL_SOURCE_AUTHORITATIVE}
+    )
 
     class _Manager:
-        def __init__(self):
-            self._events = [previous]
+        def __init__(self, original):
+            self._events = [original]
 
         async def refresh_degraded_pnl_events(self, **_kwargs):
-            self._events = [
-                SimpleNamespace(
-                    **{**vars(previous), "pnl_source": fem.PNL_SOURCE_AUTHORITATIVE}
-                )
-            ]
+            self._events = [repaired]
+            assert previous_ref() is not None
 
         async def refresh_latest(self, **_kwargs):
             self._events = [current]
+            assert (previous_ref() is None) == (previous_status == "complete")
 
         def get_events(self):
             return list(self._events)
@@ -3523,7 +3528,8 @@ async def test_update_pnls_confirms_only_structural_enrichment(
         {"live": {"fills": {"fills_recent_overlap_minutes": 10.0}}}
     )
     bot._authoritative_pending_confirmations = {}
-    bot._pnls_manager = _with_fill_coverage_api(_Manager())
+    bot._pnls_manager = _with_fill_coverage_api(_Manager(previous))
+    del previous
     bot.init_pnls = AsyncMock()
     bot.live_value = lambda key: bot.config["live"][key]
     bot.get_exchange_time = lambda: 1_700_000_060_000
@@ -3545,10 +3551,11 @@ async def test_update_pnls_confirms_only_structural_enrichment(
         None if expect_confirmation else observation
     )
 
-    if previous_status == "pending":
-        bot._log_enriched_fill_events.assert_called_once_with([(previous, current)])
-    elif previous_status == "two_phase":
+    if previous_status in {"pending", "two_phase"}:
         bot._log_enriched_fill_events.assert_called_once()
+        (pair,) = bot._log_enriched_fill_events.call_args.args[0]
+        assert pair[0] is previous_ref()
+        assert pair[1] is (current if previous_status == "pending" else repaired)
     else:
         bot._log_enriched_fill_events.assert_not_called()
     # A mixed aggregate is already accounted by the enrichment path, so it
@@ -11447,8 +11454,8 @@ async def test_composition_only_balance_change_is_durable_but_does_not_schedule_
     bot._previous_balance_raw = 100.0
     bot._previous_balance_snapped = 100.0
     bot._balance_composition = _balance_composition_fixture("2")
-    bot._previous_balance_composition_signature = balance_composition_signature(
-        _balance_composition_fixture("1")
+    bot._balance_update_observation = (
+        100.0, 100.0, balance_composition_signature(_balance_composition_fixture("1")),
     )
     bot.execution_scheduled = False
     bot.live_event_console_enabled = False
@@ -11473,6 +11480,31 @@ async def test_composition_only_balance_change_is_durable_but_does_not_schedule_
     await bot.handle_balance_update(source="REST")
 
     bot._emit_balance_changed_event.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_legacy_balance_jitter_keeps_scheduling_without_publishing_or_valuing():
+    bot = _unit_bot()
+    bot._previous_balance_raw = bot._previous_balance_snapped = 100.0
+    bot._monitor_record_event = MagicMock()
+    bot._emit_balance_changed_event = MagicMock()
+    bot.calc_upnl_sum = AsyncMock(return_value=4.0)
+    for raw in (100.004, 100.008, 100.006):
+        bot.execution_scheduled = False
+        bot.balance_raw = bot.balance = raw
+        await bot.handle_balance_update()
+        assert bot.execution_scheduled is True
+        assert bot._previous_balance_raw == raw
+    bot._monitor_record_event.assert_not_called()
+    bot._emit_balance_changed_event.assert_not_called()
+    bot.calc_upnl_sum.assert_not_awaited()
+
+    bot.balance_raw = bot.balance = 100.016
+    await bot.handle_balance_update()
+    bot.calc_upnl_sum.assert_awaited_once()
+    bot._monitor_record_event.assert_called_once()
+    bot._emit_balance_changed_event.assert_called_once()
+    assert bot._emit_balance_changed_event.call_args.kwargs["previous_balance_raw"] == 100.0
 
 
 def test_raw_only_balance_apply_replaces_stale_composition_with_unavailable():

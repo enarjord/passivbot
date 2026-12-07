@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 import numpy as np
 
 from pareto_core import detect_latest_pareto_dir
+from config.scoring import objective_keys
 from pareto_explorer import (
     ParetoCandidate,
     _json_ready,
@@ -253,7 +254,7 @@ def compress_candidates(
     )
     if not active_specs:
         raise ValueError("No objective metrics available for compression.")
-    active_metrics = [spec.metric for spec in active_specs]
+    active_metrics = objective_keys(active_specs)
     utilities, _lows, _highs = _normalize_objective_matrix(candidates, active_specs)
     effective_count = min(int(count), len(candidates))
 
@@ -309,12 +310,13 @@ def compress_candidates(
 
     objective_ranges = [
         {
+            "key": key,
             "metric": spec.metric,
             "goal": spec.goal,
-            "min": min(float(_resolve_candidate_metric_value(item, spec.metric)) for item in candidates),
-            "max": max(float(_resolve_candidate_metric_value(item, spec.metric)) for item in candidates),
+            "min": min(float(_resolve_candidate_metric_value(item, key)) for item in candidates),
+            "max": max(float(_resolve_candidate_metric_value(item, key)) for item in candidates),
         }
-        for idx, spec in enumerate(active_specs)
+        for spec, key in zip(active_specs, active_metrics)
     ]
     return members, objective_ranges, truncated_anchors
 
@@ -447,7 +449,7 @@ def format_compression(payload: Mapping[str, Any]) -> str:
 
     objective_rows = [
         [
-            str(item["metric"]),
+            str(item.get("key") or item["metric"]),
             str(item["goal"]),
             _format_metric_value(item["min"]),
             _format_metric_value(item["max"]),

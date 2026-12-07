@@ -21,7 +21,8 @@ search/storage and device cases from accepted numerical, resource and performanc
 
 The initial implementation targeted the historical `codex/gpu-native-optimizer`
 branch. The original cutover retained GPU screening with CPU validation until
-native execution passed acceptance. Current v9 optimizer PRs target `v9`.
+native execution passed acceptance. Current v9 optimizer PRs target `master`
+(see the [branch runbook](../ai/runbooks/branches.md)).
 
 - Before any merge, wait for the auto review of the current head, inspect all reported
   issues and address them with evidence and appropriate regressions. Recheck review

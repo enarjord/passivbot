@@ -12,9 +12,15 @@ from .metrics import (
     canonicalize_metric_name,
     reject_retired_metric,
     CORE_METRIC_CATALOG,
+    KNOWN_METRICS,
     metric_base_name,
 )
-from .reducers import REDUCER_ALIASES, normalize_reducer, reducer_from_aliases
+from .reducers import (
+    REDUCER_ALIASES,
+    SUPPORTED_REDUCERS,
+    normalize_reducer,
+    reducer_from_aliases,
+)
 
 OBJECTIVE_GOALS = ("min", "max")
 SCORING_ENTRY_FIELDS = {"metric", "goal", "scenario", *REDUCER_ALIASES}
@@ -49,6 +55,17 @@ class ObjectiveSpec:
         if self.reducer is not None:
             payload["reducer"] = self.reducer
         return payload
+
+
+@dataclass(frozen=True)
+class KeyedObjectiveSpec(ObjectiveSpec):
+    """An objective spec carrying its canonical key within its original scoring list.
+
+    Selection tools address objectives by key; a subset of a multi-basis scoring list keeps
+    the qualified keys it had in the full list.
+    """
+
+    key: str = ""
 
 
 @dataclass(frozen=True)
@@ -113,6 +130,16 @@ def _normalize_spec(
             raise ValueError(
                 f"config.optimize.scoring[{index}] cannot set both a named scenario "
                 "and reducer"
+            )
+        carried_key = getattr(item, "key", "")
+        if carried_key:
+            # A keyed spec keeps the key it had in its original scoring list.
+            spec = KeyedObjectiveSpec(
+                metric=spec.metric,
+                goal=spec.goal,
+                scenario=spec.scenario,
+                reducer=spec.reducer,
+                key=canonical_objective_key(carried_key),
             )
         return spec, False
 
@@ -194,12 +221,86 @@ def _normalize_spec(
     )
 
 
+def objective_identity(spec: ObjectiveSpec) -> tuple[str, str | None, str | None]:
+    """Return the authored ``(metric, scenario, reducer)`` identity of an objective.
+
+    An inherited scenario and an explicit null scenario share an identity when they use the
+    same reducer: the inherited form either resolves to that same suite basis or is invalid.
+    """
+    scenario = spec.scenario if isinstance(spec.scenario, str) else None
+    return spec.metric, scenario, spec.reducer
+
+
+def _repeated_metrics(specs: Iterable[ObjectiveSpec]) -> set[str]:
+    distinct: dict[str, set[ObjectiveSpec]] = {}
+    for spec in specs:
+        distinct.setdefault(spec.metric, set()).add(spec)
+    return {metric for metric, items in distinct.items() if len(items) > 1}
+
+
+def _validate_objective_bases(specs: Sequence[ObjectiveSpec]) -> None:
+    """Enforce the explicit-basis rule for metrics scored from more than one basis."""
+
+    seen: dict[tuple[str, str | None, str | None], tuple[int, ObjectiveSpec]] = {}
+    for idx, spec in enumerate(specs):
+        identity = objective_identity(spec)
+        previous = seen.get(identity)
+        if previous is not None and previous[1] != spec:
+            raise ValueError(
+                f"config.optimize.scoring[{idx}] conflicts with another objective for "
+                f"{spec.metric!r} on the same basis (config.optimize.scoring[{previous[0]}])"
+            )
+        seen.setdefault(identity, (idx, spec))
+    repeated = _repeated_metrics(specs)
+    for idx, spec in enumerate(specs):
+        if spec.metric not in repeated:
+            continue
+        if not isinstance(spec.scenario, str) and spec.reducer is None:
+            raise ValueError(
+                f"config.optimize.scoring[{idx}] conflicts with another objective for "
+                f"{spec.metric!r}: it repeats the metric without an explicit basis; when a "
+                "metric is scored more than once, every entry for it must set either a named "
+                "scenario or a reducer"
+            )
+        if isinstance(spec.scenario, str) and "," in spec.scenario:
+            raise ValueError(
+                f"config.optimize.scoring[{idx}].scenario {spec.scenario!r} for repeated "
+                f"metric {spec.metric!r} must not contain ','"
+            )
+
+
+def require_suite_for_scenario_objectives(
+    specs: Sequence[ObjectiveSpec],
+    *,
+    remedy: str = "enable the optimizer suite or remove the scenario selector",
+) -> None:
+    """Reject objectives that select a named scenario outside suite evaluation.
+
+    Without a suite there is one scenario-less result, so a named-scenario objective would
+    silently score the exchange reduction under a scenario label.
+    """
+
+    for idx, spec in enumerate(specs):
+        if isinstance(spec.scenario, str):
+            raise ValueError(
+                f"scenario-specific scoring objective on {spec.metric!r} requires suite "
+                f"mode (config.optimize.scoring[{idx}] selects scenario "
+                f"{spec.scenario!r}); {remedy}."
+            )
+
+
 def normalize_scoring_entries(
     scoring: Sequence[Any] | None,
     *,
     dedupe: bool = True,
     unknown_goal: str = "error",
 ) -> tuple[list[ObjectiveSpec], bool]:
+    """Normalize scoring entries.
+
+    The same metric may appear more than once when each entry selects a distinct explicit
+    basis (a named scenario or a reducer). Exact duplicates are removed when ``dedupe`` is
+    true; entries sharing a basis with a different goal are rejected.
+    """
     if scoring is None:
         return [], False
     if not isinstance(scoring, (list, tuple)):
@@ -208,20 +309,17 @@ def normalize_scoring_entries(
         )
     normalized: list[ObjectiveSpec] = []
     changed = False
-    seen_metrics: dict[str, ObjectiveSpec] = {}
+    seen_specs: set[ObjectiveSpec] = set()
     for idx, item in enumerate(scoring):
         spec, converted_legacy = _normalize_spec(
             item, index=idx, unknown_goal=unknown_goal
         )
         changed = changed or converted_legacy or not isinstance(item, ObjectiveSpec)
-        if dedupe and spec.metric in seen_metrics:
-            if spec != seen_metrics[spec.metric]:
-                raise ValueError(
-                    f"config.optimize.scoring[{idx}] conflicts with another objective for {spec.metric!r}"
-                )
+        if dedupe and spec in seen_specs:
             continue
         normalized.append(spec)
-        seen_metrics[spec.metric] = spec
+        seen_specs.add(spec)
+    _validate_objective_bases(normalized)
     return normalized, changed
 
 
@@ -258,12 +356,15 @@ def objective_metric_names(config_or_scoring: Any) -> list[str]:
 
 
 def objective_goal_map(config_or_scoring: Any) -> dict[str, str]:
-    return {
-        spec.metric: spec.goal for spec in extract_objective_specs(config_or_scoring)
-    }
+    """Map canonical objective keys to goals."""
+
+    specs = extract_objective_specs(config_or_scoring)
+    return {key: spec.goal for key, spec in zip(objective_keys(specs), specs)}
 
 
 def objective_index_map(config_or_scoring: Any) -> dict[str, list[int]]:
+    """Map each base metric to every objective index that scores it."""
+
     mapping: dict[str, list[int]] = {}
     for idx, spec in enumerate(extract_objective_specs(config_or_scoring)):
         mapping.setdefault(spec.metric, []).append(idx)
@@ -271,7 +372,136 @@ def objective_index_map(config_or_scoring: Any) -> dict[str, list[int]]:
 
 
 def objective_spec_by_metric(config_or_scoring: Any) -> dict[str, ObjectiveSpec]:
-    return {spec.metric: spec for spec in extract_objective_specs(config_or_scoring)}
+    """Map metrics to specs; only valid when no metric is scored from more than one basis.
+
+    Callers that may see multi-basis scoring use :func:`objective_spec_by_key`.
+    """
+
+    specs = extract_objective_specs(config_or_scoring)
+    repeated = _repeated_metrics(specs)
+    if repeated:
+        raise ValueError(
+            "objective_spec_by_metric is ambiguous for metrics scored from more than one "
+            f"basis ({', '.join(sorted(repeated))}); use objective_spec_by_key"
+        )
+    return {spec.metric: spec for spec in specs}
+
+
+def objective_key(spec: ObjectiveSpec, specs: Sequence[ObjectiveSpec]) -> str:
+    """Return the canonical disambiguated key of ``spec`` within ``specs``.
+
+    A metric scored once keeps its bare name. A metric scored from several bases is keyed as
+    ``metric.reducer`` or ``metric@scenario``.
+    """
+
+    if getattr(spec, "key", ""):
+        return spec.key
+    if spec.metric not in _repeated_metrics(specs):
+        return spec.metric
+    if isinstance(spec.scenario, str):
+        return f"{spec.metric}@{spec.scenario}"
+    if spec.reducer is not None:
+        return f"{spec.metric}.{spec.reducer}"
+    raise ValueError(
+        f"objective {spec.metric!r} is scored more than once and must set either a named "
+        "scenario or a reducer"
+    )
+
+
+def objective_keys(specs: Sequence[ObjectiveSpec]) -> list[str]:
+    """Return canonical objective keys, in scoring order."""
+
+    specs = list(specs)
+    repeated = _repeated_metrics(specs)
+    keys: list[str] = []
+    for spec in specs:
+        carried = getattr(spec, "key", "")
+        if carried:
+            keys.append(carried)
+        elif spec.metric not in repeated:
+            keys.append(spec.metric)
+        else:
+            keys.append(objective_key(spec, specs))
+    return keys
+
+
+def objective_spec_by_key(config_or_scoring: Any) -> dict[str, ObjectiveSpec]:
+    """Map canonical objective keys to their specs."""
+
+    if isinstance(config_or_scoring, (list, tuple)) and all(
+        isinstance(item, ObjectiveSpec) for item in config_or_scoring
+    ):
+        specs = list(config_or_scoring)
+    else:
+        specs = extract_objective_specs(config_or_scoring)
+    return dict(zip(objective_keys(specs), specs))
+
+
+def spec_objective_key(spec: ObjectiveSpec) -> str:
+    """Return the carried key of a keyed spec, else the bare metric."""
+
+    return getattr(spec, "key", "") or spec.metric
+
+
+def keyed_objective_specs(specs: Sequence[ObjectiveSpec]) -> list[KeyedObjectiveSpec]:
+    """Attach canonical keys to specs; specs that already carry a key keep it."""
+
+    specs = list(specs)
+    # Unkeyed specs are qualified against the full list, keyed entries included, so a
+    # metric scored once by a keyed spec and once by a plain spec keys both entries.
+    keyed: list[KeyedObjectiveSpec] = []
+    for spec, key in zip(specs, objective_keys(specs)):
+        if isinstance(spec, KeyedObjectiveSpec) and spec.key == key:
+            keyed.append(spec)
+        else:
+            keyed.append(
+                KeyedObjectiveSpec(
+                    metric=spec.metric,
+                    goal=spec.goal,
+                    scenario=spec.scenario,
+                    reducer=spec.reducer,
+                    key=key,
+                )
+            )
+    return keyed
+
+
+def parse_objective_key(key: str) -> tuple[str, str | None, str | None]:
+    """Split an objective key into ``(base_metric, reducer, scenario)``.
+
+    Accepts a bare metric, ``metric.reducer`` and ``metric@scenario``. Unrecognized keys are
+    returned unchanged as a bare name so callers can report them.
+    """
+
+    name = str(key).strip()
+    if "@" in name:
+        base, scenario = name.split("@", 1)
+        base = base.strip()
+        scenario = scenario.strip()
+        if base in KNOWN_METRICS and scenario:
+            return base, None, scenario
+    if "." in name:
+        base, reducer = name.rsplit(".", 1)
+        base = base.strip()
+        reducer = reducer.strip().lower()
+        if base in KNOWN_METRICS and reducer in SUPPORTED_REDUCERS:
+            return base, reducer, None
+    return name, None, None
+
+
+def canonical_objective_key(key: str) -> str:
+    """Return the canonical spelling of an objective key (lowercase reducer suffix).
+
+    ``metric.MIN`` and ``metric.min`` name the same objective; unrecognized keys are
+    returned stripped and otherwise unchanged.
+    """
+
+    base, reducer, scenario = parse_objective_key(key)
+    if scenario is not None:
+        return f"{base}@{scenario}"
+    if reducer is not None:
+        return f"{base}.{reducer}"
+    return base
 
 
 def resolve_objective_basis(
@@ -295,6 +525,37 @@ def resolve_objective_basis(
         return ObjectiveBasis(scenario=scenario, reducer=None)
     reducer = spec.reducer or resolve_reducer_mode(spec.metric, reducer_cfg)
     return ObjectiveBasis(scenario=None, reducer=reducer)
+
+
+def resolve_run_objective_bases(
+    specs: Sequence[ObjectiveSpec],
+    *,
+    suite_enabled: bool,
+    objective_scenario: Any = None,
+    reducer_cfg: dict[str, Any] | None = None,
+) -> list[ObjectiveBasis]:
+    """Resolve each scoring objective's basis from one optimization run's configuration.
+
+    Outside suite mode objectives reduce per exchange with their explicit reducer (or mean).
+    In suite mode an inherited scenario comes from ``optimize.objective_scenario`` and an
+    inherited reducer from the suite reducer configuration.
+    """
+
+    if not suite_enabled:
+        return [
+            ObjectiveBasis(scenario=None, reducer=spec.reducer or "mean") for spec in specs
+        ]
+    default_scenario = (
+        str(objective_scenario).strip() or None if objective_scenario is not None else None
+    )
+    return [
+        resolve_objective_basis(
+            spec,
+            default_scenario=default_scenario,
+            reducer_cfg=dict(reducer_cfg) if reducer_cfg else None,
+        )
+        for spec in specs
+    ]
 
 
 def to_engine_value(spec: ObjectiveSpec, raw_value: float) -> float:
