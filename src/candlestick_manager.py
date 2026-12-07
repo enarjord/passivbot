@@ -1749,6 +1749,16 @@ class CandlestickManager:
 
     # ----- Retention helpers -----
 
+    def release_exit_hook(self) -> None:
+        """Release held fetch locks and unregister this manager's exit hook.
+
+        ``atexit`` holds a strong reference to the bound hook. A manager retired
+        by an in-process restart must drop it, or the manager, its candle caches
+        and every object its callbacks reference stay alive until process exit.
+        """
+        self._cleanup_on_exit()
+        atexit.unregister(self._cleanup_on_exit)
+
     def _cleanup_on_exit(self) -> None:
         with self._shutdown_guard:
             if self._closed:

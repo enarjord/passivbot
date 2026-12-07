@@ -60,6 +60,7 @@ _CHURN_PRESERVING_DEFERRALS = frozenset(
     {
         "prepared_market_inputs_unavailable",
         "prepared_strategy_inputs_expired",
+        "prepared_strategy_inputs_unavailable",
         "current_account_inputs_unavailable",
         "current_account_refresh_unavailable",
         "account_refresh_in_progress",

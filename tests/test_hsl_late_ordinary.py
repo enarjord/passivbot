@@ -454,6 +454,45 @@ async def test_protective_changes_fail_closed_before_market_commit(owner_handoff
 
 
 @pytest.mark.asyncio
+async def test_missing_strategy_input_at_consumption_defers_without_ending_the_cycle(
+    owner_handoff,
+):
+    import passivbot_rust as pbr
+    from live.hsl_live import OrdinaryPlanDeferred
+
+    fixture = owner_handoff
+    owner = fixture.owner
+    task = await start_preparation(fixture)
+    try:
+        fixture.release.set()
+        await asyncio.wait_for(task, 1.0)
+
+        async def reconcile(strategy, quotes, receipts):
+            fixture.events.append("calculate")
+            # The shape Passivbot._calculate_prepared_ideal_orders raises when
+            # Rust reports a missing EMA input for the submitted cohort.
+            try:
+                raise pbr.MissingEmaError("MissingEma", 0)
+            except pbr.MissingEmaError as exc:
+                raise OrdinaryPlanDeferred("prepared_strategy_inputs_unavailable") from exc
+
+        fixture.bot._reconcile_prepared_ordinary = reconcile
+        result = await owner.cycle()
+
+        assert result["updated"] is True
+        assert result["ordinary_completed"] and not result["ordinary_executed"]
+        assert fixture.events[-1] == "calculate"
+        assert "execute" not in fixture.events
+        assert [details["defer_reason"] for details in fixture.defers] == [
+            "prepared_strategy_inputs_unavailable"
+        ]
+        # A fresh preparation is scheduled for the next cycle.
+        assert owner._ordinary is not None
+    finally:
+        await stop_preparation(owner, task)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["fill", "candle"])
 @pytest.mark.parametrize("stage", ["protection", "after_capture"])
 async def test_receipt_identity_is_bound_at_consumption(owner_handoff, kind, stage):

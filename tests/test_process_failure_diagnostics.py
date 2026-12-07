@@ -574,3 +574,100 @@ def test_last_failure_span_restarts_when_signature_changes(caplog, monkeypatch):
         pb._log_restart_budget_exhausted([1, 2, 3], 2, state)
     assert "last_failure error_type=ValueError" in caplog.text
     assert "failure_span_s=30" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_restart_releases_retired_bot_before_constructing_replacement(
+    monkeypatch, tmp_path
+):
+    import asyncio
+    import atexit
+    import gc
+    import weakref
+    from unittest.mock import AsyncMock
+
+    from candlestick_manager import CandlestickManager
+
+    config = pb.get_template_config()
+    config["live"]["account"] = {**config["live"].get("account", {}), "user": "offline_test"}
+    monkeypatch.setattr(pb.sys, "argv", ["passivbot"])
+    monkeypatch.setattr(pb, "configure_logging", lambda **kw: None)
+    monkeypatch.setattr(pb, "load_input_config", lambda *a, **kw: (config, None, None))
+    monkeypatch.setattr(pb, "prepare_config", lambda *a, **kw: config)
+    monkeypatch.setattr(
+        pb, "resolve_live_log_file_settings", lambda *a, **kw: {"log_file": None}
+    )
+    monkeypatch.setattr(pb, "configure_custom_endpoint_loader", lambda *a, **kw: None)
+    monkeypatch.setattr(pb, "load_user_info", lambda *a: {"exchange": "fake"})
+    monkeypatch.setattr(pb, "load_markets", AsyncMock())
+    monkeypatch.setattr(pb, "parse_overrides", lambda config, **kw: config)
+    monkeypatch.setattr(pb, "compile_runtime_config", lambda config, **kw: config)
+    monkeypatch.setattr(pb, "bot", None, raising=False)
+    monkeypatch.setattr(pb.signal, "signal", lambda sig, handler: pb.signal.SIG_DFL)
+    monkeypatch.setattr(pb.asyncio, "sleep", AsyncMock())
+
+    class Owner:
+        """Live owners keep a back-reference to their bot."""
+
+        def __init__(self, bot):
+            self.bot = bot
+
+        def cancel_inputs(self):
+            pass
+
+    retired = []
+    observed = {}
+
+    def first_bot():
+        bot = pb.Passivbot.__new__(pb.Passivbot)
+        bot.config = config
+        bot.stop_signal_received = False
+        bot._log_silence_watchdog_stage = "execution_loop"
+        bot._hsl_live = Owner(bot)
+        bot.cm = CandlestickManager(
+            exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches")
+        )
+        bot.cm._now_ms_callback = bot._shutdown_requested
+
+        async def start_bot():
+            # The real startup installs a loop-wide handler that outlives the bot.
+            pb.Passivbot._install_asyncio_runtime_exception_handler(bot)
+            raise RuntimeError("restart requested")
+
+        bot.start_bot = start_bot
+        return bot
+
+    def setup(_config):
+        if not retired:
+            bot = first_bot()
+            retired.append((weakref.ref(bot), weakref.ref(bot.cm)))
+            return bot
+        bot_ref, cm_ref = retired[0]
+        observed.update(
+            global_bot=pb.bot, bot_alive=bot_ref() is not None, cm_alive=cm_ref() is not None
+        )
+        return SimpleNamespace(
+            config=config,
+            stop_signal_received=False,
+            start_bot=AsyncMock(side_effect=pb.FatalBotException("stop")),
+            cleanup_for_restart=AsyncMock(),
+            _log_silence_watchdog_stage="execution_loop",
+        )
+
+    monkeypatch.setattr(pb, "setup_bot", setup)
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+    gc_was_enabled = gc.isenabled()
+    # Only the restart path may reclaim the retired bot's reference cycles.
+    gc.disable()
+    try:
+        with pytest.raises(SystemExit):
+            await pb._run_live({"stage": "cli", "incident_id": "process-test"})
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+        loop.set_exception_handler(previous_handler)
+        if retired and retired[0][1]() is not None:
+            atexit.unregister(retired[0][1]()._cleanup_on_exit)
+
+    assert observed == {"global_bot": None, "bot_alive": False, "cm_alive": False}

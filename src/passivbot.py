@@ -24,6 +24,8 @@ import inspect
 from numbers import Integral
 from contextlib import nullcontext
 import contextvars
+import gc
+import weakref
 import passivbot_rust as pbr
 import logging
 import math
@@ -220,6 +222,9 @@ class _OrchestratorPreparation:
     forager_signed_rms_directionality: dict
     rms_directionality_unavailable: dict
     forager_ranking_ready: dict[str, bool]
+    # (symbol, pside) pairs held when the EMA bundle was requested. Held sides
+    # need close and unstuck inputs that a flat side does not request.
+    held_position_sides: frozenset[tuple[str, str]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -6303,21 +6308,28 @@ class Passivbot:
         if getattr(self, "_asyncio_exception_handler_loop", None) is loop:
             return
         self._asyncio_exception_handler_loop = loop
+        # The loop outlives in-process restarts and keeps this handler until a
+        # replacement bot installs its own. A strong reference would pin the
+        # retired bot's whole heap while its replacement is constructed.
+        bot_ref = weakref.ref(self)
+        failure_log_state: dict = {}
 
         def _handler(active_loop, context):
-            # Async background faults are observations, not execution failures:
-            # counting them must not consume the bot's restart budget.
-            self._health_asyncio_errors = int(getattr(self, "_health_asyncio_errors", 0)) + 1
+            bot = bot_ref()
             try:
-                if self._handle_asyncio_runtime_exception(context):
-                    return
+                if bot is not None:
+                    # Async background faults are observations, not execution
+                    # failures: counting them must not consume the restart budget.
+                    bot._health_asyncio_errors = (
+                        int(getattr(bot, "_health_asyncio_errors", 0)) + 1
+                    )
+                    if bot._handle_asyncio_runtime_exception(context):
+                        return
                 exc = context.get("exception") if isinstance(context, dict) else None
                 if isinstance(exc, BaseException):
-                    if not hasattr(self, "_asyncio_failure_log_state"):
-                        self._asyncio_failure_log_state = {}
                     _log_process_failure(
                         "[async] unhandled background failure", exc, action="observe",
-                        failure_state=self._asyncio_failure_log_state,
+                        failure_state=failure_log_state,
                         context={"stage": "asyncio", "incident_id": "background"},
                     )
                 else:
@@ -8092,6 +8104,20 @@ class Passivbot:
                     "[restart] quote cleanup failed | error_type=%s action=continue_cleanup",
                     bounded_exception_type(exc),
                 )
+
+        cm = getattr(self, "cm", None)
+        if isinstance(cm, CandlestickManager):
+            # The candle manager's process-exit hook would otherwise pin it, its
+            # caches and this bot until the process exits.
+            try:
+                await cm.aclose()
+            except Exception as exc:
+                logging.warning(
+                    "[restart] candle archive session close failed | error_type=%s action=continue_cleanup",
+                    bounded_exception_type(exc),
+                )
+            finally:
+                cm.release_exit_hook()
 
         for attr, label in (("ccp", "public"), ("cca", "private")):
             client = getattr(self, attr, None)
@@ -17416,6 +17442,7 @@ class Passivbot:
             symbols
         )
 
+        held_position_sides = Passivbot._held_position_sides(self, symbols)
         (
             m1_close_emas,
             m1_volume_emas,
@@ -17473,6 +17500,15 @@ class Passivbot:
                 )
                 for side in ("long", "short")
             },
+            held_position_sides=held_position_sides,
+        )
+
+    def _held_position_sides(self, symbols) -> frozenset[tuple[str, str]]:
+        return frozenset(
+            (symbol, pside)
+            for symbol in symbols
+            for pside in ("long", "short")
+            if Passivbot.has_position(self, pside=pside, symbol=symbol)
         )
 
     def _calculate_prepared_ideal_orders(
@@ -17496,7 +17532,23 @@ class Passivbot:
         m1_log_range_emas = preparation.m1_log_range_emas
         h1_log_range_emas = preparation.h1_log_range_emas
         ema_unavailable_symbols = preparation.ema_unavailable_symbols
-        allow_missing_strategy_inputs_symbols = preparation.allow_missing_strategy_inputs_symbols
+        allow_missing_strategy_inputs_symbols = set(
+            preparation.allow_missing_strategy_inputs_symbols
+        )
+        # A position opened after preparation needs held-side EMAs the bundle
+        # did not request. Mark them explicitly unavailable so Rust scopes only
+        # the consumers that need them; the next preparation loads them.
+        newly_held = (
+            Passivbot._held_position_sides(self, symbols)
+            - preparation.held_position_sides
+        )
+        for symbol in sorted({symbol for symbol, _ in newly_held}):
+            if symbol not in allow_missing_strategy_inputs_symbols:
+                allow_missing_strategy_inputs_symbols.add(symbol)
+                logging.warning(
+                    "[ema] held-side inputs not prepared %s reason=position_opened_after_preparation action=scope_consumers_in_rust",
+                    Passivbot._log_symbol(symbol),
+                )
         forager_m1_log_range_emas = preparation.forager_m1_log_range_emas
         trailing_unavailable_symbols = set(
             getattr(self, "_orchestrator_trailing_unavailable_symbols", set())
@@ -17756,15 +17808,15 @@ class Passivbot:
             reconciler.observe_close_availability(self, out, idx_to_symbol)
         except Exception as e:
             elapsed_ms = max(0, int(utc_ms()) - orchestrator_started_ms)
-            if isinstance(e, getattr(pbr, "MissingEmaError", ())):
-                idx = e.args[1]
+            missing_ema = isinstance(e, getattr(pbr, "MissingEmaError", ()))
+            if missing_ema:
+                idx = e.args[1] if len(e.args) > 1 else None
                 symbol = idx_to_symbol.get(idx)
-                if symbol:
-                    logging.error(
-                        "[ema] Missing EMA for %s (symbol_idx=%d)",
-                        Passivbot._log_symbol(symbol),
-                        idx,
-                    )
+                logging.warning(
+                    "[ema] Missing EMA for %s (symbol_idx=%s) action=defer_ordinary_plan",
+                    Passivbot._log_symbol(symbol) if symbol else "unknown",
+                    idx,
+                )
             self._emit_rust_orchestrator_returned_event(
                 rust_call_id=rust_call_id,
                 status="failed",
@@ -17772,6 +17824,12 @@ class Passivbot:
                 elapsed_ms=int(elapsed_ms),
                 error=e,
             )
+            if missing_ema:
+                # Missing input, not malformed output: discard this plan and
+                # re-prepare instead of restarting the bot.
+                raise hsl_live.OrdinaryPlanDeferred(
+                    "prepared_strategy_inputs_unavailable"
+                ) from e
             raise
         elapsed_ms = max(0, int(utc_ms()) - orchestrator_started_ms)
         output_hash = payload_hash_raw(out_json)
@@ -20491,7 +20549,11 @@ async def _run_live(startup_context: dict):
         startup_context["stage"] = "restart_cooldown"
         # The old bot is already closed. A stop during this wait cancels the
         # lifecycle task without starting a second shutdown on that instance.
+        # ``bot`` is the module global here. Release it and collect the retired
+        # instance's reference cycles now, so its heap is reusable before the
+        # replacement is constructed instead of whenever a full GC next runs.
         bot = None
+        gc.collect()
         logging.info("[restart] waiting %ds before constructing a replacement", cooldown_secs)
         await asyncio.sleep(cooldown_secs)
         restarts.append(utc_ms())

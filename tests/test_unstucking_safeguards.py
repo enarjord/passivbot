@@ -1675,6 +1675,108 @@ async def test_orchestrator_invalid_output_emits_correlated_failed_return(
     assert isinstance(returned["error"], FatalBotException)
 
 
+def _flat_prepared_orchestrator_bot(monkeypatch, *, opened_after_preparation):
+    import passivbot_rust as pbr
+
+    # The module stub lacks the native admission predicate and error type.
+    monkeypatch.setattr(pbr, "coin_age_eligible", native_pbr.coin_age_eligible, raising=False)
+    monkeypatch.setattr(pbr, "MissingEmaError", native_pbr.MissingEmaError, raising=False)
+    bot = _make_dummy_bot(_dummy_config())
+    symbol = _set_basic_state(bot)
+    bot.markets_dict = {symbol: _active_market()}
+    bot.effective_min_cost = {symbol: 1.0}
+    bot.trailing_prices = {
+        symbol: {"long": _trailing_default(), "short": _trailing_default()}
+    }
+    if opened_after_preparation:
+        bot.positions[symbol]["long"] = {"size": 0.0, "price": 0.0}
+    captured, events = {}, []
+
+    async def fake_load_bundle(self, symbols, modes):
+        self._orchestrator_ema_unavailable_symbols = set()
+        self._orchestrator_allow_missing_strategy_inputs_symbols = set()
+        self._orchestrator_trailing_unavailable_symbols = set()
+        if opened_after_preparation:
+            # A resting entry fills after the flat-side bundle was requested.
+            self.positions[symbol]["long"] = {"size": 1.0, "price": 100.0}
+        return (
+            {symbol: {1.0: 100.0, 2.0: 100.0}},
+            {symbol: {10.0: 1_000.0}},
+            {symbol: {10.0: 0.01}},
+            {symbol: {10.0: 0.01}},
+            {},
+            {},
+        )
+
+    def fake_compute(input_json: str) -> str:
+        captured["input"] = json.loads(input_json)
+        return _empty_orchestrator_output(input_json)
+
+    bot._emit_rust_orchestrator_called_event = lambda **kwargs: events.append(
+        ("called", kwargs)
+    )
+    bot._emit_rust_orchestrator_returned_event = lambda **kwargs: events.append(
+        ("returned", kwargs)
+    )
+    monkeypatch.setattr(
+        bot, "_load_orchestrator_ema_bundle", types.MethodType(fake_load_bundle, bot)
+    )
+    monkeypatch.setattr(pbr, "compute_ideal_orders_json", fake_compute)
+    _stamp_staged_account_and_candles(bot)
+    return bot, symbol, captured, events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opened_after_preparation", [False, True])
+async def test_position_opened_after_preparation_scopes_unprepared_held_inputs(
+    monkeypatch, caplog, opened_after_preparation
+):
+    bot, symbol, captured, _events = _flat_prepared_orchestrator_bot(
+        monkeypatch, opened_after_preparation=opened_after_preparation
+    )
+
+    with caplog.at_level(logging.WARNING):
+        await bot.calc_ideal_orders_orchestrator()
+
+    rust_symbol = captured["input"]["symbols"][0]
+    assert rust_symbol["long"]["position"]["size"] == 1.0
+    # Only a side that became held after its EMA bundle was requested is
+    # explicitly marked unavailable; a side held at preparation stays strict.
+    assert rust_symbol["allow_missing_strategy_inputs"] is opened_after_preparation
+    assert ("position_opened_after_preparation" in caplog.text) is opened_after_preparation
+
+
+@pytest.mark.asyncio
+async def test_missing_ema_from_rust_defers_plan_instead_of_failing_the_bot(
+    monkeypatch, caplog
+):
+    import passivbot_rust as pbr
+    from live.hsl_live import OrdinaryPlanDeferred
+
+    bot, symbol, _captured, events = _flat_prepared_orchestrator_bot(
+        monkeypatch, opened_after_preparation=False
+    )
+
+    def missing_ema(_input_json: str) -> str:
+        raise native_pbr.MissingEmaError("MissingEma", 0)
+
+    monkeypatch.setattr(pbr, "compute_ideal_orders_json", missing_ema)
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(OrdinaryPlanDeferred) as deferred:
+            await bot.calc_ideal_orders_orchestrator()
+
+    assert deferred.value.reason == "prepared_strategy_inputs_unavailable"
+    assert deferred.value.preserves_churn_history
+    assert isinstance(deferred.value.__cause__, native_pbr.MissingEmaError)
+    assert [event_type for event_type, _kwargs in events] == ["called", "returned"]
+    returned = events[1][1]
+    assert returned["status"] == "failed"
+    assert isinstance(returned["error"], native_pbr.MissingEmaError)
+    assert "action=defer_ordinary_plan" in caplog.text
+    assert "TEST" in caplog.text
+
+
 def _supply_known_empty_realized_risk(bot):
     # These orchestrator-output fixtures explicitly start with no realized fills.
     # A scenario supplying a manager must retain the actual history/memory path.
