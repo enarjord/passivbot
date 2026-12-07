@@ -6753,6 +6753,8 @@ class Passivbot:
             "cancel_timeout_s",
             "threshold_s",
             "closed",
+            "error_type",
+            "action",
         ):
             if key in payload:
                 detail_parts.append(f"{key}={payload[key]}")
@@ -8119,29 +8121,13 @@ class Passivbot:
                 await cm.aclose()
             except Exception as exc:
                 err_type = bounded_exception_type(exc)
-                emit_ev = getattr(self, "_emit_live_event", None)
-                emitted = False
-                if callable(emit_ev) and getattr(self, "_live_event_pipeline", None) is not None:
-                    try:
-                        emit_ev(
-                            EventTypes.BOT_SHUTDOWN_STAGE,
-                            level="warning",
-                            component="restart.cleanup",
-                            tags=("lifecycle", "shutdown"),
-                            status="degraded",
-                            reason_code="candle_archive_close_failed",
-                            data={"stage": "candle_archive_close", "error_type": err_type, "action": "continue_cleanup"},
-                        )
-                        emitted = True
-                    except Exception:
-                        emitted = False
-                if not emitted or getattr(
-                    getattr(self, "_live_event_pipeline", None), "console_sink", None
-                ) is None:
-                    logging.warning(
-                        "[restart] candle archive session close failed | error_type=%s action=continue_cleanup",
-                        err_type,
-                    )
+                self._emit_shutdown_stage(
+                    "candle_archive_close_failed",
+                    status="degraded",
+                    level="warning",
+                    message="candle archive session close failed",
+                    data={"error_type": err_type, "action": "continue_cleanup"},
+                )
             finally:
                 cm.release_exit_hook()
 

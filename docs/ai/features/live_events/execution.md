@@ -173,8 +173,11 @@ complete-price sorting, reconciliation, planning, and trading behavior remain un
 ## Rust Orchestrator Returned Events
 
 Failed `rust_orchestrator.returned` events retain their existing timing, input hash, cycle and
-remote-call correlation, error level/status/tags, and one bounded exception type used for both
-`reason_code` and `data.error_type`. They omit exception text, URLs, credentials, and unsafe class
+remote-call correlation, status/tags, and one bounded exception type used for both
+`reason_code` and `data.error_type`. They emit at `error` level by default; a first transient
+live `MissingEmaError` deferral emits at `warning` level with bounded `data.missing_ema_symbol`
+and `data.action="defer_ordinary_plan"`, while an escalated repeat emits at `error` level with
+`data.action="escalate"`. They omit exception text, URLs, credentials, and unsafe class
 metadata. This diagnostic redaction does not change Rust orchestration, event ordering or
 isolation, caller propagation, connector calls, or trading behavior.
 

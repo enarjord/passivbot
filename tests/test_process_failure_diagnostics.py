@@ -713,7 +713,9 @@ async def test_restart_releases_retired_bot_before_constructing_replacement(
 
 
 @pytest.mark.asyncio
-async def test_restart_cleanup_emits_structured_event_on_candle_archive_close_failure(tmp_path):
+async def test_restart_cleanup_emits_structured_event_on_candle_archive_close_failure(
+    tmp_path, caplog
+):
     from unittest.mock import AsyncMock
 
     from candlestick_manager import CandlestickManager
@@ -732,16 +734,30 @@ async def test_restart_cleanup_emits_structured_event_on_candle_archive_close_fa
     )
     bot.cm.aclose = AsyncMock(side_effect=RuntimeError("archive close boom"))
     try:
-        await bot.cleanup_for_restart()
-        assert pipeline.flush()
+        with caplog.at_level(logging.WARNING):
+            await bot.cleanup_for_restart()
+            assert pipeline.flush()
     finally:
         pipeline.close()
 
     shutdown_events = [
         e for e in structured.events if e.event_type == EventTypes.BOT_SHUTDOWN_STAGE
     ]
-    assert any(
-        e.reason_code == "candle_archive_close_failed"
-        and e.data.get("error_type") == "RuntimeError"
-        for e in shutdown_events
+    [ev] = [e for e in shutdown_events if e.reason_code == "candle_archive_close_failed"]
+    assert ev.data["error_type"] == "RuntimeError"
+    assert ev.data["action"] == "continue_cleanup"
+    assert "elapsed_s" in ev.data
+    assert "error_type=RuntimeError" in caplog.text
+    assert "action=continue_cleanup" in caplog.text
+
+    # When the pipeline rejects/omits the event, fallback console warning still fires.
+    caplog.clear()
+    bot._live_event_pipeline = None
+    bot.cm = CandlestickManager(
+        exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches2")
     )
+    bot.cm.aclose = AsyncMock(side_effect=RuntimeError("archive close boom"))
+    with caplog.at_level(logging.WARNING):
+        await bot.cleanup_for_restart()
+    assert "error_type=RuntimeError" in caplog.text
+    assert "action=continue_cleanup" in caplog.text
