@@ -6142,8 +6142,10 @@ class FillEventsManager:
             if before_digest is None:
                 before_replay = deepcopy(events)
 
-        # Replay changes the new accounting dictionaries. Serialization reads
-        # raw and provenance without materializing either on the published event.
+        # Replay changes only the new accounting dictionaries; fees remains
+        # shared read-only with concurrent readers of the published tape, while
+        # raw and provenance are read without materializing either on the
+        # published event.
         payload = [event._to_dict(for_replay=True) for event in events]
         self._replay_fill_payload(payload, flat_replay_start_ms=flat_replay_start_ms)
         replay_days = (

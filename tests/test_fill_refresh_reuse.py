@@ -91,7 +91,9 @@ async def test_encoding_failure_uses_exact_replay_and_recursive_fallback(tmp_pat
     def unavailable(*_):
         raise ValueError("unsupported evidence encoding")
 
-    monkeypatch.setattr(fem.marshal, "dumps", unavailable)
+    monkeypatch.setattr(
+        fem, "marshal", SimpleNamespace(dumps=unavailable, loads=fem.marshal.loads)
+    )
     work = await manager.refresh()
     assert not work.replay_reused
     proof = manager._empty_refresh_proof
@@ -317,7 +319,9 @@ def test_compact_raw_marshal_failure_keeps_plain_evidence(monkeypatch):
     def unavailable(*_):
         raise ValueError("unsupported evidence encoding")
 
-    monkeypatch.setattr(fem.marshal, "dumps", unavailable)
+    monkeypatch.setattr(
+        fem, "marshal", SimpleNamespace(dumps=unavailable, loads=fem.marshal.loads)
+    )
     raw = [{"data": {"example": 1}}]
     event = fem.FillEvent.from_dict({**Fetcher().events[0], "raw": raw})
     assert fem._stored_fill_raw(event) is event.raw
@@ -352,6 +356,9 @@ async def test_refresh_recompacts_raw_and_proof_detects_mutation(tmp_path):
         for event in (before, first, second)
     )
     assert (await manager.refresh()).replay_reused
+    assert manager._empty_refresh_proof is not None
+    assert manager._empty_refresh_proof.digest is not None
+    assert manager._empty_refresh_proof.fallback_tape is None
     first.raw.append({"changed": True})
     first.raw[0]["data"]["details"].append(3)
     assert second.raw == raw
