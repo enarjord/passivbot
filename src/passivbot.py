@@ -19358,6 +19358,7 @@ class Passivbot:
                     Tuple[Tuple[int, int, int, int, str], str, str, int, Dict[str, Any]]
                 ] = []
                 optional_now = int(utc_ms())
+                optional_history_now = Passivbot._completed_candle_health_now_ms(self)
                 for job_kind, sym, required_candles in optional_coarse_specs[
                     :optional_scan_budget
                 ]:
@@ -19374,7 +19375,7 @@ class Passivbot:
                         surface_checks[surface_key] = int(utc_ms())
                         continue
                     supplement = self.cm.plan_rms_coarse_supplement(
-                        sym, rms_spans[sym], now_ms=history_now,
+                        sym, rms_spans[sym], now_ms=optional_history_now,
                     )
                     surface_checks[surface_key] = int(utc_ms())
                     if supplement is not None:

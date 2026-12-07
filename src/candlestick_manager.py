@@ -11755,7 +11755,7 @@ class CandlestickManager:
         for key in [
             key
             for key, attempted_at in attempts.items()
-            if not 0 <= now_ms - attempted_at < _RMS_SUPPLEMENT_REMOTE_INTERVAL_MS
+            if abs(now_ms - attempted_at) >= _RMS_SUPPLEMENT_REMOTE_INTERVAL_MS
         ]:
             del attempts[key]
         while len(attempts) > _RMS_SUPPLEMENT_ATTEMPT_CACHE_CAP:
@@ -11765,8 +11765,9 @@ class CandlestickManager:
     def _rms_supplement_remote_due(self, symbol: str, timeframe: str, now_ms: int) -> bool:
         attempts = self._prune_rms_supplement_attempts(now_ms)
         last_attempt = attempts.get((symbol, timeframe))
-        return last_attempt is None or not (
-            0 <= now_ms - last_attempt < _RMS_SUPPLEMENT_REMOTE_INTERVAL_MS
+        return (
+            last_attempt is None
+            or abs(now_ms - last_attempt) >= _RMS_SUPPLEMENT_REMOTE_INTERVAL_MS
         )
 
     def _record_rms_supplement_attempt(self, symbol: str, timeframe: str, now_ms: int) -> None:
@@ -11985,7 +11986,10 @@ class CandlestickManager:
                 missing = self._missing_spans_step(
                     aligned, int(start_ts), int(end_ts), int(period_ms)
                 )
-                if not missing:
+                now_ms = self._now_ms()
+                if not missing or not self._rms_supplement_remote_due(
+                    symbol, timeframe, now_ms
+                ):
                     rows = np.empty((0,), dtype=CANDLE_DTYPE)
                 else:
                     lo, hi = missing[-1]

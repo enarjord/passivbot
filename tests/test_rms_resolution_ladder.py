@@ -1728,3 +1728,97 @@ async def test_rms_coarse_wall_time_cap_isolation_and_15m_spacing(tmp_path, monk
         assert [(s, tf) for s, tf, _, _ in ex2.calls] == [(sym_req, "1m")]
     finally:
         bot2.cm.close()
+
+    # 3. Foreground 15m attempt recorded 500ms into the required phase must NOT
+    #    be erased by optional planning or bypassed by a pre-planned coarse page.
+    ex3 = TwoSurfaceExchange()
+    clock3 = [long_end + ONE_MIN_MS]
+    monkeypatch.setattr(pb, "utc_ms", lambda: clock3[0])
+    bot3 = pb.Passivbot.__new__(pb.Passivbot)
+    bot3.config = get_expanded_config_prototype()
+    bot3.config["live"]["candles"].update(
+        max_ohlcv_fetches_per_minute=8, max_forager_candle_refresh_seconds=10
+    )
+    bot3.config["bot"]["long"]["forager"]["score_weights"]["rms_directionality"] = 1.0
+    bot3.config["bot"]["short"]["forager"]["score_weights"]["rms_directionality"] = 0.0
+    bot3.cm = CandlestickManager(
+        exchange=ex3,
+        exchange_name="hyperliquid",
+        cache_dir=str(tmp_path / "fg_cooldown_race"),
+        default_window_candles=6,
+    )
+    bot3.cm._now_ms_callback = lambda: clock3[0]
+    bot3.stop_signal_received = bot3._shutdown_in_progress = False
+    bot3.approved_coins_minus_ignored_coins = {"long": {sym_opt}, "short": {sym_req}}
+    bot3.positions = bot3.open_orders = {}
+    bot3.is_forager_mode = lambda side=None: side in (None, "long", "short")
+    bot3.is_pside_enabled = lambda side: side in ("long", "short")
+    bot3.is_approved = lambda side, coin: (
+        (side == "long" and coin == sym_opt) or (side == "short" and coin == sym_req)
+    )
+    bot3.get_max_n_positions = lambda side: 1
+    bot3.get_current_n_positions = lambda side: 0
+    bot3.get_exchange_time = lambda: clock3[0]
+    bot3.bot_value = lambda side, key: (
+        {"rms_directionality": 1.0 if side == "long" else 0.0}
+        if key == "forager_score_weights"
+        else long_span
+    )
+    bot3.bp = lambda side, key, coin: (
+        {"adverse_directionality": 0.0}
+        if key == "entry_cooldown_weights_minutes"
+        else 0.0
+    )
+    bot3._get_fetch_delay_seconds = lambda: 0.0
+    bot3._forager_target_staleness_ms = lambda surface_count, max_calls: 5 * ONE_MIN_MS
+    bot3._forager_startup_ready_sides = {"long", "short"}
+    tokens3 = [2]
+
+    def fake_budget3(max_calls, *, max_cycle_budget, initial_tokens=None, consume=True):
+        grant = min(tokens3[0], int(max_cycle_budget))
+        if consume:
+            tokens3[0] -= grant
+        return grant
+
+    bot3._forager_refresh_budget = fake_budget3
+    real_get_candles3 = bot3.cm.get_candles
+
+    async def get_candles_with_fg_race(sym, *args, **kwargs):
+        res = await real_get_candles3(sym, *args, **kwargs)
+        if sym == sym_req and kwargs.get("timeframe") == "1m":
+            clock3[0] += 500
+            bot3.cm._record_rms_supplement_attempt(sym_opt, "15m", clock3[0])
+        return res
+
+    monkeypatch.setattr(bot3.cm, "get_candles", get_candles_with_fg_race)
+    try:
+        bot3.cm._persist_batch(
+            sym_req,
+            _one_minute(range(long_count - 5000, long_count - 10)),
+            timeframe="1m",
+            last_refresh_ms=clock3[0] - 10 * ONE_MIN_MS,
+        )
+        bot3.cm._persist_batch(
+            sym_opt,
+            _one_minute(exact),
+            timeframe="1m",
+            last_refresh_ms=clock3[0],
+        )
+        # Pre-plan a 15m page BEFORE the foreground attempt starts.
+        preplanned = bot3.cm.plan_rms_coarse_supplement(sym_opt, long_span, now_ms=clock3[0])
+        assert preplanned is not None and preplanned[0] == "15m"
+
+        # Cycle runs required 1m (during which a foreground 15m attempt lands at +500ms);
+        # optional scan must NOT erase that attempt or issue a 15m request.
+        await bot3._refresh_forager_candidate_candles()
+        assert all(
+            not (s == sym_opt and tf == "15m") for s, tf, _, _ in ex3.calls
+        )
+
+        # Dispatching the already-planned 15m page after the cooldown started must
+        # recheck under the fetch lock and skip network I/O completely.
+        calls_before = len(ex3.calls)
+        assert await bot3.cm.supplement_rms_coarse_history(sym_opt, *preplanned) == 0
+        assert len(ex3.calls) == calls_before
+    finally:
+        bot3.cm.close()
