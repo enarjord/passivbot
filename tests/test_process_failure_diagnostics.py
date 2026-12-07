@@ -750,6 +750,28 @@ async def test_restart_cleanup_emits_structured_event_on_candle_archive_close_fa
     assert "error_type=RuntimeError" in caplog.text
     assert "action=continue_cleanup" in caplog.text
 
+    # With monitoring enabled and structured console disabled, both structured
+    # event and operator warning are emitted.
+    caplog.clear()
+    structured_only = ListEventSink()
+    pipeline_no_console = LiveEventPipeline(
+        structured_sinks=[structured_only], console_sink=None
+    )
+    bot._live_event_pipeline = pipeline_no_console
+    bot.cm = CandlestickManager(
+        exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches_nc")
+    )
+    bot.cm.aclose = AsyncMock(side_effect=RuntimeError("archive close boom"))
+    try:
+        with caplog.at_level(logging.WARNING):
+            await bot.cleanup_for_restart()
+            assert pipeline_no_console.flush()
+    finally:
+        pipeline_no_console.close()
+    assert any(e.reason_code == "candle_archive_close_failed" for e in structured_only.events)
+    assert "error_type=RuntimeError" in caplog.text
+    assert "action=continue_cleanup" in caplog.text
+
     # When the pipeline rejects/omits the event, fallback console warning still fires.
     caplog.clear()
     bot._live_event_pipeline = None

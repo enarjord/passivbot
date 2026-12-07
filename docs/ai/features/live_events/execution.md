@@ -177,7 +177,9 @@ remote-call correlation, status/tags, and one bounded exception type used for bo
 `reason_code` and `data.error_type`. They emit at `error` level by default; a first transient
 live `MissingEmaError` deferral emits at `warning` level with bounded `data.missing_ema_symbol`
 and `data.action="defer_ordinary_plan"`, while an escalated repeat emits at `error` level with
-`data.action="escalate"`. They omit exception text, URLs, credentials, and unsafe class
+`data.action="escalate"`. Error-level `rust_orchestrator.returned` events bypass the 60s console
+and text throttle, and `rust_orchestrator.returned` throttling keys by `(level, action)` so debug
+returns do not suppress warning deferrals. They omit exception text, URLs, credentials, and unsafe class
 metadata. This diagnostic redaction does not change Rust orchestration, event ordering or
 isolation, caller propagation, connector calls, or trading behavior.
 
