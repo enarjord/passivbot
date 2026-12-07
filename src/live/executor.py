@@ -1706,7 +1706,7 @@ async def execute_order_plan(
         to_create_mod = realized_close_admission.prioritize(bot, to_create_mod)
         scope_create_wave = (
             hsl_live.bind_ordinary_scope_wave(bot, "create", to_create_mod, snapshot)
-            if may_batch_ordinary and not to_cancel
+            if may_batch_ordinary and not to_cancel and not postponed_cancels
             else None
         )
         to_create_mod = _apply_creation_batch_capacity(
@@ -2359,7 +2359,7 @@ async def execute_cancellations_parent(bot, orders: list[dict]) -> list[dict]:
     if protective_batch is not None:
         orders.sort(key=_order_is_reduce_only)
     requested_orders = list(orders)
-    if len(orders) > max_cancellations:
+    if len(orders) > max_cancellations or scope_wave is not None:
         if protective_batch is None:
             try:
                 orders.sort(key=lambda order: not _order_is_reduce_only(order))

@@ -266,3 +266,113 @@ async def test_owner_races_preparation_and_preserves_idle_delay(scope_bot, idle)
         ordinary.cancel()
         wait.cancel()
         await asyncio.gather(ordinary, wait, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_priority_closes_with_postponed_cancels_release_cancels_on_rejection(scope_bot):
+    from test_order_churn_cancel_first import _capture_close_capacity_snapshot, _limit_close
+
+    bot, owner, _ = scope_bot
+    third = "CCC/USDT:USDT"
+    bot.positions = {
+        SYMBOL: {"long": {"size": 1.0, "price": 100.0}, "short": {"size": 0.0, "price": 0.0}},
+        OTHER: {"long": {"size": 1.0, "price": 100.0}, "short": {"size": 0.0, "price": 0.0}},
+        third: {"long": {"size": 0.0, "price": 0.0}, "short": {"size": 0.0, "price": 0.0}},
+    }
+    owner.quotes[third] = MarketSnapshot(third, 99.0, 101.0, 100.0, NOW, "fixture")
+    creates = [
+        dict(_limit_close("close-a"), symbol=SYMBOL, id="close-a"),
+        dict(_limit_close("close-b"), symbol=OTHER, id="close-b"),
+    ]
+    stale = dict(_order("stale"), symbol=third, position_side="long", id="stale")
+    bot.open_orders = {third: [stale.copy()]}
+    bot.fetched_open_orders = [stale.copy()]
+    bot._account_invalidation_generation = 0
+    ledger = bot._ensure_freshness_ledger()
+    snapshot = _capture_close_capacity_snapshot(bot, ledger)
+    for surface, state in ledger.surfaces.items():
+        ledger.stamp(surface, state.signature, now_ms=NOW)
+    observation = hsl_live.Wave(
+        NOW, NOW, (), (), (), hsl_runtime.observe_positions(bot).payload,
+        hsl_runtime.observe_open_orders(bot), bot.get_raw_balance(), 0,
+    )
+    owner.capture = lambda **_: observation
+    owner.bind(observation, [stale], creates, ordinary=True)
+
+    calls = []
+    confirmations = []
+
+    def record_confirmation(surfaces):
+        confirmations.append((list(calls), set(surfaces)))
+        Passivbot._request_authoritative_confirmation(bot, surfaces)
+
+    bot._request_authoritative_confirmation = record_confirmation
+
+    async def fetch(url, method):
+        name, symbol = url.split("|", 1)
+        calls.append(name)
+        if name == "stale":
+            assert not getattr(bot, "_authoritative_pending_confirmations", {})
+            return {"id": name, "symbol": symbol, "filled": 0, "status": "canceled"}
+        assert hsl_live.active_ordinary_scope_wave(bot) is None
+        return {"id": name, "symbol": symbol, "filled": 0, "status": "rejected"}
+
+    async def create_order(*, symbol, params, **_):
+        return await bot.cca.fetch(f"{params['clientOrderId']}|{symbol}", method="POST")
+
+    async def cancel_order(order_id, symbol):
+        return await bot.cca.fetch(f"{order_id}|{symbol}", method="DELETE")
+
+    bot.cca = SimpleNamespace(fetch=fetch, create_order=create_order, cancel_order=cancel_order)
+    assert await owner._service_ordinary(
+        ([stale], creates, snapshot, observation), {"ordinary_execute": 0}, now=NOW
+    ) is None
+    assert calls == ["close-a", "close-b", "stale"]
+    assert bot.cancelled == ["stale"]
+    assert bot.created == []
+    assert confirmations[0] == (["close-a", "close-b", "stale"], {"open_orders"})
+    assert confirmations[-1] == (["close-a", "close-b", "stale"], FULL)
+
+
+@pytest.mark.asyncio
+async def test_scope_cancel_wave_prefers_reduce_only_and_stamps_last_write_wave(scope_bot):
+    bot, owner, _ = scope_bot
+    entry = dict(_order("entry-cancel"), symbol=SYMBOL, position_side="long", id="entry-cancel")
+    close = dict(
+        _order("close-cancel"),
+        symbol=SYMBOL,
+        position_side="long",
+        id="close-cancel",
+        reduce_only=True,
+        pb_order_type="close_grid_long",
+    )
+    other = dict(_order("other-cancel"), symbol=OTHER, position_side="long", id="other-cancel")
+    cancels = [entry, close, other]
+    bot.open_orders = {
+        SYMBOL: [entry.copy(), close.copy()],
+        OTHER: [other.copy()],
+    }
+    observation = hsl_live.Wave(
+        NOW, NOW, (), (), (), hsl_runtime.observe_positions(bot).payload,
+        hsl_runtime.observe_open_orders(bot), bot.get_raw_balance(), 0,
+    )
+    owner.capture = lambda **_: observation
+    owner.bind(observation, cancels, [], ordinary=True)
+    token = cancels[0]["_hsl_wave"]
+    sent = []
+
+    async def fetch(url, method):
+        name, symbol = url.split("|", 1)
+        sent.append(name)
+        return {"id": name, "symbol": symbol, "filled": 0, "status": "canceled"}
+
+    async def cancel_order(order_id, symbol):
+        return await bot.cca.fetch(f"{order_id}|{symbol}", method="DELETE")
+
+    bot.cca = SimpleNamespace(fetch=fetch, cancel_order=cancel_order)
+    snapshot = SimpleNamespace(account_invalidation_generation=0)
+    assert await owner._service_ordinary(
+        (cancels, [], snapshot, observation), {"ordinary_execute": 0}, now=NOW
+    ) is None
+    assert sent == ["close-cancel", "other-cancel"]
+    assert owner._last_write_wave == token

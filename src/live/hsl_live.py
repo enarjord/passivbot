@@ -126,6 +126,8 @@ def ordinary_scope_dispatch(bot, wave):
         yield
     finally:
         instance._ordinary_scope_wave = None
+        if wave.submitted:
+            instance._last_write_wave = wave.token
         if wave.confirmations:
             bot._request_authoritative_confirmation(wave.confirmations)
 
