@@ -2,6 +2,7 @@
 
 import json
 import logging
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,6 +11,7 @@ import pytest
 import passivbot as passivbot_module
 from live.event_bus import (
     ConsoleSummarySink,
+    EventRoute,
     EventTypes,
     ListEventSink,
     LiveEvent,
@@ -547,6 +549,136 @@ async def test_start_bot_preserves_fallback_when_console_sink_throws(
         "inactive_reasons"
     ] == ["twel_zero"]
     assert "Mode: DISABLED " in caplog.text
+    assert (
+        "[boot] side activation | Long: enabled (inactive: TWEL=0%); Short: disabled"
+        in caplog.text
+    )
+    assert "held-position management follows configured modes" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_start_bot_does_not_duplicate_fallback_on_unrelated_worker_console_error(
+    monkeypatch, caplog
+):
+    console_logger = logging.getLogger("test.startup.side_activity.overlap")
+    base_console = ConsoleSummarySink(logger=console_logger)
+    degraded_counted = threading.Event()
+    bot_started_written = threading.Event()
+
+    class FailingMonitorSink:
+        def write(self, event):
+            if event.event_type == EventTypes.RUNTIME_STARTED:
+                raise RuntimeError("monitor write boom")
+            return event
+
+    class OverlappingConsoleSink:
+        def write(self, event):
+            if event.event_type == EventTypes.SINK_DEGRADED:
+                bot_started_written.wait(timeout=2.0)
+                raise RuntimeError("degraded console write boom")
+            written = base_console.write(event)
+            if event.event_type == EventTypes.BOT_STARTED:
+                bot_started_written.set()
+                assert degraded_counted.wait(timeout=2.0)
+            return written
+
+    bot, list_sink, _ = _make_start_bot_instance(
+        long_enabled=True,
+        short_enabled=False,
+        long_positions=1,
+        short_positions=0,
+        long_twel=0.0,
+        short_twel=0.0,
+        console_sink=None,
+        live_event_console_enabled=True,
+    )
+    bot._live_event_pipeline.close()
+    list_sink = ListEventSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=(list_sink,),
+        monitor_sinks=(FailingMonitorSink(),),
+        console_sink=OverlappingConsoleSink(),
+    )
+    original_record_degraded = pipeline._record_degraded
+
+    def recording_record_degraded(*args, **kwargs):
+        try:
+            return original_record_degraded(*args, **kwargs)
+        finally:
+            degraded_counted.set()
+
+    pipeline._record_degraded = recording_record_degraded
+    bot._live_event_pipeline = pipeline
+
+    async def stop_after_start(*args, **kwargs):
+        bot.stop_signal_received = True
+
+    monkeypatch.setattr(passivbot_module, "format_approved_ignored_coins", stop_after_start)
+
+    try:
+        with caplog.at_level(logging.INFO):
+            await bot.start_bot()
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+    finally:
+        bot._live_event_pipeline.close()
+
+    assert bot._live_event_pipeline.sink_error_counters["console"] >= 1
+    assert (
+        "[bot] started | Long: enabled (inactive: TWEL=0%); Short: disabled; "
+        "entries disabled on both sides; held-position management follows configured modes"
+        in caplog.text
+    )
+    assert "[boot] side activation |" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_start_bot_preserves_fallback_when_bot_started_console_is_throttled(
+    monkeypatch, caplog
+):
+    console_logger = logging.getLogger("test.startup.side_activity.throttled")
+    bot, list_sink, _ = _make_start_bot_instance(
+        long_enabled=True,
+        short_enabled=False,
+        long_positions=1,
+        short_positions=0,
+        long_twel=0.0,
+        short_twel=0.0,
+        console_sink=None,
+        live_event_console_enabled=True,
+    )
+    bot._live_event_pipeline.close()
+    list_sink = ListEventSink()
+    bot._live_event_pipeline = LiveEventPipeline(
+        structured_sinks=(list_sink,),
+        console_sink=ConsoleSummarySink(logger=console_logger),
+        routes={
+            EventTypes.BOT_STARTED: EventRoute(
+                structured=True,
+                monitor=True,
+                console=True,
+                text=True,
+                throttle_interval_ms=60_000,
+            )
+        },
+    )
+    # Prime the throttle window so the real startup bot.started console write is skipped.
+    first = bot._live_event_pipeline.emit(
+        LiveEvent(EventTypes.BOT_STARTED, status="started", data={})
+    )
+    assert bot._live_event_pipeline.was_delivered_to_console(first) is True
+
+    async def stop_after_start(*args, **kwargs):
+        bot.stop_signal_received = True
+
+    monkeypatch.setattr(passivbot_module, "format_approved_ignored_coins", stop_after_start)
+
+    try:
+        with caplog.at_level(logging.INFO):
+            await bot.start_bot()
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+    finally:
+        bot._live_event_pipeline.close()
+
     assert (
         "[boot] side activation | Long: enabled (inactive: TWEL=0%); Short: disabled"
         in caplog.text

@@ -4091,6 +4091,7 @@ class LiveEventPipeline:
         self.drop_counters: Counter[str] = Counter()
         self.sink_error_counters: Counter[str] = Counter()
         self.degraded_events: deque[LiveEvent] = deque(maxlen=1_000)
+        self._console_delivery_by_event_id: OrderedDict[str, bool] = OrderedDict()
         self._throttle_last_emit_ms: dict[tuple[str, str], int] = {}
         self._queue: queue.Queue[_QueuedLiveEvent | None] = queue.Queue(
             maxsize=queue_maxsize
@@ -4694,14 +4695,31 @@ class LiveEventPipeline:
             self._emit_sync_sinks(live_event, route)
         return live_event
 
+    def _record_console_delivery(self, event_id: str, delivered: bool) -> None:
+        with self._state_lock:
+            self._console_delivery_by_event_id[event_id] = bool(delivered)
+            self._console_delivery_by_event_id.move_to_end(event_id)
+            while len(self._console_delivery_by_event_id) > 256:
+                self._console_delivery_by_event_id.popitem(last=False)
+
+    def was_delivered_to_console(self, event: LiveEvent | str | None) -> bool:
+        """Return whether a specific emitted event reached the console sink."""
+        if event is None:
+            return False
+        event_id = event.event_id if isinstance(event, LiveEvent) else str(event)
+        with self._state_lock:
+            return bool(self._console_delivery_by_event_id.get(event_id, False))
+
     def _emit_sync_sinks(self, live_event: LiveEvent, route: EventRoute) -> None:
+        console_delivered = False
         if (
             route.console
             and self.console_sink is not None
             and _console_sink_event_visible(live_event)
             and self._should_emit_throttled_sink("console", live_event, route)
         ):
-            self._write_sink("console", self.console_sink, live_event)
+            console_delivered = self._write_console_sink(live_event)
+        self._record_console_delivery(live_event.event_id, console_delivered)
         if (
             route.text
             and self.text_sink is not None
@@ -4924,6 +4942,22 @@ class LiveEventPipeline:
                                 ),
                             )
                 self._queue.task_done()
+
+    def _write_console_sink(self, event: LiveEvent) -> bool:
+        if self.console_sink is None:
+            return False
+        try:
+            result = self.console_sink.write(event)
+        except Exception as exc:
+            self._handle_sink_failure("console", exc)
+            if event.event_type == EventTypes.RISK_INPUT_STATUS:
+                # Finite recovery attempts must remain visible even when the
+                # configured sink fails internally and emit() still succeeds.
+                logging.log(_logging_level(event.level), format_console_event(event))
+            return False
+        if isinstance(self.console_sink, ConsoleSummarySink):
+            return result is not None
+        return True
 
     def _write_sink(self, name: str, sink: LiveEventSink, event: LiveEvent) -> Any:
         try:
